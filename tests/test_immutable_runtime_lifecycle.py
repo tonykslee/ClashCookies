@@ -143,6 +143,28 @@ class ImmutableRuntimeLifecycleTests(unittest.TestCase):
                 with self.assertRaisesRegex(lifecycle_module.LifecycleError, "application-ready"):
                     lifecycle._health(contract, expected)
 
+    def test_evidence_uses_normalized_inspection_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            operation = {"operation_id": "operation-1", "candidate_release": "a" * 64, "preparation_metadata_sha256": "b" * 64}
+            tx = SimpleNamespace(
+                store=SimpleNamespace(load=lambda: {"activation_operations": {"operation-1": operation}}),
+                prepared_root=root / "prepared",
+                trusted_root=root / "trusted",
+            )
+            lifecycle = lifecycle_module.ImmutableRuntimeLifecycle(tx, lifecycle_module.LifecycleConfig(container_name="cc", network="bridge", host_port=18080))
+            contract = self._contract(root)
+            inspection = {
+                "container_id": "123456789abc",
+                "image_id": contract.image_id,
+                "process_incarnation": {"pid": 42, "started_at": "2026-01-01T00:00:00Z"},
+                "mounts": [],
+                "configuration_sha256": contract.configuration_sha256,
+            }
+            evidence = lifecycle._evidence("candidate-health-verified", "candidate", operation["candidate_release"], contract, inspection, health={"status": "healthy"})
+            self.assertEqual(evidence["container_id"], inspection["container_id"])
+            self.assertEqual(evidence["configuration_sha256"], inspection["configuration_sha256"])
+
     def test_activate_proves_candidate_before_any_docker_side_effect(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
