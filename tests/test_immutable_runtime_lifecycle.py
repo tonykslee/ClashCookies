@@ -202,7 +202,7 @@ class ImmutableRuntimeLifecycleTests(unittest.TestCase):
             runtime = root / "runtime"
             (runtime / "dist").mkdir(parents=True)
             (runtime / "dist" / "ClashCookies.js").write_text(
-                "const http=require('http'); const os=require('os'); const r=process.env; http.createServer((q,s)=>{s.setHeader('content-type','application/json'); s.end(JSON.stringify({status:'ok',timestamp:new Date().toISOString(),runtime:{runtime_identity_sha256:r.CLASHCOOKIES_RUNTIME_IDENTITY_SHA256,preparation_metadata_sha256:r.CLASHCOOKIES_PREPARATION_METADATA_SHA256,operation_id:r.CLASHCOOKIES_ACTIVATION_OPERATION_ID,container_id:os.hostname(),provenance:r.CLASHCOOKIES_HEALTH_PROVENANCE,build_sha:r.BUILD_SHA}}));}).listen(8080,'0.0.0.0');\n",
+                "const http=require('http'); const os=require('os'); const r=process.env; http.createServer((q,s)=>{s.setHeader('content-type','application/json'); s.end(JSON.stringify({status:'ok',service:'clashcookies',timestamp:new Date().toISOString(),runtime:{runtime_identity_sha256:r.CLASHCOOKIES_RUNTIME_IDENTITY_SHA256,preparation_metadata_sha256:r.CLASHCOOKIES_PREPARATION_METADATA_SHA256,operation_id:r.CLASHCOOKIES_ACTIVATION_OPERATION_ID,container_id:os.hostname(),provenance:r.CLASHCOOKIES_HEALTH_PROVENANCE,build_sha:r.BUILD_SHA}}));}).listen(8080,'0.0.0.0');\n",
                 encoding="utf-8",
             )
             port = 18080
@@ -230,8 +230,8 @@ class ImmutableRuntimeLifecycleTests(unittest.TestCase):
             contract = lifecycle._finalize_contract(contract)
             try:
                 container_id, started = lifecycle._run_candidate(contract.operation_id, contract)
-                _inspected, evidence = lifecycle._inspect_exact(container_id, contract, require_running=True)
-                health = lifecycle._health(contract, evidence)
+                inspected, evidence = lifecycle._inspect_exact(container_id, contract, require_running=True)
+                health = lifecycle._health(contract, inspected)
                 self.assertEqual(health["status"], "healthy")
                 self.assertEqual(started["image_id"], contract.image_id)
                 self.assertEqual(evidence["mounts"][0]["RW"], False)
