@@ -7,6 +7,7 @@ import json
 import os
 from collections.abc import Callable
 from pathlib import Path
+import secrets
 import shutil
 import socket
 import subprocess
@@ -204,7 +205,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         if shutil.which("openssl") is None:
             raise unittest.SkipTest("OpenSSL Ed25519 is required")
 
-    def _fixture(self, root: Path, *, candidate_nonce: str = "default") -> dict[str, object]:
+    def _fixture(self, root: Path, *, candidate_nonce: str = "default", legacy_baseline: dict[str, object] | None = None) -> dict[str, object]:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         checkout = root / "checkout"
         publication = root / "publication"
@@ -280,17 +281,31 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         prepared_candidate = prepared / f"candidate-{retention.identity_digest(identity.__dict__)}"
         prepared_candidate.mkdir(mode=0o700)
         shutil.copytree(validation_workspace / "extracted-runtime", prepared_candidate / "runtime", symlinks=True)
-        legacy_runtime = legacy_root / "runtime"
-        shutil.copytree(validation_workspace / "extracted-runtime", legacy_runtime, symlinks=True)
-        legacy_integrity = preparation._integrity(legacy_runtime, maximum_bytes=preparation.MAX_LEGACY_BYTES, maximum_entries=preparation.MAX_LEGACY_ENTRIES)
-        image_inspection = subprocess.run(["docker", "image", "inspect", "--format", "{{json .}}", identity.image], capture_output=True, text=True, check=False, timeout=30)
-        self.assertEqual(image_inspection.returncode, 0, image_inspection.stderr)
-        image_observation = json.loads(image_inspection.stdout)
-        legacy_anchor_name = f"cc-legacy-custody-{candidate_nonce}"
-        legacy_anchor = subprocess.run(["docker", "create", "--name", legacy_anchor_name, "--entrypoint", "/bin/sh", identity.image, "-c", "sleep 3600"], capture_output=True, text=True, check=False, timeout=30)
-        self.assertEqual(legacy_anchor.returncode, 0, legacy_anchor.stderr)
-        self.addCleanup(lambda name=legacy_anchor_name: subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False))
-        legacy_identity = {"source_sha": identity.source_sha, "image": identity.image, "image_digest": identity.image_digest, "platform": identity.platform, "image_observation": {"protected_image_ref": identity.image, "image_id": image_observation["Id"], "protected_container_id": legacy_anchor.stdout.strip(), "protected_container_name": legacy_anchor_name}, "container_observation": {"container_id": legacy_anchor.stdout.strip(), "image_id": image_observation["Id"]}}
+        fixture_token = secrets.token_hex(8)
+        lifecycle_container_name = f"cc-public-lifecycle-{fixture_token}"
+        lifecycle_network = os.environ.get("CC_PREPARED_CANDIDATE_DOCKER_NETWORK", "bridge")
+        if legacy_baseline is None:
+            legacy_runtime = legacy_root / "runtime"
+            shutil.copytree(validation_workspace / "extracted-runtime", legacy_runtime, symlinks=True)
+            legacy_integrity = preparation._integrity(legacy_runtime, maximum_bytes=preparation.MAX_LEGACY_BYTES, maximum_entries=preparation.MAX_LEGACY_ENTRIES)
+            image_inspection = subprocess.run(["docker", "image", "inspect", "--format", "{{json .}}", identity.image], capture_output=True, text=True, check=False, timeout=30)
+            self.assertEqual(image_inspection.returncode, 0, image_inspection.stderr)
+            image_observation = json.loads(image_inspection.stdout)
+            custody_name = f"cc-legacy-custody-{fixture_token}"
+            incumbent_name = f"cc-legacy-incumbent-{fixture_token}"
+            legacy_anchor = subprocess.run(["docker", "create", "--name", custody_name, "--label", "com.clashcookies.runtime=legacy-custody", "--entrypoint", "/bin/sh", identity.image, "-c", "sleep 3600"], capture_output=True, text=True, check=False, timeout=30)
+            self.assertEqual(legacy_anchor.returncode, 0, legacy_anchor.stderr)
+            custody_id = legacy_anchor.stdout.strip()
+            self.addCleanup(subprocess.run, ["docker", "rm", "-f", custody_id], capture_output=True, check=False)
+            incumbent = subprocess.run(["docker", "run", "--detach", "--name", incumbent_name, "--label", "com.clashcookies.runtime=legacy", "--label", f"com.clashcookies.release={retention.LEGACY_BASELINE_ID}", "--entrypoint", "/bin/sh", identity.image, "-c", "sleep 3600"], capture_output=True, text=True, check=False, timeout=30)
+            self.assertEqual(incumbent.returncode, 0, incumbent.stderr)
+            incumbent_id = incumbent.stdout.strip()
+            self.addCleanup(subprocess.run, ["docker", "rm", "-f", incumbent_id], capture_output=True, check=False)
+            legacy_identity = {"source_sha": identity.source_sha, "image": identity.image, "image_digest": identity.image_digest, "platform": identity.platform, "image_observation": {"protected_image_ref": identity.image, "image_id": image_observation["Id"], "protected_container_id": custody_id, "protected_container_name": custody_name}, "container_observation": {"container_id": incumbent_id, "container_name": incumbent_name, "image_id": image_observation["Id"]}}
+        else:
+            legacy_runtime = Path(legacy_baseline["legacy_runtime"])
+            legacy_integrity = legacy_baseline["legacy_integrity"]
+            legacy_identity = json.loads(json.dumps(legacy_baseline["legacy_identity"]))
         store.register_legacy_baseline({"contract": "clashcookies.legacy-runtime-baseline", "version": 1, "id": retention.LEGACY_BASELINE_ID, "authenticated": False, "protected": True, "status": "preserved-verified", "runtime_path": str(legacy_runtime), "integrity": legacy_integrity, "identity": legacy_identity})
         candidate_integrity = preparation._integrity(prepared_candidate / "runtime")
         metadata = {"contract": preparation.PREPARATION_CONTRACT, "version": preparation.PREPARATION_VERSION, "status": "prepared-not-activated", "candidate": {"identity_sha256": retention.identity_digest(identity.__dict__), "identity": identity.__dict__, "runtime_integrity": candidate_integrity, "runtime_layout": "runtime", "runtime_path": str(prepared_candidate / "runtime"), "image": identity.image, "image_digest": identity.image_digest, "platform": identity.platform, "archive_validation": archive_validation}, "legacy": {"status": "preserved-verified", "authenticated": False, "baseline_id": retention.LEGACY_BASELINE_ID, "runtime_layout": "legacy-runtime-baseline", "identity": legacy_identity, "integrity": legacy_integrity, "runtime_path": str(legacy_runtime)}, "retention": {"publication": str(publication / f"release-{retention.identity_digest(identity.__dict__)}"), "operation_id": f"prepare-{retention.identity_digest(identity.__dict__)}", "registered": True, "active_pointer_changed": False, "previous_pointer_changed": False}, "recovery": {"state": "none", "protected": True}, "resource_measurements": {"fixture": "real-activation-integration"}}
@@ -304,7 +319,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         activation_journal = provenance.AuthorizationReplayJournal(activation_journal_root, repository_root=checkout)
         deployment_lock = root / "fb027-deploy.lock.flock"
         os.environ["DEPLOY_LOCK_FILE"] = str(deployment_lock)
-        return {"root": root, "checkout": checkout, "publication": publication, "prepared": prepared, "custody": custody, "trusted_root": trusted_root, "allowlist_path": allowlist_path, "allowlist": allowlist, "trust": trust, "delivery_envelope": delivery_envelope, "delivery_journal": delivery_journal, "activation_journal": activation_journal, "identity": identity, "identity_digest": identity_digest, "metadata_digest": metadata_digest, "run_metadata": candidate["context"], "deployment_lock": deployment_lock, "gh_wrapper": gh_wrapper, "verifier_output": verifier_output_path}
+        return {"root": root, "checkout": checkout, "publication": publication, "prepared": prepared, "custody": custody, "trusted_root": trusted_root, "allowlist_path": allowlist_path, "allowlist": allowlist, "trust": trust, "delivery_envelope": delivery_envelope, "delivery_journal": delivery_journal, "activation_journal": activation_journal, "identity": identity, "identity_digest": identity_digest, "metadata_digest": metadata_digest, "run_metadata": candidate["context"], "deployment_lock": deployment_lock, "gh_wrapper": gh_wrapper, "verifier_output": verifier_output_path, "legacy_runtime": legacy_runtime, "legacy_integrity": legacy_integrity, "legacy_identity": legacy_identity, "lifecycle_container_name": lifecycle_container_name, "lifecycle_network": lifecycle_network}
 
     def _activation_authorization(self, fixture: dict[str, object], operation_id: str, retry_key: str, generation: int, rollback_target: str | None, recovery_kind: str | None, scope: str, execution_mode: str = "isolated-test") -> tuple[dict[str, object], provenance.IndependentReleaseAuthorization]:
         identity = fixture["identity"]
@@ -329,7 +344,16 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         release_name = f"release-{digest}"
         release_path = Path(base["publication"]) / release_name
         shutil.copytree(Path(candidate["publication"]) / release_name, release_path)
-        shutil.copytree(Path(candidate["prepared"]) / f"candidate-{digest}", Path(base["prepared"]) / f"candidate-{digest}", symlinks=True)
+        candidate_prepared = Path(base["prepared"]) / f"candidate-{digest}"
+        shutil.copytree(Path(candidate["prepared"]) / f"candidate-{digest}", candidate_prepared, symlinks=True)
+        metadata_path = candidate_prepared / "preparation.json"
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        metadata["candidate"]["runtime_path"] = str(candidate_prepared / "runtime")
+        metadata["legacy"] = {"status": "preserved-verified", "authenticated": False, "baseline_id": retention.LEGACY_BASELINE_ID, "runtime_layout": "legacy-runtime-baseline", "identity": base["legacy_identity"], "integrity": base["legacy_integrity"], "runtime_path": str(base["legacy_runtime"])}
+        metadata["retention"]["publication"] = str(Path(base["publication"]) / release_name)
+        metadata_path.write_bytes(preparation._canonical(metadata) + b"\n")
+        metadata_path.chmod(0o600)
+        metadata_digest = hashlib.sha256(metadata_path.read_bytes()).hexdigest()
         context_path = release_path / "independent-verification-context.json"
         context_digest = hashlib.sha256(context_path.read_bytes()).hexdigest()
         context = json.loads(context_path.read_text(encoding="utf-8"))
@@ -344,9 +368,9 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         store = retention.RetentionStore(base["publication"], repository_root=base["checkout"], require_durable=True)
         store.register_delivery(identity.__dict__, release_path, authorization_envelope=delivery_envelope, authorization_journal=delivery_journal, authorization_revision_allowlist=candidate["allowlist"], authorization_trust=trust, authorization_operation="forward-release")
         store.mark_operation(f"prepare-{digest}", digest, kind="immutable-runtime-preparation", phase="admission-approved")
-        store.update_operation(f"prepare-{digest}", phase="completed", metadata_sha256=candidate["metadata_digest"])
+        store.update_operation(f"prepare-{digest}", phase="completed", metadata_sha256=metadata_digest)
         merged = dict(candidate)
-        merged.update({"delivery_envelope": delivery_envelope, "delivery_journal": delivery_journal, "trust": trust})
+        merged.update({"delivery_envelope": delivery_envelope, "delivery_journal": delivery_journal, "trust": trust, "metadata_digest": metadata_digest, "legacy_runtime": base["legacy_runtime"], "legacy_integrity": base["legacy_integrity"], "legacy_identity": base["legacy_identity"], "lifecycle_container_name": base["lifecycle_container_name"], "lifecycle_network": base["lifecycle_network"]})
         for key in ("publication", "prepared", "checkout", "deployment_lock", "activation_journal"):
             merged[key] = base[key]
         return merged
@@ -420,7 +444,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         """Exercise public lifecycle methods against the existing signed fixture."""
         with TemporaryDirectory() as directory_name:
             fixture = self._fixture(Path(directory_name))
-            second = self._import_candidate_into_store(fixture, self._fixture(Path(directory_name) / "second", candidate_nonce="public-second"))
+            second = self._import_candidate_into_store(fixture, self._fixture(Path(directory_name) / "second", candidate_nonce="public-second", legacy_baseline=fixture))
             tx = self._transaction(fixture)
             state = tx.store.load()
             operation_id = "integration-public-lifecycle"
@@ -432,7 +456,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
                 port = int(probe.getsockname()[1])
-            coordinator = lifecycle.ImmutableRuntimeLifecycle(tx, lifecycle.LifecycleConfig(container_name="cc-public-lifecycle", network="bridge", host_port=port, health_path="/healthz", health_provenance="application"))
+            coordinator = lifecycle.ImmutableRuntimeLifecycle(tx, lifecycle.LifecycleConfig(container_name=str(fixture["lifecycle_container_name"]), network=str(fixture["lifecycle_network"]), host_port=port, health_path="/healthz", health_provenance="application"))
             try:
                 activated = coordinator.activate(operation_id, activation_envelope=forward)
                 self.assertEqual(activated["phase"], "successful-activation")
@@ -465,7 +489,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 second_forward, _ = self._activation_authorization(second, second_operation_id, second_retry_key, state["pointer_generation"], state["active_release"], None, "activation-forward", execution_mode="operational")
                 second["activation_journal"].reserve(second_forward, second["identity"], second["allowlist"], second["trust"], operation="activation-forward")
                 tx2.begin(operation_id=second_operation_id, retry_key=second_retry_key, identity_sha256=second["identity_digest"], preparation_metadata_sha256=second["metadata_digest"], envelope=second_forward, rollback_target=state["active_release"], execution_mode="operational")
-                coordinator2 = lifecycle.ImmutableRuntimeLifecycle(tx2, lifecycle.LifecycleConfig(container_name="cc-public-lifecycle", network="bridge", host_port=port, health_path="/healthz", health_provenance="application"))
+                coordinator2 = lifecycle.ImmutableRuntimeLifecycle(tx2, lifecycle.LifecycleConfig(container_name=str(second["lifecycle_container_name"]), network=str(second["lifecycle_network"]), host_port=port, health_path="/healthz", health_provenance="application"))
                 activated_second = coordinator2.activate(second_operation_id, activation_envelope=second_forward)
                 self.assertEqual(activated_second["phase"], "successful-activation")
                 state = tx2.store.load()
@@ -482,7 +506,8 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 self.assertEqual(final["activation_operations"][second_operation_id]["rollback_consumption"]["state"], "consumed")
                 self.assertTrue(final["activation_operations"][second_operation_id]["observations"]["rollback-observed"]["evidence"]["container_id"])
             finally:
-                subprocess.run(["docker", "rm", "-f", "cc-public-lifecycle"], check=False, capture_output=True)
+                subprocess.run(["docker", "rm", "-f", str(fixture["lifecycle_container_name"])], check=False, capture_output=True)
+                subprocess.run(["docker", "rm", "-f", str(second["lifecycle_container_name"])], check=False, capture_output=True)
 
     @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1", "mandatory Linux coordinator integration")
     def test_real_coordinator_three_successive_activations_and_subsequent_rollback(self) -> None:
@@ -492,7 +517,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             fixture = base
             candidates = [base]
             for index in (1, 2):
-                imported = self._import_candidate_into_store(base, self._fixture(Path(directory_name) / f"successive-{index}", candidate_nonce=f"successive-{index}"))
+                imported = self._import_candidate_into_store(base, self._fixture(Path(directory_name) / f"successive-{index}", candidate_nonce=f"successive-{index}", legacy_baseline=base))
                 candidates.append(imported)
             for index, fixture in enumerate(candidates):
                 tx = self._transaction(fixture)
@@ -547,7 +572,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             health_tx = self._transaction(health_base)
             self._forward_to_health(health_tx, health_base, "integration-authenticated-incumbent", "integration-authenticated-incumbent-forward")
             health_tx.advance("integration-authenticated-incumbent", "successful-activation")
-            health_fixture = self._import_candidate_into_store(health_base, self._fixture(Path(directory_name) / "failed-health-candidate", candidate_nonce="failed-health-candidate"))
+            health_fixture = self._import_candidate_into_store(health_base, self._fixture(Path(directory_name) / "failed-health-candidate", candidate_nonce="failed-health-candidate", legacy_baseline=health_base))
             health_tx = self._transaction(health_fixture)
             health_operation_id = "integration-failed-health"
             health_result = self._forward_to_health(health_tx, health_fixture, health_operation_id, "integration-failed-health-forward", health_outcome="failed")
