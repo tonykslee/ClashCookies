@@ -417,18 +417,22 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         context = json.loads(context_path.read_text(encoding="utf-8"))
         now = datetime.now(timezone.utc).replace(microsecond=0)
         delivery_record = provenance.prepare_owner_authorization_record(identity, authorization_id=f"integration-delivery-{digest[:12]}", issued_at=_stamp(now - timedelta(minutes=4)), expires_at=_stamp(now + timedelta(hours=23, minutes=56)), signing_key_id="integration-key", verification_context_sha256=context_digest, delivery_destination=str(base["publication"]), verification_completed_at=context["verificationCompletedAt"])
-        delivery_envelope, trust = _sign_record(Path(candidate["custody"]), delivery_record, "integration-key", repository_root=Path(base["checkout"]))
+        # Successive candidates share the existing owner authorization custody
+        # and replay journal so the coordinator can verify both the new
+        # candidate and the retained incumbent rollback target with one
+        # explicitly bound trust configuration.
+        delivery_envelope, trust = _sign_record(Path(base["custody"]), delivery_record, "integration-key", repository_root=Path(base["checkout"]))
         (release_path / "authorization-envelope.json").write_bytes(provenance._canonical_json(delivery_envelope) + b"\n")
         (release_path / "authorization-envelope.json").chmod(0o600)
-        delivery_journal = candidate["delivery_journal"]
+        delivery_journal = base["delivery_journal"]
         assert isinstance(delivery_journal, provenance.AuthorizationReplayJournal)
-        delivery_journal.reserve(delivery_envelope, identity, candidate["allowlist"], trust, operation="forward-release")
+        delivery_journal.reserve(delivery_envelope, identity, base["allowlist"], trust, operation="forward-release")
         store = retention.RetentionStore(base["publication"], repository_root=base["checkout"], require_durable=True)
-        store.register_delivery(identity.__dict__, release_path, authorization_envelope=delivery_envelope, authorization_journal=delivery_journal, authorization_revision_allowlist=candidate["allowlist"], authorization_trust=trust, authorization_operation="forward-release")
+        store.register_delivery(identity.__dict__, release_path, authorization_envelope=delivery_envelope, authorization_journal=delivery_journal, authorization_revision_allowlist=base["allowlist"], authorization_trust=trust, authorization_operation="forward-release")
         store.mark_operation(f"prepare-{digest}", digest, kind="immutable-runtime-preparation", phase="admission-approved")
         store.update_operation(f"prepare-{digest}", phase="completed", metadata_sha256=metadata_digest)
         merged = dict(candidate)
-        merged.update({"delivery_envelope": delivery_envelope, "delivery_journal": delivery_journal, "trust": trust, "metadata_digest": metadata_digest, "legacy_runtime": base["legacy_runtime"], "legacy_integrity": base["legacy_integrity"], "legacy_identity": base["legacy_identity"], "lifecycle_container_name": base["lifecycle_container_name"], "lifecycle_network": base["lifecycle_network"], "runtime_env": base["runtime_env"], "application_readiness_simulated": True})
+        merged.update({"delivery_envelope": delivery_envelope, "delivery_journal": delivery_journal, "trust": trust, "allowlist": base["allowlist"], "allowlist_path": base["allowlist_path"], "custody": base["custody"], "metadata_digest": metadata_digest, "legacy_runtime": base["legacy_runtime"], "legacy_integrity": base["legacy_integrity"], "legacy_identity": base["legacy_identity"], "lifecycle_container_name": base["lifecycle_container_name"], "lifecycle_network": base["lifecycle_network"], "runtime_env": base["runtime_env"], "application_readiness_simulated": True})
         for key in ("publication", "prepared", "checkout", "deployment_lock", "activation_journal"):
             merged[key] = base[key]
         return merged
