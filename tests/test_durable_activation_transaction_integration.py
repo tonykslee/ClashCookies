@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from dataclasses import replace
 import hashlib
 import importlib.util
+from io import BytesIO
 import json
 import os
 from collections.abc import Callable
@@ -12,11 +14,13 @@ import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import time
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,6 +52,50 @@ _DELIVERY_SPEC.loader.exec_module(DELIVERY_TESTS)
 
 def _stamp(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _make_application_ready_test_candidate(candidate: dict[str, object]) -> dict[str, object]:
+    """Use the real health handler with test-only database and Discord dependencies."""
+    identity = candidate["identity"]
+    assert isinstance(identity, provenance.TrustedReleaseIdentity)
+    service_zip = Path(candidate["service_zip"])
+    with ZipFile(service_zip) as source_service:
+        source_archive = source_service.read(identity.archive_name)
+        manifest = json.loads(source_service.read(f"{identity.archive_name}.manifest.json"))
+    health_runtime = (
+        "const {PrismaClient}=require('@prisma/client');\n"
+        "const {startHealthcheckServer}=require('./services/HealthcheckServer');\n"
+        "const prisma=new PrismaClient();\n"
+        "startHealthcheckServer({checkDatabase:async()=>{await prisma.$queryRaw`SELECT 1`;},"
+        "isDiscordReady:()=>true});\n"
+    ).encode("utf-8")
+    with tarfile.open(fileobj=BytesIO(source_archive), mode="r:gz") as source_tar:
+        members: list[tuple[tarfile.TarInfo, bytes | None]] = []
+        for member in source_tar.getmembers():
+            payload = source_tar.extractfile(member).read() if member.isfile() else None
+            if member.name == "dist/ClashCookies.js":
+                payload = health_runtime
+                member.size = len(payload)
+            member.pax_headers = {}
+            members.append((member, payload))
+    archive_buffer = BytesIO()
+    with tarfile.open(fileobj=archive_buffer, mode="w:gz", format=tarfile.GNU_FORMAT) as output_tar:
+        for member, payload in members:
+            output_tar.addfile(member, BytesIO(payload) if payload is not None else None)
+    archive_bytes = archive_buffer.getvalue()
+    archive_digest = hashlib.sha256(archive_bytes).hexdigest()
+    manifest = json.loads(json.dumps(manifest))
+    manifest["artifact"].update({"archiveSha256": archive_digest, "archiveBytes": len(archive_bytes)})
+    manifest["integrity"]["sha256"] = archive_digest
+    manifest["measurements"].update({"archiveBytes": len(archive_bytes), "extractedFootprintBytes": sum(member.size for member, _ in members if member.isfile() and (member.name in {"package.json", "yarn.lock", "runtime-artifact-manifest.json"} or member.name.startswith(("dist/", "node_modules/", "prisma/"))))})
+    updated_zip = service_zip.with_name("application-ready-test-artifact-service.zip")
+    with ZipFile(updated_zip, "w") as output_service:
+        output_service.writestr(identity.archive_name, archive_bytes)
+        output_service.writestr(f"{identity.archive_name}.sha256", f"{archive_digest}  {identity.archive_name}\n")
+        output_service.writestr(f"{identity.archive_name}.manifest.json", json.dumps(manifest, ensure_ascii=True, sort_keys=True, separators=(",", ":")))
+    updated_identity = replace(identity, archive_sha256=archive_digest, archive_bytes=len(archive_bytes), artifact_service_zip_sha256=hashlib.sha256(updated_zip.read_bytes()).hexdigest(), artifact_service_zip_bytes=updated_zip.stat().st_size)
+    candidate.update({"identity": updated_identity, "service_zip": updated_zip, "archive_digest": archive_digest, "archive_bytes": len(archive_bytes), "external_manifest": manifest, "context": DELIVERY_TESTS.candidate_run_metadata(updated_identity), "receiver_context": {"repository": updated_identity.repository, "workflow_name": DELIVERY_TESTS.CANDIDATE_WORKFLOW_DISPLAY_NAME, "run_id": updated_identity.run_id, "run_attempt": updated_identity.run_attempt, "event": updated_identity.event, "source_ref": updated_identity.source_ref}})
+    return candidate
 
 
 def _phase_selective_retention_fsync_fault(
@@ -221,7 +269,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         source_identity = provenance.TrustedReleaseIdentity(**json.loads(Path(os.environ["CC_RECEIVER_EXPECTED_IDENTITY"]).read_text(encoding="utf-8")))
         candidate_source = root / "candidate-source"
         candidate_source.mkdir(mode=0o700)
-        candidate = DELIVERY_TESTS.build_candidate_validator_fixture(candidate_source, source_zip, source_identity, candidate_nonce=candidate_nonce)
+        candidate = _make_application_ready_test_candidate(DELIVERY_TESTS.build_candidate_validator_fixture(candidate_source, source_zip, source_identity, candidate_nonce=candidate_nonce))
         identity = candidate["identity"]
         assert isinstance(identity, provenance.TrustedReleaseIdentity)
         candidate["service_zip"].chmod(0o600)
@@ -284,6 +332,16 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         fixture_token = secrets.token_hex(8)
         lifecycle_container_name = f"cc-public-lifecycle-{fixture_token}"
         lifecycle_network = os.environ.get("CC_PREPARED_CANDIDATE_DOCKER_NETWORK", "bridge")
+        database_url = os.environ.get("CC_PREPARED_CANDIDATE_DATABASE_URL", "").strip()
+        self.assertTrue(database_url, "mandatory application-readiness fixture requires disposable PostgreSQL")
+        # Keep the disposable test binding outside the prepared runtime.  The
+        # lifecycle's production safety check rejects configuration files under
+        # the prepared tree, and this file is never part of the artifact.
+        self.assertNotIn("\n", database_url)
+        self.assertNotIn("\r", database_url)
+        runtime_env = root / "application-runtime.env"
+        runtime_env.write_text(f"DATABASE_URL={database_url}\n", encoding="utf-8")
+        runtime_env.chmod(0o600)
         if legacy_baseline is None:
             legacy_runtime = legacy_root / "runtime"
             shutil.copytree(validation_workspace / "extracted-runtime", legacy_runtime, symlinks=True)
@@ -319,7 +377,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         activation_journal = provenance.AuthorizationReplayJournal(activation_journal_root, repository_root=checkout)
         deployment_lock = root / "fb027-deploy.lock.flock"
         os.environ["DEPLOY_LOCK_FILE"] = str(deployment_lock)
-        return {"root": root, "checkout": checkout, "publication": publication, "prepared": prepared, "custody": custody, "trusted_root": trusted_root, "allowlist_path": allowlist_path, "allowlist": allowlist, "trust": trust, "delivery_envelope": delivery_envelope, "delivery_journal": delivery_journal, "activation_journal": activation_journal, "identity": identity, "identity_digest": identity_digest, "metadata_digest": metadata_digest, "run_metadata": candidate["context"], "deployment_lock": deployment_lock, "gh_wrapper": gh_wrapper, "verifier_output": verifier_output_path, "legacy_runtime": legacy_runtime, "legacy_integrity": legacy_integrity, "legacy_identity": legacy_identity, "lifecycle_container_name": lifecycle_container_name, "lifecycle_network": lifecycle_network}
+        return {"root": root, "checkout": checkout, "publication": publication, "prepared": prepared, "custody": custody, "trusted_root": trusted_root, "allowlist_path": allowlist_path, "allowlist": allowlist, "trust": trust, "delivery_envelope": delivery_envelope, "delivery_journal": delivery_journal, "activation_journal": activation_journal, "identity": identity, "identity_digest": identity_digest, "metadata_digest": metadata_digest, "run_metadata": candidate["context"], "deployment_lock": deployment_lock, "gh_wrapper": gh_wrapper, "verifier_output": verifier_output_path, "legacy_runtime": legacy_runtime, "legacy_integrity": legacy_integrity, "legacy_identity": legacy_identity, "lifecycle_container_name": lifecycle_container_name, "lifecycle_network": lifecycle_network, "runtime_env": runtime_env, "application_readiness_simulated": True}
 
     def _activation_authorization(self, fixture: dict[str, object], operation_id: str, retry_key: str, generation: int, rollback_target: str | None, recovery_kind: str | None, scope: str, execution_mode: str = "isolated-test") -> tuple[dict[str, object], provenance.IndependentReleaseAuthorization]:
         identity = fixture["identity"]
@@ -370,7 +428,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         store.mark_operation(f"prepare-{digest}", digest, kind="immutable-runtime-preparation", phase="admission-approved")
         store.update_operation(f"prepare-{digest}", phase="completed", metadata_sha256=metadata_digest)
         merged = dict(candidate)
-        merged.update({"delivery_envelope": delivery_envelope, "delivery_journal": delivery_journal, "trust": trust, "metadata_digest": metadata_digest, "legacy_runtime": base["legacy_runtime"], "legacy_integrity": base["legacy_integrity"], "legacy_identity": base["legacy_identity"], "lifecycle_container_name": base["lifecycle_container_name"], "lifecycle_network": base["lifecycle_network"]})
+        merged.update({"delivery_envelope": delivery_envelope, "delivery_journal": delivery_journal, "trust": trust, "metadata_digest": metadata_digest, "legacy_runtime": base["legacy_runtime"], "legacy_integrity": base["legacy_integrity"], "legacy_identity": base["legacy_identity"], "lifecycle_container_name": base["lifecycle_container_name"], "lifecycle_network": base["lifecycle_network"], "runtime_env": base["runtime_env"], "application_readiness_simulated": True})
         for key in ("publication", "prepared", "checkout", "deployment_lock", "activation_journal"):
             merged[key] = base[key]
         return merged
@@ -456,7 +514,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
                 port = int(probe.getsockname()[1])
-            coordinator = lifecycle.ImmutableRuntimeLifecycle(tx, lifecycle.LifecycleConfig(container_name=str(fixture["lifecycle_container_name"]), network=str(fixture["lifecycle_network"]), host_port=port, health_path="/healthz", health_provenance="application"))
+            coordinator = lifecycle.ImmutableRuntimeLifecycle(tx, lifecycle.LifecycleConfig(container_name=str(fixture["lifecycle_container_name"]), network=str(fixture["lifecycle_network"]), host_port=port, env_file=Path(fixture["runtime_env"]), health_path="/healthz", health_provenance="application"))
             try:
                 activated = coordinator.activate(operation_id, activation_envelope=forward)
                 self.assertEqual(activated["phase"], "successful-activation")
@@ -489,7 +547,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 second_forward, _ = self._activation_authorization(second, second_operation_id, second_retry_key, state["pointer_generation"], state["active_release"], None, "activation-forward", execution_mode="operational")
                 second["activation_journal"].reserve(second_forward, second["identity"], second["allowlist"], second["trust"], operation="activation-forward")
                 tx2.begin(operation_id=second_operation_id, retry_key=second_retry_key, identity_sha256=second["identity_digest"], preparation_metadata_sha256=second["metadata_digest"], envelope=second_forward, rollback_target=state["active_release"], execution_mode="operational")
-                coordinator2 = lifecycle.ImmutableRuntimeLifecycle(tx2, lifecycle.LifecycleConfig(container_name=str(second["lifecycle_container_name"]), network=str(second["lifecycle_network"]), host_port=port, health_path="/healthz", health_provenance="application"))
+                coordinator2 = lifecycle.ImmutableRuntimeLifecycle(tx2, lifecycle.LifecycleConfig(container_name=str(second["lifecycle_container_name"]), network=str(second["lifecycle_network"]), host_port=port, env_file=Path(second["runtime_env"]), health_path="/healthz", health_provenance="application"))
                 activated_second = coordinator2.activate(second_operation_id, activation_envelope=second_forward)
                 self.assertEqual(activated_second["phase"], "successful-activation")
                 state = tx2.store.load()
