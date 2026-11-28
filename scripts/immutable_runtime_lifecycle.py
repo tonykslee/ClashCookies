@@ -139,6 +139,7 @@ class LifecycleConfig:
         _require(bool(self.network) and not any(character in self.network for character in "\r\n"), "lifecycle network is invalid")
         _require(type(self.host_port) is int and 1 <= self.host_port <= 65535, "lifecycle host port is invalid")
         _require(self.health_path.startswith("/") and "?" not in self.health_path and "#" not in self.health_path, "lifecycle health path is invalid")
+        _require(self.health_path not in {"/livez", "/live"}, "lifecycle health path must be application readiness, not liveness")
         for value, label in ((self.stop_timeout_seconds, "stop"), (self.docker_timeout_seconds, "Docker"), (self.health_timeout_seconds, "health"), (self.poll_interval_seconds, "poll")):
             _require(type(value) in {int, float} and 0 < value <= 300, f"{label} timeout is out of bounds")
         _require(self.health_provenance in {"application", "fixture"}, "health provenance is invalid")
@@ -245,12 +246,29 @@ class ImmutableRuntimeLifecycle:
 
     def _configuration_digest(self, contract: RuntimeExecutionContract, *, actual: dict[str, Any] | None = None) -> str:
         build_sha = contract.source_sha or contract.release_id
-        expected_env = {"BUILD_SHA": build_sha, "CLASHCOOKIES_RUNTIME_IDENTITY_SHA256": contract.release_id, "CLASHCOOKIES_PREPARATION_METADATA_SHA256": contract.preparation_metadata_sha256 or "legacy", "CLASHCOOKIES_ACTIVATION_OPERATION_ID": contract.operation_id, "CLASHCOOKIES_HEALTH_PROVENANCE": self.config.health_provenance}
+        expected_env = self._expected_env(contract)
         payload = actual or {"image_id": contract.image_id, "command": list(contract.command), "entrypoint": [], "working_dir": "/app", "network": self.config.network, "port": [("127.0.0.1", str(self.config.host_port))], "readonly_rootfs": True, "restart": "no", "env": expected_env, "env_file_sha256": self._env_file_sha256}
         if actual is not None:
             payload = dict(payload)
             payload["env_file_sha256"] = self._env_file_sha256
         return hashlib.sha256(_canonical(payload)).hexdigest()
+
+    def _expected_env(self, contract: RuntimeExecutionContract) -> dict[str, str]:
+        values: dict[str, str] = {}
+        if self._env_file is not None:
+            raw = self._env_file.read_text(encoding="utf-8")
+            _require(len(raw.encode("utf-8")) <= MAX_HEALTH_BYTES, "runtime configuration file exceeded its bound")
+            for line in raw.splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                _require("=" in stripped, "runtime configuration file contains a malformed entry")
+                key, value = stripped.split("=", 1)
+                _require(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) is not None, "runtime configuration key is invalid")
+                values[key] = value
+        build_sha = contract.source_sha or contract.release_id
+        values.update({"BUILD_SHA": build_sha, "CLASHCOOKIES_RUNTIME_IDENTITY_SHA256": contract.release_id, "CLASHCOOKIES_PREPARATION_METADATA_SHA256": contract.preparation_metadata_sha256 or "legacy", "CLASHCOOKIES_ACTIVATION_OPERATION_ID": contract.operation_id, "CLASHCOOKIES_HEALTH_PROVENANCE": self.config.health_provenance})
+        return dict(sorted(values.items()))
 
     def _finalize_contract(self, contract: RuntimeExecutionContract) -> RuntimeExecutionContract:
         return replace(contract, configuration_sha256=self._configuration_digest(contract))
@@ -344,7 +362,7 @@ class ImmutableRuntimeLifecycle:
             if isinstance(item, str) and "=" in item:
                 key, value = item.split("=", 1)
                 env[key] = value
-        expected_env = {"BUILD_SHA": build_sha, "CLASHCOOKIES_RUNTIME_IDENTITY_SHA256": contract.release_id, "CLASHCOOKIES_PREPARATION_METADATA_SHA256": contract.preparation_metadata_sha256 or "legacy", "CLASHCOOKIES_ACTIVATION_OPERATION_ID": contract.operation_id, "CLASHCOOKIES_HEALTH_PROVENANCE": self.config.health_provenance}
+        expected_env = self._expected_env(contract)
         _require(all(env.get(key) == value for key, value in expected_env.items()), "container runtime environment is substituted")
         mounts = self._mounts(inspected)
         app_mount = next(item for item in mounts if item.get("Destination") == "/app")
@@ -384,11 +402,14 @@ class ImmutableRuntimeLifecycle:
             except (HTTPError, URLError, TimeoutError, OSError, UnicodeDecodeError, json.JSONDecodeError, LifecycleError) as error:
                 last_error = error
             time.sleep(min(self.config.poll_interval_seconds, max(0.0, deadline - time.monotonic())))
-        _require(status == 200 and isinstance(payload, dict) and payload.get("status") == "ok", f"runtime health is not fresh and healthy: {last_error}")
+        _require(status == 200 and isinstance(payload, dict) and payload.get("status") == "ok" and payload.get("service") == "clashcookies", f"runtime health is not fresh and healthy: {last_error}")
         runtime = payload.get("runtime")
         expected_preparation = contract.preparation_metadata_sha256 or "legacy"
         _require(isinstance(runtime, dict) and runtime.get("runtime_identity_sha256") == contract.release_id and runtime.get("preparation_metadata_sha256") == expected_preparation and runtime.get("operation_id") == contract.operation_id, "health response is not bound to the exact runtime operation")
         _require(runtime.get("provenance") == self.config.health_provenance, "health provenance is not identity-bound")
+        if self.config.health_provenance == "application":
+            checks = payload.get("checks")
+            _require(isinstance(checks, dict) and checks.get("database") == "ok" and checks.get("discord") == "ok", "runtime health is not application-ready")
         timestamp = payload.get("timestamp")
         _require(isinstance(timestamp, str) and timestamp, "health response freshness is missing")
         try:
@@ -397,10 +418,18 @@ class ImmutableRuntimeLifecycle:
             _fail("health response timestamp is malformed")
         age_seconds = (datetime.now(timezone.utc) - observed_at).total_seconds()
         _require(-2 <= age_seconds <= self.config.health_timeout_seconds + 5, "health response is stale or from the future")
+        started_at = (expected_container.get("State") or {}).get("StartedAt")
+        if isinstance(started_at, str) and started_at:
+            try:
+                process_started = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+            except ValueError:
+                _fail("container process incarnation timestamp is malformed")
+            _require(observed_at >= process_started, "health response predates the inspected process incarnation")
         expected_id = expected_container.get("Id") or expected_container.get("container_id")
         _require(isinstance(expected_id, str) and expected_id, "health check lacks an expected container identity")
         observed_container_id = runtime.get("container_id")
-        _require(isinstance(observed_container_id, str) and observed_container_id and (expected_id.startswith(observed_container_id) or observed_container_id.startswith(expected_id)), "health response is not from the inspected container")
+        hostname = ((expected_container.get("Config") or {}).get("Hostname"))
+        _require(isinstance(observed_container_id, str) and len(observed_container_id) >= 12 and observed_container_id and ((isinstance(hostname, str) and hostname == observed_container_id) or expected_id.startswith(observed_container_id) or observed_container_id.startswith(expected_id)), "health response is not from the inspected container")
         build_sha = contract.source_sha
         if build_sha is not None:
             _require((self.config.health_provenance == "application" and runtime.get("build_sha") == build_sha) or (self.config.health_provenance == "fixture" and runtime.get("build_sha") in {None, ""}), "health BUILD_SHA is not the source commit identity")
@@ -417,9 +446,10 @@ class ImmutableRuntimeLifecycle:
             config = inspected.get("Config") or {}
             labels = config.get("Labels") or {}
             ports = ((inspected.get("NetworkSettings") or {}).get("Ports") or {})
-            has_target_port = any(isinstance(values, list) and any(str(item.get("HostPort")) == str(self.config.host_port) for item in values if isinstance(item, dict)) for values in ports.values())
+            host_bindings = ((inspected.get("HostConfig") or {}).get("PortBindings") or {})
+            has_target_port = any(isinstance(values, list) and any(str(item.get("HostPort")) == str(self.config.host_port) for item in values if isinstance(item, dict)) for values in ports.values()) or any(isinstance(values, list) and any(str(item.get("HostPort")) == str(self.config.host_port) for item in values if isinstance(item, dict)) for values in host_bindings.values())
             name = str(inspected.get("Name", "")).lstrip("/")
-            if name == self.config.container_name or labels.get("com.clashcookies.runtime") in {"active", "immutable"} or has_target_port:
+            if name == self.config.container_name or labels.get("com.clashcookies.runtime") in {"active", "immutable", "legacy"} or has_target_port or str(((inspected.get("HostConfig") or {}).get("RestartPolicy") or {}).get("Name", "")) not in {"", "no"}:
                 containers.append(inspected)
         return containers
 
@@ -436,13 +466,15 @@ class ImmutableRuntimeLifecycle:
             labels = config.get("Labels") or {}
             name = str(inspected.get("Name", "")).lstrip("/")
             ports = ((inspected.get("NetworkSettings") or {}).get("Ports") or {})
-            has_target_port = any(isinstance(values, list) and any(str(item.get("HostPort")) == str(self.config.host_port) for item in values if isinstance(item, dict)) for values in ports.values())
+            host_bindings = ((inspected.get("HostConfig") or {}).get("PortBindings") or {})
+            has_target_port = any(isinstance(values, list) and any(str(item.get("HostPort")) == str(self.config.host_port) for item in values if isinstance(item, dict)) for values in ports.values()) or any(isinstance(values, list) and any(str(item.get("HostPort")) == str(self.config.host_port) for item in values if isinstance(item, dict)) for values in host_bindings.values())
             same_network = self.config.network in ((inspected.get("NetworkSettings") or {}).get("Networks") or {})
-            owned = labels.get("com.clashcookies.runtime") == "immutable"
+            owned = labels.get("com.clashcookies.runtime") in {"immutable", "active", "legacy"}
             # Stopped and restarting owned containers remain relevant.  An
             # unknown/stale same-name or same-port occupant must not be
             # treated as an empty singleton.
-            relevant = name == self.config.container_name or has_target_port or (owned and same_network)
+            restart_name = str(((inspected.get("HostConfig") or {}).get("RestartPolicy") or {}).get("Name", ""))
+            relevant = name == self.config.container_name or has_target_port or owned or restart_name not in {"", "no"}
             if relevant:
                 matches.append(inspected)
         if exact_id is not None:
@@ -459,10 +491,16 @@ class ImmutableRuntimeLifecycle:
         else:
             value = None
             state = self.transaction.store.load()
+            candidates = []
             for item in state["activation_operations"].values():
-                if item.get("candidate_release") == release and item.get("phase") == "successful-activation":
+                if item.get("phase") == "successful-activation" and item.get("candidate_release") == release:
                     evidence = (item.get("observations") or {}).get("candidate-health-verified", {}).get("evidence", {})
-                    value = evidence.get("container_id")
+                    candidates.append((item.get("updated_at", ""), evidence.get("container_id")))
+                if item.get("phase") == "successful-rollback" and item.get("rollback_target") == release:
+                    evidence = (item.get("observations") or {}).get("rollback-observed", {}).get("evidence", {})
+                    candidates.append((item.get("updated_at", ""), evidence.get("container_id")))
+            if candidates:
+                value = sorted(candidates, key=lambda item: item[0])[-1][1]
         if value is None and release == retention.LEGACY_BASELINE_ID:
             # A first activation may legitimately have no running legacy
             # container.  The singleton preflight below still proves that no
@@ -471,7 +509,7 @@ class ImmutableRuntimeLifecycle:
         _require(isinstance(value, str) and value, "exact incumbent container identity is not durably known")
         return value
 
-    def _stop_exact(self, container_id: str, *, expected_release: str) -> dict[str, Any]:
+    def _stop_exact(self, container_id: str, *, expected_release: str, expected_image_id: str | None = None) -> dict[str, Any]:
         candidates = self._active_containers()
         exact = [item for item in candidates if str(item.get("Id", "")).startswith(container_id)]
         _require(len(exact) == 1, "active incumbent is missing, multiple, or unknown")
@@ -481,6 +519,8 @@ class ImmutableRuntimeLifecycle:
         _require(labels.get("com.clashcookies.runtime") == "immutable" or expected_release == retention.LEGACY_BASELINE_ID, "incumbent is not an owned immutable runtime")
         if expected_release != retention.LEGACY_BASELINE_ID:
             _require(labels.get("com.clashcookies.release") == expected_release, "incumbent release identity conflicts with the pointer")
+        if expected_image_id is not None:
+            _require(str(inspected.get("Image")) == expected_image_id, "incumbent image identity conflicts with retained evidence")
         restart_policy = str(((inspected.get("HostConfig") or {}).get("RestartPolicy") or {}).get("Name", ""))
         if restart_policy not in {"", "no"}:
             result = self.docker.run(["container", "update", "--restart", "no", container_id], timeout=self.config.docker_timeout_seconds)
@@ -501,6 +541,9 @@ class ImmutableRuntimeLifecycle:
         refreshed = self.docker.inspect_container(container_id, timeout=self.config.docker_timeout_seconds)
         refreshed_state = refreshed.get("State") or {}
         _require(refreshed_state.get("Running") is not True and refreshed_state.get("Restarting") is not True, "incumbent remains active after bounded stop")
+        removed = self.docker.run(["container", "rm", str(refreshed.get("Id"))], timeout=self.config.docker_timeout_seconds)
+        _require(removed.returncode == 0, "exact stopped incumbent could not be contained")
+        _require(not any(str(item).startswith(str(refreshed.get("Id"))) for item in self.docker.container_ids(timeout=self.config.docker_timeout_seconds)), "exact incumbent remains after containment")
         actual_configuration = {"image_id": refreshed.get("Image"), "network": self.config.network, "host_port": self.config.host_port, "restart": str(((refreshed.get("HostConfig") or {}).get("RestartPolicy") or {}).get("Name", "")), "labels": ((refreshed.get("Config") or {}).get("Labels") or {})}
         return {"container_id": str(refreshed.get("Id")), "image_id": str(refreshed.get("Image")), "process_incarnation": {"pid": int(refreshed_state.get("Pid", 0)), "started_at": str(refreshed_state.get("StartedAt", ""))}, "mounts": [], "configuration_sha256": hashlib.sha256(_canonical(actual_configuration)).hexdigest()}
 
@@ -512,6 +555,7 @@ class ImmutableRuntimeLifecycle:
                 inspected, evidence = self._inspect_exact(existing[0], contract, require_running=False)
             except LifecycleError:
                 _fail("candidate container name is occupied by an unknown container")
+            self._assert_singleton(exact_id=str(inspected["Id"]))
             if (inspected.get("State") or {}).get("Running") is not True:
                 started = self.docker.run(["container", "start", str(inspected["Id"])], timeout=self.config.docker_timeout_seconds)
                 _require(started.returncode == 0, "exact interrupted candidate could not be started")
@@ -528,6 +572,7 @@ class ImmutableRuntimeLifecycle:
                 inspected, evidence = self._inspect_exact(possible[0], contract, require_running=False)
             except LifecycleError:
                 _fail(f"candidate start outcome is ambiguous and the partial container is not exact: {error}")
+            self._assert_singleton(exact_id=str(inspected["Id"]))
             if (inspected.get("State") or {}).get("Running") is not True:
                 started = self.docker.run(["container", "start", str(inspected["Id"])], timeout=self.config.docker_timeout_seconds)
                 _require(started.returncode == 0, "exact partial candidate could not be reconciled")
@@ -566,6 +611,11 @@ class ImmutableRuntimeLifecycle:
             # identity, and owned runtime integrity are all proven before any
             # Docker stop/update/run/remove command is allowed.
             contract = self._candidate_contract(operation_id)
+            rollback_target = operation["rollback_target"] or retention.LEGACY_BASELINE_ID
+            if rollback_target == retention.LEGACY_BASELINE_ID:
+                self._legacy_contract(operation_id)
+            else:
+                self._authenticated_target_contract(operation_id, rollback_target)
             if operation["phase"] == "authorization-consumed":
                 self.transaction.advance(operation_id, "incumbent-stop-intent", assume_locked=True)
                 operation = self._operation(operation_id)
@@ -578,7 +628,23 @@ class ImmutableRuntimeLifecycle:
                     stopped = {"container_id": "none", "image_id": "none", "process_incarnation": {"pid": 0, "started_at": _now()}, "configuration_sha256": "0" * 64}
                 else:
                     try:
-                        stopped = self._stop_exact(incumbent_id, expected_release=incumbent_release)
+                        known = self.docker.container_ids(timeout=self.config.docker_timeout_seconds)
+                        if any(str(item).startswith(incumbent_id) for item in known):
+                            expected_incumbent_image = None
+                            if incumbent_release == retention.LEGACY_BASELINE_ID:
+                                baseline_identity = self.transaction.store.legacy_baseline_status().get("identity") or {}
+                                expected_incumbent_image = (baseline_identity.get("container_observation") or {}).get("image_id") or (baseline_identity.get("image_observation") or {}).get("image_id")
+                            else:
+                                for prior in self.transaction.store.load()["activation_operations"].values():
+                                    if prior.get("candidate_release") == incumbent_release and prior.get("phase") == "successful-activation":
+                                        expected_incumbent_image = ((prior.get("observations") or {}).get("candidate-health-verified", {}).get("evidence", {}) or {}).get("image_id")
+                            stopped = self._stop_exact(incumbent_id, expected_release=incumbent_release, expected_image_id=expected_incumbent_image)
+                        else:
+                            # A crash may have occurred after exact incumbent
+                            # removal but before the observed phase was durable.
+                            self._assert_singleton()
+                            prior = (operation.get("observations") or {}).get("incumbent-stop-observed", {}).get("evidence", {})
+                            stopped = {"container_id": incumbent_id, "image_id": str(prior.get("image_id") or "none"), "process_incarnation": prior.get("process_incarnation") or {"pid": 0, "started_at": _now()}, "configuration_sha256": str(prior.get("configuration_sha256") or "0" * 64)}
                     except Exception:
                         self._mark_activation_recovery(operation_id)
                         raise
@@ -597,7 +663,7 @@ class ImmutableRuntimeLifecycle:
                 _require(isinstance(incumbent_integrity, dict) and set(incumbent_integrity) == {"tree_sha256", "bytes", "entries"}, "incumbent runtime integrity evidence is unavailable")
                 _require(isinstance(incumbent_digest, str) and (incumbent_digest.startswith("sha256:") or incumbent_digest == "none"), "incumbent image digest evidence is unavailable")
                 evidence = {"contract": "clashcookies.immutable-runtime-observation", "version": 1, "operation_id": operation_id, "phase": "incumbent-stop-observed", "candidate_release": operation["candidate_release"], "subject": "incumbent", "subject_release": incumbent_release, "preparation_metadata_sha256": operation["preparation_metadata_sha256"], "target_preparation_metadata_sha256": None, "runtime_integrity": incumbent_integrity, "container_id": stopped["container_id"], "image_id": stopped["image_id"], "image_digest": incumbent_digest, "platform": "linux/amd64", "process_incarnation": stopped["process_incarnation"], "mounts": [], "configuration_sha256": stopped["configuration_sha256"], "health": {"provenance": "docker-inspection", "status": "stopped"}, "observed_at": _now()}
-                self.transaction.observe_runtime(operation_id, phase="incumbent-stop-observed", outcome="stopped", evidence=evidence, ticket=self.transaction._issue_runtime_observation_ticket(operation_id, "incumbent-stop-observed", evidence), assume_locked=True)
+                self.transaction.observe_runtime(operation_id, phase="incumbent-stop-observed", outcome="stopped", evidence=evidence, ticket=self.transaction._issue_runtime_observation_ticket(operation_id, "incumbent-stop-observed", evidence, "stopped"), assume_locked=True)
                 operation = self._operation(operation_id)
             if operation["phase"] == "incumbent-stop-observed":
                 self.transaction.advance(operation_id, "candidate-start-intent", assume_locked=True)
@@ -610,24 +676,24 @@ class ImmutableRuntimeLifecycle:
                     self._mark_activation_recovery(operation_id)
                     raise
                 evidence = self._evidence("candidate-start-observed", "candidate", operation["candidate_release"], contract, started, health={"provenance": "docker-inspection", "status": "started"})
-                self.transaction.observe_runtime(operation_id, phase="candidate-start-observed", outcome="started", evidence=evidence, ticket=self.transaction._issue_runtime_observation_ticket(operation_id, "candidate-start-observed", evidence), assume_locked=True)
+                self.transaction.observe_runtime(operation_id, phase="candidate-start-observed", outcome="started", evidence=evidence, ticket=self.transaction._issue_runtime_observation_ticket(operation_id, "candidate-start-observed", evidence, "started"), assume_locked=True)
                 operation = self._operation(operation_id)
             if operation["phase"] in {"candidate-start-observed", "candidate-health-verified"}:
                 expected = contract
                 ids = self.docker.container_ids(name=self.config.container_name, timeout=self.config.docker_timeout_seconds)
                 _require(len(ids) == 1, "candidate container identity is missing or ambiguous before health")
-                container, inspected = self._inspect_exact(ids[0], expected, require_running=True)
+                container, _inspection = self._inspect_exact(ids[0], expected, require_running=True)
                 try:
-                    health = self._health(expected, inspected)
+                    health = self._health(expected, container)
                 except Exception:
                     self._mark_activation_recovery(operation_id)
                     raise
                 container_after = self.docker.inspect_container(ids[0], timeout=self.config.docker_timeout_seconds)
                 _require(container_after.get("Id") == container.get("Id") and container_after.get("Image") == expected.image_id and (container_after.get("State") or {}).get("StartedAt") == (container.get("State") or {}).get("StartedAt"), "candidate identity changed between health and commit")
                 self._assert_singleton(exact_id=str(container.get("Id")))
-                evidence = self._evidence("candidate-health-verified", "candidate", operation["candidate_release"], expected, inspected, health=health)
+                evidence = self._evidence("candidate-health-verified", "candidate", operation["candidate_release"], expected, container, health=health)
                 _require(self.config.health_provenance == "application", "fixture or mixed health cannot publish an operational activation")
-                self.transaction.observe_runtime(operation_id, phase="candidate-health-verified", outcome="healthy", evidence=evidence, ticket=self.transaction._issue_runtime_observation_ticket(operation_id, "candidate-health-verified", evidence), assume_locked=True)
+                self.transaction.observe_runtime(operation_id, phase="candidate-health-verified", outcome="healthy", evidence=evidence, ticket=self.transaction._issue_runtime_observation_ticket(operation_id, "candidate-health-verified", evidence, "healthy"), assume_locked=True)
                 self.transaction.revalidate_lifecycle_boundary(operation_id, expected_phase="candidate-health-verified", assume_locked=True)
                 self.transaction.advance(operation_id, "successful-activation", assume_locked=True)
             return self._operation(operation_id)
@@ -649,10 +715,23 @@ class ImmutableRuntimeLifecycle:
             try:
                 restart = operation["restart"]
                 if restart["phase"] == "recovery-required":
-                    self.transaction.transition_restart(operation_id, "intent", assume_locked=True)
+                    self.transaction.revalidate_lifecycle_boundary(operation_id, expected_phase="successful-activation", expected_pointer_generation=restart["expected_pointer_generation"], assume_locked=True)
+                    ids = self.docker.container_ids(name=self.config.container_name, timeout=self.config.docker_timeout_seconds)
+                    _require(len(ids) <= 1, "restart recovery found an ambiguous same-name runtime")
+                    if ids:
+                        _require(str(ids[0]).startswith(restart["container_id"]), "restart recovery found a substituted runtime")
+                        current = self.docker.inspect_container(ids[0], timeout=self.config.docker_timeout_seconds)
+                        state = current.get("State") or {}
+                        _require(state.get("Restarting") is not True, "restart recovery found a runtime with ambiguous state")
+                        if state.get("Running") is True:
+                            self._stop_exact(str(current["Id"]), expected_release=operation["candidate_release"], expected_image_id=restart["image_id"])
+                        self.transaction.transition_restart(operation_id, "stopped", assume_locked=True)
+                    else:
+                        self.transaction.transition_restart(operation_id, "removed", assume_locked=True)
+                    operation = self._operation(operation_id)
                     restart = self._operation(operation_id)["restart"]
                 if restart["phase"] == "intent":
-                    self.transaction.revalidate_lifecycle_boundary(operation_id, expected_phase="successful-activation", assume_locked=True)
+                    self.transaction.revalidate_lifecycle_boundary(operation_id, expected_phase="successful-activation", expected_pointer_generation=restart["expected_pointer_generation"], assume_locked=True)
                     contract = self._candidate_contract(operation_id, expected_image_id=restart["image_id"])
                     ids = self.docker.container_ids(name=self.config.container_name, timeout=self.config.docker_timeout_seconds)
                     _require(len(ids) <= 1, "restart incumbent identity is ambiguous")
@@ -662,11 +741,11 @@ class ImmutableRuntimeLifecycle:
                         _require(str(ids[0]).startswith(restart["container_id"]), "restart found a substituted container identity")
                         current, _ = self._inspect_exact(ids[0], contract, require_running=False)
                         if (current.get("State") or {}).get("Running") is True or (current.get("State") or {}).get("Restarting") is True:
-                            self._stop_exact(str(current["Id"]), expected_release=operation["candidate_release"])
+                            self._stop_exact(str(current["Id"]), expected_release=operation["candidate_release"], expected_image_id=restart["image_id"])
                         self.transaction.transition_restart(operation_id, "stopped", assume_locked=True)
                     operation = self._operation(operation_id)
                 if operation["restart"]["phase"] == "stopped":
-                    self.transaction.revalidate_lifecycle_boundary(operation_id, expected_phase="successful-activation", assume_locked=True)
+                    self.transaction.revalidate_lifecycle_boundary(operation_id, expected_phase="successful-activation", expected_pointer_generation=operation["restart"]["expected_pointer_generation"], assume_locked=True)
                     restart = operation["restart"]
                     ids = self.docker.container_ids(name=self.config.container_name, timeout=self.config.docker_timeout_seconds)
                     _require(len(ids) <= 1, "restart removal identity is ambiguous")
@@ -678,7 +757,7 @@ class ImmutableRuntimeLifecycle:
                     self.transaction.transition_restart(operation_id, "removed", assume_locked=True)
                     operation = self._operation(operation_id)
                 if operation["restart"]["phase"] == "removed":
-                    self.transaction.revalidate_lifecycle_boundary(operation_id, expected_phase="successful-activation", assume_locked=True)
+                    self.transaction.revalidate_lifecycle_boundary(operation_id, expected_phase="successful-activation", expected_pointer_generation=operation["restart"]["expected_pointer_generation"], assume_locked=True)
                     contract = self._candidate_contract(operation_id, expected_image_id=operation["restart"]["image_id"])
                     self._assert_singleton()
                     self._run_candidate(operation_id, contract)
@@ -688,13 +767,13 @@ class ImmutableRuntimeLifecycle:
                     _require(self.config.health_provenance == "application", "fixture health cannot complete an operational restart")
                     ids = self.docker.container_ids(name=self.config.container_name, timeout=self.config.docker_timeout_seconds)
                     _require(len(ids) == 1, "restarted committed runtime identity is ambiguous")
-                    _, inspected = self._inspect_exact(ids[0], contract, require_running=True)
+                    inspected, _inspection = self._inspect_exact(ids[0], contract, require_running=True)
                     health = self._health(contract, inspected)
                     after = self.docker.inspect_container(ids[0], timeout=self.config.docker_timeout_seconds)
                     _require(after.get("Id") == inspected.get("Id") and after.get("Image") == contract.image_id and (after.get("State") or {}).get("StartedAt") == (inspected.get("State") or {}).get("StartedAt"), "restarted runtime identity changed before commit")
                     self._assert_singleton(exact_id=str(inspected.get("Id")))
                     evidence = self._evidence("candidate-health-verified", "candidate", operation["candidate_release"], contract, inspected, health=health)
-                    self.transaction.observe_runtime(operation_id, phase="candidate-health-verified", outcome="healthy", evidence=evidence, ticket=self.transaction._issue_runtime_observation_ticket(operation_id, "candidate-health-verified", evidence), assume_locked=True)
+                    self.transaction.observe_runtime(operation_id, phase="candidate-health-verified", outcome="healthy", evidence=evidence, ticket=self.transaction._issue_runtime_observation_ticket(operation_id, "candidate-health-verified", evidence, "healthy"), assume_locked=True)
                     self.transaction.transition_restart(operation_id, "health-verified", assume_locked=True)
                     self.transaction.transition_restart(operation_id, "complete", assume_locked=True)
                 return self._operation(operation_id)
@@ -707,6 +786,9 @@ class ImmutableRuntimeLifecycle:
     def rollback(self, operation_id: str, recovery_envelope: dict[str, Any]) -> dict[str, Any]:
         """Execute separately authorized compensation or post-activation recovery."""
         operation = self._operation(operation_id)
+        if operation["phase"] == "successful-rollback":
+            with self.transaction.lifecycle_lock():
+                return self._operation(operation_id)
         if operation["phase"] not in {"rollback-intent", "rollback-observed", "successful-rollback"}:
             if operation["phase"] == "compensation-authorization-consumption-pending":
                 self.transaction.consume_rollback(operation_id, recovery_envelope)
@@ -717,22 +799,37 @@ class ImmutableRuntimeLifecycle:
                 self.transaction.consume_rollback(operation_id, recovery_envelope)
         with self.transaction.lifecycle_lock():
             operation = self._operation(operation_id)
-            _require(operation["phase"] == "rollback-intent", "rollback is not at its durable intent boundary")
+            _require(operation["phase"] in {"rollback-intent", "rollback-observed"}, "rollback is not at its durable intent boundary")
             target_release = operation["rollback_target"] or retention.LEGACY_BASELINE_ID
             # Verify the exact independently retained target before touching
             # the displaced candidate.  Candidate material is intentionally
             # not required for containment of a failed/partial candidate.
             target = self._legacy_contract(operation_id) if target_release == retention.LEGACY_BASELINE_ID else self._authenticated_target_contract(operation_id, target_release)
-            self.transaction.revalidate_lifecycle_boundary(operation_id, expected_phase="rollback-intent", assume_locked=True)
-            ids = self.docker.container_ids(name=self.config.container_name, timeout=self.config.docker_timeout_seconds)
-            _require(len(ids) <= 1, "displaced candidate container is ambiguous")
-            candidate_evidence = (operation.get("observations") or {}).get("candidate-health-verified", {}).get("evidence", {})
-            displaced_id = str(ids[0]) if ids else "absent"
-            displaced_image = str((self.docker.inspect_container(ids[0], timeout=self.config.docker_timeout_seconds).get("Image") if ids else candidate_evidence.get("image_id")) or "sha256:" + "0" * 64)
-            operation = self.transaction.begin_rollback_progress(operation_id, container_id=displaced_id, image_id=displaced_image, assume_locked=True)
+            self.transaction.revalidate_lifecycle_boundary(operation_id, expected_phase=operation["phase"], assume_locked=True)
+            progress = operation.get("rollback_progress")
+            if not isinstance(progress, dict):
+                ids = self.docker.container_ids(name=self.config.container_name, timeout=self.config.docker_timeout_seconds)
+                _require(len(ids) <= 1, "displaced candidate container is ambiguous")
+                candidate_evidence = (operation.get("observations") or {}).get("candidate-health-verified", {}).get("evidence", {})
+                displaced_id = str(ids[0]) if ids else "absent"
+                displaced_image = str((self.docker.inspect_container(ids[0], timeout=self.config.docker_timeout_seconds).get("Image") if ids else candidate_evidence.get("image_id")) or "sha256:" + "0" * 64)
+                operation = self.transaction.begin_rollback_progress(operation_id, container_id=displaced_id, image_id=displaced_image, assume_locked=True)
             try:
                 if operation["rollback_progress"]["phase"] == "recovery-required":
-                    self.transaction.transition_rollback_progress(operation_id, "intent", assume_locked=True)
+                    self.transaction.revalidate_lifecycle_boundary(operation_id, expected_phase="rollback-intent", assume_locked=True)
+                    progress = operation["rollback_progress"]
+                    ids = self.docker.container_ids(name=self.config.container_name, timeout=self.config.docker_timeout_seconds)
+                    _require(len(ids) <= 1, "rollback recovery found an ambiguous same-name runtime")
+                    if ids:
+                        _require(str(ids[0]).startswith(progress["container_id"]), "rollback recovery found a substituted displaced runtime")
+                        current = self.docker.inspect_container(ids[0], timeout=self.config.docker_timeout_seconds)
+                        state = current.get("State") or {}
+                        _require(state.get("Restarting") is not True, "rollback recovery found a runtime with ambiguous state")
+                        if state.get("Running") is True:
+                            self._stop_exact(str(current["Id"]), expected_release=operation["candidate_release"], expected_image_id=progress["image_id"])
+                        self.transaction.transition_rollback_progress(operation_id, "stopped", assume_locked=True)
+                    else:
+                        self.transaction.transition_rollback_progress(operation_id, "removed", assume_locked=True)
                     operation = self._operation(operation_id)
                 progress = operation["rollback_progress"]
                 if progress["phase"] == "intent":
@@ -773,13 +870,13 @@ class ImmutableRuntimeLifecycle:
                     _require(self.config.health_provenance == "application", "fixture health cannot complete an operational rollback")
                     ids = self.docker.container_ids(name=self.config.container_name, timeout=self.config.docker_timeout_seconds)
                     _require(len(ids) == 1, "rollback target container identity is ambiguous")
-                    _, inspected = self._inspect_exact(ids[0], target, require_running=True)
+                    inspected, _inspection = self._inspect_exact(ids[0], target, require_running=True)
                     health = self._health(target, inspected)
                     after = self.docker.inspect_container(ids[0], timeout=self.config.docker_timeout_seconds)
                     _require(after.get("Id") == inspected.get("Id") and after.get("Image") == target.image_id and (after.get("State") or {}).get("StartedAt") == (inspected.get("State") or {}).get("StartedAt"), "rollback target identity changed before commit")
                     self._assert_singleton(exact_id=str(inspected.get("Id")))
                     evidence = self._evidence("rollback-observed", "rollback-target", target_release, target, inspected, health=health)
-                    self.transaction.observe_runtime(operation_id, phase="rollback-observed", outcome="healthy", evidence=evidence, ticket=self.transaction._issue_runtime_observation_ticket(operation_id, "rollback-observed", evidence), assume_locked=True)
+                    self.transaction.observe_runtime(operation_id, phase="rollback-observed", outcome="healthy", evidence=evidence, ticket=self.transaction._issue_runtime_observation_ticket(operation_id, "rollback-observed", evidence, "healthy"), assume_locked=True)
                     self.transaction.transition_rollback_progress(operation_id, "health-verified", assume_locked=True)
                     self.transaction.revalidate_lifecycle_boundary(operation_id, expected_phase="rollback-observed", assume_locked=True)
                     self.transaction.advance(operation_id, "successful-rollback", assume_locked=True)

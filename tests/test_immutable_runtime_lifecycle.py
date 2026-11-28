@@ -93,6 +93,9 @@ class ImmutableRuntimeLifecycleTests(unittest.TestCase):
         with self.assertRaisesRegex(lifecycle_module.LifecycleError, "container name"):
             lifecycle_module.LifecycleConfig(container_name="bad name", network="cc", host_port=18080).validate()
 
+        with self.assertRaisesRegex(lifecycle_module.LifecycleError, "application readiness"):
+            lifecycle_module.LifecycleConfig(container_name="cc", network="cc", host_port=18080, health_path="/livez").validate()
+
     def test_health_rejects_unbound_fixture_response(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -110,11 +113,35 @@ class ImmutableRuntimeLifecycleTests(unittest.TestCase):
                     return False
 
                 def read(self, _limit):
-                    return json.dumps({"status": "ok", "timestamp": lifecycle_module._now(), "runtime": {"runtime_identity_sha256": contract.release_id, "preparation_metadata_sha256": contract.preparation_metadata_sha256, "operation_id": contract.operation_id, "container_id": "container-1"}}).encode()
+                    return json.dumps({"status": "ok", "service": "clashcookies", "timestamp": lifecycle_module._now(), "runtime": {"runtime_identity_sha256": contract.release_id, "preparation_metadata_sha256": contract.preparation_metadata_sha256, "operation_id": contract.operation_id, "container_id": "container-1"}}).encode()
 
             with patch.object(lifecycle_module, "urlopen", return_value=Response()):
                 with self.assertRaisesRegex(lifecycle_module.LifecycleError, "provenance"):
                     lifecycle._health(contract, {"container_id": "container-1"})
+
+    def test_application_health_requires_readiness_checks_and_exact_process(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tx = SimpleNamespace(prepared_root=root / "prepared", store=SimpleNamespace(root=root / "retention", repository_root=root / "checkout"), trusted_root=root / "trusted")
+            lifecycle = lifecycle_module.ImmutableRuntimeLifecycle(tx, lifecycle_module.LifecycleConfig(container_name="cc", network="bridge", host_port=18080, health_provenance="application"))
+            contract = self._contract(root)
+
+            class Response:
+                status = 200
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_args):
+                    return False
+
+                def read(self, _limit):
+                    return json.dumps({"status": "ok", "service": "clashcookies", "checks": {"database": "skipped", "discord": "not_ready"}, "timestamp": lifecycle_module._now(), "runtime": {"runtime_identity_sha256": contract.release_id, "preparation_metadata_sha256": contract.preparation_metadata_sha256, "operation_id": contract.operation_id, "container_id": "123456789abc", "provenance": "application"}}).encode()
+
+            expected = {"Id": "123456789abcdef", "State": {"StartedAt": "2000-01-01T00:00:00Z"}, "Config": {"Hostname": "123456789abc"}}
+            with patch.object(lifecycle_module, "urlopen", return_value=Response()):
+                with self.assertRaisesRegex(lifecycle_module.LifecycleError, "application-ready"):
+                    lifecycle._health(contract, expected)
 
     def test_activate_proves_candidate_before_any_docker_side_effect(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

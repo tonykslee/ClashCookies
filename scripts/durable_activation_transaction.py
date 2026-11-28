@@ -105,6 +105,7 @@ class PreparedCandidateEvidence:
 class _RuntimeObservationTicket:
     operation_id: str
     phase: str
+    outcome: str
     evidence_sha256: str
     _token: object
 
@@ -127,6 +128,7 @@ class ActivationTransaction:
         self.run_metadata = run_metadata
         self.headroom_inodes = headroom_inodes
         self._runtime_observation_token = object()
+        self._operational_commit_fences: dict[str, tuple[str, int, str]] = {}
         self._lock_state = threading.local()
         _require(prepared_root.is_absolute() and prepared_root.is_dir() and not prepared_root.is_symlink(), "prepared runtime root is unavailable")
         _require(prepared_root.resolve() != store.root.resolve(), "prepared runtime root must be separate from retention publication")
@@ -252,7 +254,7 @@ class ActivationTransaction:
         _require(candidate.get("archive_validation") is not None, "preparation archive validation evidence is missing")
         return identity, release_path, PreparedCandidateEvidence(identity_sha256, preparation_metadata_sha256, metadata_path, actual_runtime, baseline["integrity"]), parsed
 
-    def _activation_admission(self, identity_sha256: str, preparation_metadata_sha256: str, *, now: datetime | None = None, assume_locked: bool = False) -> PreparedCandidateEvidence:
+    def _activation_admission(self, identity_sha256: str, preparation_metadata_sha256: str, *, now: datetime | None = None, assume_locked: bool = False, delivery_historical: bool = False) -> PreparedCandidateEvidence:
         """Fresh, current admission; historical inspection is not authority."""
         identity, _, evidence, _ = self._read_prepared_candidate_evidence(identity_sha256, preparation_metadata_sha256)
         # This is deliberately before _verify_existing_preparation: the latter
@@ -263,7 +265,7 @@ class ActivationTransaction:
         # canonical lock so the admission cannot become stale during the path.
         self._admit_resources(identity, evidence)
         self.store.verify_retained_offline(identity_sha256, trusted_root=self.trusted_root, trusted_root_version=self.trusted_root_version, authorization_public_key=self.trust.public_key_path, authorization_key_id=self.trust.expected_key_id, authorization_key_fingerprint=self.trust.expected_public_key_sha256, authorization_allowlist=self._allowlist_path(), assume_locked=assume_locked)
-        self._verify_delivery_reservation(identity, self.store.root / f"release-{identity_sha256}", self.delivery_envelope, self.delivery_journal, now=now)
+        self._verify_delivery_reservation(identity, self.store.root / f"release-{identity_sha256}", self.delivery_envelope, self.delivery_journal, now=now, historical=delivery_historical)
         return evidence
 
     def admit_prepared_material(self, identity_sha256: str, preparation_metadata_sha256: str, *, assume_locked: bool = False) -> PreparedCandidateEvidence:
@@ -288,10 +290,11 @@ class ActivationTransaction:
     def _operation_binding(self, operation: dict[str, Any], *, generation: int | None = None, recovery_kind: str | None = None, authorization_retry_key: str | None = None) -> dict[str, Any]:
         return activation_binding(operation_id=operation["operation_id"], retry_key=operation["retry_key"], candidate_release=operation["candidate_release"], preparation_metadata_sha256=operation["preparation_metadata_sha256"], incumbent_release=operation["incumbent_release"], previous_known_good_release=operation["previous_known_good_release"], rollback_target=operation["rollback_target"], expected_pointer_generation=operation["expected_pointer_generation"] if generation is None else generation, destination=str(self.prepared_root), recovery_kind=recovery_kind, authorization_retry_key=authorization_retry_key, execution_mode=operation.get("execution_mode", "isolated-test"))
 
-    def _issue_runtime_observation_ticket(self, operation_id: str, phase: str, evidence: dict[str, Any]) -> _RuntimeObservationTicket:
+    def _issue_runtime_observation_ticket(self, operation_id: str, phase: str, evidence: dict[str, Any], outcome: str) -> _RuntimeObservationTicket:
         self._require_lock_owner()
         _require(isinstance(evidence, dict), "runtime evidence is malformed")
-        return _RuntimeObservationTicket(operation_id, phase, hashlib.sha256(_canonical(evidence)).hexdigest(), self._runtime_observation_token)
+        _require(isinstance(outcome, str) and outcome in retention._ACTIVATION_OBSERVATION_OUTCOMES, "runtime observation outcome is invalid")
+        return _RuntimeObservationTicket(operation_id, phase, outcome, hashlib.sha256(_canonical(evidence)).hexdigest(), self._runtime_observation_token)
 
     @staticmethod
     def _authorization_retry_key(envelope: dict[str, Any]) -> str:
@@ -324,7 +327,7 @@ class ActivationTransaction:
             _require(current.get(field) == expected_operation.get(field), "activation authorization binding changed during durability revalidation")
         return current
 
-    def revalidate_lifecycle_boundary(self, operation_id: str, *, expected_phase: str, assume_locked: bool = False) -> dict[str, Any]:
+    def revalidate_lifecycle_boundary(self, operation_id: str, *, expected_phase: str, expected_pointer_generation: int | None = None, assume_locked: bool = False) -> dict[str, Any]:
         """Re-fsync and replay-check the exact phase immediately before Docker work."""
         def apply() -> dict[str, Any]:
             self._require_lock_owner()
@@ -332,12 +335,20 @@ class ActivationTransaction:
             operation = self.store.load()["activation_operations"].get(operation_id)
             _require(operation is not None and operation["phase"] == expected_phase, "lifecycle side-effect phase is stale")
             if expected_phase in {"incumbent-stop-intent", "candidate-start-intent", "candidate-start-observed", "candidate-health-verified", "successful-activation"}:
-                _require(operation["expected_pointer_generation"] == self.store.load()["pointer_generation"], "lifecycle side-effect pointer generation changed")
+                generation = operation["expected_pointer_generation"] if expected_pointer_generation is None else expected_pointer_generation
+                _require(generation == self.store.load()["pointer_generation"], "lifecycle side-effect pointer generation changed")
                 self._consumed_authority(operation, recovery=False, assume_locked=True)
-                self._activation_admission(operation["candidate_release"], operation["preparation_metadata_sha256"], assume_locked=True)
+                if operation.get("delivery_consumption") is not None:
+                    operation = self._ensure_delivery_consumed(operation, assume_locked=True)
+                self._activation_admission(operation["candidate_release"], operation["preparation_metadata_sha256"], assume_locked=True, delivery_historical=operation.get("delivery_consumption") is not None)
             elif expected_phase in {"rollback-intent", "rollback-observed"}:
-                _require(operation["rollback_expected_pointer_generation"] == self.store.load()["pointer_generation"], "rollback side-effect pointer generation changed")
+                generation = operation["rollback_expected_pointer_generation"] if expected_pointer_generation is None else expected_pointer_generation
+                _require(generation == self.store.load()["pointer_generation"], "rollback side-effect pointer generation changed")
                 self._consumed_authority(operation, recovery=True, assume_locked=True)
+            if expected_phase in {"candidate-health-verified", "rollback-observed"} and operation.get("execution_mode") == "operational":
+                observation = operation["observations"].get(expected_phase)
+                _require(isinstance(observation, dict) and observation.get("source") == retention.OPERATIONAL_OBSERVATION_SOURCE, "operational commit requires current inspected evidence")
+                self._operational_commit_fences[operation_id] = (expected_phase, self.store.load()["pointer_generation"], hashlib.sha256(_canonical(observation)).hexdigest())
             return operation
         if assume_locked:
             return apply()
@@ -471,7 +482,7 @@ class ActivationTransaction:
         _require(phase in retention.ACTIVATION_OBSERVED_PHASES, "activation observation phase is invalid")
         if assume_locked:
             self._require_lock_owner()
-        _require(isinstance(ticket, _RuntimeObservationTicket) and ticket._token is self._runtime_observation_token and ticket.operation_id == operation_id and ticket.phase == phase and ticket.evidence_sha256 == hashlib.sha256(_canonical(evidence)).hexdigest(), "runtime observations require the lifecycle inspection ticket")
+        _require(isinstance(ticket, _RuntimeObservationTicket) and ticket._token is self._runtime_observation_token and ticket.operation_id == operation_id and ticket.phase == phase and ticket.outcome == outcome and ticket.evidence_sha256 == hashlib.sha256(_canonical(evidence)).hexdigest(), "runtime observations require the lifecycle inspection ticket")
 
         def apply() -> dict[str, Any]:
             operation = self.store.load()["activation_operations"].get(operation_id)
@@ -524,6 +535,11 @@ class ActivationTransaction:
                 # authority again or republish the pointer generation.
                 self.store._reestablish_state_durability()
                 return self.store.load()["activation_operations"][operation_id]
+            if phase in {"successful-activation", "successful-rollback"} and operation.get("execution_mode") == "operational":
+                expected_observation_phase = "candidate-health-verified" if phase == "successful-activation" else "rollback-observed"
+                fence = self._operational_commit_fences.get(operation_id)
+                observation = operation["observations"].get(expected_observation_phase)
+                _require(fence is not None and fence[0] == expected_observation_phase and fence[1] == self.store.load()["pointer_generation"] and isinstance(observation, dict) and fence[2] == hashlib.sha256(_canonical(observation)).hexdigest(), "operational commit requires a fresh lifecycle inspection")
             if phase in {"incumbent-stop-intent", "successful-activation"}:
                 if phase == "successful-activation":
                     _require(operation["phase"] == "candidate-health-verified" and operation["observations"].get("candidate-health-verified", {}).get("outcome") == "healthy", "activation commit prerequisites are incomplete")
@@ -535,7 +551,10 @@ class ActivationTransaction:
                 self._ensure_delivery_consumed(operation, assume_locked=True)
                 operation = self.store.load()["activation_operations"].get(operation_id)
                 _require(operation is not None, "activation operation is unknown")
-            return self.store.transition_activation(operation_id, phase=phase, authority=authority, assume_locked=True)
+            result = self.store.transition_activation(operation_id, phase=phase, authority=authority, assume_locked=True)
+            if phase in {"successful-activation", "successful-rollback"}:
+                self._operational_commit_fences.pop(operation_id, None)
+            return result
 
         if assume_locked:
             return apply()

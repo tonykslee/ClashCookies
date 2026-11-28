@@ -360,7 +360,9 @@ def _validate_activation_observations(operation: dict[str, Any]) -> None:
                 _require(health["provenance"] == "application" and health["http_status"] == 200 and provenance.SHA256_RE.fullmatch(str(health["response_sha256"])) is not None, "healthy operational evidence is not an application response")
                 runtime = health["runtime"]
                 _require(isinstance(runtime, dict) and set(runtime) == {"runtime_identity_sha256", "preparation_metadata_sha256", "operation_id", "provenance", "build_sha", "container_id", "timestamp"}, "healthy runtime identity evidence is incomplete")
-                _require(runtime["runtime_identity_sha256"] == operation["runtime_identity_sha256"] and runtime["operation_id"] == operation_id and runtime["provenance"] == "application" and isinstance(runtime["container_id"], str) and (str(evidence["container_id"]).startswith(runtime["container_id"]) or runtime["container_id"].startswith(str(evidence["container_id"]))), "healthy runtime identity is not bound to the inspected container")
+                expected_runtime_identity = expected_release if expected_subject == "rollback-target" else operation["runtime_identity_sha256"]
+                expected_runtime_preparation = (evidence["target_preparation_metadata_sha256"] or "legacy") if expected_subject == "rollback-target" else operation["preparation_metadata_sha256"]
+                _require(runtime["runtime_identity_sha256"] == expected_runtime_identity and runtime["preparation_metadata_sha256"] == expected_runtime_preparation and runtime["operation_id"] == operation["operation_id"] and runtime["provenance"] == "application" and isinstance(runtime["container_id"], str) and (str(evidence["container_id"]).startswith(runtime["container_id"]) or runtime["container_id"].startswith(str(evidence["container_id"]))), "healthy runtime identity is not bound to the inspected target")
                 _timestamp(runtime["timestamp"], "healthy runtime timestamp")
                 _timestamp(health["checked_at"], "health checked_at")
             _timestamp(evidence["observed_at"], "operational runtime observation timestamp")
@@ -368,6 +370,8 @@ def _validate_activation_observations(operation: dict[str, Any]) -> None:
         _require(observation["phase"] == observed_phase and observation["operation_id"] == operation["operation_id"] and observation["candidate_release"] == operation["candidate_release"] and observation["runtime_identity_sha256"] == operation["runtime_identity_sha256"], "activation observed outcome is not bound to the exact transaction")
         _require(observation["subject"] == expected_subject and observation["subject_release"] == expected_release, "activation observed outcome subject is not the exact transaction target")
         _require(isinstance(observation["outcome"], str) and observation["outcome"] in _ACTIVATION_OBSERVATION_OUTCOMES, "activation observed outcome is unsupported")
+        if observation["outcome"] == "healthy" and observation.get("source") == OPERATIONAL_OBSERVATION_SOURCE:
+            _require(observation.get("source") == OPERATIONAL_OBSERVATION_SOURCE and observation.get("evidence", {}).get("health", {}).get("status") == "healthy", "healthy activation outcome lacks fresh healthy evidence")
         details = observation["details"]
         _require(isinstance(details, dict) and details.get("subject") == expected_subject and details.get("subject_release") == expected_release, "activation observed outcome details are not bound to the exact target")
 
@@ -579,7 +583,8 @@ def _validate_state(state: Any) -> dict[str, Any]:
             _require(isinstance(operation["observations"].get("rollback-observed"), dict), "rollback observation is missing")
         if effective_phase == "successful-rollback":
             _require(operation["observations"].get("rollback-observed", {}).get("outcome") == "healthy", "rollback commit requires healthy target evidence")
-            _require(isinstance(operation["rollback_progress"], dict) and operation["rollback_progress"]["phase"] in {"health-verified", "complete"}, "rollback commit requires durable target health progress")
+            if operation["execution_mode"] == "operational":
+                _require(isinstance(operation["rollback_progress"], dict) and operation["rollback_progress"]["phase"] in {"health-verified", "complete"}, "rollback commit requires durable target health progress")
         if operation["rollback_kind"] == "post-activation" and effective_phase in {"compensation-authorization-consumption-pending", "rollback-intent", "rollback-observed", "successful-rollback"}:
             _require(operation["forward_consumption"] is not None and operation["delivery_consumption"] is not None, "post-activation rollback lacks complete forward success evidence")
             _require(operation["observations"].get("incumbent-stop-observed", {}).get("outcome") == "stopped", "post-activation rollback lacks incumbent stop evidence")
@@ -1401,6 +1406,15 @@ class RetentionStore:
             restart = operation.get("restart")
             if restart is not None:
                 _require(restart["container_id"] == container_id and restart["image_id"] == image_id, "restart retry conflicts with durable identity")
+                if restart["phase"] == "complete":
+                    now = _now()
+                    restart["phase"] = "intent"
+                    restart["expected_pointer_generation"] = state["pointer_generation"]
+                    restart["started_at"] = now
+                    restart["updated_at"] = now
+                    operation["updated_at"] = now
+                    self._save(state)
+                    return state["activation_operations"][operation_id]
                 self._reestablish_state_durability()
                 return operation
             now = _now()
