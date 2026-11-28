@@ -415,16 +415,24 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
                 port = int(probe.getsockname()[1])
-            coordinator = lifecycle.ImmutableRuntimeLifecycle(tx, lifecycle.LifecycleConfig(container_name="cc-public-lifecycle", network="bridge", host_port=port, health_path="/livez", health_provenance="fixture", allow_fixture_commit=True))
+            coordinator = lifecycle.ImmutableRuntimeLifecycle(tx, lifecycle.LifecycleConfig(container_name="cc-public-lifecycle", network="bridge", host_port=port, health_path="/livez", health_provenance="application"))
             try:
                 activated = coordinator.activate(operation_id, activation_envelope=forward)
                 self.assertEqual(activated["phase"], "successful-activation")
                 committed = tx.store.load()
                 self.assertEqual(committed["active_release"], fixture["identity_digest"])
                 self.assertEqual(committed["activation_operations"][operation_id]["forward_consumption"]["state"], "consumed")
+                first_observation = committed["activation_operations"][operation_id]["observations"]["candidate-health-verified"]["evidence"]
+                self.assertTrue(first_observation["container_id"])
+                self.assertTrue(first_observation["image_id"].startswith("sha256:"))
+                self.assertEqual(first_observation["health"]["provenance"], "application")
+                self.assertEqual(fixture["activation_journal"].inspect(forward, fixture["identity"], fixture["allowlist"], fixture["trust"], operation="activation-forward", allow_consumed=True)["state"], "consumed")
+                first_generation = committed["pointer_generation"]
                 restarted = coordinator.restart_committed(operation_id)
                 self.assertEqual(restarted["phase"], "successful-activation")
                 self.assertEqual(tx.store.load()["activation_operations"][operation_id]["restart"]["phase"], "complete")
+                self.assertEqual(tx.store.load()["pointer_generation"], first_generation)
+                self.assertGreater(len(tx.store.load()["activation_operations"][operation_id]["observation_history"]["candidate-health-verified"]), 0)
 
                 # A subsequent signed candidate exercises incumbent
                 # containment, authenticated target custody, and the public
@@ -437,7 +445,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 second_forward, _ = self._activation_authorization(second, second_operation_id, second_retry_key, state["pointer_generation"], state["active_release"], None, "activation-forward", execution_mode="operational")
                 second["activation_journal"].reserve(second_forward, second["identity"], second["allowlist"], second["trust"], operation="activation-forward")
                 tx2.begin(operation_id=second_operation_id, retry_key=second_retry_key, identity_sha256=second["identity_digest"], preparation_metadata_sha256=second["metadata_digest"], envelope=second_forward, rollback_target=state["active_release"], execution_mode="operational")
-                coordinator2 = lifecycle.ImmutableRuntimeLifecycle(tx2, lifecycle.LifecycleConfig(container_name="cc-public-lifecycle", network="bridge", host_port=port, health_path="/livez", health_provenance="fixture", allow_fixture_commit=True))
+                coordinator2 = lifecycle.ImmutableRuntimeLifecycle(tx2, lifecycle.LifecycleConfig(container_name="cc-public-lifecycle", network="bridge", host_port=port, health_path="/livez", health_provenance="application"))
                 activated_second = coordinator2.activate(second_operation_id, activation_envelope=second_forward)
                 self.assertEqual(activated_second["phase"], "successful-activation")
                 state = tx2.store.load()
@@ -449,6 +457,10 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 final = tx2.store.load()
                 self.assertEqual(final["active_release"], fixture["identity_digest"])
                 self.assertEqual(final["pointer_generation"], 2)
+                rollback_progress = final["activation_operations"][second_operation_id]["rollback_progress"]
+                self.assertEqual(rollback_progress["phase"], "complete")
+                self.assertEqual(final["activation_operations"][second_operation_id]["rollback_consumption"]["state"], "consumed")
+                self.assertTrue(final["activation_operations"][second_operation_id]["observations"]["rollback-observed"]["evidence"]["container_id"])
             finally:
                 subprocess.run(["docker", "rm", "-f", "cc-public-lifecycle"], check=False, capture_output=True)
 

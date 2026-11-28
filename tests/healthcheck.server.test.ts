@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import os from "node:os";
 import {
   createHealthcheckHandler,
   evaluateReadiness,
@@ -130,7 +131,7 @@ describe("createHealthcheckHandler", () => {
       await handler({ method: "GET", url: "/healthz" } as never, response as never);
 
       expect(response.end).toHaveBeenCalledWith(
-        `{"checks":{"database":"ok","discord":"ok"},"service":"clashcookies","status":"ok","timestamp":"2026-04-01T00:00:00.000Z","runtime":{"runtime_identity_sha256":"${"a".repeat(64)}","preparation_metadata_sha256":"${"b".repeat(64)}","operation_id":"operation-1","provenance":"fixture"}}\n`
+        `{"checks":{"database":"ok","discord":"ok"},"service":"clashcookies","status":"ok","timestamp":"2026-04-01T00:00:00.000Z","runtime":{"runtime_identity_sha256":"${"a".repeat(64)}","preparation_metadata_sha256":"${"b".repeat(64)}","operation_id":"operation-1","container_id":"${os.hostname()}","provenance":"fixture"}}\n`
       );
     } finally {
       vi.unstubAllEnvs();

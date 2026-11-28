@@ -353,6 +353,16 @@ def _validate_activation_observations(operation: dict[str, Any]) -> None:
             _require(isinstance(process, dict) and set(process) == {"pid", "started_at"} and type(process["pid"]) is int and process["pid"] >= 0 and isinstance(process["started_at"], str) and process["started_at"], "operational process incarnation evidence is malformed")
             _require(isinstance(evidence["mounts"], list) and all(isinstance(item, dict) for item in evidence["mounts"]), "operational mount evidence is malformed")
             _require(provenance.SHA256_RE.fullmatch(str(evidence["configuration_sha256"])) is not None and isinstance(evidence["health"], dict), "operational configuration or health evidence is malformed")
+            health = evidence["health"]
+            _require(health.get("provenance") in {"docker-inspection", "application", "fixture"} and isinstance(health.get("status"), str), "operational health provenance is malformed")
+            if health.get("status") == "healthy":
+                _require(set(health) == {"provenance", "status", "http_status", "response_sha256", "runtime", "checked_at"}, "healthy operational evidence is incomplete")
+                _require(health["provenance"] == "application" and health["http_status"] == 200 and provenance.SHA256_RE.fullmatch(str(health["response_sha256"])) is not None, "healthy operational evidence is not an application response")
+                runtime = health["runtime"]
+                _require(isinstance(runtime, dict) and set(runtime) == {"runtime_identity_sha256", "preparation_metadata_sha256", "operation_id", "provenance", "build_sha", "container_id", "timestamp"}, "healthy runtime identity evidence is incomplete")
+                _require(runtime["runtime_identity_sha256"] == operation["runtime_identity_sha256"] and runtime["operation_id"] == operation_id and runtime["provenance"] == "application" and isinstance(runtime["container_id"], str) and (str(evidence["container_id"]).startswith(runtime["container_id"]) or runtime["container_id"].startswith(str(evidence["container_id"]))), "healthy runtime identity is not bound to the inspected container")
+                _timestamp(runtime["timestamp"], "healthy runtime timestamp")
+                _timestamp(health["checked_at"], "health checked_at")
             _timestamp(evidence["observed_at"], "operational runtime observation timestamp")
             _require(len(_canonical(observation)) <= 256 * 1024, "operational runtime observation exceeds its size limit")
         _require(observation["phase"] == observed_phase and observation["operation_id"] == operation["operation_id"] and observation["candidate_release"] == operation["candidate_release"] and observation["runtime_identity_sha256"] == operation["runtime_identity_sha256"], "activation observed outcome is not bound to the exact transaction")
@@ -447,12 +457,13 @@ def _validate_state(state: Any) -> dict[str, Any]:
     unresolved_activation_count = 0
     for operation_id, operation in state["activation_operations"].items():
         _require(isinstance(operation_id, str) and 0 < len(operation_id) <= 128, "activation operation identity is malformed")
-        required = {"contract", "version", "operation_id", "retry_key", "candidate_release", "preparation_metadata_sha256", "authorization_record_sha256", "authorization_id", "authorization_scope", "incumbent_release", "previous_known_good_release", "rollback_target", "rollback_kind", "rollback_authorization_record_sha256", "rollback_authorization_id", "rollback_retry_key", "expected_pointer_generation", "rollback_expected_pointer_generation", "forward_consumption", "rollback_consumption", "delivery_consumption", "runtime_identity_sha256", "execution_mode", "phase", "intent", "observations", "observation_history", "restart", "started_at", "updated_at"}
-        legacy_required = required - {"execution_mode", "observation_history", "restart"}
+        required = {"contract", "version", "operation_id", "retry_key", "candidate_release", "preparation_metadata_sha256", "authorization_record_sha256", "authorization_id", "authorization_scope", "incumbent_release", "previous_known_good_release", "rollback_target", "rollback_kind", "rollback_authorization_record_sha256", "rollback_authorization_id", "rollback_retry_key", "expected_pointer_generation", "rollback_expected_pointer_generation", "forward_consumption", "rollback_consumption", "delivery_consumption", "runtime_identity_sha256", "execution_mode", "phase", "intent", "observations", "observation_history", "restart", "rollback_progress", "started_at", "updated_at"}
+        legacy_required = required - {"execution_mode", "observation_history", "restart", "rollback_progress"}
         if isinstance(operation, dict) and set(operation) == legacy_required:
             operation["execution_mode"] = "isolated-test"
             operation["observation_history"] = {}
             operation["restart"] = None
+            operation["rollback_progress"] = None
         _require(isinstance(operation, dict) and set(operation) == required, "activation operation has missing or unexpected fields")
         _require(operation["contract"] == "clashcookies.durable-activation-transaction" and operation["version"] == 1, "activation operation contract version is unsupported")
         _require(operation["operation_id"] == operation_id and isinstance(operation["retry_key"], str) and 0 < len(operation["retry_key"]) <= 128, "activation operation identity is inconsistent")
@@ -521,6 +532,15 @@ def _validate_state(state: Any) -> dict[str, Any]:
             _require(isinstance(restart["image_id"], str) and restart["image_id"].startswith("sha256:"), "restart image identity is malformed")
             _timestamp(restart["started_at"], "restart intent started_at")
             _timestamp(restart["updated_at"], "restart intent updated_at")
+        rollback_progress = operation["rollback_progress"]
+        _require(rollback_progress is None or (isinstance(rollback_progress, dict) and set(rollback_progress) == {"phase", "expected_pointer_generation", "container_id", "image_id", "started_at", "updated_at"}), "rollback progress is malformed")
+        if rollback_progress is not None:
+            _require(rollback_progress["phase"] in {"intent", "stopped", "removed", "started", "health-verified", "complete", "recovery-required"}, "rollback progress phase is malformed")
+            _require(type(rollback_progress["expected_pointer_generation"]) is int and (rollback_progress["phase"] == "complete" or rollback_progress["expected_pointer_generation"] == state["pointer_generation"]), "rollback progress pointer generation is stale")
+            _require(isinstance(rollback_progress["container_id"], str) and rollback_progress["container_id"], "rollback progress container identity is malformed")
+            _require(isinstance(rollback_progress["image_id"], str) and rollback_progress["image_id"].startswith("sha256:"), "rollback progress image identity is malformed")
+            _timestamp(rollback_progress["started_at"], "rollback progress started_at")
+            _timestamp(rollback_progress["updated_at"], "rollback progress updated_at")
         if operation["phase"] not in ACTIVATION_TERMINAL_PHASES:
             unresolved_activation_count += 1
         phase = operation["phase"]
@@ -559,6 +579,7 @@ def _validate_state(state: Any) -> dict[str, Any]:
             _require(isinstance(operation["observations"].get("rollback-observed"), dict), "rollback observation is missing")
         if effective_phase == "successful-rollback":
             _require(operation["observations"].get("rollback-observed", {}).get("outcome") == "healthy", "rollback commit requires healthy target evidence")
+            _require(isinstance(operation["rollback_progress"], dict) and operation["rollback_progress"]["phase"] in {"health-verified", "complete"}, "rollback commit requires durable target health progress")
         if operation["rollback_kind"] == "post-activation" and effective_phase in {"compensation-authorization-consumption-pending", "rollback-intent", "rollback-observed", "successful-rollback"}:
             _require(operation["forward_consumption"] is not None and operation["delivery_consumption"] is not None, "post-activation rollback lacks complete forward success evidence")
             _require(operation["observations"].get("incumbent-stop-observed", {}).get("outcome") == "stopped", "post-activation rollback lacks incumbent stop evidence")
@@ -1196,7 +1217,7 @@ class RetentionStore:
                 "forward_consumption": None, "rollback_consumption": None, "delivery_consumption": None, "runtime_identity_sha256": candidate_release, "execution_mode": execution_mode,
                 "phase": "validated-intent",
                 "intent": {"contract": "clashcookies.durable-activation-intent", "version": 1, "operation_id": operation_id, "retry_key": retry_key, "candidate_release": candidate_release, "preparation_metadata_sha256": preparation_metadata_sha256, "authorization_record_sha256": authorization_record_sha256, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"], "rollback_target": rollback_target, "expected_pointer_generation": expected_pointer_generation, "execution_mode": execution_mode},
-                "observations": {}, "observation_history": {}, "restart": None, "started_at": now, "updated_at": now,
+                "observations": {}, "observation_history": {}, "restart": None, "rollback_progress": None, "started_at": now, "updated_at": now,
             }
             state["activation_operations"][operation_id] = operation
             for release_id in (candidate_release, rollback_target):
@@ -1407,6 +1428,51 @@ class RetentionStore:
             operation["restart"]["phase"] = phase
             operation["restart"]["updated_at"] = _now()
             operation["updated_at"] = operation["restart"]["updated_at"]
+            self._save(state)
+            return state["activation_operations"][operation_id]
+        if assume_locked:
+            return apply()
+        with activity_lock(self.root):
+            return apply()
+
+    def begin_rollback_progress(self, operation_id: str, *, container_id: str, image_id: str, assume_locked: bool = False) -> dict[str, Any]:
+        """Persist recovery progress before disrupting a displaced runtime."""
+        def apply() -> dict[str, Any]:
+            state = self.load()
+            operation = state["activation_operations"].get(operation_id)
+            _require(operation is not None and operation["phase"] == "rollback-intent", "rollback progress requires the durable rollback intent")
+            _require(isinstance(container_id, str) and container_id, "rollback progress container identity is malformed")
+            _require(isinstance(image_id, str) and image_id.startswith("sha256:"), "rollback progress image identity is malformed")
+            progress = operation.get("rollback_progress")
+            if progress is not None:
+                _require(progress["container_id"] == container_id and progress["image_id"] == image_id, "rollback retry conflicts with durable identity")
+                self._reestablish_state_durability()
+                return operation
+            now = _now()
+            operation["rollback_progress"] = {"phase": "intent", "expected_pointer_generation": state["pointer_generation"], "container_id": container_id, "image_id": image_id, "started_at": now, "updated_at": now}
+            operation["updated_at"] = now
+            self._save(state)
+            return operation
+        if assume_locked:
+            return apply()
+        with activity_lock(self.root):
+            return apply()
+
+    def transition_rollback_progress(self, operation_id: str, phase: str, *, assume_locked: bool = False) -> dict[str, Any]:
+        _require(phase in {"intent", "stopped", "removed", "started", "health-verified", "complete", "recovery-required"}, "rollback progress phase is invalid")
+        legal = {"intent": {"stopped", "removed", "recovery-required"}, "stopped": {"removed", "recovery-required"}, "removed": {"started", "recovery-required"}, "started": {"health-verified", "recovery-required"}, "health-verified": {"complete", "recovery-required"}, "complete": set(), "recovery-required": {"intent", "stopped", "removed", "started", "health-verified"}}
+        def apply() -> dict[str, Any]:
+            state = self.load()
+            operation = state["activation_operations"].get(operation_id)
+            _require(operation is not None and isinstance(operation.get("rollback_progress"), dict), "rollback progress is missing")
+            current = operation["rollback_progress"]["phase"]
+            if current == phase:
+                self._reestablish_state_durability()
+                return operation
+            _require(phase in legal[current], f"illegal rollback progress transition: {current} -> {phase}")
+            operation["rollback_progress"]["phase"] = phase
+            operation["rollback_progress"]["updated_at"] = _now()
+            operation["updated_at"] = operation["rollback_progress"]["updated_at"]
             self._save(state)
             return state["activation_operations"][operation_id]
         if assume_locked:

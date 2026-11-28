@@ -1,5 +1,6 @@
 import http, { IncomingMessage, ServerResponse } from "node:http";
 import { AddressInfo } from "node:net";
+import os from "node:os";
 
 export type HealthSnapshot = {
   checks: {
@@ -13,6 +14,7 @@ export type HealthSnapshot = {
     runtime_identity_sha256: string;
     preparation_metadata_sha256: string;
     operation_id: string;
+    container_id: string;
     provenance: "application" | "fixture";
     build_sha?: string;
   };
@@ -147,6 +149,7 @@ function runtimeObservationFromEnv(): HealthSnapshot["runtime"] {
     runtime_identity_sha256: runtimeIdentity,
     preparation_metadata_sha256: preparationDigest,
     operation_id: operationId,
+    container_id: os.hostname(),
     provenance,
     ...(buildSha ? { build_sha: buildSha } : {}),
   };

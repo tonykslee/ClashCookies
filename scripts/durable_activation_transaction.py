@@ -266,6 +266,20 @@ class ActivationTransaction:
         self._verify_delivery_reservation(identity, self.store.root / f"release-{identity_sha256}", self.delivery_envelope, self.delivery_journal, now=now)
         return evidence
 
+    def admit_prepared_material(self, identity_sha256: str, preparation_metadata_sha256: str, *, assume_locked: bool = False) -> PreparedCandidateEvidence:
+        """Re-admit exact retained preparation material without delivery authority."""
+        def apply() -> PreparedCandidateEvidence:
+            self._require_lock_owner()
+            identity, _, evidence, _ = self._read_prepared_candidate_evidence(identity_sha256, preparation_metadata_sha256)
+            self._admit_resources(identity, evidence)
+            verified = self.verify_prepared_candidate(identity_sha256, preparation_metadata_sha256)
+            self._admit_resources(identity, verified)
+            return verified
+        if assume_locked:
+            return apply()
+        with self._locked():
+            return apply()
+
     def _allowlist_path(self) -> Path:
         value = getattr(self, "authorization_allowlist_path", None)
         _require(isinstance(value, Path), "independent authorization allowlist path is required")
@@ -320,6 +334,7 @@ class ActivationTransaction:
             if expected_phase in {"incumbent-stop-intent", "candidate-start-intent", "candidate-start-observed", "candidate-health-verified", "successful-activation"}:
                 _require(operation["expected_pointer_generation"] == self.store.load()["pointer_generation"], "lifecycle side-effect pointer generation changed")
                 self._consumed_authority(operation, recovery=False, assume_locked=True)
+                self._activation_admission(operation["candidate_release"], operation["preparation_metadata_sha256"], assume_locked=True)
             elif expected_phase in {"rollback-intent", "rollback-observed"}:
                 _require(operation["rollback_expected_pointer_generation"] == self.store.load()["pointer_generation"], "rollback side-effect pointer generation changed")
                 self._consumed_authority(operation, recovery=True, assume_locked=True)
@@ -425,22 +440,26 @@ class ActivationTransaction:
             _require(observed["state"] == "reserved", "activation replay state is malformed or conflicting")
         return operation
 
-    def observe(self, operation_id: str, *, phase: str, outcome: str, details: dict[str, Any] | None = None) -> dict[str, Any]:
+    def observe(self, operation_id: str, *, phase: str, outcome: str, details: dict[str, Any] | None = None, assume_locked: bool = False) -> dict[str, Any]:
         _require(phase in retention.ACTIVATION_OBSERVED_PHASES, "activation observation phase is invalid")
         if assume_locked:
             self._require_lock_owner()
-        state = self.store.load()
-        operation = state["activation_operations"].get(operation_id)
-        _require(operation is not None, "activation operation is unknown")
-        expected_subject = {"incumbent-stop-observed": "incumbent", "candidate-start-observed": "candidate", "candidate-health-verified": "candidate", "rollback-observed": "rollback-target"}[phase]
-        expected_release = operation["candidate_release"] if expected_subject == "candidate" else (operation["rollback_target"] if expected_subject == "rollback-target" else (operation["incumbent_release"] or retention.LEGACY_BASELINE_ID))
         observation_details = dict(details or {})
-        _require(observation_details.get("subject") == expected_subject and observation_details.get("subject_release") == expected_release, "runtime observation is not bound to the exact phase subject")
-        evidence = {"contract": "clashcookies.activation-observation", "version": 1, "source": "isolated-test-harness", "phase": phase, "outcome": outcome, "operation_id": operation_id, "candidate_release": operation["candidate_release"], "runtime_identity_sha256": operation["runtime_identity_sha256"], "subject": expected_subject, "subject_release": expected_release, "details": observation_details}
-        with self._locked():
+        def apply() -> dict[str, Any]:
+            state = self.store.load()
+            operation = state["activation_operations"].get(operation_id)
+            _require(operation is not None, "activation operation is unknown")
+            expected_subject = {"incumbent-stop-observed": "incumbent", "candidate-start-observed": "candidate", "candidate-health-verified": "candidate", "rollback-observed": "rollback-target"}[phase]
+            expected_release = operation["candidate_release"] if expected_subject == "candidate" else (operation["rollback_target"] if expected_subject == "rollback-target" else (operation["incumbent_release"] or retention.LEGACY_BASELINE_ID))
+            _require(observation_details.get("subject") == expected_subject and observation_details.get("subject_release") == expected_release, "runtime observation is not bound to the exact phase subject")
+            evidence = {"contract": "clashcookies.activation-observation", "version": 1, "source": "isolated-test-harness", "phase": phase, "outcome": outcome, "operation_id": operation_id, "candidate_release": operation["candidate_release"], "runtime_identity_sha256": operation["runtime_identity_sha256"], "subject": expected_subject, "subject_release": expected_release, "details": observation_details}
             recovery = operation["rollback_consumption"] is not None or operation["phase"] in {"rollback-intent", "rollback-observed"}
             authority = self._consumed_authority(operation, recovery=recovery, assume_locked=True)
             return self.store.transition_activation(operation_id, phase=phase, observation=evidence, authority=authority, assume_locked=True)
+        if assume_locked:
+            return apply()
+        with self._locked():
+            return apply()
 
     def observe_runtime(self, operation_id: str, *, phase: str, outcome: str, evidence: dict[str, Any], ticket: _RuntimeObservationTicket | None = None, assume_locked: bool = False) -> dict[str, Any]:
         """Persist evidence created by the trusted Docker/HTTP inspection path.
@@ -450,6 +469,8 @@ class ActivationTransaction:
         and this method adds the exact transaction binding.
         """
         _require(phase in retention.ACTIVATION_OBSERVED_PHASES, "activation observation phase is invalid")
+        if assume_locked:
+            self._require_lock_owner()
         _require(isinstance(ticket, _RuntimeObservationTicket) and ticket._token is self._runtime_observation_token and ticket.operation_id == operation_id and ticket.phase == phase and ticket.evidence_sha256 == hashlib.sha256(_canonical(evidence)).hexdigest(), "runtime observations require the lifecycle inspection ticket")
 
         def apply() -> dict[str, Any]:
@@ -469,6 +490,8 @@ class ActivationTransaction:
             return apply()
 
     def advance(self, operation_id: str, phase: str, *, assume_locked: bool = False) -> dict[str, Any]:
+        if assume_locked:
+            self._require_lock_owner()
         def apply() -> dict[str, Any]:
             state = self.store.load()
             operation = state["activation_operations"].get(operation_id)
@@ -521,6 +544,8 @@ class ActivationTransaction:
 
     def begin_restart(self, operation_id: str, *, container_id: str, image_id: str, assume_locked: bool = False) -> dict[str, Any]:
         if assume_locked:
+            self._require_lock_owner()
+        if assume_locked:
             self.store._reestablish_state_durability()
             return self.store.begin_restart(operation_id, container_id=container_id, image_id=image_id, assume_locked=True)
         with self._locked():
@@ -529,10 +554,26 @@ class ActivationTransaction:
 
     def transition_restart(self, operation_id: str, phase: str, *, assume_locked: bool = False) -> dict[str, Any]:
         if assume_locked:
+            self._require_lock_owner()
+        if assume_locked:
             return self.store.transition_restart(operation_id, phase, assume_locked=True)
         with self._locked():
             return self.store.transition_restart(operation_id, phase, assume_locked=True)
 
+    def begin_rollback_progress(self, operation_id: str, *, container_id: str, image_id: str, assume_locked: bool = False) -> dict[str, Any]:
+        if assume_locked:
+            self._require_lock_owner()
+        if assume_locked:
+            return self.store.begin_rollback_progress(operation_id, container_id=container_id, image_id=image_id, assume_locked=True)
+        with self._locked():
+            return self.store.begin_rollback_progress(operation_id, container_id=container_id, image_id=image_id, assume_locked=True)
+
+    def transition_rollback_progress(self, operation_id: str, phase: str, *, assume_locked: bool = False) -> dict[str, Any]:
+        if assume_locked:
+            self._require_lock_owner()
+            return self.store.transition_rollback_progress(operation_id, phase, assume_locked=True)
+        with self._locked():
+            return self.store.transition_rollback_progress(operation_id, phase, assume_locked=True)
     def begin_rollback(self, operation_id: str, envelope: dict[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
         """Bind and persist a separately authorized compensating recovery."""
         state = self.store.load()

@@ -110,7 +110,7 @@ class ImmutableRuntimeLifecycleTests(unittest.TestCase):
                     return False
 
                 def read(self, _limit):
-                    return json.dumps({"status": "ok", "timestamp": lifecycle_module._now(), "runtime": {"runtime_identity_sha256": contract.release_id, "preparation_metadata_sha256": contract.preparation_metadata_sha256, "operation_id": contract.operation_id}}).encode()
+                    return json.dumps({"status": "ok", "timestamp": lifecycle_module._now(), "runtime": {"runtime_identity_sha256": contract.release_id, "preparation_metadata_sha256": contract.preparation_metadata_sha256, "operation_id": contract.operation_id, "container_id": "container-1"}}).encode()
 
             with patch.object(lifecycle_module, "urlopen", return_value=Response()):
                 with self.assertRaisesRegex(lifecycle_module.LifecycleError, "provenance"):
@@ -175,7 +175,7 @@ class ImmutableRuntimeLifecycleTests(unittest.TestCase):
             runtime = root / "runtime"
             (runtime / "dist").mkdir(parents=True)
             (runtime / "dist" / "ClashCookies.js").write_text(
-                    "const http=require('http'); const r=process.env; http.createServer((q,s)=>{s.setHeader('content-type','application/json'); s.end(JSON.stringify({status:'ok',timestamp:new Date().toISOString(),runtime:{runtime_identity_sha256:r.CLASHCOOKIES_RUNTIME_IDENTITY_SHA256,preparation_metadata_sha256:r.CLASHCOOKIES_PREPARATION_METADATA_SHA256,operation_id:r.CLASHCOOKIES_ACTIVATION_OPERATION_ID,provenance:r.CLASHCOOKIES_HEALTH_PROVENANCE}}));}).listen(8080,'0.0.0.0');\n",
+                "const http=require('http'); const os=require('os'); const r=process.env; http.createServer((q,s)=>{s.setHeader('content-type','application/json'); s.end(JSON.stringify({status:'ok',timestamp:new Date().toISOString(),runtime:{runtime_identity_sha256:r.CLASHCOOKIES_RUNTIME_IDENTITY_SHA256,preparation_metadata_sha256:r.CLASHCOOKIES_PREPARATION_METADATA_SHA256,operation_id:r.CLASHCOOKIES_ACTIVATION_OPERATION_ID,container_id:os.hostname(),provenance:r.CLASHCOOKIES_HEALTH_PROVENANCE,build_sha:r.BUILD_SHA}}));}).listen(8080,'0.0.0.0');\n",
                 encoding="utf-8",
             )
             port = 18080
