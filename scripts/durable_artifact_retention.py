@@ -1405,16 +1405,18 @@ class RetentionStore:
             _require(isinstance(container_id, str) and container_id and isinstance(image_id, str) and image_id.startswith("sha256:"), "restart identity is malformed")
             restart = operation.get("restart")
             if restart is not None:
-                _require(restart["container_id"] == container_id and restart["image_id"] == image_id, "restart retry conflicts with durable identity")
                 if restart["phase"] == "complete":
                     now = _now()
                     restart["phase"] = "intent"
                     restart["expected_pointer_generation"] = state["pointer_generation"]
+                    restart["container_id"] = container_id
+                    restart["image_id"] = image_id
                     restart["started_at"] = now
                     restart["updated_at"] = now
                     operation["updated_at"] = now
                     self._save(state)
                     return state["activation_operations"][operation_id]
+                _require(restart["container_id"] == container_id and restart["image_id"] == image_id, "restart retry conflicts with durable identity")
                 self._reestablish_state_durability()
                 return operation
             now = _now()

@@ -92,6 +92,60 @@ class DurableActivationBoundaryTests(unittest.TestCase):
         tx._ensure_delivery_consumed.assert_not_called()
         tx.store._reestablish_state_durability.assert_called_once_with()
 
+    def test_completed_restart_rebinds_identity_but_unfinished_retry_does_not(self) -> None:
+        store = object.__new__(retention.RetentionStore)
+        state = {
+            "active_release": "candidate-release",
+            "pointer_generation": 9,
+            "activation_operations": {
+                "restart-test": {
+                    "phase": "successful-activation",
+                    "candidate_release": "candidate-release",
+                    "restart": {
+                        "phase": "complete",
+                        "expected_pointer_generation": 8,
+                        "container_id": "old-container",
+                        "image_id": "sha256:old-image",
+                        "started_at": "2026-01-01T00:00:00Z",
+                        "updated_at": "2026-01-01T00:00:01Z",
+                    },
+                }
+            },
+        }
+        store.load = lambda: state  # type: ignore[method-assign]
+        store._save = Mock()  # type: ignore[method-assign]
+        store._reestablish_state_durability = Mock()  # type: ignore[method-assign]
+
+        rebound = retention.RetentionStore.begin_restart(
+            store,
+            "restart-test",
+            container_id="new-container",
+            image_id="sha256:new-image",
+            assume_locked=True,
+        )
+        restart = rebound["restart"]
+        self.assertEqual(restart["phase"], "intent")
+        self.assertEqual(restart["container_id"], "new-container")
+        self.assertEqual(restart["image_id"], "sha256:new-image")
+        self.assertEqual(restart["expected_pointer_generation"], 9)
+        store._reestablish_state_durability.assert_not_called()
+
+        restart["phase"] = "stopped"
+        restart["container_id"] = "unfinished-container"
+        restart["image_id"] = "sha256:unfinished-image"
+        with self.assertRaisesRegex(retention.RetentionError, "restart retry conflicts with durable identity"):
+            retention.RetentionStore.begin_restart(
+                store,
+                "restart-test",
+                container_id="substituted-container",
+                image_id="sha256:substituted-image",
+                assume_locked=True,
+            )
+        self.assertEqual(restart["phase"], "stopped")
+        self.assertEqual(restart["container_id"], "unfinished-container")
+        self.assertEqual(restart["image_id"], "sha256:unfinished-image")
+        store._reestablish_state_durability.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
