@@ -530,6 +530,9 @@ case "$scenario" in
     promotion_timeout=601
     ;;
   rollback-cold-start)
+    # Keep the promotion failure deterministic under a loaded CI runner; this
+    # scenario is exercising the independent 601-second rollback budget.
+    promotion_timeout=5
     rollback_timeout=601
     ;;
   promotion-timeout-rollback-slow)
