@@ -1237,9 +1237,10 @@ class RetentionStore:
         with activity_lock(self.root):
             return apply()
 
-    def transition_activation(self, operation_id: str, *, phase: str, observation: dict[str, Any] | None = None, expected_phase: str | None = None, authority: _ActivationAuthority | None = None, assume_locked: bool = False, operational_observation_token: object | None = None) -> dict[str, Any]:
+    def transition_activation(self, operation_id: str, *, phase: str, observation: dict[str, Any] | None = None, expected_phase: str | None = None, authority: _ActivationAuthority | None = None, assume_locked: bool = False, operational_observation_token: object | None = None, complete_rollback_progress: bool = False) -> dict[str, Any]:
         """Advance one activation transaction with strict compare-and-transition semantics."""
         _require(phase in ACTIVATION_PHASES, "activation phase is invalid")
+        _require(not complete_rollback_progress or phase == "successful-rollback", "rollback progress can only complete with rollback commit")
         if phase in ACTIVATION_OBSERVED_PHASES:
             _require(isinstance(observation, dict) and observation.get("contract") == "clashcookies.activation-observation", "observed runtime outcome contract is missing")
             if observation.get("source") == OPERATIONAL_OBSERVATION_SOURCE:
@@ -1338,6 +1339,11 @@ class RetentionStore:
                 _require(isinstance(rollback, dict) and rollback.get("outcome") == "healthy", "ambiguous rollback evidence cannot change pointers")
                 _require(operation["rollback_consumption"] is not None, "rollback replay consumption is not durably recorded")
                 self._commit_activation_state(state, operation, rollback=True)
+                if complete_rollback_progress:
+                    progress = operation.get("rollback_progress")
+                    _require(isinstance(progress, dict) and progress.get("phase") == "health-verified", "rollback progress is not health-verified for terminal commit")
+                    progress["phase"] = "complete"
+                    progress["updated_at"] = operation["updated_at"]
             else:
                 operation["phase"] = phase
                 if phase == "recovery-required":

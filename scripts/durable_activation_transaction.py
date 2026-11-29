@@ -500,7 +500,7 @@ class ActivationTransaction:
         with self._locked():
             return apply()
 
-    def advance(self, operation_id: str, phase: str, *, assume_locked: bool = False) -> dict[str, Any]:
+    def advance(self, operation_id: str, phase: str, *, assume_locked: bool = False, complete_rollback_progress: bool = False) -> dict[str, Any]:
         if assume_locked:
             self._require_lock_owner()
         def apply() -> dict[str, Any]:
@@ -551,7 +551,7 @@ class ActivationTransaction:
                 self._ensure_delivery_consumed(operation, assume_locked=True)
                 operation = self.store.load()["activation_operations"].get(operation_id)
                 _require(operation is not None, "activation operation is unknown")
-            result = self.store.transition_activation(operation_id, phase=phase, authority=authority, assume_locked=True)
+            result = self.store.transition_activation(operation_id, phase=phase, authority=authority, assume_locked=True, complete_rollback_progress=complete_rollback_progress)
             if phase in {"successful-activation", "successful-rollback"}:
                 self._operational_commit_fences.pop(operation_id, None)
             return result

@@ -879,8 +879,7 @@ class ImmutableRuntimeLifecycle:
                     self.transaction.observe_runtime(operation_id, phase="rollback-observed", outcome="healthy", evidence=evidence, ticket=self.transaction._issue_runtime_observation_ticket(operation_id, "rollback-observed", evidence, "healthy"), assume_locked=True)
                     self.transaction.transition_rollback_progress(operation_id, "health-verified", assume_locked=True)
                     self.transaction.revalidate_lifecycle_boundary(operation_id, expected_phase="rollback-observed", assume_locked=True)
-                    self.transaction.advance(operation_id, "successful-rollback", assume_locked=True)
-                    self.transaction.transition_rollback_progress(operation_id, "complete", assume_locked=True)
+                    self.transaction.advance(operation_id, "successful-rollback", assume_locked=True, complete_rollback_progress=True)
                 return self._operation(operation_id)
             except Exception:
                 current = self._operation(operation_id)
