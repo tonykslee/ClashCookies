@@ -875,14 +875,40 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 rollback = self._run_production_wrapper(second, mode="rollback", operation_id=second_id, retry_key="integration-migration-rollback", port=port, envelope=recovery)
                 self.assertEqual(rollback.returncode, 0, rollback.stderr)
                 self.assertEqual(tx2.store.load()["activation_operations"][second_id]["phase"], "successful-rollback")
-                fixture.update({"incumbent_release": tx.store.load()["activation_operations"][operation_id]["incumbent_release"], "previous_known_good_release": tx.store.load()["activation_operations"][operation_id]["previous_known_good_release"]})
-                incompatible, _ = self._activation_authorization(fixture, operation_id, "integration-migration-incompatible-rollback", tx.store.load()["pointer_generation"], tx.store.load()["activation_operations"][operation_id]["rollback_target"], "post-activation", "activation-recovery", execution_mode="operational", migration=migration_plan)
-                refused = self._run_production_wrapper(fixture, mode="rollback", operation_id=operation_id, retry_key="integration-migration-incompatible-rollback", port=port, envelope=incompatible)
+            finally:
+                subprocess.run(["docker", "rm", "-f", str(fixture["lifecycle_container_name"])], check=False, capture_output=True)
+                subprocess.run(["docker", "rm", "-f", str(second["lifecycle_container_name"])], check=False, capture_output=True) if "second" in locals() else None
+
+    @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1" and os.environ.get("CC_REAL_RUNTIME_LIFECYCLE") == "1", "mandatory Linux migration lifecycle integration")
+    def test_real_public_lifecycle_incompatible_rollback_reaches_migration_boundary(self) -> None:
+        """Reject a rollback at migration compatibility, not an unrelated generation gate."""
+        with TemporaryDirectory() as directory_name:
+            fixture = self._fixture(Path(directory_name) / "migration-incompatible", candidate_nonce="migration-incompatible", historical_legacy=True)
+            self._prepare_fixture_database(fixture, Path(fixture["legacy_runtime"]))
+            tx = self._transaction(fixture)
+            operation_id = "integration-migration-incompatible-rollback"
+            retry_key = "integration-migration-incompatible-forward"
+            state = tx.store.load()
+            fixture.update({"forward_retry_key": retry_key, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
+            docker = lifecycle.DockerClient()
+            config = lifecycle.LifecycleConfig(container_name=str(fixture["lifecycle_container_name"]), network=str(fixture["lifecycle_network"]), host_port=18082, env_file=Path(fixture["runtime_env"]), health_provenance="application")
+            migration_plan = production_wrapper._migration_plan(tx, fixture["identity_digest"], fixture["metadata_digest"], env_file=Path(fixture["runtime_env"]), docker=docker, network=config.network)
+            self.assertTrue(migration_plan["required"])
+            forward, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], retention.LEGACY_BASELINE_ID, None, "activation-forward", execution_mode="operational", migration=migration_plan)
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = int(probe.getsockname()[1])
+            try:
+                activated = self._run_production_wrapper(fixture, mode="activate", operation_id=operation_id, retry_key=retry_key, port=port, envelope=forward)
+                self.assertEqual(activated.returncode, 0, activated.stderr)
+                state = tx.store.load()
+                fixture.update({"incumbent_release": state["activation_operations"][operation_id]["incumbent_release"], "previous_known_good_release": state["activation_operations"][operation_id]["previous_known_good_release"]})
+                recovery, _ = self._activation_authorization(fixture, operation_id, "integration-migration-incompatible-recovery", state["pointer_generation"], state["activation_operations"][operation_id]["rollback_target"], "post-activation", "activation-recovery", execution_mode="operational", migration=migration_plan)
+                refused = self._run_production_wrapper(fixture, mode="rollback", operation_id=operation_id, retry_key="integration-migration-incompatible-recovery", port=port, envelope=recovery)
                 self.assertNotEqual(refused.returncode, 0)
                 self.assertIn("rollback target is not compatible with the actual migrated database state", refused.stderr)
             finally:
                 subprocess.run(["docker", "rm", "-f", str(fixture["lifecycle_container_name"])], check=False, capture_output=True)
-                subprocess.run(["docker", "rm", "-f", str(second["lifecycle_container_name"])], check=False, capture_output=True) if "second" in locals() else None
 
     @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1" and os.environ.get("CC_REAL_RUNTIME_LIFECYCLE") == "1", "mandatory Linux migration interruption integration")
     def test_real_public_lifecycle_migration_interruption_reconciles(self) -> None:
