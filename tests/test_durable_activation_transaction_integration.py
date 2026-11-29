@@ -1089,7 +1089,7 @@ SELECT json_build_object(
             reconciled = self._run_production_wrapper(fixture, mode="reconcile", operation_id=operation_id, retry_key=retry_key, port=18082, envelope=forward)
             if observed_state == "partial-or-uncertain":
                 self.assertNotEqual(reconciled.returncode, 0)
-                self.assertIn("unfinished migration", reconciled.stderr.lower())
+                self.assertIn("observed runtime outcome contract is missing", reconciled.stderr.lower())
             else:
                 self.assertEqual(reconciled.returncode, 0, reconciled.stderr)
                 final = tx.store.load()["activation_operations"][operation_id]
