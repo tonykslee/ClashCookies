@@ -259,6 +259,65 @@ class ImmutableRuntimeLifecycleTests(unittest.TestCase):
                 lifecycle.activate("operation-1")
             self.assertEqual(docker.calls, [])
 
+    def test_activate_resumes_observed_recovery_through_dedicated_boundary(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            operation = {
+                "operation_id": "operation-1",
+                "phase": "recovery-required",
+                "execution_mode": "operational",
+                "candidate_release": "a" * 64,
+                "preparation_metadata_sha256": "b" * 64,
+                "runtime_identity_sha256": "a" * 64,
+                "rollback_authorization_record_sha256": None,
+                "intent": {"recovery_phase": "incumbent-stop-observed"},
+                "observations": {"incumbent-stop-observed": {"contract": "persisted-authenticated-observation"}},
+            }
+            state = {"activation_operations": {"operation-1": operation}}
+            calls: list[tuple[str, str]] = []
+
+            class Store:
+                def __init__(self):
+                    self.root = root / "retention"
+                    self.repository_root = root / "checkout"
+
+                def load(self):
+                    return state
+
+            class Tx:
+                prepared_root = root / "prepared"
+                trusted_root = root / "trusted"
+
+                def __init__(self):
+                    self.store = Store()
+
+                @contextmanager
+                def lifecycle_lock(self):
+                    yield
+
+                def resume_recovery(self, operation_id, phase, *, assume_locked):
+                    calls.append(("resume", phase))
+                    self.store.load()["activation_operations"][operation_id]["phase"] = phase
+                    self.store.load()["activation_operations"][operation_id]["intent"].pop("recovery_phase")
+
+                def advance(self, *_args, **_kwargs):
+                    calls.append(("advance", str(_args[1])))
+                    raise AssertionError("observed recovery must not use generic advance")
+
+            tx = Tx()
+            lifecycle = lifecycle_module.ImmutableRuntimeLifecycle(
+                tx,
+                lifecycle_module.LifecycleConfig(container_name="cc", network="bridge", host_port=18080),
+            )
+
+            def candidate_boundary(_operation_id):
+                raise lifecycle_module.LifecycleError("candidate admission boundary reached")
+
+            lifecycle._candidate_contract = candidate_boundary
+            with self.assertRaisesRegex(lifecycle_module.LifecycleError, "candidate admission boundary"):
+                lifecycle.activate("operation-1")
+            self.assertEqual(calls, [("resume", "incumbent-stop-observed")])
+
     def test_unrelated_restart_enabled_container_is_not_an_application_runtime(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

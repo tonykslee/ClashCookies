@@ -671,6 +671,30 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             revalidated = tx.revalidate_lifecycle_boundary(operation["operation_id"], expected_phase="candidate-health-verified")
             self.assertEqual(revalidated["phase"], "candidate-health-verified")
 
+    def test_recovery_resumption_reuses_persisted_observation_through_retention_transition(self) -> None:
+        """Resume the exact observed phase without fabricating runtime evidence."""
+        with TemporaryDirectory() as directory_name:
+            fixture = self._fixture(Path(directory_name) / "recovery-resumption")
+            tx = self._transaction(fixture)
+            operation_id = "integration-recovery-resumption"
+            retry_key = "integration-recovery-resumption-forward"
+            result = self._forward_to_health(tx, fixture, operation_id, retry_key, consume_forward=False)
+            tx.consume(operation_id, result["envelope"])
+            tx.advance(operation_id, "incumbent-stop-intent")
+            tx.observe(operation_id, phase="incumbent-stop-observed", outcome="stopped", details={"subject": "incumbent", "subject_release": retention.LEGACY_BASELINE_ID})
+            tx.advance(operation_id, "recovery-required")
+            before = tx.store.load()["activation_operations"][operation_id]
+            persisted = before["observations"]["incumbent-stop-observed"]
+            self.assertEqual(before["intent"]["recovery_phase"], "incumbent-stop-observed")
+
+            resumed = tx.resume_recovery(operation_id, "incumbent-stop-observed")
+
+            self.assertEqual(resumed["phase"], "incumbent-stop-observed")
+            self.assertEqual(resumed["observations"]["incumbent-stop-observed"], persisted)
+            self.assertNotIn("recovery_phase", resumed["intent"])
+            with self.assertRaisesRegex(activation.ActivationError, "durable recovery boundary"):
+                tx.resume_recovery(operation_id, "incumbent-stop-observed")
+
     def test_migration_intent_consumes_delivery_before_disruption_and_retries_safely(self) -> None:
         migration = retention._default_migration_state()
         migration.update({
@@ -933,6 +957,9 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             self._prepare_fixture_database(fixture, Path(fixture["legacy_runtime"]))
             tx = self._transaction(fixture)
             state = tx.store.load()
+            initial_pointer_generation = state["pointer_generation"]
+            initial_active_release = state["active_release"]
+            initial_previous_known_good_release = state["previous_known_good_release"]
             operation_id = "integration-migration-interrupted"
             retry_key = "integration-migration-interrupted-forward"
             fixture.update({"forward_retry_key": retry_key, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
@@ -1089,7 +1116,12 @@ SELECT json_build_object(
             reconciled = self._run_production_wrapper(fixture, mode="reconcile", operation_id=operation_id, retry_key=retry_key, port=18082, envelope=forward)
             if observed_state == "partial-or-uncertain":
                 self.assertNotEqual(reconciled.returncode, 0)
-                self.assertIn("observed runtime outcome contract is missing", reconciled.stderr.lower())
+                self.assertIn("unfinished migration", reconciled.stderr.lower())
+                after_refusal = tx.store.load()
+                self.assertEqual(after_refusal["activation_operations"][operation_id]["phase"], "recovery-required")
+                self.assertEqual(after_refusal["pointer_generation"], initial_pointer_generation)
+                self.assertEqual(after_refusal["active_release"], initial_active_release)
+                self.assertEqual(after_refusal["previous_known_good_release"], initial_previous_known_good_release)
             else:
                 self.assertEqual(reconciled.returncode, 0, reconciled.stderr)
                 final = tx.store.load()["activation_operations"][operation_id]

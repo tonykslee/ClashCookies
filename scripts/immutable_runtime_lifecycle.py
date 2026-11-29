@@ -728,7 +728,10 @@ class ImmutableRuntimeLifecycle:
                 resume_phase = operation.get("intent", {}).get("recovery_phase")
                 _require(isinstance(resume_phase, str), "forward recovery lacks an exact durable resume phase")
                 recovery_migration = resume_phase in {"migration-intent", "incumbent-stop-observed", "migration-observed"}
-                self.transaction.advance(operation_id, resume_phase, assume_locked=True)
+                if resume_phase in retention.ACTIVATION_OBSERVED_PHASES:
+                    self.transaction.resume_recovery(operation_id, resume_phase, assume_locked=True)
+                else:
+                    self.transaction.advance(operation_id, resume_phase, assume_locked=True)
                 operation = self._operation(operation_id)
             _require(operation["phase"] in {"authorization-consumed", "migration-intent", "incumbent-stop-intent", "incumbent-stop-observed", "migration-observed", "candidate-start-intent", "candidate-start-observed", "candidate-health-verified"}, "activation is not at a resumable lifecycle phase")
             # This is the hard admission boundary: prepared material, image

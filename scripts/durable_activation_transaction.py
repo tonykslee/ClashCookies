@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from contextlib import contextmanager
+from copy import deepcopy
 from datetime import datetime
 import hashlib
 import json
@@ -601,6 +602,47 @@ class ActivationTransaction:
             if phase in {"successful-activation", "successful-rollback"}:
                 self._operational_commit_fences.pop(operation_id, None)
             return result
+
+        if assume_locked:
+            return apply()
+        with self._locked():
+            return apply()
+
+    def resume_recovery(self, operation_id: str, phase: str, *, assume_locked: bool = False) -> dict[str, Any]:
+        """Resume an exact persisted observed recovery phase.
+
+        Recovery must reuse the authenticated observation already committed by
+        the lifecycle boundary.  It must not manufacture a new runtime result
+        merely to satisfy the retention transition contract.
+        """
+        if assume_locked:
+            self._require_lock_owner()
+
+        def apply() -> dict[str, Any]:
+            state = self.store.load()
+            operation = state["activation_operations"].get(operation_id)
+            _require(operation is not None and operation["phase"] == "recovery-required", "activation recovery is not at the durable recovery boundary")
+            _require(operation.get("rollback_authorization_record_sha256") is None, "forward recovery resumption cannot use rollback authority")
+            _require(phase in retention.ACTIVATION_OBSERVED_PHASES, "recovery resumption phase is not an observed runtime phase")
+            _require(operation.get("intent", {}).get("recovery_phase") == phase, "recovery resumption must use the exact persisted phase")
+            persisted = operation.get("observations", {}).get(phase)
+            _require(isinstance(persisted, dict), "persisted recovery observation is missing")
+
+            # Re-fsync and reload the exact intent before reusing either the
+            # replay authority or its authenticated observation.
+            operation = self._reestablish_current_intent(operation_id, operation, expected_phase="recovery-required")
+            _require(operation.get("intent", {}).get("recovery_phase") == phase, "recovery phase changed during durability revalidation")
+            persisted = operation.get("observations", {}).get(phase)
+            _require(isinstance(persisted, dict), "persisted recovery observation changed during durability revalidation")
+            _require(operation["expected_pointer_generation"] == self.store.load()["pointer_generation"], "recovery pointer generation changed")
+            authority = self._consumed_authority(operation, recovery=False, assume_locked=True)
+            return self.store.transition_activation(
+                operation_id,
+                phase=phase,
+                observation=deepcopy(persisted),
+                authority=authority,
+                assume_locked=True,
+            )
 
         if assume_locked:
             return apply()
