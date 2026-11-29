@@ -10,6 +10,7 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 import secrets
+import shlex
 import shutil
 import socket
 import subprocess
@@ -221,6 +222,27 @@ def _write_test_authorization_allowlist(path: Path, allowlist: provenance.Author
     path.chmod(0o600)
 
 
+def _write_test_verifier_wrapper(path: Path, fixtures: list[dict[str, object]]) -> None:
+    lines = [
+        "#!/bin/sh",
+        "set -eu",
+        'if [ "${1:-}" = version ]; then echo "gh version 2.89.0"; exit 0; fi',
+        'case "${3:-}" in',
+    ]
+    for fixture in fixtures:
+        identity = fixture["identity"]
+        assert isinstance(identity, provenance.TrustedReleaseIdentity)
+        verifier_output = Path(fixture["verifier_output"])
+        lines.append(f"  *{identity.archive_name}) cat {shlex.quote(str(verifier_output))} ;;")
+    lines.extend([
+        '  *) cat "$CC_SYNTHETIC_VERIFIER_OUTPUT" ;;',
+        "esac",
+        "",
+    ])
+    path.write_text("\n".join(lines), encoding="utf-8")
+    path.chmod(0o700)
+
+
 class PhaseSelectiveRetentionFsyncTests(unittest.TestCase):
     def test_shared_candidate_revision_allowlist_round_trips_without_docker(self) -> None:
         base = provenance.TrustedReleaseIdentity(
@@ -232,7 +254,7 @@ class PhaseSelectiveRetentionFsyncTests(unittest.TestCase):
             artifact_service_zip_sha256="d" * 64, artifact_service_zip_bytes=1, archive_name="candidate.tar.gz", archive_sha256="e" * 64, archive_bytes=1,
             platform="linux/amd64", image="node:20-bookworm", image_digest="f" * 64, authorization_context=provenance.OWNER_APPROVED_CANDIDATE_AUTHORIZATION_CONTEXT,
         )
-        candidate = replace(base, producer_revision="1" * 40, signer_revision="2" * 40)
+        candidate = replace(base, source_sha="1" * 40, archive_name=f"clashcookies-runtime-{'1' * 40}.tar.gz", producer_revision="1" * 40, signer_revision="2" * 40)
         initial = provenance.AuthorizationRevisionAllowlist(provenance.RELEASE_PRODUCER_WORKFLOW, (base.producer_revision,), provenance.RELEASE_SIGNER_WORKFLOW, (base.signer_revision,))
         extended = _extend_test_authorization_allowlist(initial, candidate)
         self.assertEqual(extended.producer_revisions, (base.producer_revision, candidate.producer_revision))
@@ -242,6 +264,18 @@ class PhaseSelectiveRetentionFsyncTests(unittest.TestCase):
             _write_test_authorization_allowlist(path, extended)
             parsed = provenance.authorization_revision_allowlist_from_json(json.loads(path.read_text(encoding="utf-8")))
             self.assertEqual(parsed, extended)
+            if shutil.which("sh") is not None:
+                base_output = Path(directory_name) / "base-verifier.json"
+                candidate_output = Path(directory_name) / "candidate-verifier.json"
+                base_output.write_text("base-attestation", encoding="utf-8")
+                candidate_output.write_text("candidate-attestation", encoding="utf-8")
+                wrapper = Path(directory_name) / "gh-wrapper"
+                _write_test_verifier_wrapper(wrapper, [{"identity": base, "verifier_output": base_output}, {"identity": candidate, "verifier_output": candidate_output}])
+                environment = dict(os.environ)
+                environment["CC_SYNTHETIC_VERIFIER_OUTPUT"] = str(base_output)
+                for identity, expected in ((base, "base-attestation"), (candidate, "candidate-attestation")):
+                    result = subprocess.run(["sh", str(wrapper), "attestation", "verify", f"/tmp/{identity.archive_name}"], capture_output=True, text=True, check=True, env=environment)
+                    self.assertEqual(result.stdout, expected)
 
 
     def test_phase_selective_retention_fsync_fault_only_interrupts_target_phase(self) -> None:
@@ -424,6 +458,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         os.environ["DEPLOY_LOCK_FILE"] = str(deployment_lock)
         fixture = {"root": root, "checkout": checkout, "publication": publication, "prepared": prepared, "custody": custody, "trusted_root": trusted_root, "allowlist_path": allowlist_path, "allowlist": allowlist, "trust": trust, "delivery_envelope": delivery_envelope, "delivery_journal": delivery_journal, "activation_journal": activation_journal, "identity": identity, "identity_digest": identity_digest, "metadata_digest": metadata_digest, "run_metadata": candidate["context"], "deployment_lock": deployment_lock, "gh_wrapper": gh_wrapper, "verifier_output": verifier_output_path, "legacy_runtime": legacy_runtime, "legacy_integrity": legacy_integrity, "legacy_identity": legacy_identity, "lifecycle_container_name": lifecycle_container_name, "lifecycle_network": lifecycle_network, "runtime_env": runtime_env, "application_readiness_simulated": True}
         fixture["_shared_allowlist_fixtures"] = [fixture]
+        _write_test_verifier_wrapper(gh_wrapper, [fixture])
         return fixture
 
     def _activation_authorization(self, fixture: dict[str, object], operation_id: str, retry_key: str, generation: int, rollback_target: str | None, recovery_kind: str | None, scope: str, execution_mode: str = "isolated-test") -> tuple[dict[str, object], provenance.IndependentReleaseAuthorization]:
@@ -490,7 +525,8 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         merged = dict(candidate)
         shared_fixtures.append(merged)
         for fixture in shared_fixtures:
-            fixture.update({"allowlist": allowlist, "allowlist_path": allowlist_path})
+            fixture.update({"allowlist": allowlist, "allowlist_path": allowlist_path, "gh_wrapper": base["gh_wrapper"]})
+        _write_test_verifier_wrapper(Path(base["gh_wrapper"]), shared_fixtures)
         merged.update({"delivery_envelope": delivery_envelope, "delivery_journal": delivery_journal, "trust": trust, "custody": base["custody"], "metadata_digest": metadata_digest, "legacy_runtime": base["legacy_runtime"], "legacy_integrity": base["legacy_integrity"], "legacy_identity": base["legacy_identity"], "lifecycle_container_name": base["lifecycle_container_name"], "lifecycle_network": base["lifecycle_network"], "runtime_env": base["runtime_env"], "application_readiness_simulated": True, "_shared_allowlist_fixtures": shared_fixtures})
         for key in ("publication", "prepared", "checkout", "deployment_lock", "activation_journal"):
             merged[key] = base[key]
