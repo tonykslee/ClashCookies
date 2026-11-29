@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -21,8 +22,9 @@ import production_wrapper_immutable_runtime as wrapper
 
 
 class ProductionWrapperAdapterContractTests(unittest.TestCase):
-    def test_recovery_construction_uses_durable_identity_when_candidate_material_is_unavailable(self) -> None:
-        identity = {
+    @staticmethod
+    def _production_identity() -> dict[str, object]:
+        return {
             "repository": wrapper.provenance.RELEASE_REPOSITORY,
             "repository_id": wrapper.provenance.RELEASE_REPOSITORY_ID,
             "repository_owner_id": wrapper.provenance.RELEASE_REPOSITORY_OWNER_ID,
@@ -48,6 +50,67 @@ class ProductionWrapperAdapterContractTests(unittest.TestCase):
             "image_digest": wrapper.provenance.RELEASE_IMAGE.split("@", 1)[1],
             "authorization_context": wrapper.provenance.OWNER_APPROVED_CANDIDATE_AUTHORIZATION_CONTEXT,
         }
+
+    def _signed_authorization(self, root: Path, identity: dict[str, object], *, scope: str) -> tuple[dict[str, object], object, object]:
+        identity_object = wrapper.provenance.TrustedReleaseIdentity(**identity)
+        allowlist = wrapper.provenance.AuthorizationRevisionAllowlist(identity_object.producer_workflow, (identity_object.producer_revision,), identity_object.signer_workflow, (identity_object.signer_revision,))
+        key_id = "activation-scope-test"
+        private_key = root / "private.pem"
+        public_key = root / "public.pem"
+        record_path = root / f"{scope}.record.json"
+        signature_path = root / f"{scope}.record.sig"
+        der_path = root / "public.der"
+        if not private_key.exists():
+            subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(private_key)], check=True, capture_output=True)
+            subprocess.run(["openssl", "pkey", "-in", str(private_key), "-pubout", "-out", str(public_key)], check=True, capture_output=True)
+        public_key.chmod(0o600)
+        issued = datetime.now(timezone.utc).replace(microsecond=0)
+        record_kwargs: dict[str, object] = {
+            "identity": identity_object,
+            "authorization_id": f"scope-{scope}",
+            "issued_at": issued.isoformat().replace("+00:00", "Z"),
+            "expires_at": (issued + timedelta(hours=24)).isoformat().replace("+00:00", "Z"),
+            "signing_key_id": key_id,
+            "scope": scope,
+            "verification_context_sha256": "f" * 64,
+        }
+        if scope == "forward-release":
+            record_kwargs.update({"delivery_destination": "/tmp/clashcookies-scope-publication", "verification_completed_at": (issued - timedelta(minutes=1)).isoformat().replace("+00:00", "Z")})
+        record = wrapper.provenance.prepare_owner_authorization_record(**record_kwargs)
+        record_path.write_bytes(wrapper.provenance._canonical_json(record))
+        subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(private_key), "-in", str(record_path), "-out", str(signature_path)], check=True, capture_output=True)
+        subprocess.run(["openssl", "pkey", "-pubin", "-in", str(public_key), "-outform", "DER", "-out", str(der_path)], check=True, capture_output=True)
+        trust = wrapper.provenance.AuthorizationTrustConfig(public_key, key_id, hashlib.sha256(der_path.read_bytes()).hexdigest(), root / "checkout")
+        envelope = wrapper.provenance.assemble_owner_authorization_envelope(record, signature_path.read_bytes(), key_id)
+        return envelope, trust, allowlist
+
+    @unittest.skipUnless(shutil.which("openssl"), "signed authorization scope regression requires OpenSSL")
+    def test_activation_reservation_uses_real_signed_scope_and_rejects_delivery_scope(self) -> None:
+        identity = self._production_identity()
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkout = root / "checkout"
+            journal_root = root / "activation-journal"
+            publication = root / "publication"
+            for path in (checkout, journal_root, publication):
+                path.mkdir()
+            activation_envelope, trust, allowlist = self._signed_authorization(root, identity, scope="activation-forward")
+            # Sign a delivery-scope record with the same trusted key so its
+            # signature is accepted but its scope is rejected at activation.
+            delivery_envelope, trust, allowlist = self._signed_authorization(root, identity, scope="forward-release")
+            transaction = SimpleNamespace(
+                trust=trust,
+                revision_allowlist=allowlist,
+                journal=wrapper.provenance.AuthorizationReplayJournal(journal_root, repository_root=checkout, development_mode=os.name == "nt"),
+            )
+            wrapper._ensure_replay_reservation(transaction, activation_envelope, identity, operation="activation-forward")
+            typed_identity = wrapper.provenance.TrustedReleaseIdentity(**identity)
+            self.assertEqual(transaction.journal.inspect(activation_envelope, typed_identity, allowlist, trust, operation="activation-forward")["state"], "reserved")
+            with self.assertRaisesRegex(wrapper.provenance.ProvenanceError, "scope"):
+                wrapper._ensure_replay_reservation(transaction, delivery_envelope, identity, operation="activation-forward")
+
+    def test_recovery_construction_uses_durable_identity_when_candidate_material_is_unavailable(self) -> None:
+        identity = self._production_identity()
         identity_sha256 = wrapper.retention.identity_digest(identity)
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -155,8 +218,8 @@ class ProductionWrapperAdapterContractTests(unittest.TestCase):
                 patch.object(wrapper.lifecycle, "ImmutableRuntimeLifecycle", return_value=coordinator), \
                 patch.dict(os.environ, {wrapper.IDENTITY_ENV: "a" * 64, wrapper.METADATA_ENV: "b" * 64, wrapper.OPERATION_ENV: "op", wrapper.RETRY_ENV: "retry"}, clear=False):
             wrapper.run("activate")
-        ensure_reservation.assert_called_once_with(transaction, retained_delivery, identity, operation="activation-forward")
-        self.assertIs(transaction.begin.call_args.kwargs["envelope"], retained_delivery)
+        ensure_reservation.assert_called_once_with(transaction, owner_activation, identity, operation="activation-forward")
+        self.assertIs(transaction.begin.call_args.kwargs["envelope"], owner_activation)
         coordinator.activate.assert_called_once_with("op", activation_envelope=owner_activation)
 
     def test_code_only_gate_reads_authenticated_runtime_manifest_inputs(self) -> None:

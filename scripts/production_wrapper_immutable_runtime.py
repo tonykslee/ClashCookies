@@ -232,7 +232,6 @@ def _result(operation: dict[str, Any]) -> None:
 
 def run(mode: str) -> int:
     transaction, config, stack, identity, activation_envelope, store = _transaction(mode)
-    delivery_envelope = transaction.delivery_envelope
     try:
         identity_sha256 = os.environ[IDENTITY_ENV]
         metadata_sha256 = os.environ.get(METADATA_ENV)
@@ -248,14 +247,15 @@ def run(mode: str) -> int:
         _require(isinstance(metadata_sha256, str) and provenance.SHA256_RE.fullmatch(metadata_sha256) is not None, f"{METADATA_ENV} is required and malformed")
         coordinator = lifecycle.ImmutableRuntimeLifecycle(transaction, config)
         if mode == "activate":
+            _require(activation_envelope, "forward activation authorization is required")
             _assert_code_only(transaction, identity_sha256, metadata_sha256)
             retry_key = os.environ.get(RETRY_ENV)
             _require(isinstance(retry_key, str) and retry_key != "", f"{RETRY_ENV} is required")
             state = store.load()
             rollback_target = state.get("active_release") or retention.LEGACY_BASELINE_ID
             with transaction.lifecycle_lock():
-                _ensure_replay_reservation(transaction, delivery_envelope, identity, operation="activation-forward")
-            transaction.begin(operation_id=operation_id, retry_key=retry_key, identity_sha256=identity_sha256, preparation_metadata_sha256=metadata_sha256, envelope=delivery_envelope, rollback_target=rollback_target, execution_mode="operational")
+                _ensure_replay_reservation(transaction, activation_envelope, identity, operation="activation-forward")
+            transaction.begin(operation_id=operation_id, retry_key=retry_key, identity_sha256=identity_sha256, preparation_metadata_sha256=metadata_sha256, envelope=activation_envelope, rollback_target=rollback_target, execution_mode="operational")
             _result(coordinator.activate(operation_id, activation_envelope=activation_envelope))
             return 0
         operation = store.load()["activation_operations"].get(operation_id)
