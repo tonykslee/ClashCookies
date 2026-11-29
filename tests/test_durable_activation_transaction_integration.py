@@ -233,9 +233,9 @@ def _write_test_verifier_wrapper(path: Path, fixtures: list[dict[str, object]]) 
         identity = fixture["identity"]
         assert isinstance(identity, provenance.TrustedReleaseIdentity)
         verifier_output = Path(fixture["verifier_output"])
-        lines.append(f"  *{identity.archive_name}) cat {shlex.quote(str(verifier_output))} ;;")
+        lines.append(f"  *{identity.archive_name}) printf '[%s]\\n' \"$(cat {shlex.quote(str(verifier_output))})\" ;;")
     lines.extend([
-        '  *) cat "$CC_SYNTHETIC_VERIFIER_OUTPUT" ;;',
+        '  *) printf \'[%s]\\n\' "$(cat "$CC_SYNTHETIC_VERIFIER_OUTPUT")" ;;',
         "esac",
         "",
     ])
@@ -275,7 +275,7 @@ class PhaseSelectiveRetentionFsyncTests(unittest.TestCase):
                 environment["CC_SYNTHETIC_VERIFIER_OUTPUT"] = str(base_output)
                 for identity, expected in ((base, "base-attestation"), (candidate, "candidate-attestation")):
                     result = subprocess.run(["sh", str(wrapper), "attestation", "verify", f"/tmp/{identity.archive_name}"], capture_output=True, text=True, check=True, env=environment)
-                    self.assertEqual(result.stdout, expected)
+                    self.assertEqual(result.stdout, f"[{expected}]\n")
 
 
     def test_phase_selective_retention_fsync_fault_only_interrupts_target_phase(self) -> None:
