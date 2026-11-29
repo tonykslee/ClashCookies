@@ -77,6 +77,14 @@ describe("version-controlled production deployment readiness", () => {
     expect(deployScript).not.toContain('-v "$TEMP_WORKTREE:/app"');
   });
 
+  it("requires an explicit immutable-runtime mode instead of main-push enablement", () => {
+    const deployScript = readFileSync(join(process.cwd(), "ops", "deploy", "deploy-prod.sh"), "utf8");
+    const workflow = readFileSync(join(process.cwd(), ".github", "workflows", "deploy-prod.yml"), "utf8");
+    expect(deployScript).toContain('if [ -n "${CC_IMMUTABLE_RUNTIME_MODE:-}" ]; then');
+    expect(deployScript).toContain("production_wrapper_immutable_runtime.py");
+    expect(workflow).not.toContain("CC_IMMUTABLE_RUNTIME_MODE");
+  });
+
   it("keeps the SSH ceiling above the version-controlled recovery budget", () => {
     const workflow = readFileSync(join(process.cwd(), ".github", "workflows", "deploy-prod.yml"), "utf8");
     const deployScript = readFileSync(join(process.cwd(), "ops", "deploy", "deploy-prod.sh"), "utf8");

@@ -398,6 +398,17 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         _write_test_authorization_allowlist(allowlist_path, allowlist)
         delivery_record = provenance.prepare_owner_authorization_record(identity, authorization_id="integration-delivery", issued_at=_stamp(now - timedelta(minutes=4)), expires_at=_stamp(now + timedelta(hours=23, minutes=56)), signing_key_id="integration-key", verification_context_sha256=context_digest, delivery_destination=str(publication), verification_completed_at=context["verificationCompletedAt"])
         delivery_envelope, trust = _sign_record(custody, delivery_record, "integration-key", repository_root=checkout)
+        policy_path = custody / "receiver-authorization-policy.json"
+        policy_path.write_bytes(provenance._canonical_json({
+            "contract": "clashcookies.receiver-authorization-policy", "version": 1,
+            "repository": identity.repository, "destination": str(publication),
+            "artifact_class": identity.artifact_class,
+            "authorization_context": provenance.OWNER_APPROVED_CANDIDATE_AUTHORIZATION_CONTEXT,
+            "public_key_path": str(trust.public_key_path), "key_id": trust.expected_key_id,
+            "key_fingerprint": trust.expected_public_key_sha256,
+            "allowlist_path": str(allowlist_path), "journal_path": str(delivery_journal_root),
+        }) + b"\n")
+        policy_path.chmod(0o600)
         delivery_journal = provenance.AuthorizationReplayJournal(delivery_journal_root, repository_root=checkout)
         bundle = custody / "attestation-bundle.json"
         bundle.write_text("{\"integration\":true}\n", encoding="utf-8")
@@ -456,7 +467,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         activation_journal = provenance.AuthorizationReplayJournal(activation_journal_root, repository_root=checkout)
         deployment_lock = root / "fb027-deploy.lock.flock"
         os.environ["DEPLOY_LOCK_FILE"] = str(deployment_lock)
-        fixture = {"root": root, "checkout": checkout, "publication": publication, "prepared": prepared, "custody": custody, "trusted_root": trusted_root, "allowlist_path": allowlist_path, "allowlist": allowlist, "trust": trust, "delivery_envelope": delivery_envelope, "delivery_journal": delivery_journal, "activation_journal": activation_journal, "identity": identity, "identity_digest": identity_digest, "metadata_digest": metadata_digest, "run_metadata": candidate["context"], "deployment_lock": deployment_lock, "gh_wrapper": gh_wrapper, "verifier_output": verifier_output_path, "legacy_runtime": legacy_runtime, "legacy_integrity": legacy_integrity, "legacy_identity": legacy_identity, "lifecycle_container_name": lifecycle_container_name, "lifecycle_network": lifecycle_network, "runtime_env": runtime_env, "application_readiness_simulated": True}
+        fixture = {"root": root, "checkout": checkout, "publication": publication, "prepared": prepared, "custody": custody, "trusted_root": trusted_root, "policy_path": policy_path, "allowlist_path": allowlist_path, "allowlist": allowlist, "trust": trust, "delivery_envelope": delivery_envelope, "delivery_journal": delivery_journal, "activation_journal": activation_journal, "identity": identity, "identity_digest": identity_digest, "metadata_digest": metadata_digest, "run_metadata": candidate["context"], "deployment_lock": deployment_lock, "gh_wrapper": gh_wrapper, "verifier_output": verifier_output_path, "legacy_runtime": legacy_runtime, "legacy_integrity": legacy_integrity, "legacy_identity": legacy_identity, "lifecycle_container_name": lifecycle_container_name, "lifecycle_network": lifecycle_network, "runtime_env": runtime_env, "application_readiness_simulated": True}
         fixture["_shared_allowlist_fixtures"] = [fixture]
         _write_test_verifier_wrapper(gh_wrapper, [fixture])
         return fixture
@@ -476,6 +487,39 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         os.environ["CC_SYNTHETIC_VERIFIER_OUTPUT"] = str(fixture["verifier_output"])
         os.environ["DEPLOY_LOCK_FILE"] = str(fixture["deployment_lock"])
         return activation.ActivationTransaction(retention.RetentionStore(fixture["publication"], repository_root=fixture["checkout"], require_durable=True), prepared_root=fixture["prepared"], deployment_lock_file=fixture["deployment_lock"], journal=fixture["activation_journal"], delivery_journal=fixture["delivery_journal"], delivery_envelope=fixture["delivery_envelope"], trust=fixture["trust"], revision_allowlist=fixture["allowlist"], authorization_allowlist_path=fixture["allowlist_path"], trusted_root=fixture["trusted_root"], trusted_root_version=hashlib.sha256(fixture["trusted_root"].read_bytes()).hexdigest()[:16], run_metadata=fixture["run_metadata"])
+
+    def _run_production_wrapper(self, fixture: dict[str, object], *, mode: str, operation_id: str, retry_key: str, port: int, envelope: dict[str, object] | None = None) -> subprocess.CompletedProcess[str]:
+        app_dir = Path(fixture["root"]) / "wrapper-app"
+        app_dir.mkdir(exist_ok=True)
+        authorization_path = Path(fixture["custody"]) / f"{operation_id}-{mode}-authorization.json"
+        environment = dict(os.environ)
+        environment.update({
+            "APP_DIR": str(app_dir),
+            "DEPLOY_LOCK_FILE": str(fixture["deployment_lock"]),
+            "DEPLOY_RUNTIME_ENV_FILE": str(fixture["runtime_env"]),
+            "CC_RECEIVER_AUTHORIZATION_POLICY": str(fixture["policy_path"]),
+            "CC_IMMUTABLE_RUNTIME_MODE": mode,
+            "CC_IMMUTABLE_RUNTIME_IDENTITY_SHA256": str(fixture["identity_digest"]),
+            "CC_IMMUTABLE_RUNTIME_PREPARATION_METADATA_SHA256": str(fixture["metadata_digest"]),
+            "CC_IMMUTABLE_RUNTIME_OPERATION_ID": operation_id,
+            "CC_IMMUTABLE_RUNTIME_RETRY_KEY": retry_key,
+            "CC_IMMUTABLE_RUNTIME_ACTIVATION_JOURNAL": str(fixture["activation_journal"].root),
+            "CC_IMMUTABLE_RUNTIME_PUBLICATION_ROOT": str(fixture["publication"]),
+            "CC_IMMUTABLE_RUNTIME_PREPARED_ROOT": str(fixture["prepared"]),
+            "CC_IMMUTABLE_RUNTIME_REPOSITORY_ROOT": str(fixture["checkout"]),
+            "CC_IMMUTABLE_RUNTIME_TRUSTED_ROOT": str(fixture["trusted_root"]),
+            "CC_IMMUTABLE_RUNTIME_TRUSTED_ROOT_VERSION": hashlib.sha256(Path(fixture["trusted_root"]).read_bytes()).hexdigest()[:16],
+            "CC_IMMUTABLE_RUNTIME_CONTAINER_NAME": str(fixture["lifecycle_container_name"]),
+            "CC_IMMUTABLE_RUNTIME_NETWORK": str(fixture["lifecycle_network"]),
+            "CC_IMMUTABLE_RUNTIME_HOST_PORT": str(port),
+        })
+        if envelope is not None:
+            authorization_path.write_bytes(provenance._canonical_json(envelope) + b"\n")
+            authorization_path.chmod(0o600)
+            environment["CC_IMMUTABLE_RUNTIME_AUTHORIZATION_FILE"] = str(authorization_path)
+        else:
+            environment.pop("CC_IMMUTABLE_RUNTIME_AUTHORIZATION_FILE", None)
+        return subprocess.run(["bash", str(ROOT / "ops" / "deploy" / "deploy-prod.sh")], cwd=ROOT, env=environment, capture_output=True, text=True, timeout=360, check=False)
 
     def _import_candidate_into_store(self, base: dict[str, object], candidate: dict[str, object]) -> dict[str, object]:
         identity = candidate["identity"]
@@ -608,16 +652,15 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             retry_key = "integration-public-lifecycle-forward"
             fixture.update({"forward_retry_key": retry_key, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
             forward, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], retention.LEGACY_BASELINE_ID, None, "activation-forward", execution_mode="operational")
-            fixture["activation_journal"].reserve(forward, fixture["identity"], fixture["allowlist"], fixture["trust"], operation="activation-forward")
-            tx.begin(operation_id=operation_id, retry_key=retry_key, identity_sha256=fixture["identity_digest"], preparation_metadata_sha256=fixture["metadata_digest"], envelope=forward, rollback_target=retention.LEGACY_BASELINE_ID, execution_mode="operational")
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
                 port = int(probe.getsockname()[1])
-            coordinator = lifecycle.ImmutableRuntimeLifecycle(tx, lifecycle.LifecycleConfig(container_name=str(fixture["lifecycle_container_name"]), network=str(fixture["lifecycle_network"]), host_port=port, env_file=Path(fixture["runtime_env"]), health_path="/healthz", health_provenance="application"))
             try:
-                activated = coordinator.activate(operation_id, activation_envelope=forward)
-                self.assertEqual(activated["phase"], "successful-activation")
+                wrapper_activation = self._run_production_wrapper(fixture, mode="activate", operation_id=operation_id, retry_key=retry_key, port=port, envelope=forward)
+                self.assertEqual(wrapper_activation.returncode, 0, wrapper_activation.stderr)
                 committed = tx.store.load()
+                activated = committed["activation_operations"][operation_id]
+                self.assertEqual(activated["phase"], "successful-activation")
                 self.assertEqual(committed["active_release"], fixture["identity_digest"])
                 self.assertEqual(committed["activation_operations"][operation_id]["forward_consumption"]["state"], "consumed")
                 first_observation = committed["activation_operations"][operation_id]["observations"]["candidate-health-verified"]["evidence"]
@@ -626,12 +669,16 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 self.assertEqual(first_observation["health"]["provenance"], "application")
                 self.assertEqual(fixture["activation_journal"].inspect(forward, fixture["identity"], fixture["allowlist"], fixture["trust"], operation="activation-forward", allow_consumed=True)["state"], "consumed")
                 first_generation = committed["pointer_generation"]
-                restarted = coordinator.restart_committed(operation_id)
+                wrapper_restart = self._run_production_wrapper(fixture, mode="restart", operation_id=operation_id, retry_key=retry_key, port=port)
+                self.assertEqual(wrapper_restart.returncode, 0, wrapper_restart.stderr)
+                restarted = tx.store.load()["activation_operations"][operation_id]
                 self.assertEqual(restarted["phase"], "successful-activation")
                 self.assertEqual(tx.store.load()["activation_operations"][operation_id]["restart"]["phase"], "complete")
                 self.assertEqual(tx.store.load()["pointer_generation"], first_generation)
                 self.assertGreater(len(tx.store.load()["activation_operations"][operation_id]["observation_history"]["candidate-health-verified"]), 0)
-                restarted_again = coordinator.restart_committed(operation_id)
+                wrapper_restart_again = self._run_production_wrapper(fixture, mode="restart", operation_id=operation_id, retry_key=retry_key, port=port)
+                self.assertEqual(wrapper_restart_again.returncode, 0, wrapper_restart_again.stderr)
+                restarted_again = tx.store.load()["activation_operations"][operation_id]
                 self.assertEqual(restarted_again["restart"]["phase"], "complete")
                 self.assertEqual(tx.store.load()["pointer_generation"], first_generation)
 

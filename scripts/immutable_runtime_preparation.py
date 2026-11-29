@@ -1032,6 +1032,36 @@ def _operation_lock(deployment_lock_file: Path | None, *, timeout_seconds: float
     else:
         _require(Path(configured).is_absolute() and Path(configured).resolve() == deployment_lock_file.resolve(), "preparation lock is not the wrapper's DEPLOY_LOCK_FILE")
     _require(deployment_lock_file.parent.is_dir() and not deployment_lock_file.parent.is_symlink(), "FB-027 deployment lock parent is unavailable or unsafe")
+
+    # The production wrapper owns the canonical flock before it dispatches to
+    # the immutable adapter.  Adopt that inherited descriptor instead of
+    # opening the same lock a second time: a separate open-file description
+    # would contend with the wrapper's non-reentrant flock.  The wrapper is
+    # responsible for keeping the descriptor alive until this process exits;
+    # this boundary only proves that the inherited descriptor is the exact
+    # canonical lock object.
+    handoff_fd = os.environ.get("DEPLOY_LOCK_FD")
+    if handoff_fd is not None:
+        _require(handoff_fd.isdigit(), "FB-027 lock handoff descriptor is malformed")
+        descriptor = int(handoff_fd)
+        try:
+            opened = os.fstat(descriptor)
+            path_stat = os.lstat(deployment_lock_file)
+        except OSError as error:
+            _fail(f"FB-027 lock handoff descriptor is unavailable: {error}")
+        _require(stat.S_ISREG(opened.st_mode) and opened.st_nlink == 1 and (opened.st_dev, opened.st_ino) == (path_stat.st_dev, path_stat.st_ino), "FB-027 lock handoff descriptor identity changed")
+        if os.name == "posix":
+            _require(opened.st_uid == os.geteuid() and stat.S_IMODE(opened.st_mode) & 0o077 == 0, "FB-027 lock handoff descriptor is not private or owner-controlled")
+            import fcntl
+            try:
+                # Re-locking the inherited open-file description is an
+                # ownership assertion, not a recursive acquisition.
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                _fail(f"FB-027 lock handoff is not owned by the wrapper: {error}")
+        yield
+        return
+
     existed = deployment_lock_file.exists()
     if existed:
         _require(deployment_lock_file.is_file() and not deployment_lock_file.is_symlink(), "FB-027 deployment lock is not a regular file")

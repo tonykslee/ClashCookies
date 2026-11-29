@@ -216,6 +216,43 @@ class ImmutableRuntimeLifecycleTests(unittest.TestCase):
                 lifecycle.activate("operation-1")
             self.assertEqual(docker.calls, [])
 
+    def test_unrelated_restart_enabled_container_is_not_an_application_runtime(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tx = SimpleNamespace(prepared_root=root / "prepared", store=SimpleNamespace(root=root / "retention", repository_root=root / "checkout"), trusted_root=root / "trusted")
+            lifecycle = lifecycle_module.ImmutableRuntimeLifecycle(tx, lifecycle_module.LifecycleConfig(container_name="cc-app", network="cc-prod", host_port=18080))
+
+            database = {"Id": "database-id", "Name": "/postgres", "Image": "postgres:16", "Config": {"Labels": {}, "Cmd": ["postgres"]}, "HostConfig": {"RestartPolicy": {"Name": "unless-stopped"}}, "NetworkSettings": {"Ports": {}, "Networks": {"cc-prod": {}}}}
+
+            class Docker:
+                def container_ids(self, **_kwargs):
+                    return ["database-id"]
+
+                def inspect_container(self, _container_id, **_kwargs):
+                    return database
+
+            lifecycle.docker = Docker()
+            lifecycle._assert_singleton()
+
+    def test_restart_enabled_application_identity_still_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tx = SimpleNamespace(prepared_root=root / "prepared", store=SimpleNamespace(root=root / "retention", repository_root=root / "checkout"), trusted_root=root / "trusted")
+            lifecycle = lifecycle_module.ImmutableRuntimeLifecycle(tx, lifecycle_module.LifecycleConfig(container_name="cc-app", network="cc-prod", host_port=18080))
+
+            application = {"Id": "application-id", "Name": "/old-app", "Image": "node:20-bookworm", "Config": {"Labels": {}, "Cmd": ["node", "/app/dist/ClashCookies.js"]}, "HostConfig": {"RestartPolicy": {"Name": "unless-stopped"}}, "NetworkSettings": {"Ports": {}, "Networks": {"cc-prod": {}}}}
+
+            class Docker:
+                def container_ids(self, **_kwargs):
+                    return ["application-id"]
+
+                def inspect_container(self, _container_id, **_kwargs):
+                    return application
+
+            lifecycle.docker = Docker()
+            with self.assertRaisesRegex(lifecycle_module.LifecycleError, "singleton"):
+                lifecycle._assert_singleton()
+
     @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RUNTIME_LIFECYCLE") == "1", "mandatory Linux immutable lifecycle integration")
     def test_real_pinned_image_prebuilt_start_and_fresh_identity_health(self) -> None:
         image = os.environ.get("RUNTIME_ARTIFACT_IMAGE", lifecycle_module.provenance.RELEASE_IMAGE)
