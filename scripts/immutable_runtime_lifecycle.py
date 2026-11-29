@@ -479,8 +479,9 @@ class ImmutableRuntimeLifecycle:
         config = inspected.get("Config") or {}
         labels = config.get("Labels") or {}
         state = inspected.get("State") or {}
+        restart_policy = ((inspected.get("HostConfig") or {}).get("RestartPolicy") or {}).get("Name", "")
         name = str(inspected.get("Name", "")).lstrip("/")
-        return bool(
+        if not bool(
             isinstance(expected_id, str) and expected_id != ""
             and isinstance(expected_name, str) and expected_name != ""
             and isinstance(expected_image, str) and expected_image != ""
@@ -494,8 +495,20 @@ class ImmutableRuntimeLifecycle:
             and state.get("Running") is not True
             and state.get("Restarting") is not True
             and state.get("Status") in {"created", "exited"}
-            and self._application_command(inspected) in {"true", "/bin/true"}
-        )
+            and restart_policy in {"", "no"}
+            and (config.get("Cmd") or []) == ["true"]
+        ):
+            return False
+
+        # The custody container inherits the pinned image entrypoint.  Verify
+        # that inherited contract against the exact protected image instead of
+        # assuming that the command string alone proves inert custody.
+        try:
+            image = self.docker.inspect_image(expected_image, platform=None, timeout=self.config.docker_timeout_seconds)
+        except LifecycleError:
+            return False
+        image_config = image.get("Config") or {}
+        return image.get("Id") == expected_image_id and image_config.get("Entrypoint") == config.get("Entrypoint")
 
     def _is_application_runtime(self, inspected: dict[str, Any], *, has_target_port: bool | None = None) -> bool:
         """Identify app occupants without treating shared-host services as runtimes."""

@@ -135,6 +135,30 @@ class ProductionWrapperAdapterContractTests(unittest.TestCase):
             self.assertIs(kwargs["run_metadata"], run_metadata)
             stack.close()
 
+    def test_forward_activation_keeps_delivery_and_activation_envelopes_separate(self) -> None:
+        retained_delivery = {"record": {"authorization_id": "delivery"}, "signature": "delivery-signature"}
+        owner_activation = {"record": {"authorization_id": "activation"}, "signature": "activation-signature"}
+        transaction = MagicMock()
+        transaction.delivery_envelope = retained_delivery
+        @contextmanager
+        def empty_lock():
+            yield
+        transaction.lifecycle_lock.return_value = empty_lock()
+        store = SimpleNamespace(load=lambda: {"active_release": None, "activation_operations": {}})
+        transaction.store = store
+        coordinator = MagicMock()
+        coordinator.activate.return_value = {"operation_id": "op", "phase": "successful-activation"}
+        identity = {"identity_sha256": "a" * 64}
+        with patch.object(wrapper, "_transaction", return_value=(transaction, SimpleNamespace(), MagicMock(), identity, owner_activation, store)), \
+                patch.object(wrapper, "_assert_code_only"), \
+                patch.object(wrapper, "_ensure_replay_reservation") as ensure_reservation, \
+                patch.object(wrapper.lifecycle, "ImmutableRuntimeLifecycle", return_value=coordinator), \
+                patch.dict(os.environ, {wrapper.IDENTITY_ENV: "a" * 64, wrapper.METADATA_ENV: "b" * 64, wrapper.OPERATION_ENV: "op", wrapper.RETRY_ENV: "retry"}, clear=False):
+            wrapper.run("activate")
+        ensure_reservation.assert_called_once_with(transaction, retained_delivery, identity, operation="activation-forward")
+        self.assertIs(transaction.begin.call_args.kwargs["envelope"], retained_delivery)
+        coordinator.activate.assert_called_once_with("op", activation_envelope=owner_activation)
+
     def test_code_only_gate_reads_authenticated_runtime_manifest_inputs(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -145,6 +169,9 @@ class ProductionWrapperAdapterContractTests(unittest.TestCase):
             schema.write_text("datasource db { provider = \"postgresql\" }\n", encoding="utf-8")
             migration_file = migration / "migration.sql"
             migration_file.write_text("CREATE TABLE example(id integer);\n", encoding="utf-8")
+            dependency_migration = legacy / "node_modules" / "dependency" / "migration.sql"
+            dependency_migration.parent.mkdir(parents=True)
+            dependency_migration.write_text("not an application migration\n", encoding="utf-8")
             candidate = root / "candidate"
             runtime = candidate / "runtime"
             runtime.mkdir(parents=True)
@@ -181,6 +208,9 @@ class ProductionWrapperAdapterContractTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 stack = MagicMock()
                 transaction = MagicMock()
+                retained_delivery = {"record": {"authorization_id": "delivery"}, "signature": "delivery-signature"}
+                owner_activation = {"record": {"authorization_id": "activation"}, "signature": "activation-signature"}
+                transaction.delivery_envelope = retained_delivery
                 @contextmanager
                 def empty_lock():
                     yield
@@ -189,17 +219,20 @@ class ProductionWrapperAdapterContractTests(unittest.TestCase):
                 transaction.store = store
                 coordinator = MagicMock()
                 coordinator.rollback.return_value = {"operation_id": "op", "phase": "successful-rollback"}
-                with patch.object(wrapper, "_transaction", return_value=(transaction, SimpleNamespace(), stack, {"identity_sha256": "a" * 64}, {"record": {}}, store)), \
+                with patch.object(wrapper, "_transaction", return_value=(transaction, SimpleNamespace(), stack, {"identity_sha256": "a" * 64}, owner_activation, store)), \
                         patch.object(wrapper, "_assert_code_only", side_effect=AssertionError("rollback must not require candidate material")), \
                         patch.object(wrapper, "_ensure_replay_reservation") as ensure_reservation, \
                         patch.object(wrapper.lifecycle, "ImmutableRuntimeLifecycle", return_value=coordinator), \
                         patch.dict(os.environ, {wrapper.IDENTITY_ENV: "a" * 64, wrapper.METADATA_ENV: "b" * 64, wrapper.OPERATION_ENV: "op"}, clear=False):
                     wrapper.run(mode)
                     coordinator.rollback.assert_called_once()
+                    self.assertIs(coordinator.rollback.call_args.args[1], owner_activation)
                     if mode == "rollback":
                         ensure_reservation.assert_called_once()
+                        self.assertIs(ensure_reservation.call_args.args[1], owner_activation)
                     else:
                         ensure_reservation.assert_not_called()
+                        self.assertIs(transaction.reconcile_rollback.call_args.args[1], owner_activation)
 
     def test_bad_forward_authorization_is_rejected_before_transaction_begin(self) -> None:
         @contextmanager

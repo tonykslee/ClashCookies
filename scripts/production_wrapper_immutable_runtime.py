@@ -205,9 +205,11 @@ def _assert_code_only(transaction: activation.ActivationTransaction, identity_sh
     _require(legacy_root.is_dir() and not legacy_root.is_symlink(), "preserved legacy runtime is unavailable for migration comparison")
     schema = legacy_root / "prisma" / "schema.prisma"
     _require(schema.is_file() and hashlib.sha256(schema.read_bytes()).hexdigest() == inputs.get("prismaSchemaSha256"), "candidate Prisma schema differs from the preserved incumbent; migration policy is required")
+    migration_root = legacy_root / "prisma" / "migrations"
+    _require(migration_root.is_dir() and not migration_root.is_symlink(), "preserved Prisma migration directory is unavailable")
     expected_migrations: list[dict[str, str]] = []
-    for migration in sorted(legacy_root.rglob("migration.sql")):
-        _require(migration.is_file() and not migration.is_symlink() and migration.is_relative_to(legacy_root / "prisma" / "migrations"), "preserved legacy migration inventory is unsafe")
+    for migration in sorted(migration_root.rglob("migration.sql")):
+        _require(migration.is_file() and not migration.is_symlink() and migration.is_relative_to(migration_root), "preserved legacy migration inventory is unsafe")
         relative = migration.relative_to(legacy_root).as_posix()
         expected_migrations.append({"path": relative, "sha256": hashlib.sha256(migration.read_bytes()).hexdigest()})
     _require(inputs.get("prismaMigrations") == expected_migrations, "candidate Prisma migrations differ from the preserved incumbent; migration policy is required")

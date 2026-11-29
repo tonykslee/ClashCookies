@@ -198,6 +198,7 @@ jobs:
           set -euo pipefail
           docker pull --platform linux/amd64 "$RUNTIME_ARTIFACT_IMAGE"
           python -m unittest tests.test_immutable_runtime_lifecycle.ImmutableRuntimeLifecycleTests.test_real_pinned_image_prebuilt_start_and_fresh_identity_health -v
+          python -m unittest tests.test_immutable_runtime_lifecycle.ImmutableRuntimeLifecycleTests.test_real_pinned_legacy_custody_anchor_uses_inherited_entrypoint -v
 
       - name: Acquire independently trusted offline verification root
         env:
