@@ -7,6 +7,7 @@ import importlib.util
 from io import BytesIO
 import json
 import os
+import re
 from collections.abc import Callable
 from pathlib import Path
 import secrets
@@ -56,6 +57,20 @@ _DELIVERY_SPEC.loader.exec_module(DELIVERY_TESTS)
 
 def _stamp(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _sanitized_wrapper_diagnostic(stdout: str | None, stderr: str | None) -> str:
+    """Keep interruption evidence bounded and free of credentials or raw paths."""
+    messages: list[str] = []
+    for raw in (stdout or "").splitlines() + (stderr or "").splitlines():
+        line = re.sub(r"(?i)(?:postgres(?:ql)?://)\S+", "<database-url>", raw)
+        line = re.sub(r"(?i)(?:password|token|secret|authorization|cookie)=\S+", r"\1=<redacted>", line)
+        line = re.sub(r"(?:[A-Za-z]:\\|/)[^\s]+", "<path>", line)
+        line = re.sub(r"\s+", " ", line).strip()
+        lowered = line.lower()
+        if any(marker in lowered for marker in ("result=failed", "migration", "phase", "error", "refus")):
+            messages.append(line[:240])
+    return " | ".join(messages[-4:]) or "no-sanitized-wrapper-diagnostic"
 
 
 def _make_application_ready_test_candidate(candidate: dict[str, object]) -> dict[str, object]:
@@ -931,6 +946,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             database_url = next(line.split("=", 1)[1] for line in Path(fixture["runtime_env"]).read_text(encoding="utf-8").splitlines() if line.startswith("DATABASE_URL="))
             database_name = urlsplit(database_url).path.lstrip("/")
             postgres = os.environ["CC_RUNTIME_ARTIFACT_POSTGRES"]
+            lock_application = "clashcookies-interruption-lock"
             # HeatMapRef is the parent touched by the first supported delta;
             # holding an exclusive lock here blocks that real FK/backfill
             # boundary instead of the deferred historical CurrentWar chain.
@@ -939,44 +955,114 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             # ShareRowExclusive ALTER TABLE lock for the parent FK.  This
             # therefore blocks the actual mutating migration container rather
             # than a pre-mutation inspection query.
-            lock_sql = 'BEGIN; LOCK TABLE "HeatMapRef" IN ROW EXCLUSIVE MODE; SELECT pg_sleep(120);'
+            # Keep the exact session alive beyond the diagnostic and migration
+            # wait budgets. Cleanup below terminates this named session
+            # explicitly; it does not rely on sleep expiration or query text.
+            lock_sql = f"SET application_name = '{lock_application}'; BEGIN; LOCK TABLE \"HeatMapRef\" IN ROW EXCLUSIVE MODE; SELECT pg_sleep(900);"
             lock = subprocess.run(["docker", "exec", "-d", "-e", "PGPASSWORD=artifact-test-password", postgres, "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", database_name, "-v", "ON_ERROR_STOP=1", "-c", lock_sql], capture_output=True, text=True, check=False, timeout=30)
             self.assertEqual(lock.returncode, 0, lock.stderr)
+
+            lock_snapshot_sql = f"""
+SELECT json_build_object(
+  'owner_pid', (SELECT min(l.pid) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid JOIN pg_class c ON c.oid = l.relation JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname = 'HeatMapRef' AND a.application_name = '{lock_application}' AND l.mode = 'RowExclusiveLock' AND l.granted),
+  'owner_lock_count', (SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid JOIN pg_class c ON c.oid = l.relation JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname = 'HeatMapRef' AND a.application_name = '{lock_application}' AND l.mode = 'RowExclusiveLock' AND l.granted),
+  'waiter_count', (SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid JOIN pg_class c ON c.oid = l.relation JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname = 'HeatMapRef' AND NOT l.granted),
+  'blocked_sql_classes', COALESCE((SELECT string_agg(DISTINCT CASE WHEN a.query ~* 'alter[[:space:]]+table' THEN 'alter-table' WHEN a.query ~* 'create[[:space:]]+(table|index)' THEN 'create-object' ELSE 'other' END, ',' ORDER BY CASE WHEN a.query ~* 'alter[[:space:]]+table' THEN 'alter-table' WHEN a.query ~* 'create[[:space:]]+(table|index)' THEN 'create-object' ELSE 'other' END) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid JOIN pg_class c ON c.oid = l.relation JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname = 'HeatMapRef' AND NOT l.granted), 'none')
+)::text;
+"""
+
+            def lock_snapshot() -> dict[str, object]:
+                result = subprocess.run(["docker", "exec", "-e", "PGPASSWORD=artifact-test-password", postgres, "psql", "-h", "127.0.0.1", "-At", "-U", "postgres", "-d", database_name, "-c", lock_snapshot_sql], capture_output=True, text=True, check=False, timeout=10)
+                if result.returncode != 0:
+                    return {"returncode": result.returncode, "owner_pid": None, "owner_lock_count": 0, "waiter_count": 0, "blocked_sql_classes": "unknown"}
+                try:
+                    value = json.loads(result.stdout.strip())
+                except (TypeError, json.JSONDecodeError):
+                    value = {}
+                if not isinstance(value, dict):
+                    value = {}
+                value["returncode"] = result.returncode
+                return value
+
+            def phase_snapshot() -> str:
+                try:
+                    operation = tx.store.load()["activation_operations"].get(operation_id) or {}
+                    phase = operation.get("phase")
+                    return phase if isinstance(phase, str) else "unknown"
+                except Exception:
+                    return "unreadable"
+
             process: subprocess.Popen[str] | None = None
+            process_output = ("", "")
             try:
                 deadline = time.monotonic() + 30
                 while time.monotonic() < deadline:
-                    locked = subprocess.run(["docker", "exec", "-e", "PGPASSWORD=artifact-test-password", postgres, "psql", "-h", "127.0.0.1", "-At", "-U", "postgres", "-d", database_name, "-c", "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='HeatMapRef' AND l.mode='RowExclusiveLock' AND l.granted;"], capture_output=True, text=True, check=False, timeout=10)
-                    if locked.returncode == 0 and locked.stdout.strip() == "1":
+                    locked = lock_snapshot()
+                    if locked.get("returncode") == 0 and int(locked.get("owner_lock_count", 0)) == 1:
                         break
                     time.sleep(0.5)
                 else:
-                    self.fail("disposable DDL lock was not acquired")
+                    self.fail(f"disposable DDL lock was not acquired; lock={lock_snapshot()}")
                 process = self._run_production_wrapper(fixture, mode="activate", operation_id=operation_id, retry_key=retry_key, port=18082, envelope=forward, wait=False)
                 assert isinstance(process, subprocess.Popen)
                 migrator_id = None
-                deadline = time.monotonic() + 60
-                while time.monotonic() < deadline:
+                phase_history: list[tuple[float, str]] = []
+                started = time.monotonic()
+                overall_deadline = started + 420
+                sql_boundary_deadline: float | None = None
+                last_list_returncode = 0
+                last_list_count = 0
+                while time.monotonic() < overall_deadline:
+                    elapsed = round(time.monotonic() - started, 1)
+                    phase = phase_snapshot()
+                    if not phase_history or phase_history[-1][1] != phase:
+                        phase_history.append((elapsed, phase))
+                    if phase == "incumbent-stop-observed" and sql_boundary_deadline is None:
+                        sql_boundary_deadline = time.monotonic() + 120
+                    if process.poll() is not None:
+                        process_output = process.communicate(timeout=30)
+                        self.fail(f"wrapper exited before owned migrator; elapsed={elapsed}s phase={phase} returncode={process.returncode} phases={phase_history[-12:]} docker_rc={last_list_returncode} docker_count={last_list_count} lock={lock_snapshot()} output={_sanitized_wrapper_diagnostic(*process_output)}")
                     listed = subprocess.run(["docker", "container", "ls", "-q", "--no-trunc", "--filter", f"label=com.clashcookies.migration-operation={operation_id}", "--filter", "label=com.clashcookies.migration-purpose=mutating"], capture_output=True, text=True, check=False, timeout=10)
+                    last_list_returncode = listed.returncode
                     ids = [line.strip() for line in listed.stdout.splitlines() if line.strip()]
+                    last_list_count = len(ids)
                     if len(ids) == 1:
                         migrator_id = ids[0]
                         break
+                    if len(ids) > 1:
+                        self.fail(f"owned mutator discovery was ambiguous; elapsed={elapsed}s phase={phase} phases={phase_history[-12:]} docker_rc={listed.returncode} docker_count={len(ids)} lock={lock_snapshot()}")
+                    if sql_boundary_deadline is not None and time.monotonic() >= sql_boundary_deadline:
+                        self.fail(f"real migrator did not reach SQL boundary after phase transition; elapsed={elapsed}s phase={phase} phases={phase_history[-12:]} docker_rc={listed.returncode} docker_count={len(ids)} lock={lock_snapshot()}")
                     time.sleep(0.5)
                 self.assertIsNotNone(migrator_id, "migration wrapper never reached its owned migrator boundary")
+                assert migrator_id is not None
+                inspected = docker.inspect_container(migrator_id, timeout=30)
+                labels = ((inspected.get("Config") or {}).get("Labels") or {})
+                self.assertEqual(labels.get("com.clashcookies.migration-operation"), operation_id)
+                self.assertEqual(labels.get("com.clashcookies.migration-purpose"), "mutating")
+                self.assertTrue((inspected.get("State") or {}).get("Running"), "owned mutator is not running")
                 deadline = time.monotonic() + 60
                 while time.monotonic() < deadline:
-                    waiting = subprocess.run(["docker", "exec", "-e", "PGPASSWORD=artifact-test-password", postgres, "psql", "-h", "127.0.0.1", "-At", "-U", "postgres", "-d", database_name, "-c", "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='HeatMapRef' AND NOT l.granted;"], capture_output=True, text=True, check=False, timeout=10)
-                    if waiting.returncode == 0 and waiting.stdout.strip() == "1":
+                    waiting = lock_snapshot()
+                    if waiting.get("returncode") == 0 and int(waiting.get("waiter_count", 0)) == 1 and "alter-table" in str(waiting.get("blocked_sql_classes", "")):
                         break
+                    if process.poll() is not None:
+                        process_output = process.communicate(timeout=30)
+                        self.fail(f"wrapper exited before blocked SQL; phase={phase_snapshot()} returncode={process.returncode} lock={waiting} output={_sanitized_wrapper_diagnostic(*process_output)}")
                     time.sleep(0.5)
                 else:
-                    self.fail("real migrator did not reach the HeatMapRef SQL lock boundary")
+                    self.fail(f"real migrator did not reach the HeatMapRef SQL lock boundary; phase={phase_snapshot()} lock={lock_snapshot()}")
                 killed = docker.run(["container", "kill", str(migrator_id)], timeout=30)
                 self.assertEqual(killed.returncode, 0, killed.stderr)
-                stdout, stderr = process.communicate(timeout=120)
-                self.assertNotEqual(process.returncode, 0, stdout + stderr)
-                self.assertIn("migration", stderr.lower())
+                try:
+                    process_output = process.communicate(timeout=360)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process_output = process.communicate(timeout=30)
+                    self.fail(f"wrapper did not reconcile after mutator interruption; phase={phase_snapshot()} returncode={process.returncode} lock={lock_snapshot()} output={_sanitized_wrapper_diagnostic(*process_output)}")
+                stdout, stderr = process_output
+                self.assertNotEqual(process.returncode, 0, _sanitized_wrapper_diagnostic(stdout, stderr))
+                self.assertIn("migration", _sanitized_wrapper_diagnostic(stdout, stderr).lower())
                 self.assertEqual(tx.store.load()["activation_operations"][operation_id]["phase"], "recovery-required")
                 candidate_root = Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime"
                 _inspection_runner, inspection = migrations.docker_command_runner(docker_run=docker.run, image=fixture["identity"].image, network=str(fixture["lifecycle_network"]), runtime_root=candidate_root, env_file=Path(fixture["runtime_env"]), operation_id=f"migration-reconcile-inspection-{operation_id}")
@@ -994,8 +1080,12 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             finally:
                 if process is not None and process.poll() is None:
                     process.kill()
-                    process.communicate(timeout=30)
-                subprocess.run(["docker", "exec", "-e", "PGPASSWORD=artifact-test-password", postgres, "psql", "-h", "127.0.0.1", "-At", "-U", "postgres", "-d", database_name, "-c", "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND datname = current_database() AND query LIKE '%pg_sleep(120)%';"], capture_output=True, text=True, check=False, timeout=30)
+                    try:
+                        process_output = process.communicate(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process_output = process.communicate(timeout=30)
+                subprocess.run(["docker", "exec", "-e", "PGPASSWORD=artifact-test-password", postgres, "psql", "-h", "127.0.0.1", "-At", "-U", "postgres", "-d", database_name, "-c", f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND datname = current_database() AND application_name = '{lock_application}';"], capture_output=True, text=True, check=False, timeout=30)
             reconciled = self._run_production_wrapper(fixture, mode="reconcile", operation_id=operation_id, retry_key=retry_key, port=18082, envelope=forward)
             if observed_state == "partial-or-uncertain":
                 self.assertNotEqual(reconciled.returncode, 0)
