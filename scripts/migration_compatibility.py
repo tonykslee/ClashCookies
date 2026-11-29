@@ -27,6 +27,7 @@ HISTORICAL_PK_REPAIR = "20260305010000_currentwar_clantag_pk"
 HISTORICAL_PREDECESSOR = "20260226183000_add_war_event_log_subscription"
 HISTORICAL_CWL_BASELINE = "20260618120000_add_cwl_event_instances"
 HISTORICAL_CWL_BASELINE_CHECKSUM = "55e55315cd7825d98ae5291d352bbe8320dfc4ff7c7172beb856572600ce6692"
+CWL_BASELINE_AUTHENTICATED_CHECKSUM = "147ef25e67e46d84c4c799bd9bb0dd544f8fb427c7a02406fac5708ccdad9889"
 CWL_BASELINE_COMPATIBILITY = "clashcookies.cwl-existing-schema-baseline-v1"
 SUPPORTED_BASELINE_FIRST_DELTA = "20261121120000_add_heatmapref_bucket_targets"
 OLD_CONSTRAINT = "WarEventLogSubscription_pkey"
@@ -94,6 +95,8 @@ def migration_inventory(runtime_root: Path) -> list[dict[str, Any]]:
             # checksum exception.  Admission still requires the read-only
             # schema/data evidence returned by inspect_database().
             entry["historical_compatibility"] = CWL_BASELINE_COMPATIBILITY
+            entry["historical_compatibility_checksum"] = HISTORICAL_CWL_BASELINE_CHECKSUM
+            entry["authenticated_checksum"] = entry["sha256"]
         entries.append(entry)
     _require(0 < len(entries) <= MAX_MIGRATION_ENTRIES, "candidate Prisma migration inventory is empty or oversized")
     return entries
@@ -120,11 +123,15 @@ def _cwl_compatibility_is_valid(item: dict[str, Any], compatibility: dict[str, A
     return (
         item.get("name") == HISTORICAL_CWL_BASELINE
         and item.get("historical_compatibility") == CWL_BASELINE_COMPATIBILITY
+        and item.get("historical_compatibility_checksum") == HISTORICAL_CWL_BASELINE_CHECKSUM
+        and item.get("authenticated_checksum") == CWL_BASELINE_AUTHENTICATED_CHECKSUM
+        and item.get("sha256") == CWL_BASELINE_AUTHENTICATED_CHECKSUM
         and isinstance(compatibility, dict)
         and compatibility.get("contract") == CWL_BASELINE_COMPATIBILITY
         and compatibility.get("version") == 1
         and compatibility.get("migration_name") == HISTORICAL_CWL_BASELINE
         and compatibility.get("checksum") == HISTORICAL_CWL_BASELINE_CHECKSUM
+        and compatibility.get("authenticated_checksum") == CWL_BASELINE_AUTHENTICATED_CHECKSUM
         and compatibility.get("required_columns") is True
         and compatibility.get("partial_unique_current_clan_index") is True
         and compatibility.get("current_duplicate_clan_tags") == 0
@@ -168,6 +175,14 @@ def _historical_prefix(inventory: list[dict[str, str]]) -> list[dict[str, str]]:
     prefix = inventory[:target_index]
     _require(prefix[-1]["name"] != HISTORICAL_PK_REPAIR and [item["name"] for item in prefix] == names[:target_index], "historical prefix is not an exact inventory prefix")
     return prefix
+
+
+def _supported_baseline_prefix(inventory: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    names = [item["name"] for item in inventory]
+    _require(SUPPORTED_BASELINE_FIRST_DELTA in names, "supported migration baseline boundary is missing")
+    boundary = names.index(SUPPORTED_BASELINE_FIRST_DELTA)
+    _require(boundary > 0, "supported migration baseline prefix is empty")
+    return inventory[:boundary]
 
 
 def validate_candidate_extends_incumbent(incumbent: list[dict[str, str]], candidate: list[dict[str, str]]) -> None:
@@ -294,18 +309,85 @@ class DatabaseMigrationState:
     history_exists: bool
     application_object_count: int = 0
     compatibility: dict[str, Any] | None = None
+    unfinished_history: bool = False
 
 
 def _inspection_script() -> str:
-    return (
-        "const {PrismaClient}=require('@prisma/client');"
-        "(async()=>{const p=new PrismaClient();"
-        "const meta=(await p.$queryRawUnsafe(`SELECT current_database()::text AS database, current_schema()::text AS schema, COALESCE(inet_server_addr()::text,'local') AS server_address, inet_server_port() AS server_port, current_setting('server_version_num') AS server_version, to_regclass('public._prisma_migrations')::text AS history_table, to_regclass('public.\\\"CwlEventInstance\\\"')::text AS cwl_instance_table, to_regclass('public.\\\"CwlEventClan\\\"')::text AS cwl_clan_table, (SELECT count(*)::int FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind IN ('r','p','v','m','f','S') AND c.relname <> '_prisma_migrations') AS application_object_count`))[0];"
-        "let rows=[];const historyExists=meta.history_table!==null;if(historyExists){rows=await p.$queryRawUnsafe(`SELECT migration_name, checksum, finished_at, rolled_back_at FROM \"_prisma_migrations\" WHERE rolled_back_at IS NULL ORDER BY started_at, id`)}"
-        "let cwl=null;if(meta.cwl_instance_table!==null&&meta.cwl_clan_table!==null){const row=(await p.$queryRawUnsafe(`SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='CwlEventClan' AND column_name IN ('eventInstanceId','clanTag','isCurrent') GROUP BY table_schema,table_name HAVING count(*)=3) AS required_columns, EXISTS (SELECT 1 FROM pg_class i JOIN pg_index x ON x.indexrelid=i.oid JOIN pg_namespace n ON n.oid=i.relnamespace WHERE n.nspname='public' AND i.relname='CwlEventClan_current_clan_key' AND x.indisunique AND x.indpred IS NOT NULL AND pg_get_indexdef(i.oid) LIKE '%(\\\"clanTag\\\")%' AND pg_get_indexdef(i.oid) LIKE '%\\\"isCurrent\\\"%true%') AS partial_unique_current_clan_index, (SELECT count(*)::int FROM (SELECT \\\"clanTag\\\" FROM \\\"CwlEventClan\\\" WHERE \\\"isCurrent\\\"=true GROUP BY \\\"clanTag\\\" HAVING count(*)>1) d) AS current_duplicate_clan_tags, (SELECT count(*)::int FROM \\\"CwlEventClan\\\" c LEFT JOIN \\\"CwlEventInstance\\\" e ON e.\\\"id\\\"=c.\\\"eventInstanceId\\\" WHERE c.\\\"eventInstanceId\\\" IS NULL OR e.\\\"id\\\" IS NULL) AS orphan_event_instance_ids`))[0];cwl={contract:'clashcookies.cwl-existing-schema-baseline-v1',version:1,migration_name:'20260618120000_add_cwl_event_instances',checksum:'55e55315cd7825d98ae5291d352bbe8320dfc4ff7c7172beb856572600ce6692',required_columns:row.required_columns===true,partial_unique_current_clan_index:row.partial_unique_current_clan_index===true,current_duplicate_clan_tags:Number(row.current_duplicate_clan_tags),orphan_event_instance_ids:Number(row.orphan_event_instance_ids)};}"
-        "process.stdout.write(JSON.stringify({meta,historyExists,rows:rows.map(r=>({name:r.migration_name,checksum:r.checksum,pending:r.finished_at===null})),compatibility:cwl}));"
-        "await p.$disconnect();})().catch(async e=>{try{await p.$disconnect();}catch(_){} process.stderr.write('database inspection failed');process.exitCode=1;});"
-    )
+    return r"""
+const { PrismaClient } = require('@prisma/client');
+(async () => {
+  const p = new PrismaClient();
+  const meta = (await p.$queryRawUnsafe(`
+    SELECT current_database()::text AS database,
+           current_schema()::text AS schema,
+           COALESCE(inet_server_addr()::text, 'local') AS server_address,
+           inet_server_port() AS server_port,
+           current_setting('server_version_num') AS server_version,
+           to_regclass('public._prisma_migrations')::text AS history_table,
+           to_regclass('public."CwlEventInstance"')::text AS cwl_instance_table,
+           to_regclass('public."CwlEventClan"')::text AS cwl_clan_table,
+           (SELECT count(*)::int FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+               AND c.relname <> '_prisma_migrations') AS application_object_count`))[0];
+  let rows = [];
+  const historyExists = meta.history_table !== null;
+  if (historyExists) {
+    rows = await p.$queryRawUnsafe(`
+      SELECT migration_name, checksum, finished_at, rolled_back_at
+        FROM "_prisma_migrations"
+       WHERE rolled_back_at IS NULL
+       ORDER BY started_at, id`);
+  }
+  let cwl = null;
+  if (meta.cwl_instance_table !== null && meta.cwl_clan_table !== null) {
+    const row = (await p.$queryRawUnsafe(`
+      SELECT
+        (EXISTS (SELECT 1 FROM pg_attribute a JOIN pg_class t ON t.oid = a.attrelid JOIN pg_namespace n ON n.oid = t.relnamespace
+                  WHERE n.nspname = 'public' AND t.relname = 'CwlEventClan' AND a.attname = 'eventInstanceId'
+                    AND a.attnum > 0 AND NOT a.attisdropped AND a.attnotnull AND a.atttypid = 'text'::regtype)
+         AND EXISTS (SELECT 1 FROM pg_attribute a JOIN pg_class t ON t.oid = a.attrelid JOIN pg_namespace n ON n.oid = t.relnamespace
+                  WHERE n.nspname = 'public' AND t.relname = 'CwlEventClan' AND a.attname = 'clanTag'
+                    AND a.attnum > 0 AND NOT a.attisdropped AND a.attnotnull AND a.atttypid = 'text'::regtype)
+         AND EXISTS (SELECT 1 FROM pg_attribute a JOIN pg_class t ON t.oid = a.attrelid JOIN pg_namespace n ON n.oid = t.relnamespace
+                  WHERE n.nspname = 'public' AND t.relname = 'CwlEventClan' AND a.attname = 'isCurrent'
+                    AND a.attnum > 0 AND NOT a.attisdropped AND a.attnotnull AND a.atttypid = 'bool'::regtype)) AS required_columns,
+        EXISTS (SELECT 1 FROM pg_class i JOIN pg_index x ON x.indexrelid = i.oid JOIN pg_class t ON t.oid = x.indrelid JOIN pg_namespace n ON n.oid = t.relnamespace
+                 WHERE n.nspname = 'public' AND t.relname = 'CwlEventClan' AND i.relname = 'CwlEventClan_current_clan_key'
+                   AND x.indisunique AND x.indisvalid AND x.indisready
+                   AND (SELECT array_agg(a.attname ORDER BY k.ord) FROM unnest(x.indkey) WITH ORDINALITY AS k(attnum, ord)
+                         JOIN pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = k.attnum WHERE k.attnum > 0) = ARRAY['clanTag']::text[]
+                   AND pg_get_expr(x.indpred, x.indrelid) = '("isCurrent" = true)') AS partial_unique_current_clan_index,
+        EXISTS (SELECT 1 FROM pg_constraint f JOIN pg_class t ON t.oid = f.conrelid JOIN pg_class r ON r.oid = f.confrelid JOIN pg_namespace n ON n.oid = t.relnamespace
+                 WHERE n.nspname = 'public' AND t.relname = 'CwlEventClan' AND r.relname = 'CwlEventInstance'
+                   AND f.conname = 'CwlEventClan_eventInstanceId_fkey' AND f.contype = 'f' AND f.convalidated
+                   AND f.conkey = ARRAY[(SELECT attnum FROM pg_attribute WHERE attrelid = f.conrelid AND attname = 'eventInstanceId' AND attnum > 0)]::smallint[]
+                   AND f.confkey = ARRAY[(SELECT attnum FROM pg_attribute WHERE attrelid = f.confrelid AND attname = 'id' AND attnum > 0)]::smallint[]) AS event_instance_fk_valid,
+        (SELECT count(*)::int FROM (SELECT "clanTag" FROM "CwlEventClan" WHERE "isCurrent" = true GROUP BY "clanTag" HAVING count(*) > 1) d) AS current_duplicate_clan_tags,
+        (SELECT count(*)::int FROM "CwlEventClan" c LEFT JOIN "CwlEventInstance" e ON e."id" = c."eventInstanceId"
+          WHERE c."eventInstanceId" IS NULL OR e."id" IS NULL) AS orphan_event_instance_ids`))[0];
+    cwl = {
+      contract: 'clashcookies.cwl-existing-schema-baseline-v1', version: 1,
+      migration_name: '20260618120000_add_cwl_event_instances',
+      checksum: '55e55315cd7825d98ae5291d352bbe8320dfc4ff7c7172beb856572600ce6692',
+      authenticated_checksum: '147ef25e67e46d84c4c799bd9bb0dd544f8fb427c7a02406fac5708ccdad9889',
+      required_columns: row.required_columns === true,
+      partial_unique_current_clan_index: row.partial_unique_current_clan_index === true,
+      event_instance_fk_valid: row.event_instance_fk_valid === true,
+      current_duplicate_clan_tags: Number(row.current_duplicate_clan_tags),
+      orphan_event_instance_ids: Number(row.orphan_event_instance_ids)
+    };
+  }
+  process.stdout.write(JSON.stringify({
+    meta, historyExists,
+    rows: rows.map(r => ({ name: r.migration_name, checksum: r.checksum, pending: r.finished_at === null })),
+    compatibility: cwl
+  }));
+  await p.$disconnect();
+})().catch(async e => {
+  process.stderr.write('database inspection failed');
+  process.exitCode = 1;
+});
+"""
 
 
 def inspect_database(runtime_root: Path, env_file: Path | None, *, timeout_seconds: float = 30.0, inspector: Callable[[str, float], str] | None = None) -> DatabaseMigrationState:
@@ -336,21 +418,26 @@ def inspect_database(runtime_root: Path, env_file: Path | None, *, timeout_secon
     rows = parsed["rows"]
     _require(len(rows) <= MAX_MIGRATION_ENTRIES, "database migration history is oversized")
     applied = []
+    unfinished = False
     for row in rows:
-        _require(isinstance(row, dict) and isinstance(row.get("name"), str) and isinstance(row.get("checksum"), str) and row.get("pending") is False, "database migration history contains an incomplete migration")
-        applied.append({"name": row["name"], "checksum": row["checksum"]})
+        _require(isinstance(row, dict) and isinstance(row.get("name"), str) and isinstance(row.get("checksum"), str) and type(row.get("pending")) is bool, "database migration history is malformed")
+        if row["pending"]:
+            unfinished = True
+        else:
+            applied.append({"name": row["name"], "checksum": row["checksum"]})
     object_count = metadata.get("application_object_count")
     _require(type(object_count) is int and object_count >= 0, "database catalog inspection result is malformed")
     compatibility = parsed.get("compatibility")
     if compatibility is not None:
         _require(isinstance(compatibility, dict), "database compatibility evidence is malformed")
-        _require(type(compatibility.get("required_columns")) is bool and type(compatibility.get("partial_unique_current_clan_index")) is bool and type(compatibility.get("current_duplicate_clan_tags")) is int and type(compatibility.get("orphan_event_instance_ids")) is int, "database compatibility evidence is malformed")
-    return DatabaseMigrationState(identity, tuple(applied), destination, server, bool(parsed.get("historyExists")), object_count, compatibility)
+        _require(type(compatibility.get("required_columns")) is bool and type(compatibility.get("partial_unique_current_clan_index")) is bool and type(compatibility.get("event_instance_fk_valid")) is bool and type(compatibility.get("authenticated_checksum")) is str and type(compatibility.get("current_duplicate_clan_tags")) is int and type(compatibility.get("orphan_event_instance_ids")) is int, "database compatibility evidence is malformed")
+    return DatabaseMigrationState(identity, tuple(applied), destination, server, bool(parsed.get("historyExists")), object_count, compatibility, unfinished)
 
 
 def reconcile_migration_state(runtime_root: Path, env_file: Path | None, *, incumbent_inventory: list[dict[str, Any]], candidate_inventory: list[dict[str, Any]], expected_database_identity_sha256: str, timeout_seconds: float = 30.0, inspector: Callable[[str, float], str] | None = None) -> str:
     state = inspect_database(runtime_root, env_file, timeout_seconds=timeout_seconds, inspector=inspector)
     _require(state.identity_sha256 == expected_database_identity_sha256, "database destination changed during migration recovery")
+    _require(not state.unfinished_history, "database migration history contains an unfinished migration; state is partial or uncertain")
     validate_candidate_history(list(state.applied), candidate_inventory, compatibility=state.compatibility)
     names = [item["name"] for item in state.applied]
     incumbent_names = [item["name"] for item in incumbent_inventory]
@@ -489,12 +576,15 @@ def execute_migrations(runtime_root: Path, env_file: Path | None, *, timeout_sec
     prefix_bootstrapped = False
     expected_inventory = inventory
     expected_prefix = prefix
+    supported_baseline = _supported_baseline_prefix(inventory)
     if not state.history_exists or not state.applied:
         _fail("fresh historical migration initialization is unsupported in the production deployment path; use the verified existing-schema baseline or #2216")
     else:
+        _require(not state.unfinished_history, "database migration history contains an unfinished migration; recovery is required before deployment")
         validate_applied_history(list(state.applied), inventory, compatibility=state.compatibility)
     if _history_matches(list(state.applied), expected_inventory, state.compatibility):
         return {"status": "no-op", "tool": "retained-prisma", "compatibility": None, "historical_prefix_bootstrapped": prefix_bootstrapped, "observed_history_count": len(state.applied), "database_identity_sha256": state.identity_sha256}
+    _require(_history_matches(list(state.applied), supported_baseline, state.compatibility), "database must match the supported existing-schema baseline prefix; historical replay is deferred to #2216")
     repair_required = _history_matches(list(state.applied), expected_prefix, state.compatibility)
     if repair_required:
         _run_prisma(runtime_root, env_file, ["db", "execute", "--schema", "prisma/schema.prisma", "--stdin"], timeout_seconds=timeout_seconds, input_text=compatibility_sql(), command_runner=command_runner, schema_root=runtime_root)
@@ -609,7 +699,7 @@ def docker_command_runner(*, docker_run: Callable[..., subprocess.CompletedProce
 
 
 __all__ = [
-    "CWL_BASELINE_COMPATIBILITY", "DatabaseMigrationState", "HISTORICAL_CWL_BASELINE", "HISTORICAL_CWL_BASELINE_CHECKSUM", "HISTORICAL_PK_REPAIR", "MigrationCompatibilityError", "SUPPORTED_BASELINE_FIRST_DELTA",
+    "CWL_BASELINE_AUTHENTICATED_CHECKSUM", "CWL_BASELINE_COMPATIBILITY", "DatabaseMigrationState", "HISTORICAL_CWL_BASELINE", "HISTORICAL_CWL_BASELINE_CHECKSUM", "HISTORICAL_PK_REPAIR", "MigrationCompatibilityError", "SUPPORTED_BASELINE_FIRST_DELTA",
     "compatibility_digest", "compatibility_sql", "database_destination", "database_identity", "docker_command_runner", "execute_migrations", "inventory_digest",
     "load_environment", "migration_inventory", "validate_applied_history", "validate_candidate_history",
     "inspect_database", "reconcile_migration_state", "schema_digest", "validate_candidate_extends_incumbent",

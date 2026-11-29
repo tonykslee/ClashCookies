@@ -319,6 +319,30 @@ class PhaseSelectiveRetentionFsyncTests(unittest.TestCase):
             self.assertEqual(len(state["delegated_calls"]), 4)
 
 
+def _prune_historical_migration_directories(migrations_root: Path, cutoff: str) -> list[str]:
+    """Remove only migration directories at/after the supported cutoff."""
+    removed: list[str] = []
+    for entry in sorted(migrations_root.iterdir(), key=lambda item: item.name):
+        if entry.is_dir() and not entry.is_symlink() and entry.name >= cutoff:
+            shutil.rmtree(entry)
+            removed.append(entry.name)
+    return removed
+
+
+class MigrationFixturePreparationTests(unittest.TestCase):
+    def test_historical_pruning_preserves_migration_lock_and_only_removes_directories(self) -> None:
+        with TemporaryDirectory() as directory_name:
+            migrations_root = Path(directory_name) / "prisma" / "migrations"
+            migrations_root.mkdir(parents=True)
+            (migrations_root / "migration_lock.toml").write_text('provider = "postgresql"\n', encoding="utf-8")
+            (migrations_root / "20261115120000_supported_baseline").mkdir()
+            (migrations_root / "20261121120000_add_heatmapref_bucket_targets").mkdir()
+            removed = _prune_historical_migration_directories(migrations_root, migrations.SUPPORTED_BASELINE_FIRST_DELTA)
+            self.assertEqual(removed, ["20261121120000_add_heatmapref_bucket_targets"])
+            self.assertTrue((migrations_root / "migration_lock.toml").is_file())
+            self.assertTrue((migrations_root / "20261115120000_supported_baseline").is_dir())
+
+
 class DurableActivationIntegrationTests(unittest.TestCase):
     """Real coordinator integration; Linux CI is authoritative.
 
@@ -442,9 +466,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 historical_schema = subprocess.run(["git", "show", "14a4f1b88c60ba657f4e5e0202c3d8c8b5591e09^:prisma/schema.prisma"], cwd=ROOT, capture_output=True, text=True, check=True, timeout=30).stdout
                 (legacy_runtime / "prisma" / "schema.prisma").write_text(historical_schema, encoding="utf-8")
                 migrations_root = legacy_runtime / "prisma" / "migrations"
-                for migration_dir in sorted(migrations_root.iterdir(), key=lambda item: item.name):
-                    if migration_dir.name >= migrations.SUPPORTED_BASELINE_FIRST_DELTA:
-                        shutil.rmtree(migration_dir)
+                _prune_historical_migration_directories(migrations_root, migrations.SUPPORTED_BASELINE_FIRST_DELTA)
             legacy_integrity = preparation._integrity(legacy_runtime, maximum_bytes=preparation.MAX_LEGACY_BYTES, maximum_entries=preparation.MAX_LEGACY_ENTRIES)
             image_inspection = subprocess.run(["docker", "image", "inspect", "--format", "{{json .}}", identity.image], capture_output=True, text=True, check=False, timeout=30)
             self.assertEqual(image_inspection.returncode, 0, image_inspection.stderr)
@@ -504,7 +526,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         identity = fixture["identity"]
         assert isinstance(identity, provenance.TrustedReleaseIdentity)
         docker = lifecycle.DockerClient()
-        runner, inspector = migrations.docker_command_runner(docker_run=docker.run, image=identity.image, network=str(fixture["lifecycle_network"]), runtime_root=root, env_file=Path(fixture["runtime_env"]), operation_id=f"fixture-db-{fixture['identity_digest'][:12]}")
+        _runner, inspector = migrations.docker_command_runner(docker_run=docker.run, image=identity.image, network=str(fixture["lifecycle_network"]), runtime_root=root, env_file=Path(fixture["runtime_env"]), operation_id=f"fixture-db-{fixture['identity_digest'][:12]}")
         observed = migrations.inspect_database(root, Path(fixture["runtime_env"]), inspector=inspector)
         expected = migrations.migration_inventory(root)
         migrations.validate_exact_history(list(observed.applied), expected, compatibility=observed.compatibility)
@@ -829,14 +851,17 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             database_url = next(line.split("=", 1)[1] for line in Path(fixture["runtime_env"]).read_text(encoding="utf-8").splitlines() if line.startswith("DATABASE_URL="))
             database_name = urlsplit(database_url).path.lstrip("/")
             postgres = os.environ["CC_RUNTIME_ARTIFACT_POSTGRES"]
-            lock_sql = 'BEGIN; LOCK TABLE "CurrentWar" IN ACCESS SHARE MODE; SELECT pg_sleep(120);'
+            # HeatMapRef is the parent touched by the first supported delta;
+            # holding an exclusive lock here blocks that real FK/backfill
+            # boundary instead of the deferred historical CurrentWar chain.
+            lock_sql = 'BEGIN; LOCK TABLE "HeatMapRef" IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(120);'
             lock = subprocess.run(["docker", "exec", "-d", "-e", "PGPASSWORD=artifact-test-password", postgres, "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", database_name, "-v", "ON_ERROR_STOP=1", "-c", lock_sql], capture_output=True, text=True, check=False, timeout=30)
             self.assertEqual(lock.returncode, 0, lock.stderr)
             process: subprocess.Popen[str] | None = None
             try:
                 deadline = time.monotonic() + 30
                 while time.monotonic() < deadline:
-                    locked = subprocess.run(["docker", "exec", "-e", "PGPASSWORD=artifact-test-password", postgres, "psql", "-h", "127.0.0.1", "-At", "-U", "postgres", "-d", database_name, "-c", "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='CurrentWar' AND l.mode='AccessShareLock' AND l.granted;"], capture_output=True, text=True, check=False, timeout=10)
+                    locked = subprocess.run(["docker", "exec", "-e", "PGPASSWORD=artifact-test-password", postgres, "psql", "-h", "127.0.0.1", "-At", "-U", "postgres", "-d", database_name, "-c", "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='HeatMapRef' AND l.mode='AccessExclusiveLock' AND l.granted;"], capture_output=True, text=True, check=False, timeout=10)
                     if locked.returncode == 0 and locked.stdout.strip() == "1":
                         break
                     time.sleep(0.5)
@@ -854,31 +879,31 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                         break
                     time.sleep(0.5)
                 self.assertIsNotNone(migrator_id, "migration wrapper never reached its owned migrator boundary")
+                deadline = time.monotonic() + 60
+                while time.monotonic() < deadline:
+                    waiting = subprocess.run(["docker", "exec", "-e", "PGPASSWORD=artifact-test-password", postgres, "psql", "-h", "127.0.0.1", "-At", "-U", "postgres", "-d", database_name, "-c", "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='HeatMapRef' AND NOT l.granted;"], capture_output=True, text=True, check=False, timeout=10)
+                    if waiting.returncode == 0 and waiting.stdout.strip() == "1":
+                        break
+                    time.sleep(0.5)
+                else:
+                    self.fail("real migrator did not reach the HeatMapRef SQL lock boundary")
                 killed = docker.run(["container", "kill", str(migrator_id)], timeout=30)
                 self.assertEqual(killed.returncode, 0, killed.stderr)
                 stdout, stderr = process.communicate(timeout=120)
                 self.assertNotEqual(process.returncode, 0, stdout + stderr)
                 self.assertIn("migration", stderr.lower())
                 self.assertEqual(tx.store.load()["activation_operations"][operation_id]["phase"], "recovery-required")
-                observed_rows = subprocess.run(["docker", "exec", "-e", "PGPASSWORD=artifact-test-password", postgres, "psql", "-h", "127.0.0.1", "-At", "-F", "|", "-U", "postgres", "-d", database_name, "-c", "SELECT migration_name, checksum, finished_at IS NOT NULL, rolled_back_at IS NULL FROM \"_prisma_migrations\" WHERE rolled_back_at IS NULL ORDER BY started_at, id;"], capture_output=True, text=True, check=False, timeout=30)
-                self.assertEqual(observed_rows.returncode, 0, observed_rows.stderr)
-                observed_history = []
-                unfinished = False
-                for row in observed_rows.stdout.splitlines():
-                    if not row.strip():
-                        continue
-                    name, checksum, finished, not_rolled_back = row.split("|", 3)
-                    if not_rolled_back == "t":
-                        unfinished = unfinished or finished != "t"
-                    if finished == "t" and not_rolled_back == "t":
-                        observed_history.append({"name": name, "checksum": checksum})
+                candidate_root = Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime"
+                _inspection_runner, inspection = migrations.docker_command_runner(docker_run=docker.run, image=fixture["identity"].image, network=str(fixture["lifecycle_network"]), runtime_root=candidate_root, env_file=Path(fixture["runtime_env"]), operation_id=f"migration-reconcile-inspection-{operation_id}")
+                observed = migrations.inspect_database(candidate_root, Path(fixture["runtime_env"]), inspector=inspection)
+                observed_history = list(observed.applied)
                 try:
-                    migrations.validate_exact_history(observed_history, incumbent_inventory)
-                    observed_state = "incumbent" if not unfinished else "partial-or-uncertain"
+                    migrations.validate_exact_history(observed_history, incumbent_inventory, compatibility=observed.compatibility)
+                    observed_state = "incumbent" if not observed.unfinished_history else "partial-or-uncertain"
                 except migrations.MigrationCompatibilityError:
                     try:
-                        migrations.validate_exact_history(observed_history, candidate_inventory)
-                        observed_state = "candidate" if not unfinished else "partial-or-uncertain"
+                        migrations.validate_exact_history(observed_history, candidate_inventory, compatibility=observed.compatibility)
+                        observed_state = "candidate" if not observed.unfinished_history else "partial-or-uncertain"
                     except migrations.MigrationCompatibilityError:
                         observed_state = "partial-or-uncertain"
             finally:

@@ -291,11 +291,9 @@ class DurableRetentionTests(unittest.TestCase):
         prepared_root = self.root / "prepared"
         prepared_root.mkdir(mode=0o700)
         obsolete = candidates[0]
-        active_terminal_refs = {
-            operation["candidate_release"]
-            for operation in self.store.load()["activation_operations"].values()
-            if operation["candidate_release"] not in {self.store.load()["active_release"], self.store.load()["previous_known_good_release"]}
-        }
+        before_cleanup = self.store.load()
+        pre_retirement_refs = retention.RetentionStore._activation_reference_set(before_cleanup)
+        self.assertIn(obsolete, pre_retirement_refs)
         prepared_path = prepared_root / f"candidate-{obsolete}"
         prepared_path.mkdir(mode=0o700)
         (prepared_path / "runtime").mkdir(mode=0o700)
@@ -314,12 +312,22 @@ class DurableRetentionTests(unittest.TestCase):
         cleanup = self.store.garbage_collect_coordinated(prepared_root, execute=True)
         self.assertIn(obsolete, cleanup["prepared"]["deleted"])
         self.assertIn(obsolete, cleanup["publication"]["deleted"])
-        self.assertTrue(active_terminal_refs.isdisjoint(cleanup["publication"]["deleted"]))
+        after_cleanup = self.store.load()
+        post_retirement_refs = retention.RetentionStore._activation_reference_set(after_cleanup)
+        live_pointer_refs = {value for value in (after_cleanup["active_release"], after_cleanup["previous_known_good_release"]) if isinstance(value, str) and value != retention.LEGACY_BASELINE_ID}
+        self.assertTrue((post_retirement_refs | live_pointer_refs).isdisjoint(cleanup["publication"]["deleted"]))
+        self.assertNotIn(obsolete, post_retirement_refs | live_pointer_refs)
         self.assertFalse((prepared_root / f"candidate-{obsolete}").exists())
         self.assertFalse((self.publication / f"release-{obsolete}").exists())
-        self.assertNotIn(f"prepared-{obsolete}", self.store.load()["operations"])
-        self.assertEqual(self.store.load()["retired_activation_history"][retired["operation_id"]]["delivery_authorization"], retired["delivery_authorization"])
-        self.assertEqual(self.store.load()["prepared_gc_transactions"], {})
+        self.assertNotIn(f"prepared-{obsolete}", after_cleanup["operations"])
+        self.assertEqual(after_cleanup["retired_activation_history"][retired["operation_id"]]["delivery_authorization"], retired["delivery_authorization"])
+        self.assertEqual(after_cleanup["prepared_gc_transactions"], {})
+        reloaded_store = retention.RetentionStore(self.publication, repository_root=self.repo, require_durable=False)
+        reloaded = reloaded_store.load()
+        self.assertEqual(reloaded["generation"], after_cleanup["generation"])
+        _, continued = self.release("post-cleanup")
+        self.synthetic_pointer_for_retention_fixture(continued)
+        self.assertEqual(self.store.load()["active_release"], continued)
 
     def test_prepared_cleanup_rejects_unknown_or_substituted_material_without_dry_run_mutation(self) -> None:
         _, registered = self.release("registered")

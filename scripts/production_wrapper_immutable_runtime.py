@@ -252,6 +252,7 @@ def _migration_plan(transaction: activation.ActivationTransaction, identity_sha2
         _require(env_file is not None, "operational migration admission requires the private runtime environment file")
         _, inspector = migrations.docker_command_runner(docker_run=docker.run, image=str(transaction._candidate(identity_sha256)[0]["image"]), network=network, runtime_root=candidate_root, env_file=env_file, operation_id=f"admission-{identity_sha256[:16]}")
         observed = migrations.inspect_database(candidate_root, env_file, timeout_seconds=30.0, inspector=inspector)
+        _require(not observed.unfinished_history, "database migration history contains an unfinished migration; activation admission is unsafe")
         try:
             migrations.validate_exact_history(list(observed.applied), incumbent_inventory, compatibility=observed.compatibility)
             if not same_schema_and_inventory:

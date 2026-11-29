@@ -58,8 +58,10 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
             "version": 1,
             "migration_name": compatibility.HISTORICAL_CWL_BASELINE,
             "checksum": compatibility.HISTORICAL_CWL_BASELINE_CHECKSUM,
+            "authenticated_checksum": compatibility.CWL_BASELINE_AUTHENTICATED_CHECKSUM,
             "required_columns": True,
             "partial_unique_current_clan_index": True,
+            "event_instance_fk_valid": True,
             "current_duplicate_clan_tags": 0,
             "orphan_event_instance_ids": 0,
         }
@@ -69,6 +71,12 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
         invalid = dict(evidence, current_duplicate_clan_tags=1)
         with self.assertRaises(compatibility.MigrationCompatibilityError):
             compatibility.validate_exact_history(applied, inventory, compatibility=invalid)
+        invalid_index = dict(evidence, partial_unique_current_clan_index=False)
+        with self.assertRaises(compatibility.MigrationCompatibilityError):
+            compatibility.validate_exact_history(applied, inventory, compatibility=invalid_index)
+        invalid_checksum = dict(evidence, authenticated_checksum="0" * 64)
+        with self.assertRaises(compatibility.MigrationCompatibilityError):
+            compatibility.validate_exact_history(applied, inventory, compatibility=invalid_checksum)
         self.assertEqual(cwl["historical_compatibility"], compatibility.CWL_BASELINE_COMPATIBILITY)
 
     def test_repair_is_narrow_and_does_not_edit_historical_files(self) -> None:
@@ -150,7 +158,7 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
             self.assertNotIn("--stdin", commands[0][0])
 
             ordinary_states = iter([
-                {"meta": {"database": "test", "schema": "public", "server_address": "db", "server_port": 5432, "server_version": "170000", "history_table": "public._prisma_migrations", "application_object_count": len(inventory) - 1}, "historyExists": True, "rows": [{"name": item["name"], "checksum": item["sha256"], "pending": False} for item in inventory[:-1]]},
+                {"meta": {"database": "test", "schema": "public", "server_address": "db", "server_port": 5432, "server_version": "170000", "history_table": "public._prisma_migrations", "application_object_count": len(prefix)}, "historyExists": True, "rows": [{"name": item["name"], "checksum": item["sha256"], "pending": False} for item in prefix]},
                 {"meta": {"database": "test", "schema": "public", "server_address": "db", "server_port": 5432, "server_version": "170000", "history_table": "public._prisma_migrations", "application_object_count": len(inventory)}, "historyExists": True, "rows": [{"name": item["name"], "checksum": item["sha256"], "pending": False} for item in inventory]},
             ])
             ordinary_commands: list[tuple[list[str], str | None, Path]] = []
@@ -158,6 +166,21 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
             self.assertEqual(ordinary_result["compatibility"], None)
             self.assertEqual(len(ordinary_commands), 1)
             self.assertNotIn("db", ordinary_commands[0][0])
+
+    def test_execute_rejects_history_before_supported_baseline_without_replay(self) -> None:
+        inventory = compatibility.migration_inventory(ROOT)
+        boundary = [item["name"] for item in inventory].index(compatibility.SUPPORTED_BASELINE_FIRST_DELTA)
+        early = inventory[: boundary - 1]
+        with tempfile.TemporaryDirectory() as directory:
+            env_file = Path(directory) / "runtime.env"
+            env_file.write_text("DATABASE_URL=postgresql://postgres:password@db:5432/test?schema=public\n", encoding="utf-8")
+            observed = {
+                "meta": {"database": "test", "schema": "public", "server_address": "db", "server_port": 5432, "server_version": "170000", "history_table": "public._prisma_migrations", "application_object_count": len(early)},
+                "historyExists": True,
+                "rows": [{"name": item["name"], "checksum": item["sha256"], "pending": False} for item in early],
+            }
+            with self.assertRaisesRegex(compatibility.MigrationCompatibilityError, "supported existing-schema baseline"):
+                compatibility.execute_migrations(ROOT, env_file, command_runner=lambda *_args: subprocess.CompletedProcess([], 0, "", ""), inspector=lambda _script, _timeout: json.dumps(observed))
 
     def test_docker_runner_forwards_stdin_and_never_removes_collisions(self) -> None:
         image = "registry.example/clashcookies@sha256:" + "b" * 64
@@ -379,6 +402,22 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
                 compatibility.reconcile_migration_state(ROOT, Path(env.name), incumbent_inventory=inventory[:-2], candidate_inventory=inventory, expected_database_identity_sha256=compatibility.database_identity("postgresql://postgres:password@db:5432/test", server={"database": "test", "schema": "public", "server_address": "db", "server_port": 5432, "server_version": "170000"}), inspector=lambda _script, _timeout: json.dumps({"meta": {"database": "test", "schema": "public", "server_address": "db", "server_port": 5432, "server_version": "170000", "history_table": "public._prisma_migrations", "application_object_count": len(inventory)}, "historyExists": True, "rows": [{"name": item["name"], "checksum": item["checksum"], "pending": False} for item in partial]}))
         finally:
             Path(env.name).unlink(missing_ok=True)
+
+    def test_inspection_surfaces_unfinished_prisma_history_for_safe_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            env_file = Path(directory) / "runtime.env"
+            env_file.write_text("DATABASE_URL=postgresql://postgres:password@db:5432/test\n", encoding="utf-8")
+            state = compatibility.inspect_database(
+                ROOT,
+                env_file,
+                inspector=lambda _script, _timeout: json.dumps({
+                    "meta": {"database": "test", "schema": "public", "server_address": "db", "server_port": 5432, "server_version": "170000", "history_table": "public._prisma_migrations", "application_object_count": 1},
+                    "historyExists": True,
+                    "rows": [{"name": "20261121120000_add_heatmapref_bucket_targets", "checksum": "a" * 64, "pending": True}],
+                }),
+            )
+            self.assertTrue(state.unfinished_history)
+            self.assertEqual(state.applied, ())
 
     @unittest.skipUnless(os.environ.get("CC_REAL_MIGRATION_REHEARSAL") == "1", "mandatory Linux migration rehearsal")
     def test_real_existing_schema_baseline_and_repeated_deployment(self) -> None:
