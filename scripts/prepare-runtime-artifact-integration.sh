@@ -157,7 +157,8 @@ docker run -d --name "$container" \
   -e POSTGRES_DB=artifact_probe \
   postgres:17-alpine
 for attempt in $(seq 1 30); do
-  if docker exec "$container" pg_isready -U postgres -d artifact_probe >/dev/null 2>&1; then
+  if docker exec -e PGPASSWORD=artifact-test-password "$container" pg_isready -h 127.0.0.1 -p 5432 -U postgres -d artifact_probe >/dev/null 2>&1 \
+    && docker exec -e PGPASSWORD=artifact-test-password "$container" psql -h 127.0.0.1 -p 5432 -U postgres -d artifact_probe -At -c 'SELECT current_setting('"'"'server_version_num'"'"');' >/dev/null 2>&1; then
     exit 0
   fi
   sleep 1

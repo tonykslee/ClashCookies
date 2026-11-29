@@ -12,9 +12,21 @@ The supported clean-database procedure is: initialize an isolated PostgreSQL dat
 
 ## Existing-schema delta
 
-The protected `clashcookies_m1a_baseline` remains unchanged. Representative M1a–M1d access is not available for this correction pass, so no local or synthetic fixture is claimed as representative production evidence. This milestone adds inventory-based admission and migration-state checks; the additional migrations are selected from the actual `prisma/migrations` inventory, including the five named in the handoff, and candidate/incumbent inventory digests are bound into migration-bearing activation authorization.
+The protected `clashcookies_m1a_baseline` and the verified `clashcookies_m1b_validation` were inspected read-only through the documented isolated listener. Both reported PostgreSQL 17.12, role `m1a_migration_admin`, server `127.0.0.1:55433`, and database owner `m1a_migration_admin`. The authorized destination was absent before creation; only `clashcookies_m1_validation_disposable_20261129` was created, using M1b as the source. The November 13 fallback dump was discovered and fingerprinted but was not restored because M1b was available.
 
-The expected HeatMapRef backfill remains owned by its historical migration: it uses a deterministic cross join and preserves zero counts. No migration file was rewritten. Fresh representative PostgreSQL execution and the complete current chain are intended for the Linux/Docker integration group; workstation Docker is unavailable here.
+On the disposable clone, the actual five outstanding migrations were applied:
+
+```text
+20261121120000_add_heatmapref_bucket_targets
+20261123120000_add_fwa_war_members_observations
+20261123130000_add_fwa_war_members_observation_evidence
+20261124030000_add_native_heatmap_reference_publication
+20261124120000_add_fwa_accountability_notifications
+```
+
+The repeated real Prisma deployment reported `185 migrations found` and `No pending migrations to apply`. The 126 pre-existing application tables had zero row-count mismatches between M1b and the clone, and the `HeatMapRef` content fingerprint remained `6e6e030a66c22542afa5fa92773f9546` on both. The new catalog contains all 12 expected tables. `HeatMapRefBucketTarget` contains 126/126 expected rows, zero parity mismatches, and 15 explicit zero-count rows; the expected constraints and indexes are present.
+
+The authenticated historical guard accepts the incumbent checksums when the stored checksum matches either the current migration content or its checkout line-ending equivalent. It then refuses the clone at the intended safety boundary for two actual content mismatches: `20260508110000_add_raid_intel_layout_marks` and `20260618120000_add_cwl_event_instances`. Those files were not rewritten and the refusal is not bypassed. Thus the schema/data rehearsal is representative and successful through the actual Prisma delta, while migration-bearing activation remains **NO-GO** until those historical content differences are reconciled by an owner-approved migration-history decision.
 
 ## Activation and recovery contract
 
@@ -24,7 +36,7 @@ Recovery re-inspects the actual Prisma migration history, including a process-le
 
 ## Activation-history retirement
 
-The active activation table remains bounded at eight. When capacity is reached, only terminal operations whose candidate and rollback references are not active/previous and whose restart/rollback subphases are complete may be compacted into bounded `retired_activation_history`. The complete operation record is retained there, including consumed authorization, delivery, migration and recovery evidence, but retired records no longer keep obsolete physical release/prepared-runtime material eligible for cleanup. Unresolved operations, pending reservations, cleanup transactions and pointer identities remain protected. Prepared-runtime cleanup has its own durable transaction markers and safe retry path. If ownership is ambiguous, admission or cleanup refuses safely.
+The active activation table remains bounded at eight. When capacity is reached, only terminal operations whose candidate and rollback references are not active/previous and whose restart/rollback subphases are complete may be compacted into bounded `retired_activation_history`; the evicted records are represented by a bounded digest-chain archive containing authorization, delivery, migration and recovery evidence references. Retired records no longer keep obsolete physical release/prepared-runtime material eligible for cleanup. Unresolved operations, pending reservations, cleanup transactions and pointer identities remain protected. Prepared-runtime and publication cleanup now run through the coordinated garbage-collection API under one activity lock; completed preparation records are removed only after their owned runtime is deleted, including the missing-metadata recovery path. If ownership is ambiguous, admission or cleanup refuses safely.
 
 ## Rehearsal coverage and limitations
 
@@ -36,10 +48,11 @@ The established `.github/workflows/deploy-prod.yml` invocation still runs `ops/d
 
 Observed locally:
 
-- Branch baseline is `1948179540fad42a750d4e3db3dee8ed41dff588`; the protected working tree was initially clean.
-- Focused local correction suite passed after the final schema-contract edits: 74 tests passed with 18 explicit environment/platform skips. The prior 175-test report was the repository-wide Python discovery run; 74/18 is the current focused scope.
+- Branch baseline for this correction pass is `58f4fa4456664ae502de4f78b2be154101401eda`.
+- Focused local correction suite passed: 44 tests run, 13 explicit environment/platform skips. The durable activation integration module ran 2 tests with 1 Docker-gated skip. `bash -n scripts/prepare-runtime-artifact-integration.sh` and `git diff --check` passed.
 - PostgreSQL 18 server tools are installed locally. A disposable Windows subprocess rehearsal did not terminate cleanly and is not counted as passing migration evidence; the temporary cluster was outside the repository. Linux CI now invokes the mandatory real fresh-chain and wrapper migration lifecycle tests on the existing private Docker network; the workstation remains outside that evidence boundary.
-- Read-only discovery used the documented M1 identity, not the default PostgreSQL service: `%LOCALAPPDATA%\ClashCookies\M1a-pg17-test\data` exists, `C:\Program Files\PostgreSQL\17\bin\pg_ctl.exe status -D <that-data-dir>` reported `no server running`, and `pg_isready -h 127.0.0.1 -p 55433 -U m1a_migration_admin -d clashcookies_m1a_baseline` returned `no response`. The approved original dump is present at `C:\Users\tonyk\Backups\ClashCookies\clashcookies-prod-20261113T215300Z.dump`, size 29,660,211 bytes, SHA-256 `6E426AC3A58D8F771CF31978780911E6183E6F8EFFD1ADA9ACE12021C4D34796`; PostgreSQL 17 `pg_restore --list` read 841 archive entries successfully. No service, cluster, protected baseline, or production database was modified.
+- Read-only discovery used the documented M1 identity, not the default PostgreSQL service. `pg_controldata` reported PostgreSQL 17 control data, system identifier `7708686239535779152`, and a shut-down cluster before the authorized start. The isolated listener was started only with `127.0.0.1:55433`; all three inspected databases reported PostgreSQL 17.12 and the authorized role/owner. The approved original dump is present at `C:\Users\tonyk\Backups\ClashCookies\clashcookies-prod-20261113T215300Z.dump`, size 29,660,211 bytes, SHA-256 `6E426AC3A58D8F771CF31978780911E6183E6F8EFFD1ADA9ACE12021C4D34796`; PostgreSQL 17 `pg_restore --list` read 841 archive entries successfully. No default service, port 5432, production database, or protected baseline was accessed or modified.
+- The M1b source had 180 completed migration rows before cloning. The disposable clone had 185 after the five actual outstanding migrations. Existing application-data row counts matched across all 126 pre-existing tables, with zero mismatches. The source `HeatMapRef` fingerprint remained equal to the clone after migration. The source database was not used as a migration destination.
 
 Inferred/implemented:
 
@@ -49,13 +62,13 @@ Inferred/implemented:
 
 Unverified prerequisites:
 
-- Representative protected-baseline identity and integrity must be independently verified by the operator if access is available; the baseline must not be modified.
-- Genuine production authorization issuance, live SSH/VM readiness, installed-wrapper parity, production migration execution, representative M1a access, and owner-approved promotion remain unverified and prohibited in this milestone.
+- The representative clone’s strict historical guard remains blocked by the two named content mismatches; no migration-history repair or source mutation was attempted.
+- Genuine production authorization issuance, live SSH/VM readiness, installed-wrapper parity, production migration execution, and owner-approved promotion remain unverified and prohibited in this milestone.
 - Exact Linux CI results must cover the complete current migration chain, real PostgreSQL historical failure/idempotence, Docker lifecycle, SSH delivery, attestation, lock-held migrator interruption/reconciliation, and history-retirement rehearsal.
 
-## Safe operator-local representative-schema procedure
+## Owner authorization and observed representative validation
 
-The exact owner authorization still required before any state-changing local action is: the owner must explicitly approve starting the isolated PostgreSQL 17.12 cluster at `127.0.0.1:55433` from `%LOCALAPPDATA%\ClashCookies\M1a-pg17-test\data`, using role `m1a_migration_admin`, and must name either the verified disposable M1b database or the approved original dump as the source. The owner must separately approve creation of one disposable clone database on that isolated listener. This does not authorize access to production, mutation of `clashcookies_m1a_baseline`, migration in place, or use of port 5432/default service.
+The owner authorization for this pass explicitly covered starting the isolated PostgreSQL 17.12 cluster at `127.0.0.1:55433` from `%LOCALAPPDATA%\ClashCookies\M1a-pg17-test\data`, using role `m1a_migration_admin`, read-only identity/integrity checks, cloning verified M1b, and creating only `clashcookies_m1_validation_disposable_20261129`. It did not authorize production, the default service/port 5432, in-place migration, credential disclosure, or protected-baseline mutation. The cluster will be stopped after publication verification.
 
 Non-mutating discovery and the required identity check are:
 
@@ -73,14 +86,13 @@ Get-FileHash -LiteralPath $backup -Algorithm SHA256
 & "$pgBin\pg_restore.exe" --list $backup
 ```
 
-The observed blocker is the M1 listener being down (`no response`). Starting it is owner-only and must use the isolated data directory and exact port:
+The authorized start used the isolated data directory and exact port:
 
 ```powershell
-# Execute only after the owner explicitly authorizes this exact isolated start.
 & "$pgBin\pg_ctl.exe" -D $pgData -o "-h $m1Host -p $m1Port" -w start
 ```
 
-After the owner confirms the source fingerprint and approves the disposable destination, use the fully qualified PostgreSQL 17 tools and explicit host/port/role. Prefer a verified M1b validation database or the approved original dump; never clone by an implicit default connection:
+The observed clone used the fully qualified PostgreSQL 17 tools and explicit host/port/role. M1b was preferred because its identity and integrity checks passed; the approved dump was not restored:
 
 ```powershell
 $cloneDb = 'clashcookies_m1_validation_disposable_20261129'
@@ -93,7 +105,7 @@ if ($LASTEXITCODE -ne 0) { throw 'createdb failed' }
 if ($LASTEXITCODE -ne 0) { throw 'pg_restore failed' }
 ```
 
-Record sanitized identity, migration fingerprints, and the documented five-delta checks on the clone before migration. Do not query `HeatMapRefBucketTarget` before confirming that the source schema contains that table; its absence in the preserved pre-target schema is expected. Run the guarded candidate chain against the disposable clone only:
+Record sanitized identity, migration fingerprints, and the documented five-delta checks on the clone before migration. Do not query `HeatMapRefBucketTarget` before confirming that the source schema contains that table; its absence in the preserved pre-target schema is expected. The actual five-delta Prisma deployment and repeat no-op were run against the disposable clone only. The final guard refusal for the two historical content mismatches is recorded above:
 
 ```powershell
 & "$pgBin\psql.exe" --host $m1Host --port $m1Port --username $m1Role --dbname $cloneDb --command "SELECT current_database(), current_schema(), version(); SELECT count(*) AS migration_rows FROM \"_prisma_migrations\"; SELECT to_regclass('public.\"HeatMapRef\"') AS heatmapref_table, to_regclass('public.\"HeatMapRefBucketTarget\"') AS bucket_target_table;"

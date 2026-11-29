@@ -23,13 +23,41 @@ POSTGRES_REHEARSAL_AVAILABLE = os.name == "posix" and all(POSTGRES_TOOLS.values(
 class MigrationCompatibilityContractTests(unittest.TestCase):
     def test_repair_is_narrow_and_does_not_edit_historical_files(self) -> None:
         migration = ROOT / "prisma/migrations/20260305010000_currentwar_clantag_pk/migration.sql"
-        before = hashlib.sha256(migration.read_bytes()).hexdigest()
+        before = hashlib.sha256(compatibility._migration_bytes(migration)).hexdigest()
         sql = compatibility.compatibility_sql()
         self.assertIn("WarEventLogSubscription_pkey", sql)
         self.assertIn("CurrentWar_pkey", sql)
         self.assertIn("current_columns <> 3", sql)
         self.assertIn("applied_target", sql)
-        self.assertEqual(before, hashlib.sha256(migration.read_bytes()).hexdigest())
+        self.assertEqual(before, hashlib.sha256(compatibility._migration_bytes(migration)).hexdigest())
+
+    def test_migration_inventory_matches_prisma_checksum_across_checkout_line_endings(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory)
+            migration = runtime / "prisma" / "migrations" / "20260101000000_line_endings" / "migration.sql"
+            migration.parent.mkdir(parents=True)
+            migration.write_bytes(b"CREATE TABLE example (id integer);\r\n")
+            inventory = compatibility.migration_inventory(runtime)
+            self.assertEqual(inventory[0]["sha256"], hashlib.sha256(b"CREATE TABLE example (id integer);\n").hexdigest())
+
+    def test_history_accepts_only_current_content_with_checkout_line_endings(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            migration = Path(directory) / "migration.sql"
+            migration.write_bytes(b"CREATE TABLE example (id integer);\r\n")
+            expected = [{
+                "name": "20260101000000_line_endings",
+                "path": str(migration),
+                "sha256": hashlib.sha256(b"CREATE TABLE example (id integer);\n").hexdigest(),
+            }]
+            compatibility.validate_applied_history([{
+                "name": expected[0]["name"],
+                "checksum": hashlib.sha256(migration.read_bytes()).hexdigest(),
+            }], expected)
+            with self.assertRaises(compatibility.MigrationCompatibilityError):
+                compatibility.validate_applied_history([{
+                    "name": expected[0]["name"],
+                    "checksum": "0" * 64,
+                }], expected)
 
     def test_history_and_candidate_guards_reject_unexpected_states(self) -> None:
         incumbent = [
@@ -99,7 +127,7 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
                 if args[:3] == ["container", "inspect", "--format"]:
                     if removed:
                         return subprocess.CompletedProcess(args, 1, "", "not found")
-                    return subprocess.CompletedProcess(args, 0, json.dumps({"Id": container_id, "Name": "/clashcookies-migration-test", "Config": {"Image": image, "Labels": {"com.clashcookies.migration-operation": "test"}}, "HostConfig": {"NetworkMode": "private-net"}}), "")
+                    return subprocess.CompletedProcess(args, 0, json.dumps({"Id": container_id, "Name": "/clashcookies-migration-test", "Config": {"Image": image, "Labels": {"com.clashcookies.migration-operation": "test", "com.clashcookies.migration-purpose": "mutating"}}, "HostConfig": {"NetworkMode": "private-net"}}), "")
                 if args[:3] == ["container", "rm", "--force"]:
                     removed = True
                 return subprocess.CompletedProcess(args, 0, "", "")
@@ -137,7 +165,7 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
                 if args[:2] == ["container", "create"]:
                     return subprocess.CompletedProcess(args, 0, container_id + "\n", "")
                 if args[:3] == ["container", "inspect", "--format"]:
-                    return subprocess.CompletedProcess(args, 1, "", "not found") if cleanup_state["removed"] else subprocess.CompletedProcess(args, 0, json.dumps({"Id": container_id, "Name": "/clashcookies-migration-cleanup", "Config": {"Image": image, "Labels": {"com.clashcookies.migration-operation": "cleanup"}}, "HostConfig": {"NetworkMode": "private-net"}}), "")
+                    return subprocess.CompletedProcess(args, 1, "", "not found") if cleanup_state["removed"] else subprocess.CompletedProcess(args, 0, json.dumps({"Id": container_id, "Name": "/clashcookies-migration-cleanup", "Config": {"Image": image, "Labels": {"com.clashcookies.migration-operation": "cleanup", "com.clashcookies.migration-purpose": "mutating"}}, "HostConfig": {"NetworkMode": "private-net"}}), "")
                 if args[:3] == ["container", "rm", "--force"]:
                     return subprocess.CompletedProcess(args, 1, "", "daemon unavailable")
                 return subprocess.CompletedProcess(args, 0, "", "")
@@ -150,7 +178,7 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
                 if args[:2] == ["container", "create"]:
                     return subprocess.CompletedProcess(args, 0, container_id + "\n", "")
                 if args[:3] == ["container", "inspect", "--format"]:
-                    return subprocess.CompletedProcess(args, 1, "", "not found") if interrupted_state["removed"] else subprocess.CompletedProcess(args, 0, json.dumps({"Id": container_id, "Name": "/clashcookies-migration-interrupted", "Config": {"Image": image, "Labels": {"com.clashcookies.migration-operation": "interrupted"}}, "HostConfig": {"NetworkMode": "private-net"}}), "")
+                    return subprocess.CompletedProcess(args, 1, "", "not found") if interrupted_state["removed"] else subprocess.CompletedProcess(args, 0, json.dumps({"Id": container_id, "Name": "/clashcookies-migration-interrupted", "Config": {"Image": image, "Labels": {"com.clashcookies.migration-operation": "interrupted", "com.clashcookies.migration-purpose": "mutating"}}, "HostConfig": {"NetworkMode": "private-net"}}), "")
                 if args[:3] == ["container", "start", "--attach"]:
                     raise subprocess.TimeoutExpired(args, 1)
                 if args[:3] == ["container", "rm", "--force"]:
@@ -179,7 +207,7 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
                 if docker_args[:3] == ["container", "inspect", "--format"]:
                     if removed:
                         return subprocess.CompletedProcess(arguments, 1, "", "No such container")
-                    return subprocess.CompletedProcess(arguments, 0, json.dumps({"Id": container_id, "Name": "/clashcookies-migration-adapter", "Config": {"Image": image, "Labels": {"com.clashcookies.migration-operation": "adapter"}}, "HostConfig": {"NetworkMode": "private-net"}}), "")
+                    return subprocess.CompletedProcess(arguments, 0, json.dumps({"Id": container_id, "Name": "/clashcookies-migration-adapter", "Config": {"Image": image, "Labels": {"com.clashcookies.migration-operation": "adapter", "com.clashcookies.migration-purpose": "mutating"}}, "HostConfig": {"NetworkMode": "private-net"}}), "")
                 if docker_args[:2] == ["container", "rm"]:
                     removed = True
                     return subprocess.CompletedProcess(arguments, 0, "", "")
@@ -213,7 +241,7 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
                 if args[:3] == ["container", "inspect", "--format"]:
                     if state["removed"]:
                         return subprocess.CompletedProcess(args, 1, "", "No such container")
-                    return subprocess.CompletedProcess(args, 0, json.dumps({"Id": container_id, "Name": "/clashcookies-migration-reconcile", "Config": {"Image": image, "Labels": {"com.clashcookies.migration-operation": "reconcile"}}, "HostConfig": {"NetworkMode": "private-net"}}), "")
+                    return subprocess.CompletedProcess(args, 0, json.dumps({"Id": container_id, "Name": "/clashcookies-migration-reconcile", "Config": {"Image": image, "Labels": {"com.clashcookies.migration-operation": "reconcile", "com.clashcookies.migration-purpose": "mutating"}}, "HostConfig": {"NetworkMode": "private-net"}}), "")
                 if args[:3] == ["container", "rm", "--force"]:
                     state["removed"] = True
                 return subprocess.CompletedProcess(args, 0, "", "")
@@ -317,11 +345,11 @@ INSERT INTO "_prisma_migrations" VALUES ('a','{compatibility.HISTORICAL_CHECKSUM
 """
 
         def sql(database: str, statement: str) -> subprocess.CompletedProcess[str]:
-            return subprocess.run(["docker", "exec", postgres, "psql", "-U", "postgres", "-d", database, "-v", "ON_ERROR_STOP=1"], input=statement, capture_output=True, text=True, check=False, timeout=30)
+            return subprocess.run(["docker", "exec", "-i", "-e", "PGPASSWORD=artifact-test-password", postgres, "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", database, "-v", "ON_ERROR_STOP=1"], input=statement, capture_output=True, text=True, check=False, timeout=30)
 
         try:
             for database in databases:
-                created = subprocess.run(["docker", "exec", postgres, "createdb", "-U", "postgres", database], capture_output=True, text=True, check=False, timeout=30)
+                created = subprocess.run(["docker", "exec", "-e", "PGPASSWORD=artifact-test-password", postgres, "createdb", "-h", "127.0.0.1", "-U", "postgres", database], capture_output=True, text=True, check=False, timeout=30)
                 self.assertEqual(created.returncode, 0, created.stderr)
             first = databases[0]
             self.assertEqual(sql(first, setup).returncode, 0)

@@ -763,6 +763,8 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             config = lifecycle.LifecycleConfig(container_name=str(fixture["lifecycle_container_name"]), network=str(fixture["lifecycle_network"]), host_port=18081, env_file=Path(fixture["runtime_env"]), health_provenance="application")
             migration_plan = production_wrapper._migration_plan(tx, fixture["identity_digest"], fixture["metadata_digest"], env_file=Path(fixture["runtime_env"]), docker=docker, network=config.network)
             self.assertTrue(migration_plan["required"])
+            incumbent_history = [{"name": item["name"], "checksum": item["sha256"]} for item in migrations.migration_inventory(Path(fixture["legacy_runtime"]))]
+            candidate_history = [{"name": item["name"], "checksum": item["sha256"]} for item in migrations.migration_inventory(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime")]
             forward, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], retention.LEGACY_BASELINE_ID, None, "activation-forward", execution_mode="operational", migration=migration_plan)
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
@@ -832,7 +834,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             try:
                 deadline = time.monotonic() + 30
                 while time.monotonic() < deadline:
-                    locked = subprocess.run(["docker", "exec", postgres, "psql", "-At", "-U", "postgres", "-d", database_name, "-c", "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='CurrentWar' AND l.mode='AccessShareLock' AND l.granted;"], capture_output=True, text=True, check=False, timeout=10)
+                    locked = subprocess.run(["docker", "exec", "-e", "PGPASSWORD=artifact-test-password", postgres, "psql", "-h", "127.0.0.1", "-At", "-U", "postgres", "-d", database_name, "-c", "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='CurrentWar' AND l.mode='AccessShareLock' AND l.granted;"], capture_output=True, text=True, check=False, timeout=10)
                     if locked.returncode == 0 and locked.stdout.strip() == "1":
                         break
                     time.sleep(0.5)
@@ -843,7 +845,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 migrator_id = None
                 deadline = time.monotonic() + 60
                 while time.monotonic() < deadline:
-                    listed = subprocess.run(["docker", "container", "ls", "-q", "--no-trunc", "--filter", f"label=com.clashcookies.migration-operation={operation_id}"], capture_output=True, text=True, check=False, timeout=10)
+                    listed = subprocess.run(["docker", "container", "ls", "-q", "--no-trunc", "--filter", f"label=com.clashcookies.migration-operation={operation_id}", "--filter", "label=com.clashcookies.migration-purpose=mutating"], capture_output=True, text=True, check=False, timeout=10)
                     ids = [line.strip() for line in listed.stdout.splitlines() if line.strip()]
                     if len(ids) == 1:
                         migrator_id = ids[0]
@@ -856,16 +858,29 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 self.assertNotEqual(process.returncode, 0, stdout + stderr)
                 self.assertIn("migration", stderr.lower())
                 self.assertEqual(tx.store.load()["activation_operations"][operation_id]["phase"], "recovery-required")
+                observed_rows = subprocess.run(["docker", "exec", "-e", "PGPASSWORD=artifact-test-password", postgres, "psql", "-h", "127.0.0.1", "-At", "-F", "|", "-U", "postgres", "-d", database_name, "-c", "SELECT migration_name, checksum FROM \"_prisma_migrations\" WHERE rolled_back_at IS NULL ORDER BY started_at, id;"], capture_output=True, text=True, check=False, timeout=30)
+                self.assertEqual(observed_rows.returncode, 0, observed_rows.stderr)
+                observed_history = [{"name": row.split("|", 1)[0], "checksum": row.split("|", 1)[1]} for row in observed_rows.stdout.splitlines() if row.strip()]
+                if observed_history == incumbent_history:
+                    observed_state = "incumbent"
+                elif observed_history == candidate_history:
+                    observed_state = "candidate"
+                else:
+                    observed_state = "partial-or-uncertain"
             finally:
                 if process is not None and process.poll() is None:
                     process.kill()
                     process.communicate(timeout=30)
-                subprocess.run(["docker", "exec", postgres, "psql", "-At", "-U", "postgres", "-d", database_name, "-c", "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND datname = current_database() AND query LIKE '%pg_sleep(120)%';"], capture_output=True, text=True, check=False, timeout=30)
+                subprocess.run(["docker", "exec", "-e", "PGPASSWORD=artifact-test-password", postgres, "psql", "-h", "127.0.0.1", "-At", "-U", "postgres", "-d", database_name, "-c", "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND datname = current_database() AND query LIKE '%pg_sleep(120)%';"], capture_output=True, text=True, check=False, timeout=30)
             reconciled = self._run_production_wrapper(fixture, mode="reconcile", operation_id=operation_id, retry_key=retry_key, port=18082, envelope=forward)
-            self.assertEqual(reconciled.returncode, 0, reconciled.stderr)
-            final = tx.store.load()["activation_operations"][operation_id]
-            self.assertEqual(final["phase"], "successful-activation")
-            self.assertEqual(final["migration"]["outcome"], "applied")
+            if observed_state == "partial-or-uncertain":
+                self.assertNotEqual(reconciled.returncode, 0)
+                self.assertIn("partial or uncertain", reconciled.stderr.lower())
+            else:
+                self.assertEqual(reconciled.returncode, 0, reconciled.stderr)
+                final = tx.store.load()["activation_operations"][operation_id]
+                self.assertEqual(final["phase"], "successful-activation")
+                self.assertIn(final["migration"]["outcome"], {"applied", "already-applied"})
 
     @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1", "mandatory Linux coordinator integration")
     def test_real_coordinator_three_successive_activations_and_subsequent_rollback(self) -> None:

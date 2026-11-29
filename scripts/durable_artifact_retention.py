@@ -49,6 +49,8 @@ MAX_RELEASE_ENTRIES = 16
 MAX_ACTIVATION_OPERATIONS = 8
 MAX_RETIRED_ACTIVATION_HISTORY = 64
 MAX_PREPARED_GC_TRANSACTIONS = MAX_GC_TRANSACTIONS
+RETIRED_ACTIVATION_ARCHIVE_CONTRACT = "clashcookies.retired-activation-archive"
+RETIRED_ACTIVATION_ARCHIVE_VERSION = 1
 ACTIVATION_PHASES = (
     "validated-intent",
     "authorization-consumption-pending",
@@ -281,6 +283,13 @@ def _initial_state() -> dict[str, Any]:
         "operations": {},
         "activation_operations": {},
         "retired_activation_history": {},
+        "retired_activation_archive": {
+            "contract": RETIRED_ACTIVATION_ARCHIVE_CONTRACT,
+            "version": RETIRED_ACTIVATION_ARCHIVE_VERSION,
+            "count": 0,
+            "head_sha256": "0" * 64,
+            "last_operation_id": None,
+        },
         "prepared_gc_transactions": {},
         "gc_transactions": {},
     }
@@ -417,7 +426,7 @@ def _validate_state(state: Any) -> dict[str, Any]:
     _require(isinstance(state, dict), "retention metadata must be an object")
     legacy_expected = {"contract", "version", "generation", "updated_at", "active_release", "previous_known_good_release", "legacy_baseline", "releases", "operations", "gc_transactions"}
     expected_v2 = legacy_expected | {"pointer_generation", "activation_operations"}
-    expected = expected_v2 | {"retired_activation_history", "prepared_gc_transactions"}
+    expected = expected_v2 | {"retired_activation_history", "retired_activation_archive", "prepared_gc_transactions"}
     if state.get("version") == LEGACY_RETENTION_VERSION and set(state) == legacy_expected:
         # This is a validated schema upgrade, not initialization: every v1
         # field is still checked below and the first mutating save publishes v2.
@@ -425,12 +434,26 @@ def _validate_state(state: Any) -> dict[str, Any]:
         state["pointer_generation"] = state["generation"]
         state["activation_operations"] = {}
         state["retired_activation_history"] = {}
+        state["retired_activation_archive"] = {
+            "contract": RETIRED_ACTIVATION_ARCHIVE_CONTRACT,
+            "version": RETIRED_ACTIVATION_ARCHIVE_VERSION,
+            "count": 0,
+            "head_sha256": "0" * 64,
+            "last_operation_id": None,
+        }
         state["prepared_gc_transactions"] = {}
     if set(state) == expected_v2:
         # Existing v2 state is upgraded in memory and becomes durable at the
         # next atomic mutation.  No release or authorization evidence is
         # discarded by this compatibility upgrade.
         state["retired_activation_history"] = {}
+        state["retired_activation_archive"] = {
+            "contract": RETIRED_ACTIVATION_ARCHIVE_CONTRACT,
+            "version": RETIRED_ACTIVATION_ARCHIVE_VERSION,
+            "count": 0,
+            "head_sha256": "0" * 64,
+            "last_operation_id": None,
+        }
         state["prepared_gc_transactions"] = {}
     _require(set(state) == expected, "retention metadata has missing or unexpected fields")
     _require(state["contract"] == RETENTION_CONTRACT and state["version"] == RETENTION_VERSION, "retention metadata contract version is unsupported")
@@ -441,6 +464,11 @@ def _validate_state(state: Any) -> dict[str, Any]:
     _require(isinstance(state["operations"], dict) and len(state["operations"]) <= MAX_RELEASES, "retention operation table is invalid")
     _require(isinstance(state["activation_operations"], dict) and len(state["activation_operations"]) <= MAX_ACTIVATION_OPERATIONS, "retention activation-operation table is invalid")
     _require(isinstance(state["retired_activation_history"], dict) and len(state["retired_activation_history"]) <= MAX_RETIRED_ACTIVATION_HISTORY, "retired activation history is invalid")
+    archive = state["retired_activation_archive"]
+    _require(isinstance(archive, dict) and set(archive) == {"contract", "version", "count", "head_sha256", "last_operation_id"}, "retired activation archive is malformed")
+    _require(archive["contract"] == RETIRED_ACTIVATION_ARCHIVE_CONTRACT and archive["version"] == RETIRED_ACTIVATION_ARCHIVE_VERSION, "retired activation archive contract is unsupported")
+    _require(type(archive["count"]) is int and archive["count"] >= 0 and provenance.SHA256_RE.fullmatch(archive["head_sha256"]) is not None, "retired activation archive digest is malformed")
+    _require(archive["last_operation_id"] is None or (isinstance(archive["last_operation_id"], str) and archive["last_operation_id"] != ""), "retired activation archive operation identity is malformed")
     _require(isinstance(state["prepared_gc_transactions"], dict) and len(state["prepared_gc_transactions"]) <= MAX_PREPARED_GC_TRANSACTIONS, "prepared-runtime GC transaction table is invalid")
     _require(isinstance(state["gc_transactions"], dict) and len(state["gc_transactions"]) <= MAX_GC_TRANSACTIONS, "retention GC transaction table is invalid")
     legacy = state["legacy_baseline"]
@@ -1273,11 +1301,29 @@ class RetentionStore:
             for operation in candidates[:max_records]:
                 operation_id = operation["operation_id"]
                 _require(operation_id not in state["retired_activation_history"], "activation history contains a conflicting retired operation")
-                _require(len(state["retired_activation_history"]) < MAX_RETIRED_ACTIVATION_HISTORY, "retired activation history capacity is exhausted")
                 detached = copy.deepcopy(operation)
                 if detached.get("delivery_consumption") is not None and detached.get("delivery_authorization") is None:
                     envelope_path = self.root / f"release-{detached['candidate_release']}" / "authorization-envelope.json"
                     detached["delivery_authorization"] = _read_json(envelope_path, provenance.MAX_AUTHORIZATION_RECORD_BYTES, "retained delivery authorization")
+                if len(state["retired_activation_history"]) >= MAX_RETIRED_ACTIVATION_HISTORY:
+                    oldest_id, oldest = min(state["retired_activation_history"].items(), key=lambda item: (str(item[1].get("updated_at", "")), str(item[0])))
+                    summary = {
+                        "operation_id": oldest_id,
+                        "candidate_release": oldest.get("candidate_release"),
+                        "phase": oldest.get("phase"),
+                        "authorization_record_sha256": oldest.get("authorization_record_sha256"),
+                        "rollback_authorization_record_sha256": oldest.get("rollback_authorization_record_sha256"),
+                        "forward_record_sha256": (oldest.get("forward_consumption") or {}).get("record_sha256"),
+                        "delivery_record_sha256": (oldest.get("delivery_consumption") or {}).get("record_sha256"),
+                        "rollback_record_sha256": (oldest.get("rollback_consumption") or {}).get("record_sha256"),
+                        "migration_evidence_sha256": (oldest.get("migration") or {}).get("evidence_sha256"),
+                        "updated_at": oldest.get("updated_at"),
+                    }
+                    archive = state["retired_activation_archive"]
+                    archive["head_sha256"] = hashlib.sha256(_canonical({"previous": archive["head_sha256"], "entry": summary})).hexdigest()
+                    archive["count"] += 1
+                    archive["last_operation_id"] = oldest_id
+                    state["retired_activation_history"].pop(oldest_id, None)
                 state["retired_activation_history"][operation_id] = detached
                 state["activation_operations"].pop(operation_id)
                 retired.append(operation_id)
@@ -1794,8 +1840,13 @@ class RetentionStore:
             inventory = self.inventory(assume_locked=True)
             transaction_ids = set(state["gc_transactions"])
             historical_refs = self._activation_reference_set(state)
+            prepared_refs = {
+                operation["release_sha256"]
+                for operation in state["operations"].values()
+                if operation.get("kind") == "immutable-runtime-preparation" and operation.get("phase") == "completed"
+            }
             transaction_unknown = [{"publication": transaction["publication_name"], "reason": "gc-transaction-recovery-required"} for transaction in state["gc_transactions"].values() if not (self.root / transaction["publication_name"]).exists()]
-            candidates = [] if inventory.get("truncated") else [item for item in inventory["known"] if item["eligible"] and item["identity_sha256"] not in transaction_ids and item["identity_sha256"] not in historical_refs]
+            candidates = [] if inventory.get("truncated") else [item for item in inventory["known"] if item["eligible"] and item["identity_sha256"] not in transaction_ids and item["identity_sha256"] not in historical_refs and item["identity_sha256"] not in prepared_refs]
             candidates = candidates[:max_deletions]
             deleted: list[str] = []
             if execute:
@@ -1819,7 +1870,7 @@ class RetentionStore:
                     current["releases"].pop(digest, None)
                     current["gc_transactions"].pop(digest, None)
                     self._save(current)
-            return {"dry_run": not execute, "candidates": [item["identity_sha256"] for item in candidates], "deleted": deleted, "unknown": inventory["unknown"] + transaction_unknown, "protected": sorted({item["identity_sha256"] for item in inventory["known"] if not item["eligible"]} | transaction_ids | historical_refs)}
+            return {"dry_run": not execute, "candidates": [item["identity_sha256"] for item in candidates], "deleted": deleted, "unknown": inventory["unknown"] + transaction_unknown, "protected": sorted({item["identity_sha256"] for item in inventory["known"] if not item["eligible"]} | transaction_ids | historical_refs | prepared_refs)}
         if assume_locked:
             return collect()
         with activity_lock(self.root):
@@ -1912,6 +1963,7 @@ class RetentionStore:
                     if execute:
                         current = self.load()
                         _require(current["prepared_gc_transactions"].get(digest) == transaction, "prepared-runtime recovery marker changed")
+                        current["operations"] = {operation_id: operation for operation_id, operation in current["operations"].items() if not (operation.get("release_sha256") == digest and operation.get("kind") == "immutable-runtime-preparation" and operation.get("phase") == "completed")}
                         current["prepared_gc_transactions"].pop(digest, None)
                         self._save(current)
                         recovered.append(digest)
@@ -1967,6 +2019,7 @@ class RetentionStore:
                     self._delete_owned_prepared(prepared_root, path, root_owner, owner)
                     deleted.append(digest)
                     current = self.load()
+                    current["operations"] = {operation_id: operation for operation_id, operation in current["operations"].items() if not (operation.get("release_sha256") == digest and operation.get("kind") == "immutable-runtime-preparation" and operation.get("phase") == "completed")}
                     current["prepared_gc_transactions"].pop(digest, None)
                     self._save(current)
             return {"dry_run": not execute, "candidates": candidates, "deleted": deleted, "recovered": recovered, "unknown": unknown, "protected": sorted(protected | active_refs | set(state["prepared_gc_transactions"]))}
@@ -1974,6 +2027,13 @@ class RetentionStore:
             return collect()
         with activity_lock(self.root):
             return collect()
+
+    def garbage_collect_coordinated(self, prepared_root: Path, *, execute: bool = False, max_deletions: int = MAX_GC_DELETIONS) -> dict[str, Any]:
+        """GC prepared and publication material under one durable lock order."""
+        with activity_lock(self.root):
+            prepared = self.garbage_collect_prepared(prepared_root, execute=execute, max_deletions=max_deletions, assume_locked=True)
+            publication = self.garbage_collect(execute=execute, max_deletions=max_deletions, assume_locked=True)
+            return {"dry_run": not execute, "prepared": prepared, "publication": publication}
 
     def recover(self, *, assume_locked: bool = False) -> dict[str, Any]:
         """Explicitly reconcile interrupted GC transactions under the shared lock."""
@@ -2030,7 +2090,7 @@ class RetentionStore:
         them as live targets.
         """
         references: set[str] = set()
-        operations = state.get("activation_operations", {}).values()
+        operations = (operation for operation in state.get("activation_operations", {}).values() if operation.get("phase") not in ACTIVATION_TERMINAL_PHASES)
         for operation in operations:
             for field in ("candidate_release", "incumbent_release", "previous_known_good_release", "rollback_target"):
                 value = operation.get(field)

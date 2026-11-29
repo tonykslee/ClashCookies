@@ -802,12 +802,14 @@ jobs:
           set -euo pipefail
           fresh_db="artifact_migration_fresh"
           incumbent_db="artifact_migration_incumbent"
+          interruption_db="artifact_migration_interruption"
           code_only_db="artifact_code_only"
-          for database in "$fresh_db" "$incumbent_db" "$code_only_db"; do
-            docker exec "$CC_RUNTIME_ARTIFACT_POSTGRES" createdb -U postgres "$database"
+          for database in "$fresh_db" "$incumbent_db" "$interruption_db" "$code_only_db"; do
+            docker exec -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" createdb -h 127.0.0.1 -U postgres "$database"
           done
           echo "CC_MIGRATION_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${fresh_db}?schema=public" >> "$GITHUB_ENV"
           echo "CC_PREPARED_CANDIDATE_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${incumbent_db}?schema=public" >> "$GITHUB_ENV"
+          echo "CC_INTERRUPTION_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${interruption_db}?schema=public" >> "$GITHUB_ENV"
           echo "CC_PUBLIC_LIFECYCLE_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${code_only_db}?schema=public" >> "$GITHUB_ENV"
 
       - name: Prepare mandatory migration rehearsal runtime
@@ -839,6 +841,7 @@ jobs:
           test -n "$CC_MIGRATION_RUNTIME_ROOT"
           test -f "$CC_MIGRATION_ENV_FILE"
           docker network inspect "$CC_RUNTIME_ARTIFACT_DOCKER_NETWORK" >/dev/null
+          docker pull --platform "$RUNTIME_ARTIFACT_PLATFORM" "$RUNTIME_ARTIFACT_IMAGE"
           CC_REAL_MIGRATION_REHEARSAL=1 python -m unittest \
             tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_real_clean_chain_and_repeated_deployment \
             tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_real_docker_historical_failure_and_rename_idempotence \
@@ -852,8 +855,12 @@ jobs:
           test "$CC_REAL_RECEIVER" = 1
           test "$CC_RECEIVER_NETWORK_DISABLED" = 1
           export CC_REAL_RUNTIME_LIFECYCLE=1
+          docker pull --platform "$RUNTIME_ARTIFACT_PLATFORM" "$RUNTIME_ARTIFACT_IMAGE"
           python -m unittest \
             tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback \
+            -v
+          export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_INTERRUPTION_DATABASE_URL"
+          python -m unittest \
             tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_migration_interruption_reconciles -v
 
       - name: Run mandatory public lifecycle integration

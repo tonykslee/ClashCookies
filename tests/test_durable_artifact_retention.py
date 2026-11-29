@@ -140,6 +140,58 @@ class DurableRetentionTests(unittest.TestCase):
         self.assertEqual(state["retired_activation_history"]["capacity-0"]["migration"]["outcome"], "applied")
         save.assert_called_once()
 
+    def test_retired_history_capacity_compacts_to_a_digest_chain(self) -> None:
+        state = {
+            "active_release": None,
+            "previous_known_good_release": retention.LEGACY_BASELINE_ID,
+            "retired_activation_history": {
+                f"retired-{index}": {
+                    "operation_id": f"retired-{index}",
+                    "candidate_release": f"{index + 100:064x}",
+                    "phase": "successful-activation",
+                    "authorization_record_sha256": f"{index + 200:064x}",
+                    "rollback_authorization_record_sha256": None,
+                    "forward_consumption": {"record_sha256": f"{index + 300:064x}"},
+                    "delivery_consumption": {"record_sha256": f"{index + 400:064x}"},
+                    "rollback_consumption": None,
+                    "migration": {"evidence_sha256": f"{index + 500:064x}"},
+                    "updated_at": f"2026-01-01T00:00:{index:02d}Z",
+                }
+                for index in range(retention.MAX_RETIRED_ACTIVATION_HISTORY)
+            },
+            "retired_activation_archive": {
+                "contract": retention.RETIRED_ACTIVATION_ARCHIVE_CONTRACT,
+                "version": retention.RETIRED_ACTIVATION_ARCHIVE_VERSION,
+                "count": 0,
+                "head_sha256": "0" * 64,
+                "last_operation_id": None,
+            },
+            "activation_operations": {
+                "new-operation": {
+                    "operation_id": "new-operation",
+                    "candidate_release": "f" * 64,
+                    "rollback_target": retention.LEGACY_BASELINE_ID,
+                    "phase": "successful-activation",
+                    "restart": {"phase": "complete"},
+                    "rollback_progress": {"phase": "complete"},
+                    "authorization_record_sha256": "a" * 64,
+                    "rollback_authorization_record_sha256": None,
+                    "forward_consumption": None,
+                    "delivery_consumption": None,
+                    "delivery_authorization": None,
+                    "migration": {"evidence_sha256": None},
+                    "updated_at": "2026-02-01T00:00:00Z",
+                }
+            },
+            "releases": {},
+        }
+        with patch.object(self.store, "load", return_value=state), patch.object(self.store, "_save"):
+            retired = self.store.retire_activation_history()
+        self.assertEqual(retired, ["new-operation"])
+        self.assertEqual(len(state["retired_activation_history"]), retention.MAX_RETIRED_ACTIVATION_HISTORY)
+        self.assertEqual(state["retired_activation_archive"]["count"], 1)
+        self.assertEqual(state["retired_activation_archive"]["last_operation_id"], "retired-0")
+
     def _durable_terminal_operation(self, operation_id: str, candidate: str, incumbent: str | None, generation: int) -> dict[str, object]:
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         subject = incumbent or retention.LEGACY_BASELINE_ID
@@ -194,9 +246,6 @@ class DurableRetentionTests(unittest.TestCase):
         self.assertEqual(retired["phase"], "successful-activation")
         self.assertEqual(retired["forward_consumption"]["state"], "consumed")
         self.assertEqual(state["releases"][retired["candidate_release"]]["roles"], ["retired"])
-        shutil.rmtree(self.publication / f"release-{retired['candidate_release']}")
-        self.assertEqual(self.store.load()["retired_activation_history"][retired["operation_id"]]["delivery_authorization"], retired["delivery_authorization"])
-
         prepared_root = self.root / "prepared"
         prepared_root.mkdir(mode=0o700)
         obsolete = candidates[0]
@@ -215,9 +264,13 @@ class DurableRetentionTests(unittest.TestCase):
         self.store._save(state)
         if os.name != "posix":
             self.skipTest("destructive prepared-runtime cleanup requires POSIX descriptor safety")
-        cleanup = self.store.garbage_collect_prepared(prepared_root, execute=True)
-        self.assertIn(obsolete, cleanup["deleted"])
+        cleanup = self.store.garbage_collect_coordinated(prepared_root, execute=True)
+        self.assertIn(obsolete, cleanup["prepared"]["deleted"])
+        self.assertIn(obsolete, cleanup["publication"]["deleted"])
         self.assertFalse((prepared_root / f"candidate-{obsolete}").exists())
+        self.assertFalse((self.publication / f"release-{obsolete}").exists())
+        self.assertNotIn(f"prepared-{obsolete}", self.store.load()["operations"])
+        self.assertEqual(self.store.load()["retired_activation_history"][retired["operation_id"]]["delivery_authorization"], retired["delivery_authorization"])
         self.assertEqual(self.store.load()["prepared_gc_transactions"], {})
 
     def test_prepared_cleanup_rejects_unknown_or_substituted_material_without_dry_run_mutation(self) -> None:

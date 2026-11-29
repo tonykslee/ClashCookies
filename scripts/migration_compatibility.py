@@ -28,9 +28,9 @@ HISTORICAL_PREDECESSOR = "20260226183000_add_war_event_log_subscription"
 OLD_CONSTRAINT = "WarEventLogSubscription_pkey"
 NEW_CONSTRAINT = "CurrentWar_pkey"
 HISTORICAL_CHECKSUMS = {
-    HISTORICAL_PREDECESSOR: "cfd842c0db8bc5241b47b0bfc8554ca2f89886433137e0d6a72145c845e121d1",
-    HISTORICAL_RENAME: "170bf56b6fe0053b56aa232b5dd468d5e7e22165645bc4ff034da93eb113e836",
-    HISTORICAL_PK_REPAIR: "01d932b2b1a6509fff763b49ee8c6eead74ebc341d1f08522f2c9a845c4949bf",
+    HISTORICAL_PREDECESSOR: "57b54b4101fdd4e3a5779b05c720eb92ac5b23a989f2ffb38acbe711965654a6",
+    HISTORICAL_RENAME: "3c9b38c5caf9d3f146872b4bc049958b9c36ec350db640060ad816d6fdab2b17",
+    HISTORICAL_PK_REPAIR: "5cc16232861b72a9422b1ce394cc7c18748c9685d09638197837ecf88bdc39f9",
 }
 HISTORICAL_PREFIX_REQUIRED = (HISTORICAL_PREDECESSOR, HISTORICAL_RENAME)
 MAX_OUTPUT_BYTES = 256 * 1024
@@ -57,6 +57,12 @@ def _canonical(value: Any) -> bytes:
         _fail(f"migration evidence is not canonical JSON: {error}")
 
 
+def _migration_bytes(path: Path) -> bytes:
+    """Hash the bytes Prisma hashes, independent of checkout line endings."""
+    _require(path.is_file() and not path.is_symlink(), "candidate Prisma migration entry is unavailable")
+    return path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+
+
 def migration_inventory(runtime_root: Path) -> list[dict[str, str]]:
     """Return the authenticated application migration inventory."""
     root = runtime_root / "prisma" / "migrations"
@@ -70,9 +76,35 @@ def migration_inventory(runtime_root: Path) -> list[dict[str, str]]:
             continue
         _require(migration.is_file() and not migration.is_symlink(), "candidate Prisma migration entry is unsafe")
         _require(re.fullmatch(r"[0-9]{14}_[A-Za-z0-9_]+", directory.name) is not None, "candidate Prisma migration name is malformed")
-        entries.append({"name": directory.name, "path": f"prisma/migrations/{directory.name}/migration.sql", "sha256": hashlib.sha256(migration.read_bytes()).hexdigest()})
+        entries.append({"name": directory.name, "path": f"prisma/migrations/{directory.name}/migration.sql", "sha256": hashlib.sha256(_migration_bytes(migration)).hexdigest()})
     _require(0 < len(entries) <= MAX_MIGRATION_ENTRIES, "candidate Prisma migration inventory is empty or oversized")
     return entries
+
+
+def _migration_checksum_candidates(item: dict[str, str]) -> set[str]:
+    """Return the canonical checksum and the exact checkout-byte checksum.
+
+    Prisma records the bytes it receives.  A protected Windows database can
+    therefore contain a CRLF checksum while the authenticated runtime
+    inventory is LF-canonicalized for Linux.  Both forms are accepted only
+    when they are the same migration content; a changed migration has no
+    accepted checksum.
+    """
+    candidates = {item["sha256"]}
+    path = Path(item.get("path", ""))
+    if path.is_file() and not path.is_symlink():
+        candidates.add(hashlib.sha256(path.read_bytes()).hexdigest())
+    return candidates
+
+
+def _history_matches(applied: list[dict[str, str]], expected: list[dict[str, str]]) -> bool:
+    if len(applied) != len(expected):
+        return False
+    return all(
+        actual.get("name") == item["name"]
+        and actual.get("checksum") in _migration_checksum_candidates(item)
+        for actual, item in zip(applied, expected)
+    )
 
 
 def schema_digest(runtime_root: Path) -> str:
@@ -293,22 +325,22 @@ def validate_applied_history(applied: list[dict[str, str]], expected: list[dict[
     for item in applied:
         name = item.get("name")
         _require(isinstance(name, str) and name not in seen and name in expected_by_name, "database migration history is missing or ambiguous")
-        _require(item.get("checksum") == expected_by_name[name]["sha256"], f"database migration checksum differs for {name}")
+        _require(item.get("checksum") in _migration_checksum_candidates(expected_by_name[name]), f"database migration checksum differs for {name}")
         seen.add(name)
     _require([item["name"] for item in applied] == [item["name"] for item in expected[:len(applied)]], "database migration history is not an exact historical prefix")
 
 
 def validate_exact_history(applied: list[dict[str, str]], expected: list[dict[str, str]]) -> None:
     """Require the database to contain the complete authenticated history."""
-    _require(list(applied) == [{"name": item["name"], "checksum": item["sha256"]} for item in expected], "database migration history is not the exact authenticated history")
+    _require(_history_matches(applied, expected), "database migration history is not the exact authenticated history")
 
 
 def validate_candidate_history(applied: list[dict[str, str]], candidate: list[dict[str, str]]) -> str:
     """Classify the database after an interrupted candidate migration."""
-    expected = {item["name"]: item["sha256"] for item in candidate}
+    expected = {item["name"]: item for item in candidate}
     _require(len(applied) <= len(candidate), "database contains an unknown migration")
     for item in applied:
-        _require(item.get("name") in expected and item.get("checksum") == expected[item["name"]], "database migration state has an incompatible checksum")
+        _require(item.get("name") in expected and item.get("checksum") in _migration_checksum_candidates(expected[item["name"]]), "database migration state has an incompatible checksum")
     names = [item["name"] for item in applied]
     candidate_names = [item["name"] for item in candidate]
     _require(names == candidate_names[:len(names)], "database migration state is not an exact candidate prefix")
@@ -383,7 +415,7 @@ def _stage_historical_prefix(runtime_root: Path, prefix: list[dict[str, str]]) -
         destination = stage_root / entry["path"]
         destination.parent.mkdir(parents=True, exist_ok=True)
         _require(source.is_file() and not source.is_symlink(), "retained historical migration file is unavailable")
-        _require(hashlib.sha256(source.read_bytes()).hexdigest() == entry["sha256"], "retained historical migration file changed during staging")
+        _require(hashlib.sha256(_migration_bytes(source)).hexdigest() == entry["sha256"], "retained historical migration file changed during staging")
         shutil.copy2(source, destination)
     return stage
 
@@ -395,8 +427,8 @@ def execute_migrations(runtime_root: Path, env_file: Path | None, *, timeout_sec
     prefix = _historical_prefix(inventory)
     state = inspect_database(runtime_root, env_file, timeout_seconds=min(timeout_seconds, 30.0), inspector=inspector)
     prefix_bootstrapped = False
-    expected_inventory = [{"name": item["name"], "checksum": item["sha256"]} for item in inventory]
-    expected_prefix = [{"name": item["name"], "checksum": item["sha256"]} for item in prefix]
+    expected_inventory = inventory
+    expected_prefix = prefix
     if not state.history_exists or not state.applied:
         _require(state.application_object_count == 0, "fresh migration initialization refuses a non-empty application catalog without authenticated history")
         with _stage_historical_prefix(runtime_root, prefix) as stage:
@@ -404,17 +436,17 @@ def execute_migrations(runtime_root: Path, env_file: Path | None, *, timeout_sec
             _run_prisma(runtime_root, env_file, ["migrate", "deploy", "--schema", "/migration-stage/prisma/schema.prisma" if command_runner is not None else str(stage_root / "prisma" / "schema.prisma")], timeout_seconds=timeout_seconds, command_runner=command_runner, schema_root=stage_root)
         state = inspect_database(runtime_root, env_file, timeout_seconds=min(timeout_seconds, 30.0), inspector=inspector)
         prefix_bootstrapped = True
-        _require(list(state.applied) == expected_prefix, "fresh historical prefix deployment did not produce the exact authenticated prefix")
+        _require(_history_matches(list(state.applied), expected_prefix), "fresh historical prefix deployment did not produce the exact authenticated prefix")
     else:
         validate_applied_history(list(state.applied), inventory)
-    if list(state.applied) == expected_inventory:
+    if _history_matches(list(state.applied), expected_inventory):
         return {"status": "no-op", "tool": "retained-prisma", "compatibility": None, "historical_prefix_bootstrapped": prefix_bootstrapped, "observed_history_count": len(state.applied), "database_identity_sha256": state.identity_sha256}
-    repair_required = list(state.applied) == expected_prefix
+    repair_required = _history_matches(list(state.applied), expected_prefix)
     if repair_required:
         _run_prisma(runtime_root, env_file, ["db", "execute", "--schema", "prisma/schema.prisma", "--stdin"], timeout_seconds=timeout_seconds, input_text=compatibility_sql(), command_runner=command_runner, schema_root=runtime_root)
     _run_prisma(runtime_root, env_file, ["migrate", "deploy", "--schema", "prisma/schema.prisma"], timeout_seconds=timeout_seconds, command_runner=command_runner, schema_root=runtime_root)
     observed = inspect_database(runtime_root, env_file, timeout_seconds=min(timeout_seconds, 30.0), inspector=inspector)
-    _require(list(observed.applied) == expected_inventory, "complete Prisma migration history was not observed after deployment")
+    _require(_history_matches(list(observed.applied), expected_inventory), "complete Prisma migration history was not observed after deployment")
     return {"status": "completed", "tool": "retained-prisma", "compatibility": HISTORICAL_PK_REPAIR if repair_required else None, "historical_prefix_bootstrapped": prefix_bootstrapped, "observed_history_count": len(observed.applied), "database_identity_sha256": observed.identity_sha256}
 
 
@@ -428,7 +460,7 @@ def docker_command_runner(*, docker_run: Callable[..., subprocess.CompletedProce
     def call(arguments: list[str], timeout: float, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
         return docker_run(arguments, timeout=timeout, input_text=input_text)
 
-    def inspect_owned(container_id: str, name: str, label: str, timeout: float) -> dict[str, Any] | None:
+    def inspect_owned(container_id: str, name: str, label: str, purpose: str, timeout: float) -> dict[str, Any] | None:
         result = call(["container", "inspect", "--format", "{{json .}}", container_id], timeout)
         if result.returncode != 0:
             diagnostic = (result.stderr or "").lower()
@@ -442,15 +474,15 @@ def docker_command_runner(*, docker_run: Callable[..., subprocess.CompletedProce
         _require(isinstance(parsed, dict) and parsed.get("Id") == container_id and parsed.get("Name") == "/" + name, "migrator container identity changed")
         config = parsed.get("Config") or {}
         labels = config.get("Labels") or {}
-        _require(labels.get("com.clashcookies.migration-operation") == label and config.get("Image") == image, "migrator container ownership is not exact")
+        _require(labels.get("com.clashcookies.migration-operation") == label and labels.get("com.clashcookies.migration-purpose") == purpose and config.get("Image") == image, "migrator container ownership is not exact")
         host_config = parsed.get("HostConfig") or {}
         _require(host_config.get("NetworkMode") == network, "migrator container network ownership is not exact")
         return parsed
 
-    def invoke(entrypoint: str, arguments: list[str], *, input_text: str | None, schema_root: Path, timeout: float) -> subprocess.CompletedProcess[str]:
+    def invoke(entrypoint: str, arguments: list[str], *, input_text: str | None, schema_root: Path, timeout: float, purpose: str) -> subprocess.CompletedProcess[str]:
         name = f"clashcookies-migration-{safe_id}"
         label = operation_id
-        docker_args = ["container", "create", "--pull=never", "--platform", platform, "--interactive", "--name", name, "--network", network, "--label", "com.clashcookies.migration-operation=" + label, "--env-file", str(env_file), "--volume", f"{runtime_root}:/app:ro"]
+        docker_args = ["container", "create", "--pull=never", "--platform", platform, "--interactive", "--name", name, "--network", network, "--label", "com.clashcookies.migration-operation=" + label, "--label", "com.clashcookies.migration-purpose=" + purpose, "--env-file", str(env_file), "--volume", f"{runtime_root}:/app:ro"]
         if schema_root.resolve() != runtime_root.resolve():
             docker_args.extend(["--volume", f"{schema_root}:/migration-stage:ro"])
         docker_args.extend(["--workdir", "/app", "--entrypoint", entrypoint, image, *arguments])
@@ -465,7 +497,7 @@ def docker_command_runner(*, docker_run: Callable[..., subprocess.CompletedProce
                 return created
             _require(len(existing_ids) == 1 and re.fullmatch(r"[0-9a-f]{12,64}", existing_ids[0]) is not None, "migrator name collision is ambiguous")
             stale_id = existing_ids[0]
-            _require(inspect_owned(stale_id, name, label, min(timeout, 15.0)) is not None, "migrator name collision is not an exact owned interruption")
+            _require(inspect_owned(stale_id, name, label, purpose, min(timeout, 15.0)) is not None, "migrator name collision is not an exact owned interruption")
             removed = call(["container", "rm", "--force", stale_id], min(timeout, 15.0))
             _require(removed.returncode == 0, "owned interrupted migrator cleanup failed")
             absent = call(["container", "inspect", "--format", "{{json .}}", stale_id], min(timeout, 15.0))
@@ -475,7 +507,7 @@ def docker_command_runner(*, docker_run: Callable[..., subprocess.CompletedProce
                 return created
         container_id = created.stdout.strip()
         _require(re.fullmatch(r"[0-9a-f]{12,64}", container_id) is not None, "migrator container identity is unavailable")
-        _require(inspect_owned(container_id, name, label, timeout) is not None, "migrator container disappeared before start")
+        _require(inspect_owned(container_id, name, label, purpose, timeout) is not None, "migrator container disappeared before start")
         result: subprocess.CompletedProcess[str] | None = None
         primary_error: BaseException | None = None
         try:
@@ -484,7 +516,7 @@ def docker_command_runner(*, docker_run: Callable[..., subprocess.CompletedProce
             primary_error = error
         cleanup_error: BaseException | None = None
         try:
-            current = inspect_owned(container_id, name, label, min(timeout, 15.0))
+            current = inspect_owned(container_id, name, label, purpose, min(timeout, 15.0))
             if current is not None:
                 removed = call(["container", "rm", "--force", container_id], min(timeout, 15.0))
                 _require(removed.returncode == 0, "owned migrator cleanup failed")
@@ -505,10 +537,10 @@ def docker_command_runner(*, docker_run: Callable[..., subprocess.CompletedProce
             translated = ["/migration-stage/prisma/schema.prisma" if value == "/migration-stage/prisma/schema.prisma" else value for value in translated]
         else:
             translated = ["/app/prisma/schema.prisma" if value == "prisma/schema.prisma" else value for value in translated]
-        return invoke("/app/node_modules/.bin/prisma", translated, input_text=input_text, schema_root=schema_root, timeout=timeout)
+        return invoke("/app/node_modules/.bin/prisma", translated, input_text=input_text, schema_root=schema_root, timeout=timeout, purpose="mutating")
 
     def inspect(script: str, timeout: float) -> str:
-        returncode = invoke("node", ["-e", script], input_text=None, schema_root=runtime_root, timeout=timeout)
+        returncode = invoke("node", ["-e", script], input_text=None, schema_root=runtime_root, timeout=timeout, purpose="inspection")
         _require(returncode.returncode == 0, "bounded database inspection failed")
         return returncode.stdout
 
