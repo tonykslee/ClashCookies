@@ -93,7 +93,7 @@ class ProductionWrapperAdapterContractTests(unittest.TestCase):
             journal_root = root / "activation-journal"
             publication = root / "publication"
             for path in (checkout, journal_root, publication):
-                path.mkdir()
+                path.mkdir(mode=0o700)
             activation_envelope, trust, allowlist = self._signed_authorization(root, identity, scope="activation-forward")
             # Sign a delivery-scope record with the same trusted key so its
             # signature is accepted but its scope is rejected at activation.
