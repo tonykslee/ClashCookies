@@ -74,9 +74,17 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
         invalid_index = dict(evidence, partial_unique_current_clan_index=False)
         with self.assertRaises(compatibility.MigrationCompatibilityError):
             compatibility.validate_exact_history(applied, inventory, compatibility=invalid_index)
+        invalid_fk = dict(evidence, event_instance_fk_valid=False)
+        with self.assertRaises(compatibility.MigrationCompatibilityError):
+            compatibility.validate_exact_history(applied, inventory, compatibility=invalid_fk)
         invalid_checksum = dict(evidence, authenticated_checksum="0" * 64)
         with self.assertRaises(compatibility.MigrationCompatibilityError):
             compatibility.validate_exact_history(applied, inventory, compatibility=invalid_checksum)
+        inspection_script = compatibility._inspection_script()
+        self.assertIn("x.indnatts = 1", inspection_script)
+        self.assertIn("x.indkey", inspection_script)
+        self.assertIn("rn.nspname = 'public'", inspection_script)
+        self.assertNotIn("pg_get_indexdef", inspection_script)
         self.assertEqual(cwl["historical_compatibility"], compatibility.CWL_BASELINE_COMPATIBILITY)
 
     def test_repair_is_narrow_and_does_not_edit_historical_files(self) -> None:
@@ -133,7 +141,7 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
         with self.assertRaises(compatibility.MigrationCompatibilityError):
             compatibility.validate_candidate_extends_incumbent(incumbent, [{"name": incumbent[0]["name"], "path": incumbent[0]["path"], "sha256": "0" * 64}])
 
-    def test_existing_schema_baseline_and_ordinary_delta_use_actual_orchestration(self) -> None:
+    def test_existing_schema_baseline_and_second_migration_bearing_release_use_actual_orchestration(self) -> None:
         inventory = compatibility.migration_inventory(ROOT)
         prefix = inventory[: [item["name"] for item in inventory].index(compatibility.SUPPORTED_BASELINE_FIRST_DELTA)]
         image = "registry.example/clashcookies@sha256:" + "a" * 64
@@ -158,7 +166,7 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
             self.assertNotIn("--stdin", commands[0][0])
 
             ordinary_states = iter([
-                {"meta": {"database": "test", "schema": "public", "server_address": "db", "server_port": 5432, "server_version": "170000", "history_table": "public._prisma_migrations", "application_object_count": len(prefix)}, "historyExists": True, "rows": [{"name": item["name"], "checksum": item["sha256"], "pending": False} for item in prefix]},
+                {"meta": {"database": "test", "schema": "public", "server_address": "db", "server_port": 5432, "server_version": "170000", "history_table": "public._prisma_migrations", "application_object_count": len(inventory) - 1}, "historyExists": True, "rows": [{"name": item["name"], "checksum": item["sha256"], "pending": False} for item in inventory[:-1]]},
                 {"meta": {"database": "test", "schema": "public", "server_address": "db", "server_port": 5432, "server_version": "170000", "history_table": "public._prisma_migrations", "application_object_count": len(inventory)}, "historyExists": True, "rows": [{"name": item["name"], "checksum": item["sha256"], "pending": False} for item in inventory]},
             ])
             ordinary_commands: list[tuple[list[str], str | None, Path]] = []
@@ -325,6 +333,41 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
             self.assertEqual(inspector("process.stdout.write('{}')", 10).strip(), "{}")
             self.assertEqual(state["create"], 2)
 
+    def test_generated_inspector_passes_real_docker_client_argument_validation(self) -> None:
+        image = "registry.example/clashcookies@sha256:" + "f" * 64
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env_file = root / "runtime.env"
+            env_file.write_text("DATABASE_URL=postgresql://postgres:password@db:5432/test\n", encoding="utf-8")
+            calls: list[tuple[list[str], dict[str, object]]] = []
+            container_id = "1" * 64
+            owned: dict[str, object] | None = None
+
+            def subprocess_runner(arguments: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                nonlocal owned
+                docker_args = arguments[1:]
+                calls.append((docker_args, kwargs))
+                if docker_args[:2] == ["container", "create"]:
+                    labels = [docker_args[index + 1] for index, value in enumerate(docker_args[:-1]) if value == "--label"]
+                    owned = {"name": docker_args[docker_args.index("--name") + 1], "operation": labels[0].split("=", 1)[1], "purpose": labels[1].split("=", 1)[1]}
+                    return subprocess.CompletedProcess(arguments, 0, container_id + "\n", "")
+                if docker_args[:3] == ["container", "inspect", "--format"]:
+                    if owned is None:
+                        return subprocess.CompletedProcess(arguments, 1, "", "No such container")
+                    return subprocess.CompletedProcess(arguments, 0, json.dumps({"Id": container_id, "Name": "/" + str(owned["name"]), "Config": {"Image": image, "Labels": {"com.clashcookies.migration-operation": owned["operation"], "com.clashcookies.migration-purpose": owned["purpose"]}}, "HostConfig": {"NetworkMode": "private-net"}}), "")
+                if docker_args[:2] == ["container", "rm"]:
+                    owned = None
+                return subprocess.CompletedProcess(arguments, 0, "{}", "")
+
+            client = DockerClient(runner=subprocess_runner)
+            _, inspector = compatibility.docker_command_runner(docker_run=client.run, image=image, network="private-net", runtime_root=root, env_file=env_file, operation_id="generated-inspector")
+            script = compatibility._inspection_script()
+            self.assertNotIn("\r", script)
+            self.assertNotIn("\n", script)
+            self.assertEqual(inspector(script, 10), "{}")
+            create = next(args for args, _kwargs in calls if args[:2] == ["container", "create"])
+            self.assertIn(script, create)
+
             def daemon_runner(arguments: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
                 docker_args = arguments[1:]
                 if docker_args[:2] == ["container", "create"]:
@@ -407,17 +450,17 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             env_file = Path(directory) / "runtime.env"
             env_file.write_text("DATABASE_URL=postgresql://postgres:password@db:5432/test\n", encoding="utf-8")
-            state = compatibility.inspect_database(
-                ROOT,
-                env_file,
-                inspector=lambda _script, _timeout: json.dumps({
-                    "meta": {"database": "test", "schema": "public", "server_address": "db", "server_port": 5432, "server_version": "170000", "history_table": "public._prisma_migrations", "application_object_count": 1},
-                    "historyExists": True,
-                    "rows": [{"name": "20261121120000_add_heatmapref_bucket_targets", "checksum": "a" * 64, "pending": True}],
-                }),
-            )
+            inventory = compatibility.migration_inventory(ROOT)
+            payload = lambda _script, _timeout: json.dumps({
+                "meta": {"database": "test", "schema": "public", "server_address": "db", "server_port": 5432, "server_version": "170000", "history_table": "public._prisma_migrations", "application_object_count": len(inventory)},
+                "historyExists": True,
+                "rows": [{"name": item["name"], "checksum": item["sha256"], "pending": False} for item in inventory] + [{"name": "20261130120000_future_delta", "checksum": "a" * 64, "pending": True}],
+            })
+            with self.assertRaisesRegex(compatibility.MigrationCompatibilityError, "unfinished migration"):
+                compatibility.inspect_database(ROOT, env_file, inspector=payload)
+            state = compatibility.inspect_database(ROOT, env_file, inspector=payload, allow_unfinished=True)
             self.assertTrue(state.unfinished_history)
-            self.assertEqual(state.applied, ())
+            self.assertEqual(len(state.applied), len(inventory))
 
     @unittest.skipUnless(os.environ.get("CC_REAL_MIGRATION_REHEARSAL") == "1", "mandatory Linux migration rehearsal")
     def test_real_existing_schema_baseline_and_repeated_deployment(self) -> None:

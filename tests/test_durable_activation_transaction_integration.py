@@ -895,7 +895,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 self.assertEqual(tx.store.load()["activation_operations"][operation_id]["phase"], "recovery-required")
                 candidate_root = Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime"
                 _inspection_runner, inspection = migrations.docker_command_runner(docker_run=docker.run, image=fixture["identity"].image, network=str(fixture["lifecycle_network"]), runtime_root=candidate_root, env_file=Path(fixture["runtime_env"]), operation_id=f"migration-reconcile-inspection-{operation_id}")
-                observed = migrations.inspect_database(candidate_root, Path(fixture["runtime_env"]), inspector=inspection)
+                observed = migrations.inspect_database(candidate_root, Path(fixture["runtime_env"]), inspector=inspection, allow_unfinished=True)
                 observed_history = list(observed.applied)
                 try:
                     migrations.validate_exact_history(observed_history, incumbent_inventory, compatibility=observed.compatibility)

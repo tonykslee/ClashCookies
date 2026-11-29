@@ -134,6 +134,7 @@ def _cwl_compatibility_is_valid(item: dict[str, Any], compatibility: dict[str, A
         and compatibility.get("authenticated_checksum") == CWL_BASELINE_AUTHENTICATED_CHECKSUM
         and compatibility.get("required_columns") is True
         and compatibility.get("partial_unique_current_clan_index") is True
+        and compatibility.get("event_instance_fk_valid") is True
         and compatibility.get("current_duplicate_clan_tags") == 0
         and compatibility.get("orphan_event_instance_ids") == 0
     )
@@ -313,7 +314,7 @@ class DatabaseMigrationState:
 
 
 def _inspection_script() -> str:
-    return r"""
+    script = r"""
 const { PrismaClient } = require('@prisma/client');
 (async () => {
   const p = new PrismaClient();
@@ -351,15 +352,15 @@ const { PrismaClient } = require('@prisma/client');
          AND EXISTS (SELECT 1 FROM pg_attribute a JOIN pg_class t ON t.oid = a.attrelid JOIN pg_namespace n ON n.oid = t.relnamespace
                   WHERE n.nspname = 'public' AND t.relname = 'CwlEventClan' AND a.attname = 'isCurrent'
                     AND a.attnum > 0 AND NOT a.attisdropped AND a.attnotnull AND a.atttypid = 'bool'::regtype)) AS required_columns,
-        EXISTS (SELECT 1 FROM pg_class i JOIN pg_index x ON x.indexrelid = i.oid JOIN pg_class t ON t.oid = x.indrelid JOIN pg_namespace n ON n.oid = t.relnamespace
+        EXISTS (SELECT 1 FROM pg_class i JOIN pg_index x ON x.indexrelid = i.oid JOIN pg_class t ON t.oid = x.indrelid JOIN pg_namespace n ON n.oid = t.relnamespace JOIN pg_namespace ni ON ni.oid = i.relnamespace
                  WHERE n.nspname = 'public' AND t.relname = 'CwlEventClan' AND i.relname = 'CwlEventClan_current_clan_key'
-                   AND x.indisunique AND x.indisvalid AND x.indisready
+                   AND ni.nspname = 'public' AND x.indisunique AND x.indisvalid AND x.indisready AND x.indnatts = 1 AND x.indnkeyatts = 1
                    AND (SELECT array_agg(a.attname ORDER BY k.ord) FROM unnest(x.indkey) WITH ORDINALITY AS k(attnum, ord)
                          JOIN pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = k.attnum WHERE k.attnum > 0) = ARRAY['clanTag']::text[]
                    AND pg_get_expr(x.indpred, x.indrelid) = '("isCurrent" = true)') AS partial_unique_current_clan_index,
-        EXISTS (SELECT 1 FROM pg_constraint f JOIN pg_class t ON t.oid = f.conrelid JOIN pg_class r ON r.oid = f.confrelid JOIN pg_namespace n ON n.oid = t.relnamespace
+        EXISTS (SELECT 1 FROM pg_constraint f JOIN pg_class t ON t.oid = f.conrelid JOIN pg_class r ON r.oid = f.confrelid JOIN pg_namespace n ON n.oid = t.relnamespace JOIN pg_namespace rn ON rn.oid = r.relnamespace
                  WHERE n.nspname = 'public' AND t.relname = 'CwlEventClan' AND r.relname = 'CwlEventInstance'
-                   AND f.conname = 'CwlEventClan_eventInstanceId_fkey' AND f.contype = 'f' AND f.convalidated
+                   AND rn.nspname = 'public' AND f.conname = 'CwlEventClan_eventInstanceId_fkey' AND f.contype = 'f' AND f.convalidated
                    AND f.conkey = ARRAY[(SELECT attnum FROM pg_attribute WHERE attrelid = f.conrelid AND attname = 'eventInstanceId' AND attnum > 0)]::smallint[]
                    AND f.confkey = ARRAY[(SELECT attnum FROM pg_attribute WHERE attrelid = f.confrelid AND attname = 'id' AND attnum > 0)]::smallint[]) AS event_instance_fk_valid,
         (SELECT count(*)::int FROM (SELECT "clanTag" FROM "CwlEventClan" WHERE "isCurrent" = true GROUP BY "clanTag" HAVING count(*) > 1) d) AS current_duplicate_clan_tags,
@@ -388,9 +389,10 @@ const { PrismaClient } = require('@prisma/client');
   process.exitCode = 1;
 });
 """
+    return " ".join(line.strip() for line in script.splitlines() if line.strip())
 
 
-def inspect_database(runtime_root: Path, env_file: Path | None, *, timeout_seconds: float = 30.0, inspector: Callable[[str, float], str] | None = None) -> DatabaseMigrationState:
+def inspect_database(runtime_root: Path, env_file: Path | None, *, timeout_seconds: float = 30.0, inspector: Callable[[str, float], str] | None = None, allow_unfinished: bool = False) -> DatabaseMigrationState:
     """Read effective destination and Prisma history through retained client tooling."""
     environment = _env_from_file(env_file)
     script = _inspection_script()
@@ -431,13 +433,13 @@ def inspect_database(runtime_root: Path, env_file: Path | None, *, timeout_secon
     if compatibility is not None:
         _require(isinstance(compatibility, dict), "database compatibility evidence is malformed")
         _require(type(compatibility.get("required_columns")) is bool and type(compatibility.get("partial_unique_current_clan_index")) is bool and type(compatibility.get("event_instance_fk_valid")) is bool and type(compatibility.get("authenticated_checksum")) is str and type(compatibility.get("current_duplicate_clan_tags")) is int and type(compatibility.get("orphan_event_instance_ids")) is int, "database compatibility evidence is malformed")
+    _require(not unfinished or allow_unfinished, "database migration history contains an unfinished migration")
     return DatabaseMigrationState(identity, tuple(applied), destination, server, bool(parsed.get("historyExists")), object_count, compatibility, unfinished)
 
 
 def reconcile_migration_state(runtime_root: Path, env_file: Path | None, *, incumbent_inventory: list[dict[str, Any]], candidate_inventory: list[dict[str, Any]], expected_database_identity_sha256: str, timeout_seconds: float = 30.0, inspector: Callable[[str, float], str] | None = None) -> str:
     state = inspect_database(runtime_root, env_file, timeout_seconds=timeout_seconds, inspector=inspector)
     _require(state.identity_sha256 == expected_database_identity_sha256, "database destination changed during migration recovery")
-    _require(not state.unfinished_history, "database migration history contains an unfinished migration; state is partial or uncertain")
     validate_candidate_history(list(state.applied), candidate_inventory, compatibility=state.compatibility)
     names = [item["name"] for item in state.applied]
     incumbent_names = [item["name"] for item in incumbent_inventory]
@@ -584,7 +586,7 @@ def execute_migrations(runtime_root: Path, env_file: Path | None, *, timeout_sec
         validate_applied_history(list(state.applied), inventory, compatibility=state.compatibility)
     if _history_matches(list(state.applied), expected_inventory, state.compatibility):
         return {"status": "no-op", "tool": "retained-prisma", "compatibility": None, "historical_prefix_bootstrapped": prefix_bootstrapped, "observed_history_count": len(state.applied), "database_identity_sha256": state.identity_sha256}
-    _require(_history_matches(list(state.applied), supported_baseline, state.compatibility), "database must match the supported existing-schema baseline prefix; historical replay is deferred to #2216")
+    _require(len(state.applied) >= len(supported_baseline), "database must be at or beyond the supported existing-schema baseline prefix; historical replay is deferred to #2216")
     repair_required = _history_matches(list(state.applied), expected_prefix, state.compatibility)
     if repair_required:
         _run_prisma(runtime_root, env_file, ["db", "execute", "--schema", "prisma/schema.prisma", "--stdin"], timeout_seconds=timeout_seconds, input_text=compatibility_sql(), command_runner=command_runner, schema_root=runtime_root)
