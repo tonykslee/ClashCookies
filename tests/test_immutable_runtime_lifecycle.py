@@ -88,6 +88,48 @@ class ImmutableRuntimeLifecycleTests(unittest.TestCase):
             self.assertNotIn("build", arguments)
             self.assertNotIn(str(tx.store.repository_root), arguments)
 
+    def test_docker_client_forwards_stdin_to_the_runner(self) -> None:
+        calls = []
+
+        def runner(arguments, **kwargs):
+            calls.append((arguments, kwargs))
+            return subprocess.CompletedProcess(arguments, 0, "", "")
+
+        client = lifecycle_module.DockerClient(runner=runner)
+        client.run(["container", "start", "--interactive", "container-id"], timeout=3, input_text="SELECT 1;\n")
+
+        self.assertEqual(calls[0][1]["input"], "SELECT 1;\n")
+        self.assertTrue(calls[0][1]["shell"] is False)
+
+    def test_exact_interrupted_candidate_is_adopted_without_empty_singleton_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tx = SimpleNamespace(prepared_root=root / "prepared", store=SimpleNamespace(root=root / "retention", repository_root=root / "checkout", load=lambda: {"activation_operations": {"operation-1": {"candidate_release": "a" * 64}}}), trusted_root=root / "trusted")
+            lifecycle = lifecycle_module.ImmutableRuntimeLifecycle(tx, lifecycle_module.LifecycleConfig(container_name="cc", network="bridge", host_port=18080))
+            contract = self._contract(root)
+            inspected = {"Id": "partial-candidate-id", "Name": "/cc", "Image": contract.image_id, "Config": {"Labels": {"com.clashcookies.runtime": "immutable", "com.clashcookies.activation-operation": contract.operation_id, "com.clashcookies.release": contract.release_id, "com.clashcookies.source-sha": contract.release_id}, "Cmd": list(contract.command), "Entrypoint": [], "WorkingDir": "/app", "Env": [], "Hostname": "partial-candidate-id"}, "State": {"Status": "created", "Running": False, "Restarting": False, "Pid": 0, "StartedAt": "2026-11-29T00:00:00Z"}, "HostConfig": {"ReadonlyRootfs": True, "RestartPolicy": {"Name": "no"}, "NetworkMode": "default", "PortBindings": {"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "18080"}]}}, "NetworkSettings": {"Ports": {}, "Networks": {"bridge": {}}}, "Mounts": [{"Type": "bind", "Source": str(contract.runtime_root), "Destination": "/app", "RW": False}]}
+            calls: list[list[str]] = []
+
+            class Docker:
+                def container_ids(self, *, name=None, timeout):
+                    return [inspected["Id"]]
+
+                def inspect_container(self, _container_id, *, timeout):
+                    return inspected
+
+                def run(self, arguments, *, timeout, input_text=None):
+                    calls.append(arguments)
+                    if arguments[:3] == ["container", "start", inspected["Id"]]:
+                        inspected["State"].update({"Status": "running", "Running": True})
+                    return subprocess.CompletedProcess(arguments, 0, "", "")
+
+            lifecycle.docker = Docker()
+            lifecycle._inspect_exact = lambda _container_id, _contract, require_running: (inspected, {"container_id": inspected["Id"], "image_id": contract.image_id, "process_incarnation": {"pid": 1, "started_at": inspected["State"]["StartedAt"]}, "mounts": [], "configuration_sha256": contract.configuration_sha256})
+            candidate_id, _ = lifecycle._run_candidate("operation-1", contract)
+
+            self.assertEqual(candidate_id, inspected["Id"])
+            self.assertEqual(calls, [["container", "start", inspected["Id"]]])
+
     def test_config_bounds_reject_unbounded_or_ambiguous_values(self) -> None:
         with self.assertRaisesRegex(lifecycle_module.LifecycleError, "timeout"):
             lifecycle_module.LifecycleConfig(container_name="cc", network="cc", host_port=18080, health_timeout_seconds=301).validate()
@@ -216,6 +258,65 @@ class ImmutableRuntimeLifecycleTests(unittest.TestCase):
             with self.assertRaisesRegex(lifecycle_module.LifecycleError, "prepared candidate"):
                 lifecycle.activate("operation-1")
             self.assertEqual(docker.calls, [])
+
+    def test_activate_resumes_observed_recovery_through_dedicated_boundary(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            operation = {
+                "operation_id": "operation-1",
+                "phase": "recovery-required",
+                "execution_mode": "operational",
+                "candidate_release": "a" * 64,
+                "preparation_metadata_sha256": "b" * 64,
+                "runtime_identity_sha256": "a" * 64,
+                "rollback_authorization_record_sha256": None,
+                "intent": {"recovery_phase": "incumbent-stop-observed"},
+                "observations": {"incumbent-stop-observed": {"contract": "persisted-authenticated-observation"}},
+            }
+            state = {"activation_operations": {"operation-1": operation}}
+            calls: list[tuple[str, str]] = []
+
+            class Store:
+                def __init__(self):
+                    self.root = root / "retention"
+                    self.repository_root = root / "checkout"
+
+                def load(self):
+                    return state
+
+            class Tx:
+                prepared_root = root / "prepared"
+                trusted_root = root / "trusted"
+
+                def __init__(self):
+                    self.store = Store()
+
+                @contextmanager
+                def lifecycle_lock(self):
+                    yield
+
+                def resume_recovery(self, operation_id, phase, *, assume_locked):
+                    calls.append(("resume", phase))
+                    self.store.load()["activation_operations"][operation_id]["phase"] = phase
+                    self.store.load()["activation_operations"][operation_id]["intent"].pop("recovery_phase")
+
+                def advance(self, *_args, **_kwargs):
+                    calls.append(("advance", str(_args[1])))
+                    raise AssertionError("observed recovery must not use generic advance")
+
+            tx = Tx()
+            lifecycle = lifecycle_module.ImmutableRuntimeLifecycle(
+                tx,
+                lifecycle_module.LifecycleConfig(container_name="cc", network="bridge", host_port=18080),
+            )
+
+            def candidate_boundary(_operation_id):
+                raise lifecycle_module.LifecycleError("candidate admission boundary reached")
+
+            lifecycle._candidate_contract = candidate_boundary
+            with self.assertRaisesRegex(lifecycle_module.LifecycleError, "candidate admission boundary"):
+                lifecycle.activate("operation-1")
+            self.assertEqual(calls, [("resume", "incumbent-stop-observed")])
 
     def test_unrelated_restart_enabled_container_is_not_an_application_runtime(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

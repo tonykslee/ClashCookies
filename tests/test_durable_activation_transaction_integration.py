@@ -7,6 +7,7 @@ import importlib.util
 from io import BytesIO
 import json
 import os
+import re
 from collections.abc import Callable
 from pathlib import Path
 import secrets
@@ -21,6 +22,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlsplit
 from zipfile import ZipFile
 
 
@@ -42,6 +44,8 @@ import runtime_artifact_provenance as provenance
 import immutable_runtime_preparation as preparation
 import durable_activation_transaction as activation
 import immutable_runtime_lifecycle as lifecycle
+import production_wrapper_immutable_runtime as production_wrapper
+import migration_compatibility as migrations
 
 
 _DELIVERY_SPEC = importlib.util.spec_from_file_location("activation_integration_delivery_tests", ROOT / "tests" / "test_trusted_ssh_artifact_delivery.py")
@@ -53,6 +57,20 @@ _DELIVERY_SPEC.loader.exec_module(DELIVERY_TESTS)
 
 def _stamp(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _sanitized_wrapper_diagnostic(stdout: str | None, stderr: str | None) -> str:
+    """Keep interruption evidence bounded and free of credentials or raw paths."""
+    messages: list[str] = []
+    for raw in (stdout or "").splitlines() + (stderr or "").splitlines():
+        line = re.sub(r"(?i)(?:postgres(?:ql)?://)\S+", "<database-url>", raw)
+        line = re.sub(r"(?i)(password|token|secret|authorization|cookie)=\S+", r"\1=<redacted>", line)
+        line = re.sub(r"(?:[A-Za-z]:\\|/)[^\s]+", "<path>", line)
+        line = re.sub(r"\s+", " ", line).strip()
+        lowered = line.lower()
+        if any(marker in lowered for marker in ("result=failed", "migration", "phase", "error", "refus")):
+            messages.append(line[:240])
+    return " | ".join(messages[-4:]) or "no-sanitized-wrapper-diagnostic"
 
 
 def _make_application_ready_test_candidate(candidate: dict[str, object]) -> dict[str, object]:
@@ -316,6 +334,30 @@ class PhaseSelectiveRetentionFsyncTests(unittest.TestCase):
             self.assertEqual(len(state["delegated_calls"]), 4)
 
 
+def _prune_historical_migration_directories(migrations_root: Path, cutoff: str) -> list[str]:
+    """Remove only migration directories at/after the supported cutoff."""
+    removed: list[str] = []
+    for entry in sorted(migrations_root.iterdir(), key=lambda item: item.name):
+        if entry.is_dir() and not entry.is_symlink() and entry.name >= cutoff:
+            shutil.rmtree(entry)
+            removed.append(entry.name)
+    return removed
+
+
+class MigrationFixturePreparationTests(unittest.TestCase):
+    def test_historical_pruning_preserves_migration_lock_and_only_removes_directories(self) -> None:
+        with TemporaryDirectory() as directory_name:
+            migrations_root = Path(directory_name) / "prisma" / "migrations"
+            migrations_root.mkdir(parents=True)
+            (migrations_root / "migration_lock.toml").write_text('provider = "postgresql"\n', encoding="utf-8")
+            (migrations_root / "20261115120000_supported_baseline").mkdir()
+            (migrations_root / "20261121120000_add_heatmapref_bucket_targets").mkdir()
+            removed = _prune_historical_migration_directories(migrations_root, migrations.SUPPORTED_BASELINE_FIRST_DELTA)
+            self.assertEqual(removed, ["20261121120000_add_heatmapref_bucket_targets"])
+            self.assertTrue((migrations_root / "migration_lock.toml").is_file())
+            self.assertTrue((migrations_root / "20261115120000_supported_baseline").is_dir())
+
+
 class DurableActivationIntegrationTests(unittest.TestCase):
     """Real coordinator integration; Linux CI is authoritative.
 
@@ -333,7 +375,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         if shutil.which("openssl") is None:
             raise unittest.SkipTest("OpenSSL Ed25519 is required")
 
-    def _fixture(self, root: Path, *, candidate_nonce: str = "default", legacy_baseline: dict[str, object] | None = None) -> dict[str, object]:
+    def _fixture(self, root: Path, *, candidate_nonce: str = "default", legacy_baseline: dict[str, object] | None = None, historical_legacy: bool = False) -> dict[str, object]:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         checkout = root / "checkout"
         publication = root / "publication"
@@ -435,6 +477,11 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         if legacy_baseline is None:
             legacy_runtime = legacy_root / "runtime"
             shutil.copytree(validation_workspace / "extracted-runtime", legacy_runtime, symlinks=True)
+            if historical_legacy:
+                historical_schema = subprocess.run(["git", "show", "14a4f1b88c60ba657f4e5e0202c3d8c8b5591e09^:prisma/schema.prisma"], cwd=ROOT, capture_output=True, text=True, check=True, timeout=30).stdout
+                (legacy_runtime / "prisma" / "schema.prisma").write_text(historical_schema, encoding="utf-8")
+                migrations_root = legacy_runtime / "prisma" / "migrations"
+                _prune_historical_migration_directories(migrations_root, migrations.SUPPORTED_BASELINE_FIRST_DELTA)
             legacy_integrity = preparation._integrity(legacy_runtime, maximum_bytes=preparation.MAX_LEGACY_BYTES, maximum_entries=preparation.MAX_LEGACY_ENTRIES)
             image_inspection = subprocess.run(["docker", "image", "inspect", "--format", "{{json .}}", identity.image], capture_output=True, text=True, check=False, timeout=30)
             self.assertEqual(image_inspection.returncode, 0, image_inspection.stderr)
@@ -472,10 +519,10 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         _write_test_verifier_wrapper(gh_wrapper, [fixture])
         return fixture
 
-    def _activation_authorization(self, fixture: dict[str, object], operation_id: str, retry_key: str, generation: int, rollback_target: str | None, recovery_kind: str | None, scope: str, execution_mode: str = "isolated-test") -> tuple[dict[str, object], provenance.IndependentReleaseAuthorization]:
+    def _activation_authorization(self, fixture: dict[str, object], operation_id: str, retry_key: str, generation: int, rollback_target: str | None, recovery_kind: str | None, scope: str, execution_mode: str = "isolated-test", migration: dict[str, object] | None = None) -> tuple[dict[str, object], provenance.IndependentReleaseAuthorization]:
         identity = fixture["identity"]
         assert isinstance(identity, provenance.TrustedReleaseIdentity)
-        binding = activation.activation_binding(operation_id=operation_id, retry_key=fixture.get("forward_retry_key", retry_key) if recovery_kind else retry_key, candidate_release=fixture["identity_digest"], preparation_metadata_sha256=fixture["metadata_digest"], incumbent_release=fixture.get("incumbent_release"), previous_known_good_release=fixture.get("previous_known_good_release", retention.LEGACY_BASELINE_ID), rollback_target=rollback_target, expected_pointer_generation=generation, destination=str(fixture["prepared"]), recovery_kind=recovery_kind, authorization_retry_key=retry_key, execution_mode=execution_mode)
+        binding = activation.activation_binding(operation_id=operation_id, retry_key=fixture.get("forward_retry_key", retry_key) if recovery_kind else retry_key, candidate_release=fixture["identity_digest"], preparation_metadata_sha256=fixture["metadata_digest"], incumbent_release=fixture.get("incumbent_release"), previous_known_good_release=fixture.get("previous_known_good_release", retention.LEGACY_BASELINE_ID), rollback_target=rollback_target, expected_pointer_generation=generation, destination=str(fixture["prepared"]), recovery_kind=recovery_kind, authorization_retry_key=retry_key, execution_mode=execution_mode, migration=migration)
         now = datetime.now(timezone.utc).replace(microsecond=0)
         record = provenance.prepare_owner_authorization_record(identity, authorization_id=retry_key, issued_at=_stamp(now - timedelta(minutes=1)), expires_at=_stamp(now + timedelta(hours=23, minutes=59)), signing_key_id="integration-key", scope=scope, recovery_context=("integration-recovery" if recovery_kind else None), verification_context_sha256=activation.activation_binding_digest(binding))
         envelope, _ = _sign_record(fixture["custody"], record, "integration-key", repository_root=fixture["checkout"])
@@ -488,7 +535,20 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         os.environ["DEPLOY_LOCK_FILE"] = str(fixture["deployment_lock"])
         return activation.ActivationTransaction(retention.RetentionStore(fixture["publication"], repository_root=fixture["checkout"], require_durable=True), prepared_root=fixture["prepared"], deployment_lock_file=fixture["deployment_lock"], journal=fixture["activation_journal"], delivery_journal=fixture["delivery_journal"], delivery_envelope=fixture["delivery_envelope"], trust=fixture["trust"], revision_allowlist=fixture["allowlist"], authorization_allowlist_path=fixture["allowlist_path"], trusted_root=fixture["trusted_root"], trusted_root_version=hashlib.sha256(fixture["trusted_root"].read_bytes()).hexdigest()[:16], run_metadata=fixture["run_metadata"])
 
-    def _run_production_wrapper(self, fixture: dict[str, object], *, mode: str, operation_id: str, retry_key: str, port: int, envelope: dict[str, object] | None = None) -> subprocess.CompletedProcess[str]:
+    def _prepare_fixture_database(self, fixture: dict[str, object], runtime_root: Path | None = None) -> dict[str, object]:
+        """Verify the prebuilt disposable schema/history baseline without replaying history."""
+        root = runtime_root or Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime"
+        identity = fixture["identity"]
+        assert isinstance(identity, provenance.TrustedReleaseIdentity)
+        docker = lifecycle.DockerClient()
+        _runner, inspector = migrations.docker_command_runner(docker_run=docker.run, image=identity.image, network=str(fixture["lifecycle_network"]), runtime_root=root, env_file=Path(fixture["runtime_env"]), operation_id=f"fixture-db-{fixture['identity_digest'][:12]}")
+        observed = migrations.inspect_database(root, Path(fixture["runtime_env"]), inspector=inspector)
+        expected = migrations.migration_inventory(root)
+        migrations.validate_exact_history(list(observed.applied), expected, compatibility=observed.compatibility)
+        fixture["database_migration_result"] = {"status": "existing-schema-baseline", "observed_history_count": len(observed.applied), "database_identity_sha256": observed.identity_sha256}
+        return fixture
+
+    def _run_production_wrapper(self, fixture: dict[str, object], *, mode: str, operation_id: str, retry_key: str, port: int, envelope: dict[str, object] | None = None, wait: bool = True) -> subprocess.CompletedProcess[str] | subprocess.Popen[str]:
         app_dir = Path(fixture["root"]) / "wrapper-app"
         app_dir.mkdir(exist_ok=True)
         authorization_path = Path(fixture["custody"]) / f"{operation_id}-{mode}-authorization.json"
@@ -520,7 +580,10 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             environment["CC_IMMUTABLE_RUNTIME_AUTHORIZATION_FILE"] = str(authorization_path)
         else:
             environment.pop("CC_IMMUTABLE_RUNTIME_AUTHORIZATION_FILE", None)
-        return subprocess.run(["bash", str(ROOT / "ops" / "deploy" / "deploy-prod.sh")], cwd=ROOT, env=environment, capture_output=True, text=True, timeout=360, check=False)
+        command = ["bash", str(ROOT / "ops" / "deploy" / "deploy-prod.sh")]
+        if not wait:
+            return subprocess.Popen(command, cwd=ROOT, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        return subprocess.run(command, cwd=ROOT, env=environment, capture_output=True, text=True, timeout=360, check=False)
 
     def _import_candidate_into_store(self, base: dict[str, object], candidate: dict[str, object]) -> dict[str, object]:
         identity = candidate["identity"]
@@ -577,13 +640,13 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             merged[key] = base[key]
         return merged
 
-    def _forward_to_health(self, tx: activation.ActivationTransaction, fixture: dict[str, object], operation_id: str, retry_key: str, *, health_outcome: str = "healthy", stop_outcome: str = "stopped", start_outcome: str = "started", consume_forward: bool = True) -> dict[str, object]:
+    def _forward_to_health(self, tx: activation.ActivationTransaction, fixture: dict[str, object], operation_id: str, retry_key: str, *, health_outcome: str = "healthy", stop_outcome: str = "stopped", start_outcome: str = "started", consume_forward: bool = True, execution_mode: str = "isolated-test") -> dict[str, object]:
         state = tx.store.load()
         fixture.update({"forward_retry_key": retry_key, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
         target = state["active_release"] or retention.LEGACY_BASELINE_ID
-        envelope, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], target, None, "activation-forward")
+        envelope, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], target, None, "activation-forward", execution_mode=execution_mode)
         fixture["activation_journal"].reserve(envelope, fixture["identity"], fixture["allowlist"], fixture["trust"], operation="activation-forward")
-        tx.begin(operation_id=operation_id, retry_key=retry_key, identity_sha256=fixture["identity_digest"], preparation_metadata_sha256=fixture["metadata_digest"], envelope=envelope, rollback_target=target)
+        tx.begin(operation_id=operation_id, retry_key=retry_key, identity_sha256=fixture["identity_digest"], preparation_metadata_sha256=fixture["metadata_digest"], envelope=envelope, rollback_target=target, execution_mode=execution_mode)
         if not consume_forward:
             return {"envelope": envelope, "operation": tx.store.load()["activation_operations"][operation_id]}
         tx.consume(operation_id, envelope)
@@ -607,6 +670,126 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             self.assertIsNotNone(operation["delivery_consumption"])
             revalidated = tx.revalidate_lifecycle_boundary(operation["operation_id"], expected_phase="candidate-health-verified")
             self.assertEqual(revalidated["phase"], "candidate-health-verified")
+
+    def test_recovery_resumption_reuses_persisted_observation_through_retention_transition(self) -> None:
+        """Resume the exact observed phase without fabricating runtime evidence."""
+        with TemporaryDirectory() as directory_name:
+            fixture = self._fixture(Path(directory_name) / "recovery-resumption")
+            tx = self._transaction(fixture)
+            operation_id = "integration-recovery-resumption"
+            retry_key = "integration-recovery-resumption-forward"
+            result = self._forward_to_health(tx, fixture, operation_id, retry_key, consume_forward=False)
+            tx.consume(operation_id, result["envelope"])
+            tx.advance(operation_id, "incumbent-stop-intent")
+            tx.observe(operation_id, phase="incumbent-stop-observed", outcome="stopped", details={"subject": "incumbent", "subject_release": retention.LEGACY_BASELINE_ID})
+            tx.advance(operation_id, "recovery-required")
+            before = tx.store.load()["activation_operations"][operation_id]
+            persisted = before["observations"]["incumbent-stop-observed"]
+            self.assertEqual(before["intent"]["recovery_phase"], "incumbent-stop-observed")
+
+            resumed = tx.resume_recovery(operation_id, "incumbent-stop-observed")
+
+            self.assertEqual(resumed["phase"], "incumbent-stop-observed")
+            self.assertEqual(resumed["observations"]["incumbent-stop-observed"], persisted)
+            self.assertNotIn("recovery_phase", resumed["intent"])
+            with self.assertRaisesRegex(activation.ActivationError, "durable recovery boundary"):
+                tx.resume_recovery(operation_id, "incumbent-stop-observed")
+
+    def test_operational_recovery_resumption_reuses_trusted_observation_token(self) -> None:
+        """Operational recovery reuses, but cannot fabricate, trusted evidence."""
+        with TemporaryDirectory() as directory_name:
+            fixture = self._fixture(Path(directory_name) / "operational-recovery-resumption")
+            tx = self._transaction(fixture)
+            operation_id = "integration-operational-recovery-resumption"
+            retry_key = "integration-operational-recovery-resumption-forward"
+            result = self._forward_to_health(tx, fixture, operation_id, retry_key, consume_forward=False, execution_mode="operational")
+            tx.consume(operation_id, result["envelope"])
+            tx.advance(operation_id, "incumbent-stop-intent")
+            operation = tx.store.load()["activation_operations"][operation_id]
+            evidence = {
+                "contract": "clashcookies.immutable-runtime-observation",
+                "version": 1,
+                "operation_id": operation_id,
+                "phase": "incumbent-stop-observed",
+                "candidate_release": operation["candidate_release"],
+                "subject": "incumbent",
+                "subject_release": retention.LEGACY_BASELINE_ID,
+                "preparation_metadata_sha256": operation["preparation_metadata_sha256"],
+                "target_preparation_metadata_sha256": None,
+                "runtime_integrity": {"tree_sha256": "a" * 64, "bytes": 0, "entries": 1},
+                "container_id": "none",
+                "image_id": "none",
+                "image_digest": "none",
+                "platform": "linux/amd64",
+                "process_incarnation": {"pid": 0, "started_at": _stamp(datetime.now(timezone.utc))},
+                "mounts": [],
+                "configuration_sha256": "b" * 64,
+                "health": {"provenance": "docker-inspection", "status": "stopped"},
+                "observed_at": _stamp(datetime.now(timezone.utc)),
+            }
+            ticket = tx._issue_runtime_observation_ticket(operation_id, "incumbent-stop-observed", evidence, "stopped")
+            tx.observe_runtime(operation_id, phase="incumbent-stop-observed", outcome="stopped", evidence=evidence, ticket=ticket)
+            tx.advance(operation_id, "recovery-required")
+
+            resumed = tx.resume_recovery(operation_id, "incumbent-stop-observed")
+
+            self.assertEqual(resumed["phase"], "incumbent-stop-observed")
+            self.assertEqual(resumed["observations"]["incumbent-stop-observed"]["source"], retention.OPERATIONAL_OBSERVATION_SOURCE)
+            self.assertNotIn("recovery_phase", resumed["intent"])
+
+    def test_migration_intent_consumes_delivery_before_disruption_and_retries_safely(self) -> None:
+        migration = retention._default_migration_state()
+        migration.update({
+            "required": True,
+            "candidate_inventory_sha256": "a" * 64,
+            "incumbent_inventory_sha256": "b" * 64,
+            "candidate_schema_sha256": "c" * 64,
+            "incumbent_schema_sha256": "d" * 64,
+            "incumbent_runtime_integrity_sha256": "e" * 64,
+            "database_identity_sha256": "f" * 64,
+        })
+
+        with TemporaryDirectory() as directory_name:
+            fixture = self._fixture(Path(directory_name) / "success")
+            tx = self._transaction(fixture)
+            state = tx.store.load()
+            operation_id = "integration-migration-intent-delivery"
+            retry_key = "integration-migration-intent-delivery-forward"
+            fixture.update({"forward_retry_key": retry_key, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
+            envelope, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], retention.LEGACY_BASELINE_ID, None, "activation-forward", migration=migration)
+            fixture["activation_journal"].reserve(envelope, fixture["identity"], fixture["allowlist"], fixture["trust"], operation="activation-forward")
+            tx.begin(operation_id=operation_id, retry_key=retry_key, identity_sha256=fixture["identity_digest"], preparation_metadata_sha256=fixture["metadata_digest"], envelope=envelope, rollback_target=retention.LEGACY_BASELINE_ID, migration=migration)
+            tx.consume(operation_id, envelope)
+            self.assertIsNone(tx.store.load()["activation_operations"][operation_id]["delivery_consumption"])
+            advanced = tx.advance(operation_id, "migration-intent")
+            self.assertEqual(advanced["phase"], "migration-intent")
+            self.assertIsNotNone(advanced["delivery_consumption"])
+            self.assertEqual(fixture["delivery_journal"].inspect(fixture["delivery_envelope"], fixture["identity"], fixture["allowlist"], fixture["trust"], operation="forward-release")["state"], "consumed")
+            self.assertEqual(retention._activation_observation_limit("migration-intent", None), 0)
+            retried = self._transaction(fixture).advance(operation_id, "migration-intent")
+            self.assertEqual(retried["phase"], "migration-intent")
+
+        with TemporaryDirectory() as directory_name:
+            fixture = self._fixture(Path(directory_name) / "interrupted")
+            tx = self._transaction(fixture)
+            state = tx.store.load()
+            operation_id = "integration-migration-intent-delivery-retry"
+            retry_key = "integration-migration-intent-delivery-retry-forward"
+            fixture.update({"forward_retry_key": retry_key, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
+            envelope, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], retention.LEGACY_BASELINE_ID, None, "activation-forward", migration=migration)
+            fixture["activation_journal"].reserve(envelope, fixture["identity"], fixture["allowlist"], fixture["trust"], operation="activation-forward")
+            tx.begin(operation_id=operation_id, retry_key=retry_key, identity_sha256=fixture["identity_digest"], preparation_metadata_sha256=fixture["metadata_digest"], envelope=envelope, rollback_target=retention.LEGACY_BASELINE_ID, migration=migration)
+            tx.consume(operation_id, envelope)
+            with patch.object(tx.store, "record_delivery_consumption", side_effect=activation.ActivationError("interrupted after delivery journal consumption")):
+                with self.assertRaises(activation.ActivationError):
+                    tx.advance(operation_id, "migration-intent")
+            interrupted = tx.store.load()["activation_operations"][operation_id]
+            self.assertEqual(interrupted["phase"], "authorization-consumed")
+            self.assertIsNone(interrupted["delivery_consumption"])
+            self.assertEqual(fixture["delivery_journal"].inspect(fixture["delivery_envelope"], fixture["identity"], fixture["allowlist"], fixture["trust"], operation="forward-release", allow_consumed=True)["state"], "consumed")
+            recovered = self._transaction(fixture).advance(operation_id, "migration-intent")
+            self.assertEqual(recovered["phase"], "migration-intent")
+            self.assertIsNotNone(recovered["delivery_consumption"])
 
     @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1", "mandatory Linux coordinator integration")
     def test_real_coordinator_first_activation_and_first_rollback(self) -> None:
@@ -646,13 +829,18 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         """Exercise public lifecycle methods against the existing signed fixture."""
         with TemporaryDirectory() as directory_name:
             fixture = self._fixture(Path(directory_name))
+            self._prepare_fixture_database(fixture)
             second = self._import_candidate_into_store(fixture, self._fixture(Path(directory_name) / "second", candidate_nonce="public-second", legacy_baseline=fixture))
             tx = self._transaction(fixture)
             state = tx.store.load()
             operation_id = "integration-public-lifecycle"
             retry_key = "integration-public-lifecycle-forward"
             fixture.update({"forward_retry_key": retry_key, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
-            forward, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], retention.LEGACY_BASELINE_ID, None, "activation-forward", execution_mode="operational")
+            docker = lifecycle.DockerClient()
+            code_only_plan = production_wrapper._migration_plan(tx, fixture["identity_digest"], fixture["metadata_digest"], env_file=Path(fixture["runtime_env"]), docker=docker, network=str(fixture["lifecycle_network"]))
+            self.assertFalse(code_only_plan["required"])
+            self.assertIsNotNone(code_only_plan["database_identity_sha256"])
+            forward, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], retention.LEGACY_BASELINE_ID, None, "activation-forward", execution_mode="operational", migration=code_only_plan)
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
                 port = int(probe.getsockname()[1])
@@ -691,14 +879,16 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 second_operation_id = "integration-public-lifecycle-second"
                 second_retry_key = "integration-public-lifecycle-second-forward"
                 second.update({"forward_retry_key": second_retry_key, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
-                second_forward, _ = self._activation_authorization(second, second_operation_id, second_retry_key, state["pointer_generation"], state["active_release"], None, "activation-forward", execution_mode="operational")
+                second_plan = production_wrapper._migration_plan(tx2, second["identity_digest"], second["metadata_digest"], env_file=Path(second["runtime_env"]), docker=docker, network=str(second["lifecycle_network"]))
+                self.assertFalse(second_plan["required"])
+                second_forward, _ = self._activation_authorization(second, second_operation_id, second_retry_key, state["pointer_generation"], state["active_release"], None, "activation-forward", execution_mode="operational", migration=second_plan)
                 wrapper_second_activation = self._run_production_wrapper(second, mode="activate", operation_id=second_operation_id, retry_key=second_retry_key, port=port, envelope=second_forward)
                 self.assertEqual(wrapper_second_activation.returncode, 0, wrapper_second_activation.stderr)
                 activated_second = tx2.store.load()["activation_operations"][second_operation_id]
                 self.assertEqual(activated_second["phase"], "successful-activation")
                 state = tx2.store.load()
                 second.update({"incumbent_release": state["activation_operations"][second_operation_id]["incumbent_release"], "previous_known_good_release": state["activation_operations"][second_operation_id]["previous_known_good_release"]})
-                recovery, _ = self._activation_authorization(second, second_operation_id, "integration-public-lifecycle-second-recovery", state["pointer_generation"], state["activation_operations"][second_operation_id]["rollback_target"], "post-activation", "activation-recovery", execution_mode="operational")
+                recovery, _ = self._activation_authorization(second, second_operation_id, "integration-public-lifecycle-second-recovery", state["pointer_generation"], state["activation_operations"][second_operation_id]["rollback_target"], "post-activation", "activation-recovery", execution_mode="operational", migration=second_plan)
                 wrapper_rollback = self._run_production_wrapper(second, mode="rollback", operation_id=second_operation_id, retry_key="integration-public-lifecycle-second-recovery", port=port, envelope=recovery)
                 self.assertEqual(wrapper_rollback.returncode, 0, wrapper_rollback.stderr)
                 final = tx2.store.load()
@@ -713,6 +903,272 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             finally:
                 subprocess.run(["docker", "rm", "-f", str(fixture["lifecycle_container_name"])], check=False, capture_output=True)
                 subprocess.run(["docker", "rm", "-f", str(second["lifecycle_container_name"])], check=False, capture_output=True)
+
+    @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1" and os.environ.get("CC_REAL_RUNTIME_LIFECYCLE") == "1", "mandatory Linux migration lifecycle integration")
+    def test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback(self) -> None:
+        """Exercise the wrapper across a real migrated database and recovery path."""
+        with TemporaryDirectory() as directory_name:
+            fixture = self._fixture(Path(directory_name) / "migration-first", candidate_nonce="migration-first", historical_legacy=True)
+            legacy_root = Path(fixture["legacy_runtime"])
+            self.assertFalse((legacy_root / "prisma" / "migrations" / migrations.SUPPORTED_BASELINE_FIRST_DELTA).exists())
+            self.assertNotEqual(migrations.schema_digest(legacy_root), migrations.schema_digest(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime"))
+            self._prepare_fixture_database(fixture, Path(fixture["legacy_runtime"]))
+            tx = self._transaction(fixture)
+            operation_id = "integration-migration-first"
+            retry_key = "integration-migration-first-forward"
+            state = tx.store.load()
+            fixture.update({"forward_retry_key": retry_key, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
+            docker = lifecycle.DockerClient()
+            config = lifecycle.LifecycleConfig(container_name=str(fixture["lifecycle_container_name"]), network=str(fixture["lifecycle_network"]), host_port=18081, env_file=Path(fixture["runtime_env"]), health_provenance="application")
+            migration_plan = production_wrapper._migration_plan(tx, fixture["identity_digest"], fixture["metadata_digest"], env_file=Path(fixture["runtime_env"]), docker=docker, network=config.network)
+            self.assertTrue(migration_plan["required"])
+            forward, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], retention.LEGACY_BASELINE_ID, None, "activation-forward", execution_mode="operational", migration=migration_plan)
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = int(probe.getsockname()[1])
+            try:
+                result = self._run_production_wrapper(fixture, mode="activate", operation_id=operation_id, retry_key=retry_key, port=port, envelope=forward)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                committed = tx.store.load()
+                self.assertEqual(committed["activation_operations"][operation_id]["phase"], "successful-activation")
+                self.assertEqual(committed["activation_operations"][operation_id]["migration"]["outcome"], "applied")
+                ids = docker.container_ids(name=str(fixture["lifecycle_container_name"]), timeout=30)
+                self.assertEqual(len(ids), 1)
+                killed = docker.run(["container", "kill", ids[0]], timeout=30)
+                self.assertEqual(killed.returncode, 0, killed.stderr)
+                restarted = self._run_production_wrapper(fixture, mode="restart", operation_id=operation_id, retry_key=retry_key, port=port)
+                self.assertEqual(restarted.returncode, 0, restarted.stderr)
+                self.assertEqual(tx.store.load()["activation_operations"][operation_id]["restart"]["phase"], "complete")
+
+                second = self._import_candidate_into_store(fixture, self._fixture(Path(directory_name) / "migration-second", candidate_nonce="migration-second", legacy_baseline=fixture))
+                tx2 = self._transaction(second)
+                state = tx2.store.load()
+                second_id = "integration-migration-code-only"
+                second_retry = "integration-migration-code-only-forward"
+                second.update({"forward_retry_key": second_retry, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
+                second_plan = production_wrapper._migration_plan(tx2, second["identity_digest"], second["metadata_digest"], env_file=Path(second["runtime_env"]), docker=docker, network=config.network)
+                self.assertFalse(second_plan["required"])
+                second_forward, _ = self._activation_authorization(second, second_id, second_retry, state["pointer_generation"], state["active_release"], None, "activation-forward", execution_mode="operational", migration=second_plan)
+                second_result = self._run_production_wrapper(second, mode="activate", operation_id=second_id, retry_key=second_retry, port=port, envelope=second_forward)
+                self.assertEqual(second_result.returncode, 0, second_result.stderr)
+                self.assertEqual(tx2.store.load()["activation_operations"][second_id]["migration"]["phase"], "not-required")
+                recovery, _ = self._activation_authorization(second, second_id, "integration-migration-rollback", tx2.store.load()["pointer_generation"], tx2.store.load()["activation_operations"][second_id]["rollback_target"], "post-activation", "activation-recovery", execution_mode="operational", migration=second_plan)
+                rollback = self._run_production_wrapper(second, mode="rollback", operation_id=second_id, retry_key="integration-migration-rollback", port=port, envelope=recovery)
+                self.assertEqual(rollback.returncode, 0, rollback.stderr)
+                self.assertEqual(tx2.store.load()["activation_operations"][second_id]["phase"], "successful-rollback")
+            finally:
+                subprocess.run(["docker", "rm", "-f", str(fixture["lifecycle_container_name"])], check=False, capture_output=True)
+                subprocess.run(["docker", "rm", "-f", str(second["lifecycle_container_name"])], check=False, capture_output=True) if "second" in locals() else None
+
+    @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1" and os.environ.get("CC_REAL_RUNTIME_LIFECYCLE") == "1", "mandatory Linux migration lifecycle integration")
+    def test_real_public_lifecycle_incompatible_rollback_reaches_migration_boundary(self) -> None:
+        """Reject a rollback at migration compatibility, not an unrelated generation gate."""
+        with TemporaryDirectory() as directory_name:
+            fixture = self._fixture(Path(directory_name) / "migration-incompatible", candidate_nonce="migration-incompatible", historical_legacy=True)
+            self._prepare_fixture_database(fixture, Path(fixture["legacy_runtime"]))
+            tx = self._transaction(fixture)
+            operation_id = "integration-migration-incompatible-rollback"
+            retry_key = "integration-migration-incompatible-forward"
+            state = tx.store.load()
+            fixture.update({"forward_retry_key": retry_key, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
+            docker = lifecycle.DockerClient()
+            config = lifecycle.LifecycleConfig(container_name=str(fixture["lifecycle_container_name"]), network=str(fixture["lifecycle_network"]), host_port=18082, env_file=Path(fixture["runtime_env"]), health_provenance="application")
+            migration_plan = production_wrapper._migration_plan(tx, fixture["identity_digest"], fixture["metadata_digest"], env_file=Path(fixture["runtime_env"]), docker=docker, network=config.network)
+            self.assertTrue(migration_plan["required"])
+            forward, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], retention.LEGACY_BASELINE_ID, None, "activation-forward", execution_mode="operational", migration=migration_plan)
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = int(probe.getsockname()[1])
+            try:
+                activated = self._run_production_wrapper(fixture, mode="activate", operation_id=operation_id, retry_key=retry_key, port=port, envelope=forward)
+                self.assertEqual(activated.returncode, 0, activated.stderr)
+                state = tx.store.load()
+                fixture.update({"incumbent_release": state["activation_operations"][operation_id]["incumbent_release"], "previous_known_good_release": state["activation_operations"][operation_id]["previous_known_good_release"]})
+                recovery, _ = self._activation_authorization(fixture, operation_id, "integration-migration-incompatible-recovery", state["pointer_generation"], state["activation_operations"][operation_id]["rollback_target"], "post-activation", "activation-recovery", execution_mode="operational", migration=migration_plan)
+                refused = self._run_production_wrapper(fixture, mode="rollback", operation_id=operation_id, retry_key="integration-migration-incompatible-recovery", port=port, envelope=recovery)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("rollback target is not compatible with the actual migrated database state", refused.stderr)
+            finally:
+                subprocess.run(["docker", "rm", "-f", str(fixture["lifecycle_container_name"])], check=False, capture_output=True)
+
+    @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1" and os.environ.get("CC_REAL_RUNTIME_LIFECYCLE") == "1", "mandatory Linux migration interruption integration")
+    def test_real_public_lifecycle_migration_interruption_reconciles(self) -> None:
+        """Kill the real pinned migrator while a disposable DDL lock holds it, then reconcile."""
+        with TemporaryDirectory() as directory_name:
+            fixture = self._fixture(Path(directory_name) / "migration-interrupted", candidate_nonce="migration-interrupted", historical_legacy=True)
+            self._prepare_fixture_database(fixture, Path(fixture["legacy_runtime"]))
+            tx = self._transaction(fixture)
+            state = tx.store.load()
+            initial_pointer_generation = state["pointer_generation"]
+            initial_active_release = state["active_release"]
+            initial_previous_known_good_release = state["previous_known_good_release"]
+            operation_id = "integration-migration-interrupted"
+            retry_key = "integration-migration-interrupted-forward"
+            fixture.update({"forward_retry_key": retry_key, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
+            docker = lifecycle.DockerClient()
+            config = lifecycle.LifecycleConfig(container_name=str(fixture["lifecycle_container_name"]), network=str(fixture["lifecycle_network"]), host_port=18082, env_file=Path(fixture["runtime_env"]), health_provenance="application")
+            migration_plan = production_wrapper._migration_plan(tx, fixture["identity_digest"], fixture["metadata_digest"], env_file=Path(fixture["runtime_env"]), docker=docker, network=config.network)
+            self.assertTrue(migration_plan["required"])
+            incumbent_inventory = migrations.migration_inventory(Path(fixture["legacy_runtime"]))
+            candidate_inventory = migrations.migration_inventory(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime")
+            forward, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], retention.LEGACY_BASELINE_ID, None, "activation-forward", execution_mode="operational", migration=migration_plan)
+            database_url = next(line.split("=", 1)[1] for line in Path(fixture["runtime_env"]).read_text(encoding="utf-8").splitlines() if line.startswith("DATABASE_URL="))
+            database_name = urlsplit(database_url).path.lstrip("/")
+            postgres = os.environ["CC_RUNTIME_ARTIFACT_POSTGRES"]
+            lock_application = "clashcookies-interruption-lock"
+            # HeatMapRef is the parent touched by the first supported delta;
+            # holding an exclusive lock here blocks that real FK/backfill
+            # boundary instead of the deferred historical CurrentWar chain.
+            # ROW EXCLUSIVE permits the wrapper's authenticated catalog/data
+            # inspection but conflicts with the supported delta's
+            # ShareRowExclusive ALTER TABLE lock for the parent FK.  This
+            # therefore blocks the actual mutating migration container rather
+            # than a pre-mutation inspection query.
+            # Keep the exact session alive beyond the diagnostic and migration
+            # wait budgets. Cleanup below terminates this named session
+            # explicitly; it does not rely on sleep expiration or query text.
+            lock_sql = f"SET application_name = '{lock_application}'; BEGIN; LOCK TABLE \"HeatMapRef\" IN ROW EXCLUSIVE MODE; SELECT pg_sleep(900);"
+            lock = subprocess.run(["docker", "exec", "-d", "-e", "PGPASSWORD=artifact-test-password", postgres, "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", database_name, "-v", "ON_ERROR_STOP=1", "-c", lock_sql], capture_output=True, text=True, check=False, timeout=30)
+            self.assertEqual(lock.returncode, 0, lock.stderr)
+
+            lock_snapshot_sql = f"""
+SELECT json_build_object(
+  'owner_pid', (SELECT min(l.pid) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid JOIN pg_class c ON c.oid = l.relation JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname = 'HeatMapRef' AND a.application_name = '{lock_application}' AND l.mode = 'RowExclusiveLock' AND l.granted),
+  'owner_lock_count', (SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid JOIN pg_class c ON c.oid = l.relation JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname = 'HeatMapRef' AND a.application_name = '{lock_application}' AND l.mode = 'RowExclusiveLock' AND l.granted),
+  'waiter_count', (SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid JOIN pg_class c ON c.oid = l.relation JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname = 'HeatMapRef' AND NOT l.granted),
+  'blocked_sql_classes', COALESCE((SELECT string_agg(DISTINCT CASE WHEN a.query ~* 'alter[[:space:]]+table' THEN 'alter-table' WHEN a.query ~* 'create[[:space:]]+(table|index)' THEN 'create-object' ELSE 'other' END, ',' ORDER BY CASE WHEN a.query ~* 'alter[[:space:]]+table' THEN 'alter-table' WHEN a.query ~* 'create[[:space:]]+(table|index)' THEN 'create-object' ELSE 'other' END) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid JOIN pg_class c ON c.oid = l.relation JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname = 'HeatMapRef' AND NOT l.granted), 'none')
+)::text;
+"""
+
+            def lock_snapshot() -> dict[str, object]:
+                result = subprocess.run(["docker", "exec", "-e", "PGPASSWORD=artifact-test-password", postgres, "psql", "-h", "127.0.0.1", "-At", "-U", "postgres", "-d", database_name, "-c", lock_snapshot_sql], capture_output=True, text=True, check=False, timeout=10)
+                if result.returncode != 0:
+                    return {"returncode": result.returncode, "owner_pid": None, "owner_lock_count": 0, "waiter_count": 0, "blocked_sql_classes": "unknown"}
+                try:
+                    value = json.loads(result.stdout.strip())
+                except (TypeError, json.JSONDecodeError):
+                    value = {}
+                if not isinstance(value, dict):
+                    value = {}
+                value["returncode"] = result.returncode
+                return value
+
+            def phase_snapshot() -> str:
+                try:
+                    operation = tx.store.load()["activation_operations"].get(operation_id) or {}
+                    phase = operation.get("phase")
+                    return phase if isinstance(phase, str) else "unknown"
+                except Exception:
+                    return "unreadable"
+
+            process: subprocess.Popen[str] | None = None
+            process_output = ("", "")
+            try:
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    locked = lock_snapshot()
+                    if locked.get("returncode") == 0 and int(locked.get("owner_lock_count", 0)) == 1:
+                        break
+                    time.sleep(0.5)
+                else:
+                    self.fail(f"disposable DDL lock was not acquired; lock={lock_snapshot()}")
+                process = self._run_production_wrapper(fixture, mode="activate", operation_id=operation_id, retry_key=retry_key, port=18082, envelope=forward, wait=False)
+                assert isinstance(process, subprocess.Popen)
+                migrator_id = None
+                phase_history: list[tuple[float, str]] = []
+                started = time.monotonic()
+                overall_deadline = started + 420
+                sql_boundary_deadline: float | None = None
+                last_list_returncode = 0
+                last_list_count = 0
+                while time.monotonic() < overall_deadline:
+                    elapsed = round(time.monotonic() - started, 1)
+                    phase = phase_snapshot()
+                    if not phase_history or phase_history[-1][1] != phase:
+                        phase_history.append((elapsed, phase))
+                    if phase == "incumbent-stop-observed" and sql_boundary_deadline is None:
+                        sql_boundary_deadline = time.monotonic() + 120
+                    if process.poll() is not None:
+                        process_output = process.communicate(timeout=30)
+                        self.fail(f"wrapper exited before owned migrator; elapsed={elapsed}s phase={phase} returncode={process.returncode} phases={phase_history[-12:]} docker_rc={last_list_returncode} docker_count={last_list_count} lock={lock_snapshot()} output={_sanitized_wrapper_diagnostic(*process_output)}")
+                    listed = subprocess.run(["docker", "container", "ls", "-q", "--no-trunc", "--filter", f"label=com.clashcookies.migration-operation={operation_id}", "--filter", "label=com.clashcookies.migration-purpose=mutating"], capture_output=True, text=True, check=False, timeout=10)
+                    last_list_returncode = listed.returncode
+                    ids = [line.strip() for line in listed.stdout.splitlines() if line.strip()]
+                    last_list_count = len(ids)
+                    if len(ids) == 1:
+                        migrator_id = ids[0]
+                        break
+                    if len(ids) > 1:
+                        self.fail(f"owned mutator discovery was ambiguous; elapsed={elapsed}s phase={phase} phases={phase_history[-12:]} docker_rc={listed.returncode} docker_count={len(ids)} lock={lock_snapshot()}")
+                    if sql_boundary_deadline is not None and time.monotonic() >= sql_boundary_deadline:
+                        self.fail(f"real migrator did not reach SQL boundary after phase transition; elapsed={elapsed}s phase={phase} phases={phase_history[-12:]} docker_rc={listed.returncode} docker_count={len(ids)} lock={lock_snapshot()}")
+                    time.sleep(0.5)
+                self.assertIsNotNone(migrator_id, "migration wrapper never reached its owned migrator boundary")
+                assert migrator_id is not None
+                inspected = docker.inspect_container(migrator_id, timeout=30)
+                labels = ((inspected.get("Config") or {}).get("Labels") or {})
+                self.assertEqual(labels.get("com.clashcookies.migration-operation"), operation_id)
+                self.assertEqual(labels.get("com.clashcookies.migration-purpose"), "mutating")
+                self.assertTrue((inspected.get("State") or {}).get("Running"), "owned mutator is not running")
+                deadline = time.monotonic() + 60
+                while time.monotonic() < deadline:
+                    waiting = lock_snapshot()
+                    if waiting.get("returncode") == 0 and int(waiting.get("waiter_count", 0)) == 1 and "alter-table" in str(waiting.get("blocked_sql_classes", "")):
+                        break
+                    if process.poll() is not None:
+                        process_output = process.communicate(timeout=30)
+                        self.fail(f"wrapper exited before blocked SQL; phase={phase_snapshot()} returncode={process.returncode} lock={waiting} output={_sanitized_wrapper_diagnostic(*process_output)}")
+                    time.sleep(0.5)
+                else:
+                    self.fail(f"real migrator did not reach the HeatMapRef SQL lock boundary; phase={phase_snapshot()} lock={lock_snapshot()}")
+                killed = docker.run(["container", "kill", str(migrator_id)], timeout=30)
+                self.assertEqual(killed.returncode, 0, killed.stderr)
+                try:
+                    process_output = process.communicate(timeout=360)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process_output = process.communicate(timeout=30)
+                    self.fail(f"wrapper did not reconcile after mutator interruption; phase={phase_snapshot()} returncode={process.returncode} lock={lock_snapshot()} output={_sanitized_wrapper_diagnostic(*process_output)}")
+                stdout, stderr = process_output
+                self.assertNotEqual(process.returncode, 0, _sanitized_wrapper_diagnostic(stdout, stderr))
+                self.assertIn("migration", _sanitized_wrapper_diagnostic(stdout, stderr).lower())
+                self.assertEqual(tx.store.load()["activation_operations"][operation_id]["phase"], "recovery-required")
+                candidate_root = Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime"
+                _inspection_runner, inspection = migrations.docker_command_runner(docker_run=docker.run, image=fixture["identity"].image, network=str(fixture["lifecycle_network"]), runtime_root=candidate_root, env_file=Path(fixture["runtime_env"]), operation_id=f"migration-reconcile-inspection-{operation_id}")
+                observed = migrations.inspect_database(candidate_root, Path(fixture["runtime_env"]), inspector=inspection, allow_unfinished=True)
+                observed_history = list(observed.applied)
+                try:
+                    migrations.validate_exact_history(observed_history, incumbent_inventory, compatibility=observed.compatibility)
+                    observed_state = "incumbent" if not observed.unfinished_history else "partial-or-uncertain"
+                except migrations.MigrationCompatibilityError:
+                    try:
+                        migrations.validate_exact_history(observed_history, candidate_inventory, compatibility=observed.compatibility)
+                        observed_state = "candidate" if not observed.unfinished_history else "partial-or-uncertain"
+                    except migrations.MigrationCompatibilityError:
+                        observed_state = "partial-or-uncertain"
+            finally:
+                if process is not None and process.poll() is None:
+                    process.kill()
+                    try:
+                        process_output = process.communicate(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process_output = process.communicate(timeout=30)
+                subprocess.run(["docker", "exec", "-e", "PGPASSWORD=artifact-test-password", postgres, "psql", "-h", "127.0.0.1", "-At", "-U", "postgres", "-d", database_name, "-c", f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND datname = current_database() AND application_name = '{lock_application}';"], capture_output=True, text=True, check=False, timeout=30)
+            reconciled = self._run_production_wrapper(fixture, mode="reconcile", operation_id=operation_id, retry_key=retry_key, port=18082, envelope=forward)
+            if observed_state == "partial-or-uncertain":
+                self.assertNotEqual(reconciled.returncode, 0)
+                self.assertIn("unfinished migration", reconciled.stderr.lower())
+                after_refusal = tx.store.load()
+                self.assertEqual(after_refusal["activation_operations"][operation_id]["phase"], "recovery-required")
+                self.assertEqual(after_refusal["pointer_generation"], initial_pointer_generation)
+                self.assertEqual(after_refusal["active_release"], initial_active_release)
+                self.assertEqual(after_refusal["previous_known_good_release"], initial_previous_known_good_release)
+            else:
+                self.assertEqual(reconciled.returncode, 0, reconciled.stderr)
+                final = tx.store.load()["activation_operations"][operation_id]
+                self.assertEqual(final["phase"], "successful-activation")
+                self.assertIn(final["migration"]["outcome"], {"applied", "already-applied"})
 
     @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1", "mandatory Linux coordinator integration")
     def test_real_coordinator_three_successive_activations_and_subsequent_rollback(self) -> None:

@@ -54,7 +54,13 @@ class DurableRetentionTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp.cleanup()
 
-    def release(self, token: str) -> tuple[dict[str, object], str]:
+    def test_migration_observation_phases_have_bounded_progress(self) -> None:
+        expected = {"migration-intent": 0, "migration-observed": 1}
+        for phase, limit in expected.items():
+            with self.subTest(phase=phase):
+                self.assertEqual(retention._activation_observation_limit(phase, None, {"incumbent-stop-observed": {}}), limit)
+
+    def release(self, token: str, authorization_envelope: dict[str, object] | None = None) -> tuple[dict[str, object], str]:
         artifact = (token.encode("ascii") * 1024)[:1024]
         source_sha = hashlib.sha256(f"{token}:source".encode("ascii")).hexdigest()[:40]
         producer_revision = hashlib.sha256(f"{token}:producer".encode("ascii")).hexdigest()[:40]
@@ -77,9 +83,13 @@ class DurableRetentionTests(unittest.TestCase):
         path.mkdir(mode=0o700)
         (path / "identity.json").write_text(json.dumps(identity, sort_keys=True, separators=(",", ":")), encoding="utf-8")
         (path / "artifact-service.zip").write_bytes(artifact)
+        if authorization_envelope is not None:
+            (path / "authorization-envelope.json").write_bytes(retention.provenance._canonical_json(authorization_envelope) + b"\n")
         if os.name == "posix":
             (path / "identity.json").chmod(0o600)
             (path / "artifact-service.zip").chmod(0o600)
+            if authorization_envelope is not None:
+                (path / "authorization-envelope.json").chmod(0o600)
         self.store.register_delivery(identity, path)
         return identity, identity_digest
 
@@ -106,6 +116,297 @@ class DurableRetentionTests(unittest.TestCase):
         self.assertEqual(state["previous_known_good_release"], retention.LEGACY_BASELINE_ID)
         self.assertFalse(state["legacy_baseline"]["authenticated"])
         self.assertTrue(state["legacy_baseline"]["protected"])
+
+    def test_activation_history_retirement_preserves_evidence_beyond_eight_operations(self) -> None:
+        state = {
+            "active_release": None,
+            "previous_known_good_release": retention.LEGACY_BASELINE_ID,
+            "retired_activation_history": {},
+            "activation_operations": {},
+            "releases": {},
+        }
+        for index in range(retention.MAX_ACTIVATION_OPERATIONS):
+            candidate = f"{index + 1:064x}"
+            operation_id = f"capacity-{index}"
+            state["releases"][candidate] = {}
+            state["activation_operations"][operation_id] = {
+                "operation_id": operation_id,
+                "candidate_release": candidate,
+                "rollback_target": retention.LEGACY_BASELINE_ID,
+                "phase": "successful-activation",
+                "restart": {"phase": "complete"},
+                "rollback_progress": {"phase": "complete"},
+                "authorization_record_sha256": f"{index + 10:064x}",
+                "rollback_authorization_record_sha256": None,
+                "forward_consumption": {"record_sha256": f"{index + 20:064x}"},
+                "migration": {"outcome": "applied", "candidate_inventory_sha256": f"{index + 30:064x}"},
+                "updated_at": f"2026-01-01T00:00:{index:02d}Z",
+            }
+        with patch.object(self.store, "load", return_value=state), patch.object(self.store, "_save") as save:
+            retired = self.store.retire_activation_history()
+        self.assertEqual(retired, ["capacity-0"])
+        self.assertEqual(len(state["activation_operations"]), retention.MAX_ACTIVATION_OPERATIONS - 1)
+        self.assertEqual(state["retired_activation_history"]["capacity-0"]["forward_consumption"]["record_sha256"], f"{20:064x}")
+        self.assertEqual(state["retired_activation_history"]["capacity-0"]["migration"]["outcome"], "applied")
+        save.assert_called_once()
+
+    def test_retired_history_capacity_compacts_to_a_digest_chain(self) -> None:
+        state = {
+            "active_release": None,
+            "previous_known_good_release": retention.LEGACY_BASELINE_ID,
+            "retired_activation_history": {
+                f"retired-{index}": {
+                    "operation_id": f"retired-{index}",
+                    "candidate_release": f"{index + 100:064x}",
+                    "phase": "successful-activation",
+                    "authorization_record_sha256": f"{index + 200:064x}",
+                    "rollback_authorization_record_sha256": None,
+                    "forward_consumption": {"record_sha256": f"{index + 300:064x}"},
+                    "delivery_consumption": {"record_sha256": f"{index + 400:064x}"},
+                    "rollback_consumption": None,
+                    "migration": {"evidence_sha256": f"{index + 500:064x}"},
+                    "updated_at": f"2026-01-01T00:00:{index:02d}Z",
+                }
+                for index in range(retention.MAX_RETIRED_ACTIVATION_HISTORY)
+            },
+            "retired_activation_archive": {
+                "contract": retention.RETIRED_ACTIVATION_ARCHIVE_CONTRACT,
+                "version": retention.RETIRED_ACTIVATION_ARCHIVE_VERSION,
+                "count": 0,
+                "head_sha256": "0" * 64,
+                "last_operation_id": None,
+            },
+            "activation_operations": {
+                "new-operation": {
+                    "operation_id": "new-operation",
+                    "candidate_release": "f" * 64,
+                    "rollback_target": retention.LEGACY_BASELINE_ID,
+                    "phase": "successful-activation",
+                    "restart": {"phase": "complete"},
+                    "rollback_progress": {"phase": "complete"},
+                    "authorization_record_sha256": "a" * 64,
+                    "rollback_authorization_record_sha256": None,
+                    "forward_consumption": None,
+                    "delivery_consumption": None,
+                    "delivery_authorization": None,
+                    "migration": {"evidence_sha256": None},
+                    "updated_at": "2026-02-01T00:00:00Z",
+                }
+            },
+            "releases": {},
+        }
+        with patch.object(self.store, "load", return_value=state), patch.object(self.store, "_save"):
+            retired = self.store.retire_activation_history()
+        self.assertEqual(retired, ["new-operation"])
+        self.assertEqual(len(state["retired_activation_history"]), retention.MAX_RETIRED_ACTIVATION_HISTORY)
+        self.assertEqual(state["retired_activation_archive"]["count"], 1)
+        self.assertEqual(state["retired_activation_archive"]["last_operation_id"], "retired-0")
+
+    def test_retired_history_detaches_obsolete_refs_but_keeps_exact_recovery_candidate(self) -> None:
+        incumbent = "a" * 64
+        previous = "b" * 64
+        rollback = "c" * 64
+        candidate = "d" * 64
+        references = retention.RetentionStore._activation_reference_set({
+            "activation_operations": {},
+            "retired_activation_history": {
+                "operation": {
+                    "incumbent_release": incumbent,
+                    "previous_known_good_release": previous,
+                    "rollback_target": rollback,
+                    "candidate_release": candidate,
+                    "delivery_consumption": {"record_sha256": "e" * 64},
+                    "delivery_authorization": {"record": {}},
+                }
+            },
+        })
+        self.assertTrue({incumbent, previous, rollback}.isdisjoint(references))
+        self.assertNotIn(candidate, references)
+        missing_delivery_authorization = retention.RetentionStore._activation_reference_set({
+            "activation_operations": {},
+            "retired_activation_history": {
+                "operation": {
+                    "candidate_release": candidate,
+                    "delivery_consumption": {"record_sha256": "e" * 64},
+                    "delivery_authorization": None,
+                }
+            },
+        })
+        self.assertEqual(missing_delivery_authorization, {candidate})
+
+    def _durable_terminal_operation(self, operation_id: str, candidate: str, incumbent: str | None, generation: int) -> dict[str, object]:
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        subject = incumbent or retention.LEGACY_BASELINE_ID
+        # The retention validator now checks that delivery consumption remains
+        # bound to retained authorization evidence, including after the
+        # activation operation is moved to retired history.  This isolated
+        # fixture is deliberately not an operational authorization flow, but
+        # it still carries the minimum canonical record needed to exercise the
+        # durable evidence binding.
+        record = {"authorization": {"authorization_id": operation_id, "retry_key": operation_id, "scope": "forward-release"}}
+        envelope_path = self.publication / f"release-{candidate}" / "authorization-envelope.json"
+        envelope_path.write_bytes(retention.provenance._canonical_json({"record": record}) + b"\n")
+        record_sha256 = hashlib.sha256(retention.provenance._canonical_json(record)).hexdigest()
+        observations = {}
+        for phase, outcome, subject_name in (("incumbent-stop-observed", "stopped", "incumbent"), ("candidate-start-observed", "started", "candidate"), ("candidate-health-verified", "healthy", "candidate")):
+            observations[phase] = {"contract": "clashcookies.activation-observation", "version": 1, "source": "isolated-test-harness", "phase": phase, "outcome": outcome, "operation_id": operation_id, "candidate_release": candidate, "runtime_identity_sha256": candidate, "subject": subject_name, "subject_release": candidate if subject_name == "candidate" else subject, "details": {"subject": subject_name, "subject_release": candidate if subject_name == "candidate" else subject}}
+        consumption = {"operation_id": operation_id, "candidate_release": candidate, "preparation_metadata_sha256": "b" * 64, "record_sha256": record_sha256, "authorization_id": operation_id, "retry_key": operation_id, "scope": "activation-forward", "state": "consumed", "pointer_generation": generation, "observed_at": now}
+        return {"contract": "clashcookies.durable-activation-transaction", "version": 1, "operation_id": operation_id, "retry_key": operation_id, "candidate_release": candidate, "preparation_metadata_sha256": "b" * 64, "authorization_record_sha256": record_sha256, "authorization_id": operation_id, "authorization_scope": "activation-forward", "incumbent_release": incumbent, "previous_known_good_release": retention.LEGACY_BASELINE_ID, "rollback_target": subject, "rollback_kind": None, "rollback_authorization_record_sha256": None, "rollback_authorization_id": None, "rollback_retry_key": None, "expected_pointer_generation": generation, "rollback_expected_pointer_generation": None, "forward_consumption": consumption, "rollback_consumption": None, "delivery_consumption": {**consumption, "scope": "forward-release"}, "delivery_authorization": {"record": record}, "runtime_identity_sha256": candidate, "execution_mode": "isolated-test", "phase": "successful-activation", "intent": {"contract": "clashcookies.durable-activation-intent", "version": 1, "operation_id": operation_id, "retry_key": operation_id, "candidate_release": candidate, "preparation_metadata_sha256": "b" * 64, "authorization_record_sha256": record_sha256, "incumbent_release": incumbent, "previous_known_good_release": retention.LEGACY_BASELINE_ID, "rollback_target": subject, "expected_pointer_generation": generation, "execution_mode": "isolated-test"}, "observations": observations, "observation_history": {}, "restart": None, "rollback_progress": None, "migration": retention._default_migration_state(), "started_at": now, "updated_at": now}
+
+    def test_ninth_successful_activation_is_durable_and_cleanup_eligible(self) -> None:
+        candidates = [
+            self.release(
+                f"capacity-real-{index}",
+                {"record": {"authorization": {"authorization_id": f"capacity-real-{index}", "retry_key": f"capacity-real-{index}", "scope": "forward-release"}}},
+            )[1]
+            for index in range(9)
+        ]
+        state = self.store.load()
+        for digest in candidates:
+            state["releases"][digest]["roles"] = ["retired"]
+            state["releases"][digest]["retired_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        active = None
+        previous = retention.LEGACY_BASELINE_ID
+        for index, digest in enumerate(candidates):
+            if len(state["activation_operations"]) >= retention.MAX_ACTIVATION_OPERATIONS:
+                self.store._save(state)
+                self.store.retire_activation_history()
+                state = self.store.load()
+            if active not in (None, retention.LEGACY_BASELINE_ID):
+                state["releases"][active]["roles"] = []
+                state["releases"][active]["retired_at"] = None
+            if previous not in (None, retention.LEGACY_BASELINE_ID, active):
+                state["releases"][previous]["roles"] = ["retired"]
+                state["releases"][previous]["retired_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            state["releases"][digest]["roles"] = []
+            state["releases"][digest]["retired_at"] = None
+            operation = self._durable_terminal_operation(f"capacity-real-{index}", digest, active, state["pointer_generation"])
+            state["activation_operations"][operation["operation_id"]] = operation
+            state["active_release"] = digest
+            state["previous_known_good_release"] = active or retention.LEGACY_BASELINE_ID
+            state["pointer_generation"] += 1
+            active, previous = digest, active or retention.LEGACY_BASELINE_ID
+            self.store._save(state)
+            state = self.store.load()
+        self.assertEqual(len(state["activation_operations"]), retention.MAX_ACTIVATION_OPERATIONS)
+        self.assertEqual(len(state["retired_activation_history"]), 1)
+        retired = next(iter(state["retired_activation_history"].values()))
+        self.assertEqual(retired["phase"], "successful-activation")
+        self.assertEqual(retired["forward_consumption"]["state"], "consumed")
+        self.assertEqual(state["releases"][retired["candidate_release"]]["roles"], ["retired"])
+        prepared_root = self.root / "prepared"
+        prepared_root.mkdir(mode=0o700)
+        obsolete = candidates[0]
+        before_cleanup = self.store.load()
+        pre_retirement_refs = retention.RetentionStore._activation_reference_set(before_cleanup)
+        self.assertIn(obsolete, pre_retirement_refs)
+        prepared_path = prepared_root / f"candidate-{obsolete}"
+        prepared_path.mkdir(mode=0o700)
+        (prepared_path / "runtime").mkdir(mode=0o700)
+        (prepared_path / "runtime" / "package.json").write_text("{}\n", encoding="utf-8")
+        (prepared_path / "runtime" / "package.json").chmod(0o644)
+        if os.name == "posix":
+            (prepared_path / "runtime" / "node_modules").mkdir(mode=0o755)
+            os.symlink("../package.json", prepared_path / "runtime" / "node_modules" / "package-link")
+        metadata = {"candidate": {"identity_sha256": obsolete, "runtime_path": str(prepared_path / "runtime")}}
+        metadata_bytes = retention.provenance._canonical_json(metadata) + b"\n"
+        (prepared_path / "preparation.json").write_bytes(metadata_bytes)
+        state["operations"][f"prepared-{obsolete}"] = {"release_sha256": obsolete, "kind": "immutable-runtime-preparation", "started_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), "phase": "completed", "metadata_sha256": hashlib.sha256(metadata_bytes).hexdigest()}
+        self.store._save(state)
+        if os.name != "posix":
+            self.skipTest("destructive prepared-runtime cleanup requires POSIX descriptor safety")
+        cleanup = self.store.garbage_collect_coordinated(prepared_root, execute=True)
+        self.assertIn(obsolete, cleanup["prepared"]["deleted"])
+        self.assertIn(obsolete, cleanup["publication"]["deleted"])
+        after_cleanup = self.store.load()
+        post_retirement_refs = retention.RetentionStore._activation_reference_set(after_cleanup)
+        live_pointer_refs = {value for value in (after_cleanup["active_release"], after_cleanup["previous_known_good_release"]) if isinstance(value, str) and value != retention.LEGACY_BASELINE_ID}
+        self.assertTrue((post_retirement_refs | live_pointer_refs).isdisjoint(cleanup["publication"]["deleted"]))
+        self.assertNotIn(obsolete, post_retirement_refs | live_pointer_refs)
+        self.assertFalse((prepared_root / f"candidate-{obsolete}").exists())
+        self.assertFalse((self.publication / f"release-{obsolete}").exists())
+        self.assertNotIn(f"prepared-{obsolete}", after_cleanup["operations"])
+        self.assertEqual(after_cleanup["retired_activation_history"][retired["operation_id"]]["delivery_authorization"], retired["delivery_authorization"])
+        self.assertEqual(after_cleanup["prepared_gc_transactions"], {})
+        reloaded_store = retention.RetentionStore(self.publication, repository_root=self.repo, require_durable=False)
+        reloaded = reloaded_store.load()
+        self.assertEqual(reloaded["generation"], after_cleanup["generation"])
+        _, continued = self.release("post-cleanup")
+        self.synthetic_pointer_for_retention_fixture(continued)
+        self.assertEqual(self.store.load()["active_release"], continued)
+
+    def test_prepared_cleanup_rejects_unknown_or_substituted_material_without_dry_run_mutation(self) -> None:
+        _, registered = self.release("registered")
+        prepared_root = self.root / "prepared"
+        prepared_root.mkdir(mode=0o700)
+        unknown = "f" * 64
+        (prepared_root / f"candidate-{unknown}").mkdir(mode=0o700)
+        before = self.store.load()
+        dry = self.store.garbage_collect_prepared(prepared_root)
+        self.assertIn({"prepared_path": f"candidate-{unknown}", "reason": "unregistered-prepared-runtime"}, dry["unknown"])
+        self.assertEqual(self.store.load()["generation"], before["generation"])
+
+        registered_path = prepared_root / f"candidate-{registered}"
+        registered_path.mkdir(mode=0o700)
+        (registered_path / "runtime").mkdir(mode=0o700)
+        metadata = {"candidate": {"identity_sha256": registered, "runtime_path": str(registered_path / "runtime")}}
+        metadata_bytes = retention.provenance._canonical_json(metadata) + b"\n"
+        (registered_path / "preparation.json").write_bytes(metadata_bytes)
+        state = self.store.load()
+        state["releases"][registered]["roles"] = ["retired"]
+        state["releases"][registered]["retired_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        state["operations"][f"prepared-{registered}"] = {"release_sha256": registered, "kind": "immutable-runtime-preparation", "started_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), "phase": "completed", "metadata_sha256": hashlib.sha256(metadata_bytes).hexdigest()}
+        self.store._save(state)
+        marker = self.store.load()
+        path_stat = os.lstat(registered_path)
+        root_stat = os.lstat(prepared_root)
+        marker["prepared_gc_transactions"][registered] = {"release_sha256": registered, "prepared_path": registered_path.name, "owner": {"st_dev": path_stat.st_dev, "st_ino": path_stat.st_ino, "st_uid": path_stat.st_uid}, "root_owner": {"st_dev": root_stat.st_dev, "st_ino": root_stat.st_ino, "st_uid": root_stat.st_uid}, "metadata_sha256": hashlib.sha256(metadata_bytes).hexdigest(), "phase": "deleting", "started_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}
+        self.store._save(marker)
+        substituted = registered_path.with_name(registered_path.name + "-substituted")
+        registered_path.rename(substituted)
+        registered_path.mkdir(mode=0o700)
+        with self.assertRaises(retention.RetentionError):
+            self.store.garbage_collect_prepared(prepared_root, execute=True)
+        if os.name == "posix":
+            shutil.rmtree(substituted)
+            shutil.rmtree(registered_path)
+            recovered = self.store.garbage_collect_prepared(prepared_root, execute=True)
+            self.assertEqual(recovered["recovered"], [registered])
+            self.assertEqual(self.store.load()["prepared_gc_transactions"], {})
+
+    def test_prepared_cleanup_recovers_after_metadata_loss_and_unlinks_owned_symlinks(self) -> None:
+        if os.name != "posix":
+            self.skipTest("descriptor-safe prepared-runtime cleanup requires POSIX")
+        _, digest = self.release("metadata-loss")
+        prepared_root = self.root / "prepared"
+        prepared_root.mkdir(mode=0o700)
+        prepared_path = prepared_root / f"candidate-{digest}"
+        prepared_path.mkdir(mode=0o700)
+        runtime = prepared_path / "runtime"
+        (runtime / "node_modules").mkdir(mode=0o755, parents=True)
+        (runtime / "package.json").write_text("{}\n", encoding="utf-8")
+        (runtime / "package.json").chmod(0o644)
+        os.symlink("../package.json", runtime / "node_modules" / "package-link")
+        metadata = {"candidate": {"identity_sha256": digest, "runtime_path": str(runtime)}}
+        metadata_bytes = retention.provenance._canonical_json(metadata) + b"\n"
+        (prepared_path / "preparation.json").write_bytes(metadata_bytes)
+        state = self.store.load()
+        state["releases"][digest]["roles"] = ["retired"]
+        state["releases"][digest]["retired_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        state["operations"][f"prepared-{digest}"] = {"release_sha256": digest, "kind": "immutable-runtime-preparation", "started_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), "phase": "completed", "metadata_sha256": hashlib.sha256(metadata_bytes).hexdigest()}
+        self.store._save(state)
+        shutil.rmtree(self.publication / f"release-{digest}")
+        def interrupt(prepared_root_arg, path_arg, root_owner_arg, owner_arg):
+            (path_arg / "preparation.json").unlink()
+            raise retention.RetentionError("simulated interruption after metadata deletion")
+
+        with patch.object(self.store, "_delete_owned_prepared", side_effect=interrupt):
+            with self.assertRaises(retention.RetentionError):
+                self.store.garbage_collect_prepared(prepared_root, execute=True)
+        self.assertTrue(self.store.load()["prepared_gc_transactions"][digest]["metadata_sha256"])
+        cleanup = self.store.garbage_collect_prepared(prepared_root, execute=True)
+        self.assertEqual(cleanup["deleted"], [digest])
+        self.assertFalse(prepared_path.exists())
 
     def test_active_previous_pending_and_recovery_releases_are_never_gc_candidates(self) -> None:
         _, first = self.release("a")
