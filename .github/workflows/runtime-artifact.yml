@@ -758,7 +758,7 @@ jobs:
       - name: Checkout validation probe only
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: 0
 
       - name: Download exact runtime artifact
         uses: actions/download-artifact@v4
@@ -841,6 +841,8 @@ jobs:
           docker network inspect "$CC_RUNTIME_ARTIFACT_DOCKER_NETWORK" >/dev/null
           CC_REAL_MIGRATION_REHEARSAL=1 python -m unittest \
             tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_real_clean_chain_and_repeated_deployment \
+            tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_real_docker_historical_failure_and_rename_idempotence \
+            tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_actual_postgres_reproduces_then_repairs_historical_failure \
             tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_partial_interruption_is_classified_uncertain -v
 
       - name: Run mandatory migration-bearing wrapper lifecycle rehearsal
@@ -850,7 +852,9 @@ jobs:
           test "$CC_REAL_RECEIVER" = 1
           test "$CC_RECEIVER_NETWORK_DISABLED" = 1
           export CC_REAL_RUNTIME_LIFECYCLE=1
-          python -m unittest tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback -v
+          python -m unittest \
+            tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback \
+            tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_migration_interruption_reconciles -v
 
       - name: Run mandatory public lifecycle integration
         run: |

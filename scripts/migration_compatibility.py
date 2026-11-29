@@ -83,7 +83,9 @@ def schema_digest(runtime_root: Path) -> str:
 
 def _historical_prefix(inventory: list[dict[str, str]]) -> list[dict[str, str]]:
     names = [item["name"] for item in inventory]
-    _require(all(name in names for name in (*HISTORICAL_PREFIX_REQUIRED, HISTORICAL_PK_REPAIR)), "known historical migration chain is incomplete")
+    _require(all(name in names for name in HISTORICAL_PREFIX_REQUIRED), "known historical migration chain is incomplete")
+    if HISTORICAL_PK_REPAIR not in names:
+        return list(inventory)
     target_index = names.index(HISTORICAL_PK_REPAIR)
     predecessor_index = names.index(HISTORICAL_PREDECESSOR)
     rename_index = names.index(HISTORICAL_RENAME)
@@ -195,7 +197,10 @@ BEGIN
   JOIN unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord) ON TRUE
   JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
   WHERE n.nspname = 'public' AND t.relname = 'CurrentWar' AND c.conname = '{NEW_CONSTRAINT}' AND c.contype = 'p';
-  IF old_count = 0 AND new_count = 1 AND new_pk_columns = ARRAY['clanTag','guildId']::text[] AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'CurrentWar' AND column_name = 'id') THEN
+  SELECT count(*) INTO current_columns FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'CurrentWar' AND column_name IN ('id','guildId','clanTag');
+  IF current_columns <> 3 OR NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'CurrentWar' AND column_name = 'id') OR NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'CurrentWar' AND column_name = 'guildId') OR NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'CurrentWar' AND column_name = 'clanTag') THEN RAISE EXCEPTION 'historical compatibility precondition CurrentWar columns are unexpected'; END IF;
+  IF old_count = 0 AND new_count = 1 THEN
+    IF new_pk_columns <> ARRAY['id']::text[] THEN RAISE EXCEPTION 'historical compatibility precondition renamed CurrentWar has an unexpected primary key'; END IF;
     RETURN;
   END IF;
   IF old_count <> 1 OR new_count <> 0 THEN RAISE EXCEPTION 'historical compatibility precondition constraint state is ambiguous'; END IF;
@@ -204,8 +209,6 @@ BEGIN
     WHERE n.nspname = 'public' AND t.relname = 'CurrentWar' AND c.conname = '{OLD_CONSTRAINT}' AND c.contype = 'p'
   ) INTO old_attached;
   IF NOT old_attached OR old_pk_columns <> ARRAY['id']::text[] THEN RAISE EXCEPTION 'historical compatibility precondition old primary key is not the exact surrogate key'; END IF;
-  SELECT count(*) INTO current_columns FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'CurrentWar' AND column_name IN ('id','guildId','clanTag');
-  IF current_columns <> 3 OR NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'CurrentWar' AND column_name = 'id') OR NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'CurrentWar' AND column_name = 'guildId') OR NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'CurrentWar' AND column_name = 'clanTag') THEN RAISE EXCEPTION 'historical compatibility precondition CurrentWar columns are unexpected'; END IF;
   ALTER TABLE "CurrentWar" RENAME CONSTRAINT "{OLD_CONSTRAINT}" TO "{NEW_CONSTRAINT}";
 END $$;
 """.strip() + "\n"
@@ -293,6 +296,11 @@ def validate_applied_history(applied: list[dict[str, str]], expected: list[dict[
         _require(item.get("checksum") == expected_by_name[name]["sha256"], f"database migration checksum differs for {name}")
         seen.add(name)
     _require([item["name"] for item in applied] == [item["name"] for item in expected[:len(applied)]], "database migration history is not an exact historical prefix")
+
+
+def validate_exact_history(applied: list[dict[str, str]], expected: list[dict[str, str]]) -> None:
+    """Require the database to contain the complete authenticated history."""
+    _require(list(applied) == [{"name": item["name"], "checksum": item["sha256"]} for item in expected], "database migration history is not the exact authenticated history")
 
 
 def validate_candidate_history(applied: list[dict[str, str]], candidate: list[dict[str, str]]) -> str:
@@ -418,12 +426,15 @@ def docker_command_runner(*, docker_run: Callable[..., subprocess.CompletedProce
     safe_id = re.sub(r"[^A-Za-z0-9_.-]", "-", operation_id)[:48]
 
     def call(arguments: list[str], timeout: float, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
-        return docker_run(arguments, timeout, input_text=input_text)
+        return docker_run(arguments, timeout=timeout, input_text=input_text)
 
     def inspect_owned(container_id: str, name: str, label: str, timeout: float) -> dict[str, Any] | None:
         result = call(["container", "inspect", "--format", "{{json .}}", container_id], timeout)
         if result.returncode != 0:
-            return None
+            diagnostic = (result.stderr or "").lower()
+            if any(marker in diagnostic for marker in ("no such container", "no such object", "not found", "does not exist")):
+                return None
+            _fail("migrator container inspection failed before ownership could be verified")
         try:
             parsed = json.loads(result.stdout)
         except (TypeError, json.JSONDecodeError):
@@ -439,18 +450,32 @@ def docker_command_runner(*, docker_run: Callable[..., subprocess.CompletedProce
     def invoke(entrypoint: str, arguments: list[str], *, input_text: str | None, schema_root: Path, timeout: float) -> subprocess.CompletedProcess[str]:
         name = f"clashcookies-migration-{safe_id}"
         label = operation_id
-        docker_args = ["container", "create", "--pull=never", "--platform", platform, "--name", name, "--network", network, "--label", "com.clashcookies.migration-operation=" + label, "--env-file", str(env_file), "--volume", f"{runtime_root}:/app:ro"]
+        docker_args = ["container", "create", "--pull=never", "--platform", platform, "--interactive", "--name", name, "--network", network, "--label", "com.clashcookies.migration-operation=" + label, "--env-file", str(env_file), "--volume", f"{runtime_root}:/app:ro"]
         if schema_root.resolve() != runtime_root.resolve():
             docker_args.extend(["--volume", f"{schema_root}:/migration-stage:ro"])
         docker_args.extend(["--workdir", "/app", "--entrypoint", entrypoint, image, *arguments])
         created = call(docker_args, timeout)
         if created.returncode != 0:
-            # A pre-existing name or any other create failure is not an owned
-            # container.  Never remove it as part of failure cleanup.
-            return created
+            # A hard interruption can leave our exact stopped container behind.
+            # Reconcile only that durable name/label/image/network identity;
+            # any unrelated collision remains a fail-closed refusal.
+            existing = call(["container", "ls", "-aq", "--no-trunc", "--filter", f"name=^/{name}$"], min(timeout, 15.0))
+            existing_ids = [line.strip() for line in existing.stdout.splitlines() if line.strip()]
+            if existing.returncode != 0 or not existing_ids:
+                return created
+            _require(len(existing_ids) == 1 and re.fullmatch(r"[0-9a-f]{12,64}", existing_ids[0]) is not None, "migrator name collision is ambiguous")
+            stale_id = existing_ids[0]
+            _require(inspect_owned(stale_id, name, label, min(timeout, 15.0)) is not None, "migrator name collision is not an exact owned interruption")
+            removed = call(["container", "rm", "--force", stale_id], min(timeout, 15.0))
+            _require(removed.returncode == 0, "owned interrupted migrator cleanup failed")
+            absent = call(["container", "inspect", "--format", "{{json .}}", stale_id], min(timeout, 15.0))
+            _require(absent.returncode != 0, "owned interrupted migrator remains after reconciliation")
+            created = call(docker_args, timeout)
+            if created.returncode != 0:
+                return created
         container_id = created.stdout.strip()
         _require(re.fullmatch(r"[0-9a-f]{12,64}", container_id) is not None, "migrator container identity is unavailable")
-        inspect_owned(container_id, name, label, timeout)
+        _require(inspect_owned(container_id, name, label, timeout) is not None, "migrator container disappeared before start")
         result: subprocess.CompletedProcess[str] | None = None
         primary_error: BaseException | None = None
         try:

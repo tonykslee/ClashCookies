@@ -101,6 +101,35 @@ class ImmutableRuntimeLifecycleTests(unittest.TestCase):
         self.assertEqual(calls[0][1]["input"], "SELECT 1;\n")
         self.assertTrue(calls[0][1]["shell"] is False)
 
+    def test_exact_interrupted_candidate_is_adopted_without_empty_singleton_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tx = SimpleNamespace(prepared_root=root / "prepared", store=SimpleNamespace(root=root / "retention", repository_root=root / "checkout", load=lambda: {"activation_operations": {"operation-1": {"candidate_release": "a" * 64}}}), trusted_root=root / "trusted")
+            lifecycle = lifecycle_module.ImmutableRuntimeLifecycle(tx, lifecycle_module.LifecycleConfig(container_name="cc", network="bridge", host_port=18080))
+            contract = self._contract(root)
+            inspected = {"Id": "partial-candidate-id", "Name": "/cc", "Image": contract.image_id, "Config": {"Labels": {"com.clashcookies.runtime": "immutable", "com.clashcookies.activation-operation": contract.operation_id, "com.clashcookies.release": contract.release_id, "com.clashcookies.source-sha": contract.release_id}, "Cmd": list(contract.command), "Entrypoint": [], "WorkingDir": "/app", "Env": [], "Hostname": "partial-candidate-id"}, "State": {"Status": "created", "Running": False, "Restarting": False, "Pid": 0, "StartedAt": "2026-11-29T00:00:00Z"}, "HostConfig": {"ReadonlyRootfs": True, "RestartPolicy": {"Name": "no"}, "NetworkMode": "default", "PortBindings": {"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "18080"}]}}, "NetworkSettings": {"Ports": {}, "Networks": {"bridge": {}}}, "Mounts": [{"Type": "bind", "Source": str(contract.runtime_root), "Destination": "/app", "RW": False}]}
+            calls: list[list[str]] = []
+
+            class Docker:
+                def container_ids(self, *, name=None, timeout):
+                    return [inspected["Id"]]
+
+                def inspect_container(self, _container_id, *, timeout):
+                    return inspected
+
+                def run(self, arguments, *, timeout, input_text=None):
+                    calls.append(arguments)
+                    if arguments[:3] == ["container", "start", inspected["Id"]]:
+                        inspected["State"].update({"Status": "running", "Running": True})
+                    return subprocess.CompletedProcess(arguments, 0, "", "")
+
+            lifecycle.docker = Docker()
+            lifecycle._inspect_exact = lambda _container_id, _contract, require_running: (inspected, {"container_id": inspected["Id"], "image_id": contract.image_id, "process_incarnation": {"pid": 1, "started_at": inspected["State"]["StartedAt"]}, "mounts": [], "configuration_sha256": contract.configuration_sha256})
+            candidate_id, _ = lifecycle._run_candidate("operation-1", contract)
+
+            self.assertEqual(candidate_id, inspected["Id"])
+            self.assertEqual(calls, [["container", "start", inspected["Id"]]])
+
     def test_config_bounds_reject_unbounded_or_ambiguous_values(self) -> None:
         with self.assertRaisesRegex(lifecycle_module.LifecycleError, "timeout"):
             lifecycle_module.LifecycleConfig(container_name="cc", network="cc", host_port=18080, health_timeout_seconds=301).validate()

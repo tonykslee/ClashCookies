@@ -14,6 +14,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import migration_compatibility as compatibility
+from immutable_runtime_lifecycle import DockerClient
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,6 +38,8 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
         ]
         candidate = incumbent + [{"name": "20260305010000_currentwar_clantag_pk", "path": "prisma/migrations/c/migration.sql", "sha256": "c" * 64}]
         compatibility.validate_applied_history([{"name": incumbent[0]["name"], "checksum": "a" * 64}], incumbent)
+        with self.assertRaises(compatibility.MigrationCompatibilityError):
+            compatibility.validate_exact_history([{"name": incumbent[0]["name"], "checksum": "a" * 64}], incumbent)
         compatibility.validate_candidate_extends_incumbent(incumbent, candidate)
         with self.assertRaises(compatibility.MigrationCompatibilityError):
             compatibility.validate_applied_history([{"name": incumbent[0]["name"], "checksum": "0" * 64}], incumbent)
@@ -88,7 +91,7 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
             calls: list[tuple[list[str], str | None]] = []
             container_id = "c" * 64
             removed = False
-            def runner(args: list[str], _timeout: float, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+            def runner(args: list[str], *, timeout: float, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
                 nonlocal removed
                 calls.append((args, input_text))
                 if args[:2] == ["container", "create"]:
@@ -104,18 +107,33 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
             command(["db", "execute", "--stdin"], "SELECT 1", root, 10)
             start = next(item for item in calls if item[0][:3] == ["container", "start", "--attach"])
             self.assertEqual(start[1], "SELECT 1")
-            self.assertIn("--pull=never", next(item for item in calls if item[0][:2] == ["container", "create"])[0])
+            create_args = next(item for item in calls if item[0][:2] == ["container", "create"])[0]
+            self.assertIn("--pull=never", create_args)
+            self.assertIn("--interactive", create_args)
 
             collision_calls: list[list[str]] = []
-            def collision(args: list[str], _timeout: float, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+            def collision(args: list[str], *, timeout: float, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
                 collision_calls.append(args)
                 return subprocess.CompletedProcess(args, 1, "", "name is already in use") if args[:2] == ["container", "create"] else subprocess.CompletedProcess(args, 0, "", "")
             collision_command, _ = compatibility.docker_command_runner(docker_run=collision, image=image, network="private-net", runtime_root=root, env_file=env_file, operation_id="collision")
             collision_command(["migrate", "deploy"], None, root, 10)
             self.assertFalse(any(args[:2] == ["container", "rm"] for args in collision_calls))
 
+            daemon_calls: list[list[str]] = []
+            def daemon_failure(args: list[str], *, timeout: float, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+                daemon_calls.append(args)
+                if args[:2] == ["container", "create"]:
+                    return subprocess.CompletedProcess(args, 0, container_id + "\n", "")
+                if args[:3] == ["container", "inspect", "--format"]:
+                    return subprocess.CompletedProcess(args, 1, "", "daemon unavailable")
+                return subprocess.CompletedProcess(args, 0, "", "")
+            daemon_command, _ = compatibility.docker_command_runner(docker_run=daemon_failure, image=image, network="private-net", runtime_root=root, env_file=env_file, operation_id="daemon")
+            with self.assertRaises(compatibility.MigrationCompatibilityError):
+                daemon_command(["migrate", "deploy"], None, root, 10)
+            self.assertFalse(any(args[:3] == ["container", "start", "--attach"] for args in daemon_calls))
+
             cleanup_state = {"removed": False}
-            def cleanup_failure(args: list[str], _timeout: float, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+            def cleanup_failure(args: list[str], *, timeout: float, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
                 if args[:2] == ["container", "create"]:
                     return subprocess.CompletedProcess(args, 0, container_id + "\n", "")
                 if args[:3] == ["container", "inspect", "--format"]:
@@ -128,7 +146,7 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
                 cleanup_command(["migrate", "deploy"], None, root, 10)
 
             interrupted_state = {"removed": False}
-            def interrupted(args: list[str], _timeout: float, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+            def interrupted(args: list[str], *, timeout: float, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
                 if args[:2] == ["container", "create"]:
                     return subprocess.CompletedProcess(args, 0, container_id + "\n", "")
                 if args[:3] == ["container", "inspect", "--format"]:
@@ -141,6 +159,71 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
             interrupted_command, _ = compatibility.docker_command_runner(docker_run=interrupted, image=image, network="private-net", runtime_root=root, env_file=env_file, operation_id="interrupted")
             with self.assertRaises(subprocess.TimeoutExpired):
                 interrupted_command(["migrate", "deploy"], None, root, 10)
+
+    def test_docker_runner_uses_the_real_docker_client_keyword_interface(self) -> None:
+        image = "registry.example/clashcookies@sha256:" + "c" * 64
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env_file = root / "runtime.env"
+            env_file.write_text("DATABASE_URL=postgresql://postgres:password@db:5432/test\n", encoding="utf-8")
+            container_id = "d" * 64
+            calls: list[tuple[list[str], dict[str, object]]] = []
+            removed = False
+
+            def subprocess_runner(arguments: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                nonlocal removed
+                docker_args = arguments[1:]
+                calls.append((docker_args, kwargs))
+                if docker_args[:2] == ["container", "create"]:
+                    return subprocess.CompletedProcess(arguments, 0, container_id + "\n", "")
+                if docker_args[:3] == ["container", "inspect", "--format"]:
+                    if removed:
+                        return subprocess.CompletedProcess(arguments, 1, "", "No such container")
+                    return subprocess.CompletedProcess(arguments, 0, json.dumps({"Id": container_id, "Name": "/clashcookies-migration-adapter", "Config": {"Image": image, "Labels": {"com.clashcookies.migration-operation": "adapter"}}, "HostConfig": {"NetworkMode": "private-net"}}), "")
+                if docker_args[:2] == ["container", "rm"]:
+                    removed = True
+                    return subprocess.CompletedProcess(arguments, 0, "", "")
+                return subprocess.CompletedProcess(arguments, 0, "", "")
+
+            client = DockerClient(runner=subprocess_runner)
+            command, _ = compatibility.docker_command_runner(docker_run=client.run, image=image, network="private-net", runtime_root=root, env_file=env_file, operation_id="adapter")
+            command(["db", "execute", "--stdin"], "SELECT 1;", root, 10)
+            start = next(kwargs for args, kwargs in calls if args[:3] == ["container", "start", "--attach"])
+            self.assertEqual(start["input"], "SELECT 1;")
+            self.assertEqual(start["timeout"], 10)
+
+    def test_docker_runner_reconciles_only_an_exact_stale_interruption(self) -> None:
+        image = "registry.example/clashcookies@sha256:" + "e" * 64
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env_file = root / "runtime.env"
+            env_file.write_text("DATABASE_URL=postgresql://postgres:password@db:5432/test\n", encoding="utf-8")
+            container_id = "f" * 64
+            state = {"create": 0, "removed": False}
+
+            def runner(args: list[str], *, timeout: float, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+                if args[:2] == ["container", "create"]:
+                    state["create"] += 1
+                    if state["create"] == 1:
+                        return subprocess.CompletedProcess(args, 1, "", "name is already in use")
+                    state["removed"] = False
+                    return subprocess.CompletedProcess(args, 0, container_id + "\n", "")
+                if args[:3] == ["container", "ls", "-aq"]:
+                    return subprocess.CompletedProcess(args, 0, container_id + "\n", "")
+                if args[:3] == ["container", "inspect", "--format"]:
+                    if state["removed"]:
+                        return subprocess.CompletedProcess(args, 1, "", "No such container")
+                    return subprocess.CompletedProcess(args, 0, json.dumps({"Id": container_id, "Name": "/clashcookies-migration-reconcile", "Config": {"Image": image, "Labels": {"com.clashcookies.migration-operation": "reconcile"}}, "HostConfig": {"NetworkMode": "private-net"}}), "")
+                if args[:3] == ["container", "rm", "--force"]:
+                    state["removed"] = True
+                return subprocess.CompletedProcess(args, 0, "", "")
+
+            command, _ = compatibility.docker_command_runner(docker_run=runner, image=image, network="private-net", runtime_root=root, env_file=env_file, operation_id="reconcile")
+            result = command(["migrate", "deploy"], None, root, 10)
+
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(state["create"], 2)
+            self.assertTrue(state["removed"])
 
     def test_partial_interruption_is_classified_uncertain(self) -> None:
         inventory = compatibility.migration_inventory(ROOT)
@@ -162,10 +245,8 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
         image = os.environ["RUNTIME_ARTIFACT_IMAGE"]
         operation_id = "ci-fresh-chain"
 
-        def docker_run(arguments: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-            return subprocess.run(["docker", *arguments], capture_output=True, text=True, timeout=timeout, check=False)
-
-        command_runner, inspector = compatibility.docker_command_runner(docker_run=docker_run, image=image, network=network, runtime_root=runtime_root, env_file=env_file, operation_id=operation_id)
+        docker = DockerClient()
+        command_runner, inspector = compatibility.docker_command_runner(docker_run=docker.run, image=image, network=network, runtime_root=runtime_root, env_file=env_file, operation_id=operation_id)
         first = compatibility.execute_migrations(runtime_root, env_file, command_runner=command_runner, inspector=inspector)
         second = compatibility.execute_migrations(runtime_root, env_file, command_runner=command_runner, inspector=inspector)
         self.assertTrue(first["historical_prefix_bootstrapped"])
@@ -206,8 +287,63 @@ INSERT INTO "_prisma_migrations" VALUES ('a','{compatibility.HISTORICAL_CHECKSUM
                 subprocess.run([psql, "-v", "ON_ERROR_STOP=1", "-c", f"INSERT INTO \"_prisma_migrations\" VALUES ('c','{compatibility.HISTORICAL_CHECKSUMS[compatibility.HISTORICAL_PK_REPAIR]}',now(),'{compatibility.HISTORICAL_PK_REPAIR}',NULL,now());"], env=env, check=True, capture_output=True, text=True, timeout=30)
                 repeated = subprocess.run([psql, "-v", "ON_ERROR_STOP=1"], input=compatibility.compatibility_sql(), env=env, capture_output=True, text=True, timeout=30)
                 self.assertEqual(repeated.returncode, 0, repeated.stderr)
+
+                renamed_db = "cc_migration_compat_renamed"
+                subprocess.run([createdb, "-h", "127.0.0.1", "-p", str(port), "-U", "postgres", renamed_db], check=True, capture_output=True, text=True, timeout=30)
+                renamed_env = {**env, "PGDATABASE": renamed_db}
+                subprocess.run([psql, "-v", "ON_ERROR_STOP=1"], input=setup, env=renamed_env, check=True, capture_output=True, text=True, timeout=30)
+                subprocess.run([psql, "-v", "ON_ERROR_STOP=1", "-c", 'ALTER TABLE "CurrentWar" RENAME CONSTRAINT "WarEventLogSubscription_pkey" TO "CurrentWar_pkey";'], env=renamed_env, check=True, capture_output=True, text=True, timeout=30)
+                renamed_preflight = subprocess.run([psql, "-v", "ON_ERROR_STOP=1"], input=compatibility.compatibility_sql(), env=renamed_env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(renamed_preflight.returncode, 0, renamed_preflight.stderr)
+                renamed_target = subprocess.run([psql, "-v", "ON_ERROR_STOP=1", "-f", str(target)], env=renamed_env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(renamed_target.returncode, 0, renamed_target.stderr)
+                subprocess.run([psql, "-v", "ON_ERROR_STOP=1", "-c", f"DELETE FROM \"_prisma_migrations\" WHERE migration_name = '{compatibility.HISTORICAL_PK_REPAIR}'; DROP TABLE \"CurrentWar\"; CREATE TABLE \"CurrentWar\" (\"id\" SERIAL NOT NULL, \"guildId\" TEXT NOT NULL, \"clanTag\" TEXT NOT NULL, CONSTRAINT \"CurrentWar_pkey\" PRIMARY KEY (\"clanTag\", \"guildId\"));"], env=renamed_env, check=True, capture_output=True, text=True, timeout=30)
+                ambiguous = subprocess.run([psql, "-v", "ON_ERROR_STOP=1"], input=compatibility.compatibility_sql(), env=renamed_env, capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(ambiguous.returncode, 0)
             finally:
                 subprocess.run([pg_ctl, "-D", str(data), "-m", "fast", "-w", "stop"], check=False, capture_output=True, text=True, timeout=30)
+
+    @unittest.skipUnless(os.environ.get("CC_REAL_MIGRATION_REHEARSAL") == "1" and os.environ.get("CC_RUNTIME_ARTIFACT_POSTGRES"), "mandatory Docker PostgreSQL migration rehearsal")
+    def test_real_docker_historical_failure_and_rename_idempotence(self) -> None:
+        """Reproduce the historical failure against the real CI PostgreSQL service."""
+        postgres = os.environ["CC_RUNTIME_ARTIFACT_POSTGRES"]
+        suffix = uuid.uuid4().hex[:12]
+        databases = [f"cc_migration_review_{suffix}", f"cc_migration_renamed_{suffix}"]
+        target = ROOT / "prisma/migrations/20260305010000_currentwar_clantag_pk/migration.sql"
+        setup = f"""
+CREATE TABLE "_prisma_migrations" (id TEXT PRIMARY KEY, checksum TEXT NOT NULL, finished_at TIMESTAMP NULL, migration_name TEXT NOT NULL, rolled_back_at TIMESTAMP NULL, started_at TIMESTAMP NOT NULL);
+CREATE TABLE "CurrentWar" ("id" SERIAL NOT NULL, "guildId" TEXT NOT NULL, "clanTag" TEXT NOT NULL, CONSTRAINT "WarEventLogSubscription_pkey" PRIMARY KEY ("id"));
+INSERT INTO "_prisma_migrations" VALUES ('a','{compatibility.HISTORICAL_CHECKSUMS[compatibility.HISTORICAL_PREDECESSOR]}',now(),'{compatibility.HISTORICAL_PREDECESSOR}',NULL,now()),('b','{compatibility.HISTORICAL_CHECKSUMS[compatibility.HISTORICAL_RENAME]}',now(),'{compatibility.HISTORICAL_RENAME}',NULL,now());
+"""
+
+        def sql(database: str, statement: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["docker", "exec", postgres, "psql", "-U", "postgres", "-d", database, "-v", "ON_ERROR_STOP=1"], input=statement, capture_output=True, text=True, check=False, timeout=30)
+
+        try:
+            for database in databases:
+                created = subprocess.run(["docker", "exec", postgres, "createdb", "-U", "postgres", database], capture_output=True, text=True, check=False, timeout=30)
+                self.assertEqual(created.returncode, 0, created.stderr)
+            first = databases[0]
+            self.assertEqual(sql(first, setup).returncode, 0)
+            failed = sql(first, target.read_text(encoding="utf-8"))
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("CurrentWar_pkey", failed.stderr + failed.stdout)
+            repaired = sql(first, compatibility.compatibility_sql())
+            self.assertEqual(repaired.returncode, 0, repaired.stderr)
+            applied = sql(first, target.read_text(encoding="utf-8"))
+            self.assertEqual(applied.returncode, 0, applied.stderr)
+            self.assertEqual(sql(first, f"INSERT INTO \"_prisma_migrations\" VALUES ('c','{compatibility.HISTORICAL_CHECKSUMS[compatibility.HISTORICAL_PK_REPAIR]}',now(),'{compatibility.HISTORICAL_PK_REPAIR}',NULL,now());\n{compatibility.compatibility_sql()}").returncode, 0)
+
+            renamed = databases[1]
+            self.assertEqual(sql(renamed, setup).returncode, 0)
+            self.assertEqual(sql(renamed, 'ALTER TABLE "CurrentWar" RENAME CONSTRAINT "WarEventLogSubscription_pkey" TO "CurrentWar_pkey";').returncode, 0)
+            self.assertEqual(sql(renamed, compatibility.compatibility_sql()).returncode, 0)
+            self.assertEqual(sql(renamed, target.read_text(encoding="utf-8")).returncode, 0)
+            ambiguous = 'DELETE FROM "_prisma_migrations" WHERE migration_name = \'20260305010000_currentwar_clantag_pk\'; DROP TABLE "CurrentWar"; CREATE TABLE "CurrentWar" ("id" SERIAL NOT NULL, "guildId" TEXT NOT NULL, "clanTag" TEXT NOT NULL, CONSTRAINT "CurrentWar_pkey" PRIMARY KEY ("clanTag", "guildId"));'
+            self.assertNotEqual(sql(renamed, ambiguous + "\n" + compatibility.compatibility_sql()).returncode, 0)
+        finally:
+            for database in databases:
+                subprocess.run(["docker", "exec", postgres, "dropdb", "-U", "postgres", database], capture_output=True, text=True, check=False, timeout=30)
 
 
 if __name__ == "__main__":

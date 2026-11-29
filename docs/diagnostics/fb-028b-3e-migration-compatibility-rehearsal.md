@@ -37,9 +37,9 @@ The established `.github/workflows/deploy-prod.yml` invocation still runs `ops/d
 Observed locally:
 
 - Branch baseline is `1948179540fad42a750d4e3db3dee8ed41dff588`; the protected working tree was initially clean.
-- Focused local correction suite passed after the final schema-contract edits: 69 tests passed with 16 explicit environment/platform skips. The prior 175-test report was the repository-wide Python discovery run; 69/16 is the current focused scope.
+- Focused local correction suite passed after the final schema-contract edits: 74 tests passed with 18 explicit environment/platform skips. The prior 175-test report was the repository-wide Python discovery run; 74/18 is the current focused scope.
 - PostgreSQL 18 server tools are installed locally. A disposable Windows subprocess rehearsal did not terminate cleanly and is not counted as passing migration evidence; the temporary cluster was outside the repository. Linux CI now invokes the mandatory real fresh-chain and wrapper migration lifecycle tests on the existing private Docker network; the workstation remains outside that evidence boundary.
-- Read-only Windows inspection found PostgreSQL 17 service `postgresql-x64-17` configured for `C:\Program Files\PostgreSQL\17\data` and marked Running, but `C:\Program Files\PostgreSQL\17\bin\pg_isready.exe -h 127.0.0.1 -p 5432 -U postgres` returned `no response`; no representative M1 database was reachable. The repository-local `.tmp-migration-pg` clusters are disposable PostgreSQL 18 rehearsal clusters, not representative M1 evidence. No service, cluster, protected baseline, or production database was modified.
+- Read-only discovery used the documented M1 identity, not the default PostgreSQL service: `%LOCALAPPDATA%\ClashCookies\M1a-pg17-test\data` exists, `C:\Program Files\PostgreSQL\17\bin\pg_ctl.exe status -D <that-data-dir>` reported `no server running`, and `pg_isready -h 127.0.0.1 -p 55433 -U m1a_migration_admin -d clashcookies_m1a_baseline` returned `no response`. The approved original dump is present at `C:\Users\tonyk\Backups\ClashCookies\clashcookies-prod-20261113T215300Z.dump`, size 29,660,211 bytes, SHA-256 `6E426AC3A58D8F771CF31978780911E6183E6F8EFFD1ADA9ACE12021C4D34796`; PostgreSQL 17 `pg_restore --list` read 841 archive entries successfully. No service, cluster, protected baseline, or production database was modified.
 
 Inferred/implemented:
 
@@ -51,37 +51,52 @@ Unverified prerequisites:
 
 - Representative protected-baseline identity and integrity must be independently verified by the operator if access is available; the baseline must not be modified.
 - Genuine production authorization issuance, live SSH/VM readiness, installed-wrapper parity, production migration execution, representative M1a access, and owner-approved promotion remain unverified and prohibited in this milestone.
-- Exact Linux CI results must cover the complete current migration chain, Docker lifecycle, SSH delivery, attestation, interruption/recovery, and history-retirement rehearsal.
+- Exact Linux CI results must cover the complete current migration chain, real PostgreSQL historical failure/idempotence, Docker lifecycle, SSH delivery, attestation, lock-held migrator interruption/reconciliation, and history-retirement rehearsal.
 
 ## Safe operator-local representative-schema procedure
 
-The exact owner-local handoff is:
+The exact owner authorization still required before any state-changing local action is: the owner must explicitly approve starting the isolated PostgreSQL 17.12 cluster at `127.0.0.1:55433` from `%LOCALAPPDATA%\ClashCookies\M1a-pg17-test\data`, using role `m1a_migration_admin`, and must name either the verified disposable M1b database or the approved original dump as the source. The owner must separately approve creation of one disposable clone database on that isolated listener. This does not authorize access to production, mutation of `clashcookies_m1a_baseline`, migration in place, or use of port 5432/default service.
+
+Non-mutating discovery and the required identity check are:
 
 ```powershell
 $pgBin = 'C:\Program Files\PostgreSQL\17\bin'
-$service = Get-CimInstance Win32_Service -Filter "Name='postgresql-x64-17'"
-$service | Select-Object Name,State,StartMode,PathName
-& "$pgBin\pg_isready.exe" -h 127.0.0.1 -p 5432 -U postgres
+$pgData = Join-Path $env:LOCALAPPDATA 'ClashCookies\M1a-pg17-test\data'
+$m1Host = '127.0.0.1'
+$m1Port = 55433
+$m1Role = 'm1a_migration_admin'
+$m1Database = 'clashcookies_m1a_baseline'
+& "$pgBin\pg_ctl.exe" status -D $pgData
+& "$pgBin\pg_isready.exe" -h $m1Host -p $m1Port -U $m1Role -d $m1Database
+$backup = 'C:\Users\tonyk\Backups\ClashCookies\clashcookies-prod-20261113T215300Z.dump'
+Get-FileHash -LiteralPath $backup -Algorithm SHA256
+& "$pgBin\pg_restore.exe" --list $backup
 ```
 
-The last command is the observed blocker (`no response`). The owner must first restore the approved local M1 service/listener using the existing Windows PostgreSQL service and its configured data directory; do not point it at the protected baseline or change that baseline. Once the owner confirms a non-production source database, use the installed PostgreSQL 17 tools to make a disposable clone, never a migration in place:
+The observed blocker is the M1 listener being down (`no response`). Starting it is owner-only and must use the isolated data directory and exact port:
 
 ```powershell
-$sourceDb = '<owner-confirmed-local-m1-database>'
-$cloneDb = 'clashcookies_m1a_representative_20261129'
+# Execute only after the owner explicitly authorizes this exact isolated start.
+& "$pgBin\pg_ctl.exe" -D $pgData -o "-h $m1Host -p $m1Port" -w start
+```
+
+After the owner confirms the source fingerprint and approves the disposable destination, use the fully qualified PostgreSQL 17 tools and explicit host/port/role. Prefer a verified M1b validation database or the approved original dump; never clone by an implicit default connection:
+
+```powershell
+$cloneDb = 'clashcookies_m1_validation_disposable_20261129'
 $dump = Join-Path $env:TEMP "$cloneDb.dump"
-& "$pgBin\pg_dump.exe" --format=custom --no-owner --no-privileges --file $dump --dbname $sourceDb
+& "$pgBin\pg_dump.exe" --host $m1Host --port $m1Port --username $m1Role --format=custom --no-owner --no-privileges --file $dump --dbname '<owner-approved-m1b-or-baseline-source>'
 if ($LASTEXITCODE -ne 0) { throw 'pg_dump failed' }
-& "$pgBin\createdb.exe" --dbname postgres $cloneDb
+& "$pgBin\createdb.exe" --host $m1Host --port $m1Port --username $m1Role --dbname postgres $cloneDb
 if ($LASTEXITCODE -ne 0) { throw 'createdb failed' }
-& "$pgBin\pg_restore.exe" --exit-on-error --no-owner --no-privileges --dbname $cloneDb $dump
+& "$pgBin\pg_restore.exe" --host $m1Host --port $m1Port --username $m1Role --exit-on-error --no-owner --no-privileges --single-transaction --dbname $cloneDb $dump
 if ($LASTEXITCODE -ne 0) { throw 'pg_restore failed' }
 ```
 
-Record sanitized identity and preservation checks on the clone before migration, then run the guarded candidate chain against the clone only:
+Record sanitized identity, migration fingerprints, and the documented five-delta checks on the clone before migration. Do not query `HeatMapRefBucketTarget` before confirming that the source schema contains that table; its absence in the preserved pre-target schema is expected. Run the guarded candidate chain against the disposable clone only:
 
 ```powershell
-& "$pgBin\psql.exe" --dbname $cloneDb --command "SELECT current_database(), current_schema(), version(); SELECT count(*) AS migration_rows FROM \"_prisma_migrations\"; SELECT count(*) AS heatmapref_rows FROM \"HeatMapRef\"; SELECT count(*) AS bucket_target_rows FROM \"HeatMapRefBucketTarget\";"
+& "$pgBin\psql.exe" --host $m1Host --port $m1Port --username $m1Role --dbname $cloneDb --command "SELECT current_database(), current_schema(), version(); SELECT count(*) AS migration_rows FROM \"_prisma_migrations\"; SELECT to_regclass('public.\"HeatMapRef\"') AS heatmapref_table, to_regclass('public.\"HeatMapRefBucketTarget\"') AS bucket_target_table;"
 ```
 
 Capture the ordered `HeatMapRef` rows (`weightMinInclusive`, `weightMaxInclusive`, and all nine count columns) before and after the migration, and verify `HeatMapRefBucketTarget` contains the deterministic nine-bucket cross join, including zero counts. Also compare representative application row counts and primary/foreign-key/index catalogs. If the source database cannot be restored or cloned, the exact remaining operator action is to provide that owner-approved local dump/clone; the milestone remains pre-merge and production remains NO-GO. Never access live production or mutate the protected baseline.

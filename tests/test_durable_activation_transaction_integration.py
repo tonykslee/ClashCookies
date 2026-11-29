@@ -21,6 +21,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlsplit
 from zipfile import ZipFile
 
 
@@ -335,7 +336,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         if shutil.which("openssl") is None:
             raise unittest.SkipTest("OpenSSL Ed25519 is required")
 
-    def _fixture(self, root: Path, *, candidate_nonce: str = "default", legacy_baseline: dict[str, object] | None = None) -> dict[str, object]:
+    def _fixture(self, root: Path, *, candidate_nonce: str = "default", legacy_baseline: dict[str, object] | None = None, historical_legacy: bool = False) -> dict[str, object]:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         checkout = root / "checkout"
         publication = root / "publication"
@@ -437,6 +438,13 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         if legacy_baseline is None:
             legacy_runtime = legacy_root / "runtime"
             shutil.copytree(validation_workspace / "extracted-runtime", legacy_runtime, symlinks=True)
+            if historical_legacy:
+                historical_schema = subprocess.run(["git", "show", "c5d7371f^:prisma/schema.prisma"], cwd=ROOT, capture_output=True, text=True, check=True, timeout=30).stdout
+                (legacy_runtime / "prisma" / "schema.prisma").write_text(historical_schema, encoding="utf-8")
+                migrations_root = legacy_runtime / "prisma" / "migrations"
+                for migration_dir in sorted(migrations_root.iterdir(), key=lambda item: item.name):
+                    if migration_dir.name >= migrations.HISTORICAL_PK_REPAIR:
+                        shutil.rmtree(migration_dir)
             legacy_integrity = preparation._integrity(legacy_runtime, maximum_bytes=preparation.MAX_LEGACY_BYTES, maximum_entries=preparation.MAX_LEGACY_ENTRIES)
             image_inspection = subprocess.run(["docker", "image", "inspect", "--format", "{{json .}}", identity.image], capture_output=True, text=True, check=False, timeout=30)
             self.assertEqual(image_inspection.returncode, 0, image_inspection.stderr)
@@ -501,7 +509,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         fixture["database_migration_result"] = result
         return fixture
 
-    def _run_production_wrapper(self, fixture: dict[str, object], *, mode: str, operation_id: str, retry_key: str, port: int, envelope: dict[str, object] | None = None) -> subprocess.CompletedProcess[str]:
+    def _run_production_wrapper(self, fixture: dict[str, object], *, mode: str, operation_id: str, retry_key: str, port: int, envelope: dict[str, object] | None = None, wait: bool = True) -> subprocess.CompletedProcess[str] | subprocess.Popen[str]:
         app_dir = Path(fixture["root"]) / "wrapper-app"
         app_dir.mkdir(exist_ok=True)
         authorization_path = Path(fixture["custody"]) / f"{operation_id}-{mode}-authorization.json"
@@ -533,7 +541,10 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             environment["CC_IMMUTABLE_RUNTIME_AUTHORIZATION_FILE"] = str(authorization_path)
         else:
             environment.pop("CC_IMMUTABLE_RUNTIME_AUTHORIZATION_FILE", None)
-        return subprocess.run(["bash", str(ROOT / "ops" / "deploy" / "deploy-prod.sh")], cwd=ROOT, env=environment, capture_output=True, text=True, timeout=360, check=False)
+        command = ["bash", str(ROOT / "ops" / "deploy" / "deploy-prod.sh")]
+        if not wait:
+            return subprocess.Popen(command, cwd=ROOT, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        return subprocess.run(command, cwd=ROOT, env=environment, capture_output=True, text=True, timeout=360, check=False)
 
     def _import_candidate_into_store(self, base: dict[str, object], candidate: dict[str, object]) -> dict[str, object]:
         identity = candidate["identity"]
@@ -666,7 +677,11 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             operation_id = "integration-public-lifecycle"
             retry_key = "integration-public-lifecycle-forward"
             fixture.update({"forward_retry_key": retry_key, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
-            forward, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], retention.LEGACY_BASELINE_ID, None, "activation-forward", execution_mode="operational")
+            docker = lifecycle.DockerClient()
+            code_only_plan = production_wrapper._migration_plan(tx, fixture["identity_digest"], fixture["metadata_digest"], env_file=Path(fixture["runtime_env"]), docker=docker, network=str(fixture["lifecycle_network"]))
+            self.assertFalse(code_only_plan["required"])
+            self.assertIsNotNone(code_only_plan["database_identity_sha256"])
+            forward, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], retention.LEGACY_BASELINE_ID, None, "activation-forward", execution_mode="operational", migration=code_only_plan)
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
                 port = int(probe.getsockname()[1])
@@ -705,14 +720,16 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 second_operation_id = "integration-public-lifecycle-second"
                 second_retry_key = "integration-public-lifecycle-second-forward"
                 second.update({"forward_retry_key": second_retry_key, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
-                second_forward, _ = self._activation_authorization(second, second_operation_id, second_retry_key, state["pointer_generation"], state["active_release"], None, "activation-forward", execution_mode="operational")
+                second_plan = production_wrapper._migration_plan(tx2, second["identity_digest"], second["metadata_digest"], env_file=Path(second["runtime_env"]), docker=docker, network=str(second["lifecycle_network"]))
+                self.assertFalse(second_plan["required"])
+                second_forward, _ = self._activation_authorization(second, second_operation_id, second_retry_key, state["pointer_generation"], state["active_release"], None, "activation-forward", execution_mode="operational", migration=second_plan)
                 wrapper_second_activation = self._run_production_wrapper(second, mode="activate", operation_id=second_operation_id, retry_key=second_retry_key, port=port, envelope=second_forward)
                 self.assertEqual(wrapper_second_activation.returncode, 0, wrapper_second_activation.stderr)
                 activated_second = tx2.store.load()["activation_operations"][second_operation_id]
                 self.assertEqual(activated_second["phase"], "successful-activation")
                 state = tx2.store.load()
                 second.update({"incumbent_release": state["activation_operations"][second_operation_id]["incumbent_release"], "previous_known_good_release": state["activation_operations"][second_operation_id]["previous_known_good_release"]})
-                recovery, _ = self._activation_authorization(second, second_operation_id, "integration-public-lifecycle-second-recovery", state["pointer_generation"], state["activation_operations"][second_operation_id]["rollback_target"], "post-activation", "activation-recovery", execution_mode="operational")
+                recovery, _ = self._activation_authorization(second, second_operation_id, "integration-public-lifecycle-second-recovery", state["pointer_generation"], state["activation_operations"][second_operation_id]["rollback_target"], "post-activation", "activation-recovery", execution_mode="operational", migration=second_plan)
                 wrapper_rollback = self._run_production_wrapper(second, mode="rollback", operation_id=second_operation_id, retry_key="integration-public-lifecycle-second-recovery", port=port, envelope=recovery)
                 self.assertEqual(wrapper_rollback.returncode, 0, wrapper_rollback.stderr)
                 final = tx2.store.load()
@@ -732,26 +749,10 @@ class DurableActivationIntegrationTests(unittest.TestCase):
     def test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback(self) -> None:
         """Exercise the wrapper across a real migrated database and recovery path."""
         with TemporaryDirectory() as directory_name:
-            fixture = self._fixture(Path(directory_name) / "migration-first", candidate_nonce="migration-first")
-            # Make the preserved incumbent an exact older runtime while
-            # retaining the authenticated candidate's complete unchanged
-            # migration directory.  The metadata and baseline record are
-            # updated atomically so this is a real migration-bearing plan.
-            migration_dirs = sorted((Path(fixture["legacy_runtime"]) / "prisma" / "migrations").iterdir())
-            latest = migration_dirs[-1]
-            shutil.rmtree(latest)
-            legacy_integrity = preparation._integrity(Path(fixture["legacy_runtime"]), maximum_bytes=preparation.MAX_LEGACY_BYTES, maximum_entries=preparation.MAX_LEGACY_ENTRIES)
-            fixture["legacy_integrity"] = legacy_integrity
-            metadata_path = Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "preparation.json"
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-            metadata["legacy"]["integrity"] = legacy_integrity
-            metadata_path.write_bytes(preparation._canonical(metadata) + b"\n")
-            fixture["metadata_digest"] = hashlib.sha256(metadata_path.read_bytes()).hexdigest()
-            store = retention.RetentionStore(fixture["publication"], repository_root=fixture["checkout"], require_durable=True)
-            state = store.load()
-            state["legacy_baseline"]["integrity"] = legacy_integrity
-            state["operations"][f"prepare-{fixture['identity_digest']}"]["metadata_sha256"] = fixture["metadata_digest"]
-            store._save(state)
+            fixture = self._fixture(Path(directory_name) / "migration-first", candidate_nonce="migration-first", historical_legacy=True)
+            legacy_root = Path(fixture["legacy_runtime"])
+            self.assertFalse((legacy_root / "prisma" / "migrations" / migrations.HISTORICAL_PK_REPAIR).exists())
+            self.assertNotEqual(migrations.schema_digest(legacy_root), migrations.schema_digest(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime"))
             self._prepare_fixture_database(fixture, Path(fixture["legacy_runtime"]))
             tx = self._transaction(fixture)
             operation_id = "integration-migration-first"
@@ -800,9 +801,71 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 incompatible, _ = self._activation_authorization(fixture, operation_id, "integration-migration-incompatible-rollback", tx.store.load()["pointer_generation"], tx.store.load()["activation_operations"][operation_id]["rollback_target"], "post-activation", "activation-recovery", execution_mode="operational", migration=migration_plan)
                 refused = self._run_production_wrapper(fixture, mode="rollback", operation_id=operation_id, retry_key="integration-migration-incompatible-rollback", port=port, envelope=incompatible)
                 self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("rollback target is not compatible with the actual migrated database state", refused.stderr)
             finally:
                 subprocess.run(["docker", "rm", "-f", str(fixture["lifecycle_container_name"])], check=False, capture_output=True)
                 subprocess.run(["docker", "rm", "-f", str(second["lifecycle_container_name"])], check=False, capture_output=True) if "second" in locals() else None
+
+    @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1" and os.environ.get("CC_REAL_RUNTIME_LIFECYCLE") == "1", "mandatory Linux migration interruption integration")
+    def test_real_public_lifecycle_migration_interruption_reconciles(self) -> None:
+        """Kill the real pinned migrator while a disposable DDL lock holds it, then reconcile."""
+        with TemporaryDirectory() as directory_name:
+            fixture = self._fixture(Path(directory_name) / "migration-interrupted", candidate_nonce="migration-interrupted", historical_legacy=True)
+            self._prepare_fixture_database(fixture, Path(fixture["legacy_runtime"]))
+            tx = self._transaction(fixture)
+            state = tx.store.load()
+            operation_id = "integration-migration-interrupted"
+            retry_key = "integration-migration-interrupted-forward"
+            fixture.update({"forward_retry_key": retry_key, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
+            docker = lifecycle.DockerClient()
+            config = lifecycle.LifecycleConfig(container_name=str(fixture["lifecycle_container_name"]), network=str(fixture["lifecycle_network"]), host_port=18082, env_file=Path(fixture["runtime_env"]), health_provenance="application")
+            migration_plan = production_wrapper._migration_plan(tx, fixture["identity_digest"], fixture["metadata_digest"], env_file=Path(fixture["runtime_env"]), docker=docker, network=config.network)
+            self.assertTrue(migration_plan["required"])
+            forward, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], retention.LEGACY_BASELINE_ID, None, "activation-forward", execution_mode="operational", migration=migration_plan)
+            database_url = next(line.split("=", 1)[1] for line in Path(fixture["runtime_env"]).read_text(encoding="utf-8").splitlines() if line.startswith("DATABASE_URL="))
+            database_name = urlsplit(database_url).path.lstrip("/")
+            postgres = os.environ["CC_RUNTIME_ARTIFACT_POSTGRES"]
+            lock_sql = 'BEGIN; LOCK TABLE "CurrentWar" IN ACCESS SHARE MODE; SELECT pg_sleep(120);'
+            lock = subprocess.run(["docker", "exec", "-d", "-e", "PGPASSWORD=artifact-test-password", postgres, "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", database_name, "-v", "ON_ERROR_STOP=1", "-c", lock_sql], capture_output=True, text=True, check=False, timeout=30)
+            self.assertEqual(lock.returncode, 0, lock.stderr)
+            process: subprocess.Popen[str] | None = None
+            try:
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    locked = subprocess.run(["docker", "exec", postgres, "psql", "-At", "-U", "postgres", "-d", database_name, "-c", "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='CurrentWar' AND l.mode='AccessShareLock' AND l.granted;"], capture_output=True, text=True, check=False, timeout=10)
+                    if locked.returncode == 0 and locked.stdout.strip() == "1":
+                        break
+                    time.sleep(0.5)
+                else:
+                    self.fail("disposable DDL lock was not acquired")
+                process = self._run_production_wrapper(fixture, mode="activate", operation_id=operation_id, retry_key=retry_key, port=18082, envelope=forward, wait=False)
+                assert isinstance(process, subprocess.Popen)
+                migrator_id = None
+                deadline = time.monotonic() + 60
+                while time.monotonic() < deadline:
+                    listed = subprocess.run(["docker", "container", "ls", "-q", "--no-trunc", "--filter", f"label=com.clashcookies.migration-operation={operation_id}"], capture_output=True, text=True, check=False, timeout=10)
+                    ids = [line.strip() for line in listed.stdout.splitlines() if line.strip()]
+                    if len(ids) == 1:
+                        migrator_id = ids[0]
+                        break
+                    time.sleep(0.5)
+                self.assertIsNotNone(migrator_id, "migration wrapper never reached its owned migrator boundary")
+                killed = docker.run(["container", "kill", str(migrator_id)], timeout=30)
+                self.assertEqual(killed.returncode, 0, killed.stderr)
+                stdout, stderr = process.communicate(timeout=120)
+                self.assertNotEqual(process.returncode, 0, stdout + stderr)
+                self.assertIn("migration", stderr.lower())
+                self.assertEqual(tx.store.load()["activation_operations"][operation_id]["phase"], "recovery-required")
+            finally:
+                if process is not None and process.poll() is None:
+                    process.kill()
+                    process.communicate(timeout=30)
+                subprocess.run(["docker", "exec", postgres, "psql", "-At", "-U", "postgres", "-d", database_name, "-c", "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND datname = current_database() AND query LIKE '%pg_sleep(120)%';"], capture_output=True, text=True, check=False, timeout=30)
+            reconciled = self._run_production_wrapper(fixture, mode="reconcile", operation_id=operation_id, retry_key=retry_key, port=18082, envelope=forward)
+            self.assertEqual(reconciled.returncode, 0, reconciled.stderr)
+            final = tx.store.load()["activation_operations"][operation_id]
+            self.assertEqual(final["phase"], "successful-activation")
+            self.assertEqual(final["migration"]["outcome"], "applied")
 
     @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1", "mandatory Linux coordinator integration")
     def test_real_coordinator_three_successive_activations_and_subsequent_rollback(self) -> None:

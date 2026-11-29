@@ -679,7 +679,11 @@ def _validate_state(state: Any) -> dict[str, Any]:
         _require(isinstance(owner, dict) and set(owner) == {"st_dev", "st_ino", "st_uid"} and all(type(owner[key]) is int and owner[key] >= 0 for key in owner), "retention GC transaction owner is malformed")
     for transaction_id, transaction in state["prepared_gc_transactions"].items():
         _require(isinstance(transaction_id, str) and provenance.SHA256_RE.fullmatch(transaction_id) is not None, "prepared-runtime GC transaction identity is malformed")
-        _require(isinstance(transaction, dict) and set(transaction) == {"release_sha256", "prepared_path", "owner", "root_owner", "phase", "started_at"}, "prepared-runtime GC transaction is malformed")
+        if isinstance(transaction, dict) and set(transaction) == {"release_sha256", "prepared_path", "owner", "root_owner", "phase", "started_at"}:
+            metadata_matches = [item.get("metadata_sha256") for item in state["operations"].values() if item.get("release_sha256") == transaction_id and item.get("kind") == "immutable-runtime-preparation" and item.get("phase") == "completed" and isinstance(item.get("metadata_sha256"), str)]
+            _require(len(metadata_matches) == 1, "prepared-runtime GC transaction cannot be upgraded without unique preparation evidence")
+            transaction["metadata_sha256"] = metadata_matches[0]
+        _require(isinstance(transaction, dict) and set(transaction) == {"release_sha256", "prepared_path", "owner", "root_owner", "metadata_sha256", "phase", "started_at"}, "prepared-runtime GC transaction is malformed")
         _require(transaction["release_sha256"] == transaction_id and transaction["prepared_path"] == f"candidate-{transaction_id}", "prepared-runtime GC transaction ownership is malformed")
         _require(transaction["phase"] in {"planned", "deleting"}, "prepared-runtime GC transaction phase is malformed")
         _timestamp(transaction["started_at"], "prepared-runtime GC transaction started_at")
@@ -687,6 +691,7 @@ def _validate_state(state: Any) -> dict[str, Any]:
         _require(isinstance(owner, dict) and set(owner) == {"st_dev", "st_ino", "st_uid"} and all(type(owner[key]) is int and owner[key] >= 0 for key in owner), "prepared-runtime GC transaction owner is malformed")
         root_owner = transaction["root_owner"]
         _require(isinstance(root_owner, dict) and set(root_owner) == {"st_dev", "st_ino", "st_uid"} and all(type(root_owner[key]) is int and root_owner[key] >= 0 for key in root_owner), "prepared-runtime GC transaction root owner is malformed")
+        _require(isinstance(transaction["metadata_sha256"], str) and provenance.SHA256_RE.fullmatch(transaction["metadata_sha256"]) is not None, "prepared-runtime GC transaction metadata identity is malformed")
     for pointer_name in ("active_release", "previous_known_good_release"):
         pointer = state[pointer_name]
         if pointer not in (None, LEGACY_BASELINE_ID):
@@ -1820,7 +1825,7 @@ class RetentionStore:
         with activity_lock(self.root):
             return collect()
 
-    def _verify_owned_prepared(self, prepared_root: Path, path: Path, state: dict[str, Any], digest: str) -> tuple[dict[str, int], dict[str, int]]:
+    def _verify_owned_prepared(self, prepared_root: Path, path: Path, state: dict[str, Any], digest: str, *, transaction: dict[str, Any] | None = None) -> tuple[dict[str, int], dict[str, int], str]:
         _require(path.parent == prepared_root and path.name == f"candidate-{digest}", "prepared-runtime ownership path changed")
         root_stat = os.lstat(prepared_root)
         path_stat = os.lstat(path)
@@ -1831,14 +1836,22 @@ class RetentionStore:
         _require(isinstance(record, dict) and record["identity_sha256"] == digest, "prepared-runtime release registration is missing")
         operations = [item for item in state["operations"].values() if item.get("release_sha256") == digest and item.get("kind") == "immutable-runtime-preparation" and item.get("phase") == "completed" and isinstance(item.get("metadata_sha256"), str)]
         _require(len(operations) == 1, "prepared-runtime ownership record is missing or ambiguous")
+        metadata_sha256 = operations[0]["metadata_sha256"]
         metadata_path = path / "preparation.json"
-        _require(metadata_path.is_file() and not metadata_path.is_symlink(), "prepared-runtime ownership metadata is unavailable")
-        metadata_bytes = metadata_path.read_bytes()
-        _require(hashlib.sha256(metadata_bytes).hexdigest() == operations[0]["metadata_sha256"], "prepared-runtime ownership metadata changed")
-        metadata = _read_json(metadata_path, MAX_STATE_BYTES, "prepared-runtime ownership metadata")
-        candidate = metadata.get("candidate") if isinstance(metadata, dict) else None
-        _require(isinstance(candidate, dict) and candidate.get("identity_sha256") == digest and candidate.get("runtime_path") == str(path / "runtime"), "prepared-runtime ownership metadata is substituted")
-        return ({"st_dev": int(root_stat.st_dev), "st_ino": int(root_stat.st_ino), "st_uid": int(root_stat.st_uid)}, {"st_dev": int(path_stat.st_dev), "st_ino": int(path_stat.st_ino), "st_uid": int(path_stat.st_uid)})
+        try:
+            metadata_stat = os.lstat(metadata_path)
+        except FileNotFoundError:
+            metadata_stat = None
+        _require(metadata_stat is None or (stat.S_ISREG(metadata_stat.st_mode) and not stat.S_ISLNK(metadata_stat.st_mode)), "prepared-runtime ownership metadata is substituted")
+        if metadata_stat is not None:
+            metadata_bytes = metadata_path.read_bytes()
+            _require(hashlib.sha256(metadata_bytes).hexdigest() == metadata_sha256, "prepared-runtime ownership metadata changed")
+            metadata = _read_json(metadata_path, MAX_STATE_BYTES, "prepared-runtime ownership metadata")
+            candidate = metadata.get("candidate") if isinstance(metadata, dict) else None
+            _require(isinstance(candidate, dict) and candidate.get("identity_sha256") == digest and candidate.get("runtime_path") == str(path / "runtime"), "prepared-runtime ownership metadata is substituted")
+        else:
+            _require(transaction is not None and transaction.get("metadata_sha256") == metadata_sha256 and transaction.get("release_sha256") == digest, "prepared-runtime deletion recovery lacks its original durable metadata binding")
+        return ({"st_dev": int(root_stat.st_dev), "st_ino": int(root_stat.st_ino), "st_uid": int(root_stat.st_uid)}, {"st_dev": int(path_stat.st_dev), "st_ino": int(path_stat.st_ino), "st_uid": int(path_stat.st_uid)}, metadata_sha256)
 
     def _delete_owned_prepared(self, prepared_root: Path, path: Path, root_owner: dict[str, int], owner: dict[str, int]) -> None:
         flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -1853,18 +1866,20 @@ class RetentionStore:
                 def remove_contents(directory_fd: int) -> None:
                     for name in os.listdir(directory_fd):
                         entry = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-                        _require(not stat.S_ISLNK(entry.st_mode), "prepared-runtime deletion encountered a symlink")
-                        if stat.S_ISDIR(entry.st_mode):
+                        if stat.S_ISLNK(entry.st_mode):
+                            _require(entry.st_uid == os.geteuid() and entry.st_nlink == 1, "prepared-runtime symlink ownership changed")
+                            os.unlink(name, dir_fd=directory_fd)
+                        elif stat.S_ISDIR(entry.st_mode):
                             nested_fd = os.open(name, flags, dir_fd=directory_fd)
                             try:
                                 nested_stat = os.fstat(nested_fd)
-                                _require(nested_stat.st_uid == os.geteuid() and stat.S_IMODE(nested_stat.st_mode) & 0o077 == 0, "prepared-runtime child ownership changed")
+                                _require(nested_stat.st_uid == os.geteuid() and nested_stat.st_nlink >= 1, "prepared-runtime child ownership changed")
                                 remove_contents(nested_fd)
                             finally:
                                 os.close(nested_fd)
                             os.rmdir(name, dir_fd=directory_fd)
                         else:
-                            _require(stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1 and entry.st_uid == os.geteuid() and stat.S_IMODE(entry.st_mode) & 0o077 == 0, "prepared-runtime file ownership changed")
+                            _require(stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1 and entry.st_uid == os.geteuid(), "prepared-runtime file ownership changed")
                             os.unlink(name, dir_fd=directory_fd)
                 remove_contents(child_fd)
             finally:
@@ -1919,7 +1934,7 @@ class RetentionStore:
                 if digest in protected or digest in active_refs or digest in state["prepared_gc_transactions"]:
                     if digest in state["prepared_gc_transactions"] and digest not in protected and digest not in active_refs:
                         transaction = state["prepared_gc_transactions"][digest]
-                        root_owner, owner = self._verify_owned_prepared(prepared_root, path, state, digest)
+                        root_owner, owner, _ = self._verify_owned_prepared(prepared_root, path, state, digest, transaction=transaction)
                         _require(transaction["owner"] == owner and transaction["root_owner"] == root_owner, "prepared-runtime interrupted deletion ownership changed")
                         candidates.append(digest)
                     continue
@@ -1938,13 +1953,14 @@ class RetentionStore:
                     current = self.load()
                     _require(digest not in self._activation_reference_set(current) and current["active_release"] != digest and current["previous_known_good_release"] != digest, "prepared runtime became protected during garbage collection")
                     path = prepared_root / f"candidate-{digest}"
-                    root_owner, owner = self._verify_owned_prepared(prepared_root, path, current, digest)
                     transaction = current["prepared_gc_transactions"].get(digest)
+                    root_owner, owner, metadata_sha256 = self._verify_owned_prepared(prepared_root, path, current, digest, transaction=transaction)
                     if transaction is None:
-                        current["prepared_gc_transactions"][digest] = {"release_sha256": digest, "prepared_path": path.name, "owner": owner, "root_owner": root_owner, "phase": "planned", "started_at": _now()}
+                        current["prepared_gc_transactions"][digest] = {"release_sha256": digest, "prepared_path": path.name, "owner": owner, "root_owner": root_owner, "metadata_sha256": metadata_sha256, "phase": "planned", "started_at": _now()}
                         self._save(current)
                         current = self.load()
                     else:
+                        _require(transaction["metadata_sha256"] == metadata_sha256, "prepared-runtime interrupted deletion metadata identity changed")
                         _require(transaction["owner"] == owner and transaction["root_owner"] == root_owner, "prepared-runtime interrupted deletion ownership changed")
                     current["prepared_gc_transactions"][digest]["phase"] = "deleting"
                     self._save(current)

@@ -203,6 +203,11 @@ class DurableRetentionTests(unittest.TestCase):
         prepared_path = prepared_root / f"candidate-{obsolete}"
         prepared_path.mkdir(mode=0o700)
         (prepared_path / "runtime").mkdir(mode=0o700)
+        (prepared_path / "runtime" / "package.json").write_text("{}\n", encoding="utf-8")
+        (prepared_path / "runtime" / "package.json").chmod(0o644)
+        if os.name == "posix":
+            (prepared_path / "runtime" / "node_modules").mkdir(mode=0o755)
+            os.symlink("../package.json", prepared_path / "runtime" / "node_modules" / "package-link")
         metadata = {"candidate": {"identity_sha256": obsolete, "runtime_path": str(prepared_path / "runtime")}}
         metadata_bytes = retention.provenance._canonical_json(metadata) + b"\n"
         (prepared_path / "preparation.json").write_bytes(metadata_bytes)
@@ -240,7 +245,7 @@ class DurableRetentionTests(unittest.TestCase):
         marker = self.store.load()
         path_stat = os.lstat(registered_path)
         root_stat = os.lstat(prepared_root)
-        marker["prepared_gc_transactions"][registered] = {"release_sha256": registered, "prepared_path": registered_path.name, "owner": {"st_dev": path_stat.st_dev, "st_ino": path_stat.st_ino, "st_uid": path_stat.st_uid}, "root_owner": {"st_dev": root_stat.st_dev, "st_ino": root_stat.st_ino, "st_uid": root_stat.st_uid}, "phase": "deleting", "started_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}
+        marker["prepared_gc_transactions"][registered] = {"release_sha256": registered, "prepared_path": registered_path.name, "owner": {"st_dev": path_stat.st_dev, "st_ino": path_stat.st_ino, "st_uid": path_stat.st_uid}, "root_owner": {"st_dev": root_stat.st_dev, "st_ino": root_stat.st_ino, "st_uid": root_stat.st_uid}, "metadata_sha256": hashlib.sha256(metadata_bytes).hexdigest(), "phase": "deleting", "started_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}
         self.store._save(marker)
         substituted = registered_path.with_name(registered_path.name + "-substituted")
         registered_path.rename(substituted)
@@ -253,6 +258,40 @@ class DurableRetentionTests(unittest.TestCase):
             recovered = self.store.garbage_collect_prepared(prepared_root, execute=True)
             self.assertEqual(recovered["recovered"], [registered])
             self.assertEqual(self.store.load()["prepared_gc_transactions"], {})
+
+    def test_prepared_cleanup_recovers_after_metadata_loss_and_unlinks_owned_symlinks(self) -> None:
+        if os.name != "posix":
+            self.skipTest("descriptor-safe prepared-runtime cleanup requires POSIX")
+        _, digest = self.release("metadata-loss")
+        prepared_root = self.root / "prepared"
+        prepared_root.mkdir(mode=0o700)
+        prepared_path = prepared_root / f"candidate-{digest}"
+        prepared_path.mkdir(mode=0o700)
+        runtime = prepared_path / "runtime"
+        (runtime / "node_modules").mkdir(mode=0o755, parents=True)
+        (runtime / "package.json").write_text("{}\n", encoding="utf-8")
+        (runtime / "package.json").chmod(0o644)
+        os.symlink("../package.json", runtime / "node_modules" / "package-link")
+        metadata = {"candidate": {"identity_sha256": digest, "runtime_path": str(runtime)}}
+        metadata_bytes = retention.provenance._canonical_json(metadata) + b"\n"
+        (prepared_path / "preparation.json").write_bytes(metadata_bytes)
+        state = self.store.load()
+        state["releases"][digest]["roles"] = ["retired"]
+        state["releases"][digest]["retired_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        state["operations"][f"prepared-{digest}"] = {"release_sha256": digest, "kind": "immutable-runtime-preparation", "started_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), "phase": "completed", "metadata_sha256": hashlib.sha256(metadata_bytes).hexdigest()}
+        self.store._save(state)
+        shutil.rmtree(self.publication / f"release-{digest}")
+        def interrupt(prepared_root_arg, path_arg, root_owner_arg, owner_arg):
+            (path_arg / "preparation.json").unlink()
+            raise retention.RetentionError("simulated interruption after metadata deletion")
+
+        with patch.object(self.store, "_delete_owned_prepared", side_effect=interrupt):
+            with self.assertRaises(retention.RetentionError):
+                self.store.garbage_collect_prepared(prepared_root, execute=True)
+        self.assertTrue(self.store.load()["prepared_gc_transactions"][digest]["metadata_sha256"])
+        cleanup = self.store.garbage_collect_prepared(prepared_root, execute=True)
+        self.assertEqual(cleanup["deleted"], [digest])
+        self.assertFalse(prepared_path.exists())
 
     def test_active_previous_pending_and_recovery_releases_are_never_gc_candidates(self) -> None:
         _, first = self.release("a")

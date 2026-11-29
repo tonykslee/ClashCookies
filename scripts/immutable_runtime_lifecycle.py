@@ -338,7 +338,7 @@ class ImmutableRuntimeLifecycle:
         migration = operation.get("migration") or {}
         _require(migration.get("database_identity_sha256") == observed.identity_sha256, "database destination or effective schema identity changed")
         if expected == "incumbent":
-            _require(list(observed.applied) == [{"name": item["name"], "checksum": item["sha256"]} for item in incumbent], "database migration history is not the authenticated incumbent state")
+            migrations.validate_exact_history(list(observed.applied), incumbent)
         elif expected == "candidate":
             _require(list(observed.applied) == [{"name": item["name"], "checksum": item["sha256"]} for item in candidate], "database migration history is not the authenticated candidate state")
         else:
@@ -754,7 +754,6 @@ class ImmutableRuntimeLifecycle:
                 if (operation.get("migration") or {}).get("database_identity_sha256") is not None:
                     contract = self._candidate_contract(operation_id, expected_image_id=contract.image_id)
                     self._assert_migration_database_compatibility(operation, contract, expected="incumbent")
-                self._assert_singleton()
                 if incumbent_id is None:
                     self._assert_singleton()
                     stopped = {"container_id": "none", "image_id": "none", "process_incarnation": {"pid": 0, "started_at": _now()}, "configuration_sha256": "0" * 64}
@@ -800,7 +799,6 @@ class ImmutableRuntimeLifecycle:
             if operation["phase"] == "incumbent-stop-observed" and not (operation.get("migration") or {}).get("required"):
                 self.transaction.revalidate_lifecycle_boundary(operation_id, expected_phase="incumbent-stop-observed", assume_locked=True)
                 contract = self._candidate_contract(operation_id, expected_image_id=contract.image_id)
-                self._assert_singleton()
                 if (operation.get("migration") or {}).get("database_identity_sha256") is not None:
                     self._assert_migration_database_compatibility(operation, contract, expected="candidate")
                 self.transaction.advance(operation_id, "candidate-start-intent", assume_locked=True)
@@ -820,7 +818,7 @@ class ImmutableRuntimeLifecycle:
                         result = {"status": "already-applied", "tool": "retained-prisma", "compatibility": migrations.HISTORICAL_PK_REPAIR}
                         outcome = "already-applied"
                     else:
-                        migrations.validate_applied_history(list(before.applied), incumbent_inventory)
+                        migrations.validate_exact_history(list(before.applied), incumbent_inventory)
                         result = migrations.execute_migrations(contract.runtime_root, contract.env_file, timeout_seconds=self.config.migration_timeout_seconds, command_runner=command_runner, inspector=inspector)
                         outcome = "applied"
                 except Exception:
@@ -842,7 +840,6 @@ class ImmutableRuntimeLifecycle:
                 self.transaction.revalidate_lifecycle_boundary(operation_id, expected_phase="candidate-start-intent", assume_locked=True)
                 if (operation.get("migration") or {}).get("database_identity_sha256") is not None:
                     self._assert_migration_database_compatibility(operation, contract, expected="candidate")
-                self._assert_singleton()
                 try:
                     container_id, started = self._run_candidate(operation_id, contract)
                 except Exception:
