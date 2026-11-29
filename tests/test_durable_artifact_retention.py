@@ -140,6 +140,72 @@ class DurableRetentionTests(unittest.TestCase):
         self.assertEqual(state["retired_activation_history"]["capacity-0"]["migration"]["outcome"], "applied")
         save.assert_called_once()
 
+    def _durable_terminal_operation(self, operation_id: str, candidate: str, incumbent: str | None, generation: int) -> dict[str, object]:
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        subject = incumbent or retention.LEGACY_BASELINE_ID
+        # The retention validator now checks that delivery consumption remains
+        # bound to retained authorization evidence, including after the
+        # activation operation is moved to retired history.  This isolated
+        # fixture is deliberately not an operational authorization flow, but
+        # it still carries the minimum canonical record needed to exercise the
+        # durable evidence binding.
+        record = {"authorization": {"authorization_id": operation_id, "retry_key": operation_id, "scope": "forward-release"}}
+        envelope_path = self.publication / f"release-{candidate}" / "authorization-envelope.json"
+        envelope_path.write_bytes(retention.provenance._canonical_json({"record": record}) + b"\n")
+        record_sha256 = hashlib.sha256(retention.provenance._canonical_json(record)).hexdigest()
+        observations = {}
+        for phase, outcome, subject_name in (("incumbent-stop-observed", "stopped", "incumbent"), ("candidate-start-observed", "started", "candidate"), ("candidate-health-verified", "healthy", "candidate")):
+            observations[phase] = {"contract": "clashcookies.activation-observation", "version": 1, "source": "isolated-test-harness", "phase": phase, "outcome": outcome, "operation_id": operation_id, "candidate_release": candidate, "runtime_identity_sha256": candidate, "subject": subject_name, "subject_release": candidate if subject_name == "candidate" else subject, "details": {"subject": subject_name, "subject_release": candidate if subject_name == "candidate" else subject}}
+        consumption = {"operation_id": operation_id, "candidate_release": candidate, "preparation_metadata_sha256": "b" * 64, "record_sha256": record_sha256, "authorization_id": operation_id, "retry_key": operation_id, "scope": "activation-forward", "state": "consumed", "pointer_generation": generation, "observed_at": now}
+        return {"contract": "clashcookies.durable-activation-transaction", "version": 1, "operation_id": operation_id, "retry_key": operation_id, "candidate_release": candidate, "preparation_metadata_sha256": "b" * 64, "authorization_record_sha256": record_sha256, "authorization_id": operation_id, "authorization_scope": "activation-forward", "incumbent_release": incumbent, "previous_known_good_release": retention.LEGACY_BASELINE_ID, "rollback_target": subject, "rollback_kind": None, "rollback_authorization_record_sha256": None, "rollback_authorization_id": None, "rollback_retry_key": None, "expected_pointer_generation": generation, "rollback_expected_pointer_generation": None, "forward_consumption": consumption, "rollback_consumption": None, "delivery_consumption": {**consumption, "scope": "forward-release"}, "runtime_identity_sha256": candidate, "execution_mode": "isolated-test", "phase": "successful-activation", "intent": {"contract": "clashcookies.durable-activation-intent", "version": 1, "operation_id": operation_id, "retry_key": operation_id, "candidate_release": candidate, "preparation_metadata_sha256": "b" * 64, "authorization_record_sha256": record_sha256, "incumbent_release": incumbent, "previous_known_good_release": retention.LEGACY_BASELINE_ID, "rollback_target": subject, "expected_pointer_generation": generation, "execution_mode": "isolated-test"}, "observations": observations, "observation_history": {}, "restart": None, "rollback_progress": None, "migration": retention._default_migration_state(), "started_at": now, "updated_at": now}
+
+    def test_ninth_successful_activation_is_durable_and_cleanup_eligible(self) -> None:
+        candidates = [self.release(f"capacity-real-{index}")[1] for index in range(9)]
+        state = self.store.load()
+        for digest in candidates:
+            state["releases"][digest]["roles"] = ["retired"]
+            state["releases"][digest]["retired_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        active = None
+        previous = retention.LEGACY_BASELINE_ID
+        for index, digest in enumerate(candidates):
+            if len(state["activation_operations"]) >= retention.MAX_ACTIVATION_OPERATIONS:
+                self.store._save(state)
+                self.store.retire_activation_history()
+                state = self.store.load()
+            if active not in (None, retention.LEGACY_BASELINE_ID):
+                state["releases"][active]["roles"] = []
+                state["releases"][active]["retired_at"] = None
+            if previous not in (None, retention.LEGACY_BASELINE_ID, active):
+                state["releases"][previous]["roles"] = ["retired"]
+                state["releases"][previous]["retired_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            state["releases"][digest]["roles"] = []
+            state["releases"][digest]["retired_at"] = None
+            operation = self._durable_terminal_operation(f"capacity-real-{index}", digest, active, state["pointer_generation"])
+            state["activation_operations"][operation["operation_id"]] = operation
+            state["active_release"] = digest
+            state["previous_known_good_release"] = active or retention.LEGACY_BASELINE_ID
+            state["pointer_generation"] += 1
+            active, previous = digest, active or retention.LEGACY_BASELINE_ID
+            self.store._save(state)
+            state = self.store.load()
+        self.assertEqual(len(state["activation_operations"]), retention.MAX_ACTIVATION_OPERATIONS)
+        self.assertEqual(len(state["retired_activation_history"]), 1)
+        retired = next(iter(state["retired_activation_history"].values()))
+        self.assertEqual(retired["phase"], "successful-activation")
+        self.assertEqual(retired["forward_consumption"]["state"], "consumed")
+        self.assertEqual(state["releases"][retired["candidate_release"]]["roles"], ["retired"])
+
+        prepared_root = self.root / "prepared"
+        prepared_root.mkdir(mode=0o700)
+        obsolete = candidates[0]
+        (prepared_root / f"candidate-{obsolete}").mkdir(mode=0o700)
+        (prepared_root / f"candidate-{obsolete}" / "preparation.json").write_text("durable", encoding="utf-8")
+        if os.name != "posix":
+            self.skipTest("destructive prepared-runtime cleanup requires POSIX descriptor safety")
+        cleanup = self.store.garbage_collect_prepared(prepared_root, execute=True)
+        self.assertIn(obsolete, cleanup["deleted"])
+        self.assertFalse((prepared_root / f"candidate-{obsolete}").exists())
+
     def test_active_previous_pending_and_recovery_releases_are_never_gc_candidates(self) -> None:
         _, first = self.release("a")
         _, second = self.release("b")

@@ -80,8 +80,8 @@ def activation_binding(*, operation_id: str, retry_key: str, candidate_release: 
     if execution_mode == "operational":
         value["execution_mode"] = "operational"
     if migration is not None:
-        _require(isinstance(migration, dict) and set(migration) == {"required", "candidate_inventory_sha256", "incumbent_inventory_sha256", "database_identity_sha256", "rollback_compatibility_sha256", "phase", "outcome", "evidence_sha256", "observed_at"}, "migration authorization binding is malformed")
-        value["migration"] = {key: migration[key] for key in ("required", "candidate_inventory_sha256", "incumbent_inventory_sha256", "database_identity_sha256", "rollback_compatibility_sha256")}
+        _require(isinstance(migration, dict) and set(migration) == {"required", "candidate_inventory_sha256", "incumbent_inventory_sha256", "candidate_schema_sha256", "incumbent_schema_sha256", "incumbent_runtime_integrity_sha256", "database_identity_sha256", "rollback_compatibility_sha256", "phase", "outcome", "evidence_sha256", "observed_at"}, "migration authorization binding is malformed")
+        value["migration"] = {key: migration[key] for key in ("required", "candidate_inventory_sha256", "incumbent_inventory_sha256", "candidate_schema_sha256", "incumbent_schema_sha256", "incumbent_runtime_integrity_sha256", "database_identity_sha256", "rollback_compatibility_sha256")}
     _require(len(_canonical(value)) <= 64 * 1024, "activation binding exceeds its size limit")
     return value
 
@@ -292,7 +292,7 @@ class ActivationTransaction:
 
     def _operation_binding(self, operation: dict[str, Any], *, generation: int | None = None, recovery_kind: str | None = None, authorization_retry_key: str | None = None) -> dict[str, Any]:
         migration = operation.get("migration")
-        return activation_binding(operation_id=operation["operation_id"], retry_key=operation["retry_key"], candidate_release=operation["candidate_release"], preparation_metadata_sha256=operation["preparation_metadata_sha256"], incumbent_release=operation["incumbent_release"], previous_known_good_release=operation["previous_known_good_release"], rollback_target=operation["rollback_target"], expected_pointer_generation=operation["expected_pointer_generation"] if generation is None else generation, destination=str(self.prepared_root), recovery_kind=recovery_kind, authorization_retry_key=authorization_retry_key, execution_mode=operation.get("execution_mode", "isolated-test"), migration=migration if isinstance(migration, dict) and migration.get("required") else None)
+        return activation_binding(operation_id=operation["operation_id"], retry_key=operation["retry_key"], candidate_release=operation["candidate_release"], preparation_metadata_sha256=operation["preparation_metadata_sha256"], incumbent_release=operation["incumbent_release"], previous_known_good_release=operation["previous_known_good_release"], rollback_target=operation["rollback_target"], expected_pointer_generation=operation["expected_pointer_generation"] if generation is None else generation, destination=str(self.prepared_root), recovery_kind=recovery_kind, authorization_retry_key=authorization_retry_key, execution_mode=operation.get("execution_mode", "isolated-test"), migration=migration if isinstance(migration, dict) and (migration.get("required") or migration.get("database_identity_sha256")) else None)
 
     def _issue_runtime_observation_ticket(self, operation_id: str, phase: str, evidence: dict[str, Any], outcome: str) -> _RuntimeObservationTicket:
         self._require_lock_owner()
@@ -339,7 +339,7 @@ class ActivationTransaction:
             state = self.store.load()
             operation = state["activation_operations"].get(operation_id)
             _require(operation is not None and operation["phase"] == expected_phase, "lifecycle side-effect phase is stale")
-            if expected_phase in {"incumbent-stop-intent", "candidate-start-intent", "candidate-start-observed", "candidate-health-verified", "successful-activation"}:
+            if expected_phase in {"migration-intent", "incumbent-stop-intent", "incumbent-stop-observed", "migration-observed", "candidate-start-intent", "candidate-start-observed", "candidate-health-verified", "successful-activation"}:
                 generation = operation["expected_pointer_generation"] if expected_pointer_generation is None else expected_pointer_generation
                 _require(generation == self.store.load()["pointer_generation"], "lifecycle side-effect pointer generation changed")
                 self._consumed_authority(operation, recovery=False, assume_locked=True)
@@ -404,7 +404,7 @@ class ActivationTransaction:
             retained_path = self.store.root / f"release-{identity_sha256}"
             self._verify_delivery_reservation(identity, retained_path, self.delivery_envelope, self.delivery_journal, now=now)
             state = self.store.load()
-            signed_migration = migration if isinstance(migration, dict) and migration.get("required") else None
+            signed_migration = migration if isinstance(migration, dict) and (migration.get("required") or migration.get("database_identity_sha256")) else None
             binding = activation_binding(operation_id=operation_id, retry_key=retry_key, candidate_release=identity_sha256, preparation_metadata_sha256=preparation_metadata_sha256, incumbent_release=state["active_release"], previous_known_good_release=state["previous_known_good_release"], rollback_target=rollback_target, expected_pointer_generation=state["pointer_generation"], destination=str(self.prepared_root), execution_mode=execution_mode, migration=signed_migration)
             authorization = self._verify_activation_authorization(envelope, identity, operation=ACTIVATION_AUTHORIZATION_FORWARD, binding=binding, now=now)
             authority = self.store._authority_from_journal(operation_id=operation_id, candidate_release=identity_sha256, preparation_metadata_sha256=preparation_metadata_sha256, pointer_generation=state["pointer_generation"], journal=self.journal, operation=ACTIVATION_AUTHORIZATION_FORWARD, envelope=envelope, identity=provenance.TrustedReleaseIdentity(**identity), revision_allowlist=self.revision_allowlist, trust=self.trust, record_sha256=authorization.verification.record_sha256, authorization_id=authorization.authorization_id, retry_key=authorization.retry_key, scope=authorization.scope, state="reserved", now=now, assume_locked=True)
@@ -518,7 +518,7 @@ class ActivationTransaction:
             _require(operation is not None and operation["phase"] in {"migration-intent", "incumbent-stop-observed"}, "migration observation is not at its durable intent boundary")
             migration = operation["migration"]
             _require(migration["required"], "migration observation is not valid for a code-only activation")
-            _require(isinstance(evidence, dict) and evidence.get("operation_id") == operation_id and evidence.get("candidate_release") == operation["candidate_release"] and evidence.get("candidate_inventory_sha256") == migration["candidate_inventory_sha256"] and evidence.get("database_identity_sha256") == migration["database_identity_sha256"], "migration outcome is not bound to the authenticated operation")
+            _require(isinstance(evidence, dict) and evidence.get("operation_id") == operation_id and evidence.get("candidate_release") == operation["candidate_release"] and evidence.get("candidate_inventory_sha256") == migration["candidate_inventory_sha256"] and evidence.get("candidate_schema_sha256") == migration["candidate_schema_sha256"] and evidence.get("incumbent_schema_sha256") == migration["incumbent_schema_sha256"] and evidence.get("database_identity_sha256") == migration["database_identity_sha256"], "migration outcome is not bound to the authenticated operation")
             authority = self._consumed_authority(operation, recovery=False, assume_locked=True)
             evidence_digest = hashlib.sha256(_canonical(evidence)).hexdigest()
             return self.store.transition_activation(operation_id, phase="migration-observed", authority=authority, assume_locked=True, migration_outcome=outcome, migration_evidence_sha256=evidence_digest)

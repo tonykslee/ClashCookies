@@ -796,6 +796,44 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash ./scripts/prepare-runtime-artifact-integration.sh
 
+      - name: Prepare mandatory migration rehearsal runtime
+        if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
+        run: |
+          set -euo pipefail
+          archive="$(find "$RUNNER_TEMP/retrieved-runtime-artifact" -maxdepth 1 -type f -name '*.tar.gz' -print -quit)"
+          test -n "$archive"
+          runtime_root="$RUNNER_TEMP/migration-runtime"
+          rm -rf "$runtime_root"
+          mkdir -m 700 "$runtime_root"
+          tar -xzf "$archive" -C "$runtime_root"
+          env_file="$RUNNER_TEMP/migration-runtime.env"
+          umask 077
+          printf 'DATABASE_URL=postgresql://postgres:artifact-test-password@%s:5432/artifact_probe?schema=public\n' "$CC_RUNTIME_ARTIFACT_POSTGRES" > "$env_file"
+          test -s "$runtime_root/prisma/schema.prisma"
+          test -x "$runtime_root/node_modules/.bin/prisma"
+          echo "CC_MIGRATION_RUNTIME_ROOT=$runtime_root" >> "$GITHUB_ENV"
+          echo "CC_MIGRATION_ENV_FILE=$env_file" >> "$GITHUB_ENV"
+
+      - name: Run mandatory fresh-chain migration rehearsal
+        if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
+        run: |
+          set -euo pipefail
+          test "$CC_REAL_RECEIVER" = 1
+          test "$CC_RECEIVER_NETWORK_DISABLED" = 1
+          test -n "$CC_MIGRATION_RUNTIME_ROOT"
+          test -f "$CC_MIGRATION_ENV_FILE"
+          docker network inspect "$CC_RUNTIME_ARTIFACT_DOCKER_NETWORK" >/dev/null
+          CC_REAL_MIGRATION_REHEARSAL=1 python -m unittest tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_real_clean_chain_and_repeated_deployment -v
+
+      - name: Run mandatory migration-bearing wrapper lifecycle rehearsal
+        if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
+        run: |
+          set -euo pipefail
+          test "$CC_REAL_RECEIVER" = 1
+          test "$CC_RECEIVER_NETWORK_DISABLED" = 1
+          export CC_REAL_RUNTIME_LIFECYCLE=1
+          python -m unittest tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback -v
+
       - name: Run mandatory public lifecycle integration
         run: |
           set -euo pipefail

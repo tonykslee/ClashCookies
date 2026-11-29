@@ -29,6 +29,38 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
         self.assertIn("applied_target", sql)
         self.assertEqual(before, hashlib.sha256(migration.read_bytes()).hexdigest())
 
+    def test_history_and_candidate_guards_reject_unexpected_states(self) -> None:
+        incumbent = [
+            {"name": "20260226183000_add_war_event_log_subscription", "path": "prisma/migrations/a/migration.sql", "sha256": "a" * 64},
+            {"name": "20260303170000_rename_war_tables", "path": "prisma/migrations/b/migration.sql", "sha256": "b" * 64},
+        ]
+        candidate = incumbent + [{"name": "20260305010000_currentwar_clantag_pk", "path": "prisma/migrations/c/migration.sql", "sha256": "c" * 64}]
+        compatibility.validate_applied_history([{"name": incumbent[0]["name"], "checksum": "a" * 64}], incumbent)
+        compatibility.validate_candidate_extends_incumbent(incumbent, candidate)
+        with self.assertRaises(compatibility.MigrationCompatibilityError):
+            compatibility.validate_applied_history([{"name": incumbent[0]["name"], "checksum": "0" * 64}], incumbent)
+        with self.assertRaises(compatibility.MigrationCompatibilityError):
+            compatibility.validate_candidate_extends_incumbent(incumbent, [{"name": incumbent[0]["name"], "path": incumbent[0]["path"], "sha256": "0" * 64}])
+
+    @unittest.skipUnless(os.environ.get("CC_REAL_MIGRATION_REHEARSAL") == "1", "mandatory Linux migration rehearsal")
+    def test_real_clean_chain_and_repeated_deployment(self) -> None:
+        runtime_root = Path(os.environ["CC_MIGRATION_RUNTIME_ROOT"])
+        env_file = Path(os.environ["CC_MIGRATION_ENV_FILE"])
+        network = os.environ["CC_RUNTIME_ARTIFACT_DOCKER_NETWORK"]
+        image = os.environ["RUNTIME_ARTIFACT_IMAGE"]
+        operation_id = "ci-fresh-chain"
+
+        def docker_run(arguments: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["docker", *arguments], capture_output=True, text=True, timeout=timeout, check=False)
+
+        command_runner, inspector = compatibility.docker_command_runner(docker_run=docker_run, image=image, network=network, runtime_root=runtime_root, env_file=env_file, operation_id=operation_id)
+        first = compatibility.execute_migrations(runtime_root, env_file, command_runner=command_runner, inspector=inspector)
+        second = compatibility.execute_migrations(runtime_root, env_file, command_runner=command_runner, inspector=inspector)
+        self.assertTrue(first["historical_prefix_bootstrapped"])
+        self.assertFalse(second["historical_prefix_bootstrapped"])
+        self.assertEqual(first["observed_history_count"], len(compatibility.migration_inventory(runtime_root)))
+        self.assertEqual(second["observed_history_count"], first["observed_history_count"])
+
     @unittest.skipUnless(POSTGRES_REHEARSAL_AVAILABLE, "bounded disposable PostgreSQL rehearsal is Linux CI scoped")
     def test_actual_postgres_reproduces_then_repairs_historical_failure(self) -> None:
         initdb = POSTGRES_TOOLS["initdb"]

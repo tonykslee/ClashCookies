@@ -42,6 +42,7 @@ import runtime_artifact_provenance as provenance
 import immutable_runtime_preparation as preparation
 import durable_activation_transaction as activation
 import immutable_runtime_lifecycle as lifecycle
+import production_wrapper_immutable_runtime as production_wrapper
 
 
 _DELIVERY_SPEC = importlib.util.spec_from_file_location("activation_integration_delivery_tests", ROOT / "tests" / "test_trusted_ssh_artifact_delivery.py")
@@ -472,10 +473,10 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         _write_test_verifier_wrapper(gh_wrapper, [fixture])
         return fixture
 
-    def _activation_authorization(self, fixture: dict[str, object], operation_id: str, retry_key: str, generation: int, rollback_target: str | None, recovery_kind: str | None, scope: str, execution_mode: str = "isolated-test") -> tuple[dict[str, object], provenance.IndependentReleaseAuthorization]:
+    def _activation_authorization(self, fixture: dict[str, object], operation_id: str, retry_key: str, generation: int, rollback_target: str | None, recovery_kind: str | None, scope: str, execution_mode: str = "isolated-test", migration: dict[str, object] | None = None) -> tuple[dict[str, object], provenance.IndependentReleaseAuthorization]:
         identity = fixture["identity"]
         assert isinstance(identity, provenance.TrustedReleaseIdentity)
-        binding = activation.activation_binding(operation_id=operation_id, retry_key=fixture.get("forward_retry_key", retry_key) if recovery_kind else retry_key, candidate_release=fixture["identity_digest"], preparation_metadata_sha256=fixture["metadata_digest"], incumbent_release=fixture.get("incumbent_release"), previous_known_good_release=fixture.get("previous_known_good_release", retention.LEGACY_BASELINE_ID), rollback_target=rollback_target, expected_pointer_generation=generation, destination=str(fixture["prepared"]), recovery_kind=recovery_kind, authorization_retry_key=retry_key, execution_mode=execution_mode)
+        binding = activation.activation_binding(operation_id=operation_id, retry_key=fixture.get("forward_retry_key", retry_key) if recovery_kind else retry_key, candidate_release=fixture["identity_digest"], preparation_metadata_sha256=fixture["metadata_digest"], incumbent_release=fixture.get("incumbent_release"), previous_known_good_release=fixture.get("previous_known_good_release", retention.LEGACY_BASELINE_ID), rollback_target=rollback_target, expected_pointer_generation=generation, destination=str(fixture["prepared"]), recovery_kind=recovery_kind, authorization_retry_key=retry_key, execution_mode=execution_mode, migration=migration)
         now = datetime.now(timezone.utc).replace(microsecond=0)
         record = provenance.prepare_owner_authorization_record(identity, authorization_id=retry_key, issued_at=_stamp(now - timedelta(minutes=1)), expires_at=_stamp(now + timedelta(hours=23, minutes=59)), signing_key_id="integration-key", scope=scope, recovery_context=("integration-recovery" if recovery_kind else None), verification_context_sha256=activation.activation_binding_digest(binding))
         envelope, _ = _sign_record(fixture["custody"], record, "integration-key", repository_root=fixture["checkout"])
@@ -713,6 +714,72 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             finally:
                 subprocess.run(["docker", "rm", "-f", str(fixture["lifecycle_container_name"])], check=False, capture_output=True)
                 subprocess.run(["docker", "rm", "-f", str(second["lifecycle_container_name"])], check=False, capture_output=True)
+
+    @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1" and os.environ.get("CC_REAL_RUNTIME_LIFECYCLE") == "1", "mandatory Linux migration lifecycle integration")
+    def test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback(self) -> None:
+        """Exercise the wrapper across a real migrated database and recovery path."""
+        with TemporaryDirectory() as directory_name:
+            fixture = self._fixture(Path(directory_name) / "migration-first", candidate_nonce="migration-first")
+            # Make the preserved incumbent an exact older runtime while
+            # retaining the authenticated candidate's complete unchanged
+            # migration directory.  The metadata and baseline record are
+            # updated atomically so this is a real migration-bearing plan.
+            migration_dirs = sorted((Path(fixture["legacy_runtime"]) / "prisma" / "migrations").iterdir())
+            latest = migration_dirs[-1]
+            shutil.rmtree(latest)
+            legacy_integrity = preparation._integrity(Path(fixture["legacy_runtime"]), maximum_bytes=preparation.MAX_LEGACY_BYTES, maximum_entries=preparation.MAX_LEGACY_ENTRIES)
+            metadata_path = Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "preparation.json"
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            metadata["legacy"]["integrity"] = legacy_integrity
+            metadata_path.write_bytes(preparation._canonical(metadata) + b"\n")
+            fixture["metadata_digest"] = hashlib.sha256(metadata_path.read_bytes()).hexdigest()
+            store = retention.RetentionStore(fixture["publication"], repository_root=fixture["checkout"], require_durable=True)
+            state = store.load()
+            state["legacy_baseline"]["integrity"] = legacy_integrity
+            state["operations"][f"prepare-{fixture['identity_digest']}"]["metadata_sha256"] = fixture["metadata_digest"]
+            store._save(state)
+            tx = self._transaction(fixture)
+            operation_id = "integration-migration-first"
+            retry_key = "integration-migration-first-forward"
+            state = tx.store.load()
+            fixture.update({"forward_retry_key": retry_key, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
+            docker = lifecycle.DockerClient()
+            config = lifecycle.LifecycleConfig(container_name=str(fixture["lifecycle_container_name"]), network=str(fixture["lifecycle_network"]), host_port=18081, env_file=Path(fixture["runtime_env"]), health_provenance="application")
+            migration_plan = production_wrapper._migration_plan(tx, fixture["identity_digest"], fixture["metadata_digest"], env_file=Path(fixture["runtime_env"]), docker=docker, network=config.network)
+            self.assertTrue(migration_plan["required"])
+            forward, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], retention.LEGACY_BASELINE_ID, None, "activation-forward", execution_mode="operational", migration=migration_plan)
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = int(probe.getsockname()[1])
+            try:
+                result = self._run_production_wrapper(fixture, mode="activate", operation_id=operation_id, retry_key=retry_key, port=port, envelope=forward)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                committed = tx.store.load()
+                self.assertEqual(committed["activation_operations"][operation_id]["phase"], "successful-activation")
+                self.assertEqual(committed["activation_operations"][operation_id]["migration"]["outcome"], "applied")
+                restarted = self._run_production_wrapper(fixture, mode="restart", operation_id=operation_id, retry_key=retry_key, port=port)
+                self.assertEqual(restarted.returncode, 0, restarted.stderr)
+                self.assertEqual(tx.store.load()["activation_operations"][operation_id]["restart"]["phase"], "complete")
+
+                second = self._import_candidate_into_store(fixture, self._fixture(Path(directory_name) / "migration-second", candidate_nonce="migration-second", legacy_baseline=fixture))
+                tx2 = self._transaction(second)
+                state = tx2.store.load()
+                second_id = "integration-migration-code-only"
+                second_retry = "integration-migration-code-only-forward"
+                second.update({"forward_retry_key": second_retry, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
+                second_plan = production_wrapper._migration_plan(tx2, second["identity_digest"], second["metadata_digest"], env_file=Path(second["runtime_env"]), docker=docker, network=config.network)
+                self.assertFalse(second_plan["required"])
+                second_forward, _ = self._activation_authorization(second, second_id, second_retry, state["pointer_generation"], state["active_release"], None, "activation-forward", execution_mode="operational", migration=second_plan)
+                second_result = self._run_production_wrapper(second, mode="activate", operation_id=second_id, retry_key=second_retry, port=port, envelope=second_forward)
+                self.assertEqual(second_result.returncode, 0, second_result.stderr)
+                self.assertEqual(tx2.store.load()["activation_operations"][second_id]["migration"]["phase"], "not-required")
+                recovery, _ = self._activation_authorization(second, second_id, "integration-migration-rollback", tx2.store.load()["pointer_generation"], tx2.store.load()["activation_operations"][second_id]["rollback_target"], "post-activation", "activation-recovery", execution_mode="operational", migration=second_plan)
+                rollback = self._run_production_wrapper(second, mode="rollback", operation_id=second_id, retry_key="integration-migration-rollback", port=port, envelope=recovery)
+                self.assertEqual(rollback.returncode, 0, rollback.stderr)
+                self.assertEqual(tx2.store.load()["activation_operations"][second_id]["phase"], "successful-rollback")
+            finally:
+                subprocess.run(["docker", "rm", "-f", str(fixture["lifecycle_container_name"])], check=False, capture_output=True)
+                subprocess.run(["docker", "rm", "-f", str(second["lifecycle_container_name"])], check=False, capture_output=True) if "second" in locals() else None
 
     @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1", "mandatory Linux coordinator integration")
     def test_real_coordinator_three_successive_activations_and_subsequent_rollback(self) -> None:

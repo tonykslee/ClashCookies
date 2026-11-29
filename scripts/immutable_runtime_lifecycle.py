@@ -307,6 +307,44 @@ class ImmutableRuntimeLifecycle:
             incumbent_root = self.transaction.prepared_root / f"candidate-{incumbent_release}" / "runtime"
         return candidate, migrations.migration_inventory(incumbent_root)
 
+    def _migration_runners(self, contract: RuntimeExecutionContract) -> tuple[Callable[[list[str], str | None, Path, float], subprocess.CompletedProcess[str]], Callable[[str, float], str]]:
+        _require(contract.env_file is not None, "migration execution requires the authenticated private runtime environment file")
+        return migrations.docker_command_runner(docker_run=self.docker.run, image=contract.image, network=self.config.network, runtime_root=contract.runtime_root, env_file=contract.env_file, operation_id=contract.operation_id)
+
+    def _migration_runtime_binding(self, operation: dict[str, Any], contract: RuntimeExecutionContract) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+        candidate, incumbent = self._migration_inventories(operation, contract.runtime_root)
+        migration = operation.get("migration") or {}
+        _require(migration.get("candidate_inventory_sha256") == migrations.inventory_digest(candidate), "candidate migration inventory changed after authorization")
+        _require(migration.get("incumbent_inventory_sha256") == migrations.inventory_digest(incumbent), "incumbent migration inventory changed after authorization")
+        _require(migration.get("candidate_schema_sha256") == migrations.schema_digest(contract.runtime_root), "candidate Prisma schema changed after authorization")
+        incumbent_release = operation["incumbent_release"] or retention.LEGACY_BASELINE_ID
+        incumbent_root = Path(str(self.transaction.store.legacy_baseline_status()["runtime_path"])) if incumbent_release == retention.LEGACY_BASELINE_ID else self.transaction.prepared_root / f"candidate-{incumbent_release}" / "runtime"
+        incumbent_integrity = preparation._integrity(incumbent_root)
+        integrity_digest = hashlib.sha256(_canonical(incumbent_integrity)).hexdigest()
+        _require(migration.get("incumbent_runtime_integrity_sha256") == integrity_digest, "incumbent runtime integrity changed after authorization")
+        if migration.get("required"):
+            migrations.validate_candidate_extends_incumbent(incumbent, candidate)
+        else:
+            _require(candidate == incumbent and migration.get("incumbent_schema_sha256") == migrations.schema_digest(incumbent_root), "code-only activation contains schema or migration drift")
+        return candidate, incumbent
+
+    def _inspect_migration_state(self, operation: dict[str, Any], contract: RuntimeExecutionContract) -> migrations.DatabaseMigrationState:
+        _, inspector = self._migration_runners(contract)
+        return migrations.inspect_database(contract.runtime_root, contract.env_file, timeout_seconds=min(self.config.migration_timeout_seconds, 30.0), inspector=inspector)
+
+    def _assert_migration_database_compatibility(self, operation: dict[str, Any], contract: RuntimeExecutionContract, *, expected: str) -> migrations.DatabaseMigrationState:
+        candidate, incumbent = self._migration_runtime_binding(operation, contract)
+        observed = self._inspect_migration_state(operation, contract)
+        migration = operation.get("migration") or {}
+        _require(migration.get("database_identity_sha256") == observed.identity_sha256, "database destination or effective schema identity changed")
+        if expected == "incumbent":
+            migrations.validate_applied_history(list(observed.applied), incumbent)
+        elif expected == "candidate":
+            _require(list(observed.applied) == [{"name": item["name"], "checksum": item["sha256"]} for item in candidate], "database migration history is not the authenticated candidate state")
+        else:
+            _fail("migration compatibility expectation is invalid")
+        return observed
+
     def _legacy_contract(self, operation_id: str) -> RuntimeExecutionContract:
         operation = self._operation(operation_id)
         baseline = self.transaction.store.legacy_baseline_status()
@@ -689,10 +727,10 @@ class ImmutableRuntimeLifecycle:
             if operation["phase"] == "recovery-required" and operation.get("rollback_authorization_record_sha256") is None:
                 resume_phase = operation.get("intent", {}).get("recovery_phase")
                 _require(isinstance(resume_phase, str), "forward recovery lacks an exact durable resume phase")
-                recovery_migration = resume_phase in {"migration-intent", "incumbent-stop-observed"}
+                recovery_migration = resume_phase in {"migration-intent", "incumbent-stop-observed", "migration-observed"}
                 self.transaction.advance(operation_id, resume_phase, assume_locked=True)
                 operation = self._operation(operation_id)
-            _require(operation["phase"] in {"authorization-consumed", "migration-intent", "incumbent-stop-intent", "incumbent-stop-observed", "candidate-start-intent", "candidate-start-observed", "candidate-health-verified"}, "activation is not at a resumable lifecycle phase")
+            _require(operation["phase"] in {"authorization-consumed", "migration-intent", "incumbent-stop-intent", "incumbent-stop-observed", "migration-observed", "candidate-start-intent", "candidate-start-observed", "candidate-health-verified"}, "activation is not at a resumable lifecycle phase")
             # This is the hard admission boundary: prepared material, image
             # identity, and owned runtime integrity are all proven before any
             # Docker stop/update/run/remove command is allowed.
@@ -756,26 +794,44 @@ class ImmutableRuntimeLifecycle:
                 self.transaction.observe_runtime(operation_id, phase="incumbent-stop-observed", outcome="stopped", evidence=evidence, ticket=self.transaction._issue_runtime_observation_ticket(operation_id, "incumbent-stop-observed", evidence, "stopped"), assume_locked=True)
                 operation = self._operation(operation_id)
             if operation["phase"] == "incumbent-stop-observed" and not (operation.get("migration") or {}).get("required"):
+                self.transaction.revalidate_lifecycle_boundary(operation_id, expected_phase="incumbent-stop-observed", assume_locked=True)
+                contract = self._candidate_contract(operation_id, expected_image_id=contract.image_id)
+                self._assert_singleton()
+                if (operation.get("migration") or {}).get("database_identity_sha256") is not None:
+                    self._assert_migration_database_compatibility(operation, contract, expected="candidate")
                 self.transaction.advance(operation_id, "candidate-start-intent", assume_locked=True)
                 operation = self._operation(operation_id)
             if operation["phase"] == "incumbent-stop-observed" and (operation.get("migration") or {}).get("required"):
                 self.transaction.revalidate_lifecycle_boundary(operation_id, expected_phase="incumbent-stop-observed", assume_locked=True)
                 try:
+                    contract = self._candidate_contract(operation_id, expected_image_id=contract.image_id)
+                    self._assert_singleton()
                     candidate_inventory, incumbent_inventory = self._migration_inventories(operation, contract.runtime_root)
-                    recovery_outcome = migrations.reconcile_migration_state(contract.runtime_root, self._env_file, incumbent_inventory=incumbent_inventory, candidate_inventory=candidate_inventory, expected_database_identity_sha256=operation["migration"]["database_identity_sha256"], timeout_seconds=min(self.config.migration_timeout_seconds, 30.0)) if recovery_migration else "retry-safe"
-                    if recovery_outcome == "already-applied":
+                    self._migration_runtime_binding(operation, contract)
+                    command_runner, inspector = self._migration_runners(contract)
+                    before = migrations.inspect_database(contract.runtime_root, contract.env_file, timeout_seconds=min(self.config.migration_timeout_seconds, 30.0), inspector=inspector)
+                    _require(before.identity_sha256 == operation["migration"]["database_identity_sha256"], "database destination or effective schema identity changed before migration")
+                    status = migrations.validate_candidate_history(list(before.applied), candidate_inventory)
+                    if status == "complete":
                         result = {"status": "already-applied", "tool": "retained-prisma", "compatibility": migrations.HISTORICAL_PK_REPAIR}
                         outcome = "already-applied"
                     else:
-                        result = migrations.execute_migrations(contract.runtime_root, self._env_file, timeout_seconds=self.config.migration_timeout_seconds)
+                        migrations.validate_applied_history(list(before.applied), incumbent_inventory)
+                        result = migrations.execute_migrations(contract.runtime_root, contract.env_file, timeout_seconds=self.config.migration_timeout_seconds, command_runner=command_runner, inspector=inspector)
                         outcome = "applied"
                 except Exception:
                     self._mark_activation_recovery(operation_id)
                     raise
-                evidence = {"contract": "clashcookies.migration-observation", "version": 1, "source": "retained-prisma", "operation_id": operation_id, "candidate_release": operation["candidate_release"], "candidate_inventory_sha256": operation["migration"]["candidate_inventory_sha256"], "database_identity_sha256": operation["migration"]["database_identity_sha256"], "outcome": outcome, "result": result, "observed_at": _now()}
+                observed = self._inspect_migration_state(operation, contract)
+                _require(observed.identity_sha256 == operation["migration"]["database_identity_sha256"], "database destination or effective schema identity changed after migration")
+                _require(list(observed.applied) == [{"name": item["name"], "checksum": item["sha256"]} for item in candidate_inventory], "migration CLI success did not produce the authenticated candidate history")
+                evidence = {"contract": "clashcookies.migration-observation", "version": 2, "source": "retained-prisma", "operation_id": operation_id, "candidate_release": operation["candidate_release"], "candidate_inventory_sha256": operation["migration"]["candidate_inventory_sha256"], "candidate_schema_sha256": operation["migration"]["candidate_schema_sha256"], "incumbent_schema_sha256": operation["migration"]["incumbent_schema_sha256"], "database_identity_sha256": operation["migration"]["database_identity_sha256"], "outcome": outcome, "result": result, "observed_history": list(observed.applied), "observed_at": _now()}
                 self.transaction.observe_migration(operation_id, outcome=outcome, evidence=evidence, assume_locked=True)
                 operation = self._operation(operation_id)
             if operation["phase"] == "migration-observed":
+                self.transaction.revalidate_lifecycle_boundary(operation_id, expected_phase="migration-observed", assume_locked=True)
+                self._assert_migration_database_compatibility(operation, contract, expected="candidate")
+                self._assert_singleton()
                 self.transaction.advance(operation_id, "candidate-start-intent", assume_locked=True)
                 operation = self._operation(operation_id)
             if operation["phase"] == "candidate-start-intent":
@@ -816,6 +872,8 @@ class ImmutableRuntimeLifecycle:
             prior = (operation["observations"] or {}).get("candidate-health-verified", {}).get("evidence", {})
             expected_image_id = prior.get("image_id")
             contract = self._candidate_contract(operation_id, expected_image_id=expected_image_id)
+            if (operation.get("migration") or {}).get("database_identity_sha256") is not None:
+                self._assert_migration_database_compatibility(operation, contract, expected="candidate")
             ids = self.docker.container_ids(name=self.config.container_name, timeout=self.config.docker_timeout_seconds)
             _require(len(ids) <= 1, "committed runtime container is ambiguous")
             expected_container_id = str(ids[0]) if ids else str(prior.get("container_id", ""))
@@ -869,6 +927,8 @@ class ImmutableRuntimeLifecycle:
                 if operation["restart"]["phase"] == "removed":
                     self.transaction.revalidate_lifecycle_boundary(operation_id, expected_phase="successful-activation", expected_pointer_generation=operation["restart"]["expected_pointer_generation"], assume_locked=True)
                     contract = self._candidate_contract(operation_id, expected_image_id=operation["restart"]["image_id"])
+                    if (operation.get("migration") or {}).get("database_identity_sha256") is not None:
+                        self._assert_migration_database_compatibility(operation, contract, expected="candidate")
                     self._assert_singleton()
                     self._run_candidate(operation_id, contract)
                     self.transaction.transition_restart(operation_id, "started", assume_locked=True)
@@ -1020,12 +1080,14 @@ class ImmutableRuntimeLifecycle:
         if operation.get("execution_mode") != "operational":
             return
         target_inventory = migrations.migration_inventory(target.runtime_root)
-        observed = migrations.inspect_database(target.runtime_root, self._env_file, timeout_seconds=min(self.config.migration_timeout_seconds, 30.0))
+        inspector = self._migration_runners(target)[1]
+        observed = migrations.inspect_database(target.runtime_root, target.env_file, timeout_seconds=min(self.config.migration_timeout_seconds, 30.0), inspector=inspector)
         expected_identity = (operation.get("migration") or {}).get("database_identity_sha256")
-        if expected_identity is not None:
-            _require(observed.identity_sha256 == expected_identity, "rollback database destination identity changed")
+        _require(expected_identity is not None and observed.identity_sha256 == expected_identity, "rollback database destination or effective schema identity changed")
         actual = list(observed.applied)
         _require(len(actual) == len(target_inventory) and all(item.get("name") == expected["name"] and item.get("checksum") == expected["sha256"] for item, expected in zip(actual, target_inventory)), "rollback target is not compatible with the actual migrated database state")
+        if operation.get("rollback_target") == operation.get("incumbent_release"):
+            _require((operation.get("migration") or {}).get("incumbent_schema_sha256") == migrations.schema_digest(target.runtime_root), "rollback target schema identity is not the authenticated incumbent schema")
 
 
 def main() -> int:

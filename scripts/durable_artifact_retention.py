@@ -48,6 +48,7 @@ MAX_GC_TRANSACTIONS = MAX_GC_DELETIONS
 MAX_RELEASE_ENTRIES = 16
 MAX_ACTIVATION_OPERATIONS = 8
 MAX_RETIRED_ACTIVATION_HISTORY = 64
+MAX_PREPARED_GC_TRANSACTIONS = MAX_GC_TRANSACTIONS
 ACTIVATION_PHASES = (
     "validated-intent",
     "authorization-consumption-pending",
@@ -280,6 +281,7 @@ def _initial_state() -> dict[str, Any]:
         "operations": {},
         "activation_operations": {},
         "retired_activation_history": {},
+        "prepared_gc_transactions": {},
         "gc_transactions": {},
     }
 
@@ -289,6 +291,9 @@ def _default_migration_state() -> dict[str, Any]:
         "required": False,
         "candidate_inventory_sha256": None,
         "incumbent_inventory_sha256": None,
+        "candidate_schema_sha256": None,
+        "incumbent_schema_sha256": None,
+        "incumbent_runtime_integrity_sha256": None,
         "database_identity_sha256": None,
         "rollback_compatibility_sha256": None,
         "phase": "not-required",
@@ -412,18 +417,21 @@ def _validate_state(state: Any) -> dict[str, Any]:
     _require(isinstance(state, dict), "retention metadata must be an object")
     legacy_expected = {"contract", "version", "generation", "updated_at", "active_release", "previous_known_good_release", "legacy_baseline", "releases", "operations", "gc_transactions"}
     expected_v2 = legacy_expected | {"pointer_generation", "activation_operations"}
-    expected = expected_v2 | {"retired_activation_history"}
+    expected = expected_v2 | {"retired_activation_history", "prepared_gc_transactions"}
     if state.get("version") == LEGACY_RETENTION_VERSION and set(state) == legacy_expected:
         # This is a validated schema upgrade, not initialization: every v1
         # field is still checked below and the first mutating save publishes v2.
         state["version"] = RETENTION_VERSION
         state["pointer_generation"] = state["generation"]
         state["activation_operations"] = {}
+        state["retired_activation_history"] = {}
+        state["prepared_gc_transactions"] = {}
     if set(state) == expected_v2:
         # Existing v2 state is upgraded in memory and becomes durable at the
         # next atomic mutation.  No release or authorization evidence is
         # discarded by this compatibility upgrade.
         state["retired_activation_history"] = {}
+        state["prepared_gc_transactions"] = {}
     _require(set(state) == expected, "retention metadata has missing or unexpected fields")
     _require(state["contract"] == RETENTION_CONTRACT and state["version"] == RETENTION_VERSION, "retention metadata contract version is unsupported")
     _require(isinstance(state["generation"], int) and state["generation"] >= 0, "retention metadata generation is invalid")
@@ -433,6 +441,7 @@ def _validate_state(state: Any) -> dict[str, Any]:
     _require(isinstance(state["operations"], dict) and len(state["operations"]) <= MAX_RELEASES, "retention operation table is invalid")
     _require(isinstance(state["activation_operations"], dict) and len(state["activation_operations"]) <= MAX_ACTIVATION_OPERATIONS, "retention activation-operation table is invalid")
     _require(isinstance(state["retired_activation_history"], dict) and len(state["retired_activation_history"]) <= MAX_RETIRED_ACTIVATION_HISTORY, "retired activation history is invalid")
+    _require(isinstance(state["prepared_gc_transactions"], dict) and len(state["prepared_gc_transactions"]) <= MAX_PREPARED_GC_TRANSACTIONS, "prepared-runtime GC transaction table is invalid")
     _require(isinstance(state["gc_transactions"], dict) and len(state["gc_transactions"]) <= MAX_GC_TRANSACTIONS, "retention GC transaction table is invalid")
     legacy = state["legacy_baseline"]
     _require(isinstance(legacy, dict) and set(legacy) == {"id", "authenticated", "protected", "description"}, "legacy rollback baseline metadata is malformed")
@@ -488,7 +497,6 @@ def _validate_state(state: Any) -> dict[str, Any]:
         _require(isinstance(history_id, str) and history_id and isinstance(history, dict), "retired activation history identity is malformed")
         _require(history.get("operation_id") == history_id and history.get("phase") in ACTIVATION_TERMINAL_PHASES, "retired activation history must contain only terminal operations")
         _require(isinstance(history.get("candidate_release"), str) and provenance.SHA256_RE.fullmatch(history["candidate_release"]) is not None, "retired activation candidate identity is malformed")
-        _require(history["candidate_release"] in state["releases"], "retired activation history references an unknown candidate")
         for field in ("authorization_record_sha256", "rollback_authorization_record_sha256"):
             value = history.get(field)
             _require(value is None or provenance.SHA256_RE.fullmatch(str(value)) is not None, "retired activation authorization evidence is malformed")
@@ -546,16 +554,16 @@ def _validate_state(state: Any) -> dict[str, Any]:
         _require(isinstance(operation["runtime_identity_sha256"], str) and provenance.SHA256_RE.fullmatch(operation["runtime_identity_sha256"]) is not None and operation["runtime_identity_sha256"] == operation["candidate_release"], "activation runtime identity is malformed")
         _require(operation["phase"] in ACTIVATION_PHASES, "activation operation phase is malformed")
         migration = operation["migration"]
-        _require(isinstance(migration, dict) and set(migration) == {"required", "candidate_inventory_sha256", "incumbent_inventory_sha256", "database_identity_sha256", "rollback_compatibility_sha256", "phase", "outcome", "evidence_sha256", "observed_at"}, "activation migration contract is malformed")
+        _require(isinstance(migration, dict) and set(migration) == {"required", "candidate_inventory_sha256", "incumbent_inventory_sha256", "candidate_schema_sha256", "incumbent_schema_sha256", "incumbent_runtime_integrity_sha256", "database_identity_sha256", "rollback_compatibility_sha256", "phase", "outcome", "evidence_sha256", "observed_at"}, "activation migration contract is malformed")
         _require(type(migration["required"]) is bool, "activation migration required flag is malformed")
-        for field in ("candidate_inventory_sha256", "incumbent_inventory_sha256", "database_identity_sha256", "rollback_compatibility_sha256"):
+        for field in ("candidate_inventory_sha256", "incumbent_inventory_sha256", "candidate_schema_sha256", "incumbent_schema_sha256", "incumbent_runtime_integrity_sha256", "database_identity_sha256", "rollback_compatibility_sha256"):
             _require(migration[field] is None or provenance.SHA256_RE.fullmatch(str(migration[field])) is not None, f"activation migration {field} is malformed")
         _require(migration["phase"] in {"not-required", "intent", "observed"}, "activation migration phase is malformed")
         _require(migration["outcome"] in {None, "applied", "already-applied", "no-op", "failed", "uncertain"}, "activation migration outcome is malformed")
         _require(migration["evidence_sha256"] is None or provenance.SHA256_RE.fullmatch(str(migration["evidence_sha256"])) is not None, "activation migration evidence digest is malformed")
         _timestamp(migration["observed_at"], "activation migration observed_at", allow_none=True)
         if migration["required"]:
-            _require(migration["candidate_inventory_sha256"] is not None and migration["incumbent_inventory_sha256"] is not None and migration["database_identity_sha256"] is not None, "migration-bearing activation is missing authenticated inventory and database identity")
+            _require(migration["candidate_inventory_sha256"] is not None and migration["incumbent_inventory_sha256"] is not None and migration["candidate_schema_sha256"] is not None and migration["incumbent_schema_sha256"] is not None and migration["incumbent_runtime_integrity_sha256"] is not None and migration["database_identity_sha256"] is not None, "migration-bearing activation is missing authenticated inventory, schema, runtime and database identity")
             if operation["phase"] in {"migration-intent", "incumbent-stop-intent", "incumbent-stop-observed"}:
                 _require(migration["phase"] == "intent" and migration["outcome"] is None, "migration intent is not durably recorded")
             if operation["phase"] in {"migration-observed", "candidate-start-intent", "candidate-start-observed", "candidate-health-verified", "successful-activation"}:
@@ -663,6 +671,14 @@ def _validate_state(state: Any) -> dict[str, Any]:
         _timestamp(transaction["started_at"], "retention GC transaction started_at")
         owner = transaction["owner"]
         _require(isinstance(owner, dict) and set(owner) == {"st_dev", "st_ino", "st_uid"} and all(type(owner[key]) is int and owner[key] >= 0 for key in owner), "retention GC transaction owner is malformed")
+    for transaction_id, transaction in state["prepared_gc_transactions"].items():
+        _require(isinstance(transaction_id, str) and provenance.SHA256_RE.fullmatch(transaction_id) is not None, "prepared-runtime GC transaction identity is malformed")
+        _require(isinstance(transaction, dict) and set(transaction) == {"release_sha256", "prepared_path", "owner", "phase", "started_at"}, "prepared-runtime GC transaction is malformed")
+        _require(transaction["release_sha256"] == transaction_id and transaction["prepared_path"] == f"candidate-{transaction_id}", "prepared-runtime GC transaction ownership is malformed")
+        _require(transaction["phase"] in {"planned", "deleting"}, "prepared-runtime GC transaction phase is malformed")
+        _timestamp(transaction["started_at"], "prepared-runtime GC transaction started_at")
+        owner = transaction["owner"]
+        _require(isinstance(owner, dict) and set(owner) == {"st_dev", "st_ino", "st_uid"} and all(type(owner[key]) is int and owner[key] >= 0 for key in owner), "prepared-runtime GC transaction owner is malformed")
     for pointer_name in ("active_release", "previous_known_good_release"):
         pointer = state[pointer_name]
         if pointer not in (None, LEGACY_BASELINE_ID):
@@ -1782,6 +1798,70 @@ class RetentionStore:
         with activity_lock(self.root):
             return collect()
 
+    def garbage_collect_prepared(self, prepared_root: Path, *, execute: bool = False, max_deletions: int = MAX_GC_DELETIONS, assume_locked: bool = False) -> dict[str, Any]:
+        """Dry-run or remove obsolete prepared runtimes under durable ownership."""
+        _require(prepared_root.is_absolute() and prepared_root.is_dir() and not prepared_root.is_symlink(), "prepared-runtime root is unavailable")
+        _require(0 <= max_deletions <= MAX_GC_DELETIONS, "prepared-runtime deletion bound is invalid")
+        def collect() -> dict[str, Any]:
+            state = self.load()
+            self._validate_gc_transactions(state)
+            active_refs = self._activation_reference_set(state)
+            protected = {value for value in (state["active_release"], state["previous_known_good_release"]) if isinstance(value, str) and value != LEGACY_BASELINE_ID}
+            recovered_transactions = False
+            for digest, transaction in list(state["prepared_gc_transactions"].items()):
+                path = prepared_root / transaction["prepared_path"]
+                if not path.exists():
+                    state["prepared_gc_transactions"].pop(digest, None)
+                    recovered_transactions = True
+                elif digest not in protected and digest not in active_refs and (state["releases"].get(digest) is None or state["releases"][digest]["roles"] == ["retired"]):
+                    state["prepared_gc_transactions"].pop(digest, None)
+                    recovered_transactions = True
+            if recovered_transactions:
+                self._save(state)
+                state = self.load()
+                active_refs = self._activation_reference_set(state)
+            candidates: list[str] = []
+            unknown: list[dict[str, str]] = []
+            for path in sorted(prepared_root.iterdir(), key=lambda item: item.name):
+                if not path.name.startswith("candidate-"):
+                    continue
+                digest = path.name.removeprefix("candidate-")
+                if provenance.SHA256_RE.fullmatch(digest) is None or not path.is_dir() or path.is_symlink():
+                    unknown.append({"prepared_path": path.name, "reason": "unknown-or-ambiguous-ownership"})
+                    continue
+                if digest in protected or digest in active_refs or digest in state["prepared_gc_transactions"]:
+                    continue
+                record = state["releases"].get(digest)
+                if record is not None and record["roles"] != ["retired"]:
+                    continue
+                candidates.append(digest)
+            candidates = candidates[:max_deletions]
+            deleted: list[str] = []
+            if execute:
+                if os.name != "posix":
+                    _fail("destructive prepared-runtime garbage collection requires POSIX descriptor safety")
+                for digest in candidates:
+                    current = self.load()
+                    _require(digest not in self._activation_reference_set(current) and current["active_release"] != digest and current["previous_known_good_release"] != digest, "prepared runtime became protected during garbage collection")
+                    path = prepared_root / f"candidate-{digest}"
+                    metadata = os.lstat(path)
+                    _require(stat.S_ISDIR(metadata.st_mode) and not stat.S_ISLNK(metadata.st_mode) and metadata.st_uid == os.geteuid(), "prepared runtime ownership changed")
+                    current["prepared_gc_transactions"][digest] = {"release_sha256": digest, "prepared_path": path.name, "owner": {"st_dev": metadata.st_dev, "st_ino": metadata.st_ino, "st_uid": metadata.st_uid}, "phase": "planned", "started_at": _now()}
+                    self._save(current)
+                    current = self.load()
+                    current["prepared_gc_transactions"][digest]["phase"] = "deleting"
+                    self._save(current)
+                    shutil.rmtree(path)
+                    deleted.append(digest)
+                    current = self.load()
+                    current["prepared_gc_transactions"].pop(digest, None)
+                    self._save(current)
+            return {"dry_run": not execute, "candidates": candidates, "deleted": deleted, "unknown": unknown, "protected": sorted(protected | active_refs | set(state["prepared_gc_transactions"]))}
+        if assume_locked:
+            return collect()
+        with activity_lock(self.root):
+            return collect()
+
     def recover(self, *, assume_locked: bool = False) -> dict[str, Any]:
         """Explicitly reconcile interrupted GC transactions under the shared lock."""
         def apply() -> dict[str, Any]:
@@ -1829,9 +1909,15 @@ class RetentionStore:
 
     @staticmethod
     def _activation_reference_set(state: dict[str, Any]) -> set[str]:
-        """Return every release retained as historical activation evidence."""
+        """Return physical references that still need retained release material.
+
+        Retired activation records remain durable audit and replay evidence, but
+        they are no longer physical-material references once the retirement
+        predicate has proved that restart, rollback, and recovery cannot use
+        them as live targets.
+        """
         references: set[str] = set()
-        operations = [*state.get("activation_operations", {}).values(), *state.get("retired_activation_history", {}).values()]
+        operations = state.get("activation_operations", {}).values()
         for operation in operations:
             for field in ("candidate_release", "incumbent_release", "previous_known_good_release", "rollback_target"):
                 value = operation.get(field)
