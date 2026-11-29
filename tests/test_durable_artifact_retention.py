@@ -54,6 +54,11 @@ class DurableRetentionTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp.cleanup()
 
+    def test_migration_observation_phases_have_bounded_progress(self) -> None:
+        for phase in ("migration-intent", "migration-observed"):
+            with self.subTest(phase=phase):
+                self.assertEqual(retention._activation_observation_limit(phase, None, {"incumbent-stop-observed": {}}), 1)
+
     def release(self, token: str, authorization_envelope: dict[str, object] | None = None) -> tuple[dict[str, object], str]:
         artifact = (token.encode("ascii") * 1024)[:1024]
         source_sha = hashlib.sha256(f"{token}:source".encode("ascii")).hexdigest()[:40]

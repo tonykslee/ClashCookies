@@ -333,7 +333,7 @@ def _activation_observation_limit(phase: str, recovery_phase: str | None, observ
     effective_phase = recovery_phase if phase == "recovery-required" else phase
     if effective_phase in {"validated-intent", "authorization-consumption-pending", "authorization-consumed", "incumbent-stop-intent"}:
         return 0
-    if effective_phase in {"incumbent-stop-observed", "candidate-start-intent"}:
+    if effective_phase in {"incumbent-stop-observed", "migration-intent", "migration-observed", "candidate-start-intent"}:
         return 1
     if effective_phase == "candidate-start-observed":
         return 2
