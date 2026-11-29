@@ -636,12 +636,14 @@ class ActivationTransaction:
             _require(isinstance(persisted, dict), "persisted recovery observation changed during durability revalidation")
             _require(operation["expected_pointer_generation"] == self.store.load()["pointer_generation"], "recovery pointer generation changed")
             authority = self._consumed_authority(operation, recovery=False, assume_locked=True)
+            operational_token = retention._OPERATIONAL_OBSERVATION_TOKEN if persisted.get("source") == retention.OPERATIONAL_OBSERVATION_SOURCE else None
             return self.store.transition_activation(
                 operation_id,
                 phase=phase,
                 observation=deepcopy(persisted),
                 authority=authority,
                 assume_locked=True,
+                operational_observation_token=operational_token,
             )
 
         if assume_locked:

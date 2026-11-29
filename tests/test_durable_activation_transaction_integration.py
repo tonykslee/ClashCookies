@@ -640,13 +640,13 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             merged[key] = base[key]
         return merged
 
-    def _forward_to_health(self, tx: activation.ActivationTransaction, fixture: dict[str, object], operation_id: str, retry_key: str, *, health_outcome: str = "healthy", stop_outcome: str = "stopped", start_outcome: str = "started", consume_forward: bool = True) -> dict[str, object]:
+    def _forward_to_health(self, tx: activation.ActivationTransaction, fixture: dict[str, object], operation_id: str, retry_key: str, *, health_outcome: str = "healthy", stop_outcome: str = "stopped", start_outcome: str = "started", consume_forward: bool = True, execution_mode: str = "isolated-test") -> dict[str, object]:
         state = tx.store.load()
         fixture.update({"forward_retry_key": retry_key, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
         target = state["active_release"] or retention.LEGACY_BASELINE_ID
-        envelope, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], target, None, "activation-forward")
+        envelope, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], target, None, "activation-forward", execution_mode=execution_mode)
         fixture["activation_journal"].reserve(envelope, fixture["identity"], fixture["allowlist"], fixture["trust"], operation="activation-forward")
-        tx.begin(operation_id=operation_id, retry_key=retry_key, identity_sha256=fixture["identity_digest"], preparation_metadata_sha256=fixture["metadata_digest"], envelope=envelope, rollback_target=target)
+        tx.begin(operation_id=operation_id, retry_key=retry_key, identity_sha256=fixture["identity_digest"], preparation_metadata_sha256=fixture["metadata_digest"], envelope=envelope, rollback_target=target, execution_mode=execution_mode)
         if not consume_forward:
             return {"envelope": envelope, "operation": tx.store.load()["activation_operations"][operation_id]}
         tx.consume(operation_id, envelope)
@@ -694,6 +694,48 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             self.assertNotIn("recovery_phase", resumed["intent"])
             with self.assertRaisesRegex(activation.ActivationError, "durable recovery boundary"):
                 tx.resume_recovery(operation_id, "incumbent-stop-observed")
+
+    def test_operational_recovery_resumption_reuses_trusted_observation_token(self) -> None:
+        """Operational recovery reuses, but cannot fabricate, trusted evidence."""
+        with TemporaryDirectory() as directory_name:
+            fixture = self._fixture(Path(directory_name) / "operational-recovery-resumption")
+            tx = self._transaction(fixture)
+            operation_id = "integration-operational-recovery-resumption"
+            retry_key = "integration-operational-recovery-resumption-forward"
+            result = self._forward_to_health(tx, fixture, operation_id, retry_key, consume_forward=False, execution_mode="operational")
+            tx.consume(operation_id, result["envelope"])
+            tx.advance(operation_id, "incumbent-stop-intent")
+            operation = tx.store.load()["activation_operations"][operation_id]
+            evidence = {
+                "contract": "clashcookies.immutable-runtime-observation",
+                "version": 1,
+                "operation_id": operation_id,
+                "phase": "incumbent-stop-observed",
+                "candidate_release": operation["candidate_release"],
+                "subject": "incumbent",
+                "subject_release": retention.LEGACY_BASELINE_ID,
+                "preparation_metadata_sha256": operation["preparation_metadata_sha256"],
+                "target_preparation_metadata_sha256": None,
+                "runtime_integrity": {"tree_sha256": "a" * 64, "bytes": 0, "entries": 1},
+                "container_id": "none",
+                "image_id": "none",
+                "image_digest": "none",
+                "platform": "linux/amd64",
+                "process_incarnation": {"pid": 0, "started_at": _stamp(datetime.now(timezone.utc))},
+                "mounts": [],
+                "configuration_sha256": "b" * 64,
+                "health": {"provenance": "docker-inspection", "status": "stopped"},
+                "observed_at": _stamp(datetime.now(timezone.utc)),
+            }
+            ticket = tx._issue_runtime_observation_ticket(operation_id, "incumbent-stop-observed", evidence, "stopped")
+            tx.observe_runtime(operation_id, phase="incumbent-stop-observed", outcome="stopped", evidence=evidence, ticket=ticket)
+            tx.advance(operation_id, "recovery-required")
+
+            resumed = tx.resume_recovery(operation_id, "incumbent-stop-observed")
+
+            self.assertEqual(resumed["phase"], "incumbent-stop-observed")
+            self.assertEqual(resumed["observations"]["incumbent-stop-observed"]["source"], retention.OPERATIONAL_OBSERVATION_SOURCE)
+            self.assertNotIn("recovery_phase", resumed["intent"])
 
     def test_migration_intent_consumes_delivery_before_disruption_and_retries_safely(self) -> None:
         migration = retention._default_migration_state()
