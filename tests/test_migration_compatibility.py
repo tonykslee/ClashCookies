@@ -48,6 +48,19 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
             self.assertNotIn("secret@db", str(raised.exception))
             self.assertIn("error_class=command-failed", str(raised.exception))
 
+    def test_inspection_failure_exposes_only_allowlisted_stage_and_codes(self) -> None:
+        diagnostic = compatibility._inspection_failure_diagnostic(json.dumps({
+            "contract": "clashcookies.migration-inspection-failure",
+            "version": 1,
+            "stage": "cwl-catalog",
+            "prisma_code": "P2010",
+            "sqlstate": "42883",
+            "error_class": "PrismaClientKnownRequestError",
+            "message": "DATABASE_URL=postgresql://user:secret@db/app",
+        }))
+        self.assertEqual(diagnostic, "stage=cwl-catalog; prisma_code=P2010; sqlstate=42883; error_class=PrismaClientKnownRequestError")
+        self.assertNotIn("secret", diagnostic)
+
     def test_existing_schema_cwl_checksum_requires_exact_catalog_evidence(self) -> None:
         inventory = compatibility.migration_inventory(ROOT)
         cwl = next(item for item in inventory if item["name"] == compatibility.HISTORICAL_CWL_BASELINE)

@@ -318,6 +318,8 @@ def _inspection_script() -> str:
 const { PrismaClient } = require('@prisma/client');
 (async () => {
   const p = new PrismaClient();
+  let inspectionStage = 'metadata';
+  try {
   const meta = (await p.$queryRawUnsafe(`
     SELECT current_database()::text AS database,
            current_schema()::text AS schema,
@@ -331,6 +333,7 @@ const { PrismaClient } = require('@prisma/client');
              WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
                AND c.relname <> '_prisma_migrations') AS application_object_count`))[0];
   let rows = [];
+  inspectionStage = 'history';
   const historyExists = meta.history_table !== null;
   if (historyExists) {
     rows = await p.$queryRawUnsafe(`
@@ -340,6 +343,7 @@ const { PrismaClient } = require('@prisma/client');
        ORDER BY started_at, id`);
   }
   let cwl = null;
+  inspectionStage = 'cwl-catalog';
   if (meta.cwl_instance_table !== null && meta.cwl_clan_table !== null) {
     const row = (await p.$queryRawUnsafe(`
       SELECT
@@ -378,16 +382,24 @@ const { PrismaClient } = require('@prisma/client');
       orphan_event_instance_ids: Number(row.orphan_event_instance_ids)
     };
   }
+  inspectionStage = 'serialize';
   process.stdout.write(JSON.stringify({
     meta, historyExists,
     rows: rows.map(r => ({ name: r.migration_name, checksum: r.checksum, pending: r.finished_at === null })),
     compatibility: cwl
   }));
   await p.$disconnect();
-})().catch(async e => {
-  process.stderr.write('database inspection failed');
-  process.exitCode = 1;
-});
+  } catch (e) {
+    const prismaCode = typeof e?.code === 'string' && /^P[0-9]{4}$/.test(e.code) ? e.code : 'unknown';
+    const sqlstateCandidate = e?.meta && typeof e.meta.code === 'string' ? e.meta.code : (typeof e?.code === 'string' && /^[0-9A-Z]{5}$/.test(e.code) ? e.code : 'unknown');
+    const sqlstate = /^[0-9A-Z]{5}$/.test(sqlstateCandidate) ? sqlstateCandidate : 'unknown';
+    const errorClassCandidate = e?.constructor && typeof e.constructor.name === 'string' ? e.constructor.name : 'unknown';
+    const errorClass = /^[A-Za-z0-9_.-]{1,80}$/.test(errorClassCandidate) ? errorClassCandidate : 'unknown';
+    process.stderr.write(JSON.stringify({contract: 'clashcookies.migration-inspection-failure', version: 1, stage: inspectionStage, prisma_code: prismaCode, sqlstate, error_class: errorClass}));
+    try { await p.$disconnect(); } catch (_) {}
+    process.exitCode = 1;
+  }
+})();
 """
     return " ".join(line.strip() for line in script.splitlines() if line.strip())
 
@@ -528,6 +540,21 @@ def _prisma_failure_diagnostic(result: subprocess.CompletedProcess[str]) -> str:
         f"sqlstate={sqlstate_code or 'unknown'}",
         f"error_class={known_class.group(1) if known_class else 'command-failed'}",
     ])
+
+
+def _inspection_failure_diagnostic(stderr: str) -> str:
+    """Return only structured inspector failure fields; never raw database output."""
+    try:
+        payload = json.loads(stderr.strip())
+    except (TypeError, json.JSONDecodeError):
+        payload = {}
+    if not isinstance(payload, dict) or payload.get("contract") != "clashcookies.migration-inspection-failure" or payload.get("version") != 1:
+        return "stage=unknown; prisma_code=unknown; sqlstate=unknown; error_class=unknown"
+    stage = payload.get("stage") if isinstance(payload.get("stage"), str) and re.fullmatch(r"[a-z-]{1,32}", payload["stage"]) else "unknown"
+    prisma_code = payload.get("prisma_code") if isinstance(payload.get("prisma_code"), str) and re.fullmatch(r"P[0-9]{4}", payload["prisma_code"]) else "unknown"
+    sqlstate = payload.get("sqlstate") if isinstance(payload.get("sqlstate"), str) and re.fullmatch(r"[0-9A-Z]{5}", payload["sqlstate"]) else "unknown"
+    error_class = payload.get("error_class") if isinstance(payload.get("error_class"), str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", payload["error_class"]) else "unknown"
+    return f"stage={stage}; prisma_code={prisma_code}; sqlstate={sqlstate}; error_class={error_class}"
 
 
 def _run_prisma(runtime_root: Path, env_file: Path | None, args: list[str], *, timeout_seconds: float, input_text: str | None = None, command_runner: Callable[[list[str], str | None, Path, float], subprocess.CompletedProcess[str]] | None = None, schema_root: Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -694,7 +721,7 @@ def docker_command_runner(*, docker_run: Callable[..., subprocess.CompletedProce
 
     def inspect(script: str, timeout: float) -> str:
         returncode = invoke("node", ["-e", script], input_text=None, schema_root=runtime_root, timeout=timeout, purpose="inspection")
-        _require(returncode.returncode == 0, "bounded database inspection failed")
+        _require(returncode.returncode == 0, f"bounded database inspection failed; {_inspection_failure_diagnostic(returncode.stderr)}")
         return returncode.stdout
 
     return command, inspect
