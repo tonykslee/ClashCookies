@@ -48,6 +48,7 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
                 "name": "20260101000000_line_endings",
                 "path": str(migration),
                 "sha256": hashlib.sha256(b"CREATE TABLE example (id integer);\n").hexdigest(),
+                "checksum_variants": compatibility._migration_checksum_variants(migration.read_bytes()),
             }]
             compatibility.validate_applied_history([{
                 "name": expected[0]["name"],
@@ -219,6 +220,72 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
             start = next(kwargs for args, kwargs in calls if args[:3] == ["container", "start", "--attach"])
             self.assertEqual(start["input"], "SELECT 1;")
             self.assertEqual(start["timeout"], 10)
+
+    def test_inspection_reconciles_exact_owned_stale_mutator_and_rejects_daemon_errors(self) -> None:
+        image = "registry.example/clashcookies@sha256:" + "d" * 64
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env_file = root / "runtime.env"
+            env_file.write_text("DATABASE_URL=postgresql://postgres:password@db:5432/test\n", encoding="utf-8")
+            container_id = "a" * 64
+            state = {"create": 0, "removed": False}
+
+            def subprocess_runner(arguments: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                docker_args = arguments[1:]
+                if docker_args[:2] == ["container", "create"]:
+                    state["create"] += 1
+                    if state["create"] == 1:
+                        return subprocess.CompletedProcess(arguments, 1, "", "name is already in use")
+                    state["removed"] = False
+                    return subprocess.CompletedProcess(arguments, 0, container_id + "\n", "")
+                if docker_args[:3] == ["container", "ls", "-aq"]:
+                    return subprocess.CompletedProcess(arguments, 0, "" if state["removed"] else container_id + "\n", "")
+                if docker_args[:3] == ["container", "inspect", "--format"]:
+                    if state["removed"]:
+                        return subprocess.CompletedProcess(arguments, 1, "", "No such container")
+                    purpose = "mutating" if state["create"] == 1 else "inspection"
+                    return subprocess.CompletedProcess(arguments, 0, json.dumps({"Id": container_id, "Name": "/clashcookies-migration-inspect", "Config": {"Image": image, "Labels": {"com.clashcookies.migration-operation": "inspect", "com.clashcookies.migration-purpose": purpose}}, "HostConfig": {"NetworkMode": "private-net"}}), "")
+                if docker_args[:2] == ["container", "rm"]:
+                    state["removed"] = True
+                return subprocess.CompletedProcess(arguments, 0, "{}\n", "")
+
+            client = DockerClient(runner=subprocess_runner)
+            _, inspector = compatibility.docker_command_runner(docker_run=client.run, image=image, network="private-net", runtime_root=root, env_file=env_file, operation_id="inspect")
+            self.assertEqual(inspector("process.stdout.write('{}')", 10).strip(), "{}")
+            self.assertEqual(state["create"], 2)
+
+            def daemon_runner(arguments: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                docker_args = arguments[1:]
+                if docker_args[:2] == ["container", "create"]:
+                    return subprocess.CompletedProcess(arguments, 1, "", "name is already in use")
+                if docker_args[:3] == ["container", "ls", "-aq"]:
+                    return subprocess.CompletedProcess(arguments, 1, "", "daemon unavailable")
+                return subprocess.CompletedProcess(arguments, 0, "", "")
+
+            daemon_client = DockerClient(runner=daemon_runner)
+            command, _ = compatibility.docker_command_runner(docker_run=daemon_client.run, image=image, network="private-net", runtime_root=root, env_file=env_file, operation_id="daemon-collision")
+            with self.assertRaises(compatibility.MigrationCompatibilityError):
+                command(["migrate", "deploy"], None, root, 10)
+
+            post_cleanup_state = {"removed": False}
+            def post_cleanup_daemon_runner(arguments: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                docker_args = arguments[1:]
+                if docker_args[:2] == ["container", "create"]:
+                    return subprocess.CompletedProcess(arguments, 1, "", "name is already in use")
+                if docker_args[:3] == ["container", "ls", "-aq"]:
+                    return subprocess.CompletedProcess(arguments, 0, container_id + "\n", "")
+                if docker_args[:3] == ["container", "inspect", "--format"]:
+                    if post_cleanup_state["removed"]:
+                        return subprocess.CompletedProcess(arguments, 1, "", "daemon unavailable")
+                    return subprocess.CompletedProcess(arguments, 0, json.dumps({"Id": container_id, "Name": "/clashcookies-migration-post-cleanup", "Config": {"Image": image, "Labels": {"com.clashcookies.migration-operation": "post-cleanup", "com.clashcookies.migration-purpose": "mutating"}}, "HostConfig": {"NetworkMode": "private-net"}}), "")
+                if docker_args[:2] == ["container", "rm"]:
+                    post_cleanup_state["removed"] = True
+                return subprocess.CompletedProcess(arguments, 0, "", "")
+
+            post_cleanup_client = DockerClient(runner=post_cleanup_daemon_runner)
+            post_cleanup_command, _ = compatibility.docker_command_runner(docker_run=post_cleanup_client.run, image=image, network="private-net", runtime_root=root, env_file=env_file, operation_id="post-cleanup")
+            with self.assertRaises(compatibility.MigrationCompatibilityError):
+                post_cleanup_command(["migrate", "deploy"], None, root, 10)
 
     def test_docker_runner_reconciles_only_an_exact_stale_interruption(self) -> None:
         image = "registry.example/clashcookies@sha256:" + "e" * 64

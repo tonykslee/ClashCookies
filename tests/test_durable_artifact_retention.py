@@ -249,6 +249,11 @@ class DurableRetentionTests(unittest.TestCase):
         prepared_root = self.root / "prepared"
         prepared_root.mkdir(mode=0o700)
         obsolete = candidates[0]
+        active_terminal_refs = {
+            operation["candidate_release"]
+            for operation in self.store.load()["activation_operations"].values()
+            if operation["candidate_release"] not in {self.store.load()["active_release"], self.store.load()["previous_known_good_release"]}
+        }
         prepared_path = prepared_root / f"candidate-{obsolete}"
         prepared_path.mkdir(mode=0o700)
         (prepared_path / "runtime").mkdir(mode=0o700)
@@ -267,6 +272,7 @@ class DurableRetentionTests(unittest.TestCase):
         cleanup = self.store.garbage_collect_coordinated(prepared_root, execute=True)
         self.assertIn(obsolete, cleanup["prepared"]["deleted"])
         self.assertIn(obsolete, cleanup["publication"]["deleted"])
+        self.assertTrue(active_terminal_refs.isdisjoint(cleanup["publication"]["deleted"]))
         self.assertFalse((prepared_root / f"candidate-{obsolete}").exists())
         self.assertFalse((self.publication / f"release-{obsolete}").exists())
         self.assertNotIn(f"prepared-{obsolete}", self.store.load()["operations"])

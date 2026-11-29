@@ -763,8 +763,6 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             config = lifecycle.LifecycleConfig(container_name=str(fixture["lifecycle_container_name"]), network=str(fixture["lifecycle_network"]), host_port=18081, env_file=Path(fixture["runtime_env"]), health_provenance="application")
             migration_plan = production_wrapper._migration_plan(tx, fixture["identity_digest"], fixture["metadata_digest"], env_file=Path(fixture["runtime_env"]), docker=docker, network=config.network)
             self.assertTrue(migration_plan["required"])
-            incumbent_history = [{"name": item["name"], "checksum": item["sha256"]} for item in migrations.migration_inventory(Path(fixture["legacy_runtime"]))]
-            candidate_history = [{"name": item["name"], "checksum": item["sha256"]} for item in migrations.migration_inventory(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime")]
             forward, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], retention.LEGACY_BASELINE_ID, None, "activation-forward", execution_mode="operational", migration=migration_plan)
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
@@ -823,6 +821,8 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             config = lifecycle.LifecycleConfig(container_name=str(fixture["lifecycle_container_name"]), network=str(fixture["lifecycle_network"]), host_port=18082, env_file=Path(fixture["runtime_env"]), health_provenance="application")
             migration_plan = production_wrapper._migration_plan(tx, fixture["identity_digest"], fixture["metadata_digest"], env_file=Path(fixture["runtime_env"]), docker=docker, network=config.network)
             self.assertTrue(migration_plan["required"])
+            incumbent_inventory = migrations.migration_inventory(Path(fixture["legacy_runtime"]))
+            candidate_inventory = migrations.migration_inventory(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime")
             forward, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], retention.LEGACY_BASELINE_ID, None, "activation-forward", execution_mode="operational", migration=migration_plan)
             database_url = next(line.split("=", 1)[1] for line in Path(fixture["runtime_env"]).read_text(encoding="utf-8").splitlines() if line.startswith("DATABASE_URL="))
             database_name = urlsplit(database_url).path.lstrip("/")
@@ -858,15 +858,27 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 self.assertNotEqual(process.returncode, 0, stdout + stderr)
                 self.assertIn("migration", stderr.lower())
                 self.assertEqual(tx.store.load()["activation_operations"][operation_id]["phase"], "recovery-required")
-                observed_rows = subprocess.run(["docker", "exec", "-e", "PGPASSWORD=artifact-test-password", postgres, "psql", "-h", "127.0.0.1", "-At", "-F", "|", "-U", "postgres", "-d", database_name, "-c", "SELECT migration_name, checksum FROM \"_prisma_migrations\" WHERE rolled_back_at IS NULL ORDER BY started_at, id;"], capture_output=True, text=True, check=False, timeout=30)
+                observed_rows = subprocess.run(["docker", "exec", "-e", "PGPASSWORD=artifact-test-password", postgres, "psql", "-h", "127.0.0.1", "-At", "-F", "|", "-U", "postgres", "-d", database_name, "-c", "SELECT migration_name, checksum, finished_at IS NOT NULL, rolled_back_at IS NULL FROM \"_prisma_migrations\" WHERE rolled_back_at IS NULL ORDER BY started_at, id;"], capture_output=True, text=True, check=False, timeout=30)
                 self.assertEqual(observed_rows.returncode, 0, observed_rows.stderr)
-                observed_history = [{"name": row.split("|", 1)[0], "checksum": row.split("|", 1)[1]} for row in observed_rows.stdout.splitlines() if row.strip()]
-                if observed_history == incumbent_history:
-                    observed_state = "incumbent"
-                elif observed_history == candidate_history:
-                    observed_state = "candidate"
-                else:
-                    observed_state = "partial-or-uncertain"
+                observed_history = []
+                unfinished = False
+                for row in observed_rows.stdout.splitlines():
+                    if not row.strip():
+                        continue
+                    name, checksum, finished, not_rolled_back = row.split("|", 3)
+                    if not_rolled_back == "t":
+                        unfinished = unfinished or finished != "t"
+                    if finished == "t" and not_rolled_back == "t":
+                        observed_history.append({"name": name, "checksum": checksum})
+                try:
+                    migrations.validate_exact_history(observed_history, incumbent_inventory)
+                    observed_state = "incumbent" if not unfinished else "partial-or-uncertain"
+                except migrations.MigrationCompatibilityError:
+                    try:
+                        migrations.validate_exact_history(observed_history, candidate_inventory)
+                        observed_state = "candidate" if not unfinished else "partial-or-uncertain"
+                    except migrations.MigrationCompatibilityError:
+                        observed_state = "partial-or-uncertain"
             finally:
                 if process is not None and process.poll() is None:
                     process.kill()

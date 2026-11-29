@@ -2084,13 +2084,14 @@ class RetentionStore:
     def _activation_reference_set(state: dict[str, Any]) -> set[str]:
         """Return physical references that still need retained release material.
 
-        Retired activation records remain durable audit and replay evidence, but
-        they are no longer physical-material references once the retirement
-        predicate has proved that restart, rollback, and recovery cannot use
-        them as live targets.
+        Active activation records remain physical references even after a
+        terminal phase because their candidate/incumbent/rollback identities
+        are still required by the state validator and may be needed for
+        restart, rollback, or recovery.  Only records moved to retired
+        history by the retirement predicate can stop protecting material.
         """
         references: set[str] = set()
-        operations = (operation for operation in state.get("activation_operations", {}).values() if operation.get("phase") not in ACTIVATION_TERMINAL_PHASES)
+        operations = state.get("activation_operations", {}).values()
         for operation in operations:
             for field in ("candidate_release", "incumbent_release", "previous_known_good_release", "rollback_target"):
                 value = operation.get(field)

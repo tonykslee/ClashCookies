@@ -63,6 +63,13 @@ def _migration_bytes(path: Path) -> bytes:
     return path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
 
 
+def _migration_checksum_variants(data: bytes) -> list[str]:
+    """Compute only line-ending variants derived from authenticated bytes."""
+    canonical = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    crlf = canonical.replace(b"\n", b"\r\n")
+    return sorted({hashlib.sha256(data).hexdigest(), hashlib.sha256(canonical).hexdigest(), hashlib.sha256(crlf).hexdigest()})
+
+
 def migration_inventory(runtime_root: Path) -> list[dict[str, str]]:
     """Return the authenticated application migration inventory."""
     root = runtime_root / "prisma" / "migrations"
@@ -76,7 +83,8 @@ def migration_inventory(runtime_root: Path) -> list[dict[str, str]]:
             continue
         _require(migration.is_file() and not migration.is_symlink(), "candidate Prisma migration entry is unsafe")
         _require(re.fullmatch(r"[0-9]{14}_[A-Za-z0-9_]+", directory.name) is not None, "candidate Prisma migration name is malformed")
-        entries.append({"name": directory.name, "path": f"prisma/migrations/{directory.name}/migration.sql", "sha256": hashlib.sha256(_migration_bytes(migration)).hexdigest()})
+        raw = migration.read_bytes()
+        entries.append({"name": directory.name, "path": f"prisma/migrations/{directory.name}/migration.sql", "sha256": hashlib.sha256(_migration_bytes(migration)).hexdigest(), "checksum_variants": _migration_checksum_variants(raw)})
     _require(0 < len(entries) <= MAX_MIGRATION_ENTRIES, "candidate Prisma migration inventory is empty or oversized")
     return entries
 
@@ -90,11 +98,12 @@ def _migration_checksum_candidates(item: dict[str, str]) -> set[str]:
     when they are the same migration content; a changed migration has no
     accepted checksum.
     """
-    candidates = {item["sha256"]}
-    path = Path(item.get("path", ""))
-    if path.is_file() and not path.is_symlink():
-        candidates.add(hashlib.sha256(path.read_bytes()).hexdigest())
-    return candidates
+    variants = item.get("checksum_variants")
+    if variants is None:
+        return {item["sha256"]}
+    _require(isinstance(variants, list) and all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None for value in variants), "authenticated migration checksum variants are malformed")
+    _require(item["sha256"] in variants, "authenticated migration checksum variants omit the canonical checksum")
+    return set(variants)
 
 
 def _history_matches(applied: list[dict[str, str]], expected: list[dict[str, str]]) -> bool:
@@ -460,7 +469,7 @@ def docker_command_runner(*, docker_run: Callable[..., subprocess.CompletedProce
     def call(arguments: list[str], timeout: float, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
         return docker_run(arguments, timeout=timeout, input_text=input_text)
 
-    def inspect_owned(container_id: str, name: str, label: str, purpose: str, timeout: float) -> dict[str, Any] | None:
+    def inspect_owned(container_id: str, name: str, label: str, purpose: str | tuple[str, ...], timeout: float) -> dict[str, Any] | None:
         result = call(["container", "inspect", "--format", "{{json .}}", container_id], timeout)
         if result.returncode != 0:
             diagnostic = (result.stderr or "").lower()
@@ -474,10 +483,18 @@ def docker_command_runner(*, docker_run: Callable[..., subprocess.CompletedProce
         _require(isinstance(parsed, dict) and parsed.get("Id") == container_id and parsed.get("Name") == "/" + name, "migrator container identity changed")
         config = parsed.get("Config") or {}
         labels = config.get("Labels") or {}
-        _require(labels.get("com.clashcookies.migration-operation") == label and labels.get("com.clashcookies.migration-purpose") == purpose and config.get("Image") == image, "migrator container ownership is not exact")
+        expected_purposes = {purpose} if isinstance(purpose, str) else set(purpose)
+        _require(labels.get("com.clashcookies.migration-operation") == label and labels.get("com.clashcookies.migration-purpose") in expected_purposes and config.get("Image") == image, "migrator container ownership is not exact")
         host_config = parsed.get("HostConfig") or {}
         _require(host_config.get("NetworkMode") == network, "migrator container network ownership is not exact")
         return parsed
+
+    def confirm_absent(container_id: str, timeout: float) -> None:
+        result = call(["container", "inspect", "--format", "{{json .}}", container_id], timeout)
+        if result.returncode == 0:
+            _fail("owned interrupted migrator remains after reconciliation")
+        diagnostic = (result.stderr or "").lower()
+        _require(any(marker in diagnostic for marker in ("no such container", "no such object", "not found", "does not exist")), "migrator absence could not be confirmed because Docker inspection failed")
 
     def invoke(entrypoint: str, arguments: list[str], *, input_text: str | None, schema_root: Path, timeout: float, purpose: str) -> subprocess.CompletedProcess[str]:
         name = f"clashcookies-migration-{safe_id}"
@@ -493,15 +510,15 @@ def docker_command_runner(*, docker_run: Callable[..., subprocess.CompletedProce
             # any unrelated collision remains a fail-closed refusal.
             existing = call(["container", "ls", "-aq", "--no-trunc", "--filter", f"name=^/{name}$"], min(timeout, 15.0))
             existing_ids = [line.strip() for line in existing.stdout.splitlines() if line.strip()]
-            if existing.returncode != 0 or not existing_ids:
+            _require(existing.returncode == 0, "migrator name collision inventory failed before ownership could be verified")
+            if not existing_ids:
                 return created
             _require(len(existing_ids) == 1 and re.fullmatch(r"[0-9a-f]{12,64}", existing_ids[0]) is not None, "migrator name collision is ambiguous")
             stale_id = existing_ids[0]
-            _require(inspect_owned(stale_id, name, label, purpose, min(timeout, 15.0)) is not None, "migrator name collision is not an exact owned interruption")
+            _require(inspect_owned(stale_id, name, label, ("mutating", "inspection"), min(timeout, 15.0)) is not None, "migrator name collision is not an exact owned interruption")
             removed = call(["container", "rm", "--force", stale_id], min(timeout, 15.0))
             _require(removed.returncode == 0, "owned interrupted migrator cleanup failed")
-            absent = call(["container", "inspect", "--format", "{{json .}}", stale_id], min(timeout, 15.0))
-            _require(absent.returncode != 0, "owned interrupted migrator remains after reconciliation")
+            confirm_absent(stale_id, min(timeout, 15.0))
             created = call(docker_args, timeout)
             if created.returncode != 0:
                 return created
@@ -520,8 +537,7 @@ def docker_command_runner(*, docker_run: Callable[..., subprocess.CompletedProce
             if current is not None:
                 removed = call(["container", "rm", "--force", container_id], min(timeout, 15.0))
                 _require(removed.returncode == 0, "owned migrator cleanup failed")
-            remaining = call(["container", "inspect", "--format", "{{json .}}", container_id], min(timeout, 15.0))
-            _require(remaining.returncode != 0, "owned migrator remains after bounded cleanup")
+            confirm_absent(container_id, min(timeout, 15.0))
         except BaseException as error:
             cleanup_error = error
         if cleanup_error is not None:

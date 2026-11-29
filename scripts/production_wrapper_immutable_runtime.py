@@ -253,8 +253,7 @@ def _migration_plan(transaction: activation.ActivationTransaction, identity_sha2
         _, inspector = migrations.docker_command_runner(docker_run=docker.run, image=str(transaction._candidate(identity_sha256)[0]["image"]), network=network, runtime_root=candidate_root, env_file=env_file, operation_id=f"admission-{identity_sha256[:16]}")
         observed = migrations.inspect_database(candidate_root, env_file, timeout_seconds=30.0, inspector=inspector)
         try:
-            incumbent_history = [{"name": item["name"], "checksum": item["sha256"]} for item in incumbent_inventory]
-            _require(list(observed.applied) == incumbent_history, "operational migration admission requires the exact authenticated incumbent migration history")
+            migrations.validate_exact_history(list(observed.applied), incumbent_inventory)
             if not same_schema_and_inventory:
                 migrations.validate_candidate_extends_incumbent(incumbent_inventory, candidate_inventory)
         except migrations.MigrationCompatibilityError as error:

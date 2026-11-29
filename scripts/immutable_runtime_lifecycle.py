@@ -340,7 +340,7 @@ class ImmutableRuntimeLifecycle:
         if expected == "incumbent":
             migrations.validate_exact_history(list(observed.applied), incumbent)
         elif expected == "candidate":
-            _require(list(observed.applied) == [{"name": item["name"], "checksum": item["sha256"]} for item in candidate], "database migration history is not the authenticated candidate state")
+            migrations.validate_exact_history(list(observed.applied), candidate)
         else:
             _fail("migration compatibility expectation is invalid")
         return observed
@@ -826,7 +826,7 @@ class ImmutableRuntimeLifecycle:
                     raise
                 observed = self._inspect_migration_state(operation, contract)
                 _require(observed.identity_sha256 == operation["migration"]["database_identity_sha256"], "database destination or effective schema identity changed after migration")
-                _require(list(observed.applied) == [{"name": item["name"], "checksum": item["sha256"]} for item in candidate_inventory], "migration CLI success did not produce the authenticated candidate history")
+                migrations.validate_exact_history(list(observed.applied), candidate_inventory)
                 evidence = {"contract": "clashcookies.migration-observation", "version": 2, "source": "retained-prisma", "operation_id": operation_id, "candidate_release": operation["candidate_release"], "candidate_inventory_sha256": operation["migration"]["candidate_inventory_sha256"], "candidate_schema_sha256": operation["migration"]["candidate_schema_sha256"], "incumbent_schema_sha256": operation["migration"]["incumbent_schema_sha256"], "database_identity_sha256": operation["migration"]["database_identity_sha256"], "outcome": outcome, "result": result, "observed_history": list(observed.applied), "observed_at": _now()}
                 self.transaction.observe_migration(operation_id, outcome=outcome, evidence=evidence, ticket=self.transaction._issue_migration_observation_ticket(operation_id, outcome, evidence), assume_locked=True)
                 operation = self._operation(operation_id)
@@ -1088,8 +1088,10 @@ class ImmutableRuntimeLifecycle:
         observed = migrations.inspect_database(target.runtime_root, target.env_file, timeout_seconds=min(self.config.migration_timeout_seconds, 30.0), inspector=inspector)
         expected_identity = (operation.get("migration") or {}).get("database_identity_sha256")
         _require(expected_identity is not None and observed.identity_sha256 == expected_identity, "rollback database destination or effective schema identity changed")
-        actual = list(observed.applied)
-        _require(len(actual) == len(target_inventory) and all(item.get("name") == expected["name"] and item.get("checksum") == expected["sha256"] for item, expected in zip(actual, target_inventory)), "rollback target is not compatible with the actual migrated database state")
+        try:
+            migrations.validate_exact_history(list(observed.applied), target_inventory)
+        except migrations.MigrationCompatibilityError as error:
+            _fail(f"rollback target is not compatible with the actual migrated database state: {error}")
         if operation.get("rollback_target") == operation.get("incumbent_release"):
             _require((operation.get("migration") or {}).get("incumbent_schema_sha256") == migrations.schema_digest(target.runtime_root), "rollback target schema identity is not the authenticated incumbent schema")
 
