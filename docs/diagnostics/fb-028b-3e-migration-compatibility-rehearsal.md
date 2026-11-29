@@ -12,7 +12,7 @@ The supported clean-database procedure is: initialize an isolated PostgreSQL dat
 
 ## Existing-schema delta
 
-The protected `clashcookies_m1a_baseline` remains unchanged. The prior M1a–M1d evidence remains the representative baseline; this milestone adds inventory-based admission and migration-state checks rather than reclassifying a synthetic fixture as representative production evidence. The additional migrations are selected from the actual `prisma/migrations` inventory, including the five named in the handoff, and candidate/ incumbent inventory digests are bound into migration-bearing activation authorization.
+The protected `clashcookies_m1a_baseline` remains unchanged. Representative M1a–M1d access is not available for this correction pass, so no local or synthetic fixture is claimed as representative production evidence. This milestone adds inventory-based admission and migration-state checks; the additional migrations are selected from the actual `prisma/migrations` inventory, including the five named in the handoff, and candidate/incumbent inventory digests are bound into migration-bearing activation authorization.
 
 The expected HeatMapRef backfill remains owned by its historical migration: it uses a deterministic cross join and preserves zero counts. No migration file was rewritten. Fresh representative PostgreSQL execution and the complete current chain are intended for the Linux/Docker integration group; workstation Docker is unavailable here.
 
@@ -37,9 +37,9 @@ The established `.github/workflows/deploy-prod.yml` invocation still runs `ops/d
 Observed locally:
 
 - Branch baseline is `1948179540fad42a750d4e3db3dee8ed41dff588`; the protected working tree was initially clean.
-- Existing Python lifecycle, retention, activation, and wrapper regressions passed before this document was finalized; focused rerun is required after the final schema-contract edits.
+- Focused local correction suite passed after the final schema-contract edits: 69 tests passed with 16 explicit environment/platform skips. The prior 175-test report was the repository-wide Python discovery run; 69/16 is the current focused scope.
 - PostgreSQL 18 server tools are installed locally. A disposable Windows subprocess rehearsal did not terminate cleanly and is not counted as passing migration evidence; the temporary cluster was outside the repository. Linux CI now invokes the mandatory real fresh-chain and wrapper migration lifecycle tests on the existing private Docker network; the workstation remains outside that evidence boundary.
-- The protected `127.0.0.1:55433` M1a endpoint was not listening during this run, so its identity and integrity were not reverified and no substitute database is called representative.
+- Read-only Windows inspection found PostgreSQL 17 service `postgresql-x64-17` configured for `C:\Program Files\PostgreSQL\17\data` and marked Running, but `C:\Program Files\PostgreSQL\17\bin\pg_isready.exe -h 127.0.0.1 -p 5432 -U postgres` returned `no response`; no representative M1 database was reachable. The repository-local `.tmp-migration-pg` clusters are disposable PostgreSQL 18 rehearsal clusters, not representative M1 evidence. No service, cluster, protected baseline, or production database was modified.
 
 Inferred/implemented:
 
@@ -55,4 +55,33 @@ Unverified prerequisites:
 
 ## Safe operator-local representative-schema procedure
 
-If the protected M1a endpoint becomes available, do not modify it. First record its database/server/schema identity and run the existing read-only baseline/integrity tooling against the protected endpoint. Then create a separate disposable PostgreSQL database on the private validation network, restore only the owner-approved representative backup/clone through the existing restore tooling, and record the new destination identity before any migration. Run the five-migration delta and full retained candidate chain with the guarded procedure above; compare row counts and the HeatMapRef bucket-target rows, including zero-count buckets, before and after. Destroy only the disposable clone after collecting sanitized migration/history/schema evidence. If no owner-approved backup or clone source is available, stop and report that exact blocker; never substitute the synthetic fixture or access live production.
+The exact owner-local handoff is:
+
+```powershell
+$pgBin = 'C:\Program Files\PostgreSQL\17\bin'
+$service = Get-CimInstance Win32_Service -Filter "Name='postgresql-x64-17'"
+$service | Select-Object Name,State,StartMode,PathName
+& "$pgBin\pg_isready.exe" -h 127.0.0.1 -p 5432 -U postgres
+```
+
+The last command is the observed blocker (`no response`). The owner must first restore the approved local M1 service/listener using the existing Windows PostgreSQL service and its configured data directory; do not point it at the protected baseline or change that baseline. Once the owner confirms a non-production source database, use the installed PostgreSQL 17 tools to make a disposable clone, never a migration in place:
+
+```powershell
+$sourceDb = '<owner-confirmed-local-m1-database>'
+$cloneDb = 'clashcookies_m1a_representative_20261129'
+$dump = Join-Path $env:TEMP "$cloneDb.dump"
+& "$pgBin\pg_dump.exe" --format=custom --no-owner --no-privileges --file $dump --dbname $sourceDb
+if ($LASTEXITCODE -ne 0) { throw 'pg_dump failed' }
+& "$pgBin\createdb.exe" --dbname postgres $cloneDb
+if ($LASTEXITCODE -ne 0) { throw 'createdb failed' }
+& "$pgBin\pg_restore.exe" --exit-on-error --no-owner --no-privileges --dbname $cloneDb $dump
+if ($LASTEXITCODE -ne 0) { throw 'pg_restore failed' }
+```
+
+Record sanitized identity and preservation checks on the clone before migration, then run the guarded candidate chain against the clone only:
+
+```powershell
+& "$pgBin\psql.exe" --dbname $cloneDb --command "SELECT current_database(), current_schema(), version(); SELECT count(*) AS migration_rows FROM \"_prisma_migrations\"; SELECT count(*) AS heatmapref_rows FROM \"HeatMapRef\"; SELECT count(*) AS bucket_target_rows FROM \"HeatMapRefBucketTarget\";"
+```
+
+Capture the ordered `HeatMapRef` rows (`weightMinInclusive`, `weightMaxInclusive`, and all nine count columns) before and after the migration, and verify `HeatMapRefBucketTarget` contains the deterministic nine-bucket cross join, including zero counts. Also compare representative application row counts and primary/foreign-key/index catalogs. If the source database cannot be restored or cloned, the exact remaining operator action is to provide that owner-approved local dump/clone; the milestone remains pre-merge and production remains NO-GO. Never access live production or mutate the protected baseline.

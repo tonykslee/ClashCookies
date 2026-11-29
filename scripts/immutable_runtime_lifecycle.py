@@ -172,10 +172,10 @@ class DockerClient:
         self.executable = executable
         self.runner = runner or subprocess.run
 
-    def run(self, arguments: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+    def run(self, arguments: list[str], *, timeout: float, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
         _require(all(isinstance(argument, str) and "\x00" not in argument and "\r" not in argument and "\n" not in argument for argument in arguments), "Docker argument vector is malformed")
         try:
-            result = self.runner([self.executable, *arguments], capture_output=True, text=True, timeout=timeout, check=False, shell=False)
+            result = self.runner([self.executable, *arguments], input=input_text, capture_output=True, text=True, timeout=timeout, check=False, shell=False)
         except subprocess.TimeoutExpired as error:
             _fail(f"Docker operation timed out: {arguments[:3]}")
         except OSError as error:
@@ -338,7 +338,7 @@ class ImmutableRuntimeLifecycle:
         migration = operation.get("migration") or {}
         _require(migration.get("database_identity_sha256") == observed.identity_sha256, "database destination or effective schema identity changed")
         if expected == "incumbent":
-            migrations.validate_applied_history(list(observed.applied), incumbent)
+            _require(list(observed.applied) == [{"name": item["name"], "checksum": item["sha256"]} for item in incumbent], "database migration history is not the authenticated incumbent state")
         elif expected == "candidate":
             _require(list(observed.applied) == [{"name": item["name"], "checksum": item["sha256"]} for item in candidate], "database migration history is not the authenticated candidate state")
         else:
@@ -751,6 +751,10 @@ class ImmutableRuntimeLifecycle:
             incumbent_id = self._expected_incumbent_id(operation)
             if operation["phase"] == "incumbent-stop-intent":
                 self.transaction.revalidate_lifecycle_boundary(operation_id, expected_phase="incumbent-stop-intent", assume_locked=True)
+                if (operation.get("migration") or {}).get("database_identity_sha256") is not None:
+                    contract = self._candidate_contract(operation_id, expected_image_id=contract.image_id)
+                    self._assert_migration_database_compatibility(operation, contract, expected="incumbent")
+                self._assert_singleton()
                 if incumbent_id is None:
                     self._assert_singleton()
                     stopped = {"container_id": "none", "image_id": "none", "process_incarnation": {"pid": 0, "started_at": _now()}, "configuration_sha256": "0" * 64}
@@ -826,7 +830,7 @@ class ImmutableRuntimeLifecycle:
                 _require(observed.identity_sha256 == operation["migration"]["database_identity_sha256"], "database destination or effective schema identity changed after migration")
                 _require(list(observed.applied) == [{"name": item["name"], "checksum": item["sha256"]} for item in candidate_inventory], "migration CLI success did not produce the authenticated candidate history")
                 evidence = {"contract": "clashcookies.migration-observation", "version": 2, "source": "retained-prisma", "operation_id": operation_id, "candidate_release": operation["candidate_release"], "candidate_inventory_sha256": operation["migration"]["candidate_inventory_sha256"], "candidate_schema_sha256": operation["migration"]["candidate_schema_sha256"], "incumbent_schema_sha256": operation["migration"]["incumbent_schema_sha256"], "database_identity_sha256": operation["migration"]["database_identity_sha256"], "outcome": outcome, "result": result, "observed_history": list(observed.applied), "observed_at": _now()}
-                self.transaction.observe_migration(operation_id, outcome=outcome, evidence=evidence, assume_locked=True)
+                self.transaction.observe_migration(operation_id, outcome=outcome, evidence=evidence, ticket=self.transaction._issue_migration_observation_ticket(operation_id, outcome, evidence), assume_locked=True)
                 operation = self._operation(operation_id)
             if operation["phase"] == "migration-observed":
                 self.transaction.revalidate_lifecycle_boundary(operation_id, expected_phase="migration-observed", assume_locked=True)
@@ -836,6 +840,9 @@ class ImmutableRuntimeLifecycle:
                 operation = self._operation(operation_id)
             if operation["phase"] == "candidate-start-intent":
                 self.transaction.revalidate_lifecycle_boundary(operation_id, expected_phase="candidate-start-intent", assume_locked=True)
+                if (operation.get("migration") or {}).get("database_identity_sha256") is not None:
+                    self._assert_migration_database_compatibility(operation, contract, expected="candidate")
+                self._assert_singleton()
                 try:
                     container_id, started = self._run_candidate(operation_id, contract)
                 except Exception:

@@ -88,6 +88,19 @@ class ImmutableRuntimeLifecycleTests(unittest.TestCase):
             self.assertNotIn("build", arguments)
             self.assertNotIn(str(tx.store.repository_root), arguments)
 
+    def test_docker_client_forwards_stdin_to_the_runner(self) -> None:
+        calls = []
+
+        def runner(arguments, **kwargs):
+            calls.append((arguments, kwargs))
+            return subprocess.CompletedProcess(arguments, 0, "", "")
+
+        client = lifecycle_module.DockerClient(runner=runner)
+        client.run(["container", "start", "--interactive", "container-id"], timeout=3, input_text="SELECT 1;\n")
+
+        self.assertEqual(calls[0][1]["input"], "SELECT 1;\n")
+        self.assertTrue(calls[0][1]["shell"] is False)
+
     def test_config_bounds_reject_unbounded_or_ambiguous_values(self) -> None:
         with self.assertRaisesRegex(lifecycle_module.LifecycleError, "timeout"):
             lifecycle_module.LifecycleConfig(container_name="cc", network="cc", host_port=18080, health_timeout_seconds=301).validate()

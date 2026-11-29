@@ -113,6 +113,14 @@ class _RuntimeObservationTicket:
     _token: object
 
 
+@dataclass(frozen=True)
+class _MigrationObservationTicket:
+    operation_id: str
+    outcome: str
+    evidence_sha256: str
+    _token: object
+
+
 class ActivationTransaction:
     """Coordinate authority and the retention-owned activation state machine."""
 
@@ -131,6 +139,7 @@ class ActivationTransaction:
         self.run_metadata = run_metadata
         self.headroom_inodes = headroom_inodes
         self._runtime_observation_token = object()
+        self._migration_observation_token = object()
         self._operational_commit_fences: dict[str, tuple[str, int, str]] = {}
         self._lock_state = threading.local()
         _require(prepared_root.is_absolute() and prepared_root.is_dir() and not prepared_root.is_symlink(), "prepared runtime root is unavailable")
@@ -300,6 +309,13 @@ class ActivationTransaction:
         _require(isinstance(outcome, str) and outcome in retention._ACTIVATION_OBSERVATION_OUTCOMES, "runtime observation outcome is invalid")
         return _RuntimeObservationTicket(operation_id, phase, outcome, hashlib.sha256(_canonical(evidence)).hexdigest(), self._runtime_observation_token)
 
+    def _issue_migration_observation_ticket(self, operation_id: str, outcome: str, evidence: dict[str, Any]) -> _MigrationObservationTicket:
+        self._require_lock_owner()
+        _require(outcome in {"applied", "already-applied", "no-op"}, "migration observation outcome is invalid")
+        _require(isinstance(evidence, dict) and evidence.get("contract") == "clashcookies.migration-observation" and evidence.get("version") == 2 and evidence.get("source") == "retained-prisma" and evidence.get("operation_id") == operation_id and evidence.get("outcome") == outcome, "migration observation is not from the trusted retained Prisma boundary")
+        _require(isinstance(evidence.get("observed_history"), list) and evidence.get("observed_history"), "migration observation lacks inspected history")
+        return _MigrationObservationTicket(operation_id, outcome, hashlib.sha256(_canonical(evidence)).hexdigest(), self._migration_observation_token)
+
     @staticmethod
     def _authorization_retry_key(envelope: dict[str, Any]) -> str:
         record = envelope.get("record") if isinstance(envelope, dict) else None
@@ -391,7 +407,7 @@ class ActivationTransaction:
             if current["state"] == "reserved":
                 self.delivery_journal.consume(self.delivery_envelope, provenance.TrustedReleaseIdentity(**identity), self.revision_allowlist, self.trust, operation="forward-release", now=now)
             authority = self.store._authority_from_journal(operation_id=operation["operation_id"], candidate_release=operation["candidate_release"], preparation_metadata_sha256=operation["preparation_metadata_sha256"], pointer_generation=operation["expected_pointer_generation"], journal=self.delivery_journal, operation="forward-release", envelope=self.delivery_envelope, identity=provenance.TrustedReleaseIdentity(**identity), revision_allowlist=self.revision_allowlist, trust=self.trust, record_sha256=delivery.verification.record_sha256, authorization_id=delivery.authorization_id, retry_key=delivery.retry_key, scope="forward-release", state="consumed", now=now, assume_locked=True)
-            return self.store.record_delivery_consumption(operation["operation_id"], authority, assume_locked=True)
+            return self.store.record_delivery_consumption(operation["operation_id"], authority, authorization_envelope=self.delivery_envelope, assume_locked=True)
         if assume_locked:
             return apply()
         with self._locked():
@@ -507,9 +523,10 @@ class ActivationTransaction:
         with self._locked():
             return apply()
 
-    def observe_migration(self, operation_id: str, *, outcome: str, evidence: dict[str, Any], assume_locked: bool = False) -> dict[str, Any]:
+    def observe_migration(self, operation_id: str, *, outcome: str, evidence: dict[str, Any], ticket: _MigrationObservationTicket | None = None, assume_locked: bool = False) -> dict[str, Any]:
         """Record the exact database outcome before candidate startup."""
         _require(outcome in {"applied", "already-applied", "no-op"}, "migration outcome is not a successful bounded result")
+        _require(isinstance(ticket, _MigrationObservationTicket) and ticket._token is self._migration_observation_token and ticket.operation_id == operation_id and ticket.outcome == outcome and ticket.evidence_sha256 == hashlib.sha256(_canonical(evidence)).hexdigest(), "migration observation requires the trusted inspected database ticket")
         if assume_locked:
             self._require_lock_owner()
         def apply() -> dict[str, Any]:

@@ -796,6 +796,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash ./scripts/prepare-runtime-artifact-integration.sh
 
+      - name: Prepare isolated migration databases and runtime inputs
+        if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
+        run: |
+          set -euo pipefail
+          fresh_db="artifact_migration_fresh"
+          incumbent_db="artifact_migration_incumbent"
+          code_only_db="artifact_code_only"
+          for database in "$fresh_db" "$incumbent_db" "$code_only_db"; do
+            docker exec "$CC_RUNTIME_ARTIFACT_POSTGRES" createdb -U postgres "$database"
+          done
+          echo "CC_MIGRATION_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${fresh_db}?schema=public" >> "$GITHUB_ENV"
+          echo "CC_PREPARED_CANDIDATE_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${incumbent_db}?schema=public" >> "$GITHUB_ENV"
+          echo "CC_PUBLIC_LIFECYCLE_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${code_only_db}?schema=public" >> "$GITHUB_ENV"
+
       - name: Prepare mandatory migration rehearsal runtime
         if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
         run: |
@@ -808,7 +822,9 @@ jobs:
           tar -xzf "$archive" -C "$runtime_root"
           env_file="$RUNNER_TEMP/migration-runtime.env"
           umask 077
-          printf 'DATABASE_URL=postgresql://postgres:artifact-test-password@%s:5432/artifact_probe?schema=public\n' "$CC_RUNTIME_ARTIFACT_POSTGRES" > "$env_file"
+          printf 'DATABASE_URL=%s\n' "$CC_MIGRATION_DATABASE_URL" > "$env_file"
+          test -d "$runtime_root/prisma/migrations"
+          test -f "$runtime_root/prisma/migrations/migration_lock.toml"
           test -s "$runtime_root/prisma/schema.prisma"
           test -x "$runtime_root/node_modules/.bin/prisma"
           echo "CC_MIGRATION_RUNTIME_ROOT=$runtime_root" >> "$GITHUB_ENV"
@@ -823,7 +839,9 @@ jobs:
           test -n "$CC_MIGRATION_RUNTIME_ROOT"
           test -f "$CC_MIGRATION_ENV_FILE"
           docker network inspect "$CC_RUNTIME_ARTIFACT_DOCKER_NETWORK" >/dev/null
-          CC_REAL_MIGRATION_REHEARSAL=1 python -m unittest tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_real_clean_chain_and_repeated_deployment -v
+          CC_REAL_MIGRATION_REHEARSAL=1 python -m unittest \
+            tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_real_clean_chain_and_repeated_deployment \
+            tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_partial_interruption_is_classified_uncertain -v
 
       - name: Run mandatory migration-bearing wrapper lifecycle rehearsal
         if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
@@ -844,7 +862,7 @@ jobs:
           test "$CC_REAL_RECEIVER" = 1
           test "$CC_RECEIVER_NETWORK_DISABLED" = 1
           export CC_REAL_RUNTIME_LIFECYCLE=1
-          export CC_PREPARED_CANDIDATE_DATABASE_URL="postgresql://postgres:artifact-test-password@${RUNTIME_ARTIFACT_CI_NAMESPACE}-postgres:5432/artifact_probe?schema=public"
+          export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_PUBLIC_LIFECYCLE_DATABASE_URL"
           docker pull --platform "$RUNTIME_ARTIFACT_PLATFORM" "$RUNTIME_ARTIFACT_IMAGE"
           python -m unittest tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_activate_and_restart_with_signed_fixture -v
 

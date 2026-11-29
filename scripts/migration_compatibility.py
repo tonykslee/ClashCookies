@@ -83,10 +83,12 @@ def schema_digest(runtime_root: Path) -> str:
 
 def _historical_prefix(inventory: list[dict[str, str]]) -> list[dict[str, str]]:
     names = [item["name"] for item in inventory]
-    _require(HISTORICAL_PK_REPAIR in names, "known historical target migration is absent")
+    _require(all(name in names for name in (*HISTORICAL_PREFIX_REQUIRED, HISTORICAL_PK_REPAIR)), "known historical migration chain is incomplete")
     target_index = names.index(HISTORICAL_PK_REPAIR)
-    _require(target_index > 0 and tuple(names[index] for index in (names.index(HISTORICAL_PREDECESSOR), names.index(HISTORICAL_RENAME))) == HISTORICAL_PREFIX_REQUIRED, "historical migration ordering is unexpected")
-    _require(names.index(HISTORICAL_PREDECESSOR) < names.index(HISTORICAL_RENAME) < target_index, "historical migration ordering is unsafe")
+    predecessor_index = names.index(HISTORICAL_PREDECESSOR)
+    rename_index = names.index(HISTORICAL_RENAME)
+    _require(target_index > 0 and tuple(names[index] for index in (predecessor_index, rename_index)) == HISTORICAL_PREFIX_REQUIRED, "historical migration ordering is unexpected")
+    _require(predecessor_index < rename_index < target_index, "historical migration ordering is unsafe")
     by_name = {item["name"]: item for item in inventory}
     for name, checksum in HISTORICAL_CHECKSUMS.items():
         _require(by_name.get(name, {}).get("sha256") == checksum, f"historical migration checksum differs for {name}")
@@ -149,6 +151,8 @@ DECLARE
   new_count integer;
   old_attached boolean;
   current_columns integer;
+  old_pk_columns text[];
+  new_pk_columns text[];
 BEGIN
   IF to_regclass('public._prisma_migrations') IS NULL THEN
     RAISE EXCEPTION 'migration compatibility requires Prisma migration history';
@@ -163,21 +167,45 @@ BEGIN
   IF applied_target THEN
     IF to_regclass('public."CurrentWar"') IS NULL THEN RAISE EXCEPTION 'historical target is recorded but CurrentWar is absent'; END IF;
     SELECT count(*) INTO new_count FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid JOIN pg_namespace n ON n.oid = t.relnamespace WHERE n.nspname = 'public' AND t.relname = 'CurrentWar' AND c.conname = '{NEW_CONSTRAINT}';
-    IF new_count <> 1 THEN RAISE EXCEPTION 'historical target is recorded without exactly one CurrentWar_pkey'; END IF;
+    SELECT COALESCE(array_agg(a.attname ORDER BY k.ord), ARRAY[]::text[]) INTO new_pk_columns
+    FROM pg_constraint c
+    JOIN pg_class t ON t.oid = c.conrelid
+    JOIN pg_namespace n ON n.oid = t.relnamespace
+    JOIN unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord) ON TRUE
+    JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+    WHERE n.nspname = 'public' AND t.relname = 'CurrentWar' AND c.conname = '{NEW_CONSTRAINT}' AND c.contype = 'p';
+    IF new_count <> 1 OR new_pk_columns <> ARRAY['clanTag','guildId']::text[] OR EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'CurrentWar' AND column_name = 'id') THEN RAISE EXCEPTION 'historical target is recorded without the exact CurrentWar_pkey'; END IF;
     RETURN;
   END IF;
   IF NOT applied_predecessor OR NOT applied_rename THEN RAISE EXCEPTION 'historical compatibility precondition migration history is not exact'; END IF;
   IF to_regclass('public."CurrentWar"') IS NULL THEN RAISE EXCEPTION 'historical compatibility precondition CurrentWar is absent'; END IF;
   SELECT count(*) INTO old_count FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid JOIN pg_namespace n ON n.oid = t.relnamespace WHERE n.nspname = 'public' AND t.relname = 'CurrentWar' AND c.conname = '{OLD_CONSTRAINT}';
   SELECT count(*) INTO new_count FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid JOIN pg_namespace n ON n.oid = t.relnamespace WHERE n.nspname = 'public' AND t.relname = 'CurrentWar' AND c.conname = '{NEW_CONSTRAINT}';
+  SELECT COALESCE(array_agg(a.attname ORDER BY k.ord), ARRAY[]::text[]) INTO old_pk_columns
+  FROM pg_constraint c
+  JOIN pg_class t ON t.oid = c.conrelid
+  JOIN pg_namespace n ON n.oid = t.relnamespace
+  JOIN unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord) ON TRUE
+  JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+  WHERE n.nspname = 'public' AND t.relname = 'CurrentWar' AND c.conname = '{OLD_CONSTRAINT}' AND c.contype = 'p';
+  SELECT COALESCE(array_agg(a.attname ORDER BY k.ord), ARRAY[]::text[]) INTO new_pk_columns
+  FROM pg_constraint c
+  JOIN pg_class t ON t.oid = c.conrelid
+  JOIN pg_namespace n ON n.oid = t.relnamespace
+  JOIN unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord) ON TRUE
+  JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+  WHERE n.nspname = 'public' AND t.relname = 'CurrentWar' AND c.conname = '{NEW_CONSTRAINT}' AND c.contype = 'p';
+  IF old_count = 0 AND new_count = 1 AND new_pk_columns = ARRAY['clanTag','guildId']::text[] AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'CurrentWar' AND column_name = 'id') THEN
+    RETURN;
+  END IF;
   IF old_count <> 1 OR new_count <> 0 THEN RAISE EXCEPTION 'historical compatibility precondition constraint state is ambiguous'; END IF;
   SELECT EXISTS (
     SELECT 1 FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid JOIN pg_namespace n ON n.oid = t.relnamespace
     WHERE n.nspname = 'public' AND t.relname = 'CurrentWar' AND c.conname = '{OLD_CONSTRAINT}' AND c.contype = 'p'
   ) INTO old_attached;
-  IF NOT old_attached THEN RAISE EXCEPTION 'historical compatibility precondition old primary key is not attached to CurrentWar'; END IF;
+  IF NOT old_attached OR old_pk_columns <> ARRAY['id']::text[] THEN RAISE EXCEPTION 'historical compatibility precondition old primary key is not the exact surrogate key'; END IF;
   SELECT count(*) INTO current_columns FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'CurrentWar' AND column_name IN ('id','guildId','clanTag');
-  IF current_columns <> 3 THEN RAISE EXCEPTION 'historical compatibility precondition CurrentWar columns are unexpected'; END IF;
+  IF current_columns <> 3 OR NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'CurrentWar' AND column_name = 'id') OR NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'CurrentWar' AND column_name = 'guildId') OR NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'CurrentWar' AND column_name = 'clanTag') THEN RAISE EXCEPTION 'historical compatibility precondition CurrentWar columns are unexpected'; END IF;
   ALTER TABLE "CurrentWar" RENAME CONSTRAINT "{OLD_CONSTRAINT}" TO "{NEW_CONSTRAINT}";
 END $$;
 """.strip() + "\n"
@@ -190,14 +218,15 @@ class DatabaseMigrationState:
     destination: dict[str, Any]
     server: dict[str, Any]
     history_exists: bool
+    application_object_count: int = 0
 
 
 def _inspection_script() -> str:
     return (
         "const {PrismaClient}=require('@prisma/client');"
         "(async()=>{const p=new PrismaClient();"
-        "const meta=(await p.$queryRawUnsafe(`SELECT current_database()::text AS database, current_schema()::text AS schema, COALESCE(inet_server_addr()::text,'local') AS server_address, inet_server_port() AS server_port, current_setting('server_version_num') AS server_version`))[0];"
-        "let rows=[];let historyExists=true;try{rows=await p.$queryRawUnsafe(`SELECT migration_name, checksum, finished_at, rolled_back_at FROM \"_prisma_migrations\" WHERE rolled_back_at IS NULL ORDER BY started_at, id`)}catch(e){if(e.code!=='P2021')throw e;historyExists=false;}"
+        "const meta=(await p.$queryRawUnsafe(`SELECT current_database()::text AS database, current_schema()::text AS schema, COALESCE(inet_server_addr()::text,'local') AS server_address, inet_server_port() AS server_port, current_setting('server_version_num') AS server_version, to_regclass('public._prisma_migrations')::text AS history_table, (SELECT count(*)::int FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind IN ('r','p','v','m','f','S') AND c.relname <> '_prisma_migrations') AS application_object_count`))[0];"
+        "let rows=[];const historyExists=meta.history_table!==null;if(historyExists){rows=await p.$queryRawUnsafe(`SELECT migration_name, checksum, finished_at, rolled_back_at FROM \"_prisma_migrations\" WHERE rolled_back_at IS NULL ORDER BY started_at, id`)}"
         "process.stdout.write(JSON.stringify({meta,historyExists,rows:rows.map(r=>({name:r.migration_name,checksum:r.checksum,pending:r.finished_at===null}))}));"
         "await p.$disconnect();})().catch(async e=>{try{await p.$disconnect();}catch(_){} process.stderr.write('database inspection failed');process.exitCode=1;});"
     )
@@ -234,7 +263,9 @@ def inspect_database(runtime_root: Path, env_file: Path | None, *, timeout_secon
     for row in rows:
         _require(isinstance(row, dict) and isinstance(row.get("name"), str) and isinstance(row.get("checksum"), str) and row.get("pending") is False, "database migration history contains an incomplete migration")
         applied.append({"name": row["name"], "checksum": row["checksum"]})
-    return DatabaseMigrationState(identity, tuple(applied), destination, server, bool(parsed.get("historyExists")))
+    object_count = metadata.get("application_object_count")
+    _require(type(object_count) is int and object_count >= 0, "database catalog inspection result is malformed")
+    return DatabaseMigrationState(identity, tuple(applied), destination, server, bool(parsed.get("historyExists")), object_count)
 
 
 def reconcile_migration_state(runtime_root: Path, env_file: Path | None, *, incumbent_inventory: list[dict[str, str]], candidate_inventory: list[dict[str, str]], expected_database_identity_sha256: str, timeout_seconds: float = 30.0, inspector: Callable[[str, float], str] | None = None) -> str:
@@ -350,48 +381,97 @@ def _stage_historical_prefix(runtime_root: Path, prefix: list[dict[str, str]]) -
 
 
 def execute_migrations(runtime_root: Path, env_file: Path | None, *, timeout_seconds: float = 300.0, command_runner: Callable[[list[str], str | None, Path, float], subprocess.CompletedProcess[str]] | None = None, inspector: Callable[[str, float], str] | None = None) -> dict[str, Any]:
-    """Run a guarded genuine Prisma chain, including the empty-database prefix."""
+    """Run either guarded fresh initialization or an ordinary migration delta."""
     _require(0 < timeout_seconds <= 900, "migration timeout is outside the bound")
     inventory = migration_inventory(runtime_root)
     prefix = _historical_prefix(inventory)
     state = inspect_database(runtime_root, env_file, timeout_seconds=min(timeout_seconds, 30.0), inspector=inspector)
     prefix_bootstrapped = False
+    expected_inventory = [{"name": item["name"], "checksum": item["sha256"]} for item in inventory]
+    expected_prefix = [{"name": item["name"], "checksum": item["sha256"]} for item in prefix]
     if not state.history_exists or not state.applied:
+        _require(state.application_object_count == 0, "fresh migration initialization refuses a non-empty application catalog without authenticated history")
         with _stage_historical_prefix(runtime_root, prefix) as stage:
-            _run_prisma(runtime_root, env_file, ["migrate", "deploy", "--schema", "/migration-stage/prisma/schema.prisma" if command_runner is not None else str(Path(stage.name) / "prisma" / "schema.prisma")], timeout_seconds=timeout_seconds, command_runner=command_runner, schema_root=Path(stage.name))
+            stage_root = Path(stage)
+            _run_prisma(runtime_root, env_file, ["migrate", "deploy", "--schema", "/migration-stage/prisma/schema.prisma" if command_runner is not None else str(stage_root / "prisma" / "schema.prisma")], timeout_seconds=timeout_seconds, command_runner=command_runner, schema_root=stage_root)
         state = inspect_database(runtime_root, env_file, timeout_seconds=min(timeout_seconds, 30.0), inspector=inspector)
         prefix_bootstrapped = True
-    validate_applied_history(list(state.applied), prefix if prefix_bootstrapped else inventory)
-    _require(list(state.applied) == [{"name": item["name"], "checksum": item["sha256"]} for item in prefix] or list(state.applied) == [{"name": item["name"], "checksum": item["sha256"]} for item in inventory], "database is not at an exact guarded migration boundary")
-    _run_prisma(runtime_root, env_file, ["db", "execute", "--schema", "prisma/schema.prisma", "--stdin"], timeout_seconds=timeout_seconds, input_text=compatibility_sql(), command_runner=command_runner, schema_root=runtime_root)
+        _require(list(state.applied) == expected_prefix, "fresh historical prefix deployment did not produce the exact authenticated prefix")
+    else:
+        validate_applied_history(list(state.applied), inventory)
+    if list(state.applied) == expected_inventory:
+        return {"status": "no-op", "tool": "retained-prisma", "compatibility": None, "historical_prefix_bootstrapped": prefix_bootstrapped, "observed_history_count": len(state.applied), "database_identity_sha256": state.identity_sha256}
+    repair_required = list(state.applied) == expected_prefix
+    if repair_required:
+        _run_prisma(runtime_root, env_file, ["db", "execute", "--schema", "prisma/schema.prisma", "--stdin"], timeout_seconds=timeout_seconds, input_text=compatibility_sql(), command_runner=command_runner, schema_root=runtime_root)
     _run_prisma(runtime_root, env_file, ["migrate", "deploy", "--schema", "prisma/schema.prisma"], timeout_seconds=timeout_seconds, command_runner=command_runner, schema_root=runtime_root)
     observed = inspect_database(runtime_root, env_file, timeout_seconds=min(timeout_seconds, 30.0), inspector=inspector)
-    expected = [{"name": item["name"], "checksum": item["sha256"]} for item in inventory]
-    _require(list(observed.applied) == expected, "complete Prisma migration history was not observed after deployment")
-    return {"status": "completed", "tool": "retained-prisma", "compatibility": HISTORICAL_PK_REPAIR, "historical_prefix_bootstrapped": prefix_bootstrapped, "observed_history_count": len(observed.applied), "database_identity_sha256": observed.identity_sha256}
+    _require(list(observed.applied) == expected_inventory, "complete Prisma migration history was not observed after deployment")
+    return {"status": "completed", "tool": "retained-prisma", "compatibility": HISTORICAL_PK_REPAIR if repair_required else None, "historical_prefix_bootstrapped": prefix_bootstrapped, "observed_history_count": len(observed.applied), "database_identity_sha256": observed.identity_sha256}
 
 
-def docker_command_runner(*, docker_run: Callable[[list[str], float], subprocess.CompletedProcess[str]], image: str, network: str, runtime_root: Path, env_file: Path, operation_id: str) -> tuple[Callable[[list[str], str | None, Path, float], subprocess.CompletedProcess[str]], Callable[[str, float], str]]:
+def docker_command_runner(*, docker_run: Callable[..., subprocess.CompletedProcess[str]], image: str, network: str, runtime_root: Path, env_file: Path, operation_id: str, platform: str = "linux/amd64") -> tuple[Callable[[list[str], str | None, Path, float], subprocess.CompletedProcess[str]], Callable[[str, float], str]]:
     """Build bounded Prisma/Node runners inside the pinned runtime image."""
     _require(env_file.is_file() and not env_file.is_symlink(), "Docker migration execution requires a private runtime environment file")
-    _require(bool(network) and bool(image), "Docker migration execution identity is incomplete")
+    _require(bool(network) and bool(image) and re.fullmatch(r"[^@]+@sha256:[0-9a-f]{64}", image) is not None, "Docker migration execution identity is not an exact pinned image")
+    _require(platform == "linux/amd64", "Docker migration execution platform is not pinned")
     safe_id = re.sub(r"[^A-Za-z0-9_.-]", "-", operation_id)[:48]
+
+    def call(arguments: list[str], timeout: float, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+        return docker_run(arguments, timeout, input_text=input_text)
+
+    def inspect_owned(container_id: str, name: str, label: str, timeout: float) -> dict[str, Any] | None:
+        result = call(["container", "inspect", "--format", "{{json .}}", container_id], timeout)
+        if result.returncode != 0:
+            return None
+        try:
+            parsed = json.loads(result.stdout)
+        except (TypeError, json.JSONDecodeError):
+            _fail("migrator container inspection is malformed")
+        _require(isinstance(parsed, dict) and parsed.get("Id") == container_id and parsed.get("Name") == "/" + name, "migrator container identity changed")
+        config = parsed.get("Config") or {}
+        labels = config.get("Labels") or {}
+        _require(labels.get("com.clashcookies.migration-operation") == label and config.get("Image") == image, "migrator container ownership is not exact")
+        host_config = parsed.get("HostConfig") or {}
+        _require(host_config.get("NetworkMode") == network, "migrator container network ownership is not exact")
+        return parsed
 
     def invoke(entrypoint: str, arguments: list[str], *, input_text: str | None, schema_root: Path, timeout: float) -> subprocess.CompletedProcess[str]:
         name = f"clashcookies-migration-{safe_id}"
-        docker_args = ["run", "--rm", "--name", name, "--network", network, "--label", "com.clashcookies.migration-operation=" + operation_id, "--env-file", str(env_file), "--volume", f"{runtime_root}:/app:ro"]
+        label = operation_id
+        docker_args = ["container", "create", "--pull=never", "--platform", platform, "--name", name, "--network", network, "--label", "com.clashcookies.migration-operation=" + label, "--env-file", str(env_file), "--volume", f"{runtime_root}:/app:ro"]
         if schema_root.resolve() != runtime_root.resolve():
             docker_args.extend(["--volume", f"{schema_root}:/migration-stage:ro"])
         docker_args.extend(["--workdir", "/app", "--entrypoint", entrypoint, image, *arguments])
+        created = call(docker_args, timeout)
+        if created.returncode != 0:
+            # A pre-existing name or any other create failure is not an owned
+            # container.  Never remove it as part of failure cleanup.
+            return created
+        container_id = created.stdout.strip()
+        _require(re.fullmatch(r"[0-9a-f]{12,64}", container_id) is not None, "migrator container identity is unavailable")
+        inspect_owned(container_id, name, label, timeout)
+        result: subprocess.CompletedProcess[str] | None = None
+        primary_error: BaseException | None = None
         try:
-            result = docker_run(docker_args, timeout)
-        finally:
-            # --rm normally handles this; the bounded force-remove closes the
-            # ownership gap when the Docker client itself is interrupted.
-            try:
-                docker_run(["container", "rm", "--force", name], min(timeout, 15.0))
-            except Exception:
-                pass
+            result = call(["container", "start", "--attach", "--interactive", container_id], timeout, input_text=input_text)
+        except BaseException as error:
+            primary_error = error
+        cleanup_error: BaseException | None = None
+        try:
+            current = inspect_owned(container_id, name, label, min(timeout, 15.0))
+            if current is not None:
+                removed = call(["container", "rm", "--force", container_id], min(timeout, 15.0))
+                _require(removed.returncode == 0, "owned migrator cleanup failed")
+            remaining = call(["container", "inspect", "--format", "{{json .}}", container_id], min(timeout, 15.0))
+            _require(remaining.returncode != 0, "owned migrator remains after bounded cleanup")
+        except BaseException as error:
+            cleanup_error = error
+        if cleanup_error is not None:
+            raise cleanup_error
+        if primary_error is not None:
+            raise primary_error
+        _require(result is not None, "migrator execution did not return a result")
         return result
 
     def command(args: list[str], input_text: str | None, schema_root: Path, timeout: float) -> subprocess.CompletedProcess[str]:

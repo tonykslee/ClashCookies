@@ -43,6 +43,7 @@ import immutable_runtime_preparation as preparation
 import durable_activation_transaction as activation
 import immutable_runtime_lifecycle as lifecycle
 import production_wrapper_immutable_runtime as production_wrapper
+import migration_compatibility as migrations
 
 
 _DELIVERY_SPEC = importlib.util.spec_from_file_location("activation_integration_delivery_tests", ROOT / "tests" / "test_trusted_ssh_artifact_delivery.py")
@@ -489,6 +490,17 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         os.environ["DEPLOY_LOCK_FILE"] = str(fixture["deployment_lock"])
         return activation.ActivationTransaction(retention.RetentionStore(fixture["publication"], repository_root=fixture["checkout"], require_durable=True), prepared_root=fixture["prepared"], deployment_lock_file=fixture["deployment_lock"], journal=fixture["activation_journal"], delivery_journal=fixture["delivery_journal"], delivery_envelope=fixture["delivery_envelope"], trust=fixture["trust"], revision_allowlist=fixture["allowlist"], authorization_allowlist_path=fixture["allowlist_path"], trusted_root=fixture["trusted_root"], trusted_root_version=hashlib.sha256(fixture["trusted_root"].read_bytes()).hexdigest()[:16], run_metadata=fixture["run_metadata"])
 
+    def _prepare_fixture_database(self, fixture: dict[str, object], runtime_root: Path | None = None) -> dict[str, object]:
+        """Provision the exact authenticated runtime history in its disposable DB."""
+        root = runtime_root or Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime"
+        identity = fixture["identity"]
+        assert isinstance(identity, provenance.TrustedReleaseIdentity)
+        docker = lifecycle.DockerClient()
+        runner, inspector = migrations.docker_command_runner(docker_run=docker.run, image=identity.image, network=str(fixture["lifecycle_network"]), runtime_root=root, env_file=Path(fixture["runtime_env"]), operation_id=f"fixture-db-{fixture['identity_digest'][:12]}")
+        result = migrations.execute_migrations(root, Path(fixture["runtime_env"]), command_runner=runner, inspector=inspector)
+        fixture["database_migration_result"] = result
+        return fixture
+
     def _run_production_wrapper(self, fixture: dict[str, object], *, mode: str, operation_id: str, retry_key: str, port: int, envelope: dict[str, object] | None = None) -> subprocess.CompletedProcess[str]:
         app_dir = Path(fixture["root"]) / "wrapper-app"
         app_dir.mkdir(exist_ok=True)
@@ -647,6 +659,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         """Exercise public lifecycle methods against the existing signed fixture."""
         with TemporaryDirectory() as directory_name:
             fixture = self._fixture(Path(directory_name))
+            self._prepare_fixture_database(fixture)
             second = self._import_candidate_into_store(fixture, self._fixture(Path(directory_name) / "second", candidate_nonce="public-second", legacy_baseline=fixture))
             tx = self._transaction(fixture)
             state = tx.store.load()
@@ -728,6 +741,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             latest = migration_dirs[-1]
             shutil.rmtree(latest)
             legacy_integrity = preparation._integrity(Path(fixture["legacy_runtime"]), maximum_bytes=preparation.MAX_LEGACY_BYTES, maximum_entries=preparation.MAX_LEGACY_ENTRIES)
+            fixture["legacy_integrity"] = legacy_integrity
             metadata_path = Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "preparation.json"
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
             metadata["legacy"]["integrity"] = legacy_integrity
@@ -738,6 +752,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             state["legacy_baseline"]["integrity"] = legacy_integrity
             state["operations"][f"prepare-{fixture['identity_digest']}"]["metadata_sha256"] = fixture["metadata_digest"]
             store._save(state)
+            self._prepare_fixture_database(fixture, Path(fixture["legacy_runtime"]))
             tx = self._transaction(fixture)
             operation_id = "integration-migration-first"
             retry_key = "integration-migration-first-forward"
@@ -757,6 +772,10 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 committed = tx.store.load()
                 self.assertEqual(committed["activation_operations"][operation_id]["phase"], "successful-activation")
                 self.assertEqual(committed["activation_operations"][operation_id]["migration"]["outcome"], "applied")
+                ids = docker.container_ids(name=str(fixture["lifecycle_container_name"]), timeout=30)
+                self.assertEqual(len(ids), 1)
+                killed = docker.run(["container", "kill", ids[0]], timeout=30)
+                self.assertEqual(killed.returncode, 0, killed.stderr)
                 restarted = self._run_production_wrapper(fixture, mode="restart", operation_id=operation_id, retry_key=retry_key, port=port)
                 self.assertEqual(restarted.returncode, 0, restarted.stderr)
                 self.assertEqual(tx.store.load()["activation_operations"][operation_id]["restart"]["phase"], "complete")
@@ -777,6 +796,10 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 rollback = self._run_production_wrapper(second, mode="rollback", operation_id=second_id, retry_key="integration-migration-rollback", port=port, envelope=recovery)
                 self.assertEqual(rollback.returncode, 0, rollback.stderr)
                 self.assertEqual(tx2.store.load()["activation_operations"][second_id]["phase"], "successful-rollback")
+                fixture.update({"incumbent_release": tx.store.load()["activation_operations"][operation_id]["incumbent_release"], "previous_known_good_release": tx.store.load()["activation_operations"][operation_id]["previous_known_good_release"]})
+                incompatible, _ = self._activation_authorization(fixture, operation_id, "integration-migration-incompatible-rollback", tx.store.load()["pointer_generation"], tx.store.load()["activation_operations"][operation_id]["rollback_target"], "post-activation", "activation-recovery", execution_mode="operational", migration=migration_plan)
+                refused = self._run_production_wrapper(fixture, mode="rollback", operation_id=operation_id, retry_key="integration-migration-incompatible-rollback", port=port, envelope=incompatible)
+                self.assertNotEqual(refused.returncode, 0)
             finally:
                 subprocess.run(["docker", "rm", "-f", str(fixture["lifecycle_container_name"])], check=False, capture_output=True)
                 subprocess.run(["docker", "rm", "-f", str(second["lifecycle_container_name"])], check=False, capture_output=True) if "second" in locals() else None

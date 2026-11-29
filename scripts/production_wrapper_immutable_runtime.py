@@ -248,16 +248,14 @@ def _migration_plan(transaction: activation.ActivationTransaction, identity_sha2
     same_schema_and_inventory = candidate_digest == incumbent_digest and candidate_inventory == incumbent_inventory and candidate_schema == incumbent_schema
     observed = None
     inspector = None
-    if not same_schema_and_inventory or state.get("active_release") not in {None, retention.LEGACY_BASELINE_ID}:
-        if docker is not None and network is not None:
-            _require(env_file is not None, "migration admission requires the private runtime environment file")
-            _, inspector = migrations.docker_command_runner(docker_run=docker.run, image=str(transaction._candidate(identity_sha256)[0]["image"]), network=network, runtime_root=candidate_root, env_file=env_file, operation_id=f"admission-{identity_sha256[:16]}")
+    if docker is not None and network is not None:
+        _require(env_file is not None, "operational migration admission requires the private runtime environment file")
+        _, inspector = migrations.docker_command_runner(docker_run=docker.run, image=str(transaction._candidate(identity_sha256)[0]["image"]), network=network, runtime_root=candidate_root, env_file=env_file, operation_id=f"admission-{identity_sha256[:16]}")
         observed = migrations.inspect_database(candidate_root, env_file, timeout_seconds=30.0, inspector=inspector)
         try:
-            if same_schema_and_inventory:
-                _require(list(observed.applied) == [{"name": item["name"], "checksum": item["sha256"]} for item in incumbent_inventory], "code-only candidate requires the complete incumbent migration history")
-            else:
-                migrations.validate_applied_history(list(observed.applied), incumbent_inventory)
+            incumbent_history = [{"name": item["name"], "checksum": item["sha256"]} for item in incumbent_inventory]
+            _require(list(observed.applied) == incumbent_history, "operational migration admission requires the exact authenticated incumbent migration history")
+            if not same_schema_and_inventory:
                 migrations.validate_candidate_extends_incumbent(incumbent_inventory, candidate_inventory)
         except migrations.MigrationCompatibilityError as error:
             _fail(f"database migration history is incompatible with the incumbent: {error}")

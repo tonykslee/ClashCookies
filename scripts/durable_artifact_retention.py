@@ -503,16 +503,20 @@ def _validate_state(state: Any) -> dict[str, Any]:
     unresolved_activation_count = 0
     for operation_id, operation in state["activation_operations"].items():
         _require(isinstance(operation_id, str) and 0 < len(operation_id) <= 128, "activation operation identity is malformed")
-        required = {"contract", "version", "operation_id", "retry_key", "candidate_release", "preparation_metadata_sha256", "authorization_record_sha256", "authorization_id", "authorization_scope", "incumbent_release", "previous_known_good_release", "rollback_target", "rollback_kind", "rollback_authorization_record_sha256", "rollback_authorization_id", "rollback_retry_key", "expected_pointer_generation", "rollback_expected_pointer_generation", "forward_consumption", "rollback_consumption", "delivery_consumption", "runtime_identity_sha256", "execution_mode", "phase", "intent", "observations", "observation_history", "restart", "rollback_progress", "migration", "started_at", "updated_at"}
-        legacy_required = required - {"execution_mode", "observation_history", "restart", "rollback_progress", "migration"}
+        required = {"contract", "version", "operation_id", "retry_key", "candidate_release", "preparation_metadata_sha256", "authorization_record_sha256", "authorization_id", "authorization_scope", "incumbent_release", "previous_known_good_release", "rollback_target", "rollback_kind", "rollback_authorization_record_sha256", "rollback_authorization_id", "rollback_retry_key", "expected_pointer_generation", "rollback_expected_pointer_generation", "forward_consumption", "rollback_consumption", "delivery_consumption", "delivery_authorization", "runtime_identity_sha256", "execution_mode", "phase", "intent", "observations", "observation_history", "restart", "rollback_progress", "migration", "started_at", "updated_at"}
+        legacy_required = required - {"execution_mode", "observation_history", "restart", "rollback_progress", "migration", "delivery_authorization"}
         if isinstance(operation, dict) and set(operation) == legacy_required:
             operation["execution_mode"] = "isolated-test"
             operation["observation_history"] = {}
             operation["restart"] = None
             operation["rollback_progress"] = None
             operation["migration"] = _default_migration_state()
-        elif isinstance(operation, dict) and "migration" not in operation:
-            operation["migration"] = _default_migration_state()
+            operation["delivery_authorization"] = None
+        elif isinstance(operation, dict):
+            if "migration" not in operation:
+                operation["migration"] = _default_migration_state()
+            if "delivery_authorization" not in operation:
+                operation["delivery_authorization"] = None
         _require(isinstance(operation, dict) and set(operation) == required, "activation operation has missing or unexpected fields")
         _require(operation["contract"] == "clashcookies.durable-activation-transaction" and operation["version"] == 1, "activation operation contract version is unsupported")
         _require(operation["operation_id"] == operation_id and isinstance(operation["retry_key"], str) and 0 < len(operation["retry_key"]) <= 128, "activation operation identity is inconsistent")
@@ -551,6 +555,8 @@ def _validate_state(state: Any) -> dict[str, Any]:
                 expected_consumption_generation = operation["expected_pointer_generation"] if field in {"forward_consumption", "delivery_consumption"} else operation["rollback_expected_pointer_generation"]
                 _require(consumption["pointer_generation"] == expected_consumption_generation, f"activation {field} generation is not bound to the exact transaction phase")
                 _timestamp(consumption["observed_at"], f"activation {field} observed_at")
+        delivery_authorization = operation["delivery_authorization"]
+        _require(delivery_authorization is None or isinstance(delivery_authorization, dict), "retained delivery authorization evidence is malformed")
         _require(isinstance(operation["runtime_identity_sha256"], str) and provenance.SHA256_RE.fullmatch(operation["runtime_identity_sha256"]) is not None and operation["runtime_identity_sha256"] == operation["candidate_release"], "activation runtime identity is malformed")
         _require(operation["phase"] in ACTIVATION_PHASES, "activation operation phase is malformed")
         migration = operation["migration"]
@@ -673,12 +679,14 @@ def _validate_state(state: Any) -> dict[str, Any]:
         _require(isinstance(owner, dict) and set(owner) == {"st_dev", "st_ino", "st_uid"} and all(type(owner[key]) is int and owner[key] >= 0 for key in owner), "retention GC transaction owner is malformed")
     for transaction_id, transaction in state["prepared_gc_transactions"].items():
         _require(isinstance(transaction_id, str) and provenance.SHA256_RE.fullmatch(transaction_id) is not None, "prepared-runtime GC transaction identity is malformed")
-        _require(isinstance(transaction, dict) and set(transaction) == {"release_sha256", "prepared_path", "owner", "phase", "started_at"}, "prepared-runtime GC transaction is malformed")
+        _require(isinstance(transaction, dict) and set(transaction) == {"release_sha256", "prepared_path", "owner", "root_owner", "phase", "started_at"}, "prepared-runtime GC transaction is malformed")
         _require(transaction["release_sha256"] == transaction_id and transaction["prepared_path"] == f"candidate-{transaction_id}", "prepared-runtime GC transaction ownership is malformed")
         _require(transaction["phase"] in {"planned", "deleting"}, "prepared-runtime GC transaction phase is malformed")
         _timestamp(transaction["started_at"], "prepared-runtime GC transaction started_at")
         owner = transaction["owner"]
         _require(isinstance(owner, dict) and set(owner) == {"st_dev", "st_ino", "st_uid"} and all(type(owner[key]) is int and owner[key] >= 0 for key in owner), "prepared-runtime GC transaction owner is malformed")
+        root_owner = transaction["root_owner"]
+        _require(isinstance(root_owner, dict) and set(root_owner) == {"st_dev", "st_ino", "st_uid"} and all(type(root_owner[key]) is int and root_owner[key] >= 0 for key in root_owner), "prepared-runtime GC transaction root owner is malformed")
     for pointer_name in ("active_release", "previous_known_good_release"):
         pointer = state[pointer_name]
         if pointer not in (None, LEGACY_BASELINE_ID):
@@ -848,13 +856,19 @@ class RetentionStore:
                 os.close(descriptor)
 
     def _validate_delivery_evidence(self, state: dict[str, Any]) -> None:
-        """Bind recorded delivery consumption to the retained signed record."""
+        """Bind delivery consumption to detached or still-published signed proof."""
         for operation in [*state["activation_operations"].values(), *state.get("retired_activation_history", {}).values()]:
             evidence = operation["delivery_consumption"]
             if evidence is None:
                 continue
+            envelope = operation.get("delivery_authorization")
             envelope_path = self.root / f"release-{operation['candidate_release']}" / "authorization-envelope.json"
-            envelope = _read_json(envelope_path, provenance.MAX_AUTHORIZATION_RECORD_BYTES, "retained delivery authorization")
+            if envelope is None:
+                _require(envelope_path.is_file(), "delivery consumption has no detached proof and its publication is absent")
+                envelope = _read_json(envelope_path, provenance.MAX_AUTHORIZATION_RECORD_BYTES, "retained delivery authorization")
+            else:
+                if envelope_path.exists():
+                    _require(_read_json(envelope_path, provenance.MAX_AUTHORIZATION_RECORD_BYTES, "retained delivery authorization") == envelope, "retained delivery authorization conflicts with detached proof")
             record = envelope.get("record") if isinstance(envelope, dict) else None
             authorization = record.get("authorization") if isinstance(record, dict) else None
             _require(isinstance(record, dict) and isinstance(authorization, dict), "retained delivery authorization evidence is malformed")
@@ -1255,7 +1269,11 @@ class RetentionStore:
                 operation_id = operation["operation_id"]
                 _require(operation_id not in state["retired_activation_history"], "activation history contains a conflicting retired operation")
                 _require(len(state["retired_activation_history"]) < MAX_RETIRED_ACTIVATION_HISTORY, "retired activation history capacity is exhausted")
-                state["retired_activation_history"][operation_id] = copy.deepcopy(operation)
+                detached = copy.deepcopy(operation)
+                if detached.get("delivery_consumption") is not None and detached.get("delivery_authorization") is None:
+                    envelope_path = self.root / f"release-{detached['candidate_release']}" / "authorization-envelope.json"
+                    detached["delivery_authorization"] = _read_json(envelope_path, provenance.MAX_AUTHORIZATION_RECORD_BYTES, "retained delivery authorization")
+                state["retired_activation_history"][operation_id] = detached
                 state["activation_operations"].pop(operation_id)
                 retired.append(operation_id)
             if retired:
@@ -1331,7 +1349,7 @@ class RetentionStore:
                 "previous_known_good_release": state["previous_known_good_release"], "rollback_target": rollback_target,
                 "rollback_kind": None, "rollback_authorization_record_sha256": None, "rollback_authorization_id": None, "rollback_retry_key": None,
                 "expected_pointer_generation": expected_pointer_generation, "rollback_expected_pointer_generation": None,
-                "forward_consumption": None, "rollback_consumption": None, "delivery_consumption": None, "runtime_identity_sha256": candidate_release, "execution_mode": execution_mode,
+                "forward_consumption": None, "rollback_consumption": None, "delivery_consumption": None, "delivery_authorization": None, "runtime_identity_sha256": candidate_release, "execution_mode": execution_mode,
                 "phase": "validated-intent",
                 "intent": {"contract": "clashcookies.durable-activation-intent", "version": 1, "operation_id": operation_id, "retry_key": retry_key, "candidate_release": candidate_release, "preparation_metadata_sha256": preparation_metadata_sha256, "authorization_record_sha256": authorization_record_sha256, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"], "rollback_target": rollback_target, "expected_pointer_generation": expected_pointer_generation, "execution_mode": execution_mode},
                 "observations": {}, "observation_history": {}, "restart": None, "rollback_progress": None, "migration": migration_state, "started_at": now, "updated_at": now,
@@ -1503,7 +1521,7 @@ class RetentionStore:
         with activity_lock(self.root):
             return apply()
 
-    def record_delivery_consumption(self, operation_id: str, authority: _ActivationAuthority, *, assume_locked: bool = False) -> dict[str, Any]:
+    def record_delivery_consumption(self, operation_id: str, authority: _ActivationAuthority, *, authorization_envelope: dict[str, Any] | None = None, assume_locked: bool = False) -> dict[str, Any]:
         """Persist exact delivery-journal consumption before pointer publication."""
         def apply() -> dict[str, Any]:
             state = self.load()
@@ -1514,9 +1532,13 @@ class RetentionStore:
             evidence = {"operation_id": authority.operation_id, "candidate_release": authority.candidate_release, "preparation_metadata_sha256": authority.preparation_metadata_sha256, "record_sha256": authority.record_sha256, "authorization_id": authority.authorization_id, "retry_key": authority.retry_key, "scope": authority.scope, "state": authority.state, "pointer_generation": authority.pointer_generation, "observed_at": authority.observed_at}
             if operation["delivery_consumption"] is not None:
                 _require(operation["delivery_consumption"] == evidence, "delivery consumption retry conflicts with durable evidence")
+                if operation.get("delivery_authorization") is not None:
+                    _require(operation["delivery_authorization"] == authorization_envelope, "delivery authorization retry conflicts with detached evidence")
                 self._reestablish_state_durability()
                 return operation
+            _require(isinstance(authorization_envelope, dict), "delivery consumption requires the exact signed authorization envelope")
             operation["delivery_consumption"] = evidence
+            operation["delivery_authorization"] = copy.deepcopy(authorization_envelope)
             self._validate_delivery_evidence(state)
             candidate = state["releases"][operation["candidate_release"]]
             candidate["roles"] = [role for role in candidate["roles"] if role not in {"pending", "reserved"}]
@@ -1798,6 +1820,62 @@ class RetentionStore:
         with activity_lock(self.root):
             return collect()
 
+    def _verify_owned_prepared(self, prepared_root: Path, path: Path, state: dict[str, Any], digest: str) -> tuple[dict[str, int], dict[str, int]]:
+        _require(path.parent == prepared_root and path.name == f"candidate-{digest}", "prepared-runtime ownership path changed")
+        root_stat = os.lstat(prepared_root)
+        path_stat = os.lstat(path)
+        _require(stat.S_ISDIR(root_stat.st_mode) and not stat.S_ISLNK(root_stat.st_mode) and stat.S_ISDIR(path_stat.st_mode) and not stat.S_ISLNK(path_stat.st_mode), "prepared-runtime ownership directory is unsafe")
+        if os.name == "posix":
+            _require(root_stat.st_uid == os.geteuid() and path_stat.st_uid == os.geteuid() and stat.S_IMODE(root_stat.st_mode) & 0o077 == 0 and stat.S_IMODE(path_stat.st_mode) & 0o077 == 0, "prepared-runtime ownership is not private or owner-controlled")
+        record = state["releases"].get(digest)
+        _require(isinstance(record, dict) and record["identity_sha256"] == digest, "prepared-runtime release registration is missing")
+        operations = [item for item in state["operations"].values() if item.get("release_sha256") == digest and item.get("kind") == "immutable-runtime-preparation" and item.get("phase") == "completed" and isinstance(item.get("metadata_sha256"), str)]
+        _require(len(operations) == 1, "prepared-runtime ownership record is missing or ambiguous")
+        metadata_path = path / "preparation.json"
+        _require(metadata_path.is_file() and not metadata_path.is_symlink(), "prepared-runtime ownership metadata is unavailable")
+        metadata_bytes = metadata_path.read_bytes()
+        _require(hashlib.sha256(metadata_bytes).hexdigest() == operations[0]["metadata_sha256"], "prepared-runtime ownership metadata changed")
+        metadata = _read_json(metadata_path, MAX_STATE_BYTES, "prepared-runtime ownership metadata")
+        candidate = metadata.get("candidate") if isinstance(metadata, dict) else None
+        _require(isinstance(candidate, dict) and candidate.get("identity_sha256") == digest and candidate.get("runtime_path") == str(path / "runtime"), "prepared-runtime ownership metadata is substituted")
+        return ({"st_dev": int(root_stat.st_dev), "st_ino": int(root_stat.st_ino), "st_uid": int(root_stat.st_uid)}, {"st_dev": int(path_stat.st_dev), "st_ino": int(path_stat.st_ino), "st_uid": int(path_stat.st_uid)})
+
+    def _delete_owned_prepared(self, prepared_root: Path, path: Path, root_owner: dict[str, int], owner: dict[str, int]) -> None:
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        parent_fd = os.open(prepared_root, flags)
+        try:
+            parent_stat = os.fstat(parent_fd)
+            _require({"st_dev": int(parent_stat.st_dev), "st_ino": int(parent_stat.st_ino), "st_uid": int(parent_stat.st_uid)} == root_owner, "prepared-runtime root changed during deletion")
+            child_fd = os.open(path.name, flags, dir_fd=parent_fd)
+            try:
+                child_stat = os.fstat(child_fd)
+                _require({"st_dev": int(child_stat.st_dev), "st_ino": int(child_stat.st_ino), "st_uid": int(child_stat.st_uid)} == owner, "prepared-runtime ownership changed during deletion")
+                def remove_contents(directory_fd: int) -> None:
+                    for name in os.listdir(directory_fd):
+                        entry = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                        _require(not stat.S_ISLNK(entry.st_mode), "prepared-runtime deletion encountered a symlink")
+                        if stat.S_ISDIR(entry.st_mode):
+                            nested_fd = os.open(name, flags, dir_fd=directory_fd)
+                            try:
+                                nested_stat = os.fstat(nested_fd)
+                                _require(nested_stat.st_uid == os.geteuid() and stat.S_IMODE(nested_stat.st_mode) & 0o077 == 0, "prepared-runtime child ownership changed")
+                                remove_contents(nested_fd)
+                            finally:
+                                os.close(nested_fd)
+                            os.rmdir(name, dir_fd=directory_fd)
+                        else:
+                            _require(stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1 and entry.st_uid == os.geteuid() and stat.S_IMODE(entry.st_mode) & 0o077 == 0, "prepared-runtime file ownership changed")
+                            os.unlink(name, dir_fd=directory_fd)
+                remove_contents(child_fd)
+            finally:
+                os.close(child_fd)
+            os.rmdir(path.name, dir_fd=parent_fd)
+            _fsync_directory(prepared_root, required=True)
+        except OSError as error:
+            _fail(f"descriptor-bound prepared-runtime deletion failed: {error}")
+        finally:
+            os.close(parent_fd)
+
     def garbage_collect_prepared(self, prepared_root: Path, *, execute: bool = False, max_deletions: int = MAX_GC_DELETIONS, assume_locked: bool = False) -> dict[str, Any]:
         """Dry-run or remove obsolete prepared runtimes under durable ownership."""
         _require(prepared_root.is_absolute() and prepared_root.is_dir() and not prepared_root.is_symlink(), "prepared-runtime root is unavailable")
@@ -1805,21 +1883,30 @@ class RetentionStore:
         def collect() -> dict[str, Any]:
             state = self.load()
             self._validate_gc_transactions(state)
-            active_refs = self._activation_reference_set(state)
-            protected = {value for value in (state["active_release"], state["previous_known_good_release"]) if isinstance(value, str) and value != LEGACY_BASELINE_ID}
-            recovered_transactions = False
+            recovered: list[str] = []
             for digest, transaction in list(state["prepared_gc_transactions"].items()):
                 path = prepared_root / transaction["prepared_path"]
-                if not path.exists():
-                    state["prepared_gc_transactions"].pop(digest, None)
-                    recovered_transactions = True
-                elif digest not in protected and digest not in active_refs and (state["releases"].get(digest) is None or state["releases"][digest]["roles"] == ["retired"]):
-                    state["prepared_gc_transactions"].pop(digest, None)
-                    recovered_transactions = True
-            if recovered_transactions:
-                self._save(state)
+                try:
+                    os.lstat(path)
+                except FileNotFoundError:
+                    root_stat = os.lstat(prepared_root)
+                    root_owner = {"st_dev": int(root_stat.st_dev), "st_ino": int(root_stat.st_ino), "st_uid": int(root_stat.st_uid)}
+                    _require(root_owner == transaction["root_owner"], "prepared-runtime interrupted deletion root ownership changed")
+                    if os.name == "posix":
+                        _require(root_stat.st_uid == os.geteuid() and stat.S_IMODE(root_stat.st_mode) & 0o077 == 0, "prepared-runtime root ownership is not private")
+                    if execute:
+                        current = self.load()
+                        _require(current["prepared_gc_transactions"].get(digest) == transaction, "prepared-runtime recovery marker changed")
+                        current["prepared_gc_transactions"].pop(digest, None)
+                        self._save(current)
+                        recovered.append(digest)
+                    continue
+                except OSError as error:
+                    _fail(f"prepared-runtime recovery inspection failed: {error}")
+            if execute and recovered:
                 state = self.load()
-                active_refs = self._activation_reference_set(state)
+            active_refs = self._activation_reference_set(state)
+            protected = {value for value in (state["active_release"], state["previous_known_good_release"]) if isinstance(value, str) and value != LEGACY_BASELINE_ID}
             candidates: list[str] = []
             unknown: list[dict[str, str]] = []
             for path in sorted(prepared_root.iterdir(), key=lambda item: item.name):
@@ -1830,10 +1917,17 @@ class RetentionStore:
                     unknown.append({"prepared_path": path.name, "reason": "unknown-or-ambiguous-ownership"})
                     continue
                 if digest in protected or digest in active_refs or digest in state["prepared_gc_transactions"]:
+                    if digest in state["prepared_gc_transactions"] and digest not in protected and digest not in active_refs:
+                        transaction = state["prepared_gc_transactions"][digest]
+                        root_owner, owner = self._verify_owned_prepared(prepared_root, path, state, digest)
+                        _require(transaction["owner"] == owner and transaction["root_owner"] == root_owner, "prepared-runtime interrupted deletion ownership changed")
+                        candidates.append(digest)
                     continue
                 record = state["releases"].get(digest)
-                if record is not None and record["roles"] != ["retired"]:
+                if record is None or record["roles"] != ["retired"]:
+                    unknown.append({"prepared_path": path.name, "reason": "unregistered-prepared-runtime"})
                     continue
+                self._verify_owned_prepared(prepared_root, path, state, digest)
                 candidates.append(digest)
             candidates = candidates[:max_deletions]
             deleted: list[str] = []
@@ -1844,19 +1938,22 @@ class RetentionStore:
                     current = self.load()
                     _require(digest not in self._activation_reference_set(current) and current["active_release"] != digest and current["previous_known_good_release"] != digest, "prepared runtime became protected during garbage collection")
                     path = prepared_root / f"candidate-{digest}"
-                    metadata = os.lstat(path)
-                    _require(stat.S_ISDIR(metadata.st_mode) and not stat.S_ISLNK(metadata.st_mode) and metadata.st_uid == os.geteuid(), "prepared runtime ownership changed")
-                    current["prepared_gc_transactions"][digest] = {"release_sha256": digest, "prepared_path": path.name, "owner": {"st_dev": metadata.st_dev, "st_ino": metadata.st_ino, "st_uid": metadata.st_uid}, "phase": "planned", "started_at": _now()}
-                    self._save(current)
-                    current = self.load()
+                    root_owner, owner = self._verify_owned_prepared(prepared_root, path, current, digest)
+                    transaction = current["prepared_gc_transactions"].get(digest)
+                    if transaction is None:
+                        current["prepared_gc_transactions"][digest] = {"release_sha256": digest, "prepared_path": path.name, "owner": owner, "root_owner": root_owner, "phase": "planned", "started_at": _now()}
+                        self._save(current)
+                        current = self.load()
+                    else:
+                        _require(transaction["owner"] == owner and transaction["root_owner"] == root_owner, "prepared-runtime interrupted deletion ownership changed")
                     current["prepared_gc_transactions"][digest]["phase"] = "deleting"
                     self._save(current)
-                    shutil.rmtree(path)
+                    self._delete_owned_prepared(prepared_root, path, root_owner, owner)
                     deleted.append(digest)
                     current = self.load()
                     current["prepared_gc_transactions"].pop(digest, None)
                     self._save(current)
-            return {"dry_run": not execute, "candidates": candidates, "deleted": deleted, "unknown": unknown, "protected": sorted(protected | active_refs | set(state["prepared_gc_transactions"]))}
+            return {"dry_run": not execute, "candidates": candidates, "deleted": deleted, "recovered": recovered, "unknown": unknown, "protected": sorted(protected | active_refs | set(state["prepared_gc_transactions"]))}
         if assume_locked:
             return collect()
         with activity_lock(self.root):
@@ -1921,6 +2018,11 @@ class RetentionStore:
         for operation in operations:
             for field in ("candidate_release", "incumbent_release", "previous_known_good_release", "rollback_target"):
                 value = operation.get(field)
+                if isinstance(value, str) and value != LEGACY_BASELINE_ID:
+                    references.add(value)
+        for operation in state.get("retired_activation_history", {}).values():
+            if operation.get("delivery_consumption") is not None and operation.get("delivery_authorization") is None:
+                value = operation.get("candidate_release")
                 if isinstance(value, str) and value != LEGACY_BASELINE_ID:
                     references.add(value)
         return references

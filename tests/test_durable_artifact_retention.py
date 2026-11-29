@@ -157,7 +157,7 @@ class DurableRetentionTests(unittest.TestCase):
         for phase, outcome, subject_name in (("incumbent-stop-observed", "stopped", "incumbent"), ("candidate-start-observed", "started", "candidate"), ("candidate-health-verified", "healthy", "candidate")):
             observations[phase] = {"contract": "clashcookies.activation-observation", "version": 1, "source": "isolated-test-harness", "phase": phase, "outcome": outcome, "operation_id": operation_id, "candidate_release": candidate, "runtime_identity_sha256": candidate, "subject": subject_name, "subject_release": candidate if subject_name == "candidate" else subject, "details": {"subject": subject_name, "subject_release": candidate if subject_name == "candidate" else subject}}
         consumption = {"operation_id": operation_id, "candidate_release": candidate, "preparation_metadata_sha256": "b" * 64, "record_sha256": record_sha256, "authorization_id": operation_id, "retry_key": operation_id, "scope": "activation-forward", "state": "consumed", "pointer_generation": generation, "observed_at": now}
-        return {"contract": "clashcookies.durable-activation-transaction", "version": 1, "operation_id": operation_id, "retry_key": operation_id, "candidate_release": candidate, "preparation_metadata_sha256": "b" * 64, "authorization_record_sha256": record_sha256, "authorization_id": operation_id, "authorization_scope": "activation-forward", "incumbent_release": incumbent, "previous_known_good_release": retention.LEGACY_BASELINE_ID, "rollback_target": subject, "rollback_kind": None, "rollback_authorization_record_sha256": None, "rollback_authorization_id": None, "rollback_retry_key": None, "expected_pointer_generation": generation, "rollback_expected_pointer_generation": None, "forward_consumption": consumption, "rollback_consumption": None, "delivery_consumption": {**consumption, "scope": "forward-release"}, "runtime_identity_sha256": candidate, "execution_mode": "isolated-test", "phase": "successful-activation", "intent": {"contract": "clashcookies.durable-activation-intent", "version": 1, "operation_id": operation_id, "retry_key": operation_id, "candidate_release": candidate, "preparation_metadata_sha256": "b" * 64, "authorization_record_sha256": record_sha256, "incumbent_release": incumbent, "previous_known_good_release": retention.LEGACY_BASELINE_ID, "rollback_target": subject, "expected_pointer_generation": generation, "execution_mode": "isolated-test"}, "observations": observations, "observation_history": {}, "restart": None, "rollback_progress": None, "migration": retention._default_migration_state(), "started_at": now, "updated_at": now}
+        return {"contract": "clashcookies.durable-activation-transaction", "version": 1, "operation_id": operation_id, "retry_key": operation_id, "candidate_release": candidate, "preparation_metadata_sha256": "b" * 64, "authorization_record_sha256": record_sha256, "authorization_id": operation_id, "authorization_scope": "activation-forward", "incumbent_release": incumbent, "previous_known_good_release": retention.LEGACY_BASELINE_ID, "rollback_target": subject, "rollback_kind": None, "rollback_authorization_record_sha256": None, "rollback_authorization_id": None, "rollback_retry_key": None, "expected_pointer_generation": generation, "rollback_expected_pointer_generation": None, "forward_consumption": consumption, "rollback_consumption": None, "delivery_consumption": {**consumption, "scope": "forward-release"}, "delivery_authorization": {"record": record}, "runtime_identity_sha256": candidate, "execution_mode": "isolated-test", "phase": "successful-activation", "intent": {"contract": "clashcookies.durable-activation-intent", "version": 1, "operation_id": operation_id, "retry_key": operation_id, "candidate_release": candidate, "preparation_metadata_sha256": "b" * 64, "authorization_record_sha256": record_sha256, "incumbent_release": incumbent, "previous_known_good_release": retention.LEGACY_BASELINE_ID, "rollback_target": subject, "expected_pointer_generation": generation, "execution_mode": "isolated-test"}, "observations": observations, "observation_history": {}, "restart": None, "rollback_progress": None, "migration": retention._default_migration_state(), "started_at": now, "updated_at": now}
 
     def test_ninth_successful_activation_is_durable_and_cleanup_eligible(self) -> None:
         candidates = [self.release(f"capacity-real-{index}")[1] for index in range(9)]
@@ -194,17 +194,65 @@ class DurableRetentionTests(unittest.TestCase):
         self.assertEqual(retired["phase"], "successful-activation")
         self.assertEqual(retired["forward_consumption"]["state"], "consumed")
         self.assertEqual(state["releases"][retired["candidate_release"]]["roles"], ["retired"])
+        shutil.rmtree(self.publication / f"release-{retired['candidate_release']}")
+        self.assertEqual(self.store.load()["retired_activation_history"][retired["operation_id"]]["delivery_authorization"], retired["delivery_authorization"])
 
         prepared_root = self.root / "prepared"
         prepared_root.mkdir(mode=0o700)
         obsolete = candidates[0]
-        (prepared_root / f"candidate-{obsolete}").mkdir(mode=0o700)
-        (prepared_root / f"candidate-{obsolete}" / "preparation.json").write_text("durable", encoding="utf-8")
+        prepared_path = prepared_root / f"candidate-{obsolete}"
+        prepared_path.mkdir(mode=0o700)
+        (prepared_path / "runtime").mkdir(mode=0o700)
+        metadata = {"candidate": {"identity_sha256": obsolete, "runtime_path": str(prepared_path / "runtime")}}
+        metadata_bytes = retention.provenance._canonical_json(metadata) + b"\n"
+        (prepared_path / "preparation.json").write_bytes(metadata_bytes)
+        state["operations"][f"prepared-{obsolete}"] = {"release_sha256": obsolete, "kind": "immutable-runtime-preparation", "started_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), "phase": "completed", "metadata_sha256": hashlib.sha256(metadata_bytes).hexdigest()}
+        self.store._save(state)
         if os.name != "posix":
             self.skipTest("destructive prepared-runtime cleanup requires POSIX descriptor safety")
         cleanup = self.store.garbage_collect_prepared(prepared_root, execute=True)
         self.assertIn(obsolete, cleanup["deleted"])
         self.assertFalse((prepared_root / f"candidate-{obsolete}").exists())
+        self.assertEqual(self.store.load()["prepared_gc_transactions"], {})
+
+    def test_prepared_cleanup_rejects_unknown_or_substituted_material_without_dry_run_mutation(self) -> None:
+        _, registered = self.release("registered")
+        prepared_root = self.root / "prepared"
+        prepared_root.mkdir(mode=0o700)
+        unknown = "f" * 64
+        (prepared_root / f"candidate-{unknown}").mkdir(mode=0o700)
+        before = self.store.load()
+        dry = self.store.garbage_collect_prepared(prepared_root)
+        self.assertIn({"prepared_path": f"candidate-{unknown}", "reason": "unregistered-prepared-runtime"}, dry["unknown"])
+        self.assertEqual(self.store.load()["generation"], before["generation"])
+
+        registered_path = prepared_root / f"candidate-{registered}"
+        registered_path.mkdir(mode=0o700)
+        (registered_path / "runtime").mkdir(mode=0o700)
+        metadata = {"candidate": {"identity_sha256": registered, "runtime_path": str(registered_path / "runtime")}}
+        metadata_bytes = retention.provenance._canonical_json(metadata) + b"\n"
+        (registered_path / "preparation.json").write_bytes(metadata_bytes)
+        state = self.store.load()
+        state["releases"][registered]["roles"] = ["retired"]
+        state["releases"][registered]["retired_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        state["operations"][f"prepared-{registered}"] = {"release_sha256": registered, "kind": "immutable-runtime-preparation", "started_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), "phase": "completed", "metadata_sha256": hashlib.sha256(metadata_bytes).hexdigest()}
+        self.store._save(state)
+        marker = self.store.load()
+        path_stat = os.lstat(registered_path)
+        root_stat = os.lstat(prepared_root)
+        marker["prepared_gc_transactions"][registered] = {"release_sha256": registered, "prepared_path": registered_path.name, "owner": {"st_dev": path_stat.st_dev, "st_ino": path_stat.st_ino, "st_uid": path_stat.st_uid}, "root_owner": {"st_dev": root_stat.st_dev, "st_ino": root_stat.st_ino, "st_uid": root_stat.st_uid}, "phase": "deleting", "started_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}
+        self.store._save(marker)
+        substituted = registered_path.with_name(registered_path.name + "-substituted")
+        registered_path.rename(substituted)
+        registered_path.mkdir(mode=0o700)
+        with self.assertRaises(retention.RetentionError):
+            self.store.garbage_collect_prepared(prepared_root, execute=True)
+        if os.name == "posix":
+            shutil.rmtree(substituted)
+            shutil.rmtree(registered_path)
+            recovered = self.store.garbage_collect_prepared(prepared_root, execute=True)
+            self.assertEqual(recovered["recovered"], [registered])
+            self.assertEqual(self.store.load()["prepared_gc_transactions"], {})
 
     def test_active_previous_pending_and_recovery_releases_are_never_gc_candidates(self) -> None:
         _, first = self.release("a")
