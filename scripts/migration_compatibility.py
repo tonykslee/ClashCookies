@@ -390,6 +390,25 @@ def _prisma_binary(runtime_root: Path) -> Path:
     _fail("retained Prisma tooling is unavailable")
 
 
+def _prisma_failure_diagnostic(result: subprocess.CompletedProcess[str]) -> str:
+    """Return bounded, credential-free failure context for a Prisma command."""
+    output = "\n".join(part for part in (result.stdout or "", result.stderr or "") if part)
+    output = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", output)
+    migration = re.search(r"(?im)\bMigration name:\s*([0-9]{14}_[A-Za-z0-9_]+)", output)
+    sqlstate_match = re.search(r"(?im)(?:\b(?:Database error code|SQLSTATE)\s*[:=]?\s*(?:E)?([0-9A-Z]{5})\b|\bSqlState\(\s*E?([0-9A-Z]{5})\s*\))", output)
+    sqlstate_code = (sqlstate_match.group(1) or sqlstate_match.group(2)) if sqlstate_match else None
+    sanitized = re.sub(r"(?i)(?:postgres(?:ql)?://)[^\s'\"]+", "postgresql://<redacted>", output)
+    sanitized = re.sub(r"(?i)(?:password|pwd|PGPASSWORD)\s*=\s*[^\s,;]+", "password=<redacted>", sanitized)
+    sanitized = " ".join(sanitized.split())
+    if len(sanitized) > 1200:
+        sanitized = sanitized[:1200] + "…"
+    return "; ".join([
+        f"migration={migration.group(1) if migration else 'unknown'}",
+        f"sqlstate={sqlstate_code or 'unknown'}",
+        f"detail={sanitized or 'no diagnostic output'}",
+    ])
+
+
 def _run_prisma(runtime_root: Path, env_file: Path | None, args: list[str], *, timeout_seconds: float, input_text: str | None = None, command_runner: Callable[[list[str], str | None, Path, float], subprocess.CompletedProcess[str]] | None = None, schema_root: Path | None = None) -> subprocess.CompletedProcess[str]:
     if command_runner is not None:
         try:
@@ -405,7 +424,7 @@ def _run_prisma(runtime_root: Path, env_file: Path | None, args: list[str], *, t
         except (OSError, subprocess.TimeoutExpired) as error:
             _fail(f"bounded Prisma migration operation failed: {type(error).__name__}")
     if result.returncode != 0:
-        _fail(f"bounded Prisma migration operation failed with exit code {result.returncode}")
+        _fail(f"bounded Prisma migration operation failed with exit code {result.returncode}; {_prisma_failure_diagnostic(result)}")
     return result
 
 

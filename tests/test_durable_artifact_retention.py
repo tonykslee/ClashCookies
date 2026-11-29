@@ -54,7 +54,7 @@ class DurableRetentionTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp.cleanup()
 
-    def release(self, token: str) -> tuple[dict[str, object], str]:
+    def release(self, token: str, authorization_envelope: dict[str, object] | None = None) -> tuple[dict[str, object], str]:
         artifact = (token.encode("ascii") * 1024)[:1024]
         source_sha = hashlib.sha256(f"{token}:source".encode("ascii")).hexdigest()[:40]
         producer_revision = hashlib.sha256(f"{token}:producer".encode("ascii")).hexdigest()[:40]
@@ -77,6 +77,8 @@ class DurableRetentionTests(unittest.TestCase):
         path.mkdir(mode=0o700)
         (path / "identity.json").write_text(json.dumps(identity, sort_keys=True, separators=(",", ":")), encoding="utf-8")
         (path / "artifact-service.zip").write_bytes(artifact)
+        if authorization_envelope is not None:
+            (path / "authorization-envelope.json").write_bytes(retention.provenance._canonical_json(authorization_envelope) + b"\n")
         if os.name == "posix":
             (path / "identity.json").chmod(0o600)
             (path / "artifact-service.zip").chmod(0o600)
@@ -192,6 +194,27 @@ class DurableRetentionTests(unittest.TestCase):
         self.assertEqual(state["retired_activation_archive"]["count"], 1)
         self.assertEqual(state["retired_activation_archive"]["last_operation_id"], "retired-0")
 
+    def test_retired_history_keeps_live_recovery_references_protected(self) -> None:
+        incumbent = "a" * 64
+        previous = "b" * 64
+        rollback = "c" * 64
+        candidate = "d" * 64
+        references = retention.RetentionStore._activation_reference_set({
+            "activation_operations": {},
+            "retired_activation_history": {
+                "operation": {
+                    "incumbent_release": incumbent,
+                    "previous_known_good_release": previous,
+                    "rollback_target": rollback,
+                    "candidate_release": candidate,
+                    "delivery_consumption": {"record_sha256": "e" * 64},
+                    "delivery_authorization": {"record": {}},
+                }
+            },
+        })
+        self.assertTrue({incumbent, previous, rollback}.issubset(references))
+        self.assertNotIn(candidate, references)
+
     def _durable_terminal_operation(self, operation_id: str, candidate: str, incumbent: str | None, generation: int) -> dict[str, object]:
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         subject = incumbent or retention.LEGACY_BASELINE_ID
@@ -212,7 +235,13 @@ class DurableRetentionTests(unittest.TestCase):
         return {"contract": "clashcookies.durable-activation-transaction", "version": 1, "operation_id": operation_id, "retry_key": operation_id, "candidate_release": candidate, "preparation_metadata_sha256": "b" * 64, "authorization_record_sha256": record_sha256, "authorization_id": operation_id, "authorization_scope": "activation-forward", "incumbent_release": incumbent, "previous_known_good_release": retention.LEGACY_BASELINE_ID, "rollback_target": subject, "rollback_kind": None, "rollback_authorization_record_sha256": None, "rollback_authorization_id": None, "rollback_retry_key": None, "expected_pointer_generation": generation, "rollback_expected_pointer_generation": None, "forward_consumption": consumption, "rollback_consumption": None, "delivery_consumption": {**consumption, "scope": "forward-release"}, "delivery_authorization": {"record": record}, "runtime_identity_sha256": candidate, "execution_mode": "isolated-test", "phase": "successful-activation", "intent": {"contract": "clashcookies.durable-activation-intent", "version": 1, "operation_id": operation_id, "retry_key": operation_id, "candidate_release": candidate, "preparation_metadata_sha256": "b" * 64, "authorization_record_sha256": record_sha256, "incumbent_release": incumbent, "previous_known_good_release": retention.LEGACY_BASELINE_ID, "rollback_target": subject, "expected_pointer_generation": generation, "execution_mode": "isolated-test"}, "observations": observations, "observation_history": {}, "restart": None, "rollback_progress": None, "migration": retention._default_migration_state(), "started_at": now, "updated_at": now}
 
     def test_ninth_successful_activation_is_durable_and_cleanup_eligible(self) -> None:
-        candidates = [self.release(f"capacity-real-{index}")[1] for index in range(9)]
+        candidates = [
+            self.release(
+                f"capacity-real-{index}",
+                {"record": {"authorization": {"authorization_id": f"capacity-real-{index}", "retry_key": f"capacity-real-{index}", "scope": "forward-release"}}},
+            )[1]
+            for index in range(9)
+        ]
         state = self.store.load()
         for digest in candidates:
             state["releases"][digest]["roles"] = ["retired"]

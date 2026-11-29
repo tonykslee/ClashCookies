@@ -2098,6 +2098,14 @@ class RetentionStore:
                 if isinstance(value, str) and value != LEGACY_BASELINE_ID:
                     references.add(value)
         for operation in state.get("retired_activation_history", {}).values():
+            # A retired terminal record may still be the only durable proof
+            # of an incumbent/rollback target needed for recovery.  Its
+            # candidate can be released once delivery evidence is retained,
+            # but these live recovery references remain physically protected.
+            for field in ("incumbent_release", "previous_known_good_release", "rollback_target"):
+                value = operation.get(field)
+                if isinstance(value, str) and value != LEGACY_BASELINE_ID:
+                    references.add(value)
             if operation.get("delivery_consumption") is not None and operation.get("delivery_authorization") is None:
                 value = operation.get("candidate_release")
                 if isinstance(value, str) and value != LEGACY_BASELINE_ID:

@@ -21,6 +21,33 @@ ROOT = Path(__file__).resolve().parents[1]
 POSTGRES_TOOLS = {name: shutil.which(name) for name in ("initdb", "pg_ctl", "createdb", "psql")}
 POSTGRES_REHEARSAL_AVAILABLE = os.name == "posix" and all(POSTGRES_TOOLS.values())
 class MigrationCompatibilityContractTests(unittest.TestCase):
+    def test_restored_raid_migration_matches_authenticated_successful_bytes(self) -> None:
+        migration = ROOT / "prisma/migrations/20260508110000_add_raid_intel_layout_marks/migration.sql"
+        self.assertEqual(hashlib.sha256(compatibility._migration_bytes(migration)).hexdigest(), "269a22b47ed9eee2c9c214217ec31190c6af3d82b9a914946fa2fa9a7f3344cd")
+        text = migration.read_text(encoding="utf-8")
+        self.assertEqual(text.count('"RaidIntelLayoutMark_scope_key"'), 1)
+        self.assertEqual(text.count('"RaidIntelLayoutMark_scope_idx"'), 1)
+        self.assertEqual(text.count('"RaidIntelLayoutMark_defender_idx"'), 1)
+        self.assertNotIn('"RaidIntelDistrictLayoutMark_guildId_sourceClanTag_raidSeasonStartTime_defenderTag_districtName_key"', text)
+
+    def test_prisma_failure_exposes_sanitized_migration_and_sqlstate(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory)
+            with self.assertRaisesRegex(compatibility.MigrationCompatibilityError, r"migration=20260618120000_add_cwl_event_instances; sqlstate=42P01") as raised:
+                compatibility._run_prisma(
+                    runtime,
+                    None,
+                    ["migrate", "deploy"],
+                    timeout_seconds=10,
+                    command_runner=lambda *_args: subprocess.CompletedProcess(
+                        ["prisma"], 1,
+                        "Migration name: 20260618120000_add_cwl_event_instances\nSqlState(E42P01)\nDATABASE_URL=postgresql://user:secret@db:5432/app",
+                        "",
+                    ),
+                )
+            self.assertNotIn("secret@db", str(raised.exception))
+            self.assertIn("postgresql://<redacted>", str(raised.exception))
+
     def test_repair_is_narrow_and_does_not_edit_historical_files(self) -> None:
         migration = ROOT / "prisma/migrations/20260305010000_currentwar_clantag_pk/migration.sql"
         before = hashlib.sha256(compatibility._migration_bytes(migration)).hexdigest()
