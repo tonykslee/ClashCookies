@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import copy
 from contextlib import nullcontext
 from pathlib import Path
 import sys
@@ -91,6 +92,125 @@ class DurableActivationBoundaryTests(unittest.TestCase):
         self.assertIs(result, operation)
         tx._ensure_delivery_consumed.assert_not_called()
         tx.store._reestablish_state_durability.assert_called_once_with()
+
+    def test_completed_restart_rebinds_identity_but_unfinished_retry_does_not(self) -> None:
+        store = object.__new__(retention.RetentionStore)
+        state = {
+            "active_release": "candidate-release",
+            "pointer_generation": 9,
+            "activation_operations": {
+                "restart-test": {
+                    "phase": "successful-activation",
+                    "candidate_release": "candidate-release",
+                    "restart": {
+                        "phase": "complete",
+                        "expected_pointer_generation": 8,
+                        "container_id": "old-container",
+                        "image_id": "sha256:old-image",
+                        "started_at": "2026-01-01T00:00:00Z",
+                        "updated_at": "2026-01-01T00:00:01Z",
+                    },
+                }
+            },
+        }
+        store.load = lambda: state  # type: ignore[method-assign]
+        store._save = Mock()  # type: ignore[method-assign]
+        store._reestablish_state_durability = Mock()  # type: ignore[method-assign]
+
+        rebound = retention.RetentionStore.begin_restart(
+            store,
+            "restart-test",
+            container_id="new-container",
+            image_id="sha256:new-image",
+            assume_locked=True,
+        )
+        restart = rebound["restart"]
+        self.assertEqual(restart["phase"], "intent")
+        self.assertEqual(restart["container_id"], "new-container")
+        self.assertEqual(restart["image_id"], "sha256:new-image")
+        self.assertEqual(restart["expected_pointer_generation"], 9)
+        store._reestablish_state_durability.assert_not_called()
+
+        restart["phase"] = "stopped"
+        restart["container_id"] = "unfinished-container"
+        restart["image_id"] = "sha256:unfinished-image"
+        with self.assertRaisesRegex(retention.RetentionError, "restart retry conflicts with durable identity"):
+            retention.RetentionStore.begin_restart(
+                store,
+                "restart-test",
+                container_id="substituted-container",
+                image_id="sha256:substituted-image",
+                assume_locked=True,
+            )
+        self.assertEqual(restart["phase"], "stopped")
+        self.assertEqual(restart["container_id"], "unfinished-container")
+        self.assertEqual(restart["image_id"], "sha256:unfinished-image")
+        store._reestablish_state_durability.assert_not_called()
+
+    def test_rollback_terminal_commit_persists_pointer_and_progress_together(self) -> None:
+        operation_id = "rollback-atomic-commit"
+        candidate_release = "a" * 64
+        preparation_metadata = "b" * 64
+        record_sha = "c" * 64
+        state = {
+            "pointer_generation": 4,
+            "active_release": candidate_release,
+            "previous_known_good_release": retention.LEGACY_BASELINE_ID,
+            "releases": {candidate_release: {"roles": [], "retired_at": None}},
+            "activation_operations": {
+                operation_id: {
+                    "operation_id": operation_id,
+                    "candidate_release": candidate_release,
+                    "preparation_metadata_sha256": preparation_metadata,
+                    "phase": "rollback-observed",
+                    "intent": {},
+                    "rollback_kind": "post-activation",
+                    "rollback_target": retention.LEGACY_BASELINE_ID,
+                    "incumbent_release": candidate_release,
+                    "expected_pointer_generation": 3,
+                    "rollback_expected_pointer_generation": 4,
+                    "authorization_record_sha256": "d" * 64,
+                    "authorization_id": "forward-authorization",
+                    "retry_key": "forward-retry",
+                    "rollback_authorization_record_sha256": record_sha,
+                    "rollback_authorization_id": "rollback-authorization",
+                    "rollback_retry_key": "rollback-retry",
+                    "rollback_consumption": {"state": "consumed"},
+                    "observations": {"rollback-observed": {"outcome": "healthy"}},
+                    "rollback_progress": {
+                        "phase": "health-verified",
+                        "expected_pointer_generation": 4,
+                        "container_id": "rollback-container",
+                        "image_id": "sha256:" + "e" * 64,
+                    },
+                }
+            },
+        }
+        store = object.__new__(retention.RetentionStore)
+        store.load = lambda: state  # type: ignore[method-assign]
+        saved: list[dict[str, object]] = []
+        store._save = lambda value: saved.append(copy.deepcopy(value))  # type: ignore[method-assign]
+        authority = retention._ActivationAuthority(
+            operation_id, candidate_release, preparation_metadata, record_sha,
+            "rollback-authorization", "rollback-retry", "activation-recovery",
+            "consumed", 4, "2026-01-01T00:00:00Z", retention._AUTHORITY_TOKEN,
+        )
+
+        result = store.transition_activation(
+            operation_id,
+            phase="successful-rollback",
+            authority=authority,
+            assume_locked=True,
+            complete_rollback_progress=True,
+        )
+
+        self.assertEqual(len(saved), 1)
+        persisted = saved[0]
+        self.assertEqual(persisted["pointer_generation"], 5)
+        self.assertIsNone(persisted["active_release"])
+        self.assertEqual(persisted["activation_operations"][operation_id]["phase"], "successful-rollback")
+        self.assertEqual(persisted["activation_operations"][operation_id]["rollback_progress"]["phase"], "complete")
+        self.assertEqual(result["rollback_progress"]["phase"], "complete")
 
 
 if __name__ == "__main__":

@@ -1,20 +1,27 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from dataclasses import replace
 import hashlib
 import importlib.util
+from io import BytesIO
 import json
 import os
 from collections.abc import Callable
 from pathlib import Path
+import secrets
+import shlex
 import shutil
+import socket
 import subprocess
 import sys
+import tarfile
 import time
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +41,7 @@ import durable_artifact_retention as retention
 import runtime_artifact_provenance as provenance
 import immutable_runtime_preparation as preparation
 import durable_activation_transaction as activation
+import immutable_runtime_lifecycle as lifecycle
 
 
 _DELIVERY_SPEC = importlib.util.spec_from_file_location("activation_integration_delivery_tests", ROOT / "tests" / "test_trusted_ssh_artifact_delivery.py")
@@ -45,6 +53,50 @@ _DELIVERY_SPEC.loader.exec_module(DELIVERY_TESTS)
 
 def _stamp(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _make_application_ready_test_candidate(candidate: dict[str, object]) -> dict[str, object]:
+    """Use the real health handler with test-only database and Discord dependencies."""
+    identity = candidate["identity"]
+    assert isinstance(identity, provenance.TrustedReleaseIdentity)
+    service_zip = Path(candidate["service_zip"])
+    with ZipFile(service_zip) as source_service:
+        source_archive = source_service.read(identity.archive_name)
+        manifest = json.loads(source_service.read(f"{identity.archive_name}.manifest.json"))
+    health_runtime = (
+        "const {PrismaClient}=require('@prisma/client');\n"
+        "const {startHealthcheckServer}=require('./services/HealthcheckServer');\n"
+        "const prisma=new PrismaClient();\n"
+        "startHealthcheckServer({checkDatabase:async()=>{await prisma.$queryRaw`SELECT 1`;},"
+        "isDiscordReady:()=>true});\n"
+    ).encode("utf-8")
+    with tarfile.open(fileobj=BytesIO(source_archive), mode="r:gz") as source_tar:
+        members: list[tuple[tarfile.TarInfo, bytes | None]] = []
+        for member in source_tar.getmembers():
+            payload = source_tar.extractfile(member).read() if member.isfile() else None
+            if member.name == "dist/ClashCookies.js":
+                payload = health_runtime
+                member.size = len(payload)
+            member.pax_headers = {}
+            members.append((member, payload))
+    archive_buffer = BytesIO()
+    with tarfile.open(fileobj=archive_buffer, mode="w:gz", format=tarfile.GNU_FORMAT) as output_tar:
+        for member, payload in members:
+            output_tar.addfile(member, BytesIO(payload) if payload is not None else None)
+    archive_bytes = archive_buffer.getvalue()
+    archive_digest = hashlib.sha256(archive_bytes).hexdigest()
+    manifest = json.loads(json.dumps(manifest))
+    manifest["artifact"].update({"archiveSha256": archive_digest, "archiveBytes": len(archive_bytes)})
+    manifest["integrity"]["sha256"] = archive_digest
+    manifest["measurements"].update({"archiveBytes": len(archive_bytes), "extractedFootprintBytes": sum(member.size for member, _ in members if member.isfile() and (member.name in {"package.json", "yarn.lock", "runtime-artifact-manifest.json"} or member.name.startswith(("dist/", "node_modules/", "prisma/"))))})
+    updated_zip = service_zip.with_name("application-ready-test-artifact-service.zip")
+    with ZipFile(updated_zip, "w") as output_service:
+        output_service.writestr(identity.archive_name, archive_bytes)
+        output_service.writestr(f"{identity.archive_name}.sha256", f"{archive_digest}  {identity.archive_name}\n")
+        output_service.writestr(f"{identity.archive_name}.manifest.json", json.dumps(manifest, ensure_ascii=True, sort_keys=True, separators=(",", ":")))
+    updated_identity = replace(identity, archive_sha256=archive_digest, archive_bytes=len(archive_bytes), artifact_service_zip_sha256=hashlib.sha256(updated_zip.read_bytes()).hexdigest(), artifact_service_zip_bytes=updated_zip.stat().st_size)
+    candidate.update({"identity": updated_identity, "service_zip": updated_zip, "archive_digest": archive_digest, "archive_bytes": len(archive_bytes), "external_manifest": manifest, "context": DELIVERY_TESTS.candidate_run_metadata(updated_identity), "receiver_context": {"repository": updated_identity.repository, "workflow_name": DELIVERY_TESTS.CANDIDATE_WORKFLOW_DISPLAY_NAME, "run_id": updated_identity.run_id, "run_attempt": updated_identity.run_attempt, "event": updated_identity.event, "source_ref": updated_identity.source_ref}})
+    return candidate
 
 
 def _phase_selective_retention_fsync_fault(
@@ -146,7 +198,86 @@ def _attestation_result(identity: provenance.TrustedReleaseIdentity, expectation
     }, "_verifierVersion": provenance.SUPPORTED_GH_VERSION}
 
 
+def _extend_test_authorization_allowlist(allowlist: provenance.AuthorizationRevisionAllowlist, identity: provenance.TrustedReleaseIdentity) -> provenance.AuthorizationRevisionAllowlist:
+    """Add one explicitly intended candidate revision to shared test policy."""
+    if identity.producer_workflow != allowlist.producer_workflow or identity.signer_workflow != allowlist.signer_workflow:
+        raise AssertionError("test candidate workflow does not match shared authorization policy")
+    extended = provenance.AuthorizationRevisionAllowlist(
+        producer_workflow=allowlist.producer_workflow,
+        producer_revisions=tuple(dict.fromkeys((*allowlist.producer_revisions, identity.producer_revision))),
+        signer_workflow=allowlist.signer_workflow,
+        signer_revisions=tuple(dict.fromkeys((*allowlist.signer_revisions, identity.signer_revision))),
+    )
+    provenance.validate_authorization_revision_allowlist(extended)
+    return extended
+
+
+def _write_test_authorization_allowlist(path: Path, allowlist: provenance.AuthorizationRevisionAllowlist) -> None:
+    path.write_bytes(provenance._canonical_json({
+        "producer_workflow": allowlist.producer_workflow,
+        "producer_revisions": list(allowlist.producer_revisions),
+        "signer_workflow": allowlist.signer_workflow,
+        "signer_revisions": list(allowlist.signer_revisions),
+    }) + b"\n")
+    path.chmod(0o600)
+
+
+def _write_test_verifier_wrapper(path: Path, fixtures: list[dict[str, object]]) -> None:
+    lines = [
+        "#!/bin/sh",
+        "set -eu",
+        'if [ "${1:-}" = version ]; then echo "gh version 2.89.0"; exit 0; fi',
+        'case "${3:-}" in',
+    ]
+    for fixture in fixtures:
+        identity = fixture["identity"]
+        assert isinstance(identity, provenance.TrustedReleaseIdentity)
+        verifier_output = Path(fixture["verifier_output"])
+        lines.append(f"  *{identity.archive_name}) printf '[%s]\\n' \"$(cat {shlex.quote(str(verifier_output))})\" ;;")
+    lines.extend([
+        '  *) printf \'[%s]\\n\' "$(cat "$CC_SYNTHETIC_VERIFIER_OUTPUT")" ;;',
+        "esac",
+        "",
+    ])
+    path.write_text("\n".join(lines), encoding="utf-8")
+    path.chmod(0o700)
+
+
 class PhaseSelectiveRetentionFsyncTests(unittest.TestCase):
+    def test_shared_candidate_revision_allowlist_round_trips_without_docker(self) -> None:
+        base = provenance.TrustedReleaseIdentity(
+            repository="tonykslee/ClashCookies", repository_id=668452496, repository_owner_id=18295450,
+            source_ref="refs/heads/dev", source_sha="a" * 40, event="push",
+            producer_workflow=provenance.RELEASE_PRODUCER_WORKFLOW, producer_revision="b" * 40,
+            signer_workflow=provenance.RELEASE_SIGNER_WORKFLOW, signer_revision="c" * 40,
+            run_id=1, run_attempt=1, artifact_id=1, artifact_name="candidate-1", artifact_class=provenance.PRODUCTION_CANDIDATE_ARTIFACT_CLASS,
+            artifact_service_zip_sha256="d" * 64, artifact_service_zip_bytes=1, archive_name="candidate.tar.gz", archive_sha256="e" * 64, archive_bytes=1,
+            platform="linux/amd64", image="node:20-bookworm", image_digest="f" * 64, authorization_context=provenance.OWNER_APPROVED_CANDIDATE_AUTHORIZATION_CONTEXT,
+        )
+        candidate = replace(base, source_sha="1" * 40, archive_name=f"clashcookies-runtime-{'1' * 40}.tar.gz", producer_revision="1" * 40, signer_revision="2" * 40)
+        initial = provenance.AuthorizationRevisionAllowlist(provenance.RELEASE_PRODUCER_WORKFLOW, (base.producer_revision,), provenance.RELEASE_SIGNER_WORKFLOW, (base.signer_revision,))
+        extended = _extend_test_authorization_allowlist(initial, candidate)
+        self.assertEqual(extended.producer_revisions, (base.producer_revision, candidate.producer_revision))
+        self.assertEqual(extended.signer_revisions, (base.signer_revision, candidate.signer_revision))
+        with TemporaryDirectory() as directory_name:
+            path = Path(directory_name) / "revision-allowlist.json"
+            _write_test_authorization_allowlist(path, extended)
+            parsed = provenance.authorization_revision_allowlist_from_json(json.loads(path.read_text(encoding="utf-8")))
+            self.assertEqual(parsed, extended)
+            if shutil.which("sh") is not None:
+                base_output = Path(directory_name) / "base-verifier.json"
+                candidate_output = Path(directory_name) / "candidate-verifier.json"
+                base_output.write_text("base-attestation", encoding="utf-8")
+                candidate_output.write_text("candidate-attestation", encoding="utf-8")
+                wrapper = Path(directory_name) / "gh-wrapper"
+                _write_test_verifier_wrapper(wrapper, [{"identity": base, "verifier_output": base_output}, {"identity": candidate, "verifier_output": candidate_output}])
+                environment = dict(os.environ)
+                environment["CC_SYNTHETIC_VERIFIER_OUTPUT"] = str(base_output)
+                for identity, expected in ((base, "base-attestation"), (candidate, "candidate-attestation")):
+                    result = subprocess.run(["sh", str(wrapper), "attestation", "verify", f"/tmp/{identity.archive_name}"], capture_output=True, text=True, check=True, env=environment)
+                    self.assertEqual(result.stdout, f"[{expected}]\n")
+
+
     def test_phase_selective_retention_fsync_fault_only_interrupts_target_phase(self) -> None:
         with TemporaryDirectory() as directory_name:
             retention_root = Path(directory_name) / "publication"
@@ -202,7 +333,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         if shutil.which("openssl") is None:
             raise unittest.SkipTest("OpenSSL Ed25519 is required")
 
-    def _fixture(self, root: Path, *, candidate_nonce: str = "default") -> dict[str, object]:
+    def _fixture(self, root: Path, *, candidate_nonce: str = "default", legacy_baseline: dict[str, object] | None = None) -> dict[str, object]:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         checkout = root / "checkout"
         publication = root / "publication"
@@ -218,7 +349,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         source_identity = provenance.TrustedReleaseIdentity(**json.loads(Path(os.environ["CC_RECEIVER_EXPECTED_IDENTITY"]).read_text(encoding="utf-8")))
         candidate_source = root / "candidate-source"
         candidate_source.mkdir(mode=0o700)
-        candidate = DELIVERY_TESTS.build_candidate_validator_fixture(candidate_source, source_zip, source_identity, candidate_nonce=candidate_nonce)
+        candidate = _make_application_ready_test_candidate(DELIVERY_TESTS.build_candidate_validator_fixture(candidate_source, source_zip, source_identity, candidate_nonce=candidate_nonce))
         identity = candidate["identity"]
         assert isinstance(identity, provenance.TrustedReleaseIdentity)
         candidate["service_zip"].chmod(0o600)
@@ -263,9 +394,8 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         gh_wrapper.chmod(0o700)
 
         allowlist_path = custody / "revision-allowlist.json"
-        allowlist_path.write_bytes(provenance._canonical_json({"producer_workflow": identity.producer_workflow, "producer_revisions": [identity.producer_revision], "signer_workflow": identity.signer_workflow, "signer_revisions": [identity.signer_revision]}) + b"\n")
-        allowlist_path.chmod(0o600)
         allowlist = provenance.AuthorizationRevisionAllowlist(identity.producer_workflow, (identity.producer_revision,), identity.signer_workflow, (identity.signer_revision,))
+        _write_test_authorization_allowlist(allowlist_path, allowlist)
         delivery_record = provenance.prepare_owner_authorization_record(identity, authorization_id="integration-delivery", issued_at=_stamp(now - timedelta(minutes=4)), expires_at=_stamp(now + timedelta(hours=23, minutes=56)), signing_key_id="integration-key", verification_context_sha256=context_digest, delivery_destination=str(publication), verification_completed_at=context["verificationCompletedAt"])
         delivery_envelope, trust = _sign_record(custody, delivery_record, "integration-key", repository_root=checkout)
         delivery_journal = provenance.AuthorizationReplayJournal(delivery_journal_root, repository_root=checkout)
@@ -278,13 +408,44 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         prepared_candidate = prepared / f"candidate-{retention.identity_digest(identity.__dict__)}"
         prepared_candidate.mkdir(mode=0o700)
         shutil.copytree(validation_workspace / "extracted-runtime", prepared_candidate / "runtime", symlinks=True)
-        legacy_runtime = legacy_root / "runtime"
-        legacy_runtime.mkdir(mode=0o700)
-        (legacy_runtime / "legacy.txt").write_text("legacy\n", encoding="utf-8")
-        legacy_integrity = preparation._integrity(legacy_runtime, maximum_bytes=preparation.MAX_LEGACY_BYTES, maximum_entries=preparation.MAX_LEGACY_ENTRIES)
-        store.register_legacy_baseline({"contract": "clashcookies.legacy-runtime-baseline", "version": 1, "id": retention.LEGACY_BASELINE_ID, "authenticated": False, "protected": True, "status": "preserved-verified", "runtime_path": str(legacy_runtime), "integrity": legacy_integrity, "identity": {"fixture": "real-activation-integration"}})
+        fixture_token = secrets.token_hex(8)
+        lifecycle_container_name = f"cc-public-lifecycle-{fixture_token}"
+        lifecycle_network = os.environ.get("CC_PREPARED_CANDIDATE_DOCKER_NETWORK", "bridge")
+        database_url = os.environ.get("CC_PREPARED_CANDIDATE_DATABASE_URL", "").strip()
+        self.assertTrue(database_url, "mandatory application-readiness fixture requires disposable PostgreSQL")
+        # Keep the disposable test binding outside the prepared runtime.  The
+        # lifecycle's production safety check rejects configuration files under
+        # the prepared tree, and this file is never part of the artifact.
+        self.assertNotIn("\n", database_url)
+        self.assertNotIn("\r", database_url)
+        runtime_env = root / "application-runtime.env"
+        runtime_env.write_text(f"DATABASE_URL={database_url}\n", encoding="utf-8")
+        runtime_env.chmod(0o600)
+        if legacy_baseline is None:
+            legacy_runtime = legacy_root / "runtime"
+            shutil.copytree(validation_workspace / "extracted-runtime", legacy_runtime, symlinks=True)
+            legacy_integrity = preparation._integrity(legacy_runtime, maximum_bytes=preparation.MAX_LEGACY_BYTES, maximum_entries=preparation.MAX_LEGACY_ENTRIES)
+            image_inspection = subprocess.run(["docker", "image", "inspect", "--format", "{{json .}}", identity.image], capture_output=True, text=True, check=False, timeout=30)
+            self.assertEqual(image_inspection.returncode, 0, image_inspection.stderr)
+            image_observation = json.loads(image_inspection.stdout)
+            custody_name = f"cc-legacy-custody-{fixture_token}"
+            incumbent_name = f"cc-legacy-incumbent-{fixture_token}"
+            legacy_anchor = subprocess.run(["docker", "create", "--name", custody_name, "--label", "com.clashcookies.runtime=legacy-custody", "--entrypoint", "/bin/sh", identity.image, "-c", "sleep 3600"], capture_output=True, text=True, check=False, timeout=30)
+            self.assertEqual(legacy_anchor.returncode, 0, legacy_anchor.stderr)
+            custody_id = legacy_anchor.stdout.strip()
+            self.addCleanup(subprocess.run, ["docker", "rm", "-f", custody_id], capture_output=True, check=False)
+            incumbent = subprocess.run(["docker", "run", "--detach", "--name", incumbent_name, "--label", "com.clashcookies.runtime=legacy", "--label", f"com.clashcookies.release={retention.LEGACY_BASELINE_ID}", "--entrypoint", "/bin/sh", identity.image, "-c", "sleep 3600"], capture_output=True, text=True, check=False, timeout=30)
+            self.assertEqual(incumbent.returncode, 0, incumbent.stderr)
+            incumbent_id = incumbent.stdout.strip()
+            self.addCleanup(subprocess.run, ["docker", "rm", "-f", incumbent_id], capture_output=True, check=False)
+            legacy_identity = {"source_sha": identity.source_sha, "image": identity.image, "image_digest": identity.image_digest, "platform": identity.platform, "image_observation": {"protected_image_ref": identity.image, "image_id": image_observation["Id"], "protected_container_id": custody_id, "protected_container_name": custody_name}, "container_observation": {"container_id": incumbent_id, "container_name": incumbent_name, "image_id": image_observation["Id"]}}
+        else:
+            legacy_runtime = Path(legacy_baseline["legacy_runtime"])
+            legacy_integrity = legacy_baseline["legacy_integrity"]
+            legacy_identity = json.loads(json.dumps(legacy_baseline["legacy_identity"]))
+        store.register_legacy_baseline({"contract": "clashcookies.legacy-runtime-baseline", "version": 1, "id": retention.LEGACY_BASELINE_ID, "authenticated": False, "protected": True, "status": "preserved-verified", "runtime_path": str(legacy_runtime), "integrity": legacy_integrity, "identity": legacy_identity})
         candidate_integrity = preparation._integrity(prepared_candidate / "runtime")
-        metadata = {"contract": preparation.PREPARATION_CONTRACT, "version": preparation.PREPARATION_VERSION, "status": "prepared-not-activated", "candidate": {"identity_sha256": retention.identity_digest(identity.__dict__), "identity": identity.__dict__, "runtime_integrity": candidate_integrity, "runtime_layout": "runtime", "runtime_path": str(prepared_candidate / "runtime"), "image": identity.image, "image_digest": identity.image_digest, "platform": identity.platform, "archive_validation": archive_validation}, "legacy": {"status": "preserved-verified", "authenticated": False, "baseline_id": retention.LEGACY_BASELINE_ID, "runtime_layout": "legacy-runtime-baseline", "identity": {"fixture": "real-activation-integration"}, "integrity": legacy_integrity, "runtime_path": str(legacy_runtime)}, "retention": {"publication": str(publication / f"release-{retention.identity_digest(identity.__dict__)}"), "operation_id": f"prepare-{retention.identity_digest(identity.__dict__)}", "registered": True, "active_pointer_changed": False, "previous_pointer_changed": False}, "recovery": {"state": "none", "protected": True}, "resource_measurements": {"fixture": "real-activation-integration"}}
+        metadata = {"contract": preparation.PREPARATION_CONTRACT, "version": preparation.PREPARATION_VERSION, "status": "prepared-not-activated", "candidate": {"identity_sha256": retention.identity_digest(identity.__dict__), "identity": identity.__dict__, "runtime_integrity": candidate_integrity, "runtime_layout": "runtime", "runtime_path": str(prepared_candidate / "runtime"), "image": identity.image, "image_digest": identity.image_digest, "platform": identity.platform, "archive_validation": archive_validation}, "legacy": {"status": "preserved-verified", "authenticated": False, "baseline_id": retention.LEGACY_BASELINE_ID, "runtime_layout": "legacy-runtime-baseline", "identity": legacy_identity, "integrity": legacy_integrity, "runtime_path": str(legacy_runtime)}, "retention": {"publication": str(publication / f"release-{retention.identity_digest(identity.__dict__)}"), "operation_id": f"prepare-{retention.identity_digest(identity.__dict__)}", "registered": True, "active_pointer_changed": False, "previous_pointer_changed": False}, "recovery": {"state": "none", "protected": True}, "resource_measurements": {"fixture": "real-activation-integration"}}
         metadata_path = prepared_candidate / "preparation.json"
         metadata_path.write_bytes(preparation._canonical(metadata) + b"\n")
         metadata_path.chmod(0o600)
@@ -295,12 +456,15 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         activation_journal = provenance.AuthorizationReplayJournal(activation_journal_root, repository_root=checkout)
         deployment_lock = root / "fb027-deploy.lock.flock"
         os.environ["DEPLOY_LOCK_FILE"] = str(deployment_lock)
-        return {"root": root, "checkout": checkout, "publication": publication, "prepared": prepared, "custody": custody, "trusted_root": trusted_root, "allowlist_path": allowlist_path, "allowlist": allowlist, "trust": trust, "delivery_envelope": delivery_envelope, "delivery_journal": delivery_journal, "activation_journal": activation_journal, "identity": identity, "identity_digest": identity_digest, "metadata_digest": metadata_digest, "run_metadata": candidate["context"], "deployment_lock": deployment_lock, "gh_wrapper": gh_wrapper, "verifier_output": verifier_output_path}
+        fixture = {"root": root, "checkout": checkout, "publication": publication, "prepared": prepared, "custody": custody, "trusted_root": trusted_root, "allowlist_path": allowlist_path, "allowlist": allowlist, "trust": trust, "delivery_envelope": delivery_envelope, "delivery_journal": delivery_journal, "activation_journal": activation_journal, "identity": identity, "identity_digest": identity_digest, "metadata_digest": metadata_digest, "run_metadata": candidate["context"], "deployment_lock": deployment_lock, "gh_wrapper": gh_wrapper, "verifier_output": verifier_output_path, "legacy_runtime": legacy_runtime, "legacy_integrity": legacy_integrity, "legacy_identity": legacy_identity, "lifecycle_container_name": lifecycle_container_name, "lifecycle_network": lifecycle_network, "runtime_env": runtime_env, "application_readiness_simulated": True}
+        fixture["_shared_allowlist_fixtures"] = [fixture]
+        _write_test_verifier_wrapper(gh_wrapper, [fixture])
+        return fixture
 
-    def _activation_authorization(self, fixture: dict[str, object], operation_id: str, retry_key: str, generation: int, rollback_target: str | None, recovery_kind: str | None, scope: str) -> tuple[dict[str, object], provenance.IndependentReleaseAuthorization]:
+    def _activation_authorization(self, fixture: dict[str, object], operation_id: str, retry_key: str, generation: int, rollback_target: str | None, recovery_kind: str | None, scope: str, execution_mode: str = "isolated-test") -> tuple[dict[str, object], provenance.IndependentReleaseAuthorization]:
         identity = fixture["identity"]
         assert isinstance(identity, provenance.TrustedReleaseIdentity)
-        binding = activation.activation_binding(operation_id=operation_id, retry_key=fixture.get("forward_retry_key", retry_key) if recovery_kind else retry_key, candidate_release=fixture["identity_digest"], preparation_metadata_sha256=fixture["metadata_digest"], incumbent_release=fixture.get("incumbent_release"), previous_known_good_release=fixture.get("previous_known_good_release", retention.LEGACY_BASELINE_ID), rollback_target=rollback_target, expected_pointer_generation=generation, destination=str(fixture["prepared"]), recovery_kind=recovery_kind, authorization_retry_key=retry_key)
+        binding = activation.activation_binding(operation_id=operation_id, retry_key=fixture.get("forward_retry_key", retry_key) if recovery_kind else retry_key, candidate_release=fixture["identity_digest"], preparation_metadata_sha256=fixture["metadata_digest"], incumbent_release=fixture.get("incumbent_release"), previous_known_good_release=fixture.get("previous_known_good_release", retention.LEGACY_BASELINE_ID), rollback_target=rollback_target, expected_pointer_generation=generation, destination=str(fixture["prepared"]), recovery_kind=recovery_kind, authorization_retry_key=retry_key, execution_mode=execution_mode)
         now = datetime.now(timezone.utc).replace(microsecond=0)
         record = provenance.prepare_owner_authorization_record(identity, authorization_id=retry_key, issued_at=_stamp(now - timedelta(minutes=1)), expires_at=_stamp(now + timedelta(hours=23, minutes=59)), signing_key_id="integration-key", scope=scope, recovery_context=("integration-recovery" if recovery_kind else None), verification_context_sha256=activation.activation_binding_digest(binding))
         envelope, _ = _sign_record(fixture["custody"], record, "integration-key", repository_root=fixture["checkout"])
@@ -320,24 +484,50 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         release_name = f"release-{digest}"
         release_path = Path(base["publication"]) / release_name
         shutil.copytree(Path(candidate["publication"]) / release_name, release_path)
-        shutil.copytree(Path(candidate["prepared"]) / f"candidate-{digest}", Path(base["prepared"]) / f"candidate-{digest}", symlinks=True)
+        candidate_prepared = Path(base["prepared"]) / f"candidate-{digest}"
+        shutil.copytree(Path(candidate["prepared"]) / f"candidate-{digest}", candidate_prepared, symlinks=True)
+        metadata_path = candidate_prepared / "preparation.json"
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        metadata["candidate"]["runtime_path"] = str(candidate_prepared / "runtime")
+        metadata["legacy"] = {"status": "preserved-verified", "authenticated": False, "baseline_id": retention.LEGACY_BASELINE_ID, "runtime_layout": "legacy-runtime-baseline", "identity": base["legacy_identity"], "integrity": base["legacy_integrity"], "runtime_path": str(base["legacy_runtime"])}
+        metadata["retention"]["publication"] = str(Path(base["publication"]) / release_name)
+        metadata_path.write_bytes(preparation._canonical(metadata) + b"\n")
+        metadata_path.chmod(0o600)
+        metadata_digest = hashlib.sha256(metadata_path.read_bytes()).hexdigest()
         context_path = release_path / "independent-verification-context.json"
         context_digest = hashlib.sha256(context_path.read_bytes()).hexdigest()
         context = json.loads(context_path.read_text(encoding="utf-8"))
         now = datetime.now(timezone.utc).replace(microsecond=0)
         delivery_record = provenance.prepare_owner_authorization_record(identity, authorization_id=f"integration-delivery-{digest[:12]}", issued_at=_stamp(now - timedelta(minutes=4)), expires_at=_stamp(now + timedelta(hours=23, minutes=56)), signing_key_id="integration-key", verification_context_sha256=context_digest, delivery_destination=str(base["publication"]), verification_completed_at=context["verificationCompletedAt"])
-        delivery_envelope, trust = _sign_record(Path(candidate["custody"]), delivery_record, "integration-key", repository_root=Path(base["checkout"]))
+        allowlist = _extend_test_authorization_allowlist(base["allowlist"], identity)
+        allowlist_path = Path(base["allowlist_path"])
+        _write_test_authorization_allowlist(allowlist_path, allowlist)
+        self.assertEqual(provenance.authorization_revision_allowlist_from_json(json.loads(allowlist_path.read_text(encoding="utf-8"))), allowlist)
+        self.assertIn(identity.producer_revision, allowlist.producer_revisions)
+        self.assertIn(identity.signer_revision, allowlist.signer_revisions)
+        shared_fixtures = base.get("_shared_allowlist_fixtures")
+        if not isinstance(shared_fixtures, list):
+            shared_fixtures = [base]
+        # Successive candidates share the existing owner authorization custody
+        # and replay journal so the coordinator can verify both the new
+        # candidate and the retained incumbent rollback target with one
+        # explicitly bound trust configuration.
+        delivery_envelope, trust = _sign_record(Path(base["custody"]), delivery_record, "integration-key", repository_root=Path(base["checkout"]))
         (release_path / "authorization-envelope.json").write_bytes(provenance._canonical_json(delivery_envelope) + b"\n")
         (release_path / "authorization-envelope.json").chmod(0o600)
-        delivery_journal = candidate["delivery_journal"]
+        delivery_journal = base["delivery_journal"]
         assert isinstance(delivery_journal, provenance.AuthorizationReplayJournal)
-        delivery_journal.reserve(delivery_envelope, identity, candidate["allowlist"], trust, operation="forward-release")
+        delivery_journal.reserve(delivery_envelope, identity, allowlist, trust, operation="forward-release")
         store = retention.RetentionStore(base["publication"], repository_root=base["checkout"], require_durable=True)
-        store.register_delivery(identity.__dict__, release_path, authorization_envelope=delivery_envelope, authorization_journal=delivery_journal, authorization_revision_allowlist=candidate["allowlist"], authorization_trust=trust, authorization_operation="forward-release")
+        store.register_delivery(identity.__dict__, release_path, authorization_envelope=delivery_envelope, authorization_journal=delivery_journal, authorization_revision_allowlist=allowlist, authorization_trust=trust, authorization_operation="forward-release")
         store.mark_operation(f"prepare-{digest}", digest, kind="immutable-runtime-preparation", phase="admission-approved")
-        store.update_operation(f"prepare-{digest}", phase="completed", metadata_sha256=candidate["metadata_digest"])
+        store.update_operation(f"prepare-{digest}", phase="completed", metadata_sha256=metadata_digest)
         merged = dict(candidate)
-        merged.update({"delivery_envelope": delivery_envelope, "delivery_journal": delivery_journal, "trust": trust})
+        shared_fixtures.append(merged)
+        for fixture in shared_fixtures:
+            fixture.update({"allowlist": allowlist, "allowlist_path": allowlist_path, "gh_wrapper": base["gh_wrapper"]})
+        _write_test_verifier_wrapper(Path(base["gh_wrapper"]), shared_fixtures)
+        merged.update({"delivery_envelope": delivery_envelope, "delivery_journal": delivery_journal, "trust": trust, "custody": base["custody"], "metadata_digest": metadata_digest, "legacy_runtime": base["legacy_runtime"], "legacy_integrity": base["legacy_integrity"], "legacy_identity": base["legacy_identity"], "lifecycle_container_name": base["lifecycle_container_name"], "lifecycle_network": base["lifecycle_network"], "runtime_env": base["runtime_env"], "application_readiness_simulated": True, "_shared_allowlist_fixtures": shared_fixtures})
         for key in ("publication", "prepared", "checkout", "deployment_lock", "activation_journal"):
             merged[key] = base[key]
         return merged
@@ -362,6 +552,16 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             return {"envelope": envelope, "operation": tx.store.load()["activation_operations"][operation_id]}
         tx.observe(operation_id, phase="candidate-health-verified", outcome=health_outcome, details={"subject": "candidate", "subject_release": fixture["identity_digest"]})
         return {"envelope": envelope, "operation": tx.store.load()["activation_operations"][operation_id]}
+
+    def test_revalidate_after_consumed_delivery_uses_the_historical_delivery_proof(self) -> None:
+        with TemporaryDirectory() as directory_name:
+            fixture = self._fixture(Path(directory_name))
+            tx = self._transaction(fixture)
+            result = self._forward_to_health(tx, fixture, "integration-consumed-delivery-revalidation", "integration-consumed-delivery-revalidation-forward")
+            operation = result["operation"]
+            self.assertIsNotNone(operation["delivery_consumption"])
+            revalidated = tx.revalidate_lifecycle_boundary(operation["operation_id"], expected_phase="candidate-health-verified")
+            self.assertEqual(revalidated["phase"], "candidate-health-verified")
 
     @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1", "mandatory Linux coordinator integration")
     def test_real_coordinator_first_activation_and_first_rollback(self) -> None:
@@ -396,6 +596,76 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             self.assertEqual(final["previous_known_good_release"], retention.LEGACY_BASELINE_ID)
             self.assertEqual(final["releases"][fixture["identity_digest"]]["roles"], ["retired"])
 
+    @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1" and os.environ.get("CC_REAL_RUNTIME_LIFECYCLE") == "1", "mandatory Linux Docker lifecycle integration")
+    def test_real_public_lifecycle_activate_and_restart_with_signed_fixture(self) -> None:
+        """Exercise public lifecycle methods against the existing signed fixture."""
+        with TemporaryDirectory() as directory_name:
+            fixture = self._fixture(Path(directory_name))
+            second = self._import_candidate_into_store(fixture, self._fixture(Path(directory_name) / "second", candidate_nonce="public-second", legacy_baseline=fixture))
+            tx = self._transaction(fixture)
+            state = tx.store.load()
+            operation_id = "integration-public-lifecycle"
+            retry_key = "integration-public-lifecycle-forward"
+            fixture.update({"forward_retry_key": retry_key, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
+            forward, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], retention.LEGACY_BASELINE_ID, None, "activation-forward", execution_mode="operational")
+            fixture["activation_journal"].reserve(forward, fixture["identity"], fixture["allowlist"], fixture["trust"], operation="activation-forward")
+            tx.begin(operation_id=operation_id, retry_key=retry_key, identity_sha256=fixture["identity_digest"], preparation_metadata_sha256=fixture["metadata_digest"], envelope=forward, rollback_target=retention.LEGACY_BASELINE_ID, execution_mode="operational")
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = int(probe.getsockname()[1])
+            coordinator = lifecycle.ImmutableRuntimeLifecycle(tx, lifecycle.LifecycleConfig(container_name=str(fixture["lifecycle_container_name"]), network=str(fixture["lifecycle_network"]), host_port=port, env_file=Path(fixture["runtime_env"]), health_path="/healthz", health_provenance="application"))
+            try:
+                activated = coordinator.activate(operation_id, activation_envelope=forward)
+                self.assertEqual(activated["phase"], "successful-activation")
+                committed = tx.store.load()
+                self.assertEqual(committed["active_release"], fixture["identity_digest"])
+                self.assertEqual(committed["activation_operations"][operation_id]["forward_consumption"]["state"], "consumed")
+                first_observation = committed["activation_operations"][operation_id]["observations"]["candidate-health-verified"]["evidence"]
+                self.assertTrue(first_observation["container_id"])
+                self.assertTrue(first_observation["image_id"].startswith("sha256:"))
+                self.assertEqual(first_observation["health"]["provenance"], "application")
+                self.assertEqual(fixture["activation_journal"].inspect(forward, fixture["identity"], fixture["allowlist"], fixture["trust"], operation="activation-forward", allow_consumed=True)["state"], "consumed")
+                first_generation = committed["pointer_generation"]
+                restarted = coordinator.restart_committed(operation_id)
+                self.assertEqual(restarted["phase"], "successful-activation")
+                self.assertEqual(tx.store.load()["activation_operations"][operation_id]["restart"]["phase"], "complete")
+                self.assertEqual(tx.store.load()["pointer_generation"], first_generation)
+                self.assertGreater(len(tx.store.load()["activation_operations"][operation_id]["observation_history"]["candidate-health-verified"]), 0)
+                restarted_again = coordinator.restart_committed(operation_id)
+                self.assertEqual(restarted_again["restart"]["phase"], "complete")
+                self.assertEqual(tx.store.load()["pointer_generation"], first_generation)
+
+                # A subsequent signed candidate exercises incumbent
+                # containment, authenticated target custody, and the public
+                # rollback method against the same real Docker runtime.
+                tx2 = self._transaction(second)
+                state = tx2.store.load()
+                second_operation_id = "integration-public-lifecycle-second"
+                second_retry_key = "integration-public-lifecycle-second-forward"
+                second.update({"forward_retry_key": second_retry_key, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
+                second_forward, _ = self._activation_authorization(second, second_operation_id, second_retry_key, state["pointer_generation"], state["active_release"], None, "activation-forward", execution_mode="operational")
+                second["activation_journal"].reserve(second_forward, second["identity"], second["allowlist"], second["trust"], operation="activation-forward")
+                tx2.begin(operation_id=second_operation_id, retry_key=second_retry_key, identity_sha256=second["identity_digest"], preparation_metadata_sha256=second["metadata_digest"], envelope=second_forward, rollback_target=state["active_release"], execution_mode="operational")
+                coordinator2 = lifecycle.ImmutableRuntimeLifecycle(tx2, lifecycle.LifecycleConfig(container_name=str(second["lifecycle_container_name"]), network=str(second["lifecycle_network"]), host_port=port, env_file=Path(second["runtime_env"]), health_path="/healthz", health_provenance="application"))
+                activated_second = coordinator2.activate(second_operation_id, activation_envelope=second_forward)
+                self.assertEqual(activated_second["phase"], "successful-activation")
+                state = tx2.store.load()
+                second.update({"incumbent_release": state["activation_operations"][second_operation_id]["incumbent_release"], "previous_known_good_release": state["activation_operations"][second_operation_id]["previous_known_good_release"]})
+                recovery, _ = self._activation_authorization(second, second_operation_id, "integration-public-lifecycle-second-recovery", state["pointer_generation"], state["activation_operations"][second_operation_id]["rollback_target"], "post-activation", "activation-recovery", execution_mode="operational")
+                second["activation_journal"].reserve(recovery, second["identity"], second["allowlist"], second["trust"], operation="activation-recovery")
+                rolled_back = coordinator2.rollback(second_operation_id, recovery)
+                self.assertEqual(rolled_back["phase"], "successful-rollback")
+                final = tx2.store.load()
+                self.assertEqual(final["active_release"], fixture["identity_digest"])
+                self.assertEqual(final["pointer_generation"], 3)
+                rollback_progress = final["activation_operations"][second_operation_id]["rollback_progress"]
+                self.assertEqual(rollback_progress["phase"], "complete")
+                self.assertEqual(final["activation_operations"][second_operation_id]["rollback_consumption"]["state"], "consumed")
+                self.assertTrue(final["activation_operations"][second_operation_id]["observations"]["rollback-observed"]["evidence"]["container_id"])
+            finally:
+                subprocess.run(["docker", "rm", "-f", str(fixture["lifecycle_container_name"])], check=False, capture_output=True)
+                subprocess.run(["docker", "rm", "-f", str(second["lifecycle_container_name"])], check=False, capture_output=True)
+
     @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1", "mandatory Linux coordinator integration")
     def test_real_coordinator_three_successive_activations_and_subsequent_rollback(self) -> None:
         """Drive three generations, then rollback the authenticated incumbent."""
@@ -404,7 +674,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             fixture = base
             candidates = [base]
             for index in (1, 2):
-                imported = self._import_candidate_into_store(base, self._fixture(Path(directory_name) / f"successive-{index}", candidate_nonce=f"successive-{index}"))
+                imported = self._import_candidate_into_store(base, self._fixture(Path(directory_name) / f"successive-{index}", candidate_nonce=f"successive-{index}", legacy_baseline=base))
                 candidates.append(imported)
             for index, fixture in enumerate(candidates):
                 tx = self._transaction(fixture)
@@ -459,7 +729,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             health_tx = self._transaction(health_base)
             self._forward_to_health(health_tx, health_base, "integration-authenticated-incumbent", "integration-authenticated-incumbent-forward")
             health_tx.advance("integration-authenticated-incumbent", "successful-activation")
-            health_fixture = self._import_candidate_into_store(health_base, self._fixture(Path(directory_name) / "failed-health-candidate", candidate_nonce="failed-health-candidate"))
+            health_fixture = self._import_candidate_into_store(health_base, self._fixture(Path(directory_name) / "failed-health-candidate", candidate_nonce="failed-health-candidate", legacy_baseline=health_base))
             health_tx = self._transaction(health_fixture)
             health_operation_id = "integration-failed-health"
             health_result = self._forward_to_health(health_tx, health_fixture, health_operation_id, "integration-failed-health-forward", health_outcome="failed")

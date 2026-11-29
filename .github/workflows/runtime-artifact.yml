@@ -168,6 +168,15 @@ jobs:
           RUNTIME_ARTIFACT_IMAGE: node:20-bookworm@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5
         run: python -m unittest discover -s tests -p 'test_immutable_runtime_preparation.py' -v
 
+      - name: Run mandatory genuine immutable runtime lifecycle integration
+        env:
+          CC_REAL_RUNTIME_LIFECYCLE: "1"
+          RUNTIME_ARTIFACT_IMAGE: node:20-bookworm@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5
+        run: |
+          set -euo pipefail
+          docker pull --platform linux/amd64 "$RUNTIME_ARTIFACT_IMAGE"
+          python -m unittest tests.test_immutable_runtime_lifecycle.ImmutableRuntimeLifecycleTests.test_real_pinned_image_prebuilt_start_and_fresh_identity_health -v
+
       - name: Acquire independently trusted offline verification root
         env:
           GH_TOKEN: ${{ github.token }}
@@ -512,9 +521,23 @@ jobs:
           done
           exit 1
 
+      - name: Run mandatory public lifecycle integration early
+        if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
+        env:
+          CC_REAL_RUNTIME_LIFECYCLE: "1"
+          CC_PREPARED_CANDIDATE_DATABASE_URL: postgresql://postgres:artifact-test-password@runtime-artifact-postgres:5432/artifact_probe?schema=public
+          CC_PREPARED_CANDIDATE_DOCKER_NETWORK: runtime-artifact-validation
+        run: |
+          set -euo pipefail
+          test "$CC_REAL_RECEIVER" = 1
+          test "$CC_RECEIVER_NETWORK_DISABLED" = 1
+          docker pull --platform "$RUNTIME_ARTIFACT_PLATFORM" "$RUNTIME_ARTIFACT_IMAGE"
+          python -m unittest tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_activate_and_restart_with_signed_fixture -v
+
       - name: Run mandatory genuine Linux/OpenSSH receiver integration
         if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
         env:
+          CC_REAL_RUNTIME_LIFECYCLE: "1"
           CC_PREPARED_CANDIDATE_DATABASE_URL: postgresql://postgres:artifact-test-password@runtime-artifact-postgres:5432/artifact_probe?schema=public
           CC_PREPARED_CANDIDATE_DOCKER_NETWORK: runtime-artifact-validation
         run: |
