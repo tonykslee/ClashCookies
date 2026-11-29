@@ -197,7 +197,53 @@ def _attestation_result(identity: provenance.TrustedReleaseIdentity, expectation
     }, "_verifierVersion": provenance.SUPPORTED_GH_VERSION}
 
 
+def _extend_test_authorization_allowlist(allowlist: provenance.AuthorizationRevisionAllowlist, identity: provenance.TrustedReleaseIdentity) -> provenance.AuthorizationRevisionAllowlist:
+    """Add one explicitly intended candidate revision to shared test policy."""
+    if identity.producer_workflow != allowlist.producer_workflow or identity.signer_workflow != allowlist.signer_workflow:
+        raise AssertionError("test candidate workflow does not match shared authorization policy")
+    extended = provenance.AuthorizationRevisionAllowlist(
+        producer_workflow=allowlist.producer_workflow,
+        producer_revisions=tuple(dict.fromkeys((*allowlist.producer_revisions, identity.producer_revision))),
+        signer_workflow=allowlist.signer_workflow,
+        signer_revisions=tuple(dict.fromkeys((*allowlist.signer_revisions, identity.signer_revision))),
+    )
+    provenance.validate_authorization_revision_allowlist(extended)
+    return extended
+
+
+def _write_test_authorization_allowlist(path: Path, allowlist: provenance.AuthorizationRevisionAllowlist) -> None:
+    path.write_bytes(provenance._canonical_json({
+        "producer_workflow": allowlist.producer_workflow,
+        "producer_revisions": list(allowlist.producer_revisions),
+        "signer_workflow": allowlist.signer_workflow,
+        "signer_revisions": list(allowlist.signer_revisions),
+    }) + b"\n")
+    path.chmod(0o600)
+
+
 class PhaseSelectiveRetentionFsyncTests(unittest.TestCase):
+    def test_shared_candidate_revision_allowlist_round_trips_without_docker(self) -> None:
+        base = provenance.TrustedReleaseIdentity(
+            repository="tonykslee/ClashCookies", repository_id=668452496, repository_owner_id=18295450,
+            source_ref="refs/heads/dev", source_sha="a" * 40, event="push",
+            producer_workflow=provenance.RELEASE_PRODUCER_WORKFLOW, producer_revision="b" * 40,
+            signer_workflow=provenance.RELEASE_SIGNER_WORKFLOW, signer_revision="c" * 40,
+            run_id=1, run_attempt=1, artifact_id=1, artifact_name="candidate-1", artifact_class=provenance.PRODUCTION_CANDIDATE_ARTIFACT_CLASS,
+            artifact_service_zip_sha256="d" * 64, artifact_service_zip_bytes=1, archive_name="candidate.tar.gz", archive_sha256="e" * 64, archive_bytes=1,
+            platform="linux/amd64", image="node:20-bookworm", image_digest="f" * 64, authorization_context=provenance.OWNER_APPROVED_CANDIDATE_AUTHORIZATION_CONTEXT,
+        )
+        candidate = replace(base, producer_revision="1" * 40, signer_revision="2" * 40)
+        initial = provenance.AuthorizationRevisionAllowlist(provenance.RELEASE_PRODUCER_WORKFLOW, (base.producer_revision,), provenance.RELEASE_SIGNER_WORKFLOW, (base.signer_revision,))
+        extended = _extend_test_authorization_allowlist(initial, candidate)
+        self.assertEqual(extended.producer_revisions, (base.producer_revision, candidate.producer_revision))
+        self.assertEqual(extended.signer_revisions, (base.signer_revision, candidate.signer_revision))
+        with TemporaryDirectory() as directory_name:
+            path = Path(directory_name) / "revision-allowlist.json"
+            _write_test_authorization_allowlist(path, extended)
+            parsed = provenance.authorization_revision_allowlist_from_json(json.loads(path.read_text(encoding="utf-8")))
+            self.assertEqual(parsed, extended)
+
+
     def test_phase_selective_retention_fsync_fault_only_interrupts_target_phase(self) -> None:
         with TemporaryDirectory() as directory_name:
             retention_root = Path(directory_name) / "publication"
@@ -314,9 +360,8 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         gh_wrapper.chmod(0o700)
 
         allowlist_path = custody / "revision-allowlist.json"
-        allowlist_path.write_bytes(provenance._canonical_json({"producer_workflow": identity.producer_workflow, "producer_revisions": [identity.producer_revision], "signer_workflow": identity.signer_workflow, "signer_revisions": [identity.signer_revision]}) + b"\n")
-        allowlist_path.chmod(0o600)
         allowlist = provenance.AuthorizationRevisionAllowlist(identity.producer_workflow, (identity.producer_revision,), identity.signer_workflow, (identity.signer_revision,))
+        _write_test_authorization_allowlist(allowlist_path, allowlist)
         delivery_record = provenance.prepare_owner_authorization_record(identity, authorization_id="integration-delivery", issued_at=_stamp(now - timedelta(minutes=4)), expires_at=_stamp(now + timedelta(hours=23, minutes=56)), signing_key_id="integration-key", verification_context_sha256=context_digest, delivery_destination=str(publication), verification_completed_at=context["verificationCompletedAt"])
         delivery_envelope, trust = _sign_record(custody, delivery_record, "integration-key", repository_root=checkout)
         delivery_journal = provenance.AuthorizationReplayJournal(delivery_journal_root, repository_root=checkout)
@@ -377,7 +422,9 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         activation_journal = provenance.AuthorizationReplayJournal(activation_journal_root, repository_root=checkout)
         deployment_lock = root / "fb027-deploy.lock.flock"
         os.environ["DEPLOY_LOCK_FILE"] = str(deployment_lock)
-        return {"root": root, "checkout": checkout, "publication": publication, "prepared": prepared, "custody": custody, "trusted_root": trusted_root, "allowlist_path": allowlist_path, "allowlist": allowlist, "trust": trust, "delivery_envelope": delivery_envelope, "delivery_journal": delivery_journal, "activation_journal": activation_journal, "identity": identity, "identity_digest": identity_digest, "metadata_digest": metadata_digest, "run_metadata": candidate["context"], "deployment_lock": deployment_lock, "gh_wrapper": gh_wrapper, "verifier_output": verifier_output_path, "legacy_runtime": legacy_runtime, "legacy_integrity": legacy_integrity, "legacy_identity": legacy_identity, "lifecycle_container_name": lifecycle_container_name, "lifecycle_network": lifecycle_network, "runtime_env": runtime_env, "application_readiness_simulated": True}
+        fixture = {"root": root, "checkout": checkout, "publication": publication, "prepared": prepared, "custody": custody, "trusted_root": trusted_root, "allowlist_path": allowlist_path, "allowlist": allowlist, "trust": trust, "delivery_envelope": delivery_envelope, "delivery_journal": delivery_journal, "activation_journal": activation_journal, "identity": identity, "identity_digest": identity_digest, "metadata_digest": metadata_digest, "run_metadata": candidate["context"], "deployment_lock": deployment_lock, "gh_wrapper": gh_wrapper, "verifier_output": verifier_output_path, "legacy_runtime": legacy_runtime, "legacy_integrity": legacy_integrity, "legacy_identity": legacy_identity, "lifecycle_container_name": lifecycle_container_name, "lifecycle_network": lifecycle_network, "runtime_env": runtime_env, "application_readiness_simulated": True}
+        fixture["_shared_allowlist_fixtures"] = [fixture]
+        return fixture
 
     def _activation_authorization(self, fixture: dict[str, object], operation_id: str, retry_key: str, generation: int, rollback_target: str | None, recovery_kind: str | None, scope: str, execution_mode: str = "isolated-test") -> tuple[dict[str, object], provenance.IndependentReleaseAuthorization]:
         identity = fixture["identity"]
@@ -417,6 +464,15 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         context = json.loads(context_path.read_text(encoding="utf-8"))
         now = datetime.now(timezone.utc).replace(microsecond=0)
         delivery_record = provenance.prepare_owner_authorization_record(identity, authorization_id=f"integration-delivery-{digest[:12]}", issued_at=_stamp(now - timedelta(minutes=4)), expires_at=_stamp(now + timedelta(hours=23, minutes=56)), signing_key_id="integration-key", verification_context_sha256=context_digest, delivery_destination=str(base["publication"]), verification_completed_at=context["verificationCompletedAt"])
+        allowlist = _extend_test_authorization_allowlist(base["allowlist"], identity)
+        allowlist_path = Path(base["allowlist_path"])
+        _write_test_authorization_allowlist(allowlist_path, allowlist)
+        self.assertEqual(provenance.authorization_revision_allowlist_from_json(json.loads(allowlist_path.read_text(encoding="utf-8"))), allowlist)
+        self.assertIn(identity.producer_revision, allowlist.producer_revisions)
+        self.assertIn(identity.signer_revision, allowlist.signer_revisions)
+        shared_fixtures = base.get("_shared_allowlist_fixtures")
+        if not isinstance(shared_fixtures, list):
+            shared_fixtures = [base]
         # Successive candidates share the existing owner authorization custody
         # and replay journal so the coordinator can verify both the new
         # candidate and the retained incumbent rollback target with one
@@ -426,13 +482,16 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         (release_path / "authorization-envelope.json").chmod(0o600)
         delivery_journal = base["delivery_journal"]
         assert isinstance(delivery_journal, provenance.AuthorizationReplayJournal)
-        delivery_journal.reserve(delivery_envelope, identity, base["allowlist"], trust, operation="forward-release")
+        delivery_journal.reserve(delivery_envelope, identity, allowlist, trust, operation="forward-release")
         store = retention.RetentionStore(base["publication"], repository_root=base["checkout"], require_durable=True)
-        store.register_delivery(identity.__dict__, release_path, authorization_envelope=delivery_envelope, authorization_journal=delivery_journal, authorization_revision_allowlist=base["allowlist"], authorization_trust=trust, authorization_operation="forward-release")
+        store.register_delivery(identity.__dict__, release_path, authorization_envelope=delivery_envelope, authorization_journal=delivery_journal, authorization_revision_allowlist=allowlist, authorization_trust=trust, authorization_operation="forward-release")
         store.mark_operation(f"prepare-{digest}", digest, kind="immutable-runtime-preparation", phase="admission-approved")
         store.update_operation(f"prepare-{digest}", phase="completed", metadata_sha256=metadata_digest)
         merged = dict(candidate)
-        merged.update({"delivery_envelope": delivery_envelope, "delivery_journal": delivery_journal, "trust": trust, "allowlist": base["allowlist"], "allowlist_path": base["allowlist_path"], "custody": base["custody"], "metadata_digest": metadata_digest, "legacy_runtime": base["legacy_runtime"], "legacy_integrity": base["legacy_integrity"], "legacy_identity": base["legacy_identity"], "lifecycle_container_name": base["lifecycle_container_name"], "lifecycle_network": base["lifecycle_network"], "runtime_env": base["runtime_env"], "application_readiness_simulated": True})
+        shared_fixtures.append(merged)
+        for fixture in shared_fixtures:
+            fixture.update({"allowlist": allowlist, "allowlist_path": allowlist_path})
+        merged.update({"delivery_envelope": delivery_envelope, "delivery_journal": delivery_journal, "trust": trust, "custody": base["custody"], "metadata_digest": metadata_digest, "legacy_runtime": base["legacy_runtime"], "legacy_integrity": base["legacy_integrity"], "legacy_identity": base["legacy_identity"], "lifecycle_container_name": base["lifecycle_container_name"], "lifecycle_network": base["lifecycle_network"], "runtime_env": base["runtime_env"], "application_readiness_simulated": True, "_shared_allowlist_fixtures": shared_fixtures})
         for key in ("publication", "prepared", "checkout", "deployment_lock", "activation_journal"):
             merged[key] = base[key]
         return merged
