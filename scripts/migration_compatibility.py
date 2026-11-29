@@ -359,7 +359,7 @@ const { PrismaClient } = require('@prisma/client');
         EXISTS (SELECT 1 FROM pg_class i JOIN pg_index x ON x.indexrelid = i.oid JOIN pg_class t ON t.oid = x.indrelid JOIN pg_namespace n ON n.oid = t.relnamespace JOIN pg_namespace ni ON ni.oid = i.relnamespace
                  WHERE n.nspname = 'public' AND t.relname = 'CwlEventClan' AND i.relname = 'CwlEventClan_current_clan_key'
                    AND ni.nspname = 'public' AND x.indisunique AND x.indisvalid AND x.indisready AND x.indnatts = 1 AND x.indnkeyatts = 1
-                   AND (SELECT array_agg(a.attname ORDER BY k.ord) FROM unnest(x.indkey) WITH ORDINALITY AS k(attnum, ord)
+                   AND (SELECT array_agg(a.attname::text ORDER BY k.ord) FROM unnest(x.indkey) WITH ORDINALITY AS k(attnum, ord)
                          JOIN pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = k.attnum WHERE k.attnum > 0) = ARRAY['clanTag']::text[]
                    AND pg_get_expr(x.indpred, x.indrelid) = '("isCurrent" = true)') AS partial_unique_current_clan_index,
         EXISTS (SELECT 1 FROM pg_constraint f JOIN pg_class t ON t.oid = f.conrelid JOIN pg_class r ON r.oid = f.confrelid JOIN pg_namespace n ON n.oid = t.relnamespace JOIN pg_namespace rn ON rn.oid = r.relnamespace
