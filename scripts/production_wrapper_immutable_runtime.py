@@ -81,12 +81,6 @@ def _read_json(path: Path, label: str, *, canonical_newline: bool = False) -> di
     return value
 
 
-def _env_path(name: str, fallback: str | None = None) -> Path:
-    if fallback is not None and name not in os.environ:
-        os.environ[name] = fallback
-    return _path(name)
-
-
 def _positive_float(name: str, default: str) -> float:
     value = os.environ.get(name, default)
     try:
@@ -115,7 +109,7 @@ def _mode(args: argparse.Namespace) -> str:
     return configured
 
 
-def _identity_and_paths() -> tuple[retention.RetentionStore, dict[str, Any], Path, dict[str, Any], provenance.AuthorizationTrustConfig, provenance.AuthorizationRevisionAllowlist, Path, Path, Path, Path, str]:
+def _identity_and_paths() -> tuple[retention.RetentionStore, dict[str, Any], Path, dict[str, Any], dict[str, Any], provenance.AuthorizationTrustConfig, provenance.AuthorizationRevisionAllowlist, Path, Path, Path, Path, str]:
     publication_root = _path(PUBLICATION_ENV, directory=True)
     prepared_root = _path(PREPARED_ENV, directory=True)
     repository_root = _path(REPOSITORY_ENV, directory=True)
@@ -134,17 +128,26 @@ def _identity_and_paths() -> tuple[retention.RetentionStore, dict[str, Any], Pat
     _require(retention.identity_digest(identity) == identity_sha256, "retained identity digest is contradictory")
     release_path = publication_root / f"release-{identity_sha256}"
     _require(record.get("publication_name") == release_path.name and release_path.is_dir() and not release_path.is_symlink(), "retained publication is not the exact identity-owned path")
+    store._verify_owned_release(release_path, record)
     context = _read_json(release_path / "independent-verification-context.json", "retained verification context", canonical_newline=True)
+    try:
+        provenance.validate_candidate_verification_context(context, provenance.TrustedReleaseIdentity(**identity))
+    except (TypeError, provenance.ProvenanceError) as error:
+        _fail(f"retained verification context is invalid: {error}")
+    expectation = _read_json(release_path / "verification-expectation.json", "retained verification expectation", canonical_newline=True)
+    _require(expectation.get("contract") == "clashcookies.retained-verification-expectation" and expectation.get("version") == 1 and expectation.get("identity_sha256") == identity_sha256, "retained verification expectation is not bound to the exact identity")
+    workflow_name = expectation.get("workflow_name")
+    _require(isinstance(workflow_name, str) and workflow_name != "", "retained verification expectation omits the exact workflow name")
     envelope_path = release_path / "authorization-envelope.json"
     delivery_envelope = _read_json(envelope_path, "retained delivery authorization", canonical_newline=True)
     trust, allowlist, authorization_allowlist_path, delivery_journal_path = preparation._load_policy(policy, repository_root, publication_root, prepared_root, trusted_root)
     activation_journal_path = _path(ACTIVATION_JOURNAL_ENV, directory=True)
     _require(activation_journal_path.resolve() != delivery_journal_path.resolve(), "activation and delivery replay journals must be separate")
-    return store, identity, release_path, context, trust, allowlist, authorization_allowlist_path, delivery_journal_path, activation_journal_path, prepared_root, trusted_root_version
+    return store, identity, release_path, delivery_envelope, {"name": workflow_name}, trust, allowlist, authorization_allowlist_path, delivery_journal_path, activation_journal_path, prepared_root, trusted_root_version
 
 
 def _transaction() -> tuple[activation.ActivationTransaction, lifecycle.LifecycleConfig, ExitStack, dict[str, Any], dict[str, Any], retention.RetentionStore]:
-    store, identity, release_path, context, trust, allowlist, authorization_allowlist_path, delivery_journal_path, activation_journal_path, prepared_root, trusted_root_version = _identity_and_paths()
+    store, identity, release_path, delivery_envelope, run_metadata, trust, allowlist, authorization_allowlist_path, delivery_journal_path, activation_journal_path, prepared_root, trusted_root_version = _identity_and_paths()
     deployment_lock = _path("DEPLOY_LOCK_FILE")
     _require(os.environ.get("DEPLOY_LOCK_FD", "").isdigit(), "immutable wrapper requires the inherited FB-027 lock descriptor")
     activation_envelope_path = _path(AUTHORIZATION_ENV) if os.environ.get(AUTHORIZATION_ENV) else None
@@ -156,23 +159,25 @@ def _transaction() -> tuple[activation.ActivationTransaction, lifecycle.Lifecycl
     delivery_journal = provenance.AuthorizationReplayJournal(delivery_journal_path, repository_root=store.repository_root)
     stack.callback(activation_journal.close)
     stack.callback(delivery_journal.close)
-    transaction = activation.ActivationTransaction(store, prepared_root=prepared_root, deployment_lock_file=deployment_lock, journal=activation_journal, delivery_journal=delivery_journal, delivery_envelope=delivery_envelope, trust=trust, revision_allowlist=allowlist, authorization_allowlist_path=authorization_allowlist_path, trusted_root=_path(TRUSTED_ROOT_ENV), trusted_root_version=trusted_root_version, run_metadata=context)
+    transaction = activation.ActivationTransaction(store, prepared_root=prepared_root, deployment_lock_file=deployment_lock, journal=activation_journal, delivery_journal=delivery_journal, delivery_envelope=delivery_envelope, trust=trust, revision_allowlist=allowlist, authorization_allowlist_path=authorization_allowlist_path, trusted_root=_path(TRUSTED_ROOT_ENV), trusted_root_version=trusted_root_version, run_metadata=run_metadata)
     config = lifecycle.LifecycleConfig(container_name=os.environ.get("CC_IMMUTABLE_RUNTIME_CONTAINER_NAME", os.environ.get("NORMAL_CONTAINER", "clashcookies-app")), network=os.environ.get("CC_IMMUTABLE_RUNTIME_NETWORK", os.environ.get("PROD_NETWORK", "clashcookies-prod_default")), host_port=_port(), env_file=_path("DEPLOY_RUNTIME_ENV_FILE") if os.environ.get("DEPLOY_RUNTIME_ENV_FILE") else _path("RUNTIME_ENV_FILE") if os.environ.get("RUNTIME_ENV_FILE") else None, health_path=os.environ.get("CC_IMMUTABLE_RUNTIME_HEALTH_PATH", "/healthz"), health_provenance="application", stop_timeout_seconds=_positive_float("DEPLOY_CONTAINER_STOP_TIMEOUT_SECONDS", "20"), docker_timeout_seconds=_positive_float("DEPLOY_CONTAINER_OPERATION_TIMEOUT_SECONDS", "15"), health_timeout_seconds=_positive_float("CC_IMMUTABLE_RUNTIME_HEALTH_TIMEOUT_SECONDS", "300"), poll_interval_seconds=_positive_float("CC_IMMUTABLE_RUNTIME_POLL_INTERVAL_SECONDS", "0.2"))
     return transaction, config, stack, identity, activation_envelope, store
 
 
 def _assert_code_only(transaction: activation.ActivationTransaction, identity_sha256: str, metadata_sha256: str) -> None:
-    _identity, _release, evidence, metadata = transaction._read_prepared_candidate_evidence(identity_sha256, metadata_sha256)
-    validation = ((metadata.get("candidate") or {}).get("archive_validation") or {})
-    inputs = validation.get("inputs")
-    _require(isinstance(inputs, dict) and isinstance(inputs.get("prismaMigrations"), list), "candidate migration inventory is missing")
+    evidence = transaction.verify_prepared_candidate(identity_sha256, metadata_sha256)
+    manifest_path = evidence.preparation_path.parent / "runtime" / "runtime-artifact-manifest.json"
+    manifest = _read_json(manifest_path, "authenticated runtime artifact manifest")
+    inputs = manifest.get("inputs")
+    _require(isinstance(inputs, dict) and isinstance(inputs.get("prismaSchemaSha256"), str) and isinstance(inputs.get("prismaMigrations"), list), "authenticated runtime artifact inputs are missing")
     baseline = transaction.store.legacy_baseline_status()
     legacy_root = Path(str(baseline.get("runtime_path", "")))
     _require(legacy_root.is_dir() and not legacy_root.is_symlink(), "preserved legacy runtime is unavailable for migration comparison")
     schema = legacy_root / "prisma" / "schema.prisma"
     _require(schema.is_file() and hashlib.sha256(schema.read_bytes()).hexdigest() == inputs.get("prismaSchemaSha256"), "candidate Prisma schema differs from the preserved incumbent; migration policy is required")
     expected_migrations: list[dict[str, str]] = []
-    for migration in sorted(legacy_root.glob("prisma/migrations/*/migration.sql")):
+    for migration in sorted(legacy_root.rglob("migration.sql")):
+        _require(migration.is_file() and not migration.is_symlink() and migration.is_relative_to(legacy_root / "prisma" / "migrations"), "preserved legacy migration inventory is unsafe")
         relative = migration.relative_to(legacy_root).as_posix()
         expected_migrations.append({"path": relative, "sha256": hashlib.sha256(migration.read_bytes()).hexdigest()})
     _require(inputs.get("prismaMigrations") == expected_migrations, "candidate Prisma migrations differ from the preserved incumbent; migration policy is required")
@@ -208,9 +213,9 @@ def run(mode: str) -> int:
             print(json.dumps({"contract": "clashcookies.production-wrapper-immutable-runtime", "version": 1, "mode": mode, "status": "prepared", "metadata_sha256": hashlib.sha256((transaction.prepared_root / f"candidate-{identity_sha256}" / "preparation.json").read_bytes()).hexdigest(), "candidate_release": identity_sha256}, sort_keys=True))
             return 0
         _require(isinstance(metadata_sha256, str) and provenance.SHA256_RE.fullmatch(metadata_sha256) is not None, f"{METADATA_ENV} is required and malformed")
-        _assert_code_only(transaction, identity_sha256, metadata_sha256)
         coordinator = lifecycle.ImmutableRuntimeLifecycle(transaction, config)
         if mode == "activate":
+            _assert_code_only(transaction, identity_sha256, metadata_sha256)
             retry_key = os.environ.get(RETRY_ENV)
             _require(isinstance(retry_key, str) and retry_key != "", f"{RETRY_ENV} is required")
             state = store.load()
@@ -223,6 +228,7 @@ def run(mode: str) -> int:
         operation = store.load()["activation_operations"].get(operation_id)
         _require(isinstance(operation, dict) and operation.get("candidate_release") == identity_sha256 and operation.get("preparation_metadata_sha256") == metadata_sha256, "operation is not bound to the exact retained candidate and preparation metadata")
         if mode == "restart":
+            _assert_code_only(transaction, identity_sha256, metadata_sha256)
             _result(coordinator.restart_committed(operation_id))
         elif mode == "rollback":
             _require(envelope, "separately authenticated rollback authorization is required")
@@ -239,6 +245,7 @@ def run(mode: str) -> int:
                 transaction.reconcile_rollback(operation_id, envelope)
                 _result(coordinator.rollback(operation_id, envelope))
             else:
+                _assert_code_only(transaction, identity_sha256, metadata_sha256)
                 if operation.get("phase") in {"validated-intent", "authorization-consumption-pending"}:
                     _require(envelope, "bound forward authorization is required for activation reconciliation")
                     transaction.reconcile(operation_id, envelope)

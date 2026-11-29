@@ -497,6 +497,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             "APP_DIR": str(app_dir),
             "DEPLOY_LOCK_FILE": str(fixture["deployment_lock"]),
             "DEPLOY_RUNTIME_ENV_FILE": str(fixture["runtime_env"]),
+            "CC_IMMUTABLE_RUNTIME_ADAPTER": str(ROOT / "scripts" / "production_wrapper_immutable_runtime.py"),
             "CC_RECEIVER_AUTHORIZATION_POLICY": str(fixture["policy_path"]),
             "CC_IMMUTABLE_RUNTIME_MODE": mode,
             "CC_IMMUTABLE_RUNTIME_IDENTITY_SHA256": str(fixture["identity_digest"]),
@@ -571,7 +572,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         for fixture in shared_fixtures:
             fixture.update({"allowlist": allowlist, "allowlist_path": allowlist_path, "gh_wrapper": base["gh_wrapper"]})
         _write_test_verifier_wrapper(Path(base["gh_wrapper"]), shared_fixtures)
-        merged.update({"delivery_envelope": delivery_envelope, "delivery_journal": delivery_journal, "trust": trust, "custody": base["custody"], "metadata_digest": metadata_digest, "legacy_runtime": base["legacy_runtime"], "legacy_integrity": base["legacy_integrity"], "legacy_identity": base["legacy_identity"], "lifecycle_container_name": base["lifecycle_container_name"], "lifecycle_network": base["lifecycle_network"], "runtime_env": base["runtime_env"], "application_readiness_simulated": True, "_shared_allowlist_fixtures": shared_fixtures})
+        merged.update({"delivery_envelope": delivery_envelope, "delivery_journal": delivery_journal, "trust": trust, "custody": base["custody"], "policy_path": base["policy_path"], "metadata_digest": metadata_digest, "legacy_runtime": base["legacy_runtime"], "legacy_integrity": base["legacy_integrity"], "legacy_identity": base["legacy_identity"], "lifecycle_container_name": base["lifecycle_container_name"], "lifecycle_network": base["lifecycle_network"], "runtime_env": base["runtime_env"], "application_readiness_simulated": True, "_shared_allowlist_fixtures": shared_fixtures})
         for key in ("publication", "prepared", "checkout", "deployment_lock", "activation_journal"):
             merged[key] = base[key]
         return merged
@@ -691,18 +692,18 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 second_retry_key = "integration-public-lifecycle-second-forward"
                 second.update({"forward_retry_key": second_retry_key, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
                 second_forward, _ = self._activation_authorization(second, second_operation_id, second_retry_key, state["pointer_generation"], state["active_release"], None, "activation-forward", execution_mode="operational")
-                second["activation_journal"].reserve(second_forward, second["identity"], second["allowlist"], second["trust"], operation="activation-forward")
-                tx2.begin(operation_id=second_operation_id, retry_key=second_retry_key, identity_sha256=second["identity_digest"], preparation_metadata_sha256=second["metadata_digest"], envelope=second_forward, rollback_target=state["active_release"], execution_mode="operational")
-                coordinator2 = lifecycle.ImmutableRuntimeLifecycle(tx2, lifecycle.LifecycleConfig(container_name=str(second["lifecycle_container_name"]), network=str(second["lifecycle_network"]), host_port=port, env_file=Path(second["runtime_env"]), health_path="/healthz", health_provenance="application"))
-                activated_second = coordinator2.activate(second_operation_id, activation_envelope=second_forward)
+                wrapper_second_activation = self._run_production_wrapper(second, mode="activate", operation_id=second_operation_id, retry_key=second_retry_key, port=port, envelope=second_forward)
+                self.assertEqual(wrapper_second_activation.returncode, 0, wrapper_second_activation.stderr)
+                activated_second = tx2.store.load()["activation_operations"][second_operation_id]
                 self.assertEqual(activated_second["phase"], "successful-activation")
                 state = tx2.store.load()
                 second.update({"incumbent_release": state["activation_operations"][second_operation_id]["incumbent_release"], "previous_known_good_release": state["activation_operations"][second_operation_id]["previous_known_good_release"]})
                 recovery, _ = self._activation_authorization(second, second_operation_id, "integration-public-lifecycle-second-recovery", state["pointer_generation"], state["activation_operations"][second_operation_id]["rollback_target"], "post-activation", "activation-recovery", execution_mode="operational")
-                second["activation_journal"].reserve(recovery, second["identity"], second["allowlist"], second["trust"], operation="activation-recovery")
-                rolled_back = coordinator2.rollback(second_operation_id, recovery)
-                self.assertEqual(rolled_back["phase"], "successful-rollback")
+                wrapper_rollback = self._run_production_wrapper(second, mode="rollback", operation_id=second_operation_id, retry_key="integration-public-lifecycle-second-recovery", port=port, envelope=recovery)
+                self.assertEqual(wrapper_rollback.returncode, 0, wrapper_rollback.stderr)
                 final = tx2.store.load()
+                rolled_back = final["activation_operations"][second_operation_id]
+                self.assertEqual(rolled_back["phase"], "successful-rollback")
                 self.assertEqual(final["active_release"], fixture["identity_digest"])
                 self.assertEqual(final["pointer_generation"], 3)
                 rollback_progress = final["activation_operations"][second_operation_id]["rollback_progress"]

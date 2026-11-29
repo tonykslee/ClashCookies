@@ -81,7 +81,8 @@ describe("version-controlled production deployment readiness", () => {
     const deployScript = readFileSync(join(process.cwd(), "ops", "deploy", "deploy-prod.sh"), "utf8");
     const workflow = readFileSync(join(process.cwd(), ".github", "workflows", "deploy-prod.yml"), "utf8");
     expect(deployScript).toContain('if [ -n "${CC_IMMUTABLE_RUNTIME_MODE:-}" ]; then');
-    expect(deployScript).toContain("production_wrapper_immutable_runtime.py");
+    expect(deployScript).toContain("CC_IMMUTABLE_RUNTIME_ADAPTER");
+    expect(deployScript).toContain('exec python3 "$immutable_runtime_adapter"');
     expect(workflow).not.toContain("CC_IMMUTABLE_RUNTIME_MODE");
   });
 
