@@ -25,6 +25,10 @@ from urllib.parse import parse_qs, urlsplit
 HISTORICAL_RENAME = "20260303170000_rename_war_tables"
 HISTORICAL_PK_REPAIR = "20260305010000_currentwar_clantag_pk"
 HISTORICAL_PREDECESSOR = "20260226183000_add_war_event_log_subscription"
+HISTORICAL_CWL_BASELINE = "20260618120000_add_cwl_event_instances"
+HISTORICAL_CWL_BASELINE_CHECKSUM = "55e55315cd7825d98ae5291d352bbe8320dfc4ff7c7172beb856572600ce6692"
+CWL_BASELINE_COMPATIBILITY = "clashcookies.cwl-existing-schema-baseline-v1"
+SUPPORTED_BASELINE_FIRST_DELTA = "20261121120000_add_heatmapref_bucket_targets"
 OLD_CONSTRAINT = "WarEventLogSubscription_pkey"
 NEW_CONSTRAINT = "CurrentWar_pkey"
 HISTORICAL_CHECKSUMS = {
@@ -70,11 +74,11 @@ def _migration_checksum_variants(data: bytes) -> list[str]:
     return sorted({hashlib.sha256(data).hexdigest(), hashlib.sha256(canonical).hexdigest(), hashlib.sha256(crlf).hexdigest()})
 
 
-def migration_inventory(runtime_root: Path) -> list[dict[str, str]]:
+def migration_inventory(runtime_root: Path) -> list[dict[str, Any]]:
     """Return the authenticated application migration inventory."""
     root = runtime_root / "prisma" / "migrations"
     _require(root.is_dir() and not root.is_symlink(), "candidate Prisma migration directory is unavailable")
-    entries: list[dict[str, str]] = []
+    entries: list[dict[str, Any]] = []
     for directory in sorted(root.iterdir(), key=lambda item: item.name):
         if not directory.is_dir() or directory.is_symlink():
             continue
@@ -84,7 +88,13 @@ def migration_inventory(runtime_root: Path) -> list[dict[str, str]]:
         _require(migration.is_file() and not migration.is_symlink(), "candidate Prisma migration entry is unsafe")
         _require(re.fullmatch(r"[0-9]{14}_[A-Za-z0-9_]+", directory.name) is not None, "candidate Prisma migration name is malformed")
         raw = migration.read_bytes()
-        entries.append({"name": directory.name, "path": f"prisma/migrations/{directory.name}/migration.sql", "sha256": hashlib.sha256(_migration_bytes(migration)).hexdigest(), "checksum_variants": _migration_checksum_variants(raw)})
+        entry: dict[str, Any] = {"name": directory.name, "path": f"prisma/migrations/{directory.name}/migration.sql", "sha256": hashlib.sha256(_migration_bytes(migration)).hexdigest(), "checksum_variants": _migration_checksum_variants(raw)}
+        if directory.name == HISTORICAL_CWL_BASELINE:
+            # This is an authenticated inventory declaration, not a generic
+            # checksum exception.  Admission still requires the read-only
+            # schema/data evidence returned by inspect_database().
+            entry["historical_compatibility"] = CWL_BASELINE_COMPATIBILITY
+        entries.append(entry)
     _require(0 < len(entries) <= MAX_MIGRATION_ENTRIES, "candidate Prisma migration inventory is empty or oversized")
     return entries
 
@@ -106,12 +116,32 @@ def _migration_checksum_candidates(item: dict[str, str]) -> set[str]:
     return set(variants)
 
 
-def _history_matches(applied: list[dict[str, str]], expected: list[dict[str, str]]) -> bool:
+def _cwl_compatibility_is_valid(item: dict[str, Any], compatibility: dict[str, Any] | None) -> bool:
+    return (
+        item.get("name") == HISTORICAL_CWL_BASELINE
+        and item.get("historical_compatibility") == CWL_BASELINE_COMPATIBILITY
+        and isinstance(compatibility, dict)
+        and compatibility.get("contract") == CWL_BASELINE_COMPATIBILITY
+        and compatibility.get("version") == 1
+        and compatibility.get("migration_name") == HISTORICAL_CWL_BASELINE
+        and compatibility.get("checksum") == HISTORICAL_CWL_BASELINE_CHECKSUM
+        and compatibility.get("required_columns") is True
+        and compatibility.get("partial_unique_current_clan_index") is True
+        and compatibility.get("current_duplicate_clan_tags") == 0
+        and compatibility.get("orphan_event_instance_ids") == 0
+    )
+
+
+def _history_checksum_matches(item: dict[str, Any], checksum: str, compatibility: dict[str, Any] | None = None) -> bool:
+    return checksum in _migration_checksum_candidates(item) or (checksum == HISTORICAL_CWL_BASELINE_CHECKSUM and _cwl_compatibility_is_valid(item, compatibility))
+
+
+def _history_matches(applied: list[dict[str, str]], expected: list[dict[str, Any]], compatibility: dict[str, Any] | None = None) -> bool:
     if len(applied) != len(expected):
         return False
     return all(
         actual.get("name") == item["name"]
-        and actual.get("checksum") in _migration_checksum_candidates(item)
+        and _history_checksum_matches(item, str(actual.get("checksum")), compatibility)
         for actual, item in zip(applied, expected)
     )
 
@@ -263,15 +293,17 @@ class DatabaseMigrationState:
     server: dict[str, Any]
     history_exists: bool
     application_object_count: int = 0
+    compatibility: dict[str, Any] | None = None
 
 
 def _inspection_script() -> str:
     return (
         "const {PrismaClient}=require('@prisma/client');"
         "(async()=>{const p=new PrismaClient();"
-        "const meta=(await p.$queryRawUnsafe(`SELECT current_database()::text AS database, current_schema()::text AS schema, COALESCE(inet_server_addr()::text,'local') AS server_address, inet_server_port() AS server_port, current_setting('server_version_num') AS server_version, to_regclass('public._prisma_migrations')::text AS history_table, (SELECT count(*)::int FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind IN ('r','p','v','m','f','S') AND c.relname <> '_prisma_migrations') AS application_object_count`))[0];"
+        "const meta=(await p.$queryRawUnsafe(`SELECT current_database()::text AS database, current_schema()::text AS schema, COALESCE(inet_server_addr()::text,'local') AS server_address, inet_server_port() AS server_port, current_setting('server_version_num') AS server_version, to_regclass('public._prisma_migrations')::text AS history_table, to_regclass('public.\\\"CwlEventInstance\\\"')::text AS cwl_instance_table, to_regclass('public.\\\"CwlEventClan\\\"')::text AS cwl_clan_table, (SELECT count(*)::int FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind IN ('r','p','v','m','f','S') AND c.relname <> '_prisma_migrations') AS application_object_count`))[0];"
         "let rows=[];const historyExists=meta.history_table!==null;if(historyExists){rows=await p.$queryRawUnsafe(`SELECT migration_name, checksum, finished_at, rolled_back_at FROM \"_prisma_migrations\" WHERE rolled_back_at IS NULL ORDER BY started_at, id`)}"
-        "process.stdout.write(JSON.stringify({meta,historyExists,rows:rows.map(r=>({name:r.migration_name,checksum:r.checksum,pending:r.finished_at===null}))}));"
+        "let cwl=null;if(meta.cwl_instance_table!==null&&meta.cwl_clan_table!==null){const row=(await p.$queryRawUnsafe(`SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='CwlEventClan' AND column_name IN ('eventInstanceId','clanTag','isCurrent') GROUP BY table_schema,table_name HAVING count(*)=3) AS required_columns, EXISTS (SELECT 1 FROM pg_class i JOIN pg_index x ON x.indexrelid=i.oid JOIN pg_namespace n ON n.oid=i.relnamespace WHERE n.nspname='public' AND i.relname='CwlEventClan_current_clan_key' AND x.indisunique AND x.indpred IS NOT NULL AND pg_get_indexdef(i.oid) LIKE '%(\\\"clanTag\\\")%' AND pg_get_indexdef(i.oid) LIKE '%\\\"isCurrent\\\"%true%') AS partial_unique_current_clan_index, (SELECT count(*)::int FROM (SELECT \\\"clanTag\\\" FROM \\\"CwlEventClan\\\" WHERE \\\"isCurrent\\\"=true GROUP BY \\\"clanTag\\\" HAVING count(*)>1) d) AS current_duplicate_clan_tags, (SELECT count(*)::int FROM \\\"CwlEventClan\\\" c LEFT JOIN \\\"CwlEventInstance\\\" e ON e.\\\"id\\\"=c.\\\"eventInstanceId\\\" WHERE c.\\\"eventInstanceId\\\" IS NULL OR e.\\\"id\\\" IS NULL) AS orphan_event_instance_ids`))[0];cwl={contract:'clashcookies.cwl-existing-schema-baseline-v1',version:1,migration_name:'20260618120000_add_cwl_event_instances',checksum:'55e55315cd7825d98ae5291d352bbe8320dfc4ff7c7172beb856572600ce6692',required_columns:row.required_columns===true,partial_unique_current_clan_index:row.partial_unique_current_clan_index===true,current_duplicate_clan_tags:Number(row.current_duplicate_clan_tags),orphan_event_instance_ids:Number(row.orphan_event_instance_ids)};}"
+        "process.stdout.write(JSON.stringify({meta,historyExists,rows:rows.map(r=>({name:r.migration_name,checksum:r.checksum,pending:r.finished_at===null})),compatibility:cwl}));"
         "await p.$disconnect();})().catch(async e=>{try{await p.$disconnect();}catch(_){} process.stderr.write('database inspection failed');process.exitCode=1;});"
     )
 
@@ -309,13 +341,17 @@ def inspect_database(runtime_root: Path, env_file: Path | None, *, timeout_secon
         applied.append({"name": row["name"], "checksum": row["checksum"]})
     object_count = metadata.get("application_object_count")
     _require(type(object_count) is int and object_count >= 0, "database catalog inspection result is malformed")
-    return DatabaseMigrationState(identity, tuple(applied), destination, server, bool(parsed.get("historyExists")), object_count)
+    compatibility = parsed.get("compatibility")
+    if compatibility is not None:
+        _require(isinstance(compatibility, dict), "database compatibility evidence is malformed")
+        _require(type(compatibility.get("required_columns")) is bool and type(compatibility.get("partial_unique_current_clan_index")) is bool and type(compatibility.get("current_duplicate_clan_tags")) is int and type(compatibility.get("orphan_event_instance_ids")) is int, "database compatibility evidence is malformed")
+    return DatabaseMigrationState(identity, tuple(applied), destination, server, bool(parsed.get("historyExists")), object_count, compatibility)
 
 
-def reconcile_migration_state(runtime_root: Path, env_file: Path | None, *, incumbent_inventory: list[dict[str, str]], candidate_inventory: list[dict[str, str]], expected_database_identity_sha256: str, timeout_seconds: float = 30.0, inspector: Callable[[str, float], str] | None = None) -> str:
+def reconcile_migration_state(runtime_root: Path, env_file: Path | None, *, incumbent_inventory: list[dict[str, Any]], candidate_inventory: list[dict[str, Any]], expected_database_identity_sha256: str, timeout_seconds: float = 30.0, inspector: Callable[[str, float], str] | None = None) -> str:
     state = inspect_database(runtime_root, env_file, timeout_seconds=timeout_seconds, inspector=inspector)
     _require(state.identity_sha256 == expected_database_identity_sha256, "database destination changed during migration recovery")
-    validate_candidate_history(list(state.applied), candidate_inventory)
+    validate_candidate_history(list(state.applied), candidate_inventory, compatibility=state.compatibility)
     names = [item["name"] for item in state.applied]
     incumbent_names = [item["name"] for item in incumbent_inventory]
     candidate_names = [item["name"] for item in candidate_inventory]
@@ -326,7 +362,7 @@ def reconcile_migration_state(runtime_root: Path, env_file: Path | None, *, incu
     _fail("database migration state is partial or uncertain; manual reconciliation is required")
 
 
-def validate_applied_history(applied: list[dict[str, str]], expected: list[dict[str, str]]) -> None:
+def validate_applied_history(applied: list[dict[str, str]], expected: list[dict[str, Any]], *, compatibility: dict[str, Any] | None = None) -> None:
     """Require the database to be an exact prefix of the incumbent inventory."""
     _require(len(applied) <= len(expected), "database contains migrations unknown to the authenticated incumbent")
     expected_by_name = {item["name"]: item for item in expected}
@@ -334,22 +370,22 @@ def validate_applied_history(applied: list[dict[str, str]], expected: list[dict[
     for item in applied:
         name = item.get("name")
         _require(isinstance(name, str) and name not in seen and name in expected_by_name, "database migration history is missing or ambiguous")
-        _require(item.get("checksum") in _migration_checksum_candidates(expected_by_name[name]), f"database migration checksum differs for {name}")
+        _require(_history_checksum_matches(expected_by_name[name], str(item.get("checksum")), compatibility), f"database migration checksum differs for {name}")
         seen.add(name)
     _require([item["name"] for item in applied] == [item["name"] for item in expected[:len(applied)]], "database migration history is not an exact historical prefix")
 
 
-def validate_exact_history(applied: list[dict[str, str]], expected: list[dict[str, str]]) -> None:
+def validate_exact_history(applied: list[dict[str, str]], expected: list[dict[str, Any]], *, compatibility: dict[str, Any] | None = None) -> None:
     """Require the database to contain the complete authenticated history."""
-    _require(_history_matches(applied, expected), "database migration history is not the exact authenticated history")
+    _require(_history_matches(applied, expected, compatibility), "database migration history is not the exact authenticated history")
 
 
-def validate_candidate_history(applied: list[dict[str, str]], candidate: list[dict[str, str]]) -> str:
+def validate_candidate_history(applied: list[dict[str, str]], candidate: list[dict[str, Any]], *, compatibility: dict[str, Any] | None = None) -> str:
     """Classify the database after an interrupted candidate migration."""
     expected = {item["name"]: item for item in candidate}
     _require(len(applied) <= len(candidate), "database contains an unknown migration")
     for item in applied:
-        _require(item.get("name") in expected and item.get("checksum") in _migration_checksum_candidates(expected[item["name"]]), "database migration state has an incompatible checksum")
+        _require(item.get("name") in expected and _history_checksum_matches(expected[item["name"]], str(item.get("checksum")), compatibility), "database migration state has an incompatible checksum")
     names = [item["name"] for item in applied]
     candidate_names = [item["name"] for item in candidate]
     _require(names == candidate_names[:len(names)], "database migration state is not an exact candidate prefix")
@@ -391,21 +427,17 @@ def _prisma_binary(runtime_root: Path) -> Path:
 
 
 def _prisma_failure_diagnostic(result: subprocess.CompletedProcess[str]) -> str:
-    """Return bounded, credential-free failure context for a Prisma command."""
+    """Return only bounded structured failure context; never echo DB detail."""
     output = "\n".join(part for part in (result.stdout or "", result.stderr or "") if part)
     output = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", output)
     migration = re.search(r"(?im)\bMigration name:\s*([0-9]{14}_[A-Za-z0-9_]+)", output)
     sqlstate_match = re.search(r"(?im)(?:\b(?:Database error code|SQLSTATE)\s*[:=]?\s*(?:E)?([0-9A-Z]{5})\b|\bSqlState\(\s*E?([0-9A-Z]{5})\s*\))", output)
     sqlstate_code = (sqlstate_match.group(1) or sqlstate_match.group(2)) if sqlstate_match else None
-    sanitized = re.sub(r"(?i)(?:postgres(?:ql)?://)[^\s'\"]+", "postgresql://<redacted>", output)
-    sanitized = re.sub(r"(?i)(?:password|pwd|PGPASSWORD)\s*=\s*[^\s,;]+", "password=<redacted>", sanitized)
-    sanitized = " ".join(sanitized.split())
-    if len(sanitized) > 1200:
-        sanitized = sanitized[:1200] + "…"
+    known_class = re.search(r"\b(PrismaClient(?:KnownRequest|UnknownRequest|RustPanic|Initialization|Validation)Error)\b", output)
     return "; ".join([
         f"migration={migration.group(1) if migration else 'unknown'}",
         f"sqlstate={sqlstate_code or 'unknown'}",
-        f"detail={sanitized or 'no diagnostic output'}",
+        f"error_class={known_class.group(1) if known_class else 'command-failed'}",
     ])
 
 
@@ -449,7 +481,7 @@ def _stage_historical_prefix(runtime_root: Path, prefix: list[dict[str, str]]) -
 
 
 def execute_migrations(runtime_root: Path, env_file: Path | None, *, timeout_seconds: float = 300.0, command_runner: Callable[[list[str], str | None, Path, float], subprocess.CompletedProcess[str]] | None = None, inspector: Callable[[str, float], str] | None = None) -> dict[str, Any]:
-    """Run either guarded fresh initialization or an ordinary migration delta."""
+    """Run an authenticated existing-schema migration delta or no-op."""
     _require(0 < timeout_seconds <= 900, "migration timeout is outside the bound")
     inventory = migration_inventory(runtime_root)
     prefix = _historical_prefix(inventory)
@@ -458,23 +490,17 @@ def execute_migrations(runtime_root: Path, env_file: Path | None, *, timeout_sec
     expected_inventory = inventory
     expected_prefix = prefix
     if not state.history_exists or not state.applied:
-        _require(state.application_object_count == 0, "fresh migration initialization refuses a non-empty application catalog without authenticated history")
-        with _stage_historical_prefix(runtime_root, prefix) as stage:
-            stage_root = Path(stage)
-            _run_prisma(runtime_root, env_file, ["migrate", "deploy", "--schema", "/migration-stage/prisma/schema.prisma" if command_runner is not None else str(stage_root / "prisma" / "schema.prisma")], timeout_seconds=timeout_seconds, command_runner=command_runner, schema_root=stage_root)
-        state = inspect_database(runtime_root, env_file, timeout_seconds=min(timeout_seconds, 30.0), inspector=inspector)
-        prefix_bootstrapped = True
-        _require(_history_matches(list(state.applied), expected_prefix), "fresh historical prefix deployment did not produce the exact authenticated prefix")
+        _fail("fresh historical migration initialization is unsupported in the production deployment path; use the verified existing-schema baseline or #2216")
     else:
-        validate_applied_history(list(state.applied), inventory)
-    if _history_matches(list(state.applied), expected_inventory):
+        validate_applied_history(list(state.applied), inventory, compatibility=state.compatibility)
+    if _history_matches(list(state.applied), expected_inventory, state.compatibility):
         return {"status": "no-op", "tool": "retained-prisma", "compatibility": None, "historical_prefix_bootstrapped": prefix_bootstrapped, "observed_history_count": len(state.applied), "database_identity_sha256": state.identity_sha256}
-    repair_required = _history_matches(list(state.applied), expected_prefix)
+    repair_required = _history_matches(list(state.applied), expected_prefix, state.compatibility)
     if repair_required:
         _run_prisma(runtime_root, env_file, ["db", "execute", "--schema", "prisma/schema.prisma", "--stdin"], timeout_seconds=timeout_seconds, input_text=compatibility_sql(), command_runner=command_runner, schema_root=runtime_root)
     _run_prisma(runtime_root, env_file, ["migrate", "deploy", "--schema", "prisma/schema.prisma"], timeout_seconds=timeout_seconds, command_runner=command_runner, schema_root=runtime_root)
     observed = inspect_database(runtime_root, env_file, timeout_seconds=min(timeout_seconds, 30.0), inspector=inspector)
-    _require(_history_matches(list(observed.applied), expected_inventory), "complete Prisma migration history was not observed after deployment")
+    _require(_history_matches(list(observed.applied), expected_inventory, observed.compatibility), "complete Prisma migration history was not observed after deployment")
     return {"status": "completed", "tool": "retained-prisma", "compatibility": HISTORICAL_PK_REPAIR if repair_required else None, "historical_prefix_bootstrapped": prefix_bootstrapped, "observed_history_count": len(observed.applied), "database_identity_sha256": observed.identity_sha256}
 
 
@@ -583,7 +609,7 @@ def docker_command_runner(*, docker_run: Callable[..., subprocess.CompletedProce
 
 
 __all__ = [
-    "DatabaseMigrationState", "HISTORICAL_PK_REPAIR", "MigrationCompatibilityError",
+    "CWL_BASELINE_COMPATIBILITY", "DatabaseMigrationState", "HISTORICAL_CWL_BASELINE", "HISTORICAL_CWL_BASELINE_CHECKSUM", "HISTORICAL_PK_REPAIR", "MigrationCompatibilityError", "SUPPORTED_BASELINE_FIRST_DELTA",
     "compatibility_digest", "compatibility_sql", "database_destination", "database_identity", "docker_command_runner", "execute_migrations", "inventory_digest",
     "load_environment", "migration_inventory", "validate_applied_history", "validate_candidate_history",
     "inspect_database", "reconcile_migration_state", "schema_digest", "validate_candidate_extends_incumbent",

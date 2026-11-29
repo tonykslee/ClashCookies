@@ -439,11 +439,11 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             legacy_runtime = legacy_root / "runtime"
             shutil.copytree(validation_workspace / "extracted-runtime", legacy_runtime, symlinks=True)
             if historical_legacy:
-                historical_schema = subprocess.run(["git", "show", "c5d7371f^:prisma/schema.prisma"], cwd=ROOT, capture_output=True, text=True, check=True, timeout=30).stdout
+                historical_schema = subprocess.run(["git", "show", "14a4f1b88c60ba657f4e5e0202c3d8c8b5591e09^:prisma/schema.prisma"], cwd=ROOT, capture_output=True, text=True, check=True, timeout=30).stdout
                 (legacy_runtime / "prisma" / "schema.prisma").write_text(historical_schema, encoding="utf-8")
                 migrations_root = legacy_runtime / "prisma" / "migrations"
                 for migration_dir in sorted(migrations_root.iterdir(), key=lambda item: item.name):
-                    if migration_dir.name >= migrations.HISTORICAL_PK_REPAIR:
+                    if migration_dir.name >= migrations.SUPPORTED_BASELINE_FIRST_DELTA:
                         shutil.rmtree(migration_dir)
             legacy_integrity = preparation._integrity(legacy_runtime, maximum_bytes=preparation.MAX_LEGACY_BYTES, maximum_entries=preparation.MAX_LEGACY_ENTRIES)
             image_inspection = subprocess.run(["docker", "image", "inspect", "--format", "{{json .}}", identity.image], capture_output=True, text=True, check=False, timeout=30)
@@ -499,14 +499,16 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         return activation.ActivationTransaction(retention.RetentionStore(fixture["publication"], repository_root=fixture["checkout"], require_durable=True), prepared_root=fixture["prepared"], deployment_lock_file=fixture["deployment_lock"], journal=fixture["activation_journal"], delivery_journal=fixture["delivery_journal"], delivery_envelope=fixture["delivery_envelope"], trust=fixture["trust"], revision_allowlist=fixture["allowlist"], authorization_allowlist_path=fixture["allowlist_path"], trusted_root=fixture["trusted_root"], trusted_root_version=hashlib.sha256(fixture["trusted_root"].read_bytes()).hexdigest()[:16], run_metadata=fixture["run_metadata"])
 
     def _prepare_fixture_database(self, fixture: dict[str, object], runtime_root: Path | None = None) -> dict[str, object]:
-        """Provision the exact authenticated runtime history in its disposable DB."""
+        """Verify the prebuilt disposable schema/history baseline without replaying history."""
         root = runtime_root or Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime"
         identity = fixture["identity"]
         assert isinstance(identity, provenance.TrustedReleaseIdentity)
         docker = lifecycle.DockerClient()
         runner, inspector = migrations.docker_command_runner(docker_run=docker.run, image=identity.image, network=str(fixture["lifecycle_network"]), runtime_root=root, env_file=Path(fixture["runtime_env"]), operation_id=f"fixture-db-{fixture['identity_digest'][:12]}")
-        result = migrations.execute_migrations(root, Path(fixture["runtime_env"]), command_runner=runner, inspector=inspector)
-        fixture["database_migration_result"] = result
+        observed = migrations.inspect_database(root, Path(fixture["runtime_env"]), inspector=inspector)
+        expected = migrations.migration_inventory(root)
+        migrations.validate_exact_history(list(observed.applied), expected, compatibility=observed.compatibility)
+        fixture["database_migration_result"] = {"status": "existing-schema-baseline", "observed_history_count": len(observed.applied), "database_identity_sha256": observed.identity_sha256}
         return fixture
 
     def _run_production_wrapper(self, fixture: dict[str, object], *, mode: str, operation_id: str, retry_key: str, port: int, envelope: dict[str, object] | None = None, wait: bool = True) -> subprocess.CompletedProcess[str] | subprocess.Popen[str]:
@@ -751,7 +753,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         with TemporaryDirectory() as directory_name:
             fixture = self._fixture(Path(directory_name) / "migration-first", candidate_nonce="migration-first", historical_legacy=True)
             legacy_root = Path(fixture["legacy_runtime"])
-            self.assertFalse((legacy_root / "prisma" / "migrations" / migrations.HISTORICAL_PK_REPAIR).exists())
+            self.assertFalse((legacy_root / "prisma" / "migrations" / migrations.SUPPORTED_BASELINE_FIRST_DELTA).exists())
             self.assertNotEqual(migrations.schema_digest(legacy_root), migrations.schema_digest(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime"))
             self._prepare_fixture_database(fixture, Path(fixture["legacy_runtime"]))
             tx = self._transaction(fixture)

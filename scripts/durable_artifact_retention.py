@@ -1282,12 +1282,12 @@ class RetentionStore:
         _require(0 < max_records <= MAX_ACTIVATION_OPERATIONS, "activation history retirement bound is invalid")
         def apply() -> list[str]:
             state = self.load()
-            protected = {value for value in (state["active_release"], state["previous_known_good_release"]) if value not in {None, LEGACY_BASELINE_ID}}
             candidates = []
             for operation in state["activation_operations"].values():
                 if operation["phase"] not in ACTIVATION_TERMINAL_PHASES:
                     continue
-                if operation["candidate_release"] in protected or operation.get("rollback_target") in protected:
+                live_pointers = {value for value in (state.get("active_release"), state.get("previous_known_good_release")) if isinstance(value, str) and value != LEGACY_BASELINE_ID}
+                if any(operation.get(field) in live_pointers for field in ("candidate_release", "incumbent_release", "previous_known_good_release", "rollback_target")):
                     continue
                 restart = operation.get("restart") or {}
                 rollback_progress = operation.get("rollback_progress") or {}
@@ -2031,6 +2031,12 @@ class RetentionStore:
     def garbage_collect_coordinated(self, prepared_root: Path, *, execute: bool = False, max_deletions: int = MAX_GC_DELETIONS) -> dict[str, Any]:
         """GC prepared and publication material under one durable lock order."""
         with activity_lock(self.root):
+            if execute:
+                # Detach safely completed terminal records before inventorying
+                # physical material. Pointer identities, unresolved
+                # transactions, and incomplete restart/rollback phases remain
+                # protected by the active state validator.
+                self.retire_activation_history(max_records=MAX_ACTIVATION_OPERATIONS, assume_locked=True)
             prepared = self.garbage_collect_prepared(prepared_root, execute=execute, max_deletions=max_deletions, assume_locked=True)
             publication = self.garbage_collect(execute=execute, max_deletions=max_deletions, assume_locked=True)
             return {"dry_run": not execute, "prepared": prepared, "publication": publication}
@@ -2098,14 +2104,10 @@ class RetentionStore:
                 if isinstance(value, str) and value != LEGACY_BASELINE_ID:
                     references.add(value)
         for operation in state.get("retired_activation_history", {}).values():
-            # A retired terminal record may still be the only durable proof
-            # of an incumbent/rollback target needed for recovery.  Its
-            # candidate can be released once delivery evidence is retained,
-            # but these live recovery references remain physically protected.
-            for field in ("incumbent_release", "previous_known_good_release", "rollback_target"):
-                value = operation.get(field)
-                if isinstance(value, str) and value != LEGACY_BASELINE_ID:
-                    references.add(value)
+            # Retired terminal records retain identities and signed replay
+            # evidence for audit/recovery, but no longer pin physical release
+            # material. A missing delivery authorization is the one case
+            # that must keep the candidate present for exact recovery.
             if operation.get("delivery_consumption") is not None and operation.get("delivery_authorization") is None:
                 value = operation.get("candidate_release")
                 if isinstance(value, str) and value != LEGACY_BASELINE_ID:

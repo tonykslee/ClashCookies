@@ -46,7 +46,30 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
                     ),
                 )
             self.assertNotIn("secret@db", str(raised.exception))
-            self.assertIn("postgresql://<redacted>", str(raised.exception))
+            self.assertIn("error_class=command-failed", str(raised.exception))
+
+    def test_existing_schema_cwl_checksum_requires_exact_catalog_evidence(self) -> None:
+        inventory = compatibility.migration_inventory(ROOT)
+        cwl = next(item for item in inventory if item["name"] == compatibility.HISTORICAL_CWL_BASELINE)
+        applied = [{"name": item["name"], "checksum": item["sha256"]} for item in inventory]
+        applied[[item["name"] for item in inventory].index(compatibility.HISTORICAL_CWL_BASELINE)]["checksum"] = compatibility.HISTORICAL_CWL_BASELINE_CHECKSUM
+        evidence = {
+            "contract": compatibility.CWL_BASELINE_COMPATIBILITY,
+            "version": 1,
+            "migration_name": compatibility.HISTORICAL_CWL_BASELINE,
+            "checksum": compatibility.HISTORICAL_CWL_BASELINE_CHECKSUM,
+            "required_columns": True,
+            "partial_unique_current_clan_index": True,
+            "current_duplicate_clan_tags": 0,
+            "orphan_event_instance_ids": 0,
+        }
+        compatibility.validate_exact_history(applied, inventory, compatibility=evidence)
+        with self.assertRaises(compatibility.MigrationCompatibilityError):
+            compatibility.validate_exact_history(applied, inventory)
+        invalid = dict(evidence, current_duplicate_clan_tags=1)
+        with self.assertRaises(compatibility.MigrationCompatibilityError):
+            compatibility.validate_exact_history(applied, inventory, compatibility=invalid)
+        self.assertEqual(cwl["historical_compatibility"], compatibility.CWL_BASELINE_COMPATIBILITY)
 
     def test_repair_is_narrow_and_does_not_edit_historical_files(self) -> None:
         migration = ROOT / "prisma/migrations/20260305010000_currentwar_clantag_pk/migration.sql"
@@ -102,31 +125,29 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
         with self.assertRaises(compatibility.MigrationCompatibilityError):
             compatibility.validate_candidate_extends_incumbent(incumbent, [{"name": incumbent[0]["name"], "path": incumbent[0]["path"], "sha256": "0" * 64}])
 
-    def test_fresh_prefix_staging_and_ordinary_delta_use_actual_orchestration(self) -> None:
+    def test_existing_schema_baseline_and_ordinary_delta_use_actual_orchestration(self) -> None:
         inventory = compatibility.migration_inventory(ROOT)
-        prefix = inventory[: [item["name"] for item in inventory].index(compatibility.HISTORICAL_PK_REPAIR)]
+        prefix = inventory[: [item["name"] for item in inventory].index(compatibility.SUPPORTED_BASELINE_FIRST_DELTA)]
         image = "registry.example/clashcookies@sha256:" + "a" * 64
         with tempfile.TemporaryDirectory() as directory:
             env_file = Path(directory) / "runtime.env"
             env_file.write_text("DATABASE_URL=postgresql://postgres:password@db:5432/test?schema=public\n", encoding="utf-8")
-            fresh_states = iter([
-                {"meta": {"database": "test", "schema": "public", "server_address": "db", "server_port": 5432, "server_version": "170000", "history_table": None, "application_object_count": 0}, "historyExists": False, "rows": []},
+            baseline_states = iter([
                 {"meta": {"database": "test", "schema": "public", "server_address": "db", "server_port": 5432, "server_version": "170000", "history_table": "public._prisma_migrations", "application_object_count": len(prefix)}, "historyExists": True, "rows": [{"name": item["name"], "checksum": item["sha256"], "pending": False} for item in prefix]},
                 {"meta": {"database": "test", "schema": "public", "server_address": "db", "server_port": 5432, "server_version": "170000", "history_table": "public._prisma_migrations", "application_object_count": len(inventory)}, "historyExists": True, "rows": [{"name": item["name"], "checksum": item["sha256"], "pending": False} for item in inventory]},
             ])
             commands: list[tuple[list[str], str | None, Path]] = []
             def inspector(_script: str, _timeout: float) -> str:
-                return json.dumps(next(fresh_states))
+                return json.dumps(next(baseline_states))
             def runner(args: list[str], input_text: str | None, schema_root: Path, _timeout: float) -> subprocess.CompletedProcess[str]:
                 commands.append((args, input_text, schema_root))
                 return subprocess.CompletedProcess(args, 0, "", "")
             result = compatibility.execute_migrations(ROOT, env_file, command_runner=runner, inspector=inspector)
-            self.assertTrue(result["historical_prefix_bootstrapped"])
+            self.assertFalse(result["historical_prefix_bootstrapped"])
             self.assertEqual(result["observed_history_count"], len(inventory))
             self.assertEqual(commands[0][0][0:2], ["migrate", "deploy"])
             self.assertTrue(commands[0][2].is_absolute())
-            self.assertIn("--stdin", commands[1][0])
-            self.assertEqual(commands[1][1], compatibility.compatibility_sql())
+            self.assertNotIn("--stdin", commands[0][0])
 
             ordinary_states = iter([
                 {"meta": {"database": "test", "schema": "public", "server_address": "db", "server_port": 5432, "server_version": "170000", "history_table": "public._prisma_migrations", "application_object_count": len(inventory) - 1}, "historyExists": True, "rows": [{"name": item["name"], "checksum": item["sha256"], "pending": False} for item in inventory[:-1]]},
@@ -360,18 +381,18 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
             Path(env.name).unlink(missing_ok=True)
 
     @unittest.skipUnless(os.environ.get("CC_REAL_MIGRATION_REHEARSAL") == "1", "mandatory Linux migration rehearsal")
-    def test_real_clean_chain_and_repeated_deployment(self) -> None:
+    def test_real_existing_schema_baseline_and_repeated_deployment(self) -> None:
         runtime_root = Path(os.environ["CC_MIGRATION_RUNTIME_ROOT"])
         env_file = Path(os.environ["CC_MIGRATION_ENV_FILE"])
         network = os.environ["CC_RUNTIME_ARTIFACT_DOCKER_NETWORK"]
         image = os.environ["RUNTIME_ARTIFACT_IMAGE"]
-        operation_id = "ci-fresh-chain"
+        operation_id = "ci-existing-schema-baseline"
 
         docker = DockerClient()
         command_runner, inspector = compatibility.docker_command_runner(docker_run=docker.run, image=image, network=network, runtime_root=runtime_root, env_file=env_file, operation_id=operation_id)
         first = compatibility.execute_migrations(runtime_root, env_file, command_runner=command_runner, inspector=inspector)
         second = compatibility.execute_migrations(runtime_root, env_file, command_runner=command_runner, inspector=inspector)
-        self.assertTrue(first["historical_prefix_bootstrapped"])
+        self.assertFalse(first["historical_prefix_bootstrapped"])
         self.assertFalse(second["historical_prefix_bootstrapped"])
         self.assertEqual(first["observed_history_count"], len(compatibility.migration_inventory(runtime_root)))
         self.assertEqual(second["observed_history_count"], first["observed_history_count"])

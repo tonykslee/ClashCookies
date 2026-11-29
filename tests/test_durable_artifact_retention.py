@@ -82,6 +82,8 @@ class DurableRetentionTests(unittest.TestCase):
         if os.name == "posix":
             (path / "identity.json").chmod(0o600)
             (path / "artifact-service.zip").chmod(0o600)
+            if authorization_envelope is not None:
+                (path / "authorization-envelope.json").chmod(0o600)
         self.store.register_delivery(identity, path)
         return identity, identity_digest
 
@@ -194,7 +196,7 @@ class DurableRetentionTests(unittest.TestCase):
         self.assertEqual(state["retired_activation_archive"]["count"], 1)
         self.assertEqual(state["retired_activation_archive"]["last_operation_id"], "retired-0")
 
-    def test_retired_history_keeps_live_recovery_references_protected(self) -> None:
+    def test_retired_history_detaches_obsolete_refs_but_keeps_exact_recovery_candidate(self) -> None:
         incumbent = "a" * 64
         previous = "b" * 64
         rollback = "c" * 64
@@ -212,8 +214,19 @@ class DurableRetentionTests(unittest.TestCase):
                 }
             },
         })
-        self.assertTrue({incumbent, previous, rollback}.issubset(references))
+        self.assertTrue({incumbent, previous, rollback}.isdisjoint(references))
         self.assertNotIn(candidate, references)
+        missing_delivery_authorization = retention.RetentionStore._activation_reference_set({
+            "activation_operations": {},
+            "retired_activation_history": {
+                "operation": {
+                    "candidate_release": candidate,
+                    "delivery_consumption": {"record_sha256": "e" * 64},
+                    "delivery_authorization": None,
+                }
+            },
+        })
+        self.assertEqual(missing_delivery_authorization, {candidate})
 
     def _durable_terminal_operation(self, operation_id: str, candidate: str, incumbent: str | None, generation: int) -> dict[str, object]:
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")

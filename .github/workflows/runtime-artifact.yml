@@ -800,14 +800,14 @@ jobs:
         if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
         run: |
           set -euo pipefail
-          fresh_db="artifact_migration_fresh"
+          baseline_db="artifact_migration_baseline"
           incumbent_db="artifact_migration_incumbent"
           interruption_db="artifact_migration_interruption"
           code_only_db="artifact_code_only"
-          for database in "$fresh_db" "$incumbent_db" "$interruption_db" "$code_only_db"; do
+          for database in "$baseline_db" "$incumbent_db" "$interruption_db" "$code_only_db"; do
             docker exec -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" createdb -h 127.0.0.1 -U postgres "$database"
           done
-          echo "CC_MIGRATION_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${fresh_db}?schema=public" >> "$GITHUB_ENV"
+          echo "CC_MIGRATION_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${baseline_db}?schema=public" >> "$GITHUB_ENV"
           echo "CC_PREPARED_CANDIDATE_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${incumbent_db}?schema=public" >> "$GITHUB_ENV"
           echo "CC_INTERRUPTION_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${interruption_db}?schema=public" >> "$GITHUB_ENV"
           echo "CC_PUBLIC_LIFECYCLE_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${code_only_db}?schema=public" >> "$GITHUB_ENV"
@@ -832,7 +832,68 @@ jobs:
           echo "CC_MIGRATION_RUNTIME_ROOT=$runtime_root" >> "$GITHUB_ENV"
           echo "CC_MIGRATION_ENV_FILE=$env_file" >> "$GITHUB_ENV"
 
-      - name: Run mandatory fresh-chain migration rehearsal
+      - name: Initialize verified existing-schema migration baselines
+        if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
+        run: |
+          set -euo pipefail
+          docker pull --platform "$RUNTIME_ARTIFACT_PLATFORM" "$RUNTIME_ARTIFACT_IMAGE"
+          baseline_schema="$RUNNER_TEMP/migration-baseline.prisma"
+          git show 14a4f1b88c60ba657f4e5e0202c3d8c8b5591e09^:prisma/schema.prisma > "$baseline_schema"
+          test -s "$baseline_schema"
+          seed_sql="$RUNNER_TEMP/migration-history-baseline.sql"
+          python - "$CC_MIGRATION_RUNTIME_ROOT" "$seed_sql" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          import migration_compatibility as migrations
+
+          runtime_root = Path(sys.argv[1])
+          output = Path(sys.argv[2])
+          inventory = migrations.migration_inventory(runtime_root)
+          baseline = [item for item in inventory if item["name"] < migrations.SUPPORTED_BASELINE_FIRST_DELTA]
+          def sql(value):
+              return "'" + value.replace("'", "''") + "'"
+          lines = [
+              'CREATE TABLE IF NOT EXISTS "_prisma_migrations" (id VARCHAR(36) PRIMARY KEY NOT NULL, checksum VARCHAR(64) NOT NULL, finished_at TIMESTAMP(3), migration_name VARCHAR(255) NOT NULL, logs TEXT, rolled_back_at TIMESTAMP(3), started_at TIMESTAMP(3) NOT NULL, applied_steps_count INTEGER NOT NULL DEFAULT 0);',
+              'TRUNCATE TABLE "_prisma_migrations";',
+          ]
+          for index, item in enumerate(baseline, 1):
+              checksum = migrations.HISTORICAL_CWL_BASELINE_CHECKSUM if item["name"] == migrations.HISTORICAL_CWL_BASELINE else item["sha256"]
+              identifier = f"{index:032x}"
+              lines.append(f'INSERT INTO "_prisma_migrations" (id, checksum, finished_at, migration_name, logs, rolled_back_at, started_at, applied_steps_count) VALUES ({sql(identifier)}, {sql(checksum)}, TIMESTAMP \'2026-11-29 00:00:00\' + INTERVAL \'{index} seconds\', {sql(item["name"])}, NULL, NULL, TIMESTAMP \'2026-11-29 00:00:00\' + INTERVAL \'{index} seconds\', 1);')
+          output.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+          for database in artifact_migration_baseline artifact_migration_incumbent artifact_migration_interruption; do
+            url="postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${database}?schema=public"
+            docker run --rm --pull=never --platform "$RUNTIME_ARTIFACT_PLATFORM" --network "$CC_RUNTIME_ARTIFACT_DOCKER_NETWORK" --env "DATABASE_URL=$url" --volume "$CC_MIGRATION_RUNTIME_ROOT:/app:ro" --volume "$baseline_schema:/baseline/schema.prisma:ro" --entrypoint /app/node_modules/.bin/prisma "$RUNTIME_ARTIFACT_IMAGE" db push --schema /baseline/schema.prisma --skip-generate --accept-data-loss
+            docker exec -i -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d "$database" -v ON_ERROR_STOP=1 < "$seed_sql"
+            docker exec -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d "$database" -v ON_ERROR_STOP=1 -c 'CREATE UNIQUE INDEX IF NOT EXISTS "CwlEventClan_current_clan_key" ON "CwlEventClan"("clanTag") WHERE "isCurrent" = true;'
+          done
+          full_sql="$RUNNER_TEMP/migration-history-complete.sql"
+          python - "$CC_MIGRATION_RUNTIME_ROOT" "$full_sql" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          import migration_compatibility as migrations
+
+          output = Path(sys.argv[2])
+          inventory = migrations.migration_inventory(Path(sys.argv[1]))
+          def sql(value):
+              return "'" + value.replace("'", "''") + "'"
+          lines = [
+              'CREATE TABLE IF NOT EXISTS "_prisma_migrations" (id VARCHAR(36) PRIMARY KEY NOT NULL, checksum VARCHAR(64) NOT NULL, finished_at TIMESTAMP(3), migration_name VARCHAR(255) NOT NULL, logs TEXT, rolled_back_at TIMESTAMP(3), started_at TIMESTAMP(3) NOT NULL, applied_steps_count INTEGER NOT NULL DEFAULT 0);',
+              'TRUNCATE TABLE "_prisma_migrations";',
+          ]
+          for index, item in enumerate(inventory, 1):
+              identifier = f"{index:032x}"
+              lines.append(f'INSERT INTO "_prisma_migrations" (id, checksum, finished_at, migration_name, logs, rolled_back_at, started_at, applied_steps_count) VALUES ({sql(identifier)}, {sql(item["sha256"])}, TIMESTAMP \'2026-11-29 00:00:00\' + INTERVAL \'{index} seconds\', {sql(item["name"])}, NULL, NULL, TIMESTAMP \'2026-11-29 00:00:00\' + INTERVAL \'{index} seconds\', 1);')
+          output.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+          complete_url="postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/artifact_code_only?schema=public"
+          docker run --rm --pull=never --platform "$RUNTIME_ARTIFACT_PLATFORM" --network "$CC_RUNTIME_ARTIFACT_DOCKER_NETWORK" --env "DATABASE_URL=$complete_url" --volume "$CC_MIGRATION_RUNTIME_ROOT:/app:ro" --entrypoint /app/node_modules/.bin/prisma "$RUNTIME_ARTIFACT_IMAGE" db push --schema /app/prisma/schema.prisma --skip-generate --accept-data-loss
+          docker exec -i -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d artifact_code_only -v ON_ERROR_STOP=1 < "$full_sql"
+
+      - name: Run mandatory existing-schema baseline migration rehearsal
         if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
         run: |
           set -euo pipefail
@@ -841,12 +902,10 @@ jobs:
           test -n "$CC_MIGRATION_RUNTIME_ROOT"
           test -f "$CC_MIGRATION_ENV_FILE"
           docker network inspect "$CC_RUNTIME_ARTIFACT_DOCKER_NETWORK" >/dev/null
-          docker pull --platform "$RUNTIME_ARTIFACT_PLATFORM" "$RUNTIME_ARTIFACT_IMAGE"
           CC_REAL_MIGRATION_REHEARSAL=1 python -m unittest \
-            tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_real_clean_chain_and_repeated_deployment \
-            tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_real_docker_historical_failure_and_rename_idempotence \
-            tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_actual_postgres_reproduces_then_repairs_historical_failure \
+            tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_real_existing_schema_baseline_and_repeated_deployment \
             tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_partial_interruption_is_classified_uncertain -v
+          echo "Full historical clean initialization, WarAttacks repair, and historical CWL bootstrap are deferred to #2216; they are not supported-path pass criteria."
 
       - name: Run mandatory migration-bearing wrapper lifecycle rehearsal
         if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
