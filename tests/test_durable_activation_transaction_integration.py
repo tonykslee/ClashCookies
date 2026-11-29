@@ -64,7 +64,7 @@ def _sanitized_wrapper_diagnostic(stdout: str | None, stderr: str | None) -> str
     messages: list[str] = []
     for raw in (stdout or "").splitlines() + (stderr or "").splitlines():
         line = re.sub(r"(?i)(?:postgres(?:ql)?://)\S+", "<database-url>", raw)
-        line = re.sub(r"(?i)(?:password|token|secret|authorization|cookie)=\S+", r"\1=<redacted>", line)
+        line = re.sub(r"(?i)(password|token|secret|authorization|cookie)=\S+", r"\1=<redacted>", line)
         line = re.sub(r"(?:[A-Za-z]:\\|/)[^\s]+", "<path>", line)
         line = re.sub(r"\s+", " ", line).strip()
         lowered = line.lower()
