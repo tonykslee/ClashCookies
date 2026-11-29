@@ -107,6 +107,39 @@ class DurableRetentionTests(unittest.TestCase):
         self.assertFalse(state["legacy_baseline"]["authenticated"])
         self.assertTrue(state["legacy_baseline"]["protected"])
 
+    def test_activation_history_retirement_preserves_evidence_beyond_eight_operations(self) -> None:
+        state = {
+            "active_release": None,
+            "previous_known_good_release": retention.LEGACY_BASELINE_ID,
+            "retired_activation_history": {},
+            "activation_operations": {},
+            "releases": {},
+        }
+        for index in range(retention.MAX_ACTIVATION_OPERATIONS):
+            candidate = f"{index + 1:064x}"
+            operation_id = f"capacity-{index}"
+            state["releases"][candidate] = {}
+            state["activation_operations"][operation_id] = {
+                "operation_id": operation_id,
+                "candidate_release": candidate,
+                "rollback_target": retention.LEGACY_BASELINE_ID,
+                "phase": "successful-activation",
+                "restart": {"phase": "complete"},
+                "rollback_progress": {"phase": "complete"},
+                "authorization_record_sha256": f"{index + 10:064x}",
+                "rollback_authorization_record_sha256": None,
+                "forward_consumption": {"record_sha256": f"{index + 20:064x}"},
+                "migration": {"outcome": "applied", "candidate_inventory_sha256": f"{index + 30:064x}"},
+                "updated_at": f"2026-01-01T00:00:{index:02d}Z",
+            }
+        with patch.object(self.store, "load", return_value=state), patch.object(self.store, "_save") as save:
+            retired = self.store.retire_activation_history()
+        self.assertEqual(retired, ["capacity-0"])
+        self.assertEqual(len(state["activation_operations"]), retention.MAX_ACTIVATION_OPERATIONS - 1)
+        self.assertEqual(state["retired_activation_history"]["capacity-0"]["forward_consumption"]["record_sha256"], f"{20:064x}")
+        self.assertEqual(state["retired_activation_history"]["capacity-0"]["migration"]["outcome"], "applied")
+        save.assert_called_once()
+
     def test_active_previous_pending_and_recovery_releases_are_never_gc_candidates(self) -> None:
         _, first = self.release("a")
         _, second = self.release("b")

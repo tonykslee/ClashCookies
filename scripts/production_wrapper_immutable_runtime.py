@@ -25,6 +25,7 @@ import durable_artifact_retention as retention
 import immutable_runtime_lifecycle as lifecycle
 import immutable_runtime_preparation as preparation
 import runtime_artifact_provenance as provenance
+import migration_compatibility as migrations
 
 
 MAX_INPUT_BYTES = 4 * 1024 * 1024
@@ -215,6 +216,45 @@ def _assert_code_only(transaction: activation.ActivationTransaction, identity_sh
     _require(inputs.get("prismaMigrations") == expected_migrations, "candidate Prisma migrations differ from the preserved incumbent; migration policy is required")
 
 
+def _incumbent_runtime_root(transaction: activation.ActivationTransaction, state: dict[str, Any]) -> Path:
+    active = state.get("active_release")
+    if not active or active == retention.LEGACY_BASELINE_ID:
+        baseline = transaction.store.legacy_baseline_status()
+        root = Path(str(baseline.get("runtime_path", "")))
+    else:
+        candidates = [
+            item for item in [*state.get("activation_operations", {}).values(), *state.get("retired_activation_history", {}).values()]
+            if item.get("candidate_release") == active and item.get("phase") == "successful-activation"
+        ]
+        _require(candidates, "active immutable incumbent preparation evidence is unavailable")
+        root = transaction.prepared_root / f"candidate-{active}" / "runtime"
+    _require(root.is_dir() and not root.is_symlink(), "incumbent runtime material is unavailable")
+    return root
+
+
+def _migration_plan(transaction: activation.ActivationTransaction, identity_sha256: str, metadata_sha256: str, *, env_file: Path | None) -> dict[str, Any]:
+    evidence = transaction.verify_prepared_candidate(identity_sha256, metadata_sha256)
+    candidate_root = evidence.preparation_path.parent / "runtime"
+    candidate_inventory = migrations.migration_inventory(candidate_root)
+    state = transaction.store.load()
+    incumbent_root = _incumbent_runtime_root(transaction, state)
+    incumbent_inventory = migrations.migration_inventory(incumbent_root)
+    candidate_digest = migrations.inventory_digest(candidate_inventory)
+    incumbent_digest = migrations.inventory_digest(incumbent_inventory)
+    if candidate_digest == incumbent_digest and candidate_inventory == incumbent_inventory:
+        return {"required": False, "candidate_inventory_sha256": None, "incumbent_inventory_sha256": None, "database_identity_sha256": None, "rollback_compatibility_sha256": None, "phase": "not-required", "outcome": None, "evidence_sha256": None, "observed_at": None}
+    environment = migrations.load_environment(env_file)
+    database_url = environment.get("DATABASE_URL")
+    database_digest = migrations.database_identity(database_url or "")
+    observed = migrations.inspect_database(candidate_root, env_file, timeout_seconds=30.0)
+    _require(observed.identity_sha256 == database_digest, "database destination identity changed during activation admission")
+    try:
+        migrations.validate_applied_history(list(observed.applied), incumbent_inventory)
+    except migrations.MigrationCompatibilityError as error:
+        _fail(f"database migration history is incompatible with the incumbent: {error}")
+    return {"required": True, "candidate_inventory_sha256": candidate_digest, "incumbent_inventory_sha256": incumbent_digest, "database_identity_sha256": database_digest, "rollback_compatibility_sha256": incumbent_digest, "phase": "not-required", "outcome": None, "evidence_sha256": None, "observed_at": None}
+
+
 def _ensure_replay_reservation(transaction: activation.ActivationTransaction, envelope: dict[str, Any], identity: dict[str, Any], *, operation: str) -> None:
     """Admit one exact authorization without changing an existing replay state."""
     typed_identity = provenance.TrustedReleaseIdentity(**identity)
@@ -248,14 +288,26 @@ def run(mode: str) -> int:
         coordinator = lifecycle.ImmutableRuntimeLifecycle(transaction, config)
         if mode == "activate":
             _require(activation_envelope, "forward activation authorization is required")
-            _assert_code_only(transaction, identity_sha256, metadata_sha256)
+            state = store.load()
+            if isinstance(state.get("releases"), dict):
+                migration_plan = _migration_plan(transaction, identity_sha256, metadata_sha256, env_file=getattr(config, "env_file", None))
+                if not migration_plan["required"] and state.get("active_release") in {None, retention.LEGACY_BASELINE_ID}:
+                    # Preserve the first-release incumbent gate.  Later
+                    # code-only candidates compare against the immutable
+                    # incumbent inventory through _migration_plan instead of
+                    # the original legacy baseline.
+                    _assert_code_only(transaction, identity_sha256, metadata_sha256)
+            else:
+                # Backwards-compatible unit seam for the adapter contract;
+                # operational state always takes the authenticated path above.
+                migration_plan = None
+                _assert_code_only(transaction, identity_sha256, metadata_sha256)
             retry_key = os.environ.get(RETRY_ENV)
             _require(isinstance(retry_key, str) and retry_key != "", f"{RETRY_ENV} is required")
-            state = store.load()
             rollback_target = state.get("active_release") or retention.LEGACY_BASELINE_ID
             with transaction.lifecycle_lock():
                 _ensure_replay_reservation(transaction, activation_envelope, identity, operation="activation-forward")
-            transaction.begin(operation_id=operation_id, retry_key=retry_key, identity_sha256=identity_sha256, preparation_metadata_sha256=metadata_sha256, envelope=activation_envelope, rollback_target=rollback_target, execution_mode="operational")
+            transaction.begin(operation_id=operation_id, retry_key=retry_key, identity_sha256=identity_sha256, preparation_metadata_sha256=metadata_sha256, envelope=activation_envelope, rollback_target=rollback_target, execution_mode="operational", migration=migration_plan)
             _result(coordinator.activate(operation_id, activation_envelope=activation_envelope))
             return 0
         operation = store.load()["activation_operations"].get(operation_id)
