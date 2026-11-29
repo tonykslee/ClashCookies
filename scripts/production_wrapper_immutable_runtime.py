@@ -109,7 +109,23 @@ def _mode(args: argparse.Namespace) -> str:
     return configured
 
 
-def _identity_and_paths() -> tuple[retention.RetentionStore, dict[str, Any], Path, dict[str, Any], dict[str, Any], provenance.AuthorizationTrustConfig, provenance.AuthorizationRevisionAllowlist, Path, Path, Path, Path, str]:
+def _rollback_target_metadata(store: retention.RetentionStore, state: dict[str, Any], operation: dict[str, Any], publication_root: Path) -> dict[str, Any]:
+    target_release = operation.get("rollback_target") or retention.LEGACY_BASELINE_ID
+    if target_release == retention.LEGACY_BASELINE_ID:
+        return {"name": "legacy-runtime-baseline"}
+    target_record = state["releases"].get(target_release)
+    _require(isinstance(target_record, dict) and target_record.get("identity_sha256") == target_release, "authenticated rollback target is not retained")
+    target_path = publication_root / str(target_record.get("publication_name", ""))
+    _require(target_record.get("publication_name") == target_path.name and target_path.is_dir() and not target_path.is_symlink(), "authenticated rollback target publication is unavailable")
+    store._verify_owned_release(target_path, target_record)
+    expectation = _read_json(target_path / "verification-expectation.json", "rollback target verification expectation", canonical_newline=True)
+    _require(expectation.get("contract") == "clashcookies.retained-verification-expectation" and expectation.get("version") == 1 and expectation.get("identity_sha256") == target_release, "rollback target verification expectation is not bound to the exact identity")
+    workflow_name = expectation.get("workflow_name")
+    _require(isinstance(workflow_name, str) and workflow_name != "", "rollback target verification expectation omits the exact workflow name")
+    return {"name": workflow_name}
+
+
+def _identity_and_paths(mode: str = "activate") -> tuple[retention.RetentionStore, dict[str, Any], Path, dict[str, Any], dict[str, Any], provenance.AuthorizationTrustConfig, provenance.AuthorizationRevisionAllowlist, Path, Path, Path, Path, str]:
     publication_root = _path(PUBLICATION_ENV, directory=True)
     prepared_root = _path(PREPARED_ENV, directory=True)
     repository_root = _path(REPOSITORY_ENV, directory=True)
@@ -126,28 +142,42 @@ def _identity_and_paths() -> tuple[retention.RetentionStore, dict[str, Any], Pat
     identity = record.get("identity")
     _require(isinstance(identity, dict) and identity.get("artifact_class") == provenance.PRODUCTION_CANDIDATE_ARTIFACT_CLASS, "retained identity is not a production candidate")
     _require(retention.identity_digest(identity) == identity_sha256, "retained identity digest is contradictory")
+    provenance.validate_trusted_release_identity(provenance.TrustedReleaseIdentity(**identity))
+    operation_id = os.environ.get(OPERATION_ENV)
+    operation = state.get("activation_operations", {}).get(operation_id) if isinstance(operation_id, str) else None
+    recovery_phases = {"rollback-intent", "rollback-observed", "successful-rollback", "compensation-authorization-consumption-pending"}
+    recovery = mode in {"rollback", "reconcile-rollback"} or (mode == "reconcile" and isinstance(operation, dict) and (operation.get("rollback_authorization_record_sha256") is not None or operation.get("phase") in recovery_phases))
+    if recovery:
+        _require(isinstance(operation, dict) and operation.get("candidate_release") == identity_sha256, "recovery operation is not bound to the exact durable candidate identity")
     release_path = publication_root / f"release-{identity_sha256}"
-    _require(record.get("publication_name") == release_path.name and release_path.is_dir() and not release_path.is_symlink(), "retained publication is not the exact identity-owned path")
-    store._verify_owned_release(release_path, record)
-    context = _read_json(release_path / "independent-verification-context.json", "retained verification context", canonical_newline=True)
-    try:
-        provenance.validate_candidate_verification_context(context, provenance.TrustedReleaseIdentity(**identity))
-    except (TypeError, provenance.ProvenanceError) as error:
-        _fail(f"retained verification context is invalid: {error}")
-    expectation = _read_json(release_path / "verification-expectation.json", "retained verification expectation", canonical_newline=True)
-    _require(expectation.get("contract") == "clashcookies.retained-verification-expectation" and expectation.get("version") == 1 and expectation.get("identity_sha256") == identity_sha256, "retained verification expectation is not bound to the exact identity")
-    workflow_name = expectation.get("workflow_name")
-    _require(isinstance(workflow_name, str) and workflow_name != "", "retained verification expectation omits the exact workflow name")
-    envelope_path = release_path / "authorization-envelope.json"
-    delivery_envelope = _read_json(envelope_path, "retained delivery authorization", canonical_newline=True)
+    if recovery:
+        _require(isinstance(operation_id, str) and operation_id != "", f"{OPERATION_ENV} is required for recovery")
+        _require(isinstance(operation.get("rollback_target"), (str, type(None))), "durable rollback target is malformed")
+        delivery_envelope = {}
+        run_metadata = _rollback_target_metadata(store, state, operation, publication_root)
+    else:
+        _require(record.get("publication_name") == release_path.name and release_path.is_dir() and not release_path.is_symlink(), "retained publication is not the exact identity-owned path")
+        store._verify_owned_release(release_path, record)
+        context = _read_json(release_path / "independent-verification-context.json", "retained verification context", canonical_newline=True)
+        try:
+            provenance.validate_candidate_verification_context(context, provenance.TrustedReleaseIdentity(**identity))
+        except (TypeError, provenance.ProvenanceError) as error:
+            _fail(f"retained verification context is invalid: {error}")
+        expectation = _read_json(release_path / "verification-expectation.json", "retained verification expectation", canonical_newline=True)
+        _require(expectation.get("contract") == "clashcookies.retained-verification-expectation" and expectation.get("version") == 1 and expectation.get("identity_sha256") == identity_sha256, "retained verification expectation is not bound to the exact identity")
+        workflow_name = expectation.get("workflow_name")
+        _require(isinstance(workflow_name, str) and workflow_name != "", "retained verification expectation omits the exact workflow name")
+        envelope_path = release_path / "authorization-envelope.json"
+        delivery_envelope = _read_json(envelope_path, "retained delivery authorization", canonical_newline=True)
+        run_metadata = {"name": workflow_name}
     trust, allowlist, authorization_allowlist_path, delivery_journal_path = preparation._load_policy(policy, repository_root, publication_root, prepared_root, trusted_root)
     activation_journal_path = _path(ACTIVATION_JOURNAL_ENV, directory=True)
     _require(activation_journal_path.resolve() != delivery_journal_path.resolve(), "activation and delivery replay journals must be separate")
-    return store, identity, release_path, delivery_envelope, {"name": workflow_name}, trust, allowlist, authorization_allowlist_path, delivery_journal_path, activation_journal_path, prepared_root, trusted_root_version
+    return store, identity, release_path, delivery_envelope, run_metadata, trust, allowlist, authorization_allowlist_path, delivery_journal_path, activation_journal_path, prepared_root, trusted_root_version
 
 
-def _transaction() -> tuple[activation.ActivationTransaction, lifecycle.LifecycleConfig, ExitStack, dict[str, Any], dict[str, Any], retention.RetentionStore]:
-    store, identity, release_path, delivery_envelope, run_metadata, trust, allowlist, authorization_allowlist_path, delivery_journal_path, activation_journal_path, prepared_root, trusted_root_version = _identity_and_paths()
+def _transaction(mode: str = "activate") -> tuple[activation.ActivationTransaction, lifecycle.LifecycleConfig, ExitStack, dict[str, Any], dict[str, Any], retention.RetentionStore]:
+    store, identity, release_path, delivery_envelope, run_metadata, trust, allowlist, authorization_allowlist_path, delivery_journal_path, activation_journal_path, prepared_root, trusted_root_version = _identity_and_paths(mode)
     deployment_lock = _path("DEPLOY_LOCK_FILE")
     _require(os.environ.get("DEPLOY_LOCK_FD", "").isdigit(), "immutable wrapper requires the inherited FB-027 lock descriptor")
     activation_envelope_path = _path(AUTHORIZATION_ENV) if os.environ.get(AUTHORIZATION_ENV) else None
@@ -199,7 +229,8 @@ def _result(operation: dict[str, Any]) -> None:
 
 
 def run(mode: str) -> int:
-    transaction, config, stack, identity, envelope, store = _transaction()
+    transaction, config, stack, identity, activation_envelope, store = _transaction(mode)
+    delivery_envelope = transaction.delivery_envelope
     try:
         identity_sha256 = os.environ[IDENTITY_ENV]
         metadata_sha256 = os.environ.get(METADATA_ENV)
@@ -221,9 +252,9 @@ def run(mode: str) -> int:
             state = store.load()
             rollback_target = state.get("active_release") or retention.LEGACY_BASELINE_ID
             with transaction.lifecycle_lock():
-                _ensure_replay_reservation(transaction, envelope, identity, operation="activation-forward")
-            transaction.begin(operation_id=operation_id, retry_key=retry_key, identity_sha256=identity_sha256, preparation_metadata_sha256=metadata_sha256, envelope=envelope, rollback_target=rollback_target, execution_mode="operational")
-            _result(coordinator.activate(operation_id, activation_envelope=envelope))
+                _ensure_replay_reservation(transaction, delivery_envelope, identity, operation="activation-forward")
+            transaction.begin(operation_id=operation_id, retry_key=retry_key, identity_sha256=identity_sha256, preparation_metadata_sha256=metadata_sha256, envelope=delivery_envelope, rollback_target=rollback_target, execution_mode="operational")
+            _result(coordinator.activate(operation_id, activation_envelope=activation_envelope))
             return 0
         operation = store.load()["activation_operations"].get(operation_id)
         _require(isinstance(operation, dict) and operation.get("candidate_release") == identity_sha256 and operation.get("preparation_metadata_sha256") == metadata_sha256, "operation is not bound to the exact retained candidate and preparation metadata")
@@ -231,25 +262,25 @@ def run(mode: str) -> int:
             _assert_code_only(transaction, identity_sha256, metadata_sha256)
             _result(coordinator.restart_committed(operation_id))
         elif mode == "rollback":
-            _require(envelope, "separately authenticated rollback authorization is required")
+            _require(activation_envelope, "separately authenticated rollback authorization is required")
             with transaction.lifecycle_lock():
-                _ensure_replay_reservation(transaction, envelope, identity, operation="activation-recovery")
-            _result(coordinator.rollback(operation_id, envelope))
+                _ensure_replay_reservation(transaction, activation_envelope, identity, operation="activation-recovery")
+            _result(coordinator.rollback(operation_id, activation_envelope))
         elif mode == "reconcile-rollback":
-            _require(envelope, "bound rollback authorization is required for rollback reconciliation")
-            transaction.reconcile_rollback(operation_id, envelope)
-            _result(coordinator.rollback(operation_id, envelope))
+            _require(activation_envelope, "bound rollback authorization is required for rollback reconciliation")
+            transaction.reconcile_rollback(operation_id, activation_envelope)
+            _result(coordinator.rollback(operation_id, activation_envelope))
         elif mode == "reconcile":
-            if operation.get("rollback_authorization_record_sha256") is not None:
-                _require(envelope, "bound rollback authorization is required for recovery reconciliation")
-                transaction.reconcile_rollback(operation_id, envelope)
-                _result(coordinator.rollback(operation_id, envelope))
+            if operation.get("rollback_authorization_record_sha256") is not None or operation.get("phase") in {"rollback-intent", "rollback-observed", "successful-rollback", "compensation-authorization-consumption-pending"}:
+                _require(activation_envelope, "bound rollback authorization is required for recovery reconciliation")
+                transaction.reconcile_rollback(operation_id, activation_envelope)
+                _result(coordinator.rollback(operation_id, activation_envelope))
             else:
                 _assert_code_only(transaction, identity_sha256, metadata_sha256)
                 if operation.get("phase") in {"validated-intent", "authorization-consumption-pending"}:
-                    _require(envelope, "bound forward authorization is required for activation reconciliation")
-                    transaction.reconcile(operation_id, envelope)
-                _result(coordinator.activate(operation_id, activation_envelope=envelope if envelope else None))
+                    _require(activation_envelope, "bound forward authorization is required for activation reconciliation")
+                    transaction.reconcile(operation_id, activation_envelope)
+                _result(coordinator.activate(operation_id, activation_envelope=activation_envelope if activation_envelope else None))
         else:
             _fail(f"unsupported immutable wrapper mode: {mode}")
         return 0

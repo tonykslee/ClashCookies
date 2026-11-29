@@ -458,6 +458,45 @@ class ImmutableRuntimeLifecycle:
         command = [*(config.get("Entrypoint") or []), *(config.get("Cmd") or [])]
         return " ".join(str(value) for value in command).lower()
 
+    def _is_verified_legacy_custody_anchor(self, inspected: dict[str, Any], *, has_target_port: bool) -> bool:
+        """Exclude only the exact inert image-custody anchor from app conflicts."""
+        store = getattr(self.transaction, "store", None)
+        baseline_status = getattr(store, "legacy_baseline_status", None)
+        if not callable(baseline_status):
+            return False
+        try:
+            baseline = baseline_status()
+        except Exception:
+            return False
+        identity = baseline.get("identity") if isinstance(baseline, dict) else None
+        observation = identity.get("image_observation") if isinstance(identity, dict) else None
+        if not isinstance(observation, dict):
+            return False
+        expected_id = observation.get("protected_container_id")
+        expected_name = observation.get("protected_container_name")
+        expected_image = observation.get("protected_image_ref")
+        expected_image_id = observation.get("image_id")
+        config = inspected.get("Config") or {}
+        labels = config.get("Labels") or {}
+        state = inspected.get("State") or {}
+        name = str(inspected.get("Name", "")).lstrip("/")
+        return bool(
+            isinstance(expected_id, str) and expected_id != ""
+            and isinstance(expected_name, str) and expected_name != ""
+            and isinstance(expected_image, str) and expected_image != ""
+            and isinstance(expected_image_id, str) and expected_image_id != ""
+            and str(inspected.get("Id", "")) == expected_id
+            and name == expected_name
+            and config.get("Image") == expected_image
+            and inspected.get("Image") == expected_image_id
+            and labels == {}
+            and not has_target_port
+            and state.get("Running") is not True
+            and state.get("Restarting") is not True
+            and state.get("Status") in {"created", "exited"}
+            and self._application_command(inspected) in {"true", "/bin/true"}
+        )
+
     def _is_application_runtime(self, inspected: dict[str, Any], *, has_target_port: bool | None = None) -> bool:
         """Identify app occupants without treating shared-host services as runtimes."""
         config = inspected.get("Config") or {}
@@ -467,6 +506,8 @@ class ImmutableRuntimeLifecycle:
             ports = ((inspected.get("NetworkSettings") or {}).get("Ports") or {})
             host_bindings = ((inspected.get("HostConfig") or {}).get("PortBindings") or {})
             has_target_port = any(isinstance(values, list) and any(str(item.get("HostPort")) == str(self.config.host_port) for item in values if isinstance(item, dict)) for values in ports.values()) or any(isinstance(values, list) and any(str(item.get("HostPort")) == str(self.config.host_port) for item in values if isinstance(item, dict)) for values in host_bindings.values())
+        if self._is_verified_legacy_custody_anchor(inspected, has_target_port=has_target_port):
+            return False
         owned = labels.get("com.clashcookies.runtime") in {"active", "immutable", "legacy"}
         identity_bound = all(labels.get(key) for key in ("com.clashcookies.runtime", "com.clashcookies.release")) or all(labels.get(key) for key in ("com.clashcookies.runtime", "com.clashcookies.activation-operation"))
         image = str(config.get("Image", inspected.get("Image", ""))).lower()

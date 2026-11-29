@@ -16,4 +16,4 @@ Singleton discovery requires application identity/ownership evidence. Same-name,
 
 ## Validation boundary
 
-The existing real Linux lifecycle fixture now invokes the version-controlled wrapper entry point for exact activation and committed restart. Existing direct lifecycle coverage remains for subsequent activation and separately authorized rollback. Windows validation covers the targeted Python regressions, preparation/transaction/lifecycle unit tests, Python compilation, shell syntax, and diff hygiene; Docker/flock Linux execution remains authoritative in the mandatory Runtime Artifact Round Trip workflow.
+The existing real Linux lifecycle fixture now invokes the version-controlled wrapper entry point for exact activation, committed restart, subsequent activation, and separately authorized rollback. Windows validation covers the targeted Python regressions, preparation/transaction/lifecycle unit tests, Python compilation, shell syntax, and diff hygiene; Docker/flock Linux execution remains authoritative in the mandatory Runtime Artifact Round Trip workflow.

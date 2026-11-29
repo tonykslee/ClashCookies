@@ -21,6 +21,79 @@ import production_wrapper_immutable_runtime as wrapper
 
 
 class ProductionWrapperAdapterContractTests(unittest.TestCase):
+    def test_recovery_construction_uses_durable_identity_when_candidate_material_is_unavailable(self) -> None:
+        identity = {
+            "repository": wrapper.provenance.RELEASE_REPOSITORY,
+            "repository_id": wrapper.provenance.RELEASE_REPOSITORY_ID,
+            "repository_owner_id": wrapper.provenance.RELEASE_REPOSITORY_OWNER_ID,
+            "source_ref": wrapper.provenance.RELEASE_SOURCE_REF,
+            "source_sha": "1" * 40,
+            "event": wrapper.provenance.RELEASE_EVENT,
+            "producer_workflow": wrapper.provenance.RELEASE_PRODUCER_WORKFLOW,
+            "producer_revision": "2" * 40,
+            "signer_workflow": wrapper.provenance.RELEASE_SIGNER_WORKFLOW,
+            "signer_revision": "2" * 40,
+            "run_id": 123,
+            "run_attempt": 1,
+            "artifact_id": 456,
+            "artifact_name": wrapper.provenance.expected_artifact_name(123, 1),
+            "artifact_class": wrapper.provenance.PRODUCTION_CANDIDATE_ARTIFACT_CLASS,
+            "artifact_service_zip_sha256": "3" * 64,
+            "artifact_service_zip_bytes": 10,
+            "archive_name": "clashcookies-runtime-" + "1" * 40 + ".tar.gz",
+            "archive_sha256": "4" * 64,
+            "archive_bytes": 10,
+            "platform": wrapper.provenance.RELEASE_PLATFORM,
+            "image": wrapper.provenance.RELEASE_IMAGE,
+            "image_digest": wrapper.provenance.RELEASE_IMAGE.split("@", 1)[1],
+            "authorization_context": wrapper.provenance.OWNER_APPROVED_CANDIDATE_AUTHORIZATION_CONTEXT,
+        }
+        identity_sha256 = wrapper.retention.identity_digest(identity)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            publication = root / "publication"
+            prepared = root / "prepared"
+            repository = root / "checkout"
+            trusted_root = root / "trusted-root.jsonl"
+            policy = root / "policy.json"
+            activation_journal = root / "activation-journal"
+            delivery_journal = root / "delivery-journal"
+            for path in (publication, prepared, repository, activation_journal, delivery_journal):
+                path.mkdir()
+            release_path = publication / f"release-{identity_sha256}"
+            record = {"identity_sha256": identity_sha256, "identity": identity, "publication_name": release_path.name}
+            state = {
+                "releases": {identity_sha256: record},
+                "activation_operations": {"operation-1": {"candidate_release": identity_sha256, "rollback_target": wrapper.retention.LEGACY_BASELINE_ID, "phase": "recovery-required"}},
+            }
+            store = SimpleNamespace(root=publication, repository_root=repository, load=lambda: state, _verify_owned_release=MagicMock())
+            trust = SimpleNamespace()
+            allowlist = SimpleNamespace()
+            environment = {
+                wrapper.PUBLICATION_ENV: str(publication),
+                wrapper.PREPARED_ENV: str(prepared),
+                wrapper.REPOSITORY_ENV: str(repository),
+                wrapper.TRUSTED_ROOT_ENV: str(trusted_root),
+                wrapper.TRUSTED_ROOT_VERSION_ENV: "a" * 16,
+                wrapper.IDENTITY_ENV: identity_sha256,
+                wrapper.OPERATION_ENV: "operation-1",
+                wrapper.MODE_ENV: "rollback",
+                wrapper.ACTIVATION_JOURNAL_ENV: str(activation_journal),
+                wrapper.preparation.RECEIVER_AUTHORIZATION_POLICY_ENV: str(policy),
+            }
+            with patch.dict(os.environ, environment, clear=True), \
+                    patch.object(wrapper.retention, "RetentionStore", return_value=store), \
+                    patch.object(wrapper.preparation, "_load_policy", return_value=(trust, allowlist, root / "allowlist.json", delivery_journal)):
+                for material in (None, "not-json"):
+                    with self.subTest(material=material):
+                        if material is not None:
+                            release_path.mkdir()
+                            (release_path / "verification-expectation.json").write_text(material, encoding="utf-8")
+                        result = wrapper._identity_and_paths("rollback")
+                        self.assertEqual(result[3], {})
+                        self.assertEqual(result[4], {"name": "legacy-runtime-baseline"})
+                        store._verify_owned_release.assert_not_called()
+
     def test_transaction_binds_retained_delivery_envelope_and_expectation_workflow(self) -> None:
         retained_envelope = {"record": {"authorization_id": "delivery"}, "signature": "signed"}
         run_metadata = {"name": "Runtime Artifact Producer"}
