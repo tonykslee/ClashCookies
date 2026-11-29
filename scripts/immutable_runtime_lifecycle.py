@@ -448,10 +448,85 @@ class ImmutableRuntimeLifecycle:
             ports = ((inspected.get("NetworkSettings") or {}).get("Ports") or {})
             host_bindings = ((inspected.get("HostConfig") or {}).get("PortBindings") or {})
             has_target_port = any(isinstance(values, list) and any(str(item.get("HostPort")) == str(self.config.host_port) for item in values if isinstance(item, dict)) for values in ports.values()) or any(isinstance(values, list) and any(str(item.get("HostPort")) == str(self.config.host_port) for item in values if isinstance(item, dict)) for values in host_bindings.values())
-            name = str(inspected.get("Name", "")).lstrip("/")
-            if name == self.config.container_name or labels.get("com.clashcookies.runtime") in {"active", "immutable", "legacy"} or has_target_port or str(((inspected.get("HostConfig") or {}).get("RestartPolicy") or {}).get("Name", "")) not in {"", "no"}:
+            if self._is_application_runtime(inspected, has_target_port=has_target_port):
                 containers.append(inspected)
         return containers
+
+    @staticmethod
+    def _application_command(inspected: dict[str, Any]) -> str:
+        config = inspected.get("Config") or {}
+        command = [*(config.get("Entrypoint") or []), *(config.get("Cmd") or [])]
+        return " ".join(str(value) for value in command).lower()
+
+    def _is_verified_legacy_custody_anchor(self, inspected: dict[str, Any], *, has_target_port: bool) -> bool:
+        """Exclude only the exact inert image-custody anchor from app conflicts."""
+        store = getattr(self.transaction, "store", None)
+        baseline_status = getattr(store, "legacy_baseline_status", None)
+        if not callable(baseline_status):
+            return False
+        try:
+            baseline = baseline_status()
+        except Exception:
+            return False
+        identity = baseline.get("identity") if isinstance(baseline, dict) else None
+        observation = identity.get("image_observation") if isinstance(identity, dict) else None
+        if not isinstance(observation, dict):
+            return False
+        expected_id = observation.get("protected_container_id")
+        expected_name = observation.get("protected_container_name")
+        expected_image = observation.get("protected_image_ref")
+        expected_image_id = observation.get("image_id")
+        config = inspected.get("Config") or {}
+        labels = config.get("Labels") or {}
+        state = inspected.get("State") or {}
+        restart_policy = ((inspected.get("HostConfig") or {}).get("RestartPolicy") or {}).get("Name", "")
+        name = str(inspected.get("Name", "")).lstrip("/")
+        if not bool(
+            isinstance(expected_id, str) and expected_id != ""
+            and isinstance(expected_name, str) and expected_name != ""
+            and isinstance(expected_image, str) and expected_image != ""
+            and isinstance(expected_image_id, str) and expected_image_id != ""
+            and str(inspected.get("Id", "")) == expected_id
+            and name == expected_name
+            and config.get("Image") == expected_image
+            and inspected.get("Image") == expected_image_id
+            and labels == {}
+            and not has_target_port
+            and state.get("Running") is not True
+            and state.get("Restarting") is not True
+            and state.get("Status") in {"created", "exited"}
+            and restart_policy in {"", "no"}
+            and (config.get("Cmd") or []) == ["true"]
+        ):
+            return False
+
+        # The custody container inherits the pinned image entrypoint.  Verify
+        # that inherited contract against the exact protected image instead of
+        # assuming that the command string alone proves inert custody.
+        try:
+            image = self.docker.inspect_image(expected_image, platform=None, timeout=self.config.docker_timeout_seconds)
+        except LifecycleError:
+            return False
+        image_config = image.get("Config") or {}
+        return image.get("Id") == expected_image_id and image_config.get("Entrypoint") == config.get("Entrypoint")
+
+    def _is_application_runtime(self, inspected: dict[str, Any], *, has_target_port: bool | None = None) -> bool:
+        """Identify app occupants without treating shared-host services as runtimes."""
+        config = inspected.get("Config") or {}
+        labels = config.get("Labels") or {}
+        name = str(inspected.get("Name", "")).lstrip("/")
+        if has_target_port is None:
+            ports = ((inspected.get("NetworkSettings") or {}).get("Ports") or {})
+            host_bindings = ((inspected.get("HostConfig") or {}).get("PortBindings") or {})
+            has_target_port = any(isinstance(values, list) and any(str(item.get("HostPort")) == str(self.config.host_port) for item in values if isinstance(item, dict)) for values in ports.values()) or any(isinstance(values, list) and any(str(item.get("HostPort")) == str(self.config.host_port) for item in values if isinstance(item, dict)) for values in host_bindings.values())
+        if self._is_verified_legacy_custody_anchor(inspected, has_target_port=has_target_port):
+            return False
+        owned = labels.get("com.clashcookies.runtime") in {"active", "immutable", "legacy"}
+        identity_bound = all(labels.get(key) for key in ("com.clashcookies.runtime", "com.clashcookies.release")) or all(labels.get(key) for key in ("com.clashcookies.runtime", "com.clashcookies.activation-operation"))
+        image = str(config.get("Image", inspected.get("Image", ""))).lower()
+        command = self._application_command(inspected)
+        startup_evidence = any(token in command for token in ("clashcookies.js", "container-start.sh", "start:runtime", "npm run start", "yarn start"))
+        return bool(name == self.config.container_name or has_target_port or owned or identity_bound or "clashcookies" in image or startup_evidence)
 
     def _assert_singleton(self, *, exact_id: str | None = None) -> None:
         """Reject every active or identity-conflicting occupant before commit."""
@@ -464,17 +539,15 @@ class ImmutableRuntimeLifecycle:
             state = inspected.get("State") or {}
             config = inspected.get("Config") or {}
             labels = config.get("Labels") or {}
-            name = str(inspected.get("Name", "")).lstrip("/")
             ports = ((inspected.get("NetworkSettings") or {}).get("Ports") or {})
             host_bindings = ((inspected.get("HostConfig") or {}).get("PortBindings") or {})
             has_target_port = any(isinstance(values, list) and any(str(item.get("HostPort")) == str(self.config.host_port) for item in values if isinstance(item, dict)) for values in ports.values()) or any(isinstance(values, list) and any(str(item.get("HostPort")) == str(self.config.host_port) for item in values if isinstance(item, dict)) for values in host_bindings.values())
-            same_network = self.config.network in ((inspected.get("NetworkSettings") or {}).get("Networks") or {})
-            owned = labels.get("com.clashcookies.runtime") in {"immutable", "active", "legacy"}
-            # Stopped and restarting owned containers remain relevant.  An
-            # unknown/stale same-name or same-port occupant must not be
-            # treated as an empty singleton.
-            restart_name = str(((inspected.get("HostConfig") or {}).get("RestartPolicy") or {}).get("Name", ""))
-            relevant = name == self.config.container_name or has_target_port or owned or restart_name not in {"", "no"}
+            # Stopped and restarting application containers remain relevant.
+            # An unrelated database/observability service on a shared host is
+            # not an application occupant merely because it has a restart
+            # policy.  Same-name and same-port occupants remain fail-closed
+            # regardless of labels or command evidence.
+            relevant = self._is_application_runtime(inspected, has_target_port=has_target_port)
             if relevant:
                 matches.append(inspected)
         if exact_id is not None:

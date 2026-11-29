@@ -1495,7 +1495,47 @@ fi
 if [ "${DEPLOY_LOCK_WRAPPED:-0}" != "1" ]; then
   require_command flock
   export DEPLOY_LOCK_WRAPPED=1
+  if [ -n "${CC_IMMUTABLE_RUNTIME_MODE:-}" ]; then
+    # Keep the canonical FB-027 lock descriptor alive across the wrapper ->
+    # immutable-adapter handoff.  The adapter adopts this exact open-file
+    # description; it must not recursively open the same non-reentrant flock.
+    case "$DEPLOY_LOCK_FILE" in
+      /*) ;;
+      *) fatal "immutable_runtime_lock_path_must_be_absolute" ;;
+    esac
+    lock_parent="${DEPLOY_LOCK_FILE%/*}"
+    [ -n "$lock_parent" ] || lock_parent="/"
+    [ -d "$lock_parent" ] && [ ! -L "$lock_parent" ] || fatal "immutable_runtime_lock_parent_is_unsafe"
+    if [ -e "$DEPLOY_LOCK_FILE" ] || [ -L "$DEPLOY_LOCK_FILE" ]; then
+      [ -f "$DEPLOY_LOCK_FILE" ] && [ ! -L "$DEPLOY_LOCK_FILE" ] || fatal "immutable_runtime_lock_is_unsafe"
+    fi
+    # Append-open avoids truncating an existing lock before Python rechecks its
+    # descriptor/path identity.  The adapter still requires one private regular
+    # file and an exact inherited descriptor match.
+    exec {DEPLOY_LOCK_FD}>>"$DEPLOY_LOCK_FILE"
+    flock -n "$DEPLOY_LOCK_FD" || fatal "another_deployment_is_running lock=${DEPLOY_LOCK_FILE}"
+    export DEPLOY_LOCK_FD
+    exec "$0" "$@"
+  fi
   exec flock -n --no-fork "$DEPLOY_LOCK_FILE" "$0" "$@"
+fi
+
+if [ -n "${CC_IMMUTABLE_RUNTIME_MODE:-}" ]; then
+  require_command python3
+  immutable_runtime_adapter="${CC_IMMUTABLE_RUNTIME_ADAPTER:-}"
+  [ -n "$immutable_runtime_adapter" ] || fatal "immutable_runtime_adapter_path_is_required"
+  case "$immutable_runtime_adapter" in
+    /*) ;;
+    *) fatal "immutable_runtime_adapter_path_must_be_absolute" ;;
+  esac
+  [ -f "$immutable_runtime_adapter" ] && [ ! -L "$immutable_runtime_adapter" ] || fatal "immutable_runtime_adapter_is_unsafe"
+  export DEPLOY_LOCK_FILE
+  export DEPLOY_RUNTIME_ENV_FILE="${DEPLOY_RUNTIME_ENV_FILE:-$RUNTIME_ENV_FILE}"
+  export CC_IMMUTABLE_RUNTIME_CONTAINER_NAME="${CC_IMMUTABLE_RUNTIME_CONTAINER_NAME:-$NORMAL_CONTAINER}"
+  export CC_IMMUTABLE_RUNTIME_NETWORK="${CC_IMMUTABLE_RUNTIME_NETWORK:-$PROD_NETWORK}"
+  export CC_IMMUTABLE_RUNTIME_HOST_PORT="${CC_IMMUTABLE_RUNTIME_HOST_PORT:-$NORMAL_PORT}"
+  log "immutable_runtime=dispatch mode=${CC_IMMUTABLE_RUNTIME_MODE} lock_handoff_fd=${DEPLOY_LOCK_FD:-missing}"
+  exec python3 "$immutable_runtime_adapter" --mode "$CC_IMMUTABLE_RUNTIME_MODE"
 fi
 
 require_command git

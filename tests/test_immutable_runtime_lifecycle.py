@@ -26,6 +26,7 @@ def load(name: str, filename: str):
 
 
 lifecycle_module = load("immutable_runtime_lifecycle_test", "immutable_runtime_lifecycle.py")
+preparation_module = load("immutable_runtime_preparation_lifecycle_test", "immutable_runtime_preparation.py")
 
 
 class ImmutableRuntimeLifecycleTests(unittest.TestCase):
@@ -215,6 +216,138 @@ class ImmutableRuntimeLifecycleTests(unittest.TestCase):
             with self.assertRaisesRegex(lifecycle_module.LifecycleError, "prepared candidate"):
                 lifecycle.activate("operation-1")
             self.assertEqual(docker.calls, [])
+
+    def test_unrelated_restart_enabled_container_is_not_an_application_runtime(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tx = SimpleNamespace(prepared_root=root / "prepared", store=SimpleNamespace(root=root / "retention", repository_root=root / "checkout"), trusted_root=root / "trusted")
+            lifecycle = lifecycle_module.ImmutableRuntimeLifecycle(tx, lifecycle_module.LifecycleConfig(container_name="cc-app", network="cc-prod", host_port=18080))
+
+            database = {"Id": "database-id", "Name": "/postgres", "Image": "postgres:16", "Config": {"Labels": {}, "Cmd": ["postgres"]}, "HostConfig": {"RestartPolicy": {"Name": "unless-stopped"}}, "NetworkSettings": {"Ports": {}, "Networks": {"cc-prod": {}}}}
+
+            class Docker:
+                def container_ids(self, **_kwargs):
+                    return ["database-id"]
+
+                def inspect_container(self, _container_id, **_kwargs):
+                    return database
+
+            lifecycle.docker = Docker()
+            lifecycle._assert_singleton()
+
+    def test_restart_enabled_application_identity_still_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tx = SimpleNamespace(prepared_root=root / "prepared", store=SimpleNamespace(root=root / "retention", repository_root=root / "checkout"), trusted_root=root / "trusted")
+            lifecycle = lifecycle_module.ImmutableRuntimeLifecycle(tx, lifecycle_module.LifecycleConfig(container_name="cc-app", network="cc-prod", host_port=18080))
+
+            application = {"Id": "application-id", "Name": "/old-app", "Image": "node:20-bookworm", "Config": {"Labels": {}, "Cmd": ["node", "/app/dist/ClashCookies.js"]}, "HostConfig": {"RestartPolicy": {"Name": "unless-stopped"}}, "NetworkSettings": {"Ports": {}, "Networks": {"cc-prod": {}}}}
+
+            class Docker:
+                def container_ids(self, **_kwargs):
+                    return ["application-id"]
+
+                def inspect_container(self, _container_id, **_kwargs):
+                    return application
+
+            lifecycle.docker = Docker()
+            with self.assertRaisesRegex(lifecycle_module.LifecycleError, "singleton"):
+                lifecycle._assert_singleton()
+
+    def _legacy_custody_lifecycle(self, root: Path):
+        observation = {
+            "image_id": "sha256:" + "a" * 64,
+            "protected_image_ref": "clashcookies/legacy-custody:" + "b" * 32,
+            "protected_container_id": "custody-container-id",
+            "protected_container_name": "clashcookies-legacy-custody-" + "b" * 32,
+        }
+        baseline = {"status": "preserved-verified", "identity": {"image_observation": observation}}
+        store = SimpleNamespace(
+            root=root / "retention",
+            repository_root=root / "checkout",
+            legacy_baseline_status=lambda: baseline,
+        )
+        tx = SimpleNamespace(prepared_root=root / "prepared", store=store, trusted_root=root / "trusted")
+        lifecycle = lifecycle_module.ImmutableRuntimeLifecycle(tx, lifecycle_module.LifecycleConfig(container_name="cc-app", network="cc-prod", host_port=18080))
+        anchor = {
+            "Id": observation["protected_container_id"],
+            "Name": "/" + observation["protected_container_name"],
+            "Image": observation["image_id"],
+            "Config": {"Image": observation["protected_image_ref"], "Labels": {}, "Entrypoint": ["docker-entrypoint.sh"], "Cmd": ["true"]},
+            "State": {"Status": "created", "Running": False, "Restarting": False},
+            "HostConfig": {"PortBindings": {}, "RestartPolicy": {"Name": "no"}},
+            "NetworkSettings": {"Ports": {}, "Networks": {"cc-prod": {}}},
+        }
+        return lifecycle, anchor
+
+    def test_legacy_image_custody_anchor_is_not_an_application_runtime(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            lifecycle, anchor = self._legacy_custody_lifecycle(Path(directory))
+
+            class Docker:
+                def container_ids(self, **_kwargs):
+                    return [anchor["Id"]]
+
+                def inspect_container(self, _container_id, **_kwargs):
+                    return anchor
+
+                def inspect_image(self, _image, **_kwargs):
+                    return {"Id": anchor["Image"], "Config": {"Entrypoint": anchor["Config"]["Entrypoint"]}}
+
+            lifecycle.docker = Docker()
+            lifecycle._assert_singleton()
+
+    def test_substituted_or_running_legacy_image_custody_anchor_fails_closed(self) -> None:
+        for mutation in ("substituted", "running", "restart-policy"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as directory:
+                lifecycle, anchor = self._legacy_custody_lifecycle(Path(directory))
+                if mutation == "substituted":
+                    anchor["Config"]["Image"] = "clashcookies/legacy-custody:substituted"
+                else:
+                    if mutation == "running":
+                        anchor["State"] = {"Status": "running", "Running": True, "Restarting": False}
+                    else:
+                        anchor["HostConfig"]["RestartPolicy"] = {"Name": "unless-stopped"}
+
+                class Docker:
+                    def container_ids(self, **_kwargs):
+                        return [anchor["Id"]]
+
+                    def inspect_container(self, _container_id, **_kwargs):
+                        return anchor
+
+                    def inspect_image(self, _image, **_kwargs):
+                        return {"Id": anchor["Image"], "Config": {"Entrypoint": anchor["Config"]["Entrypoint"]}}
+
+                lifecycle.docker = Docker()
+                with self.assertRaisesRegex(lifecycle_module.LifecycleError, "singleton"):
+                    lifecycle._assert_singleton()
+
+    @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RUNTIME_LIFECYCLE") == "1", "mandatory Linux pinned-image custody integration")
+    def test_real_pinned_legacy_custody_anchor_uses_inherited_entrypoint(self) -> None:
+        image = os.environ.get("RUNTIME_ARTIFACT_IMAGE", lifecycle_module.provenance.RELEASE_IMAGE)
+        docker = lifecycle_module.DockerClient()
+        image_info = docker.inspect_image(image, platform=None, timeout=30)
+        digest = image.split("@", 1)[1]
+        observation = {"image_id": image_info["Id"], "image_digest": digest, "image_bytes": image_info["Size"]}
+        custody = preparation_module._protect_legacy_image_custody(observation)
+        anchor_name = custody["protected_container_name"]
+        try:
+            anchor = docker.inspect_container(anchor_name, timeout=30)
+            self.assertEqual(anchor["Image"], observation["image_id"])
+            self.assertEqual((anchor.get("Config") or {}).get("Entrypoint"), (image_info.get("Config") or {}).get("Entrypoint"))
+            self.assertEqual((anchor.get("Config") or {}).get("Cmd"), ["true"])
+            baseline = {"status": "preserved-verified", "identity": {"image_observation": {**observation, **custody}}}
+            tx = SimpleNamespace(
+                prepared_root=Path(tempfile.mkdtemp()),
+                store=SimpleNamespace(root=Path(tempfile.mkdtemp()), repository_root=Path(tempfile.mkdtemp()), legacy_baseline_status=lambda: baseline),
+                trusted_root=Path(tempfile.mkdtemp()),
+            )
+            lifecycle = lifecycle_module.ImmutableRuntimeLifecycle(tx, lifecycle_module.LifecycleConfig(container_name="cc-app", network="cc-prod", host_port=18080), docker=docker)
+            self.assertFalse(lifecycle._is_application_runtime(anchor, has_target_port=False))
+        finally:
+            docker.run(["container", "rm", "-f", anchor_name], timeout=30)
+            docker.run(["image", "rm", custody["protected_image_ref"]], timeout=30)
 
     @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RUNTIME_LIFECYCLE") == "1", "mandatory Linux immutable lifecycle integration")
     def test_real_pinned_image_prebuilt_start_and_fresh_identity_health(self) -> None:
