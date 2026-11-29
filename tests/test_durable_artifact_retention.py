@@ -55,9 +55,10 @@ class DurableRetentionTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_migration_observation_phases_have_bounded_progress(self) -> None:
-        for phase in ("migration-intent", "migration-observed"):
+        expected = {"migration-intent": 0, "migration-observed": 1}
+        for phase, limit in expected.items():
             with self.subTest(phase=phase):
-                self.assertEqual(retention._activation_observation_limit(phase, None, {"incumbent-stop-observed": {}}), 1)
+                self.assertEqual(retention._activation_observation_limit(phase, None, {"incumbent-stop-observed": {}}), limit)
 
     def release(self, token: str, authorization_envelope: dict[str, object] | None = None) -> tuple[dict[str, object], str]:
         artifact = (token.encode("ascii") * 1024)[:1024]

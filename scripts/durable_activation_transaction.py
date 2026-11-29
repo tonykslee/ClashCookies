@@ -568,7 +568,7 @@ class ActivationTransaction:
                 "successful-rollback": set(), "recovery-required": {operation["intent"].get("recovery_phase")},
             }
             _require(phase == operation["phase"] or phase in legal.get(operation["phase"], set()), f"illegal activation phase transition: {operation['phase']} -> {phase}")
-            if phase in {"incumbent-stop-intent", "successful-activation"} and operation.get("delivery_consumption") is None:
+            if phase in {"migration-intent", "incumbent-stop-intent", "successful-activation"} and operation.get("delivery_consumption") is None:
                 operation = self._reestablish_current_intent(operation_id, operation, expected_phase=operation["phase"])
             recovery = phase in {"rollback-intent", "rollback-observed", "successful-rollback"} or operation["rollback_consumption"] is not None
             # Establish the actual forward/recovery journal authority before
@@ -586,7 +586,7 @@ class ActivationTransaction:
                 fence = self._operational_commit_fences.get(operation_id)
                 observation = operation["observations"].get(expected_observation_phase)
                 _require(fence is not None and fence[0] == expected_observation_phase and fence[1] == self.store.load()["pointer_generation"] and isinstance(observation, dict) and fence[2] == hashlib.sha256(_canonical(observation)).hexdigest(), "operational commit requires a fresh lifecycle inspection")
-            if phase in {"incumbent-stop-intent", "successful-activation"}:
+            if phase in {"migration-intent", "incumbent-stop-intent", "successful-activation"}:
                 if phase == "successful-activation":
                     _require(operation["phase"] == "candidate-health-verified" and operation["observations"].get("candidate-health-verified", {}).get("outcome") == "healthy", "activation commit prerequisites are incomplete")
                 # Delivery and activation replay consumption are both durable

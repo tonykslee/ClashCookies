@@ -656,6 +656,60 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             revalidated = tx.revalidate_lifecycle_boundary(operation["operation_id"], expected_phase="candidate-health-verified")
             self.assertEqual(revalidated["phase"], "candidate-health-verified")
 
+    def test_migration_intent_consumes_delivery_before_disruption_and_retries_safely(self) -> None:
+        migration = retention._default_migration_state()
+        migration.update({
+            "required": True,
+            "candidate_inventory_sha256": "a" * 64,
+            "incumbent_inventory_sha256": "b" * 64,
+            "candidate_schema_sha256": "c" * 64,
+            "incumbent_schema_sha256": "d" * 64,
+            "incumbent_runtime_integrity_sha256": "e" * 64,
+            "database_identity_sha256": "f" * 64,
+        })
+
+        with TemporaryDirectory() as directory_name:
+            fixture = self._fixture(Path(directory_name) / "success")
+            tx = self._transaction(fixture)
+            state = tx.store.load()
+            operation_id = "integration-migration-intent-delivery"
+            retry_key = "integration-migration-intent-delivery-forward"
+            fixture.update({"forward_retry_key": retry_key, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
+            envelope, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], retention.LEGACY_BASELINE_ID, None, "activation-forward", migration=migration)
+            fixture["activation_journal"].reserve(envelope, fixture["identity"], fixture["allowlist"], fixture["trust"], operation="activation-forward")
+            tx.begin(operation_id=operation_id, retry_key=retry_key, identity_sha256=fixture["identity_digest"], preparation_metadata_sha256=fixture["metadata_digest"], envelope=envelope, rollback_target=retention.LEGACY_BASELINE_ID, migration=migration)
+            tx.consume(operation_id, envelope)
+            self.assertIsNone(tx.store.load()["activation_operations"][operation_id]["delivery_consumption"])
+            advanced = tx.advance(operation_id, "migration-intent")
+            self.assertEqual(advanced["phase"], "migration-intent")
+            self.assertIsNotNone(advanced["delivery_consumption"])
+            self.assertEqual(fixture["delivery_journal"].inspect(fixture["delivery_envelope"], fixture["identity"], fixture["allowlist"], fixture["trust"], operation="forward-release")["state"], "consumed")
+            self.assertEqual(retention._activation_observation_limit("migration-intent", None), 0)
+            retried = self._transaction(fixture).advance(operation_id, "migration-intent")
+            self.assertEqual(retried["phase"], "migration-intent")
+
+        with TemporaryDirectory() as directory_name:
+            fixture = self._fixture(Path(directory_name) / "interrupted")
+            tx = self._transaction(fixture)
+            state = tx.store.load()
+            operation_id = "integration-migration-intent-delivery-retry"
+            retry_key = "integration-migration-intent-delivery-retry-forward"
+            fixture.update({"forward_retry_key": retry_key, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
+            envelope, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], retention.LEGACY_BASELINE_ID, None, "activation-forward", migration=migration)
+            fixture["activation_journal"].reserve(envelope, fixture["identity"], fixture["allowlist"], fixture["trust"], operation="activation-forward")
+            tx.begin(operation_id=operation_id, retry_key=retry_key, identity_sha256=fixture["identity_digest"], preparation_metadata_sha256=fixture["metadata_digest"], envelope=envelope, rollback_target=retention.LEGACY_BASELINE_ID, migration=migration)
+            tx.consume(operation_id, envelope)
+            with patch.object(tx.store, "record_delivery_consumption", side_effect=activation.ActivationError("interrupted after delivery journal consumption")):
+                with self.assertRaises(activation.ActivationError):
+                    tx.advance(operation_id, "migration-intent")
+            interrupted = tx.store.load()["activation_operations"][operation_id]
+            self.assertEqual(interrupted["phase"], "authorization-consumed")
+            self.assertIsNone(interrupted["delivery_consumption"])
+            self.assertEqual(fixture["delivery_journal"].inspect(fixture["delivery_envelope"], fixture["identity"], fixture["allowlist"], fixture["trust"], operation="forward-release", allow_consumed=True)["state"], "consumed")
+            recovered = self._transaction(fixture).advance(operation_id, "migration-intent")
+            self.assertEqual(recovered["phase"], "migration-intent")
+            self.assertIsNotNone(recovered["delivery_consumption"])
+
     @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1", "mandatory Linux coordinator integration")
     def test_real_coordinator_first_activation_and_first_rollback(self) -> None:
         with TemporaryDirectory() as directory_name:

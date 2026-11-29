@@ -331,9 +331,9 @@ def _activation_observation_expected_target(operation: dict[str, Any], phase: st
 
 def _activation_observation_limit(phase: str, recovery_phase: str | None, observations: dict[str, Any] | None = None) -> int:
     effective_phase = recovery_phase if phase == "recovery-required" else phase
-    if effective_phase in {"validated-intent", "authorization-consumption-pending", "authorization-consumed", "incumbent-stop-intent"}:
+    if effective_phase in {"validated-intent", "authorization-consumption-pending", "authorization-consumed", "incumbent-stop-intent", "migration-intent"}:
         return 0
-    if effective_phase in {"incumbent-stop-observed", "migration-intent", "migration-observed", "candidate-start-intent"}:
+    if effective_phase in {"incumbent-stop-observed", "migration-observed", "candidate-start-intent"}:
         return 1
     if effective_phase == "candidate-start-observed":
         return 2
