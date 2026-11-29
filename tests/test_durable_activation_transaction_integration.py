@@ -934,14 +934,19 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             # HeatMapRef is the parent touched by the first supported delta;
             # holding an exclusive lock here blocks that real FK/backfill
             # boundary instead of the deferred historical CurrentWar chain.
-            lock_sql = 'BEGIN; LOCK TABLE "HeatMapRef" IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(120);'
+            # ROW EXCLUSIVE permits the wrapper's authenticated catalog/data
+            # inspection but conflicts with the supported delta's
+            # ShareRowExclusive ALTER TABLE lock for the parent FK.  This
+            # therefore blocks the actual mutating migration container rather
+            # than a pre-mutation inspection query.
+            lock_sql = 'BEGIN; LOCK TABLE "HeatMapRef" IN ROW EXCLUSIVE MODE; SELECT pg_sleep(120);'
             lock = subprocess.run(["docker", "exec", "-d", "-e", "PGPASSWORD=artifact-test-password", postgres, "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", database_name, "-v", "ON_ERROR_STOP=1", "-c", lock_sql], capture_output=True, text=True, check=False, timeout=30)
             self.assertEqual(lock.returncode, 0, lock.stderr)
             process: subprocess.Popen[str] | None = None
             try:
                 deadline = time.monotonic() + 30
                 while time.monotonic() < deadline:
-                    locked = subprocess.run(["docker", "exec", "-e", "PGPASSWORD=artifact-test-password", postgres, "psql", "-h", "127.0.0.1", "-At", "-U", "postgres", "-d", database_name, "-c", "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='HeatMapRef' AND l.mode='AccessExclusiveLock' AND l.granted;"], capture_output=True, text=True, check=False, timeout=10)
+                    locked = subprocess.run(["docker", "exec", "-e", "PGPASSWORD=artifact-test-password", postgres, "psql", "-h", "127.0.0.1", "-At", "-U", "postgres", "-d", database_name, "-c", "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='HeatMapRef' AND l.mode='RowExclusiveLock' AND l.granted;"], capture_output=True, text=True, check=False, timeout=10)
                     if locked.returncode == 0 and locked.stdout.strip() == "1":
                         break
                     time.sleep(0.5)
