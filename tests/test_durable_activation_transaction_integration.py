@@ -375,7 +375,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         if shutil.which("openssl") is None:
             raise unittest.SkipTest("OpenSSL Ed25519 is required")
 
-    def _fixture(self, root: Path, *, candidate_nonce: str = "default", legacy_baseline: dict[str, object] | None = None, historical_legacy: bool = False) -> dict[str, object]:
+    def _fixture(self, root: Path, *, candidate_nonce: str = "default", legacy_baseline: dict[str, object] | None = None, historical_legacy: bool = False, historical_raid_incumbent: bool = False) -> dict[str, object]:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         checkout = root / "checkout"
         publication = root / "publication"
@@ -482,6 +482,9 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 (legacy_runtime / "prisma" / "schema.prisma").write_text(historical_schema, encoding="utf-8")
                 migrations_root = legacy_runtime / "prisma" / "migrations"
                 _prune_historical_migration_directories(migrations_root, migrations.SUPPORTED_BASELINE_FIRST_DELTA)
+            if historical_raid_incumbent:
+                incumbent_raid_sql = subprocess.check_output(["git", "show", "5bdba1e41a661d9166359eea7e0c8e818ed1e144:prisma/migrations/20260508110000_add_raid_intel_layout_marks/migration.sql"], cwd=ROOT, timeout=30)
+                (legacy_runtime / "prisma" / "migrations" / migrations.HISTORICAL_RAID / "migration.sql").write_bytes(incumbent_raid_sql)
             legacy_integrity = preparation._integrity(legacy_runtime, maximum_bytes=preparation.MAX_LEGACY_BYTES, maximum_entries=preparation.MAX_LEGACY_ENTRIES)
             image_inspection = subprocess.run(["docker", "image", "inspect", "--format", "{{json .}}", identity.image], capture_output=True, text=True, check=False, timeout=30)
             self.assertEqual(image_inspection.returncode, 0, image_inspection.stderr)
@@ -828,17 +831,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
     def test_real_public_lifecycle_historical_raid_noop_restart_and_legacy_rollback(self) -> None:
         """Exercise the observed Raid compatibility path through wrapper and durable lifecycle."""
         with TemporaryDirectory() as directory_name:
-            fixture = self._fixture(Path(directory_name) / "raid-noop", candidate_nonce="raid-noop")
-            legacy_root = Path(fixture["legacy_runtime"])
-            incumbent_sql = subprocess.check_output(["git", "show", "5bdba1e41a661d9166359eea7e0c8e818ed1e144:prisma/migrations/20260508110000_add_raid_intel_layout_marks/migration.sql"], cwd=ROOT, timeout=30)
-            raid_sql = legacy_root / "prisma" / "migrations" / migrations.HISTORICAL_RAID / "migration.sql"
-            raid_sql.write_bytes(incumbent_sql)
-            legacy_integrity = preparation._integrity(legacy_root, maximum_bytes=preparation.MAX_LEGACY_BYTES, maximum_entries=preparation.MAX_LEGACY_ENTRIES)
-            store = retention.RetentionStore(fixture["publication"], repository_root=fixture["checkout"], require_durable=True)
-            state = store.load()
-            state["legacy_baseline"]["integrity"] = legacy_integrity
-            store._save(state)
-            fixture["legacy_integrity"] = legacy_integrity
+            fixture = self._fixture(Path(directory_name) / "raid-noop", candidate_nonce="raid-noop", historical_raid_incumbent=True)
 
             tx = self._transaction(fixture)
             operation_id = "integration-raid-noop"
@@ -860,6 +853,8 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 committed = tx.store.load()
                 self.assertEqual(committed["activation_operations"][operation_id]["phase"], "successful-activation")
                 self.assertEqual(committed["activation_operations"][operation_id]["migration"]["compatibility"], plan["compatibility"])
+                self.assertEqual(committed["activation_operations"][operation_id]["migration"]["phase"], "not-required")
+                self.assertIsNone(committed["activation_operations"][operation_id]["migration"]["outcome"])
                 restarted = self._run_production_wrapper(fixture, mode="restart", operation_id=operation_id, retry_key=retry_key, port=port)
                 self.assertEqual(restarted.returncode, 0, restarted.stderr)
                 self.assertEqual(tx.store.load()["activation_operations"][operation_id]["restart"]["phase"], "complete")
