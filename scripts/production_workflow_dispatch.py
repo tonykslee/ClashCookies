@@ -22,6 +22,7 @@ REQUEST_ID_ENV = "CC_IMMUTABLE_RUNTIME_REQUEST_ID"
 REQUEST_ROOT_ENV = "CC_IMMUTABLE_RUNTIME_REQUEST_ROOT"
 APPROVED_MAIN_SHA_ENV = "CC_IMMUTABLE_RUNTIME_APPROVED_MAIN_SHA"
 WORKFLOW_REVISION_ENV = "CC_IMMUTABLE_RUNTIME_WORKFLOW_REVISION"
+DISPATCH_REF_ENV = "CC_IMMUTABLE_RUNTIME_GITHUB_REF"
 APPROVED_WRAPPER_SHA_ENV = "CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256"
 APPROVED_ADAPTER_SHA_ENV = "CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256"
 REQUEST_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -98,7 +99,7 @@ def prepare_dispatch_environment() -> tuple[Path, dict[str, Any]]:
     request_id = os.environ.get(REQUEST_ID_ENV)
     approved_main_sha = os.environ.get(APPROVED_MAIN_SHA_ENV)
     workflow_revision = os.environ.get(WORKFLOW_REVISION_ENV)
-    validate_dispatch_inputs(ref=os.environ.get("GITHUB_REF", ""), request_id=request_id or "", approved_main_sha=approved_main_sha or "", workflow_revision=workflow_revision or "")
+    validate_dispatch_inputs(ref=os.environ.get(DISPATCH_REF_ENV, ""), request_id=request_id or "", approved_main_sha=approved_main_sha or "", workflow_revision=workflow_revision or "")
     wrapper_path = Path.home() / "deploy-prod.sh"
     adapter_path = Path.home() / ".local" / "lib" / "clashcookies" / "production_wrapper_immutable_runtime.py"
     verify_installed_parity(wrapper_path=wrapper_path, adapter_path=adapter_path)

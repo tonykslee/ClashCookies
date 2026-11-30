@@ -106,7 +106,7 @@ describe("version-controlled production deployment readiness", () => {
     expect(workflow).toContain("if: github.ref == 'refs/heads/main'");
     expect(workflow).toContain("^[A-Za-z0-9]");
     expect(workflow).toContain("CC_IMMUTABLE_RUNTIME_REQUEST_ROOT");
-    expect(workflow).toContain("envs: IMMUTABLE_REQUEST_ID,IMMUTABLE_APPROVED_MAIN_SHA,IMMUTABLE_WORKFLOW_REVISION,GITHUB_REF");
+    expect(workflow).toContain("envs: IMMUTABLE_REQUEST_ID,IMMUTABLE_APPROVED_MAIN_SHA,IMMUTABLE_WORKFLOW_REVISION,IMMUTABLE_GITHUB_REF");
   });
 
   it("publishes the candidate handoff only after the aggregate validation gate", () => {

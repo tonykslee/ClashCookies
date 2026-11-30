@@ -276,7 +276,7 @@ lock, and invokes:
 CC_IMMUTABLE_RUNTIME_MODE=activate \
 CC_IMMUTABLE_RUNTIME_REQUEST_ID=<request-id> \
 CC_IMMUTABLE_RUNTIME_APPROVED_MAIN_SHA=<approved-main-sha> \
-GITHUB_REF=refs/heads/main \
+CC_IMMUTABLE_RUNTIME_GITHUB_REF=refs/heads/main \
 DEPLOY_OUTER_TIMEOUT_SECONDS=10800 \
 python3 ~/.local/lib/clashcookies/production_workflow_dispatch.py
 ```

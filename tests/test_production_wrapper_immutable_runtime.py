@@ -405,14 +405,20 @@ class ProductionWrapperAdapterContractTests(unittest.TestCase):
     def test_receiver_owned_request_rejects_path_traversal_and_contradictory_dispatch(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "requests").mkdir()
+            root.chmod(0o700)
+            request_root = root / "requests"
+            request_root.mkdir(mode=0o700)
+            request_root.chmod(0o700)
             with patch.dict(os.environ, {wrapper.MODE_ENV: "activate", wrapper.REQUEST_ID_ENV: "../escape", wrapper.REQUEST_ROOT_ENV: str(root / "requests"), wrapper.APPROVED_MAIN_SHA_ENV: "1" * 40}, clear=True):
                 with self.assertRaisesRegex(wrapper.WrapperError, wrapper.REQUEST_ID_ENV):
                     wrapper._load_receiver_request("activate")
             with patch.dict(os.environ, {wrapper.MODE_ENV: "activate", wrapper.REQUEST_ID_ENV: "release-1", wrapper.REQUEST_ROOT_ENV: str(root / "requests"), wrapper.APPROVED_MAIN_SHA_ENV: "9" * 40}, clear=True):
                 request_dir = root / "requests" / "release-1"
-                request_dir.mkdir()
-                (request_dir / "request.json").write_bytes(wrapper.provenance._canonical_json({}) + b"\n")
+                request_dir.mkdir(mode=0o700)
+                request_dir.chmod(0o700)
+                request_path = request_dir / "request.json"
+                request_path.write_bytes(wrapper.provenance._canonical_json({}) + b"\n")
+                request_path.chmod(0o600)
                 with self.assertRaisesRegex(wrapper.WrapperError, "activation request schema"):
                     wrapper._load_receiver_request("activate")
 
