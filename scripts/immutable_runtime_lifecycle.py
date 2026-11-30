@@ -324,6 +324,9 @@ class ImmutableRuntimeLifecycle:
         _require(migration.get("incumbent_runtime_integrity_sha256") == integrity_digest, "incumbent runtime integrity changed after authorization")
         if migration.get("required"):
             migrations.validate_candidate_extends_incumbent(incumbent, candidate)
+        elif (migration.get("compatibility") or {}).get("contract") == migrations.RAID_CATALOG_COMPATIBILITY:
+            _require(migration.get("candidate_schema_sha256") == migration.get("incumbent_schema_sha256"), "historical Raid activation schema binding is inconsistent")
+            migrations.validate_raid_inventory_transition(applied=[{"name": item["name"], "checksum": item["sha256"]} for item in candidate], incumbent=incumbent, candidate=candidate, incumbent_schema_sha256=migration["incumbent_schema_sha256"], candidate_schema_sha256=migration["candidate_schema_sha256"], compatibility={"raid_catalog": {"contract": migrations.RAID_CATALOG_COMPATIBILITY, "version": 1, "migration_name": migrations.HISTORICAL_RAID, "table": migrations.RAID_TABLE, "table_exists": True, "columns": migrations.RAID_TABLE_COLUMNS, "indexes": migrations.RAID_INDEX_LAYOUTS["candidate"]}})
         else:
             _require(candidate == incumbent and migration.get("incumbent_schema_sha256") == migrations.schema_digest(incumbent_root), "code-only activation contains schema or migration drift")
         return candidate, incumbent
@@ -337,7 +340,10 @@ class ImmutableRuntimeLifecycle:
         observed = self._inspect_migration_state(operation, contract)
         migration = operation.get("migration") or {}
         _require(migration.get("database_identity_sha256") == observed.identity_sha256, "database destination or effective schema identity changed")
-        if expected == "incumbent":
+        if (migration.get("compatibility") or {}).get("contract") == migrations.RAID_CATALOG_COMPATIBILITY:
+            admission = migrations.validate_raid_inventory_transition(applied=list(observed.applied), incumbent=incumbent, candidate=candidate, incumbent_schema_sha256=migration["incumbent_schema_sha256"], candidate_schema_sha256=migration["candidate_schema_sha256"], compatibility=observed.compatibility)
+            _require(migration.get("compatibility") == admission, "historical Raid admission evidence changed after authorization")
+        elif expected == "incumbent":
             migrations.validate_exact_history(list(observed.applied), incumbent, compatibility=observed.compatibility)
         elif expected == "candidate":
             migrations.validate_exact_history(list(observed.applied), candidate, compatibility=observed.compatibility)
@@ -816,13 +822,16 @@ class ImmutableRuntimeLifecycle:
                     command_runner, inspector = self._migration_runners(contract)
                     before = migrations.inspect_database(contract.runtime_root, contract.env_file, timeout_seconds=min(self.config.migration_timeout_seconds, 30.0), inspector=inspector)
                     _require(before.identity_sha256 == operation["migration"]["database_identity_sha256"], "database destination or effective schema identity changed before migration")
-                    status = migrations.validate_candidate_history(list(before.applied), candidate_inventory, compatibility=before.compatibility)
+                    status = migrations.validate_candidate_history(list(before.applied), candidate_inventory, compatibility=before.compatibility, completed_baseline=incumbent_inventory)
                     if status == "complete":
                         result = {"status": "already-applied", "tool": "retained-prisma", "compatibility": migrations.HISTORICAL_PK_REPAIR}
                         outcome = "already-applied"
                     else:
-                        migrations.validate_exact_history(list(before.applied), incumbent_inventory, compatibility=before.compatibility)
-                        result = migrations.execute_migrations(contract.runtime_root, contract.env_file, timeout_seconds=self.config.migration_timeout_seconds, command_runner=command_runner, inspector=inspector)
+                        if status == "incumbent-complete":
+                            migrations.validate_exact_history(list(before.applied), incumbent_inventory, compatibility=before.compatibility)
+                        else:
+                            migrations.validate_applied_history(list(before.applied), incumbent_inventory, compatibility=before.compatibility)
+                        result = migrations.execute_migrations(contract.runtime_root, contract.env_file, timeout_seconds=self.config.migration_timeout_seconds, command_runner=command_runner, inspector=inspector, completed_baseline=incumbent_inventory)
                         outcome = "applied"
                 except Exception:
                     self._mark_activation_recovery(operation_id)
@@ -1092,7 +1101,14 @@ class ImmutableRuntimeLifecycle:
         expected_identity = (operation.get("migration") or {}).get("database_identity_sha256")
         _require(expected_identity is not None and observed.identity_sha256 == expected_identity, "rollback database destination or effective schema identity changed")
         try:
-            migrations.validate_exact_history(list(observed.applied), target_inventory, compatibility=observed.compatibility)
+            migration = operation.get("migration") or {}
+            if (migration.get("compatibility") or {}).get("contract") == migrations.RAID_CATALOG_COMPATIBILITY:
+                candidate_root = self.transaction.prepared_root / f"candidate-{operation['candidate_release']}" / "runtime"
+                candidate_inventory = migrations.migration_inventory(candidate_root)
+                admission = migrations.validate_raid_inventory_transition(applied=list(observed.applied), incumbent=target_inventory, candidate=candidate_inventory, incumbent_schema_sha256=migration["incumbent_schema_sha256"], candidate_schema_sha256=migration["candidate_schema_sha256"], compatibility=observed.compatibility)
+                _require(migration.get("compatibility") == admission, "rollback historical Raid admission evidence changed after authorization")
+            else:
+                migrations.validate_exact_history(list(observed.applied), target_inventory, compatibility=observed.compatibility)
         except migrations.MigrationCompatibilityError as error:
             _fail(f"rollback target is not compatible with the actual migrated database state: {error}")
         if operation.get("rollback_target") == operation.get("incumbent_release"):

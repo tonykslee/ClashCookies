@@ -36,6 +36,29 @@ class DurableActivationBoundaryTests(unittest.TestCase):
     def test_transition_active_test_bypass_was_removed(self) -> None:
         self.assertFalse(hasattr(retention.RetentionStore, "transition_active_for_test"))
 
+    def test_historical_compatibility_is_bound_into_activation_digest(self) -> None:
+        migration = {
+            "required": False,
+            "candidate_inventory_sha256": "a" * 64,
+            "incumbent_inventory_sha256": "b" * 64,
+            "candidate_schema_sha256": "c" * 64,
+            "incumbent_schema_sha256": "c" * 64,
+            "incumbent_runtime_integrity_sha256": "d" * 64,
+            "database_identity_sha256": "e" * 64,
+            "rollback_compatibility_sha256": "f" * 64,
+            "compatibility": {"contract": "clashcookies.raid-existing-schema-baseline-v1", "database_checksum": "1" * 64},
+            "phase": "not-required",
+            "outcome": None,
+            "evidence_sha256": None,
+            "observed_at": None,
+        }
+        binding = activation.activation_binding(operation_id="operation", retry_key="retry", candidate_release="2" * 64, preparation_metadata_sha256="3" * 64, incumbent_release=None, previous_known_good_release="legacy-runtime-baseline", rollback_target=None, expected_pointer_generation=0, destination="/prepared", execution_mode="operational", migration=migration)
+        self.assertEqual(binding["migration"]["compatibility"], migration["compatibility"])
+        altered = copy.deepcopy(migration)
+        altered["compatibility"]["database_checksum"] = "2" * 64
+        altered_binding = activation.activation_binding(operation_id="operation", retry_key="retry", candidate_release="2" * 64, preparation_metadata_sha256="3" * 64, incumbent_release=None, previous_known_good_release="legacy-runtime-baseline", rollback_target=None, expected_pointer_generation=0, destination="/prepared", execution_mode="operational", migration=altered)
+        self.assertNotEqual(activation.activation_binding_digest(binding), activation.activation_binding_digest(altered_binding))
+
     def test_advance_validates_forward_authority_before_delivery_consumption(self) -> None:
         tx = object.__new__(activation.ActivationTransaction)
         operation = {

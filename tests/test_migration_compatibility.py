@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import copy
 from pathlib import Path
 import shutil
 import subprocess
@@ -153,6 +154,93 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
             compatibility.validate_applied_history([{"name": incumbent[0]["name"], "checksum": "0" * 64}], incumbent)
         with self.assertRaises(compatibility.MigrationCompatibilityError):
             compatibility.validate_candidate_extends_incumbent(incumbent, [{"name": incumbent[0]["name"], "path": incumbent[0]["path"], "sha256": "0" * 64}])
+
+    def test_completed_out_of_order_history_is_admitted_but_partial_history_stays_ordered(self) -> None:
+        candidate = compatibility.migration_inventory(ROOT)
+        incumbent = copy.deepcopy(candidate)
+        raid_incumbent = next(item for item in incumbent if item["name"] == compatibility.HISTORICAL_RAID)
+        raid_incumbent["sha256"] = compatibility.RAID_INCUMBENT_CHECKSUM
+        raid_incumbent["checksum_variants"] = [compatibility.RAID_INCUMBENT_CHECKSUM]
+        applied = [{"name": item["name"], "checksum": item["sha256"]} for item in candidate]
+        applied[20], applied[21] = applied[21], applied[20]
+
+        compatibility.validate_exact_history(applied, candidate)
+        self.assertEqual(compatibility.validate_candidate_history(applied, candidate), "complete")
+        with self.assertRaisesRegex(compatibility.MigrationCompatibilityError, "exact historical prefix"):
+            compatibility.validate_applied_history(applied, candidate)
+
+        extension = candidate + [{"name": "20261201000000_future_extension", "path": "prisma/migrations/20261201000000_future_extension/migration.sql", "sha256": "a" * 64}]
+        self.assertEqual(compatibility.validate_candidate_history(applied, extension, completed_baseline=candidate), "incumbent-complete")
+
+    def test_observed_raid_transition_is_noop_only_with_exact_catalog_evidence(self) -> None:
+        candidate = compatibility.migration_inventory(ROOT)
+        incumbent = copy.deepcopy(candidate)
+        raid_incumbent = next(item for item in incumbent if item["name"] == compatibility.HISTORICAL_RAID)
+        raid_incumbent["sha256"] = compatibility.RAID_INCUMBENT_CHECKSUM
+        raid_incumbent["checksum_variants"] = [compatibility.RAID_INCUMBENT_CHECKSUM]
+        applied = [{"name": item["name"], "checksum": item["sha256"]} for item in candidate]
+        catalog = {
+            "contract": compatibility.RAID_CATALOG_COMPATIBILITY,
+            "version": 1,
+            "migration_name": compatibility.HISTORICAL_RAID,
+            "table": compatibility.RAID_TABLE,
+            "table_exists": True,
+            "columns": compatibility.RAID_TABLE_COLUMNS,
+            "indexes": compatibility.RAID_INDEX_LAYOUTS["candidate"],
+        }
+        result = compatibility.validate_raid_inventory_transition(applied=applied, incumbent=incumbent, candidate=candidate, incumbent_schema_sha256="b" * 64, candidate_schema_sha256="b" * 64, compatibility={"raid_catalog": catalog})
+        self.assertEqual(result["observed_layout"], "candidate")
+        self.assertFalse(result["database_migration_required"])
+        self.assertEqual(result["compatible_runtimes"], ["incumbent", "candidate"])
+
+        for mutation in (
+            {"raid_catalog": dict(catalog, indexes=[])},
+            {"raid_catalog": dict(catalog, table_exists=False)},
+            {"raid_catalog": dict(catalog, columns=[])},
+        ):
+            with self.assertRaises(compatibility.MigrationCompatibilityError):
+                compatibility.validate_raid_inventory_transition(applied=applied, incumbent=incumbent, candidate=candidate, incumbent_schema_sha256="b" * 64, candidate_schema_sha256="b" * 64, compatibility=mutation)
+
+        wrong_checksum = copy.deepcopy(applied)
+        wrong_checksum[next(i for i, item in enumerate(wrong_checksum) if item["name"] == compatibility.HISTORICAL_RAID)]["checksum"] = "0" * 64
+        with self.assertRaises(compatibility.MigrationCompatibilityError):
+            compatibility.validate_raid_inventory_transition(applied=wrong_checksum, incumbent=incumbent, candidate=candidate, incumbent_schema_sha256="b" * 64, candidate_schema_sha256="b" * 64, compatibility={"raid_catalog": catalog})
+
+        unrelated = copy.deepcopy(candidate)
+        unrelated[0]["sha256"] = "0" * 64
+        with self.assertRaises(compatibility.MigrationCompatibilityError):
+            compatibility.validate_raid_inventory_transition(applied=applied, incumbent=incumbent, candidate=unrelated, incumbent_schema_sha256="b" * 64, candidate_schema_sha256="b" * 64, compatibility={"raid_catalog": catalog})
+
+    def test_completed_out_of_order_history_requires_no_migration_execution(self) -> None:
+        inventory = compatibility.migration_inventory(ROOT)
+        applied = [{"name": item["name"], "checksum": item["sha256"]} for item in inventory]
+        applied[20], applied[21] = applied[21], applied[20]
+        with tempfile.TemporaryDirectory() as directory:
+            env_file = Path(directory) / "runtime.env"
+            env_file.write_text("DATABASE_URL=postgresql://postgres:password@db:5432/test?schema=public\n", encoding="utf-8")
+            observed = {
+                "meta": {"database": "test", "schema": "public", "server_address": "db", "server_port": 5432, "server_version": "170000", "history_table": "public._prisma_migrations", "application_object_count": len(inventory)},
+                "historyExists": True,
+                "rows": [{"name": item["name"], "checksum": item["checksum"], "pending": False} for item in applied],
+            }
+            def unexpected_runner(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                raise AssertionError("completed history must not execute Prisma")
+            result = compatibility.execute_migrations(ROOT, env_file, command_runner=unexpected_runner, inspector=lambda _script, _timeout: json.dumps(observed))
+            self.assertEqual(result["status"], "no-op")
+            self.assertEqual(result["observed_history_count"], len(inventory))
+
+    def test_complete_history_rejects_duplicate_missing_and_unfinished_shape(self) -> None:
+        inventory = compatibility.migration_inventory(ROOT)
+        applied = [{"name": item["name"], "checksum": item["sha256"]} for item in inventory]
+        duplicate = applied[:-1] + [dict(applied[0])]
+        with self.assertRaises(compatibility.MigrationCompatibilityError):
+            compatibility.validate_exact_history(duplicate, inventory)
+        missing = applied[:-1]
+        with self.assertRaises(compatibility.MigrationCompatibilityError):
+            compatibility.validate_exact_history(missing, inventory)
+        pending = applied + [{"name": "20261201000000_pending", "checksum": "a" * 64}]
+        with self.assertRaises(compatibility.MigrationCompatibilityError):
+            compatibility.validate_candidate_history(pending, inventory)
 
     def test_existing_schema_baseline_and_second_migration_bearing_release_use_actual_orchestration(self) -> None:
         inventory = compatibility.migration_inventory(ROOT)

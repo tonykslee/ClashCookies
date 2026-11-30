@@ -81,8 +81,11 @@ def activation_binding(*, operation_id: str, retry_key: str, candidate_release: 
     if execution_mode == "operational":
         value["execution_mode"] = "operational"
     if migration is not None:
-        _require(isinstance(migration, dict) and set(migration) == {"required", "candidate_inventory_sha256", "incumbent_inventory_sha256", "candidate_schema_sha256", "incumbent_schema_sha256", "incumbent_runtime_integrity_sha256", "database_identity_sha256", "rollback_compatibility_sha256", "phase", "outcome", "evidence_sha256", "observed_at"}, "migration authorization binding is malformed")
+        base_fields = {"required", "candidate_inventory_sha256", "incumbent_inventory_sha256", "candidate_schema_sha256", "incumbent_schema_sha256", "incumbent_runtime_integrity_sha256", "database_identity_sha256", "rollback_compatibility_sha256", "phase", "outcome", "evidence_sha256", "observed_at"}
+        _require(isinstance(migration, dict) and (set(migration) == base_fields or set(migration) == base_fields | {"compatibility"}), "migration authorization binding is malformed")
         value["migration"] = {key: migration[key] for key in ("required", "candidate_inventory_sha256", "incumbent_inventory_sha256", "candidate_schema_sha256", "incumbent_schema_sha256", "incumbent_runtime_integrity_sha256", "database_identity_sha256", "rollback_compatibility_sha256")}
+        if "compatibility" in migration:
+            value["migration"]["compatibility"] = migration["compatibility"]
     _require(len(_canonical(value)) <= 64 * 1024, "activation binding exceeds its size limit")
     return value
 

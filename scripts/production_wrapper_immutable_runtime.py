@@ -402,6 +402,7 @@ def _migration_plan(transaction: activation.ActivationTransaction, identity_sha2
     same_schema_and_inventory = candidate_digest == incumbent_digest and candidate_inventory == incumbent_inventory and candidate_schema == incumbent_schema
     observed = None
     inspector = None
+    historical_compatibility = None
     if docker is not None and network is not None:
         _require(env_file is not None, "operational migration admission requires the private runtime environment file")
         _, inspector = migrations.docker_command_runner(docker_run=docker.run, image=str(transaction._candidate(identity_sha256)[0]["image"]), network=network, runtime_root=candidate_root, env_file=env_file, operation_id=f"admission-{identity_sha256[:16]}")
@@ -412,10 +413,18 @@ def _migration_plan(transaction: activation.ActivationTransaction, identity_sha2
             if not same_schema_and_inventory:
                 migrations.validate_candidate_extends_incumbent(incumbent_inventory, candidate_inventory)
         except migrations.MigrationCompatibilityError as error:
-            _fail(f"database migration history is incompatible with the incumbent: {error}")
+            if same_schema_and_inventory:
+                _fail(f"database migration history is incompatible with the incumbent: {error}")
+            try:
+                historical_compatibility = migrations.validate_raid_inventory_transition(applied=list(observed.applied), incumbent=incumbent_inventory, candidate=candidate_inventory, incumbent_schema_sha256=incumbent_schema, candidate_schema_sha256=candidate_schema, compatibility=observed.compatibility)
+            except migrations.MigrationCompatibilityError:
+                try:
+                    migrations.validate_candidate_extends_incumbent(incumbent_inventory, candidate_inventory)
+                except migrations.MigrationCompatibilityError:
+                    _fail(f"database migration history is incompatible with the incumbent: {error}")
     database_digest = observed.identity_sha256 if observed is not None else None
     rollback_digest = migrations.compatibility_digest(inventory=incumbent_inventory, schema_sha256=incumbent_schema, runtime_integrity=incumbent_integrity)
-    return {"required": not same_schema_and_inventory, "candidate_inventory_sha256": candidate_digest, "incumbent_inventory_sha256": incumbent_digest, "candidate_schema_sha256": candidate_schema, "incumbent_schema_sha256": incumbent_schema, "incumbent_runtime_integrity_sha256": incumbent_integrity_digest, "database_identity_sha256": database_digest, "rollback_compatibility_sha256": rollback_digest if observed is not None else None, "phase": "not-required", "outcome": None, "evidence_sha256": None, "observed_at": None}
+    return {"required": not same_schema_and_inventory and historical_compatibility is None, "candidate_inventory_sha256": candidate_digest, "incumbent_inventory_sha256": incumbent_digest, "candidate_schema_sha256": candidate_schema, "incumbent_schema_sha256": incumbent_schema, "incumbent_runtime_integrity_sha256": incumbent_integrity_digest, "database_identity_sha256": database_digest, "rollback_compatibility_sha256": rollback_digest if observed is not None else None, "compatibility": historical_compatibility, "phase": "not-required", "outcome": None, "evidence_sha256": None, "observed_at": None}
 
 
 def _ensure_replay_reservation(transaction: activation.ActivationTransaction, envelope: dict[str, Any], identity: dict[str, Any], *, operation: str) -> None:
@@ -457,7 +466,7 @@ def run(mode: str) -> int:
             state = store.load()
             if isinstance(state.get("releases"), dict):
                 migration_plan = _migration_plan(transaction, identity_sha256, metadata_sha256, env_file=getattr(config, "env_file", None), docker=coordinator.docker, network=config.network)
-                if not migration_plan["required"] and state.get("active_release") in {None, retention.LEGACY_BASELINE_ID}:
+                if not migration_plan["required"] and migration_plan.get("compatibility") is None and state.get("active_release") in {None, retention.LEGACY_BASELINE_ID}:
                     # Preserve the first-release incumbent gate.  Later
                     # code-only candidates compare against the immutable
                     # incumbent inventory through _migration_plan instead of
