@@ -29,6 +29,36 @@ HISTORICAL_CWL_BASELINE = "20260618120000_add_cwl_event_instances"
 HISTORICAL_CWL_BASELINE_CHECKSUM = "55e55315cd7825d98ae5291d352bbe8320dfc4ff7c7172beb856572600ce6692"
 CWL_BASELINE_AUTHENTICATED_CHECKSUM = "147ef25e67e46d84c4c799bd9bb0dd544f8fb427c7a02406fac5708ccdad9889"
 CWL_BASELINE_COMPATIBILITY = "clashcookies.cwl-existing-schema-baseline-v1"
+HISTORICAL_RAID = "20260508110000_add_raid_intel_layout_marks"
+RAID_INCUMBENT_CHECKSUM = "f180568f95f4bc43c0c688ed921656174651e6cf35eb0f31c58da75b970e26fe"
+RAID_CANDIDATE_CHECKSUM = "269a22b47ed9eee2c9c214217ec31190c6af3d82b9a914946fa2fa9a7f3344cd"
+RAID_CATALOG_COMPATIBILITY = "clashcookies.raid-existing-schema-baseline-v1"
+RAID_TABLE = "RaidIntelDistrictLayoutMark"
+RAID_TABLE_COLUMNS = [
+    {"name": "id", "type": "integer", "not_null": True},
+    {"name": "guildId", "type": "text", "not_null": True},
+    {"name": "sourceClanTag", "type": "character varying(16)", "not_null": True},
+    {"name": "raidSeasonStartTime", "type": "timestamp(3) without time zone", "not_null": True},
+    {"name": "defenderTag", "type": "character varying(16)", "not_null": True},
+    {"name": "districtName", "type": "text", "not_null": True},
+    {"name": "districtHallLevel", "type": "integer", "not_null": False},
+    {"name": "layoutGrade", "type": "\"RaidIntelLayoutGrade\"", "not_null": True},
+    {"name": "markedByDiscordUserId", "type": "text", "not_null": True},
+    {"name": "createdAt", "type": "timestamp(3) without time zone", "not_null": True},
+    {"name": "updatedAt", "type": "timestamp(3) without time zone", "not_null": True},
+]
+RAID_INDEX_LAYOUTS = {
+    "incumbent": [
+        {"name": "RaidIntelDistrictLayoutMark_guildId_defenderTag_idx", "access_method": "btree", "unique": False, "valid": True, "ready": True, "key_count": 2, "total_count": 2, "expression_key_count": 0, "columns": ["guildId", "defenderTag"], "included_columns": [], "predicate": None},
+        {"name": "RaidIntelDistrictLayoutMark_guildId_sourceClanTag_raidSeasonStartTime_defenderTag_districtName_key", "access_method": "btree", "unique": True, "valid": True, "ready": True, "key_count": 5, "total_count": 5, "expression_key_count": 0, "columns": ["guildId", "sourceClanTag", "raidSeasonStartTime", "defenderTag", "districtName"], "included_columns": [], "predicate": None},
+        {"name": "RaidIntelDistrictLayoutMark_guildId_sourceClanTag_raidSeasonStartTime_idx", "access_method": "btree", "unique": False, "valid": True, "ready": True, "key_count": 3, "total_count": 3, "expression_key_count": 0, "columns": ["guildId", "sourceClanTag", "raidSeasonStartTime"], "included_columns": [], "predicate": None},
+    ],
+    "candidate": [
+        {"name": "RaidIntelLayoutMark_defender_idx", "access_method": "btree", "unique": False, "valid": True, "ready": True, "key_count": 2, "total_count": 2, "expression_key_count": 0, "columns": ["guildId", "defenderTag"], "included_columns": [], "predicate": None},
+        {"name": "RaidIntelLayoutMark_scope_idx", "access_method": "btree", "unique": False, "valid": True, "ready": True, "key_count": 3, "total_count": 3, "expression_key_count": 0, "columns": ["guildId", "sourceClanTag", "raidSeasonStartTime"], "included_columns": [], "predicate": None},
+        {"name": "RaidIntelLayoutMark_scope_key", "access_method": "btree", "unique": True, "valid": True, "ready": True, "key_count": 5, "total_count": 5, "expression_key_count": 0, "columns": ["guildId", "sourceClanTag", "raidSeasonStartTime", "defenderTag", "districtName"], "included_columns": [], "predicate": None},
+    ],
+}
 SUPPORTED_BASELINE_FIRST_DELTA = "20261121120000_add_heatmapref_bucket_targets"
 OLD_CONSTRAINT = "WarEventLogSubscription_pkey"
 NEW_CONSTRAINT = "CurrentWar_pkey"
@@ -147,11 +177,58 @@ def _history_checksum_matches(item: dict[str, Any], checksum: str, compatibility
 def _history_matches(applied: list[dict[str, str]], expected: list[dict[str, Any]], compatibility: dict[str, Any] | None = None) -> bool:
     if len(applied) != len(expected):
         return False
-    return all(
-        actual.get("name") == item["name"]
-        and _history_checksum_matches(item, str(actual.get("checksum")), compatibility)
-        for actual, item in zip(applied, expected)
-    )
+    expected_by_name = {item["name"]: item for item in expected}
+    if len(expected_by_name) != len(expected):
+        return False
+    seen: set[str] = set()
+    for actual in applied:
+        name = actual.get("name")
+        if not isinstance(name, str) or name in seen or name not in expected_by_name:
+            return False
+        if not _history_checksum_matches(expected_by_name[name], str(actual.get("checksum")), compatibility):
+            return False
+        seen.add(name)
+    return seen == set(expected_by_name)
+
+
+def _validate_raid_catalog(catalog: dict[str, Any], database_checksum: str) -> str:
+    """Validate the exact read-only catalog shape for the permitted Raid transition."""
+    _require(isinstance(catalog, dict), "Raid compatibility catalog evidence is missing")
+    _require(catalog.get("contract") == RAID_CATALOG_COMPATIBILITY and catalog.get("version") == 1, "Raid compatibility catalog contract is invalid")
+    _require(catalog.get("migration_name") == HISTORICAL_RAID and catalog.get("table") == RAID_TABLE and catalog.get("table_exists") is True, "Raid compatibility catalog targets the wrong table")
+    _require(catalog.get("columns") == RAID_TABLE_COLUMNS, "Raid compatibility catalog columns are incompatible")
+    if database_checksum == RAID_INCUMBENT_CHECKSUM:
+        layout = "incumbent"
+    elif database_checksum == RAID_CANDIDATE_CHECKSUM:
+        layout = "candidate"
+    else:
+        _fail("Raid compatibility checksum is not an exact permitted historical transition")
+    _require(catalog.get("indexes") == RAID_INDEX_LAYOUTS[layout], "Raid compatibility catalog indexes are incompatible")
+    return layout
+
+
+def validate_raid_inventory_transition_static(*, incumbent: list[dict[str, Any]], candidate: list[dict[str, Any]], incumbent_schema_sha256: str, candidate_schema_sha256: str) -> None:
+    """Validate only the authenticated static inventory transition shape."""
+    _require(incumbent_schema_sha256 == candidate_schema_sha256, "historical Raid transition changes the authenticated schema")
+    _require(len(incumbent) == len(candidate) and len(incumbent) > 0, "historical Raid transition inventory lengths differ")
+    incumbent_by_name = {item["name"]: item for item in incumbent}
+    candidate_by_name = {item["name"]: item for item in candidate}
+    _require(len(incumbent_by_name) == len(incumbent) and len(candidate_by_name) == len(candidate), "historical Raid transition inventory names are not unique")
+    _require([item["name"] for item in incumbent] == [item["name"] for item in candidate], "historical Raid transition changes migration membership or order")
+    differing = [name for name in incumbent_by_name if incumbent_by_name[name] != candidate_by_name[name]]
+    _require(differing == [HISTORICAL_RAID], "historical Raid transition changes unrelated migration inventory entries")
+    _require(incumbent_by_name[HISTORICAL_RAID].get("sha256") == RAID_INCUMBENT_CHECKSUM and candidate_by_name[HISTORICAL_RAID].get("sha256") == RAID_CANDIDATE_CHECKSUM, "historical Raid transition checksums are not the exact permitted pair")
+
+
+def validate_raid_inventory_transition(*, applied: list[dict[str, str]], incumbent: list[dict[str, Any]], candidate: list[dict[str, Any]], incumbent_schema_sha256: str, candidate_schema_sha256: str, compatibility: dict[str, Any] | None) -> dict[str, Any]:
+    """Admit only the observed, schema-preserving Raid checksum transition."""
+    validate_raid_inventory_transition_static(incumbent=incumbent, candidate=candidate, incumbent_schema_sha256=incumbent_schema_sha256, candidate_schema_sha256=candidate_schema_sha256)
+    _require(len(applied) == len(candidate), "historical Raid transition requires a completed migration history")
+    _require(_history_matches(applied, candidate, compatibility), "historical Raid transition database history is not the authenticated candidate history")
+    applied_raid = next((item for item in applied if item.get("name") == HISTORICAL_RAID), None)
+    _require(isinstance(applied_raid, dict), "historical Raid transition database row is missing")
+    layout = _validate_raid_catalog((compatibility or {}).get("raid_catalog"), str(applied_raid.get("checksum")))
+    return {"contract": RAID_CATALOG_COMPATIBILITY, "version": 1, "migration_name": HISTORICAL_RAID, "database_checksum": applied_raid["checksum"], "observed_layout": layout, "compatible_runtimes": ["incumbent", "candidate"], "database_migration_required": False}
 
 
 def schema_digest(runtime_root: Path) -> str:
@@ -382,11 +459,53 @@ const { PrismaClient } = require('@prisma/client');
       orphan_event_instance_ids: Number(row.orphan_event_instance_ids)
     };
   }
+  let raid = null;
+  inspectionStage = 'raid-catalog';
+  const raidTable = (await p.$queryRawUnsafe(`SELECT to_regclass('public."RaidIntelDistrictLayoutMark"')::text AS table_name`))[0];
+  const raidTableExists = raidTable.table_name !== null;
+  if (raidTableExists) {
+    const columns = await p.$queryRawUnsafe(`
+      SELECT a.attname::text AS name, format_type(a.atttypid, a.atttypmod)::text AS type, a.attnotnull AS not_null
+        FROM pg_attribute a
+        JOIN pg_class t ON t.oid = a.attrelid
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+       WHERE n.nspname = 'public' AND t.relname = 'RaidIntelDistrictLayoutMark'
+         AND a.attnum > 0 AND NOT a.attisdropped
+       ORDER BY a.attnum`);
+    const indexes = await p.$queryRawUnsafe(`
+      SELECT i.relname::text AS name, am.amname::text AS access_method, x.indisunique AS unique, x.indisvalid AS valid, x.indisready AS ready,
+             x.indnkeyatts::int AS key_count, x.indnatts::int AS total_count,
+             (SELECT count(*)::int FROM unnest(x.indkey) AS expression_keys(attnum) WHERE expression_keys.attnum = 0) AS expression_key_count,
+             COALESCE((SELECT array_agg(a.attname::text ORDER BY k.ord)
+                         FROM unnest(x.indkey) WITH ORDINALITY AS k(attnum, ord)
+                         JOIN pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = k.attnum
+                        WHERE k.ord <= x.indnkeyatts AND k.attnum > 0), ARRAY[]::text[]) AS columns,
+             COALESCE((SELECT array_agg(a.attname::text ORDER BY k.ord)
+                         FROM unnest(x.indkey) WITH ORDINALITY AS k(attnum, ord)
+                         JOIN pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = k.attnum
+                        WHERE k.ord > x.indnkeyatts AND k.attnum > 0), ARRAY[]::text[]) AS included_columns,
+             pg_get_expr(x.indpred, x.indrelid)::text AS predicate
+        FROM pg_class i
+        JOIN pg_index x ON x.indexrelid = i.oid
+        JOIN pg_class t ON t.oid = x.indrelid
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+        JOIN pg_am am ON am.oid = i.relam
+       WHERE n.nspname = 'public' AND t.relname = 'RaidIntelDistrictLayoutMark' AND NOT x.indisprimary
+       ORDER BY i.relname`);
+    raid = {
+      contract: 'clashcookies.raid-existing-schema-baseline-v1', version: 1,
+      migration_name: '20260508110000_add_raid_intel_layout_marks', table: 'RaidIntelDistrictLayoutMark', table_exists: true,
+      columns: columns.map(r => ({ name: r.name, type: r.type, not_null: r.not_null === true })),
+      indexes: indexes.map(r => ({ name: r.name, access_method: r.access_method, unique: r.unique === true, valid: r.valid === true, ready: r.ready === true, key_count: Number(r.key_count), total_count: Number(r.total_count), expression_key_count: Number(r.expression_key_count), columns: r.columns || [], included_columns: r.included_columns || [], predicate: r.predicate === null ? null : r.predicate }))
+    };
+  }
   inspectionStage = 'serialize';
+  if (cwl !== null) cwl.raid_catalog = raid;
+  const compatibility = cwl !== null ? cwl : (raid !== null ? {raid_catalog: raid} : null);
   process.stdout.write(JSON.stringify({
     meta, historyExists,
     rows: rows.map(r => ({ name: r.migration_name, checksum: r.checksum, pending: r.finished_at === null })),
-    compatibility: cwl
+    compatibility
   }));
   await p.$disconnect();
   } catch (e) {
@@ -444,7 +563,10 @@ def inspect_database(runtime_root: Path, env_file: Path | None, *, timeout_secon
     compatibility = parsed.get("compatibility")
     if compatibility is not None:
         _require(isinstance(compatibility, dict), "database compatibility evidence is malformed")
-        _require(type(compatibility.get("required_columns")) is bool and type(compatibility.get("partial_unique_current_clan_index")) is bool and type(compatibility.get("event_instance_fk_valid")) is bool and type(compatibility.get("authenticated_checksum")) is str and type(compatibility.get("current_duplicate_clan_tags")) is int and type(compatibility.get("orphan_event_instance_ids")) is int, "database compatibility evidence is malformed")
+        if set(compatibility) == {"raid_catalog"}:
+            _require(isinstance(compatibility.get("raid_catalog"), dict), "database Raid catalog evidence is malformed")
+        else:
+            _require(type(compatibility.get("required_columns")) is bool and type(compatibility.get("partial_unique_current_clan_index")) is bool and type(compatibility.get("event_instance_fk_valid")) is bool and type(compatibility.get("authenticated_checksum")) is str and type(compatibility.get("current_duplicate_clan_tags")) is int and type(compatibility.get("orphan_event_instance_ids")) is int, "database compatibility evidence is malformed")
     _require(not unfinished or allow_unfinished, "database migration history contains an unfinished migration")
     return DatabaseMigrationState(identity, tuple(applied), destination, server, bool(parsed.get("historyExists")), object_count, compatibility, unfinished)
 
@@ -452,13 +574,10 @@ def inspect_database(runtime_root: Path, env_file: Path | None, *, timeout_secon
 def reconcile_migration_state(runtime_root: Path, env_file: Path | None, *, incumbent_inventory: list[dict[str, Any]], candidate_inventory: list[dict[str, Any]], expected_database_identity_sha256: str, timeout_seconds: float = 30.0, inspector: Callable[[str, float], str] | None = None) -> str:
     state = inspect_database(runtime_root, env_file, timeout_seconds=timeout_seconds, inspector=inspector)
     _require(state.identity_sha256 == expected_database_identity_sha256, "database destination changed during migration recovery")
-    validate_candidate_history(list(state.applied), candidate_inventory, compatibility=state.compatibility)
-    names = [item["name"] for item in state.applied]
-    incumbent_names = [item["name"] for item in incumbent_inventory]
-    candidate_names = [item["name"] for item in candidate_inventory]
-    if names == candidate_names:
+    status = validate_candidate_history(list(state.applied), candidate_inventory, compatibility=state.compatibility, completed_baseline=incumbent_inventory)
+    if status == "complete":
         return "already-applied"
-    if names == incumbent_names:
+    if status == "incumbent-complete":
         return "retry-safe"
     _fail("database migration state is partial or uncertain; manual reconciliation is required")
 
@@ -477,20 +596,25 @@ def validate_applied_history(applied: list[dict[str, str]], expected: list[dict[
 
 
 def validate_exact_history(applied: list[dict[str, str]], expected: list[dict[str, Any]], *, compatibility: dict[str, Any] | None = None) -> None:
-    """Require the database to contain the complete authenticated history."""
+    """Require a complete authenticated history, independent of application order."""
     _require(_history_matches(applied, expected, compatibility), "database migration history is not the exact authenticated history")
 
 
-def validate_candidate_history(applied: list[dict[str, str]], candidate: list[dict[str, Any]], *, compatibility: dict[str, Any] | None = None) -> str:
+def validate_candidate_history(applied: list[dict[str, str]], candidate: list[dict[str, Any]], *, compatibility: dict[str, Any] | None = None, completed_baseline: list[dict[str, Any]] | None = None) -> str:
     """Classify the database after an interrupted candidate migration."""
-    expected = {item["name"]: item for item in candidate}
     _require(len(applied) <= len(candidate), "database contains an unknown migration")
-    for item in applied:
-        _require(item.get("name") in expected and _history_checksum_matches(expected[item["name"]], str(item.get("checksum")), compatibility), "database migration state has an incompatible checksum")
-    names = [item["name"] for item in applied]
-    candidate_names = [item["name"] for item in candidate]
-    _require(names == candidate_names[:len(names)], "database migration state is not an exact candidate prefix")
-    return "complete" if len(names) == len(candidate_names) else "partial"
+    if len(applied) == len(candidate):
+        validate_exact_history(applied, candidate, compatibility=compatibility)
+        return "complete"
+    if completed_baseline is not None and len(applied) == len(completed_baseline):
+        try:
+            validate_exact_history(applied, completed_baseline, compatibility=compatibility)
+        except MigrationCompatibilityError:
+            pass
+        else:
+            return "incumbent-complete"
+    validate_applied_history(applied, candidate, compatibility=compatibility)
+    return "partial"
 
 
 def _env_from_file(path: Path | None) -> dict[str, str]:
@@ -596,7 +720,7 @@ def _stage_historical_prefix(runtime_root: Path, prefix: list[dict[str, str]]) -
     return stage
 
 
-def execute_migrations(runtime_root: Path, env_file: Path | None, *, timeout_seconds: float = 300.0, command_runner: Callable[[list[str], str | None, Path, float], subprocess.CompletedProcess[str]] | None = None, inspector: Callable[[str, float], str] | None = None) -> dict[str, Any]:
+def execute_migrations(runtime_root: Path, env_file: Path | None, *, timeout_seconds: float = 300.0, command_runner: Callable[[list[str], str | None, Path, float], subprocess.CompletedProcess[str]] | None = None, inspector: Callable[[str, float], str] | None = None, completed_baseline: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Run an authenticated existing-schema migration delta or no-op."""
     _require(0 < timeout_seconds <= 900, "migration timeout is outside the bound")
     inventory = migration_inventory(runtime_root)
@@ -610,7 +734,7 @@ def execute_migrations(runtime_root: Path, env_file: Path | None, *, timeout_sec
         _fail("fresh historical migration initialization is unsupported in the production deployment path; use the verified existing-schema baseline or #2216")
     else:
         _require(not state.unfinished_history, "database migration history contains an unfinished migration; recovery is required before deployment")
-        validate_applied_history(list(state.applied), inventory, compatibility=state.compatibility)
+        validate_candidate_history(list(state.applied), inventory, compatibility=state.compatibility, completed_baseline=completed_baseline)
     if _history_matches(list(state.applied), expected_inventory, state.compatibility):
         return {"status": "no-op", "tool": "retained-prisma", "compatibility": None, "historical_prefix_bootstrapped": prefix_bootstrapped, "observed_history_count": len(state.applied), "database_identity_sha256": state.identity_sha256}
     _require(len(state.applied) >= len(supported_baseline), "database must be at or beyond the supported existing-schema baseline prefix; historical replay is deferred to #2216")
@@ -728,8 +852,8 @@ def docker_command_runner(*, docker_run: Callable[..., subprocess.CompletedProce
 
 
 __all__ = [
-    "CWL_BASELINE_AUTHENTICATED_CHECKSUM", "CWL_BASELINE_COMPATIBILITY", "DatabaseMigrationState", "HISTORICAL_CWL_BASELINE", "HISTORICAL_CWL_BASELINE_CHECKSUM", "HISTORICAL_PK_REPAIR", "MigrationCompatibilityError", "SUPPORTED_BASELINE_FIRST_DELTA",
+    "CWL_BASELINE_AUTHENTICATED_CHECKSUM", "CWL_BASELINE_COMPATIBILITY", "DatabaseMigrationState", "HISTORICAL_CWL_BASELINE", "HISTORICAL_CWL_BASELINE_CHECKSUM", "HISTORICAL_PK_REPAIR", "HISTORICAL_RAID", "RAID_CANDIDATE_CHECKSUM", "RAID_CATALOG_COMPATIBILITY", "RAID_INCUMBENT_CHECKSUM", "RAID_INDEX_LAYOUTS", "RAID_TABLE", "RAID_TABLE_COLUMNS", "MigrationCompatibilityError", "SUPPORTED_BASELINE_FIRST_DELTA",
     "compatibility_digest", "compatibility_sql", "database_destination", "database_identity", "docker_command_runner", "execute_migrations", "inventory_digest",
-    "load_environment", "migration_inventory", "validate_applied_history", "validate_candidate_history",
+    "load_environment", "migration_inventory", "validate_applied_history", "validate_candidate_history", "validate_raid_inventory_transition", "validate_raid_inventory_transition_static",
     "inspect_database", "reconcile_migration_state", "schema_digest", "validate_candidate_extends_incumbent",
 ]

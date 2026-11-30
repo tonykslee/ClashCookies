@@ -1,4 +1,5 @@
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -87,6 +88,30 @@ class ImmutableRuntimeLifecycleTests(unittest.TestCase):
             self.assertNotIn("migrate", arguments)
             self.assertNotIn("build", arguments)
             self.assertNotIn(str(tx.store.repository_root), arguments)
+
+    def test_raid_runtime_binding_uses_static_inventory_validation_without_catalog_fabrication(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime = root / "runtime"
+            runtime.mkdir()
+            incumbent_root = root / "incumbent"
+            incumbent_root.mkdir()
+            candidate = [{"name": lifecycle_module.migrations.HISTORICAL_RAID, "path": "prisma/migrations/raid/migration.sql", "sha256": lifecycle_module.migrations.RAID_CANDIDATE_CHECKSUM}]
+            incumbent = [{"name": lifecycle_module.migrations.HISTORICAL_RAID, "path": "prisma/migrations/raid/migration.sql", "sha256": lifecycle_module.migrations.RAID_INCUMBENT_CHECKSUM}]
+            integrity = {"tree_sha256": "d" * 64, "bytes": 1, "entries": 1}
+            migration = {"required": False, "candidate_inventory_sha256": lifecycle_module.migrations.inventory_digest(candidate), "incumbent_inventory_sha256": lifecycle_module.migrations.inventory_digest(incumbent), "candidate_schema_sha256": "c" * 64, "incumbent_schema_sha256": "c" * 64, "incumbent_runtime_integrity_sha256": hashlib.sha256(lifecycle_module._canonical(integrity)).hexdigest(), "database_identity_sha256": "e" * 64, "rollback_compatibility_sha256": "f" * 64, "compatibility": {"contract": lifecycle_module.migrations.RAID_CATALOG_COMPATIBILITY, "version": 1, "migration_name": lifecycle_module.migrations.HISTORICAL_RAID, "database_checksum": lifecycle_module.migrations.RAID_CANDIDATE_CHECKSUM, "observed_layout": "candidate", "compatible_runtimes": ["incumbent", "candidate"], "database_migration_required": False}, "phase": "not-required", "outcome": None, "evidence_sha256": None, "observed_at": None}
+            operation = {"operation_id": "operation-1", "incumbent_release": None, "migration": migration}
+            tx = SimpleNamespace(prepared_root=root / "prepared", store=SimpleNamespace(legacy_baseline_status=lambda: {"runtime_path": str(incumbent_root)}), trusted_root=root / "trusted")
+            lifecycle = lifecycle_module.ImmutableRuntimeLifecycle(tx, lifecycle_module.LifecycleConfig(container_name="cc", network="cc", host_port=18080))
+            contract = self._contract(root)
+            with patch.object(lifecycle_module.migrations, "migration_inventory", side_effect=[candidate, incumbent]), \
+                    patch.object(lifecycle_module.migrations, "schema_digest", return_value="c" * 64), \
+                    patch.object(lifecycle_module.preparation, "_integrity", return_value={"tree_sha256": "d" * 64, "bytes": 1, "entries": 1}), \
+                    patch.object(lifecycle_module.migrations, "validate_raid_inventory_transition") as observed_validator, \
+                    patch.object(lifecycle_module.migrations, "validate_raid_inventory_transition_static") as static_validator:
+                lifecycle._migration_runtime_binding(operation, contract)
+            static_validator.assert_called_once()
+            observed_validator.assert_not_called()
 
     def test_docker_client_forwards_stdin_to_the_runner(self) -> None:
         calls = []

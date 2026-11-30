@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import copy
 from pathlib import Path
 import shutil
 import subprocess
@@ -20,6 +21,7 @@ from immutable_runtime_lifecycle import DockerClient
 ROOT = Path(__file__).resolve().parents[1]
 POSTGRES_TOOLS = {name: shutil.which(name) for name in ("initdb", "pg_ctl", "createdb", "psql")}
 POSTGRES_REHEARSAL_AVAILABLE = os.name == "posix" and all(POSTGRES_TOOLS.values())
+POSTGRES_CATALOG_INSPECTION_AVAILABLE = os.name == "posix" and all(POSTGRES_TOOLS.values()) and shutil.which("postgres") is not None
 class MigrationCompatibilityContractTests(unittest.TestCase):
     def test_restored_raid_migration_matches_authenticated_successful_bytes(self) -> None:
         migration = ROOT / "prisma/migrations/20260508110000_add_raid_intel_layout_marks/migration.sql"
@@ -153,6 +155,93 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
             compatibility.validate_applied_history([{"name": incumbent[0]["name"], "checksum": "0" * 64}], incumbent)
         with self.assertRaises(compatibility.MigrationCompatibilityError):
             compatibility.validate_candidate_extends_incumbent(incumbent, [{"name": incumbent[0]["name"], "path": incumbent[0]["path"], "sha256": "0" * 64}])
+
+    def test_completed_out_of_order_history_is_admitted_but_partial_history_stays_ordered(self) -> None:
+        candidate = compatibility.migration_inventory(ROOT)
+        incumbent = copy.deepcopy(candidate)
+        raid_incumbent = next(item for item in incumbent if item["name"] == compatibility.HISTORICAL_RAID)
+        raid_incumbent["sha256"] = compatibility.RAID_INCUMBENT_CHECKSUM
+        raid_incumbent["checksum_variants"] = [compatibility.RAID_INCUMBENT_CHECKSUM]
+        applied = [{"name": item["name"], "checksum": item["sha256"]} for item in candidate]
+        applied[20], applied[21] = applied[21], applied[20]
+
+        compatibility.validate_exact_history(applied, candidate)
+        self.assertEqual(compatibility.validate_candidate_history(applied, candidate), "complete")
+        with self.assertRaisesRegex(compatibility.MigrationCompatibilityError, "exact historical prefix"):
+            compatibility.validate_applied_history(applied, candidate)
+
+        extension = candidate + [{"name": "20261201000000_future_extension", "path": "prisma/migrations/20261201000000_future_extension/migration.sql", "sha256": "a" * 64}]
+        self.assertEqual(compatibility.validate_candidate_history(applied, extension, completed_baseline=candidate), "incumbent-complete")
+
+    def test_observed_raid_transition_is_noop_only_with_exact_catalog_evidence(self) -> None:
+        candidate = compatibility.migration_inventory(ROOT)
+        incumbent = copy.deepcopy(candidate)
+        raid_incumbent = next(item for item in incumbent if item["name"] == compatibility.HISTORICAL_RAID)
+        raid_incumbent["sha256"] = compatibility.RAID_INCUMBENT_CHECKSUM
+        raid_incumbent["checksum_variants"] = [compatibility.RAID_INCUMBENT_CHECKSUM]
+        applied = [{"name": item["name"], "checksum": item["sha256"]} for item in candidate]
+        catalog = {
+            "contract": compatibility.RAID_CATALOG_COMPATIBILITY,
+            "version": 1,
+            "migration_name": compatibility.HISTORICAL_RAID,
+            "table": compatibility.RAID_TABLE,
+            "table_exists": True,
+            "columns": compatibility.RAID_TABLE_COLUMNS,
+            "indexes": compatibility.RAID_INDEX_LAYOUTS["candidate"],
+        }
+        result = compatibility.validate_raid_inventory_transition(applied=applied, incumbent=incumbent, candidate=candidate, incumbent_schema_sha256="b" * 64, candidate_schema_sha256="b" * 64, compatibility={"raid_catalog": catalog})
+        self.assertEqual(result["observed_layout"], "candidate")
+        self.assertFalse(result["database_migration_required"])
+        self.assertEqual(result["compatible_runtimes"], ["incumbent", "candidate"])
+
+        for mutation in (
+            {"raid_catalog": dict(catalog, indexes=[])},
+            {"raid_catalog": dict(catalog, table_exists=False)},
+            {"raid_catalog": dict(catalog, columns=[])},
+        ):
+            with self.assertRaises(compatibility.MigrationCompatibilityError):
+                compatibility.validate_raid_inventory_transition(applied=applied, incumbent=incumbent, candidate=candidate, incumbent_schema_sha256="b" * 64, candidate_schema_sha256="b" * 64, compatibility=mutation)
+
+        wrong_checksum = copy.deepcopy(applied)
+        wrong_checksum[next(i for i, item in enumerate(wrong_checksum) if item["name"] == compatibility.HISTORICAL_RAID)]["checksum"] = "0" * 64
+        with self.assertRaises(compatibility.MigrationCompatibilityError):
+            compatibility.validate_raid_inventory_transition(applied=wrong_checksum, incumbent=incumbent, candidate=candidate, incumbent_schema_sha256="b" * 64, candidate_schema_sha256="b" * 64, compatibility={"raid_catalog": catalog})
+
+        unrelated = copy.deepcopy(candidate)
+        unrelated[0]["sha256"] = "0" * 64
+        with self.assertRaises(compatibility.MigrationCompatibilityError):
+            compatibility.validate_raid_inventory_transition(applied=applied, incumbent=incumbent, candidate=unrelated, incumbent_schema_sha256="b" * 64, candidate_schema_sha256="b" * 64, compatibility={"raid_catalog": catalog})
+
+    def test_completed_out_of_order_history_requires_no_migration_execution(self) -> None:
+        inventory = compatibility.migration_inventory(ROOT)
+        applied = [{"name": item["name"], "checksum": item["sha256"]} for item in inventory]
+        applied[20], applied[21] = applied[21], applied[20]
+        with tempfile.TemporaryDirectory() as directory:
+            env_file = Path(directory) / "runtime.env"
+            env_file.write_text("DATABASE_URL=postgresql://postgres:password@db:5432/test?schema=public\n", encoding="utf-8")
+            observed = {
+                "meta": {"database": "test", "schema": "public", "server_address": "db", "server_port": 5432, "server_version": "170000", "history_table": "public._prisma_migrations", "application_object_count": len(inventory)},
+                "historyExists": True,
+                "rows": [{"name": item["name"], "checksum": item["checksum"], "pending": False} for item in applied],
+            }
+            def unexpected_runner(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                raise AssertionError("completed history must not execute Prisma")
+            result = compatibility.execute_migrations(ROOT, env_file, command_runner=unexpected_runner, inspector=lambda _script, _timeout: json.dumps(observed))
+            self.assertEqual(result["status"], "no-op")
+            self.assertEqual(result["observed_history_count"], len(inventory))
+
+    def test_complete_history_rejects_duplicate_missing_and_unfinished_shape(self) -> None:
+        inventory = compatibility.migration_inventory(ROOT)
+        applied = [{"name": item["name"], "checksum": item["sha256"]} for item in inventory]
+        duplicate = applied[:-1] + [dict(applied[0])]
+        with self.assertRaises(compatibility.MigrationCompatibilityError):
+            compatibility.validate_exact_history(duplicate, inventory)
+        missing = applied[:-1]
+        with self.assertRaises(compatibility.MigrationCompatibilityError):
+            compatibility.validate_exact_history(missing, inventory)
+        pending = applied + [{"name": "20261201000000_pending", "checksum": "a" * 64}]
+        with self.assertRaises(compatibility.MigrationCompatibilityError):
+            compatibility.validate_candidate_history(pending, inventory)
 
     def test_existing_schema_baseline_and_second_migration_bearing_release_use_actual_orchestration(self) -> None:
         inventory = compatibility.migration_inventory(ROOT)
@@ -538,6 +627,40 @@ INSERT INTO "_prisma_migrations" VALUES ('a','{compatibility.HISTORICAL_CHECKSUM
                 subprocess.run([psql, "-v", "ON_ERROR_STOP=1", "-c", f"DELETE FROM \"_prisma_migrations\" WHERE migration_name = '{compatibility.HISTORICAL_PK_REPAIR}'; DROP TABLE \"CurrentWar\"; CREATE TABLE \"CurrentWar\" (\"id\" SERIAL NOT NULL, \"guildId\" TEXT NOT NULL, \"clanTag\" TEXT NOT NULL, CONSTRAINT \"CurrentWar_pkey\" PRIMARY KEY (\"clanTag\", \"guildId\"));"], env=renamed_env, check=True, capture_output=True, text=True, timeout=30)
                 ambiguous = subprocess.run([psql, "-v", "ON_ERROR_STOP=1"], input=compatibility.compatibility_sql(), env=renamed_env, capture_output=True, text=True, timeout=30)
                 self.assertNotEqual(ambiguous.returncode, 0)
+            finally:
+                subprocess.run([pg_ctl, "-D", str(data), "-m", "fast", "-w", "stop"], check=False, capture_output=True, text=True, timeout=30)
+
+    @unittest.skipUnless(POSTGRES_CATALOG_INSPECTION_AVAILABLE, "disposable PostgreSQL catalog inspection tooling is unavailable")
+    def test_actual_postgres_catalog_inspection_returns_exact_raid_index_shape(self) -> None:
+        initdb = POSTGRES_TOOLS["initdb"]
+        pg_ctl = POSTGRES_TOOLS["pg_ctl"]
+        createdb = POSTGRES_TOOLS["createdb"]
+        psql = POSTGRES_TOOLS["psql"]
+        port = 55570 + (uuid.uuid4().int % 100)
+        with tempfile.TemporaryDirectory(prefix="clashcookies-raid-catalog-") as directory:
+            root = Path(directory)
+            data = root / "data"
+            env_file = root / "runtime.env"
+            subprocess.run([initdb, "-D", str(data), "-A", "trust", "-U", "postgres", "--no-locale"], check=True, capture_output=True, text=True, timeout=30)
+            subprocess.run([pg_ctl, "-D", str(data), "-o", f"-p {port}", "-w", "start"], check=True, capture_output=True, text=True, timeout=30)
+            try:
+                database = "cc_raid_catalog"
+                subprocess.run([createdb, "-h", "127.0.0.1", "-p", str(port), "-U", "postgres", database], check=True, capture_output=True, text=True, timeout=30)
+                setup = '''
+CREATE TYPE "RaidIntelLayoutGrade" AS ENUM ('DEFAULT', 'CUSTOM_HARD', 'CUSTOM_MEDIUM', 'CUSTOM_EASY');
+CREATE TABLE "RaidIntelDistrictLayoutMark" ("id" SERIAL NOT NULL, "guildId" TEXT NOT NULL, "sourceClanTag" VARCHAR(16) NOT NULL, "raidSeasonStartTime" TIMESTAMP(3) NOT NULL, "defenderTag" VARCHAR(16) NOT NULL, "districtName" TEXT NOT NULL, "districtHallLevel" INTEGER, "layoutGrade" "RaidIntelLayoutGrade" NOT NULL, "markedByDiscordUserId" TEXT NOT NULL, "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, CONSTRAINT "RaidIntelDistrictLayoutMark_pkey" PRIMARY KEY ("id"));
+CREATE UNIQUE INDEX "RaidIntelLayoutMark_scope_key" ON "RaidIntelDistrictLayoutMark"("guildId", "sourceClanTag", "raidSeasonStartTime", "defenderTag", "districtName");
+CREATE INDEX "RaidIntelLayoutMark_scope_idx" ON "RaidIntelDistrictLayoutMark"("guildId", "sourceClanTag", "raidSeasonStartTime");
+CREATE INDEX "RaidIntelLayoutMark_defender_idx" ON "RaidIntelDistrictLayoutMark"("guildId", "defenderTag");
+'''
+                env = {"PGHOST": "127.0.0.1", "PGPORT": str(port), "PGUSER": "postgres", "PGDATABASE": database}
+                subprocess.run([psql, "-v", "ON_ERROR_STOP=1"], input=setup, env=env, check=True, capture_output=True, text=True, timeout=30)
+                env_file.write_text(f"DATABASE_URL=postgresql://postgres@127.0.0.1:{port}/{database}?schema=public\n", encoding="utf-8")
+                observed = compatibility.inspect_database(ROOT, env_file)
+                self.assertIsNotNone(observed.compatibility)
+                assert observed.compatibility is not None
+                self.assertEqual(observed.compatibility["raid_catalog"]["columns"], compatibility.RAID_TABLE_COLUMNS)
+                self.assertEqual(observed.compatibility["raid_catalog"]["indexes"], compatibility.RAID_INDEX_LAYOUTS["candidate"])
             finally:
                 subprocess.run([pg_ctl, "-D", str(data), "-m", "fast", "-w", "stop"], check=False, capture_output=True, text=True, timeout=30)
 

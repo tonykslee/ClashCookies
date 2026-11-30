@@ -51,6 +51,8 @@ MAX_RETIRED_ACTIVATION_HISTORY = 64
 MAX_PREPARED_GC_TRANSACTIONS = MAX_GC_TRANSACTIONS
 RETIRED_ACTIVATION_ARCHIVE_CONTRACT = "clashcookies.retired-activation-archive"
 RETIRED_ACTIVATION_ARCHIVE_VERSION = 1
+MIGRATION_COMPATIBILITY_CONTRACT = "clashcookies.raid-existing-schema-baseline-v1"
+MIGRATION_COMPATIBILITY_VERSION = 1
 ACTIVATION_PHASES = (
     "validated-intent",
     "authorization-consumption-pending",
@@ -305,11 +307,26 @@ def _default_migration_state() -> dict[str, Any]:
         "incumbent_runtime_integrity_sha256": None,
         "database_identity_sha256": None,
         "rollback_compatibility_sha256": None,
+        "compatibility": None,
         "phase": "not-required",
         "outcome": None,
         "evidence_sha256": None,
         "observed_at": None,
     }
+
+
+def validate_migration_compatibility(value: Any) -> None:
+    """Validate the one narrow historical compatibility evidence contract."""
+    if value is None:
+        return
+    _require(isinstance(value, dict), "activation migration compatibility evidence is malformed")
+    expected = {"contract", "version", "migration_name", "database_checksum", "observed_layout", "compatible_runtimes", "database_migration_required"}
+    _require(set(value) == expected, "activation migration compatibility evidence has unexpected fields")
+    _require(value["contract"] == MIGRATION_COMPATIBILITY_CONTRACT and value["version"] == MIGRATION_COMPATIBILITY_VERSION, "activation migration compatibility contract is unsupported")
+    _require(value["migration_name"] == "20260508110000_add_raid_intel_layout_marks", "activation migration compatibility migration is unsupported")
+    _require(isinstance(value["database_checksum"], str) and provenance.SHA256_RE.fullmatch(value["database_checksum"]) is not None, "activation migration compatibility checksum is malformed")
+    _require(value["observed_layout"] in {"incumbent", "candidate"}, "activation migration compatibility layout is unsupported")
+    _require(value["compatible_runtimes"] == ["incumbent", "candidate"] and value["database_migration_required"] is False, "activation migration compatibility admission is malformed")
 
 
 def _activation_observation_expected_target(operation: dict[str, Any], phase: str) -> tuple[str, str]:
@@ -588,7 +605,10 @@ def _validate_state(state: Any) -> dict[str, Any]:
         _require(isinstance(operation["runtime_identity_sha256"], str) and provenance.SHA256_RE.fullmatch(operation["runtime_identity_sha256"]) is not None and operation["runtime_identity_sha256"] == operation["candidate_release"], "activation runtime identity is malformed")
         _require(operation["phase"] in ACTIVATION_PHASES, "activation operation phase is malformed")
         migration = operation["migration"]
-        _require(isinstance(migration, dict) and set(migration) == {"required", "candidate_inventory_sha256", "incumbent_inventory_sha256", "candidate_schema_sha256", "incumbent_schema_sha256", "incumbent_runtime_integrity_sha256", "database_identity_sha256", "rollback_compatibility_sha256", "phase", "outcome", "evidence_sha256", "observed_at"}, "activation migration contract is malformed")
+        legacy_migration_fields = set(_default_migration_state()) - {"compatibility"}
+        current_migration_fields = set(_default_migration_state())
+        _require(isinstance(migration, dict) and set(migration) in (legacy_migration_fields, current_migration_fields), "activation migration contract is malformed")
+        validate_migration_compatibility(migration.get("compatibility"))
         _require(type(migration["required"]) is bool, "activation migration required flag is malformed")
         for field in ("candidate_inventory_sha256", "incumbent_inventory_sha256", "candidate_schema_sha256", "incumbent_schema_sha256", "incumbent_runtime_integrity_sha256", "database_identity_sha256", "rollback_compatibility_sha256"):
             _require(migration[field] is None or provenance.SHA256_RE.fullmatch(str(migration[field])) is not None, f"activation migration {field} is malformed")
@@ -596,6 +616,8 @@ def _validate_state(state: Any) -> dict[str, Any]:
         _require(migration["outcome"] in {None, "applied", "already-applied", "no-op", "failed", "uncertain"}, "activation migration outcome is malformed")
         _require(migration["evidence_sha256"] is None or provenance.SHA256_RE.fullmatch(str(migration["evidence_sha256"])) is not None, "activation migration evidence digest is malformed")
         _timestamp(migration["observed_at"], "activation migration observed_at", allow_none=True)
+        if migration.get("compatibility") is not None:
+            _require(migration["required"] is False, "activation migration compatibility cannot require migration execution")
         if migration["required"]:
             _require(migration["candidate_inventory_sha256"] is not None and migration["incumbent_inventory_sha256"] is not None and migration["candidate_schema_sha256"] is not None and migration["incumbent_schema_sha256"] is not None and migration["incumbent_runtime_integrity_sha256"] is not None and migration["database_identity_sha256"] is not None, "migration-bearing activation is missing authenticated inventory, schema, runtime and database identity")
             if operation["phase"] in {"migration-intent", "incumbent-stop-intent", "incumbent-stop-observed"}:
@@ -1390,7 +1412,10 @@ class RetentionStore:
             _require(rollback_target == expected_rollback_target, "rollback target must be the actual incumbent")
             now = _now()
             migration_state = copy.deepcopy(migration) if migration is not None else _default_migration_state()
-            _require(isinstance(migration_state, dict) and set(migration_state) == set(_default_migration_state()), "activation migration evidence is malformed")
+            legacy_migration_fields = set(_default_migration_state()) - {"compatibility"}
+            current_migration_fields = set(_default_migration_state())
+            _require(isinstance(migration_state, dict) and set(migration_state) in (legacy_migration_fields, current_migration_fields), "activation migration evidence is malformed")
+            validate_migration_compatibility(migration_state.get("compatibility"))
             operation = {
                 "contract": "clashcookies.durable-activation-transaction", "version": 1,
                 "operation_id": operation_id, "retry_key": retry_key,

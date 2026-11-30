@@ -158,6 +158,45 @@ class ProductionWrapperAdapterContractTests(unittest.TestCase):
                         self.assertEqual(result[4], {"name": "legacy-runtime-baseline"})
                         store._verify_owned_release.assert_not_called()
 
+    def test_migration_plan_rejects_invalid_incumbent_before_valid_extension(self) -> None:
+        incumbent = [{"name": "20260101000000_known", "path": "prisma/migrations/20260101000000_known/migration.sql", "sha256": "a" * 64}]
+        candidate = incumbent + [{"name": "20260102000000_extension", "path": "prisma/migrations/20260102000000_extension/migration.sql", "sha256": "b" * 64}]
+        observed = SimpleNamespace(identity_sha256="e" * 64, applied=({"name": incumbent[0]["name"], "checksum": "0" * 64},), compatibility=None, unfinished_history=False)
+        transaction = SimpleNamespace(
+            verify_prepared_candidate=lambda _identity, _metadata: SimpleNamespace(preparation_path=Path("C:/prepared/candidate/preparation.json")),
+            store=SimpleNamespace(load=lambda: {"active_release": None}, legacy_baseline_status=lambda: {"status": "preserved-verified", "runtime_path": "C:/legacy-runtime"}),
+            _candidate=lambda _identity: [{"image": "registry.example/clashcookies@sha256:" + "1" * 64}],
+        )
+        with patch.object(wrapper.migrations, "migration_inventory", side_effect=[candidate, incumbent]), \
+                patch.object(wrapper, "_incumbent_runtime_root", return_value=ROOT), \
+                patch.object(wrapper.migrations, "schema_digest", side_effect=["c" * 64, "c" * 64]), \
+                patch.object(wrapper.preparation, "_integrity", return_value={"tree_sha256": "d" * 64, "bytes": 1, "entries": 1}), \
+                patch.object(wrapper.migrations, "docker_command_runner", return_value=(MagicMock(), MagicMock())), \
+                patch.object(wrapper.migrations, "inspect_database", return_value=observed):
+            with self.assertRaisesRegex(wrapper.WrapperError, "database migration history is incompatible"):
+                wrapper._migration_plan(transaction, "f" * 64, "1" * 64, env_file=Path("C:/private/runtime.env"), docker=MagicMock(), network="bridge")
+
+    def test_migration_plan_returns_observed_raid_noop_binding(self) -> None:
+        candidate = [{"name": wrapper.migrations.HISTORICAL_RAID, "path": "prisma/migrations/raid/migration.sql", "sha256": wrapper.migrations.RAID_CANDIDATE_CHECKSUM}]
+        incumbent = [{"name": wrapper.migrations.HISTORICAL_RAID, "path": "prisma/migrations/raid/migration.sql", "sha256": wrapper.migrations.RAID_INCUMBENT_CHECKSUM}]
+        catalog = {"contract": wrapper.migrations.RAID_CATALOG_COMPATIBILITY, "version": 1, "migration_name": wrapper.migrations.HISTORICAL_RAID, "table": wrapper.migrations.RAID_TABLE, "table_exists": True, "columns": wrapper.migrations.RAID_TABLE_COLUMNS, "indexes": wrapper.migrations.RAID_INDEX_LAYOUTS["candidate"]}
+        observed = SimpleNamespace(identity_sha256="e" * 64, applied=({"name": wrapper.migrations.HISTORICAL_RAID, "checksum": wrapper.migrations.RAID_CANDIDATE_CHECKSUM},), compatibility={"raid_catalog": catalog}, unfinished_history=False)
+        transaction = SimpleNamespace(
+            verify_prepared_candidate=lambda _identity, _metadata: SimpleNamespace(preparation_path=Path("C:/prepared/candidate/preparation.json")),
+            store=SimpleNamespace(load=lambda: {"active_release": None}, legacy_baseline_status=lambda: {"status": "preserved-verified", "runtime_path": "C:/legacy-runtime"}),
+            _candidate=lambda _identity: [{"image": "registry.example/clashcookies@sha256:" + "1" * 64}],
+        )
+        with patch.object(wrapper.migrations, "migration_inventory", side_effect=[candidate, incumbent]), \
+                patch.object(wrapper, "_incumbent_runtime_root", return_value=ROOT), \
+                patch.object(wrapper.migrations, "schema_digest", side_effect=["c" * 64, "c" * 64]), \
+                patch.object(wrapper.preparation, "_integrity", return_value={"tree_sha256": "d" * 64, "bytes": 1, "entries": 1}), \
+                patch.object(wrapper.migrations, "docker_command_runner", return_value=(MagicMock(), MagicMock())), \
+                patch.object(wrapper.migrations, "inspect_database", return_value=observed):
+            plan = wrapper._migration_plan(transaction, "f" * 64, "1" * 64, env_file=Path("C:/private/runtime.env"), docker=MagicMock(), network="bridge")
+        self.assertFalse(plan["required"])
+        self.assertEqual(plan["compatibility"]["database_checksum"], wrapper.migrations.RAID_CANDIDATE_CHECKSUM)
+        self.assertFalse(plan["compatibility"]["database_migration_required"])
+
     def test_transaction_binds_retained_delivery_envelope_and_expectation_workflow(self) -> None:
         retained_envelope = {"record": {"authorization_id": "delivery"}, "signature": "signed"}
         run_metadata = {"name": "Runtime Artifact Producer"}

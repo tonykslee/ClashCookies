@@ -49,6 +49,19 @@ are not current live evidence.
 Any missing, contradictory, stale, expired, or ambiguous prerequisite is a
 refusal. Production stays untouched.
 
+Completed Prisma history is authenticated by unique migration-name membership
+and permitted checksums rather than filename order. Partial or interrupted
+history remains an exact prefix and unfinished rows remain a refusal. The
+observed FB-028 Raid transition is admitted only when the incumbent and
+candidate inventories differ at that named migration and exact checksum pair,
+the schemas are identical, and the separately inspected Raid table/index
+catalog matches one of the two reviewed runtime layouts. When the database
+already contains the candidate checksum and valid catalog evidence, the
+transition is a compatibility no-op: no migration or database repair is
+executed. The binding and later restart/rollback revalidation retain the exact
+inventory, schema, database identity, runtime-integrity, and compatibility
+evidence digests.
+
 ## 2. Wrapper and adapter parity
 
 Compare the reviewed repository files with the separately installed artifacts:
