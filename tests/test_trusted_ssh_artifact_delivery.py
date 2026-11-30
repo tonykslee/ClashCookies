@@ -544,6 +544,21 @@ class TrustedSshDeliveryTests(unittest.TestCase):
             with self.assertRaises(delivery.DeliveryError):
                 delivery._read_frame(stream, attempt, delivery.DeliveryLimits())
 
+    def test_frame_rejects_artifact_service_size_drift_before_copy(self) -> None:
+        identity = development_identity()
+        with TemporaryDirectory() as root_name:
+            root = Path(root_name)
+            artifact = root / "artifact-service.zip"
+            artifact.write_bytes(b"zip")
+            header = json.loads(delivery._frame_header_without_destination(identity, [("artifact-service.zip", artifact, 3)], "/srv/evidence"))
+            header["files"][0]["bytes"] = identity.artifact_service_zip_bytes + 1
+            encoded = json.dumps(header, separators=(",", ":")).encode()
+            stream = BytesIO(delivery.FRAME_MAGIC + len(encoded).to_bytes(4, "big") + encoded)
+            attempt = root / "attempt"
+            attempt.mkdir()
+            with self.assertRaisesRegex(delivery.DeliveryError, "size does not match"):
+                delivery._read_frame(stream, attempt, delivery.DeliveryLimits(), expected_identity=identity)
+
     def test_checksum_sidecar_limit_is_enforced_before_extraction(self) -> None:
         base_identity = development_identity()
         with TemporaryDirectory() as root_name:

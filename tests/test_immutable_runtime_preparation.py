@@ -241,6 +241,21 @@ class ImmutableRuntimePreparationTests(unittest.TestCase):
         self.assertEqual(assessment.required_bytes, 700)
         self.assertEqual(assessment.required_inodes, 9)
 
+    def test_storage_requirements_measure_candidate_material_once(self) -> None:
+        identity = {"archive_bytes": 65 * 1024 * 1024}
+        measurement = {"extracted_allocation_bytes": 70 * 1024 * 1024, "entries": 120, "validation_sidecar_bytes": 4096}
+        source = {"allocated_bytes": 90 * 1024 * 1024, "inodes": 80}
+        incumbent = {"bytes": 500 * 1024 * 1024, "digest": "sha256:" + "a" * 64}
+        same_image = {"bytes": 600 * 1024 * 1024, "digest": incumbent["digest"]}
+        new_image = {"bytes": 600 * 1024 * 1024, "digest": "sha256:" + "b" * 64}
+
+        same = prep._preparation_storage_requirements(identity, measurement, source, same_image, incumbent)
+        changed = prep._preparation_storage_requirements(identity, measurement, source, new_image, incumbent)
+        self.assertEqual(same["temporary_bytes"], 2 * identity["archive_bytes"] + measurement["validation_sidecar_bytes"])
+        self.assertEqual(same["persistent_bytes"], measurement["extracted_allocation_bytes"] + source["allocated_bytes"] + 4 * 1024 * 1024)
+        self.assertEqual(same["new_image_bytes"], 0)
+        self.assertEqual(changed["new_image_bytes"], new_image["bytes"])
+
     def test_custody_roots_must_be_symmetric_disjoint_paths(self) -> None:
         nested = self.destination / "nested"
         with self.assertRaisesRegex(prep.PreparationError, "custody roots overlap"):

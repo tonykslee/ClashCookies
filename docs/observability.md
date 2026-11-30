@@ -6,7 +6,7 @@ The independent [production backup readiness roadmap](roadmaps/production-backup
 
 **Updated 2026-11-15 operator evidence (supersedes the historical 2026-11-14 limitations above):** A separately authorized corrected manual runner completed encrypted daily and Sunday weekly B2 objects, delivered a real Healthchecks.io success ping, and the operator received a real missed-schedule email while the timer remained disabled. An earlier encrypted daily archive was independently retrieved and restored into disposable PostgreSQL 17. Independent B2 expected-object/freshness monitoring, unattended scheduled success, recovery-key disaster retrieval, and release readiness remain unverified. The timer remains disabled; the service is inactive after the completed run. Do not infer that the new daily/weekly objects were independently restored. Never issue a success ping merely to clear a test failure or claim a backup occurred.
 
-**Actual droplet deployment caveat:** Uptime Kuma and Dozzle were preserved, but staging and Netdata were removed by separate explicit authorization to reclaim storage. The configuration and historical instructions below may still describe staged/mirror services or Netdata as installable; they are **not** evidence those services currently run. Do not run a blanket observability Compose `up` command that could recreate retired components without a separately reviewed plan.
+**Actual droplet deployment caveat:** Uptime Kuma and Dozzle were preserved, but staging and Netdata were removed by separate explicit authorization to reclaim storage. Netdata is no longer part of the default observability Compose configuration. Do not add retired components back to routine provisioning without a separately reviewed plan.
 
 ## Historical participation backfill
 
@@ -206,19 +206,18 @@ remain untrappable; the attempt journal only enables bounded next-start
 reconciliation. The real-Docker lifecycle test is a required CI job; local
 Docker-unavailable runs are not evidence of lifecycle coverage.
 
-**Observed deployment snapshot (2026-11-14):** Uptime Kuma and Dozzle are **running/preserved**; Netdata's container, image and named volumes were **removed** with operator authorization to reclaim disk. The staging app/database were also decommissioned. The configuration and instructions below describe the **repository's available/legacy stack**, not a guarantee that every service is currently deployed. In particular, `ops/observability/docker-compose.yml` may recreate Netdata if run without review. See [backup/droplet preflight](diagnostics/backup-operator-preflight-2026-11-14.md). Host/container metrics coverage must be reviewed before production release.
+**Observed deployment snapshot (2026-11-14, reconfirmed 2026-11-30):** Uptime Kuma and Dozzle are **running/preserved**; Netdata's container, image and named volumes were **removed** with operator authorization to reclaim disk. The staging app/database were also decommissioned. `ops/observability/docker-compose.yml` intentionally contains only the retained observability services, so routine Compose reconciliation cannot recreate Netdata. See [backup/droplet preflight](diagnostics/backup-operator-preflight-2026-11-14.md). Host/container metrics coverage must be reviewed before production release.
 
 The repository's observability design includes:
 
 - Uptime Kuma for status pages, checks, and Discord alerts (currently preserved)
 - Dozzle for live Docker logs (currently preserved)
-- Netdata for host/container metrics (currently **not installed/running**)
+- Netdata is retired and is not part of the default observability stack.
 
 The stack is intentionally private by default:
 
 - Uptime Kuma binds to `127.0.0.1:3001`
 - Dozzle binds to `127.0.0.1:8080`
-- Netdata *when deployed* binds to `127.0.0.1:19999`; currently removed
 
 Use SSH port forwarding to access the UIs from your machine instead of exposing them publicly:
 
@@ -233,14 +232,12 @@ After the tunnel is open:
 
 - Uptime Kuma: `http://127.0.0.1:3001`
 - Dozzle: `http://127.0.0.1:8080`
-- Netdata (only if intentionally redeployed): `http://127.0.0.1:19999`
 
 ## Files
 
 - Compose stack: `ops/observability/docker-compose.yml`
 - Runtime env template: `ops/observability/.env.example`
 - Dozzle auth bootstrap script: `ops/observability/scripts/generate-dozzle-users.sh`
-- Netdata local-only bind config: `ops/observability/netdata/netdata.conf`
 
 ## First-Time Setup
 
@@ -252,7 +249,7 @@ cd ops/observability
 ./scripts/generate-dozzle-users.sh ops-admin '<strong-password>' ops@example.com 'ClashCookies Ops'
 ```
 
-3. **Only when explicitly provisioning/redeploying the stack:** review the compose file first. The observed 2026-11-14 host intentionally removed Netdata, so the following legacy command is **not approved** for routine operations; it may recreate retired services.
+3. Review the Compose file before provisioning or reconciling the stack. Netdata is retired and intentionally absent from the default configuration.
 
 ```bash
 docker compose -f ops/observability/docker-compose.yml up -d
@@ -347,7 +344,9 @@ docker compose -f ops/observability/docker-compose.yml logs --tail=100
 ## Notes
 
 - Dozzle reads the Docker socket, so keep it localhost-only or put it behind strong auth if you ever expose it.
-- Netdata is configured for local-only access in `ops/observability/netdata/netdata.conf`.
+- The retired Netdata configuration under `ops/observability/netdata/` is not referenced by the default Compose stack.
+- Docker JSON logs are bounded at `25 MB × 3` for the application and `10 MB × 3` for Uptime Kuma and Dozzle. The PostgreSQL service is externally managed and must use the same `10 MB × 3` policy when it is next recreated; this repository does not restart or mutate that service.
+- Persistent system journal maintenance targets `7 days` and `200 MB`; apply it with supported `journalctl --vacuum-time=7d --vacuum-size=200M` maintenance.
 - The bot and database deployment flow stays separate from the observability compose stack.
 - Keep internal telemetry docs and external stack docs aligned when monitors, health paths, or scheduled report behavior change.
 

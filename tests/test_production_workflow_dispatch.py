@@ -185,6 +185,19 @@ class ProductionWorkflowDispatchTests(unittest.TestCase):
                 self.assertEqual(dispatch.main(), 0)
                 execve.assert_called_once_with(str(wrapper_path), [str(wrapper_path)], os.environ.copy())
 
+    def test_deploy_workflow_parity_pins_match_exact_tracked_files(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "deploy-prod.yml").read_text(encoding="utf-8")
+        expected = {
+            "CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256": ROOT / "ops" / "deploy" / "deploy-prod.sh",
+            "CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256": ROOT / "scripts" / "production_wrapper_immutable_runtime.py",
+            "CC_IMMUTABLE_RUNTIME_APPROVED_DISPATCH_SHA256": ROOT / "scripts" / "production_workflow_dispatch.py",
+        }
+        for variable, path in expected.items():
+            prefix = f"export {variable}="
+            line = next(line for line in workflow.splitlines() if line.strip().startswith(prefix))
+            pinned = line.strip().split("=", 1)[1]
+            self.assertEqual(pinned, hashlib.sha256(path.read_bytes()).hexdigest(), variable)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,11 @@ services:
     image: louislam/uptime-kuma:2
     container_name: clashcookies-uptime-kuma
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
@@ -15,6 +20,11 @@ services:
     image: amir20/dozzle:latest
     container_name: clashcookies-dozzle
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
     environment:
       DOZZLE_AUTH_PROVIDER: simple
       DOZZLE_FILTER: ${DOZZLE_FILTER:-name=clashcookies}
@@ -32,32 +42,6 @@ services:
       - dozzle_data:/data
       - ./dozzle/users.yml:/data/users.yml:ro
 
-  netdata:
-    image: netdata/netdata:stable
-    container_name: clashcookies-netdata
-    hostname: ${NETDATA_HOSTNAME:-clashcookies-droplet}
-    restart: unless-stopped
-    network_mode: host
-    pid: host
-    cap_add:
-      - SYS_PTRACE
-    security_opt:
-      - apparmor:unconfined
-    volumes:
-      - netdata_lib:/var/lib/netdata
-      - netdata_cache:/var/cache/netdata
-      - /etc/passwd:/host/etc/passwd:ro
-      - /etc/group:/host/etc/group:ro
-      - /etc/localtime:/etc/localtime:ro
-      - /proc:/host/proc:ro
-      - /sys:/host/sys:ro
-      - /etc/os-release:/host/etc/os-release:ro
-      - /var/log:/host/var/log:ro
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-      - ./netdata/netdata.conf:/etc/netdata/netdata.conf:ro
-
 volumes:
   dozzle_data:
-  netdata_cache:
-  netdata_lib:
   uptime_kuma_data:
