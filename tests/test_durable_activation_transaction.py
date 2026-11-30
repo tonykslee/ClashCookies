@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import unittest
 from unittest.mock import Mock
+from types import SimpleNamespace
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,7 +47,7 @@ class DurableActivationBoundaryTests(unittest.TestCase):
             "incumbent_runtime_integrity_sha256": "d" * 64,
             "database_identity_sha256": "e" * 64,
             "rollback_compatibility_sha256": "f" * 64,
-            "compatibility": {"contract": "clashcookies.raid-existing-schema-baseline-v1", "database_checksum": "1" * 64},
+            "compatibility": {"contract": "clashcookies.raid-existing-schema-baseline-v1", "version": 1, "migration_name": "20260508110000_add_raid_intel_layout_marks", "database_checksum": "1" * 64, "observed_layout": "candidate", "compatible_runtimes": ["incumbent", "candidate"], "database_migration_required": False},
             "phase": "not-required",
             "outcome": None,
             "evidence_sha256": None,
@@ -58,6 +59,42 @@ class DurableActivationBoundaryTests(unittest.TestCase):
         altered["compatibility"]["database_checksum"] = "2" * 64
         altered_binding = activation.activation_binding(operation_id="operation", retry_key="retry", candidate_release="2" * 64, preparation_metadata_sha256="3" * 64, incumbent_release=None, previous_known_good_release="legacy-runtime-baseline", rollback_target=None, expected_pointer_generation=0, destination="/prepared", execution_mode="operational", migration=altered)
         self.assertNotEqual(activation.activation_binding_digest(binding), activation.activation_binding_digest(altered_binding))
+        legacy_binding = activation.activation_binding(operation_id="operation", retry_key="retry", candidate_release="2" * 64, preparation_metadata_sha256="3" * 64, incumbent_release=None, previous_known_good_release="legacy-runtime-baseline", rollback_target=None, expected_pointer_generation=0, destination="/prepared", execution_mode="operational", migration={key: value for key, value in migration.items() if key != "compatibility"})
+        self.assertNotIn("compatibility", legacy_binding["migration"])
+
+    def test_actual_activation_transaction_passes_compatibility_none_through_begin(self) -> None:
+        tx = object.__new__(activation.ActivationTransaction)
+        tx.prepared_root = Path("C:/prepared")
+        tx.store = Mock()
+        tx.store.root = Path("C:/publication")
+        tx.store.load.return_value = {"active_release": None, "previous_known_good_release": retention.LEGACY_BASELINE_ID, "pointer_generation": 0}
+        tx._locked = lambda: nullcontext()  # type: ignore[method-assign]
+        tx.delivery_envelope = {}
+        tx.delivery_journal = Mock()
+        tx.journal = Mock()
+        tx.trust = Mock()
+        tx.revision_allowlist = Mock()
+        tx._activation_admission = Mock(return_value=SimpleNamespace(identity_sha256="a" * 64, preparation_metadata_sha256="b" * 64))
+        integer_identity_fields = {"repository_id", "repository_owner_id", "run_id", "run_attempt", "artifact_id", "artifact_service_zip_bytes", "archive_bytes"}
+        identity = {name: (1 if name in integer_identity_fields else "x") for name in retention.provenance.TrustedReleaseIdentity.__dataclass_fields__}
+        tx._candidate = Mock(return_value=(identity, None, None))
+        tx._verify_delivery_reservation = Mock()
+        captured: dict[str, object] = {}
+
+        def verify(_envelope, _identity, *, operation, binding, now=None):
+            captured["binding"] = binding
+            return SimpleNamespace(verification=SimpleNamespace(record_sha256="c" * 64), authorization_id="authorization", retry_key="retry", scope=operation)
+
+        tx._verify_activation_authorization = verify
+        tx.store._authority_from_journal.return_value = object()
+        tx.store.begin_activation.return_value = {"phase": "validated-intent"}
+        migration = retention._default_migration_state()
+        migration.update({"required": True, "candidate_inventory_sha256": "d" * 64, "incumbent_inventory_sha256": "e" * 64, "candidate_schema_sha256": "f" * 64, "incumbent_schema_sha256": "0" * 64, "incumbent_runtime_integrity_sha256": "1" * 64, "database_identity_sha256": "2" * 64})
+        result = tx.begin(operation_id="operation", retry_key="retry", identity_sha256="a" * 64, preparation_metadata_sha256="b" * 64, envelope={}, rollback_target=retention.LEGACY_BASELINE_ID, execution_mode="operational", migration=migration)
+        self.assertEqual(result["phase"], "validated-intent")
+        self.assertIsNone(captured["binding"]["migration"]["compatibility"])
+        persisted = tx.store.begin_activation.call_args.kwargs["migration"]
+        self.assertIn("compatibility", persisted)
 
     def test_advance_validates_forward_authority_before_delivery_consumption(self) -> None:
         tx = object.__new__(activation.ActivationTransaction)

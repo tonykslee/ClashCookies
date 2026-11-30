@@ -825,6 +825,57 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             self.assertEqual(final["releases"][fixture["identity_digest"]]["roles"], ["retired"])
 
     @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1" and os.environ.get("CC_REAL_RUNTIME_LIFECYCLE") == "1", "mandatory Linux Docker lifecycle integration")
+    def test_real_public_lifecycle_historical_raid_noop_restart_and_legacy_rollback(self) -> None:
+        """Exercise the observed Raid compatibility path through wrapper and durable lifecycle."""
+        with TemporaryDirectory() as directory_name:
+            fixture = self._fixture(Path(directory_name) / "raid-noop", candidate_nonce="raid-noop")
+            legacy_root = Path(fixture["legacy_runtime"])
+            incumbent_sql = subprocess.check_output(["git", "show", "5bdba1e41a661d9166359eea7e0c8e818ed1e144:prisma/migrations/20260508110000_add_raid_intel_layout_marks/migration.sql"], cwd=ROOT, timeout=30)
+            raid_sql = legacy_root / "prisma" / "migrations" / migrations.HISTORICAL_RAID / "migration.sql"
+            raid_sql.write_bytes(incumbent_sql)
+            legacy_integrity = preparation._integrity(legacy_root, maximum_bytes=preparation.MAX_LEGACY_BYTES, maximum_entries=preparation.MAX_LEGACY_ENTRIES)
+            store = retention.RetentionStore(fixture["publication"], repository_root=fixture["checkout"], require_durable=True)
+            state = store.load()
+            state["legacy_baseline"]["integrity"] = legacy_integrity
+            store._save(state)
+            fixture["legacy_integrity"] = legacy_integrity
+
+            tx = self._transaction(fixture)
+            operation_id = "integration-raid-noop"
+            retry_key = "integration-raid-noop-forward"
+            state = tx.store.load()
+            fixture.update({"forward_retry_key": retry_key, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
+            docker = lifecycle.DockerClient()
+            plan = production_wrapper._migration_plan(tx, fixture["identity_digest"], fixture["metadata_digest"], env_file=Path(fixture["runtime_env"]), docker=docker, network=str(fixture["lifecycle_network"]))
+            self.assertFalse(plan["required"])
+            self.assertEqual(plan["compatibility"]["database_checksum"], migrations.RAID_CANDIDATE_CHECKSUM)
+            self.assertFalse(plan["compatibility"]["database_migration_required"])
+            forward, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], retention.LEGACY_BASELINE_ID, None, "activation-forward", execution_mode="operational", migration=plan)
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = int(probe.getsockname()[1])
+            try:
+                activated = self._run_production_wrapper(fixture, mode="activate", operation_id=operation_id, retry_key=retry_key, port=port, envelope=forward)
+                self.assertEqual(activated.returncode, 0, activated.stderr)
+                committed = tx.store.load()
+                self.assertEqual(committed["activation_operations"][operation_id]["phase"], "successful-activation")
+                self.assertEqual(committed["activation_operations"][operation_id]["migration"]["compatibility"], plan["compatibility"])
+                restarted = self._run_production_wrapper(fixture, mode="restart", operation_id=operation_id, retry_key=retry_key, port=port)
+                self.assertEqual(restarted.returncode, 0, restarted.stderr)
+                self.assertEqual(tx.store.load()["activation_operations"][operation_id]["restart"]["phase"], "complete")
+                state = tx.store.load()
+                fixture.update({"incumbent_release": state["activation_operations"][operation_id]["incumbent_release"], "previous_known_good_release": state["activation_operations"][operation_id]["previous_known_good_release"]})
+                recovery, _ = self._activation_authorization(fixture, operation_id, "integration-raid-noop-recovery", state["pointer_generation"], state["activation_operations"][operation_id]["rollback_target"], "post-activation", "activation-recovery", execution_mode="operational", migration=plan)
+                rolled_back = self._run_production_wrapper(fixture, mode="rollback", operation_id=operation_id, retry_key="integration-raid-noop-recovery", port=port, envelope=recovery)
+                self.assertEqual(rolled_back.returncode, 0, rolled_back.stderr)
+                final = tx.store.load()
+                self.assertEqual(final["activation_operations"][operation_id]["phase"], "successful-rollback")
+                self.assertIsNone(final["active_release"])
+                self.assertEqual(final["previous_known_good_release"], retention.LEGACY_BASELINE_ID)
+            finally:
+                subprocess.run(["docker", "rm", "-f", str(fixture["lifecycle_container_name"])], check=False, capture_output=True)
+
+    @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1" and os.environ.get("CC_REAL_RUNTIME_LIFECYCLE") == "1", "mandatory Linux Docker lifecycle integration")
     def test_real_public_lifecycle_activate_and_restart_with_signed_fixture(self) -> None:
         """Exercise public lifecycle methods against the existing signed fixture."""
         with TemporaryDirectory() as directory_name:

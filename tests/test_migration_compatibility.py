@@ -21,6 +21,7 @@ from immutable_runtime_lifecycle import DockerClient
 ROOT = Path(__file__).resolve().parents[1]
 POSTGRES_TOOLS = {name: shutil.which(name) for name in ("initdb", "pg_ctl", "createdb", "psql")}
 POSTGRES_REHEARSAL_AVAILABLE = os.name == "posix" and all(POSTGRES_TOOLS.values())
+POSTGRES_CATALOG_INSPECTION_AVAILABLE = os.name == "posix" and all(POSTGRES_TOOLS.values()) and shutil.which("postgres") is not None
 class MigrationCompatibilityContractTests(unittest.TestCase):
     def test_restored_raid_migration_matches_authenticated_successful_bytes(self) -> None:
         migration = ROOT / "prisma/migrations/20260508110000_add_raid_intel_layout_marks/migration.sql"
@@ -626,6 +627,40 @@ INSERT INTO "_prisma_migrations" VALUES ('a','{compatibility.HISTORICAL_CHECKSUM
                 subprocess.run([psql, "-v", "ON_ERROR_STOP=1", "-c", f"DELETE FROM \"_prisma_migrations\" WHERE migration_name = '{compatibility.HISTORICAL_PK_REPAIR}'; DROP TABLE \"CurrentWar\"; CREATE TABLE \"CurrentWar\" (\"id\" SERIAL NOT NULL, \"guildId\" TEXT NOT NULL, \"clanTag\" TEXT NOT NULL, CONSTRAINT \"CurrentWar_pkey\" PRIMARY KEY (\"clanTag\", \"guildId\"));"], env=renamed_env, check=True, capture_output=True, text=True, timeout=30)
                 ambiguous = subprocess.run([psql, "-v", "ON_ERROR_STOP=1"], input=compatibility.compatibility_sql(), env=renamed_env, capture_output=True, text=True, timeout=30)
                 self.assertNotEqual(ambiguous.returncode, 0)
+            finally:
+                subprocess.run([pg_ctl, "-D", str(data), "-m", "fast", "-w", "stop"], check=False, capture_output=True, text=True, timeout=30)
+
+    @unittest.skipUnless(POSTGRES_CATALOG_INSPECTION_AVAILABLE, "disposable PostgreSQL catalog inspection tooling is unavailable")
+    def test_actual_postgres_catalog_inspection_returns_exact_raid_index_shape(self) -> None:
+        initdb = POSTGRES_TOOLS["initdb"]
+        pg_ctl = POSTGRES_TOOLS["pg_ctl"]
+        createdb = POSTGRES_TOOLS["createdb"]
+        psql = POSTGRES_TOOLS["psql"]
+        port = 55570 + (uuid.uuid4().int % 100)
+        with tempfile.TemporaryDirectory(prefix="clashcookies-raid-catalog-") as directory:
+            root = Path(directory)
+            data = root / "data"
+            env_file = root / "runtime.env"
+            subprocess.run([initdb, "-D", str(data), "-A", "trust", "-U", "postgres", "--no-locale"], check=True, capture_output=True, text=True, timeout=30)
+            subprocess.run([pg_ctl, "-D", str(data), "-o", f"-p {port}", "-w", "start"], check=True, capture_output=True, text=True, timeout=30)
+            try:
+                database = "cc_raid_catalog"
+                subprocess.run([createdb, "-h", "127.0.0.1", "-p", str(port), "-U", "postgres", database], check=True, capture_output=True, text=True, timeout=30)
+                setup = '''
+CREATE TYPE "RaidIntelLayoutGrade" AS ENUM ('DEFAULT', 'CUSTOM_HARD', 'CUSTOM_MEDIUM', 'CUSTOM_EASY');
+CREATE TABLE "RaidIntelDistrictLayoutMark" ("id" SERIAL NOT NULL, "guildId" TEXT NOT NULL, "sourceClanTag" VARCHAR(16) NOT NULL, "raidSeasonStartTime" TIMESTAMP(3) NOT NULL, "defenderTag" VARCHAR(16) NOT NULL, "districtName" TEXT NOT NULL, "districtHallLevel" INTEGER, "layoutGrade" "RaidIntelLayoutGrade" NOT NULL, "markedByDiscordUserId" TEXT NOT NULL, "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, CONSTRAINT "RaidIntelDistrictLayoutMark_pkey" PRIMARY KEY ("id"));
+CREATE UNIQUE INDEX "RaidIntelLayoutMark_scope_key" ON "RaidIntelDistrictLayoutMark"("guildId", "sourceClanTag", "raidSeasonStartTime", "defenderTag", "districtName");
+CREATE INDEX "RaidIntelLayoutMark_scope_idx" ON "RaidIntelDistrictLayoutMark"("guildId", "sourceClanTag", "raidSeasonStartTime");
+CREATE INDEX "RaidIntelLayoutMark_defender_idx" ON "RaidIntelDistrictLayoutMark"("guildId", "defenderTag");
+'''
+                env = {"PGHOST": "127.0.0.1", "PGPORT": str(port), "PGUSER": "postgres", "PGDATABASE": database}
+                subprocess.run([psql, "-v", "ON_ERROR_STOP=1"], input=setup, env=env, check=True, capture_output=True, text=True, timeout=30)
+                env_file.write_text(f"DATABASE_URL=postgresql://postgres@127.0.0.1:{port}/{database}?schema=public\n", encoding="utf-8")
+                observed = compatibility.inspect_database(ROOT, env_file)
+                self.assertIsNotNone(observed.compatibility)
+                assert observed.compatibility is not None
+                self.assertEqual(observed.compatibility["raid_catalog"]["columns"], compatibility.RAID_TABLE_COLUMNS)
+                self.assertEqual(observed.compatibility["raid_catalog"]["indexes"], compatibility.RAID_INDEX_LAYOUTS["candidate"])
             finally:
                 subprocess.run([pg_ctl, "-D", str(data), "-m", "fast", "-w", "stop"], check=False, capture_output=True, text=True, timeout=30)
 

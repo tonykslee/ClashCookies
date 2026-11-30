@@ -326,7 +326,7 @@ class ImmutableRuntimeLifecycle:
             migrations.validate_candidate_extends_incumbent(incumbent, candidate)
         elif (migration.get("compatibility") or {}).get("contract") == migrations.RAID_CATALOG_COMPATIBILITY:
             _require(migration.get("candidate_schema_sha256") == migration.get("incumbent_schema_sha256"), "historical Raid activation schema binding is inconsistent")
-            migrations.validate_raid_inventory_transition(applied=[{"name": item["name"], "checksum": item["sha256"]} for item in candidate], incumbent=incumbent, candidate=candidate, incumbent_schema_sha256=migration["incumbent_schema_sha256"], candidate_schema_sha256=migration["candidate_schema_sha256"], compatibility={"raid_catalog": {"contract": migrations.RAID_CATALOG_COMPATIBILITY, "version": 1, "migration_name": migrations.HISTORICAL_RAID, "table": migrations.RAID_TABLE, "table_exists": True, "columns": migrations.RAID_TABLE_COLUMNS, "indexes": migrations.RAID_INDEX_LAYOUTS["candidate"]}})
+            migrations.validate_raid_inventory_transition_static(incumbent=incumbent, candidate=candidate, incumbent_schema_sha256=migration["incumbent_schema_sha256"], candidate_schema_sha256=migration["candidate_schema_sha256"])
         else:
             _require(candidate == incumbent and migration.get("incumbent_schema_sha256") == migrations.schema_digest(incumbent_root), "code-only activation contains schema or migration drift")
         return candidate, incumbent

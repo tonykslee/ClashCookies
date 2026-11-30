@@ -410,18 +410,18 @@ def _migration_plan(transaction: activation.ActivationTransaction, identity_sha2
         _require(not observed.unfinished_history, "database migration history contains an unfinished migration; activation admission is unsafe")
         try:
             migrations.validate_exact_history(list(observed.applied), incumbent_inventory, compatibility=observed.compatibility)
-            if not same_schema_and_inventory:
-                migrations.validate_candidate_extends_incumbent(incumbent_inventory, candidate_inventory)
         except migrations.MigrationCompatibilityError as error:
             if same_schema_and_inventory:
                 _fail(f"database migration history is incompatible with the incumbent: {error}")
             try:
                 historical_compatibility = migrations.validate_raid_inventory_transition(applied=list(observed.applied), incumbent=incumbent_inventory, candidate=candidate_inventory, incumbent_schema_sha256=incumbent_schema, candidate_schema_sha256=candidate_schema, compatibility=observed.compatibility)
             except migrations.MigrationCompatibilityError:
-                try:
-                    migrations.validate_candidate_extends_incumbent(incumbent_inventory, candidate_inventory)
-                except migrations.MigrationCompatibilityError:
-                    _fail(f"database migration history is incompatible with the incumbent: {error}")
+                _fail(f"database migration history is incompatible with the incumbent: {error}")
+        if not same_schema_and_inventory and historical_compatibility is None:
+            try:
+                migrations.validate_candidate_extends_incumbent(incumbent_inventory, candidate_inventory)
+            except migrations.MigrationCompatibilityError as error:
+                _fail(f"candidate migration inventory is not a valid incumbent extension: {error}")
     database_digest = observed.identity_sha256 if observed is not None else None
     rollback_digest = migrations.compatibility_digest(inventory=incumbent_inventory, schema_sha256=incumbent_schema, runtime_integrity=incumbent_integrity)
     return {"required": not same_schema_and_inventory and historical_compatibility is None, "candidate_inventory_sha256": candidate_digest, "incumbent_inventory_sha256": incumbent_digest, "candidate_schema_sha256": candidate_schema, "incumbent_schema_sha256": incumbent_schema, "incumbent_runtime_integrity_sha256": incumbent_integrity_digest, "database_identity_sha256": database_digest, "rollback_compatibility_sha256": rollback_digest if observed is not None else None, "compatibility": historical_compatibility, "phase": "not-required", "outcome": None, "evidence_sha256": None, "observed_at": None}

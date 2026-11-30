@@ -117,6 +117,24 @@ class DurableRetentionTests(unittest.TestCase):
         self.assertFalse(state["legacy_baseline"]["authenticated"])
         self.assertTrue(state["legacy_baseline"]["protected"])
 
+    def test_raid_compatibility_persists_and_legacy_migration_shape_reloads(self) -> None:
+        _, candidate = self.release("compatibility-state")
+        state = self.store.load()
+        operation = self._durable_terminal_operation("compatibility-state-operation", candidate, None, state["pointer_generation"])
+        operation["migration"]["compatibility"] = {"contract": retention.MIGRATION_COMPATIBILITY_CONTRACT, "version": 1, "migration_name": "20260508110000_add_raid_intel_layout_marks", "database_checksum": "1" * 64, "observed_layout": "candidate", "compatible_runtimes": ["incumbent", "candidate"], "database_migration_required": False}
+        state["releases"][candidate]["roles"] = []
+        state["activation_operations"][operation["operation_id"]] = operation
+        state["active_release"] = candidate
+        state["previous_known_good_release"] = retention.LEGACY_BASELINE_ID
+        state["pointer_generation"] += 1
+        self.store._save(state)
+        reloaded = self.store.load()
+        self.assertEqual(reloaded["activation_operations"][operation["operation_id"]]["migration"]["compatibility"]["database_checksum"], "1" * 64)
+        legacy = self.store.load()
+        legacy["activation_operations"][operation["operation_id"]]["migration"].pop("compatibility")
+        self.store._save(legacy)
+        self.assertNotIn("compatibility", self.store.load()["activation_operations"][operation["operation_id"]]["migration"])
+
     def test_activation_history_retirement_preserves_evidence_beyond_eight_operations(self) -> None:
         state = {
             "active_release": None,
