@@ -77,13 +77,45 @@ describe("version-controlled production deployment readiness", () => {
     expect(deployScript).not.toContain('-v "$TEMP_WORKTREE:/app"');
   });
 
-  it("requires an explicit immutable-runtime mode instead of main-push enablement", () => {
+  it("separates main candidate production from explicit immutable activation", () => {
     const deployScript = readFileSync(join(process.cwd(), "ops", "deploy", "deploy-prod.sh"), "utf8");
     const workflow = readFileSync(join(process.cwd(), ".github", "workflows", "deploy-prod.yml"), "utf8");
     expect(deployScript).toContain('if [ -n "${CC_IMMUTABLE_RUNTIME_MODE:-}" ]; then');
     expect(deployScript).toContain("CC_IMMUTABLE_RUNTIME_ADAPTER");
     expect(deployScript).toContain('exec python3 "$immutable_runtime_adapter"');
-    expect(workflow).not.toContain("CC_IMMUTABLE_RUNTIME_MODE");
+    expect(workflow).toContain("workflow_dispatch:");
+    expect(workflow).not.toContain("  push:");
+    expect(workflow).toContain("request_id:");
+    expect(workflow).toContain("approved_main_sha:");
+    expect(workflow).toContain("CC_IMMUTABLE_RUNTIME_MODE=activate");
+    expect(workflow).toContain("CC_IMMUTABLE_RUNTIME_REQUEST_ID");
+    expect(workflow).toContain("CC_IMMUTABLE_RUNTIME_ADAPTER=\"$HOME/.local/lib/clashcookies/production_wrapper_immutable_runtime.py\"");
+    expect(workflow).toContain("$HOME/deploy-prod.sh");
+    expect(workflow).toContain("production_workflow_dispatch.py");
+    expect(workflow).toContain("CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256");
+    expect(workflow).toContain("CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256");
+    expect(workflow).toContain("CC_IMMUTABLE_RUNTIME_WORKFLOW_REVISION");
+    expect(workflow).not.toContain("${{ inputs.authorization");
+    expect(workflow).not.toContain("${{ inputs.private");
+    expect(workflow).not.toContain("${{ inputs.command");
+    expect(workflow).not.toContain("${{ inputs.path");
+  });
+
+  it("requires a main-only dispatch and bounded receiver request identifier", () => {
+    const workflow = readFileSync(join(process.cwd(), ".github", "workflows", "deploy-prod.yml"), "utf8");
+    expect(workflow).toContain("if: github.ref == 'refs/heads/main'");
+    expect(workflow).toContain("^[A-Za-z0-9]");
+    expect(workflow).toContain("CC_IMMUTABLE_RUNTIME_REQUEST_ROOT");
+    expect(workflow).toContain("envs: IMMUTABLE_REQUEST_ID,IMMUTABLE_APPROVED_MAIN_SHA,IMMUTABLE_WORKFLOW_REVISION,IMMUTABLE_GITHUB_REF");
+  });
+
+  it("publishes the candidate handoff only after the aggregate validation gate", () => {
+    const workflow = readFileSync(join(process.cwd(), ".github", "workflows", "runtime-artifact.yml"), "utf8");
+    expect(workflow).toContain("publish-production-candidate-handoff:");
+    expect(workflow).toContain("needs.validate-runtime-artifact.result == 'success'");
+    expect(workflow).toContain("production-candidate-handoff-${{ github.run_id }}-${{ github.run_attempt }}");
+    expect(workflow).toContain("scripts/production_candidate_handoff.py");
+    expect(workflow).not.toContain("Deploying main to production");
   });
 
   it("keeps the SSH ceiling above the version-controlled recovery budget", () => {

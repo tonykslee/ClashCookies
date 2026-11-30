@@ -1,10 +1,10 @@
 # FB-028B-3d-3 — Production Wrapper Integration
 
-Status: implemented on `feature/production-wrapper-integration`; production remains NO-GO pending the remaining 3e and release gates.
+Status: historical wrapper milestone; the final FB-028 workflow cutover now supplies the separate main-only activation dispatch. Production remains `NO-GO` pending live parity and release gates.
 
 ## Boundary
 
-`ops/deploy/deploy-prod.sh` enters the immutable lifecycle only when the receiver explicitly supplies `CC_IMMUTABLE_RUNTIME_MODE` with one of `prepare`, `activate`, `restart`, `rollback`, `reconcile`, or `reconcile-rollback`, plus `CC_IMMUTABLE_RUNTIME_ADAPTER` naming an absolute, existing, non-symlink adapter in the separately approved installed-wrapper layout. The adapter path is never inferred from `~/deploy-prod.sh` or the mutable application checkout. The main-push deployment workflow does not set that mode, so a push event cannot authorize immutable activation. Missing, conflicting, or stale identity, preparation, authorization, trust, replay, operation, or runtime evidence fails closed.
+`ops/deploy/deploy-prod.sh` enters the immutable lifecycle only when the receiver explicitly supplies `CC_IMMUTABLE_RUNTIME_MODE` with one of `prepare`, `activate`, `restart`, `rollback`, `reconcile`, or `reconcile-rollback`, plus `CC_IMMUTABLE_RUNTIME_ADAPTER` naming an absolute, existing, non-symlink adapter in the separately approved installed-wrapper layout. The adapter path is never inferred from `~/deploy-prod.sh` or the mutable application checkout. The main-push candidate workflow does not set that mode; only the separate main-only dispatch does, after the receiver-owned request loader binds exact candidate, preparation, authorization, operation, retry, and incumbent evidence. Missing, conflicting, or stale identity, preparation, authorization, trust, replay, operation, or runtime evidence fails closed.
 
 The adapter delegates to the existing retention, provenance, preparation, transaction, and lifecycle owners. It does not select the latest artifact, mint authorization, create another pointer/state machine, or install a live wrapper. Activation and rollback consume exact replay reservations under the existing deployment → retention → replay-journal ordering. Restart uses the committed operation binding and does not require fresh forward authorization; rollback requires separately authenticated recovery authorization.
 

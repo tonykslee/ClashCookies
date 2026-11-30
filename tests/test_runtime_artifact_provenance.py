@@ -10,6 +10,7 @@ import hashlib
 import importlib.util
 from io import StringIO
 import json
+import re
 import shutil
 import struct
 import subprocess
@@ -45,6 +46,8 @@ PR_SOURCE_REF = "refs/pull/2188/merge"
 PUSH_SOURCE_REF = "refs/heads/dev"
 RUN_ID = 45506759751
 RUN_ATTEMPT = 2
+STANDARD_CI_RUN_ID = 45506759752
+STANDARD_CI_RUN_ATTEMPT = 1
 MAIN_SOURCE_SHA = "1" * 40
 ARTIFACT_ID = 1234567890
 ARTIFACT_ZIP_SHA = "9" * 64
@@ -312,6 +315,8 @@ def main_selection_request() -> object:
         pull_request_base_sha=None,
         pull_request_base_ref=None,
         producer_revision=SIGNER_SHA,
+        standard_ci_run_id=STANDARD_CI_RUN_ID,
+        standard_ci_run_attempt=STANDARD_CI_RUN_ATTEMPT,
     )
 
 
@@ -336,15 +341,98 @@ def candidate_run_metadata(request: object | None = None) -> dict[str, object]:
     }
 
 
+def actual_candidate_workflow_steps() -> dict[str, set[str]]:
+    """Read candidate job/step names from the checked-in workflow definition."""
+    workflow = (SCRIPT.parents[1] / ".github" / "workflows" / "runtime-artifact.yml").read_text(encoding="utf-8")
+    definitions: dict[str, set[str]] = {}
+    current_display: str | None = None
+    current_steps: set[str] = set()
+
+    def flush() -> None:
+        nonlocal current_display, current_steps
+        if current_display is not None:
+            definitions[current_display] = set(current_steps)
+        current_display = None
+        current_steps = set()
+
+    for line in workflow.splitlines():
+        if re.fullmatch(r"  [A-Za-z0-9-]+:", line):
+            flush()
+        display = re.match(r"^    name: (.+)$", line)
+        if display and current_display is None:
+            current_display = display.group(1)
+        step = re.match(r"^      - name: (.+)$", line)
+        if step and current_display is not None:
+            current_steps.add(step.group(1))
+    flush()
+    coordinator = definitions.pop("Coordinator integration group ${{ matrix.group }}")
+    for group in ("A", "B", "C", "D"):
+        definitions[f"Coordinator integration group {group}"] = set(coordinator)
+    return definitions
+
+
 def candidate_jobs() -> list[dict[str, object]]:
-    """Return the bounded mandatory job/step evidence required for candidate intake."""
+    """Return the exact current main workflow job/step evidence."""
     request = main_selection_request()
-    required = {
-        "Build SHA-bound runtime artifact": ["Build runtime artifact in pinned Linux environment", "Publish development validation artifact"],
-        "Generate authenticated runtime artifact attestation": ["Download built artifact into the signer job", "Generate GitHub-native provenance attestation", "Publish attestation bundle for independent verification"],
-        "Retrieve and validate runtime artifact": ["Download published artifact into a fresh job", "Download authenticated attestation bundle into a fresh job", "Select exact artifact-service ZIP and inner archive", "Exercise real API and ZIP negative mutations", "Validate retrieved bytes and safely extract", "Produce non-authoritative production-candidate evidence", "Publish non-authoritative production-candidate evidence", "Run candidate authorization and custody fixture regressions", "Exercise extracted runtime without install, compile, or Prisma regeneration"],
+    required = provenance.CANDIDATE_REQUIRED_JOBS
+    skipped = provenance.CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS
+    actual = actual_candidate_workflow_steps()
+    if set(actual) != set(required):
+        raise AssertionError(f"checked-in candidate workflow jobs drifted: {sorted(set(actual) ^ set(required))}")
+    # These names mirror the GitHub job-response shape from the checked-in
+    # workflow; they are intentionally not generated from validator optional
+    # sets so housekeeping-step drift is visible in this fixture.
+    platform_steps = {
+        "Build SHA-bound runtime artifact": {"Set up job", "Post Checkout exact workflow revision", "Complete job"},
+        "Generate authenticated runtime artifact attestation": {"Set up job", "Complete job"},
+        "Validate runtime artifact bytes and provenance": {"Set up job", "Post Checkout validation probe only", "Complete job"},
+        "Public lifecycle integration": {"Set up job", "Post Checkout validation probe only", "Complete job"},
+        "Genuine SSH delivery and retained-artifact offline verification": {"Set up job", "Post Checkout validation probe only", "Complete job"},
+        "Retrieve and validate runtime artifact": {"Set up job", "Complete job"},
+        "Publish validated production candidate handoff": {"Set up job", "Post Checkout handoff validator", "Complete job"},
     }
-    return [{"id": index, "name": name, "status": "completed", "conclusion": "success", "run_id": request.run_id, "run_attempt": RUN_ATTEMPT, "head_sha": request.source_sha, "started_at": "2026-11-25T19:45:16Z", "completed_at": "2026-11-25T19:48:12Z", "steps": [{"name": step, "status": "completed", "conclusion": "success"} for step in steps]} for index, (name, steps) in enumerate(required.items(), 1)]
+    for group in ("A", "B", "C", "D"):
+        platform_steps[f"Coordinator integration group {group}"] = {"Set up job", "Post Checkout validation probe only", "Complete job"}
+    jobs: list[dict[str, object]] = []
+    for index, (name, steps) in enumerate(actual.items(), 1):
+        step_rows = [{"name": step, "status": "completed", "conclusion": "skipped" if step in skipped.get(name, set()) else "success"} for step in sorted(steps)]
+        step_rows.extend({"name": step, "status": "completed", "conclusion": "success"} for step in sorted(platform_steps[name]))
+        jobs.append({"id": index, "name": name, "status": "completed", "conclusion": "success", "run_id": request.run_id, "run_attempt": RUN_ATTEMPT, "head_sha": request.source_sha, "started_at": "2026-11-25T19:45:16Z", "completed_at": "2026-11-25T19:48:12Z", "steps": step_rows})
+    return jobs
+
+
+def standard_ci_run_metadata(request: object | None = None) -> dict[str, object]:
+    request = request or main_selection_request()
+    return {
+        "id": STANDARD_CI_RUN_ID,
+        "run_attempt": STANDARD_CI_RUN_ATTEMPT,
+        "event": "push",
+        "status": "completed",
+        "conclusion": "success",
+        "path": provenance.STANDARD_CI_WORKFLOW,
+        "created_at": "2026-11-25T19:40:14Z",
+        "run_started_at": "2026-11-25T19:40:15Z",
+        "updated_at": "2026-11-25T19:44:13Z",
+        "head_sha": request.source_sha,
+        "head_branch": "main",
+        "pull_requests": [],
+    }
+
+
+def standard_ci_jobs(request: object | None = None) -> list[dict[str, object]]:
+    request = request or main_selection_request()
+    return [{
+        "id": index,
+        "name": name,
+        "status": "completed",
+        "conclusion": "success",
+        "run_id": STANDARD_CI_RUN_ID,
+        "run_attempt": STANDARD_CI_RUN_ATTEMPT,
+        "head_sha": request.source_sha,
+        "started_at": "2026-11-25T19:40:16Z",
+        "completed_at": "2026-11-25T19:44:12Z",
+        "steps": [{"name": step, "status": "completed", "conclusion": "success"} for step in sorted(steps)],
+    } for index, (name, steps) in enumerate(provenance.STANDARD_CI_REQUIRED_JOBS.items(), 20)]
 
 
 def authoritative_evidence_for(identity: object) -> object:
@@ -372,6 +460,14 @@ def authoritative_evidence_for(identity: object) -> object:
 
 class RuntimeArtifactProvenanceTests(unittest.TestCase):
     """Exercise PR/push semantics, fail-closed verification, and policy boundaries."""
+
+    def test_current_fixture_housekeeping_steps_match_checked_in_workflow(self) -> None:
+        workflow = (SCRIPT.parents[1] / ".github" / "workflows" / "runtime-artifact.yml").read_text(encoding="utf-8")
+        fixture_steps = {row["name"] for job in candidate_jobs() for row in job["steps"]}
+        self.assertTrue({"Set up job", "Complete job"}.issubset(fixture_steps))
+        for checkout_name in ("Checkout exact workflow revision", "Checkout validation probe only", "Checkout handoff validator"):
+            self.assertIn(checkout_name, workflow)
+            self.assertIn(f"Post {checkout_name}", fixture_steps)
 
     def test_authenticated_pr_merge_artifact_separates_head_base_and_test_merge(self) -> None:
         evidence = validate()
@@ -1158,34 +1254,34 @@ class RuntimeArtifactProvenanceTests(unittest.TestCase):
 
     def test_completed_candidate_requires_exact_successful_jobs_and_steps(self) -> None:
         request = main_selection_request()
-        context = provenance.validate_completed_candidate_run(request, candidate_run_metadata(request), candidate_jobs(), now=datetime(2026, 11, 25, 20, 0, tzinfo=timezone.utc))
+        context = provenance.validate_completed_candidate_run(request, candidate_run_metadata(request), candidate_jobs(), standard_ci_metadata=standard_ci_run_metadata(request), standard_ci_jobs=standard_ci_jobs(request), now=datetime(2026, 11, 25, 20, 0, tzinfo=timezone.utc))
         self.assertFalse(context["authoritative"])
         self.assertTrue(context["independentlyCompleted"])
         failed = candidate_jobs()
         failed[1]["conclusion"] = "failure"
         with self.assertRaisesRegex(provenance.ProvenanceError, "did not succeed"):
-            provenance.validate_completed_candidate_run(request, candidate_run_metadata(request), failed)
+            provenance.validate_completed_candidate_run(request, candidate_run_metadata(request), failed, standard_ci_metadata=standard_ci_run_metadata(request), standard_ci_jobs=standard_ci_jobs(request))
         missing = candidate_jobs()
-        missing[2]["steps"] = missing[2]["steps"][:-1]
+        missing[2]["steps"] = [step for step in missing[2]["steps"] if step["name"] != "Validate retrieved bytes and safely extract"]
         with self.assertRaisesRegex(provenance.ProvenanceError, "mandatory step"):
-            provenance.validate_completed_candidate_run(request, candidate_run_metadata(request), missing)
+            provenance.validate_completed_candidate_run(request, candidate_run_metadata(request), missing, standard_ci_metadata=standard_ci_run_metadata(request), standard_ci_jobs=standard_ci_jobs(request))
         unsupported_run_field = candidate_run_metadata(request)
         unsupported_run_field["completed_at"] = unsupported_run_field["updated_at"]
         with self.assertRaisesRegex(provenance.ProvenanceError, "run-level completed_at"):
-            provenance.validate_completed_candidate_run(request, unsupported_run_field, candidate_jobs())
+            provenance.validate_completed_candidate_run(request, unsupported_run_field, candidate_jobs(), standard_ci_metadata=standard_ci_run_metadata(request), standard_ci_jobs=standard_ci_jobs(request))
         duplicate_job_id = candidate_jobs()
         duplicate_job_id[1]["id"] = duplicate_job_id[0]["id"]
         with self.assertRaisesRegex(provenance.ProvenanceError, "job ID is duplicated"):
-            provenance.validate_completed_candidate_run(request, candidate_run_metadata(request), duplicate_job_id)
+            provenance.validate_completed_candidate_run(request, candidate_run_metadata(request), duplicate_job_id, standard_ci_metadata=standard_ci_run_metadata(request), standard_ci_jobs=standard_ci_jobs(request))
         wrong_job_attempt = candidate_jobs()
         wrong_job_attempt[0]["run_attempt"] = RUN_ATTEMPT + 1
         with self.assertRaisesRegex(provenance.ProvenanceError, "exact run attempt"):
-            provenance.validate_completed_candidate_run(request, candidate_run_metadata(request), wrong_job_attempt)
+            provenance.validate_completed_candidate_run(request, candidate_run_metadata(request), wrong_job_attempt, standard_ci_metadata=standard_ci_run_metadata(request), standard_ci_jobs=standard_ci_jobs(request))
 
     def test_retained_verification_context_rejects_duplicate_chronology_boundary_and_workflow_drift(self) -> None:
         identity = trusted_identity()
         base, _ = provenance.independent_candidate_verification_context(
-            provenance.validate_completed_candidate_run(main_selection_request(), candidate_run_metadata(), candidate_jobs()),
+            provenance.validate_completed_candidate_run(main_selection_request(), candidate_run_metadata(), candidate_jobs(), standard_ci_metadata=standard_ci_run_metadata(), standard_ci_jobs=standard_ci_jobs()),
             identity,
         )
         cases = []
@@ -1231,10 +1327,10 @@ class RuntimeArtifactProvenanceTests(unittest.TestCase):
                 provenance.load_owner_approval_context(context_path, identity)
 
     def test_exact_attempt_job_pagination_is_bounded_and_complete(self) -> None:
-        responses = [{"total_count": 3, "jobs": candidate_jobs()[:2]}, {"total_count": 3, "jobs": candidate_jobs()[2:]}]
+        responses = [{"total_count": len(candidate_jobs()), "jobs": candidate_jobs()[:5]}, {"total_count": len(candidate_jobs()), "jobs": candidate_jobs()[5:]}]
         with patch.object(provenance, "_run_gh_api_json", side_effect=responses) as api:
             jobs = provenance.fetch_exact_run_attempt_jobs(REPOSITORY, RUN_ID, RUN_ATTEMPT)
-        self.assertEqual(len(jobs), 3)
+        self.assertEqual(len(jobs), len(candidate_jobs()))
         self.assertIn("/attempts/2/jobs?per_page=100&page=1", api.call_args_list[0].args[0])
         with patch.object(provenance, "_run_gh_api_json", return_value={"total_count": 257, "jobs": []}), self.assertRaisesRegex(provenance.ProvenanceError, "unbounded"):
             provenance.fetch_exact_run_attempt_jobs(REPOSITORY, RUN_ID, RUN_ATTEMPT)
@@ -1242,7 +1338,7 @@ class RuntimeArtifactProvenanceTests(unittest.TestCase):
     def test_owner_candidate_authorization_is_separate_from_selection_context(self) -> None:
         identity = trusted_identity()
         context, context_digest = provenance.independent_candidate_verification_context(
-            provenance.validate_completed_candidate_run(main_selection_request(), candidate_run_metadata(), candidate_jobs()), identity
+            provenance.validate_completed_candidate_run(main_selection_request(), candidate_run_metadata(), candidate_jobs(), standard_ci_metadata=standard_ci_run_metadata(), standard_ci_jobs=standard_ci_jobs()), identity
         )
         record = provenance.prepare_owner_authorization_record(identity, authorization_id="candidate-auth", issued_at="2026-11-25T20:00:00Z", expires_at="2026-11-26T20:00:00Z", signing_key_id="owner-key", verification_context_sha256=context_digest, delivery_destination="/srv/candidate", verification_completed_at="2026-11-25T19:48:13Z")
         self.assertEqual(record["authorization"]["context"], provenance.OWNER_APPROVED_CANDIDATE_AUTHORIZATION_CONTEXT)
@@ -1271,7 +1367,7 @@ class RuntimeArtifactProvenanceTests(unittest.TestCase):
             der_key = custody / "owner-public.der"
             allowlist_path = custody / "revision-allowlist.json"
             allowlist_path.write_bytes(provenance._canonical_json({"producer_workflow": provenance.RELEASE_PRODUCER_WORKFLOW, "producer_revisions": [identity.producer_revision], "signer_workflow": provenance.RELEASE_SIGNER_WORKFLOW, "signer_revisions": [identity.signer_revision]}) + b"\n")
-            context, _ = provenance.independent_candidate_verification_context(provenance.validate_completed_candidate_run(main_selection_request(), candidate_run_metadata(), candidate_jobs()), identity)
+            context, _ = provenance.independent_candidate_verification_context(provenance.validate_completed_candidate_run(main_selection_request(), candidate_run_metadata(), candidate_jobs(), standard_ci_metadata=standard_ci_run_metadata(), standard_ci_jobs=standard_ci_jobs()), identity)
             context.update({"attestation": {"status": "official-verifier-authenticated", "authenticated": True, "verifier": "official-gh", "verifierVersion": provenance.SUPPORTED_GH_VERSION, "subjectDigest": identity.archive_sha256}, "archiveValidation": {"status": "hardened-validated", "archiveName": identity.archive_name, "archiveSha256": identity.archive_sha256, "archiveBytes": identity.archive_bytes, "extracted": True}, "workflowIdentity": {"producerWorkflow": identity.producer_workflow, "producerRevision": identity.producer_revision, "signerWorkflow": identity.signer_workflow, "signerRevision": identity.signer_revision, "policy": "immutable-owner-allowlist"}, "verificationCompletedAt": "2026-11-25T19:50:00Z"})
             context_path.write_bytes(provenance._canonical_json(context) + b"\n")
             now = datetime.now(timezone.utc).replace(microsecond=0)
