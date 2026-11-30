@@ -931,16 +931,46 @@ jobs:
           output.write_text("\n".join(lines) + "\n", encoding="utf-8")
           PY
           docker run --rm --pull=never --platform "$RUNTIME_ARTIFACT_PLATFORM" --network "$CC_RUNTIME_ARTIFACT_DOCKER_NETWORK" --env "DATABASE_URL=$CC_RAID_NOOP_DATABASE_URL" --volume "$CC_MIGRATION_RUNTIME_ROOT:/app:ro" --entrypoint /app/node_modules/.bin/prisma "$RUNTIME_ARTIFACT_IMAGE" db push --schema /app/prisma/schema.prisma --skip-generate --accept-data-loss
-          docker exec -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d artifact_raid_noop -v ON_ERROR_STOP=1 <<'SQL'
-          DROP INDEX IF EXISTS "RaidIntelDistrictLayoutMark_guildId_sourceClanTag_raidSeasonStartTime_defenderTag_districtName_key";
-          DROP INDEX IF EXISTS "RaidIntelDistrictLayoutMark_guildId_sourceClanTag_raidSeasonStartTime_idx";
-          DROP INDEX IF EXISTS "RaidIntelDistrictLayoutMark_guildId_defenderTag_idx";
-          DROP INDEX IF EXISTS "RaidIntelLayoutMark_scope_key";
-          DROP INDEX IF EXISTS "RaidIntelLayoutMark_scope_idx";
-          DROP INDEX IF EXISTS "RaidIntelLayoutMark_defender_idx";
+          docker exec -i -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d artifact_raid_noop -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          DECLARE
+            index_name text;
+          BEGIN
+            FOR index_name IN
+              SELECT i.relname
+                FROM pg_class i
+                JOIN pg_index x ON x.indexrelid = i.oid
+                JOIN pg_class t ON t.oid = x.indrelid
+                JOIN pg_namespace n ON n.oid = t.relnamespace
+               WHERE n.nspname = 'public'
+                 AND t.relname = 'RaidIntelDistrictLayoutMark'
+                 AND NOT x.indisprimary
+            LOOP
+              EXECUTE format('DROP INDEX IF EXISTS %I', index_name);
+            END LOOP;
+          END
+          $$;
           CREATE UNIQUE INDEX "RaidIntelLayoutMark_scope_key" ON "RaidIntelDistrictLayoutMark"("guildId", "sourceClanTag", "raidSeasonStartTime", "defenderTag", "districtName");
           CREATE INDEX "RaidIntelLayoutMark_scope_idx" ON "RaidIntelDistrictLayoutMark"("guildId", "sourceClanTag", "raidSeasonStartTime");
           CREATE INDEX "RaidIntelLayoutMark_defender_idx" ON "RaidIntelDistrictLayoutMark"("guildId", "defenderTag");
+          DO $$
+          DECLARE
+            observed text[];
+          BEGIN
+            SELECT array_agg(i.relname ORDER BY i.relname)
+              INTO observed
+              FROM pg_class i
+              JOIN pg_index x ON x.indexrelid = i.oid
+              JOIN pg_class t ON t.oid = x.indrelid
+              JOIN pg_namespace n ON n.oid = t.relnamespace
+             WHERE n.nspname = 'public'
+               AND t.relname = 'RaidIntelDistrictLayoutMark'
+               AND NOT x.indisprimary;
+            IF observed IS DISTINCT FROM ARRAY['RaidIntelLayoutMark_defender_idx', 'RaidIntelLayoutMark_scope_idx', 'RaidIntelLayoutMark_scope_key']::text[] THEN
+              RAISE EXCEPTION 'unexpected Raid index catalog: %', observed;
+            END IF;
+          END
+          $$;
           SQL
           docker exec -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d artifact_raid_noop -v ON_ERROR_STOP=1 -c 'CREATE UNIQUE INDEX IF NOT EXISTS "CwlEventClan_current_clan_key" ON "CwlEventClan"("clanTag") WHERE "isCurrent" = true;'
           docker exec -i -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d artifact_raid_noop -v ON_ERROR_STOP=1 < "$raid_noop_sql"
