@@ -90,7 +90,11 @@ describe("version-controlled production deployment readiness", () => {
     expect(workflow).toContain("CC_IMMUTABLE_RUNTIME_MODE=activate");
     expect(workflow).toContain("CC_IMMUTABLE_RUNTIME_REQUEST_ID");
     expect(workflow).toContain("CC_IMMUTABLE_RUNTIME_ADAPTER=\"$HOME/.local/lib/clashcookies/production_wrapper_immutable_runtime.py\"");
-    expect(workflow).toContain("~/deploy-prod.sh");
+    expect(workflow).toContain("$HOME/deploy-prod.sh");
+    expect(workflow).toContain("production_workflow_dispatch.py");
+    expect(workflow).toContain("CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256");
+    expect(workflow).toContain("CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256");
+    expect(workflow).toContain("CC_IMMUTABLE_RUNTIME_WORKFLOW_REVISION");
     expect(workflow).not.toContain("${{ inputs.authorization");
     expect(workflow).not.toContain("${{ inputs.private");
     expect(workflow).not.toContain("${{ inputs.command");

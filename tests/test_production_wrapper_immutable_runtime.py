@@ -320,31 +320,43 @@ class ProductionWrapperAdapterContractTests(unittest.TestCase):
     def test_receiver_owned_activation_request_loads_exact_fixed_material(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)
+            identity = self._production_identity()
+            identity_sha256 = wrapper.retention.identity_digest(identity)
+            (root / "checkout").mkdir(mode=0o700)
             request_dir = root / "requests" / "release-1"
-            request_dir.mkdir(parents=True)
+            request_dir.mkdir(mode=0o700, parents=True)
             runtime = root / "runtime"
+            checkout = runtime / "checkout"
             for name in ("publication", "prepared", "checkout", "activation-journal"):
-                (runtime / name).mkdir(parents=True)
+                (runtime / name).mkdir(mode=0o700, parents=True)
+            checkout.mkdir(mode=0o700, exist_ok=True)
             for name in ("trusted-root.jsonl", "authorization-policy.json"):
-                (runtime / name).write_text("fixture\n", encoding="utf-8")
-            (request_dir / "activation-authorization.json").write_text("{}\n", encoding="utf-8")
+                path = runtime / name
+                path.write_text("fixture\n", encoding="utf-8")
+                path.chmod(0o600)
+            activation_envelope, trust, allowlist = self._signed_authorization(root, identity, scope="activation-forward")
+            activation_path = request_dir / "activation-authorization.json"
+            activation_path.write_bytes(wrapper.provenance._canonical_json(activation_envelope) + b"\n")
+            activation_path.chmod(0o600)
+            wrapper.provenance.verify_signed_authorization_record(activation_envelope, trust, wrapper.provenance.TrustedReleaseIdentity(**identity), allowlist)
             request = {
                 "contract": "clashcookies.production-activation-request",
                 "version": 1,
                 "requestId": "release-1",
                 "mode": "activate",
                 "approvedMain": {
-                    "sourceSha": "1" * 40,
+                    "sourceSha": identity["source_sha"],
                     "sourceRef": wrapper.provenance.RELEASE_SOURCE_REF,
                     "event": wrapper.provenance.RELEASE_EVENT,
-                    "producerRunId": 123,
-                    "producerRunAttempt": 1,
-                    "artifactServiceZipSha256": "2" * 64,
-                    "archiveSha256": "3" * 64,
+                    "producerRunId": identity["run_id"],
+                    "producerRunAttempt": identity["run_attempt"],
+                    "artifactServiceZipSha256": identity["artifact_service_zip_sha256"],
+                    "archiveSha256": identity["archive_sha256"],
+                    "standardCi": {"workflow": wrapper.provenance.STANDARD_CI_WORKFLOW, "runId": 124, "runAttempt": 1, "sourceSha": identity["source_sha"], "status": "completed", "conclusion": "success"},
                 },
-                "candidate": {"identitySha256": "4" * 64, "artifactServiceZipSha256": "2" * 64, "archiveSha256": "3" * 64},
+                "candidate": {"identitySha256": identity_sha256, "verificationContextSha256": "9" * 64, "artifactServiceZipSha256": identity["artifact_service_zip_sha256"], "archiveSha256": identity["archive_sha256"]},
                 "preparation": {"metadataSha256": "5" * 64},
-                "operation": {"id": "operation-1", "retryKey": "retry-1", "incumbentPointerGeneration": 1, "deliveryAuthorizationRecordSha256": "6" * 64, "activationAuthorizationRecordSha256": "7" * 64},
+                "operation": {"id": "operation-1", "retryKey": "retry-1", "incumbentPointerGeneration": 0, "deliveryAuthorizationRecordSha256": "6" * 64, "activationAuthorizationRecordSha256": wrapper.activation.authorization_record_digest(activation_envelope)},
                 "activationAuthorizationFile": "activation-authorization.json",
                 "runtime": {
                     "publicationRoot": str(runtime / "publication"),
@@ -362,16 +374,17 @@ class ProductionWrapperAdapterContractTests(unittest.TestCase):
             }
             request_path = request_dir / "request.json"
             request_path.write_bytes(wrapper.provenance._canonical_json(request) + b"\n")
+            request_path.chmod(0o600)
             environment = {
                 wrapper.MODE_ENV: "activate",
                 wrapper.REQUEST_ID_ENV: "release-1",
                 wrapper.REQUEST_ROOT_ENV: str(root / "requests"),
-                wrapper.APPROVED_MAIN_SHA_ENV: "1" * 40,
+                wrapper.APPROVED_MAIN_SHA_ENV: identity["source_sha"],
             }
             with patch.dict(os.environ, environment, clear=True):
                 loaded = wrapper._load_receiver_request("activate")
                 self.assertEqual(loaded["requestId"], "release-1")
-                self.assertEqual(os.environ[wrapper.IDENTITY_ENV], "4" * 64)
+                self.assertEqual(os.environ[wrapper.IDENTITY_ENV], identity_sha256)
                 self.assertEqual(os.environ[wrapper.AUTHORIZATION_ENV], str(request_dir / "activation-authorization.json"))
                 self.assertEqual(os.environ[wrapper.PREPARED_ENV], str(runtime / "prepared"))
 
@@ -388,6 +401,49 @@ class ProductionWrapperAdapterContractTests(unittest.TestCase):
                 (request_dir / "request.json").write_bytes(wrapper.provenance._canonical_json({}) + b"\n")
                 with self.assertRaisesRegex(wrapper.WrapperError, "activation request schema"):
                     wrapper._load_receiver_request("activate")
+
+    @unittest.skipUnless(shutil.which("openssl"), "signed receiver binding regression requires OpenSSL")
+    def test_receiver_request_binding_refuses_run_digest_preparation_authority_and_generation_substitution(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            identity = self._production_identity()
+            identity_sha256 = wrapper.retention.identity_digest(identity)
+            publication = root / "publication"
+            release = publication / f"release-{identity_sha256}"
+            release.mkdir(mode=0o700, parents=True)
+            standard_ci = {"workflow": wrapper.provenance.STANDARD_CI_WORKFLOW, "runId": 124, "runAttempt": 1, "sourceSha": identity["source_sha"], "status": "completed", "conclusion": "success"}
+            retained_context = {"standardCi": standard_ci}
+            context_path = release / "independent-verification-context.json"
+            context_path.write_bytes(wrapper.provenance._canonical_json(retained_context) + b"\n")
+            delivery_envelope, _delivery_trust, _delivery_allowlist = self._signed_authorization(root, identity, scope="forward-release")
+            activation_envelope, _activation_trust, _activation_allowlist = self._signed_authorization(root, identity, scope="activation-forward")
+            request = {
+                "approvedMain": {
+                    "sourceSha": identity["source_sha"], "sourceRef": identity["source_ref"], "event": identity["event"],
+                    "producerRunId": identity["run_id"], "producerRunAttempt": identity["run_attempt"],
+                    "artifactServiceZipSha256": identity["artifact_service_zip_sha256"], "archiveSha256": identity["archive_sha256"], "standardCi": standard_ci,
+                },
+                "candidate": {"identitySha256": identity_sha256, "verificationContextSha256": hashlib.sha256(context_path.read_bytes()).hexdigest(), "artifactServiceZipSha256": identity["artifact_service_zip_sha256"], "archiveSha256": identity["archive_sha256"]},
+                "preparation": {"metadataSha256": "5" * 64},
+                "operation": {"id": "operation-0", "retryKey": "retry-0", "incumbentPointerGeneration": 0, "deliveryAuthorizationRecordSha256": wrapper.activation.authorization_record_digest(delivery_envelope), "activationAuthorizationRecordSha256": wrapper.activation.authorization_record_digest(activation_envelope)},
+            }
+            store = SimpleNamespace(root=publication, load=lambda: {"pointer_generation": 0})
+            transaction = SimpleNamespace(store=store, delivery_envelope=delivery_envelope)
+            with patch.dict(os.environ, {wrapper.METADATA_ENV: "5" * 64}, clear=False):
+                wrapper._validate_receiver_request_binding(request, transaction, identity, activation_envelope, store)
+                mutations = (
+                    ("run", lambda item: item["approvedMain"].update({"producerRunId": identity["run_id"] + 1})),
+                    ("digest", lambda item: item["candidate"].update({"archiveSha256": "9" * 64})),
+                    ("preparation", lambda item: item["preparation"].update({"metadataSha256": "6" * 64})),
+                    ("authorization", lambda item: item["operation"].update({"activationAuthorizationRecordSha256": "a" * 64})),
+                    ("generation", lambda item: item["operation"].update({"incumbentPointerGeneration": 1})),
+                )
+                for label, mutate in mutations:
+                    with self.subTest(label=label):
+                        candidate = json.loads(json.dumps(request))
+                        mutate(candidate)
+                        with self.assertRaisesRegex(wrapper.WrapperError, "do not match|does not match|stale|generation|binding changed"):
+                            wrapper._validate_receiver_request_binding(candidate, transaction, identity, activation_envelope, store)
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("bash") and shutil.which("flock"), "Linux flock wrapper contract")
     def test_wrapper_lock_contention_fails_before_adapter_dispatch(self) -> None:

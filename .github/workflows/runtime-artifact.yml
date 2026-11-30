@@ -431,6 +431,8 @@ jobs:
         run: |
           set -euo pipefail
           python -m unittest \
+            tests.test_production_candidate_handoff \
+            tests.test_production_workflow_dispatch \
             tests.test_runtime_artifact_provenance.RuntimeArtifactProvenanceTests.test_completed_candidate_requires_exact_successful_jobs_and_steps \
             tests.test_runtime_artifact_provenance.RuntimeArtifactProvenanceTests.test_exact_attempt_job_pagination_is_bounded_and_complete \
             tests.test_runtime_artifact_provenance.RuntimeArtifactProvenanceTests.test_owner_candidate_authorization_is_separate_from_selection_context \

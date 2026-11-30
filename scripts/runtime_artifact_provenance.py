@@ -73,6 +73,25 @@ RELEASE_PLATFORM = "linux/amd64"
 RELEASE_IMAGE = "node:20-bookworm@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5"
 PRODUCTION_CANDIDATE_ARTIFACT_CLASS = "production-candidate-runtime-evidence-v1"
 PRODUCTION_CANDIDATE_PROFILE = "production-candidate-main-push-v1"
+LEGACY_PRODUCTION_CANDIDATE_PROFILE = "production-candidate-main-push-legacy-v1"
+STANDARD_CI_WORKFLOW = ".github/workflows/ci.yml"
+STANDARD_CI_REQUIRED_JOBS = {
+    "checks": {
+        "Checkout code",
+        "Classify changed files",
+        "Setup Node.js",
+        "Install dependencies",
+        "Lint",
+        "Test",
+        "Build",
+    },
+    "Real Docker lifecycle": {
+        "Checkout code",
+        "Setup Node.js",
+        "Install dependencies",
+        "Run production wrapper lifecycle tests",
+    },
+}
 CANDIDATE_EVIDENCE_CONTRACT = "clashcookies.production-candidate-evidence"
 CANDIDATE_EVIDENCE_VERSION = 1
 CANDIDATE_EVIDENCE_AUTHORIZATION_CONTEXT = "production-candidate-selection-only"
@@ -95,7 +114,7 @@ MAX_ACTIONS_JOBS = 256
 MAX_ACTIONS_JOB_PAGES = 16
 CANDIDATE_VERIFICATION_CONTEXT_CONTRACT = "clashcookies.independent-candidate-verification"
 CANDIDATE_VERIFICATION_CONTEXT_VERSION = 1
-CANDIDATE_REQUIRED_JOBS = {
+LEGACY_CANDIDATE_REQUIRED_JOBS = {
     "Build SHA-bound runtime artifact": {
         "Build runtime artifact in pinned Linux environment",
         "Publish development validation artifact",
@@ -117,6 +136,110 @@ CANDIDATE_REQUIRED_JOBS = {
         "Exercise extracted runtime without install, compile, or Prisma regeneration",
     },
 }
+
+# This is the exact current main-push workflow contract. Development-only
+# steps are listed separately and must be present as explicit skipped steps;
+# they are not silently ignored or treated as successful work.
+CANDIDATE_REQUIRED_JOBS = {
+    "Build SHA-bound runtime artifact": {
+        "Build runtime artifact in pinned Linux environment",
+        "Publish development validation artifact",
+    },
+    "Generate authenticated runtime artifact attestation": {
+        "Download built artifact into the signer job",
+        "Generate GitHub-native provenance attestation",
+        "Publish attestation bundle for independent verification",
+    },
+    "Validate runtime artifact bytes and provenance": {
+        "Checkout validation probe only",
+        "Download published artifact into a fresh job",
+        "Download authenticated attestation bundle into a fresh job",
+        "Install pinned official GitHub CLI",
+        "Require supported official GitHub CLI verifier",
+        "Run Linux descriptor-boundary regressions",
+        "Run provenance contract regressions",
+        "Run trusted SSH delivery boundary regressions",
+        "Run durable retention and readiness regressions",
+        "Run durable activation transaction regressions",
+        "Run production wrapper and singleton regressions",
+        "Run immutable preparation and legacy custody regressions",
+        "Run mandatory genuine immutable runtime lifecycle integration",
+        "Acquire independently trusted offline verification root",
+        "Select exact artifact-service ZIP and inner archive",
+        "Exercise real API and ZIP negative mutations",
+        "Validate retrieved bytes and safely extract",
+        "Produce non-authoritative production-candidate evidence",
+        "Publish non-authoritative production-candidate evidence",
+        "Run candidate authorization and custody fixture regressions",
+        "Start disposable PostgreSQL for runtime engine integration",
+        "Verify synthetic policy output is explicitly non-authoritative",
+        "Reject modified subject bytes with the official verifier",
+        "Reject mismatched source expectations with the official verifier",
+        "Exercise extracted runtime without install, compile, or Prisma regeneration",
+    },
+    "Public lifecycle integration": {
+        "Checkout validation probe only",
+        "Download exact runtime artifact",
+        "Download exact authenticated attestation",
+        "Install pinned official GitHub CLI",
+        "Require supported official GitHub CLI verifier",
+        "Run mandatory public lifecycle integration",
+    },
+    "Genuine SSH delivery and retained-artifact offline verification": {
+        "Checkout validation probe only",
+        "Download exact runtime artifact",
+        "Download exact authenticated attestation",
+        "Install pinned official GitHub CLI",
+        "Require supported official GitHub CLI verifier",
+        "Run mandatory genuine Linux/OpenSSH receiver integration",
+        "Verify retained artifact offline after genuine delivery",
+    },
+    "Retrieve and validate runtime artifact": {
+        "Require every validation group to succeed",
+    },
+    "Publish validated production candidate handoff": {
+        "Checkout handoff validator",
+        "Download exact non-authoritative candidate evidence",
+        "Create validation-gated candidate handoff",
+        "Publish validation-gated candidate handoff",
+    },
+}
+for _group in ("A", "B", "C", "D"):
+    CANDIDATE_REQUIRED_JOBS[f"Coordinator integration group {_group}"] = {
+        "Checkout validation probe only",
+        "Download exact runtime artifact",
+        "Download exact authenticated attestation",
+        "Install pinned official GitHub CLI",
+        "Require supported official GitHub CLI verifier",
+        "Run required coordinator tests for this measured group",
+    }
+
+CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS = {
+    "Validate runtime artifact bytes and provenance": {
+        "Install disposable OpenSSH receiver for integration evidence",
+        "Prepare exact receiver identity and offline expectation",
+        "Verify genuine attestation offline without token or network",
+    },
+    "Public lifecycle integration": {
+        "Prepare isolated integration runner",
+        "Prepare isolated migration databases and runtime inputs",
+        "Prepare mandatory migration rehearsal runtime",
+        "Initialize verified existing-schema migration baselines",
+        "Run mandatory existing-schema baseline migration rehearsal",
+        "Run mandatory migration-bearing wrapper lifecycle rehearsal",
+    },
+    "Genuine SSH delivery and retained-artifact offline verification": {
+        "Prepare isolated integration runner",
+    },
+}
+CANDIDATE_ALLOWED_OPTIONAL_STEPS = {
+    "Build SHA-bound runtime artifact": {"Checkout exact workflow revision"},
+    "Validate runtime artifact bytes and provenance": {"Clean disposable validation services"},
+    "Public lifecycle integration": {"Clean isolated integration services"},
+    "Genuine SSH delivery and retained-artifact offline verification": {"Clean isolated integration services"},
+}
+for _group in ("A", "B", "C", "D"):
+    CANDIDATE_ALLOWED_OPTIONAL_STEPS[f"Coordinator integration group {_group}"] = {"Clean isolated integration services"}
 
 
 class ProvenanceError(RuntimeError):
@@ -350,6 +473,8 @@ class ArtifactSelectionRequest:
     pull_request_base_sha: str | None
     pull_request_base_ref: str | None
     producer_revision: str | None = None
+    standard_ci_run_id: int | None = None
+    standard_ci_run_attempt: int | None = None
 
 
 @dataclass
@@ -1945,8 +2070,55 @@ def _validate_job_chronology(job: dict[str, Any], run_metadata: dict[str, Any]) 
     return completed
 
 
-def validate_completed_candidate_run(request: ArtifactSelectionRequest, run_metadata: dict[str, Any], jobs: list[dict[str, Any]], *, now: datetime | None = None) -> dict[str, Any]:
-    """Independently prove that one exact main-push candidate attempt completed."""
+def validate_standard_ci_run(source_sha: str, run_id: int, run_attempt: int, run_metadata: dict[str, Any], jobs: list[dict[str, Any]], *, now: datetime | None = None) -> dict[str, Any]:
+    """Independently prove the exact successful main Standard CI attempt."""
+    require_sha(source_sha, "standard CI source SHA")
+    require_int(run_id, "standard CI run ID", 1)
+    require_int(run_attempt, "standard CI run attempt", 1)
+    require(isinstance(run_metadata, dict), "standard CI run metadata is malformed")
+    require(run_metadata.get("id") == run_id and run_metadata.get("run_attempt") == run_attempt, "standard CI run identity does not match the requested attempt")
+    require(run_metadata.get("path") == STANDARD_CI_WORKFLOW and run_metadata.get("event") == RELEASE_EVENT, "standard CI workflow is not the exact main-push workflow")
+    require(run_metadata.get("status") == "completed" and run_metadata.get("conclusion") == "success", "exact main Standard CI did not succeed")
+    require(run_metadata.get("head_sha") == source_sha and run_metadata.get("head_branch") == "main", "standard CI source is not the approved main SHA")
+    require(run_metadata.get("pull_requests") in (None, []), "main Standard CI unexpectedly carries PR correlation")
+    created = _parse_timestamp(run_metadata.get("created_at"), "standard CI run.created_at")
+    started = _parse_timestamp(run_metadata.get("run_started_at"), "standard CI run.run_started_at")
+    updated = _parse_timestamp(run_metadata.get("updated_at"), "standard CI run.updated_at")
+    current = (now or _now_utc()).astimezone(timezone.utc)
+    require(created <= started + timedelta(seconds=MAX_RUN_CREATION_START_INVERSION_SECONDS), "standard CI creation/start chronology is contradictory")
+    require(created <= updated and started <= updated <= current, "standard CI chronology is contradictory or future-dated")
+    require(isinstance(jobs, list) and len(jobs) == len(STANDARD_CI_REQUIRED_JOBS), "standard CI jobs are incomplete or ambiguous")
+    seen: set[str] = set()
+    summaries: list[dict[str, Any]] = []
+    job_ids: set[int] = set()
+    for job in jobs:
+        require(isinstance(job, dict), "standard CI job is malformed")
+        require(type(job.get("id")) is int and job["id"] > 0 and job["id"] not in job_ids, "standard CI job ID is duplicated or malformed")
+        job_ids.add(job["id"])
+        name = require_string(job.get("name"), "standard CI job.name")
+        require(name in STANDARD_CI_REQUIRED_JOBS and name not in seen, f"unexpected or duplicate standard CI job: {name}")
+        seen.add(name)
+        require(job.get("status") == "completed" and job.get("conclusion") == "success", f"standard CI job did not succeed: {name}")
+        require(job.get("head_sha") == source_sha, f"standard CI job SHA does not match the approved main SHA: {name}")
+        job_completed = _validate_job_chronology(job, {"id": run_id, "run_attempt": run_attempt, "created_at": run_metadata["created_at"], "run_started_at": run_metadata["run_started_at"], "updated_at": run_metadata["updated_at"]})
+        steps = job.get("steps")
+        require(isinstance(steps, list) and len(steps) <= 128, f"standard CI job steps are missing or unbounded: {name}")
+        step_by_name: dict[str, dict[str, Any]] = {}
+        for step in steps:
+            require(isinstance(step, dict), f"standard CI job step is malformed: {name}")
+            step_name = require_string(step.get("name"), "standard CI job.step.name")
+            require(step_name not in step_by_name, f"standard CI job step is duplicated: {name}/{step_name}")
+            step_by_name[step_name] = step
+        for step_name in STANDARD_CI_REQUIRED_JOBS[name]:
+            step = step_by_name.get(step_name)
+            require(step is not None and step.get("status") == "completed" and step.get("conclusion") == "success", f"standard CI mandatory step did not succeed: {name}/{step_name}")
+        summaries.append({"id": job["id"], "runId": run_id, "runAttempt": run_attempt, "headSha": source_sha, "name": name, "status": "completed", "conclusion": "success", "startedAt": job["started_at"], "completedAt": job["completed_at"], "steps": [{"name": step_name, "status": "completed", "conclusion": "success"} for step_name in sorted(STANDARD_CI_REQUIRED_JOBS[name])]})
+    require(seen == set(STANDARD_CI_REQUIRED_JOBS), "standard CI job set is incomplete")
+    return {"workflow": STANDARD_CI_WORKFLOW, "runId": run_id, "runAttempt": run_attempt, "sourceSha": source_sha, "status": "completed", "conclusion": "success", "createdAt": run_metadata["created_at"], "startedAt": run_metadata["run_started_at"], "updatedAt": run_metadata["updated_at"], "jobs": sorted(summaries, key=lambda item: item["name"])}
+
+
+def validate_completed_candidate_run(request: ArtifactSelectionRequest, run_metadata: dict[str, Any], jobs: list[dict[str, Any]], *, standard_ci_metadata: dict[str, Any] | None = None, standard_ci_jobs: list[dict[str, Any]] | None = None, now: datetime | None = None) -> dict[str, Any]:
+    """Independently prove one exact current main-push candidate attempt completed."""
     validate_selection_request(request)
     require(request.artifact_class == PRODUCTION_CANDIDATE_ARTIFACT_CLASS, "completed-run verification requires the candidate artifact class")
     require(request.event == RELEASE_EVENT and request.source_ref == RELEASE_SOURCE_REF and request.run_head_ref == RELEASE_SOURCE_REF, "completed candidate run is not the approved main push")
@@ -1956,6 +2128,8 @@ def validate_completed_candidate_run(request: ArtifactSelectionRequest, run_meta
     require(run_metadata.get("status") == "completed", "candidate workflow attempt is not completed")
     require(run_metadata.get("conclusion") == "success", "candidate workflow attempt did not succeed")
     require("completed_at" not in run_metadata, "candidate workflow attempt uses an unsupported run-level completed_at field")
+    require(type(request.standard_ci_run_id) is int and request.standard_ci_run_id > 0 and type(request.standard_ci_run_attempt) is int and request.standard_ci_run_attempt > 0, "completed candidate verification requires the exact main Standard CI run and attempt")
+    standard_ci = validate_standard_ci_run(request.source_sha, request.standard_ci_run_id, request.standard_ci_run_attempt, standard_ci_metadata or {}, standard_ci_jobs or [], now=now)
     updated_at = _parse_timestamp(run_metadata.get("updated_at"), "run.updated_at")
     require(isinstance(jobs, list) and 0 < len(jobs) <= MAX_ACTIONS_JOBS, "candidate exact-attempt jobs are missing or unbounded")
     by_name: dict[str, dict[str, Any]] = {}
@@ -1980,10 +2154,17 @@ def validate_completed_candidate_run(request: ArtifactSelectionRequest, run_meta
             step_by_name[step_name] = step
             if step.get("name") in CANDIDATE_REQUIRED_JOBS[name]:
                 require(step.get("status") == "completed" and step.get("conclusion") == "success", f"candidate mandatory step did not succeed: {name}/{step_name}")
+            elif step.get("name") in CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS.get(name, set()):
+                require(step.get("status") == "completed" and step.get("conclusion") == "skipped", f"candidate development-only step was not explicitly skipped: {name}/{step_name}")
+            else:
+                require(step_name in CANDIDATE_ALLOWED_OPTIONAL_STEPS.get(name, set()) and step.get("status") == "completed" and step.get("conclusion") == "success", f"unexpected candidate job step: {name}/{step_name}")
         for step_name in CANDIDATE_REQUIRED_JOBS[name]:
             step = step_by_name.get(step_name)
             require(step is not None, f"candidate mandatory step is missing: {name}/{step_name}")
             require(step.get("status") == "completed" and step.get("conclusion") == "success", f"candidate mandatory step was skipped: {name}/{step_name}")
+        for step_name in CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS.get(name, set()):
+            step = step_by_name.get(step_name)
+            require(step is not None and step.get("status") == "completed" and step.get("conclusion") == "skipped", f"candidate development-only step is missing or not skipped: {name}/{step_name}")
         by_name[name] = job
     require(set(by_name) == set(CANDIDATE_REQUIRED_JOBS), "candidate build, signing, and validation jobs are incomplete")
     return {
@@ -1991,6 +2172,8 @@ def validate_completed_candidate_run(request: ArtifactSelectionRequest, run_meta
         "version": CANDIDATE_VERIFICATION_CONTEXT_VERSION,
         "authoritative": False,
         "independentlyCompleted": True,
+        "workflowProfile": PRODUCTION_CANDIDATE_PROFILE,
+        "standardCi": standard_ci,
         "run": {
             "id": request.run_id,
             "attempt": request.run_attempt,
@@ -2012,7 +2195,7 @@ def validate_completed_candidate_run(request: ArtifactSelectionRequest, run_meta
                 "conclusion": job["conclusion"],
                 "startedAt": job["started_at"],
                 "completedAt": job["completed_at"],
-                "steps": [{"name": step["name"], "status": step["status"], "conclusion": step["conclusion"]} for step in job["steps"] if step["name"] in CANDIDATE_REQUIRED_JOBS[job["name"]]],
+                "steps": [{"name": step["name"], "status": step["status"], "conclusion": step["conclusion"]} for step in job["steps"] if step["name"] in CANDIDATE_REQUIRED_JOBS[job["name"]] or step["name"] in CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS.get(job["name"], set())],
             }
             for job in sorted(by_name.values(), key=lambda item: item["name"])
         ],
@@ -2027,11 +2210,37 @@ def _validate_candidate_workflow_identity(value: Any, identity: TrustedReleaseId
     require(value["policy"] == "immutable-owner-allowlist", "candidate verification context workflow policy is contradictory")
 
 
+def _validate_standard_ci_context(value: Any, identity: TrustedReleaseIdentity) -> None:
+    require(isinstance(value, dict) and set(value) == {"workflow", "runId", "runAttempt", "sourceSha", "status", "conclusion", "createdAt", "startedAt", "updatedAt", "jobs"}, "candidate verification context Standard CI evidence is missing or malformed")
+    require(value["workflow"] == STANDARD_CI_WORKFLOW and type(value["runId"]) is int and value["runId"] >= 1 and type(value["runAttempt"]) is int and value["runAttempt"] >= 1, "candidate verification context Standard CI identity is malformed")
+    require(value["sourceSha"] == identity.source_sha and value["status"] == "completed" and value["conclusion"] == "success", "candidate verification context Standard CI is not the exact successful main run")
+    run_created = _parse_timestamp(value["createdAt"], "context.standardCi.createdAt")
+    run_started = _parse_timestamp(value["startedAt"], "context.standardCi.startedAt")
+    run_updated = _parse_timestamp(value["updatedAt"], "context.standardCi.updatedAt")
+    require(run_created <= run_started <= run_updated, "candidate verification context Standard CI chronology is contradictory")
+    jobs = value["jobs"]
+    require(isinstance(jobs, list) and len(jobs) == len(STANDARD_CI_REQUIRED_JOBS), "candidate verification context Standard CI jobs are incomplete")
+    names: set[str] = set()
+    for job in jobs:
+        require(isinstance(job, dict) and set(job) == {"id", "runId", "runAttempt", "headSha", "name", "status", "conclusion", "startedAt", "completedAt", "steps"}, "candidate verification context Standard CI job evidence is malformed")
+        require(type(job["id"]) is int and job["id"] > 0 and job["name"] in STANDARD_CI_REQUIRED_JOBS and job["name"] not in names, "candidate verification context Standard CI job identity is malformed")
+        names.add(job["name"])
+        require(job["runId"] == value["runId"] and job["runAttempt"] == value["runAttempt"] and job["headSha"] == identity.source_sha and job["status"] == "completed" and job["conclusion"] == "success", "candidate verification context Standard CI job completion is contradictory")
+        job_started = _parse_timestamp(job["startedAt"], "context.standardCi.job.startedAt")
+        job_completed = _parse_timestamp(job["completedAt"], "context.standardCi.job.completedAt")
+        require(run_created <= run_started <= job_started <= job_completed <= run_updated, "candidate verification context Standard CI job chronology is contradictory")
+        steps = job["steps"]
+        require(isinstance(steps, list) and {step.get("name") for step in steps if isinstance(step, dict)} == STANDARD_CI_REQUIRED_JOBS[job["name"]], "candidate verification context Standard CI mandatory steps are incomplete")
+        for step in steps:
+            require(isinstance(step, dict) and set(step) == {"name", "status", "conclusion"} and step["name"] in STANDARD_CI_REQUIRED_JOBS[job["name"]] and step["status"] == "completed" and step["conclusion"] == "success", "candidate verification context Standard CI step is contradictory")
+    require(names == set(STANDARD_CI_REQUIRED_JOBS), "candidate verification context Standard CI job set is incomplete")
+
+
 def validate_candidate_verification_context(context: Any, identity: TrustedReleaseIdentity) -> None:
     """Validate retained completed-run context without treating it as authority."""
     validate_trusted_release_identity(identity)
     require(isinstance(context, dict), "candidate verification context must be an object")
-    allowed_keys = {"contract", "version", "authoritative", "independentlyCompleted", "identitySha256", "sourceSha", "artifactClass", "run", "jobs", "attestation", "archiveValidation", "workflowIdentity", "verificationCompletedAt"}
+    allowed_keys = {"contract", "version", "authoritative", "independentlyCompleted", "workflowProfile", "standardCi", "identitySha256", "sourceSha", "artifactClass", "run", "jobs", "attestation", "archiveValidation", "workflowIdentity", "verificationCompletedAt"}
     require(set(context).issubset(allowed_keys), "candidate verification context has unexpected evidence")
     require(context.get("contract") == CANDIDATE_VERIFICATION_CONTEXT_CONTRACT and context.get("version") == CANDIDATE_VERIFICATION_CONTEXT_VERSION, "candidate verification context contract is unsupported")
     require(context.get("authoritative") is False and context.get("independentlyCompleted") is True, "candidate verification context is not independent completed-run evidence")
@@ -2044,8 +2253,15 @@ def validate_candidate_verification_context(context: Any, identity: TrustedRelea
     run_updated = _parse_timestamp(run["updatedAt"], "context.run.updatedAt")
     boundary = _parse_timestamp(run["jobCompletionBoundary"], "context.run.jobCompletionBoundary")
     require(run_created <= run_started <= run_updated, "candidate verification context run timestamp chronology is contradictory")
+    current_profile = context.get("workflowProfile")
+    if current_profile is None:
+        required_jobs = LEGACY_CANDIDATE_REQUIRED_JOBS
+    else:
+        require(current_profile == PRODUCTION_CANDIDATE_PROFILE, "candidate verification context workflow profile is unsupported")
+        required_jobs = CANDIDATE_REQUIRED_JOBS
+        _validate_standard_ci_context(context.get("standardCi"), identity)
     jobs = context.get("jobs")
-    require(isinstance(jobs, list) and len(jobs) == len(CANDIDATE_REQUIRED_JOBS), "candidate verification context jobs are incomplete")
+    require(isinstance(jobs, list) and len(jobs) == len(required_jobs), "candidate verification context jobs are incomplete")
     names: set[str] = set()
     job_ids: set[int] = set()
     completion_times: list[datetime] = []
@@ -2055,7 +2271,7 @@ def validate_candidate_verification_context(context: Any, identity: TrustedRelea
         require(type(job_id) is int and job_id > 0 and job_id not in job_ids, "candidate verification context job ID is duplicated or malformed")
         job_ids.add(job_id)
         name = require_string(job["name"], "context.job.name")
-        require(name in CANDIDATE_REQUIRED_JOBS and name not in names, f"candidate verification context job is duplicated or unexpected: {name}")
+        require(name in required_jobs and name not in names, f"candidate verification context job is duplicated or unexpected: {name}")
         names.add(name)
         require(type(job["runId"]) is int and job["runId"] == identity.run_id and type(job["runAttempt"]) is int and job["runAttempt"] == identity.run_attempt and job["headSha"] == identity.source_sha and job["status"] == "completed" and job["conclusion"] == "success", f"candidate verification context job identity or completion is invalid: {name}")
         job_started = _parse_timestamp(job["startedAt"], f"context.jobs.{name}.startedAt")
@@ -2063,16 +2279,20 @@ def validate_candidate_verification_context(context: Any, identity: TrustedRelea
         require(run_created <= run_started <= job_started <= job_completed <= run_updated, f"candidate verification context job timestamp chronology is contradictory: {name}")
         completion_times.append(job_completed)
         steps = job["steps"]
-        require(isinstance(steps, list) and len(steps) == len(CANDIDATE_REQUIRED_JOBS[name]), f"candidate verification context steps are missing or unbounded: {name}")
+        expected_steps = required_jobs[name] | (CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS.get(name, set()) if current_profile is not None else set())
+        require(isinstance(steps, list) and len(steps) == len(expected_steps), f"candidate verification context steps are missing or unbounded: {name}")
         step_names: set[str] = set()
         for step in steps:
             require(isinstance(step, dict) and set(step) == {"name", "status", "conclusion"}, f"candidate verification context step evidence is malformed: {name}")
             step_name = require_string(step["name"], f"context.jobs.{name}.step.name")
             require(step_name not in step_names, f"candidate verification context step is duplicated: {name}/{step_name}")
             step_names.add(step_name)
-            require(step_name in CANDIDATE_REQUIRED_JOBS[name] and step["status"] == "completed" and step["conclusion"] == "success", f"candidate verification context mandatory step is contradictory: {name}/{step_name}")
-        require(step_names == set(CANDIDATE_REQUIRED_JOBS[name]), f"candidate verification context mandatory steps are incomplete: {name}")
-    require(names == set(CANDIDATE_REQUIRED_JOBS), "candidate verification context job set is incomplete")
+            if step_name in required_jobs[name]:
+                require(step["status"] == "completed" and step["conclusion"] == "success", f"candidate verification context mandatory step is contradictory: {name}/{step_name}")
+            else:
+                require(current_profile is not None and step_name in CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS.get(name, set()) and step["status"] == "completed" and step["conclusion"] == "skipped", f"candidate verification context development-only step is contradictory: {name}/{step_name}")
+        require(step_names == expected_steps, f"candidate verification context mandatory steps are incomplete: {name}")
+    require(names == set(required_jobs), "candidate verification context job set is incomplete")
     require(boundary == max(completion_times), "candidate verification context job completion boundary is not the exact maximum")
     if "workflowIdentity" in context:
         _validate_candidate_workflow_identity(context["workflowIdentity"], identity)
@@ -2099,7 +2319,12 @@ def load_owner_approval_context(path: Path, identity: TrustedReleaseIdentity) ->
         fail(f"independent candidate verification context is malformed: {error}")
     require(raw == _canonical_json(context) + b"\n", "independent candidate verification context is not canonical")
     validate_candidate_verification_context(context, identity)
-    require(set(context) == {"contract", "version", "authoritative", "independentlyCompleted", "identitySha256", "sourceSha", "artifactClass", "run", "jobs", "attestation", "archiveValidation", "workflowIdentity", "verificationCompletedAt"}, "independent candidate verification context has missing or unexpected evidence")
+    legacy_fields = {"contract", "version", "authoritative", "independentlyCompleted", "identitySha256", "sourceSha", "artifactClass", "run", "jobs", "attestation", "archiveValidation", "workflowIdentity", "verificationCompletedAt"}
+    current_fields = legacy_fields | {"workflowProfile", "standardCi"}
+    require(set(context) == legacy_fields or set(context) == current_fields, "independent candidate verification context has missing or unexpected evidence")
+    if "workflowProfile" in context:
+        require(context.get("workflowProfile") == PRODUCTION_CANDIDATE_PROFILE, "independent candidate verification context workflow profile is unsupported")
+        _validate_standard_ci_context(context.get("standardCi"), identity)
     attestation = context.get("attestation")
     require(isinstance(attestation, dict) and set(attestation) == {"status", "authenticated", "verifier", "verifierVersion", "subjectDigest"} and attestation.get("status") == "official-verifier-authenticated" and attestation.get("authenticated") is True and attestation.get("subjectDigest") == identity.archive_sha256, "independent context lacks authenticated official provenance")
     require_string(attestation["verifier"], "context.attestation.verifier")
@@ -2124,7 +2349,10 @@ def verify_completed_candidate_selection(request: ArtifactSelectionRequest, *, s
     require(revision_allowlist.producer_workflow == request.signer_workflow and revision_allowlist.signer_workflow == request.signer_workflow, "candidate workflow identity is not in the immutable owner policy")
     run_metadata = fetch_run_metadata(request.repository, request.run_id, request.run_attempt)
     jobs = fetch_exact_run_attempt_jobs(request.repository, request.run_id, request.run_attempt)
-    completed_context = validate_completed_candidate_run(request, run_metadata, jobs, now=now)
+    require(type(request.standard_ci_run_id) is int and request.standard_ci_run_id > 0 and type(request.standard_ci_run_attempt) is int and request.standard_ci_run_attempt > 0, "candidate intake requires the exact main Standard CI run and attempt")
+    standard_ci_metadata = fetch_run_metadata(request.repository, request.standard_ci_run_id, request.standard_ci_run_attempt)
+    standard_ci_jobs = fetch_exact_run_attempt_jobs(request.repository, request.standard_ci_run_id, request.standard_ci_run_attempt)
+    completed_context = validate_completed_candidate_run(request, run_metadata, jobs, standard_ci_metadata=standard_ci_metadata, standard_ci_jobs=standard_ci_jobs, now=now)
     selection = select_artifact_request(request, service_zip_output=service_zip_output, now=now)
     identity = _candidate_identity_from_selection(request, selection)
     require(isinstance(run_metadata.get("name"), str) and run_metadata["name"] != "", "candidate workflow name is missing from exact run metadata")
@@ -3128,10 +3356,10 @@ def selection_request_from_json(value: Any) -> ArtifactSelectionRequest:
         "run_head_repository_id", "run_head_repository_owner_id", "run_head_ref", "run_head_sha",
         "pull_request_number", "pull_request_head_sha", "pull_request_head_ref", "pull_request_base_sha", "pull_request_base_ref",
     )
-    allowed = set(fields) | {"producer_revision"}
+    allowed = set(fields) | {"producer_revision", "standard_ci_run_id", "standard_ci_run_attempt"}
     require(set(value).issubset(allowed) and set(fields).issubset(value), "artifact selection request has missing or unexpected fields")
     try:
-        request = ArtifactSelectionRequest(**{field: value[field] for field in fields}, producer_revision=value.get("producer_revision"))
+        request = ArtifactSelectionRequest(**{field: value[field] for field in fields}, producer_revision=value.get("producer_revision"), standard_ci_run_id=value.get("standard_ci_run_id"), standard_ci_run_attempt=value.get("standard_ci_run_attempt"))
     except TypeError as error:
         fail(f"artifact selection request is malformed: {error}")
     validate_selection_request(request)

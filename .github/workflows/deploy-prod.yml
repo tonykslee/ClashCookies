@@ -29,6 +29,7 @@ jobs:
     env:
       IMMUTABLE_REQUEST_ID: ${{ inputs.request_id }}
       IMMUTABLE_APPROVED_MAIN_SHA: ${{ inputs.approved_main_sha }}
+      IMMUTABLE_WORKFLOW_REVISION: ${{ github.sha }}
     steps:
       - name: Require an exact main-only dispatch
         run: |
@@ -36,13 +37,16 @@ jobs:
           test "$GITHUB_REF" = refs/heads/main
           [[ "$IMMUTABLE_REQUEST_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]
           [[ "$IMMUTABLE_APPROVED_MAIN_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$IMMUTABLE_WORKFLOW_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          test "$IMMUTABLE_WORKFLOW_REVISION" = "$IMMUTABLE_APPROVED_MAIN_SHA"
 
       - name: Deploy to droplet over SSH
         uses: appleboy/ssh-action@v1.0.3
         env:
           IMMUTABLE_REQUEST_ID: ${{ inputs.request_id }}
           IMMUTABLE_APPROVED_MAIN_SHA: ${{ inputs.approved_main_sha }}
-        envs: IMMUTABLE_REQUEST_ID,IMMUTABLE_APPROVED_MAIN_SHA
+          IMMUTABLE_WORKFLOW_REVISION: ${{ github.sha }}
+        envs: IMMUTABLE_REQUEST_ID,IMMUTABLE_APPROVED_MAIN_SHA,IMMUTABLE_WORKFLOW_REVISION
         with:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USER }}
@@ -54,9 +58,64 @@ jobs:
           script_stop: true
           script: |
             set -euo pipefail
+            export CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256=093586d4dc03535abdb4cba1fdd5a5533e6676849660ff2da6b03e108cd8cab4
+            export CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256=5cf53a18d1e7c5c7a3c3ede6cd0b272bf55f9e7e5a2f16be1d68ad08dd130154
+            export CC_IMMUTABLE_RUNTIME_APPROVED_DISPATCH_SHA256=7b300a9c5b581f7674e39c669b2699a487b320a41b0ab373d8e68b01c927337e
+            python3 - "$HOME/deploy-prod.sh" "$HOME/.local/lib/clashcookies/production_wrapper_immutable_runtime.py" "$HOME/.local/lib/clashcookies/production_workflow_dispatch.py" "$CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256" "$CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256" "$CC_IMMUTABLE_RUNTIME_APPROVED_DISPATCH_SHA256" <<'PY'
+            import hashlib
+            import os
+            from pathlib import Path
+            import stat
+            import sys
+
+            def fail(message):
+                raise SystemExit("immutable wrapper parity refused: " + message)
+
+            def digest(path_text, expected, label):
+                path = Path(path_text)
+                if not path.is_absolute() or path.is_symlink() or not path.is_file():
+                    fail(label + " is missing or substituted")
+                current = path.parent
+                depth = 0
+                while current != current.parent:
+                    metadata = current.lstat()
+                    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+                        fail(label + " has an unsafe ancestor")
+                    depth += 1
+                    if depth > 64:
+                        fail(label + " ancestor chain is unbounded")
+                    current = current.parent
+                metadata = path.lstat()
+                if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or metadata.st_size > 16 * 1024 * 1024:
+                    fail(label + " is not a bounded regular file")
+                digest = hashlib.sha256()
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                descriptor = os.open(path, flags)
+                try:
+                    opened = os.fstat(descriptor)
+                    if (opened.st_dev, opened.st_ino, opened.st_size) != (metadata.st_dev, metadata.st_ino, metadata.st_size):
+                        fail(label + " changed before read")
+                    while True:
+                        chunk = os.read(descriptor, 1024 * 1024)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                    after = os.fstat(descriptor)
+                    if (after.st_dev, after.st_ino, after.st_size) != (opened.st_dev, opened.st_ino, opened.st_size):
+                        fail(label + " changed during read")
+                finally:
+                    os.close(descriptor)
+                if digest.hexdigest() != expected:
+                    fail(label + " does not match the exact reviewed material")
+
+            digest(sys.argv[1], sys.argv[4], "installed deploy wrapper")
+            digest(sys.argv[2], sys.argv[5], "installed immutable adapter")
+            digest(sys.argv[3], sys.argv[6], "installed immutable dispatch preflight")
+            PY
             export CC_IMMUTABLE_RUNTIME_MODE=activate
             export CC_IMMUTABLE_RUNTIME_REQUEST_ID="$IMMUTABLE_REQUEST_ID"
             export CC_IMMUTABLE_RUNTIME_APPROVED_MAIN_SHA="$IMMUTABLE_APPROVED_MAIN_SHA"
+            export CC_IMMUTABLE_RUNTIME_WORKFLOW_REVISION="$IMMUTABLE_WORKFLOW_REVISION"
             export CC_IMMUTABLE_RUNTIME_REQUEST_ROOT="${CC_IMMUTABLE_RUNTIME_REQUEST_ROOT:-$HOME/.config/clashcookies/immutable-activation-requests}"
             export CC_IMMUTABLE_RUNTIME_ADAPTER="$HOME/.local/lib/clashcookies/production_wrapper_immutable_runtime.py"
-            DEPLOY_OUTER_TIMEOUT_SECONDS=10800 ~/deploy-prod.sh
+            python3 "$HOME/.local/lib/clashcookies/production_workflow_dispatch.py"
