@@ -45,6 +45,8 @@ LEGACY_SOURCE_ENV = "CC_IMMUTABLE_RUNTIME_LEGACY_SOURCE_FILE"
 REQUEST_ID_ENV = "CC_IMMUTABLE_RUNTIME_REQUEST_ID"
 REQUEST_ROOT_ENV = "CC_IMMUTABLE_RUNTIME_REQUEST_ROOT"
 APPROVED_MAIN_SHA_ENV = "CC_IMMUTABLE_RUNTIME_APPROVED_MAIN_SHA"
+RECEIVER_TRUSTED_ROOT_ENV = "CC_RECEIVER_TRUSTED_ROOT"
+RECEIVER_ACTIVATION_JOURNAL_ENV = "CC_RECEIVER_ACTIVATION_JOURNAL"
 REQUEST_MAX_BYTES = 4 * 1024 * 1024
 REQUEST_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 REQUEST_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
@@ -54,6 +56,11 @@ REQUEST_RUNTIME_PATHS = {
     "repositoryRoot": REPOSITORY_ENV,
     "trustedRoot": TRUSTED_ROOT_ENV,
     "activationJournal": ACTIVATION_JOURNAL_ENV,
+    "authorizationPolicy": preparation.RECEIVER_AUTHORIZATION_POLICY_ENV,
+}
+RECEIVER_OWNED_REQUEST_PATHS = {
+    "trustedRoot": RECEIVER_TRUSTED_ROOT_ENV,
+    "activationJournal": RECEIVER_ACTIVATION_JOURNAL_ENV,
     "authorizationPolicy": preparation.RECEIVER_AUTHORIZATION_POLICY_ENV,
 }
 
@@ -210,7 +217,13 @@ def _load_receiver_request(mode: str) -> dict[str, Any] | None:
     runtime = request.get("runtime")
     _require(isinstance(runtime, dict) and set(runtime) == set(REQUEST_RUNTIME_PATHS) | {"trustedRootVersion", "containerName", "network", "hostPort", "healthPath"}, "receiver-owned runtime configuration is incomplete")
     for key, env_name in REQUEST_RUNTIME_PATHS.items():
-        os.environ[env_name] = _request_path(runtime[key], f"runtime.{key}")
+        requested_path = _request_path(runtime[key], f"runtime.{key}")
+        receiver_env = RECEIVER_OWNED_REQUEST_PATHS.get(key)
+        if receiver_env is not None:
+            configured_path = os.environ.get(receiver_env)
+            _require(isinstance(configured_path, str) and configured_path != "", f"{receiver_env} is required as an independently configured receiver custody setting")
+            _require(requested_path == configured_path, f"runtime.{key} must match independently configured receiver-owned {receiver_env}")
+        os.environ[env_name] = requested_path
     _require(isinstance(runtime["trustedRootVersion"], str) and re.fullmatch(r"[0-9a-f]{16,64}", runtime["trustedRootVersion"]) is not None, "runtime.trustedRootVersion is malformed")
     os.environ[TRUSTED_ROOT_VERSION_ENV] = runtime["trustedRootVersion"]
     for key, env_name in (("containerName", "CC_IMMUTABLE_RUNTIME_CONTAINER_NAME"), ("network", "CC_IMMUTABLE_RUNTIME_NETWORK"), ("healthPath", "CC_IMMUTABLE_RUNTIME_HEALTH_PATH")):

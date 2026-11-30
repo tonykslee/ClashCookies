@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import copy
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -320,10 +321,14 @@ class ProductionWrapperAdapterContractTests(unittest.TestCase):
     def test_receiver_owned_activation_request_loads_exact_fixed_material(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)
+            root.chmod(0o700)
             identity = self._production_identity()
             identity_sha256 = wrapper.retention.identity_digest(identity)
             (root / "checkout").mkdir(mode=0o700)
-            request_dir = root / "requests" / "release-1"
+            request_root = root / "requests"
+            request_root.mkdir(mode=0o700)
+            request_root.chmod(0o700)
+            request_dir = request_root / "release-1"
             request_dir.mkdir(mode=0o700, parents=True)
             runtime = root / "runtime"
             checkout = runtime / "checkout"
@@ -380,6 +385,9 @@ class ProductionWrapperAdapterContractTests(unittest.TestCase):
                 wrapper.REQUEST_ID_ENV: "release-1",
                 wrapper.REQUEST_ROOT_ENV: str(root / "requests"),
                 wrapper.APPROVED_MAIN_SHA_ENV: identity["source_sha"],
+                wrapper.RECEIVER_TRUSTED_ROOT_ENV: str(runtime / "trusted-root.jsonl"),
+                wrapper.RECEIVER_ACTIVATION_JOURNAL_ENV: str(runtime / "activation-journal"),
+                wrapper.preparation.RECEIVER_AUTHORIZATION_POLICY_ENV: str(runtime / "authorization-policy.json"),
             }
             with patch.dict(os.environ, environment, clear=True):
                 loaded = wrapper._load_receiver_request("activate")
@@ -387,6 +395,12 @@ class ProductionWrapperAdapterContractTests(unittest.TestCase):
                 self.assertEqual(os.environ[wrapper.IDENTITY_ENV], identity_sha256)
                 self.assertEqual(os.environ[wrapper.AUTHORIZATION_ENV], str(request_dir / "activation-authorization.json"))
                 self.assertEqual(os.environ[wrapper.PREPARED_ENV], str(runtime / "prepared"))
+                for key in ("trustedRoot", "activationJournal", "authorizationPolicy"):
+                    contradictory = copy.deepcopy(request)
+                    contradictory["runtime"][key] = str(runtime / f"replacement-{key}")
+                    request_path.write_bytes(wrapper.provenance._canonical_json(contradictory) + b"\n")
+                    with self.subTest(key=key), self.assertRaisesRegex(wrapper.WrapperError, "independently configured"):
+                        wrapper._load_receiver_request("activate")
 
     def test_receiver_owned_request_rejects_path_traversal_and_contradictory_dispatch(self) -> None:
         with TemporaryDirectory() as directory:

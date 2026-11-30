@@ -241,6 +241,22 @@ CANDIDATE_ALLOWED_OPTIONAL_STEPS = {
 for _group in ("A", "B", "C", "D"):
     CANDIDATE_ALLOWED_OPTIONAL_STEPS[f"Coordinator integration group {_group}"] = {"Clean isolated integration services"}
 
+# GitHub adds these bounded housekeeping steps to API job responses. They are
+# accepted only for the exact action steps used by this workflow; arbitrary
+# extra steps remain a verification failure.
+CANDIDATE_PLATFORM_GENERATED_STEPS = {
+    "Build SHA-bound runtime artifact": {"Set up job", "Post Checkout exact workflow revision", "Complete job"},
+    "Generate authenticated runtime artifact attestation": {"Set up job", "Complete job"},
+    "Validate runtime artifact bytes and provenance": {"Set up job", "Post Checkout validation probe only", "Complete job"},
+    "Public lifecycle integration": {"Set up job", "Post Checkout validation probe only", "Complete job"},
+    "Genuine SSH delivery and retained-artifact offline verification": {"Set up job", "Post Checkout validation probe only", "Complete job"},
+    "Retrieve and validate runtime artifact": {"Set up job", "Complete job"},
+    "Publish validated production candidate handoff": {"Set up job", "Post Checkout handoff validator", "Complete job"},
+}
+for _group in ("A", "B", "C", "D"):
+    CANDIDATE_PLATFORM_GENERATED_STEPS[f"Coordinator integration group {_group}"] = {"Set up job", "Post Checkout validation probe only", "Complete job"}
+    CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS[f"Coordinator integration group {_group}"] = {"Prepare isolated integration runner"}
+
 
 class ProvenanceError(RuntimeError):
     """Raised when authenticated provenance or release eligibility is invalid."""
@@ -2156,6 +2172,8 @@ def validate_completed_candidate_run(request: ArtifactSelectionRequest, run_meta
                 require(step.get("status") == "completed" and step.get("conclusion") == "success", f"candidate mandatory step did not succeed: {name}/{step_name}")
             elif step.get("name") in CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS.get(name, set()):
                 require(step.get("status") == "completed" and step.get("conclusion") == "skipped", f"candidate development-only step was not explicitly skipped: {name}/{step_name}")
+            elif step.get("name") in CANDIDATE_PLATFORM_GENERATED_STEPS.get(name, set()):
+                require(step.get("status") == "completed" and step.get("conclusion") == "success", f"candidate platform-generated step did not succeed: {name}/{step_name}")
             else:
                 require(step_name in CANDIDATE_ALLOWED_OPTIONAL_STEPS.get(name, set()) and step.get("status") == "completed" and step.get("conclusion") == "success", f"unexpected candidate job step: {name}/{step_name}")
         for step_name in CANDIDATE_REQUIRED_JOBS[name]:

@@ -46,7 +46,8 @@ jobs:
           IMMUTABLE_REQUEST_ID: ${{ inputs.request_id }}
           IMMUTABLE_APPROVED_MAIN_SHA: ${{ inputs.approved_main_sha }}
           IMMUTABLE_WORKFLOW_REVISION: ${{ github.sha }}
-        envs: IMMUTABLE_REQUEST_ID,IMMUTABLE_APPROVED_MAIN_SHA,IMMUTABLE_WORKFLOW_REVISION
+          GITHUB_REF: ${{ github.ref }}
+        envs: IMMUTABLE_REQUEST_ID,IMMUTABLE_APPROVED_MAIN_SHA,IMMUTABLE_WORKFLOW_REVISION,GITHUB_REF
         with:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USER }}
@@ -59,7 +60,7 @@ jobs:
           script: |
             set -euo pipefail
             export CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256=093586d4dc03535abdb4cba1fdd5a5533e6676849660ff2da6b03e108cd8cab4
-            export CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256=5cf53a18d1e7c5c7a3c3ede6cd0b272bf55f9e7e5a2f16be1d68ad08dd130154
+            export CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256=7a8512db4940f6335a435bd9909667086f1710e4cd2e0b47431d9f213b11a964
             export CC_IMMUTABLE_RUNTIME_APPROVED_DISPATCH_SHA256=7b300a9c5b581f7674e39c669b2699a487b320a41b0ab373d8e68b01c927337e
             python3 - "$HOME/deploy-prod.sh" "$HOME/.local/lib/clashcookies/production_wrapper_immutable_runtime.py" "$HOME/.local/lib/clashcookies/production_workflow_dispatch.py" "$CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256" "$CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256" "$CC_IMMUTABLE_RUNTIME_APPROVED_DISPATCH_SHA256" <<'PY'
             import hashlib
@@ -118,4 +119,5 @@ jobs:
             export CC_IMMUTABLE_RUNTIME_WORKFLOW_REVISION="$IMMUTABLE_WORKFLOW_REVISION"
             export CC_IMMUTABLE_RUNTIME_REQUEST_ROOT="${CC_IMMUTABLE_RUNTIME_REQUEST_ROOT:-$HOME/.config/clashcookies/immutable-activation-requests}"
             export CC_IMMUTABLE_RUNTIME_ADAPTER="$HOME/.local/lib/clashcookies/production_wrapper_immutable_runtime.py"
+            export DEPLOY_OUTER_TIMEOUT_SECONDS=10800
             python3 "$HOME/.local/lib/clashcookies/production_workflow_dispatch.py"

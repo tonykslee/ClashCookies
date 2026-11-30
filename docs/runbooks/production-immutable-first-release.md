@@ -276,6 +276,8 @@ lock, and invokes:
 CC_IMMUTABLE_RUNTIME_MODE=activate \
 CC_IMMUTABLE_RUNTIME_REQUEST_ID=<request-id> \
 CC_IMMUTABLE_RUNTIME_APPROVED_MAIN_SHA=<approved-main-sha> \
+GITHUB_REF=refs/heads/main \
+DEPLOY_OUTER_TIMEOUT_SECONDS=10800 \
 python3 ~/.local/lib/clashcookies/production_workflow_dispatch.py
 ```
 
@@ -290,6 +292,25 @@ authority under the inherited FB-027 lock.
 The immutable wrapper then consumes only the exact retained, prepared,
 independently authorized candidate. It never selects latest-by-name, mints
 authority, compiles from checkout, or falls back to the legacy activation path.
+
+The receiver must independently configure the custody paths before dispatch;
+the request JSON is checked against these values and cannot replace them:
+
+```text
+CC_RECEIVER_TRUSTED_ROOT=/srv/clashcookies/custody/trusted-root.jsonl
+CC_RECEIVER_AUTHORIZATION_POLICY=/srv/clashcookies/custody/receiver-authorization-policy.json
+CC_RECEIVER_ACTIVATION_JOURNAL=/srv/clashcookies/custody/activation-journal/
+```
+
+The reviewed receiver dependency layout is fixed: `~/deploy-prod.sh`,
+`~/.local/lib/clashcookies/production_wrapper_immutable_runtime.py`, and
+`~/.local/lib/clashcookies/production_workflow_dispatch.py` must be the exact
+parity-verified files. The receiver-owned request root is
+`~/.config/clashcookies/immutable-activation-requests/`; its request directory,
+canonical `request.json`, and fixed `activation-authorization.json` are private
+and bounded. The custody paths above, including the policy, trusted root and
+activation journal, remain outside request-selected authority and must be
+owner-private before the wrapper is invoked.
 
 ## 7. Health verification and durable activation commit
 

@@ -10,6 +10,7 @@ import hashlib
 import importlib.util
 from io import StringIO
 import json
+import re
 import shutil
 import struct
 import subprocess
@@ -340,19 +341,62 @@ def candidate_run_metadata(request: object | None = None) -> dict[str, object]:
     }
 
 
+def actual_candidate_workflow_steps() -> dict[str, set[str]]:
+    """Read candidate job/step names from the checked-in workflow definition."""
+    workflow = (SCRIPT.parents[1] / ".github" / "workflows" / "runtime-artifact.yml").read_text(encoding="utf-8")
+    definitions: dict[str, set[str]] = {}
+    current_display: str | None = None
+    current_steps: set[str] = set()
+
+    def flush() -> None:
+        nonlocal current_display, current_steps
+        if current_display is not None:
+            definitions[current_display] = set(current_steps)
+        current_display = None
+        current_steps = set()
+
+    for line in workflow.splitlines():
+        if re.fullmatch(r"  [A-Za-z0-9-]+:", line):
+            flush()
+        display = re.match(r"^    name: (.+)$", line)
+        if display and current_display is None:
+            current_display = display.group(1)
+        step = re.match(r"^      - name: (.+)$", line)
+        if step and current_display is not None:
+            current_steps.add(step.group(1))
+    flush()
+    coordinator = definitions.pop("Coordinator integration group ${{ matrix.group }}")
+    for group in ("A", "B", "C", "D"):
+        definitions[f"Coordinator integration group {group}"] = set(coordinator)
+    return definitions
+
+
 def candidate_jobs() -> list[dict[str, object]]:
     """Return the exact current main workflow job/step evidence."""
     request = main_selection_request()
     required = provenance.CANDIDATE_REQUIRED_JOBS
     skipped = provenance.CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS
+    actual = actual_candidate_workflow_steps()
+    if set(actual) != set(required):
+        raise AssertionError(f"checked-in candidate workflow jobs drifted: {sorted(set(actual) ^ set(required))}")
+    # These names mirror the GitHub job-response shape from the checked-in
+    # workflow; they are intentionally not generated from validator optional
+    # sets so housekeeping-step drift is visible in this fixture.
+    platform_steps = {
+        "Build SHA-bound runtime artifact": {"Set up job", "Post Checkout exact workflow revision", "Complete job"},
+        "Generate authenticated runtime artifact attestation": {"Set up job", "Complete job"},
+        "Validate runtime artifact bytes and provenance": {"Set up job", "Post Checkout validation probe only", "Complete job"},
+        "Public lifecycle integration": {"Set up job", "Post Checkout validation probe only", "Complete job"},
+        "Genuine SSH delivery and retained-artifact offline verification": {"Set up job", "Post Checkout validation probe only", "Complete job"},
+        "Retrieve and validate runtime artifact": {"Set up job", "Complete job"},
+        "Publish validated production candidate handoff": {"Set up job", "Post Checkout handoff validator", "Complete job"},
+    }
+    for group in ("A", "B", "C", "D"):
+        platform_steps[f"Coordinator integration group {group}"] = {"Set up job", "Post Checkout validation probe only", "Complete job"}
     jobs: list[dict[str, object]] = []
-    for index, (name, steps) in enumerate(required.items(), 1):
-        step_rows = [{"name": step, "status": "completed", "conclusion": "success"} for step in sorted(steps)]
-        step_rows.extend({"name": step, "status": "completed", "conclusion": "skipped"} for step in sorted(skipped.get(name, set())))
-        if name == "Validate runtime artifact bytes and provenance":
-            step_rows.append({"name": "Clean disposable validation services", "status": "completed", "conclusion": "success"})
-        elif name in {"Public lifecycle integration", "Genuine SSH delivery and retained-artifact offline verification"} or name.startswith("Coordinator integration group "):
-            step_rows.append({"name": "Clean isolated integration services", "status": "completed", "conclusion": "success"})
+    for index, (name, steps) in enumerate(actual.items(), 1):
+        step_rows = [{"name": step, "status": "completed", "conclusion": "skipped" if step in skipped.get(name, set()) else "success"} for step in sorted(steps)]
+        step_rows.extend({"name": step, "status": "completed", "conclusion": "success"} for step in sorted(platform_steps[name]))
         jobs.append({"id": index, "name": name, "status": "completed", "conclusion": "success", "run_id": request.run_id, "run_attempt": RUN_ATTEMPT, "head_sha": request.source_sha, "started_at": "2026-11-25T19:45:16Z", "completed_at": "2026-11-25T19:48:12Z", "steps": step_rows})
     return jobs
 
@@ -416,6 +460,14 @@ def authoritative_evidence_for(identity: object) -> object:
 
 class RuntimeArtifactProvenanceTests(unittest.TestCase):
     """Exercise PR/push semantics, fail-closed verification, and policy boundaries."""
+
+    def test_current_fixture_housekeeping_steps_match_checked_in_workflow(self) -> None:
+        workflow = (SCRIPT.parents[1] / ".github" / "workflows" / "runtime-artifact.yml").read_text(encoding="utf-8")
+        fixture_steps = {row["name"] for job in candidate_jobs() for row in job["steps"]}
+        self.assertTrue({"Set up job", "Complete job"}.issubset(fixture_steps))
+        for checkout_name in ("Checkout exact workflow revision", "Checkout validation probe only", "Checkout handoff validator"):
+            self.assertIn(checkout_name, workflow)
+            self.assertIn(f"Post {checkout_name}", fixture_steps)
 
     def test_authenticated_pr_merge_artifact_separates_head_base_and_test_merge(self) -> None:
         evidence = validate()

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -19,7 +20,10 @@ import production_wrapper_immutable_runtime as wrapper
 
 class ProductionWorkflowDispatchTests(unittest.TestCase):
     def _request(self, root: Path, *, include_authorization: bool = True) -> Path:
-        request_dir = root / "requests" / "release-0"
+        request_root = root / "requests"
+        request_root.mkdir(mode=0o700, exist_ok=True)
+        request_root.chmod(0o700)
+        request_dir = request_root / "release-0"
         request_dir.mkdir(mode=0o700, parents=True)
         if include_authorization:
             auth = request_dir / "activation-authorization.json"
@@ -79,6 +83,9 @@ class ProductionWorkflowDispatchTests(unittest.TestCase):
             dispatch.WORKFLOW_REVISION_ENV: "1" * 40,
             dispatch.APPROVED_WRAPPER_SHA_ENV: hashlib.sha256(wrapper_path.read_bytes()).hexdigest(),
             dispatch.APPROVED_ADAPTER_SHA_ENV: hashlib.sha256(adapter_path.read_bytes()).hexdigest(),
+            wrapper.RECEIVER_TRUSTED_ROOT_ENV: str(root / "runtime" / "trusted-root.jsonl"),
+            wrapper.RECEIVER_ACTIVATION_JOURNAL_ENV: str(root / "runtime" / "activation-journal"),
+            wrapper.preparation.RECEIVER_AUTHORIZATION_POLICY_ENV: str(root / "runtime" / "authorization-policy.json"),
             "HOME": str(root),
         }
 
@@ -93,6 +100,7 @@ class ProductionWorkflowDispatchTests(unittest.TestCase):
     def test_missing_authority_and_legacy_wrapper_refuse_without_exec(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)
+            root.chmod(0o700)
             (root / ".local" / "lib" / "clashcookies").mkdir(mode=0o700, parents=True)
             wrapper_path = root / "deploy-prod.sh"
             wrapper_path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -115,6 +123,7 @@ class ProductionWorkflowDispatchTests(unittest.TestCase):
     def test_exact_receiver_request_invokes_existing_wrapper_after_parity(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)
+            root.chmod(0o700)
             (root / ".local" / "lib" / "clashcookies").mkdir(mode=0o700, parents=True)
             wrapper_path = root / "deploy-prod.sh"
             wrapper_path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -125,6 +134,32 @@ class ProductionWorkflowDispatchTests(unittest.TestCase):
             self._request(root)
             environment = self._environment(root, wrapper_path, adapter_path, dispatch_path)
             with patch.dict(os.environ, environment, clear=True), patch.object(Path, "home", return_value=root), patch("os.execve") as execve:
+                self.assertEqual(dispatch.main(), 0)
+                execve.assert_called_once_with(str(wrapper_path), [str(wrapper_path)], os.environ.copy())
+
+    def test_mocked_ssh_forwards_only_declared_environment_including_main_ref(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "deploy-prod.yml").read_text(encoding="utf-8")
+        match = re.search(r"^        envs: ([^\n]+)$", workflow, re.MULTILINE)
+        self.assertIsNotNone(match)
+        declared = set((match.group(1) if match else "").split(","))
+        self.assertEqual(declared, {"IMMUTABLE_REQUEST_ID", "IMMUTABLE_APPROVED_MAIN_SHA", "IMMUTABLE_WORKFLOW_REVISION", "GITHUB_REF"})
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            root.chmod(0o700)
+            (root / ".local" / "lib" / "clashcookies").mkdir(mode=0o700, parents=True)
+            wrapper_path = root / "deploy-prod.sh"
+            wrapper_path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            adapter_path = root / ".local" / "lib" / "clashcookies" / "production_wrapper_immutable_runtime.py"
+            adapter_path.write_text("adapter\n", encoding="utf-8")
+            dispatch_path = root / ".local" / "lib" / "clashcookies" / "production_workflow_dispatch.py"
+            dispatch_path.write_text("dispatch\n", encoding="utf-8")
+            self._request(root)
+            runner_environment = {"IMMUTABLE_REQUEST_ID": "release-0", "IMMUTABLE_APPROVED_MAIN_SHA": "1" * 40, "IMMUTABLE_WORKFLOW_REVISION": "1" * 40, "GITHUB_REF": "refs/heads/main", "UNDECLARED_SECRET": "must-not-forward"}
+            configured = self._environment(root, wrapper_path, adapter_path, dispatch_path)
+            remote_environment = {key: configured[key] for key in (wrapper.RECEIVER_TRUSTED_ROOT_ENV, wrapper.RECEIVER_ACTIVATION_JOURNAL_ENV, wrapper.preparation.RECEIVER_AUTHORIZATION_POLICY_ENV, dispatch.APPROVED_WRAPPER_SHA_ENV, dispatch.APPROVED_ADAPTER_SHA_ENV, "HOME")}
+            remote_environment.update({"GITHUB_REF": runner_environment["GITHUB_REF"], dispatch.REQUEST_ID_ENV: runner_environment["IMMUTABLE_REQUEST_ID"], dispatch.APPROVED_MAIN_SHA_ENV: runner_environment["IMMUTABLE_APPROVED_MAIN_SHA"], dispatch.WORKFLOW_REVISION_ENV: runner_environment["IMMUTABLE_WORKFLOW_REVISION"], wrapper.REQUEST_ROOT_ENV: str(root / "requests")})
+            self.assertNotIn("UNDECLARED_SECRET", remote_environment)
+            with patch.dict(os.environ, remote_environment, clear=True), patch.object(Path, "home", return_value=root), patch("os.execve") as execve:
                 self.assertEqual(dispatch.main(), 0)
                 execve.assert_called_once_with(str(wrapper_path), [str(wrapper_path)], os.environ.copy())
 
