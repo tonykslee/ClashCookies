@@ -317,6 +317,78 @@ class ProductionWrapperAdapterContractTests(unittest.TestCase):
         transaction.begin.assert_not_called()
         coordinator.activate.assert_not_called()
 
+    def test_receiver_owned_activation_request_loads_exact_fixed_material(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            request_dir = root / "requests" / "release-1"
+            request_dir.mkdir(parents=True)
+            runtime = root / "runtime"
+            for name in ("publication", "prepared", "checkout", "activation-journal"):
+                (runtime / name).mkdir(parents=True)
+            for name in ("trusted-root.jsonl", "authorization-policy.json"):
+                (runtime / name).write_text("fixture\n", encoding="utf-8")
+            (request_dir / "activation-authorization.json").write_text("{}\n", encoding="utf-8")
+            request = {
+                "contract": "clashcookies.production-activation-request",
+                "version": 1,
+                "requestId": "release-1",
+                "mode": "activate",
+                "approvedMain": {
+                    "sourceSha": "1" * 40,
+                    "sourceRef": wrapper.provenance.RELEASE_SOURCE_REF,
+                    "event": wrapper.provenance.RELEASE_EVENT,
+                    "producerRunId": 123,
+                    "producerRunAttempt": 1,
+                    "artifactServiceZipSha256": "2" * 64,
+                    "archiveSha256": "3" * 64,
+                },
+                "candidate": {"identitySha256": "4" * 64, "artifactServiceZipSha256": "2" * 64, "archiveSha256": "3" * 64},
+                "preparation": {"metadataSha256": "5" * 64},
+                "operation": {"id": "operation-1", "retryKey": "retry-1", "incumbentPointerGeneration": 1, "deliveryAuthorizationRecordSha256": "6" * 64, "activationAuthorizationRecordSha256": "7" * 64},
+                "activationAuthorizationFile": "activation-authorization.json",
+                "runtime": {
+                    "publicationRoot": str(runtime / "publication"),
+                    "preparedRoot": str(runtime / "prepared"),
+                    "repositoryRoot": str(runtime / "checkout"),
+                    "trustedRoot": str(runtime / "trusted-root.jsonl"),
+                    "activationJournal": str(runtime / "activation-journal"),
+                    "authorizationPolicy": str(runtime / "authorization-policy.json"),
+                    "trustedRootVersion": "8" * 16,
+                    "containerName": "clashcookies-app",
+                    "network": "clashcookies-prod_default",
+                    "hostPort": 8085,
+                    "healthPath": "/healthz",
+                },
+            }
+            request_path = request_dir / "request.json"
+            request_path.write_bytes(wrapper.provenance._canonical_json(request) + b"\n")
+            environment = {
+                wrapper.MODE_ENV: "activate",
+                wrapper.REQUEST_ID_ENV: "release-1",
+                wrapper.REQUEST_ROOT_ENV: str(root / "requests"),
+                wrapper.APPROVED_MAIN_SHA_ENV: "1" * 40,
+            }
+            with patch.dict(os.environ, environment, clear=True):
+                loaded = wrapper._load_receiver_request("activate")
+                self.assertEqual(loaded["requestId"], "release-1")
+                self.assertEqual(os.environ[wrapper.IDENTITY_ENV], "4" * 64)
+                self.assertEqual(os.environ[wrapper.AUTHORIZATION_ENV], str(request_dir / "activation-authorization.json"))
+                self.assertEqual(os.environ[wrapper.PREPARED_ENV], str(runtime / "prepared"))
+
+    def test_receiver_owned_request_rejects_path_traversal_and_contradictory_dispatch(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "requests").mkdir()
+            with patch.dict(os.environ, {wrapper.MODE_ENV: "activate", wrapper.REQUEST_ID_ENV: "../escape", wrapper.REQUEST_ROOT_ENV: str(root / "requests"), wrapper.APPROVED_MAIN_SHA_ENV: "1" * 40}, clear=True):
+                with self.assertRaisesRegex(wrapper.WrapperError, wrapper.REQUEST_ID_ENV):
+                    wrapper._load_receiver_request("activate")
+            with patch.dict(os.environ, {wrapper.MODE_ENV: "activate", wrapper.REQUEST_ID_ENV: "release-1", wrapper.REQUEST_ROOT_ENV: str(root / "requests"), wrapper.APPROVED_MAIN_SHA_ENV: "9" * 40}, clear=True):
+                request_dir = root / "requests" / "release-1"
+                request_dir.mkdir()
+                (request_dir / "request.json").write_bytes(wrapper.provenance._canonical_json({}) + b"\n")
+                with self.assertRaisesRegex(wrapper.WrapperError, "activation request schema"):
+                    wrapper._load_receiver_request("activate")
+
     @unittest.skipUnless(os.name == "posix" and shutil.which("bash") and shutil.which("flock"), "Linux flock wrapper contract")
     def test_wrapper_lock_contention_fails_before_adapter_dispatch(self) -> None:
         with TemporaryDirectory() as directory:

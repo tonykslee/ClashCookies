@@ -1180,3 +1180,64 @@ jobs:
           test "$PUBLIC_LIFECYCLE_RESULT" = success
           test "$SSH_DELIVERY_RESULT" = success
           test "$COORDINATOR_RESULT" = success
+
+  publish-production-candidate-handoff:
+    name: Publish validated production candidate handoff
+    needs:
+      - artifact-integrity-validation
+      - public-lifecycle-integration
+      - ssh-delivery-retention-integration
+      - coordinator-integration
+      - validate-runtime-artifact
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.artifact-integrity-validation.result == 'success' && needs.public-lifecycle-integration.result == 'success' && needs.ssh-delivery-retention-integration.result == 'success' && needs.coordinator-integration.result == 'success' && needs.validate-runtime-artifact.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    env:
+      ARTIFACT_INTEGRITY_RESULT: ${{ needs.artifact-integrity-validation.result }}
+      PUBLIC_LIFECYCLE_RESULT: ${{ needs.public-lifecycle-integration.result }}
+      SSH_DELIVERY_RESULT: ${{ needs.ssh-delivery-retention-integration.result }}
+      COORDINATOR_RESULT: ${{ needs.coordinator-integration.result }}
+    steps:
+      - name: Checkout handoff validator
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download exact non-authoritative candidate evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: runtime-artifact-candidate-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate-evidence
+
+      - name: Create validation-gated candidate handoff
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/candidate-evidence/production-candidate-evidence.json"
+          test -f "$evidence"
+          python scripts/production_candidate_handoff.py \
+            --candidate-evidence "$evidence" \
+            --output "$RUNNER_TEMP/production-candidate-handoff.json" \
+            --source-sha "$GITHUB_SHA" \
+            --source-ref "$GITHUB_REF" \
+            --event "$GITHUB_EVENT_NAME" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --artifact-integrity-validation-result "$ARTIFACT_INTEGRITY_RESULT" \
+            --public-lifecycle-integration-result "$PUBLIC_LIFECYCLE_RESULT" \
+            --ssh-delivery-retention-integration-result "$SSH_DELIVERY_RESULT" \
+            --coordinator-integration-result "$COORDINATOR_RESULT"
+          jq -e '.authoritative == false and .productionEligible == false and .authorizationRequired == true and .activationAuthorized == false and .run.sourceSha == $sha and .run.id == ($run|tonumber) and .run.attempt == ($attempt|tonumber)' \
+            --arg sha "$GITHUB_SHA" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            "$RUNNER_TEMP/production-candidate-handoff.json" >/dev/null
+          jq -r '"Candidate handoff: identity=\(.candidateIdentitySha256) run=\(.run.id)/\(.run.attempt) source=\(.run.sourceSha)"' "$RUNNER_TEMP/production-candidate-handoff.json" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish validation-gated candidate handoff
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-artifact-production-candidate-handoff-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/production-candidate-handoff.json
+          if-no-files-found: error
+          retention-days: 14
+          include-hidden-files: true

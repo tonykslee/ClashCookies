@@ -42,6 +42,20 @@ REPOSITORY_ENV = "CC_IMMUTABLE_RUNTIME_REPOSITORY_ROOT"
 TRUSTED_ROOT_ENV = "CC_IMMUTABLE_RUNTIME_TRUSTED_ROOT"
 TRUSTED_ROOT_VERSION_ENV = "CC_IMMUTABLE_RUNTIME_TRUSTED_ROOT_VERSION"
 LEGACY_SOURCE_ENV = "CC_IMMUTABLE_RUNTIME_LEGACY_SOURCE_FILE"
+REQUEST_ID_ENV = "CC_IMMUTABLE_RUNTIME_REQUEST_ID"
+REQUEST_ROOT_ENV = "CC_IMMUTABLE_RUNTIME_REQUEST_ROOT"
+APPROVED_MAIN_SHA_ENV = "CC_IMMUTABLE_RUNTIME_APPROVED_MAIN_SHA"
+REQUEST_MAX_BYTES = 4 * 1024 * 1024
+REQUEST_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+REQUEST_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+REQUEST_RUNTIME_PATHS = {
+    "publicationRoot": PUBLICATION_ENV,
+    "preparedRoot": PREPARED_ENV,
+    "repositoryRoot": REPOSITORY_ENV,
+    "trustedRoot": TRUSTED_ROOT_ENV,
+    "activationJournal": ACTIVATION_JOURNAL_ENV,
+    "authorizationPolicy": preparation.RECEIVER_AUTHORIZATION_POLICY_ENV,
+}
 
 
 class WrapperError(RuntimeError):
@@ -108,6 +122,122 @@ def _mode(args: argparse.Namespace) -> str:
     if args.mode is not None:
         _require(args.mode == configured, "immutable wrapper mode cannot override the receiver-selected mode")
     return configured
+
+
+def _request_digest(value: Any, label: str) -> str:
+    _require(isinstance(value, str) and REQUEST_DIGEST_RE.fullmatch(value) is not None, f"{label} is missing or malformed")
+    return value
+
+
+def _request_positive_int(value: Any, label: str) -> int:
+    _require(type(value) is int and value > 0, f"{label} is missing or malformed")
+    return value
+
+
+def _request_path(value: Any, label: str) -> str:
+    _require(isinstance(value, str) and value != "", f"{label} is missing")
+    path = Path(value)
+    _require(path.is_absolute() and not path.is_symlink(), f"{label} must be an absolute non-symlink path")
+    return value
+
+
+def _load_receiver_request(mode: str) -> dict[str, Any] | None:
+    """Load one receiver-owned request without accepting public paths or commands."""
+    request_id = os.environ.get(REQUEST_ID_ENV)
+    if request_id is None:
+        # Direct unit/integration seams invoke the adapter with already-bound
+        # environment values.  The explicit GitHub dispatch always supplies a
+        # request ID, so that path cannot bypass this boundary.
+        return None
+    _require(mode == "activate", "receiver-owned activation requests support activate mode only")
+    _require(REQUEST_ID_RE.fullmatch(request_id) is not None, f"{REQUEST_ID_ENV} is malformed")
+    root_value = os.environ.get(REQUEST_ROOT_ENV)
+    _require(isinstance(root_value, str) and root_value != "", f"{REQUEST_ROOT_ENV} is required")
+    root = Path(root_value)
+    _require(root.is_absolute() and root.is_dir() and not root.is_symlink(), f"{REQUEST_ROOT_ENV} must be an existing non-symlink directory")
+    request_dir = root / request_id
+    _require(request_dir.is_dir() and not request_dir.is_symlink(), "receiver-owned activation request directory is unavailable")
+    request_path = request_dir / "request.json"
+    _require(request_path.is_file() and not request_path.is_symlink(), "receiver-owned activation request is unavailable")
+    raw = request_path.read_bytes()
+    _require(0 < len(raw) <= REQUEST_MAX_BYTES, "receiver-owned activation request is empty or oversized")
+    try:
+        request = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        _fail(f"receiver-owned activation request is malformed: {error}")
+    _require(isinstance(request, dict) and raw == provenance._canonical_json(request) + b"\n", "receiver-owned activation request is not canonical")
+    _require(set(request) == {"contract", "version", "requestId", "mode", "approvedMain", "candidate", "preparation", "operation", "activationAuthorizationFile", "runtime"}, "receiver-owned activation request schema is incomplete or ambiguous")
+    _require(request.get("contract") == "clashcookies.production-activation-request" and request.get("version") == 1, "receiver-owned activation request contract is unsupported")
+    _require(request.get("requestId") == request_id and request.get("mode") == mode, "receiver-owned activation request identity conflicts with dispatch")
+
+    approved = request.get("approvedMain")
+    _require(isinstance(approved, dict) and set(approved) == {"sourceSha", "sourceRef", "event", "producerRunId", "producerRunAttempt", "artifactServiceZipSha256", "archiveSha256"}, "approved main binding is incomplete")
+    _require(isinstance(approved["sourceSha"], str) and provenance.GIT_SHA_RE.fullmatch(approved["sourceSha"]) is not None, "approved main SHA is malformed")
+    _require(approved["sourceRef"] == provenance.RELEASE_SOURCE_REF and approved["event"] == provenance.RELEASE_EVENT, "approved main binding is not a main push")
+    _request_positive_int(approved["producerRunId"], "approved producer run ID")
+    _request_positive_int(approved["producerRunAttempt"], "approved producer run attempt")
+    _request_digest(approved["artifactServiceZipSha256"], "approved artifact-service ZIP digest")
+    _request_digest(approved["archiveSha256"], "approved runtime archive digest")
+
+    candidate = request.get("candidate")
+    _require(isinstance(candidate, dict) and set(candidate) == {"identitySha256", "artifactServiceZipSha256", "archiveSha256"}, "candidate binding is incomplete")
+    for key, label in (("identitySha256", "candidate identity digest"), ("artifactServiceZipSha256", "candidate artifact-service ZIP digest"), ("archiveSha256", "candidate archive digest")):
+        _request_digest(candidate.get(key), label)
+    _require(candidate["artifactServiceZipSha256"] == approved["artifactServiceZipSha256"] and candidate["archiveSha256"] == approved["archiveSha256"], "candidate and approved artifact digests conflict")
+
+    preparation_binding = request.get("preparation")
+    _require(isinstance(preparation_binding, dict) and set(preparation_binding) == {"metadataSha256"}, "preparation binding is incomplete")
+    _request_digest(preparation_binding["metadataSha256"], "preparation metadata digest")
+
+    operation = request.get("operation")
+    operation_fields = {"id", "retryKey", "incumbentPointerGeneration", "deliveryAuthorizationRecordSha256", "activationAuthorizationRecordSha256"}
+    _require(isinstance(operation, dict) and set(operation) == operation_fields, "activation operation binding is incomplete")
+    for key, label in (("id", "operation identity"), ("retryKey", "retry identity")):
+        _require(isinstance(operation[key], str) and operation[key] != "" and "\n" not in operation[key] and "\r" not in operation[key], f"{label} is missing or malformed")
+    _request_positive_int(operation["incumbentPointerGeneration"], "incumbent pointer generation")
+    _request_digest(operation["deliveryAuthorizationRecordSha256"], "delivery authorization digest")
+    _request_digest(operation["activationAuthorizationRecordSha256"], "activation authorization digest")
+
+    authorization_name = request.get("activationAuthorizationFile")
+    _require(authorization_name == "activation-authorization.json", "activation authorization file must use the receiver-owned fixed name")
+    authorization_path = request_dir / authorization_name
+    _require(authorization_path.is_file() and not authorization_path.is_symlink(), "receiver-owned activation authorization is unavailable")
+
+    runtime = request.get("runtime")
+    _require(isinstance(runtime, dict) and set(runtime) == set(REQUEST_RUNTIME_PATHS) | {"trustedRootVersion", "containerName", "network", "hostPort", "healthPath"}, "receiver-owned runtime configuration is incomplete")
+    for key, env_name in REQUEST_RUNTIME_PATHS.items():
+        os.environ[env_name] = _request_path(runtime[key], f"runtime.{key}")
+    _require(isinstance(runtime["trustedRootVersion"], str) and re.fullmatch(r"[0-9a-f]{16,64}", runtime["trustedRootVersion"]) is not None, "runtime.trustedRootVersion is malformed")
+    os.environ[TRUSTED_ROOT_VERSION_ENV] = runtime["trustedRootVersion"]
+    for key, env_name in (("containerName", "CC_IMMUTABLE_RUNTIME_CONTAINER_NAME"), ("network", "CC_IMMUTABLE_RUNTIME_NETWORK"), ("healthPath", "CC_IMMUTABLE_RUNTIME_HEALTH_PATH")):
+        _require(isinstance(runtime[key], str) and runtime[key] != "" and "\n" not in runtime[key] and "\r" not in runtime[key], f"runtime.{key} is missing or malformed")
+        os.environ[env_name] = runtime[key]
+    _require(type(runtime["hostPort"]) is int and 1 <= runtime["hostPort"] <= 65535, "runtime.hostPort is malformed")
+    os.environ["CC_IMMUTABLE_RUNTIME_HOST_PORT"] = str(runtime["hostPort"])
+    os.environ[IDENTITY_ENV] = candidate["identitySha256"]
+    os.environ[METADATA_ENV] = preparation_binding["metadataSha256"]
+    os.environ[OPERATION_ENV] = operation["id"]
+    os.environ[RETRY_ENV] = operation["retryKey"]
+    os.environ[AUTHORIZATION_ENV] = str(authorization_path)
+    expected_sha = os.environ.get(APPROVED_MAIN_SHA_ENV)
+    _require(expected_sha == approved["sourceSha"], f"{APPROVED_MAIN_SHA_ENV} does not match the receiver-owned approved main SHA")
+    request["_requestDirectory"] = str(request_dir)
+    return request
+
+
+def _validate_receiver_request_binding(request: dict[str, Any], transaction: activation.ActivationTransaction, identity: dict[str, Any], activation_envelope: dict[str, Any], store: retention.RetentionStore) -> None:
+    approved = request["approvedMain"]
+    candidate = request["candidate"]
+    preparation_binding = request["preparation"]
+    operation = request["operation"]
+    _require(retention.identity_digest(identity) == candidate["identitySha256"], "receiver request candidate identity does not match retained identity")
+    _require(identity["source_sha"] == approved["sourceSha"] and identity["source_ref"] == approved["sourceRef"] and identity["event"] == approved["event"], "receiver request source identity does not match retained identity")
+    _require(identity["run_id"] == approved["producerRunId"] and identity["run_attempt"] == approved["producerRunAttempt"], "receiver request producer run identity does not match retained identity")
+    _require(identity["artifact_service_zip_sha256"] == approved["artifactServiceZipSha256"] and identity["archive_sha256"] == approved["archiveSha256"], "receiver request artifact digests do not match retained identity")
+    _require(os.environ.get(METADATA_ENV) == preparation_binding["metadataSha256"], "receiver request preparation metadata binding changed")
+    _require(store.load().get("pointer_generation") == operation["incumbentPointerGeneration"], "receiver request incumbent pointer generation is stale")
+    _require(activation.authorization_record_digest(transaction.delivery_envelope) == operation["deliveryAuthorizationRecordSha256"], "receiver request delivery authorization digest does not match retained authority")
+    _require(activation.authorization_record_digest(activation_envelope) == operation["activationAuthorizationRecordSha256"], "receiver request activation authorization digest does not match signed authority")
 
 
 def _rollback_target_metadata(store: retention.RetentionStore, state: dict[str, Any], operation: dict[str, Any], publication_root: Path) -> dict[str, Any]:
@@ -280,11 +410,14 @@ def _result(operation: dict[str, Any]) -> None:
 
 
 def run(mode: str) -> int:
+    receiver_request = _load_receiver_request(mode)
     transaction, config, stack, identity, activation_envelope, store = _transaction(mode)
     try:
         identity_sha256 = os.environ[IDENTITY_ENV]
         metadata_sha256 = os.environ.get(METADATA_ENV)
         operation_id = os.environ.get(OPERATION_ENV)
+        if receiver_request is not None:
+            _validate_receiver_request_binding(receiver_request, transaction, identity, activation_envelope, store)
         if mode != "prepare":
             _require(isinstance(operation_id, str) and operation_id != "", f"{OPERATION_ENV} is required")
         if mode == "prepare":

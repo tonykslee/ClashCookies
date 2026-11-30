@@ -1,9 +1,16 @@
 name: Deploy Production
 
 on:
-  push:
-    branches:
-      - main
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: Receiver-owned immutable activation request identifier
+        required: true
+        type: string
+      approved_main_sha:
+        description: Exact main commit SHA approved by the owner for this request
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -14,11 +21,28 @@ concurrency:
 
 jobs:
   deploy:
-    # A reviewed push/merge to main deploys through the existing SSH wrapper.
+    # Dispatch is orchestration only. The receiver-owned request and signed
+    # authorization files are the authority; public inputs never carry paths,
+    # commands, credentials, or authorization material.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    env:
+      IMMUTABLE_REQUEST_ID: ${{ inputs.request_id }}
+      IMMUTABLE_APPROVED_MAIN_SHA: ${{ inputs.approved_main_sha }}
     steps:
+      - name: Require an exact main-only dispatch
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$IMMUTABLE_REQUEST_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]
+          [[ "$IMMUTABLE_APPROVED_MAIN_SHA" =~ ^[0-9a-f]{40}$ ]]
+
       - name: Deploy to droplet over SSH
         uses: appleboy/ssh-action@v1.0.3
+        env:
+          IMMUTABLE_REQUEST_ID: ${{ inputs.request_id }}
+          IMMUTABLE_APPROVED_MAIN_SHA: ${{ inputs.approved_main_sha }}
+        envs: IMMUTABLE_REQUEST_ID,IMMUTABLE_APPROVED_MAIN_SHA
         with:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USER }}
@@ -29,5 +53,10 @@ jobs:
           command_timeout: 180m
           script_stop: true
           script: |
-            echo "Deploying main to production"
+            set -euo pipefail
+            export CC_IMMUTABLE_RUNTIME_MODE=activate
+            export CC_IMMUTABLE_RUNTIME_REQUEST_ID="$IMMUTABLE_REQUEST_ID"
+            export CC_IMMUTABLE_RUNTIME_APPROVED_MAIN_SHA="$IMMUTABLE_APPROVED_MAIN_SHA"
+            export CC_IMMUTABLE_RUNTIME_REQUEST_ROOT="${CC_IMMUTABLE_RUNTIME_REQUEST_ROOT:-$HOME/.config/clashcookies/immutable-activation-requests}"
+            export CC_IMMUTABLE_RUNTIME_ADAPTER="$HOME/.local/lib/clashcookies/production_wrapper_immutable_runtime.py"
             DEPLOY_OUTER_TIMEOUT_SECONDS=10800 ~/deploy-prod.sh
