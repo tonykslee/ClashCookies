@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -69,6 +70,27 @@ function section(output: string, name: string): string {
 }
 
 describe("version-controlled production deployment readiness", () => {
+  it("keeps all immutable parity pins exact to tracked file bytes", () => {
+    const workflow = readFileSync(join(process.cwd(), ".github", "workflows", "deploy-prod.yml"), "utf8");
+    const parityFiles = [
+      ["CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256", join(process.cwd(), "ops", "deploy", "deploy-prod.sh")],
+      [
+        "CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256",
+        join(process.cwd(), "scripts", "production_wrapper_immutable_runtime.py"),
+      ],
+      [
+        "CC_IMMUTABLE_RUNTIME_APPROVED_DISPATCH_SHA256",
+        join(process.cwd(), "scripts", "production_workflow_dispatch.py"),
+      ],
+    ] as const;
+
+    for (const [variable, filePath] of parityFiles) {
+      const pin = workflow.match(new RegExp(`^\\s*export ${variable}=([0-9a-f]{64})$`, "m"))?.[1];
+      const digest = createHash("sha256").update(readFileSync(filePath)).digest("hex");
+      expect(pin, `${variable} workflow pin`).toBe(digest);
+    }
+  });
+
   it("keeps candidate compilation outside the Git worktree", () => {
     const deployScript = readFileSync(join(process.cwd(), "ops", "deploy", "deploy-prod.sh"), "utf8");
     expect(deployScript).toContain('-v "$TEMP_WORKTREE:/source:ro"');
