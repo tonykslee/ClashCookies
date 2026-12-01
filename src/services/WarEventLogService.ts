@@ -663,6 +663,7 @@ type ClanGoalEventState = {
 };
 
 type PendingCurrentWarEventType = Extract<EventType, "war_started" | "battle_day">;
+type EndedWarArchiveRecoveryResult = "not_needed" | "recovered" | "failed";
 const WAR_EVENT_RESERVATION_LEASE_MS = 5 * 60 * 1000;
 const CANONICAL_WAR_GOAL_RECONCILIATION_LIMIT = 20;
 const CANONICAL_WAR_GOAL_RECONCILIATION_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -754,6 +755,15 @@ function isEventDeliveryCleanupSuccess(
     result.state === "delivered_existing" ||
     result.state === "intentionally_suppressed"
   );
+}
+
+function isSuccessfulWarArchiveResult(value: unknown): value is number {
+  try {
+    const numericValue = Number(value);
+    return Number.isFinite(numericValue) && numericValue > 0;
+  } catch {
+    return false;
+  }
 }
 
 function getWarEventReservationLeaseExpiresAt(createdAt: Date): Date {
@@ -4652,6 +4662,7 @@ export class WarEventLogService {
           cw."inferredMatchType",
           cw."fwaPoints",cw."opponentFwaPoints",cw."outcome",cw."matchType",cw."warStartFwaPoints",cw."warEndFwaPoints",
           cw."clanStars",cw."opponentStars",cw."pendingEventType",cw."pendingEventTargetState",cw."state",cw."prepStartTime",cw."startTime",cw."endTime",
+          cw."teamSize",
           cw."opponentTag",cw."opponentName",cw."clanName",
           tc."clanRoleId" AS "clanRoleId",
           tc."logChannelId" AS "trackedLogChannelId",
@@ -4819,16 +4830,17 @@ export class WarEventLogService {
         `[war-events] war_ended suppressed guild=${sub.guildId} clan=${sub.clanTag} reason=${warEndedGuard.suppressReason} prev=${prevState} current=${candidateState} knownEnd=${nextWarEndTime?.toISOString() ?? "unknown"} maintenanceSuspected=${outageState.suspected} failureStreak=${outageState.failureStreak}${outageState.lastFailureStatusCode ? ` status=${outageState.lastFailureStatusCode}` : ""}`,
       );
     }
-    if (
-      sub.state === "notInWar" &&
-      pendingEventResolution.kind !== "valid" &&
-      (await this.maybeRecoverEndedWarArchive({
+    if (sub.state === "notInWar" && pendingEventResolution.kind !== "valid") {
+      const archiveRecoveryResult = await this.maybeRecoverEndedWarArchive({
         sub,
         activeWarCycleContext:
           syncContext.activeWarCycleContextByGuildId?.get(sub.guildId) ?? null,
-      }))
-    ) {
-      return false;
+      });
+      if (archiveRecoveryResult !== "not_needed") {
+        // A failed recovery must stop the poll before a newly observed war can
+        // reach syncWarAttacksFromWarSnapshot and prune the retained evidence.
+        return false;
+      }
     }
     let effectiveWarIdentityChanged = warIdentityChanged;
     if (
@@ -5428,6 +5440,22 @@ export class WarEventLogService {
     };
     const isActivePhysicalRollover =
       effectiveWarIdentityChanged && currentState !== "notInWar";
+    if (
+      isActivePhysicalRollover &&
+      (sub.state === "preparation" || sub.state === "inWar")
+    ) {
+      const archiveRecoveryResult = await this.maybeRecoverEndedWarArchive({
+        sub,
+        activeWarCycleContext:
+          syncContext.activeWarCycleContextByGuildId?.get(sub.guildId) ?? null,
+        allowActiveWarRollover: true,
+      });
+      if (archiveRecoveryResult === "failed") {
+        // Keep the old CurrentWar identity in place so the staged evidence can
+        // be retried before rollover or WarAttacks pruning occurs.
+        return false;
+      }
+    }
     let currentWarCanonicalSyncNumber = toValidSyncNumber(sub.syncNumber ?? null);
     let currentWarLegacySyncNumber = toValidSyncNumber(sub.syncNum ?? null);
     const currentWarPhysicalIdentity = {
@@ -5974,15 +6002,20 @@ export class WarEventLogService {
   private async maybeRecoverEndedWarArchive(params: {
     sub: SubscriptionRow;
     activeWarCycleContext?: ActiveWarCycleContext | null;
-  }): Promise<boolean> {
-    if (params.sub.state !== "notInWar") return false;
-    if (
-      String(params.sub.pendingEventType ?? "").trim() ||
-      String(params.sub.pendingEventTargetState ?? "").trim()
-    ) {
-      return false;
+    allowActiveWarRollover?: boolean;
+  }): Promise<EndedWarArchiveRecoveryResult> {
+    const activeWarRollover = params.allowActiveWarRollover === true;
+    if (params.sub.state !== "notInWar" && !activeWarRollover) {
+      return "not_needed";
     }
-    if (!params.sub.startTime) return false;
+    if (
+      !activeWarRollover &&
+      (String(params.sub.pendingEventType ?? "").trim() ||
+        String(params.sub.pendingEventTargetState ?? "").trim())
+    ) {
+      return "not_needed";
+    }
+    if (!params.sub.startTime) return "not_needed";
 
     const oldAttackRow = await prisma.warAttacks.findFirst({
       where: {
@@ -5998,7 +6031,7 @@ export class WarEventLogService {
     const persistedOpponentTag = normalizeTag(params.sub.opponentTag ?? "");
     const fallbackOpponentTag = normalizeTag(oldAttackRow?.opponentClanTag ?? "");
     const recoveryOpponentTag = persistedOpponentTag || fallbackOpponentTag;
-    if (!recoveryOpponentTag) return false;
+    if (!recoveryOpponentTag) return "not_needed";
 
     const exactCanonicalRow = await this.history.resolveExactCanonicalWarEndedHistoryRow(
       {
@@ -6007,12 +6040,28 @@ export class WarEventLogService {
         warStartTime: params.sub.startTime,
       },
     );
-    if (exactCanonicalRow) return false;
+    if (exactCanonicalRow) {
+      const archiveComplete =
+        typeof (this.history as { isWarEndArchiveComplete?: unknown })
+          .isWarEndArchiveComplete === "function"
+          ? await this.history
+              .isWarEndArchiveComplete({
+                guildId: params.sub.guildId,
+                clanTag: params.sub.clanTag,
+                opponentTag: recoveryOpponentTag,
+                warStartTime: params.sub.startTime,
+                warId: exactCanonicalRow.warId,
+                expectedTeamSize: params.sub.teamSize,
+              })
+              .catch(() => false)
+          : false;
+      if (archiveComplete) return "not_needed";
+    }
     if (!oldAttackRow) {
       console.warn(
-        `[war-events] event=archive_recovery_skipped reason=no_matching_attack_rows guild=${params.sub.guildId} clan=${params.sub.clanTag} war_start=${params.sub.startTime.toISOString()} war_id=${params.sub.warId ?? "unknown"} opponent=${persistedOpponentTag || "unknown"}`,
+        `[war-events] event=archive_recovery_skipped reason=${exactCanonicalRow ? "archive_incomplete_no_matching_attack_rows" : "no_matching_attack_rows"} guild=${params.sub.guildId} clan=${params.sub.clanTag} war_start=${params.sub.startTime.toISOString()} war_id=${params.sub.warId ?? "unknown"} opponent=${persistedOpponentTag || "unknown"}`,
       );
-      return false;
+      return "not_needed";
     }
 
     const recoveryWarId = params.sub.warId ?? oldAttackRow?.warId ?? "unknown";
@@ -6049,9 +6098,12 @@ export class WarEventLogService {
             shareDerivedCandidate: false,
           })
         : null;
-    const recoverySyncNumber = recoveryCycle?.syncNumber ?? null;
+    const recoverySyncNumber =
+      exactCanonicalRow?.syncNumber ??
+      recoveryCycle?.syncNumber ??
+      toValidSyncNumber(params.sub.syncNumber);
     try {
-      await this.history.persistWarEndHistory({
+      const persistedWarId = await this.history.persistWarEndHistory({
         eventType: "war_ended",
         guildId: params.sub.guildId,
         clanTag: params.sub.clanTag,
@@ -6069,19 +6121,47 @@ export class WarEventLogService {
         warEndFwaPoints: params.sub.warEndFwaPoints,
         clanStars: params.sub.clanStars,
         opponentStars: params.sub.opponentStars,
+        teamSize: params.sub.teamSize,
         prepStartTime: params.sub.prepStartTime,
         warStartTime: params.sub.startTime,
+        preserveCurrentWar: activeWarRollover,
       });
+      if (!isSuccessfulWarArchiveResult(persistedWarId)) {
+        console.error(
+          `[war-events] event=archive_recovery_failed guild=${params.sub.guildId} clan=${params.sub.clanTag} war_start=${params.sub.startTime.toISOString()} war_id=${recoveryWarId} opponent=${recoveryOpponentTag} reason=empty_archive_result`,
+        );
+        return "failed";
+      }
+      const archiveComplete =
+        typeof (this.history as { isWarEndArchiveComplete?: unknown })
+          .isWarEndArchiveComplete === "function"
+          ? await this.history
+              .isWarEndArchiveComplete({
+                guildId: params.sub.guildId,
+                clanTag: params.sub.clanTag,
+                opponentTag: recoveryOpponentTag,
+                warStartTime: params.sub.startTime,
+                warId: persistedWarId,
+                expectedTeamSize: params.sub.teamSize,
+              })
+              .catch(() => false)
+          : false;
+      if (!archiveComplete) {
+        console.error(
+          `[war-events] event=archive_recovery_failed guild=${params.sub.guildId} clan=${params.sub.clanTag} war_start=${params.sub.startTime.toISOString()} war_id=${recoveryWarId} opponent=${recoveryOpponentTag} reason=incomplete_archive_result`,
+        );
+        return "failed";
+      }
       console.info(
-        `[war-events] archive_recovery_success guild=${params.sub.guildId} clan=${params.sub.clanTag} war_start=${params.sub.startTime.toISOString()} war_id=${recoveryWarId} opponent=${recoveryOpponentTag}`,
+        `[war-events] event=archive_recovery_success guild=${params.sub.guildId} clan=${params.sub.clanTag} war_start=${params.sub.startTime.toISOString()} war_id=${recoveryWarId} persisted_war_id=${Math.trunc(Number(persistedWarId))} opponent=${recoveryOpponentTag}`,
       );
+      return "recovered";
     } catch (error) {
       console.error(
-        `[war-events] archive_recovery_failed guild=${params.sub.guildId} clan=${params.sub.clanTag} war_start=${params.sub.startTime.toISOString()} war_id=${recoveryWarId} opponent=${recoveryOpponentTag} error=${formatError(error)}`,
+        `[war-events] event=archive_recovery_failed guild=${params.sub.guildId} clan=${params.sub.clanTag} war_start=${params.sub.startTime.toISOString()} war_id=${recoveryWarId} opponent=${recoveryOpponentTag} reason=exception error=${formatError(error)}`,
       );
+      return "failed";
     }
-
-    return true;
   }
 
   private async syncWarAttacksFromWarSnapshot(params: {
@@ -6113,14 +6193,6 @@ export class WarEventLogService {
     const warEndTime = parseCocTime(war.endTime ?? null);
     const warState = String(war.state ?? "").trim() || null;
     const observedAt = new Date();
-
-    // Keep WarAttacks as current-war-only storage for each clan.
-    await prisma.warAttacks.deleteMany({
-      where: {
-        clanTag: ownClanTag,
-        warStartTime: { not: warStartTime },
-      },
-    });
 
     const opponentMembers = Array.isArray(war.opponent?.members)
       ? (war.opponent?.members as WarMemberSnapshot[])
@@ -6989,13 +7061,35 @@ export class WarEventLogService {
           ...params.payload,
           guildId: params.sub.guildId,
         });
-        archivedWarId = Number.isFinite(Number(persistedWarId)) && Number(persistedWarId) > 0
-          ? Math.trunc(Number(persistedWarId))
-          : null;
+        if (!isSuccessfulWarArchiveResult(persistedWarId)) {
+          console.error(
+            `[war-events] event=archive_persistence_failed phase=initial guild=${params.sub.guildId} clan=${params.sub.clanTag} war_id=${params.resolvedWarId ?? "unknown"} war_start=${params.payload.warStartTime?.toISOString() ?? "unknown"} match_type=${params.payload.matchType} reason=empty_archive_result action=retry_pending_identity`,
+          );
+          return {
+            state: "failed",
+            warId:
+              params.resolvedWarId !== null
+                ? String(params.resolvedWarId)
+                : null,
+            reason: "archive_persistence_failed",
+          };
+        }
+        archivedWarId = Math.trunc(Number(persistedWarId));
+        console.info(
+          `[war-events] event=archive_persistence_success phase=initial guild=${params.sub.guildId} clan=${params.sub.clanTag} war_id=${archivedWarId} war_start=${params.payload.warStartTime?.toISOString() ?? "unknown"} match_type=${params.payload.matchType}`,
+        );
       } catch (err) {
         console.error(
-          `[war-events] persist war history failed guild=${params.sub.guildId} clan=${params.sub.clanTag} error=${formatError(err)}`,
+          `[war-events] event=archive_persistence_failed phase=initial guild=${params.sub.guildId} clan=${params.sub.clanTag} war_id=${params.resolvedWarId ?? "unknown"} war_start=${params.payload.warStartTime?.toISOString() ?? "unknown"} match_type=${params.payload.matchType} reason=exception action=retry_pending_identity error=${formatError(err)}`,
         );
+        return {
+          state: "failed",
+          warId:
+            params.resolvedWarId !== null
+              ? String(params.resolvedWarId)
+              : null,
+          reason: "archive_persistence_failed",
+        };
       }
       const canonicalized = await this.resolveCanonicalWarEndedPayloadContext(
         params.payload,
@@ -7034,16 +7128,29 @@ export class WarEventLogService {
               ...payloadForDelivery,
               guildId: params.sub.guildId,
             });
-          if (
-            Number.isFinite(Number(canonicalArchivedWarId)) &&
-            Number(canonicalArchivedWarId) > 0
-          ) {
-            archivedWarId = Math.trunc(Number(canonicalArchivedWarId));
+          if (!isSuccessfulWarArchiveResult(canonicalArchivedWarId)) {
+            console.error(
+              `[war-events] event=archive_persistence_failed phase=canonical_refresh guild=${params.sub.guildId} clan=${params.sub.clanTag} war_id=${archivedWarId} war_start=${payloadForDelivery.warStartTime?.toISOString() ?? "unknown"} match_type=${payloadForDelivery.matchType} reason=empty_archive_result action=retry_pending_identity`,
+            );
+            return {
+              state: "failed",
+              warId: String(archivedWarId),
+              reason: "archive_persistence_failed",
+            };
           }
+          archivedWarId = Math.trunc(Number(canonicalArchivedWarId));
+          console.info(
+            `[war-events] event=archive_persistence_success phase=canonical_refresh guild=${params.sub.guildId} clan=${params.sub.clanTag} war_id=${archivedWarId} war_start=${payloadForDelivery.warStartTime?.toISOString() ?? "unknown"} match_type=${payloadForDelivery.matchType}`,
+          );
         } catch (err) {
           console.error(
-            `[war-events] persist canonical war history failed guild=${params.sub.guildId} clan=${params.sub.clanTag} error=${formatError(err)}`,
+            `[war-events] event=archive_persistence_failed phase=canonical_refresh guild=${params.sub.guildId} clan=${params.sub.clanTag} war_id=${archivedWarId} war_start=${payloadForDelivery.warStartTime?.toISOString() ?? "unknown"} match_type=${payloadForDelivery.matchType} reason=exception action=retry_pending_identity error=${formatError(err)}`,
           );
+          return {
+            state: "failed",
+            warId: String(archivedWarId),
+            reason: "archive_persistence_failed",
+          };
         }
       }
       if (archivedWarId !== null) {
