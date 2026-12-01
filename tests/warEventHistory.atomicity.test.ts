@@ -17,6 +17,12 @@ const prismaMock = vi.hoisted(() => ({
   clanWarHistory: {
     findFirst: vi.fn(),
   },
+  warLookup: {
+    findUnique: vi.fn(),
+  },
+  clanWarParticipation: {
+    findMany: vi.fn(),
+  },
   warPlanComplianceEvaluation: {
     upsert: vi.fn(),
   },
@@ -74,6 +80,86 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
     );
     return { service, pointsSync, warPlanViolations, getParticipationInput: () => participationInput };
   }
+
+  it("verifies canonical history and matching WarLookup before treating an archive as complete", async () => {
+    const { service } = buildService([]);
+    vi.spyOn(service, "resolveExactCanonicalWarEndedHistoryRow").mockResolvedValue({
+      warId: 99,
+      syncNumber: 10,
+      matchType: "FWA",
+      expectedOutcome: "WIN",
+      actualOutcome: "WIN",
+      pointsAfterWar: 99,
+      clanName: "Alpha",
+      opponentTag: "#OPP",
+      opponentName: "Beta",
+      warStartTime: new Date("2026-03-30T00:00:00.000Z"),
+      warEndTime: new Date("2026-03-30T01:00:00.000Z"),
+    });
+    prismaMock.warLookup.findUnique.mockResolvedValue({
+      warId: "99",
+      clanTag: "#AAA111",
+      opponentTag: "#OPP",
+      startTime: new Date("2026-03-30T00:00:00.000Z"),
+      payload: {
+        warMeta: { warId: "99" },
+        compliance: { canonical: { participants: [{ playerTag: "#P1" }] } },
+      },
+    });
+    prismaMock.clanWarParticipation.findMany.mockResolvedValue([
+      { playerTag: "#P1" },
+    ]);
+
+    await expect(
+      service.isWarEndArchiveComplete({
+        guildId: "g1",
+        clanTag: "#AAA111",
+        opponentTag: "#OPP",
+        warStartTime: new Date("2026-03-30T00:00:00.000Z"),
+      }),
+    ).resolves.toBe(true);
+
+    expect(prismaMock.warLookup.findUnique).toHaveBeenCalledWith({
+      where: { warId: "99" },
+      select: {
+        warId: true,
+        clanTag: true,
+        opponentTag: true,
+        startTime: true,
+        payload: true,
+      },
+    });
+    expect(prismaMock.clanWarParticipation.findMany).toHaveBeenCalledWith({
+      where: { guildId: "g1", warId: "99", clanTag: "#AAA111" },
+      select: { playerTag: true },
+    });
+  });
+
+  it("does not treat a history-only row as a complete archive", async () => {
+    const { service } = buildService([]);
+    vi.spyOn(service, "resolveExactCanonicalWarEndedHistoryRow").mockResolvedValue({
+      warId: 99,
+      syncNumber: 10,
+      matchType: "FWA",
+      expectedOutcome: "WIN",
+      actualOutcome: "WIN",
+      pointsAfterWar: 99,
+      clanName: "Alpha",
+      opponentTag: "#OPP",
+      opponentName: "Beta",
+      warStartTime: new Date("2026-03-30T00:00:00.000Z"),
+      warEndTime: new Date("2026-03-30T01:00:00.000Z"),
+    });
+    prismaMock.warLookup.findUnique.mockResolvedValue(null);
+
+    await expect(
+      service.isWarEndArchiveComplete({
+        clanTag: "#AAA111",
+        opponentTag: "#OPP",
+        warStartTime: new Date("2026-03-30T00:00:00.000Z"),
+      }),
+    ).resolves.toBe(false);
+  });
 
   it("keeps history persistence and enrollment inside one transaction before downstream writes", async () => {
     const order: string[] = [];

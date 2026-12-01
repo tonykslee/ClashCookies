@@ -244,6 +244,83 @@ export class WarEventHistoryService {
     };
   }
 
+  /** Purpose: verify that the canonical history transaction also committed its lookup payload. */
+  async isWarEndArchiveComplete(input: {
+    guildId?: string | null;
+    clanTag: string;
+    opponentTag: string | null | undefined;
+    warStartTime: Date | null;
+    warId?: number | null;
+  }): Promise<boolean> {
+    const exactRow =
+      input.warId !== null &&
+      input.warId !== undefined &&
+      Number.isFinite(Number(input.warId))
+        ? { warId: Math.trunc(Number(input.warId)), warStartTime: input.warStartTime }
+        : await this.resolveExactCanonicalWarEndedHistoryRow(input);
+    if (!exactRow || exactRow.warId <= 0) return false;
+
+    const lookup = await prisma.warLookup.findUnique({
+      where: { warId: String(exactRow.warId) },
+      select: {
+        warId: true,
+        clanTag: true,
+        opponentTag: true,
+        startTime: true,
+        payload: true,
+      },
+    });
+    if (!lookup || lookup.payload === null || lookup.payload === undefined) {
+      return false;
+    }
+    const identityMatches =
+      normalizeTag(lookup.clanTag) === normalizeTag(input.clanTag) &&
+      normalizeTag(lookup.opponentTag ?? "") === normalizeTag(input.opponentTag ?? "") &&
+      sameDate(lookup.startTime, exactRow.warStartTime);
+    if (!identityMatches) return false;
+
+    const lookupPayload =
+      typeof lookup.payload === "object" && lookup.payload !== null
+        ? (lookup.payload as {
+            clan?: { members?: unknown };
+            compliance?: { canonical?: { participants?: unknown } };
+          })
+        : null;
+    const participantSource =
+      Array.isArray(lookupPayload?.compliance?.canonical?.participants)
+        ? lookupPayload.compliance?.canonical?.participants
+        : lookupPayload?.clan?.members;
+    const participantTags = Array.isArray(participantSource)
+      ? participantSource
+          .map((participant) =>
+            normalizeTag(
+              typeof participant === "object" && participant !== null
+                ? String((participant as { playerTag?: unknown }).playerTag ?? "")
+                : "",
+            ),
+          )
+          .filter((tag): tag is string => Boolean(tag))
+      : [];
+    const guildId = String(input.guildId ?? "").trim();
+    if (guildId && participantTags.length > 0) {
+      const participationRows = await prisma.clanWarParticipation.findMany({
+        where: {
+          guildId,
+          warId: String(exactRow.warId),
+          clanTag: normalizeTag(input.clanTag),
+        },
+        select: { playerTag: true },
+      });
+      const persistedParticipantTags = new Set(
+        participationRows.map((row) => normalizeTag(row.playerTag)),
+      );
+      if (participantTags.some((tag) => !persistedParticipantTags.has(tag))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /** Purpose: resolve canonical persisted ended-war identity/metadata for downstream notify rendering. */
   async resolveCanonicalWarEndedContext(input: {
     clanTag: string;
@@ -517,6 +594,7 @@ export class WarEventHistoryService {
     teamSize?: number | null;
     prepStartTime: Date | null;
     warStartTime: Date | null;
+    preserveCurrentWar?: boolean;
   }): Promise<number | null> {
     if (payload.eventType !== "war_ended") return null;
 
@@ -1089,9 +1167,11 @@ export class WarEventHistoryService {
     await prisma.warAttacks.deleteMany({
       where: { warId: persistedWarId },
     });
-    await prisma.currentWar.deleteMany({
-      where: { warId: persistedWarId },
-    });
+    if (!payload.preserveCurrentWar) {
+      await prisma.currentWar.deleteMany({
+        where: { warId: persistedWarId },
+      });
+    }
     return persistedWarId;
   }
 
