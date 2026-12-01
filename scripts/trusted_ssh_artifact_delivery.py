@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import errno
 import hashlib
 import importlib.util
@@ -32,7 +32,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import BinaryIO, Iterator, Any
+from typing import BinaryIO, Iterator, Any, Callable
 from zipfile import ZipFile, BadZipFile
 
 import runtime_artifact_provenance as provenance
@@ -51,7 +51,6 @@ MAX_VERIFICATION_CONTEXT_BYTES = provenance.MAX_BUNDLE_BYTES
 MAX_AGGREGATE_BYTES = MAX_SERVICE_ZIP_BYTES + provenance.MAX_BUNDLE_BYTES + provenance.MAX_AUTHORIZATION_RECORD_BYTES + MAX_VERIFICATION_CONTEXT_BYTES
 MAX_RECEIVING_SECONDS = 180
 MAX_SSH_OUTPUT_BYTES = 64 * 1024
-MAX_VALIDATOR_EXPANDED_BYTES = 2 * 1024 * 1024 * 1024
 MAX_CHECKSUM_BYTES = 512
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_SIDECAR_BYTES = MAX_CHECKSUM_BYTES + MAX_MANIFEST_BYTES
@@ -59,14 +58,13 @@ MAX_REPLAY_RECORD_BYTES = provenance.MAX_ARTIFACT_JSON_BYTES
 MAX_CANDIDATE_CONTEXT_COPIES = 2
 MAX_REPLAY_JOURNAL_COPIES = 2
 MAX_REPLAY_JOURNAL_INODES = 3  # lock, durable entry, and one atomic-replace temporary
-# This is a simultaneous-capacity admission bound, not an expected-use
-# estimate.  It covers the framed input, attempt snapshot, publication copy,
-# retained-publication verification snapshot, bundle/root snapshots, archive
-# snapshots, extracted archive/sidecars, and validator expansion.
-MAX_TEMPORARY_BYTES = (4 * MAX_SERVICE_ZIP_BYTES) + (3 * provenance.MAX_BUNDLE_BYTES) + (2 * provenance.MAX_ARCHIVE_BYTES) + MAX_SIDECAR_BYTES + (MAX_CANDIDATE_CONTEXT_COPIES * MAX_VERIFICATION_CONTEXT_BYTES) + (MAX_REPLAY_JOURNAL_COPIES * MAX_REPLAY_RECORD_BYTES) + MAX_VALIDATOR_EXPANDED_BYTES
+# This is a fixed framing/snapshot overhead bound for low-level callers.
+# Production admission adds the exact authenticated extraction allocation after
+# archive validation instead of reserving a global validator expansion maximum.
+MAX_FRAME_WORKSPACE_BYTES = MAX_AGGREGATE_BYTES + MAX_SIDECAR_BYTES + MAX_HEADER_BYTES
 DEFAULT_DATABASE_HEADROOM_BYTES = 512 * 1024 * 1024
 DEFAULT_HOST_HEADROOM_BYTES = 256 * 1024 * 1024
-DEFAULT_INCREMENTAL_PRESERVATION_BYTES = provenance.MAX_ARCHIVE_BYTES
+DEFAULT_INCREMENTAL_PRESERVATION_BYTES = 0
 RECEIVER_AUTHORIZATION_POLICY_ENV = "CC_RECEIVER_AUTHORIZATION_POLICY"
 RECEIVER_CONFIG_ENV = {
     "repository_root": "CC_RECEIVER_REPOSITORY_ROOT",
@@ -93,10 +91,21 @@ class DeliveryLimits:
     max_aggregate_bytes: int = MAX_AGGREGATE_BYTES
     max_elapsed_seconds: int = MAX_RECEIVING_SECONDS
     max_subprocess_output_bytes: int = MAX_SSH_OUTPUT_BYTES
-    max_temporary_bytes: int = MAX_TEMPORARY_BYTES
+    # This is a strict fallback workspace cap for low-level callers. Production
+    # admission replaces it with an artifact-specific plan before bytes arrive.
+    max_temporary_bytes: int = MAX_FRAME_WORKSPACE_BYTES
     database_headroom_bytes: int = DEFAULT_DATABASE_HEADROOM_BYTES
     host_headroom_bytes: int = DEFAULT_HOST_HEADROOM_BYTES
     incremental_preservation_bytes: int = DEFAULT_INCREMENTAL_PRESERVATION_BYTES
+
+
+@dataclass(frozen=True)
+class DeliveryStoragePlan:
+    temporary_bytes: int
+    persistent_bytes: int
+    incremental_preservation_bytes: int = 0
+    temporary_inodes: int = retention.DEFAULT_TEMP_INODES
+    persistent_inodes: int = retention.DEFAULT_PERSISTENT_INODES
 
 
 @dataclass(frozen=True)
@@ -502,7 +511,15 @@ def _validate_frame_header(header: Any, limits: DeliveryLimits) -> tuple[dict[st
     return _identity_payload(identity), files
 
 
-def _read_frame(stream: BinaryIO, attempt_root: Path, limits: DeliveryLimits, deadline: float | None = None) -> tuple[dict[str, Any], dict[str, Path], str]:
+def _read_frame(
+    stream: BinaryIO,
+    attempt_root: Path,
+    limits: DeliveryLimits,
+    deadline: float | None = None,
+    *,
+    expected_identity: Any | None = None,
+    before_copy: Callable[[int], None] | None = None,
+) -> tuple[dict[str, Any], dict[str, Path], str]:
     _require(_read_exact(stream, len(FRAME_MAGIC), deadline) == FRAME_MAGIC, "delivery frame magic is invalid")
     header_size = int.from_bytes(_read_exact(stream, 4, deadline), "big")
     _require(0 < header_size <= MAX_HEADER_BYTES, "delivery frame header size is out of bounds")
@@ -511,6 +528,12 @@ def _read_frame(stream: BinaryIO, attempt_root: Path, limits: DeliveryLimits, de
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         _fail(f"delivery frame header is malformed: {error}")
     identity_payload, descriptors = _validate_frame_header(header, limits)
+    if expected_identity is not None:
+        _require(identity_from_json(header["identity"]) == expected_identity, "delivery frame identity does not match the independently expected identity")
+        service_descriptor = next(item for item in descriptors if item["name"] == "artifact-service.zip")
+        _require(service_descriptor["bytes"] == expected_identity.artifact_service_zip_bytes, "delivery artifact-service ZIP size does not match the independently expected identity")
+    if before_copy is not None:
+        before_copy(sum(item["bytes"] for item in descriptors))
     files: dict[str, Path] = {}
     for item in descriptors:
         name = item["name"]
@@ -579,7 +602,16 @@ def _extract_original_entries(snapshot: provenance.ZipSnapshot, identity: Any, o
     return outputs[identity.archive_name], outputs[f"{identity.archive_name}.sha256"], outputs[f"{identity.archive_name}.manifest.json"]
 
 
-def _validate_inner_archive(archive: Path, checksum: Path, manifest: Path, identity: Any, staging: Path, expected_context: dict[str, Any] | None = None, snapshot_root: Path | None = None) -> None:
+def _validate_inner_archive(
+    archive: Path,
+    checksum: Path,
+    manifest: Path,
+    identity: Any,
+    staging: Path,
+    expected_context: dict[str, Any] | None = None,
+    snapshot_root: Path | None = None,
+    storage_admission: Callable[[dict[str, int]], None] | None = None,
+) -> dict[str, int]:
     validator = _load_validator()
     limits = validator.Limits()
     snapshot = validator.snapshot_source(archive, limits, workspace_root=snapshot_root)
@@ -612,9 +644,22 @@ def _validate_inner_archive(archive: Path, checksum: Path, manifest: Path, ident
         validator.validate_manifest(external, archive.name, snapshot.size, snapshot.digest, expected, embedded=False)
         validator.compare_manifests(embedded, external)
         _require(validator.archive_input_hashes(metadata_files, entries) == external["inputs"], "packaged input hashes or migration inventory do not match manifest")
+        if hasattr(validator, "extracted_footprint_bytes"):
+            footprint = validator.extracted_footprint_bytes(entries)
+            _require(external["measurements"]["extractedFootprintBytes"] == footprint, "manifest extracted footprint does not match archive")
+            measurement = {
+                "extracted_footprint_bytes": footprint,
+                "extracted_allocation_bytes": validator.extracted_allocation_bytes(entries),
+                "entries": len(entries),
+            }
+        else:
+            measurement = {"extracted_footprint_bytes": 0, "extracted_allocation_bytes": 0, "entries": len(entries)}
+        if storage_admission is not None:
+            storage_admission(measurement)
         validator.extract_archive(snapshot, entries, file_hashes, staging, limits, snapshot.digest)
     finally:
         validator.cleanup_snapshot(snapshot)
+    return measurement
 
 
 def _validate_provenance_binding(identity: Any, expectation: dict[str, Any], verified: Any) -> None:
@@ -771,10 +816,10 @@ def _fsync_existing_publication(path: Path, expected_bundle: tuple[str, int] | N
         os.close(descriptor)
 
 
-def _publish_payload(staging: Path, publication_root: Path, identity: Any, expected_bundle: tuple[str, int] | None = None, expected_authorization: tuple[str, int] | None = None, expected_verification: dict[str, tuple[str, int]] | None = None, expected_candidate_context: tuple[str, int] | None = None, staging_owner: _OwnedTempDirectory | None = None) -> tuple[Path, bool]:
+def _publish_payload(staging: Path, publication_root: Path, identity: Any, expected_bundle: tuple[str, int] | None = None, expected_authorization: tuple[str, int] | None = None, expected_verification: dict[str, tuple[str, int]] | None = None, expected_candidate_context: tuple[str, int] | None = None, staging_owner: _OwnedTempDirectory | None = None, workspace_limit: int = MAX_FRAME_WORKSPACE_BYTES) -> tuple[Path, bool]:
     destination = publication_root / _safe_publication_name(identity)
     _require(staging.parent.absolute() == publication_root.absolute(), "publication staging must be directly inside the configured publication directory")
-    _attempt_bytes(staging, MAX_TEMPORARY_BYTES)
+    _attempt_bytes(staging, workspace_limit)
     _fsync_tree(staging)
     root_metadata = os.lstat(publication_root)
     root_descriptor = os.open(publication_root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
@@ -858,7 +903,53 @@ def _publication_payload(staging: Path, identity: Any, service_zip_snapshot: pro
     return bundle_result, authorization_result, verification_result, candidate_context_result
 
 
-def _assert_delivery_storage(receiving_root: Path, limits: DeliveryLimits, publication_root: Path | None = None, *, additional_paths: tuple[Path, ...] = ()) -> None:
+def _default_delivery_storage_plan(limits: DeliveryLimits) -> DeliveryStoragePlan:
+    return DeliveryStoragePlan(
+        temporary_bytes=limits.max_temporary_bytes,
+        persistent_bytes=limits.max_service_zip_bytes + (4 * limits.max_bundle_bytes) + limits.max_authorization_bytes + MAX_REPLAY_RECORD_BYTES,
+        incremental_preservation_bytes=limits.incremental_preservation_bytes,
+        temporary_inodes=retention.DEFAULT_TEMP_INODES + MAX_CANDIDATE_CONTEXT_COPIES + MAX_REPLAY_JOURNAL_COPIES,
+        persistent_inodes=retention.DEFAULT_PERSISTENT_INODES + 1 + MAX_REPLAY_JOURNAL_INODES,
+    )
+
+
+def _delivery_storage_plan(identity: Any, *, frame_bytes: int, extracted_allocation_bytes: int = 0, extracted_entries: int = 0) -> DeliveryStoragePlan:
+    """Calculate only the bytes that coexist for this exact artifact.
+
+    The frame and snapshots are transient. The retained publication is counted
+    once as persistent evidence. Existing retained releases are observed by `assess_storage`
+    and are not added again.
+    """
+    _validate_delivery_identity(identity)
+    _require(type(frame_bytes) is int and frame_bytes >= identity.artifact_service_zip_bytes, "delivery frame byte count is invalid")
+    _require(type(extracted_allocation_bytes) is int and extracted_allocation_bytes >= 0, "extracted allocation byte count is invalid")
+    _require(type(extracted_entries) is int and extracted_entries >= 0, "extracted entry count is invalid")
+    evidence_bytes = frame_bytes - identity.artifact_service_zip_bytes
+    transient = (
+        frame_bytes
+        + identity.artifact_service_zip_bytes
+        + (2 * identity.archive_bytes)
+        + MAX_SIDECAR_BYTES
+        + extracted_allocation_bytes
+        + MAX_HEADER_BYTES
+    )
+    persistent = (
+        identity.artifact_service_zip_bytes
+        + evidence_bytes
+        + (3 * MAX_BUNDLE_BYTES)
+        + (MAX_REPLAY_RECORD_BYTES if identity.artifact_class == provenance.PRODUCTION_CANDIDATE_ARTIFACT_CLASS else 0)
+        + MAX_HEADER_BYTES
+    )
+    return DeliveryStoragePlan(
+        temporary_bytes=transient,
+        persistent_bytes=persistent,
+        temporary_inodes=retention.DEFAULT_TEMP_INODES + extracted_entries + MAX_CANDIDATE_CONTEXT_COPIES + MAX_REPLAY_JOURNAL_COPIES,
+        persistent_inodes=retention.DEFAULT_PERSISTENT_INODES + 4 + (MAX_REPLAY_JOURNAL_INODES if identity.artifact_class == provenance.PRODUCTION_CANDIDATE_ARTIFACT_CLASS else 0),
+    )
+
+
+def _assert_delivery_storage(receiving_root: Path, limits: DeliveryLimits, publication_root: Path | None = None, *, additional_paths: tuple[Path, ...] = (), storage_plan: DeliveryStoragePlan | None = None) -> None:
+    plan = storage_plan or _default_delivery_storage_plan(limits)
     admission_paths = tuple(path for path in (receiving_root, publication_root, *additional_paths) if path is not None)
     for root in admission_paths:
         if root is None:
@@ -867,20 +958,20 @@ def _assert_delivery_storage(receiving_root: Path, limits: DeliveryLimits, publi
             free = shutil.disk_usage(root).free
         except OSError as error:
             _fail(f"delivery storage availability cannot be checked: {error}")
-        _require(free >= limits.max_temporary_bytes, "delivery storage does not have enough bounded temporary capacity")
+        _require(free >= plan.temporary_bytes, "delivery storage does not have enough artifact-specific temporary capacity")
     if publication_root is not None:
         assessment = retention.assess_storage(
             list(admission_paths),
-            temporary_bytes=limits.max_temporary_bytes,
-            persistent_bytes=limits.max_service_zip_bytes + (4 * limits.max_bundle_bytes) + limits.max_authorization_bytes + MAX_REPLAY_RECORD_BYTES,
+            temporary_bytes=plan.temporary_bytes,
+            persistent_bytes=plan.persistent_bytes,
             preserved_runtime_bytes=retention.retained_bytes(publication_root),
-            incremental_preservation_bytes=limits.incremental_preservation_bytes,
+            incremental_preservation_bytes=plan.incremental_preservation_bytes,
             database_headroom_bytes=limits.database_headroom_bytes,
             host_headroom_bytes=limits.host_headroom_bytes,
-            temporary_inodes=retention.DEFAULT_TEMP_INODES + MAX_CANDIDATE_CONTEXT_COPIES + MAX_REPLAY_JOURNAL_COPIES,
-            persistent_inodes=retention.DEFAULT_PERSISTENT_INODES + 1 + MAX_REPLAY_JOURNAL_INODES,
+            temporary_inodes=plan.temporary_inodes,
+            persistent_inodes=plan.persistent_inodes,
         )
-        _require(assessment.status == "PASS", "delivery storage admission is insufficient for bounded temporary and retained evidence capacity")
+        _require(assessment.status == "PASS", "delivery storage admission is insufficient for artifact-specific temporary and retained evidence capacity")
 
 
 def _register_retained_delivery(publication_root: Path, repository_root: Path, destination: Path, identity: Any, *, authorization_envelope: Any = None, authorization_journal: Any = None, authorization_revision_allowlist: Any = None, authorization_trust: Any = None, authorization_operation: str | None = None, excluded_roots: tuple[Path, ...] = (), synthetic_test: bool = False) -> None:
@@ -1060,12 +1151,14 @@ def publish_development_delivery(
     _assert_external_directory(receiving_root, repository_root, "receiving workspace")
     _assert_external_directory(publication_root, repository_root, "publication directory")
     _assert_non_overlapping([(receiving_root, "receiving workspace"), (publication_root, "publication directory"), (trusted_root, "trusted root")])
-    _assert_delivery_storage(receiving_root, limits, publication_root)
+    storage_plan = _delivery_storage_plan(expected_identity, frame_bytes=service_zip.stat().st_size + attestation_bundle.stat().st_size)
+    limits = replace(limits, max_temporary_bytes=storage_plan.temporary_bytes)
+    _assert_delivery_storage(receiving_root, limits, publication_root, storage_plan=storage_plan)
     _assert_private_input(service_zip, repository_root, "received artifact-service ZIP", limits.max_service_zip_bytes)
     _assert_private_input(attestation_bundle, repository_root, "received attestation bundle", limits.max_bundle_bytes)
     _assert_private_input(trusted_root, repository_root, "independently configured trusted root", limits.max_bundle_bytes)
     with _receiver_lock(receiving_root), retention.activity_lock(publication_root), _initialized_retention(publication_root, repository_root), _owned_temp_directory(receiving_root, "clashcookies-delivery-") as attempt_owner:
-        _assert_delivery_storage(receiving_root, limits, publication_root)
+        _assert_delivery_storage(receiving_root, limits, publication_root, storage_plan=storage_plan)
         attempt = attempt_owner.path
         assert attempt is not None
         snapshot = provenance.open_zip_snapshot(service_zip, directory=attempt)
@@ -1074,7 +1167,18 @@ def publish_development_delivery(
             provenance.inspect_artifact_service_zip_snapshot(snapshot, expected_identity.archive_name, expected_identity.archive_sha256, expected_identity.archive_bytes)
             archive, checksum, manifest = _extract_original_entries(snapshot, expected_identity, attempt)
             staging = attempt / "validated-runtime"
-            _validate_inner_archive(archive, checksum, manifest, expected_identity, staging, offline_expectation, snapshot_root=attempt)
+            def admit(measurement: dict[str, int]) -> None:
+                nonlocal limits, storage_plan
+                storage_plan = _delivery_storage_plan(
+                    expected_identity,
+                    frame_bytes=service_zip.stat().st_size + attestation_bundle.stat().st_size,
+                    extracted_allocation_bytes=measurement["extracted_allocation_bytes"],
+                    extracted_entries=measurement["entries"],
+                )
+                limits = replace(limits, max_temporary_bytes=storage_plan.temporary_bytes)
+                _assert_delivery_storage(receiving_root, limits, publication_root, storage_plan=storage_plan)
+
+            _validate_inner_archive(archive, checksum, manifest, expected_identity, staging, offline_expectation, snapshot_root=attempt, storage_admission=admit)
             # The offline verifier is called only after the received bytes have
             # been snapshotted.  The caller's API-correlation metadata is kept
             # separate and must not be reconstructed from this payload.
@@ -1104,7 +1208,7 @@ def publish_development_delivery(
                 retained_expectation = dict(offline_expectation)
                 retained_expectation.update({"contract": "clashcookies.retained-verification-expectation", "version": 1, "identity_sha256": _identity_digest(expected_identity), "trusted_root_sha256": root_digest, "trusted_root_bytes": root_bytes, "trusted_root_version": root_digest[:16], "verifier_version": offline_expectation.get("verifier_version", provenance.SUPPORTED_GH_VERSION)})
                 expected_bundle, _, expected_verification, _ = _publication_payload(payload, expected_identity, snapshot, attestation_bundle, verification_expectation=retained_expectation, verification_receipt=authenticated.diagnostic_json(), trusted_root=trusted_root, trusted_root_expected=(root_digest, root_bytes))
-                destination, retry = _publish_payload(payload, publication_root, expected_identity, expected_bundle, expected_verification=expected_verification, staging_owner=payload_owner)
+                destination, retry = _publish_payload(payload, publication_root, expected_identity, expected_bundle, expected_verification=expected_verification, staging_owner=payload_owner, workspace_limit=limits.max_temporary_bytes)
                 _register_retained_delivery(publication_root, repository_root, destination, expected_identity)
         finally:
             provenance.close_zip_snapshot(snapshot)
@@ -1396,12 +1500,31 @@ def receive_command(args: argparse.Namespace) -> int:
     _assert_external_directory(publication_root, repository_root, "publication directory")
     _assert_non_overlapping([(receiving_root, "receiving workspace"), (publication_root, "publication directory"), (expected_identity_path, "expected identity"), *([(authorization_policy_path, "authorization policy")] if candidate_delivery else [])])
     limits = DeliveryLimits()
-    _assert_delivery_storage(receiving_root, limits, publication_root)
+    maximum_evidence = limits.max_bundle_bytes + (limits.max_authorization_bytes + limits.max_bundle_bytes if candidate_delivery else 0)
+    storage_plan = _delivery_storage_plan(expected_identity, frame_bytes=expected_identity.artifact_service_zip_bytes + maximum_evidence)
+    limits = replace(limits, max_temporary_bytes=storage_plan.temporary_bytes)
+    _assert_delivery_storage(receiving_root, limits, publication_root, storage_plan=storage_plan)
     with _receiver_deadline(limits.max_elapsed_seconds) as deadline, _receiver_lock(receiving_root), retention.activity_lock(publication_root), _initialized_retention(publication_root, repository_root), _owned_temp_directory(receiving_root, "clashcookies-receive-") as attempt_owner:
-        _assert_delivery_storage(receiving_root, limits, publication_root)
+        _assert_delivery_storage(receiving_root, limits, publication_root, storage_plan=storage_plan)
         attempt = attempt_owner.path
         assert attempt is not None
-        identity_payload, files, frame_destination = _read_frame(sys.stdin.buffer, attempt, limits, deadline)
+        actual_frame_bytes = 0
+
+        def before_copy(frame_bytes: int) -> None:
+            nonlocal actual_frame_bytes, limits, storage_plan
+            actual_frame_bytes = frame_bytes
+            storage_plan = _delivery_storage_plan(expected_identity, frame_bytes=frame_bytes)
+            limits = replace(limits, max_temporary_bytes=storage_plan.temporary_bytes)
+            _assert_delivery_storage(receiving_root, limits, publication_root, storage_plan=storage_plan)
+
+        identity_payload, files, frame_destination = _read_frame(
+            sys.stdin.buffer,
+            attempt,
+            limits,
+            deadline,
+            expected_identity=expected_identity,
+            before_copy=before_copy,
+        )
         _require(identity_payload == _identity_payload(expected_identity), "received identity is not the independently expected identity")
         # The destination is data, not shell syntax.  It is still bound to the
         # owner-configured receiver root before any bytes are accepted.
@@ -1428,7 +1551,18 @@ def receive_command(args: argparse.Namespace) -> int:
             provenance.inspect_artifact_service_zip_snapshot(snapshot, expected_identity.archive_name, expected_identity.archive_sha256, expected_identity.archive_bytes)
             archive, checksum, manifest = _extract_original_entries(snapshot, expected_identity, attempt)
             staging = attempt / "validated-runtime"
-            _validate_inner_archive(archive, checksum, manifest, expected_identity, staging, expectation, snapshot_root=attempt)
+            def admit(measurement: dict[str, int]) -> None:
+                nonlocal limits, storage_plan
+                storage_plan = _delivery_storage_plan(
+                    expected_identity,
+                    frame_bytes=actual_frame_bytes,
+                    extracted_allocation_bytes=measurement["extracted_allocation_bytes"],
+                    extracted_entries=measurement["entries"],
+                )
+                limits = replace(limits, max_temporary_bytes=storage_plan.temporary_bytes)
+                _assert_delivery_storage(receiving_root, limits, publication_root, storage_plan=storage_plan)
+
+            _validate_inner_archive(archive, checksum, manifest, expected_identity, staging, expectation, snapshot_root=attempt, storage_admission=admit)
             verified = provenance.run_gh_attestation_verify(
                 archive,
                 bundle=files["attestation-bundle.json"],
@@ -1462,7 +1596,7 @@ def receive_command(args: argparse.Namespace) -> int:
                 _require(authorization.scope == "forward-release" and authorization.context == provenance.OWNER_APPROVED_CANDIDATE_AUTHORIZATION_CONTEXT and authorization.verification_context_sha256 == candidate_context_digest and authorization.delivery_destination == str(publication_root), "candidate authorization is not an independently approved forward authorization bound to the exact verification context and receiver destination")
                 _candidate_context_file(candidate_context_path, expected_identity, authorization)
                 journal = provenance.AuthorizationReplayJournal(authorization_journal_path, repository_root=repository_root)
-                _assert_delivery_storage(receiving_root, limits, publication_root, additional_paths=(authorization_journal_path,))
+                _assert_delivery_storage(receiving_root, limits, publication_root, additional_paths=(authorization_journal_path,), storage_plan=storage_plan)
             _attempt_bytes(attempt, limits.max_temporary_bytes)
             with _owned_temp_directory(publication_root, "clashcookies-publication-") as payload_owner:
                 payload = payload_owner.path
@@ -1479,7 +1613,7 @@ def receive_command(args: argparse.Namespace) -> int:
                     if destination.exists():
                         _require(_payload_matches(destination, expected_identity, expected_bundle, expected_authorization, expected_verification, expected_context), "conflicting existing candidate publication or incomplete publication")
                     journal.reserve(envelope, expected_identity, allowlist, trust, operation="forward-release")
-                destination, retry = _publish_payload(payload, publication_root, expected_identity, expected_bundle, expected_authorization=expected_authorization, expected_verification=expected_verification, expected_candidate_context=expected_context, staging_owner=payload_owner)
+                destination, retry = _publish_payload(payload, publication_root, expected_identity, expected_bundle, expected_authorization=expected_authorization, expected_verification=expected_verification, expected_candidate_context=expected_context, staging_owner=payload_owner, workspace_limit=limits.max_temporary_bytes)
                 _register_retained_delivery(publication_root, repository_root, destination, expected_identity, authorization_envelope=envelope if candidate_delivery else None, authorization_journal=journal if candidate_delivery else None, authorization_revision_allowlist=allowlist if candidate_delivery else None, authorization_trust=trust if candidate_delivery else None, authorization_operation="forward-release" if candidate_delivery else None, excluded_roots=(receiving_root,))
             result = DeliveryResult("retry-success" if retry else "published", str(destination), _identity_digest(expected_identity), expected_identity.artifact_service_zip_sha256, expected_identity.artifact_service_zip_bytes, expected_identity.archive_sha256, expected_identity.archive_bytes, True, candidate_delivery)
             print(json.dumps(asdict(result), sort_keys=True))

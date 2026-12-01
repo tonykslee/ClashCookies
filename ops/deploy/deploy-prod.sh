@@ -576,6 +576,9 @@ run_owned_container() {
     --memory-swap "$DEPLOY_CANDIDATE_MEMORY_SWAP_LIMIT" \
     --cpus "$DEPLOY_CANDIDATE_CPUS" \
     --pids-limit "$DEPLOY_CANDIDATE_PIDS_LIMIT" \
+    --log-driver json-file \
+    --log-opt max-size=25m \
+    --log-opt max-file=3 \
     "${run_args[@]}")"; then
     :
   else
@@ -1426,6 +1429,9 @@ start_app_container() {
     -e "BUILD_SHA=${revision}" \
     -e "CLASHCOOKIES_PREBUILT=${prebuilt}" \
     -w /app \
+    --log-driver json-file \
+    --log-opt max-size=25m \
+    --log-opt max-file=3 \
     -v "$app_dir:/app" \
     "${volume_args[@]}" \
     -v "$yarn_cache_volume:/usr/local/share/.cache/yarn" \

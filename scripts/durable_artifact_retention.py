@@ -2296,14 +2296,17 @@ class RetentionStore:
                 with ZipFile(release_path / "artifact-service.zip") as service:
                     _require(identity["archive_name"] in service.namelist(), "retained artifact is missing the authenticated archive")
                     with service.open(identity["archive_name"]) as source, archive_path.open("wb") as target:
-                        remaining = provenance.MAX_ARCHIVE_BYTES
+                        expected_archive_bytes = int(identity["archive_bytes"])
+                        copied_archive_bytes = 0
+                        remaining = expected_archive_bytes
                         while remaining:
                             chunk = source.read(min(1024 * 1024, remaining))
                             if not chunk:
                                 break
                             target.write(chunk)
+                            copied_archive_bytes += len(chunk)
                             remaining -= len(chunk)
-                        _require(source.read(1) == b"", "retained archive exceeds the verification limit")
+                        _require(copied_archive_bytes == expected_archive_bytes and source.read(1) == b"", "retained archive does not match the authenticated exact size")
                 actual_version = verifier_version or expectation.get("verifier_version", provenance.SUPPORTED_GH_VERSION)
                 verified = provenance.run_gh_attestation_verify(archive_path, bundle=release_path / "attestation-bundle.json", repository=expectation["repository"], signer_workflow=expectation["signer_workflow"], signer_revision=expectation["signer_revision"], source_ref=expectation["source_ref"], source_sha=expectation["source_sha"], verifier_version=actual_version, custom_trusted_root=trusted_root, offline=True, repository_root=self.repository_root, excluded_roots=(self.repository_root, self.root, *excluded_roots))
                 _require(verified.get("_trustedRootSha256") == root_digest and verified.get("_trustedRootBytes") == root_bytes, "offline verifier did not report the independently pinned trusted-root snapshot")

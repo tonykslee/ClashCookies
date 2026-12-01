@@ -2911,7 +2911,15 @@ def _load_hardened_validator() -> Any:
     return module
 
 
-def validate_candidate_archive_contents(service_zip: Path, identity: TrustedReleaseIdentity, run_metadata: dict[str, Any], *, workspace: Path) -> dict[str, Any]:
+def validate_candidate_archive_contents(
+    service_zip: Path,
+    identity: TrustedReleaseIdentity,
+    run_metadata: dict[str, Any],
+    *,
+    workspace: Path,
+    extract: bool = True,
+    measurement: dict[str, int] | None = None,
+) -> dict[str, Any]:
     """Run the existing checksum, manifest, preflight, and safe extraction boundary."""
     archive, checksum, manifest = _extract_candidate_service_entries(service_zip, identity, workspace)
     validator = _load_hardened_validator()
@@ -2946,7 +2954,19 @@ def validate_candidate_archive_contents(service_zip: Path, identity: TrustedRele
         validator.validate_manifest(external, archive.name, snapshot.size, snapshot.digest, expected, embedded=False)
         validator.compare_manifests(embedded, external)
         require(validator.archive_input_hashes(metadata_files, entries) == external["inputs"], "candidate archive input hashes do not match the manifest")
-        validator.extract_archive(snapshot, entries, file_hashes, extraction, limits, snapshot.digest)
+        footprint = validator.extracted_footprint_bytes(entries)
+        require(external["measurements"]["extractedFootprintBytes"] == footprint, "manifest extracted footprint does not match archive")
+        if measurement is not None:
+            measurement.update(
+                {
+                    "extracted_footprint_bytes": footprint,
+                    "extracted_allocation_bytes": validator.extracted_allocation_bytes(entries),
+                    "entries": len(entries),
+                    "validation_sidecar_bytes": checksum.stat().st_size + manifest.stat().st_size,
+                }
+            )
+        if extract:
+            validator.extract_archive(snapshot, entries, file_hashes, extraction, limits, snapshot.digest)
     finally:
         validator.cleanup_snapshot(snapshot)
     return {"status": "hardened-validated", "archiveName": identity.archive_name, "archiveSha256": identity.archive_sha256, "archiveBytes": identity.archive_bytes, "extracted": True}

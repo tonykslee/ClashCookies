@@ -35,6 +35,8 @@ LIFECYCLE_CONTRACT = "clashcookies.immutable-runtime-lifecycle"
 LIFECYCLE_VERSION = 1
 MAX_DOCKER_OUTPUT_BYTES = 2 * 1024 * 1024
 MAX_HEALTH_BYTES = 256 * 1024
+IMMUTABLE_LOG_DRIVER = "json-file"
+IMMUTABLE_LOG_OPTIONS = {"max-size": "25m", "max-file": "3"}
 DEFAULT_DOCKER_TIMEOUT_SECONDS = 30.0
 DEFAULT_STOP_TIMEOUT_SECONDS = 20.0
 DEFAULT_HEALTH_TIMEOUT_SECONDS = 30.0
@@ -249,7 +251,7 @@ class ImmutableRuntimeLifecycle:
     def _configuration_digest(self, contract: RuntimeExecutionContract, *, actual: dict[str, Any] | None = None) -> str:
         build_sha = contract.source_sha or contract.release_id
         expected_env = self._expected_env(contract)
-        payload = actual or {"image_id": contract.image_id, "command": list(contract.command), "entrypoint": [], "working_dir": "/app", "network": self.config.network, "port": [("127.0.0.1", str(self.config.host_port))], "readonly_rootfs": True, "restart": "no", "env": expected_env, "env_file_sha256": self._env_file_sha256}
+        payload = actual or {"image_id": contract.image_id, "command": list(contract.command), "entrypoint": [], "working_dir": "/app", "network": self.config.network, "port": [("127.0.0.1", str(self.config.host_port))], "readonly_rootfs": True, "restart": "no", "logging": {"driver": IMMUTABLE_LOG_DRIVER, "options": dict(IMMUTABLE_LOG_OPTIONS)}, "env": expected_env, "env_file_sha256": self._env_file_sha256}
         if actual is not None:
             payload = dict(payload)
             payload["env_file_sha256"] = self._env_file_sha256
@@ -365,7 +367,7 @@ class ImmutableRuntimeLifecycle:
 
     def _run_arguments(self, contract: RuntimeExecutionContract) -> list[str]:
         build_sha = contract.source_sha or contract.release_id
-        arguments = ["run", "--detach", "--pull=never", "--platform", contract.platform, "--name", self.config.container_name, "--restart", "no", "--init", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m", "--network", self.config.network, "--label", "com.clashcookies.runtime=immutable", "--label", f"com.clashcookies.activation-operation={contract.operation_id}", "--label", f"com.clashcookies.release={contract.release_id}", "--label", f"com.clashcookies.preparation={contract.preparation_metadata_sha256 or 'legacy'}", "--label", f"com.clashcookies.source-sha={build_sha}", "--publish", f"127.0.0.1:{self.config.host_port}:8080", "--env", f"BUILD_SHA={build_sha}", "--env", f"CLASHCOOKIES_RUNTIME_IDENTITY_SHA256={contract.release_id}", "--env", f"CLASHCOOKIES_PREPARATION_METADATA_SHA256={contract.preparation_metadata_sha256 or 'legacy'}", "--env", f"CLASHCOOKIES_ACTIVATION_OPERATION_ID={contract.operation_id}", "--env", f"CLASHCOOKIES_HEALTH_PROVENANCE={self.config.health_provenance}"]
+        arguments = ["run", "--detach", "--pull=never", "--platform", contract.platform, "--name", self.config.container_name, "--restart", "no", "--init", "--read-only", "--log-driver", IMMUTABLE_LOG_DRIVER, "--log-opt", f"max-size={IMMUTABLE_LOG_OPTIONS['max-size']}", "--log-opt", f"max-file={IMMUTABLE_LOG_OPTIONS['max-file']}", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m", "--network", self.config.network, "--label", "com.clashcookies.runtime=immutable", "--label", f"com.clashcookies.activation-operation={contract.operation_id}", "--label", f"com.clashcookies.release={contract.release_id}", "--label", f"com.clashcookies.preparation={contract.preparation_metadata_sha256 or 'legacy'}", "--label", f"com.clashcookies.source-sha={build_sha}", "--publish", f"127.0.0.1:{self.config.host_port}:8080", "--env", f"BUILD_SHA={build_sha}", "--env", f"CLASHCOOKIES_RUNTIME_IDENTITY_SHA256={contract.release_id}", "--env", f"CLASHCOOKIES_PREPARATION_METADATA_SHA256={contract.preparation_metadata_sha256 or 'legacy'}", "--env", f"CLASHCOOKIES_ACTIVATION_OPERATION_ID={contract.operation_id}", "--env", f"CLASHCOOKIES_HEALTH_PROVENANCE={self.config.health_provenance}"]
         if contract.env_file is not None:
             arguments.extend(["--env-file", str(contract.env_file)])
         arguments.extend(["--workdir", "/app", "--volume", f"{contract.runtime_root}:/app:ro", "--entrypoint", "", contract.image, *contract.command])
@@ -404,6 +406,9 @@ class ImmutableRuntimeLifecycle:
         _require(config.get("WorkingDir") == "/app", "container working directory is not exact")
         host_config = inspected.get("HostConfig") or {}
         _require(host_config.get("ReadonlyRootfs") is True, "container root filesystem is not read-only")
+        log_config = host_config.get("LogConfig") or {}
+        log_options = log_config.get("Config") or {}
+        _require(log_config.get("Type") == IMMUTABLE_LOG_DRIVER and all(str(log_options.get(key)) == value for key, value in IMMUTABLE_LOG_OPTIONS.items()), "container log rotation is not the bounded immutable policy")
         restart_name = str((host_config.get("RestartPolicy") or {}).get("Name", ""))
         _require(restart_name in {"", "no"}, "candidate automatic restart policy is not disabled")
         network_mode = str(host_config.get("NetworkMode", ""))
@@ -422,7 +427,7 @@ class ImmutableRuntimeLifecycle:
         mounts = self._mounts(inspected)
         app_mount = next(item for item in mounts if item.get("Destination") == "/app")
         _require(Path(str(app_mount.get("Source"))).resolve() == contract.runtime_root.resolve(), "container runtime mount source is substituted")
-        actual_config = {"image_id": inspected.get("Image"), "command": list(config.get("Cmd") or []), "entrypoint": list(config.get("Entrypoint") or []), "working_dir": config.get("WorkingDir"), "network": self.config.network if network_mode == "default" and self.config.network == "bridge" else network_mode, "port": sorted((str(item.get("HostIp", "127.0.0.1")), str(item.get("HostPort"))) for item in bound if isinstance(item, dict)), "readonly_rootfs": host_config.get("ReadonlyRootfs"), "restart": restart_name, "env": {key: env.get(key) for key in expected_env}}
+        actual_config = {"image_id": inspected.get("Image"), "command": list(config.get("Cmd") or []), "entrypoint": list(config.get("Entrypoint") or []), "working_dir": config.get("WorkingDir"), "network": self.config.network if network_mode == "default" and self.config.network == "bridge" else network_mode, "port": sorted((str(item.get("HostIp", "127.0.0.1")), str(item.get("HostPort"))) for item in bound if isinstance(item, dict)), "readonly_rootfs": host_config.get("ReadonlyRootfs"), "restart": restart_name, "logging": {"driver": log_config.get("Type"), "options": {key: str(log_options.get(key)) for key in IMMUTABLE_LOG_OPTIONS}}, "env": {key: env.get(key) for key in expected_env}}
         actual_configuration_sha256 = self._configuration_digest(contract, actual=actual_config)
         _require(actual_configuration_sha256 == contract.configuration_sha256, "container configuration digest is not bound to actual inspected configuration")
         pid = int(state.get("Pid", 0))

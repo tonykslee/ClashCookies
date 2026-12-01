@@ -152,6 +152,38 @@ class Entry:
     link: str
 
 
+ALLOCATION_BLOCK_BYTES = 4096
+
+
+def extracted_footprint_bytes(entries: Iterable[Entry]) -> int:
+    """Return the authenticated logical bytes written by runtime extraction."""
+    return sum(
+        entry.size
+        for entry in entries
+        if entry.kind == "file"
+        and (
+            entry.name in ("package.json", "yarn.lock", "runtime-artifact-manifest.json")
+            or entry.name.startswith("dist/")
+            or entry.name.startswith("node_modules/")
+            or entry.name.startswith("prisma/")
+        )
+    )
+
+
+def extracted_allocation_bytes(entries: Iterable[Entry]) -> int:
+    """Bound filesystem allocation for the exact validated extraction tree."""
+    total = 0
+    for entry in entries:
+        if entry.kind == "file":
+            logical = max(entry.size, 1)
+        elif entry.kind in {"directory", "symlink"}:
+            logical = 1
+        else:
+            require(False, f"unsupported entry kind for allocation estimate: {entry.kind}")
+        total += ((logical + ALLOCATION_BLOCK_BYTES - 1) // ALLOCATION_BLOCK_BYTES) * ALLOCATION_BLOCK_BYTES
+    return total
+
+
 @dataclass(frozen=True)
 class Snapshot:
     """A private, read-only byte boundary owned by this validation attempt.
@@ -1332,7 +1364,7 @@ def main() -> int:
                 fail(f"source revision cannot be verified: {error}")
             require(source_revision.lower() == args.expected_sha.lower(), "source checkout does not match expected revision")
             require(source_input_hashes(source_root) == manifest_inputs, "manifest inputs do not match the exact source revision")
-        footprint = sum(entry.size for entry in entries if entry.kind == "file" and (entry.name in ("package.json", "yarn.lock", "runtime-artifact-manifest.json") or entry.name.startswith("dist/") or entry.name.startswith("node_modules/") or entry.name.startswith("prisma/")))
+        footprint = extracted_footprint_bytes(entries)
         require(external["measurements"]["extractedFootprintBytes"] == footprint, "manifest extracted footprint does not match archive")
         if authenticated_provenance is not None and args.provenance_output:
             policy_result = evaluate_production_eligibility(authenticated_provenance, None, None)
