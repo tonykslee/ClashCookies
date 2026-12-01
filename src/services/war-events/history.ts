@@ -397,6 +397,7 @@ export class WarEventHistoryService {
     opponentTag: string | null | undefined;
     warStartTime: Date | null;
     warId?: number | null;
+    expectedTeamSize?: number | null;
   }): Promise<boolean> {
     const requestedWarId = normalizedWarId(input.warId);
     const exactRow =
@@ -453,6 +454,14 @@ export class WarEventHistoryService {
       warStartTime: input.warStartTime,
     });
     if (!archiveParticipantTags) return false;
+    if (input.expectedTeamSize !== null && input.expectedTeamSize !== undefined) {
+      const expectedTeamSize = normalizeAuthoritativeTeamSize(input.expectedTeamSize);
+      const warMeta = asRecord(asRecord(lookup.payload)?.warMeta);
+      const archivedTeamSize = normalizeAuthoritativeTeamSize(warMeta?.teamSize);
+      if (expectedTeamSize === null || archivedTeamSize !== expectedTeamSize) {
+        return false;
+      }
+    }
     const guildId = String(input.guildId ?? "").trim();
     if (guildId) {
       const participationRows = await prisma.clanWarParticipation.findMany({

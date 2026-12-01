@@ -344,6 +344,42 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
     ).resolves.toBe(false);
   });
 
+  it("rejects a complete-looking archive whose durable team size disagrees with the authoritative recovery size", async () => {
+    const { service } = buildService([]);
+    vi.spyOn(service, "resolveExactCanonicalWarEndedHistoryRow").mockResolvedValue({
+      warId: 99,
+      syncNumber: 10,
+      matchType: "FWA",
+      expectedOutcome: "WIN",
+      actualOutcome: "WIN",
+      pointsAfterWar: 99,
+      clanName: "Alpha",
+      clanTag: "#AAA111",
+      opponentTag: "#OPP",
+      opponentName: "Beta",
+      warStartTime: archiveStart,
+      warEndTime: archiveEnd,
+    });
+    prismaMock.warLookup.findUnique.mockResolvedValue({
+      warId: "99",
+      clanTag: "#AAA111",
+      opponentTag: "#OPP",
+      startTime: archiveStart,
+      payload: makeArchivePayload({ tags: ["#P1"], teamSize: 1 }),
+    });
+    prismaMock.clanWarParticipation.findMany.mockResolvedValue([{ playerTag: "#P1" }]);
+
+    await expect(
+      service.isWarEndArchiveComplete({
+        guildId: "g1",
+        clanTag: "#AAA111",
+        opponentTag: "#OPP",
+        warStartTime: archiveStart,
+        expectedTeamSize: 2,
+      }),
+    ).resolves.toBe(false);
+  });
+
   it("keeps history persistence and enrollment inside one transaction before downstream writes", async () => {
     const order: string[] = [];
     const { service, getParticipationInput } = buildService(order);

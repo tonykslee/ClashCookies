@@ -1883,6 +1883,7 @@ describe("War outage recovery reconciliation", () => {
   }): {
     service: WarEventLogService;
     sub: Record<string, unknown>;
+    queryRawSpy: ReturnType<typeof vi.spyOn>;
     updateSpy: ReturnType<typeof vi.spyOn>;
     dispatchSpy: ReturnType<typeof vi.fn>;
     ensureSpy: ReturnType<typeof vi.spyOn>;
@@ -1897,7 +1898,7 @@ describe("War outage recovery reconciliation", () => {
     const currentWarStore = createCurrentWarStore(
       makeCurrentWarStateFromSubscription(sub),
     );
-    vi.spyOn(prisma, "$queryRaw").mockResolvedValue([sub] as any);
+    const queryRawSpy = vi.spyOn(prisma, "$queryRaw").mockResolvedValue([sub] as any);
     vi.spyOn(prisma.currentWar, "findUnique").mockImplementation(
       currentWarStore.findUnique,
     );
@@ -1962,6 +1963,7 @@ describe("War outage recovery reconciliation", () => {
     return {
       service,
       sub: currentWarStore.state,
+      queryRawSpy,
       updateSpy,
       dispatchSpy,
       ensureSpy,
@@ -2176,11 +2178,14 @@ describe("War outage recovery reconciliation", () => {
 
   it("recovers a failed archive before a newly observed war can replace stale rows", async () => {
     const recoveryPersistSpy = vi.fn().mockResolvedValue(1001);
-    const { service, updateSpy, dispatchSpy, ensureSpy, allocateSpy } =
+    const { service, queryRawSpy, updateSpy, dispatchSpy, ensureSpy, allocateSpy } =
       buildOutageRecoveryService({
         subOverrides: {
           state: "notInWar",
           warId: 1001,
+          syncNumber: 42,
+          syncNum: 7,
+          teamSize: 50,
           startTime: new Date("2026-03-12T00:00:00.000Z"),
           endTime: new Date("2026-03-13T00:00:00.000Z"),
           clanName: "Alpha",
@@ -2245,7 +2250,16 @@ describe("War outage recovery reconciliation", () => {
       opponentTag: "#XYZ111",
       opponentName: "Enemy",
       warStartTime: new Date("2026-03-12T00:00:00.000Z"),
+      syncNumber: 42,
+      teamSize: 50,
     });
+    const pollingSql = queryRawSpy.mock.calls
+      .map(([query]) => (query as { strings?: readonly string[] }).strings?.join(" ") ?? String(query))
+      .join(" ");
+    expect(pollingSql).toContain('cw."teamSize"');
+    expect((service as any).history.isWarEndArchiveComplete).toHaveBeenCalledWith(
+      expect.objectContaining({ expectedTeamSize: 50 }),
+    );
     expect((service as any).syncWarAttacksFromWarSnapshot).not.toHaveBeenCalled();
     expect(updateSpy).not.toHaveBeenCalled();
     expect(dispatchSpy).not.toHaveBeenCalled();

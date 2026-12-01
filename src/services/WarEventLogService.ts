@@ -4662,6 +4662,7 @@ export class WarEventLogService {
           cw."inferredMatchType",
           cw."fwaPoints",cw."opponentFwaPoints",cw."outcome",cw."matchType",cw."warStartFwaPoints",cw."warEndFwaPoints",
           cw."clanStars",cw."opponentStars",cw."pendingEventType",cw."pendingEventTargetState",cw."state",cw."prepStartTime",cw."startTime",cw."endTime",
+          cw."teamSize",
           cw."opponentTag",cw."opponentName",cw."clanName",
           tc."clanRoleId" AS "clanRoleId",
           tc."logChannelId" AS "trackedLogChannelId",
@@ -6050,6 +6051,7 @@ export class WarEventLogService {
                 opponentTag: recoveryOpponentTag,
                 warStartTime: params.sub.startTime,
                 warId: exactCanonicalRow.warId,
+                expectedTeamSize: params.sub.teamSize,
               })
               .catch(() => false)
           : false;
@@ -6097,7 +6099,9 @@ export class WarEventLogService {
           })
         : null;
     const recoverySyncNumber =
-      exactCanonicalRow?.syncNumber ?? recoveryCycle?.syncNumber ?? null;
+      exactCanonicalRow?.syncNumber ??
+      recoveryCycle?.syncNumber ??
+      toValidSyncNumber(params.sub.syncNumber);
     try {
       const persistedWarId = await this.history.persistWarEndHistory({
         eventType: "war_ended",
@@ -6138,6 +6142,7 @@ export class WarEventLogService {
                 opponentTag: recoveryOpponentTag,
                 warStartTime: params.sub.startTime,
                 warId: persistedWarId,
+                expectedTeamSize: params.sub.teamSize,
               })
               .catch(() => false)
           : false;
