@@ -6,7 +6,7 @@ The independent [production backup readiness roadmap](roadmaps/production-backup
 
 **Updated 2026-11-15 operator evidence (supersedes the historical 2026-11-14 limitations above):** A separately authorized corrected manual runner completed encrypted daily and Sunday weekly B2 objects, delivered a real Healthchecks.io success ping, and the operator received a real missed-schedule email while the timer remained disabled. An earlier encrypted daily archive was independently retrieved and restored into disposable PostgreSQL 17. Independent B2 expected-object/freshness monitoring, unattended scheduled success, recovery-key disaster retrieval, and release readiness remain unverified. The timer remains disabled; the service is inactive after the completed run. Do not infer that the new daily/weekly objects were independently restored. Never issue a success ping merely to clear a test failure or claim a backup occurred.
 
-**Actual droplet deployment caveat:** Uptime Kuma and Dozzle were preserved, but staging and Netdata were removed by separate explicit authorization to reclaim storage. The configuration and historical instructions below may still describe staged/mirror services or Netdata as installable; they are **not** evidence those services currently run. Do not run a blanket observability Compose `up` command that could recreate retired components without a separately reviewed plan.
+**Actual droplet deployment caveat:** Uptime Kuma and Dozzle were preserved, but staging and Netdata were removed by separate explicit authorization to reclaim storage. Netdata is no longer part of the default observability Compose configuration. Do not add retired components back to routine provisioning without a separately reviewed plan.
 
 ## Historical participation backfill
 
@@ -71,6 +71,12 @@ Representative examples:
 - `[trace] [coc-queue] event=enqueue ...`
 
 Filtering Dozzle to `info` hides high-volume trace chatter while keeping startup, command usage, scheduler milestones, and important side effects visible.
+
+### User-activity reminder scheduler failure containment (FB-026)
+
+The active-only `user_activity_reminder_scheduler` keeps its existing immediate startup run and 60-second interval. Both automatic entry points attach a local rejection handler that emits one bounded `[remindme] event=automatic_cycle_failed` record with `scheduler`, `trigger` (`startup` or `interval`), and a sanitized/truncated `failure_code` (for example, `P2024`). The handler contains the automatic rejection; directly awaited `runCycle()` calls still reject so callers and tests can observe the failure. The cycle's existing `finally` guard release, queue-skip handling, poll-job `started`/`succeeded`/`failed` reporting, and safe status-write isolation remain unchanged. No immediate retry is added; the next ordinary interval is the recovery opportunity.
+
+Delivery claims remain durable before external dispatch. If Discord accepts a reminder and the follow-up delivery-state persistence fails, the claimed `(rule,event)` identity is not dispatched again when a later cycle observes the existing claim. This preserves the existing at-most-once delivery limitation across the dispatch/persistence window rather than attempting an unsafe retry. Mirror and staging ownership boundaries remain enforced by the ready listener, which starts this scheduler only for active polling.
 
 ### FWA composition reference containment
 
@@ -166,7 +172,7 @@ Queue observability now includes:
 - Partial FWA point display reuses the bounded `[points-estimate] event=resolve` provenance diagnostics; it does not emit a new per-clan or per-refresh telemetry stream. Last-known/history-incomplete and unavailable participants remain diagnostic labels and never appear as inferred outcome sources.
 - todo snapshot WAR owner resolution logs such as `event=todo_war_owner_resolution_summary` and `event=todo_war_owner_resolution_ambiguous`, which summarize live-verification outcomes and surface ambiguous multi-clan matches when stale roster state needs correction
 - alliance membership interval collection logs such as `[alliance-membership-history] event=reconcile_cycle`, which provide one bounded per-cycle summary with `monitored_clans`, `fwa_rosters_reused`, `cwl_only_fetches`, `failed_clans`, `observed_players`, `opened`, `refreshed`, `transferred`, `departed`, `tracking_stopped`, `ambiguous`, and `duration_ms`; failed interval transactions are logged as `event=reconcile_cycle_failed` and do not abort the rest of activity observation
-- membership tenure analytics emits a bounded `[membership-streak] event=bulk_resolution` summary for guild/player/boundary counts plus `cwl_neutral_boundaries`, `cwl_neutral_players`, `cwl_candidates_rejected`, `cwl_ambiguous`, `bl_mm_accepted`, `bl_mm_rejected`, and `bl_mm_conflicting`; one `[membership-streak] event=historical_canonicalization` aggregate reports validated/dirty point, exact-tuple recovery, stale-ID, unmatched/ambiguous tuple, canonical-history, and negative-coverage-uncertainty counts; active-war roster identity/read failures, BL/MM evidence read failures, and CWL continuity read failures are WARN-level and fail closed, with no player-level roster payloads logged.
+- membership tenure analytics emits a bounded `[membership-streak] event=bulk_resolution` summary for guild/player/boundary counts plus `cwl_neutral_boundaries`, `cwl_neutral_players`, `cwl_candidates_rejected`, `cwl_ambiguous`, `bl_mm_accepted`, `bl_mm_rejected`, and `bl_mm_conflicting`; `bl_mm_accepted` records verified continuity proofs only—BL/MM never increments S/A. One `[membership-streak] event=historical_canonicalization` aggregate reports validated/dirty point, exact-tuple recovery, stale-ID, unmatched/ambiguous tuple, canonical-history, and negative-coverage-uncertainty counts; active-war roster identity/read failures, BL/MM evidence read failures, and CWL continuity read failures are WARN-level and fail closed, with no player-level roster payloads logged.
 
 CWL alliance activity logs should stay structured and compact. The active read-only report emits one bounded summary such as `[cwl-alliance-activity] event=activity_summary` with `season`, `cwl_clans`, `resolved_events`, `pre_fwa_clans_covered`, `pre_fwa_accounts`, `cwl_participants`, `both`, `fwa_only`, `cwl_only`, `post_fwa_clans_covered`, `duplicate_reconciliations`, and `duration_ms`. It must not log or imply external API work, and it does not emit view/page/guild counters.
 
@@ -174,19 +180,44 @@ CWL camping logs should stay to one bounded invocation summary: `[cwl-camping] e
 
 ## External Droplet Observability
 
-**Observed deployment snapshot (2026-11-14):** Uptime Kuma and Dozzle are **running/preserved**; Netdata's container, image and named volumes were **removed** with operator authorization to reclaim disk. The staging app/database were also decommissioned. The configuration and instructions below describe the **repository's available/legacy stack**, not a guarantee that every service is currently deployed. In particular, `ops/observability/docker-compose.yml` may recreate Netdata if run without review. See [backup/droplet preflight](diagnostics/backup-operator-preflight-2026-11-14.md). Host/container metrics coverage must be reviewed before production release.
+### Deployment-candidate diagnostics (FB-027)
+
+The deployment procedure emits bounded `[deploy-prod]` records for attempt
+identity, lock/reconciliation, resource admission, health admission and
+monitoring, candidate/artifact phase status, timeout versus container exit,
+and verified cleanup. Candidate and artifact logs are kept under the private
+deployment diagnostics directory with bounded tails; they do not include
+production env-file contents or credentials. A cleanup failure is an
+operator-intervention condition, not a successful cleanup, and the next
+deployment must reconcile or refuse the owned resource before preparation.
+
+Resource admission records observed available memory, swap pressure, load per
+CPU, host/cgroup PID headroom, and the configured policy decision. Missing,
+malformed, contradictory, or unenforceable measurements fail closed. These
+records are evidence about the host at admission time only; they do not
+establish that the host can safely compile, and they must not be replaced by a
+claim that additional timeout or swap is safe. Repeated production readiness
+failures during preparation are recorded as a resource/health abort after the
+configured consecutive-failure threshold. Container exit 124 (like 137) is
+retained as an observed exit unless the wrapper itself recorded a deadline
+status. Docker query failures are recorded as unknown rather than absence;
+cleanup and reconciliation refuse ambiguous resources. SIGKILL and power loss
+remain untrappable; the attempt journal only enables bounded next-start
+reconciliation. The real-Docker lifecycle test is a required CI job; local
+Docker-unavailable runs are not evidence of lifecycle coverage.
+
+**Observed deployment snapshot (2026-11-14, reconfirmed 2026-11-30):** Uptime Kuma and Dozzle are **running/preserved**; Netdata's container, image and named volumes were **removed** with operator authorization to reclaim disk. The staging app/database were also decommissioned. `ops/observability/docker-compose.yml` intentionally contains only the retained observability services, so routine Compose reconciliation cannot recreate Netdata. See [backup/droplet preflight](diagnostics/backup-operator-preflight-2026-11-14.md). Host/container metrics coverage must be reviewed before production release.
 
 The repository's observability design includes:
 
 - Uptime Kuma for status pages, checks, and Discord alerts (currently preserved)
 - Dozzle for live Docker logs (currently preserved)
-- Netdata for host/container metrics (currently **not installed/running**)
+- Netdata is retired and is not part of the default observability stack.
 
 The stack is intentionally private by default:
 
 - Uptime Kuma binds to `127.0.0.1:3001`
 - Dozzle binds to `127.0.0.1:8080`
-- Netdata *when deployed* binds to `127.0.0.1:19999`; currently removed
 
 Use SSH port forwarding to access the UIs from your machine instead of exposing them publicly:
 
@@ -201,14 +232,12 @@ After the tunnel is open:
 
 - Uptime Kuma: `http://127.0.0.1:3001`
 - Dozzle: `http://127.0.0.1:8080`
-- Netdata (only if intentionally redeployed): `http://127.0.0.1:19999`
 
 ## Files
 
 - Compose stack: `ops/observability/docker-compose.yml`
 - Runtime env template: `ops/observability/.env.example`
 - Dozzle auth bootstrap script: `ops/observability/scripts/generate-dozzle-users.sh`
-- Netdata local-only bind config: `ops/observability/netdata/netdata.conf`
 
 ## First-Time Setup
 
@@ -220,7 +249,7 @@ cd ops/observability
 ./scripts/generate-dozzle-users.sh ops-admin '<strong-password>' ops@example.com 'ClashCookies Ops'
 ```
 
-3. **Only when explicitly provisioning/redeploying the stack:** review the compose file first. The observed 2026-11-14 host intentionally removed Netdata, so the following legacy command is **not approved** for routine operations; it may recreate retired services.
+3. Review the Compose file before provisioning or reconciling the stack. Netdata is retired and intentionally absent from the default configuration.
 
 ```bash
 docker compose -f ops/observability/docker-compose.yml up -d
@@ -315,9 +344,29 @@ docker compose -f ops/observability/docker-compose.yml logs --tail=100
 ## Notes
 
 - Dozzle reads the Docker socket, so keep it localhost-only or put it behind strong auth if you ever expose it.
-- Netdata is configured for local-only access in `ops/observability/netdata/netdata.conf`.
+- The retired Netdata configuration under `ops/observability/netdata/` is not referenced by the default Compose stack.
+- Docker JSON logs are bounded at `25 MB × 3` for the application and `10 MB × 3` for Uptime Kuma and Dozzle. The PostgreSQL service is externally managed and must use the same `10 MB × 3` policy when it is next recreated; this repository does not restart or mutate that service.
+- Persistent system journal maintenance targets `7 days` and `200 MB`; apply it with supported `journalctl --vacuum-time=7d --vacuum-size=200M` maintenance.
 - The bot and database deployment flow stays separate from the observability compose stack.
 - Keep internal telemetry docs and external stack docs aligned when monitors, health paths, or scheduled report behavior change.
+
+## FB-028B runtime artifact validation measurements
+
+The non-production Runtime Artifact Round Trip reports bounded validation measurements as JSON and in the workflow summary where available: elapsed validation/extraction time, archive bytes, extracted footprint bytes, estimated temporary disk bytes (`snapshot + extracted footprint`), configured compressed/expanded/header/metadata limits, and peak memory only when the host exposes a reliable measurement. These values describe the GitHub-hosted validation job and are not evidence that the live droplet has equivalent headroom.
+
+FB-028B-2a additionally reports authenticated provenance only after the official GitHub CLI verifier has validated the archive subject. The authenticated envelope records the subject digest/size, repository and stable repository ID, source ref/SHA/event, signer workflow/revision, run/attempt, GitHub-hosted runner, platform, pinned image digest, predicate type, and whether run metadata was independently checked. Certificate claims are treated as authenticated; predicate fields remain workflow-controlled correlation data. Missing, conflicting, ambiguous, unsupported, or unavailable attestation evidence is a validation failure. A valid development envelope is deliberately rejected by the isolated production eligibility policy; no production authorization or delivery telemetry is emitted by this workflow.
+
+FB-028B-2b-1 adds a non-production exact-selection observation: the exact run-attempt API response, source/head/PR correlation, run-scoped artifact ID/name, artifact-service ZIP digest/size, and inner runtime archive digest/size are recorded as separate boundaries. Selection output is explicitly non-authoritative; metadata-only selection is distinct from byte verification. The stable release identity owner is the typed provenance contract; independent authorization must bind that complete identity, including repository IDs, `refs/heads/main`, the main-push SHA, signer workflow/revision, run/attempt, both artifact identities, platform/image, and authorization context. Expiry, replay, retry, and recovery decisions are authorization outcomes, not artifact authentication outcomes. GitHub protected-environment approval is not treated as durable exact-artifact proof; the signed authorization-record alternative remains proposed and unavailable.
+
+FB-028B-3a adds a versioned main-push candidate profile and a bounded handoff evidence record. Candidate records explicitly report `authoritative=false`, `productionEligible=false`, `authorizationRequired=true`, and `bearerCredential=false`, and retain the authenticated provenance and hardened validation measurements alongside the exact byte-verified selection. They are evidence for a later independent authorization decision, not production telemetry, trust-root input, or delivery success. The current workflow does not claim genuine candidate issuance locally, does not observe its own completed run, and does not emit production-delivery or activation events.
+
+FB-028B-3b adds bounded diagnostics for owner-local exact-attempt completion proof, canonical independent-verification-context digest, authorization key/revision-policy binding, replay reservation, retained evidence completeness, and historical offline authorization re-verification. These are custody and verification outcomes, never production telemetry or activation signals. Candidate fixture regressions explicitly state when genuine main-push completion or OpenSSH delivery is unavailable; no synthetic result is promoted to authoritative evidence.
+
+FB-028B-3 adds bounded retention telemetry through explicit inventory results rather than a background service: active/previous pointers, pending/reserved/in-flight/recovery-protected roles, retired candidates, unknown ownership, and dry-run versus executed GC are separate sanitized outcomes. Storage admission reports shared-filesystem free bytes/inodes and the aggregate bounded requirement; it does not expose paths, credentials, Docker inspection, or database contents. The readiness collector emits only `PASS`, `BLOCKED`, and `UNKNOWN`; it intentionally reports live VM health, scheduler singleton, installed-wrapper parity, trust custody, and current resource compatibility as UNKNOWN until separately authorized evidence exists. No retention or readiness result changes production eligibility.
+
+FB-028B-3d-1 adds no operational activation telemetry. The retention-owned activation record is bounded and reports only sanitized phase, pointer-generation/recovery fence, exact runtime and preparation digests, and whether forward, delivery, or recovery replay proof is consumed; it never logs authorization envelopes, signatures, keys, runtime paths, Docker output, health payloads, database contents, or credentials. Intent phases and observed runtime outcomes remain separate facts, with observations bound to their exact phase subject. A successful pointer publication is emitted only by the durable transaction contract after independently bound isolated test-boundary health evidence; a phase label alone is not proof that a process stopped, started, or became healthy. Failed-candidate compensation and post-activation recovery remain separately authorized. Unresolved, ambiguous, or historically referenced operations remain recovery-protected and production remains `NO-GO`.
+
+Validation failures are fail-closed and should include the rejected boundary: source input type, sidecar stability, pre-parser metadata/header bound, unsupported PAX or physical type, physical header checksum/padding, gzip/tar termination, manifest/checksum binding, entry contract/content digest, trusted destination-parent ownership/mode/identity, workspace descriptor identity, or extraction publication. The producer explicitly emits GNU tar; PAX global/local headers are rejected before `tarfile` dispatch, and Linux publication requires descriptor-anchored `renameat2(RENAME_NOREPLACE)`. Missing atomic no-replacement support is a validation failure. The validator uses a private descriptor-backed snapshot so pathname replacement or in-place source mutation after snapshot creation cannot change bytes consumed by later validation or extraction passes. Deterministic mutation and cleanup regressions live in the import-level test harness, not in environment-controlled normal validator execution. This is defense-in-depth against ordinary path races, not protection from a same-UID/root actor with access to the trusted ancestor or private workspace.
 
 ## FB-002 P4b calculation diagnostics
 
@@ -332,4 +381,24 @@ Composition calculation policy is identified by the immutable, deeply validated 
 - For FB-016, correlate `[fwa bases-check reminder]` candidate and scheduler records by guild, clan, war/sync, bucket and completion message identity. Existing reasons include `bases_completion_exists`, `bases_completion_exists_after_claim`, `bases_completion_exists_before_send`, and `completion_lookup_failed`; compare these with `reminder_sent`. A persisted acknowledgment is not independent base correctness. Verify completed and unchecked clans during a real sync after release; do not claim the historical incident was reconstructed from synthetic regression tests.
 - For FB-015 diagnosis, compare `[sync-all-spun] event=evaluation_incomplete` claimed/participating counts and delivery records against the canonical root's persisted participant snapshot and active root/status-child claims; do not log private actor details. A single-clan denominator may be legitimate only if that is the complete authoritative participant set. Missing/malformed participant evidence requires investigation, not a blanket minimum-clan rule.
 - For downtime diagnosis, use the live deployment log's actual OLD_SHA, NEW_SHA and mode selection. Repository main `5bdba1e4` included FB-020 Prisma changes, qualifying for the documented intentional downtime path. Non-migration builds should keep the old runtime active until build succeeds; live wrapper parity and actual health are separate operational evidence.
+
+## FB-028B-3d-2 runtime lifecycle evidence
+
+Lifecycle evidence is bounded and transaction-owned. It records phase subject,
+release/preparation binding, runtime tree digest, actual container and image
+IDs, process start incarnation, effective read-only mounts, external
+configuration digest, and fresh health response digest/provenance. The health
+server adds runtime identity fields only when the lifecycle binding variables
+are supplied, preserving ordinary readiness output and Discord/database
+semantics. `fixture` health is visibly distinct from `application` health
+and does not prove Discord readiness, production eligibility, attestation, or
+VM state. Logs and evidence never include secrets, authorization envelopes,
+trust roots, replay contents, raw Docker output, or health payload contents.
+
+Unknown, conflicting, stale, wrong-container, wrong-process, substituted-image,
+ambiguous-stop, or incomplete-mount observations are recovery-required rather
+than positive lifecycle signals. Automatic restart is disabled; explicit
+committed-runtime restart emits refreshed identity-bound evidence only after
+same-image and same-runtime verification. The production wrapper remains
+unchanged and production remains `NO-GO`.
 

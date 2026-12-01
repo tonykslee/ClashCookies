@@ -19,13 +19,13 @@ CREATE TABLE "RaidIntelDistrictLayoutMark" (
 );
 
 -- CreateIndex
-CREATE UNIQUE INDEX "RaidIntelDistrictLayoutMark_guildId_sourceClanTag_raidSeasonStartTime_defenderTag_districtName_key"
+CREATE UNIQUE INDEX "RaidIntelLayoutMark_scope_key"
   ON "RaidIntelDistrictLayoutMark"("guildId", "sourceClanTag", "raidSeasonStartTime", "defenderTag", "districtName");
 
 -- CreateIndex
-CREATE INDEX "RaidIntelDistrictLayoutMark_guildId_sourceClanTag_raidSeasonStartTime_idx"
+CREATE INDEX "RaidIntelLayoutMark_scope_idx"
   ON "RaidIntelDistrictLayoutMark"("guildId", "sourceClanTag", "raidSeasonStartTime");
 
 -- CreateIndex
-CREATE INDEX "RaidIntelDistrictLayoutMark_guildId_defenderTag_idx"
+CREATE INDEX "RaidIntelLayoutMark_defender_idx"
   ON "RaidIntelDistrictLayoutMark"("guildId", "defenderTag");

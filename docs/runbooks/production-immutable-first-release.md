@@ -1,0 +1,361 @@
+# First-release immutable production runbook
+
+Status: repository-tested cutover procedure; production remains `NO-GO` until
+the live prerequisites below are independently verified and the owner approves
+the release. This runbook does not authorize production access, promotion,
+backup execution, migration, deployment, restart, or rollback.
+
+## Boundaries and evidence
+
+The supported first-release path has two separately authorized phases:
+
+1. An owner-approved `dev` → `main` promotion starts `Runtime Artifact Round Trip`.
+   A successful exact `push` to `refs/heads/main` produces a non-authoritative
+   candidate handoff artifact named
+   `runtime-artifact-production-candidate-handoff-{run_id}-{run_attempt}`. It
+   does not invoke SSH or change production.
+2. After independent verification, signed delivery authorization, trusted SSH
+   delivery, immutable preparation, and separate activation authorization, an
+   owner starts `Deploy Production` with `workflow_dispatch` on `main`, passing
+   only the receiver-owned request ID and approved main SHA. The dispatch
+   invokes the existing `~/deploy-prod.sh` with explicit immutable mode.
+
+The handoff is evidence only. `scripts/runtime_artifact_provenance.py` remains
+the owner-local verifier for the exact run/attempt, artifact-service ZIP,
+attestation and inner archive. `scripts/trusted_ssh_artifact_delivery.py`,
+`scripts/immutable_runtime_preparation.py`,
+`scripts/production_wrapper_immutable_runtime.py`,
+`scripts/durable_activation_transaction.py`, and the existing retention and
+lifecycle modules remain the authorities for delivery, preparation, activation,
+replay, readiness, rollback, and recovery.
+
+The candidate verifier also requires the exact successful main Standard CI
+attempt (`.github/workflows/ci.yml`) and records its `checks` and `Real Docker
+lifecycle` jobs in the retained verification context. The candidate artifact
+run and the Standard CI run are separate exact run/attempt identities; neither
+may be replaced by a latest-by-name lookup.
+
+## 1. Pre-release operational verification
+
+The owner verifies, outside this repository workflow, the current production
+database identity and migration baseline, a fresh recoverable backup/restore
+path, host headroom and singleton state, application health, the incumbent
+runtime and Raid compatibility, and the production SSH/known-host boundary.
+The live wrapper, installed adapter, trust root, Ed25519 public key, revision
+allowlist, replay journals, retention roots, runtime environment, and request
+root must be independently inspected. Historical diagnostics and successful CI
+are not current live evidence.
+
+Any missing, contradictory, stale, expired, or ambiguous prerequisite is a
+refusal. Production stays untouched.
+
+Completed Prisma history is authenticated by unique migration-name membership
+and permitted checksums rather than filename order. Partial or interrupted
+history remains an exact prefix and unfinished rows remain a refusal. The
+observed FB-028 Raid transition is admitted only when the incumbent and
+candidate inventories differ at that named migration and exact checksum pair,
+the schemas are identical, and the separately inspected Raid table/index
+catalog matches one of the two reviewed runtime layouts. When the database
+already contains the candidate checksum and valid catalog evidence, the
+transition is a compatibility no-op: no migration or database repair is
+executed. The binding and later restart/rollback revalidation retain the exact
+inventory, schema, database identity, runtime-integrity, and compatibility
+evidence digests.
+
+## 2. Wrapper and adapter parity
+
+Compare the reviewed repository files with the separately installed artifacts:
+
+```bash
+sha256sum ops/deploy/deploy-prod.sh scripts/production_wrapper_immutable_runtime.py
+sha256sum scripts/production_workflow_dispatch.py
+sha256sum ~/deploy-prod.sh ~/.local/lib/clashcookies/production_wrapper_immutable_runtime.py
+sha256sum ~/.local/lib/clashcookies/production_workflow_dispatch.py
+```
+
+The installed `~/deploy-prod.sh` must preserve the inherited FB-027 lock and
+the explicit `CC_IMMUTABLE_RUNTIME_MODE` boundary. The installed adapter and
+dispatch preflight must be absolute, non-symlink regular files at the
+receiver-owned paths used by the workflow. The workflow contains the reviewed
+SHA-256 parity material for all three files and refuses before wrapper
+execution on any mismatch. Do not install or modify these files as part of this repository
+task.
+
+## 3. Main promotion and candidate generation
+
+After the normal release review, the owner explicitly promotes the reviewed
+commit to `main`. The artifact workflow must complete the pinned off-host build,
+GitHub attestation, exact byte/provenance validation, and every mandatory
+validation group. Inspect the handoff artifact and retain its:
+
+- candidate identity digest, source SHA, `run_id`, and `run_attempt`;
+- artifact-service ZIP ID/name/digest/size and inner archive name/digest/size;
+- producer and signer workflow revisions; and
+- aggregate validation-gate results.
+
+If the build, attestation, any mandatory validation, or final handoff fails or
+is incomplete, there is no activation candidate. There is no legacy SSH
+deployment trigger and no on-host compilation fallback.
+
+## 4. Independent verification and signed delivery authorization
+
+On the owner-controlled machine, use the exact handoff values to create an
+attempt-qualified selection request. Run the existing completed-candidate
+intake, which queries the exact Actions attempt and all bounded job pages:
+
+```bash
+python scripts/runtime_artifact_provenance.py --verify-completed-candidate \
+  --selection-request <selection-request.json> \
+  --candidate-service-zip-output <artifact-service.zip> \
+  --candidate-attestation-bundle-output <attestation-bundle.json> \
+  --candidate-verification-context-output <verification-context.json> \
+  --candidate-identity-output <candidate-identity.json> \
+  --authorization-allowlist <owner-revision-allowlist.json>
+```
+
+The selection request must include `standard_ci_run_id` and
+`standard_ci_run_attempt` for the successful `main` push from
+`.github/workflows/ci.yml`. The verifier fetches both exact attempts and
+rejects a missing, failed, substituted, future-dated, or incorrectly sourced
+Standard CI run. The retained context is not eligible for signing until the
+current `production-candidate-main-push-v1` workflow profile, all mandatory
+jobs, explicit development-only skipped steps, final aggregate gate, and
+candidate handoff are present.
+
+Review the canonical identity and verification context. Prepare and sign the
+separate Ed25519 delivery authorization with the existing
+`--prepare-authorization` and `--assemble-authorization` command paths in
+`runtime_artifact_provenance.py`. Keep the private key local; never put it,
+the signed envelope, or a credential in workflow inputs or logs.
+
+## 5. Trusted delivery and immutable preparation
+
+Use the existing `trusted_ssh_artifact_delivery.py` sender API with the exact
+service ZIP, identity, attestation, verification context, delivery envelope,
+known-hosts file, and receiver authorization policy. The receiver must retain
+the original bytes and all evidence under the exact candidate identity; it must
+reserve delivery replay authority without consuming activation authority.
+
+The supported sender boundary is the existing
+`trusted_ssh_artifact_delivery.deliver_exact_artifact_over_ssh(...)` API with a
+receiver-owned `SshDeliveryEndpoint` and the exact candidate inputs. For a
+production candidate it requires the attestation bundle, signed
+`forward-release` delivery envelope, and independent verification context; the
+receiver command is the existing `python3 -m trusted_ssh_artifact_delivery
+receive` path with receiver-selected roots, trusted root, offline expectation,
+and authorization policy. Do not replace this with an ad-hoc SSH command or a
+new receiver.
+
+On the receiver, run the existing preparation command with receiver-owned
+absolute roots, the retained identity digest, trusted-root version, preserved
+legacy source, database/host headroom, and the canonical deployment lock:
+
+```bash
+python scripts/immutable_runtime_preparation.py prepare \
+  --publication-root <receiver-publication-root> \
+  --prepared-root <receiver-prepared-root> \
+  --repository-root <receiver-checkout> \
+  --identity-sha256 <candidate-identity-sha256> \
+  --identity-file <receiver-candidate-identity.json> \
+  --authorization-policy <receiver-authorization-policy.json> \
+  --trusted-root <receiver-trusted-root.jsonl> \
+  --trusted-root-version <trusted-root-version> \
+  --legacy-source <preserved-legacy-source> \
+  --deployment-lock-file <receiver-deployment-lock> \
+  --database-headroom-bytes <bounded-value> \
+  --host-headroom-bytes <bounded-value>
+```
+
+Preparation must finish as `prepared-not-activated` and produce the exact
+`preparation.json` digest. Any mismatch or interruption requires the existing
+reconciliation/recovery path; it must not choose another candidate.
+
+## 6. Exact activation authorization and explicit invocation
+
+Create a receiver-owned private request directory containing canonical
+`request.json` and the separately signed `activation-authorization.json`. The
+request schema is exactly:
+
+```json
+{
+  "contract": "clashcookies.production-activation-request",
+  "version": 1,
+  "requestId": "release-2026-11-29-01",
+  "mode": "activate",
+  "approvedMain": {
+    "sourceSha": "<approved-candidate-main-sha>",
+    "sourceRef": "refs/heads/main",
+    "event": "push",
+    "producerRunId": 123456789,
+    "producerRunAttempt": 1,
+    "artifactServiceZipSha256": "<artifact-service-zip-sha256>",
+    "archiveSha256": "<inner-archive-sha256>",
+    "standardCi": {
+      "workflow": ".github/workflows/ci.yml",
+      "runId": 123456790,
+      "runAttempt": 1,
+      "sourceSha": "<approved-candidate-main-sha>",
+      "status": "completed",
+      "conclusion": "success"
+    }
+  },
+  "candidate": {
+    "identitySha256": "<retained-candidate-identity-sha256>",
+    "verificationContextSha256": "<retained-context-sha256>",
+    "artifactServiceZipSha256": "<artifact-service-zip-sha256>",
+    "archiveSha256": "<inner-archive-sha256>"
+  },
+  "preparation": {"metadataSha256": "<preparation-json-sha256>"},
+  "operation": {
+    "id": "<new-operation-id>",
+    "retryKey": "<new-retry-key>",
+    "incumbentPointerGeneration": 0,
+    "deliveryAuthorizationRecordSha256": "<retained-delivery-record-sha256>",
+    "activationAuthorizationRecordSha256": "<activation-record-sha256>"
+  },
+  "activationAuthorizationFile": "activation-authorization.json",
+  "runtime": {
+    "publicationRoot": "<receiver-publication-root>",
+    "preparedRoot": "<receiver-prepared-root>",
+    "repositoryRoot": "<receiver-checkout>",
+    "trustedRoot": "<receiver-trusted-root.jsonl>",
+    "activationJournal": "<receiver-activation-journal>",
+    "authorizationPolicy": "<receiver-authorization-policy.json>",
+    "trustedRootVersion": "<trusted-root-version>",
+    "containerName": "clashcookies-app",
+    "network": "clashcookies-prod_default",
+    "hostPort": 8085,
+    "healthPath": "/healthz"
+  }
+}
+```
+
+The first activation binds `incumbentPointerGeneration: 0`; negative values,
+booleans, future values, and stale values are refused. The request root,
+request directory, request JSON, and activation envelope must be owner-private
+regular material with safe non-symlink ancestors and bounded reads. Trust roots
+and authorization policies remain independently configured receiver files; they
+are not supplied by the request or workflow inputs.
+
+Construct the activation context from the retained candidate verification
+context and the prepared runtime metadata, then prepare and sign the existing
+record without generating authority in CI:
+
+```bash
+python scripts/runtime_artifact_provenance.py --prepare-authorization \
+  --authorization-identity <retained-candidate-identity.json> \
+  --authorization-id <activation-id> \
+  --authorization-issued-at <utc-issue-time> \
+  --authorization-expires-at <utc-expiry-time> \
+  --authorization-key-id <owner-key-id> \
+  --authorization-scope activation-forward \
+  --authorization-verification-context <retained-context.json> \
+  --authorization-output <activation-record.json>
+
+openssl pkeyutl -sign -rawin -inkey <owner-private-key.pem> \
+  -in <activation-record.json> -out <activation-record.sig>
+
+python scripts/runtime_artifact_provenance.py --assemble-authorization \
+  --authorization-record <activation-record.json> \
+  --authorization-signature <activation-record.sig> \
+  --authorization-output <activation-authorization.json> \
+  --authorization-identity <retained-candidate-identity.json> \
+  --authorization-public-key <owner-public-key.pem> \
+  --authorization-repository-root <owner-custody-root> \
+  --authorization-key-id <owner-key-id> \
+  --authorization-key-fingerprint <public-key-sha256> \
+  --authorization-allowlist <owner-revision-allowlist.json>
+```
+
+The candidate delivery record is prepared and signed separately with the
+existing `forward-release` scope and approved destination before trusted SSH
+delivery. Activation authority is a distinct `activation-forward` record; do
+not reuse the delivery signature or private key in the workflow. Keep all
+private signing material outside the repository, VM request inputs, workflow
+inputs, and logs.
+
+Start `Deploy Production` manually from `main` with `request_id` and
+`approved_main_sha`. `approved_main_sha` is the exact candidate SHA selected by
+the owner. The dispatch's `github.sha` is the workflow revision used for this
+invocation; it is checked separately and must equal the approved candidate
+SHA, but it is not a substitute for the retained candidate/run/attempt
+evidence. The workflow supplies no path, command, private key, credential,
+authorization file, or signed material. The adapter derives the
+request and authorization paths from the receiver-owned request root, rejects
+conflicting public/request/retained values, acquires the existing deployment
+lock, and invokes:
+
+```bash
+CC_IMMUTABLE_RUNTIME_MODE=activate \
+CC_IMMUTABLE_RUNTIME_REQUEST_ID=<request-id> \
+CC_IMMUTABLE_RUNTIME_APPROVED_MAIN_SHA=<approved-main-sha> \
+CC_IMMUTABLE_RUNTIME_GITHUB_REF=refs/heads/main \
+DEPLOY_OUTER_TIMEOUT_SECONDS=10800 \
+python3 ~/.local/lib/clashcookies/production_workflow_dispatch.py
+```
+
+The fixed dispatch preflight first verifies the installed `~/deploy-prod.sh`,
+immutable adapter, and dispatch preflight against the exact reviewed SHA-256
+material embedded in the reviewed workflow. Missing, outdated, substituted or
+unreadable files refuse before `~/deploy-prod.sh` is executed. The preflight
+then loads the receiver-owned request; only after that succeeds does it
+`execve` the existing wrapper, which revalidates the same request and signed
+authority under the inherited FB-027 lock.
+
+The immutable wrapper then consumes only the exact retained, prepared,
+independently authorized candidate. It never selects latest-by-name, mints
+authority, compiles from checkout, or falls back to the legacy activation path.
+
+The receiver must independently configure the custody paths before dispatch;
+the request JSON is checked against these values and cannot replace them:
+
+```text
+CC_RECEIVER_TRUSTED_ROOT=/srv/clashcookies/custody/trusted-root.jsonl
+CC_RECEIVER_AUTHORIZATION_POLICY=/srv/clashcookies/custody/receiver-authorization-policy.json
+CC_RECEIVER_ACTIVATION_JOURNAL=/srv/clashcookies/custody/activation-journal/
+```
+
+The reviewed receiver dependency layout is fixed: `~/deploy-prod.sh`,
+`~/.local/lib/clashcookies/production_wrapper_immutable_runtime.py`, and
+`~/.local/lib/clashcookies/production_workflow_dispatch.py` must be the exact
+parity-verified files. The receiver-owned request root is
+`~/.config/clashcookies/immutable-activation-requests/`; its request directory,
+canonical `request.json`, and fixed `activation-authorization.json` are private
+and bounded. The custody paths above, including the policy, trusted root and
+activation journal, remain outside request-selected authority and must be
+owner-private before the wrapper is invoked.
+
+## 7. Health verification and durable activation commit
+
+The existing lifecycle performs incumbent stop, candidate start, readiness and
+singleton checks, then commits the exact pointer generation and activation
+history through `durable_activation_transaction.py`. A failed health gate must
+leave a known incumbent or enter the durable recovery boundary. A successful
+process exit alone is not a successful activation; inspect the durable result,
+health evidence, pointer generation, and retained candidate identity.
+
+## 8. Restart, rollback, and interruption recovery
+
+Use the existing wrapper modes only with the same durable operation binding:
+`restart` reuses the committed operation, while `rollback` and recovery
+reconciliation require a separately signed recovery authorization. Do not reuse
+forward delivery or activation authority for rollback. After interruption,
+reconcile the durable operation and replay journals before retrying. Preserve
+the legacy baseline, active/previous-known-good releases, retained evidence,
+and unresolved operations until an explicit bounded retirement decision.
+
+## Failure outcomes and remaining prerequisites
+
+Candidate failure means no deployment attempt. Authorization failure means no
+delivery or activation. Delivery failure leaves the incumbent untouched and
+requires exact retry/reconciliation. Preparation failure leaves the incumbent
+untouched and requires recovery. Activation/readiness failure follows the
+existing rollback/recovery contract; it is never reported as a successful
+release without durable commit.
+
+Repository tests and mandatory CI prove the orchestration and disposable
+fixtures only. Live wrapper parity, current VM/database/backup facts, trust and
+key custody, receiver request installation, production artifact delivery,
+actual activation, restart, rollback, and final owner release approval remain
+operational prerequisites. Production remains `NO-GO` until those facts are
+verified separately.

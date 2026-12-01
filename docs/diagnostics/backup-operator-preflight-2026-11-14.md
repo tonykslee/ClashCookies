@@ -27,11 +27,11 @@
 | Backup runner | Proposed isolated application copy: `/opt/clashcookies` | `dist/scripts/backup.js` and `ops/backup` were absent from the live production checkout; runner must be built/reviewed separately |
 | Monitoring | **Uptime Kuma** (127.0.0.1:3001) and **Dozzle** (127.0.0.1:8080) preserved | Verify monitors after infrastructure work; Netdata was removed |
 | Staging | Staging app/database containers and five staging Docker volumes removed by explicit operator authorization; the staging app checkout removed | Staging is **not running** and must not be automatically recreated; separate release-gate decision/waiver still needs recording |
-| Netdata | Container, two named volumes (`observability_netdata_cache`, `observability_netdata_lib`) and image removed with explicit authorization | Current `ops/observability/docker-compose.yml` may still declare Netdata; don't run blanket `docker compose up` until configuration is reconciled |
+| Netdata | Container, two named volumes (`observability_netdata_cache`, `observability_netdata_lib`) and image removed with explicit authorization | Netdata is removed from the default `ops/observability/docker-compose.yml`; preserve the intentional Uptime Kuma/Dozzle-only stack |
 | Legacy dumps | Two older staging checkout dumps preserved in root-only `/var/lib/clashcookies-legacy-dumps`, with restrictive directory/file modes and byte-for-byte `cmp` verification | `clashcookies-from-prod.dump` (~191 KB) and `clashcookies-staging-railway.dump` (~2.9 MB), both dated March 24, 2026; **not current recovery evidence** |
 | Space reclamation | Before cleanup: roughly 22/24 GB used (92%, ~2 GB free). After authorized staging/Netdata removal: ~16 GB used, initially 8.1 GB free; after tool installations: **7.6 GB free** | Journal (~1.8 GB) deliberately left unchanged; no need to resize VM based only on this snapshot |
 
-The operator removed staging and Netdata specifically to recover disk space; production app/database containers and monitoring Kuma/Dozzle were preserved. Current repo architecture/deployment docs still describe staging mirror and Netdata configurations; **distinguish implemented capabilities from actually deployed services**. Running a generic compose command using stale infrastructure files could re-create retired services.
+The operator removed staging and Netdata specifically to recover disk space; production app/database containers and monitoring Kuma/Dozzle were preserved. The default observability Compose file now matches that deployed boundary; **distinguish implemented capabilities from actually deployed services** and do not introduce retired services through unrelated infrastructure changes.
 
 ## Host tools installed for the isolated backup runner
 

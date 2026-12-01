@@ -1,0 +1,1327 @@
+name: Runtime Artifact Round Trip
+
+on:
+  pull_request:
+    branches: [dev]
+  push:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+env:
+  RUNTIME_ARTIFACT_IMAGE: node:20-bookworm@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5
+  RUNTIME_ARTIFACT_PLATFORM: linux/amd64
+  RUNTIME_ARTIFACT_SIGNER_WORKFLOW: .github/workflows/runtime-artifact.yml
+  RUNTIME_ARTIFACT_ARTIFACT_CLASS: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'production-candidate-runtime-evidence-v1' || 'development-runtime-evidence' }}
+  GH_ATTESTATION_CLI_VERSION: 2.89.0
+  GH_ATTESTATION_CLI_URL: https://github.com/cli/cli/releases/download/v2.89.0/gh_2.89.0_linux_amd64.tar.gz
+  GH_ATTESTATION_CLI_SHA256: d0422caade520530e76c1c558da47daebaa8e1203d6b7ff10ad7d6faba3490d8
+  RUNTIME_ARTIFACT_PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+  RUNTIME_ARTIFACT_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+  RUNTIME_ARTIFACT_PR_HEAD_REF: ${{ github.event.pull_request.head.ref || '' }}
+  RUNTIME_ARTIFACT_PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+  RUNTIME_ARTIFACT_PR_BASE_REF: ${{ github.event.pull_request.base.ref || '' }}
+  RUNTIME_ARTIFACT_RUN_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+  RUNTIME_ARTIFACT_RUN_HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id || github.repository_id }}
+  RUNTIME_ARTIFACT_RUN_HEAD_OWNER_ID: ${{ github.event.pull_request.head.repo.owner.id || github.repository_owner_id }}
+  RUNTIME_ARTIFACT_RUN_HEAD_REF: ${{ github.event.pull_request.head.ref || github.ref_name }}
+  RUNTIME_ARTIFACT_RUN_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+jobs:
+  build-runtime-artifact:
+    name: Build SHA-bound runtime artifact
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout exact workflow revision
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build runtime artifact in pinned Linux environment
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_WORKFLOW: ${{ github.workflow }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_WORKFLOW_PATH: .github/workflows/runtime-artifact.yml
+          GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REPOSITORY_ID: ${{ github.repository_id }}
+          GITHUB_REPOSITORY_OWNER_ID: ${{ github.repository_owner_id }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/runtime-artifact"
+          bash ./scripts/build-runtime-artifact.sh \
+            --output "$RUNNER_TEMP/runtime-artifact" \
+            --image "$RUNTIME_ARTIFACT_IMAGE" \
+            --platform "$RUNTIME_ARTIFACT_PLATFORM" \
+            --expected-sha "$GITHUB_SHA"
+          jq -e --arg expected_class "$RUNTIME_ARTIFACT_ARTIFACT_CLASS" '.artifact.nonProductionEvidence == true and .artifact.artifactClass == $expected_class and .identity.deployableRelease == false and .build.baseImageDigest' \
+            "$RUNNER_TEMP/runtime-artifact"/*.manifest.json
+          manifest="$RUNNER_TEMP/runtime-artifact/$(basename "$(find "$RUNNER_TEMP/runtime-artifact" -maxdepth 1 -name '*.manifest.json' -print -quit)")"
+          {
+            echo "## FB-028A/FB-028B runtime artifact"
+            jq -r '"- Build duration: \(.build.durationMs) ms\n- Archive size: \(.measurements.archiveBytes) bytes\n- Extracted footprint: \(.measurements.extractedFootprintBytes) bytes\n- Source SHA: `\(.source.gitSha)`\n- Base image: `\(.build.baseImage)`"' "$manifest"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish development validation artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-artifact-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/runtime-artifact
+          if-no-files-found: error
+          retention-days: 3
+          include-hidden-files: true
+
+  attest-runtime-artifact:
+    name: Generate authenticated runtime artifact attestation
+    needs: build-runtime-artifact
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download built artifact into the signer job
+        uses: actions/download-artifact@v4
+        with:
+          name: runtime-artifact-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/attestation-input
+
+      - name: Generate GitHub-native provenance attestation
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/attestation-input/*.tar.gz
+
+      - name: Publish attestation bundle for independent verification
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-artifact-attestation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.attest.outputs.bundle-path }}
+          if-no-files-found: error
+          retention-days: 3
+          include-hidden-files: true
+
+  artifact-integrity-validation:
+    name: Validate runtime artifact bytes and provenance
+    needs: attest-runtime-artifact
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    env:
+      RUNTIME_ARTIFACT_SIGNER_REVISION: ${{ github.workflow_sha }}
+      RUNTIME_ARTIFACT_PRODUCER_REVISION: ${{ github.workflow_sha }}
+      RUNTIME_ARTIFACT_REPOSITORY_ID: ${{ github.repository_id }}
+      RUNTIME_ARTIFACT_REPOSITORY_OWNER_ID: ${{ github.repository_owner_id }}
+      RUNTIME_ARTIFACT_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility || 'public' }}
+      RUNTIME_ARTIFACT_CI_NAMESPACE: runtime-artifact-${{ github.run_id }}-${{ github.run_attempt }}-artifact-integrity
+    steps:
+      - name: Checkout validation probe only
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download published artifact into a fresh job
+        uses: actions/download-artifact@v4
+        with:
+          name: runtime-artifact-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/retrieved-runtime-artifact
+
+      - name: Download authenticated attestation bundle into a fresh job
+        uses: actions/download-artifact@v4
+        with:
+          name: runtime-artifact-attestation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/retrieved-runtime-attestation
+
+      - name: Install pinned official GitHub CLI
+        run: |
+          set -euo pipefail
+          install_root="$RUNNER_TEMP/gh-$GH_ATTESTATION_CLI_VERSION"
+          archive="$RUNNER_TEMP/gh-$GH_ATTESTATION_CLI_VERSION.tar.gz"
+          rm -rf "$install_root"
+          mkdir -p "$install_root"
+          curl --fail --location --silent --show-error --retry 3 "$GH_ATTESTATION_CLI_URL" --output "$archive"
+          echo "$GH_ATTESTATION_CLI_SHA256  $archive" | sha256sum --check --status
+          tar -xzf "$archive" --strip-components=1 --directory "$install_root"
+          test -x "$install_root/bin/gh"
+          echo "$install_root/bin" >> "$GITHUB_PATH"
+          echo "GH_ATTESTATION_CLI=$install_root/bin/gh" >> "$GITHUB_ENV"
+          "$install_root/bin/gh" version | tee "$RUNNER_TEMP/gh-version.txt"
+          grep -Fq "gh version $GH_ATTESTATION_CLI_VERSION" "$RUNNER_TEMP/gh-version.txt"
+
+      - name: Require supported official GitHub CLI verifier
+        run: |
+          set -euo pipefail
+          actual="$("$GH_ATTESTATION_CLI" version | awk 'NR == 1 { print $3 }')"
+          test "$actual" = "$GH_ATTESTATION_CLI_VERSION"
+
+      - name: Run Linux descriptor-boundary regressions
+        run: python -m unittest discover -s tests -p 'test_runtime_artifact_security.py' -v
+
+      - name: Run provenance contract regressions
+        run: python -m unittest discover -s tests -p 'test_runtime_artifact_provenance.py' -v
+
+      - name: Run trusted SSH delivery boundary regressions
+        run: python -m unittest discover -s tests -p 'test_trusted_ssh_artifact_delivery.py' -v
+
+      - name: Run durable retention and readiness regressions
+        run: python -m unittest discover -s tests -p 'test_durable_artifact_retention.py' -v
+
+      - name: Run durable activation transaction regressions
+        run: python -m unittest discover -s tests -p 'test_durable_activation_transaction.py' -v
+
+      - name: Run production wrapper and singleton regressions
+        run: |
+          set -euo pipefail
+          python -m unittest tests.test_production_wrapper_immutable_runtime -v
+          python -m unittest tests.test_immutable_runtime_lifecycle.ImmutableRuntimeLifecycleTests.test_legacy_image_custody_anchor_is_not_an_application_runtime -v
+          python -m unittest tests.test_immutable_runtime_lifecycle.ImmutableRuntimeLifecycleTests.test_substituted_or_running_legacy_image_custody_anchor_fails_closed -v
+
+      - name: Run immutable preparation and legacy custody regressions
+        env:
+          CC_REAL_PREPARATION_DOCKER: "1"
+          RUNTIME_ARTIFACT_IMAGE: node:20-bookworm@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5
+        run: python -m unittest discover -s tests -p 'test_immutable_runtime_preparation.py' -v
+
+      - name: Run mandatory genuine immutable runtime lifecycle integration
+        env:
+          CC_REAL_RUNTIME_LIFECYCLE: "1"
+          RUNTIME_ARTIFACT_IMAGE: node:20-bookworm@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5
+        run: |
+          set -euo pipefail
+          docker pull --platform linux/amd64 "$RUNTIME_ARTIFACT_IMAGE"
+          python -m unittest tests.test_immutable_runtime_lifecycle.ImmutableRuntimeLifecycleTests.test_real_pinned_image_prebuilt_start_and_fresh_identity_health -v
+          python -m unittest tests.test_immutable_runtime_lifecycle.ImmutableRuntimeLifecycleTests.test_real_pinned_legacy_custody_anchor_uses_inherited_entrypoint -v
+
+      - name: Acquire independently trusted offline verification root
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          trusted_root_dir="$RUNNER_TEMP/trusted-root-custody"
+          rm -rf "$trusted_root_dir"
+          install -d -m 700 "$trusted_root_dir"
+          trusted_root="$trusted_root_dir/trusted_root.jsonl"
+          "$GH_ATTESTATION_CLI" attestation trusted-root > "$trusted_root"
+          test -s "$trusted_root"
+          chmod 600 "$trusted_root"
+          sha256sum "$trusted_root" | tee "$trusted_root_dir/trusted-root.sha256"
+          echo "CC_TRUSTED_ROOT_VERSION=$(sha256sum "$trusted_root" | awk '{ print substr($1,1,16) }')" >> "$GITHUB_ENV"
+          echo "Trusted root was acquired before network-disabled verification and retained outside the checkout." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Select exact artifact-service ZIP and inner archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNTIME_ARTIFACT_REPOSITORY_ID: ${{ github.repository_id }}
+          RUNTIME_ARTIFACT_REPOSITORY_OWNER_ID: ${{ github.repository_owner_id }}
+          RUNTIME_ARTIFACT_SIGNER_REVISION: ${{ github.workflow_sha }}
+          RUNTIME_ARTIFACT_PRODUCER_REVISION: ${{ github.workflow_sha }}
+          RUNTIME_ARTIFACT_PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          RUNTIME_ARTIFACT_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+          RUNTIME_ARTIFACT_PR_HEAD_REF: ${{ github.event.pull_request.head.ref || '' }}
+          RUNTIME_ARTIFACT_PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          RUNTIME_ARTIFACT_PR_BASE_REF: ${{ github.event.pull_request.base.ref || '' }}
+          RUNTIME_ARTIFACT_RUN_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          RUNTIME_ARTIFACT_RUN_HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id || github.repository_id }}
+          RUNTIME_ARTIFACT_RUN_HEAD_OWNER_ID: ${{ github.event.pull_request.head.repo.owner.id || github.repository_owner_id }}
+          RUNTIME_ARTIFACT_RUN_HEAD_REF: ${{ github.event.pull_request.head.ref || github.ref_name }}
+          RUNTIME_ARTIFACT_RUN_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          archive="$(find "$RUNNER_TEMP/retrieved-runtime-artifact" -maxdepth 1 -type f -name '*.tar.gz' -print -quit)"
+          test -n "$archive"
+          archive_name="$(basename "$archive")"
+          jq -n \
+            --arg repository "$GITHUB_REPOSITORY" \
+            --argjson repository_id "$RUNTIME_ARTIFACT_REPOSITORY_ID" \
+            --argjson repository_owner_id "$RUNTIME_ARTIFACT_REPOSITORY_OWNER_ID" \
+            --arg source_ref "$GITHUB_REF" \
+            --arg source_sha "$GITHUB_SHA" \
+            --arg event "$GITHUB_EVENT_NAME" \
+            --arg signer_workflow "$RUNTIME_ARTIFACT_SIGNER_WORKFLOW" \
+            --arg signer_revision "$RUNTIME_ARTIFACT_SIGNER_REVISION" \
+            --arg producer_revision "$RUNTIME_ARTIFACT_PRODUCER_REVISION" \
+            --argjson run_id "$GITHUB_RUN_ID" \
+            --argjson run_attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg artifact_name "runtime-artifact-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --arg artifact_class "$RUNTIME_ARTIFACT_ARTIFACT_CLASS" \
+            --arg archive_name "$archive_name" \
+            --arg platform "$RUNTIME_ARTIFACT_PLATFORM" \
+            --arg image "$RUNTIME_ARTIFACT_IMAGE" \
+            --arg image_digest "${RUNTIME_ARTIFACT_IMAGE##*@}" \
+            --arg authorization_context "ci-selection-only" \
+            --arg run_head_repository "$RUNTIME_ARTIFACT_RUN_HEAD_REPOSITORY" \
+            --argjson run_head_repository_id "$RUNTIME_ARTIFACT_RUN_HEAD_REPOSITORY_ID" \
+            --argjson run_head_repository_owner_id "$RUNTIME_ARTIFACT_RUN_HEAD_OWNER_ID" \
+            --arg run_head_ref "$RUNTIME_ARTIFACT_RUN_HEAD_REF" \
+            --arg run_head_sha "$RUNTIME_ARTIFACT_RUN_HEAD_SHA" \
+            --arg pr_number "$RUNTIME_ARTIFACT_PR_NUMBER" \
+            --arg pr_head_sha "$RUNTIME_ARTIFACT_PR_HEAD_SHA" \
+            --arg pr_head_ref "$RUNTIME_ARTIFACT_PR_HEAD_REF" \
+            --arg pr_base_sha "$RUNTIME_ARTIFACT_PR_BASE_SHA" \
+            --arg pr_base_ref "$RUNTIME_ARTIFACT_PR_BASE_REF" \
+            '{repository:$repository,repository_id:$repository_id,repository_owner_id:$repository_owner_id,source_ref:$source_ref,source_sha:$source_sha,event:$event,producer_revision:$producer_revision,signer_workflow:$signer_workflow,signer_revision:$signer_revision,run_id:$run_id,run_attempt:$run_attempt,artifact_name:$artifact_name,artifact_class:$artifact_class,archive_name:$archive_name,platform:$platform,image:$image,image_digest:$image_digest,authorization_context:(if $artifact_class == "production-candidate-runtime-evidence-v1" then "production-candidate-selection-only" else $authorization_context end),run_head_repository:$run_head_repository,run_head_repository_id:$run_head_repository_id,run_head_repository_owner_id:$run_head_repository_owner_id,run_head_ref:(if $event == "push" then $source_ref else ("refs/heads/" + $run_head_ref) end),run_head_sha:$run_head_sha,pull_request_number:(if $pr_number == "" then null else ($pr_number|tonumber) end),pull_request_head_sha:(if $pr_head_sha == "" then null else $pr_head_sha end),pull_request_head_ref:(if $pr_head_ref == "" then null else ("refs/heads/" + $pr_head_ref) end),pull_request_base_sha:(if $pr_base_sha == "" then null else $pr_base_sha end),pull_request_base_ref:(if $pr_base_ref == "" then null else ("refs/heads/" + $pr_base_ref) end)}' \
+            > "$RUNNER_TEMP/exact-selection-request.json"
+          python scripts/runtime_artifact_provenance.py \
+            --selection-request "$RUNNER_TEMP/exact-selection-request.json" \
+            --selection-download-service-zip "$RUNNER_TEMP/artifact-service.zip" \
+            | tee "$RUNNER_TEMP/exact-selection.json"
+          jq -e '.authoritative == false and .byteVerified == true and .selection.archiveName == $name and .selection.archiveSha256 == $digest' \
+            --arg name "$archive_name" \
+            --arg digest "$(sha256sum "$archive" | awk '{ print $1 }')" \
+            "$RUNNER_TEMP/exact-selection.json" >/dev/null
+
+      - name: Exercise real API and ZIP negative mutations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/exact-run-attempt.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" > "$RUNNER_TEMP/run-artifacts.json"
+          python - "$RUNNER_TEMP/exact-selection-request.json" "$RUNNER_TEMP/exact-run-attempt.json" "$RUNNER_TEMP/run-artifacts.json" "$RUNNER_TEMP/artifact-service.zip" "$RUNNER_TEMP/exact-selection.json" <<'PY'
+          import copy
+          import json
+          import sys
+          from datetime import datetime, timezone
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          import runtime_artifact_provenance as provenance
+
+          request = provenance.selection_request_from_json(json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")))
+          run_metadata = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+          artifact_response = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
+          selected = json.loads(Path(sys.argv[5]).read_text(encoding="utf-8"))["selection"]
+          captured_now = datetime.now(timezone.utc)
+
+          def expect_rejection(label, reason, operation):
+              try:
+                  operation()
+              except provenance.ProvenanceError as error:
+                  assert reason in str(error), f"{label} rejected for unexpected reason: {error}"
+                  return
+              raise AssertionError(f"{label} was accepted")
+
+          exact_artifact = provenance._select_artifact_metadata(artifact_response, request, run_metadata, now=captured_now)
+          provenance.validate_exact_run_attempt_request_metadata(run_metadata, request, now=captured_now)
+          assert exact_artifact["id"] == selected["artifactId"], "unmodified real API evidence did not select the downloaded artifact"
+
+          wrong_run = copy.deepcopy(run_metadata)
+          wrong_run["head_sha"] = "0" * 40
+          expected_source_reason = "exact PR run head mismatch" if request.event == "pull_request" else "main/development push source SHA mismatch"
+          expect_rejection("wrong real run head SHA", expected_source_reason, lambda: provenance.validate_exact_run_attempt_request_metadata(wrong_run, request, now=captured_now))
+
+          exact_artifacts = [item for item in artifact_response["artifacts"] if item.get("name") == request.artifact_name]
+          assert len(exact_artifacts) == 1, "real exact artifact is missing or ambiguous"
+          wrong_artifact = copy.deepcopy(exact_artifacts[0])
+          wrong_artifact["workflow_run"]["head_repository_id"] = request.repository_id + 1
+          wrong_response = {"total_count": 1, "artifacts": [wrong_artifact]}
+          expect_rejection("wrong real artifact head repository", "artifact head repository ID mismatch", lambda: provenance._select_artifact_metadata(wrong_response, request, run_metadata, now=captured_now))
+
+          duplicate = copy.deepcopy(exact_artifacts[0])
+          duplicate["name"] = "different-artifact-name"
+          duplicate_response = {"total_count": 2, "artifacts": [exact_artifacts[0], duplicate]}
+          expect_rejection("duplicate real artifact ID across names", "duplicate artifact ID", lambda: provenance.validate_artifact_api_response(duplicate_response))
+          expect_rejection("truncated real artifact page", "pagination is incomplete", lambda: provenance.validate_artifact_api_response({"total_count": 2, "artifacts": [exact_artifacts[0]]}))
+
+          source = Path(sys.argv[4])
+          snapshot = provenance.open_zip_snapshot(source)
+          try:
+              expect_rejection("wrong real outer ZIP digest", "downloaded artifact service ZIP digest mismatch", lambda: provenance.verify_artifact_service_zip_snapshot(snapshot, "0" * 64, selected["artifactServiceZipBytes"]))
+              expect_rejection("wrong real inner archive digest", "inner runtime archive digest mismatch", lambda: provenance.inspect_artifact_service_zip_snapshot(snapshot, selected["archiveName"], "0" * 64, selected["archiveBytes"]))
+          finally:
+              provenance.close_zip_snapshot(snapshot)
+          print("unmodified real API evidence passed; real API, outer ZIP, and inner archive negative mutations rejected")
+          PY
+
+      - name: Validate retrieved bytes and safely extract
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNTIME_ARTIFACT_REPOSITORY_ID: ${{ github.repository_id }}
+          RUNTIME_ARTIFACT_REPOSITORY_OWNER_ID: ${{ github.repository_owner_id }}
+          RUNTIME_ARTIFACT_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility || 'public' }}
+          RUNTIME_ARTIFACT_SIGNER_REVISION: ${{ github.workflow_sha }}
+          RUNTIME_ARTIFACT_PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          RUNTIME_ARTIFACT_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+          RUNTIME_ARTIFACT_PR_HEAD_REF: ${{ github.event.pull_request.head.ref || '' }}
+          RUNTIME_ARTIFACT_PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          RUNTIME_ARTIFACT_PR_BASE_REF: ${{ github.event.pull_request.base.ref || '' }}
+        run: |
+          set -euo pipefail
+          mapfile -t archives < <(find "$RUNNER_TEMP/retrieved-runtime-artifact" -maxdepth 1 -type f -name '*.tar.gz' -print)
+          test "${#archives[@]}" -eq 1
+          archive="${archives[0]}"
+          mapfile -t bundles < <(find "$RUNNER_TEMP/retrieved-runtime-attestation" -maxdepth 2 -type f -name '*.json' -print)
+          test "${#bundles[@]}" -eq 1
+          bundle="${bundles[0]}"
+          bash ./scripts/validate-runtime-artifact.sh \
+            --archive "$archive" \
+            --checksum "$archive.sha256" \
+            --manifest "$archive.manifest.json" \
+            --expected-sha "$GITHUB_SHA" \
+            --expected-platform "$RUNTIME_ARTIFACT_PLATFORM" \
+            --expected-repository "$GITHUB_REPOSITORY" \
+            --expected-workflow "$GITHUB_WORKFLOW" \
+            --expected-run-id "$GITHUB_RUN_ID" \
+            --expected-run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --expected-event "$GITHUB_EVENT_NAME" \
+            --expected-source-ref "$GITHUB_REF" \
+            --expected-repository-id "$RUNTIME_ARTIFACT_REPOSITORY_ID" \
+            --expected-repository-owner-id "$RUNTIME_ARTIFACT_REPOSITORY_OWNER_ID" \
+            --expected-repository-visibility "$RUNTIME_ARTIFACT_REPOSITORY_VISIBILITY" \
+            --expected-signer-workflow "$RUNTIME_ARTIFACT_SIGNER_WORKFLOW" \
+            --expected-signer-revision "$RUNTIME_ARTIFACT_SIGNER_REVISION" \
+            --expected-artifact-class "$RUNTIME_ARTIFACT_ARTIFACT_CLASS" \
+            --expected-pr-number "${RUNTIME_ARTIFACT_PR_NUMBER:-0}" \
+            --expected-pr-head-sha "$RUNTIME_ARTIFACT_PR_HEAD_SHA" \
+            --expected-pr-head-ref "$RUNTIME_ARTIFACT_PR_HEAD_REF" \
+            --expected-pr-base-sha "$RUNTIME_ARTIFACT_PR_BASE_SHA" \
+            --expected-pr-base-ref "$RUNTIME_ARTIFACT_PR_BASE_REF" \
+            --expected-gh-version "$GH_ATTESTATION_CLI_VERSION" \
+            --expected-base-image "$RUNTIME_ARTIFACT_IMAGE" \
+            --expected-base-image-digest "${RUNTIME_ARTIFACT_IMAGE##*@}" \
+            --require-attestation \
+            --attestation-bundle "$bundle" \
+            --provenance-output "$RUNNER_TEMP/authenticated-development-provenance.json" \
+            --source-root "$GITHUB_WORKSPACE" \
+            --extract "$RUNNER_TEMP/extracted-runtime-artifact" | tee "$RUNNER_TEMP/validation-output.json"
+          {
+            echo "## FB-028B bounded validation/extraction"
+            jq -r '"- Elapsed: \(.measurements.elapsedMs) ms\n- Headers: \(.measurements.headers.totalHeaders) total / \(.measurements.headers.metadataHeaders) metadata\n- Physical metadata: \(.measurements.headers.physicalMetadataBytes) bytes\n- Archive: \(.archiveBytes) bytes\n- Extracted footprint: \(.extractedFootprintBytes) bytes\n- Estimated temporary disk: \(.measurements.temporaryDiskBytesRequired) bytes\n- Peak memory: \(.measurements.peakMemoryBytes // "unavailable")"' "$RUNNER_TEMP/validation-output.json"
+          } >> "$GITHUB_STEP_SUMMARY"
+          jq -e --arg expected_class "$RUNTIME_ARTIFACT_ARTIFACT_CLASS" '.authenticated == true and .productionEligibility.eligible == false and .productionEligibility.authoritative == false and .subject.artifactClass == $expected_class' \
+            "$RUNNER_TEMP/authenticated-development-provenance.json" >/dev/null
+
+      - name: Produce non-authoritative production-candidate evidence
+        if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'production-candidate-runtime-evidence-v1'
+        run: |
+          set -euo pipefail
+          jq -n \
+            --slurpfile selection_request "$RUNNER_TEMP/exact-selection-request.json" \
+            --slurpfile selection "$RUNNER_TEMP/exact-selection.json" \
+            --slurpfile provenance "$RUNNER_TEMP/authenticated-development-provenance.json" \
+            --slurpfile validation "$RUNNER_TEMP/validation-output.json" \
+            '{selectionRequest:$selection_request[0],selection:($selection[0].selection + {byteVerified:$selection[0].byteVerified}),provenance:$provenance[0],validation:$validation[0]}' \
+            > "$RUNNER_TEMP/candidate-evidence-request.json"
+          python scripts/runtime_artifact_provenance.py \
+            --candidate-evidence-request "$RUNNER_TEMP/candidate-evidence-request.json" \
+            --candidate-evidence-output "$RUNNER_TEMP/production-candidate-evidence.json"
+          jq -e '.authoritative == false and .productionEligible == false and .authorizationRequired == true and .bearerCredential == false and .identity.artifactClass == "production-candidate-runtime-evidence-v1" and .selection.byteVerified == true' \
+            "$RUNNER_TEMP/production-candidate-evidence.json" >/dev/null
+          echo "Non-authoritative candidate evidence was produced; independent authorization and exact-run completion verification remain required." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish non-authoritative production-candidate evidence
+        if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'production-candidate-runtime-evidence-v1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-artifact-candidate-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/production-candidate-evidence.json
+          if-no-files-found: error
+          retention-days: 3
+          include-hidden-files: true
+
+      - name: Run candidate authorization and custody fixture regressions
+        if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence' || env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'production-candidate-runtime-evidence-v1'
+        run: |
+          set -euo pipefail
+          python -m unittest \
+            tests.test_production_candidate_handoff \
+            tests.test_production_workflow_dispatch \
+            tests.test_runtime_artifact_provenance.RuntimeArtifactProvenanceTests.test_completed_candidate_requires_exact_successful_jobs_and_steps \
+            tests.test_runtime_artifact_provenance.RuntimeArtifactProvenanceTests.test_exact_attempt_job_pagination_is_bounded_and_complete \
+            tests.test_runtime_artifact_provenance.RuntimeArtifactProvenanceTests.test_owner_candidate_authorization_is_separate_from_selection_context \
+            tests.test_trusted_ssh_artifact_delivery.TrustedSshDeliveryTests.test_candidate_receiver_requires_explicit_authorization_custody \
+            tests.test_trusted_ssh_artifact_delivery.TrustedSshDeliveryTests.test_development_receiver_passes_explicit_class_to_manifest_validator -v
+          echo "Candidate custody fixture regressions passed. This synthetic fixture does not claim a completed main-push authorization or genuine candidate delivery; owner-local exact-attempt verification remains required after this run completes." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install disposable OpenSSH receiver for integration evidence
+        if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends openssh-server
+
+      - name: Prepare exact receiver identity and offline expectation
+        if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
+        env:
+          RUNTIME_ARTIFACT_REPOSITORY_ID: ${{ github.repository_id }}
+          RUNTIME_ARTIFACT_REPOSITORY_OWNER_ID: ${{ github.repository_owner_id }}
+          RUNTIME_ARTIFACT_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility || 'public' }}
+          RUNTIME_ARTIFACT_SIGNER_REVISION: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          archive="$(find "$RUNNER_TEMP/retrieved-runtime-artifact" -maxdepth 1 -type f -name '*.tar.gz' -print -quit)"
+          bundle="$(find "$RUNNER_TEMP/retrieved-runtime-attestation" -maxdepth 2 -type f -name '*.json' -print -quit)"
+          test -n "$archive" -a -n "$bundle"
+          selection="$(jq -c '.selection' "$RUNNER_TEMP/exact-selection.json")"
+          custody="$RUNNER_TEMP/receiver-custody"
+          rm -rf "$custody"
+          mkdir -m 700 "$custody"
+          install -m 600 "$RUNNER_TEMP/artifact-service.zip" "$custody/artifact-service.zip"
+          install -m 600 "$bundle" "$custody/attestation-bundle.json"
+          install -m 600 "$RUNNER_TEMP/trusted-root-custody/trusted_root.jsonl" "$custody/trusted_root.jsonl"
+          jq -n \
+            --arg repository "$GITHUB_REPOSITORY" \
+            --argjson repository_id "$RUNTIME_ARTIFACT_REPOSITORY_ID" \
+            --argjson repository_owner_id "$RUNTIME_ARTIFACT_REPOSITORY_OWNER_ID" \
+            --arg source_ref "$GITHUB_REF" \
+            --arg source_sha "$GITHUB_SHA" \
+            --arg event "$GITHUB_EVENT_NAME" \
+            --arg producer_workflow "$RUNTIME_ARTIFACT_SIGNER_WORKFLOW" \
+            --arg producer_revision "$RUNTIME_ARTIFACT_SIGNER_REVISION" \
+            --arg signer_workflow "$RUNTIME_ARTIFACT_SIGNER_WORKFLOW" \
+            --arg signer_revision "$RUNTIME_ARTIFACT_SIGNER_REVISION" \
+            --argjson run_id "$GITHUB_RUN_ID" \
+            --argjson run_attempt "$GITHUB_RUN_ATTEMPT" \
+            --argjson selection "$selection" \
+            --arg platform "$RUNTIME_ARTIFACT_PLATFORM" \
+            --arg image "$RUNTIME_ARTIFACT_IMAGE" \
+            --arg image_digest "${RUNTIME_ARTIFACT_IMAGE##*@}" \
+            --arg authorization_context "ci-selection-only" \
+            '{repository:$repository,repository_id:$repository_id,repository_owner_id:$repository_owner_id,source_ref:$source_ref,source_sha:$source_sha,event:$event,producer_workflow:$producer_workflow,producer_revision:$producer_revision,signer_workflow:$signer_workflow,signer_revision:$signer_revision,run_id:$run_id,run_attempt:$run_attempt,artifact_id:$selection.artifactId,artifact_name:$selection.artifactName,artifact_class:"development-runtime-evidence",artifact_service_zip_sha256:$selection.artifactServiceZipSha256,artifact_service_zip_bytes:$selection.artifactServiceZipBytes,archive_name:$selection.archiveName,archive_sha256:$selection.archiveSha256,archive_bytes:$selection.archiveBytes,platform:$platform,image:$image,image_digest:$image_digest,authorization_context:$authorization_context}' \
+            > "$custody/receiver-expected-identity.json"
+          jq -n \
+            --arg repository "$GITHUB_REPOSITORY" \
+            --arg repository_id "$RUNTIME_ARTIFACT_REPOSITORY_ID" \
+            --arg repository_owner_id "$RUNTIME_ARTIFACT_REPOSITORY_OWNER_ID" \
+            --arg repository_visibility "$RUNTIME_ARTIFACT_REPOSITORY_VISIBILITY" \
+            --arg producer_workflow "$RUNTIME_ARTIFACT_SIGNER_WORKFLOW" \
+            --arg producer_revision "$RUNTIME_ARTIFACT_SIGNER_REVISION" \
+            --arg signer_workflow "$RUNTIME_ARTIFACT_SIGNER_WORKFLOW" \
+            --arg signer_revision "$RUNTIME_ARTIFACT_SIGNER_REVISION" \
+            --arg source_ref "$GITHUB_REF" \
+            --arg source_sha "$GITHUB_SHA" \
+            --arg event "$GITHUB_EVENT_NAME" \
+            --arg workflow_name "$GITHUB_WORKFLOW" \
+            --argjson run_id "$GITHUB_RUN_ID" \
+            --argjson run_attempt "$GITHUB_RUN_ATTEMPT" \
+            --argjson selection "$selection" \
+            --arg platform "$RUNTIME_ARTIFACT_PLATFORM" \
+            --arg image "$RUNTIME_ARTIFACT_IMAGE" \
+            --arg image_digest "${RUNTIME_ARTIFACT_IMAGE##*@}" \
+            '{repository:$repository,repository_id:$repository_id,repository_owner_id:$repository_owner_id,repository_visibility:$repository_visibility,producer_workflow:$producer_workflow,producer_revision:$producer_revision,signer_workflow:$signer_workflow,signer_revision:$signer_revision,source_ref:$source_ref,source_sha:$source_sha,event:$event,workflow_name:$workflow_name,run_id:$run_id,run_attempt:$run_attempt,artifact_id:$selection.artifactId,artifact_name:$selection.artifactName,artifact_service_zip_sha256:$selection.artifactServiceZipSha256,artifact_service_zip_bytes:$selection.artifactServiceZipBytes,archive_name:$selection.archiveName,archive_sha256:$selection.archiveSha256,archive_bytes:$selection.archiveBytes,platform:$platform,image:$image,image_digest:$image_digest,artifact_class:"development-runtime-evidence"}' \
+            > "$custody/receiver-offline-expectation.json"
+          chmod 600 "$custody/receiver-expected-identity.json" "$custody/receiver-offline-expectation.json"
+          {
+            echo "CC_REAL_RECEIVER=1"
+            echo "CC_RECEIVER_NETWORK_DISABLED=1"
+            echo "CC_RECEIVER_REPOSITORY_ROOT=$GITHUB_WORKSPACE"
+            echo "CC_RECEIVER_SERVICE_ZIP=$custody/artifact-service.zip"
+            echo "CC_RECEIVER_BUNDLE=$custody/attestation-bundle.json"
+            echo "CC_RECEIVER_EXPECTED_IDENTITY=$custody/receiver-expected-identity.json"
+            echo "CC_RECEIVER_TRUSTED_ROOT=$custody/trusted_root.jsonl"
+            echo "CC_RECEIVER_OFFLINE_EXPECTATION=$custody/receiver-offline-expectation.json"
+            echo "CC_RECEIVER_GH=$GH_ATTESTATION_CLI"
+            echo "CC_REAL_RETENTION_OFFLINE=1"
+            echo "CC_RETENTION_REPOSITORY_ROOT=$GITHUB_WORKSPACE"
+            echo "CC_RETENTION_SERVICE_ZIP=$custody/artifact-service.zip"
+            echo "CC_RETENTION_BUNDLE=$custody/attestation-bundle.json"
+            echo "CC_RETENTION_TRUSTED_ROOT=$custody/trusted_root.jsonl"
+            echo "CC_RETENTION_TRUSTED_ROOT_VERSION=$CC_TRUSTED_ROOT_VERSION"
+            echo "CC_RETENTION_EXPECTED_IDENTITY=$custody/receiver-expected-identity.json"
+            echo "CC_RETENTION_OFFLINE_EXPECTATION=$custody/receiver-offline-expectation.json"
+            echo "CC_RECEIVER_PUBLICATION_CAPTURE=$RUNNER_TEMP/receiver-publication-capture"
+            echo "CC_RETENTION_PUBLICATION_CAPTURE=$RUNNER_TEMP/receiver-publication-capture"
+          } >> "$GITHUB_ENV"
+
+      - name: Start disposable PostgreSQL for runtime engine integration
+        run: |
+          set -euo pipefail
+          network="${RUNTIME_ARTIFACT_CI_NAMESPACE}-network"
+          container="${RUNTIME_ARTIFACT_CI_NAMESPACE}-postgres"
+          docker network create "$network"
+          docker run -d --name "$container" \
+            --network "$network" \
+            -e POSTGRES_PASSWORD=artifact-test-password \
+            -e POSTGRES_DB=artifact_probe \
+            postgres:17-alpine
+          for attempt in $(seq 1 30); do
+            if docker exec "$container" pg_isready -U postgres -d artifact_probe >/dev/null 2>&1; then exit 0; fi
+            sleep 1
+          done
+          exit 1
+
+      - name: Verify genuine attestation offline without token or network
+        if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
+        env:
+          RUNTIME_ARTIFACT_REPOSITORY_ID: ${{ github.repository_id }}
+          RUNTIME_ARTIFACT_REPOSITORY_OWNER_ID: ${{ github.repository_owner_id }}
+          RUNTIME_ARTIFACT_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility || 'public' }}
+          RUNTIME_ARTIFACT_SIGNER_REVISION: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          source_archive="$(find "$RUNNER_TEMP/retrieved-runtime-artifact" -maxdepth 1 -type f -name '*.tar.gz' -print -quit)"
+          source_bundle="$(find "$RUNNER_TEMP/retrieved-runtime-attestation" -maxdepth 2 -type f -name '*.json' -print -quit)"
+          test -n "$source_archive" -a -n "$source_bundle"
+          offline_custody="$RUNNER_TEMP/offline-verifier-custody"
+          rm -rf "$offline_custody"
+          install -d -m 700 "$offline_custody"
+          archive_name="$(basename "$source_archive")"
+          install -m 600 "$source_archive" "$offline_custody/$archive_name"
+          install -m 600 "$source_bundle" "$offline_custody/attestation-bundle.json"
+          install -m 600 "$RUNNER_TEMP/trusted-root-custody/trusted_root.jsonl" "$offline_custody/trusted_root.jsonl"
+          archive="$offline_custody/$archive_name"
+          bundle="$offline_custody/attestation-bundle.json"
+          trusted_root="$offline_custody/trusted_root.jsonl"
+          jq -n \
+            --arg repository "$GITHUB_REPOSITORY" \
+            --arg repository_id "$RUNTIME_ARTIFACT_REPOSITORY_ID" \
+            --arg repository_owner_id "$RUNTIME_ARTIFACT_REPOSITORY_OWNER_ID" \
+            --arg repository_visibility "$RUNTIME_ARTIFACT_REPOSITORY_VISIBILITY" \
+            --arg signer_workflow "$RUNTIME_ARTIFACT_SIGNER_WORKFLOW" \
+            --arg signer_revision "$RUNTIME_ARTIFACT_SIGNER_REVISION" \
+            --arg source_ref "$GITHUB_REF" \
+            --arg source_sha "$GITHUB_SHA" \
+            --arg event "$GITHUB_EVENT_NAME" \
+            --arg workflow_name "$GITHUB_WORKFLOW" \
+            --argjson run_id "$GITHUB_RUN_ID" \
+            --argjson run_attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg platform "$RUNTIME_ARTIFACT_PLATFORM" \
+            --arg image "$RUNTIME_ARTIFACT_IMAGE" \
+            --arg image_digest "${RUNTIME_ARTIFACT_IMAGE##*@}" \
+            '{repository:$repository,repository_id:$repository_id,repository_owner_id:$repository_owner_id,repository_visibility:$repository_visibility,signer_workflow:$signer_workflow,signer_revision:$signer_revision,source_ref:$source_ref,source_sha:$source_sha,event:$event,workflow_name:$workflow_name,run_id:$run_id,run_attempt:$run_attempt,platform:$platform,image:$image,image_digest:$image_digest,artifact_class:"development-runtime-evidence"}' \
+            > "$offline_custody/offline-expectation.json"
+          chmod 600 "$offline_custody/offline-expectation.json"
+          expectation_path="$offline_custody/offline-expectation.json"
+          runner_user="$(id -un)"
+          sudo -n unshare --net --mount-proc --fork runuser -u "$runner_user" -- env -i \
+            PATH="/usr/bin:/bin" \
+            GH_ATTESTATION_CLI="$GH_ATTESTATION_CLI" \
+            PYTHONPATH="$GITHUB_WORKSPACE/scripts" \
+            python3 - "$archive" "$bundle" "$trusted_root" "$expectation_path" "$GITHUB_WORKSPACE" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          import runtime_artifact_provenance as provenance
+
+          archive, bundle, trusted_root, expectation_path, repository_root = map(Path, sys.argv[1:])
+          expectation = json.loads(expectation_path.read_text(encoding="utf-8"))
+          result = provenance.run_gh_attestation_verify(
+              archive,
+              bundle=bundle,
+              repository=expectation["repository"],
+              signer_workflow=expectation["signer_workflow"],
+              signer_revision=expectation["signer_revision"],
+              source_ref=expectation["source_ref"],
+              source_sha=expectation["source_sha"],
+              custom_trusted_root=trusted_root,
+              offline=True,
+              repository_root=repository_root,
+          )
+          verified = provenance.validate_verified_result(
+              result,
+              archive_name=archive.name,
+              archive_digest=provenance._sha256_file(archive, provenance.MAX_ARCHIVE_BYTES, "offline archive")[0],
+              archive_bytes=archive.stat().st_size,
+              expected=expectation,
+              run_metadata=None,
+              require_run_metadata=False,
+          )
+          assert not verified.run_metadata_independently_checked
+          print("genuine pinned-gh offline attestation verification passed without token or network")
+          PY
+
+      - name: Verify synthetic policy output is explicitly non-authoritative
+        run: |
+          set -euo pipefail
+          jq -n '{fixtureKind: "synthetic-production-policy", synthetic: true}' > "$RUNNER_TEMP/synthetic-production-policy.json"
+          synthetic_output="$(python scripts/runtime_artifact_provenance.py \
+            --evaluate-synthetic-policy \
+            --fixture "$RUNNER_TEMP/synthetic-production-policy.json")"
+          jq -e '.eligible == true and .authoritative == false and .reasonCode == "synthetic-policy-fixture"' <<< "$synthetic_output" >/dev/null
+
+      - name: Reject modified subject bytes with the official verifier
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mapfile -t archives < <(find "$RUNNER_TEMP/retrieved-runtime-artifact" -maxdepth 1 -type f -name '*.tar.gz' -print)
+          test "${#archives[@]}" -eq 1
+          archive="${archives[0]}"
+          mapfile -t bundles < <(find "$RUNNER_TEMP/retrieved-runtime-attestation" -maxdepth 2 -type f -name '*.json' -print)
+          test "${#bundles[@]}" -eq 1
+          bundle="${bundles[0]}"
+          verify_subject() {
+            "$GH_ATTESTATION_CLI" attestation verify "$1" \
+              --repo "$GITHUB_REPOSITORY" \
+              --bundle "$bundle" \
+              --signer-workflow "$GITHUB_REPOSITORY/$RUNTIME_ARTIFACT_SIGNER_WORKFLOW" \
+              --signer-digest "$RUNTIME_ARTIFACT_SIGNER_REVISION" \
+              --source-ref "$GITHUB_REF" \
+              --source-digest "$GITHUB_SHA" \
+              --predicate-type https://slsa.dev/provenance/v1 \
+              --format json
+          }
+          original_output="$(verify_subject "$archive")"
+          jq -e 'type == "array" and length == 1 and (.[0].verificationResult.statement.subject | length == 1)' <<< "$original_output" >/dev/null
+          original_digest="$(sha256sum "$archive" | awk '{ print $1 }')"
+          cp "$archive" "$RUNNER_TEMP/tampered-runtime-artifact.tar.gz"
+          python -c 'from pathlib import Path; p=Path(__import__("sys").argv[1]); b=bytearray(p.read_bytes()); b[len(b)//2] ^= 1; p.write_bytes(b)' "$RUNNER_TEMP/tampered-runtime-artifact.tar.gz"
+          tampered_digest="$(sha256sum "$RUNNER_TEMP/tampered-runtime-artifact.tar.gz" | awk '{ print $1 }')"
+          test "$tampered_digest" != "$original_digest"
+          set +e
+          tampered_output="$(verify_subject "$RUNNER_TEMP/tampered-runtime-artifact.tar.gz" 2>&1)"
+          tampered_status=$?
+          set -e
+          test "$tampered_status" -ne 0
+          test -n "$tampered_output"
+          if grep -Eqi 'HTTP [0-9]{3}|unauthori[sz]ed|permission|token|network|timeout|unknown|usage|invalid option|not found|connect|resolve|panic|segmentation|command' <<< "$tampered_output"; then
+            echo "Modified-subject verification failed operationally: $tampered_output" >&2
+            exit 1
+          fi
+          if grep -Fq 'verifying with issuer "sigstore.dev"' <<< "$tampered_output"; then
+            echo 'Upstream gh v2.89.0 reports a generic issuer-verification error for the controlled digest negative.' >> "$GITHUB_STEP_SUMMARY"
+          elif grep -Eqi 'verification|signature|certificate|digest|subject' <<< "$tampered_output"; then
+            echo 'Upstream gh returned a specific controlled verification failure for the digest negative.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Modified-subject verification failed with unexplained output: $tampered_output" >&2
+            exit 1
+          fi
+          recovered_output="$(verify_subject "$archive")"
+          jq -e 'type == "array" and length == 1 and (.[0].verificationResult.statement.subject | length == 1)' <<< "$recovered_output" >/dev/null
+
+      - name: Reject mismatched source expectations with the official verifier
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mapfile -t archives < <(find "$RUNNER_TEMP/retrieved-runtime-artifact" -maxdepth 1 -type f -name '*.tar.gz' -print)
+          test "${#archives[@]}" -eq 1
+          archive="${archives[0]}"
+          mapfile -t bundles < <(find "$RUNNER_TEMP/retrieved-runtime-attestation" -maxdepth 2 -type f -name '*.json' -print)
+          test "${#bundles[@]}" -eq 1
+          bundle="${bundles[0]}"
+          mismatched_ref="refs/heads/main"
+          expected_failure='expected SourceRepositoryRef to be refs/heads/main'
+          if [ "$RUNTIME_ARTIFACT_ARTIFACT_CLASS" = "production-candidate-runtime-evidence-v1" ]; then
+            mismatched_ref="refs/heads/dev"
+            expected_failure='expected SourceRepositoryRef to be refs/heads/dev'
+          fi
+          if mismatched_output="$("$GH_ATTESTATION_CLI" attestation verify "$archive" \
+            --repo "$GITHUB_REPOSITORY" \
+            --bundle "$bundle" \
+            --source-ref "$mismatched_ref" \
+            --source-digest "$GITHUB_SHA" \
+            --predicate-type https://slsa.dev/provenance/v1 \
+            --format json 2>&1)"; then
+            echo 'The official verifier accepted a mismatched source ref' >&2
+            exit 1
+          elif ! grep -Fq "$expected_failure" <<< "$mismatched_output"; then
+            echo "Mismatched-source verification failed operationally or for an unexpected reason: $mismatched_output" >&2
+            exit 1
+          fi
+
+      - name: Exercise extracted runtime without install, compile, or Prisma regeneration
+        run: |
+          set -euo pipefail
+          export DATABASE_URL="postgresql://postgres:artifact-test-password@${RUNTIME_ARTIFACT_CI_NAMESPACE}-postgres:5432/artifact_probe?schema=public"
+          archive="$(find "$RUNNER_TEMP/retrieved-runtime-artifact" -maxdepth 1 -name '*.tar.gz' -print -quit)"
+          docker run --rm \
+            --platform "$RUNTIME_ARTIFACT_PLATFORM" \
+            --network "${RUNTIME_ARTIFACT_CI_NAMESPACE}-network" \
+            -e DATABASE_URL \
+            -v "$RUNNER_TEMP/extracted-runtime-artifact:/runtime:ro" \
+            -v "$GITHUB_WORKSPACE/scripts/runtime-artifact-probe.js:/probe.js:ro" \
+            "$RUNTIME_ARTIFACT_IMAGE" bash -euo pipefail -c '
+              test -x /runtime/node_modules/.bin/prisma
+              test -s /runtime/dist/ClashCookies.js
+              /runtime/node_modules/.bin/prisma --version
+              /runtime/node_modules/.bin/prisma validate --schema /runtime/prisma/schema.prisma
+              RUNTIME_ROOT=/runtime node /probe.js
+            '
+
+      - name: Clean disposable validation services
+        if: always()
+        run: |
+          docker rm -f "${RUNTIME_ARTIFACT_CI_NAMESPACE}-postgres" >/dev/null 2>&1 || true
+          docker network rm "${RUNTIME_ARTIFACT_CI_NAMESPACE}-network" >/dev/null 2>&1 || true
+
+  public-lifecycle-integration:
+    name: Public lifecycle integration
+    needs: attest-runtime-artifact
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    env:
+      RUNTIME_ARTIFACT_SIGNER_REVISION: ${{ github.workflow_sha }}
+      RUNTIME_ARTIFACT_PRODUCER_REVISION: ${{ github.workflow_sha }}
+      RUNTIME_ARTIFACT_REPOSITORY_ID: ${{ github.repository_id }}
+      RUNTIME_ARTIFACT_REPOSITORY_OWNER_ID: ${{ github.repository_owner_id }}
+      RUNTIME_ARTIFACT_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility || 'public' }}
+      RUNTIME_ARTIFACT_CI_NAMESPACE: runtime-artifact-${{ github.run_id }}-${{ github.run_attempt }}-public-lifecycle
+    steps:
+      - name: Checkout validation probe only
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download exact runtime artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: runtime-artifact-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/retrieved-runtime-artifact
+
+      - name: Download exact authenticated attestation
+        uses: actions/download-artifact@v4
+        with:
+          name: runtime-artifact-attestation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/retrieved-runtime-attestation
+
+      - name: Install pinned official GitHub CLI
+        run: |
+          set -euo pipefail
+          install_root="$RUNNER_TEMP/gh-$GH_ATTESTATION_CLI_VERSION"
+          archive="$RUNNER_TEMP/gh-$GH_ATTESTATION_CLI_VERSION.tar.gz"
+          mkdir -p "$install_root"
+          curl --fail --location --silent --show-error --retry 3 "$GH_ATTESTATION_CLI_URL" --output "$archive"
+          echo "$GH_ATTESTATION_CLI_SHA256  $archive" | sha256sum --check --status
+          tar -xzf "$archive" --strip-components=1 --directory "$install_root"
+          test -x "$install_root/bin/gh"
+          echo "$install_root/bin" >> "$GITHUB_PATH"
+          echo "GH_ATTESTATION_CLI=$install_root/bin/gh" >> "$GITHUB_ENV"
+          "$install_root/bin/gh" version | tee "$RUNNER_TEMP/gh-version.txt"
+          grep -Fq "gh version $GH_ATTESTATION_CLI_VERSION" "$RUNNER_TEMP/gh-version.txt"
+
+      - name: Require supported official GitHub CLI verifier
+        run: test "$("$GH_ATTESTATION_CLI" version | awk 'NR == 1 { print $3 }')" = "$GH_ATTESTATION_CLI_VERSION"
+
+      - name: Prepare isolated integration runner
+        if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash ./scripts/prepare-runtime-artifact-integration.sh
+
+      - name: Prepare isolated migration databases and runtime inputs
+        if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
+        run: |
+          set -euo pipefail
+          baseline_db="artifact_migration_baseline"
+          incumbent_db="artifact_migration_incumbent"
+          interruption_db="artifact_migration_interruption"
+          code_only_db="artifact_code_only"
+          raid_noop_db="artifact_raid_noop"
+          for database in "$baseline_db" "$incumbent_db" "$interruption_db" "$code_only_db" "$raid_noop_db"; do
+            docker exec -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" createdb -h 127.0.0.1 -U postgres "$database"
+          done
+          echo "CC_MIGRATION_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${baseline_db}?schema=public" >> "$GITHUB_ENV"
+          echo "CC_PREPARED_CANDIDATE_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${incumbent_db}?schema=public" >> "$GITHUB_ENV"
+          echo "CC_INTERRUPTION_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${interruption_db}?schema=public" >> "$GITHUB_ENV"
+          echo "CC_PUBLIC_LIFECYCLE_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${code_only_db}?schema=public" >> "$GITHUB_ENV"
+          echo "CC_RAID_NOOP_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${raid_noop_db}?schema=public" >> "$GITHUB_ENV"
+
+      - name: Prepare mandatory migration rehearsal runtime
+        if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
+        run: |
+          set -euo pipefail
+          archive="$(find "$RUNNER_TEMP/retrieved-runtime-artifact" -maxdepth 1 -type f -name '*.tar.gz' -print -quit)"
+          test -n "$archive"
+          runtime_root="$RUNNER_TEMP/migration-runtime"
+          rm -rf "$runtime_root"
+          mkdir -m 700 "$runtime_root"
+          tar -xzf "$archive" -C "$runtime_root"
+          env_file="$RUNNER_TEMP/migration-runtime.env"
+          umask 077
+          printf 'DATABASE_URL=%s\n' "$CC_MIGRATION_DATABASE_URL" > "$env_file"
+          test -d "$runtime_root/prisma/migrations"
+          test -f "$runtime_root/prisma/migrations/migration_lock.toml"
+          test -s "$runtime_root/prisma/schema.prisma"
+          test -x "$runtime_root/node_modules/.bin/prisma"
+          echo "CC_MIGRATION_RUNTIME_ROOT=$runtime_root" >> "$GITHUB_ENV"
+          echo "CC_MIGRATION_ENV_FILE=$env_file" >> "$GITHUB_ENV"
+
+      - name: Initialize verified existing-schema migration baselines
+        if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
+        run: |
+          set -euo pipefail
+          docker pull --platform "$RUNTIME_ARTIFACT_PLATFORM" "$RUNTIME_ARTIFACT_IMAGE"
+          baseline_schema="$RUNNER_TEMP/migration-baseline.prisma"
+          git show 14a4f1b88c60ba657f4e5e0202c3d8c8b5591e09^:prisma/schema.prisma > "$baseline_schema"
+          test -s "$baseline_schema"
+          seed_sql="$RUNNER_TEMP/migration-history-baseline.sql"
+          python - "$CC_MIGRATION_RUNTIME_ROOT" "$seed_sql" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          import migration_compatibility as migrations
+
+          runtime_root = Path(sys.argv[1])
+          output = Path(sys.argv[2])
+          inventory = migrations.migration_inventory(runtime_root)
+          baseline = [item for item in inventory if item["name"] < migrations.SUPPORTED_BASELINE_FIRST_DELTA]
+          def sql(value):
+              return "'" + value.replace("'", "''") + "'"
+          lines = [
+              'CREATE TABLE IF NOT EXISTS "_prisma_migrations" (id VARCHAR(36) PRIMARY KEY NOT NULL, checksum VARCHAR(64) NOT NULL, finished_at TIMESTAMP(3), migration_name VARCHAR(255) NOT NULL, logs TEXT, rolled_back_at TIMESTAMP(3), started_at TIMESTAMP(3) NOT NULL, applied_steps_count INTEGER NOT NULL DEFAULT 0);',
+              'TRUNCATE TABLE "_prisma_migrations";',
+          ]
+          for index, item in enumerate(baseline, 1):
+              checksum = migrations.HISTORICAL_CWL_BASELINE_CHECKSUM if item["name"] == migrations.HISTORICAL_CWL_BASELINE else item["sha256"]
+              identifier = f"{index:032x}"
+              lines.append(f'INSERT INTO "_prisma_migrations" (id, checksum, finished_at, migration_name, logs, rolled_back_at, started_at, applied_steps_count) VALUES ({sql(identifier)}, {sql(checksum)}, TIMESTAMP \'2026-11-29 00:00:00\' + INTERVAL \'{index} seconds\', {sql(item["name"])}, NULL, NULL, TIMESTAMP \'2026-11-29 00:00:00\' + INTERVAL \'{index} seconds\', 1);')
+          output.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+          for database in artifact_migration_baseline artifact_migration_incumbent artifact_migration_interruption; do
+            url="postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${database}?schema=public"
+            docker run --rm --pull=never --platform "$RUNTIME_ARTIFACT_PLATFORM" --network "$CC_RUNTIME_ARTIFACT_DOCKER_NETWORK" --env "DATABASE_URL=$url" --volume "$CC_MIGRATION_RUNTIME_ROOT:/app:ro" --volume "$baseline_schema:/baseline/schema.prisma:ro" --entrypoint /app/node_modules/.bin/prisma "$RUNTIME_ARTIFACT_IMAGE" db push --schema /baseline/schema.prisma --skip-generate --accept-data-loss
+            docker exec -i -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d "$database" -v ON_ERROR_STOP=1 < "$seed_sql"
+            docker exec -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d "$database" -v ON_ERROR_STOP=1 -c 'CREATE UNIQUE INDEX IF NOT EXISTS "CwlEventClan_current_clan_key" ON "CwlEventClan"("clanTag") WHERE "isCurrent" = true;'
+          done
+          full_sql="$RUNNER_TEMP/migration-history-complete.sql"
+          python - "$CC_MIGRATION_RUNTIME_ROOT" "$full_sql" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          import migration_compatibility as migrations
+
+          output = Path(sys.argv[2])
+          inventory = migrations.migration_inventory(Path(sys.argv[1]))
+          def sql(value):
+              return "'" + value.replace("'", "''") + "'"
+          lines = [
+              'CREATE TABLE IF NOT EXISTS "_prisma_migrations" (id VARCHAR(36) PRIMARY KEY NOT NULL, checksum VARCHAR(64) NOT NULL, finished_at TIMESTAMP(3), migration_name VARCHAR(255) NOT NULL, logs TEXT, rolled_back_at TIMESTAMP(3), started_at TIMESTAMP(3) NOT NULL, applied_steps_count INTEGER NOT NULL DEFAULT 0);',
+              'TRUNCATE TABLE "_prisma_migrations";',
+          ]
+          for index, item in enumerate(inventory, 1):
+              identifier = f"{index:032x}"
+              lines.append(f'INSERT INTO "_prisma_migrations" (id, checksum, finished_at, migration_name, logs, rolled_back_at, started_at, applied_steps_count) VALUES ({sql(identifier)}, {sql(item["sha256"])}, TIMESTAMP \'2026-11-29 00:00:00\' + INTERVAL \'{index} seconds\', {sql(item["name"])}, NULL, NULL, TIMESTAMP \'2026-11-29 00:00:00\' + INTERVAL \'{index} seconds\', 1);')
+          output.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+          complete_url="postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/artifact_code_only?schema=public"
+          docker run --rm --pull=never --platform "$RUNTIME_ARTIFACT_PLATFORM" --network "$CC_RUNTIME_ARTIFACT_DOCKER_NETWORK" --env "DATABASE_URL=$complete_url" --volume "$CC_MIGRATION_RUNTIME_ROOT:/app:ro" --entrypoint /app/node_modules/.bin/prisma "$RUNTIME_ARTIFACT_IMAGE" db push --schema /app/prisma/schema.prisma --skip-generate --accept-data-loss
+          docker exec -i -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d artifact_code_only -v ON_ERROR_STOP=1 < "$full_sql"
+          raid_noop_sql="$RUNNER_TEMP/migration-history-raid-noop.sql"
+          python - "$CC_MIGRATION_RUNTIME_ROOT" "$raid_noop_sql" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          import migration_compatibility as migrations
+
+          output = Path(sys.argv[2])
+          inventory = migrations.migration_inventory(Path(sys.argv[1]))
+          ordered = list(inventory)
+          if len(ordered) < 22:
+              raise SystemExit("candidate migration inventory is too short for the out-of-order fixture")
+          raid = next(item for item in inventory if item["name"] == migrations.HISTORICAL_RAID)
+          if raid["sha256"] != migrations.RAID_CANDIDATE_CHECKSUM:
+              raise SystemExit("candidate Raid migration checksum is not the corrected authenticated checksum")
+          # The production evidence is a complete, checksum-valid history with
+          # positional order drift.  Keep this disposable fixture deterministic
+          # while exercising the same completed out-of-order admission contract.
+          for index in range(20, len(ordered) - 1, 2):
+              ordered[index], ordered[index + 1] = ordered[index + 1], ordered[index]
+          if [item["name"] for item in ordered] == [item["name"] for item in inventory]:
+              raise SystemExit("out-of-order migration fixture was not constructed")
+          def sql(value):
+              return "'" + value.replace("'", "''") + "'"
+          lines = [
+              'CREATE TABLE IF NOT EXISTS "_prisma_migrations" (id VARCHAR(36) PRIMARY KEY NOT NULL, checksum VARCHAR(64) NOT NULL, finished_at TIMESTAMP(3), migration_name VARCHAR(255) NOT NULL, logs TEXT, rolled_back_at TIMESTAMP(3), started_at TIMESTAMP(3) NOT NULL, applied_steps_count INTEGER NOT NULL DEFAULT 0);',
+              'TRUNCATE TABLE "_prisma_migrations";',
+          ]
+          for index, item in enumerate(ordered, 1):
+              identifier = f"{index:032x}"
+              checksum = migrations.HISTORICAL_CWL_BASELINE_CHECKSUM if item["name"] == migrations.HISTORICAL_CWL_BASELINE else item["sha256"]
+              lines.append(f'INSERT INTO "_prisma_migrations" (id, checksum, finished_at, migration_name, logs, rolled_back_at, started_at, applied_steps_count) VALUES ({sql(identifier)}, {sql(checksum)}, TIMESTAMP \'2026-11-29 00:00:00\' + INTERVAL \'{index} seconds\', {sql(item["name"])}, NULL, NULL, TIMESTAMP \'2026-11-29 00:00:00\' + INTERVAL \'{index} seconds\', 1);')
+          output.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+          docker run --rm --pull=never --platform "$RUNTIME_ARTIFACT_PLATFORM" --network "$CC_RUNTIME_ARTIFACT_DOCKER_NETWORK" --env "DATABASE_URL=$CC_RAID_NOOP_DATABASE_URL" --volume "$CC_MIGRATION_RUNTIME_ROOT:/app:ro" --entrypoint /app/node_modules/.bin/prisma "$RUNTIME_ARTIFACT_IMAGE" db push --schema /app/prisma/schema.prisma --skip-generate --accept-data-loss
+          docker exec -i -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d artifact_raid_noop -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          DECLARE
+            index_name text;
+          BEGIN
+            FOR index_name IN
+              SELECT i.relname
+                FROM pg_class i
+                JOIN pg_index x ON x.indexrelid = i.oid
+                JOIN pg_class t ON t.oid = x.indrelid
+                JOIN pg_namespace n ON n.oid = t.relnamespace
+               WHERE n.nspname = 'public'
+                 AND t.relname = 'RaidIntelDistrictLayoutMark'
+                 AND NOT x.indisprimary
+            LOOP
+              EXECUTE format('DROP INDEX IF EXISTS %I', index_name);
+            END LOOP;
+          END
+          $$;
+          CREATE UNIQUE INDEX "RaidIntelLayoutMark_scope_key" ON "RaidIntelDistrictLayoutMark"("guildId", "sourceClanTag", "raidSeasonStartTime", "defenderTag", "districtName");
+          CREATE INDEX "RaidIntelLayoutMark_scope_idx" ON "RaidIntelDistrictLayoutMark"("guildId", "sourceClanTag", "raidSeasonStartTime");
+          CREATE INDEX "RaidIntelLayoutMark_defender_idx" ON "RaidIntelDistrictLayoutMark"("guildId", "defenderTag");
+          DO $$
+          DECLARE
+            observed text[];
+          BEGIN
+            SELECT array_agg(i.relname ORDER BY i.relname)
+              INTO observed
+              FROM pg_class i
+              JOIN pg_index x ON x.indexrelid = i.oid
+              JOIN pg_class t ON t.oid = x.indrelid
+              JOIN pg_namespace n ON n.oid = t.relnamespace
+             WHERE n.nspname = 'public'
+               AND t.relname = 'RaidIntelDistrictLayoutMark'
+               AND NOT x.indisprimary;
+            IF observed IS DISTINCT FROM ARRAY['RaidIntelLayoutMark_defender_idx', 'RaidIntelLayoutMark_scope_idx', 'RaidIntelLayoutMark_scope_key']::text[] THEN
+              RAISE EXCEPTION 'unexpected Raid index catalog: %', observed;
+            END IF;
+          END
+          $$;
+          SQL
+          docker exec -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d artifact_raid_noop -v ON_ERROR_STOP=1 -c 'CREATE UNIQUE INDEX IF NOT EXISTS "CwlEventClan_current_clan_key" ON "CwlEventClan"("clanTag") WHERE "isCurrent" = true;'
+          docker exec -i -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d artifact_raid_noop -v ON_ERROR_STOP=1 < "$raid_noop_sql"
+
+      - name: Run mandatory existing-schema baseline migration rehearsal
+        if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
+        run: |
+          set -euo pipefail
+          test "$CC_REAL_RECEIVER" = 1
+          test "$CC_RECEIVER_NETWORK_DISABLED" = 1
+          test -n "$CC_MIGRATION_RUNTIME_ROOT"
+          test -f "$CC_MIGRATION_ENV_FILE"
+          docker network inspect "$CC_RUNTIME_ARTIFACT_DOCKER_NETWORK" >/dev/null
+          CC_REAL_MIGRATION_REHEARSAL=1 python -m unittest \
+            tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_real_existing_schema_baseline_and_repeated_deployment \
+            tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_partial_interruption_is_classified_uncertain -v
+          echo "Full historical clean initialization, WarAttacks repair, and historical CWL bootstrap are deferred to #2216; they are not supported-path pass criteria."
+
+      - name: Run mandatory migration-bearing wrapper lifecycle rehearsal
+        if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
+        run: |
+          set -euo pipefail
+          test "$CC_REAL_RECEIVER" = 1
+          test "$CC_RECEIVER_NETWORK_DISABLED" = 1
+          export CC_REAL_RUNTIME_LIFECYCLE=1
+          docker pull --platform "$RUNTIME_ARTIFACT_PLATFORM" "$RUNTIME_ARTIFACT_IMAGE"
+          python -m unittest \
+            tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback \
+            -v
+          export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_INTERRUPTION_DATABASE_URL"
+          python -m unittest \
+            tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_migration_interruption_reconciles -v
+
+      - name: Run mandatory public lifecycle integration
+        run: |
+          set -euo pipefail
+          if [ "$RUNTIME_ARTIFACT_ARTIFACT_CLASS" != "development-runtime-evidence" ]; then
+            echo "Public lifecycle integration is development-only for production-candidate runs; expected no-op."
+            exit 0
+          fi
+          test "$CC_REAL_RECEIVER" = 1
+          test "$CC_RECEIVER_NETWORK_DISABLED" = 1
+          export CC_REAL_RUNTIME_LIFECYCLE=1
+          export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_PUBLIC_LIFECYCLE_DATABASE_URL"
+          docker pull --platform "$RUNTIME_ARTIFACT_PLATFORM" "$RUNTIME_ARTIFACT_IMAGE"
+          python -m unittest tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_activate_and_restart_with_signed_fixture -v
+          export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_RAID_NOOP_DATABASE_URL"
+          python -m unittest tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_historical_raid_noop_restart_and_legacy_rollback -v
+
+      - name: Clean isolated integration services
+        if: always()
+        run: |
+          docker rm -f "${RUNTIME_ARTIFACT_CI_NAMESPACE}-postgres" >/dev/null 2>&1 || true
+          docker network rm "${RUNTIME_ARTIFACT_CI_NAMESPACE}-network" >/dev/null 2>&1 || true
+
+  ssh-delivery-retention-integration:
+    name: Genuine SSH delivery and retained-artifact offline verification
+    needs: attest-runtime-artifact
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    env:
+      RUNTIME_ARTIFACT_SIGNER_REVISION: ${{ github.workflow_sha }}
+      RUNTIME_ARTIFACT_PRODUCER_REVISION: ${{ github.workflow_sha }}
+      RUNTIME_ARTIFACT_REPOSITORY_ID: ${{ github.repository_id }}
+      RUNTIME_ARTIFACT_REPOSITORY_OWNER_ID: ${{ github.repository_owner_id }}
+      RUNTIME_ARTIFACT_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility || 'public' }}
+      RUNTIME_ARTIFACT_CI_NAMESPACE: runtime-artifact-${{ github.run_id }}-${{ github.run_attempt }}-ssh-delivery
+    steps:
+      - name: Checkout validation probe only
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download exact runtime artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: runtime-artifact-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/retrieved-runtime-artifact
+
+      - name: Download exact authenticated attestation
+        uses: actions/download-artifact@v4
+        with:
+          name: runtime-artifact-attestation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/retrieved-runtime-attestation
+
+      - name: Install pinned official GitHub CLI
+        run: |
+          set -euo pipefail
+          install_root="$RUNNER_TEMP/gh-$GH_ATTESTATION_CLI_VERSION"
+          archive="$RUNNER_TEMP/gh-$GH_ATTESTATION_CLI_VERSION.tar.gz"
+          mkdir -p "$install_root"
+          curl --fail --location --silent --show-error --retry 3 "$GH_ATTESTATION_CLI_URL" --output "$archive"
+          echo "$GH_ATTESTATION_CLI_SHA256  $archive" | sha256sum --check --status
+          tar -xzf "$archive" --strip-components=1 --directory "$install_root"
+          test -x "$install_root/bin/gh"
+          echo "$install_root/bin" >> "$GITHUB_PATH"
+          echo "GH_ATTESTATION_CLI=$install_root/bin/gh" >> "$GITHUB_ENV"
+          "$install_root/bin/gh" version | tee "$RUNNER_TEMP/gh-version.txt"
+          grep -Fq "gh version $GH_ATTESTATION_CLI_VERSION" "$RUNNER_TEMP/gh-version.txt"
+
+      - name: Require supported official GitHub CLI verifier
+        run: test "$("$GH_ATTESTATION_CLI" version | awk 'NR == 1 { print $3 }')" = "$GH_ATTESTATION_CLI_VERSION"
+
+      - name: Prepare isolated integration runner
+        if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash ./scripts/prepare-runtime-artifact-integration.sh
+
+      - name: Run mandatory genuine Linux/OpenSSH receiver integration
+        run: |
+          set -euo pipefail
+          if [ "$RUNTIME_ARTIFACT_ARTIFACT_CLASS" != "development-runtime-evidence" ]; then
+            echo "Genuine SSH delivery is development-only for production-candidate runs; expected no-op."
+            exit 0
+          fi
+          test "$CC_REAL_RECEIVER" = 1
+          test "$CC_RECEIVER_NETWORK_DISABLED" = 1
+          export CC_REAL_RUNTIME_LIFECYCLE=1
+          export CC_PREPARED_CANDIDATE_DATABASE_URL="postgresql://postgres:artifact-test-password@${RUNTIME_ARTIFACT_CI_NAMESPACE}-postgres:5432/artifact_probe?schema=public"
+          docker pull --platform "$RUNTIME_ARTIFACT_PLATFORM" "$RUNTIME_ARTIFACT_IMAGE"
+          python -m unittest \
+            tests.test_trusted_ssh_artifact_delivery.TrustedSshDeliveryTests.test_real_openssh_receiver_and_exclusive_host_pinning \
+            tests.test_trusted_ssh_artifact_delivery.TrustedSshDeliveryTests.test_owner_local_candidate_archive_validation_uses_real_hardened_validator \
+            tests.test_trusted_ssh_artifact_delivery.TrustedSshDeliveryTests.test_receiver_candidate_archive_validation_uses_real_hardened_validator \
+            tests.test_trusted_ssh_artifact_delivery.TrustedSshDeliveryTests.test_candidate_manifest_expectation_rejects_repository_owner_and_signer_mismatches \
+            tests.test_trusted_ssh_artifact_delivery.TrustedSshDeliveryTests.test_real_openssh_candidate_receiver_uses_hardened_validator_and_authorization_custody \
+            tests.test_trusted_ssh_artifact_delivery.TrustedSshDeliveryTests.test_receiver_lock_contention_is_bounded_and_retryable \
+            tests.test_trusted_ssh_artifact_delivery.TrustedSshDeliveryTests.test_synthetic_authorized_delivery_composes_reservation_publication_and_durable_retry -v
+
+      - name: Verify retained artifact offline after genuine delivery
+        run: |
+          set -euo pipefail
+          if [ "$RUNTIME_ARTIFACT_ARTIFACT_CLASS" != "development-runtime-evidence" ]; then
+            echo "Retained-artifact offline verification is development-only for production-candidate runs; expected no-op."
+            exit 0
+          fi
+          test "$CC_REAL_RETENTION_OFFLINE" = 1
+          test -d "$CC_RETENTION_PUBLICATION_CAPTURE"
+          runner_user="$(id -un)"
+          sudo -n unshare --net --mount-proc --fork runuser -u "$runner_user" -- env -i \
+            PATH="/usr/bin:/bin" \
+            PYTHONPATH="$GITHUB_WORKSPACE/scripts" \
+            GH_ATTESTATION_CLI="$GH_ATTESTATION_CLI" \
+            CC_REAL_RETENTION_OFFLINE=1 \
+            CC_RETENTION_REPOSITORY_ROOT="$CC_RETENTION_REPOSITORY_ROOT" \
+            CC_RETENTION_PUBLICATION_CAPTURE="$CC_RETENTION_PUBLICATION_CAPTURE" \
+            CC_RETENTION_TRUSTED_ROOT="$CC_RETENTION_TRUSTED_ROOT" \
+            CC_RETENTION_TRUSTED_ROOT_VERSION="$CC_RETENTION_TRUSTED_ROOT_VERSION" \
+            CC_RETENTION_EXPECTED_IDENTITY="$CC_RETENTION_EXPECTED_IDENTITY" \
+            python3 -m unittest tests.test_durable_artifact_retention.DurableRetentionTests.test_real_retained_offline_verification_after_operational_delivery -v
+
+      - name: Clean isolated integration services
+        if: always()
+        run: |
+          docker rm -f "${RUNTIME_ARTIFACT_CI_NAMESPACE}-postgres" >/dev/null 2>&1 || true
+          docker network rm "${RUNTIME_ARTIFACT_CI_NAMESPACE}-network" >/dev/null 2>&1 || true
+
+  coordinator-integration:
+    name: Coordinator integration group ${{ matrix.group }}
+    needs: attest-runtime-artifact
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: A
+            tests: >-
+              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_failed_runtime_observations_compensate
+              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_reconciliation_and_interrupted_rollback
+              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_forward_authority_failure_leaves_delivery_reserved
+          - group: B
+            tests: >-
+              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_failed_rollback_recovers_with_same_authority
+              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_subprocess_termination_at_journal_boundaries
+              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_fsync_failure_requires_durable_retry
+          - group: C
+            tests: >-
+              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_three_successive_activations_and_subsequent_rollback
+              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_rejects_substituted_historical_terminal_observations
+              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_terminal_rollback_reconciliation_requires_durable_retry
+          - group: D
+            tests: >-
+              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_first_activation_and_first_rollback
+              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_lock_durability_and_gc_boundaries
+              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_delivery_proof_is_required_before_disruption
+              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_pending_rollback_authorization_retries_durably_after_rename
+              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_direct_consumption_requires_durable_intent_and_reconciles_delivery
+              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_rejects_mutated_terminal_rollback_and_recovery_records
+              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_rejects_semantically_incomplete_persisted_activation
+    permissions:
+      contents: read
+      actions: read
+    env:
+      RUNTIME_ARTIFACT_SIGNER_REVISION: ${{ github.workflow_sha }}
+      RUNTIME_ARTIFACT_PRODUCER_REVISION: ${{ github.workflow_sha }}
+      RUNTIME_ARTIFACT_REPOSITORY_ID: ${{ github.repository_id }}
+      RUNTIME_ARTIFACT_REPOSITORY_OWNER_ID: ${{ github.repository_owner_id }}
+      RUNTIME_ARTIFACT_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility || 'public' }}
+      RUNTIME_ARTIFACT_CI_NAMESPACE: runtime-artifact-${{ github.run_id }}-${{ github.run_attempt }}-coordinator-${{ matrix.group }}
+    steps:
+      - name: Checkout validation probe only
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download exact runtime artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: runtime-artifact-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/retrieved-runtime-artifact
+
+      - name: Download exact authenticated attestation
+        uses: actions/download-artifact@v4
+        with:
+          name: runtime-artifact-attestation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/retrieved-runtime-attestation
+
+      - name: Install pinned official GitHub CLI
+        run: |
+          set -euo pipefail
+          install_root="$RUNNER_TEMP/gh-$GH_ATTESTATION_CLI_VERSION"
+          archive="$RUNNER_TEMP/gh-$GH_ATTESTATION_CLI_VERSION.tar.gz"
+          mkdir -p "$install_root"
+          curl --fail --location --silent --show-error --retry 3 "$GH_ATTESTATION_CLI_URL" --output "$archive"
+          echo "$GH_ATTESTATION_CLI_SHA256  $archive" | sha256sum --check --status
+          tar -xzf "$archive" --strip-components=1 --directory "$install_root"
+          test -x "$install_root/bin/gh"
+          echo "$install_root/bin" >> "$GITHUB_PATH"
+          echo "GH_ATTESTATION_CLI=$install_root/bin/gh" >> "$GITHUB_ENV"
+          "$install_root/bin/gh" version | tee "$RUNNER_TEMP/gh-version.txt"
+          grep -Fq "gh version $GH_ATTESTATION_CLI_VERSION" "$RUNNER_TEMP/gh-version.txt"
+
+      - name: Require supported official GitHub CLI verifier
+        run: test "$("$GH_ATTESTATION_CLI" version | awk 'NR == 1 { print $3 }')" = "$GH_ATTESTATION_CLI_VERSION"
+
+      - name: Prepare isolated integration runner
+        if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash ./scripts/prepare-runtime-artifact-integration.sh
+
+      - name: Run required coordinator tests for this measured group
+        run: |
+          set -euo pipefail
+          if [ "$RUNTIME_ARTIFACT_ARTIFACT_CLASS" != "development-runtime-evidence" ]; then
+            echo "Coordinator group ${{ matrix.group }} is development-only for production-candidate runs; expected no-op."
+            exit 0
+          fi
+          test "$CC_REAL_RECEIVER" = 1
+          test "$CC_RECEIVER_NETWORK_DISABLED" = 1
+          export CC_REAL_RUNTIME_LIFECYCLE=1
+          export CC_PREPARED_CANDIDATE_DATABASE_URL="postgresql://postgres:artifact-test-password@${RUNTIME_ARTIFACT_CI_NAMESPACE}-postgres:5432/artifact_probe?schema=public"
+          docker pull --platform "$RUNTIME_ARTIFACT_PLATFORM" "$RUNTIME_ARTIFACT_IMAGE"
+          python -m unittest ${{ matrix.tests }} -v
+
+      - name: Clean isolated integration services
+        if: always()
+        run: |
+          docker rm -f "${RUNTIME_ARTIFACT_CI_NAMESPACE}-postgres" >/dev/null 2>&1 || true
+          docker network rm "${RUNTIME_ARTIFACT_CI_NAMESPACE}-network" >/dev/null 2>&1 || true
+
+  validate-runtime-artifact:
+    name: Retrieve and validate runtime artifact
+    needs:
+      - artifact-integrity-validation
+      - public-lifecycle-integration
+      - ssh-delivery-retention-integration
+      - coordinator-integration
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Require every validation group to succeed
+        env:
+          ARTIFACT_INTEGRITY_RESULT: ${{ needs.artifact-integrity-validation.result }}
+          PUBLIC_LIFECYCLE_RESULT: ${{ needs.public-lifecycle-integration.result }}
+          SSH_DELIVERY_RESULT: ${{ needs.ssh-delivery-retention-integration.result }}
+          COORDINATOR_RESULT: ${{ needs.coordinator-integration.result }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' \
+            "artifact-integrity-validation=$ARTIFACT_INTEGRITY_RESULT" \
+            "public-lifecycle-integration=$PUBLIC_LIFECYCLE_RESULT" \
+            "ssh-delivery-retention-integration=$SSH_DELIVERY_RESULT" \
+            "coordinator-integration=$COORDINATOR_RESULT"
+          test "$ARTIFACT_INTEGRITY_RESULT" = success
+          test "$PUBLIC_LIFECYCLE_RESULT" = success
+          test "$SSH_DELIVERY_RESULT" = success
+          test "$COORDINATOR_RESULT" = success
+
+  publish-production-candidate-handoff:
+    name: Publish validated production candidate handoff
+    needs:
+      - artifact-integrity-validation
+      - public-lifecycle-integration
+      - ssh-delivery-retention-integration
+      - coordinator-integration
+      - validate-runtime-artifact
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.artifact-integrity-validation.result == 'success' && needs.public-lifecycle-integration.result == 'success' && needs.ssh-delivery-retention-integration.result == 'success' && needs.coordinator-integration.result == 'success' && needs.validate-runtime-artifact.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    env:
+      ARTIFACT_INTEGRITY_RESULT: ${{ needs.artifact-integrity-validation.result }}
+      PUBLIC_LIFECYCLE_RESULT: ${{ needs.public-lifecycle-integration.result }}
+      SSH_DELIVERY_RESULT: ${{ needs.ssh-delivery-retention-integration.result }}
+      COORDINATOR_RESULT: ${{ needs.coordinator-integration.result }}
+    steps:
+      - name: Checkout handoff validator
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download exact non-authoritative candidate evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: runtime-artifact-candidate-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate-evidence
+
+      - name: Create validation-gated candidate handoff
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/candidate-evidence/production-candidate-evidence.json"
+          test -f "$evidence"
+          python scripts/production_candidate_handoff.py \
+            --candidate-evidence "$evidence" \
+            --output "$RUNNER_TEMP/production-candidate-handoff.json" \
+            --source-sha "$GITHUB_SHA" \
+            --source-ref "$GITHUB_REF" \
+            --event "$GITHUB_EVENT_NAME" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --artifact-integrity-validation-result "$ARTIFACT_INTEGRITY_RESULT" \
+            --public-lifecycle-integration-result "$PUBLIC_LIFECYCLE_RESULT" \
+            --ssh-delivery-retention-integration-result "$SSH_DELIVERY_RESULT" \
+            --coordinator-integration-result "$COORDINATOR_RESULT"
+          jq -e '.authoritative == false and .productionEligible == false and .authorizationRequired == true and .activationAuthorized == false and .run.sourceSha == $sha and .run.id == ($run|tonumber) and .run.attempt == ($attempt|tonumber)' \
+            --arg sha "$GITHUB_SHA" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            "$RUNNER_TEMP/production-candidate-handoff.json" >/dev/null
+          jq -r '"Candidate handoff: identity=\(.candidateIdentitySha256) run=\(.run.id)/\(.run.attempt) source=\(.run.sourceSha)"' "$RUNNER_TEMP/production-candidate-handoff.json" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish validation-gated candidate handoff
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-artifact-production-candidate-handoff-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/production-candidate-handoff.json
+          if-no-files-found: error
+          retention-days: 14
+          include-hidden-files: true

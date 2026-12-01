@@ -1,9 +1,16 @@
 name: Deploy Production
 
 on:
-  push:
-    branches:
-      - main
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: Receiver-owned immutable activation request identifier
+        required: true
+        type: string
+      approved_main_sha:
+        description: Exact main commit SHA approved by the owner for this request
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -14,11 +21,33 @@ concurrency:
 
 jobs:
   deploy:
-    # A reviewed push/merge to main deploys through the existing SSH wrapper.
+    # Dispatch is orchestration only. The receiver-owned request and signed
+    # authorization files are the authority; public inputs never carry paths,
+    # commands, credentials, or authorization material.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    env:
+      IMMUTABLE_REQUEST_ID: ${{ inputs.request_id }}
+      IMMUTABLE_APPROVED_MAIN_SHA: ${{ inputs.approved_main_sha }}
+      IMMUTABLE_WORKFLOW_REVISION: ${{ github.sha }}
+      IMMUTABLE_GITHUB_REF: ${{ github.ref }}
     steps:
+      - name: Require an exact main-only dispatch
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$IMMUTABLE_REQUEST_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]
+          [[ "$IMMUTABLE_APPROVED_MAIN_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$IMMUTABLE_WORKFLOW_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          test "$IMMUTABLE_WORKFLOW_REVISION" = "$IMMUTABLE_APPROVED_MAIN_SHA"
+
       - name: Deploy to droplet over SSH
         uses: appleboy/ssh-action@v1.0.3
+        env:
+          IMMUTABLE_REQUEST_ID: ${{ inputs.request_id }}
+          IMMUTABLE_APPROVED_MAIN_SHA: ${{ inputs.approved_main_sha }}
+          IMMUTABLE_WORKFLOW_REVISION: ${{ github.sha }}
+          IMMUTABLE_GITHUB_REF: ${{ github.ref }}
         with:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USER }}
@@ -28,6 +57,69 @@ jobs:
           # 165-minute worst-case budget, including recovery and cleanup.
           command_timeout: 180m
           script_stop: true
+          envs: IMMUTABLE_REQUEST_ID,IMMUTABLE_APPROVED_MAIN_SHA,IMMUTABLE_WORKFLOW_REVISION,IMMUTABLE_GITHUB_REF
           script: |
-            echo "Deploying main to production"
-            DEPLOY_OUTER_TIMEOUT_SECONDS=10800 ~/deploy-prod.sh
+            set -euo pipefail
+            export CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256=d48ca1152fa1de40032b7e29545ce7531f4133679514223b94d986e427920a91
+            export CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256=9139acf2e2fc9c36e44ab4045c9d055c6310ef354dee21effa6d7cd62ac8d64f
+            export CC_IMMUTABLE_RUNTIME_APPROVED_DISPATCH_SHA256=23e4fbd67cefff136fda0de41f5c99a43b525dbe4aea2070ecff8febdd588027
+            python3 - "$HOME/deploy-prod.sh" "$HOME/.local/lib/clashcookies/production_wrapper_immutable_runtime.py" "$HOME/.local/lib/clashcookies/production_workflow_dispatch.py" "$CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256" "$CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256" "$CC_IMMUTABLE_RUNTIME_APPROVED_DISPATCH_SHA256" <<'PY'
+            import hashlib
+            import os
+            from pathlib import Path
+            import stat
+            import sys
+
+            def fail(message):
+                raise SystemExit("immutable wrapper parity refused: " + message)
+
+            def digest(path_text, expected, label):
+                path = Path(path_text)
+                if not path.is_absolute() or path.is_symlink() or not path.is_file():
+                    fail(label + " is missing or substituted")
+                current = path.parent
+                depth = 0
+                while current != current.parent:
+                    metadata = current.lstat()
+                    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+                        fail(label + " has an unsafe ancestor")
+                    depth += 1
+                    if depth > 64:
+                        fail(label + " ancestor chain is unbounded")
+                    current = current.parent
+                metadata = path.lstat()
+                if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or metadata.st_size > 16 * 1024 * 1024:
+                    fail(label + " is not a bounded regular file")
+                digest = hashlib.sha256()
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                descriptor = os.open(path, flags)
+                try:
+                    opened = os.fstat(descriptor)
+                    if (opened.st_dev, opened.st_ino, opened.st_size) != (metadata.st_dev, metadata.st_ino, metadata.st_size):
+                        fail(label + " changed before read")
+                    while True:
+                        chunk = os.read(descriptor, 1024 * 1024)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                    after = os.fstat(descriptor)
+                    if (after.st_dev, after.st_ino, after.st_size) != (opened.st_dev, opened.st_ino, opened.st_size):
+                        fail(label + " changed during read")
+                finally:
+                    os.close(descriptor)
+                if digest.hexdigest() != expected:
+                    fail(label + " does not match the exact reviewed material")
+
+            digest(sys.argv[1], sys.argv[4], "installed deploy wrapper")
+            digest(sys.argv[2], sys.argv[5], "installed immutable adapter")
+            digest(sys.argv[3], sys.argv[6], "installed immutable dispatch preflight")
+            PY
+            export CC_IMMUTABLE_RUNTIME_MODE=activate
+            export CC_IMMUTABLE_RUNTIME_REQUEST_ID="$IMMUTABLE_REQUEST_ID"
+            export CC_IMMUTABLE_RUNTIME_APPROVED_MAIN_SHA="$IMMUTABLE_APPROVED_MAIN_SHA"
+            export CC_IMMUTABLE_RUNTIME_WORKFLOW_REVISION="$IMMUTABLE_WORKFLOW_REVISION"
+            export CC_IMMUTABLE_RUNTIME_GITHUB_REF="$IMMUTABLE_GITHUB_REF"
+            export CC_IMMUTABLE_RUNTIME_REQUEST_ROOT="${CC_IMMUTABLE_RUNTIME_REQUEST_ROOT:-$HOME/.config/clashcookies/immutable-activation-requests}"
+            export CC_IMMUTABLE_RUNTIME_ADAPTER="$HOME/.local/lib/clashcookies/production_wrapper_immutable_runtime.py"
+            export DEPLOY_OUTER_TIMEOUT_SECONDS=10800
+            python3 "$HOME/.local/lib/clashcookies/production_workflow_dispatch.py"
