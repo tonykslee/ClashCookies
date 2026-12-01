@@ -53,6 +53,7 @@ def candidate_evidence() -> dict[str, object]:
         "productionEligible": False,
         "authorizationRequired": True,
         "bearerCredential": False,
+        "authorizationContext": provenance.CANDIDATE_EVIDENCE_AUTHORIZATION_CONTEXT,
         "identity": identity,
         "selection": {
             "byteVerified": True,
@@ -62,6 +63,69 @@ def candidate_evidence() -> dict[str, object]:
         "authenticatedProvenance": {"authenticated": True},
         "validation": {"sha256": identity["archiveSha256"]},
     }
+
+
+def producer_candidate_evidence() -> dict[str, object]:
+    """Build the exact evidence shape emitted by the canonical producer."""
+    request = provenance.ArtifactSelectionRequest(
+        repository=provenance.RELEASE_REPOSITORY,
+        repository_id=provenance.RELEASE_REPOSITORY_ID,
+        repository_owner_id=provenance.RELEASE_REPOSITORY_OWNER_ID,
+        source_ref=provenance.RELEASE_SOURCE_REF,
+        source_sha=SOURCE_SHA,
+        event=provenance.RELEASE_EVENT,
+        signer_workflow=provenance.RELEASE_SIGNER_WORKFLOW,
+        signer_revision="2" * 40,
+        run_id=RUN_ID,
+        run_attempt=RUN_ATTEMPT,
+        artifact_name=provenance.expected_artifact_name(RUN_ID, RUN_ATTEMPT),
+        artifact_class=provenance.PRODUCTION_CANDIDATE_ARTIFACT_CLASS,
+        archive_name=f"clashcookies-runtime-{SOURCE_SHA}.tar.gz",
+        platform=provenance.RELEASE_PLATFORM,
+        image=provenance.RELEASE_IMAGE,
+        image_digest=provenance.RELEASE_IMAGE.split("@", 1)[1],
+        authorization_context=provenance.CANDIDATE_EVIDENCE_AUTHORIZATION_CONTEXT,
+        run_head_repository=provenance.RELEASE_REPOSITORY,
+        run_head_repository_id=provenance.RELEASE_REPOSITORY_ID,
+        run_head_repository_owner_id=provenance.RELEASE_REPOSITORY_OWNER_ID,
+        run_head_ref=provenance.RELEASE_SOURCE_REF,
+        run_head_sha=SOURCE_SHA,
+        pull_request_number=None,
+        pull_request_head_sha=None,
+        pull_request_head_ref=None,
+        pull_request_base_sha=None,
+        pull_request_base_ref=None,
+        producer_revision="2" * 40,
+    )
+    selection = provenance.ExactArtifactSelection(
+        artifact_id=456,
+        artifact_name=request.artifact_name,
+        artifact_service_zip_sha256="3" * 64,
+        artifact_service_zip_bytes=10,
+        archive_name=request.archive_name,
+        archive_sha256="4" * 64,
+        archive_bytes=10,
+        byte_verified=True,
+    )
+    diagnostic = {
+        "contract": provenance.PROVENANCE_CONTRACT,
+        "contractVersion": provenance.PROVENANCE_CONTRACT_VERSION,
+        "status": "verified-provenance-only",
+        "authenticated": True,
+        "subject": {"name": request.archive_name, "sha256": selection.archive_sha256, "bytes": selection.archive_bytes, "artifactClass": request.artifact_class},
+        "source": {"repository": request.repository, "repositoryId": request.repository_id, "ref": request.source_ref, "gitSha": request.source_sha, "event": request.event},
+        "signer": {"workflow": request.signer_workflow, "revision": request.signer_revision, "runner": provenance.GITHUB_HOSTED_RUNNER},
+        "run": {"id": request.run_id, "attempt": request.run_attempt},
+        "build": {"platform": request.platform, "image": request.image, "imageDigest": request.image_digest},
+        "verification": {field: True for field in ("subjectDigestAuthenticated", "certificateClaimsAuthenticated", "predicateClaimsWorkflowControlled", "runMetadataIndependentlyChecked")},
+        "productionEligibility": {"eligible": False, "authoritative": False},
+    }
+    return provenance.build_candidate_evidence(
+        request,
+        selection,
+        diagnostic,
+        {"sha256": selection.archive_sha256, "archiveBytes": selection.archive_bytes, "sourceSha": request.source_sha, "authenticatedProvenance": diagnostic, "measurements": {"elapsedMs": 1}},
+    )
 
 
 class ProductionCandidateHandoffTests(unittest.TestCase):
@@ -101,6 +165,27 @@ class ProductionCandidateHandoffTests(unittest.TestCase):
         substituted["identity"]["archiveName"] = "clashcookies-runtime-" + "9" * 40 + ".tar.gz"
         with self.assertRaisesRegex(handoff.HandoffError, "source SHA"):
             handoff.build_handoff(substituted, source_sha=SOURCE_SHA, source_ref="refs/heads/main", event="push", run_id=str(RUN_ID), run_attempt=str(RUN_ATTEMPT), gate_results=self.gates())
+
+    def test_handoff_consumes_canonical_producer_evidence_and_requires_selection_context(self) -> None:
+        evidence = producer_candidate_evidence()
+        self.assertNotIn("authorizationContext", evidence["identity"])
+        result = handoff.build_handoff(evidence, source_sha=SOURCE_SHA, source_ref="refs/heads/main", event="push", run_id=str(RUN_ID), run_attempt=str(RUN_ATTEMPT), gate_results=self.gates())
+        self.assertEqual(result["candidateEvidence"]["authorizationContext"], provenance.CANDIDATE_EVIDENCE_AUTHORIZATION_CONTEXT)
+        for mutation in ("missing", "invalid", "substituted"):
+            candidate = copy.deepcopy(evidence)
+            if mutation == "missing":
+                candidate.pop("authorizationContext")
+            elif mutation == "invalid":
+                candidate["authorizationContext"] = "ci-selection-only"
+            else:
+                candidate["authorizationContext"] = provenance.OWNER_APPROVED_CANDIDATE_AUTHORIZATION_CONTEXT
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(handoff.HandoffError, "authorization context"):
+                handoff.build_handoff(candidate, source_sha=SOURCE_SHA, source_ref="refs/heads/main", event="push", run_id=str(RUN_ID), run_attempt=str(RUN_ATTEMPT), gate_results=self.gates())
+
+        contradictory = copy.deepcopy(evidence)
+        contradictory["identity"]["authorizationContext"] = "ci-selection-only"
+        with self.assertRaisesRegex(handoff.HandoffError, "contradictory"):
+            handoff.build_handoff(contradictory, source_sha=SOURCE_SHA, source_ref="refs/heads/main", event="push", run_id=str(RUN_ID), run_attempt=str(RUN_ATTEMPT), gate_results=self.gates())
 
     def test_cli_writes_exact_handoff_record(self) -> None:
         with self.subTest("schema is JSON"), __import__("tempfile").TemporaryDirectory() as directory:
