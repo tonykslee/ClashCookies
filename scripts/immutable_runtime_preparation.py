@@ -608,6 +608,17 @@ def _assert_preparation_measurement_storage(
     host_headroom_bytes: int,
 ) -> None:
     requirements = _preparation_measurement_requirements(identity, source_estimate, image_observation, legacy_image_observation)
+    _assert_preparation_storage_admission(storage_paths, publication_root, requirements, database_headroom_bytes, host_headroom_bytes, "candidate archive measurement storage admission is insufficient")
+
+
+def _assert_preparation_storage_admission(
+    storage_paths: list[Path],
+    publication_root: Path,
+    requirements: dict[str, int],
+    database_headroom_bytes: int,
+    host_headroom_bytes: int,
+    failure_message: str,
+) -> None:
     assessment = retention.assess_storage(
         storage_paths,
         temporary_bytes=requirements["temporary_bytes"],
@@ -619,7 +630,26 @@ def _assert_preparation_measurement_storage(
         temporary_inodes=requirements["temporary_inodes"],
         persistent_inodes=requirements["persistent_inodes"],
     )
-    _require(assessment.status == "PASS", "candidate archive measurement storage admission is insufficient")
+    _require(assessment.status == "PASS", failure_message)
+
+
+def _assert_preparation_retained_verification_storage(
+    storage_paths: list[Path],
+    publication_root: Path,
+    identity: dict[str, Any],
+    source_estimate: dict[str, int],
+    image_observation: dict[str, Any],
+    legacy_image_observation: dict[str, Any],
+    database_headroom_bytes: int,
+    host_headroom_bytes: int,
+) -> None:
+    requirements = _preparation_measurement_requirements(identity, source_estimate, image_observation, legacy_image_observation)
+    # verify_retained_offline creates the extracted archive under publication
+    # storage and run_gh_attestation_verify snapshots the trusted root under
+    # the system temporary filesystem. These copies happen before archive
+    # measurement, so the first gate must protect their peak as well.
+    requirements["temporary_bytes"] = int(identity["archive_bytes"]) + provenance.MAX_BUNDLE_BYTES
+    _assert_preparation_storage_admission(storage_paths, publication_root, requirements, database_headroom_bytes, host_headroom_bytes, "retained artifact verification storage admission is insufficient")
 
 
 def _wrapper_tree_digest(root: Path) -> str:
@@ -1262,11 +1292,14 @@ def prepare_immutable_runtime(*, publication_root: Path, prepared_root: Path, re
         legacy_identity = None
     source_estimate = _mapped_bounds(components, destination_root=prepared_root) if components else {"bytes": 0, "allocated_bytes": 0, "destination_allocated_bytes": 0, "entries": 0, "inodes": 0}
     docker_store_root = _docker_storage_root()
-    storage_paths = [publication_root, prepared_root, docker_store_root, *components.values(), trusted_root, trust.public_key_path, allowlist_path, journal_path]
-    # Verify retained authority before creating the validator's archive and
-    # sidecar snapshots. The cheap gate protects database/host headroom even
-    # when the exact extracted allocation is not known yet.
+    system_temp_root = Path(tempfile.gettempdir())
+    storage_paths = [publication_root, prepared_root, system_temp_root, docker_store_root, *components.values(), trusted_root, trust.public_key_path, allowlist_path, journal_path]
+    # Protect the publication and verifier temporary files before retained
+    # authority verification creates its bounded archive/trusted-root copies.
+    _assert_preparation_retained_verification_storage(storage_paths, publication_root, identity, source_estimate, image_observation, legacy_image_observation, database_headroom_bytes, host_headroom_bytes)
     store.verify_retained_offline(identity_sha256, trusted_root=trusted_root, trusted_root_version=trusted_root_version, authorization_public_key=trust.public_key_path, authorization_key_id=trust.expected_key_id, authorization_key_fingerprint=trust.expected_public_key_sha256, authorization_allowlist=allowlist_path)
+    # The retained verifier has cleaned up before this second gate. Protect
+    # the separate archive-measurement peak before creating its snapshots.
     _assert_preparation_measurement_storage(storage_paths, publication_root, identity, source_estimate, image_observation, legacy_image_observation, database_headroom_bytes, host_headroom_bytes)
     candidate_measurement = _measure_candidate_archive(release_path / "artifact-service.zip", identity, run_metadata, prepared_root)
     storage_requirements = _preparation_storage_requirements(identity, candidate_measurement, source_estimate, image_observation, legacy_image_observation)
@@ -1296,12 +1329,12 @@ def prepare_immutable_runtime(*, publication_root: Path, prepared_root: Path, re
         store._verify_owned_release(release_path, current_record)
         locked_baseline = store.legacy_baseline_status()
         _require(locked_baseline == existing_baseline, "legacy baseline state changed during preparation")
-        _verify_current_candidate_authorization(release_path, identity, trust, allowlist, journal_path, publication_root, now=provenance._now_utc())
         source_estimate = _mapped_bounds(components, destination_root=prepared_root) if components else {"bytes": 0, "allocated_bytes": 0, "destination_allocated_bytes": 0, "entries": 0, "inodes": 0}
         if source_value is not None:
             legacy_observation = _observe_legacy_container(source_value, components, repository_root)
             legacy_image_observation = {"image": source_value["image"], "platform": source_value["platform"], "digest": source_value["image_digest"], "bytes": legacy_observation["image_bytes"], "image_id": legacy_observation.get("image_id"), "protected_image_ref": legacy_observation.get("protected_image_ref"), "protected_container_id": legacy_observation.get("protected_container_id"), "protected_container_name": legacy_observation.get("protected_container_name"), "architecture": "amd64", "os": "linux"}
         _assert_preparation_measurement_storage(storage_paths, publication_root, identity, source_estimate, image_observation, legacy_image_observation, database_headroom_bytes, host_headroom_bytes)
+        _verify_current_candidate_authorization(release_path, identity, trust, allowlist, journal_path, publication_root, now=provenance._now_utc())
         candidate_measurement = _measure_candidate_archive(release_path / "artifact-service.zip", identity, run_metadata, prepared_root)
         storage_requirements = _preparation_storage_requirements(identity, candidate_measurement, source_estimate, image_observation, legacy_image_observation)
         assessment = retention.assess_storage(
