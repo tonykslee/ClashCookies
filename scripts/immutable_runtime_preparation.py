@@ -25,6 +25,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 from typing import Any, Iterable, Iterator
 
@@ -400,41 +401,130 @@ def _volume_link_target(relative: str, target: str) -> str:
     return target
 
 
-def _volume_tar_command(image: str, name: str) -> list[str]:
+def _volume_tar_command(image: str, name: str, helper_name: str) -> list[str]:
     _require(isinstance(image, str) and "@sha256:" in image, "Docker volume reader image is not digest-pinned")
     _require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name or "") is not None, "Docker volume name is malformed")
+    _require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", helper_name or "") is not None, "Docker volume helper name is malformed")
     return [
-        "docker", "run", "--rm", "--pull=never", "--read-only", "--network", "none",
+        "docker", "run", "--name", helper_name, "--rm", "--pull=never", "--read-only", "--network", "none",
         "--cap-drop=ALL", "--security-opt", "no-new-privileges",
         "--mount", f"type=volume,source={name},target=/source,readonly",
         "--entrypoint", "tar", image, "-C", "/source", "-cf", "-", ".",
     ]
 
 
+def _cleanup_volume_helper(helper_name: str) -> None:
+    try:
+        result = subprocess.run(
+            ["docker", "rm", "--force", helper_name],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        _fail(f"Docker read-only volume helper cleanup failed: {error}")
+    diagnostics = f"{result.stdout}\n{result.stderr}".strip()
+    if result.returncode != 0 and "no such container" not in diagnostics.lower():
+        _fail(f"Docker read-only volume helper cleanup failed: {diagnostics[-512:]}")
+
+
 def _run_volume_tar(image: str, name: str, consumer: Any) -> Any:
+    helper_name = f"clashcookies-legacy-volume-reader-{os.getpid()}-{time.time_ns()}"
+    deadline = time.monotonic() + MAX_VOLUME_TAR_SECONDS
+    process: subprocess.Popen[bytes] | None = None
+    stderr_thread: threading.Thread | None = None
+    watchdog_thread: threading.Thread | None = None
+    stop_watchdog = threading.Event()
+    timed_out = threading.Event()
+    stderr_buffer = bytearray()
+    primary_error: BaseException | None = None
+    cleanup_error: BaseException | None = None
+    result: Any = None
+
+    def drain_stderr() -> None:
+        assert process is not None and process.stderr is not None
+        try:
+            while True:
+                chunk = process.stderr.read(64 * 1024)
+                if not chunk:
+                    return
+                if len(stderr_buffer) < 64 * 1024:
+                    stderr_buffer.extend(chunk[: 64 * 1024 - len(stderr_buffer)])
+        except (OSError, ValueError):
+            return
+
+    def enforce_deadline() -> None:
+        remaining = deadline - time.monotonic()
+        if remaining > 0 and stop_watchdog.wait(remaining):
+            return
+        timed_out.set()
+        if process is not None and process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+
     try:
-        process = subprocess.Popen(_volume_tar_command(image, name), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    except OSError as error:
-        _fail(f"Docker read-only volume access is unavailable: {error}")
-    assert process.stdout and process.stderr
-    try:
-        with tarfile.open(fileobj=process.stdout, mode="r|", bufsize=512, errorlevel=2) as archive:
-            result = consumer(archive)
-    except BaseException:
-        process.kill()
-        process.wait(timeout=10)
-        raise
+        try:
+            process = subprocess.Popen(_volume_tar_command(image, name, helper_name), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except OSError as error:
+            _fail(f"Docker read-only volume access is unavailable: {error}")
+        assert process.stdout and process.stderr
+        stderr_thread = threading.Thread(target=drain_stderr, name="clashcookies-volume-stderr", daemon=True)
+        stderr_thread.start()
+        watchdog_thread = threading.Thread(target=enforce_deadline, name="clashcookies-volume-deadline", daemon=True)
+        watchdog_thread.start()
+        try:
+            with tarfile.open(fileobj=process.stdout, mode="r|", bufsize=512, errorlevel=2) as archive:
+                result = consumer(archive)
+            _require(not timed_out.is_set(), "Docker read-only volume access exceeded its bounded timeout")
+            remaining = deadline - time.monotonic()
+            _require(remaining > 0, "Docker read-only volume access exceeded its bounded timeout")
+            try:
+                return_code = process.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                timed_out.set()
+                process.kill()
+                _fail("Docker read-only volume access exceeded its bounded timeout")
+            _require(not timed_out.is_set(), "Docker read-only volume access exceeded its bounded timeout")
+            diagnostics = bytes(stderr_buffer).decode("utf-8", "replace")
+            _require(return_code == 0, f"Docker read-only volume access failed: {diagnostics[-512:]}")
+        except BaseException as error:
+            primary_error = PreparationError("Docker read-only volume access exceeded its bounded timeout") if timed_out.is_set() else error
     finally:
-        process.stdout.close()
-    try:
-        return_code = process.wait(timeout=MAX_VOLUME_TAR_SECONDS)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait(timeout=10)
-        _fail("Docker read-only volume access exceeded its bounded timeout")
-    diagnostics = process.stderr.read(64 * 1024).decode("utf-8", "replace")
-    process.stderr.close()
-    _require(return_code == 0, f"Docker read-only volume access failed: {diagnostics[-512:]}")
+        stop_watchdog.set()
+        if process is not None:
+            if process.poll() is None:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+            try:
+                process.wait(timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            if stderr_thread is not None:
+                stderr_thread.join(timeout=1)
+            try:
+                if process.stdout is not None:
+                    process.stdout.close()
+                if process.stderr is not None:
+                    process.stderr.close()
+            except OSError:
+                pass
+        if watchdog_thread is not None:
+            watchdog_thread.join(timeout=1)
+        try:
+            _cleanup_volume_helper(helper_name)
+        except BaseException as error:
+            cleanup_error = error
+    if primary_error is not None:
+        if cleanup_error is not None:
+            raise PreparationError(f"{primary_error}; disposable Docker helper cleanup also failed: {cleanup_error}") from primary_error
+        raise primary_error
+    if cleanup_error is not None:
+        raise cleanup_error
     return result
 
 
@@ -985,67 +1075,64 @@ def _protect_legacy_image_custody(observation: dict[str, Any]) -> dict[str, Any]
 def _copy_legacy_runtime(source: dict[str, Any], destination: Path, repository_root: Path, *, durable: bool, verify_docker: bool = True) -> dict[str, Any]:
     components = _legacy_components(source, repository_root)
     volume_workspace: Path | None = None
-    if verify_docker:
-        initial_observation = _observe_legacy_container(source, components, repository_root)
-        volume_snapshots = initial_observation.get("volume_snapshots", {})
-    else:
-        volume_snapshots = {}
-    access_components = dict(components)
-    if volume_snapshots:
-        volume_workspace = Path(tempfile.mkdtemp(prefix=".legacy-volume-", dir=str(destination.parent)))
-        try:
+    stage: Path | None = None
+    try:
+        if verify_docker:
+            initial_observation = _observe_legacy_container(source, components, repository_root)
+            volume_snapshots = initial_observation.get("volume_snapshots", {})
+        else:
+            volume_snapshots = {}
+        access_components = dict(components)
+        if volume_snapshots:
+            volume_workspace = Path(tempfile.mkdtemp(prefix=".legacy-volume-", dir=str(destination.parent)))
             for name, snapshot in sorted(volume_snapshots.items()):
                 access_path = volume_workspace / hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]
                 _materialize_volume_snapshot(source["image"], source["mount_destinations"][name]["name"], snapshot, access_path)
                 access_components[name] = access_path
+        before = _mapped_integrity(access_components)
+        for name, snapshot in volume_snapshots.items():
+            volume_integrity = _mapped_integrity({name: access_components[name]})
+            expected = _inventory_digest(_volume_rows_for_destination(snapshot, name))
+            _require(volume_integrity["tree_sha256"] == expected, f"legacy Docker volume snapshot integrity is malformed: {name}")
+        stage = Path(tempfile.mkdtemp(prefix=".legacy-runtime-", dir=destination.parent))
+        try:
+            counters = {"bytes": 0, "entries": 0}
+            for name, component in sorted(access_components.items()):
+                target = stage / name
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                # The source inventory deliberately records parents synthesized by
+                # the component mapping as private 0700 directories.  Make the
+                # destination agree explicitly; mkdir's mode is affected by the
+                # process umask and is not a sufficient integrity guarantee.
+                parent = target.parent
+                while parent != stage:
+                    metadata = os.lstat(parent)
+                    _require(stat.S_ISDIR(metadata.st_mode), f"legacy staging parent is not a directory: {parent}")
+                    os.chmod(parent, 0o700)
+                    parent = parent.parent
+                _copy_entry(component, target, max_bytes=MAX_LEGACY_BYTES, counters=counters, source_root=component if component.is_dir() else component.parent)
+            if verify_docker:
+                final_observation = _observe_legacy_container(source, components, repository_root)
+                final_volume_snapshots = final_observation.get("volume_snapshots", {})
+                _require(set(final_volume_snapshots) == set(volume_snapshots), "legacy Docker volume inventory changed during preservation")
+                for name, snapshot in volume_snapshots.items():
+                    _require(snapshot["tree_sha256"] == final_volume_snapshots[name]["tree_sha256"], f"legacy Docker volume changed during preservation: {name}")
+            after = _mapped_integrity(access_components)
+            _require(before == after, "legacy source changed during bounded preservation")
+            _validate_legacy_runtime_contents(stage, source["startup"])
+            actual = _integrity(stage, maximum_bytes=MAX_LEGACY_BYTES, maximum_entries=MAX_LEGACY_ENTRIES)
+            _require(actual == before, "legacy preserved runtime does not match the read-only source snapshot")
+            _validate_legacy_runtime_revision_markers(stage, source["checkout_revision"])
+            _fsync_tree(stage, required=durable)
+            _publish_directory_no_replace(stage, destination, durable=durable)
+            return {"tree_sha256": actual["tree_sha256"], "bytes": actual["bytes"], "entries": actual["entries"]}
         except BaseException:
-            if volume_workspace.exists():
-                shutil.rmtree(volume_workspace)
+            if stage.exists():
+                # Keep the staging directory on interruption or publication failure
+                # for explicit recovery classification; ordinary validation errors
+                # are also fail-closed and never remove protected material.
+                pass
             raise
-    before = _mapped_integrity(access_components)
-    for name, snapshot in volume_snapshots.items():
-        volume_integrity = _mapped_integrity({name: access_components[name]})
-        expected = _inventory_digest(_volume_rows_for_destination(snapshot, name))
-        _require(volume_integrity["tree_sha256"] == expected, f"legacy Docker volume snapshot integrity is malformed: {name}")
-    stage = Path(tempfile.mkdtemp(prefix=".legacy-runtime-", dir=destination.parent))
-    try:
-        counters = {"bytes": 0, "entries": 0}
-        for name, component in sorted(access_components.items()):
-            target = stage / name
-            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            # The source inventory deliberately records parents synthesized by
-            # the component mapping as private 0700 directories.  Make the
-            # destination agree explicitly; mkdir's mode is affected by the
-            # process umask and is not a sufficient integrity guarantee.
-            parent = target.parent
-            while parent != stage:
-                metadata = os.lstat(parent)
-                _require(stat.S_ISDIR(metadata.st_mode), f"legacy staging parent is not a directory: {parent}")
-                os.chmod(parent, 0o700)
-                parent = parent.parent
-            _copy_entry(component, target, max_bytes=MAX_LEGACY_BYTES, counters=counters, source_root=component if component.is_dir() else component.parent)
-        if verify_docker:
-            final_observation = _observe_legacy_container(source, components, repository_root)
-            final_volume_snapshots = final_observation.get("volume_snapshots", {})
-            _require(set(final_volume_snapshots) == set(volume_snapshots), "legacy Docker volume inventory changed during preservation")
-            for name, snapshot in volume_snapshots.items():
-                _require(snapshot["tree_sha256"] == final_volume_snapshots[name]["tree_sha256"], f"legacy Docker volume changed during preservation: {name}")
-        after = _mapped_integrity(access_components)
-        _require(before == after, "legacy source changed during bounded preservation")
-        _validate_legacy_runtime_contents(stage, source["startup"])
-        actual = _integrity(stage, maximum_bytes=MAX_LEGACY_BYTES, maximum_entries=MAX_LEGACY_ENTRIES)
-        _require(actual == before, "legacy preserved runtime does not match the read-only source snapshot")
-        _validate_legacy_runtime_revision_markers(stage, source["checkout_revision"])
-        _fsync_tree(stage, required=durable)
-        _publish_directory_no_replace(stage, destination, durable=durable)
-        return {"tree_sha256": actual["tree_sha256"], "bytes": actual["bytes"], "entries": actual["entries"]}
-    except BaseException:
-        if stage.exists():
-            # Keep the staging directory on interruption or publication failure
-            # for explicit recovery classification; ordinary validation errors
-            # are also fail-closed and never remove protected material.
-            pass
-        raise
     finally:
         if volume_workspace is not None and volume_workspace.exists():
             shutil.rmtree(volume_workspace)
