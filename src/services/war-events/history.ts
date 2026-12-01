@@ -158,6 +158,13 @@ function canonicalArchiveParticipantTags(payload: unknown): string[] | null {
   ) {
     return null;
   }
+  if (
+    teamSize !== null &&
+    teamSize !== undefined &&
+    participantTags.length !== Number(teamSize)
+  ) {
+    return null;
+  }
   return participantTags as string[];
 }
 
@@ -1194,6 +1201,20 @@ export class WarEventHistoryService {
           "payload" = EXCLUDED."payload"
         `,
       );
+      const durableLookupRows = await tx.$queryRaw<Array<{ payload: Prisma.JsonValue }>>(
+        Prisma.sql`
+          SELECT "payload"
+          FROM "WarLookup"
+          WHERE "warId" = ${String(persistedWarId)}
+          LIMIT 1
+        `,
+      );
+      const durableLookupPayload = durableLookupRows[0]?.payload ?? null;
+      if (durableLookupPayload === null || durableLookupPayload === undefined) {
+        throw new RetryableArchiveInputError(
+          `[war-events] archive completeness verification missing durable lookup clan=${clanTag} war_id=${persistedWarId}`,
+        );
+      }
       if (hasLiveAttacks) {
         const participants = attacks.filter((a) => Number(a.attackOrder) === 0);
         await this.persistWarParticipationSnapshot({
@@ -1214,7 +1235,7 @@ export class WarEventHistoryService {
       }
 
       const archiveParticipantTags = completeArchiveParticipantsForIdentity({
-        payload: lookupPayload,
+        payload: durableLookupPayload,
         warId: persistedWarId,
         clanTag,
         opponentTag,
@@ -1260,6 +1281,36 @@ export class WarEventHistoryService {
           throw new RetryableArchiveInputError(
             `[war-events] staged war evidence changed before archive cleanup clan=${clanTag} opponent=${opponentTag} war_start=${warStartTime.toISOString()} war_id=${persistedWarId}`,
           );
+        }
+        const durableRoot = asRecord(durableLookupPayload);
+        const durableCompliance = asRecord(durableRoot?.compliance);
+        const durableCanonical = asRecord(durableCompliance?.canonical);
+        const durableAttackKeys = new Set(
+          Array.isArray(durableCanonical?.attacks)
+            ? durableCanonical.attacks.map((attack) => {
+                const row = asRecord(attack);
+                return `${normalizeTag(String(row?.playerTag ?? ""))}|${Number(row?.attackOrder)}`;
+              })
+            : [],
+        );
+        const participantSet = new Set(archiveParticipantTags);
+        for (const stagedRow of stagedAtCommit) {
+          const playerTag = normalizeTag(String(stagedRow.playerTag ?? ""));
+          const attackOrder = Number(stagedRow.attackOrder);
+          const stagedOpponentTag = normalizeTag(String(stagedRow.opponentClanTag ?? ""));
+          const represented =
+            attackOrder === 0
+              ? participantSet.has(playerTag)
+              : durableAttackKeys.has(`${playerTag}|${attackOrder}`);
+          if (
+            normalizeTag(String(stagedRow.clanTag ?? "")) !== clanTag ||
+            stagedOpponentTag !== opponentTag ||
+            !represented
+          ) {
+            throw new RetryableArchiveInputError(
+              `[war-events] staged war evidence is not represented by durable archive clan=${clanTag} opponent=${opponentTag} war_start=${warStartTime.toISOString()} war_id=${persistedWarId} player=${playerTag || "unknown"} attack_order=${Number.isFinite(attackOrder) ? attackOrder : "unknown"}`,
+            );
+          }
         }
       }
       if (

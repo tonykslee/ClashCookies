@@ -82,6 +82,139 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
     return { service, pointsSync, warPlanViolations, getParticipationInput: () => participationInput };
   }
 
+  const archiveStart = new Date("2026-03-30T00:00:00.000Z");
+  const archiveEnd = new Date("2026-03-30T01:00:00.000Z");
+
+  function makeArchivePayload(input: {
+    tags: string[];
+    teamSize: number;
+    attacks?: Array<{ playerTag: string; attackOrder: number }>;
+  }) {
+    const attacks = input.attacks ?? [];
+    const attacksByPlayer = new Map<string, number>();
+    for (const attack of attacks) {
+      attacksByPlayer.set(
+        attack.playerTag,
+        (attacksByPlayer.get(attack.playerTag) ?? 0) + 1,
+      );
+    }
+    return {
+      warMeta: {
+        warId: "99",
+        clanTag: "#AAA111",
+        opponentTag: "#OPP",
+        state: "warEnded",
+        teamSize: input.teamSize,
+        startTime: archiveStart.toISOString(),
+        synced: true,
+      },
+      clan: { members: input.tags.map((tag) => ({ tag })) },
+      compliance: {
+        canonical: {
+          participants: input.tags.map((playerTag) => ({
+            playerTag,
+            attacksUsed: attacksByPlayer.get(playerTag) ?? 0,
+          })),
+          attacks,
+        },
+      },
+    };
+  }
+
+  function makeWarAttackRow(playerTag: string, attackOrder = 0) {
+    return {
+      warId: 99,
+      clanTag: "#AAA111",
+      opponentClanTag: "#OPP",
+      warStartTime: archiveStart,
+      warEndTime: archiveEnd,
+      playerTag,
+      playerName: playerTag,
+      playerPosition: 1,
+      attacksUsed: attackOrder > 0 ? 1 : 0,
+      attackOrder,
+      attackNumber: attackOrder,
+      attackerTag: null,
+      attackerName: null,
+      attackerPosition: null,
+      defenderTag: attackOrder > 0 ? "#DEF1" : null,
+      defenderName: attackOrder > 0 ? "Defender" : null,
+      defenderPosition: attackOrder > 0 ? 1 : null,
+      stars: attackOrder > 0 ? 3 : 0,
+      trueStars: attackOrder > 0 ? 3 : 0,
+      destruction: attackOrder > 0 ? 100 : 0,
+      attackSeenAt: new Date("2026-03-30T00:30:00.000Z"),
+    };
+  }
+
+  function makeArchiveInput(overrides: Record<string, unknown> = {}) {
+    return {
+      eventType: "war_ended" as const,
+      guildId: "g1",
+      clanTag: "#AAA111",
+      clanName: "Alpha",
+      opponentTag: "#OPP",
+      opponentName: "Beta",
+      syncNumber: 10,
+      notifyRole: null,
+      fwaPoints: 100,
+      opponentFwaPoints: 99,
+      outcome: "WIN" as const,
+      matchType: "FWA" as const,
+      warStartFwaPoints: 100,
+      warEndFwaPoints: 99,
+      clanStars: 100,
+      opponentStars: 99,
+      teamSize: 1,
+      prepStartTime: new Date("2026-03-29T12:00:00.000Z"),
+      warStartTime: archiveStart,
+      ...overrides,
+    };
+  }
+
+  function configureArchiveTransaction(input: {
+    stagedRows: any[];
+    durablePayload: unknown;
+    participationTags?: string[];
+  }) {
+    prismaMock.warAttacks.findFirst.mockResolvedValue({ warStartTime: archiveStart });
+    prismaMock.warAttacks.findMany.mockResolvedValue(input.stagedRows);
+    prismaMock.currentWar.findFirst.mockResolvedValue({
+      guildId: "g1",
+      inferredMatchType: false,
+      matchType: "FWA",
+      state: "inWar",
+      outcome: "WIN",
+      clanName: "Alpha",
+      opponentTag: "#OPP",
+      opponentName: "Beta",
+      startTime: archiveStart,
+      endTime: archiveEnd,
+      updatedAt: new Date("2026-03-30T00:45:00.000Z"),
+    });
+    const tx = {
+      $queryRaw: vi
+        .fn()
+        .mockResolvedValueOnce([{ warId: 99, warEndTime: archiveEnd }])
+        .mockResolvedValueOnce([{ payload: input.durablePayload }]),
+      $executeRaw: vi.fn(),
+      warAttacks: {
+        findMany: vi.fn().mockResolvedValue(input.stagedRows),
+        deleteMany: vi.fn().mockResolvedValue({ count: input.stagedRows.length }),
+      },
+      clanWarParticipation: {
+        findMany: vi.fn().mockResolvedValue(
+          (input.participationTags ?? ["#P1"]).map((playerTag) => ({ playerTag })),
+        ),
+      },
+      warPlanComplianceEvaluation: {
+        findUnique: vi.fn().mockResolvedValue(null),
+      },
+    };
+    prismaMock.$transaction.mockImplementation(async (fn: any) => fn(tx as any));
+    return tx;
+  }
+
   it("verifies canonical history and matching WarLookup before treating an archive as complete", async () => {
     const { service } = buildService([]);
     vi.spyOn(service, "resolveExactCanonicalWarEndedHistoryRow").mockResolvedValue({
@@ -176,6 +309,41 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
     ).resolves.toBe(false);
   });
 
+  it("rejects a durable archive whose roster is smaller than the authoritative team size", async () => {
+    const { service } = buildService([]);
+    const tags = Array.from({ length: 49 }, (_, index) => `#P${index + 1}`);
+    vi.spyOn(service, "resolveExactCanonicalWarEndedHistoryRow").mockResolvedValue({
+      warId: 99,
+      syncNumber: 10,
+      matchType: "FWA",
+      expectedOutcome: "WIN",
+      actualOutcome: "WIN",
+      pointsAfterWar: 99,
+      clanName: "Alpha",
+      clanTag: "#AAA111",
+      opponentTag: "#OPP",
+      opponentName: "Beta",
+      warStartTime: archiveStart,
+      warEndTime: archiveEnd,
+    });
+    prismaMock.warLookup.findUnique.mockResolvedValue({
+      warId: "99",
+      clanTag: "#AAA111",
+      opponentTag: "#OPP",
+      startTime: archiveStart,
+      payload: makeArchivePayload({ tags, teamSize: 50 }),
+    });
+
+    await expect(
+      service.isWarEndArchiveComplete({
+        guildId: "g1",
+        clanTag: "#AAA111",
+        opponentTag: "#OPP",
+        warStartTime: archiveStart,
+      }),
+    ).resolves.toBe(false);
+  });
+
   it("keeps history persistence and enrollment inside one transaction before downstream writes", async () => {
     const order: string[] = [];
     const { service, getParticipationInput } = buildService(order);
@@ -222,10 +390,32 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
     });
 
     const tx = {
-      $queryRaw: vi.fn(async () => {
-        order.push("history_upsert");
-        return [{ warId: 99, warEndTime: new Date("2026-03-30T01:00:00.000Z") }];
-      }),
+      $queryRaw: vi
+        .fn()
+        .mockImplementationOnce(async () => {
+          order.push("history_upsert");
+          return [{ warId: 99, warEndTime: new Date("2026-03-30T01:00:00.000Z") }];
+        })
+        .mockImplementationOnce(async () => [{
+          payload: {
+            warMeta: {
+              warId: "99",
+              clanTag: "#AAA111",
+              opponentTag: "#OPP",
+              state: "warEnded",
+              teamSize: 1,
+              startTime: "2026-03-30T00:00:00.000Z",
+              synced: true,
+            },
+            clan: { members: [{ tag: "#P1" }] },
+            compliance: {
+              canonical: {
+                participants: [{ playerTag: "#P1", attacksUsed: 0 }],
+                attacks: [],
+              },
+            },
+          },
+        }]),
       $executeRaw: vi.fn(async (arg: unknown) => {
         lookupSqlArg = arg;
         order.push("war_lookup_write");
@@ -285,7 +475,7 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
       warEndFwaPoints: 99,
       clanStars: 100,
       opponentStars: 99,
-      teamSize: 50,
+      teamSize: 1,
       prepStartTime: new Date("2026-03-29T12:00:00.000Z"),
       warStartTime: null,
     });
@@ -310,6 +500,56 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
       new Date("2026-03-30T01:00:00.000Z"),
     );
     expect(JSON.stringify(lookupSqlArg)).toContain("2026-03-30T01:00:00.000Z");
+  });
+
+  it("does not delete staged evidence when the committed player identity changes", async () => {
+    const { service } = buildService([]);
+    const stagedRows = [makeWarAttackRow("#P1")];
+    const durablePayload = makeArchivePayload({ tags: ["#P1"], teamSize: 1 });
+    const tx = configureArchiveTransaction({
+      stagedRows,
+      durablePayload,
+    });
+    tx.warAttacks.findMany.mockResolvedValue([makeWarAttackRow("#P2")]);
+
+    await expect(
+      service.persistWarEndHistory(makeArchiveInput()),
+    ).rejects.toThrow("staged war evidence changed");
+    expect(tx.warAttacks.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("does not delete a staged attack that is absent from the durable archive", async () => {
+    const { service } = buildService([]);
+    const stagedRows = [makeWarAttackRow("#P1"), makeWarAttackRow("#P1", 1)];
+    const durablePayload = makeArchivePayload({ tags: ["#P1"], teamSize: 1 });
+    const tx = configureArchiveTransaction({
+      stagedRows,
+      durablePayload,
+    });
+
+    await expect(
+      service.persistWarEndHistory(makeArchiveInput()),
+    ).rejects.toThrow("not represented by durable archive");
+    expect(tx.warAttacks.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("deletes all staged evidence only after complete durable archival verification", async () => {
+    const { service } = buildService([]);
+    const stagedRows = [makeWarAttackRow("#P1")];
+    const durablePayload = makeArchivePayload({ tags: ["#P1"], teamSize: 1 });
+    const tx = configureArchiveTransaction({
+      stagedRows,
+      durablePayload,
+    });
+
+    await expect(service.persistWarEndHistory(makeArchiveInput())).resolves.toBe(99);
+    expect(tx.warAttacks.deleteMany).toHaveBeenCalledWith({
+      where: {
+        clanTag: "#AAA111",
+        opponentClanTag: "#0PP",
+        warStartTime: archiveStart,
+      },
+    });
   });
 
   it("archives every canonical war member, including zero-attack members", async () => {
@@ -416,7 +656,8 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
         .mockImplementationOnce(async () => {
           order.push("lookup_select");
           return [{ payload: existingPayload }];
-        }),
+        })
+        .mockImplementationOnce(async () => [{ payload: existingPayload }]),
       $executeRaw: vi.fn(async () => {
         order.push("war_lookup_write");
         return 1;
@@ -623,10 +864,34 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
     });
 
     const tx = {
-      $queryRaw: vi.fn(async () => {
-        order.push("history_upsert");
-        return [{ warId: 99 }];
-      }),
+      $queryRaw: vi
+        .fn()
+        .mockImplementationOnce(async () => {
+          order.push("history_upsert");
+          return [{ warId: 99 }];
+        })
+        .mockImplementationOnce(async () => [
+          {
+            payload: {
+              warMeta: {
+                warId: "99",
+                clanTag: "#AAA111",
+                opponentTag: "#OPP",
+                state: "warEnded",
+                teamSize: 1,
+                startTime: "2026-03-30T00:00:00.000Z",
+                synced: true,
+              },
+              clan: { members: [{ tag: "#P1" }] },
+              compliance: {
+                canonical: {
+                  participants: [{ playerTag: "#P1", attacksUsed: 0 }],
+                  attacks: [],
+                },
+              },
+            },
+          },
+        ]),
       $executeRaw: vi.fn(async () => {
         order.push("war_lookup_write");
         return 1;
