@@ -913,9 +913,29 @@ export class MembershipStreakService {
     boundedCyclesBySyncNumber: Map<number, CanonicalCycle>,
     sharedCandidates: Array<ActiveCycleSyncCandidate & { syncNumber: number; startTime: Date }>,
   ): Promise<CorroboratedActiveMembershipEvidence> {
+    const sharedBoundaryKeys = new Set(
+      sharedCandidates
+        .map((candidate) => boundedCyclesBySyncNumber.get(candidate.syncNumber))
+        .filter((cycle): cycle is CanonicalCycle & { syncNumber: number } => Boolean(cycle))
+        .map((cycle) => dateKey(cycle.syncTime)),
+    );
+    const latestBoundedCycle = [...boundedCyclesBySyncNumber.values()]
+      .filter((cycle): cycle is CanonicalCycle & { syncNumber: number } => cycle.syncNumber !== null)
+      .sort((left, right) => right.syncNumber - left.syncNumber)[0];
+    const uncertainBoundaryKeys = new Set<string>();
+    const markUncertainBoundary = (syncNumber?: number | null): void => {
+      const cycle = syncNumber === undefined || syncNumber === null
+        ? undefined
+        : boundedCyclesBySyncNumber.get(syncNumber);
+      if (cycle) uncertainBoundaryKeys.add(dateKey(cycle.syncTime));
+      for (const boundaryKey of sharedBoundaryKeys) uncertainBoundaryKeys.add(boundaryKey);
+      if (uncertainBoundaryKeys.size === 0 && latestBoundedCycle) {
+        uncertainBoundaryKeys.add(dateKey(latestBoundedCycle.syncTime));
+      }
+    };
     const empty: CorroboratedActiveMembershipEvidence = {
       candidates: sharedCandidates,
-      uncertainBoundaryKeys: new Set(),
+      uncertainBoundaryKeys,
       conflict: false,
     };
     if (!this.db.currentWar) return empty;
@@ -943,23 +963,35 @@ export class MembershipStreakService {
       console.warn(
         `[membership-streak] event=corroborated_active_membership_read_failed guild_id=${guildId} reason=${String(error)}`,
       );
+      for (const boundaryKey of sharedBoundaryKeys) uncertainBoundaryKeys.add(boundaryKey);
+      if (uncertainBoundaryKeys.size === 0 && latestBoundedCycle) {
+        uncertainBoundaryKeys.add(dateKey(latestBoundedCycle.syncTime));
+      }
       return empty;
     }
 
-    const uncertainBoundaryKeys = new Set<string>();
     const candidates: Array<ActiveCycleSyncCandidate & { syncNumber: number; startTime: Date }> = [];
     for (const row of rows) {
-      const syncNumber = normalizePositiveInteger(row?.syncNumber);
-      if (!syncNumber) continue;
-      const cycle = boundedCyclesBySyncNumber.get(syncNumber);
-      if (!cycle || cycle.syncNumber === null) continue;
       const matchType = normalizedComparable(row?.matchType);
-      if (matchType !== "FWA" && matchType !== "BL" && matchType !== "MM") continue;
+      if (matchType !== "FWA" && matchType !== "BL" && matchType !== "MM") {
+        markUncertainBoundary();
+        continue;
+      }
+      const syncNumber = normalizePositiveInteger(row?.syncNumber);
+      if (!syncNumber) {
+        if (matchType === "FWA") markUncertainBoundary();
+        continue;
+      }
+      const cycle = boundedCyclesBySyncNumber.get(syncNumber);
+      if (!cycle || cycle.syncNumber === null) {
+        if (matchType === "FWA") markUncertainBoundary(syncNumber);
+        continue;
+      }
       const clanTag = normalizeClanTag(row?.clanTag);
       const startTime = row?.startTime;
       const opponentTag = normalizeClanTag(row?.opponentTag);
       if (!clanTag || !isValidDate(startTime) || !opponentTag) {
-        if (matchType === "FWA") uncertainBoundaryKeys.add(dateKey(cycle.syncTime));
+        if (matchType === "FWA") markUncertainBoundary(syncNumber);
         continue;
       }
       candidates.push({
@@ -1167,7 +1199,22 @@ export class MembershipStreakService {
       boundedCyclesBySyncNumber,
       sharedActiveCandidates,
     );
-    const activeCoverageUncertainBoundaryKeys = corroboratedActiveMembership.uncertainBoundaryKeys;
+    const activeCoverageUncertainBoundaryKeys = new Set(
+      corroboratedActiveMembership.uncertainBoundaryKeys,
+    );
+    if (activeDiscovery?.conflict) {
+      for (const candidate of activeDiscovery.candidates ?? []) {
+        const cycle = candidate.syncNumber === null
+          ? undefined
+          : boundedCyclesBySyncNumber.get(candidate.syncNumber);
+        if (cycle) activeCoverageUncertainBoundaryKeys.add(dateKey(cycle.syncTime));
+      }
+      if (activeCoverageUncertainBoundaryKeys.size === 0) {
+        const latestCycle = [...boundedCyclesBySyncNumber.values()]
+          .sort((left, right) => right.syncNumber - left.syncNumber)[0];
+        if (latestCycle) activeCoverageUncertainBoundaryKeys.add(dateKey(latestCycle.syncTime));
+      }
+    }
     const activeCandidates = (activeDiscovery?.conflict || corroboratedActiveMembership.conflict
       ? []
       : corroboratedActiveMembership.candidates)
@@ -1398,8 +1445,14 @@ export class MembershipStreakService {
       const matchingCandidates = activeCandidates.filter((candidate) =>
         candidate.clanTag === clanTag &&
         candidate.startTime.getTime() === row.warStartTime.getTime() &&
-        (candidate.warId === null || normalizePositiveInteger(row?.warId) === candidate.warId) &&
-        (!candidate.opponentTag || !row?.opponentClanTag || normalizeClanTag(row.opponentClanTag) === normalizeClanTag(candidate.opponentTag)) &&
+        (isFwaMatchType(candidate.matchType)
+          ? (candidate.warId === null || normalizePositiveInteger(row?.warId) === candidate.warId) &&
+            (!candidate.opponentTag || !row?.opponentClanTag || normalizeClanTag(row.opponentClanTag) === normalizeClanTag(candidate.opponentTag))
+          : candidate.warId !== null &&
+            normalizePositiveInteger(row?.warId) === candidate.warId &&
+            Boolean(candidate.opponentTag) &&
+            Boolean(row?.opponentClanTag) &&
+            normalizeClanTag(row.opponentClanTag) === normalizeClanTag(candidate.opponentTag)) &&
         (!row?.warState || ["PREPARATION", "INWAR"].includes(normalizedComparable(row.warState))),
       );
       for (const candidate of matchingCandidates) {
@@ -1437,7 +1490,9 @@ export class MembershipStreakService {
 
     const activeNonFwaCandidates = activeCandidates.filter((candidate) => {
       const matchType = normalizedComparable(candidate.matchType);
-      return matchType === "BL" || matchType === "MM";
+      return (matchType === "BL" || matchType === "MM") &&
+        candidate.warId !== null &&
+        Boolean(candidate.opponentTag);
     });
     const activeNonFwaEvidenceByKey = new Map<string, NonFwaBoundaryEvidence>();
     if (activeNonFwaCandidates.length > 0) {
@@ -1458,12 +1513,11 @@ export class MembershipStreakService {
           ?.get(candidate.clanTag)
           ?.get(candidateKey)
           ?.coverage ?? "UNKNOWN";
+        if (coverage !== "COMPLETE") continue;
         const rosterPlayers = activeRosterPlayersByCandidateKey.get(candidateKey) ?? new Set<string>();
         for (const playerTag of playerTags) {
           const present = rosterPlayers.has(playerTag);
-          const physicalStatus: NonFwaMembershipEvidenceStatus = present
-            ? "RESOLVED"
-            : coverage === "COMPLETE" ? "ABSENT" : "UNKNOWN";
+          const physicalStatus: NonFwaMembershipEvidenceStatus = present ? "RESOLVED" : "ABSENT";
           const physical: NonFwaPhysicalEvidence = {
             status: physicalStatus,
             clanTag: present ? candidate.clanTag : null,
@@ -1472,7 +1526,7 @@ export class MembershipStreakService {
           };
           const allianceStatus: NonFwaMembershipEvidenceStatus = present
             ? trackedClanTags.has(candidate.clanTag) ? "RESOLVED" : "ABSENT"
-            : coverage === "COMPLETE" ? "ABSENT" : "UNKNOWN";
+            : "ABSENT";
           const alliance: NonFwaAllianceEvidence = {
             status: allianceStatus,
             positive: allianceStatus === "RESOLVED",
