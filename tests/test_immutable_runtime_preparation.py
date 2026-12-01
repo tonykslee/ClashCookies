@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -139,6 +140,99 @@ class ImmutableRuntimePreparationTests(unittest.TestCase):
         target = self.destination / "legacy-runtime-baseline"
         with self.assertRaisesRegex(prep.PreparationError, "checkout path"):
             prep._copy_legacy_runtime(source, target, self.repo, durable=False)
+
+    @unittest.skipUnless(os.name == "posix", "ordinary Docker volume path regression requires POSIX paths")
+    def test_ordinary_named_volume_component_defers_host_mountpoint_access(self) -> None:
+        source, components = self.source_evidence()
+        mount_destinations = {}
+        for name, path in components.items():
+            mount_destinations[name] = {"type": "bind", "source": str(path), "destination": "/app"}
+        ordinary_mountpoint = "/var/lib/docker/volumes/ordinary-node-modules/_data"
+        source["components"]["node_modules"] = ordinary_mountpoint
+        mount_destinations["node_modules"] = {"type": "volume", "name": "ordinary-node-modules", "source": ordinary_mountpoint, "destination": "/app/node_modules"}
+        source["mount_destinations"] = mount_destinations
+        parsed = prep._legacy_components(source, self.repo)
+        self.assertEqual(parsed["node_modules"], Path(ordinary_mountpoint))
+
+    def test_stalled_volume_stream_is_bounded_and_cleans_disposable_helper(self) -> None:
+        class Stream:
+            def __init__(self, payload: bytes = b"", on_read=None) -> None:
+                self.payload = payload
+                self.closed = False
+                self.on_read = on_read
+
+            def read(self, _size: int = -1) -> bytes:
+                if self.on_read is not None:
+                    self.on_read()
+                payload, self.payload = self.payload, b""
+                return payload
+
+            def close(self) -> None:
+                self.closed = True
+
+        class FakeProcess:
+            def __init__(self) -> None:
+                self.stdout = Stream()
+                self.stderr_drained = threading.Event()
+                self.stderr = Stream(b"diagnostic output\n", self.stderr_drained.set)
+                self.killed = threading.Event()
+                self.returncode: int | None = None
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+            def kill(self) -> None:
+                self.killed.set()
+                self.returncode = -9
+
+            def wait(self, timeout: float | None = None) -> int:
+                if self.returncode is None:
+                    raise subprocess.TimeoutExpired("docker", timeout)
+                return self.returncode
+
+        class ArchiveContext:
+            def __enter__(self) -> object:
+                return object()
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+        process = FakeProcess()
+        commands: list[list[str]] = []
+
+        def fake_run(command, **_kwargs):
+            commands.append(command)
+            return subprocess.CompletedProcess(command, 0, "removed\n", "")
+
+        def consume(_archive: object) -> None:
+            self.assertTrue(process.stderr_drained.wait(timeout=1), "stderr was not drained while streaming")
+            self.assertTrue(process.killed.wait(timeout=1), "stalled stream was not interrupted")
+            raise OSError("stream stopped")
+
+        with patch.object(prep, "MAX_VOLUME_TAR_SECONDS", 0.05), \
+             patch.object(prep.subprocess, "Popen", return_value=process) as popen, \
+             patch.object(prep.subprocess, "run", side_effect=fake_run), \
+             patch.object(prep.tarfile, "open", return_value=ArchiveContext()):
+            with self.assertRaisesRegex(prep.PreparationError, "bounded timeout"):
+                prep._run_volume_tar("node:20@sha256:" + "b" * 64, "ordinary-node-modules", consume)
+
+        command = popen.call_args.args[0]
+        self.assertIn("--name", command)
+        helper_name = command[command.index("--name") + 1]
+        self.assertEqual(commands, [["docker", "rm", "--force", helper_name]])
+        self.assertIn("--read-only", command)
+        self.assertIn("type=volume,source=ordinary-node-modules,target=/source,readonly", command)
+
+    def test_volume_workspace_is_removed_when_materialization_fails_before_stage_creation(self) -> None:
+        source, _ = self.source_evidence()
+        source["mount_destinations"] = {"node_modules": {"name": "ordinary-node-modules"}}
+        snapshot = {"rows": [], "tree_sha256": "a" * 64}
+        with patch.object(prep, "_legacy_components", return_value={"node_modules": self.sources / "runtime" / "node_modules"}), \
+             patch.object(prep, "_observe_legacy_container", return_value={"volume_snapshots": {"node_modules": snapshot}}), \
+             patch.object(prep, "_materialize_volume_snapshot", side_effect=prep.PreparationError("materialization failed")):
+            with self.assertRaisesRegex(prep.PreparationError, "materialization failed"):
+                prep._copy_legacy_runtime(source, self.destination / "legacy-runtime-baseline", self.repo, durable=False)
+        self.assertEqual(list(self.destination.parent.glob(".legacy-volume-*")), [])
 
     def test_legacy_revision_claim_without_both_observed_markers_is_rejected(self) -> None:
         source, _ = self.source_evidence()
