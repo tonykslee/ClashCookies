@@ -498,7 +498,9 @@ function combinePhysicalEvidence(
     return { ...fwa };
   }
   if (nonFwaPhysical.status === "UNKNOWN") {
-    if (fwa.status === "RESOLVED" || fwa.status === "AMBIGUOUS") return { ...fwa };
+    if ((fwa.status === "RESOLVED" || fwa.status === "AMBIGUOUS") &&
+      !nonFwaPhysical.conflicting &&
+      !nonFwa.alliance.conflicting) return { ...fwa };
     return {
       status: "UNKNOWN",
       clanTag: null,
@@ -543,8 +545,12 @@ function combineAllianceEvidence(
   const base = buildAllianceEvidence(fwa);
   const nonFwaAlliance = nonFwa?.alliance;
   if (!nonFwa || !nonFwa.observed) return base;
-  if (nonFwa.physical.status === "UNKNOWN" && base.positive) return base;
-  if (nonFwaAlliance?.status === "UNKNOWN" && base.positive) return base;
+  if (nonFwa.physical.status === "UNKNOWN" && base.positive &&
+    !nonFwa.physical.conflicting &&
+    !nonFwaAlliance?.conflicting) return base;
+  if (nonFwaAlliance?.status === "UNKNOWN" && base.positive &&
+    !nonFwa.physical.conflicting &&
+    !nonFwaAlliance.conflicting) return base;
   if (nonFwa.physical.status === "AMBIGUOUS" ||
     (nonFwa.physical.status === "RESOLVED" && base.positive &&
       !base.clanTags.includes(nonFwa.physical.clanTag ?? ""))) {

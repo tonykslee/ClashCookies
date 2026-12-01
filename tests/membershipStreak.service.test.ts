@@ -2145,6 +2145,29 @@ describe("MembershipStreakService", () => {
     });
   });
 
+  it("does not preserve an FWA positive through an explicit historical BL/MM conflict", async () => {
+    const fwa = historical(588, 3, rockyRoad, [playerTag], 100588);
+    const first = nonFwaHistorical(588, 3, rockyRoad, "BL", [playerTag], 300588);
+    const second = nonFwaHistorical(588, 3, rockyRoad, "MM", [playerTag], 400588);
+    const built = serviceFor({
+      cycles: [{ guildId, syncNumber: 588, syncTime: time(3) }],
+      points: [fwa.point],
+      histories: [fwa.history, first.history, second.history],
+      participation: [...fwa.participation, ...first.participation, ...second.participation],
+    });
+
+    const [result] = await built.service.getMembershipStreaksForPlayers(input());
+
+    expect(result).toMatchObject({
+      latestFwaEvidenceStatus: "RESOLVED",
+      latestPhysicalEvidenceStatus: "UNKNOWN",
+      latestAllianceEvidenceStatus: "UNKNOWN",
+      latestEvidencePending: true,
+      clanStreakSyncs: 0,
+      allianceStreakSyncs: 0,
+    });
+  });
+
   it("rejects incomplete, unowned, unknown-type, and outside-alliance evidence conservatively", async () => {
     const incomplete = nonFwaHistorical(588, 3, rockyRoad, "BL", [otherPlayerTag], 300588);
     const unowned = nonFwaHistorical(587, 2, rockyRoad, "MM", [playerTag], 300587);
