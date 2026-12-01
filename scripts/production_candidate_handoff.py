@@ -55,7 +55,7 @@ def _positive_int(value: str, label: str) -> int:
     return int(value)
 
 
-def _candidate_identity(identity: dict[str, Any]) -> provenance.TrustedReleaseIdentity:
+def _candidate_identity(identity: dict[str, Any], authorization_context: str) -> provenance.TrustedReleaseIdentity:
     fields = {
         "repository": identity.get("repository"),
         "repository_id": identity.get("repositoryId"),
@@ -80,7 +80,9 @@ def _candidate_identity(identity: dict[str, Any]) -> provenance.TrustedReleaseId
         "platform": identity.get("platform"),
         "image": identity.get("image"),
         "image_digest": identity.get("imageDigest"),
-        "authorization_context": identity.get("authorizationContext"),
+        # build_candidate_evidence() places this contract field at the
+        # evidence root, not inside its identity object.
+        "authorization_context": authorization_context,
     }
     try:
         candidate = provenance.TrustedReleaseIdentity(**fields)
@@ -113,9 +115,13 @@ def build_handoff(
     _require(evidence.get("authoritative") is False, "candidate evidence must remain non-authoritative")
     _require(evidence.get("productionEligible") is False, "candidate evidence must not claim production eligibility")
     _require(evidence.get("authorizationRequired") is True and evidence.get("bearerCredential") is False, "candidate evidence authorization boundary is malformed")
+    authorization_context = evidence.get("authorizationContext")
+    _require(authorization_context == provenance.CANDIDATE_EVIDENCE_AUTHORIZATION_CONTEXT, "candidate evidence authorization context is invalid")
     identity_value = evidence.get("identity")
     _require(isinstance(identity_value, dict), "candidate identity evidence is missing")
-    candidate = _candidate_identity(identity_value)
+    if "authorizationContext" in identity_value:
+        _require(identity_value["authorizationContext"] == authorization_context, "candidate identity authorization context is contradictory")
+    candidate = _candidate_identity(identity_value, authorization_context)
     _require(candidate.source_sha == source_sha, "candidate source SHA does not match the exact workflow revision")
     _require(candidate.source_ref == source_ref and candidate.event == event, "candidate source event is not the approved main push")
     _require(candidate.run_id == run_number and candidate.run_attempt == attempt_number, "candidate run identity does not match the exact workflow attempt")
