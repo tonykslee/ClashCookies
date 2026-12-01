@@ -90,6 +90,142 @@ function sameIdentity(input: {
   );
 }
 
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function canonicalArchiveParticipantTags(payload: unknown): string[] | null {
+  const root = asRecord(payload);
+  const warMeta = asRecord(root?.warMeta);
+  const compliance = asRecord(root?.compliance);
+  const canonical = asRecord(compliance?.canonical);
+  const clan = asRecord(root?.clan);
+  const participants = canonical?.participants;
+  const clanMembers = clan?.members;
+  if (!warMeta || !canonical || !Array.isArray(participants) || !Array.isArray(clanMembers)) {
+    return null;
+  }
+  if (participants.length === 0 || clanMembers.length === 0) return null;
+
+  const participantTags = participants.map((participant) => {
+    const row = asRecord(participant);
+    const tag = normalizeTag(String(row?.playerTag ?? ""));
+    const attacksUsed = Number(row?.attacksUsed);
+    return tag && Number.isInteger(attacksUsed) && attacksUsed >= 0 ? tag : null;
+  });
+  const memberTags = clanMembers.map((member) => {
+    const row = asRecord(member);
+    return normalizeTag(String(row?.tag ?? ""));
+  });
+  if (
+    participantTags.some((tag) => !tag) ||
+    memberTags.some((tag) => !tag) ||
+    new Set(participantTags).size !== participantTags.length ||
+    new Set(memberTags).size !== memberTags.length
+  ) {
+    return null;
+  }
+  const participantSet = new Set(participantTags as string[]);
+  if (
+    memberTags.length !== participantTags.length ||
+    memberTags.some((tag) => !participantSet.has(tag))
+  ) {
+    return null;
+  }
+
+  const canonicalAttacks = canonical.attacks;
+  if (!Array.isArray(canonicalAttacks)) return null;
+  for (const attack of canonicalAttacks) {
+    const row = asRecord(attack);
+    const tag = normalizeTag(String(row?.playerTag ?? ""));
+    const attackOrder = Number(row?.attackOrder);
+    if (!tag || !participantSet.has(tag) || !Number.isInteger(attackOrder) || attackOrder <= 0) {
+      return null;
+    }
+  }
+
+  const warMetaWarId = normalizedWarId(warMeta.warId);
+  const teamSize = warMeta.teamSize;
+  if (warMetaWarId === null || warMeta.synced !== true || warMeta.state !== "warEnded") {
+    return null;
+  }
+  if (
+    teamSize !== null &&
+    teamSize !== undefined &&
+    (!Number.isInteger(Number(teamSize)) || Number(teamSize) <= 0)
+  ) {
+    return null;
+  }
+  return participantTags as string[];
+}
+
+function sameTagSet(left: string[], right: string[]): boolean {
+  return (
+    left.length === right.length &&
+    new Set(left).size === left.length &&
+    new Set(right).size === right.length &&
+    left.every((tag) => right.includes(tag))
+  );
+}
+
+function completeArchiveParticipantsForIdentity(input: {
+  payload: unknown;
+  warId: number;
+  clanTag: string;
+  opponentTag: string;
+  warStartTime: Date;
+}): string[] | null {
+  const tags = canonicalArchiveParticipantTags(input.payload);
+  const root = asRecord(input.payload);
+  const warMeta = asRecord(root?.warMeta);
+  const payloadStartValue = String(warMeta?.startTime ?? "");
+  const payloadStartTime =
+    parseCocTime(payloadStartValue) ??
+    (() => {
+      const parsed = new Date(payloadStartValue);
+      return Number.isFinite(parsed.getTime()) ? parsed : null;
+    })();
+  if (
+    !tags ||
+    normalizedWarId(warMeta?.warId) !== input.warId ||
+    normalizeTag(String(warMeta?.clanTag ?? "")) !== normalizeTag(input.clanTag) ||
+    normalizeTag(String(warMeta?.opponentTag ?? "")) !== normalizeTag(input.opponentTag) ||
+    !sameDate(payloadStartTime, input.warStartTime)
+  ) {
+    return null;
+  }
+  return tags;
+}
+
+function warAttackEvidenceFingerprint(row: Record<string, unknown>): string {
+  return JSON.stringify({
+    warId: normalizedWarId(row.warId),
+    clanTag: normalizeTag(String(row.clanTag ?? "")),
+    opponentClanTag: normalizeTag(String(row.opponentClanTag ?? "")),
+    warStartTime:
+      row.warStartTime instanceof Date ? row.warStartTime.toISOString() : String(row.warStartTime ?? ""),
+    warEndTime:
+      row.warEndTime instanceof Date ? row.warEndTime.toISOString() : String(row.warEndTime ?? ""),
+    warState: row.warState ?? null,
+    playerTag: normalizeTag(String(row.playerTag ?? "")),
+    playerName: row.playerName ?? null,
+    playerPosition: row.playerPosition ?? null,
+    attacksUsed: row.attacksUsed ?? null,
+    attackOrder: row.attackOrder ?? null,
+    attackNumber: row.attackNumber ?? null,
+    defenderTag: normalizeTag(String(row.defenderTag ?? "")) || null,
+    defenderName: row.defenderName ?? null,
+    defenderPosition: row.defenderPosition ?? null,
+    stars: row.stars ?? null,
+    trueStars: row.trueStars ?? null,
+    destruction: row.destruction ?? null,
+    attackSeenAt:
+      row.attackSeenAt instanceof Date ? row.attackSeenAt.toISOString() : String(row.attackSeenAt ?? ""),
+  });
+}
+
 function logWarEndTimestampDecision(input: {
   clanTag: string;
   opponentTag: string;
@@ -182,6 +318,7 @@ export class WarEventHistoryService {
     actualOutcome: string | null;
     pointsAfterWar: number | null;
     clanName: string | null;
+    clanTag: string;
     opponentTag: string | null;
     opponentName: string | null;
     warStartTime: Date;
@@ -206,6 +343,7 @@ export class WarEventHistoryService {
         actualOutcome: true,
         pointsAfterWar: true,
         clanName: true,
+        clanTag: true,
         opponentTag: true,
         opponentName: true,
         warStartTime: true,
@@ -237,6 +375,7 @@ export class WarEventHistoryService {
           ? Math.trunc(Number(row.pointsAfterWar))
           : null,
       clanName: row.clanName ?? null,
+      clanTag: normalizeTag(row.clanTag),
       opponentTag: normalizeTag(row.opponentTag ?? "") || null,
       opponentName: row.opponentName ?? null,
       warStartTime: row.warStartTime,
@@ -252,13 +391,34 @@ export class WarEventHistoryService {
     warStartTime: Date | null;
     warId?: number | null;
   }): Promise<boolean> {
+    const requestedWarId = normalizedWarId(input.warId);
     const exactRow =
-      input.warId !== null &&
-      input.warId !== undefined &&
-      Number.isFinite(Number(input.warId))
-        ? { warId: Math.trunc(Number(input.warId)), warStartTime: input.warStartTime }
+      requestedWarId !== null
+        ? await prisma.clanWarHistory.findUnique({
+            where: { warId: requestedWarId },
+            select: {
+              warId: true,
+              clanTag: true,
+              opponentTag: true,
+              warStartTime: true,
+            },
+          })
         : await this.resolveExactCanonicalWarEndedHistoryRow(input);
     if (!exactRow || exactRow.warId <= 0) return false;
+    if (
+      requestedWarId !== null &&
+      exactRow.warId !== requestedWarId
+    ) {
+      return false;
+    }
+    if (
+      normalizeTag(exactRow.clanTag ?? "") !== normalizeTag(input.clanTag) ||
+      normalizeTag(exactRow.opponentTag ?? "") !== normalizeTag(input.opponentTag ?? "") ||
+      !sameDate(exactRow.warStartTime, input.warStartTime)
+    ) {
+      return false;
+    }
+    if (!input.warStartTime) return false;
 
     const lookup = await prisma.warLookup.findUnique({
       where: { warId: String(exactRow.warId) },
@@ -278,31 +438,16 @@ export class WarEventHistoryService {
       normalizeTag(lookup.opponentTag ?? "") === normalizeTag(input.opponentTag ?? "") &&
       sameDate(lookup.startTime, exactRow.warStartTime);
     if (!identityMatches) return false;
-
-    const lookupPayload =
-      typeof lookup.payload === "object" && lookup.payload !== null
-        ? (lookup.payload as {
-            clan?: { members?: unknown };
-            compliance?: { canonical?: { participants?: unknown } };
-          })
-        : null;
-    const participantSource =
-      Array.isArray(lookupPayload?.compliance?.canonical?.participants)
-        ? lookupPayload.compliance?.canonical?.participants
-        : lookupPayload?.clan?.members;
-    const participantTags = Array.isArray(participantSource)
-      ? participantSource
-          .map((participant) =>
-            normalizeTag(
-              typeof participant === "object" && participant !== null
-                ? String((participant as { playerTag?: unknown }).playerTag ?? "")
-                : "",
-            ),
-          )
-          .filter((tag): tag is string => Boolean(tag))
-      : [];
+    const archiveParticipantTags = completeArchiveParticipantsForIdentity({
+      payload: lookup.payload,
+      warId: exactRow.warId,
+      clanTag: input.clanTag,
+      opponentTag: input.opponentTag ?? "",
+      warStartTime: input.warStartTime,
+    });
+    if (!archiveParticipantTags) return false;
     const guildId = String(input.guildId ?? "").trim();
-    if (guildId && participantTags.length > 0) {
+    if (guildId) {
       const participationRows = await prisma.clanWarParticipation.findMany({
         where: {
           guildId,
@@ -314,7 +459,12 @@ export class WarEventHistoryService {
       const persistedParticipantTags = new Set(
         participationRows.map((row) => normalizeTag(row.playerTag)),
       );
-      if (participantTags.some((tag) => !persistedParticipantTags.has(tag))) {
+      if (
+        !sameTagSet(
+          archiveParticipantTags,
+          [...persistedParticipantTags].filter((tag) => Boolean(tag)),
+        )
+      ) {
         return false;
       }
     }
@@ -1063,6 +1213,68 @@ export class WarEventHistoryService {
         });
       }
 
+      const archiveParticipantTags = completeArchiveParticipantsForIdentity({
+        payload: lookupPayload,
+        warId: persistedWarId,
+        clanTag,
+        opponentTag,
+        warStartTime,
+      });
+      if (!archiveParticipantTags) {
+        throw new RetryableArchiveInputError(
+          `[war-events] archive completeness verification failed clan=${clanTag} opponent=${opponentTag} war_start=${warStartTime.toISOString()} war_id=${persistedWarId}`,
+        );
+      }
+      if (participationGuildId && typeof tx.clanWarParticipation?.findMany === "function") {
+        const persistedParticipation = await tx.clanWarParticipation.findMany({
+          where: {
+            guildId: participationGuildId,
+            warId: String(persistedWarId),
+            clanTag,
+          },
+          select: { playerTag: true },
+        });
+        const persistedParticipantTags = persistedParticipation.map((row) =>
+          normalizeTag(row.playerTag),
+        );
+        if (!sameTagSet(archiveParticipantTags, persistedParticipantTags)) {
+          throw new RetryableArchiveInputError(
+            `[war-events] archive participation completeness verification failed guild=${participationGuildId} clan=${clanTag} war_start=${warStartTime.toISOString()} war_id=${persistedWarId}`,
+          );
+        }
+      }
+
+      let stagedAtCommit: Array<Record<string, unknown>> | null = null;
+      if (typeof tx.warAttacks?.findMany === "function") {
+        stagedAtCommit = await tx.warAttacks.findMany({
+          where: { clanTag, warStartTime },
+        });
+        const initialEvidence = attacks.map((row) => warAttackEvidenceFingerprint(row));
+        const commitEvidence = stagedAtCommit.map((row: Record<string, unknown>) =>
+          warAttackEvidenceFingerprint(row),
+        );
+        if (
+          initialEvidence.length !== commitEvidence.length ||
+          initialEvidence.some((fingerprint) => !commitEvidence.includes(fingerprint))
+        ) {
+          throw new RetryableArchiveInputError(
+            `[war-events] staged war evidence changed before archive cleanup clan=${clanTag} opponent=${opponentTag} war_start=${warStartTime.toISOString()} war_id=${persistedWarId}`,
+          );
+        }
+      }
+      if (
+        typeof tx.warAttacks?.deleteMany === "function" &&
+        (attacks.length > 0 || (stagedAtCommit?.length ?? 0) > 0)
+      ) {
+        await tx.warAttacks.deleteMany({
+          where: {
+            clanTag,
+            opponentClanTag: opponentTag,
+            warStartTime,
+          },
+        });
+      }
+
       return {
         persistedWarId,
         archiveTransition,
@@ -1107,11 +1319,7 @@ export class WarEventHistoryService {
       );
     }
 
-    // Normalize ended-war rows to carry resolved warId before archive/delete lifecycle.
-    await prisma.warAttacks.updateMany({
-      where: { clanTag, warStartTime },
-      data: { warId: persistedWarId },
-    });
+    // Normalize the retained CurrentWar row before the optional active-row cleanup.
     await prisma.currentWar.updateMany({
       where: { clanTag, startTime: warStartTime, warId: null },
       data: { warId: persistedWarId },
@@ -1163,10 +1371,7 @@ export class WarEventHistoryService {
       );
     }
 
-    // Ephemeral lifecycle: archive complete, then clear active-war rows by warId.
-    await prisma.warAttacks.deleteMany({
-      where: { warId: persistedWarId },
-    });
+    // Ephemeral lifecycle: staged WarAttacks were cleared atomically in the archive transaction.
     if (!payload.preserveCurrentWar) {
       await prisma.currentWar.deleteMany({
         where: { warId: persistedWarId },

@@ -5880,6 +5880,7 @@ export class WarEventLogService {
     }
     const newAttackRowsObserved = await this.syncWarAttacksFromWarSnapshot({
       war,
+      guildId: sub.guildId,
       clanTag: sub.clanTag,
       resolvedWarId,
       fallbackWarStartTime: nextWarStartTime,
@@ -6096,7 +6097,8 @@ export class WarEventLogService {
             shareDerivedCandidate: false,
           })
         : null;
-    const recoverySyncNumber = recoveryCycle?.syncNumber ?? null;
+    const recoverySyncNumber =
+      exactCanonicalRow?.syncNumber ?? recoveryCycle?.syncNumber ?? null;
     try {
       const persistedWarId = await this.history.persistWarEndHistory({
         eventType: "war_ended",
@@ -6116,6 +6118,7 @@ export class WarEventLogService {
         warEndFwaPoints: params.sub.warEndFwaPoints,
         clanStars: params.sub.clanStars,
         opponentStars: params.sub.opponentStars,
+        teamSize: params.sub.teamSize,
         prepStartTime: params.sub.prepStartTime,
         warStartTime: params.sub.startTime,
         preserveCurrentWar: activeWarRollover,
@@ -6157,8 +6160,91 @@ export class WarEventLogService {
     }
   }
 
+  /** Purpose: prune only stale WarAttacks identities whose durable archive is independently complete. */
+  private async pruneVerifiedStaleWarAttackEvidence(params: {
+    guildId: string;
+    clanTag: string;
+    currentWarStartTime: Date;
+  }): Promise<void> {
+    const staleRows = await prisma.warAttacks.findMany({
+      where: {
+        clanTag: params.clanTag,
+        warStartTime: { not: params.currentWarStartTime },
+      },
+      select: {
+        warId: true,
+        warStartTime: true,
+        opponentClanTag: true,
+      },
+    });
+    if (staleRows.length === 0) return;
+
+    const identities = new Map<
+      string,
+      { warId: number; warStartTime: Date; opponentTag: string }
+    >();
+    for (const row of staleRows) {
+      const warId = Number(row.warId);
+      const warStartTime = row.warStartTime;
+      const opponentTag = normalizeTag(row.opponentClanTag ?? "");
+      if (!Number.isInteger(warId) || warId <= 0 || !opponentTag) {
+        console.warn(
+          `[war-events] event=war_attack_prune result=protected reason=unresolved_identity guild=${params.guildId} clan=${params.clanTag} war_id=${Number.isFinite(warId) ? warId : "unknown"} war_start=${warStartTime?.toISOString?.() ?? "unknown"} opponent=${opponentTag || "unknown"}`,
+        );
+        continue;
+      }
+      identities.set(
+        `${warId}|${warStartTime.getTime()}|${opponentTag}`,
+        { warId, warStartTime, opponentTag },
+      );
+    }
+
+    const verifiedIdentities: Array<{
+      warId: number;
+      warStartTime: Date;
+      opponentTag: string;
+    }> = [];
+    for (const identity of identities.values()) {
+      const archiveComplete =
+        typeof (this.history as { isWarEndArchiveComplete?: unknown })
+          .isWarEndArchiveComplete === "function"
+          ? await Promise.resolve(
+              this.history.isWarEndArchiveComplete({
+                guildId: params.guildId,
+                clanTag: params.clanTag,
+                opponentTag: identity.opponentTag,
+                warStartTime: identity.warStartTime,
+                warId: identity.warId,
+              }),
+            )
+              .catch(() => false)
+          : false;
+      if (archiveComplete) {
+        verifiedIdentities.push(identity);
+      } else {
+        console.warn(
+          `[war-events] event=war_attack_prune result=protected reason=archive_unverified guild=${params.guildId} clan=${params.clanTag} war_id=${identity.warId} war_start=${identity.warStartTime.toISOString()} opponent=${identity.opponentTag}`,
+        );
+      }
+    }
+
+    if (verifiedIdentities.length > 0) {
+      await prisma.warAttacks.deleteMany({
+        where: {
+          OR: verifiedIdentities.map((identity) => ({
+            clanTag: params.clanTag,
+            warId: identity.warId,
+            warStartTime: identity.warStartTime,
+            opponentClanTag: identity.opponentTag,
+          })),
+        },
+      });
+    }
+  }
+
   private async syncWarAttacksFromWarSnapshot(params: {
     war: Awaited<ReturnType<CoCService["getCurrentWar"]>> | null;
+    guildId: string;
     clanTag: string;
     resolvedWarId: number | null;
     fallbackWarStartTime: Date | null;
@@ -6187,12 +6273,10 @@ export class WarEventLogService {
     const warState = String(war.state ?? "").trim() || null;
     const observedAt = new Date();
 
-    // Keep WarAttacks as current-war-only storage for each clan.
-    await prisma.warAttacks.deleteMany({
-      where: {
-        clanTag: ownClanTag,
-        warStartTime: { not: warStartTime },
-      },
+    await this.pruneVerifiedStaleWarAttackEvidence({
+      guildId: params.guildId,
+      clanTag: ownClanTag,
+      currentWarStartTime: warStartTime,
     });
 
     const opponentMembers = Array.isArray(war.opponent?.members)

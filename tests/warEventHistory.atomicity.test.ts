@@ -16,6 +16,7 @@ const prismaMock = vi.hoisted(() => ({
   $transaction: vi.fn(),
   clanWarHistory: {
     findFirst: vi.fn(),
+    findUnique: vi.fn(),
   },
   warLookup: {
     findUnique: vi.fn(),
@@ -91,6 +92,7 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
       actualOutcome: "WIN",
       pointsAfterWar: 99,
       clanName: "Alpha",
+      clanTag: "#AAA111",
       opponentTag: "#OPP",
       opponentName: "Beta",
       warStartTime: new Date("2026-03-30T00:00:00.000Z"),
@@ -102,8 +104,21 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
       opponentTag: "#OPP",
       startTime: new Date("2026-03-30T00:00:00.000Z"),
       payload: {
-        warMeta: { warId: "99" },
-        compliance: { canonical: { participants: [{ playerTag: "#P1" }] } },
+        warMeta: {
+          warId: "99",
+          clanTag: "#AAA111",
+          opponentTag: "#OPP",
+          state: "warEnded",
+          startTime: "2026-03-30T00:00:00.000Z",
+          synced: true,
+        },
+        clan: { members: [{ tag: "#P1" }] },
+        compliance: {
+          canonical: {
+            participants: [{ playerTag: "#P1", attacksUsed: 0 }],
+            attacks: [],
+          },
+        },
       },
     });
     prismaMock.clanWarParticipation.findMany.mockResolvedValue([
@@ -179,6 +194,7 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
         playerTag: "#P1",
         playerName: "Alpha",
         playerPosition: 1,
+        attacksUsed: 0,
         attackOrder: 0,
         attackerTag: null,
         attackerName: null,
@@ -215,6 +231,16 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
         order.push("war_lookup_write");
         return 1;
       }),
+      warAttacks: {
+        findMany: vi.fn(async () => prismaMock.warAttacks.findMany()),
+        deleteMany: vi.fn(async () => {
+          order.push("war_attacks_delete");
+          return { count: 1 };
+        }),
+      },
+      clanWarParticipation: {
+        findMany: vi.fn(async () => [{ playerTag: "#P1" }]),
+      },
       warPlanComplianceEvaluation: {
         findUnique: vi.fn(async () => null),
       },
@@ -271,12 +297,11 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
       "evaluation_sync",
       "war_lookup_write",
       "participation_snapshot",
+      "war_attacks_delete",
       "transaction_end",
-      "war_attacks_update",
       "current_war_update",
       "attach_war_id",
       "finalize_evaluation",
-      "war_attacks_delete",
       "current_war_delete",
     ]);
     expect(JSON.stringify(lookupSqlArg)).toContain("teamSize");
@@ -329,6 +354,15 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
     const order: string[] = [];
     const { service, warPlanViolations } = buildService(order);
     const existingPayload = {
+      warMeta: {
+        warId: "99",
+        clanTag: "#AAA111",
+        opponentTag: "#OPP",
+        state: "warEnded",
+        startTime: "2026-03-30T00:00:00.000Z",
+        synced: true,
+      },
+      clan: { members: [{ tag: "#P1" }] },
       compliance: {
         canonical: {
           participants: [
@@ -443,11 +477,9 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
       "lookup_select",
       "war_lookup_write",
       "transaction_end",
-      "war_attacks_update",
       "current_war_update",
       "attach_war_id",
       "finalize_evaluation",
-      "war_attacks_delete",
       "current_war_delete",
     ]);
     expect(warPlanViolations.finalizeEvaluation).toHaveBeenCalledTimes(1);
@@ -457,7 +489,7 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
     });
     expect((service as any).persistWarParticipationSnapshot).not.toHaveBeenCalled();
     expect(prismaMock.warAttacks.findMany).toHaveBeenCalledTimes(2);
-    expect(prismaMock.warAttacks.deleteMany).toHaveBeenCalledTimes(1);
+    expect(prismaMock.warAttacks.deleteMany).not.toHaveBeenCalled();
     expect(prismaMock.currentWar.updateMany).toHaveBeenCalledTimes(1);
   });
 

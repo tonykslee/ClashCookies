@@ -1969,7 +1969,10 @@ describe("War outage recovery reconciliation", () => {
     };
   }
 
-  function enableActualWarAttackPruning(service: WarEventLogService) {
+  function enableActualWarAttackPruning(
+    service: WarEventLogService,
+    staleRows: unknown[] = [],
+  ) {
     const syncWarAttacksFromWarSnapshot = (
       Object.getPrototypeOf(service) as {
         syncWarAttacksFromWarSnapshot: (...args: never[]) => Promise<number>;
@@ -1980,9 +1983,17 @@ describe("War outage recovery reconciliation", () => {
     const deleteSpy = vi
       .spyOn(prisma.warAttacks, "deleteMany")
       .mockResolvedValue({ count: 1 } as any);
-    vi.spyOn(prisma.warAttacks, "findMany").mockResolvedValue([] as any);
+    vi.spyOn(prisma.warAttacks, "findMany").mockResolvedValue(staleRows as any);
     vi.spyOn(prisma, "$executeRaw").mockResolvedValue(1 as any);
     return deleteSpy;
+  }
+
+  function makeStaleWarAttackIdentity() {
+    return {
+      warId: 1001,
+      warStartTime: new Date("2026-03-12T00:00:00.000Z"),
+      opponentClanTag: "#XYZ111",
+    };
   }
 
   it("suppresses prep-day outage recovery identity shifts and updates active row in place", async () => {
@@ -2516,7 +2527,7 @@ describe("War outage recovery reconciliation", () => {
         },
       ],
     });
-    const deleteSpy = enableActualWarAttackPruning(service);
+    const deleteSpy = enableActualWarAttackPruning(service, [makeStaleWarAttackIdentity()]);
     const history = (service as any).history;
     history.persistWarEndHistory = vi
       .fn()
@@ -2563,7 +2574,7 @@ describe("War outage recovery reconciliation", () => {
         },
       ],
     });
-    const deleteSpy = enableActualWarAttackPruning(service);
+    const deleteSpy = enableActualWarAttackPruning(service, [makeStaleWarAttackIdentity()]);
     const history = (service as any).history;
     const persistSpy = vi.fn();
     history.persistWarEndHistory = persistSpy;
@@ -2626,7 +2637,7 @@ describe("War outage recovery reconciliation", () => {
     });
 
     expect(persistSpy).not.toHaveBeenCalled();
-    expect(deleteSpy).toHaveBeenCalledTimes(1);
+    expect(deleteSpy).not.toHaveBeenCalled();
     expect(dispatchSpy).toHaveBeenCalledTimes(1);
   });
 
@@ -2657,7 +2668,7 @@ describe("War outage recovery reconciliation", () => {
         },
       ],
     });
-    const deleteSpy = enableActualWarAttackPruning(service);
+    const deleteSpy = enableActualWarAttackPruning(service, [makeStaleWarAttackIdentity()]);
     const history = (service as any).history;
     const persistSpy = vi.fn().mockResolvedValue(1001);
     history.persistWarEndHistory = persistSpy;
@@ -2668,6 +2679,7 @@ describe("War outage recovery reconciliation", () => {
     const verifySpy = vi
       .fn()
       .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true)
       .mockResolvedValueOnce(true);
     history.isWarEndArchiveComplete = verifySpy;
     vi.spyOn(prisma.warAttacks, "findFirst").mockResolvedValue({
@@ -2683,7 +2695,7 @@ describe("War outage recovery reconciliation", () => {
     expect(persistSpy).toHaveBeenCalledWith(
       expect.objectContaining({ preserveCurrentWar: true }),
     );
-    expect(verifySpy).toHaveBeenCalledTimes(2);
+    expect(verifySpy).toHaveBeenCalledTimes(3);
     expect(deleteSpy).toHaveBeenCalledTimes(1);
   });
 
@@ -2716,7 +2728,7 @@ describe("War outage recovery reconciliation", () => {
         ],
       });
     const first = makeSetup();
-    const firstDeleteSpy = enableActualWarAttackPruning(first.service);
+    const firstDeleteSpy = enableActualWarAttackPruning(first.service, [makeStaleWarAttackIdentity()]);
     const firstHistory = (first.service as any).history;
     firstHistory.persistWarEndHistory = vi
       .fn()
@@ -2733,7 +2745,7 @@ describe("War outage recovery reconciliation", () => {
 
     vi.restoreAllMocks();
     const restarted = makeSetup();
-    const restartedDeleteSpy = enableActualWarAttackPruning(restarted.service);
+    const restartedDeleteSpy = enableActualWarAttackPruning(restarted.service, [makeStaleWarAttackIdentity()]);
     const restartedHistory = (restarted.service as any).history;
     restartedHistory.persistWarEndHistory = vi.fn().mockResolvedValue(1001);
     vi.spyOn(prisma.warAttacks, "findFirst").mockResolvedValue({
@@ -2747,6 +2759,53 @@ describe("War outage recovery reconciliation", () => {
     );
     expect(restartedDeleteSpy).toHaveBeenCalledTimes(1);
     expect(restartedHistory.persistWarEndHistory).toHaveBeenCalledTimes(1);
+  });
+
+  it("prunes only exact stale identities with verified archives", async () => {
+    const { service } = buildOutageRecoveryService({
+      snapshots: [],
+    });
+    const deleteSpy = enableActualWarAttackPruning(service, [
+      makeStaleWarAttackIdentity(),
+      {
+        warId: 1002,
+        warStartTime: new Date("2026-03-13T00:00:00.000Z"),
+        opponentClanTag: "#OTHER11",
+      },
+    ]);
+    const history = (service as any).history;
+    history.isWarEndArchiveComplete = vi.fn(async ({ warId }: { warId: number }) => warId === 1002);
+
+    await (service as any).syncWarAttacksFromWarSnapshot({
+      guildId: "guild-1",
+      clanTag: "#AAA111",
+      resolvedWarId: 2000,
+      fallbackWarStartTime: new Date("2026-03-15T00:00:00.000Z"),
+      war: {
+        state: "preparation",
+        clan: { tag: "#AAA111", name: "Alpha", members: [] },
+        opponent: { tag: "#NEW999", name: "New Enemy", members: [] },
+        startTime: "20260315T000000.000Z",
+        preparationStartTime: "20260314T000000.000Z",
+        endTime: "20260316T000000.000Z",
+        teamSize: 50,
+        attacksPerMember: 2,
+      },
+    });
+
+    expect(history.isWarEndArchiveComplete).toHaveBeenCalledTimes(2);
+    expect(deleteSpy).toHaveBeenCalledWith({
+      where: {
+        OR: [
+          {
+            clanTag: "#AAA111",
+            warId: 1002,
+            warStartTime: new Date("2026-03-13T00:00:00.000Z"),
+            opponentClanTag: "#0THER11",
+          },
+        ],
+      },
+    });
   });
 
   it("skips recovery when exact old history already exists and continues normal new-war processing", async () => {
