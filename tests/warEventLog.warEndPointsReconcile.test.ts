@@ -1924,7 +1924,7 @@ describe("War outage recovery reconciliation", () => {
       .mockResolvedValue(undefined);
     (service as any).history = {
       resolveExactCanonicalWarEndedHistoryRow: vi.fn().mockResolvedValue(null),
-      persistWarEndHistory: vi.fn().mockResolvedValue(undefined),
+      persistWarEndHistory: vi.fn().mockResolvedValue(1001),
       getWarEndResultSnapshot: vi.fn().mockResolvedValue({
         clanStars: null,
         opponentStars: null,
@@ -2155,7 +2155,7 @@ describe("War outage recovery reconciliation", () => {
   });
 
   it("recovers a failed archive before a newly observed war can replace stale rows", async () => {
-    const recoveryPersistSpy = vi.fn().mockResolvedValue(undefined);
+    const recoveryPersistSpy = vi.fn().mockResolvedValue(1001);
     const { service, updateSpy, dispatchSpy, ensureSpy, allocateSpy } =
       buildOutageRecoveryService({
         subOverrides: {
@@ -2304,6 +2304,169 @@ describe("War outage recovery reconciliation", () => {
         String(message).includes("archive_recovery_failed"),
       ),
     ).toBe(true);
+  });
+
+  it("treats an empty recovery result as failed and retains the retry boundary", async () => {
+    const recoveryPersistSpy = vi.fn().mockResolvedValue(null);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { service, updateSpy, dispatchSpy, ensureSpy, allocateSpy } =
+      buildOutageRecoveryService({
+        subOverrides: {
+          state: "notInWar",
+          warId: 1001,
+          startTime: new Date("2026-03-12T00:00:00.000Z"),
+          endTime: new Date("2026-03-13T00:00:00.000Z"),
+          clanName: "Alpha",
+          opponentTag: null,
+          opponentName: "Enemy",
+        },
+        snapshots: [
+          {
+            war: {
+              state: "preparation",
+              clan: {
+                tag: "#AAA111",
+                name: "Alpha",
+                stars: 0,
+                attacks: 0,
+                destructionPercentage: 0,
+              },
+              opponent: {
+                tag: "#NEW999",
+                name: "New Enemy",
+                stars: 0,
+                attacks: 0,
+                destructionPercentage: 0,
+              },
+              preparationStartTime: "20260314T000000.000Z",
+              startTime: "20260315T000000.000Z",
+              endTime: "20260316T000000.000Z",
+              teamSize: 50,
+              attacksPerMember: 2,
+            },
+            observation: { kind: "success" as const },
+          },
+        ],
+      });
+    const history = (service as any).history;
+    vi.spyOn(history, "resolveExactCanonicalWarEndedHistoryRow").mockResolvedValue(null);
+    history.persistWarEndHistory = recoveryPersistSpy;
+    vi.spyOn(prisma.warAttacks, "findFirst").mockResolvedValue({
+      opponentClanTag: "#XYZ111",
+      warId: 1001,
+    } as any);
+
+    await (service as any).processSubscription("guild-1", "#AAA111", {
+      previousSync: 10,
+      activeSync: 11,
+    });
+
+    expect(recoveryPersistSpy).toHaveBeenCalledTimes(1);
+    expect((service as any).syncWarAttacksFromWarSnapshot).not.toHaveBeenCalled();
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(dispatchSpy).not.toHaveBeenCalled();
+    expect(ensureSpy).not.toHaveBeenCalled();
+    expect(allocateSpy).not.toHaveBeenCalled();
+    expect(
+      errorSpy.mock.calls.some(([message]) =>
+        String(message).includes("reason=empty_archive_result"),
+      ),
+    ).toBe(true);
+  });
+
+  it("retries retained ended-war evidence after a process restart before accepting a new war", async () => {
+    const firstServiceSetup = buildOutageRecoveryService({
+      subOverrides: {
+        state: "notInWar",
+        warId: 1001,
+        startTime: new Date("2026-03-12T00:00:00.000Z"),
+        endTime: new Date("2026-03-13T00:00:00.000Z"),
+        clanName: "Alpha",
+        opponentTag: null,
+        opponentName: "Enemy",
+      },
+      snapshots: [
+        {
+          war: {
+            state: "preparation",
+            clan: { tag: "#AAA111", name: "Alpha" },
+            opponent: { tag: "#NEW999", name: "New Enemy" },
+            preparationStartTime: "20260314T000000.000Z",
+            startTime: "20260315T000000.000Z",
+            endTime: "20260316T000000.000Z",
+            teamSize: 50,
+            attacksPerMember: 2,
+          },
+          observation: { kind: "success" as const },
+        },
+      ],
+    });
+    const firstHistory = (firstServiceSetup.service as any).history;
+    vi.spyOn(firstHistory, "resolveExactCanonicalWarEndedHistoryRow").mockResolvedValue(null);
+    firstHistory.persistWarEndHistory = vi
+      .fn()
+      .mockRejectedValue(new Error("process restart archive failure"));
+    vi.spyOn(prisma.warAttacks, "findFirst").mockResolvedValue({
+      opponentClanTag: "#XYZ111",
+      warId: 1001,
+    } as any);
+
+    await (firstServiceSetup.service as any).processSubscription(
+      "guild-1",
+      "#AAA111",
+      { previousSync: 10, activeSync: 11 },
+    );
+    expect(
+      (firstServiceSetup.service as any).syncWarAttacksFromWarSnapshot,
+    ).not.toHaveBeenCalled();
+
+    const restarted = buildOutageRecoveryService({
+      subOverrides: {
+        state: "notInWar",
+        warId: 1001,
+        startTime: new Date("2026-03-12T00:00:00.000Z"),
+        endTime: new Date("2026-03-13T00:00:00.000Z"),
+        clanName: "Alpha",
+        opponentTag: null,
+        opponentName: "Enemy",
+      },
+      snapshots: [
+        {
+          war: {
+            state: "preparation",
+            clan: { tag: "#AAA111", name: "Alpha" },
+            opponent: { tag: "#NEW999", name: "New Enemy" },
+            preparationStartTime: "20260314T000000.000Z",
+            startTime: "20260315T000000.000Z",
+            endTime: "20260316T000000.000Z",
+            teamSize: 50,
+            attacksPerMember: 2,
+          },
+          observation: { kind: "success" as const },
+        },
+      ],
+    });
+    const restartedHistory = (restarted.service as any).history;
+    vi.spyOn(restartedHistory, "resolveExactCanonicalWarEndedHistoryRow").mockResolvedValue(null);
+    const successfulRetry = vi.fn().mockResolvedValue(1001);
+    restartedHistory.persistWarEndHistory = successfulRetry;
+    vi.spyOn(prisma.warAttacks, "findFirst").mockResolvedValue({
+      opponentClanTag: "#XYZ111",
+      warId: 1001,
+    } as any);
+
+    await (restarted.service as any).processSubscription(
+      "guild-1",
+      "#AAA111",
+      { previousSync: 10, activeSync: 11 },
+    );
+
+    expect(successfulRetry).toHaveBeenCalledTimes(1);
+    expect(
+      (restarted.service as any).syncWarAttacksFromWarSnapshot,
+    ).not.toHaveBeenCalled();
+    expect(restarted.updateSpy).not.toHaveBeenCalled();
+    expect(restarted.dispatchSpy).not.toHaveBeenCalled();
   });
 
   it("skips recovery when exact old history already exists and continues normal new-war processing", async () => {
@@ -2586,7 +2749,7 @@ describe("FWA police poll-time enforcement", () => {
       });
 
     (service as any).history = {
-      persistWarEndHistory: vi.fn().mockResolvedValue(undefined),
+      persistWarEndHistory: vi.fn().mockResolvedValue(1001),
       resolveCanonicalWarEndedContext: vi.fn().mockResolvedValue(null),
       getWarEndResultSnapshot: vi.fn().mockResolvedValue({
         clanStars: 100,
@@ -2614,6 +2777,83 @@ describe("FWA police poll-time enforcement", () => {
     });
 
     expect(enforceSpy).not.toHaveBeenCalled();
+  });
+
+  it.each(["FWA", "BL", "MM"] as const)(
+    "blocks %s notification delivery when ended-war archival fails",
+    async (matchType) => {
+      const service = new WarEventLogService(
+        { channels: { fetch: vi.fn() } } as unknown as Client,
+        {} as any,
+      );
+      const persistSpy = vi
+        .fn()
+        .mockRejectedValue(new Error("archive input unavailable"));
+      const reserveSpy = vi.spyOn(service as any, "reserveEventDelivery");
+      const emitSpy = vi.spyOn(service as any, "emitEvent");
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      (service as any).history = {
+        persistWarEndHistory: persistSpy,
+      };
+
+      const result = await (service as any).dispatchDetectedEvent({
+        sub: makeSubscription({
+          guildId: "guild-1",
+          clanTag: "#AAA111",
+          state: "notInWar",
+          notify: true,
+        }),
+        payload: buildBasePayload({
+          eventType: "war_ended",
+          matchType,
+        }),
+        resolvedWarId: 1001,
+      });
+
+      expect(result).toMatchObject({
+        state: "failed",
+        reason: "archive_persistence_failed",
+      });
+      expect(persistSpy).toHaveBeenCalledTimes(1);
+      expect(reserveSpy).not.toHaveBeenCalled();
+      expect(emitSpy).not.toHaveBeenCalled();
+      expect(
+        errorSpy.mock.calls.some(([message]) =>
+          String(message).includes("event=archive_persistence_failed"),
+        ),
+      ).toBe(true);
+    },
+  );
+
+  it("keeps notifications disabled behind the archival retry gate", async () => {
+    const service = new WarEventLogService(
+      { channels: { fetch: vi.fn() } } as unknown as Client,
+      {} as any,
+    );
+    const persistSpy = vi.fn().mockResolvedValue(null);
+    const reserveSpy = vi.spyOn(service as any, "reserveEventDelivery");
+    const emitSpy = vi.spyOn(service as any, "emitEvent");
+    (service as any).history = {
+      persistWarEndHistory: persistSpy,
+    };
+
+    const result = await (service as any).dispatchDetectedEvent({
+      sub: makeSubscription({
+        guildId: "guild-1",
+        clanTag: "#AAA111",
+        state: "notInWar",
+        notify: false,
+      }),
+      payload: buildBasePayload({ eventType: "war_ended", matchType: "FWA" }),
+      resolvedWarId: 1001,
+    });
+
+    expect(result).toMatchObject({
+      state: "failed",
+      reason: "archive_persistence_failed",
+    });
+    expect(reserveSpy).not.toHaveBeenCalled();
+    expect(emitSpy).not.toHaveBeenCalled();
   });
 });
 
@@ -2985,7 +3225,7 @@ describe("War-ended sync and metadata canonicalization", () => {
       });
     const emitSpy = vi.spyOn(service as any, "emitEvent").mockResolvedValue(undefined);
 
-    const persistSpy = vi.fn().mockResolvedValue(undefined);
+    const persistSpy = vi.fn().mockResolvedValue(1001303);
     (service as any).history = {
       persistWarEndHistory: persistSpy,
       resolveCanonicalWarEndedContext: vi.fn().mockResolvedValue({
@@ -3057,7 +3297,7 @@ describe("War-ended sync and metadata canonicalization", () => {
         guardCreatedAt: new Date("2026-03-10T00:00:00.000Z"),
       });
     const emitSpy = vi.spyOn(service as any, "emitEvent").mockResolvedValue(undefined);
-    const persistSpy = vi.fn().mockResolvedValue(undefined);
+    const persistSpy = vi.fn().mockResolvedValue(1001303);
     (service as any).history = {
       persistWarEndHistory: persistSpy,
       resolveCanonicalWarEndedContext: vi.fn().mockResolvedValue({
