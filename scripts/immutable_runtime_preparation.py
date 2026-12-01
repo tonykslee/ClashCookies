@@ -17,12 +17,16 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from pathlib import PurePosixPath
+import posixpath
 import re
+import shutil
 import stat
 import subprocess
+import tarfile
 import tempfile
 import time
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 import durable_artifact_retention as retention
 import runtime_artifact_provenance as provenance
@@ -41,6 +45,7 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 ALLOCATION_BLOCK_BYTES = 4096
 PREPARATION_VALIDATION_SIDECAR_BYTES = 2 * provenance.MAX_BUNDLE_BYTES
+MAX_VOLUME_TAR_SECONDS = 180
 
 
 class PreparationError(RuntimeError):
@@ -377,6 +382,196 @@ def _safe_component(path: Path, label: str) -> None:
     _require(stat.S_ISDIR(metadata.st_mode) or stat.S_ISREG(metadata.st_mode), f"{label} must be a directory or regular file")
 
 
+def _volume_relative_path(raw_name: str) -> str:
+    _require(isinstance(raw_name, str) and raw_name and "\x00" not in raw_name and "\\" not in raw_name, "Docker volume archive entry name is malformed")
+    _require(not raw_name.startswith("/"), "Docker volume archive entry is absolute")
+    normalized = posixpath.normpath(raw_name)
+    parts = PurePosixPath(normalized).parts
+    _require(".." not in parts, "Docker volume archive entry escapes its root")
+    if normalized in {"", "."}:
+        return ""
+    return "/".join(parts)
+
+
+def _volume_link_target(relative: str, target: str) -> str:
+    _require(isinstance(target, str) and target and "\x00" not in target and "\\" not in target and not target.startswith("/"), f"Docker volume symlink is unsafe: {relative}")
+    resolved = posixpath.normpath(posixpath.join(posixpath.dirname(relative), target))
+    _require(resolved not in {"", ".", ".."} and not resolved.startswith("../"), f"Docker volume symlink escapes its root: {relative}")
+    return target
+
+
+def _volume_tar_command(image: str, name: str) -> list[str]:
+    _require(isinstance(image, str) and "@sha256:" in image, "Docker volume reader image is not digest-pinned")
+    _require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name or "") is not None, "Docker volume name is malformed")
+    return [
+        "docker", "run", "--rm", "--pull=never", "--read-only", "--network", "none",
+        "--cap-drop=ALL", "--security-opt", "no-new-privileges",
+        "--mount", f"type=volume,source={name},target=/source,readonly",
+        "--entrypoint", "tar", image, "-C", "/source", "-cf", "-", ".",
+    ]
+
+
+def _run_volume_tar(image: str, name: str, consumer: Any) -> Any:
+    try:
+        process = subprocess.Popen(_volume_tar_command(image, name), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as error:
+        _fail(f"Docker read-only volume access is unavailable: {error}")
+    assert process.stdout and process.stderr
+    try:
+        with tarfile.open(fileobj=process.stdout, mode="r|", bufsize=512, errorlevel=2) as archive:
+            result = consumer(archive)
+    except BaseException:
+        process.kill()
+        process.wait(timeout=10)
+        raise
+    finally:
+        process.stdout.close()
+    try:
+        return_code = process.wait(timeout=MAX_VOLUME_TAR_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=10)
+        _fail("Docker read-only volume access exceeded its bounded timeout")
+    diagnostics = process.stderr.read(64 * 1024).decode("utf-8", "replace")
+    process.stderr.close()
+    _require(return_code == 0, f"Docker read-only volume access failed: {diagnostics[-512:]}")
+    return result
+
+
+def _volume_snapshot(image: str, name: str) -> dict[str, Any]:
+    def consume(archive: tarfile.TarFile) -> dict[str, Any]:
+        rows: dict[str, dict[str, Any]] = {}
+        total_bytes = 0
+        total_entries = 0
+        root_mode = 0o755
+        for info in archive:
+            relative = _volume_relative_path(info.name)
+            _require(relative not in rows, f"Docker volume archive contains a duplicate entry: {relative or '.'}")
+            mode = stat.S_IMODE(info.mode)
+            _require(not info.mode & ~0o7777, f"Docker volume entry has unsupported permission bits: {relative or '.'}")
+            if relative == "":
+                _require(info.isdir(), "Docker volume archive root is not a directory")
+                root_mode = mode
+                rows[relative] = {"path": relative, "kind": "directory", "mode": mode}
+            elif info.isdir():
+                rows[relative] = {"path": relative, "kind": "directory", "mode": mode}
+            elif info.isfile():
+                extracted = archive.extractfile(info)
+                _require(extracted is not None, f"Docker volume file cannot be read: {relative}")
+                digest = hashlib.sha256()
+                size = 0
+                while True:
+                    chunk = extracted.read(min(1024 * 1024, MAX_LEGACY_BYTES - size + 1))
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    total_bytes += len(chunk)
+                    _require(size <= MAX_LEGACY_BYTES and total_bytes <= MAX_LEGACY_BYTES, "Docker volume exceeds bounded preservation limits")
+                    digest.update(chunk)
+                rows[relative] = {"path": relative, "kind": "file", "mode": mode, "bytes": size, "sha256": digest.hexdigest()}
+            elif info.issym():
+                rows[relative] = {"path": relative, "kind": "symlink", "mode": mode, "target": _volume_link_target(relative, info.linkname)}
+            else:
+                _fail(f"Docker volume contains an unsupported entry type: {relative or '.'}")
+            total_entries += 1
+            _require(total_entries <= MAX_LEGACY_ENTRIES, "Docker volume exceeds bounded preservation limits")
+        if "" not in rows:
+            rows[""] = {"path": "", "kind": "directory", "mode": root_mode}
+            total_entries += 1
+        for relative, row in rows.items():
+            current = PurePosixPath(relative)
+            for parent in current.parents:
+                parent_name = "" if str(parent) == "." else str(parent)
+                _require(parent_name in rows and rows[parent_name]["kind"] == "directory", f"Docker volume entry has a missing or non-directory parent: {relative}")
+        ordered = [rows[key] for key in sorted(rows)]
+        return {"rows": ordered, "bytes": total_bytes, "entries": len(ordered)}
+
+    snapshot = _run_volume_tar(image, name, consume)
+    snapshot["tree_sha256"] = _inventory_digest(snapshot["rows"])
+    return snapshot
+
+
+def _volume_rows_for_destination(snapshot: dict[str, Any], destination: str) -> list[dict[str, Any]]:
+    rows = []
+    for row in snapshot["rows"]:
+        path = destination if row["path"] == "" else f"{destination}/{row['path']}"
+        rows.append({**row, "path": path})
+    return rows
+
+
+def _volume_snapshot_bounds(snapshot: dict[str, Any], *, destination_root: Path) -> dict[str, int]:
+    try:
+        allocation_block = max(ALLOCATION_BLOCK_BYTES, int(os.statvfs(destination_root).f_frsize))
+    except OSError as error:
+        _fail(f"legacy destination filesystem allocation cannot be measured: {error}")
+    allocated_bytes = 0
+    destination_allocated_bytes = 0
+    for row in snapshot["rows"]:
+        logical = max(int(row.get("bytes", 0)), 1) if row["kind"] == "file" else 1
+        allocated_bytes += ((logical + allocation_block - 1) // allocation_block) * allocation_block
+        destination_allocated_bytes += ((logical + allocation_block - 1) // allocation_block) * allocation_block
+    return {"bytes": int(snapshot["bytes"]), "allocated_bytes": allocated_bytes, "destination_allocated_bytes": destination_allocated_bytes, "entries": int(snapshot["entries"]), "inodes": int(snapshot["entries"])}
+
+
+def _materialize_volume_snapshot(image: str, name: str, snapshot: dict[str, Any], target: Path) -> None:
+    expected = {row["path"]: row for row in snapshot["rows"]}
+    target.mkdir(mode=snapshot["rows"][0].get("mode", 0o700), parents=False, exist_ok=False)
+    seen: set[str] = set()
+    directories: list[Path] = [target]
+    symlinks: list[tuple[Path, str]] = []
+
+    def consume(archive: tarfile.TarFile) -> None:
+        total_bytes = 0
+        for info in archive:
+            relative = _volume_relative_path(info.name)
+            _require(relative in expected and relative not in seen, f"Docker volume changed during read: {relative or '.'}")
+            expected_row = expected[relative]
+            mode = stat.S_IMODE(info.mode)
+            _require(info.isdir() == (expected_row["kind"] == "directory") and info.isfile() == (expected_row["kind"] == "file") and info.issym() == (expected_row["kind"] == "symlink") and mode == expected_row["mode"], f"Docker volume metadata changed during read: {relative or '.'}")
+            seen.add(relative)
+            if relative == "":
+                continue
+            path = target / Path(*relative.split("/"))
+            parent = path.parent
+            _require(parent.is_dir() and not parent.is_symlink(), f"Docker volume archive parent is unsafe: {relative}")
+            if info.isdir():
+                path.mkdir(mode=mode, exist_ok=False)
+                directories.append(path)
+            elif info.isfile():
+                extracted = archive.extractfile(info)
+                _require(extracted is not None, f"Docker volume file cannot be read: {relative}")
+                descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
+                digest = hashlib.sha256()
+                size = 0
+                try:
+                    while True:
+                        chunk = extracted.read(min(1024 * 1024, MAX_LEGACY_BYTES - size + 1))
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        total_bytes += len(chunk)
+                        _require(size <= MAX_LEGACY_BYTES and total_bytes <= MAX_LEGACY_BYTES, "Docker volume exceeds bounded preservation limits")
+                        digest.update(chunk)
+                        pending = memoryview(chunk)
+                        while pending:
+                            pending = pending[os.write(descriptor, pending):]
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+                os.chmod(path, mode)
+                _require(size == expected_row["bytes"] and digest.hexdigest() == expected_row["sha256"], f"Docker volume file changed during read: {relative}")
+            else:
+                symlinks.append((path, _volume_link_target(relative, info.linkname)))
+        _require(seen == set(expected), "Docker volume contents changed during read")
+
+    _run_volume_tar(image, name, consume)
+    for path, target_value in symlinks:
+        _require(not path.exists() and not path.is_symlink(), f"Docker volume symlink destination appeared: {path}")
+        os.symlink(target_value, path)
+    for directory in sorted(directories, key=lambda item: len(item.parts), reverse=True):
+        os.chmod(directory, stat.S_IMODE(expected["" if directory == target else str(directory.relative_to(target).as_posix())]["mode"]))
+
+
 def _copy_entry(source: Path, destination: Path, *, max_bytes: int, counters: dict[str, int], source_root: Path) -> None:
     metadata = os.lstat(source)
     _require(not stat.S_ISLNK(metadata.st_mode) or source != source_root, f"legacy source root is a symlink: {source}")
@@ -427,6 +622,9 @@ def _legacy_components(source: dict[str, Any], repository_root: Path) -> dict[st
     _require(isinstance(components, dict), "legacy runtime components are missing")
     aliases = {"package_json": "package.json", "yarn_lock": "yarn.lock", "container_start": "startup/container-start.sh"}
     required = {"dist", "node_modules", "prisma", "package.json", "yarn.lock", "startup"}
+    mount_destinations = source.get("mount_destinations")
+    if not isinstance(mount_destinations, dict):
+        mount_destinations = {}
     normalized: dict[str, Path] = {}
     for raw_name, value in components.items():
         name = aliases.get(raw_name, raw_name)
@@ -437,7 +635,11 @@ def _legacy_components(source: dict[str, Any], repository_root: Path) -> dict[st
             value = value["source"]
         _require(isinstance(value, str) and isinstance(destination, str) and destination and ".." not in Path(destination).parts and not Path(destination).is_absolute(), f"legacy component {raw_name} is malformed")
         path = Path(value)
-        _safe_component(path, f"legacy component {raw_name}")
+        claim = mount_destinations.get(destination)
+        if not isinstance(claim, dict) or claim.get("type") != "volume":
+            _safe_component(path, f"legacy component {raw_name}")
+        else:
+            _require(path.is_absolute(), f"legacy volume component {raw_name} must be absolute")
         _require(destination not in normalized, f"legacy source has an ambiguous component destination: {destination}")
         normalized[destination] = path
     allowed = {"dist", "node_modules", "prisma", "package.json", "yarn.lock", "startup/container-start.sh", "ops/deploy/container-start.sh"}
@@ -446,7 +648,7 @@ def _legacy_components(source: dict[str, Any], repository_root: Path) -> dict[st
     return normalized
 
 
-def _mapped_integrity(components: dict[str, Path]) -> dict[str, Any]:
+def _mapped_integrity(components: dict[str, Path], volume_snapshots: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
     rows_by_path: dict[str, dict[str, Any]] = {}
     total_bytes = 0
     total_entries = 0
@@ -484,6 +686,13 @@ def _mapped_integrity(components: dict[str, Path]) -> dict[str, Any]:
 
     for destination, source in sorted(components.items()):
         add_synthesized_parents(destination)
+        snapshot = (volume_snapshots or {}).get(destination)
+        if snapshot is not None:
+            for row in _volume_rows_for_destination(snapshot, destination):
+                rows_by_path[row["path"]] = row
+                if row["kind"] == "file":
+                    total_bytes += int(row["bytes"])
+            continue
         visit(source, destination, source if source.is_dir() else source.parent)
     rows = sorted(rows_by_path.values(), key=lambda item: item["path"])
     total_entries = len(rows)
@@ -491,12 +700,14 @@ def _mapped_integrity(components: dict[str, Path]) -> dict[str, Any]:
     return {"tree_sha256": _inventory_digest(rows), "bytes": total_bytes, "entries": total_entries}
 
 
-def _mapped_bounds(components: dict[str, Path], *, destination_root: Path | None = None) -> dict[str, int]:
+def _mapped_bounds(components: dict[str, Path], *, destination_root: Path | None = None, volume_snapshots: dict[str, dict[str, Any]] | None = None) -> dict[str, int]:
     """Bound source allocation needs without copying or hashing source bytes."""
     total_bytes = 0
     allocated_bytes = 0
     destination_allocated_bytes = 0
     total_entries = 0
+    temporary_access_bytes = 0
+    temporary_access_inodes = 0
     synthesized_parents: set[str] = set()
     allocation_block = ALLOCATION_BLOCK_BYTES
     if destination_root is not None and hasattr(os, "statvfs"):
@@ -536,12 +747,22 @@ def _mapped_bounds(components: dict[str, Path], *, destination_root: Path | None
         _require(total_entries <= MAX_LEGACY_ENTRIES and total_bytes <= MAX_LEGACY_BYTES, "legacy source exceeds bounded admission limits")
 
     for destination, source in components.items():
+        snapshot = (volume_snapshots or {}).get(destination)
+        if snapshot is not None:
+            bounds = _volume_snapshot_bounds(snapshot, destination_root=destination_root or source.parent)
+            total_bytes += bounds["bytes"]
+            allocated_bytes += bounds["allocated_bytes"]
+            destination_allocated_bytes += bounds["destination_allocated_bytes"]
+            total_entries += bounds["entries"]
+            temporary_access_bytes += bounds["destination_allocated_bytes"]
+            temporary_access_inodes += bounds["inodes"]
+            continue
         visit(source, source if source.is_dir() else source.parent, destination)
     total_entries += len(synthesized_parents)
     allocated_bytes += len(synthesized_parents) * 4096
     destination_allocated_bytes += len(synthesized_parents) * allocation_block
     _require(total_entries <= MAX_LEGACY_ENTRIES, "legacy source exceeds bounded admission limits")
-    return {"bytes": total_bytes, "allocated_bytes": allocated_bytes, "destination_allocated_bytes": destination_allocated_bytes, "entries": total_entries, "inodes": total_entries}
+    return {"bytes": total_bytes, "allocated_bytes": allocated_bytes, "destination_allocated_bytes": destination_allocated_bytes, "entries": total_entries, "inodes": total_entries, "temporary_access_bytes": temporary_access_bytes, "temporary_access_inodes": temporary_access_inodes}
 
 
 def _preparation_storage_requirements(
@@ -564,13 +785,13 @@ def _preparation_storage_requirements(
     # image contributes only its observed allocation once.
     new_image_bytes = 0 if candidate_digest == legacy_digest else candidate_image_bytes
     sidecars = int(candidate_measurement.get("validation_sidecar_bytes", 0))
-    temporary_bytes = int(identity["artifact_service_zip_bytes"]) + (2 * int(identity["archive_bytes"])) + sidecars
+    temporary_bytes = int(identity["artifact_service_zip_bytes"]) + (2 * int(identity["archive_bytes"])) + sidecars + int(source_estimate.get("temporary_access_bytes", 0))
     persistent_bytes = candidate_runtime_bytes + source_allocated + new_image_bytes + (4 * 1024 * 1024)
     return {
         "temporary_bytes": temporary_bytes,
         "persistent_bytes": persistent_bytes,
         "incremental_preservation_bytes": 0,
-        "temporary_inodes": retention.DEFAULT_TEMP_INODES + 8,
+        "temporary_inodes": retention.DEFAULT_TEMP_INODES + 8 + int(source_estimate.get("temporary_access_inodes", 0)),
         "persistent_inodes": retention.DEFAULT_PERSISTENT_INODES + candidate_entries + source_inodes,
         "candidate_runtime_bytes": candidate_runtime_bytes,
         "new_image_bytes": new_image_bytes,
@@ -589,10 +810,10 @@ def _preparation_measurement_requirements(
     new_image_bytes = 0 if candidate_digest == legacy_digest else int(image_observation["bytes"])
     legacy_copy_bytes = int(source_estimate.get("destination_allocated_bytes", source_estimate["allocated_bytes"]))
     return {
-        "temporary_bytes": int(identity["artifact_service_zip_bytes"]) + (2 * int(identity["archive_bytes"])) + PREPARATION_VALIDATION_SIDECAR_BYTES,
+        "temporary_bytes": int(identity["artifact_service_zip_bytes"]) + (2 * int(identity["archive_bytes"])) + PREPARATION_VALIDATION_SIDECAR_BYTES + int(source_estimate.get("temporary_access_bytes", 0)),
         "persistent_bytes": legacy_copy_bytes + new_image_bytes + (4 * 1024 * 1024),
         "incremental_preservation_bytes": 0,
-        "temporary_inodes": retention.DEFAULT_TEMP_INODES + 8,
+        "temporary_inodes": retention.DEFAULT_TEMP_INODES + 8 + int(source_estimate.get("temporary_access_inodes", 0)),
         "persistent_inodes": retention.DEFAULT_PERSISTENT_INODES + int(source_estimate["inodes"]),
     }
 
@@ -648,7 +869,7 @@ def _assert_preparation_retained_verification_storage(
     # storage and run_gh_attestation_verify snapshots the trusted root under
     # the system temporary filesystem. These copies happen before archive
     # measurement, so the first gate must protect their peak as well.
-    requirements["temporary_bytes"] = int(identity["archive_bytes"]) + provenance.MAX_BUNDLE_BYTES
+    requirements["temporary_bytes"] = int(identity["archive_bytes"]) + provenance.MAX_BUNDLE_BYTES + int(source_estimate.get("temporary_access_bytes", 0))
     _assert_preparation_storage_admission(storage_paths, publication_root, requirements, database_headroom_bytes, host_headroom_bytes, "retained artifact verification storage admission is insufficient")
 
 
@@ -763,13 +984,33 @@ def _protect_legacy_image_custody(observation: dict[str, Any]) -> dict[str, Any]
 
 def _copy_legacy_runtime(source: dict[str, Any], destination: Path, repository_root: Path, *, durable: bool, verify_docker: bool = True) -> dict[str, Any]:
     components = _legacy_components(source, repository_root)
+    volume_workspace: Path | None = None
     if verify_docker:
-        _observe_legacy_container(source, components, repository_root)
-    before = _mapped_integrity(components)
+        initial_observation = _observe_legacy_container(source, components, repository_root)
+        volume_snapshots = initial_observation.get("volume_snapshots", {})
+    else:
+        volume_snapshots = {}
+    access_components = dict(components)
+    if volume_snapshots:
+        volume_workspace = Path(tempfile.mkdtemp(prefix=".legacy-volume-", dir=str(destination.parent)))
+        try:
+            for name, snapshot in sorted(volume_snapshots.items()):
+                access_path = volume_workspace / hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]
+                _materialize_volume_snapshot(source["image"], source["mount_destinations"][name]["name"], snapshot, access_path)
+                access_components[name] = access_path
+        except BaseException:
+            if volume_workspace.exists():
+                shutil.rmtree(volume_workspace)
+            raise
+    before = _mapped_integrity(access_components)
+    for name, snapshot in volume_snapshots.items():
+        volume_integrity = _mapped_integrity({name: access_components[name]})
+        expected = _inventory_digest(_volume_rows_for_destination(snapshot, name))
+        _require(volume_integrity["tree_sha256"] == expected, f"legacy Docker volume snapshot integrity is malformed: {name}")
     stage = Path(tempfile.mkdtemp(prefix=".legacy-runtime-", dir=destination.parent))
     try:
         counters = {"bytes": 0, "entries": 0}
-        for name, component in sorted(components.items()):
+        for name, component in sorted(access_components.items()):
             target = stage / name
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             # The source inventory deliberately records parents synthesized by
@@ -784,8 +1025,12 @@ def _copy_legacy_runtime(source: dict[str, Any], destination: Path, repository_r
                 parent = parent.parent
             _copy_entry(component, target, max_bytes=MAX_LEGACY_BYTES, counters=counters, source_root=component if component.is_dir() else component.parent)
         if verify_docker:
-            _observe_legacy_container(source, components, repository_root)
-        after = _mapped_integrity(components)
+            final_observation = _observe_legacy_container(source, components, repository_root)
+            final_volume_snapshots = final_observation.get("volume_snapshots", {})
+            _require(set(final_volume_snapshots) == set(volume_snapshots), "legacy Docker volume inventory changed during preservation")
+            for name, snapshot in volume_snapshots.items():
+                _require(snapshot["tree_sha256"] == final_volume_snapshots[name]["tree_sha256"], f"legacy Docker volume changed during preservation: {name}")
+        after = _mapped_integrity(access_components)
         _require(before == after, "legacy source changed during bounded preservation")
         _validate_legacy_runtime_contents(stage, source["startup"])
         actual = _integrity(stage, maximum_bytes=MAX_LEGACY_BYTES, maximum_entries=MAX_LEGACY_ENTRIES)
@@ -801,6 +1046,9 @@ def _copy_legacy_runtime(source: dict[str, Any], destination: Path, repository_r
             # are also fail-closed and never remove protected material.
             pass
         raise
+    finally:
+        if volume_workspace is not None and volume_workspace.exists():
+            shutil.rmtree(volume_workspace)
 
 
 RECEIVER_AUTHORIZATION_POLICY_ENV = "CC_RECEIVER_AUTHORIZATION_POLICY"
@@ -904,6 +1152,7 @@ def _observe_legacy_container(source: dict[str, Any], components: dict[str, Path
     mounts = container.get("Mounts")
     _require(isinstance(mounts, list), "legacy container mount inventory is unavailable")
     observed: dict[str, dict[str, Any]] = {}
+    volume_snapshots: dict[str, dict[str, Any]] = {}
     for mount in mounts:
         if isinstance(mount, dict) and isinstance(mount.get("Destination"), str):
             observed[mount["Destination"]] = mount
@@ -930,15 +1179,36 @@ def _observe_legacy_container(source: dict[str, Any], components: dict[str, Path
             except (UnicodeDecodeError, json.JSONDecodeError) as error:
                 _fail(f"legacy named volume inspection is malformed: {error}")
             options = volume.get("Options") if isinstance(volume, dict) else None
-            _require(isinstance(volume, dict) and volume.get("Name") == claim["name"] and volume.get("Driver") == "local" and isinstance(options, dict) and options.get("type") == "none" and "bind" in str(options.get("o", "")).split(","), f"legacy named volume is not a host-backed bind volume: {claim['name']}")
-            effective_source = Path(str(options.get("device", ""))) / relative
+            _require(isinstance(volume, dict) and volume.get("Name") == claim["name"] and volume.get("Driver") == "local", f"legacy named volume identity is unavailable: {claim['name']}")
+            mountpoint = volume.get("Mountpoint")
+            _require(isinstance(mountpoint, str) and Path(mountpoint).is_absolute(), f"legacy named volume mountpoint is malformed: {claim['name']}")
+            if options is None:
+                effective_source = Path(mountpoint) / relative
+            else:
+                _require(isinstance(options, dict) and options.get("type") == "none" and "bind" in str(options.get("o", "")).split(","), f"legacy named volume options are unsupported: {claim['name']}")
+                effective_source = Path(str(options.get("device", ""))) / relative
         _require(Path(claim["source"]).resolve() == component.resolve() and effective_source.resolve() == component.resolve(), f"legacy Docker effective mount source is not bound to {destination}")
         if claim["type"] == "volume":
-            _require(Path(str((volume.get("Options") or {}).get("device"))).resolve() == Path(claim["source"]).resolve(), f"legacy named volume device is not the claimed source: {destination}")
+            mountpoint = volume.get("Mountpoint")
+            options = volume.get("Options")
+            if options is None:
+                # Ordinary Docker-managed local named volumes are intentionally
+                # read through a disposable :ro helper container. The daemon's
+                # host mountpoint is not made readable and is never chmod'ed.
+                _require(isinstance(mountpoint, str) and Path(mountpoint).is_absolute() and Path(mountpoint).resolve() == Path(claim["source"]).resolve(), f"legacy named volume mountpoint is not the claimed source: {destination}")
+            else:
+                _require(isinstance(options, dict) and options.get("type") == "none" and "bind" in str(options.get("o", "")).split(","), f"legacy named volume options are unsupported: {claim['name']}")
+                _require(Path(str(options.get("device"))).resolve() == Path(claim["source"]).resolve(), f"legacy named volume device is not the claimed source: {destination}")
+            volume_snapshots[destination] = _volume_snapshot(source["image"], claim["name"])
     startup = source["startup"]["entrypoint"]
     command_values = [*(config.get("Entrypoint") or []), *(config.get("Cmd") or [])]
     _require(any(isinstance(value, str) and (value == startup or value.endswith("/" + startup) or value.endswith(startup)) for value in command_values), "legacy container startup command is not the declared runtime wrapper")
-    return {"container_id": source["container_id"], "image": source["image"], "image_digest": digest, "image_id": container_image_id, "image_bytes": image["Size"], "checkout_revision": source["checkout_revision"], "mounts": sorted(observed)}
+    return {"container_id": source["container_id"], "image": source["image"], "image_digest": digest, "image_id": container_image_id, "image_bytes": image["Size"], "checkout_revision": source["checkout_revision"], "mounts": sorted(observed), "volume_snapshots": volume_snapshots}
+
+
+def _legacy_observation_metadata(observation: dict[str, Any]) -> dict[str, Any]:
+    """Exclude ephemeral volume inventory rows from durable preparation metadata."""
+    return {key: value for key, value in observation.items() if key != "volume_snapshots"}
 
 
 def _verify_pinned_image(image: str, platform: str, *, protected_fallback: str | None = None) -> dict[str, Any]:
@@ -1272,6 +1542,7 @@ def prepare_immutable_runtime(*, publication_root: Path, prepared_root: Path, re
     components: dict[str, Path] = {}
     legacy_image_observation: dict[str, Any] = {"bytes": 0}
     legacy_observation: dict[str, Any] | None = None
+    volume_snapshots: dict[str, dict[str, Any]] = {}
     if existing_baseline.get("status") == "preserved-verified":
         _require(Path(existing_baseline["runtime_path"]).resolve() == legacy_dir.resolve(), "existing legacy baseline points to a different runtime")
         _validate_legacy_runtime_contents(legacy_dir, existing_baseline["identity"].get("startup", {}))
@@ -1286,14 +1557,16 @@ def prepare_immutable_runtime(*, publication_root: Path, prepared_root: Path, re
         _require(deployment_lock_file is not None, "first legacy runtime capture requires the canonical FB-027 deployment lock file")
         source_value = _read_json(legacy_source, MAX_SOURCE_METADATA_BYTES, "legacy source evidence", newline=True)
         components = _legacy_components(source_value, repository_root)
-        legacy_observation = _observe_legacy_container(source_value, components, repository_root)
+        observed_legacy = _observe_legacy_container(source_value, components, repository_root)
+        volume_snapshots = observed_legacy.get("volume_snapshots", {})
+        legacy_observation = _legacy_observation_metadata(observed_legacy)
         legacy_image_observation = {"image": source_value["image"], "platform": source_value["platform"], "digest": source_value["image_digest"], "bytes": legacy_observation["image_bytes"], "image_id": legacy_observation.get("image_id"), "protected_image_ref": legacy_observation.get("protected_image_ref"), "protected_container_id": legacy_observation.get("protected_container_id"), "protected_container_name": legacy_observation.get("protected_container_name"), "architecture": "amd64", "os": "linux"}
         legacy_integrity = None
         legacy_identity = None
-    source_estimate = _mapped_bounds(components, destination_root=prepared_root) if components else {"bytes": 0, "allocated_bytes": 0, "destination_allocated_bytes": 0, "entries": 0, "inodes": 0}
+    source_estimate = _mapped_bounds(components, destination_root=prepared_root, volume_snapshots=volume_snapshots) if components else {"bytes": 0, "allocated_bytes": 0, "destination_allocated_bytes": 0, "entries": 0, "inodes": 0, "temporary_access_bytes": 0, "temporary_access_inodes": 0}
     docker_store_root = _docker_storage_root()
     system_temp_root = Path(tempfile.gettempdir())
-    storage_paths = [publication_root, prepared_root, system_temp_root, docker_store_root, *components.values(), trusted_root, trust.public_key_path, allowlist_path, journal_path]
+    storage_paths = [publication_root, prepared_root, system_temp_root, docker_store_root, *(path for name, path in components.items() if name not in volume_snapshots), trusted_root, trust.public_key_path, allowlist_path, journal_path]
     # Protect the publication and verifier temporary files before retained
     # authority verification creates its bounded archive/trusted-root copies.
     _assert_preparation_retained_verification_storage(storage_paths, publication_root, identity, source_estimate, image_observation, legacy_image_observation, database_headroom_bytes, host_headroom_bytes)
@@ -1329,10 +1602,13 @@ def prepare_immutable_runtime(*, publication_root: Path, prepared_root: Path, re
         store._verify_owned_release(release_path, current_record)
         locked_baseline = store.legacy_baseline_status()
         _require(locked_baseline == existing_baseline, "legacy baseline state changed during preparation")
-        source_estimate = _mapped_bounds(components, destination_root=prepared_root) if components else {"bytes": 0, "allocated_bytes": 0, "destination_allocated_bytes": 0, "entries": 0, "inodes": 0}
+        source_estimate = _mapped_bounds(components, destination_root=prepared_root, volume_snapshots=volume_snapshots) if components else {"bytes": 0, "allocated_bytes": 0, "destination_allocated_bytes": 0, "entries": 0, "inodes": 0, "temporary_access_bytes": 0, "temporary_access_inodes": 0}
         if source_value is not None:
-            legacy_observation = _observe_legacy_container(source_value, components, repository_root)
+            observed_legacy = _observe_legacy_container(source_value, components, repository_root)
+            volume_snapshots = observed_legacy.get("volume_snapshots", {})
+            legacy_observation = _legacy_observation_metadata(observed_legacy)
             legacy_image_observation = {"image": source_value["image"], "platform": source_value["platform"], "digest": source_value["image_digest"], "bytes": legacy_observation["image_bytes"], "image_id": legacy_observation.get("image_id"), "protected_image_ref": legacy_observation.get("protected_image_ref"), "protected_container_id": legacy_observation.get("protected_container_id"), "protected_container_name": legacy_observation.get("protected_container_name"), "architecture": "amd64", "os": "linux"}
+            source_estimate = _mapped_bounds(components, destination_root=prepared_root, volume_snapshots=volume_snapshots)
         _assert_preparation_measurement_storage(storage_paths, publication_root, identity, source_estimate, image_observation, legacy_image_observation, database_headroom_bytes, host_headroom_bytes)
         _verify_current_candidate_authorization(release_path, identity, trust, allowlist, journal_path, publication_root, now=provenance._now_utc())
         candidate_measurement = _measure_candidate_archive(release_path / "artifact-service.zip", identity, run_metadata, prepared_root)
@@ -1380,16 +1656,18 @@ def prepare_immutable_runtime(*, publication_root: Path, prepared_root: Path, re
         else:
             interrupted = sorted(path for path in prepared_root.iterdir() if path.name.startswith(".prepare-"))
             interrupted_legacy = sorted(path for path in prepared_root.iterdir() if path.name.startswith(".legacy-runtime-"))
+            interrupted_volume = sorted(path for path in prepared_root.iterdir() if path.name.startswith(".legacy-volume-"))
             _require(len(interrupted) <= 1, "multiple interrupted candidate workspaces remain ambiguous")
             _require(len(interrupted_legacy) <= 1, "multiple interrupted legacy workspaces remain ambiguous")
+            _require(not interrupted_volume, "interrupted legacy volume access requires explicit recovery cleanup")
             legacy_metadata = None
             if legacy_integrity is None:
                 _require(source_value is not None, "legacy source evidence is unavailable for the first baseline capture")
                 if legacy_dir.exists() or legacy_dir.is_symlink():
                     _require(legacy_dir.is_dir() and not legacy_dir.is_symlink(), "interrupted legacy publication is not a real directory")
                     try:
-                        _observe_legacy_container(source_value, components, repository_root)
-                        source_integrity = _mapped_integrity(components)
+                        observed_legacy = _observe_legacy_container(source_value, components, repository_root)
+                        source_integrity = _mapped_integrity(components, volume_snapshots=observed_legacy.get("volume_snapshots", {}))
                         _validate_legacy_runtime_contents(legacy_dir, source_value["startup"])
                         _validate_legacy_runtime_revision_markers(legacy_dir, source_value["checkout_revision"])
                         legacy_integrity = _integrity(legacy_dir, maximum_bytes=MAX_LEGACY_BYTES, maximum_entries=MAX_LEGACY_ENTRIES)
@@ -1401,8 +1679,8 @@ def prepare_immutable_runtime(*, publication_root: Path, prepared_root: Path, re
                 elif interrupted_legacy:
                     legacy_stage = interrupted_legacy[0]
                     try:
-                        _observe_legacy_container(source_value, components, repository_root)
-                        source_integrity = _mapped_integrity(components)
+                        observed_legacy = _observe_legacy_container(source_value, components, repository_root)
+                        source_integrity = _mapped_integrity(components, volume_snapshots=observed_legacy.get("volume_snapshots", {}))
                         _validate_legacy_runtime_contents(legacy_stage, source_value["startup"])
                         _validate_legacy_runtime_revision_markers(legacy_stage, source_value["checkout_revision"])
                         legacy_integrity = _integrity(legacy_stage, maximum_bytes=MAX_LEGACY_BYTES, maximum_entries=MAX_LEGACY_ENTRIES)

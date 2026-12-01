@@ -140,6 +140,19 @@ class ImmutableRuntimePreparationTests(unittest.TestCase):
         with self.assertRaisesRegex(prep.PreparationError, "checkout path"):
             prep._copy_legacy_runtime(source, target, self.repo, durable=False)
 
+    @unittest.skipUnless(os.name == "posix", "ordinary Docker volume path regression requires POSIX paths")
+    def test_ordinary_named_volume_component_defers_host_mountpoint_access(self) -> None:
+        source, components = self.source_evidence()
+        mount_destinations = {}
+        for name, path in components.items():
+            mount_destinations[name] = {"type": "bind", "source": str(path), "destination": "/app"}
+        ordinary_mountpoint = "/var/lib/docker/volumes/ordinary-node-modules/_data"
+        source["components"]["node_modules"] = ordinary_mountpoint
+        mount_destinations["node_modules"] = {"type": "volume", "name": "ordinary-node-modules", "source": ordinary_mountpoint, "destination": "/app/node_modules"}
+        source["mount_destinations"] = mount_destinations
+        parsed = prep._legacy_components(source, self.repo)
+        self.assertEqual(parsed["node_modules"], Path(ordinary_mountpoint))
+
     def test_legacy_revision_claim_without_both_observed_markers_is_rejected(self) -> None:
         source, _ = self.source_evidence()
         if not self.symlink_fixture_available:
