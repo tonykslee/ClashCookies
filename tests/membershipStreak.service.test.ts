@@ -997,6 +997,152 @@ describe("MembershipStreakService", () => {
     }
   });
 
+  it("keeps prior S/A pending when complete FWA absence meets incomplete active BL coverage", async () => {
+    const older = historical(596, 2, rockyRoad);
+    const fwaWar = activeCurrentWar(597, 3, rockyRoad, "FWA", 705597);
+    const blWar = activeCurrentWar(597, 3, otherAllianceClan, "BL", 705598, 50);
+    const sharedCandidate = {
+      guildId,
+      clanTag: rockyRoad.replace(/^#/, ""),
+      warId: fwaWar.warId,
+      startTime: fwaWar.startTime,
+      opponentTag: fwaWar.opponentTag.replace(/^#/, ""),
+      teamSize: fwaWar.teamSize,
+      syncNumber: fwaWar.syncNumber,
+      matchType: fwaWar.matchType,
+      inferredMatchType: fwaWar.inferredMatchType,
+    };
+    const built = serviceFor({
+      cycles: [
+        { guildId, syncNumber: 597, syncTime: time(3) },
+        { guildId, syncNumber: 596, syncTime: time(2) },
+      ],
+      points: [older.point],
+      histories: [older.history],
+      participation: older.participation,
+      currentWars: [fwaWar, blWar],
+      warAttacks: [
+        ...activeRosterForCurrentWar(fwaWar, Array.from({ length: 50 }, (_, index) => generatedTag(24000 + index, "L"))),
+        ...activeRosterForCurrentWar(blWar, [
+          playerTag,
+          ...Array.from({ length: 48 }, (_, index) => generatedTag(25000 + index, "G")),
+        ]),
+      ],
+    }, [sharedCandidate]);
+
+    const [result] = await built.service.getMembershipStreaksForPlayers(input());
+
+    expect(result).toMatchObject({
+      latestFwaEvidenceStatus: "ABSENT",
+      latestPhysicalEvidenceStatus: "UNKNOWN",
+      latestAllianceEvidenceStatus: "UNKNOWN",
+      latestEvidencePending: true,
+      latestPendingClanValueAvailable: true,
+      latestPendingAllianceValueAvailable: true,
+      clanStreakSyncs: 1,
+      allianceStreakSyncs: 1,
+    });
+  });
+
+  it("renders active BL uncertainty unavailable without prior verified streaks", async () => {
+    const fwaWar = activeCurrentWar(597, 3, rockyRoad, "FWA", 706597);
+    const blWar = activeCurrentWar(597, 3, otherAllianceClan, "BL", 706598, 50);
+    const sharedCandidate = {
+      guildId,
+      clanTag: rockyRoad.replace(/^#/, ""),
+      warId: fwaWar.warId,
+      startTime: fwaWar.startTime,
+      opponentTag: fwaWar.opponentTag.replace(/^#/, ""),
+      teamSize: fwaWar.teamSize,
+      syncNumber: fwaWar.syncNumber,
+      matchType: fwaWar.matchType,
+      inferredMatchType: fwaWar.inferredMatchType,
+    };
+    const built = serviceFor({
+      cycles: [{ guildId, syncNumber: 597, syncTime: time(3) }],
+      currentWars: [fwaWar, blWar],
+      warAttacks: [
+        ...activeRosterForCurrentWar(fwaWar, Array.from({ length: 50 }, (_, index) => generatedTag(26000 + index, "L"))),
+        ...activeRosterForCurrentWar(blWar, [
+          playerTag,
+          ...Array.from({ length: 48 }, (_, index) => generatedTag(27000 + index, "G")),
+        ]),
+      ],
+    }, [sharedCandidate]);
+
+    const [result] = await built.service.getMembershipStreaksForPlayers(input());
+
+    expect(result).toMatchObject({
+      latestFwaEvidenceStatus: "ABSENT",
+      latestPhysicalEvidenceStatus: "UNKNOWN",
+      latestAllianceEvidenceStatus: "UNKNOWN",
+      latestEvidencePending: true,
+      latestPendingClanValueAvailable: false,
+      latestPendingAllianceValueAvailable: false,
+      clanStreakSyncs: 0,
+      allianceStreakSyncs: 0,
+    });
+  });
+
+  it("keeps complete FWA and BL/MM absence exact at the same boundary", async () => {
+    const fwaWar = activeCurrentWar(597, 3, rockyRoad, "FWA", 707597);
+    const blWar = activeCurrentWar(597, 3, otherAllianceClan, "BL", 707598, 50);
+    const sharedCandidate = {
+      guildId,
+      clanTag: rockyRoad.replace(/^#/, ""),
+      warId: fwaWar.warId,
+      startTime: fwaWar.startTime,
+      opponentTag: fwaWar.opponentTag.replace(/^#/, ""),
+      teamSize: fwaWar.teamSize,
+      syncNumber: fwaWar.syncNumber,
+      matchType: fwaWar.matchType,
+      inferredMatchType: fwaWar.inferredMatchType,
+    };
+    const built = serviceFor({
+      cycles: [{ guildId, syncNumber: 597, syncTime: time(3) }],
+      currentWars: [fwaWar, blWar],
+      warAttacks: [
+        ...activeRosterForCurrentWar(fwaWar, Array.from({ length: 50 }, (_, index) => generatedTag(28000 + index, "L"))),
+        ...activeRosterForCurrentWar(blWar, Array.from({ length: 50 }, (_, index) => generatedTag(29000 + index, "G"))),
+      ],
+    }, [sharedCandidate]);
+
+    const [result] = await built.service.getMembershipStreaksForPlayers(input());
+
+    expect(result).toMatchObject({
+      latestFwaEvidenceStatus: "ABSENT",
+      latestPhysicalEvidenceStatus: "ABSENT",
+      latestAllianceEvidenceStatus: "ABSENT",
+      latestEvidencePending: false,
+      clanStreakSyncs: 0,
+      allianceStreakSyncs: 0,
+    });
+  });
+
+  it("does not grant FWA evidence from a CurrentWar row without exact war identity", async () => {
+    for (const currentWar of [
+      { ...activeCurrentWar(597, 3, rockyRoad, "FWA", null), warId: null },
+      { ...activeCurrentWar(597, 3, rockyRoad, "FWA", 708597), opponentTag: null },
+    ]) {
+      const built = serviceFor({
+        cycles: [{ guildId, syncNumber: 597, syncTime: time(3) }],
+        currentWars: [currentWar],
+        warAttacks: activeRosterForCurrentWar(currentWar, [
+          playerTag,
+          ...Array.from({ length: 49 }, (_, index) => generatedTag(30000 + index, "L")),
+        ]),
+      });
+
+      const [result] = await built.service.getMembershipStreaksForPlayers(input());
+      expect(result).toMatchObject({
+        latestFwaEvidenceStatus: "UNKNOWN",
+        latestEvidencePending: true,
+        clanStreakSyncs: 0,
+        allianceStreakSyncs: 0,
+      });
+    }
+  });
+
   it("fails closed as unknown when the active CurrentWar team size is null", async () => {
     const candidate = activeCandidate(553, 2, rockyRoad, 200553, null);
     const built = serviceFor({
