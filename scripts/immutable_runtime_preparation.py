@@ -39,6 +39,8 @@ MAX_LEGACY_BYTES = 2 * 1024 * 1024 * 1024
 MAX_LEGACY_ENTRIES = 500_000
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+ALLOCATION_BLOCK_BYTES = 4096
+PREPARATION_VALIDATION_SIDECAR_BYTES = 2 * provenance.MAX_BUNDLE_BYTES
 
 
 class PreparationError(RuntimeError):
@@ -489,27 +491,36 @@ def _mapped_integrity(components: dict[str, Path]) -> dict[str, Any]:
     return {"tree_sha256": _inventory_digest(rows), "bytes": total_bytes, "entries": total_entries}
 
 
-def _mapped_bounds(components: dict[str, Path]) -> dict[str, int]:
+def _mapped_bounds(components: dict[str, Path], *, destination_root: Path | None = None) -> dict[str, int]:
     """Bound source allocation needs without copying or hashing source bytes."""
     total_bytes = 0
     allocated_bytes = 0
+    destination_allocated_bytes = 0
     total_entries = 0
     synthesized_parents: set[str] = set()
+    allocation_block = ALLOCATION_BLOCK_BYTES
+    if destination_root is not None and hasattr(os, "statvfs"):
+        try:
+            allocation_block = max(ALLOCATION_BLOCK_BYTES, int(os.statvfs(destination_root).f_frsize))
+        except OSError:
+            _fail("legacy destination filesystem allocation cannot be measured")
 
     for destination in components:
         parts = destination.split("/")
         synthesized_parents.update("/".join(parts[:index]) for index in range(1, len(parts)))
 
-    def visit(source: Path, source_root: Path) -> None:
-        nonlocal total_bytes, allocated_bytes, total_entries
+    def visit(source: Path, source_root: Path, destination: str) -> None:
+        nonlocal total_bytes, allocated_bytes, destination_allocated_bytes, total_entries
         metadata = os.lstat(source)
         entry_allocated = int(getattr(metadata, "st_blocks", 0)) * 512
         if entry_allocated <= 0:
             entry_allocated = max(int(metadata.st_size), 1)
         allocated_bytes += entry_allocated
+        logical = max(int(metadata.st_size), 1) if stat.S_ISREG(metadata.st_mode) else 1
+        destination_allocated_bytes += ((logical + allocation_block - 1) // allocation_block) * allocation_block
         if stat.S_ISDIR(metadata.st_mode):
             for child in sorted(source.iterdir(), key=lambda item: item.name):
-                visit(child, source_root)
+                visit(child, source_root, f"{destination}/{child.name}")
         elif stat.S_ISREG(metadata.st_mode):
             total_bytes += metadata.st_size
         elif stat.S_ISLNK(metadata.st_mode):
@@ -524,12 +535,13 @@ def _mapped_bounds(components: dict[str, Path]) -> dict[str, int]:
         total_entries += 1
         _require(total_entries <= MAX_LEGACY_ENTRIES and total_bytes <= MAX_LEGACY_BYTES, "legacy source exceeds bounded admission limits")
 
-    for source in components.values():
-        visit(source, source if source.is_dir() else source.parent)
+    for destination, source in components.items():
+        visit(source, source if source.is_dir() else source.parent, destination)
     total_entries += len(synthesized_parents)
     allocated_bytes += len(synthesized_parents) * 4096
+    destination_allocated_bytes += len(synthesized_parents) * allocation_block
     _require(total_entries <= MAX_LEGACY_ENTRIES, "legacy source exceeds bounded admission limits")
-    return {"bytes": total_bytes, "allocated_bytes": allocated_bytes, "entries": total_entries, "inodes": total_entries}
+    return {"bytes": total_bytes, "allocated_bytes": allocated_bytes, "destination_allocated_bytes": destination_allocated_bytes, "entries": total_entries, "inodes": total_entries}
 
 
 def _preparation_storage_requirements(
@@ -542,7 +554,7 @@ def _preparation_storage_requirements(
     """Account for exact candidate material without reserving global maxima."""
     candidate_runtime_bytes = int(candidate_measurement["extracted_allocation_bytes"])
     candidate_entries = int(candidate_measurement["entries"])
-    source_allocated = int(source_estimate["allocated_bytes"])
+    source_allocated = int(source_estimate.get("destination_allocated_bytes", source_estimate["allocated_bytes"]))
     source_inodes = int(source_estimate["inodes"])
     candidate_image_bytes = int(image_observation["bytes"])
     candidate_digest = str(image_observation["digest"])
@@ -552,7 +564,7 @@ def _preparation_storage_requirements(
     # image contributes only its observed allocation once.
     new_image_bytes = 0 if candidate_digest == legacy_digest else candidate_image_bytes
     sidecars = int(candidate_measurement.get("validation_sidecar_bytes", 0))
-    temporary_bytes = (2 * int(identity["archive_bytes"])) + sidecars
+    temporary_bytes = int(identity["artifact_service_zip_bytes"]) + (2 * int(identity["archive_bytes"])) + sidecars
     persistent_bytes = candidate_runtime_bytes + source_allocated + new_image_bytes + (4 * 1024 * 1024)
     return {
         "temporary_bytes": temporary_bytes,
@@ -563,6 +575,51 @@ def _preparation_storage_requirements(
         "candidate_runtime_bytes": candidate_runtime_bytes,
         "new_image_bytes": new_image_bytes,
     }
+
+
+def _preparation_measurement_requirements(
+    identity: dict[str, Any],
+    source_estimate: dict[str, int],
+    image_observation: dict[str, Any],
+    legacy_image_observation: dict[str, Any],
+) -> dict[str, int]:
+    """Reserve only authenticated archive-measurement copies before probing."""
+    candidate_digest = str(image_observation["digest"])
+    legacy_digest = str(legacy_image_observation.get("digest", ""))
+    new_image_bytes = 0 if candidate_digest == legacy_digest else int(image_observation["bytes"])
+    legacy_copy_bytes = int(source_estimate.get("destination_allocated_bytes", source_estimate["allocated_bytes"]))
+    return {
+        "temporary_bytes": int(identity["artifact_service_zip_bytes"]) + (2 * int(identity["archive_bytes"])) + PREPARATION_VALIDATION_SIDECAR_BYTES,
+        "persistent_bytes": legacy_copy_bytes + new_image_bytes + (4 * 1024 * 1024),
+        "incremental_preservation_bytes": 0,
+        "temporary_inodes": retention.DEFAULT_TEMP_INODES + 8,
+        "persistent_inodes": retention.DEFAULT_PERSISTENT_INODES + int(source_estimate["inodes"]),
+    }
+
+
+def _assert_preparation_measurement_storage(
+    storage_paths: list[Path],
+    publication_root: Path,
+    identity: dict[str, Any],
+    source_estimate: dict[str, int],
+    image_observation: dict[str, Any],
+    legacy_image_observation: dict[str, Any],
+    database_headroom_bytes: int,
+    host_headroom_bytes: int,
+) -> None:
+    requirements = _preparation_measurement_requirements(identity, source_estimate, image_observation, legacy_image_observation)
+    assessment = retention.assess_storage(
+        storage_paths,
+        temporary_bytes=requirements["temporary_bytes"],
+        persistent_bytes=requirements["persistent_bytes"],
+        preserved_runtime_bytes=retention.retained_bytes(publication_root),
+        incremental_preservation_bytes=requirements["incremental_preservation_bytes"],
+        database_headroom_bytes=database_headroom_bytes,
+        host_headroom_bytes=host_headroom_bytes,
+        temporary_inodes=requirements["temporary_inodes"],
+        persistent_inodes=requirements["persistent_inodes"],
+    )
+    _require(assessment.status == "PASS", "candidate archive measurement storage admission is insufficient")
 
 
 def _wrapper_tree_digest(root: Path) -> str:
@@ -1203,11 +1260,16 @@ def prepare_immutable_runtime(*, publication_root: Path, prepared_root: Path, re
         legacy_image_observation = {"image": source_value["image"], "platform": source_value["platform"], "digest": source_value["image_digest"], "bytes": legacy_observation["image_bytes"], "image_id": legacy_observation.get("image_id"), "protected_image_ref": legacy_observation.get("protected_image_ref"), "protected_container_id": legacy_observation.get("protected_container_id"), "protected_container_name": legacy_observation.get("protected_container_name"), "architecture": "amd64", "os": "linux"}
         legacy_integrity = None
         legacy_identity = None
-    source_estimate = _mapped_bounds(components) if components else {"bytes": 0, "allocated_bytes": 0, "entries": 0, "inodes": 0}
-    candidate_measurement = _measure_candidate_archive(release_path / "artifact-service.zip", identity, run_metadata, prepared_root)
-    storage_requirements = _preparation_storage_requirements(identity, candidate_measurement, source_estimate, image_observation, legacy_image_observation)
+    source_estimate = _mapped_bounds(components, destination_root=prepared_root) if components else {"bytes": 0, "allocated_bytes": 0, "destination_allocated_bytes": 0, "entries": 0, "inodes": 0}
     docker_store_root = _docker_storage_root()
     storage_paths = [publication_root, prepared_root, docker_store_root, *components.values(), trusted_root, trust.public_key_path, allowlist_path, journal_path]
+    # Verify retained authority before creating the validator's archive and
+    # sidecar snapshots. The cheap gate protects database/host headroom even
+    # when the exact extracted allocation is not known yet.
+    store.verify_retained_offline(identity_sha256, trusted_root=trusted_root, trusted_root_version=trusted_root_version, authorization_public_key=trust.public_key_path, authorization_key_id=trust.expected_key_id, authorization_key_fingerprint=trust.expected_public_key_sha256, authorization_allowlist=allowlist_path)
+    _assert_preparation_measurement_storage(storage_paths, publication_root, identity, source_estimate, image_observation, legacy_image_observation, database_headroom_bytes, host_headroom_bytes)
+    candidate_measurement = _measure_candidate_archive(release_path / "artifact-service.zip", identity, run_metadata, prepared_root)
+    storage_requirements = _preparation_storage_requirements(identity, candidate_measurement, source_estimate, image_observation, legacy_image_observation)
     initial_assessment = retention.assess_storage(
         storage_paths,
         temporary_bytes=storage_requirements["temporary_bytes"],
@@ -1221,9 +1283,8 @@ def prepare_immutable_runtime(*, publication_root: Path, prepared_root: Path, re
     )
     _require(initial_assessment.status == "PASS", "simultaneous candidate and legacy storage/inode admission is insufficient")
     # Historical evidence is explicitly reverified through the existing official
-    # verifier after the cheap admission check and before publication. It is not
-    # authority; current authority is checked again under the retention lock.
-    store.verify_retained_offline(identity_sha256, trusted_root=trusted_root, trusted_root_version=trusted_root_version, authorization_public_key=trust.public_key_path, authorization_key_id=trust.expected_key_id, authorization_key_fingerprint=trust.expected_public_key_sha256, authorization_allowlist=allowlist_path)
+    # verifier before publication. It is not authority; current authority is
+    # checked again under the retention lock.
     with _operation_lock(deployment_lock_file), retention.activity_lock(publication_root):
         # Retained state, evidence, and admission are revalidated under the
         # lock before any materialization. Replay verification is inside the retention lock so the preparation
@@ -1236,10 +1297,11 @@ def prepare_immutable_runtime(*, publication_root: Path, prepared_root: Path, re
         locked_baseline = store.legacy_baseline_status()
         _require(locked_baseline == existing_baseline, "legacy baseline state changed during preparation")
         _verify_current_candidate_authorization(release_path, identity, trust, allowlist, journal_path, publication_root, now=provenance._now_utc())
-        source_estimate = _mapped_bounds(components) if components else {"bytes": 0, "allocated_bytes": 0, "entries": 0, "inodes": 0}
+        source_estimate = _mapped_bounds(components, destination_root=prepared_root) if components else {"bytes": 0, "allocated_bytes": 0, "destination_allocated_bytes": 0, "entries": 0, "inodes": 0}
         if source_value is not None:
             legacy_observation = _observe_legacy_container(source_value, components, repository_root)
             legacy_image_observation = {"image": source_value["image"], "platform": source_value["platform"], "digest": source_value["image_digest"], "bytes": legacy_observation["image_bytes"], "image_id": legacy_observation.get("image_id"), "protected_image_ref": legacy_observation.get("protected_image_ref"), "protected_container_id": legacy_observation.get("protected_container_id"), "protected_container_name": legacy_observation.get("protected_container_name"), "architecture": "amd64", "os": "linux"}
+        _assert_preparation_measurement_storage(storage_paths, publication_root, identity, source_estimate, image_observation, legacy_image_observation, database_headroom_bytes, host_headroom_bytes)
         candidate_measurement = _measure_candidate_archive(release_path / "artifact-service.zip", identity, run_metadata, prepared_root)
         storage_requirements = _preparation_storage_requirements(identity, candidate_measurement, source_estimate, image_observation, legacy_image_observation)
         assessment = retention.assess_storage(

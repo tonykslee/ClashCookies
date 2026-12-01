@@ -242,7 +242,7 @@ class ImmutableRuntimePreparationTests(unittest.TestCase):
         self.assertEqual(assessment.required_inodes, 9)
 
     def test_storage_requirements_measure_candidate_material_once(self) -> None:
-        identity = {"archive_bytes": 65 * 1024 * 1024}
+        identity = {"artifact_service_zip_bytes": 66 * 1024 * 1024, "archive_bytes": 65 * 1024 * 1024}
         measurement = {"extracted_allocation_bytes": 70 * 1024 * 1024, "entries": 120, "validation_sidecar_bytes": 4096}
         source = {"allocated_bytes": 90 * 1024 * 1024, "inodes": 80}
         incumbent = {"bytes": 500 * 1024 * 1024, "digest": "sha256:" + "a" * 64}
@@ -251,10 +251,23 @@ class ImmutableRuntimePreparationTests(unittest.TestCase):
 
         same = prep._preparation_storage_requirements(identity, measurement, source, same_image, incumbent)
         changed = prep._preparation_storage_requirements(identity, measurement, source, new_image, incumbent)
-        self.assertEqual(same["temporary_bytes"], 2 * identity["archive_bytes"] + measurement["validation_sidecar_bytes"])
+        self.assertEqual(same["temporary_bytes"], identity["artifact_service_zip_bytes"] + 2 * identity["archive_bytes"] + measurement["validation_sidecar_bytes"])
         self.assertEqual(same["persistent_bytes"], measurement["extracted_allocation_bytes"] + source["allocated_bytes"] + 4 * 1024 * 1024)
         self.assertEqual(same["new_image_bytes"], 0)
         self.assertEqual(changed["new_image_bytes"], new_image["bytes"])
+
+    @unittest.skipUnless(os.name == "posix", "sparse-file destination allocation regression requires POSIX")
+    def test_mapped_bounds_rounds_sparse_source_for_dense_legacy_copy(self) -> None:
+        source = self.sources / "sparse-runtime"
+        source.mkdir(mode=0o700)
+        sparse = source / "sparse.bin"
+        with sparse.open("wb") as stream:
+            stream.seek(8 * 1024 * 1024)
+            stream.write(b"x")
+        bounds = prep._mapped_bounds({"dist": source}, destination_root=self.destination)
+        self.assertEqual(bounds["bytes"], 8 * 1024 * 1024 + 1)
+        self.assertGreaterEqual(bounds["destination_allocated_bytes"], 8 * 1024 * 1024 + 4096)
+        self.assertGreater(bounds["destination_allocated_bytes"], bounds["allocated_bytes"])
 
     def test_custody_roots_must_be_symmetric_disjoint_paths(self) -> None:
         nested = self.destination / "nested"

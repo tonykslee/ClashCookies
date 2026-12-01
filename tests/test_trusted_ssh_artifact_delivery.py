@@ -1720,8 +1720,8 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                     lock_holder.terminate()
                     lock_holder.wait(timeout=10)
 
-                with patch.dict(os.environ, {"CC_RECEIVER_AUTHORIZATION_POLICY": str(policy_path), "DEPLOY_LOCK_FILE": str(deployment_lock), "GH_ATTESTATION_CLI": str(gh_wrapper), "CC_SYNTHETIC_VERIFIER_OUTPUT": str(verifier_output)}, clear=False), patch.object(preparation.retention, "assess_storage", return_value=SimpleNamespace(status="FAIL")):
-                    with self.assertRaisesRegex(preparation.PreparationError, "storage/inode admission"):
+                with patch.dict(os.environ, {"CC_RECEIVER_AUTHORIZATION_POLICY": str(policy_path), "DEPLOY_LOCK_FILE": str(deployment_lock), "GH_ATTESTATION_CLI": str(gh_wrapper), "CC_SYNTHETIC_VERIFIER_OUTPUT": str(verifier_output)}, clear=False), patch.object(preparation.retention, "assess_storage", return_value=SimpleNamespace(status="FAIL")), patch.object(preparation, "_measure_candidate_archive", side_effect=AssertionError("archive measurement must not run after a failed cheap admission")):
+                    with self.assertRaisesRegex(preparation.PreparationError, "measurement storage admission"):
                         preparation.prepare_immutable_runtime(**prepare_kwargs)
                 assert_no_legacy_custody_mutation()
 

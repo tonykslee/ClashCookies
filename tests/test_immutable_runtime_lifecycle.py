@@ -80,6 +80,10 @@ class ImmutableRuntimeLifecycleTests(unittest.TestCase):
 
             self.assertIn("--pull=never", arguments)
             self.assertIn("--read-only", arguments)
+            self.assertIn("--log-driver", arguments)
+            self.assertEqual(arguments[arguments.index("--log-driver") + 1], "json-file")
+            self.assertIn("max-size=25m", arguments)
+            self.assertIn("max-file=3", arguments)
             self.assertIn("--restart", arguments)
             self.assertEqual(arguments[arguments.index("--restart") + 1], "no")
             self.assertIn(f"{runtime}:/app:ro", arguments)
