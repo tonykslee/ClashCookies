@@ -1008,7 +1008,7 @@ def _read_legacy_runtime_marker(path: Path, expected_revision: str) -> dict[str,
         _fail(f"legacy runtime identity marker is unavailable: {path}: {error}")
     _require(stat.S_ISREG(metadata.st_mode) and not stat.S_ISLNK(metadata.st_mode), f"legacy runtime identity marker is not a private regular file: {path}")
     raw, _ = _stable_file(path, 64 * 1024, "legacy runtime identity marker")
-    match = re.fullmatch(rb"revision=([0-9a-f]{40})\r?\ndist_digest=([0-9a-f]{64})\r?\nnode_modules_digest=([0-9a-f]{64})\r?\n", raw)
+    match = re.fullmatch(rb"revision=([0-9a-f]{40})\ndist_digest=([0-9a-f]{64})\nnode_modules_digest=([0-9a-f]{64})\n", raw)
     _require(match is not None, f"legacy runtime identity marker is malformed: {path}")
     values = {"revision": match.group(1).decode("ascii"), "dist_digest": match.group(2).decode("ascii"), "node_modules_digest": match.group(3).decode("ascii")}
     _require(values["revision"] == expected_revision, f"legacy runtime marker revision does not match the observed checkout revision: {path}")

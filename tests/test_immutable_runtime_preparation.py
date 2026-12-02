@@ -85,9 +85,9 @@ class ImmutableRuntimePreparationTests(unittest.TestCase):
         (runtime / "yarn.lock").write_text("# lock\n", encoding="utf-8")
         (runtime / "startup" / "container-start.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
         (runtime / "startup" / "container-start.sh").chmod(0o755)
-        marker = f"revision={source_sha}\ndist_digest={prep._wrapper_tree_digest(runtime / 'dist')}\nnode_modules_digest={prep._wrapper_tree_digest(runtime / 'node_modules')}\n"
-        (runtime / "dist" / ".clashcookies-artifact").write_text(marker, encoding="ascii")
-        (runtime / "node_modules" / ".clashcookies-artifact").write_text(marker, encoding="ascii")
+        marker = f"revision={source_sha}\ndist_digest={prep._wrapper_tree_digest(runtime / 'dist')}\nnode_modules_digest={prep._wrapper_tree_digest(runtime / 'node_modules')}\n".encode("ascii")
+        (runtime / "dist" / ".clashcookies-artifact").write_bytes(marker)
+        (runtime / "node_modules" / ".clashcookies-artifact").write_bytes(marker)
         components = {name: runtime / name for name in ("dist", "node_modules", "prisma", "package.json", "yarn.lock")}
         components["startup/container-start.sh"] = runtime / "startup" / "container-start.sh"
         source: dict[str, object] = {
@@ -242,19 +242,33 @@ class ImmutableRuntimePreparationTests(unittest.TestCase):
         with self.assertRaisesRegex(prep.PreparationError, "identity marker"):
             prep._copy_legacy_runtime(source, self.destination / "legacy-runtime-baseline", self.repo, durable=False, verify_docker=False)
 
+    def test_legacy_runtime_marker_requires_lf_only_newlines(self) -> None:
+        marker = self.root / "identity-marker"
+        valid = f"revision={'a' * 40}\ndist_digest={'b' * 64}\nnode_modules_digest={'c' * 64}\n".encode("ascii")
+        marker.write_bytes(valid)
+        self.assertEqual(
+            prep._read_legacy_runtime_marker(marker, "a" * 40),
+            {"revision": "a" * 40, "dist_digest": "b" * 64, "node_modules_digest": "c" * 64},
+        )
+        for invalid in (valid.replace(b"\n", b"\r\n"), b"revision=" + b"a" * 40 + b"\n" + b"dist_digest=" + b"b" * 64 + b"\r\n" + b"node_modules_digest=" + b"c" * 64 + b"\n"):
+            with self.subTest(invalid=invalid):
+                marker.write_bytes(invalid)
+                with self.assertRaisesRegex(prep.PreparationError, "malformed"):
+                    prep._read_legacy_runtime_marker(marker, "a" * 40)
+
     def test_legacy_wrapper_markers_require_exact_agreement_and_digest_contract(self) -> None:
         source, _ = self.source_evidence()
         if not self.symlink_fixture_available:
             self.skipTest("runtime symlink fixture requires Linux or Windows symlink privilege")
         marker = self.sources / "runtime" / "node_modules" / ".clashcookies-artifact"
-        marker.write_text(marker.read_text(encoding="ascii") + "revision=" + str(source["checkout_revision"]) + "\n", encoding="ascii")
+        marker.write_bytes(marker.read_bytes() + b"revision=" + str(source["checkout_revision"]).encode("ascii") + b"\n")
         with self.assertRaisesRegex(prep.PreparationError, "malformed|contradict"):
             prep._copy_legacy_runtime(source, self.destination / "legacy-runtime-baseline", self.repo, durable=False, verify_docker=False)
         source, _ = self.source_evidence()
         marker = self.sources / "runtime" / "node_modules" / ".clashcookies-artifact"
-        lines = marker.read_text(encoding="ascii").splitlines()
-        lines[1] = "dist_digest=" + "f" * 64
-        marker.write_text("\n".join(lines) + "\n", encoding="ascii")
+        lines = marker.read_bytes().splitlines()
+        lines[1] = b"dist_digest=" + b"f" * 64
+        marker.write_bytes(b"\n".join(lines) + b"\n")
         with self.assertRaisesRegex(prep.PreparationError, "contradict|digest"):
             prep._copy_legacy_runtime(source, self.destination / "legacy-runtime-baseline", self.repo, durable=False, verify_docker=False)
 

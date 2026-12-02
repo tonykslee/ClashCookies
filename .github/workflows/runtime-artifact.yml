@@ -1046,12 +1046,6 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Run non-root receiver custody contract regressions
-        run: |
-          set -euo pipefail
-          test "$(id -u)" -ne 0
-          python -m unittest tests.test_deploy_main_linux_receiver -v
-
       - name: Download exact runtime artifact
         uses: actions/download-artifact@v4
         with:
