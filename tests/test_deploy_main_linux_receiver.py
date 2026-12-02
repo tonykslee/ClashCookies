@@ -49,7 +49,7 @@ class DeployMainLinuxReceiverTests(unittest.TestCase):
         (receiver_root / "requests").mkdir(mode=0o700, parents=True)
         allowlist_path = custody / "revision-allowlist.json"
         policy_path = custody / "receiver-authorization-policy.json"
-        allowlist_path.write_text(json.dumps({"producer_workflow": provenance.RELEASE_PRODUCER_WORKFLOW, "producer_revisions": ["a" * 40], "signer_workflow": provenance.RELEASE_SIGNER_WORKFLOW, "signer_revisions": ["b" * 40]}), encoding="utf-8")
+        allowlist_path.write_bytes(provenance._canonical_json({"producer_workflow": provenance.RELEASE_PRODUCER_WORKFLOW, "producer_revisions": ["a" * 40], "signer_workflow": provenance.RELEASE_SIGNER_WORKFLOW, "signer_revisions": ["b" * 40]}))
         allowlist_path.chmod(0o600)
         policy = {"contract": "clashcookies.receiver-authorization-policy", "version": 1, "allowlist_path": str(allowlist_path), "public_key_path": str(custody / "public.pem"), "key_id": "owner-test", "key_fingerprint": "0" * 64, "repository": "tonykslee/ClashCookies", "destination": str(receiver_root / "publication"), "artifact_class": "production-candidate-runtime-evidence-v1", "authorization_context": "owner-approved-production-candidate-delivery-v1", "journal_path": str(custody / "delivery-journal")}
         policy_path.write_bytes(provenance._canonical_json(policy))
