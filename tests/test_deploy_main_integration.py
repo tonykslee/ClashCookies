@@ -45,6 +45,7 @@ class DisposableDeploymentTransport:
         self.interrupt_after_commit = False
         self.stale_operational = False
         self.calls: list[list[str]] = []
+        self.workflow_query_endpoints: list[str] = []
         self.posix_to_native: dict[str, Path] = {}
         receiver = config_value["receiver"]
         assert isinstance(receiver, dict)
@@ -55,6 +56,8 @@ class DisposableDeploymentTransport:
         self.publication = self.posix_to_native[receiver["publication_root"]]
         self.state_path = self.publication / "retention-state.json"
         self.allowlist = root / "receiver" / "allowlist.json"
+        self.expected_identity = root / "receiver" / "candidate-identity.json"
+        self.offline_expectation = root / "receiver" / "offline-verification-expectation.json"
         self.observation = root / "receiver" / "observation.json"
         self._write_receiver_fixture()
         self._write_runtime_tools()
@@ -67,10 +70,11 @@ class DisposableDeploymentTransport:
         delivery_journal.mkdir(parents=True, exist_ok=True)
         for path in self.posix_to_native.values():
             path.parent.mkdir(parents=True, exist_ok=True)
+        self.expected_identity = self.posix_to_native[self.config_value["receiver"]["expected_identity"]]  # type: ignore[index]
+        self.offline_expectation = self.posix_to_native[self.config_value["receiver"]["offline_expectation"]]  # type: ignore[index]
         self.posix_to_native[self.config_value["receiver"]["activation_request_root"]].mkdir(parents=True, exist_ok=True)  # type: ignore[index]
-        self.posix_to_native[self.config_value["receiver"]["operational_preflight"]].write_text(  # type: ignore[index]
-            json.dumps(self._operational(), sort_keys=True), encoding="utf-8"
-        )
+        self.expected_identity.write_text(json.dumps({"source_sha": "0" * 40}), encoding="utf-8")
+        self.offline_expectation.write_text(json.dumps({"source_sha": "0" * 40}), encoding="utf-8")
         self.allowlist.write_text(json.dumps(self._allowlist(), sort_keys=True), encoding="utf-8")
         policy = {
             "contract": "clashcookies.receiver-authorization-policy",
@@ -130,10 +134,10 @@ class DisposableDeploymentTransport:
         if self.stale_operational:
             now = now - timedelta(hours=2)
         return {
-            "contract": "clashcookies.receiver-operational-preflight",
-            "version": 1,
+            "contract": "clashcookies.receiver-operational-observation",
+            "version": 2,
             "authenticated": True,
-            "source": "receiver-established-operational-preflight",
+            "source": "receiver-established-operational-inspection",
             "observedAt": now.isoformat().replace("+00:00", "Z"),
             "freshUntil": (now - timedelta(minutes=1) if self.stale_operational else now + timedelta(minutes=10)).isoformat().replace("+00:00", "Z"),
             "backup": {"fresh": True, "recoverable": True},
@@ -141,7 +145,7 @@ class DisposableDeploymentTransport:
             "singleton": {"count": 1, "owner": "receiver-retention"},
             "storage": {"capacitySufficient": True},
             "migrationPlan": self._migration(),
-            "parity": {"verified": True},
+            "parity": {"wrapper_script": {"sha256": "1" * 64}, "adapter_script": {"sha256": "2" * 64}, "dispatch_script": {"sha256": "3" * 64}},
             "prerequisites": {"blocking": []},
         }
 
@@ -244,6 +248,7 @@ class DisposableDeploymentTransport:
     def _gh(self, endpoint: str) -> deploy_main.CommandResult:
         target = self.current_target
         if "/actions/workflows/" in endpoint:
+            self.workflow_query_endpoints.append(endpoint)
             page = int(endpoint.rsplit("page=", 1)[1])
             workflow = deploy_main.CANDIDATE_WORKFLOW if "runtime-artifact.yml" in endpoint else deploy_main.STANDARD_CI_WORKFLOW
             if workflow == deploy_main.CANDIDATE_WORKFLOW:
@@ -268,16 +273,27 @@ class DisposableDeploymentTransport:
         response = {"contract": deploy_main.RECEIVER_PREFLIGHT_CONTRACT, "version": 1, "observedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), "targetSha": target,
                     "retention": {"statePath": str(self.state_path), "stateSha256": hashlib.sha256(self.state_path.read_bytes()).hexdigest(), "activeRelease": state.get("active_release"), "previousKnownGoodRelease": state.get("previous_known_good_release"), "pointerGeneration": state.get("pointer_generation"), "activationOperations": state.get("activation_operations", {})},
                     "authorizationPolicy": {"path": self.config_value["receiver"]["authorization_policy"], "sha256": "0" * 64, "repository": policy_value["repository"], "destination": policy_value["destination"], "artifactClass": policy_value["artifact_class"], "authorizationContext": policy_value["authorization_context"], "publicKeyPath": policy_value["public_key_path"], "keyId": policy_value["key_id"], "keyFingerprint": policy_value["key_fingerprint"], "allowlistPath": "/srv/clashcookies/custody/revision-allowlist.json", "allowlistSha256": hashlib.sha256(self.allowlist.read_bytes()).hexdigest(), "allowlist": allowlist},
-                    "operational": {**self._operational(), "path": self.config_value["receiver"]["operational_preflight"], "sha256": "0" * 64}, "journals": journal}
+                    "expectations": {"identityPath": self.config_value["receiver"]["expected_identity"], "identitySha256": hashlib.sha256(self.expected_identity.read_bytes()).hexdigest(), "expectationPath": self.config_value["receiver"]["offline_expectation"], "expectationSha256": hashlib.sha256(self.offline_expectation.read_bytes()).hexdigest(), "offlineExpectation": json.loads(self.offline_expectation.read_text(encoding="utf-8"))},
+                    "operational": {**self._operational(), "targetSha": target, "incumbentRelease": state.get("active_release"), "pointerGeneration": state.get("pointer_generation")}, "journals": journal}
         return deploy_main.CommandResult(0, json.dumps(response, sort_keys=True), "")
 
     def _run_remote_code(self, code: str, arguments: dict[str, object]) -> deploy_main.CommandResult:
         if "clashcookies.receiver-deployment-preflight" in code:
             return self._preflight(str(arguments["target_sha"]))
+        if "production-wrapper-operational-preflight" in code or "production-wrapper-immutable-runtime" in code:
+            return deploy_main.CommandResult(0, json.dumps({"contract": "clashcookies.production-wrapper-operational-preflight", "version": 1, "source": "production-wrapper-immutable-runtime", "candidateIdentitySha256": arguments["identity_sha256"], "preparationMetadataSha256": arguments["preparation_sha256"], "incumbentRelease": "legacy-runtime-baseline", "pointerGeneration": 0, "migrationPlan": self._migration()}), "")
         if "clashcookies.receiver-allowlist-installation" in code:
             payload = __import__("base64").b64decode(str(arguments["payload"]))
             self.allowlist.write_bytes(payload)
             return deploy_main.CommandResult(0, json.dumps({"contract": "clashcookies.receiver-allowlist-installation", "version": 1, "allowlistPath": arguments["target"], "allowlistSha256": hashlib.sha256(payload).hexdigest(), "trustPreserved": True, "compareAndSwap": True, "idempotent": False}), "")
+        if "clashcookies.receiver-expectation-installation" in code:
+            identity_path = Path(self._translate(arguments["identity_path"]))
+            expectation_path = Path(self._translate(arguments["expectation_path"]))
+            identity_bytes = __import__("base64").b64decode(str(arguments["identity"]))
+            expectation_bytes = __import__("base64").b64decode(str(arguments["expectation"]))
+            identity_path.write_bytes(identity_bytes)
+            expectation_path.write_bytes(expectation_bytes)
+            return deploy_main.CommandResult(0, json.dumps({"contract": "clashcookies.receiver-expectation-installation", "version": 1, "identitySha256": hashlib.sha256(identity_bytes).hexdigest(), "expectationSha256": hashlib.sha256(expectation_bytes).hexdigest(), "trustPreserved": True, "idempotent": False}), "")
         if "clashcookies.receiver-activation-request-custody" in code:
             root = Path(self._translate(arguments["root"]))
             root.mkdir(parents=True, exist_ok=True)
@@ -358,6 +374,9 @@ class DisposableDeploymentTransport:
             tokens = shlex.split(command[-1], posix=True)
             code = tokens[tokens.index("-c") + 1]
             args = json.loads(tokens[-1])
+            if "adapter_script" in args and "identity_sha256" in args and "preparation_sha256" in args:
+                state = json.loads(self.state_path.read_text(encoding="utf-8"))
+                return deploy_main.CommandResult(0, json.dumps({"contract": "clashcookies.production-wrapper-operational-preflight", "version": 1, "source": "production-wrapper-immutable-runtime", "candidateIdentitySha256": args["identity_sha256"], "preparationMetadataSha256": args["preparation_sha256"], "incumbentRelease": state.get("active_release"), "pointerGeneration": state.get("pointer_generation"), "migrationPlan": self._migration()}), "")
             return self._run_remote_code(code, args)
         if "-F" in command and "CC_IMMUTABLE_RUNTIME_MODE=activate" in command:
             return self._commit_activation(command)
@@ -399,6 +418,7 @@ class DeployMainIntegrationTests(unittest.TestCase):
             receiver = {
                 "destination": "/srv/clashcookies/retention/publication", "repository_root": "/srv/clashcookies/repository", "receiving_root": "/srv/clashcookies/receiving", "publication_root": "/srv/clashcookies/retention/publication", "prepared_root": "/srv/clashcookies/retention/prepared", "expected_identity": "/srv/clashcookies/receiving/candidate-identity.json", "trusted_root": "/srv/clashcookies/custody/trusted-root.jsonl", "offline_expectation": "/srv/clashcookies/custody/offline-verification-expectation.json", "attestation_cli": "/usr/local/bin/gh", "authorization_policy": "/srv/clashcookies/custody/receiver-authorization-policy.json", "activation_journal": "/srv/clashcookies/custody/activation-journal", "operational_preflight": "/srv/clashcookies/custody/operational-preflight.json", "activation_request_root": "/srv/clashcookies/requests", "preparation_script": "/srv/clashcookies/prepare.py", "dispatch_script": "/srv/clashcookies/dispatch.py", "adapter_script": "/srv/clashcookies/adapter.py", "approved_wrapper_sha256": "1" * 64, "approved_adapter_sha256": "2" * 64, "approved_dispatch_sha256": "3" * 64, "trusted_root_version": "0123456789abcdef", "deployment_lock_file": "/srv/clashcookies/deploy.lock", "legacy_source": "/srv/clashcookies/legacy", "container_name": "clashcookies-app", "host_port": 8085, "health_path": "/healthz",
             }
+            receiver.pop("operational_preflight", None)
             value = {"contract": deploy_main.CONFIG_CONTRACT, "version": 1, "repository": "tonykslee/ClashCookies", "local": {"signing_private_key": str(private), "signing_public_key": str(public), "signing_key_id": "owner-test", "signing_key_fingerprint": fingerprint, "ssh_identity": str(owner / "ssh-identity"), "known_hosts": str(owner / "known-hosts"), "ssh_executable": sys.executable, "ssh_host": "disposable-receiver", "ssh_user": "owner", "ssh_port": 22, "openssl_executable": "openssl", "python_executable": sys.executable, "git_executable": "git", "gh_executable": "gh"}, "custody": {"workspace": str(workspace), "evidence_root": str(evidence), "allowlist": str(allowlist)}, "receiver": receiver, "release": {}, "transport": {"delivery": "ssh", "activation": "ssh"}, "activation": {"health_max_age_seconds": 305}}
             config_path = owner / "deploy-main.json"
             config_path.write_text(json.dumps(value), encoding="utf-8")
@@ -428,6 +448,8 @@ class DeployMainIntegrationTests(unittest.TestCase):
                 self.assertEqual(deploy_main.deploy(config, runner=transport, input_fn=approve), deploy_main.EXIT_OK)
                 first = deploy_main._state(config)
                 self.assertEqual(first["phase"], "verified")
+                self.assertTrue(transport.workflow_query_endpoints)
+                self.assertTrue(all(f"head_sha={targets[0]}" in endpoint for endpoint in transport.workflow_query_endpoints))
                 first_identity = first["candidateIdentitySha256"]
                 transport.target_index = 1
                 transport.current_target = targets[1]
