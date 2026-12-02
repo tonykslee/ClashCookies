@@ -17,7 +17,7 @@ import sys
 import tempfile
 import unittest
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -138,7 +138,7 @@ class DeployMainLinuxReceiverTests(unittest.TestCase):
             publication = Path(config.receiver["publication_root"])
             state = {"active_release": "legacy-runtime-baseline", "previous_known_good_release": "legacy-runtime-baseline", "pointer_generation": 4, "activation_operations": {}}
             (publication / "retention-state.json").write_text(json.dumps(state), encoding="utf-8")
-            now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            now = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat().replace("+00:00", "Z")
             recovery = {"contract": "clashcookies.backup-recovery-evidence", "version": 1, "authenticated": True, "source": "backup-recovery-verification", "backupId": "fixture-backup-001", "verifiedAt": now, "restore": {"status": "verified", "mode": "disposable", "databaseIdentitySha256": "e" * 64, "archiveSha256": "5" * 64}}
             recovery_path = custody / "recovery-evidence.json"
             recovery_path.write_text(json.dumps(recovery), encoding="utf-8")
@@ -155,7 +155,7 @@ class DeployMainLinuxReceiverTests(unittest.TestCase):
                 return str(path)
             config.receiver.update({
                 "systemctl_executable": tool("systemctl", "import sys\nprint('Result=success ActiveState=active')"),
-                "journalctl_executable": tool("journalctl", "import json,time\nprint(json.dumps({'MESSAGE':'[backup] completed backupId=fixture-backup-001','__REALTIME_TIMESTAMP':str(int(time.time()*1000000))}))"),
+                "journalctl_executable": tool("journalctl", "import json,time\nprint(json.dumps({'MESSAGE':'[backup] completed backupId=fixture-backup-001','__REALTIME_TIMESTAMP':str(int((time.time()-5)*1000000))}))"),
                 "docker_executable": tool("docker", "import json,sys\nprint('container-id-1' if sys.argv[1] == 'ps' else json.dumps([{'Config':{'Labels':{'com.clashcookies.runtime':'immutable'}}}]))"),
                 "curl_executable": tool("curl", "import json\nprint(json.dumps({'status':'ok','service':'clashcookies','runtime':{'runtime_identity_sha256':'legacy-runtime-baseline'}}))"),
                 "df_executable": tool("df", f"print('Filesystem 1024-blocks Used Available Capacity Mounted on')\nprint('/dev/one 1000000 1 999999 1% {publication}')\nprint('/dev/two 1000000 1 999999 1% {config.receiver['prepared_root']}')"),
