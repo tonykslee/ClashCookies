@@ -125,7 +125,7 @@ def _port() -> int:
 
 def _mode(args: argparse.Namespace) -> str:
     configured = os.environ.get(MODE_ENV)
-    _require(configured in {"prepare", "activate", "restart", "rollback", "reconcile", "reconcile-rollback"}, f"{MODE_ENV} is missing or unsupported")
+    _require(configured in {"prepare", "preflight", "activate", "restart", "rollback", "reconcile", "reconcile-rollback"}, f"{MODE_ENV} is missing or unsupported")
     if args.mode is not None:
         _require(args.mode == configured, "immutable wrapper mode cannot override the receiver-selected mode")
     return configured
@@ -334,7 +334,8 @@ def _identity_and_paths(mode: str = "activate") -> tuple[retention.RetentionStor
 def _transaction(mode: str = "activate") -> tuple[activation.ActivationTransaction, lifecycle.LifecycleConfig, ExitStack, dict[str, Any], dict[str, Any], retention.RetentionStore]:
     store, identity, release_path, delivery_envelope, run_metadata, trust, allowlist, authorization_allowlist_path, delivery_journal_path, activation_journal_path, prepared_root, trusted_root_version = _identity_and_paths(mode)
     deployment_lock = _path("DEPLOY_LOCK_FILE")
-    _require(os.environ.get("DEPLOY_LOCK_FD", "").isdigit(), "immutable wrapper requires the inherited FB-027 lock descriptor")
+    if mode != "preflight":
+        _require(os.environ.get("DEPLOY_LOCK_FD", "").isdigit(), "immutable wrapper requires the inherited FB-027 lock descriptor")
     activation_envelope_path = _path(AUTHORIZATION_ENV) if os.environ.get(AUTHORIZATION_ENV) else None
     if activation_envelope_path is not None:
         preparation._private_file(activation_envelope_path, "activation authorization")
@@ -458,6 +459,13 @@ def run(mode: str) -> int:
             legacy_source = _path(LEGACY_SOURCE_ENV)
             result = preparation.prepare_immutable_runtime(publication_root=store.root, prepared_root=transaction.prepared_root, repository_root=store.repository_root, identity_sha256=identity_sha256, identity_file=identity_file, authorization_policy=_path(preparation.RECEIVER_AUTHORIZATION_POLICY_ENV), trusted_root=transaction.trusted_root, trusted_root_version=transaction.trusted_root_version, legacy_source=legacy_source, deployment_lock_file=transaction.deployment_lock_file, database_headroom_bytes=int(os.environ["CC_DATABASE_HEADROOM_BYTES"]), host_headroom_bytes=int(os.environ["CC_HOST_HEADROOM_BYTES"]))
             print(json.dumps({"contract": "clashcookies.production-wrapper-immutable-runtime", "version": 1, "mode": mode, "status": "prepared", "metadata_sha256": hashlib.sha256((transaction.prepared_root / f"candidate-{identity_sha256}" / "preparation.json").read_bytes()).hexdigest(), "candidate_release": identity_sha256}, sort_keys=True))
+            return 0
+        if mode == "preflight":
+            _require(isinstance(metadata_sha256, str) and provenance.SHA256_RE.fullmatch(metadata_sha256) is not None, f"{METADATA_ENV} is required and malformed")
+            coordinator = lifecycle.ImmutableRuntimeLifecycle(transaction, config)
+            migration_plan = _migration_plan(transaction, identity_sha256, metadata_sha256, env_file=getattr(config, "env_file", None), docker=coordinator.docker, network=config.network)
+            state = store.load()
+            print(json.dumps({"contract": "clashcookies.production-wrapper-operational-preflight", "version": 1, "source": "production-wrapper-immutable-runtime", "candidateIdentitySha256": identity_sha256, "preparationMetadataSha256": metadata_sha256, "incumbentRelease": state.get("active_release"), "pointerGeneration": state.get("pointer_generation"), "migrationPlan": migration_plan}, sort_keys=True))
             return 0
         _require(isinstance(metadata_sha256, str) and provenance.SHA256_RE.fullmatch(metadata_sha256) is not None, f"{METADATA_ENV} is required and malformed")
         coordinator = lifecycle.ImmutableRuntimeLifecycle(transaction, config)

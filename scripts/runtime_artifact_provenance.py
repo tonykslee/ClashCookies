@@ -249,7 +249,7 @@ CANDIDATE_PLATFORM_GENERATED_STEPS = {
     "Generate authenticated runtime artifact attestation": {"Set up job", "Complete job"},
     "Validate runtime artifact bytes and provenance": {"Set up job", "Post Checkout validation probe only", "Complete job"},
     "Public lifecycle integration": {"Set up job", "Post Checkout validation probe only", "Complete job"},
-    "Genuine SSH delivery and retained-artifact offline verification": {"Set up job", "Post Checkout validation probe only", "Complete job"},
+    "Genuine SSH delivery and retained-artifact offline verification": {"Set up job", "Post Checkout validation probe only", "Run non-root receiver custody contract regressions", "Complete job"},
     "Retrieve and validate runtime artifact": {"Set up job", "Complete job"},
     "Publish validated production candidate handoff": {"Set up job", "Post Checkout handoff validator", "Complete job"},
 }

@@ -1037,6 +1037,108 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                     with self.assertRaisesRegex(delivery.DeliveryError, "normalized absolute path"):
                         delivery._validate_endpoint(unsafe, root)
 
+    def test_endpoint_accepts_posix_remote_paths_on_native_windows(self) -> None:
+        with TemporaryDirectory() as root_name:
+            root = Path(root_name) / "checkout"
+            root.mkdir()
+            external = root.parent
+            known_hosts = external / "known_hosts"
+            identity = external / "id_ed25519"
+            known_hosts.write_text("host ssh-ed25519 AAAA\n", encoding="utf-8")
+            identity.write_text("private-test-key", encoding="utf-8")
+            known_hosts.chmod(0o600)
+            identity.chmod(0o600)
+            endpoint = delivery.SshDeliveryEndpoint(
+                host="receiver",
+                user="owner",
+                known_hosts=known_hosts,
+                identity_file=identity,
+                destination="/srv/evidence",
+                remote_repository_root="/srv/repo",
+                remote_receiving_root="/srv/receive",
+                remote_publication_root="/srv/evidence",
+                remote_expected_identity="/srv/identity.json",
+                remote_trusted_root="/srv/root.jsonl",
+                remote_offline_expectation="/srv/expectation.json",
+                remote_attestation_cli="/srv/gh-network-disabled",
+            )
+            delivery._validate_endpoint(endpoint, root)
+
+            malformed = (
+                "relative/path",
+                "/srv/../etc",
+                "/srv//evidence",
+                "/srv/./evidence",
+                "/srv/evidence/",
+                "C:/srv/evidence",
+                "/srv/evidence\\unsafe",
+            )
+            for value in malformed:
+                with self.subTest(value=value), self.assertRaisesRegex(delivery.DeliveryError, "normalized absolute path"):
+                    delivery._validate_endpoint(replace(endpoint, destination=value), root)
+
+    def test_transport_uses_fake_ssh_endpoint_with_posix_receiver_paths(self) -> None:
+        with TemporaryDirectory() as root_name:
+            root = Path(root_name)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            known_hosts = root / "known_hosts"
+            identity_file = root / "id_ed25519"
+            known_hosts.write_text("host ssh-ed25519 AAAA\n", encoding="utf-8")
+            identity_file.write_text("private-test-key", encoding="utf-8")
+            known_hosts.chmod(0o600)
+            identity_file.chmod(0o600)
+            fake_ssh_script = root / "fake_ssh.py"
+            fake_ssh_script.write_text("import os, sys\nsys.stdin.buffer.read()\nsys.stdout.write(os.environ['FAKE_ACK'])\n", encoding="utf-8")
+            artifact = root / "artifact-service.zip"
+            artifact.write_bytes(b"xyz")
+            endpoint = delivery.SshDeliveryEndpoint(
+                host="receiver",
+                user="owner",
+                known_hosts=known_hosts,
+                identity_file=identity_file,
+                destination="/srv/evidence",
+                remote_repository_root="/srv/repo",
+                remote_receiving_root="/srv/receive",
+                remote_publication_root="/srv/evidence",
+                remote_expected_identity="/srv/identity.json",
+                remote_trusted_root="/srv/root.jsonl",
+                remote_offline_expectation="/srv/expectation.json",
+                remote_attestation_cli="/srv/gh-network-disabled",
+                execution_timeout_seconds=5,
+            )
+            identity = development_identity()
+            acknowledgment = {
+                "status": "published",
+                "publication": "/srv/evidence/release-" + delivery._identity_digest(identity),
+                "identity_sha256": delivery._identity_digest(identity),
+                "artifact_service_zip_sha256": identity.artifact_service_zip_sha256,
+                "artifact_service_zip_bytes": identity.artifact_service_zip_bytes,
+                "archive_sha256": identity.archive_sha256,
+                "archive_bytes": identity.archive_bytes,
+                "offline_attestation": True,
+                "authorization_reserved": False,
+            }
+            header = delivery._frame_header_without_destination(identity, [("artifact-service.zip", artifact, artifact.stat().st_size)], endpoint.destination)
+            real_popen = subprocess.Popen
+            observed_commands = []
+
+            def fake_popen(command, **kwargs):
+                observed_commands.append(command)
+                self.assertEqual(command[0], "ssh")
+                return real_popen([sys.executable, str(fake_ssh_script)], **kwargs)
+
+            with patch.dict(os.environ, {"FAKE_ACK": json.dumps(acknowledgment)}), patch.object(delivery.subprocess, "Popen", side_effect=fake_popen):
+                result = delivery._validate_acknowledgment(
+                    delivery._ssh_stream(endpoint, checkout, header, [("artifact-service.zip", artifact, artifact.stat().st_size)], delivery.DeliveryLimits()),
+                    identity,
+                    endpoint,
+                )
+            self.assertEqual(result.status, "published")
+            self.assertEqual(result.publication, acknowledgment["publication"])
+            self.assertIn("--publication-root", observed_commands[0])
+            self.assertIn("/srv/evidence", observed_commands[0])
+
     def test_offline_gh_verification_uses_external_root_and_no_auth_environment(self) -> None:
         with TemporaryDirectory() as root_name:
             base = Path(root_name)

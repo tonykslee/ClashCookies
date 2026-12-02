@@ -41,10 +41,39 @@ The owner verifies, outside this repository workflow, the current production
 database identity and migration baseline, a fresh recoverable backup/restore
 path, host headroom and singleton state, application health, the incumbent
 runtime and Raid compatibility, and the production SSH/known-host boundary.
+The receiver preflight consumes the established backup-service journal together
+with an authenticated, retained disposable-restore record bound to the same
+backup ID, database identity, incumbent release, and pointer generation. A
+successful backup-service journal entry alone is not recoverability evidence.
+The receiver authorization policy remains the unchanged canonical v1
+fixed-field policy consumed by trusted delivery and immutable preparation. It
+does not carry operational evidence. The receiver-owned private operational
+custody directory (the configured `operational_custody_root`) contains
+`backup-recovery-evidence.json` and `operational-prerequisites.json` separately
+from that policy. The first is the existing authenticated
+`clashcookies.backup-recovery-evidence` contract, bound to the latest backup
+journal entry and disposable restore. The second is the established release
+inspection contract with its source, observation time, freshness bound, and
+blocking prerequisite list; an asserted PASS-only operational-preflight file
+is not accepted.
 The live wrapper, installed adapter, trust root, Ed25519 public key, revision
 allowlist, replay journals, retention roots, runtime environment, and request
 root must be independently inspected. Historical diagnostics and successful CI
 are not current live evidence.
+
+Owner-local recovery verification evidence is securely installed and refreshed
+through the existing receiver custody procedure: transfer the authenticated
+contract to a temporary file inside the receiver-owned operational custody
+directory, verify the canonical bytes, contract, backup ID, restore/database
+identity, archive digest, `verifiedAt`, and `freshUntil`, then atomically rename
+it into `backup-recovery-evidence.json` with owner-only file mode and a private
+owner-controlled directory. Refreshing it is permitted only after a new
+independent disposable restore and matching successful backup-service journal
+entry. The prerequisite record is refreshed by the established release
+inspection mechanism in the same custody directory and is checked for its
+source, freshness, and blocking list. Neither record is added to or rewritten
+inside `receiver-authorization-policy.json`, and this repository task does not
+install or modify production files.
 
 Any missing, contradictory, stale, expired, or ambiguous prerequisite is a
 refusal. Production stays untouched.
@@ -78,8 +107,19 @@ the explicit `CC_IMMUTABLE_RUNTIME_MODE` boundary. The installed adapter and
 dispatch preflight must be absolute, non-symlink regular files at the
 receiver-owned paths used by the workflow. The workflow contains the reviewed
 SHA-256 parity material for all three files and refuses before wrapper
-execution on any mismatch. Do not install or modify these files as part of this repository
-task.
+execution on any mismatch.
+
+One-time reviewed installation procedure for a future owner-approved adapter
+update (not performed by this change): stage the exact reviewed files in a
+private receiver custody directory, compare their SHA-256 digests with the
+workflow material, verify owner-only mode and non-symlink regular-file status,
+then install them with an atomic owner-only replacement while retaining the
+previous files for rollback. Before any deployment, run the receiver's actual
+adapter preflight CLI through the existing wrapper and record its structured
+contract output, followed by a parity readback of the wrapper, adapter, and
+dispatch files. A digest mismatch, unsafe path/ownership, failed CLI preflight,
+or incomplete readback is a refusal. This repository task does not install or
+modify production files.
 
 ## 3. Main promotion and candidate generation
 

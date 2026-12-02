@@ -19,7 +19,8 @@ import hashlib
 import importlib.util
 import json
 import os
-from pathlib import Path
+import posixpath
+from pathlib import Path, PurePosixPath
 import queue
 import re
 import secrets
@@ -126,6 +127,7 @@ class SshDeliveryEndpoint:
     port: int = 22
     connect_timeout_seconds: int = 10
     execution_timeout_seconds: int = MAX_RECEIVING_SECONDS
+    ssh_executable: str = "ssh"
 
 
 @dataclass(frozen=True)
@@ -379,11 +381,17 @@ def _validate_endpoint(endpoint: SshDeliveryEndpoint, repository_root: Path) -> 
     _require(1 <= endpoint.port <= 65535, "SSH port is out of range")
     _require(1 <= endpoint.connect_timeout_seconds <= 60, "SSH connect timeout is out of bounds")
     _require(1 <= endpoint.execution_timeout_seconds <= MAX_RECEIVING_SECONDS, "SSH execution timeout is out of bounds")
+    _require(isinstance(endpoint.ssh_executable, str) and endpoint.ssh_executable != "", "SSH executable is required")
+    if Path(endpoint.ssh_executable).is_absolute():
+        _assert_private_input(Path(endpoint.ssh_executable), repository_root, "OpenSSH executable", 16 * 1024 * 1024)
+    else:
+        _require(re.fullmatch(r"[A-Za-z0-9_.-]+", endpoint.ssh_executable) is not None, "SSH executable name is malformed")
     _assert_private_input(endpoint.known_hosts, repository_root, "trusted known_hosts", 1024 * 1024)
     _assert_private_input(endpoint.identity_file, repository_root, "disposable SSH identity", 1024 * 1024)
     def strict_remote_path(value: str, label: str) -> None:
         _require(isinstance(value, str) and re.fullmatch(r"/[A-Za-z0-9_./:-]*", value) is not None, f"{label} must be an explicit normalized absolute path")
-        _require(os.path.normpath(value) == value and ".." not in Path(value).parts, f"{label} must be an explicit normalized absolute path")
+        remote_path = PurePosixPath(value)
+        _require(posixpath.normpath(value) == value and remote_path.is_absolute() and ".." not in remote_path.parts, f"{label} must be an explicit normalized absolute path")
 
     strict_remote_path(endpoint.destination, "SSH destination")
     for value, label in ((endpoint.remote_repository_root, "remote repository root"), (endpoint.remote_receiving_root, "remote receiving root"), (endpoint.remote_publication_root, "remote publication root"), (endpoint.remote_expected_identity, "remote expected identity"), (endpoint.remote_trusted_root, "remote trusted root"), (endpoint.remote_offline_expectation, "remote offline expectation"), (endpoint.remote_attestation_cli, "remote attestation verifier")):
@@ -1271,9 +1279,9 @@ def publish_synthetic_authorized_delivery_for_test(
 def _ssh_stream(endpoint: SshDeliveryEndpoint, repository_root: Path, header: bytes, files: list[tuple[str, Path, int]], limits: DeliveryLimits) -> dict[str, Any]:
     _validate_endpoint(endpoint, repository_root)
     command = [
-        "ssh", "-T", "-F", "none", "-o", "BatchMode=yes", "-o", "RequestTTY=no", "-o", "ForwardAgent=no",
+        endpoint.ssh_executable, "-T", "-F", "none", "-o", "BatchMode=yes", "-o", "RequestTTY=no", "-o", "ForwardAgent=no",
         "-o", "ClearAllForwardings=yes", "-o", "ProxyCommand=none", "-o", "ProxyJump=none", "-o", "ControlMaster=no",
-        "-o", "PermitLocalCommand=no", "-o", "GlobalKnownHostsFile=/dev/null",
+        "-o", "PermitLocalCommand=no", "-o", "GlobalKnownHostsFile=none",
         "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={endpoint.known_hosts}",
         "-o", f"IdentityFile={endpoint.identity_file}", "-o", "IdentitiesOnly=yes", "-o", "ConnectionAttempts=1",
         "-o", f"ConnectTimeout={endpoint.connect_timeout_seconds}", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=1",
