@@ -33,7 +33,7 @@ class DisposableDeploymentTransport:
     remain the production implementations.
     """
 
-    def __init__(self, root: Path, config_value: dict[str, object], targets: list[str]) -> None:
+    def __init__(self, root: Path, config_value: dict[str, object], targets: list[str], *, initial_expectations_present: bool = True) -> None:
         self.root = root
         self.config_value = config_value
         self.targets = targets
@@ -45,6 +45,7 @@ class DisposableDeploymentTransport:
         self.interrupt_after_commit = False
         self.activation_calls = 0
         self.stale_operational = False
+        self.initial_expectations_present = initial_expectations_present
         self.calls: list[list[str]] = []
         self.workflow_query_endpoints: list[str] = []
         self.posix_to_native: dict[str, Path] = {}
@@ -74,8 +75,9 @@ class DisposableDeploymentTransport:
         self.expected_identity = self.posix_to_native[self.config_value["receiver"]["expected_identity"]]  # type: ignore[index]
         self.offline_expectation = self.posix_to_native[self.config_value["receiver"]["offline_expectation"]]  # type: ignore[index]
         self.posix_to_native[self.config_value["receiver"]["activation_request_root"]].mkdir(parents=True, exist_ok=True)  # type: ignore[index]
-        self.expected_identity.write_text(json.dumps({"source_sha": "0" * 40}), encoding="utf-8")
-        self.offline_expectation.write_text(json.dumps({"source_sha": "0" * 40}), encoding="utf-8")
+        if self.initial_expectations_present:
+            self.expected_identity.write_text(json.dumps({"source_sha": "0" * 40}), encoding="utf-8")
+            self.offline_expectation.write_text(json.dumps({"source_sha": "0" * 40}), encoding="utf-8")
         self.allowlist.write_text(json.dumps(self._allowlist(), sort_keys=True), encoding="utf-8")
         policy = {
             "contract": "clashcookies.receiver-authorization-policy",
@@ -271,10 +273,13 @@ class DisposableDeploymentTransport:
         allowlist = json.loads(self.allowlist.read_text(encoding="utf-8"))
         state = json.loads(self.state_path.read_text(encoding="utf-8"))
         journal = {"activation": [], "delivery": []}
+        expectations = {"identityPath": self.config_value["receiver"]["expected_identity"], "expectationPath": self.config_value["receiver"]["offline_expectation"]}
+        if self.expected_identity.is_file() and self.offline_expectation.is_file():
+            expectations.update({"identitySha256": hashlib.sha256(self.expected_identity.read_bytes()).hexdigest(), "expectationSha256": hashlib.sha256(self.offline_expectation.read_bytes()).hexdigest(), "offlineExpectation": json.loads(self.offline_expectation.read_text(encoding="utf-8"))})
         response = {"contract": deploy_main.RECEIVER_PREFLIGHT_CONTRACT, "version": 1, "observedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), "targetSha": target,
                     "retention": {"statePath": str(self.state_path), "stateSha256": hashlib.sha256(self.state_path.read_bytes()).hexdigest(), "activeRelease": state.get("active_release"), "previousKnownGoodRelease": state.get("previous_known_good_release"), "pointerGeneration": state.get("pointer_generation"), "activationOperations": state.get("activation_operations", {})},
                     "authorizationPolicy": {"path": self.config_value["receiver"]["authorization_policy"], "sha256": "0" * 64, "repository": policy_value["repository"], "destination": policy_value["destination"], "artifactClass": policy_value["artifact_class"], "authorizationContext": policy_value["authorization_context"], "publicKeyPath": policy_value["public_key_path"], "keyId": policy_value["key_id"], "keyFingerprint": policy_value["key_fingerprint"], "allowlistPath": "/srv/clashcookies/custody/revision-allowlist.json", "allowlistSha256": hashlib.sha256(self.allowlist.read_bytes()).hexdigest(), "allowlist": allowlist},
-                    "expectations": {"identityPath": self.config_value["receiver"]["expected_identity"], "identitySha256": hashlib.sha256(self.expected_identity.read_bytes()).hexdigest(), "expectationPath": self.config_value["receiver"]["offline_expectation"], "expectationSha256": hashlib.sha256(self.offline_expectation.read_bytes()).hexdigest(), "offlineExpectation": json.loads(self.offline_expectation.read_text(encoding="utf-8"))},
+                    "expectations": expectations,
                     "operational": {**self._operational(), "targetSha": target, "incumbentRelease": state.get("active_release"), "pointerGeneration": state.get("pointer_generation")}, "journals": journal}
         return deploy_main.CommandResult(0, json.dumps(response, sort_keys=True), "")
 
@@ -426,7 +431,7 @@ class DeployMainIntegrationTests(unittest.TestCase):
             config_path.write_text(json.dumps(value), encoding="utf-8")
             config = deploy_main.load_config(config_path, ROOT)
             self.assertIn("approved_wrapper_sha256", config.receiver)
-            transport = DisposableDeploymentTransport(root, value, targets)
+            transport = DisposableDeploymentTransport(root, value, targets, initial_expectations_present=False)
 
             def approve(_prompt: str) -> str:
                 return "y"
@@ -450,6 +455,8 @@ class DeployMainIntegrationTests(unittest.TestCase):
                 self.assertEqual(deploy_main.deploy(config, runner=transport, input_fn=approve), deploy_main.EXIT_OK)
                 first = deploy_main._state(config)
                 self.assertEqual(first["phase"], "verified")
+                self.assertTrue(transport.expected_identity.is_file())
+                self.assertTrue(transport.offline_expectation.is_file())
                 self.assertTrue(transport.workflow_query_endpoints)
                 self.assertTrue(all(f"head_sha={targets[0]}" in endpoint for endpoint in transport.workflow_query_endpoints))
                 first_identity = first["candidateIdentitySha256"]

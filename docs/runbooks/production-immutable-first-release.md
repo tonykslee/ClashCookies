@@ -41,39 +41,22 @@ The owner verifies, outside this repository workflow, the current production
 database identity and migration baseline, a fresh recoverable backup/restore
 path, host headroom and singleton state, application health, the incumbent
 runtime and Raid compatibility, and the production SSH/known-host boundary.
-The receiver preflight consumes the established backup-service journal together
-with an authenticated, retained disposable-restore record bound to the same
-backup ID, database identity, incumbent release, and pointer generation. A
-successful backup-service journal entry alone is not recoverability evidence.
+The receiver preflight consumes the established backup-service and recovery
+authorities directly. A successful backup-service journal entry alone is not
+recoverability evidence: the established authority must expose a fresh,
+verified disposable-restore observation for the same backup, database
+identity, incumbent release, and pointer generation. The coordinator does not
+create or maintain per-release operational JSON records. If the established
+authority cannot provide that observation, deployment stops with the exact
+missing prerequisite and the owner must run the existing disposable-restore
+verification procedure before retrying.
+
 The receiver authorization policy remains the unchanged canonical v1
-fixed-field policy consumed by trusted delivery and immutable preparation. It
-does not carry operational evidence. The receiver-owned private operational
-custody directory (the configured `operational_custody_root`) contains
-`backup-recovery-evidence.json` and `operational-prerequisites.json` separately
-from that policy. The first is the existing authenticated
-`clashcookies.backup-recovery-evidence` contract, bound to the latest backup
-journal entry and disposable restore. The second is the established release
-inspection contract with its source, observation time, freshness bound, and
-blocking prerequisite list; an asserted PASS-only operational-preflight file
-is not accepted.
-The live wrapper, installed adapter, trust root, Ed25519 public key, revision
+fixed-field policy consumed by trusted delivery and immutable preparation. The
+live wrapper, installed adapter, trust root, Ed25519 public key, revision
 allowlist, replay journals, retention roots, runtime environment, and request
 root must be independently inspected. Historical diagnostics and successful CI
 are not current live evidence.
-
-Owner-local recovery verification evidence is securely installed and refreshed
-through the existing receiver custody procedure: transfer the authenticated
-contract to a temporary file inside the receiver-owned operational custody
-directory, verify the canonical bytes, contract, backup ID, restore/database
-identity, archive digest, `verifiedAt`, and `freshUntil`, then atomically rename
-it into `backup-recovery-evidence.json` with owner-only file mode and a private
-owner-controlled directory. Refreshing it is permitted only after a new
-independent disposable restore and matching successful backup-service journal
-entry. The prerequisite record is refreshed by the established release
-inspection mechanism in the same custody directory and is checked for its
-source, freshness, and blocking list. Neither record is added to or rewritten
-inside `receiver-authorization-policy.json`, and this repository task does not
-install or modify production files.
 
 Any missing, contradictory, stale, expired, or ambiguous prerequisite is a
 refusal. Production stays untouched.

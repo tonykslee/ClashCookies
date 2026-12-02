@@ -364,17 +364,6 @@ def _receiver_preflight(config: DeployConfig, target_sha: str, *, identity_sha: 
             if not raw or len(raw) > 4 * 1024 * 1024:
                 raise RuntimeError(label + " is empty or oversized")
             return raw
-        def private_file(path, label):
-            path = Path(path)
-            meta = os.lstat(path)
-            if not stat.S_ISREG(meta.st_mode) or stat.S_ISLNK(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
-                raise RuntimeError(label + " is not private receiver-owned custody")
-            return regular(path, label)
-        def private_directory(path, label):
-            path = Path(path)
-            meta = os.lstat(path)
-            if not stat.S_ISDIR(meta.st_mode) or stat.S_ISLNK(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
-                raise RuntimeError(label + " is not a private receiver-owned custody directory")
         def directory(path, label):
             meta = os.lstat(path)
             if not stat.S_ISDIR(meta.st_mode) or stat.S_ISLNK(meta.st_mode):
@@ -400,10 +389,21 @@ def _receiver_preflight(config: DeployConfig, target_sha: str, *, identity_sha: 
             raise RuntimeError("receiver allowlist path is not an absolute POSIX path")
         allowlist, allowlist_sha = obj(allowlist_path, "receiver authorization allowlist")
         state, state_sha = obj(state_path, "retention state")
-        expected_identity, expected_identity_sha = obj(args["expected_identity"], "receiver expected candidate identity")
-        offline_expectation, offline_expectation_sha = obj(args["offline_expectation"], "receiver offline verification expectation")
-        if expected_identity.get("source_sha") != args["expected_target_sha"] and args.get("candidate_identity_sha256"):
-            raise RuntimeError("receiver expected identity is not bound to the requested candidate")
+        expected_identity = None
+        expected_identity_sha = None
+        offline_expectation = None
+        offline_expectation_sha = None
+        expected_identity_path = Path(args["expected_identity"])
+        offline_expectation_path = Path(args["offline_expectation"])
+        if expected_identity_path.exists() or expected_identity_path.is_symlink():
+            expected_identity, expected_identity_sha = obj(expected_identity_path, "receiver expected candidate identity")
+        if offline_expectation_path.exists() or offline_expectation_path.is_symlink():
+            offline_expectation, offline_expectation_sha = obj(offline_expectation_path, "receiver offline verification expectation")
+        if args.get("candidate_identity_sha256"):
+            if expected_identity is None or offline_expectation is None:
+                raise RuntimeError("candidate-specific receiver expectations are not installed")
+            if expected_identity.get("source_sha") != args["expected_target_sha"]:
+                raise RuntimeError("receiver expected identity is not bound to the requested candidate")
         now = datetime.now(timezone.utc)
         def command(argv, label):
             result = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=30)
@@ -424,26 +424,24 @@ def _receiver_preflight(config: DeployConfig, target_sha: str, *, identity_sha: 
                 backup_id = message.split("backupId=", 1)[1].split()[0]
                 successful_backup = {"backupId": backup_id, "message": message, "observedAt": datetime.fromtimestamp(int(entry.get("__REALTIME_TIMESTAMP", "0")) / 1000000, tz=timezone.utc).isoformat().replace("+00:00", "Z")}
         if successful_backup is None or "Result=success" not in show:
-            raise RuntimeError("backup freshness/recoverability is not proven by the established backup service")
+            raise RuntimeError("backup freshness is not proven by the established backup service")
         backup_observed = datetime.fromisoformat(successful_backup["observedAt"].replace("Z", "+00:00"))
         if backup_observed > now or (now - backup_observed).total_seconds() > args["backup_max_age_seconds"]:
             raise RuntimeError("established backup success evidence is stale or future-dated")
-        operational_root = Path(args["operational_custody_root"])
-        private_directory(operational_root, "receiver operational custody")
-        recovery_path = operational_root / "backup-recovery-evidence.json"
-        prerequisites_path = operational_root / "operational-prerequisites.json"
-        recovery, recovery_sha = obj(recovery_path, "backup recovery evidence")
-        private_file(recovery_path, "backup recovery evidence")
-        if recovery.get("contract") != "clashcookies.backup-recovery-evidence" or recovery.get("version") != 1 or recovery.get("authenticated") is not True or recovery.get("source") != "backup-recovery-verification":
-            raise RuntimeError("backup recovery evidence contract is unsupported")
-        if recovery.get("backupId") != successful_backup["backupId"]:
-            raise RuntimeError("backup recovery evidence is not bound to the latest successful backup")
-        recovery_observed = datetime.fromisoformat(str(recovery.get("verifiedAt")).replace("Z", "+00:00"))
-        if recovery_observed.tzinfo is None or recovery_observed > now or (now - recovery_observed).total_seconds() > args["backup_max_age_seconds"]:
-            raise RuntimeError("backup recovery evidence is stale or future-dated")
-        restore = recovery.get("restore")
-        if not isinstance(restore, dict) or restore.get("status") != "verified" or restore.get("mode") != "disposable" or not isinstance(restore.get("databaseIdentitySha256"), str) or len(restore["databaseIdentitySha256"]) != 64 or not isinstance(restore.get("archiveSha256"), str) or len(restore["archiveSha256"]) != 64:
-            raise RuntimeError("backup recovery evidence does not prove an independent disposable restore")
+        recovery = None
+        for line in journal.splitlines():
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            message = str(entry.get("MESSAGE", ""))
+            if "[backup] recovery-verified " not in message:
+                continue
+            fields = dict(item.split("=", 1) for item in message.split() if "=" in item)
+            if fields.get("backupId") == successful_backup["backupId"]:
+                recovery = {"status": "verified", "mode": "disposable", "backupId": fields["backupId"], "databaseIdentitySha256": fields.get("databaseIdentitySha256"), "archiveSha256": fields.get("archiveSha256")}
+        if not isinstance(recovery, dict) or not isinstance(recovery.get("databaseIdentitySha256"), str) or len(recovery["databaseIdentitySha256"]) != 64 or not isinstance(recovery.get("archiveSha256"), str) or len(recovery["archiveSha256"]) != 64:
+            raise RuntimeError("independent backup recovery evidence is unavailable; run the established disposable-restore verification and refresh its backup-service journal before retrying")
         container_ids = [item.strip() for item in command([args["docker"], "ps", "--filter", "name=^" + args["container_name"] + "$", "--format", "{{.ID}}"], "singleton inspection").splitlines() if item.strip()]
         if len(container_ids) != 1:
             raise RuntimeError("current production singleton ownership is not exactly one")
@@ -478,17 +476,9 @@ def _receiver_preflight(config: DeployConfig, target_sha: str, *, identity_sha: 
             if digest != expected:
                 raise RuntimeError(name + " parity does not match the approved receiver material")
             parity[name] = {"path": path, "sha256": digest}
-        backup = {"fresh": True, "recoverable": restore.get("status") == "verified", "source": "systemd-backup-service", "recoveryEvidenceSha256": recovery_sha, "restore": restore, **successful_backup}
+        backup = {"fresh": True, "recoverable": recovery.get("status") == "verified", "source": "systemd-backup-service", "restore": recovery, **successful_backup}
         singleton = {"count": 1, "containerId": container_ids[0], "labels": labels, "source": "docker-inspection"}
         migration = None
-        prerequisites, prerequisites_sha = obj(prerequisites_path, "receiver operational prerequisites")
-        private_file(prerequisites_path, "receiver operational prerequisites")
-        if prerequisites.get("contract") != "clashcookies.receiver-operational-prerequisites" or prerequisites.get("version") != 1 or prerequisites.get("source") != "receiver-established-release-inspection" or not isinstance(prerequisites.get("blocking"), list):
-            raise RuntimeError("receiver operational prerequisites are malformed")
-        prerequisites_observed = datetime.fromisoformat(str(prerequisites.get("observedAt")).replace("Z", "+00:00"))
-        prerequisites_expires = datetime.fromisoformat(str(prerequisites.get("freshUntil")).replace("Z", "+00:00"))
-        if prerequisites_observed.tzinfo is None or prerequisites_expires.tzinfo is None or prerequisites_observed > now or prerequisites_expires <= now:
-            raise RuntimeError("receiver operational prerequisites are stale or future-dated")
         journal = {}
         for name, path_text in (("activation", args["activation_journal"]), ("delivery", policy.get("journal_path"))):
             if not isinstance(path_text, str):
@@ -545,7 +535,7 @@ def _receiver_preflight(config: DeployConfig, target_sha: str, *, identity_sha: 
                 "allowlist": allowlist,
             },
             "expectations": {"identityPath": args["expected_identity"], "identitySha256": expected_identity_sha, "expectationPath": args["offline_expectation"], "expectationSha256": offline_expectation_sha, "offlineExpectation": offline_expectation},
-            "operational": {"contract": "clashcookies.receiver-operational-observation", "version": 2, "authenticated": True, "source": "receiver-established-operational-inspection", "observedAt": now.isoformat().replace("+00:00", "Z"), "freshUntil": (now + timedelta(seconds=args["backup_max_age_seconds"])).isoformat().replace("+00:00", "Z"), "targetSha": args["target_sha"], "candidateIdentitySha256": args.get("candidate_identity_sha256"), "preparationMetadataSha256": args.get("preparation_sha256"), "incumbentRelease": state.get("active_release"), "pointerGeneration": state.get("pointer_generation"), "backup": backup, "health": health, "singleton": singleton, "storage": storage, "migrationPlan": migration, "parity": parity, "prerequisites": {**prerequisites, "sha256": prerequisites_sha}},
+            "operational": {"contract": "clashcookies.receiver-operational-observation", "version": 2, "authenticated": True, "source": "receiver-established-operational-inspection", "observedAt": now.isoformat().replace("+00:00", "Z"), "freshUntil": (now + timedelta(seconds=args["backup_max_age_seconds"])).isoformat().replace("+00:00", "Z"), "targetSha": args["target_sha"], "candidateIdentitySha256": args.get("candidate_identity_sha256"), "preparationMetadataSha256": args.get("preparation_sha256"), "incumbentRelease": state.get("active_release"), "pointerGeneration": state.get("pointer_generation"), "backup": backup, "health": health, "singleton": singleton, "storage": storage, "migrationPlan": migration, "parity": parity},
             "journals": journal,
         }, sort_keys=True))
         ''').strip()
@@ -554,7 +544,6 @@ def _receiver_preflight(config: DeployConfig, target_sha: str, *, identity_sha: 
         "publication_root": config.receiver_path("publication_root"),
         "authorization_policy": config.receiver_path("authorization_policy"),
         "activation_journal": config.receiver_path("activation_journal"),
-        "operational_custody_root": config.receiver_path("operational_custody_root"),
         "expected_identity": config.receiver_path("expected_identity"),
         "offline_expectation": config.receiver_path("offline_expectation"),
         "expected_target_sha": target_sha,
@@ -649,7 +638,7 @@ def _receiver_preflight(config: DeployConfig, target_sha: str, *, identity_sha: 
     retention = response.get("retention")
     operational = response.get("operational")
     expectations = response.get("expectations")
-    _require(isinstance(policy, dict) and isinstance(retention, dict) and isinstance(operational, dict) and isinstance(expectations, dict), "receiver preflight omitted trust, retention, expectation, or operational evidence", EXIT_RESUME)
+    _require(isinstance(policy, dict) and isinstance(retention, dict) and isinstance(operational, dict) and isinstance(expectations, dict), "receiver preflight omitted trust, retention, expectation, or operational observations", EXIT_RESUME)
     _require(policy.get("repository") == config.repository and policy.get("destination") == config.receiver_path("publication_root"), "receiver authorization policy is bound to the wrong release domain", EXIT_RESUME)
     _require(policy.get("artifactClass") == "production-candidate-runtime-evidence-v1" and policy.get("authorizationContext") == "owner-approved-production-candidate-delivery-v1", "receiver authorization policy is bound to the wrong authorization context", EXIT_RESUME)
     _require(type(retention.get("pointerGeneration")) is int and retention["pointerGeneration"] >= 0, "receiver pointer generation is missing or malformed", EXIT_RESUME)
@@ -659,7 +648,7 @@ def _receiver_preflight(config: DeployConfig, target_sha: str, *, identity_sha: 
     _require(operational.get("authenticated") is True and operational.get("source") == "receiver-established-operational-inspection" and operational.get("targetSha") == target_sha and operational.get("incumbentRelease") == retention.get("activeRelease") and operational.get("pointerGeneration") == retention.get("pointerGeneration"), "receiver operational evidence is not authenticated and release-bound", EXIT_RESUME)
     _require(operational.get("backup", {}).get("fresh") is True and operational.get("backup", {}).get("recoverable") is True, "receiver backup evidence is not current and recoverable", EXIT_RESUME)
     _require(operational.get("health", {}).get("status") == "ok" and operational.get("singleton", {}).get("count") == 1, "receiver current health/singleton evidence is not authoritative", EXIT_RESUME)
-    _require(operational.get("storage", {}).get("capacitySufficient") is True and operational.get("parity") and operational.get("prerequisites", {}).get("blocking") == [], "receiver operational prerequisites are incomplete", EXIT_RESUME)
+    _require(operational.get("storage", {}).get("capacitySufficient") is True and operational.get("parity"), "receiver operational observations are incomplete", EXIT_RESUME)
     migration = operational.get("migrationPlan")
     if identity_sha is not None:
         _require(isinstance(migration, dict), "receiver migration compatibility plan is missing", EXIT_RESUME)
@@ -1056,11 +1045,12 @@ def _install_remote_expectations(config: DeployConfig, identity: Any, receiver: 
     expectation_path = expected.get("expectationPath")
     old_identity = expected.get("identitySha256")
     old_expectation = expected.get("expectationSha256")
-    for value, label in ((identity_path, "receiver expected identity path"), (expectation_path, "receiver offline expectation path"), (old_identity, "receiver expected identity digest"), (old_expectation, "receiver offline expectation digest")):
+    for value, label in ((identity_path, "receiver expected identity path"), (expectation_path, "receiver offline expectation path")):
         _require(isinstance(value, str) and value != "", f"{label} is missing", EXIT_AUTHORIZATION)
     validate_remote_linux_path(identity_path, "receiver.expected_identity")
     validate_remote_linux_path(expectation_path, "receiver.offline_expectation")
-    _require(SHA256_RE.fullmatch(old_identity) is not None and SHA256_RE.fullmatch(old_expectation) is not None, "receiver expectation digest is malformed", EXIT_AUTHORIZATION)
+    for value, label in ((old_identity, "receiver expected identity digest"), (old_expectation, "receiver offline expectation digest")):
+        _require(value is None or (isinstance(value, str) and SHA256_RE.fullmatch(value) is not None), f"{label} is malformed", EXIT_AUTHORIZATION)
     identity_bytes = provenance._canonical_json(provenance._authorization_identity_payload(identity)) + b"\n"
     expectation_bytes = provenance._canonical_json(_offline_expectation(identity, provenance)) + b"\n"
     code = textwrap.dedent(
@@ -1098,8 +1088,8 @@ def _install_remote_expectations(config: DeployConfig, identity: Any, receiver: 
                     raise RuntimeError(label + " is not a private owner file")
         def install(path, payload, expected_old, expected_new, label):
             check_file(path, label)
-            current = path.read_bytes()
-            current_sha = hashlib.sha256(current).hexdigest()
+            current = path.read_bytes() if path.exists() else None
+            current_sha = hashlib.sha256(current).hexdigest() if current is not None else None
             if current_sha == expected_new:
                 if current != payload:
                     raise RuntimeError(label + " has the requested digest but different bytes")
@@ -1140,13 +1130,16 @@ def _install_remote_expectations(config: DeployConfig, identity: Any, receiver: 
                 raise RuntimeError("receiver authorization policy contract changed")
             identity_payload = base64.b64decode(args["identity"])
             expectation_payload = base64.b64decode(args["expectation"])
-            previous_identity = identity_path.read_bytes()
-            previous_expectation = expectation_path.read_bytes()
+            previous_identity = identity_path.read_bytes() if identity_path.exists() else None
+            previous_expectation = expectation_path.read_bytes() if expectation_path.exists() else None
             try:
                 identity_idempotent = install(identity_path, identity_payload, args["identity_old"], args["identity_new"], "receiver expected identity")
                 expectation_idempotent = install(expectation_path, expectation_payload, args["expectation_old"], args["expectation_new"], "receiver offline expectation")
             except Exception:
                 for path, payload in ((identity_path, previous_identity), (expectation_path, previous_expectation)):
+                    if payload is None:
+                        path.unlink(missing_ok=True)
+                        continue
                     staged_restore = path.with_name(path.name + ".deploy-main-restore.tmp")
                     staged_restore.unlink(missing_ok=True)
                     descriptor = os.open(staged_restore, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -1730,7 +1723,9 @@ def init_config(path: Path) -> int:
     _require(not path.exists(), f"refusing to overwrite existing configuration: {path}")
     value = {"contract": CONFIG_CONTRACT, "version": 1, "repository": "tonykslee/ClashCookies", "local": {"signing_private_key": "C:\\Users\\OWNER\\.clashcookies\\owner-private.pem", "signing_public_key": "C:\\Users\\OWNER\\.clashcookies\\owner-public.pem", "signing_key_id": "owner-ed25519-2026", "signing_key_fingerprint": "", "ssh_executable": "C:\\Windows\\System32\\OpenSSH\\ssh.exe", "scp_executable": "C:\\Windows\\System32\\OpenSSH\\scp.exe", "ssh_identity": "C:\\Users\\OWNER\\.clashcookies\\receiver-ed25519", "known_hosts": "C:\\Users\\OWNER\\.clashcookies\\known_hosts", "ssh_host": "receiver.example.invalid", "ssh_user": "owner", "ssh_port": 22}, "custody": {"workspace": "C:\\Users\\OWNER\\.clashcookies\\workspace", "evidence_root": "C:\\Users\\OWNER\\.clashcookies\\evidence", "allowlist": "C:\\Users\\OWNER\\.clashcookies\\revision-allowlist.json", "backup_evidence": "C:\\Users\\OWNER\\.clashcookies\\evidence\\backup.json", "recovery_evidence": "C:\\Users\\OWNER\\.clashcookies\\evidence\\recovery.json", "health_evidence": "C:\\Users\\OWNER\\.clashcookies\\evidence\\health.json", "singleton_evidence": "C:\\Users\\OWNER\\.clashcookies\\evidence\\singleton.json", "migration_evidence": "C:\\Users\\OWNER\\.clashcookies\\evidence\\migration.json", "verification_evidence": "C:\\Users\\OWNER\\.clashcookies\\evidence\\verification.json"}, "receiver": {"destination": "/srv/clashcookies/retention/publication", "repository_root": "/home/owner/apps/clashcookies-prod", "receiving_root": "/srv/clashcookies/receiving", "publication_root": "/srv/clashcookies/retention/publication", "prepared_root": "/srv/clashcookies/retention/prepared", "expected_identity": "/srv/clashcookies/receiving/candidate-identity.json", "trusted_root": "/srv/clashcookies/custody/trusted-root.jsonl", "offline_expectation": "/srv/clashcookies/custody/offline-verification-expectation.json", "attestation_cli": "/usr/local/bin/gh", "authorization_policy": "/srv/clashcookies/custody/receiver-authorization-policy.json", "activation_journal": "/srv/clashcookies/custody/activation-journal", "operational_preflight": "/srv/clashcookies/custody/operational-preflight.json", "activation_request_root": "/home/owner/.config/clashcookies/immutable-activation-requests", "preparation_script": "/home/owner/.local/lib/clashcookies/immutable_runtime_preparation.py", "dispatch_script": "/home/owner/.local/lib/clashcookies/production_workflow_dispatch.py", "adapter_script": "/home/owner/.local/lib/clashcookies/production_wrapper_immutable_runtime.py", "trusted_root_version": "", "deployment_lock_file": "/srv/clashcookies/run/deploy.lock", "legacy_source": "/srv/clashcookies/legacy", "database_headroom_bytes": 1610612736, "host_headroom_bytes": 1610612736}, "release": {"selection_request": "C:\\Users\\OWNER\\.clashcookies\\evidence\\selection-request.json", "candidate_identity": "C:\\Users\\OWNER\\.clashcookies\\evidence\\candidate-identity.json", "verification_context": "C:\\Users\\OWNER\\.clashcookies\\evidence\\verification-context.json", "service_zip": "C:\\Users\\OWNER\\.clashcookies\\evidence\\artifact-service.zip", "attestation_bundle": "C:\\Users\\OWNER\\.clashcookies\\evidence\\attestation-bundle.json", "allowlist": "C:\\Users\\OWNER\\.clashcookies\\revision-allowlist.json"}, "transport": {"delivery": "ssh", "activation": "workflow", "workflow_name": "Deploy Production"}, "activation": {"operation_id": "", "retry_key": "", "incumbent_pointer_generation": 0}}
     value["receiver"].pop("operational_preflight", None)
-    value["receiver"]["operational_custody_root"] = "/srv/clashcookies/custody/operational"
+    value["receiver"].pop("operational_custody_root", None)
+    for name in ("backup_evidence", "recovery_evidence", "health_evidence", "singleton_evidence", "migration_evidence", "verification_evidence"):
+        value["custody"].pop(name, None)
     value["receiver"]["wrapper_script"] = "/home/owner/deploy-prod.sh"
     value["receiver"]["receiver_python_executable"] = "/usr/bin/python3"
     _write_json(path, value)

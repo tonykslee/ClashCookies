@@ -57,15 +57,13 @@ class DeployMainLinuxReceiverTests(unittest.TestCase):
         (custody / "delivery-journal").mkdir(mode=0o700)
         (custody / "public.pem").write_text("fixture\n", encoding="utf-8")
         (custody / "public.pem").chmod(0o600)
-        operational_custody = custody / "operational"
-        operational_custody.mkdir(mode=0o700)
         values = {
             "contract": deploy_main.CONFIG_CONTRACT,
             "version": 1,
             "repository": "tonykslee/ClashCookies",
             "local": {"known_hosts": str(known_hosts), "ssh_identity": str(identity_file), "ssh_host": "receiver", "ssh_user": "owner", "ssh_port": 22, "ssh_executable": "ssh", "scp_executable": "scp"},
             "custody": {"workspace": str(workspace), "evidence_root": str(root / "evidence"), "allowlist": str(root / "owner-allowlist.json")},
-            "receiver": {"publication_root": str(receiver_root / "publication"), "prepared_root": str(receiver_root / "prepared"), "expected_identity": str(receiver_root / "candidate-identity.json"), "offline_expectation": str(custody / "offline-verification-expectation.json"), "authorization_policy": str(policy_path), "trusted_root": str(custody / "trusted-root.jsonl"), "operational_custody_root": str(operational_custody), "receiving_root": str(receiver_root / "receiving"), "activation_request_root": str(receiver_root / "requests"), "receiver_python_executable": "/usr/bin/python3"},
+            "receiver": {"publication_root": str(receiver_root / "publication"), "prepared_root": str(receiver_root / "prepared"), "expected_identity": str(receiver_root / "candidate-identity.json"), "offline_expectation": str(custody / "offline-verification-expectation.json"), "authorization_policy": str(policy_path), "trusted_root": str(custody / "trusted-root.jsonl"), "receiving_root": str(receiver_root / "receiving"), "activation_request_root": str(receiver_root / "requests"), "receiver_python_executable": "/usr/bin/python3"},
         }
         values["custody"]["evidence_root"] = str(root / "evidence")
         Path(values["custody"]["evidence_root"]).mkdir(mode=0o700)
@@ -92,7 +90,12 @@ class DeployMainLinuxReceiverTests(unittest.TestCase):
         policy_path = Path(config.receiver["authorization_policy"])
         policy = json.loads(policy_path.read_text(encoding="utf-8"))
         allowlist = Path(policy["allowlist_path"])
-        return {"authorizationPolicy": {"path": str(policy_path), "allowlistPath": str(allowlist), "allowlistSha256": hashlib.sha256(allowlist.read_bytes()).hexdigest(), "allowlist": json.loads(allowlist.read_text(encoding="utf-8"))}, "expectations": {"identityPath": config.receiver["expected_identity"], "identitySha256": hashlib.sha256(b"{}\n").hexdigest(), "expectationPath": config.receiver["offline_expectation"], "expectationSha256": hashlib.sha256(b"{}\n").hexdigest()}}
+        expectations = {"identityPath": config.receiver["expected_identity"], "expectationPath": config.receiver["offline_expectation"]}
+        identity_path = Path(config.receiver["expected_identity"])
+        expectation_path = Path(config.receiver["offline_expectation"])
+        if identity_path.is_file() and expectation_path.is_file():
+            expectations.update({"identitySha256": hashlib.sha256(identity_path.read_bytes()).hexdigest(), "expectationSha256": hashlib.sha256(expectation_path.read_bytes()).hexdigest()})
+        return {"authorizationPolicy": {"path": str(policy_path), "allowlistPath": str(allowlist), "allowlistSha256": hashlib.sha256(allowlist.read_bytes()).hexdigest(), "allowlist": json.loads(allowlist.read_text(encoding="utf-8"))}, "expectations": expectations}
 
     def test_non_root_allowlist_and_private_request_custody_execute_embedded_scripts(self) -> None:
         with tempfile.TemporaryDirectory(prefix="clashcookies-linux-custody-") as directory:
@@ -123,7 +126,7 @@ class DeployMainLinuxReceiverTests(unittest.TestCase):
             finally:
                 custody.chmod(0o700)
 
-    def test_non_root_embedded_preflight_requires_independent_recovery_and_live_observations(self) -> None:
+    def test_non_root_embedded_preflight_uses_established_recovery_journal_without_operational_json(self) -> None:
         with tempfile.TemporaryDirectory(prefix="clashcookies-linux-preflight-") as directory:
             root = Path(directory)
             config = self._config(root)
@@ -145,15 +148,6 @@ class DeployMainLinuxReceiverTests(unittest.TestCase):
             state = {"active_release": "legacy-runtime-baseline", "previous_known_good_release": "legacy-runtime-baseline", "pointer_generation": 4, "activation_operations": {}}
             (publication / "retention-state.json").write_text(json.dumps(state), encoding="utf-8")
             now = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat().replace("+00:00", "Z")
-            recovery = {"contract": "clashcookies.backup-recovery-evidence", "version": 1, "authenticated": True, "source": "backup-recovery-verification", "backupId": "fixture-backup-001", "verifiedAt": now, "restore": {"status": "verified", "mode": "disposable", "databaseIdentitySha256": "e" * 64, "archiveSha256": "5" * 64}}
-            operational_custody = Path(config.receiver["operational_custody_root"])
-            recovery_path = operational_custody / "backup-recovery-evidence.json"
-            recovery_path.write_bytes(provenance._canonical_json(recovery))
-            recovery_path.chmod(0o600)
-            prerequisites = {"contract": "clashcookies.receiver-operational-prerequisites", "version": 1, "source": "receiver-established-release-inspection", "observedAt": now, "freshUntil": (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat().replace("+00:00", "Z"), "blocking": []}
-            prerequisites_path = operational_custody / "operational-prerequisites.json"
-            prerequisites_path.write_bytes(provenance._canonical_json(prerequisites))
-            prerequisites_path.chmod(0o600)
             policy_path = Path(config.receiver["authorization_policy"])
             policy_before = policy_path.read_bytes()
             tool_root = root / "tools"
@@ -163,9 +157,10 @@ class DeployMainLinuxReceiverTests(unittest.TestCase):
                 path.write_text("#!/usr/bin/env python3\n" + source, encoding="utf-8")
                 path.chmod(0o700)
                 return str(path)
+            journal_source = "import json,time\nprint(json.dumps({'MESSAGE':'[backup] completed backupId=fixture-backup-001','__REALTIME_TIMESTAMP':str(int((time.time()-5)*1000000))}))\nprint(json.dumps({'MESSAGE':'[backup] recovery-verified backupId=fixture-backup-001 databaseIdentitySha256=" + "e" * 64 + " archiveSha256=" + "5" * 64 + "','__REALTIME_TIMESTAMP':str(int((time.time()-5)*1000000))}))"
             config.receiver.update({
                 "systemctl_executable": tool("systemctl", "import sys\nprint('Result=success ActiveState=active')"),
-                "journalctl_executable": tool("journalctl", "import json,time\nprint(json.dumps({'MESSAGE':'[backup] completed backupId=fixture-backup-001','__REALTIME_TIMESTAMP':str(int((time.time()-5)*1000000))}))"),
+                "journalctl_executable": tool("journalctl", journal_source),
                 "docker_executable": tool("docker", "import json,sys\nprint('container-id-1' if sys.argv[1] == 'ps' else json.dumps([{'Config':{'Labels':{'com.clashcookies.runtime':'immutable'}}}]))"),
                 "curl_executable": tool("curl", "import json\nprint(json.dumps({'status':'ok','service':'clashcookies','runtime':{'runtime_identity_sha256':'legacy-runtime-baseline'}}))"),
                 "df_executable": tool("df", f"print('Filesystem 1024-blocks Used Available Capacity Mounted on')\nprint('/dev/one 1000000 1 999999 1% {publication}')\nprint('/dev/two 1000000 1 999999 1% {config.receiver['prepared_root']}')"),
@@ -188,28 +183,9 @@ class DeployMainLinuxReceiverTests(unittest.TestCase):
             with patch.dict(os.environ, {delivery.RECEIVER_AUTHORIZATION_POLICY_ENV: str(policy_path), preparation.RECEIVER_AUTHORIZATION_POLICY_ENV: str(policy_path)}, clear=False):
                 delivery._load_receiver_authorization_policy(policy_path, ROOT, Path(config.receiver["receiving_root"]), Path(config.receiver["publication_root"]), identity)
                 preparation._load_policy(policy_path, ROOT, Path(config.receiver["publication_root"]), Path(config.receiver["prepared_root"]), Path(config.receiver["trusted_root"]))
-            recovery["restore"]["status"] = "asserted"
-            recovery_path.write_bytes(provenance._canonical_json(recovery))
-            recovery_path.chmod(0o600)
-            with self.assertRaises(deploy_main.DeployMainError):
-                deploy_main._receiver_preflight(config, "a" * 40, identity_sha=None, runner=self._runner)
-            recovery["restore"]["status"] = "verified"
-            recovery_path.write_bytes(provenance._canonical_json(recovery))
-            recovery_path.chmod(0o600)
-            recovery_path.unlink()
-            with self.assertRaises(deploy_main.DeployMainError):
-                deploy_main._receiver_preflight(config, "a" * 40, identity_sha=None, runner=self._runner)
-            recovery_path.write_bytes(provenance._canonical_json(recovery))
-            recovery_path.chmod(0o600)
-            prerequisites["freshUntil"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
-            prerequisites_path.write_bytes(provenance._canonical_json(prerequisites))
-            prerequisites_path.chmod(0o600)
-            with self.assertRaises(deploy_main.DeployMainError):
-                deploy_main._receiver_preflight(config, "a" * 40, identity_sha=None, runner=self._runner)
-            prerequisites["freshUntil"] = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
-            prerequisites.pop("contract")
-            prerequisites_path.write_bytes(provenance._canonical_json(prerequisites))
-            prerequisites_path.chmod(0o600)
+            journal_path = Path(config.receiver["journalctl_executable"])
+            journal_path.write_text("#!/usr/bin/env python3\nimport json,time\nprint(json.dumps({'MESSAGE':'[backup] completed backupId=fixture-backup-001','__REALTIME_TIMESTAMP':str(int((time.time()-5)*1000000))}))\n", encoding="utf-8")
+            journal_path.chmod(0o700)
             with self.assertRaises(deploy_main.DeployMainError):
                 deploy_main._receiver_preflight(config, "a" * 40, identity_sha=None, runner=self._runner)
 
@@ -237,6 +213,8 @@ class DeployMainLinuxReceiverTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="clashcookies-linux-expectations-") as directory:
             root = Path(directory)
             config = self._config(root)
+            Path(config.receiver["expected_identity"]).unlink()
+            Path(config.receiver["offline_expectation"]).unlink()
             receiver = self._receiver(config)
             identity_one = trusted_identity()
             identity_two = replace(identity_one, source_sha="2" * 40, producer_revision="2" * 40, signer_revision="2" * 40)
