@@ -172,6 +172,72 @@ From the droplet host, use:
 
 `/livez` is process liveness only. `/healthz` should succeed only when the app is ready.
 
+## Owner-operated Windows deployment command (P0)
+
+`scripts\deploy-main.cmd` is the owner-local orchestration entry point. It
+does not replace the receiver, trusted sender, immutable preparation, durable
+activation transaction, retention store, or `Deploy Production` workflow. It
+coordinates those existing boundaries from native Windows and keeps private
+keys, SSH configuration, receiver paths, and sanitized evidence outside the
+checkout.
+
+Run these commands from `C:\Projects\ClashCookies>` in Command Prompt:
+
+```cmd
+scripts\deploy-main.cmd --init-config
+```
+
+Edit `%USERPROFILE%\.clashcookies\deploy-main.json` and create the owner-local
+workspace/evidence directories. Configure the exact approved OpenSSH executable,
+identity, pinned `known_hosts`, Ed25519 public/private key paths, receiver-owned
+POSIX paths, independent trust-root version, backup/recovery evidence, and the
+exact candidate identity, verification context, service ZIP, attestation bundle,
+and revision allowlist. The template contains placeholders and is never a
+credential source.
+
+Run the read-only gate before delivery:
+
+```cmd
+scripts\deploy-main.cmd --preflight
+```
+
+An ordinary run is:
+
+```cmd
+scripts\deploy-main.cmd
+```
+
+The command resolves and pins `origin/main`, checks incumbent/target identity,
+reuses byte-verified retained evidence, proposes any missing producer/signer
+revision allowlist entries for explicit approval, prepares and displays each
+authorization, and prompts before local signing and activation. Delivery always
+uses the existing trusted SSH sender. Activation uses exactly the configured
+`workflow` or `ssh` transport; it never silently falls back. Successful
+activation verifies the durable wrapper result and application `/healthz`
+database/Discord readiness, exact `BUILD_SHA`, runtime identity, singleton and
+rollback-retention evidence.
+
+Inspect the persisted sanitized state without contacting the receiver:
+
+```cmd
+scripts\deploy-main.cmd --status
+```
+
+If a process or connection interruption occurs, inspect the state and receiver
+evidence first, then resume only the exact persisted operation:
+
+```cmd
+scripts\deploy-main.cmd --resume
+```
+
+The command refuses a missing, stale, expired, consumed, or ambiguous authority;
+it does not generate a replacement authorization automatically. Exit codes are
+`0` success, `2` blocked preflight/configuration, `3` declined approval, `4`
+authorization failure/expiry, `5` trusted delivery failure, `6` activation or
+verification failure, and `7` interruption/recovery required. This command has
+not been used to deploy production by repository validation; disposable/mocked
+tests remain the validation boundary.
+
 ## Deployment Notes
 
 ### FB-028A off-host runtime artifact evidence
