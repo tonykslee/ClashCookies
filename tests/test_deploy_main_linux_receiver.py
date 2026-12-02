@@ -62,7 +62,7 @@ class DeployMainLinuxReceiverTests(unittest.TestCase):
             "version": 1,
             "repository": "tonykslee/ClashCookies",
             "local": {"known_hosts": str(known_hosts), "ssh_identity": str(identity_file), "ssh_host": "receiver", "ssh_user": "owner", "ssh_port": 22, "ssh_executable": "ssh", "scp_executable": "scp"},
-            "custody": {"workspace": str(workspace), "evidence_root": str(root / "evidence"), "allowlist": str(root / "owner-allowlist.json"), "recovery_evidence": str(root / "evidence" / "recovery.json")},
+            "custody": {"workspace": str(workspace), "evidence_root": str(root / "evidence"), "allowlist": str(root / "owner-allowlist.json")},
             "receiver": {"publication_root": str(receiver_root / "publication"), "prepared_root": str(receiver_root / "prepared"), "expected_identity": str(receiver_root / "candidate-identity.json"), "offline_expectation": str(custody / "offline-verification-expectation.json"), "authorization_policy": str(policy_path), "trusted_root": str(custody / "trusted-root.jsonl"), "receiving_root": str(receiver_root / "receiving"), "activation_request_root": str(receiver_root / "requests"), "receiver_python_executable": "/usr/bin/python3"},
         }
         values["custody"]["evidence_root"] = str(root / "evidence")
@@ -75,23 +75,6 @@ class DeployMainLinuxReceiverTests(unittest.TestCase):
         local_allowlist = Path(values["custody"]["allowlist"])
         local_allowlist.write_bytes(allowlist_path.read_bytes())
         local_allowlist.chmod(0o600)
-        archive_path = root / "recovery" / "clashcookies-prod-fixture-backup-001.dump.age"
-        archive_path.parent.mkdir(mode=0o700)
-        archive_path.write_bytes(b"disposable archive bytes produced by the recovery fixture")
-        archive_path.chmod(0o600)
-        archive_sha = hashlib.sha256(archive_path.read_bytes()).hexdigest()
-        now = datetime.now(timezone.utc)
-        recovery = {
-            "contract": deploy_main.WINDOWS_RECOVERY_EVIDENCE_CONTRACT,
-            "version": 1,
-            "source": {"authority": "existing-production-wrapper-operational-preflight", "databaseIdentitySha256": "d" * 64},
-            "status": "verified",
-            "backup": {"backupId": "fixture-backup-001", "archivePath": str(archive_path), "archiveSha256": archive_sha, "archiveBytes": archive_path.stat().st_size, "objectKey": "clashcookies-prod/daily/fixture/clashcookies-prod-fixture-backup-001.dump.age", "objectSha256": archive_sha, "objectBytes": archive_path.stat().st_size},
-            "restore": {"status": "verified", "mode": "disposable", "observedAt": now.isoformat().replace("+00:00", "Z"), "freshUntil": (now + timedelta(minutes=30)).isoformat().replace("+00:00", "Z"), "destinationDatabaseIdentitySha256": "e" * 64, "pgRestoreList": "verified", "transactionalRestore": "verified"},
-        }
-        recovery_path = Path(values["custody"]["recovery_evidence"])
-        recovery_path.write_bytes(deploy_main._canonical(recovery) + b"\n")
-        recovery_path.chmod(0o600)
         return deploy_main.DeployConfig(values, root / "deploy-main.json", ROOT)
 
     @staticmethod
@@ -174,7 +157,7 @@ class DeployMainLinuxReceiverTests(unittest.TestCase):
                 path.write_text("#!/usr/bin/env python3\n" + source, encoding="utf-8")
                 path.chmod(0o700)
                 return str(path)
-            journal_source = "import json,time\nprint(json.dumps({'MESSAGE':'[backup] completed backupId=fixture-backup-001','__REALTIME_TIMESTAMP':str(int((time.time()-5)*1000000))}))"
+            journal_source = "import json,time\nprint(json.dumps({'MESSAGE':'[backup] completed backupId=fixture-backup-001','__REALTIME_TIMESTAMP':str(int((time.time()-5)*1000000))}))\nprint(json.dumps({'MESSAGE':'[backup] recovery-verified backupId=fixture-backup-001 databaseIdentitySha256=" + "e" * 64 + " archiveSha256=" + "5" * 64 + "','__REALTIME_TIMESTAMP':str(int((time.time()-5)*1000000))}))"
             config.receiver.update({
                 "systemctl_executable": tool("systemctl", "import sys\nprint('Result=success ActiveState=active')"),
                 "journalctl_executable": tool("journalctl", journal_source),
@@ -192,8 +175,7 @@ class DeployMainLinuxReceiverTests(unittest.TestCase):
             result = deploy_main._receiver_preflight(config, "a" * 40, identity_sha=None, runner=self._runner)
             operational = result["operational"]
             self.assertTrue(operational["backup"]["recoverable"])
-            self.assertEqual(operational["backup"]["restore"]["sourceDatabaseIdentitySha256"], "d" * 64)
-            self.assertEqual(operational["backup"]["restore"]["destinationDatabaseIdentitySha256"], "e" * 64)
+            self.assertEqual(operational["backup"]["restore"]["databaseIdentitySha256"], "e" * 64)
             self.assertEqual(operational["health"]["runtime"]["runtime_identity_sha256"], "legacy-runtime-baseline")
             self.assertTrue(operational["storage"]["availableInodes"])
             self.assertEqual(policy_path.read_bytes(), policy_before)
@@ -202,7 +184,7 @@ class DeployMainLinuxReceiverTests(unittest.TestCase):
                 delivery._load_receiver_authorization_policy(policy_path, ROOT, Path(config.receiver["receiving_root"]), Path(config.receiver["publication_root"]), identity)
                 preparation._load_policy(policy_path, ROOT, Path(config.receiver["publication_root"]), Path(config.receiver["prepared_root"]), Path(config.receiver["trusted_root"]))
             journal_path = Path(config.receiver["journalctl_executable"])
-            Path(config.custody["recovery_evidence"]).unlink()
+            journal_path.write_text("#!/usr/bin/env python3\nimport json,time\nprint(json.dumps({'MESSAGE':'[backup] completed backupId=fixture-backup-001','__REALTIME_TIMESTAMP':str(int((time.time()-5)*1000000))}))\n", encoding="utf-8")
             journal_path.chmod(0o700)
             with self.assertRaises(deploy_main.DeployMainError):
                 deploy_main._receiver_preflight(config, "a" * 40, identity_sha=None, runner=self._runner)

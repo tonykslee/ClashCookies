@@ -61,8 +61,6 @@ class DisposableDeploymentTransport:
         self.expected_identity = root / "receiver" / "candidate-identity.json"
         self.offline_expectation = root / "receiver" / "offline-verification-expectation.json"
         self.observation = root / "receiver" / "observation.json"
-        self.recovery_archive = root / "recovery" / "clashcookies-prod-fixture-backup-001.dump.age"
-        self.recovery_evidence = root / "owner" / "evidence" / "recovery-evidence.json"
         self._write_receiver_fixture()
         self._write_runtime_tools()
 
@@ -103,36 +101,6 @@ class DisposableDeploymentTransport:
             "releases": {},
             "activation_operations": {},
         }, sort_keys=True), encoding="utf-8")
-        self.recovery_archive.parent.mkdir(parents=True, exist_ok=True)
-        self.recovery_archive.write_bytes(b"disposable archive bytes produced by the recovery fixture")
-        archive_sha = hashlib.sha256(self.recovery_archive.read_bytes()).hexdigest()
-        now = datetime.now(timezone.utc)
-        recovery = {
-            "contract": deploy_main.WINDOWS_RECOVERY_EVIDENCE_CONTRACT,
-            "version": 1,
-            "source": {"authority": "existing-production-wrapper-operational-preflight", "databaseIdentitySha256": "e" * 64},
-            "status": "verified",
-            "backup": {
-                "backupId": "fixture-backup-001",
-                "archivePath": str(self.recovery_archive),
-                "archiveSha256": archive_sha,
-                "archiveBytes": self.recovery_archive.stat().st_size,
-                "objectKey": "clashcookies-prod/daily/fixture/clashcookies-prod-fixture-backup-001.dump.age",
-                "objectSha256": archive_sha,
-                "objectBytes": self.recovery_archive.stat().st_size,
-            },
-            "restore": {
-                "status": "verified",
-                "mode": "disposable",
-                "observedAt": now.isoformat().replace("+00:00", "Z"),
-                "freshUntil": (now + timedelta(hours=24)).isoformat().replace("+00:00", "Z"),
-                "destinationDatabaseIdentitySha256": "d" * 64,
-                "pgRestoreList": "verified",
-                "transactionalRestore": "verified",
-            },
-        }
-        self.recovery_evidence.parent.mkdir(parents=True, exist_ok=True)
-        self.recovery_evidence.write_bytes(deploy_main._canonical(recovery) + b"\n")
 
     @staticmethod
     def _allowlist(producer: str = "a" * 40, signer: str = "b" * 40) -> dict[str, object]:
@@ -175,10 +143,7 @@ class DisposableDeploymentTransport:
             "source": "receiver-established-operational-inspection",
             "observedAt": now.isoformat().replace("+00:00", "Z"),
             "freshUntil": (now - timedelta(minutes=1) if self.stale_operational else now + timedelta(minutes=10)).isoformat().replace("+00:00", "Z"),
-            # The receiver reports only the backup service's retained object.
-            # Recoverability is added by deploy_main only after it consumes the
-            # owner-operated Windows observation above.
-            "backup": {"fresh": True, "recoverable": False, "backupId": "fixture-backup-001"},
+            "backup": {"fresh": True, "recoverable": True, "backupId": "fixture-backup-001", "recoveryEvidenceSha256": "4" * 64, "restore": {"status": "verified", "mode": "disposable", "databaseIdentitySha256": "e" * 64, "archiveSha256": "5" * 64}},
             "health": {"status": "ok", "service": "clashcookies"},
             "singleton": {"count": 1, "owner": "receiver-retention"},
             "storage": {"capacitySufficient": True},
@@ -461,7 +426,7 @@ class DeployMainIntegrationTests(unittest.TestCase):
                 "operational_custody_root": "/srv/clashcookies/custody/operational",
                 "destination": "/srv/clashcookies/retention/publication", "repository_root": "/srv/clashcookies/repository", "receiving_root": "/srv/clashcookies/receiving", "publication_root": "/srv/clashcookies/retention/publication", "prepared_root": "/srv/clashcookies/retention/prepared", "expected_identity": "/srv/clashcookies/receiving/candidate-identity.json", "trusted_root": "/srv/clashcookies/custody/trusted-root.jsonl", "offline_expectation": "/srv/clashcookies/custody/offline-verification-expectation.json", "attestation_cli": "/usr/local/bin/gh", "authorization_policy": "/srv/clashcookies/custody/receiver-authorization-policy.json", "activation_journal": "/srv/clashcookies/custody/activation-journal", "activation_request_root": "/srv/clashcookies/requests", "preparation_script": "/srv/clashcookies/prepare.py", "dispatch_script": "/srv/clashcookies/dispatch.py", "adapter_script": "/srv/clashcookies/adapter.py", "approved_wrapper_sha256": "1" * 64, "approved_adapter_sha256": "2" * 64, "approved_dispatch_sha256": "3" * 64, "trusted_root_version": "0123456789abcdef", "deployment_lock_file": "/srv/clashcookies/deploy.lock", "legacy_source": "/srv/clashcookies/legacy", "container_name": "clashcookies-app", "host_port": 8085, "health_path": "/healthz",
             }
-            value = {"contract": deploy_main.CONFIG_CONTRACT, "version": 1, "repository": "tonykslee/ClashCookies", "local": {"signing_private_key": str(private), "signing_public_key": str(public), "signing_key_id": "owner-test", "signing_key_fingerprint": fingerprint, "ssh_identity": str(owner / "ssh-identity"), "known_hosts": str(owner / "known-hosts"), "ssh_executable": sys.executable, "ssh_host": "disposable-receiver", "ssh_user": "owner", "ssh_port": 22, "openssl_executable": "openssl", "python_executable": sys.executable, "git_executable": "git", "gh_executable": "gh"}, "custody": {"workspace": str(workspace), "evidence_root": str(evidence), "allowlist": str(allowlist), "recovery_evidence": str(evidence / "recovery-evidence.json")}, "receiver": receiver, "release": {}, "transport": {"delivery": "ssh", "activation": "ssh"}, "activation": {"health_max_age_seconds": 305}}
+            value = {"contract": deploy_main.CONFIG_CONTRACT, "version": 1, "repository": "tonykslee/ClashCookies", "local": {"signing_private_key": str(private), "signing_public_key": str(public), "signing_key_id": "owner-test", "signing_key_fingerprint": fingerprint, "ssh_identity": str(owner / "ssh-identity"), "known_hosts": str(owner / "known-hosts"), "ssh_executable": sys.executable, "ssh_host": "disposable-receiver", "ssh_user": "owner", "ssh_port": 22, "openssl_executable": "openssl", "python_executable": sys.executable, "git_executable": "git", "gh_executable": "gh"}, "custody": {"workspace": str(workspace), "evidence_root": str(evidence), "allowlist": str(allowlist)}, "receiver": receiver, "release": {}, "transport": {"delivery": "ssh", "activation": "ssh"}, "activation": {"health_max_age_seconds": 305}}
             config_path = owner / "deploy-main.json"
             config_path.write_text(json.dumps(value), encoding="utf-8")
             config = deploy_main.load_config(config_path, ROOT)

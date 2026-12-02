@@ -46,25 +46,17 @@ authorities directly. A successful backup-service journal entry alone is not
 recoverability evidence: the established authority must expose a fresh,
 verified disposable-restore observation for the same backup, database
 identity, incumbent release, and pointer generation. The coordinator does not
-create or maintain per-release operational JSON records. The backup service
-still supplies only the latest successful `backupId`; the independent restore
-observation is owner-local because the established recovery procedure runs
-off-host on Windows. `deploy_main.py` consumes only the canonical output of
-`ops/backup/verify-windows-recovery.ps1`, verifies the retained archive's
-actual bytes and SHA-256 against the read-only B2 object metadata, binds the
-record to that latest `backupId`, checks its freshness window, and requires
-the procedure's verified disposable `pg_restore` result. The evidence carries
-the production source database identity from the established wrapper preflight
-separately from the disposable restore destination identity; deployment binds
-only the source identity to the wrapper migration plan. It never accepts a
-receiver journal assertion for recovery.
+create or maintain per-release operational JSON records. If the established
+authority cannot provide that observation, deployment stops with the exact
+missing prerequisite and the owner must run the existing disposable-restore
+verification procedure before retrying.
 
-If the owner-local observation is missing, stale, malformed, or bound to a
-different backup, deployment stops with the exact missing prerequisite. The
-owner then runs the existing off-host restore procedure through the narrow
-command documented in `ops/backup/README.md`; that command performs the
-read-only object check, decryption, disposable restore, and canonical evidence
-serialization. No PASS record is edited by hand.
+The deployment coordinator does not generate a Windows recovery helper, derive
+the production database identity, or create a new recovery-evidence contract.
+Those producer and provenance steps remain a separate backup-automation
+workstream. Until the established operator procedure exposes its authenticated
+observation through an existing authority, the coordinator remains fail-closed;
+no caller-supplied digest or hand-written PASS record is accepted.
 
 The receiver authorization policy remains the unchanged canonical v1
 fixed-field policy consumed by trusted delivery and immutable preparation. The

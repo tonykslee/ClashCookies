@@ -203,18 +203,6 @@ Run the read-only gate before delivery:
 scripts\deploy-main.cmd --preflight
 ```
 
-If a recovery observation is required before candidate intake, obtain the
-incumbent production source database identity first through the existing
-receiver migration-inspection authority:
-
-```cmd
-scripts\deploy-main.cmd --source-database-identity
-```
-
-Pass that exact printed digest to the established Windows disposable-restore
-procedure. This read-only command does not require candidate expectations,
-preparation metadata, or recovery evidence.
-
 An ordinary run is:
 
 ```cmd
