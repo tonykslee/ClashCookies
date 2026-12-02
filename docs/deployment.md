@@ -10,6 +10,47 @@ The mirror schema gate is intentionally strict for FB-002 P2: the production sou
 
 Production and staging *when provisioned* use droplet-hosted containers with health-gated promotion.
 
+## Owner-operated Windows entry point (#2235)
+
+After an independently approved `dev` → `main` promotion and successful main
+candidate workflows, the owner may run this one native Windows CMD entry point
+from `C:\Projects\ClashCookies>`:
+
+```cmd
+scripts\deploy-prod.cmd
+```
+
+The launcher reads the existing owner-local
+`%USERPROFILE%\.clashcookies\deploy-main.json` configuration without changing
+it. The configuration must already contain the trusted SSH identity and
+known-hosts files, signing-key custody, revision allowlist, receiver-owned
+paths, and workflow/parity values. Release-specific candidate, run, attempt,
+operation, binding, authorization, request, dispatch, and verification values
+are derived into a new owner-local workspace for that operation; historical
+release values are not reused.
+
+The routine flow is: exact `origin/main` and successful CI/artifact selection;
+canonical candidate verification; owner confirmation of current runbook
+prerequisites; separate delivery authorization and trusted SSH delivery;
+immutable preparation; explicit authorization for one receiver-side
+read-only binding inspection; canonical operational binding calculation;
+separate activation-forward authorization; receiver-owned request publication;
+exact main-only `Deploy Production` workflow dispatch; and authoritative
+receiver/runtime verification. The launcher refuses a declined approval,
+ambiguous candidate or workflow run, changed binding state, transport failure,
+missing prerequisite, or incomplete final verification. It never falls back to
+direct SSH activation.
+
+Evidence is retained below the configured owner-local custody workspace under
+an operation-specific directory. `scripts\deploy-prod.cmd --status` reports
+only sanitized local operation phases. An interrupted or uncertain operation
+must be reconciled using the existing immutable deployment runbook; the
+launcher does not blindly redispatch, reset replay protection, or roll back.
+
+This is convenience orchestration only. It has synthetic/unit regression
+coverage and does not claim a verified real production deployment. Backup and
+recovery automation remains the separate #2151 workstream.
+
 Runtime expectations:
 
 - Production runs with `POLLING_MODE=active`.

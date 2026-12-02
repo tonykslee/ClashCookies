@@ -35,6 +35,17 @@ lifecycle` jobs in the retained verification context. The candidate artifact
 run and the Standard CI run are separate exact run/attempt identities; neither
 may be replaced by a latest-by-name lookup.
 
+For routine owner operation on Windows, `scripts\deploy-prod.cmd` is the
+repository convenience entry point. It is an orchestration layer over the
+procedure below, not a new authority: it derives a fresh exact candidate and
+operation, uses the canonical provenance and transaction functions, obtains
+explicit owner approval before delivery, receiver inspection, signing, and
+activation, and retains sanitized operation evidence outside the checkout.
+It refuses ambiguity and has no direct-SSH activation fallback. A successful
+synthetic test or workflow exit is not a real production verification; the
+owner must still satisfy the live prerequisites and review the final
+authoritative receiver evidence below.
+
 ## 1. Pre-release operational verification
 
 The owner verifies, outside this repository workflow, the current production
