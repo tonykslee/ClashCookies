@@ -10,6 +10,7 @@ activation boundaries.  The default configuration lives outside the checkout.
 from __future__ import annotations
 
 import argparse
+import base64
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -41,6 +42,8 @@ REQUEST_CONTRACT = "clashcookies.production-activation-request"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+MAX_COMMAND_OUTPUT_BYTES = 16 * 1024 * 1024
+MAX_WORKFLOW_RUN_PAGES = 128
 CANDIDATE_WORKFLOW = ".github/workflows/runtime-artifact.yml"
 STANDARD_CI_WORKFLOW = ".github/workflows/ci.yml"
 RECEIVER_PREFLIGHT_CONTRACT = "clashcookies.receiver-deployment-preflight"
@@ -163,11 +166,20 @@ def _run(command: Sequence[str], *, cwd: Path | None = None, timeout: int = 60, 
         completed = subprocess.run(list(command), cwd=str(cwd) if cwd else None, input=input_text, capture_output=True, text=True, timeout=timeout, env=env, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         return CommandResult(1, "", str(error))
-    return CommandResult(completed.returncode, completed.stdout[-32768:], completed.stderr[-32768:])
+    if len(completed.stdout.encode("utf-8", errors="replace")) > MAX_COMMAND_OUTPUT_BYTES or len(completed.stderr.encode("utf-8", errors="replace")) > MAX_COMMAND_OUTPUT_BYTES:
+        return CommandResult(1, "", "command output exceeded the bounded orchestration limit")
+    return CommandResult(completed.returncode, completed.stdout, completed.stderr)
 
 
 def _load_module(path: Path, name: str) -> Any:
     import importlib.util
+    resolved = str(path.resolve())
+    for loaded in list(sys.modules.values()):
+        if loaded is None:
+            continue
+        loaded_path = getattr(loaded, "__file__", None)
+        if isinstance(loaded_path, str) and str(Path(loaded_path).resolve()) == resolved:
+            return loaded
     spec = importlib.util.spec_from_file_location(name, path)
     _require(spec is not None and spec.loader is not None, f"unable to load {name}")
     module = importlib.util.module_from_spec(spec)
@@ -293,6 +305,32 @@ def _gh_json(config: DeployConfig, endpoint: str, *, runner: Runner, timeout: in
     return _json_command_result(result, f"authenticated GitHub API request {endpoint}")
 
 
+def _gh_workflow_runs(config: DeployConfig, workflow: str, *, runner: Runner) -> list[dict[str, Any]]:
+    """Read bounded complete pages without treating page size as total history."""
+    all_runs: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+    expected_total: int | None = None
+    for page in range(1, MAX_WORKFLOW_RUN_PAGES + 1):
+        workflow_file = workflow.rsplit("/", 1)[-1]
+        response = _gh_json(config, f"repos/{config.repository}/actions/workflows/{workflow_file}/runs?branch=main&event=push&per_page=100&page={page}", runner=runner)
+        _require(isinstance(response, dict) and isinstance(response.get("workflow_runs"), list), f"{workflow} workflow-run response is malformed", EXIT_AUTHORIZATION)
+        total = response.get("total_count")
+        page_runs = response["workflow_runs"]
+        _require(type(total) is int and total >= 0 and len(page_runs) <= 100, f"{workflow} workflow-run pagination metadata is malformed", EXIT_AUTHORIZATION)
+        if expected_total is None:
+            expected_total = total
+        _require(total == expected_total, f"{workflow} workflow-run pagination total changed", EXIT_AUTHORIZATION)
+        _require(all(isinstance(item, dict) for item in page_runs), f"{workflow} workflow-run page contains malformed metadata", EXIT_AUTHORIZATION)
+        for item in page_runs:
+            run_id = item.get("id")
+            _require(type(run_id) is int and run_id > 0 and run_id not in seen_ids, f"{workflow} workflow-run pagination contains duplicate or malformed IDs", EXIT_AUTHORIZATION)
+            seen_ids.add(run_id)
+            all_runs.append(item)
+        if len(all_runs) >= expected_total or not page_runs:
+            return all_runs
+    _fail(f"{workflow} workflow-run pagination exceeded its bound", EXIT_AUTHORIZATION)
+
+
 def _remote_json(config: DeployConfig, code: str, arguments: dict[str, Any], *, runner: Runner, timeout: int = 1800, label: str) -> dict[str, Any]:
     encoded = json.dumps(arguments, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
     remote_command = "python3 -c " + shlex.quote(code) + " " + shlex.quote(encoded)
@@ -341,6 +379,34 @@ def _receiver_preflight(config: DeployConfig, target_sha: str, *, runner: Runner
             raise RuntimeError("receiver allowlist path is not an absolute POSIX path")
         allowlist, allowlist_sha = obj(allowlist_path, "receiver authorization allowlist")
         state, state_sha = obj(state_path, "retention state")
+        operational, operational_sha = obj(args["operational_preflight"], "operational preflight")
+        if operational.get("contract") != "clashcookies.receiver-operational-preflight" or operational.get("version") != 1 or operational.get("authenticated") is not True or operational.get("source") != "receiver-established-operational-preflight":
+            raise RuntimeError("operational preflight contract is unsupported")
+        now = datetime.now(timezone.utc)
+        observed_at = datetime.fromisoformat(str(operational.get("observedAt")).replace("Z", "+00:00"))
+        fresh_until = datetime.fromisoformat(str(operational.get("freshUntil")).replace("Z", "+00:00"))
+        if observed_at.tzinfo is None or fresh_until.tzinfo is None or observed_at > now or now >= fresh_until:
+            raise RuntimeError("operational preflight is stale or future-dated")
+        backup = operational.get("backup")
+        health = operational.get("health")
+        storage = operational.get("storage")
+        migration = operational.get("migrationPlan")
+        parity = operational.get("parity")
+        prerequisites = operational.get("prerequisites")
+        if not isinstance(backup, dict) or backup.get("fresh") is not True or backup.get("recoverable") is not True:
+            raise RuntimeError("backup freshness/recoverability is not proven")
+        if not isinstance(health, dict) or health.get("status") != "ok" or health.get("service") != "clashcookies":
+            raise RuntimeError("current production health is not ready")
+        if not isinstance(operational.get("singleton"), dict) or operational["singleton"].get("count") != 1:
+            raise RuntimeError("current production singleton ownership is not proven")
+        if not isinstance(storage, dict) or storage.get("capacitySufficient") is not True:
+            raise RuntimeError("receiver storage capacity is insufficient or unverified")
+        if not isinstance(migration, dict) or not isinstance(migration.get("database_identity_sha256"), str) or len(migration["database_identity_sha256"]) != 64:
+            raise RuntimeError("receiver migration/database identity plan is missing")
+        if not isinstance(parity, dict) or parity.get("verified") is not True:
+            raise RuntimeError("wrapper/receiver parity is not verified")
+        if not isinstance(prerequisites, dict) or prerequisites.get("blocking") != []:
+            raise RuntimeError("outstanding release prerequisites are blocking activation")
         journal = {}
         for name, path_text in (("activation", args["activation_journal"]), ("delivery", policy.get("journal_path"))):
             if not isinstance(path_text, str):
@@ -396,6 +462,7 @@ def _receiver_preflight(config: DeployConfig, target_sha: str, *, runner: Runner
                 "allowlistSha256": allowlist_sha,
                 "allowlist": allowlist,
             },
+            "operational": {"path": args["operational_preflight"], "sha256": operational_sha, "authenticated": True, "source": operational["source"], "observedAt": operational["observedAt"], "freshUntil": operational["freshUntil"], "backup": backup, "health": health, "singleton": operational["singleton"], "storage": storage, "migrationPlan": migration, "parity": parity, "prerequisites": prerequisites},
             "journals": journal,
         }, sort_keys=True)
         ''').strip()
@@ -404,31 +471,36 @@ def _receiver_preflight(config: DeployConfig, target_sha: str, *, runner: Runner
         "publication_root": config.receiver_path("publication_root"),
         "authorization_policy": config.receiver_path("authorization_policy"),
         "activation_journal": config.receiver_path("activation_journal"),
+        "operational_preflight": config.receiver_path("operational_preflight"),
     }, runner=runner, timeout=180, label="receiver deployment preflight")
     _require(response.get("contract") == RECEIVER_PREFLIGHT_CONTRACT and response.get("version") == 1, "receiver preflight contract is unsupported", EXIT_RESUME)
     _require(response.get("targetSha") == target_sha, "receiver preflight target binding changed", EXIT_RESUME)
     policy = response.get("authorizationPolicy")
     retention = response.get("retention")
-    _require(isinstance(policy, dict) and isinstance(retention, dict), "receiver preflight omitted trust or retention evidence", EXIT_RESUME)
+    operational = response.get("operational")
+    _require(isinstance(policy, dict) and isinstance(retention, dict) and isinstance(operational, dict), "receiver preflight omitted trust, retention, or operational evidence", EXIT_RESUME)
     _require(policy.get("repository") == config.repository and policy.get("destination") == config.receiver_path("publication_root"), "receiver authorization policy is bound to the wrong release domain", EXIT_RESUME)
     _require(policy.get("artifactClass") == "production-candidate-runtime-evidence-v1" and policy.get("authorizationContext") == "owner-approved-production-candidate-delivery-v1", "receiver authorization policy is bound to the wrong authorization context", EXIT_RESUME)
     _require(type(retention.get("pointerGeneration")) is int and retention["pointerGeneration"] >= 0, "receiver pointer generation is missing or malformed", EXIT_RESUME)
+    _require(operational.get("authenticated") is True and operational.get("source") == "receiver-established-operational-preflight", "receiver operational evidence is not authenticated by the established receiver mechanism", EXIT_RESUME)
+    _require(operational.get("backup", {}).get("fresh") is True and operational.get("backup", {}).get("recoverable") is True, "receiver backup evidence is not current and recoverable", EXIT_RESUME)
+    _require(operational.get("health", {}).get("status") == "ok" and operational.get("singleton", {}).get("count") == 1, "receiver current health/singleton evidence is not authoritative", EXIT_RESUME)
+    _require(operational.get("storage", {}).get("capacitySufficient") is True and operational.get("parity", {}).get("verified") is True and operational.get("prerequisites", {}).get("blocking") == [], "receiver operational prerequisites are incomplete", EXIT_RESUME)
+    migration = operational.get("migrationPlan")
+    _require(isinstance(migration, dict), "receiver migration compatibility plan is missing", EXIT_RESUME)
+    activation = _load_module(ROOT / "scripts" / "durable_activation_transaction.py", "deploy_main_preflight_activation_contract")
+    try:
+        activation.activation_binding(operation_id="preflight", retry_key="preflight", candidate_release="a" * 64, preparation_metadata_sha256="b" * 64, incumbent_release=retention.get("activeRelease"), previous_known_good_release=retention.get("previousKnownGoodRelease"), rollback_target=retention.get("activeRelease") or "legacy-runtime-baseline", expected_pointer_generation=retention["pointerGeneration"], destination=config.receiver_path("prepared_root"), execution_mode="operational", migration=migration)
+    except Exception as error:
+        _fail(f"receiver migration compatibility plan does not match the durable transaction contract: {error}", EXIT_RESUME)
     return response
 
 
 def _discover_selection_request(config: DeployConfig, target_sha: str, *, runner: Runner) -> dict[str, Any]:
     """Discover the unique successful candidate and exact Standard CI attempts."""
     provenance = _load_module(PROVENANCE, "deploy_main_discovery_provenance")
-    candidate_response = _gh_json(config, f"repos/{config.repository}/actions/workflows/runtime-artifact.yml/runs?branch=main&event=push&per_page=100", runner=runner)
-    ci_response = _gh_json(config, f"repos/{config.repository}/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100", runner=runner)
-    def runs(value: Any, label: str) -> list[dict[str, Any]]:
-        _require(isinstance(value, dict) and isinstance(value.get("workflow_runs"), list), f"{label} response is malformed", EXIT_AUTHORIZATION)
-        total = value.get("total_count")
-        _require(type(total) is int and total == len(value["workflow_runs"]) and total <= 100, f"{label} pagination is incomplete or unbounded", EXIT_AUTHORIZATION)
-        _require(all(isinstance(item, dict) for item in value["workflow_runs"]), f"{label} contains malformed run metadata", EXIT_AUTHORIZATION)
-        return value["workflow_runs"]
-    candidates = [item for item in runs(candidate_response, "candidate workflow run") if item.get("head_sha") == target_sha and item.get("head_branch") == "main" and item.get("event") == "push" and item.get("status") == "completed" and item.get("conclusion") == "success" and item.get("path") == CANDIDATE_WORKFLOW]
-    ci_runs = [item for item in runs(ci_response, "Standard CI run") if item.get("head_sha") == target_sha and item.get("head_branch") == "main" and item.get("event") == "push" and item.get("status") == "completed" and item.get("conclusion") == "success" and item.get("path") == STANDARD_CI_WORKFLOW]
+    candidates = [item for item in _gh_workflow_runs(config, CANDIDATE_WORKFLOW, runner=runner) if item.get("head_sha") == target_sha and item.get("head_branch") == "main" and item.get("event") == "push" and item.get("status") == "completed" and item.get("conclusion") == "success" and item.get("path") == CANDIDATE_WORKFLOW]
+    ci_runs = [item for item in _gh_workflow_runs(config, STANDARD_CI_WORKFLOW, runner=runner) if item.get("head_sha") == target_sha and item.get("head_branch") == "main" and item.get("event") == "push" and item.get("status") == "completed" and item.get("conclusion") == "success" and item.get("path") == STANDARD_CI_WORKFLOW]
     _require(len(candidates) == 1, "exact main candidate workflow run is missing or ambiguous", EXIT_AUTHORIZATION)
     _require(len(ci_runs) == 1, "exact main Standard CI run is missing or ambiguous", EXIT_AUTHORIZATION)
     candidate = candidates[0]
@@ -438,7 +510,7 @@ def _discover_selection_request(config: DeployConfig, target_sha: str, *, runner
     ci_id = standard_ci.get("id")
     ci_attempt = standard_ci.get("run_attempt")
     _require(type(candidate_id) is int and type(candidate_attempt) is int and type(ci_id) is int and type(ci_attempt) is int, "discovered workflow run identity is malformed", EXIT_AUTHORIZATION)
-    candidate_metadata = provenance.fetch_run_metadata(config.repository, candidate_id, candidate_attempt)
+    candidate_metadata = _gh_json(config, f"repos/{config.repository}/actions/runs/{candidate_id}/attempts/{candidate_attempt}", runner=runner)
     _require(candidate_metadata.get("head_sha") == target_sha and candidate_metadata.get("run_attempt") == candidate_attempt, "candidate exact-attempt metadata changed", EXIT_AUTHORIZATION)
     repository = candidate_metadata.get("repository")
     owner = repository.get("owner") if isinstance(repository, dict) else None
@@ -482,20 +554,18 @@ def _discover_selection_request(config: DeployConfig, target_sha: str, *, runner
     return request
 
 
-def _intake_candidate(config: DeployConfig, target_sha: str, *, runner: Runner) -> dict[str, Any]:
+def _intake_candidate(config: DeployConfig, target_sha: str, selection_request: dict[str, Any], allowlist: Path, *, runner: Runner) -> dict[str, Any]:
     """Run the existing exact-run/provenance intake and stage its outputs externally."""
     workspace = config.custody_path("workspace")
     assert workspace is not None
     intake = workspace / f"candidate-{target_sha}"
     intake.mkdir(parents=True, exist_ok=True)
-    request = _discover_selection_request(config, target_sha, runner=runner)
     request_path = intake / "selection-request.json"
-    _write_json(request_path, request)
+    _write_json(request_path, selection_request)
     identity_path = intake / "candidate-identity.json"
     context_path = intake / "verification-context.json"
     service_zip = intake / "artifact-service.zip"
     attestation = intake / "attestation-bundle.json"
-    allowlist = _absolute(config.release.get("allowlist") or config.custody.get("allowlist"), "revision allowlist")
     _safe_local_path(allowlist, "revision allowlist", directory=False)
     python_executable = str(config.local.get("python_executable", sys.executable))
     result = runner([python_executable, str(PROVENANCE), "--verify-completed-candidate", "--selection-request", str(request_path), "--candidate-service-zip-output", str(service_zip), "--candidate-attestation-bundle-output", str(attestation), "--candidate-verification-context-output", str(context_path), "--candidate-identity-output", str(identity_path), "--authorization-allowlist", str(allowlist)], cwd=config.repository_root, timeout=3600)
@@ -504,6 +574,8 @@ def _intake_candidate(config: DeployConfig, target_sha: str, *, runner: Runner) 
     _require(output.get("authoritative") is False and output.get("independentlyCompleted") is True, "candidate intake output is not the existing non-authoritative contract", EXIT_AUTHORIZATION)
     for path, label in ((identity_path, "candidate identity"), (context_path, "candidate verification context"), (service_zip, "candidate service ZIP"), (attestation, "candidate attestation bundle")):
         _safe_local_path(path, label, directory=False)
+    identity_value = _read_json(identity_path, "candidate identity")
+    _require(identity_value.get("source_sha") == target_sha and identity_value.get("producer_revision") == selection_request.get("producer_revision") and identity_value.get("signer_revision") == selection_request.get("signer_revision"), "candidate intake identity does not match the discovered exact workflow revision", EXIT_AUTHORIZATION)
     return {"request": request_path, "candidate_identity": identity_path, "verification_context": context_path, "service_zip": service_zip, "attestation_bundle": attestation, "allowlist": allowlist, "output": output}
 
 
@@ -538,7 +610,7 @@ def _validate_local_config(config: DeployConfig, *, runner: Runner, require_rele
         capture(lambda: _safe_local_path(_absolute(ssh_executable, "local.ssh_executable"), "local.ssh_executable", directory=False))
     elif not isinstance(ssh_executable, str) or shutil.which(ssh_executable) is None:
         blockers.append(f"local.ssh_executable is unavailable: {ssh_executable}")
-    for name in ("destination", "repository_root", "receiving_root", "publication_root", "prepared_root", "expected_identity", "trusted_root", "offline_expectation", "attestation_cli", "authorization_policy", "activation_journal", "activation_request_root", "preparation_script", "dispatch_script", "adapter_script", "deployment_lock_file", "legacy_source"):
+    for name in ("destination", "repository_root", "receiving_root", "publication_root", "prepared_root", "expected_identity", "trusted_root", "offline_expectation", "attestation_cli", "authorization_policy", "activation_journal", "operational_preflight", "activation_request_root", "preparation_script", "dispatch_script", "adapter_script", "deployment_lock_file", "legacy_source"):
         capture(lambda name=name: config.receiver_path(name))
     if config.transport.get("delivery", "ssh") != "ssh":
         blockers.append("delivery transport must remain the existing trusted SSH sender")
@@ -559,13 +631,15 @@ def _validate_local_config(config: DeployConfig, *, runner: Runner, require_rele
     return blockers
 
 
-def preflight(config: DeployConfig, *, runner: Runner = _run) -> dict[str, Any]:
+def preflight(config: DeployConfig, *, runner: Runner = _run, bound_target_sha: str | None = None, reuse_persisted_selection: bool = False) -> dict[str, Any]:
     blockers = _validate_local_config(config, runner=runner, require_release=False)
     target_sha = None
     incumbent = None
     receiver = None
+    selection_request = None
     try:
-        target_sha = _git_origin_main_sha(config, runner)
+        target_sha = bound_target_sha or _git_origin_main_sha(config, runner)
+        _require(GIT_SHA_RE.fullmatch(target_sha) is not None, "deployment target SHA is not a full commit", EXIT_AUTHORIZATION)
     except DeployMainError as error:
         if str(error) not in blockers:
             blockers.append(str(error))
@@ -576,15 +650,22 @@ def preflight(config: DeployConfig, *, runner: Runner = _run) -> dict[str, Any]:
             receiver = _receiver_preflight(config, target_sha, runner=runner)
         except DeployMainError as error:
             blockers.append(str(error))
-    if target_sha and receiver is not None and config.value.get("auto_intake", True):
+    if target_sha and receiver is not None and reuse_persisted_selection:
         try:
-            intake = _intake_candidate(config, target_sha, runner=runner)
-            config.release.update({key: str(value) for key, value in intake.items() if key in {"request", "candidate_identity", "verification_context", "service_zip", "attestation_bundle", "allowlist"}})
+            state = _state(config)
+            persisted = state.get("selectionRequestPath")
+            if isinstance(persisted, str):
+                selection_request = _read_json(_absolute(persisted, "persisted selection request"), "persisted selection request")
         except DeployMainError as error:
             blockers.append(str(error))
-    blockers.extend(_validate_local_config(config, runner=runner, require_release=True))
+    elif target_sha and receiver is not None and config.value.get("auto_intake", True):
+        try:
+            selection_request = _discover_selection_request(config, target_sha, runner=runner)
+        except DeployMainError as error:
+            blockers.append(str(error))
     candidate = config.release.get("candidate_identity")
-    if isinstance(candidate, str):
+    replacing_verified_target = state.get("phase") == "verified" and state.get("targetSha") != target_sha
+    if isinstance(candidate, str) and not replacing_verified_target:
         try:
             identity = _read_json(_absolute(candidate, "release.candidate_identity"), "candidate identity")
             _require(GIT_SHA_RE.fullmatch(str(identity.get("source_sha", identity.get("sourceSha", "")))) is not None, "candidate identity source SHA is malformed")
@@ -592,7 +673,7 @@ def preflight(config: DeployConfig, *, runner: Runner = _run) -> dict[str, Any]:
                 blockers.append(f"candidate SHA does not match exact origin/main: candidate={identity.get('source_sha', identity.get('sourceSha'))} origin/main={target_sha}")
         except DeployMainError as error:
             blockers.append(str(error))
-    result = {"contract": "clashcookies.deploy-main-preflight", "version": 2, "status": "BLOCKED" if blockers else "PASS", "blockers": sorted(set(blockers)), "incumbent": incumbent, "targetSha": target_sha, "receiver": receiver, "config": str(config.path)}
+    result = {"contract": "clashcookies.deploy-main-preflight", "version": 3, "status": "BLOCKED" if blockers else "PASS", "blockers": sorted(set(blockers)), "incumbent": incumbent, "targetSha": target_sha, "receiver": receiver, "selectionRequest": selection_request, "config": str(config.path)}
     return result
 
 
@@ -618,44 +699,93 @@ def _install_remote_allowlist(config: DeployConfig, local_path: Path, receiver: 
     policy = receiver["authorizationPolicy"]
     remote_path = policy.get("allowlistPath")
     _require(isinstance(remote_path, str), "receiver preflight did not disclose the guarded allowlist path", EXIT_AUTHORIZATION)
-    temporary = f"{remote_path}.deploy-main-{operation_id}.tmp"
-    host = f"{config.local['ssh_user']}@{config.local['ssh_host']}"
-    upload = _ssh_command(config, [str(local_path), f"{host}:{temporary}"], scp=True)
-    uploaded = runner(upload, cwd=config.repository_root, timeout=120)
-    _require(uploaded.returncode == 0, f"receiver allowlist staging failed: {uploaded.stderr.strip()}", EXIT_AUTHORIZATION)
+    validate_remote_linux_path(remote_path, "receiver.allowlist_path")
+    expected_old = policy.get("allowlistSha256")
+    _require(isinstance(expected_old, str) and SHA256_RE.fullmatch(expected_old) is not None, "receiver preflight did not disclose the current allowlist digest", EXIT_AUTHORIZATION)
+    raw_local = local_path.read_bytes()
+    expected_new = hashlib.sha256(raw_local).hexdigest()
     code = textwrap.dedent(
         r'''
-        import hashlib, json, os, sys
+        import base64, fcntl, hashlib, json, os, stat, sys
         from pathlib import Path
         args = json.loads(sys.argv[1])
         target = Path(args["target"])
-        temporary = Path(args["temporary"])
-        expected = args["expected_sha256"]
-        policy = json.loads(Path(args["policy"]).read_text(encoding="utf-8"))
-        if policy.get("contract") != "clashcookies.receiver-authorization-policy" or policy.get("allowlist_path") != str(target):
-            raise RuntimeError("receiver authorization policy changed during allowlist installation")
-        current = json.loads(temporary.read_text(encoding="utf-8"))
-        if not isinstance(current, dict) or set(current) != {"producer_workflow", "producer_revisions", "signer_workflow", "signer_revisions"}:
-            raise RuntimeError("staged receiver allowlist is malformed")
-        raw = temporary.read_bytes()
-        if hashlib.sha256(raw).hexdigest() != expected:
-            raise RuntimeError("staged receiver allowlist digest changed")
-        os.replace(temporary, target)
-        installed = target.read_bytes()
-        if hashlib.sha256(installed).hexdigest() != expected:
-            raise RuntimeError("receiver allowlist readback digest changed")
-        policy_after = json.loads(Path(args["policy"]).read_text(encoding="utf-8"))
-        for key in ("public_key_path", "key_id", "key_fingerprint", "repository", "destination", "artifact_class", "authorization_context"):
-            if policy_after.get(key) != policy.get(key):
-                raise RuntimeError("receiver trust policy changed during allowlist installation")
-        print(json.dumps({"contract": "clashcookies.receiver-allowlist-installation", "version": 1, "allowlistPath": str(target), "allowlistSha256": expected, "trustPreserved": True}, sort_keys=True))
+        expected_old = args["expected_old_sha256"]
+        expected_new = args["expected_new_sha256"]
+        payload = base64.b64decode(args["payload"])
+        def safe_file(path, label):
+            parent = path.parent
+            if not path.is_absolute() or path.name in {"", ".", ".."}:
+                raise RuntimeError(label + " path is unsafe")
+            current = parent
+            for _ in range(64):
+                meta = os.lstat(current)
+                if not stat.S_ISDIR(meta.st_mode) or stat.S_ISLNK(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o022:
+                    raise RuntimeError(label + " ancestor is unsafe")
+                if current.parent == current:
+                    break
+                current = current.parent
+            if path.exists() or path.is_symlink():
+                meta = os.lstat(path)
+                if not stat.S_ISREG(meta.st_mode) or stat.S_ISLNK(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_nlink != 1 or meta.st_mode & 0o077:
+                    raise RuntimeError(label + " is not a private owner file")
+        safe_file(target, "receiver allowlist")
+        policy_path = Path(args["policy"])
+        safe_file(policy_path, "receiver authorization policy")
+        lock_path = target.with_name(target.name + ".deploy-main.lock")
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            os.fchmod(lock_fd, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            policy = json.loads(policy_path.read_text(encoding="utf-8"))
+            if policy.get("contract") != "clashcookies.receiver-authorization-policy" or policy.get("allowlist_path") != str(target):
+                raise RuntimeError("receiver authorization policy changed during allowlist installation")
+            current_raw = target.read_bytes()
+            current_sha = hashlib.sha256(current_raw).hexdigest()
+            if current_sha == expected_new:
+                idempotent = current_raw == payload
+                if not idempotent:
+                    raise RuntimeError("existing receiver allowlist has the requested digest but different bytes")
+            elif current_sha == expected_old:
+                staged = target.with_name(target.name + ".deploy-main-" + args["operation_id"] + ".tmp")
+                try:
+                    fd = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    with os.fdopen(fd, "wb") as stream:
+                        stream.write(payload)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    staged_meta = os.lstat(staged)
+                    if staged_meta.st_uid != os.getuid() or staged_meta.st_mode & 0o077 or hashlib.sha256(staged.read_bytes()).hexdigest() != expected_new:
+                        raise RuntimeError("staged receiver allowlist custody is unsafe")
+                    candidate = json.loads(staged.read_text(encoding="utf-8"))
+                    if not isinstance(candidate, dict) or set(candidate) != {"producer_workflow", "producer_revisions", "signer_workflow", "signer_revisions"}:
+                        raise RuntimeError("staged receiver allowlist is malformed")
+                    os.replace(staged, target)
+                    idempotent = False
+                except FileExistsError:
+                    if staged.read_bytes() != payload:
+                        raise RuntimeError("existing staged allowlist differs; refusing overwrite")
+                    os.replace(staged, target)
+            else:
+                raise RuntimeError("receiver allowlist compare-and-swap failed")
+            installed = target.read_bytes()
+            if hashlib.sha256(installed).hexdigest() != expected_new:
+                raise RuntimeError("receiver allowlist readback digest changed")
+            policy_after = json.loads(policy_path.read_text(encoding="utf-8"))
+            for key in ("public_key_path", "key_id", "key_fingerprint", "repository", "destination", "artifact_class", "authorization_context"):
+                if policy_after.get(key) != policy.get(key):
+                    raise RuntimeError("receiver trust policy changed during allowlist installation")
+            print(json.dumps({"contract": "clashcookies.receiver-allowlist-installation", "version": 1, "allowlistPath": str(target), "allowlistSha256": expected_new, "trustPreserved": True, "compareAndSwap": True, "idempotent": idempotent}, sort_keys=True))
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
         ''').strip()
-    installed = _remote_json(config, code, {"target": remote_path, "temporary": temporary, "expected_sha256": hashlib.sha256(local_path.read_bytes()).hexdigest(), "policy": policy["path"]}, runner=runner, timeout=120, label="receiver authorization allowlist installation")
-    _require(installed.get("contract") == "clashcookies.receiver-allowlist-installation" and installed.get("trustPreserved") is True, "receiver allowlist installation did not prove trust preservation", EXIT_AUTHORIZATION)
+    installed = _remote_json(config, code, {"target": remote_path, "expected_old_sha256": expected_old, "expected_new_sha256": expected_new, "payload": base64.b64encode(raw_local).decode("ascii"), "operation_id": operation_id, "policy": policy["path"]}, runner=runner, timeout=120, label="receiver authorization allowlist installation")
+    _require(installed.get("contract") == "clashcookies.receiver-allowlist-installation" and installed.get("trustPreserved") is True and installed.get("compareAndSwap") is True, "receiver allowlist installation did not prove compare-and-swap trust preservation", EXIT_AUTHORIZATION)
     return installed
 
 
-def _allowlist_for_identity(config: DeployConfig, identity: Any, receiver: dict[str, Any], operation_id: str, *, input_fn: Callable[[str], str], runner: Runner) -> Path:
+def _allowlist_for_revisions(config: DeployConfig, producer_revision: str, signer_revision: str, receiver: dict[str, Any], operation_id: str, *, input_fn: Callable[[str], str], runner: Runner) -> Path:
     provenance = _load_module(PROVENANCE, "deploy_main_allowlist")
     path = _absolute(config.release.get("allowlist") or config.custody.get("allowlist"), "revision allowlist")
     value = _read_json(path, "revision allowlist")
@@ -670,15 +800,16 @@ def _allowlist_for_identity(config: DeployConfig, identity: Any, receiver: dict[
     except provenance.ProvenanceError as error:
         _fail(f"receiver revision allowlist is invalid: {error}", EXIT_AUTHORIZATION)
     _require(remote_allowlist.producer_workflow == allowlist.producer_workflow and remote_allowlist.signer_workflow == allowlist.signer_workflow, "local and receiver authorization workflow policy differ", EXIT_AUTHORIZATION)
-    if remote_allowlist.producer_revisions != allowlist.producer_revisions or remote_allowlist.signer_revisions != allowlist.signer_revisions:
-        _write_json(path, {"producer_workflow": remote_allowlist.producer_workflow, "producer_revisions": list(remote_allowlist.producer_revisions), "signer_workflow": remote_allowlist.signer_workflow, "signer_revisions": list(remote_allowlist.signer_revisions)})
-        value = _read_json(path, "revision allowlist")
-        allowlist = remote_allowlist
+    # The receiver is the trust authority.  Preserve every revision already
+    # trusted there and use its observed digest for the compare-and-swap below.
+    value = {"producer_workflow": remote_allowlist.producer_workflow, "producer_revisions": list(remote_allowlist.producer_revisions), "signer_workflow": remote_allowlist.signer_workflow, "signer_revisions": list(remote_allowlist.signer_revisions)}
+    allowlist = remote_allowlist
+    _write_json(path, value)
     missing = []
-    if identity.producer_revision not in allowlist.producer_revisions:
-        missing.append(("producer_revisions", identity.producer_revision))
-    if identity.signer_revision not in allowlist.signer_revisions:
-        missing.append(("signer_revisions", identity.signer_revision))
+    if producer_revision not in allowlist.producer_revisions:
+        missing.append(("producer_revisions", producer_revision))
+    if signer_revision not in allowlist.signer_revisions:
+        missing.append(("signer_revisions", signer_revision))
     if not missing:
         return path
     proposed = dict(value)
@@ -690,10 +821,21 @@ def _allowlist_for_identity(config: DeployConfig, identity: Any, receiver: dict[
     print("Revision allowlist extension requires owner approval:")
     print(json.dumps(proposed, indent=2, sort_keys=True))
     _require(_confirm("Install this exact allowlist extension? [y/N] ", input_fn), "owner declined revision allowlist extension", EXIT_DECLINED)
+    original_bytes = path.read_bytes()
     _write_json(path, proposed)
-    installed = _install_remote_allowlist(config, path, receiver, operation_id, runner=runner)
+    try:
+        installed = _install_remote_allowlist(config, path, receiver, operation_id, runner=runner)
+    except Exception:
+        # A failed receiver CAS must not leave owner-local custody claiming a
+        # trust extension that the receiver did not install.
+        path.write_bytes(original_bytes)
+        raise
     _require(installed.get("allowlistSha256") == hashlib.sha256(path.read_bytes()).hexdigest(), "receiver allowlist installation readback does not match the owner-approved bytes", EXIT_AUTHORIZATION)
     return path
+
+
+def _allowlist_for_identity(config: DeployConfig, identity: Any, receiver: dict[str, Any], operation_id: str, *, input_fn: Callable[[str], str], runner: Runner) -> Path:
+    return _allowlist_for_revisions(config, identity.producer_revision, identity.signer_revision, receiver, operation_id, input_fn=input_fn, runner=runner)
 
 
 def _invoke_provenance(config: DeployConfig, args: list[str], *, runner: Runner) -> CommandResult:
@@ -715,21 +857,25 @@ def _sign_and_assemble(config: DeployConfig, identity_path: Path, context_path: 
     record = output_stem.with_name(output_stem.name + "-record.json")
     signature = output_stem.with_name(output_stem.name + "-record.sig")
     envelope = output_stem.with_name(output_stem.name + "-envelope.json")
-    issued_at = datetime.now(timezone.utc).replace(microsecond=0)
-    issued = issued_at.isoformat().replace("+00:00", "Z")
-    expires = (issued_at + timedelta(seconds=provenance.AUTHORIZATION_FORWARD_VALIDITY_SECONDS)).isoformat().replace("+00:00", "Z")
     authorization_id = f"{scope}-{int(time.time())}"
     identity_value = _read_json(identity_path, "candidate identity")
     identity = provenance.TrustedReleaseIdentity(**identity_value)
+    issued_at = datetime.now(timezone.utc).replace(microsecond=0)
+    verification_completed_at: str | None = None
     if scope.startswith("activation-"):
         _require(activation_binding is not None, "activation authorization requires the exact durable activation binding", EXIT_AUTHORIZATION)
         activation = _load_module(ROOT / "scripts" / "durable_activation_transaction.py", "deploy_main_activation_contract")
         verification_digest = activation.activation_binding_digest(activation_binding)
-        record_value = provenance.prepare_owner_authorization_record(identity, authorization_id=authorization_id, issued_at=issued, expires_at=expires, signing_key_id=key_id, scope=scope, verification_context_sha256=verification_digest, delivery_destination=None)
+        verification_digest_value = verification_digest
     else:
         _require(destination is not None, "delivery authorization requires its receiver destination", EXIT_AUTHORIZATION)
-        _context, verification_digest, verification_completed_at = provenance.load_owner_approval_context(context_path, identity)
-        record_value = provenance.prepare_owner_authorization_record(identity, authorization_id=authorization_id, issued_at=issued, expires_at=expires, signing_key_id=key_id, scope=scope, verification_context_sha256=verification_digest, delivery_destination=destination, verification_completed_at=verification_completed_at)
+        _context, verification_digest_value, verification_completed_at = provenance.load_owner_approval_context(context_path, identity)
+        completed_at = _timestamp(verification_completed_at, "verification_completed_at")
+        if issued_at < completed_at:
+            issued_at = completed_at
+    issued = issued_at.isoformat().replace("+00:00", "Z")
+    expires = (issued_at + timedelta(seconds=provenance.AUTHORIZATION_FORWARD_VALIDITY_SECONDS)).isoformat().replace("+00:00", "Z")
+    record_value = provenance.prepare_owner_authorization_record(identity, authorization_id=authorization_id, issued_at=issued, expires_at=expires, signing_key_id=key_id, scope=scope, verification_context_sha256=verification_digest_value, delivery_destination=None if scope.startswith("activation-") else destination, verification_completed_at=verification_completed_at)
     record.write_bytes(provenance._canonical_json(record_value))
     print(f"Prepared {scope} authorization: {record}")
     _require(_confirm(f"Sign and authorize {scope} now? [y/N] ", input_fn), f"owner declined {scope} authorization", EXIT_DECLINED)
@@ -819,29 +965,55 @@ def _stage_request(config: DeployConfig, request: dict[str, Any], activation_env
     request_root = config.receiver_path("activation_request_root")
     _require(request_root is not None, "receiver.activation_request_root is required", EXIT_RESUME)
     remote_dir = f"{request_root}/{operation_id}"
-    mkdir = f"mkdir -p -- {shlex.quote(remote_dir)} && chmod 700 -- {shlex.quote(remote_dir)}"
-    _remote(config, [mkdir], runner=runner, timeout=60)
-    host = f"{config.local['ssh_user']}@{config.local['ssh_host']}"
-    scp_request = _ssh_command(config, [str(request_path), f"{host}:{remote_dir}/request.json"], scp=True)
-    scp_auth = _ssh_command(config, [str(activation_envelope), f"{host}:{remote_dir}/activation-authorization.json"], scp=True)
-    for command in (scp_request, scp_auth):
-        result = runner(command, cwd=config.repository_root, timeout=120)
-        _require(result.returncode == 0, f"activation request staging failed: {result.stderr.strip()}", EXIT_RESUME)
     request_digest = hashlib.sha256(request_path.read_bytes()).hexdigest()
     authorization_digest = hashlib.sha256(activation_envelope.read_bytes()).hexdigest()
     readback = _remote_json(config, textwrap.dedent(r'''
-        import hashlib, json, os, sys
+        import base64, hashlib, json, os, stat, sys
         from pathlib import Path
         args = json.loads(sys.argv[1])
         root = Path(args["root"])
-        request = root / "request.json"
-        authorization = root / "activation-authorization.json"
-        for path, expected, label in ((request, args["request_sha256"], "activation request"), (authorization, args["authorization_sha256"], "activation authorization")):
-            if not path.is_file() or path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-                raise RuntimeError(label + " custody readback failed")
-            os.chmod(path, 0o600)
-        print(json.dumps({"contract": "clashcookies.receiver-activation-request-custody", "version": 1, "requestSha256": args["request_sha256"], "authorizationSha256": args["authorization_sha256"], "private": True}, sort_keys=True))
-    ''').strip(), {"root": remote_dir, "request_sha256": request_digest, "authorization_sha256": authorization_digest}, runner=runner, timeout=120, label="receiver activation request custody readback")
+        if not root.is_absolute():
+            raise RuntimeError("activation request root is not absolute")
+        current = root.parent
+        owner_uid = getattr(os, "getuid", lambda: os.lstat(current).st_uid)()
+        for _ in range(64):
+            meta = os.lstat(current)
+            if not stat.S_ISDIR(meta.st_mode) or stat.S_ISLNK(meta.st_mode) or meta.st_uid != owner_uid or meta.st_mode & 0o022:
+                raise RuntimeError("activation request ancestor is unsafe")
+            if current.parent == current:
+                break
+            current = current.parent
+        if root.exists():
+            meta = os.lstat(root)
+            if not stat.S_ISDIR(meta.st_mode) or stat.S_ISLNK(meta.st_mode) or meta.st_uid != owner_uid or meta.st_mode & 0o077:
+                raise RuntimeError("activation request directory is unsafe")
+        else:
+            os.mkdir(root, 0o700)
+        def write_exact(path, encoded, expected, label):
+            payload = base64.b64decode(encoded)
+            if hashlib.sha256(payload).hexdigest() != expected:
+                raise RuntimeError(label + " digest input changed")
+            if path.exists() or path.is_symlink():
+                meta = os.lstat(path)
+                if not stat.S_ISREG(meta.st_mode) or stat.S_ISLNK(meta.st_mode) or meta.st_uid != owner_uid or meta.st_nlink != 1 or meta.st_mode & 0o077:
+                    raise RuntimeError(label + " existing custody is unsafe")
+                if path.read_bytes() != payload:
+                    raise RuntimeError(label + " overwrite refused: existing bytes differ")
+                return True
+            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                with os.fdopen(descriptor, "wb") as stream:
+                    stream.write(payload)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            except Exception:
+                path.unlink(missing_ok=True)
+                raise
+            return False
+        request_idempotent = write_exact(root / "request.json", args["request"], args["request_sha256"], "activation request")
+        authorization_idempotent = write_exact(root / "activation-authorization.json", args["authorization"], args["authorization_sha256"], "activation authorization")
+        print(json.dumps({"contract": "clashcookies.receiver-activation-request-custody", "version": 1, "requestSha256": args["request_sha256"], "authorizationSha256": args["authorization_sha256"], "private": True, "idempotent": request_idempotent and authorization_idempotent}, sort_keys=True))
+    ''').strip(), {"root": remote_dir, "request": base64.b64encode(request_path.read_bytes()).decode("ascii"), "authorization": base64.b64encode(activation_envelope.read_bytes()).decode("ascii"), "request_sha256": request_digest, "authorization_sha256": authorization_digest}, runner=runner, timeout=120, label="receiver activation request custody readback")
     _require(readback.get("contract") == "clashcookies.receiver-activation-request-custody" and readback.get("private") is True, "receiver activation request custody contract is unsupported", EXIT_RESUME)
     return request_path
 
@@ -985,7 +1157,7 @@ def _verify_activation(config: DeployConfig, identity: Any, identity_sha: str, t
         }, sort_keys=True))
         ''').strip()
     provenance = _load_module(PROVENANCE, "deploy_main_verification_provenance")
-    observed = _remote_json(config, code, {"publication_root": config.receiver_path("publication_root"), "identity_sha256": identity_sha, "preparation_sha256": preparation_sha, "operation_id": operation_id, "expected_generation": expected_generation, "container_name": str(config.receiver.get("container_name", "clashcookies-app")), "host_port": int(config.receiver.get("host_port", 8085)), "health_path": str(config.receiver.get("health_path", "/healthz")), "health_max_age_seconds": int(config.activation.get("health_max_age_seconds", 305)), "image": provenance.RELEASE_IMAGE, "image_digest": provenance.RELEASE_IMAGE.split("@", 1)[1]}, runner=runner, timeout=120, label="authoritative receiver activation verification")
+    observed = _remote_json(config, code, {"publication_root": config.receiver_path("publication_root"), "identity_sha256": identity_sha, "target_sha": target_sha, "preparation_sha256": preparation_sha, "operation_id": operation_id, "expected_generation": expected_generation, "container_name": str(config.receiver.get("container_name", "clashcookies-app")), "host_port": int(config.receiver.get("host_port", 8085)), "health_path": str(config.receiver.get("health_path", "/healthz")), "health_max_age_seconds": int(config.activation.get("health_max_age_seconds", 305)), "image": provenance.RELEASE_IMAGE, "image_digest": provenance.RELEASE_IMAGE.split("@", 1)[1]}, runner=runner, timeout=120, label="authoritative receiver activation verification")
     _require(observed.get("contract") == ACTIVATION_VERIFICATION_CONTRACT and observed.get("version") == 1, "receiver activation verification contract is unsupported", EXIT_ACTIVATION)
     health = observed.get("health")
     _require(isinstance(health, dict), "authoritative health response is missing", EXIT_ACTIVATION)
@@ -1018,7 +1190,9 @@ def _build_activation_request(config: DeployConfig, identity: Any, identity_sha:
 
 
 def deploy(config: DeployConfig, *, runner: Runner = _run, input_fn: Callable[[str], str] = input) -> int:
-    check = preflight(config, runner=runner)
+    initial_state = _state(config)
+    resumable = initial_state.get("phase") not in {None, "new", "verified"} and isinstance(initial_state.get("targetSha"), str)
+    check = preflight(config, runner=runner, bound_target_sha=initial_state.get("targetSha") if resumable and getattr(config, "resume_requested", False) else None, reuse_persisted_selection=resumable and getattr(config, "resume_requested", False))
     print(json.dumps(check, indent=2, sort_keys=True))
     if check["status"] != "PASS":
         return EXIT_BLOCKED
@@ -1027,21 +1201,48 @@ def deploy(config: DeployConfig, *, runner: Runner = _run, input_fn: Callable[[s
     if state.get("phase") == "verified" and state.get("targetSha") == target_sha:
         print("Existing exact target is already verified; use --status for read-only confirmation.")
         return EXIT_OK
+    history_for_new: list[dict[str, Any]] | None = None
     if state.get("phase") == "verified" and state.get("targetSha") != target_sha:
-        history = list(state.get("history") or [])
-        history.append({key: state.get(key) for key in ("operationId", "targetSha", "candidateIdentitySha256", "phase", "verification")})
-        state = {"contract": STATE_CONTRACT, "version": 1, "phase": "new", "history": history}
-        _save_state(config, state)
-    if state.get("phase") != "new" and state.get("targetSha") and state.get("targetSha") != target_sha:
+        history_for_new = list(state.get("history") or [])
+        history_for_new.append({key: state.get(key) for key in ("operationId", "targetSha", "candidateIdentitySha256", "phase", "verification")})
+        # Work from a clean in-memory operation state, but do not persist the
+        # replacement until trust approval and candidate intake succeed.  A
+        # declined approval or blocked preflight must leave the prior verified
+        # release intact.
+        state = {"contract": STATE_CONTRACT, "version": 1, "phase": "new", "history": history_for_new}
+    if state.get("phase") != "new" and state.get("targetSha") and state.get("targetSha") != target_sha and history_for_new is None:
         _fail("persisted deployment state is bound to a different exact target; inspect --status before resuming", EXIT_RESUME)
     receiver = check.get("receiver")
     _require(isinstance(receiver, dict), "receiver preflight evidence is unavailable", EXIT_RESUME)
+    operation_id = str((None if history_for_new is not None else state.get("operationId")) or config.activation.get("operation_id") or f"activate-{target_sha[:12]}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}")
+    _require(REQUEST_ID_RE.fullmatch(operation_id) is not None, "activation operation ID is malformed", EXIT_AUTHORIZATION)
+    persisted_candidate = None if state.get("phase") in {"new", "verified"} else (state.get("candidateIdentityPath") or config.release.get("candidate_identity"))
+    if state.get("phase") not in {"new", "verified"}:
+        _require(isinstance(persisted_candidate, str) and _absolute(persisted_candidate, "retained candidate identity").is_file(), "persisted operation has no retained candidate identity; refusing re-intake", EXIT_RESUME)
+    if isinstance(persisted_candidate, str):
+        config.release.update({"selection_request": state.get("selectionRequestPath", config.release.get("selection_request")), "candidate_identity": state.get("candidateIdentityPath", persisted_candidate), "verification_context": state.get("verificationContextPath", config.release.get("verification_context")), "service_zip": state.get("serviceZipPath", config.release.get("service_zip")), "attestation_bundle": state.get("attestationBundlePath", config.release.get("attestation_bundle")), "allowlist": state.get("allowlistPath", config.release.get("allowlist"))})
+    else:
+        selection_request = check.get("selectionRequest")
+        _require(isinstance(selection_request, dict), "exact candidate discovery did not produce a selection request", EXIT_AUTHORIZATION)
+        allowlist = _allowlist_for_revisions(config, str(selection_request.get("producer_revision")), str(selection_request.get("signer_revision")), receiver, operation_id, input_fn=input_fn, runner=runner)
+        intake = _intake_candidate(config, target_sha, selection_request, allowlist, runner=runner)
+        config.release.update({"selection_request": str(intake["request"]), "candidate_identity": str(intake["candidate_identity"]), "verification_context": str(intake["verification_context"]), "service_zip": str(intake["service_zip"]), "attestation_bundle": str(intake["attestation_bundle"]), "allowlist": str(intake["allowlist"])})
+        state.update({"phase": "candidate-intake-complete", "targetSha": target_sha, "operationId": operation_id, "selectionRequestPath": str(intake["request"]), "candidateIdentityPath": str(intake["candidate_identity"]), "verificationContextPath": str(intake["verification_context"]), "serviceZipPath": str(intake["service_zip"]), "attestationBundlePath": str(intake["attestation_bundle"]), "allowlistPath": str(intake["allowlist"])})
+        if history_for_new is not None:
+            state["history"] = history_for_new
+        _save_state(config, state)
+    release_blockers = _validate_local_config(config, runner=runner, require_release=True)
+    _require(not release_blockers, "; ".join(sorted(set(release_blockers))), EXIT_AUTHORIZATION)
     identity_path = _absolute(config.release["candidate_identity"], "release.candidate_identity")
     identity, identity_sha = _identity_from_path(identity_path)
     _require(identity.source_sha == target_sha, "candidate identity is not the exact resolved origin/main SHA")
-    operation_id = str(state.get("operationId") or config.activation.get("operation_id") or f"activate-{target_sha[:12]}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}")
-    _require(REQUEST_ID_RE.fullmatch(operation_id) is not None, "activation operation ID is malformed", EXIT_AUTHORIZATION)
-    allowlist = _allowlist_for_identity(config, identity, receiver, operation_id, input_fn=input_fn, runner=runner)
+    selection_value = _read_json(_absolute(config.release["selection_request"], "release.selection_request"), "selection request")
+    _require(identity.producer_revision == selection_value.get("producer_revision") and identity.signer_revision == selection_value.get("signer_revision"), "retained candidate identity revision differs from the exact discovered selection", EXIT_AUTHORIZATION)
+    if isinstance(persisted_candidate, str):
+        allowlist = _absolute(config.release.get("allowlist") or config.custody.get("allowlist"), "revision allowlist")
+        _load_module(PROVENANCE, "deploy_main_resume_allowlist").authorization_revision_allowlist_from_json(_read_json(allowlist, "revision allowlist"))
+        remote_allowlist = _load_module(PROVENANCE, "deploy_main_resume_remote_allowlist").authorization_revision_allowlist_from_json((receiver.get("authorizationPolicy") or {}).get("allowlist"))
+        _require(identity.producer_revision in remote_allowlist.producer_revisions and identity.signer_revision in remote_allowlist.signer_revisions, "receiver trust policy no longer authorizes the retained candidate", EXIT_AUTHORIZATION)
     context_path = _absolute(config.release["verification_context"], "release.verification_context")
     provenance = _load_module(PROVENANCE, "deploy_main_context_provenance")
     try:
@@ -1055,7 +1256,7 @@ def deploy(config: DeployConfig, *, runner: Runner = _run, input_fn: Callable[[s
     delivery_envelope = Path(state["deliveryEnvelope"]) if state.get("deliveryEnvelope") else None
     if state.get("phase") in {"delivery-recovery-required", "recovery-required", "activation-dispatched"} and not getattr(config, "resume_requested", False):
         _fail("the last operation was interrupted after an authority boundary; rerun with --resume to reconcile the exact reserved operation", EXIT_RESUME)
-    if state.get("candidateIdentitySha256") and state.get("candidateIdentitySha256") != identity_sha:
+    if history_for_new is None and state.get("phase") != "verified" and state.get("candidateIdentitySha256") and state.get("candidateIdentitySha256") != identity_sha:
         _fail("persisted deployment state is bound to a different candidate; inspect --status before starting a new operation", EXIT_RESUME)
     if state.get("phase") == "delivery-recovery-required":
         _require(getattr(config, "resume_requested", False), "delivery reconciliation requires --resume", EXIT_RESUME)
@@ -1099,6 +1300,7 @@ def deploy(config: DeployConfig, *, runner: Runner = _run, input_fn: Callable[[s
 
     activation_envelope = Path(state["activationEnvelope"]) if state.get("activationEnvelope") else None
     if state.get("phase") in {"prepared", "activation-binding-pending"}:
+        receiver = _receiver_preflight(config, target_sha, runner=runner)
         retry_key = str(config.activation.get("retry_key") or f"deploy-main-{operation_id}")
         retention = receiver.get("retention")
         _require(isinstance(retention, dict), "receiver retention preflight evidence is unavailable", EXIT_AUTHORIZATION)
@@ -1106,11 +1308,16 @@ def deploy(config: DeployConfig, *, runner: Runner = _run, input_fn: Callable[[s
         incumbent_release = state.get("incumbentRelease", retention.get("activeRelease"))
         previous_known_good = state.get("previousKnownGoodRelease", retention.get("previousKnownGoodRelease"))
         rollback_target = state.get("rollbackTarget", incumbent_release or "legacy-runtime-baseline")
+        operational = receiver.get("operational") or {}
+        migration_plan = operational.get("migrationPlan")
+        _require(isinstance(migration_plan, dict), "receiver did not return the exact migration compatibility plan", EXIT_AUTHORIZATION)
+        migration_digest = hashlib.sha256(provenance._canonical_json(migration_plan)).hexdigest()
+        _require(not state.get("migrationPlanSha256") or state.get("migrationPlanSha256") == migration_digest, "receiver migration compatibility plan changed during resume", EXIT_RESUME)
         binding = state.get("activationBinding")
         if not isinstance(binding, dict):
             activation_module = _load_module(ROOT / "scripts" / "durable_activation_transaction.py", "deploy_main_activation_binding")
-            binding = activation_module.activation_binding(operation_id=operation_id, retry_key=retry_key, candidate_release=identity_sha, preparation_metadata_sha256=metadata_sha, incumbent_release=incumbent_release, previous_known_good_release=previous_known_good, rollback_target=rollback_target, expected_pointer_generation=pointer_generation, destination=config.receiver_path("prepared_root"), execution_mode="operational")
-        state.update({"phase": "activation-binding-pending", "operationId": operation_id, "retryKey": retry_key, "pointerGeneration": pointer_generation, "incumbentRelease": incumbent_release, "previousKnownGoodRelease": previous_known_good, "rollbackTarget": rollback_target, "activationBinding": binding})
+            binding = activation_module.activation_binding(operation_id=operation_id, retry_key=retry_key, candidate_release=identity_sha, preparation_metadata_sha256=metadata_sha, incumbent_release=incumbent_release, previous_known_good_release=previous_known_good, rollback_target=rollback_target, expected_pointer_generation=pointer_generation, destination=config.receiver_path("prepared_root"), execution_mode="operational", migration=migration_plan)
+        state.update({"phase": "activation-binding-pending", "operationId": operation_id, "retryKey": retry_key, "pointerGeneration": pointer_generation, "incumbentRelease": incumbent_release, "previousKnownGoodRelease": previous_known_good, "rollbackTarget": rollback_target, "migrationPlanSha256": migration_digest, "migrationPlan": migration_plan, "activationBinding": binding})
         _save_state(config, state)
         activation_envelope = _sign_and_assemble(config, identity_path, context_path, allowlist, workspace / f"activation-{operation_id}", scope="activation-forward", destination=None, activation_binding=binding, input_fn=input_fn, runner=runner)
         request = _build_activation_request(config, identity, identity_sha, context_path, metadata_sha, delivery_envelope, activation_envelope, operation_id, retry_key, pointer_generation)
@@ -1168,7 +1375,7 @@ def status(config: DeployConfig) -> int:
 
 def init_config(path: Path) -> int:
     _require(not path.exists(), f"refusing to overwrite existing configuration: {path}")
-    value = {"contract": CONFIG_CONTRACT, "version": 1, "repository": "tonykslee/ClashCookies", "local": {"signing_private_key": "C:\\Users\\OWNER\\.clashcookies\\owner-private.pem", "signing_public_key": "C:\\Users\\OWNER\\.clashcookies\\owner-public.pem", "signing_key_id": "owner-ed25519-2026", "signing_key_fingerprint": "", "ssh_executable": "C:\\Windows\\System32\\OpenSSH\\ssh.exe", "scp_executable": "C:\\Windows\\System32\\OpenSSH\\scp.exe", "ssh_identity": "C:\\Users\\OWNER\\.clashcookies\\receiver-ed25519", "known_hosts": "C:\\Users\\OWNER\\.clashcookies\\known_hosts", "ssh_host": "receiver.example.invalid", "ssh_user": "owner", "ssh_port": 22}, "custody": {"workspace": "C:\\Users\\OWNER\\.clashcookies\\workspace", "evidence_root": "C:\\Users\\OWNER\\.clashcookies\\evidence", "allowlist": "C:\\Users\\OWNER\\.clashcookies\\revision-allowlist.json", "backup_evidence": "C:\\Users\\OWNER\\.clashcookies\\evidence\\backup.json", "recovery_evidence": "C:\\Users\\OWNER\\.clashcookies\\evidence\\recovery.json", "health_evidence": "C:\\Users\\OWNER\\.clashcookies\\evidence\\health.json", "singleton_evidence": "C:\\Users\\OWNER\\.clashcookies\\evidence\\singleton.json", "migration_evidence": "C:\\Users\\OWNER\\.clashcookies\\evidence\\migration.json", "verification_evidence": "C:\\Users\\OWNER\\.clashcookies\\evidence\\verification.json"}, "receiver": {"destination": "/srv/clashcookies/retention/publication", "repository_root": "/home/owner/apps/clashcookies-prod", "receiving_root": "/srv/clashcookies/receiving", "publication_root": "/srv/clashcookies/retention/publication", "prepared_root": "/srv/clashcookies/retention/prepared", "expected_identity": "/srv/clashcookies/receiving/candidate-identity.json", "trusted_root": "/srv/clashcookies/custody/trusted-root.jsonl", "offline_expectation": "/srv/clashcookies/custody/offline-verification-expectation.json", "attestation_cli": "/usr/local/bin/gh", "authorization_policy": "/srv/clashcookies/custody/receiver-authorization-policy.json", "activation_journal": "/srv/clashcookies/custody/activation-journal", "activation_request_root": "/home/owner/.config/clashcookies/immutable-activation-requests", "preparation_script": "/home/owner/.local/lib/clashcookies/immutable_runtime_preparation.py", "dispatch_script": "/home/owner/.local/lib/clashcookies/production_workflow_dispatch.py", "adapter_script": "/home/owner/.local/lib/clashcookies/production_wrapper_immutable_runtime.py", "trusted_root_version": "", "deployment_lock_file": "/srv/clashcookies/run/deploy.lock", "legacy_source": "/srv/clashcookies/legacy", "database_headroom_bytes": 1610612736, "host_headroom_bytes": 1610612736}, "release": {"selection_request": "C:\\Users\\OWNER\\.clashcookies\\evidence\\selection-request.json", "candidate_identity": "C:\\Users\\OWNER\\.clashcookies\\evidence\\candidate-identity.json", "verification_context": "C:\\Users\\OWNER\\.clashcookies\\evidence\\verification-context.json", "service_zip": "C:\\Users\\OWNER\\.clashcookies\\evidence\\artifact-service.zip", "attestation_bundle": "C:\\Users\\OWNER\\.clashcookies\\evidence\\attestation-bundle.json", "allowlist": "C:\\Users\\OWNER\\.clashcookies\\revision-allowlist.json"}, "transport": {"delivery": "ssh", "activation": "workflow", "workflow_name": "Deploy Production"}, "activation": {"operation_id": "", "retry_key": "", "incumbent_pointer_generation": 0}}
+    value = {"contract": CONFIG_CONTRACT, "version": 1, "repository": "tonykslee/ClashCookies", "local": {"signing_private_key": "C:\\Users\\OWNER\\.clashcookies\\owner-private.pem", "signing_public_key": "C:\\Users\\OWNER\\.clashcookies\\owner-public.pem", "signing_key_id": "owner-ed25519-2026", "signing_key_fingerprint": "", "ssh_executable": "C:\\Windows\\System32\\OpenSSH\\ssh.exe", "scp_executable": "C:\\Windows\\System32\\OpenSSH\\scp.exe", "ssh_identity": "C:\\Users\\OWNER\\.clashcookies\\receiver-ed25519", "known_hosts": "C:\\Users\\OWNER\\.clashcookies\\known_hosts", "ssh_host": "receiver.example.invalid", "ssh_user": "owner", "ssh_port": 22}, "custody": {"workspace": "C:\\Users\\OWNER\\.clashcookies\\workspace", "evidence_root": "C:\\Users\\OWNER\\.clashcookies\\evidence", "allowlist": "C:\\Users\\OWNER\\.clashcookies\\revision-allowlist.json", "backup_evidence": "C:\\Users\\OWNER\\.clashcookies\\evidence\\backup.json", "recovery_evidence": "C:\\Users\\OWNER\\.clashcookies\\evidence\\recovery.json", "health_evidence": "C:\\Users\\OWNER\\.clashcookies\\evidence\\health.json", "singleton_evidence": "C:\\Users\\OWNER\\.clashcookies\\evidence\\singleton.json", "migration_evidence": "C:\\Users\\OWNER\\.clashcookies\\evidence\\migration.json", "verification_evidence": "C:\\Users\\OWNER\\.clashcookies\\evidence\\verification.json"}, "receiver": {"destination": "/srv/clashcookies/retention/publication", "repository_root": "/home/owner/apps/clashcookies-prod", "receiving_root": "/srv/clashcookies/receiving", "publication_root": "/srv/clashcookies/retention/publication", "prepared_root": "/srv/clashcookies/retention/prepared", "expected_identity": "/srv/clashcookies/receiving/candidate-identity.json", "trusted_root": "/srv/clashcookies/custody/trusted-root.jsonl", "offline_expectation": "/srv/clashcookies/custody/offline-verification-expectation.json", "attestation_cli": "/usr/local/bin/gh", "authorization_policy": "/srv/clashcookies/custody/receiver-authorization-policy.json", "activation_journal": "/srv/clashcookies/custody/activation-journal", "operational_preflight": "/srv/clashcookies/custody/operational-preflight.json", "activation_request_root": "/home/owner/.config/clashcookies/immutable-activation-requests", "preparation_script": "/home/owner/.local/lib/clashcookies/immutable_runtime_preparation.py", "dispatch_script": "/home/owner/.local/lib/clashcookies/production_workflow_dispatch.py", "adapter_script": "/home/owner/.local/lib/clashcookies/production_wrapper_immutable_runtime.py", "trusted_root_version": "", "deployment_lock_file": "/srv/clashcookies/run/deploy.lock", "legacy_source": "/srv/clashcookies/legacy", "database_headroom_bytes": 1610612736, "host_headroom_bytes": 1610612736}, "release": {"selection_request": "C:\\Users\\OWNER\\.clashcookies\\evidence\\selection-request.json", "candidate_identity": "C:\\Users\\OWNER\\.clashcookies\\evidence\\candidate-identity.json", "verification_context": "C:\\Users\\OWNER\\.clashcookies\\evidence\\verification-context.json", "service_zip": "C:\\Users\\OWNER\\.clashcookies\\evidence\\artifact-service.zip", "attestation_bundle": "C:\\Users\\OWNER\\.clashcookies\\evidence\\attestation-bundle.json", "allowlist": "C:\\Users\\OWNER\\.clashcookies\\revision-allowlist.json"}, "transport": {"delivery": "ssh", "activation": "workflow", "workflow_name": "Deploy Production"}, "activation": {"operation_id": "", "retry_key": "", "incumbent_pointer_generation": 0}}
     _write_json(path, value)
     print(f"Created owner-local template: {path}")
     return EXIT_OK
