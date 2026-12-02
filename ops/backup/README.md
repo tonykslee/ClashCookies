@@ -162,23 +162,32 @@ powershell -NoProfile -File .\ops\backup\verify-windows-recovery.ps1 `
   -RecoveryProfile '<existing-read-only-recovery-profile>' `
   -AgeIdentityPath 'C:\Users\OWNER\ClashCookies-Recovery\primary-identity.txt' `
   -DisposableDatabaseUrl 'postgresql://<disposable-local-role>@127.0.0.1:<port>/<disposable-database>?sslmode=disable' `
+  -DisposableDataDirectory 'C:\Users\OWNER\AppData\Local\Temp\clashcookies-recovery-cluster' `
+  -SourceDatabaseIdentitySha256 '<exact identity from the established production-wrapper preflight>' `
   -EvidencePath 'C:\Users\OWNER\.clashcookies\evidence\recovery.json'
 ```
 
 The helper derives the backup identity from the archive filename, retrieves
 the immutable B2 object metadata, hashes the downloaded archive, decrypts it to
 a temporary file, runs `pg_restore --list`, restores only into the supplied
-disposable database, computes the canonical database identity from the actual
-server response, and writes canonical evidence only after every check passes.
-It removes the temporary plaintext dump in a `finally` path. It never starts
+disposable database, computes the canonical destination identity from the
+actual server response, and writes canonical evidence only after every check
+passes. The source identity is a separate value from the existing production-
+wrapper operational preflight; it is never inferred from the disposable
+destination and the production URL is never passed to restore. The helper
+requires a marked, loopback-only recovery database on a marked data directory
+under the Windows temporary directory, verifies the database is empty and the
+data directory matches before connecting, and stops/removes that disposable
+cluster in its cleanup path. It writes explicit UTF-8 LF bytes. It never starts
 the backup service, enables a timer, contacts the production database, or
 modifies the receiver. Set `custody.recovery_evidence` in the owner-local
 `deploy-main.json` to that output path; do not edit the JSON contents manually.
 
 The coordinator then matches the evidence `backupId` to the latest successful
 receiver backup-service record, rechecks the archive bytes and digest locally,
-enforces the observed/fresh-until window, and binds the recorded database
-identity to the production wrapper's exact migration plan. A later backup
+enforces the observed/fresh-until window, and binds the recorded production
+source identity—not the disposable destination identity—to the production
+wrapper's exact migration plan. A later backup
 requires a new owner-run restore observation; an old retained restore is not
 reused for a different backup.
 

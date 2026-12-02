@@ -110,7 +110,7 @@ class DisposableDeploymentTransport:
         recovery = {
             "contract": deploy_main.WINDOWS_RECOVERY_EVIDENCE_CONTRACT,
             "version": 1,
-            "source": "owner-operated-windows-disposable-restore",
+            "source": {"authority": "existing-production-wrapper-operational-preflight", "databaseIdentitySha256": "e" * 64},
             "status": "verified",
             "backup": {
                 "backupId": "fixture-backup-001",
@@ -126,7 +126,7 @@ class DisposableDeploymentTransport:
                 "mode": "disposable",
                 "observedAt": now.isoformat().replace("+00:00", "Z"),
                 "freshUntil": (now + timedelta(hours=24)).isoformat().replace("+00:00", "Z"),
-                "databaseIdentitySha256": "e" * 64,
+                "destinationDatabaseIdentitySha256": "d" * 64,
                 "pgRestoreList": "verified",
                 "transactionalRestore": "verified",
             },

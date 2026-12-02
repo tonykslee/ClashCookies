@@ -230,11 +230,13 @@ def _load_windows_recovery_evidence(config: "DeployConfig", backup_id: str, *, n
         _fail(f"custody.recovery_evidence is unreadable: {error}")
     _require(raw == _canonical(value) + b"\n", "custody.recovery_evidence is not canonical JSON")
     _require(isinstance(value, dict) and set(value) == {"contract", "version", "source", "status", "backup", "restore"}, "custody.recovery_evidence contract is unsupported")
-    _require(value.get("contract") == WINDOWS_RECOVERY_EVIDENCE_CONTRACT and value.get("version") == 1 and value.get("source") == "owner-operated-windows-disposable-restore" and value.get("status") == "verified", "custody.recovery_evidence is not an authenticated Windows restore observation")
+    _require(value.get("contract") == WINDOWS_RECOVERY_EVIDENCE_CONTRACT and value.get("version") == 1 and value.get("status") == "verified", "custody.recovery_evidence is not an authenticated Windows restore observation")
     backup = value.get("backup")
     restore = value.get("restore")
     _require(isinstance(backup, dict) and set(backup) == {"backupId", "archivePath", "archiveSha256", "archiveBytes", "objectKey", "objectSha256", "objectBytes"}, "custody.recovery_evidence backup binding is incomplete")
-    _require(isinstance(restore, dict) and set(restore) == {"status", "mode", "observedAt", "freshUntil", "databaseIdentitySha256", "pgRestoreList", "transactionalRestore"}, "custody.recovery_evidence restore binding is incomplete")
+    source = value.get("source")
+    _require(isinstance(source, dict) and set(source) == {"authority", "databaseIdentitySha256"} and source.get("authority") == "existing-production-wrapper-operational-preflight", "custody.recovery_evidence source binding is incomplete")
+    _require(isinstance(restore, dict) and set(restore) == {"status", "mode", "observedAt", "freshUntil", "destinationDatabaseIdentitySha256", "pgRestoreList", "transactionalRestore"}, "custody.recovery_evidence restore binding is incomplete")
     _require(backup.get("backupId") == backup_id, "Windows recovery evidence is not bound to the latest successful backup")
     archive_path = _absolute(backup.get("archivePath"), "custody.recovery_evidence.backup.archivePath")
     _outside(archive_path, config.repository_root, "recovery archive")
@@ -250,9 +252,11 @@ def _load_windows_recovery_evidence(config: "DeployConfig", backup_id: str, *, n
     observed = _timestamp(restore.get("observedAt"), "Windows recovery evidence observedAt")
     fresh_until = _timestamp(restore.get("freshUntil"), "Windows recovery evidence freshUntil")
     _require(observed <= now < fresh_until and (now - observed).total_seconds() <= max_age_seconds and (fresh_until - observed).total_seconds() <= max_age_seconds, "Windows recovery evidence is stale, future-dated, or outside its freshness bound")
-    database_identity = restore.get("databaseIdentitySha256")
-    _require(isinstance(database_identity, str) and SHA256_RE.fullmatch(database_identity) is not None, "Windows recovery evidence database identity is malformed")
-    return {"status": "verified", "mode": "disposable", "backupId": backup_id, "databaseIdentitySha256": database_identity, "archiveSha256": archive_sha, "observedAt": restore["observedAt"], "freshUntil": restore["freshUntil"], "evidenceSha256": hashlib.sha256(raw).hexdigest(), "archivePath": str(archive_path), "objectKey": backup["objectKey"]}
+    source_identity = source.get("databaseIdentitySha256")
+    destination_identity = restore.get("destinationDatabaseIdentitySha256")
+    _require(isinstance(source_identity, str) and SHA256_RE.fullmatch(source_identity) is not None, "Windows recovery evidence source database identity is malformed")
+    _require(isinstance(destination_identity, str) and SHA256_RE.fullmatch(destination_identity) is not None, "Windows recovery evidence disposable database identity is malformed")
+    return {"status": "verified", "mode": "disposable", "backupId": backup_id, "sourceDatabaseIdentitySha256": source_identity, "destinationDatabaseIdentitySha256": destination_identity, "archiveSha256": archive_sha, "observedAt": restore["observedAt"], "freshUntil": restore["freshUntil"], "evidenceSha256": hashlib.sha256(raw).hexdigest(), "archivePath": str(archive_path), "objectKey": backup["objectKey"]}
 
 
 class DeployConfig:
@@ -661,8 +665,8 @@ def _receiver_preflight(config: DeployConfig, target_sha: str, *, identity_sha: 
         response["operational"]["migrationPlan"] = migration_probe.get("migrationPlan")
         response["operational"]["incumbentRelease"] = migration_probe.get("incumbentRelease")
         response["operational"]["pointerGeneration"] = migration_probe.get("pointerGeneration")
-        recovery_identity = ((response["operational"].get("backup") or {}).get("restore") or {}).get("databaseIdentitySha256")
-        _require(recovery_identity == (response["operational"].get("migrationPlan") or {}).get("database_identity_sha256"), "backup recovery evidence is not bound to the wrapper-observed database identity", EXIT_RESUME)
+        recovery_identity = ((response["operational"].get("backup") or {}).get("restore") or {}).get("sourceDatabaseIdentitySha256")
+        _require(recovery_identity == (response["operational"].get("migrationPlan") or {}).get("database_identity_sha256"), "backup recovery evidence is not bound to the wrapper-observed source database identity", EXIT_RESUME)
     _require(response.get("contract") == RECEIVER_PREFLIGHT_CONTRACT and response.get("version") == 1, "receiver preflight contract is unsupported", EXIT_RESUME)
     _require(response.get("targetSha") == target_sha, "receiver preflight target binding changed", EXIT_RESUME)
     policy = response.get("authorizationPolicy")

@@ -84,10 +84,10 @@ class DeployMainLinuxReceiverTests(unittest.TestCase):
         recovery = {
             "contract": deploy_main.WINDOWS_RECOVERY_EVIDENCE_CONTRACT,
             "version": 1,
-            "source": "owner-operated-windows-disposable-restore",
+            "source": {"authority": "existing-production-wrapper-operational-preflight", "databaseIdentitySha256": "d" * 64},
             "status": "verified",
             "backup": {"backupId": "fixture-backup-001", "archivePath": str(archive_path), "archiveSha256": archive_sha, "archiveBytes": archive_path.stat().st_size, "objectKey": "clashcookies-prod/daily/fixture/clashcookies-prod-fixture-backup-001.dump.age", "objectSha256": archive_sha, "objectBytes": archive_path.stat().st_size},
-            "restore": {"status": "verified", "mode": "disposable", "observedAt": now.isoformat().replace("+00:00", "Z"), "freshUntil": (now + timedelta(minutes=30)).isoformat().replace("+00:00", "Z"), "databaseIdentitySha256": "e" * 64, "pgRestoreList": "verified", "transactionalRestore": "verified"},
+            "restore": {"status": "verified", "mode": "disposable", "observedAt": now.isoformat().replace("+00:00", "Z"), "freshUntil": (now + timedelta(minutes=30)).isoformat().replace("+00:00", "Z"), "destinationDatabaseIdentitySha256": "e" * 64, "pgRestoreList": "verified", "transactionalRestore": "verified"},
         }
         recovery_path = Path(values["custody"]["recovery_evidence"])
         recovery_path.write_bytes(deploy_main._canonical(recovery) + b"\n")
@@ -192,7 +192,8 @@ class DeployMainLinuxReceiverTests(unittest.TestCase):
             result = deploy_main._receiver_preflight(config, "a" * 40, identity_sha=None, runner=self._runner)
             operational = result["operational"]
             self.assertTrue(operational["backup"]["recoverable"])
-            self.assertEqual(operational["backup"]["restore"]["databaseIdentitySha256"], "e" * 64)
+            self.assertEqual(operational["backup"]["restore"]["sourceDatabaseIdentitySha256"], "d" * 64)
+            self.assertEqual(operational["backup"]["restore"]["destinationDatabaseIdentitySha256"], "e" * 64)
             self.assertEqual(operational["health"]["runtime"]["runtime_identity_sha256"], "legacy-runtime-baseline")
             self.assertTrue(operational["storage"]["availableInodes"])
             self.assertEqual(policy_path.read_bytes(), policy_before)

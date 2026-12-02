@@ -53,8 +53,11 @@ off-host on Windows. `deploy_main.py` consumes only the canonical output of
 `ops/backup/verify-windows-recovery.ps1`, verifies the retained archive's
 actual bytes and SHA-256 against the read-only B2 object metadata, binds the
 record to that latest `backupId`, checks its freshness window, and requires
-the procedure's verified disposable `pg_restore` and database identity
-results. It never accepts a receiver journal assertion for recovery.
+the procedure's verified disposable `pg_restore` result. The evidence carries
+the production source database identity from the established wrapper preflight
+separately from the disposable restore destination identity; deployment binds
+only the source identity to the wrapper migration plan. It never accepts a
+receiver journal assertion for recovery.
 
 If the owner-local observation is missing, stale, malformed, or bound to a
 different backup, deployment stops with the exact missing prerequisite. The
