@@ -49,6 +49,11 @@ STANDARD_CI_WORKFLOW = ".github/workflows/ci.yml"
 RECEIVER_PREFLIGHT_CONTRACT = "clashcookies.receiver-deployment-preflight"
 PREPARATION_READBACK_CONTRACT = "clashcookies.immutable-preparation-readback"
 ACTIVATION_VERIFICATION_CONTRACT = "clashcookies.receiver-activation-verification"
+RECEIVER_AUTHORIZATION_POLICY_FIELDS = frozenset({
+    "contract", "version", "repository", "destination", "artifact_class",
+    "authorization_context", "public_key_path", "key_id", "key_fingerprint",
+    "allowlist_path", "journal_path",
+})
 
 EXIT_OK = 0
 EXIT_BLOCKED = 2
@@ -359,6 +364,17 @@ def _receiver_preflight(config: DeployConfig, target_sha: str, *, identity_sha: 
             if not raw or len(raw) > 4 * 1024 * 1024:
                 raise RuntimeError(label + " is empty or oversized")
             return raw
+        def private_file(path, label):
+            path = Path(path)
+            meta = os.lstat(path)
+            if not stat.S_ISREG(meta.st_mode) or stat.S_ISLNK(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
+                raise RuntimeError(label + " is not private receiver-owned custody")
+            return regular(path, label)
+        def private_directory(path, label):
+            path = Path(path)
+            meta = os.lstat(path)
+            if not stat.S_ISDIR(meta.st_mode) or stat.S_ISLNK(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
+                raise RuntimeError(label + " is not a private receiver-owned custody directory")
         def directory(path, label):
             meta = os.lstat(path)
             if not stat.S_ISDIR(meta.st_mode) or stat.S_ISLNK(meta.st_mode):
@@ -372,8 +388,12 @@ def _receiver_preflight(config: DeployConfig, target_sha: str, *, identity_sha: 
         publication = args["publication_root"]
         policy_path = args["authorization_policy"]
         state_path = str(Path(publication) / "retention-state.json")
-        policy, policy_sha = obj(policy_path, "authorization policy")
-        if policy.get("contract") != "clashcookies.receiver-authorization-policy" or policy.get("version") != 1:
+        policy_raw = regular(policy_path, "authorization policy")
+        policy = json.loads(policy_raw.decode("utf-8"))
+        if not isinstance(policy, dict) or policy_raw != json.dumps(policy, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8"):
+            raise RuntimeError("authorization policy is not canonical")
+        policy_sha = hashlib.sha256(policy_raw).hexdigest()
+        if set(policy) != {"contract", "version", "repository", "destination", "artifact_class", "authorization_context", "public_key_path", "key_id", "key_fingerprint", "allowlist_path", "journal_path"} or policy.get("contract") != "clashcookies.receiver-authorization-policy" or policy.get("version") != 1:
             raise RuntimeError("authorization policy contract is unsupported")
         allowlist_path = policy.get("allowlist_path")
         if not isinstance(allowlist_path, str) or not allowlist_path.startswith("/"):
@@ -408,10 +428,12 @@ def _receiver_preflight(config: DeployConfig, target_sha: str, *, identity_sha: 
         backup_observed = datetime.fromisoformat(successful_backup["observedAt"].replace("Z", "+00:00"))
         if backup_observed > now or (now - backup_observed).total_seconds() > args["backup_max_age_seconds"]:
             raise RuntimeError("established backup success evidence is stale or future-dated")
-        recovery_path = policy.get("recovery_evidence_path")
-        if not isinstance(recovery_path, str):
-            raise RuntimeError("receiver recovery evidence path is missing")
+        operational_root = Path(args["operational_custody_root"])
+        private_directory(operational_root, "receiver operational custody")
+        recovery_path = operational_root / "backup-recovery-evidence.json"
+        prerequisites_path = operational_root / "operational-prerequisites.json"
         recovery, recovery_sha = obj(recovery_path, "backup recovery evidence")
+        private_file(recovery_path, "backup recovery evidence")
         if recovery.get("contract") != "clashcookies.backup-recovery-evidence" or recovery.get("version") != 1 or recovery.get("authenticated") is not True or recovery.get("source") != "backup-recovery-verification":
             raise RuntimeError("backup recovery evidence contract is unsupported")
         if recovery.get("backupId") != successful_backup["backupId"]:
@@ -459,9 +481,14 @@ def _receiver_preflight(config: DeployConfig, target_sha: str, *, identity_sha: 
         backup = {"fresh": True, "recoverable": restore.get("status") == "verified", "source": "systemd-backup-service", "recoveryEvidenceSha256": recovery_sha, "restore": restore, **successful_backup}
         singleton = {"count": 1, "containerId": container_ids[0], "labels": labels, "source": "docker-inspection"}
         migration = None
-        prerequisites = policy.get("prerequisites")
-        if not isinstance(prerequisites, dict) or not isinstance(prerequisites.get("blocking"), list):
-            raise RuntimeError("receiver operational prerequisites are unavailable")
+        prerequisites, prerequisites_sha = obj(prerequisites_path, "receiver operational prerequisites")
+        private_file(prerequisites_path, "receiver operational prerequisites")
+        if prerequisites.get("contract") != "clashcookies.receiver-operational-prerequisites" or prerequisites.get("version") != 1 or prerequisites.get("source") != "receiver-established-release-inspection" or not isinstance(prerequisites.get("blocking"), list):
+            raise RuntimeError("receiver operational prerequisites are malformed")
+        prerequisites_observed = datetime.fromisoformat(str(prerequisites.get("observedAt")).replace("Z", "+00:00"))
+        prerequisites_expires = datetime.fromisoformat(str(prerequisites.get("freshUntil")).replace("Z", "+00:00"))
+        if prerequisites_observed.tzinfo is None or prerequisites_expires.tzinfo is None or prerequisites_observed > now or prerequisites_expires <= now:
+            raise RuntimeError("receiver operational prerequisites are stale or future-dated")
         journal = {}
         for name, path_text in (("activation", args["activation_journal"]), ("delivery", policy.get("journal_path"))):
             if not isinstance(path_text, str):
@@ -518,7 +545,7 @@ def _receiver_preflight(config: DeployConfig, target_sha: str, *, identity_sha: 
                 "allowlist": allowlist,
             },
             "expectations": {"identityPath": args["expected_identity"], "identitySha256": expected_identity_sha, "expectationPath": args["offline_expectation"], "expectationSha256": offline_expectation_sha, "offlineExpectation": offline_expectation},
-            "operational": {"contract": "clashcookies.receiver-operational-observation", "version": 2, "authenticated": True, "source": "receiver-established-operational-inspection", "observedAt": now.isoformat().replace("+00:00", "Z"), "freshUntil": (now + timedelta(seconds=args["backup_max_age_seconds"])).isoformat().replace("+00:00", "Z"), "targetSha": args["target_sha"], "candidateIdentitySha256": args.get("candidate_identity_sha256"), "preparationMetadataSha256": args.get("preparation_sha256"), "incumbentRelease": state.get("active_release"), "pointerGeneration": state.get("pointer_generation"), "backup": backup, "health": health, "singleton": singleton, "storage": storage, "migrationPlan": migration, "parity": parity, "prerequisites": prerequisites},
+            "operational": {"contract": "clashcookies.receiver-operational-observation", "version": 2, "authenticated": True, "source": "receiver-established-operational-inspection", "observedAt": now.isoformat().replace("+00:00", "Z"), "freshUntil": (now + timedelta(seconds=args["backup_max_age_seconds"])).isoformat().replace("+00:00", "Z"), "targetSha": args["target_sha"], "candidateIdentitySha256": args.get("candidate_identity_sha256"), "preparationMetadataSha256": args.get("preparation_sha256"), "incumbentRelease": state.get("active_release"), "pointerGeneration": state.get("pointer_generation"), "backup": backup, "health": health, "singleton": singleton, "storage": storage, "migrationPlan": migration, "parity": parity, "prerequisites": {**prerequisites, "sha256": prerequisites_sha}},
             "journals": journal,
         }, sort_keys=True))
         ''').strip()
@@ -527,6 +554,7 @@ def _receiver_preflight(config: DeployConfig, target_sha: str, *, identity_sha: 
         "publication_root": config.receiver_path("publication_root"),
         "authorization_policy": config.receiver_path("authorization_policy"),
         "activation_journal": config.receiver_path("activation_journal"),
+        "operational_custody_root": config.receiver_path("operational_custody_root"),
         "expected_identity": config.receiver_path("expected_identity"),
         "offline_expectation": config.receiver_path("offline_expectation"),
         "expected_target_sha": target_sha,
@@ -1702,6 +1730,7 @@ def init_config(path: Path) -> int:
     _require(not path.exists(), f"refusing to overwrite existing configuration: {path}")
     value = {"contract": CONFIG_CONTRACT, "version": 1, "repository": "tonykslee/ClashCookies", "local": {"signing_private_key": "C:\\Users\\OWNER\\.clashcookies\\owner-private.pem", "signing_public_key": "C:\\Users\\OWNER\\.clashcookies\\owner-public.pem", "signing_key_id": "owner-ed25519-2026", "signing_key_fingerprint": "", "ssh_executable": "C:\\Windows\\System32\\OpenSSH\\ssh.exe", "scp_executable": "C:\\Windows\\System32\\OpenSSH\\scp.exe", "ssh_identity": "C:\\Users\\OWNER\\.clashcookies\\receiver-ed25519", "known_hosts": "C:\\Users\\OWNER\\.clashcookies\\known_hosts", "ssh_host": "receiver.example.invalid", "ssh_user": "owner", "ssh_port": 22}, "custody": {"workspace": "C:\\Users\\OWNER\\.clashcookies\\workspace", "evidence_root": "C:\\Users\\OWNER\\.clashcookies\\evidence", "allowlist": "C:\\Users\\OWNER\\.clashcookies\\revision-allowlist.json", "backup_evidence": "C:\\Users\\OWNER\\.clashcookies\\evidence\\backup.json", "recovery_evidence": "C:\\Users\\OWNER\\.clashcookies\\evidence\\recovery.json", "health_evidence": "C:\\Users\\OWNER\\.clashcookies\\evidence\\health.json", "singleton_evidence": "C:\\Users\\OWNER\\.clashcookies\\evidence\\singleton.json", "migration_evidence": "C:\\Users\\OWNER\\.clashcookies\\evidence\\migration.json", "verification_evidence": "C:\\Users\\OWNER\\.clashcookies\\evidence\\verification.json"}, "receiver": {"destination": "/srv/clashcookies/retention/publication", "repository_root": "/home/owner/apps/clashcookies-prod", "receiving_root": "/srv/clashcookies/receiving", "publication_root": "/srv/clashcookies/retention/publication", "prepared_root": "/srv/clashcookies/retention/prepared", "expected_identity": "/srv/clashcookies/receiving/candidate-identity.json", "trusted_root": "/srv/clashcookies/custody/trusted-root.jsonl", "offline_expectation": "/srv/clashcookies/custody/offline-verification-expectation.json", "attestation_cli": "/usr/local/bin/gh", "authorization_policy": "/srv/clashcookies/custody/receiver-authorization-policy.json", "activation_journal": "/srv/clashcookies/custody/activation-journal", "operational_preflight": "/srv/clashcookies/custody/operational-preflight.json", "activation_request_root": "/home/owner/.config/clashcookies/immutable-activation-requests", "preparation_script": "/home/owner/.local/lib/clashcookies/immutable_runtime_preparation.py", "dispatch_script": "/home/owner/.local/lib/clashcookies/production_workflow_dispatch.py", "adapter_script": "/home/owner/.local/lib/clashcookies/production_wrapper_immutable_runtime.py", "trusted_root_version": "", "deployment_lock_file": "/srv/clashcookies/run/deploy.lock", "legacy_source": "/srv/clashcookies/legacy", "database_headroom_bytes": 1610612736, "host_headroom_bytes": 1610612736}, "release": {"selection_request": "C:\\Users\\OWNER\\.clashcookies\\evidence\\selection-request.json", "candidate_identity": "C:\\Users\\OWNER\\.clashcookies\\evidence\\candidate-identity.json", "verification_context": "C:\\Users\\OWNER\\.clashcookies\\evidence\\verification-context.json", "service_zip": "C:\\Users\\OWNER\\.clashcookies\\evidence\\artifact-service.zip", "attestation_bundle": "C:\\Users\\OWNER\\.clashcookies\\evidence\\attestation-bundle.json", "allowlist": "C:\\Users\\OWNER\\.clashcookies\\revision-allowlist.json"}, "transport": {"delivery": "ssh", "activation": "workflow", "workflow_name": "Deploy Production"}, "activation": {"operation_id": "", "retry_key": "", "incumbent_pointer_generation": 0}}
     value["receiver"].pop("operational_preflight", None)
+    value["receiver"]["operational_custody_root"] = "/srv/clashcookies/custody/operational"
     value["receiver"]["wrapper_script"] = "/home/owner/deploy-prod.sh"
     value["receiver"]["receiver_python_executable"] = "/usr/bin/python3"
     _write_json(path, value)
