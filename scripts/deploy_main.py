@@ -389,6 +389,28 @@ def _remote_json(config: DeployConfig, code: str, arguments: dict[str, Any], *, 
     return value
 
 
+def _source_database_identity(config: DeployConfig, *, runner: Runner) -> str:
+    """Read the incumbent database identity through the existing migration authority."""
+    code = textwrap.dedent(
+        r'''
+        import json, sys
+        from pathlib import Path
+
+        args = json.loads(sys.argv[1])
+        sys.path.insert(0, str(Path(args["repository_root"]) / "scripts"))
+        import migration_compatibility as migrations
+
+        state = migrations.inspect_database(Path(args["repository_root"]), Path(args["runtime_env_file"]), timeout_seconds=30.0)
+        print(json.dumps({"database_identity_sha256": state.identity_sha256}, sort_keys=True))
+        ''').strip()
+    repository_root = config.receiver_path("repository_root")
+    runtime_env_file = config.receiver.get("runtime_env_file", repository_root + "/.env")
+    value = _remote_json(config, code, {"repository_root": repository_root, "runtime_env_file": runtime_env_file}, runner=runner, timeout=120, label="production source database identity inspection")
+    identity = value.get("database_identity_sha256")
+    _require(isinstance(identity, str) and SHA256_RE.fullmatch(identity) is not None, "production source database identity inspection returned a malformed digest")
+    return identity
+
+
 def _receiver_preflight(config: DeployConfig, target_sha: str, *, identity_sha: str | None = None, preparation_sha: str | None = None, operation_id: str | None = None, runner: Runner) -> dict[str, Any]:
     """Read current receiver-owned retention, trust, allowlist, and journals."""
     code = textwrap.dedent(
@@ -1775,6 +1797,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--init-config", action="store_true")
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--preflight", action="store_true")
+    parser.add_argument("--source-database-identity", action="store_true")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args(argv)
     try:
@@ -1783,6 +1806,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.init_config:
             return init_config(path)
         config = load_config(path, repository_root)
+        if args.source_database_identity:
+            print(_source_database_identity(config, runner=_run))
+            return EXIT_OK
         if args.status:
             return status(config)
         if args.preflight:

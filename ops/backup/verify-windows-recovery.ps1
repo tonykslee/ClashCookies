@@ -76,6 +76,7 @@ if ($objectHash.ToLowerInvariant() -ne $archiveHash -or $objectBytes -ne $archiv
 $temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) ("clashcookies-recovery-" + [Guid]::NewGuid().ToString("N"))
 $dumpPath = Join-Path $temporaryRoot ($backupId + ".dump")
 $createdAt = [DateTime]::UtcNow
+$canonical = $null
 try {
     New-Item -ItemType Directory -Path $temporaryRoot -Force | Out-Null
     $clusterStatus = & $PgCtlExecutable "status" "-D" $disposableDataDirectory 2>$null
@@ -142,18 +143,28 @@ try {
     $json = $evidence | ConvertTo-Json -Depth 8 -Compress
     $canonical = ($json | & $PythonExecutable -c "import json,sys; print(json.dumps(json.load(sys.stdin), ensure_ascii=True, sort_keys=True, separators=(',',':')))" 2>$null).Trim()
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($canonical)) { throw "canonical recovery evidence serialization failed" }
-    $outputFullPath = [IO.Path]::GetFullPath($EvidencePath)
-    $outputParent = Split-Path -Parent $outputFullPath
-    New-Item -ItemType Directory -Path $outputParent -Force | Out-Null
-    [IO.File]::WriteAllText($outputFullPath, $canonical + "`n", (New-Object Text.UTF8Encoding($false)))
-    Write-Output $EvidencePath
 } finally {
-    if (Test-Path -LiteralPath $temporaryRoot) { Remove-Item -LiteralPath $temporaryRoot -Recurse -Force -ErrorAction SilentlyContinue }
-    $stopFailure = $null
+    $cleanupFailure = $null
+    try {
+        if (Test-Path -LiteralPath $temporaryRoot) { Remove-Item -LiteralPath $temporaryRoot -Recurse -Force -ErrorAction Stop }
+        if (Test-Path -LiteralPath $temporaryRoot) { throw "temporary plaintext recovery directory remains after cleanup" }
+    } catch { $cleanupFailure = $_ }
+    $clusterStopped = $false
     try {
         & $PgCtlExecutable "stop" "-D" $disposableDataDirectory "-m" "fast" "-t" "30" 2>$null | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "disposable PostgreSQL cluster stop failed" }
-        Remove-Item -LiteralPath $disposableDataDirectory -Recurse -Force -ErrorAction Stop
-    } catch { $stopFailure = $_ }
-    if ($null -ne $stopFailure) { throw $stopFailure }
+        $clusterStopped = $true
+    } catch { if ($null -eq $cleanupFailure) { $cleanupFailure = $_ } }
+    if ($clusterStopped) {
+        try {
+            if (Test-Path -LiteralPath $disposableDataDirectory) { Remove-Item -LiteralPath $disposableDataDirectory -Recurse -Force -ErrorAction Stop }
+            if (Test-Path -LiteralPath $disposableDataDirectory) { throw "disposable PostgreSQL data directory remains after cleanup" }
+        } catch { if ($null -eq $cleanupFailure) { $cleanupFailure = $_ } }
+    }
+    if ($null -ne $cleanupFailure) { throw $cleanupFailure }
 }
+$outputFullPath = [IO.Path]::GetFullPath($EvidencePath)
+$outputParent = Split-Path -Parent $outputFullPath
+New-Item -ItemType Directory -Path $outputParent -Force | Out-Null
+[IO.File]::WriteAllText($outputFullPath, $canonical + "`n", (New-Object Text.UTF8Encoding($false)))
+Write-Output $EvidencePath

@@ -153,6 +153,20 @@ journal. After the steps above succeed, run the repository helper once from a
 native PowerShell window, using the existing read-only B2 profile, age identity,
 and disposable PostgreSQL database:
 
+Before running the helper, obtain the production source database identity from
+the incumbent runtime through the existing migration inspection authority:
+
+```powershell
+scripts\deploy-main.cmd --source-database-identity
+```
+
+This is a read-only receiver operation. It runs the same
+`migration_compatibility.inspect_database` path used by the production wrapper
+against the current repository/runtime environment and prints the canonical
+identity digest. It does not require candidate intake, preparation, or recovery
+evidence, and it does not write custody state. Pass that exact output as
+`-SourceDatabaseIdentitySha256`; do not type or derive a digest manually.
+
 ```powershell
 powershell -NoProfile -File .\ops\backup\verify-windows-recovery.ps1 `
   -ArchivePath 'C:\Users\OWNER\Backups\ClashCookies\clashcookies-prod-<backup-id>.dump.age' `
@@ -163,7 +177,7 @@ powershell -NoProfile -File .\ops\backup\verify-windows-recovery.ps1 `
   -AgeIdentityPath 'C:\Users\OWNER\ClashCookies-Recovery\primary-identity.txt' `
   -DisposableDatabaseUrl 'postgresql://<disposable-local-role>@127.0.0.1:<port>/<disposable-database>?sslmode=disable' `
   -DisposableDataDirectory 'C:\Users\OWNER\AppData\Local\Temp\clashcookies-recovery-cluster' `
-  -SourceDatabaseIdentitySha256 '<exact identity from the established production-wrapper preflight>' `
+  -SourceDatabaseIdentitySha256 '<exact digest printed by deploy-main.cmd above>' `
   -EvidencePath 'C:\Users\OWNER\.clashcookies\evidence\recovery.json'
 ```
 
@@ -172,9 +186,10 @@ the immutable B2 object metadata, hashes the downloaded archive, decrypts it to
 a temporary file, runs `pg_restore --list`, restores only into the supplied
 disposable database, computes the canonical destination identity from the
 actual server response, and writes canonical evidence only after every check
-passes. The source identity is a separate value from the existing production-
-wrapper operational preflight; it is never inferred from the disposable
-destination and the production URL is never passed to restore. The helper
+passes. The source identity is a separate value obtained before recovery from
+the existing production-wrapper migration inspection authority; it is never
+inferred from the disposable destination and the production URL is never
+passed to restore. The helper
 requires a marked, loopback-only recovery database on a marked data directory
 under the Windows temporary directory, verifies the database is empty and the
 data directory matches before connecting, and stops/removes that disposable
@@ -182,6 +197,9 @@ cluster in its cleanup path. It writes explicit UTF-8 LF bytes. It never starts
 the backup service, enables a timer, contacts the production database, or
 modifies the receiver. Set `custody.recovery_evidence` in the owner-local
 `deploy-main.json` to that output path; do not edit the JSON contents manually.
+The helper publishes the final evidence file only after the temporary plaintext
+directory and marked disposable data directory have both been removed and
+verified absent; cleanup failure produces no new successful observation.
 
 The coordinator then matches the evidence `backupId` to the latest successful
 receiver backup-service record, rechecks the archive bytes and digest locally,

@@ -175,6 +175,26 @@ class DeployMainTests(unittest.TestCase):
             self.assertIn("GlobalKnownHostsFile=none", command)
             self.assertNotIn("/dev/null", command)
 
+    def test_source_database_identity_probe_precedes_recovery_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("ssh-identity", "known-hosts"):
+                (root / name).write_text("fixture", encoding="utf-8")
+            value = {
+                "contract": deploy_main.CONFIG_CONTRACT,
+                "version": 1,
+                "local": {"ssh_identity": str(root / "ssh-identity"), "known_hosts": str(root / "known-hosts"), "ssh_host": "receiver", "ssh_user": "owner"},
+                "receiver": {"repository_root": "/srv/clashcookies/repository"},
+            }
+            config = deploy_main.DeployConfig(value, root / "deploy-main.json", ROOT)
+
+            def runner(command: list[str], **_: object) -> deploy_main.CommandResult:
+                self.assertIn("migration_compatibility", command[-1])
+                self.assertIn("inspect_database", command[-1])
+                return deploy_main.CommandResult(0, json.dumps({"database_identity_sha256": "e" * 64}), "")
+
+            self.assertEqual(deploy_main._source_database_identity(config, runner=runner), "e" * 64)
+
     def test_expired_authorization_is_not_replayed(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "auth.json"
