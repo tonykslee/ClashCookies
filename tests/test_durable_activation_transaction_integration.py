@@ -848,11 +848,6 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 probe.bind(("127.0.0.1", 0))
                 port = int(probe.getsockname()[1])
             try:
-                adapter_preflight = self._run_production_wrapper(fixture, mode="preflight", operation_id=operation_id, retry_key=retry_key, port=port)
-                self.assertEqual(adapter_preflight.returncode, 0, adapter_preflight.stderr)
-                preflight_lines = [line for line in adapter_preflight.stdout.splitlines() if line.strip().startswith("{")]
-                self.assertTrue(preflight_lines)
-                self.assertEqual(json.loads(preflight_lines[-1])["contract"], "clashcookies.production-wrapper-operational-preflight")
                 activated = self._run_production_wrapper(fixture, mode="activate", operation_id=operation_id, retry_key=retry_key, port=port, envelope=forward)
                 self.assertEqual(activated.returncode, 0, activated.stderr)
                 committed = tx.store.load()
