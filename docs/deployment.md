@@ -190,9 +190,11 @@ scripts\deploy-main.cmd --init-config
 Edit `%USERPROFILE%\.clashcookies\deploy-main.json` and create the owner-local
 workspace/evidence directories. Configure the exact approved OpenSSH executable,
 identity, pinned `known_hosts`, Ed25519 public/private key paths, receiver-owned
-POSIX paths, independent trust-root version, backup/recovery evidence, and the
-exact candidate identity, verification context, service ZIP, attestation bundle,
-and revision allowlist. The template contains placeholders and is never a
+POSIX paths, independent trust-root version, and the owner revision allowlist.
+The command discovers the exact successful `origin/main` candidate and Standard
+CI attempts, runs the existing provenance intake, and stages the ZIP, attestation,
+identity, and verification context outside the checkout. Per-release inputs are
+not manually supplied. The template contains placeholders and is never a
 credential source.
 
 Run the read-only gate before delivery:
@@ -207,15 +209,17 @@ An ordinary run is:
 scripts\deploy-main.cmd
 ```
 
-The command resolves and pins `origin/main`, checks incumbent/target identity,
-reuses byte-verified retained evidence, proposes any missing producer/signer
-revision allowlist entries for explicit approval, prepares and displays each
-authorization, and prompts before local signing and activation. Delivery always
-uses the existing trusted SSH sender. Activation uses exactly the configured
-`workflow` or `ssh` transport; it never silently falls back. Successful
-activation verifies the durable wrapper result and application `/healthz`
-database/Discord readiness, exact `BUILD_SHA`, runtime identity, singleton and
-rollback-retention evidence.
+The command resolves and pins `origin/main`, performs a live receiver preflight,
+checks incumbent/target identity, retrieves current receiver journals and
+authenticated trust/allowlist state, proposes any missing producer/signer
+revision allowlist entries for explicit approval, verifies the guarded receiver
+readback, prepares and displays each authorization, and prompts before local
+signing and activation. Delivery always uses the existing trusted SSH sender.
+Activation uses exactly the configured `workflow` or `ssh` transport; it never
+silently falls back. Successful activation verifies the receiver's durable
+successful-activation journal, pointer generation, actual singleton/container
+labels and image identity, rollback retention, and the application's exact
+`/healthz` response binding.
 
 Inspect the persisted sanitized state without contacting the receiver:
 
@@ -231,12 +235,15 @@ scripts\deploy-main.cmd --resume
 ```
 
 The command refuses a missing, stale, expired, consumed, or ambiguous authority;
-it does not generate a replacement authorization automatically. Exit codes are
+it does not generate a replacement authorization automatically. State is bound
+to the exact target, candidate, operation, preparation digest, and receiver
+pointer generation. Resume reconciles receiver journals first and never reports
+an unverified activation as successful. Exit codes are
 `0` success, `2` blocked preflight/configuration, `3` declined approval, `4`
 authorization failure/expiry, `5` trusted delivery failure, `6` activation or
 verification failure, and `7` interruption/recovery required. This command has
-not been used to deploy production by repository validation; disposable/mocked
-tests remain the validation boundary.
+not been used to deploy production by repository validation; disposable
+contract tests and native Windows execution remain the validation boundary.
 
 ## Deployment Notes
 

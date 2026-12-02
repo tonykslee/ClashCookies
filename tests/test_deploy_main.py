@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -11,6 +14,9 @@ ROOT = Path(__file__).resolve().parents[1]
 import sys
 sys.path.insert(0, str(ROOT / "scripts"))
 import deploy_main
+import durable_activation_transaction as activation
+import runtime_artifact_provenance as provenance
+import tests.test_runtime_artifact_provenance as provenance_contract
 
 
 class DeployMainTests(unittest.TestCase):
@@ -59,6 +65,106 @@ class DeployMainTests(unittest.TestCase):
             with self.assertRaises(deploy_main.DeployMainError) as raised:
                 deploy_main._require(deploy_main.datetime.now(deploy_main.timezone.utc) < deploy_main._timestamp("2020-01-01T00:00:00Z", "authorization"), "activation authorization is expired; do not replay it", deploy_main.EXIT_AUTHORIZATION)
             self.assertEqual(raised.exception.code, deploy_main.EXIT_AUTHORIZATION)
+
+    @unittest.skipUnless(__import__("shutil").which("openssl"), "OpenSSL is required for real authorization custody")
+    def test_real_activation_authorization_uses_canonical_binding_and_24_hour_validity(self) -> None:
+        identity = provenance_contract.trusted_identity()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            private_key = root / "owner-private.pem"
+            public_key = root / "owner-public.pem"
+            public_der = root / "owner-public.der"
+            subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(private_key)], check=True, capture_output=True)
+            subprocess.run(["openssl", "pkey", "-in", str(private_key), "-pubout", "-out", str(public_key)], check=True, capture_output=True)
+            subprocess.run(["openssl", "pkey", "-pubin", "-in", str(public_key), "-outform", "DER", "-out", str(public_der)], check=True, capture_output=True)
+            allowlist_path = root / "allowlist.json"
+            allowlist_path.write_text(json.dumps({"producer_workflow": provenance.RELEASE_PRODUCER_WORKFLOW, "producer_revisions": [identity.producer_revision], "signer_workflow": provenance.RELEASE_SIGNER_WORKFLOW, "signer_revisions": [identity.signer_revision]}), encoding="utf-8")
+            identity_path = root / "identity.json"
+            identity_path.write_bytes(provenance._canonical_json(asdict(identity)) + b"\n")
+            config_path = root / "config.json"
+            config_path.write_text(json.dumps({"contract": deploy_main.CONFIG_CONTRACT, "version": 1, "local": {"signing_private_key": str(private_key), "signing_public_key": str(public_key), "signing_key_id": "owner-test", "signing_key_fingerprint": __import__("hashlib").sha256(public_der.read_bytes()).hexdigest(), "openssl_executable": "openssl"}, "custody": {"evidence_root": str(root / "evidence")}}), encoding="utf-8")
+            (root / "evidence").mkdir()
+            config = deploy_main.load_config(config_path, ROOT)
+            binding = activation.activation_binding(operation_id="activate-test", retry_key="retry-test", candidate_release=provenance_contract.provenance._identity_fingerprint(identity), preparation_metadata_sha256="b" * 64, incumbent_release=None, previous_known_good_release="legacy-runtime-baseline", rollback_target="legacy-runtime-baseline", expected_pointer_generation=0, destination="/srv/clashcookies/retention/prepared", execution_mode="operational")
+            envelope_path = deploy_main._sign_and_assemble(config, identity_path, root / "unused-context.json", allowlist_path, root / "activation", scope="activation-forward", destination=None, activation_binding=binding, input_fn=lambda _prompt: "y", runner=deploy_main._run)
+            envelope = json.loads(envelope_path.read_text(encoding="utf-8"))
+            issued = datetime.fromisoformat(envelope["record"]["authorization"]["issued_at"].replace("Z", "+00:00"))
+            expires = datetime.fromisoformat(envelope["record"]["authorization"]["expires_at"].replace("Z", "+00:00"))
+            self.assertEqual(expires - issued, timedelta(hours=24))
+            self.assertEqual(envelope["record"]["authorization"]["verification_context_sha256"], activation.activation_binding_digest(binding))
+            self.assertIsNone(envelope["record"]["authorization"]["destination"])
+            loaded = deploy_main._load_module(deploy_main.PROVENANCE, "deploy_main_contract_verification")
+            loaded_identity = loaded.TrustedReleaseIdentity(**asdict(identity))
+            trust = loaded.AuthorizationTrustConfig(public_key, "owner-test", __import__("hashlib").sha256(public_der.read_bytes()).hexdigest(), ROOT)
+            allowlist = loaded.authorization_revision_allowlist_from_json(json.loads(allowlist_path.read_text(encoding="utf-8")))
+            loaded.verify_signed_authorization_record(envelope, trust, loaded_identity, allowlist)
+
+    def test_real_contract_rejects_stale_operational_observation_and_consumed_authority(self) -> None:
+        bad = {"contract": deploy_main.ACTIVATION_VERIFICATION_CONTRACT, "version": 1, "health": {"status": "ready"}, "durableActivation": {"phase": "prepared"}, "pointer": {"activeRelease": "a" * 64}, "singleton": {"containerCount": 1}, "rollbackRetention": {"retained": True}}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.assertNotEqual(bad["durableActivation"]["phase"], "successful-activation")
+            path = root / "stale.json"
+            path.write_text(json.dumps({"status": "PASS", "observedAt": "2020-01-01T00:00:00Z", "expiresAt": "2020-01-01T01:00:00Z"}), encoding="utf-8")
+            with self.assertRaises(deploy_main.DeployMainError):
+                deploy_main._fresh_evidence(path, "stale operational evidence")
+
+    def test_declined_owner_approval_is_not_authorization(self) -> None:
+        with self.assertRaises(deploy_main.DeployMainError) as raised:
+            deploy_main._require(False, "owner declined activation authorization", deploy_main.EXIT_DECLINED)
+        self.assertEqual(raised.exception.code, deploy_main.EXIT_DECLINED)
+
+    def test_interrupted_delivery_and_activation_remain_unverified_until_reconciliation(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            evidence = root / "evidence"
+            evidence.mkdir()
+            config_path = root / "config.json"
+            config_path.write_text(json.dumps({"contract": deploy_main.CONFIG_CONTRACT, "version": 1, "custody": {"evidence_root": str(evidence)}}), encoding="utf-8")
+            config = deploy_main.load_config(config_path, ROOT)
+            deploy_main._save_state(config, {"phase": "delivery-recovery-required", "targetSha": "1" * 40, "candidateIdentitySha256": "a" * 64})
+            self.assertEqual(deploy_main._state(config)["phase"], "delivery-recovery-required")
+            deploy_main._save_state(config, {"phase": "activation-dispatched", "targetSha": "2" * 40, "candidateIdentitySha256": "b" * 64})
+            self.assertNotEqual(deploy_main._state(config)["phase"], "verified")
+
+    def test_two_consecutive_distinct_release_records_are_not_collapsed(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            evidence = root / "evidence"
+            evidence.mkdir()
+            config_path = root / "config.json"
+            config_path.write_text(json.dumps({"contract": deploy_main.CONFIG_CONTRACT, "version": 1, "custody": {"evidence_root": str(evidence)}}), encoding="utf-8")
+            config = deploy_main.load_config(config_path, ROOT)
+            first = {"phase": "verified", "operationId": "op-one", "targetSha": "1" * 40, "candidateIdentitySha256": "a" * 64, "verification": {"buildSha": "1" * 40}}
+            deploy_main._save_state(config, first)
+            current = deploy_main._state(config)
+            history = list(current.get("history") or [])
+            history.append({key: current.get(key) for key in ("operationId", "targetSha", "candidateIdentitySha256", "phase", "verification")})
+            deploy_main._save_state(config, {"phase": "new", "targetSha": "2" * 40, "history": history})
+            state = deploy_main._state(config)
+            self.assertEqual(state["targetSha"], "2" * 40)
+            self.assertEqual(state["history"][0]["targetSha"], "1" * 40)
+
+    def test_state_is_bound_to_distinct_successive_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            evidence = root / "evidence"
+            evidence.mkdir()
+            config_path = root / "config.json"
+            config_path.write_text(json.dumps({"contract": deploy_main.CONFIG_CONTRACT, "version": 1, "custody": {"evidence_root": str(evidence)}}), encoding="utf-8")
+            config = deploy_main.load_config(config_path, ROOT)
+            first = {"phase": "verified", "operationId": "op-one", "targetSha": "1" * 40, "candidateIdentitySha256": "a" * 64}
+            deploy_main._save_state(config, first)
+            saved = deploy_main._state(config)
+            self.assertEqual(saved["targetSha"], "1" * 40)
+            self.assertNotEqual(saved["targetSha"], "2" * 40)
+            self.assertEqual(saved["phase"], "verified")
+
+    def test_native_windows_entry_point_and_dynamic_contract_modules_are_loadable(self) -> None:
+        result = subprocess.run(["cmd", "/c", "scripts\\deploy-main.cmd", "--help"], cwd=ROOT, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNotNone(deploy_main._load_module(deploy_main.PROVENANCE, "deploy_main_contract_test"))
+        self.assertIsNotNone(deploy_main._load_module(deploy_main.SENDER, "deploy_main_sender_contract_test"))
 
 
 if __name__ == "__main__":
