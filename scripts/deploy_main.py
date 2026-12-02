@@ -49,6 +49,7 @@ STANDARD_CI_WORKFLOW = ".github/workflows/ci.yml"
 RECEIVER_PREFLIGHT_CONTRACT = "clashcookies.receiver-deployment-preflight"
 PREPARATION_READBACK_CONTRACT = "clashcookies.immutable-preparation-readback"
 ACTIVATION_VERIFICATION_CONTRACT = "clashcookies.receiver-activation-verification"
+WINDOWS_RECOVERY_EVIDENCE_CONTRACT = "clashcookies.windows-disposable-restore-observation"
 RECEIVER_AUTHORIZATION_POLICY_FIELDS = frozenset({
     "contract", "version", "repository", "destination", "artifact_class",
     "authorization_context", "public_key_path", "key_id", "key_fingerprint",
@@ -214,6 +215,44 @@ def _fresh_evidence(path: Path, label: str) -> None:
     expires = value.get("expiresAt", value.get("expires_at", value.get("freshUntil", value.get("fresh_until"))))
     if expires is not None:
         _require(datetime.now(timezone.utc) < _timestamp(expires, f"{label}.expiresAt"), f"{label} is stale")
+
+
+def _load_windows_recovery_evidence(config: "DeployConfig", backup_id: str, *, now: datetime, max_age_seconds: int) -> dict[str, Any]:
+    """Consume the owner-local output of the established Windows restore procedure."""
+    path = config.custody_path("recovery_evidence", required=False)
+    _require(path is not None, "independent Windows recovery evidence is unavailable; run ops/backup/verify-windows-recovery.ps1 and set custody.recovery_evidence to its output")
+    _outside(path, config.repository_root, "custody.recovery_evidence")
+    _safe_local_path(path, "custody.recovery_evidence", directory=False)
+    try:
+        raw = path.read_bytes()
+        value = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        _fail(f"custody.recovery_evidence is unreadable: {error}")
+    _require(raw == _canonical(value) + b"\n", "custody.recovery_evidence is not canonical JSON")
+    _require(isinstance(value, dict) and set(value) == {"contract", "version", "source", "status", "backup", "restore"}, "custody.recovery_evidence contract is unsupported")
+    _require(value.get("contract") == WINDOWS_RECOVERY_EVIDENCE_CONTRACT and value.get("version") == 1 and value.get("source") == "owner-operated-windows-disposable-restore" and value.get("status") == "verified", "custody.recovery_evidence is not an authenticated Windows restore observation")
+    backup = value.get("backup")
+    restore = value.get("restore")
+    _require(isinstance(backup, dict) and set(backup) == {"backupId", "archivePath", "archiveSha256", "archiveBytes", "objectKey", "objectSha256", "objectBytes"}, "custody.recovery_evidence backup binding is incomplete")
+    _require(isinstance(restore, dict) and set(restore) == {"status", "mode", "observedAt", "freshUntil", "databaseIdentitySha256", "pgRestoreList", "transactionalRestore"}, "custody.recovery_evidence restore binding is incomplete")
+    _require(backup.get("backupId") == backup_id, "Windows recovery evidence is not bound to the latest successful backup")
+    archive_path = _absolute(backup.get("archivePath"), "custody.recovery_evidence.backup.archivePath")
+    _outside(archive_path, config.repository_root, "recovery archive")
+    _safe_local_path(archive_path, "recovery archive", directory=False)
+    _require(archive_path.name == f"clashcookies-prod-{backup_id}.dump.age", "recovery archive filename is not bound to the latest backup ID")
+    archive_bytes = archive_path.read_bytes()
+    archive_sha = hashlib.sha256(archive_bytes).hexdigest()
+    _require(type(backup.get("archiveBytes")) is int and backup["archiveBytes"] == len(archive_bytes), "recovery archive size does not match retained evidence")
+    _require(backup.get("archiveSha256") == archive_sha and backup.get("objectSha256") == archive_sha, "recovery archive digest does not match the retained object and local bytes")
+    _require(type(backup.get("objectBytes")) is int and backup["objectBytes"] == len(archive_bytes), "recovery object size does not match the retained archive")
+    _require(isinstance(backup.get("objectKey"), str) and backup["objectKey"].endswith(archive_path.name), "recovery object key is not bound to the retained archive")
+    _require(restore.get("status") == "verified" and restore.get("mode") == "disposable" and restore.get("pgRestoreList") == "verified" and restore.get("transactionalRestore") == "verified", "Windows recovery procedure did not verify the disposable restore")
+    observed = _timestamp(restore.get("observedAt"), "Windows recovery evidence observedAt")
+    fresh_until = _timestamp(restore.get("freshUntil"), "Windows recovery evidence freshUntil")
+    _require(observed <= now < fresh_until and (now - observed).total_seconds() <= max_age_seconds and (fresh_until - observed).total_seconds() <= max_age_seconds, "Windows recovery evidence is stale, future-dated, or outside its freshness bound")
+    database_identity = restore.get("databaseIdentitySha256")
+    _require(isinstance(database_identity, str) and SHA256_RE.fullmatch(database_identity) is not None, "Windows recovery evidence database identity is malformed")
+    return {"status": "verified", "mode": "disposable", "backupId": backup_id, "databaseIdentitySha256": database_identity, "archiveSha256": archive_sha, "observedAt": restore["observedAt"], "freshUntil": restore["freshUntil"], "evidenceSha256": hashlib.sha256(raw).hexdigest(), "archivePath": str(archive_path), "objectKey": backup["objectKey"]}
 
 
 class DeployConfig:
@@ -428,20 +467,6 @@ def _receiver_preflight(config: DeployConfig, target_sha: str, *, identity_sha: 
         backup_observed = datetime.fromisoformat(successful_backup["observedAt"].replace("Z", "+00:00"))
         if backup_observed > now or (now - backup_observed).total_seconds() > args["backup_max_age_seconds"]:
             raise RuntimeError("established backup success evidence is stale or future-dated")
-        recovery = None
-        for line in journal.splitlines():
-            try:
-                entry = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            message = str(entry.get("MESSAGE", ""))
-            if "[backup] recovery-verified " not in message:
-                continue
-            fields = dict(item.split("=", 1) for item in message.split() if "=" in item)
-            if fields.get("backupId") == successful_backup["backupId"]:
-                recovery = {"status": "verified", "mode": "disposable", "backupId": fields["backupId"], "databaseIdentitySha256": fields.get("databaseIdentitySha256"), "archiveSha256": fields.get("archiveSha256")}
-        if not isinstance(recovery, dict) or not isinstance(recovery.get("databaseIdentitySha256"), str) or len(recovery["databaseIdentitySha256"]) != 64 or not isinstance(recovery.get("archiveSha256"), str) or len(recovery["archiveSha256"]) != 64:
-            raise RuntimeError("independent backup recovery evidence is unavailable; run the established disposable-restore verification and refresh its backup-service journal before retrying")
         container_ids = [item.strip() for item in command([args["docker"], "ps", "--filter", "name=^" + args["container_name"] + "$", "--format", "{{.ID}}"], "singleton inspection").splitlines() if item.strip()]
         if len(container_ids) != 1:
             raise RuntimeError("current production singleton ownership is not exactly one")
@@ -476,7 +501,7 @@ def _receiver_preflight(config: DeployConfig, target_sha: str, *, identity_sha: 
             if digest != expected:
                 raise RuntimeError(name + " parity does not match the approved receiver material")
             parity[name] = {"path": path, "sha256": digest}
-        backup = {"fresh": True, "recoverable": recovery.get("status") == "verified", "source": "systemd-backup-service", "restore": recovery, **successful_backup}
+        backup = {"fresh": True, "recoverable": False, "source": "systemd-backup-service", **successful_backup}
         singleton = {"count": 1, "containerId": container_ids[0], "labels": labels, "source": "docker-inspection"}
         migration = None
         journal = {}
@@ -570,6 +595,12 @@ def _receiver_preflight(config: DeployConfig, target_sha: str, *, identity_sha: 
         "approved_adapter_script_sha256": str(config.receiver.get("approved_adapter_sha256", "")),
         "approved_dispatch_script_sha256": str(config.receiver.get("approved_dispatch_sha256", "")),
     }, runner=runner, timeout=180, label="receiver deployment preflight")
+    remote_backup = ((response.get("operational") or {}).get("backup") or {})
+    remote_backup_id = remote_backup.get("backupId")
+    _require(isinstance(remote_backup_id, str) and remote_backup_id != "", "receiver backup service did not disclose the latest successful backup identity", EXIT_RESUME)
+    recovery = _load_windows_recovery_evidence(config, remote_backup_id, now=datetime.now(timezone.utc), max_age_seconds=int(config.receiver.get("backup_max_age_seconds", 172800)))
+    remote_backup.update({"recoverable": True, "source": "owner-operated-windows-disposable-restore", "restore": recovery, "recoveryEvidenceSha256": recovery["evidenceSha256"]})
+    response["operational"]["backup"] = remote_backup
     if identity_sha is not None:
         wrapper_probe = textwrap.dedent(
             r'''

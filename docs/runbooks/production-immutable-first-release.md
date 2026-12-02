@@ -46,10 +46,22 @@ authorities directly. A successful backup-service journal entry alone is not
 recoverability evidence: the established authority must expose a fresh,
 verified disposable-restore observation for the same backup, database
 identity, incumbent release, and pointer generation. The coordinator does not
-create or maintain per-release operational JSON records. If the established
-authority cannot provide that observation, deployment stops with the exact
-missing prerequisite and the owner must run the existing disposable-restore
-verification procedure before retrying.
+create or maintain per-release operational JSON records. The backup service
+still supplies only the latest successful `backupId`; the independent restore
+observation is owner-local because the established recovery procedure runs
+off-host on Windows. `deploy_main.py` consumes only the canonical output of
+`ops/backup/verify-windows-recovery.ps1`, verifies the retained archive's
+actual bytes and SHA-256 against the read-only B2 object metadata, binds the
+record to that latest `backupId`, checks its freshness window, and requires
+the procedure's verified disposable `pg_restore` and database identity
+results. It never accepts a receiver journal assertion for recovery.
+
+If the owner-local observation is missing, stale, malformed, or bound to a
+different backup, deployment stops with the exact missing prerequisite. The
+owner then runs the existing off-host restore procedure through the narrow
+command documented in `ops/backup/README.md`; that command performs the
+read-only object check, decryption, disposable restore, and canonical evidence
+serialization. No PASS record is edited by hand.
 
 The receiver authorization policy remains the unchanged canonical v1
 fixed-field policy consumed by trusted delivery and immutable preparation. The

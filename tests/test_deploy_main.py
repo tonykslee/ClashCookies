@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -20,6 +21,37 @@ import tests.test_runtime_artifact_provenance as provenance_contract
 
 
 class DeployMainTests(unittest.TestCase):
+    def test_windows_recovery_observation_binds_latest_archive_and_fresh_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            evidence_root = root / "evidence"
+            evidence_root.mkdir()
+            archive = root / "backups" / "clashcookies-prod-backup-001.dump.age"
+            archive.parent.mkdir()
+            archive.write_bytes(b"actual archive bytes from the disposable recovery fixture")
+            archive_sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+            now = datetime.now(timezone.utc)
+            observation = {
+                "contract": deploy_main.WINDOWS_RECOVERY_EVIDENCE_CONTRACT,
+                "version": 1,
+                "source": "owner-operated-windows-disposable-restore",
+                "status": "verified",
+                "backup": {"backupId": "backup-001", "archivePath": str(archive), "archiveSha256": archive_sha, "archiveBytes": archive.stat().st_size, "objectKey": "clashcookies-prod/daily/test/clashcookies-prod-backup-001.dump.age", "objectSha256": archive_sha, "objectBytes": archive.stat().st_size},
+                "restore": {"status": "verified", "mode": "disposable", "observedAt": now.isoformat().replace("+00:00", "Z"), "freshUntil": (now + timedelta(hours=1)).isoformat().replace("+00:00", "Z"), "databaseIdentitySha256": "a" * 64, "pgRestoreList": "verified", "transactionalRestore": "verified"},
+            }
+            evidence_path = evidence_root / "recovery.json"
+            evidence_path.write_bytes(deploy_main._canonical(observation) + b"\n")
+            config_path = root / "deploy-main.json"
+            config_path.write_text(json.dumps({"contract": deploy_main.CONFIG_CONTRACT, "version": 1, "custody": {"workspace": str(root / "workspace"), "evidence_root": str(evidence_root), "recovery_evidence": str(evidence_path)}}), encoding="utf-8")
+            (root / "workspace").mkdir()
+            config = deploy_main.load_config(config_path, ROOT)
+            loaded = deploy_main._load_windows_recovery_evidence(config, "backup-001", now=now, max_age_seconds=3600)
+            self.assertEqual(loaded["archiveSha256"], archive_sha)
+            self.assertEqual(loaded["databaseIdentitySha256"], "a" * 64)
+            archive.write_bytes(b"tampered archive bytes")
+            with self.assertRaises(deploy_main.DeployMainError):
+                deploy_main._load_windows_recovery_evidence(config, "backup-001", now=now, max_age_seconds=3600)
+
     def test_remote_paths_use_posix_rules_even_on_windows(self) -> None:
         self.assertEqual(deploy_main.validate_remote_linux_path("/srv/clashcookies/retention", "root"), "/srv/clashcookies/retention")
         for value in ("relative", "C:/srv", "/srv/../etc", "/srv//retention", "/srv/./retention", "/srv/retention/", "/srv/retention\\bad"):

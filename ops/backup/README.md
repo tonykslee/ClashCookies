@@ -145,6 +145,43 @@ Failure notifications omit command output, database URLs, credentials, row data,
 9. Validate table and migration counts, representative aggregates, primary/foreign keys, indexes, extensions, triggers, functions, Prisma `SELECT 1`, and application `/healthz` if an isolated application is started.
 10. Keep the live database untouched until every validation passes.
 
+### Deployment-consumable Windows recovery observation
+
+The existing Windows restore is the recovery authority used by the deployment
+coordinator. It is intentionally off-host and does not write a receiver
+journal. After the steps above succeed, run the repository helper once from a
+native PowerShell window, using the existing read-only B2 profile, age identity,
+and disposable PostgreSQL database:
+
+```powershell
+powershell -NoProfile -File .\ops\backup\verify-windows-recovery.ps1 `
+  -ArchivePath 'C:\Users\OWNER\Backups\ClashCookies\clashcookies-prod-<backup-id>.dump.age' `
+  -ObjectKey 'clashcookies-prod/daily/<date>/clashcookies-prod-<backup-id>.dump.age' `
+  -Bucket '<existing-private-backup-bucket>' `
+  -EndpointUrl 'https://s3.<existing-b2-region>.backblazeb2.com' `
+  -RecoveryProfile '<existing-read-only-recovery-profile>' `
+  -AgeIdentityPath 'C:\Users\OWNER\ClashCookies-Recovery\primary-identity.txt' `
+  -DisposableDatabaseUrl 'postgresql://<disposable-local-role>@127.0.0.1:<port>/<disposable-database>?sslmode=disable' `
+  -EvidencePath 'C:\Users\OWNER\.clashcookies\evidence\recovery.json'
+```
+
+The helper derives the backup identity from the archive filename, retrieves
+the immutable B2 object metadata, hashes the downloaded archive, decrypts it to
+a temporary file, runs `pg_restore --list`, restores only into the supplied
+disposable database, computes the canonical database identity from the actual
+server response, and writes canonical evidence only after every check passes.
+It removes the temporary plaintext dump in a `finally` path. It never starts
+the backup service, enables a timer, contacts the production database, or
+modifies the receiver. Set `custody.recovery_evidence` in the owner-local
+`deploy-main.json` to that output path; do not edit the JSON contents manually.
+
+The coordinator then matches the evidence `backupId` to the latest successful
+receiver backup-service record, rechecks the archive bytes and digest locally,
+enforces the observed/fresh-until window, and binds the recorded database
+identity to the production wrapper's exact migration plan. A later backup
+requires a new owner-run restore observation; an old retained restore is not
+reused for a different backup.
+
 An isolated application test must not receive the production `.env`, Discord token, production guild IDs, or production database credentials. Run database-only validation by default. If an application is required, use mirror/test mode, disable all schedulers and pollers, deny Discord API egress at the network boundary, and verify no Discord messages are attempted.
 
 ## Tests
