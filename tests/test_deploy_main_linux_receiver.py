@@ -87,7 +87,7 @@ class DeployMainLinuxReceiverTests(unittest.TestCase):
             "source": "owner-operated-windows-disposable-restore",
             "status": "verified",
             "backup": {"backupId": "fixture-backup-001", "archivePath": str(archive_path), "archiveSha256": archive_sha, "archiveBytes": archive_path.stat().st_size, "objectKey": "clashcookies-prod/daily/fixture/clashcookies-prod-fixture-backup-001.dump.age", "objectSha256": archive_sha, "objectBytes": archive_path.stat().st_size},
-            "restore": {"status": "verified", "mode": "disposable", "observedAt": now.isoformat().replace("+00:00", "Z"), "freshUntil": (now + timedelta(hours=24)).isoformat().replace("+00:00", "Z"), "databaseIdentitySha256": "e" * 64, "pgRestoreList": "verified", "transactionalRestore": "verified"},
+            "restore": {"status": "verified", "mode": "disposable", "observedAt": now.isoformat().replace("+00:00", "Z"), "freshUntil": (now + timedelta(minutes=30)).isoformat().replace("+00:00", "Z"), "databaseIdentitySha256": "e" * 64, "pgRestoreList": "verified", "transactionalRestore": "verified"},
         }
         recovery_path = Path(values["custody"]["recovery_evidence"])
         recovery_path.write_bytes(deploy_main._canonical(recovery) + b"\n")
@@ -143,7 +143,7 @@ class DeployMainLinuxReceiverTests(unittest.TestCase):
             finally:
                 custody.chmod(0o700)
 
-    def test_non_root_embedded_preflight_uses_established_recovery_journal_without_operational_json(self) -> None:
+    def test_non_root_embedded_preflight_uses_established_recovery_observation_without_operational_json(self) -> None:
         with tempfile.TemporaryDirectory(prefix="clashcookies-linux-preflight-") as directory:
             root = Path(directory)
             config = self._config(root)
