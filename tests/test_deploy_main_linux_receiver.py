@@ -166,7 +166,7 @@ class DeployMainLinuxReceiverTests(unittest.TestCase):
                 path.write_bytes(payload)
                 path.chmod(0o700)
                 config.receiver[name] = str(path)
-                config.receiver["approved_" + name + "_sha256"] = hashlib.sha256(payload).hexdigest()
+                config.receiver["approved_" + name.removesuffix("_script") + "_sha256"] = hashlib.sha256(payload).hexdigest()
             result = deploy_main._receiver_preflight(config, "a" * 40, identity_sha=None, runner=self._runner)
             operational = result["operational"]
             self.assertTrue(operational["backup"]["recoverable"])
