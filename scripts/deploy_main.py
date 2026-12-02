@@ -520,7 +520,7 @@ def _receiver_preflight(config: DeployConfig, target_sha: str, *, identity_sha: 
             "expectations": {"identityPath": args["expected_identity"], "identitySha256": expected_identity_sha, "expectationPath": args["offline_expectation"], "expectationSha256": offline_expectation_sha, "offlineExpectation": offline_expectation},
             "operational": {"contract": "clashcookies.receiver-operational-observation", "version": 2, "authenticated": True, "source": "receiver-established-operational-inspection", "observedAt": now.isoformat().replace("+00:00", "Z"), "freshUntil": (now + timedelta(seconds=args["backup_max_age_seconds"])).isoformat().replace("+00:00", "Z"), "targetSha": args["target_sha"], "candidateIdentitySha256": args.get("candidate_identity_sha256"), "preparationMetadataSha256": args.get("preparation_sha256"), "incumbentRelease": state.get("active_release"), "pointerGeneration": state.get("pointer_generation"), "backup": backup, "health": health, "singleton": singleton, "storage": storage, "migrationPlan": migration, "parity": parity, "prerequisites": prerequisites},
             "journals": journal,
-        }, sort_keys=True)
+        }, sort_keys=True))
         ''').strip()
     response = _remote_json(config, code, {
         "target_sha": target_sha,

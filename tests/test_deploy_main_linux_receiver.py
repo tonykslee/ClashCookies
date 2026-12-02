@@ -230,6 +230,9 @@ class ActivationAuthorizationCryptoTests(unittest.TestCase):
             for command in (("openssl", "genpkey", "-algorithm", "ED25519", "-out", str(private_key)), ("openssl", "pkey", "-in", str(private_key), "-pubout", "-out", str(public_key)), ("openssl", "pkey", "-pubin", "-in", str(public_key), "-outform", "DER", "-out", str(der_key))):
                 generated = subprocess.run(command, capture_output=True, text=True, check=False)
                 self.assertEqual(generated.returncode, 0, generated.stderr)
+            private_key.chmod(0o600)
+            public_key.chmod(0o600)
+            der_key.chmod(0o600)
             fingerprint = hashlib.sha256(der_key.read_bytes()).hexdigest()
             issued = "2026-11-30T12:00:00Z"
             expires = "2026-12-01T12:00:00Z"
