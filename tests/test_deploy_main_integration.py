@@ -43,6 +43,7 @@ class DisposableDeploymentTransport:
         self.current_preparation = ""
         self.current_operation = ""
         self.interrupt_after_commit = False
+        self.activation_calls = 0
         self.stale_operational = False
         self.calls: list[list[str]] = []
         self.workflow_query_endpoints: list[str] = []
@@ -140,7 +141,7 @@ class DisposableDeploymentTransport:
             "source": "receiver-established-operational-inspection",
             "observedAt": now.isoformat().replace("+00:00", "Z"),
             "freshUntil": (now - timedelta(minutes=1) if self.stale_operational else now + timedelta(minutes=10)).isoformat().replace("+00:00", "Z"),
-            "backup": {"fresh": True, "recoverable": True},
+            "backup": {"fresh": True, "recoverable": True, "backupId": "fixture-backup-001", "recoveryEvidenceSha256": "4" * 64, "restore": {"status": "verified", "mode": "disposable", "databaseIdentitySha256": "e" * 64, "archiveSha256": "5" * 64}},
             "health": {"status": "ok", "service": "clashcookies"},
             "singleton": {"count": 1, "owner": "receiver-retention"},
             "storage": {"capacitySufficient": True},
@@ -317,6 +318,7 @@ class DisposableDeploymentTransport:
         return deploy_main.CommandResult(result.returncode, result.stdout, result.stderr)
 
     def _commit_activation(self, command: list[str]) -> deploy_main.CommandResult:
+        self.activation_calls += 1
         request_id = next(item.split("=", 1)[1] for item in command if item.startswith("CC_IMMUTABLE_RUNTIME_REQUEST_ID="))
         target = next(item.split("=", 1)[1] for item in command if item.startswith("CC_IMMUTABLE_RUNTIME_APPROVED_MAIN_SHA="))
         request_dir = self.posix_to_native[self.config_value["receiver"]["activation_request_root"]] / request_id  # type: ignore[index]
@@ -416,9 +418,8 @@ class DeployMainIntegrationTests(unittest.TestCase):
             allowlist.write_text(json.dumps(self_allowlist()), encoding="utf-8")
             targets = ["1" * 40, "2" * 40]
             receiver = {
-                "destination": "/srv/clashcookies/retention/publication", "repository_root": "/srv/clashcookies/repository", "receiving_root": "/srv/clashcookies/receiving", "publication_root": "/srv/clashcookies/retention/publication", "prepared_root": "/srv/clashcookies/retention/prepared", "expected_identity": "/srv/clashcookies/receiving/candidate-identity.json", "trusted_root": "/srv/clashcookies/custody/trusted-root.jsonl", "offline_expectation": "/srv/clashcookies/custody/offline-verification-expectation.json", "attestation_cli": "/usr/local/bin/gh", "authorization_policy": "/srv/clashcookies/custody/receiver-authorization-policy.json", "activation_journal": "/srv/clashcookies/custody/activation-journal", "operational_preflight": "/srv/clashcookies/custody/operational-preflight.json", "activation_request_root": "/srv/clashcookies/requests", "preparation_script": "/srv/clashcookies/prepare.py", "dispatch_script": "/srv/clashcookies/dispatch.py", "adapter_script": "/srv/clashcookies/adapter.py", "approved_wrapper_sha256": "1" * 64, "approved_adapter_sha256": "2" * 64, "approved_dispatch_sha256": "3" * 64, "trusted_root_version": "0123456789abcdef", "deployment_lock_file": "/srv/clashcookies/deploy.lock", "legacy_source": "/srv/clashcookies/legacy", "container_name": "clashcookies-app", "host_port": 8085, "health_path": "/healthz",
+                "destination": "/srv/clashcookies/retention/publication", "repository_root": "/srv/clashcookies/repository", "receiving_root": "/srv/clashcookies/receiving", "publication_root": "/srv/clashcookies/retention/publication", "prepared_root": "/srv/clashcookies/retention/prepared", "expected_identity": "/srv/clashcookies/receiving/candidate-identity.json", "trusted_root": "/srv/clashcookies/custody/trusted-root.jsonl", "offline_expectation": "/srv/clashcookies/custody/offline-verification-expectation.json", "attestation_cli": "/usr/local/bin/gh", "authorization_policy": "/srv/clashcookies/custody/receiver-authorization-policy.json", "activation_journal": "/srv/clashcookies/custody/activation-journal", "activation_request_root": "/srv/clashcookies/requests", "preparation_script": "/srv/clashcookies/prepare.py", "dispatch_script": "/srv/clashcookies/dispatch.py", "adapter_script": "/srv/clashcookies/adapter.py", "approved_wrapper_sha256": "1" * 64, "approved_adapter_sha256": "2" * 64, "approved_dispatch_sha256": "3" * 64, "trusted_root_version": "0123456789abcdef", "deployment_lock_file": "/srv/clashcookies/deploy.lock", "legacy_source": "/srv/clashcookies/legacy", "container_name": "clashcookies-app", "host_port": 8085, "health_path": "/healthz",
             }
-            receiver.pop("operational_preflight", None)
             value = {"contract": deploy_main.CONFIG_CONTRACT, "version": 1, "repository": "tonykslee/ClashCookies", "local": {"signing_private_key": str(private), "signing_public_key": str(public), "signing_key_id": "owner-test", "signing_key_fingerprint": fingerprint, "ssh_identity": str(owner / "ssh-identity"), "known_hosts": str(owner / "known-hosts"), "ssh_executable": sys.executable, "ssh_host": "disposable-receiver", "ssh_user": "owner", "ssh_port": 22, "openssl_executable": "openssl", "python_executable": sys.executable, "git_executable": "git", "gh_executable": "gh"}, "custody": {"workspace": str(workspace), "evidence_root": str(evidence), "allowlist": str(allowlist)}, "receiver": receiver, "release": {}, "transport": {"delivery": "ssh", "activation": "ssh"}, "activation": {"health_max_age_seconds": 305}}
             config_path = owner / "deploy-main.json"
             config_path.write_text(json.dumps(value), encoding="utf-8")
@@ -482,10 +483,12 @@ class DeployMainIntegrationTests(unittest.TestCase):
                     deploy_main.deploy(config, runner=transport, input_fn=approve)
                 self.assertEqual(interrupted.exception.code, deploy_main.EXIT_RESUME)
                 self.assertEqual(deploy_main._state(config)["phase"], "recovery-required")
+                activation_calls_after_interrupt = transport.activation_calls
                 transport.interrupt_after_commit = False
                 config.resume_requested = True
                 self.assertEqual(deploy_main.deploy(config, runner=transport, input_fn=approve), deploy_main.EXIT_OK)
                 self.assertEqual(deploy_main._state(config)["phase"], "verified")
+                self.assertEqual(transport.activation_calls, activation_calls_after_interrupt)
             finally:
                 for module, original_delivery in original_deliveries.items():
                     module.deliver_exact_artifact_over_ssh = original_delivery
