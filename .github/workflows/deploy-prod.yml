@@ -12,6 +12,8 @@ on:
         required: true
         type: string
 
+run-name: Deploy Production ${{ inputs.request_id }}
+
 permissions:
   contents: read
 
@@ -63,6 +65,18 @@ jobs:
             export CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256=d48ca1152fa1de40032b7e29545ce7531f4133679514223b94d986e427920a91
             export CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256=9139acf2e2fc9c36e44ab4045c9d055c6310ef354dee21effa6d7cd62ac8d64f
             export CC_IMMUTABLE_RUNTIME_APPROVED_DISPATCH_SHA256=50fd91a8de65a6b71125e6a133760ef564db84e2f7f4c098c94bd1fc155e4575
+            check_parity() {
+              local path="$1" expected="$2" label="$3"
+              test -f "$path"
+              test ! -L "$path"
+              test "$(stat -c '%h' "$path")" = 1
+              test "$(stat -c '%s' "$path")" -le 16777216
+              test "$(sha256sum "$path" | awk '{print $1}')" = "$expected"
+              test -r "$path"
+            }
+            check_parity "$HOME/deploy-prod.sh" "$CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256" "wrapper"
+            check_parity "$HOME/.local/lib/clashcookies/production_wrapper_immutable_runtime.py" "$CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256" "adapter"
+            check_parity "$HOME/.local/lib/clashcookies/production_workflow_dispatch.py" "$CC_IMMUTABLE_RUNTIME_APPROVED_DISPATCH_SHA256" "dispatch"
             export CC_IMMUTABLE_RUNTIME_MODE=activate
             export CC_IMMUTABLE_RUNTIME_REQUEST_ID="$IMMUTABLE_REQUEST_ID"
             export CC_IMMUTABLE_RUNTIME_APPROVED_MAIN_SHA="$IMMUTABLE_APPROVED_MAIN_SHA"

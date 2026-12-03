@@ -31,15 +31,19 @@ release values are not reused.
 
 The routine flow is: exact `origin/main` and successful CI/artifact selection;
 canonical candidate verification; owner confirmation of current runbook
-prerequisites; separate delivery authorization and trusted SSH delivery;
-immutable preparation; explicit authorization for one receiver-side
+prerequisites; read-only receiver policy/allowlist readiness verification;
+separate delivery authorization; explicit authorization to publish fresh
+candidate identity and offline expectation files; trusted SSH delivery;
+immutable preparation through its actual CLI and authoritative
+`preparation.json` digest; explicit authorization for one receiver-side
 read-only binding inspection; canonical operational binding calculation;
-separate activation-forward authorization; receiver-owned request publication;
-exact main-only `Deploy Production` workflow dispatch; and authoritative
-receiver/runtime verification. The launcher refuses a declined approval,
-ambiguous candidate or workflow run, changed binding state, transport failure,
-missing prerequisite, or incomplete final verification. It never falls back to
-direct SSH activation.
+separate activation-forward authorization; private no-replace receiver-owned
+request publication; exact request-name-bound main-only `Deploy Production`
+workflow dispatch; and authoritative receiver/runtime verification. The
+launcher refuses a declined approval, ambiguous candidate or workflow run,
+stale/conflicting receiver custody, changed binding state, transport failure,
+missing prerequisite, unresolved prior operation, or incomplete final
+verification. It never falls back to direct SSH activation.
 
 Evidence is retained below the configured owner-local custody workspace under
 an operation-specific directory. `scripts\deploy-prod.cmd --status` reports
@@ -47,9 +51,16 @@ only sanitized local operation phases. An interrupted or uncertain operation
 must be reconciled using the existing immutable deployment runbook; the
 launcher does not blindly redispatch, reset replay protection, or roll back.
 
-This is convenience orchestration only. It has synthetic/unit regression
-coverage and does not claim a verified real production deployment. Backup and
-recovery automation remains the separate #2151 workstream.
+Dispatch correlation binds the unique operation ID into the workflow run name,
+retains the exact run ID and attempt before monitoring, and retains a
+failure/timeout receipt without redispatch. The installed receiver dispatch
+script retains its own parity check, while the workflow independently hashes
+the wrapper, adapter, and dispatch files before execution.
+
+This is convenience orchestration only. It has an end-to-end synthetic
+regression using real canonical imports and isolated Ed25519 keys, but does
+not claim a verified real production deployment. Backup and recovery
+automation remains the separate #2151 workstream.
 
 Runtime expectations:
 

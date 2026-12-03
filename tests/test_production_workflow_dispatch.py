@@ -202,6 +202,10 @@ class ProductionWorkflowDispatchTests(unittest.TestCase):
     def test_deploy_workflow_has_no_appleboy_nested_python_heredoc(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "deploy-prod.yml").read_text(encoding="utf-8")
         self.assertNotIn("<<'PY'", workflow)
+        self.assertIn("run-name: Deploy Production ${{ inputs.request_id }}", workflow)
+        self.assertIn('check_parity "$HOME/deploy-prod.sh"', workflow)
+        self.assertIn('check_parity "$HOME/.local/lib/clashcookies/production_wrapper_immutable_runtime.py"', workflow)
+        self.assertIn('check_parity "$HOME/.local/lib/clashcookies/production_workflow_dispatch.py"', workflow)
         self.assertIn('python3 "$HOME/.local/lib/clashcookies/production_workflow_dispatch.py"', workflow)
 
 

@@ -41,10 +41,13 @@ procedure below, not a new authority: it derives a fresh exact candidate and
 operation, uses the canonical provenance and transaction functions, obtains
 explicit owner approval before delivery, receiver inspection, signing, and
 activation, and retains sanitized operation evidence outside the checkout.
-It refuses ambiguity and has no direct-SSH activation fallback. A successful
-synthetic test or workflow exit is not a real production verification; the
-owner must still satisfy the live prerequisites and review the final
-authoritative receiver evidence below.
+It verifies receiver-side revision-allowlist readiness, publishes fresh
+release-bound expectation files with private no-replace custody, consumes the
+actual preparation interface and digest, binds the unique operation ID into
+workflow dispatch correlation, and has no direct-SSH activation fallback. A
+successful synthetic test or workflow exit is not a real production
+verification; the owner must still satisfy the live prerequisites and review
+the final authoritative lifecycle evidence below.
 
 ## 1. Pre-release operational verification
 
