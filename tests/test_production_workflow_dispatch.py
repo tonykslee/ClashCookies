@@ -102,6 +102,7 @@ class ProductionWorkflowDispatchTests(unittest.TestCase):
             dispatch.WORKFLOW_REVISION_ENV: "1" * 40,
             dispatch.APPROVED_WRAPPER_SHA_ENV: hashlib.sha256(wrapper_path.read_bytes()).hexdigest(),
             dispatch.APPROVED_ADAPTER_SHA_ENV: hashlib.sha256(adapter_path.read_bytes()).hexdigest(),
+            dispatch.APPROVED_DISPATCH_SHA_ENV: hashlib.sha256(dispatch_path.read_bytes()).hexdigest(),
             wrapper.RECEIVER_TRUSTED_ROOT_ENV: str(root / "runtime" / "trusted-root.jsonl"),
             wrapper.RECEIVER_ACTIVATION_JOURNAL_ENV: str(root / "runtime" / "activation-journal"),
             wrapper.preparation.RECEIVER_AUTHORIZATION_POLICY_ENV: str(root / "runtime" / "authorization-policy.json"),
@@ -178,7 +179,7 @@ class ProductionWorkflowDispatchTests(unittest.TestCase):
             self._request(root)
             runner_environment = {"IMMUTABLE_REQUEST_ID": "release-0", "IMMUTABLE_APPROVED_MAIN_SHA": "1" * 40, "IMMUTABLE_WORKFLOW_REVISION": "1" * 40, "IMMUTABLE_GITHUB_REF": "refs/heads/main", "UNDECLARED_SECRET": "must-not-forward"}
             configured = self._environment(root, wrapper_path, adapter_path, dispatch_path)
-            remote_environment = {key: configured[key] for key in (wrapper.RECEIVER_TRUSTED_ROOT_ENV, wrapper.RECEIVER_ACTIVATION_JOURNAL_ENV, wrapper.preparation.RECEIVER_AUTHORIZATION_POLICY_ENV, dispatch.APPROVED_WRAPPER_SHA_ENV, dispatch.APPROVED_ADAPTER_SHA_ENV, "HOME")}
+            remote_environment = {key: configured[key] for key in (wrapper.RECEIVER_TRUSTED_ROOT_ENV, wrapper.RECEIVER_ACTIVATION_JOURNAL_ENV, wrapper.preparation.RECEIVER_AUTHORIZATION_POLICY_ENV, dispatch.APPROVED_WRAPPER_SHA_ENV, dispatch.APPROVED_ADAPTER_SHA_ENV, dispatch.APPROVED_DISPATCH_SHA_ENV, "HOME")}
             remote_environment.update({dispatch.DISPATCH_REF_ENV: runner_environment["IMMUTABLE_GITHUB_REF"], dispatch.REQUEST_ID_ENV: runner_environment["IMMUTABLE_REQUEST_ID"], dispatch.APPROVED_MAIN_SHA_ENV: runner_environment["IMMUTABLE_APPROVED_MAIN_SHA"], dispatch.WORKFLOW_REVISION_ENV: runner_environment["IMMUTABLE_WORKFLOW_REVISION"], wrapper.REQUEST_ROOT_ENV: str(root / "requests")})
             self.assertNotIn("UNDECLARED_SECRET", remote_environment)
             with patch.dict(os.environ, remote_environment, clear=True), patch.object(Path, "home", return_value=root), patch("os.execve") as execve:
@@ -197,6 +198,15 @@ class ProductionWorkflowDispatchTests(unittest.TestCase):
             line = next(line for line in workflow.splitlines() if line.strip().startswith(prefix))
             pinned = line.strip().split("=", 1)[1]
             self.assertEqual(pinned, hashlib.sha256(path.read_bytes()).hexdigest(), variable)
+
+    def test_deploy_workflow_has_no_appleboy_nested_python_heredoc(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "deploy-prod.yml").read_text(encoding="utf-8")
+        self.assertNotIn("<<'PY'", workflow)
+        self.assertIn("run-name: Deploy Production ${{ inputs.request_id }}", workflow)
+        self.assertIn('check_parity "$HOME/deploy-prod.sh"', workflow)
+        self.assertIn('check_parity "$HOME/.local/lib/clashcookies/production_wrapper_immutable_runtime.py"', workflow)
+        self.assertIn('check_parity "$HOME/.local/lib/clashcookies/production_workflow_dispatch.py"', workflow)
+        self.assertIn('python3 "$HOME/.local/lib/clashcookies/production_workflow_dispatch.py"', workflow)
 
 
 if __name__ == "__main__":

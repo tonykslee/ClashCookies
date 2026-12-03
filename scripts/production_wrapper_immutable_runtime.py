@@ -242,7 +242,7 @@ def _load_receiver_request(mode: str) -> dict[str, Any] | None:
     return request
 
 
-def _validate_receiver_request_binding(request: dict[str, Any], transaction: activation.ActivationTransaction, identity: dict[str, Any], activation_envelope: dict[str, Any], store: retention.RetentionStore) -> None:
+def _validate_receiver_request_binding(request: dict[str, Any], transaction: activation.ActivationTransaction, identity: dict[str, Any], activation_envelope: dict[str, Any], store: retention.RetentionStore, *, require_incumbent_pointer: bool = True) -> None:
     approved = request["approvedMain"]
     candidate = request["candidate"]
     preparation_binding = request["preparation"]
@@ -259,7 +259,8 @@ def _validate_receiver_request_binding(request: dict[str, Any], transaction: act
     retained_standard_ci = retained_context.get("standardCi")
     requested_standard_ci = approved["standardCi"]
     _require(isinstance(retained_standard_ci, dict) and all(retained_standard_ci.get(field) == requested_standard_ci.get(field) for field in ("workflow", "runId", "runAttempt", "sourceSha", "status", "conclusion")), "receiver request Standard CI binding does not match retained context")
-    _require(store.load().get("pointer_generation") == operation["incumbentPointerGeneration"], "receiver request incumbent pointer generation is stale")
+    if require_incumbent_pointer:
+        _require(store.load().get("pointer_generation") == operation["incumbentPointerGeneration"], "receiver request incumbent pointer generation is stale")
     _require(activation.authorization_record_digest(transaction.delivery_envelope) == operation["deliveryAuthorizationRecordSha256"], "receiver request delivery authorization digest does not match retained authority")
     _require(activation.authorization_record_digest(activation_envelope) == operation["activationAuthorizationRecordSha256"], "receiver request activation authorization digest does not match signed authority")
 
@@ -331,10 +332,11 @@ def _identity_and_paths(mode: str = "activate") -> tuple[retention.RetentionStor
     return store, identity, release_path, delivery_envelope, run_metadata, trust, allowlist, authorization_allowlist_path, delivery_journal_path, activation_journal_path, prepared_root, trusted_root_version
 
 
-def _transaction(mode: str = "activate") -> tuple[activation.ActivationTransaction, lifecycle.LifecycleConfig, ExitStack, dict[str, Any], dict[str, Any], retention.RetentionStore]:
+def _transaction(mode: str = "activate", *, require_inherited_lock: bool = True) -> tuple[activation.ActivationTransaction, lifecycle.LifecycleConfig, ExitStack, dict[str, Any], dict[str, Any], retention.RetentionStore]:
     store, identity, release_path, delivery_envelope, run_metadata, trust, allowlist, authorization_allowlist_path, delivery_journal_path, activation_journal_path, prepared_root, trusted_root_version = _identity_and_paths(mode)
     deployment_lock = _path("DEPLOY_LOCK_FILE")
-    _require(os.environ.get("DEPLOY_LOCK_FD", "").isdigit(), "immutable wrapper requires the inherited FB-027 lock descriptor")
+    if require_inherited_lock:
+        _require(os.environ.get("DEPLOY_LOCK_FD", "").isdigit(), "immutable wrapper requires the inherited FB-027 lock descriptor")
     activation_envelope_path = _path(AUTHORIZATION_ENV) if os.environ.get(AUTHORIZATION_ENV) else None
     if activation_envelope_path is not None:
         preparation._private_file(activation_envelope_path, "activation authorization")

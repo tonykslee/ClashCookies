@@ -10,6 +10,107 @@ The mirror schema gate is intentionally strict for FB-002 P2: the production sou
 
 Production and staging *when provisioned* use droplet-hosted containers with health-gated promotion.
 
+## Owner-operated Windows entry point (#2235)
+
+After an independently approved `dev` → `main` promotion and successful main
+candidate workflows, the owner may run this one native Windows CMD entry point
+from `C:\Projects\ClashCookies>`:
+
+```cmd
+scripts\deploy-prod.cmd
+```
+
+The launcher reads the existing owner-local
+`%USERPROFILE%\.clashcookies\deploy-main.json` configuration without changing
+it. The configuration must already contain the trusted SSH identity and
+known-hosts files, signing-key custody, revision allowlist, receiver-owned
+paths, and workflow/parity values. Release-specific candidate, run, attempt,
+operation, binding, authorization, request, dispatch, and verification values
+are derived into a new owner-local workspace for that operation; historical
+release values are not reused.
+
+The owner-operated order is deliberately explicit because the canonical
+candidate verifier requires the allowlist that the owner must establish:
+
+1. Start the launcher’s candidate discovery. It displays proposed candidate
+   metadata—not independently verified evidence—including the exact main SHA,
+   producer/signer workflow revisions, local allowlist path, and both run IDs
+   and attempts.
+2. Review those exact workflow revisions against the reviewed workflow files.
+3. Through the existing owner-local and protected receiver-policy procedures,
+   authorize exactly those producer and signer workflow/revision entries. Do
+   not add a moving ref, latest revision, wildcard, or revision from another
+   release; the launcher never updates either allowlist.
+4. Run independent candidate verification and continue only if it succeeds.
+   Missing revisions or a missing/mismatched allowlist stop before receiver
+   contact or signing.
+
+Repository visibility and workflow name are taken from the verified GitHub run
+metadata; they are not supplied as configuration defaults.
+
+The changed parity pins also require one separately authorized, one-time
+receiver maintenance step before the first real use: install the reviewed
+`deploy-prod.sh`, immutable wrapper adapter, and workflow-dispatch helper at
+the receiver-owned paths, then independently verify all three SHA-256 values
+against the workflow pins and retain that parity evidence. This installation
+is outside the launcher and is not performed by this change.
+
+The routine flow is: exact `origin/main` and successful CI/artifact selection;
+canonical candidate verification; owner confirmation of current runbook
+prerequisites; read-only receiver policy/allowlist readiness verification;
+separate delivery authorization; explicit authorization to publish fresh
+candidate identity and offline expectation files; trusted SSH delivery;
+immutable preparation through its actual CLI and authoritative
+`preparation.json` digest; explicit authorization for one receiver-side
+read-only binding inspection; canonical operational binding calculation;
+separate activation-forward authorization; private no-replace receiver-owned
+request publication; exact request-name-bound main-only `Deploy Production`
+workflow dispatch; and authoritative receiver/runtime verification. The
+launcher refuses a declined approval, ambiguous candidate or workflow run,
+stale/conflicting receiver custody, changed binding state, transport failure,
+missing prerequisite, unresolved prior operation, or incomplete final
+verification. It never falls back to direct SSH activation.
+
+The supported workflows are limited to three cases: (1) an ordinary fresh
+release for a candidate with no prior receiver-mutating operation; (2) a safe
+refusal before receiver mutation, which may be retried after the owner corrects
+the local prerequisite; or (3) exceptional manual reconciliation after
+receiver mutation, using the original operation and canonical receiver
+procedure. A fresh launcher invocation cannot resume an existing immutable
+publication.
+
+Evidence is retained below the configured owner-local custody workspace under
+an operation-specific directory. `scripts\deploy-prod.cmd --status` reports
+only sanitized local operation phases. A confirmed refusal before receiver
+mutation is retryable. After receiver mutation, an interruption or failure is
+unresolved and must be handled by the existing manual deployment/reconciliation
+procedure; the launcher does not resume an immutable publication, redispatch,
+reset replay protection, roll back, or remove retained material. A fresh
+invocation also refuses the same candidate SHA after any receiver-mutating
+operation, even if the original manifest was manually reconciled. A different
+future SHA may proceed only after the unresolved operation is manually
+reconciled and all ordinary admission checks pass.
+
+After that manual procedure is complete, the owner may record local bookkeeping
+with `scripts\deploy-prod.cmd --resolve-operation <operation-id>
+--resolution-evidence <local-evidence-file>`. The command acquires the local
+launcher lock, requires the exact unresolved operation and existing evidence,
+and requires explicit owner acknowledgment that the receiver was inspected and
+uncertainty is resolved. It records the evidence path/digest/time and marks the
+manifest `manual-reconciled`; it does not authenticate the evidence, contact
+the receiver, grant authorization, or permit a same-SHA retry.
+
+Dispatch correlation binds the unique operation ID into the workflow run name,
+retains the exact run ID and attempt before monitoring, and retains a
+failure/timeout receipt without redispatch. The installed receiver dispatch
+script retains its own parity check, while the workflow independently hashes
+the wrapper, adapter, and dispatch files before execution.
+
+This is convenience orchestration only. It has an end-to-end synthetic
+regression using real canonical imports and isolated Ed25519 keys, but does
+not claim a verified real production deployment. Backup and recovery
+automation remains the separate #2151 workstream.
+
 Runtime expectations:
 
 - Production runs with `POLLING_MODE=active`.
