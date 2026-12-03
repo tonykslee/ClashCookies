@@ -956,10 +956,10 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
 
     try:
         candidate = resolve_candidate(config, workspace, runner)
+        _refuse_same_candidate_after_mutation(workspace_root, candidate)
     except (DeployProdError, OSError, ValueError, KeyError):
-        _record_stop(workspace, manifest, uncertain=False, reason="candidate verification or owner-local policy failed before receiver mutation")
+        _record_stop(workspace, manifest, uncertain=False, reason="candidate verification or same-candidate reuse was refused before receiver mutation")
         raise
-    _refuse_same_candidate_after_mutation(workspace_root, candidate)
     manifest.update({"phase": "candidate-verified", "targetSha": candidate["targetSha"], "candidateIdentitySha256": candidate["identityDigest"], "verificationContextSha256": candidate["contextDigest"], "candidateRun": candidate["candidateRun"], "standardCiRun": candidate["standardCiRun"]})
     _write_manifest(workspace, manifest)
     print(f"Verified exact candidate {candidate['targetSha']} with CI/artifact attempts {candidate['standardCiRun']['id']}/{candidate['standardCiRun']['attempt']} and {candidate['candidateRun']['id']}/{candidate['candidateRun']['attempt']}.")
@@ -1097,11 +1097,14 @@ def record_resolution(config: DeployConfig, operation_id: str, evidence_path: Pa
         manifest_path = workspace_root / operation_id / "orchestration.json"
         manifest = _read_json(manifest_path, "operation evidence")
         _require(manifest.get("operationId") == operation_id, "operation evidence identity does not match the requested operation")
-        _require(manifest.get("phase") == "reconciliation-required" and manifest.get("mutationStarted") is True, "only an unresolved receiver-mutating operation can be manually reconciled")
+        phase = manifest.get("phase")
+        has_mutation_evidence = manifest.get("mutationStarted") is True or phase in _MUTATION_PHASES
+        _require(phase not in {"verified", "declined", "reconciled", "manual-reconciled"} and has_mutation_evidence, "only an unresolved receiver-mutating operation can be manually reconciled")
         _require(evidence_path.is_file() and not evidence_path.is_symlink(), "local reconciliation evidence is unavailable")
         evidence_digest, evidence_bytes = _local_digest(evidence_path)
         _require(_confirm("Confirm the existing canonical manual procedure is complete, the receiver was inspected, and all deployment uncertainty is resolved? [y/N] ", input_fn), "owner did not acknowledge completed canonical manual reconciliation", EXIT_DECLINED)
-        manifest.update({"phase": "manual-reconciled", "resolution": {"source": "manual-owner-reconciliation", "evidencePath": str(evidence_path), "evidenceSha256": evidence_digest, "evidenceBytes": evidence_bytes, "acknowledgedAt": _now_stamp(), "ownerAcknowledged": True}})
+        manifest["mutationStarted"] = True
+        manifest.update({"phase": "manual-reconciled", "resolution": {"source": "manual-owner-reconciliation", "originalPhase": phase, "evidencePath": str(evidence_path), "evidenceSha256": evidence_digest, "evidenceBytes": evidence_bytes, "acknowledgedAt": _now_stamp(), "ownerAcknowledged": True}})
         _write_manifest(manifest_path.parent, manifest)
     print(f"Recorded manual reconciliation for {operation_id}; no receiver action or authorization was performed.")
     return EXIT_OK

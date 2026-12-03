@@ -537,9 +537,22 @@ class DeployProdTests(unittest.TestCase):
             prior = config.custody_path("workspace") / "activate-prior"
             prior.mkdir(parents=True)
             deploy_prod._write_json(prior / "orchestration.json", {"phase": "manual-reconciled", "operationId": "activate-prior", "targetSha": candidate["targetSha"], "candidateIdentitySha256": candidate["identityDigest"], "mutationStarted": True})
-            with patch.object(deploy_prod, "resolve_candidate", return_value=candidate), patch.object(deploy_prod, "_prepare_authorization", side_effect=AssertionError("signing must not run")), patch.object(deploy_prod, "_verify_receiver_revision_policy", side_effect=AssertionError("receiver contact must not run")):
+            original_prior = json.loads((prior / "orchestration.json").read_text(encoding="utf-8"))
+            candidate_b = dict(candidate)
+            candidate_b["targetSha"] = "b" * 40
+            prompts: list[str] = []
+            with patch.object(deploy_prod, "resolve_candidate", side_effect=[candidate, candidate_b]), patch.object(deploy_prod, "_prepare_authorization", side_effect=AssertionError("signing must not run")), patch.object(deploy_prod, "_verify_receiver_revision_policy", side_effect=AssertionError("receiver contact must not run")):
                 with self.assertRaisesRegex(deploy_prod.DeployProdError, "same-candidate deployment"):
                     deploy_prod.deploy(config, runner=lambda *args, **kwargs: deploy_prod.CommandResult(0), input_fn=lambda _prompt: "y")
+                attempts = [path for path in config.custody_path("workspace").glob("activate-*/orchestration.json") if path.parent.name != "activate-prior"]
+                self.assertEqual(len(attempts), 1)
+                refused = json.loads(attempts[0].read_text(encoding="utf-8"))
+                self.assertEqual(refused["phase"], "declined")
+                self.assertFalse(refused["mutationStarted"])
+                self.assertEqual(json.loads((prior / "orchestration.json").read_text(encoding="utf-8")), original_prior)
+                with self.assertRaisesRegex(deploy_prod.DeployProdError, "prerequisites"):
+                    deploy_prod.deploy(config, runner=lambda *args, **kwargs: deploy_prod.CommandResult(0), input_fn=lambda prompt: (prompts.append(prompt) or ("n" if "prerequisites" in prompt else "y")))
+            self.assertTrue(any("prerequisites" in prompt for prompt in prompts))
 
     def test_same_candidate_remains_blocked_after_manual_reconciliation(self) -> None:
         with TemporaryDirectory() as directory:
@@ -605,7 +618,7 @@ class DeployProdTests(unittest.TestCase):
             operation_id = "activate-manual-reconcile"
             operation_root = config.custody_path("workspace") / operation_id
             operation_root.mkdir()
-            deploy_prod._write_json(operation_root / "orchestration.json", {"phase": "reconciliation-required", "uncertainFromPhase": "prepared", "operationId": operation_id, "candidateIdentitySha256": candidate["identityDigest"], "mutationStarted": True, "failure": "immutable preparation did not complete"})
+            deploy_prod._write_json(operation_root / "orchestration.json", {"phase": "prepared", "uncertainFromPhase": "prepared", "operationId": operation_id, "candidateIdentitySha256": candidate["identityDigest"], "mutationStarted": True, "failure": "immutable preparation did not complete"})
             evidence = operation_root / "canonical-inspection.json"
             deploy_prod._write_json(evidence, {"observed": "manual-reconciliation"})
             self.assertEqual(deploy_prod.record_resolution(config, operation_id, evidence, input_fn=lambda _prompt: "y"), deploy_prod.EXIT_OK)
@@ -614,6 +627,7 @@ class DeployProdTests(unittest.TestCase):
             self.assertEqual(manifest["uncertainFromPhase"], "prepared")
             self.assertEqual(manifest["candidateIdentitySha256"], candidate["identityDigest"])
             self.assertEqual(manifest["failure"], "immutable preparation did not complete")
+            self.assertEqual(manifest["resolution"]["originalPhase"], "prepared")
             deploy_prod._ensure_no_unresolved_operations(config.custody_path("workspace"))
 
     def test_interrupted_receiver_mutation_is_recorded_without_fabricating_activation_receipt(self) -> None:
