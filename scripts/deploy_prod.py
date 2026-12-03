@@ -388,7 +388,21 @@ def resolve_candidate(config: DeployConfig, workspace: Path, runner: Runner = _r
     request = _selection_request(provenance, config, target_sha, candidate_run, standard_run)
     selection_path = workspace / "selection-request.json"
     _write_json(selection_path, request)
-    allowlist = _read_json(config.local_path("allowlist"), "revision allowlist")
+    allowlist_path = config.local_path("allowlist")
+    print(json.dumps({
+        "label": "proposed candidate metadata (not independently verified)",
+        "mainSha": request.get("source_sha"),
+        "producerWorkflow": provenance.RELEASE_PRODUCER_WORKFLOW,
+        "producerRevision": request.get("producer_revision"),
+        "signerWorkflow": request.get("signer_workflow"),
+        "signerRevision": request.get("signer_revision"),
+        "localAllowlistPath": str(allowlist_path) if allowlist_path is not None else None,
+        "candidateRun": {"id": request.get("run_id"), "attempt": request.get("run_attempt")},
+        "standardCiRun": {"id": request.get("standard_ci_run_id"), "attempt": request.get("standard_ci_run_attempt")},
+    }, sort_keys=True))
+    _require(all(isinstance(request.get(field), str) and request[field] != "" for field in ("producer_revision", "signer_revision", "signer_workflow")), "proposed candidate revisions are incomplete; no receiver contact or signing is permitted", EXIT_AUTHORIZATION)
+    _require(allowlist_path is not None, "local authorization allowlist path is required before candidate verification", EXIT_AUTHORIZATION)
+    allowlist = _read_json(allowlist_path, "revision allowlist")
     try:
         revision_allowlist = provenance.authorization_revision_allowlist_from_json(allowlist)
         parsed = provenance.selection_request_from_json(request)
@@ -521,13 +535,14 @@ def _fresh_receiver_expectation(candidate: dict[str, Any], config: DeployConfig)
 def _verify_receiver_revision_policy(config: DeployConfig, candidate: dict[str, Any], runner: Runner) -> dict[str, Any]:
     policy_path = config.receiver_path("authorization_policy")
     identity = candidate["identity"]
-    command = [str(config.receiver.get("receiver_python_executable", "python3")), "-c", "import hashlib,json,sys; check=lambda ok,msg: None if ok else (_ for _ in ()).throw(SystemExit(msg)); p=sys.argv[1]; raw=open(p,'rb').read(); policy=json.loads(raw.decode('utf-8')); a=json.loads(open(policy['allowlist_path'],'rb').read()); check(policy.get('contract') == 'clashcookies.receiver-authorization-policy' and policy.get('version') == 1,'receiver authorization policy contract is invalid'); check(a.get('producer_workflow') == sys.argv[2] and a.get('signer_workflow') == sys.argv[3],'receiver authorization workflow is not exact'); check(sys.argv[4] in a.get('producer_revisions',[]) and sys.argv[5] in a.get('signer_revisions',[]),'receiver authorization revision is not allowlisted'); print(json.dumps({'policySha256':hashlib.sha256(raw).hexdigest(),'allowlistReady':True}))", policy_path, identity.producer_workflow, identity.signer_workflow, identity.producer_revision, identity.signer_revision]
+    command = [str(config.receiver.get("receiver_python_executable", "python3")), "-c", "import hashlib,json,os,sys; check=lambda ok,msg: None if ok else (_ for _ in ()).throw(SystemExit(msg)); p=sys.argv[1]; raw=open(p,'rb').read(); policy=json.loads(raw.decode('utf-8')); a=json.loads(open(policy['allowlist_path'],'rb').read()); check(policy.get('contract') == 'clashcookies.receiver-authorization-policy' and policy.get('version') == 1,'receiver authorization policy contract is invalid'); check(a.get('producer_workflow') == sys.argv[2] and a.get('signer_workflow') == sys.argv[3],'receiver authorization workflow is not exact'); check(sys.argv[4] in a.get('producer_revisions',[]) and sys.argv[5] in a.get('signer_revisions',[]),'receiver authorization revision is not allowlisted'); publication=sys.argv[6]; check(os.path.isdir(publication) and not os.path.islink(publication),'receiver publication root is not a real directory'); publication_name='release-'+sys.argv[7]; check(not os.path.lexists(os.path.join(publication,publication_name)),'exact candidate immutable publication already exists'); print(json.dumps({'policySha256':hashlib.sha256(raw).hexdigest(),'allowlistReady':True,'publicationName':publication_name,'publicationAbsent':True}))", policy_path, identity.producer_workflow, identity.signer_workflow, identity.producer_revision, identity.signer_revision, config.receiver_path("publication_root"), candidate["identityDigest"]]
     result = _remote(config, command, runner, timeout=60)
     try:
         evidence = json.loads(result.stdout)
     except json.JSONDecodeError:
         _fail("receiver authorization policy probe returned malformed evidence", EXIT_AUTHORIZATION)
     _require(isinstance(evidence, dict) and evidence.get("allowlistReady") is True and SHA256_RE.fullmatch(str(evidence.get("policySha256", ""))) is not None, "receiver revision allowlist is not ready for the exact candidate", EXIT_AUTHORIZATION)
+    _require(evidence.get("publicationAbsent") is True and evidence.get("publicationName") == f"release-{candidate['identityDigest']}", "exact candidate immutable publication already exists", EXIT_RECONCILIATION)
     return evidence
 
 
@@ -857,8 +872,11 @@ def _verify_final(config: DeployConfig, candidate: dict[str, Any], operation_id:
     return {"contract": EVIDENCE_CONTRACT, "version": 1, "status": "PASS", "observedAt": _now_stamp(), "candidateSha": candidate["targetSha"], "candidateIdentitySha256": candidate["identityDigest"], "operationId": operation_id, "dispatch": dispatch, "result": value}
 
 
+_MUTATION_PHASES = {"receiver-expectations-started", "receiver-expectations-published", "delivered", "prepared", "binding-inspected", "activation-authorized", "request-publication-started", "request-published", "dispatch-started", "activation-dispatched", "reconciliation-required", "reconciled", "manual-reconciled"}
+
+
 def _ensure_no_unresolved_operations(workspace_root: Path) -> None:
-    terminal = {"verified", "declined", "reconciled", "pre-activation-reconciled"}
+    terminal = {"verified", "declined", "reconciled", "manual-reconciled"}
     for manifest_path in workspace_root.glob("activate-*/orchestration.json"):
         value = _read_json(manifest_path, "prior operation evidence")
         phase = value.get("phase")
@@ -866,17 +884,35 @@ def _ensure_no_unresolved_operations(workspace_root: Path) -> None:
             _fail(f"prior operation {value.get('operationId', manifest_path.parent.name)} is unresolved; reconcile it before starting another deployment", EXIT_RECONCILIATION)
 
 
+def _refuse_same_candidate_after_mutation(workspace_root: Path, candidate: dict[str, Any]) -> None:
+    target_sha = candidate["targetSha"]
+    for manifest_path in sorted(workspace_root.glob("activate-*/orchestration.json"), key=lambda path: path.stat().st_mtime, reverse=True):
+        value = _read_json(manifest_path, "prior operation evidence")
+        if value.get("targetSha") != target_sha:
+            continue
+        phase = value.get("phase")
+        if value.get("mutationStarted") is True or phase == "verified" or phase in _MUTATION_PHASES:
+            operation_id = value.get("operationId", manifest_path.parent.name)
+            print(f"Refusing proposed candidate {target_sha}: prior receiver-mutating operation {operation_id} already exists.")
+            print(f"Evidence directory: {manifest_path.parent}")
+            print("Follow the existing manual deployment/reconciliation procedure with the original operation, authorization, verification context, and receiver evidence; do not create a replacement operation.")
+            _fail("same-candidate deployment is not retryable after receiver mutation", EXIT_RECONCILIATION)
+
+
 def _record_stop(workspace: Path, manifest: dict[str, Any], *, uncertain: bool, reason: str) -> None:
     previous = manifest.get("phase")
     manifest.update({"phase": "reconciliation-required" if uncertain else "declined", "stopReason": reason, "mutationStarted": uncertain})
-    if uncertain:
+    if uncertain and "uncertainFromPhase" not in manifest:
         manifest["uncertainFromPhase"] = previous
     _write_manifest(workspace, manifest)
 
 
 def _mark_reconciliation(workspace: Path, manifest: dict[str, Any], reason: str) -> None:
     previous = manifest.get("phase")
-    manifest.update({"phase": "reconciliation-required", "uncertainFromPhase": previous, "failure": reason, "mutationStarted": True})
+    original_uncertain_phase = manifest.get("uncertainFromPhase")
+    manifest.update({"phase": "reconciliation-required", "failure": reason, "mutationStarted": True})
+    if original_uncertain_phase is None:
+        manifest["uncertainFromPhase"] = previous
     _write_manifest(workspace, manifest)
 
 
@@ -884,7 +920,7 @@ def _record_interrupted_operation(workspace_root: Path) -> None:
     manifests = sorted(workspace_root.glob("activate-*/orchestration.json"), key=lambda path: path.stat().st_mtime, reverse=True)
     for manifest_path in manifests:
         manifest = _read_json(manifest_path, "interrupted operation evidence")
-        if manifest.get("phase") in {"verified", "declined", "reconciled", "pre-activation-reconciled"}:
+        if manifest.get("phase") in {"verified", "declined", "reconciled", "manual-reconciled"}:
             continue
         uncertain = bool(manifest.get("mutationStarted")) or manifest.get("phase") in {"receiver-expectations-started", "receiver-expectations-published", "delivered", "prepared", "binding-inspected", "activation-authorized", "request-publication-started", "request-published", "dispatch-started", "activation-dispatched"}
         _record_stop(manifest_path.parent, manifest, uncertain=uncertain, reason="launcher interrupted; follow the existing canonical reconciliation procedure")
@@ -923,6 +959,7 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
     except (DeployProdError, OSError, ValueError, KeyError):
         _record_stop(workspace, manifest, uncertain=False, reason="candidate verification or owner-local policy failed before receiver mutation")
         raise
+    _refuse_same_candidate_after_mutation(workspace_root, candidate)
     manifest.update({"phase": "candidate-verified", "targetSha": candidate["targetSha"], "candidateIdentitySha256": candidate["identityDigest"], "verificationContextSha256": candidate["contextDigest"], "candidateRun": candidate["candidateRun"], "standardCiRun": candidate["standardCiRun"]})
     _write_manifest(workspace, manifest)
     print(f"Verified exact candidate {candidate['targetSha']} with CI/artifact attempts {candidate['standardCiRun']['id']}/{candidate['standardCiRun']['attempt']} and {candidate['candidateRun']['id']}/{candidate['candidateRun']['attempt']}.")
@@ -1052,43 +1089,21 @@ def deploy(config: DeployConfig, *, runner: Runner = _run, input_fn: Callable[[s
             raise
 
 
-def record_resolution(config: DeployConfig, operation_id: str, receipt_path: Path) -> int:
+def record_resolution(config: DeployConfig, operation_id: str, evidence_path: Path, *, input_fn: Callable[[str], str] = input) -> int:
     _require(REQUEST_ID_RE.fullmatch(operation_id) is not None, "operation ID is malformed")
     workspace_root = config.custody_path("workspace")
     _require(workspace_root is not None and workspace_root.is_dir(), "owner-local workspace is unavailable")
-    manifest_path = workspace_root / operation_id / "orchestration.json"
-    manifest = _read_json(manifest_path, "operation evidence")
-    phase = manifest.get("phase")
-    terminal = {"verified", "declined", "reconciled", "pre-activation-reconciled"}
-    _require(phase not in terminal and (phase == "reconciliation-required" or manifest.get("mutationStarted") is True), "only an unresolved operation can be resolved")
-    _require(receipt_path.is_file() and not receipt_path.is_symlink(), "canonical receiver reconciliation evidence is unavailable")
-    receipt = _read_json(receipt_path, "canonical receiver reconciliation receipt")
-    if receipt.get("contract") == "clashcookies.production-wrapper-immutable-runtime" and receipt.get("version") == 1:
-        _require(receipt.get("operation_id") == operation_id and receipt.get("phase") in {"successful-activation", "successful-rollback"}, "canonical receiver reconciliation receipt is not a terminal exact operation result")
-        if manifest.get("candidateIdentitySha256") is not None:
-            _require(receipt.get("candidate_release") == manifest["candidateIdentitySha256"], "canonical reconciliation receipt candidate conflicts with local operation evidence")
-        manifest.update({"phase": "reconciled", "resolution": {"source": "canonical-receiver-wrapper", "receipt": str(receipt_path), "terminalPhase": receipt["phase"]}})
-    else:
-        prior_phase = manifest.get("uncertainFromPhase") or phase
-        _require(prior_phase in {"delivered", "prepared", "binding-inspected", "activation-authorized"}, "pre-activation evidence is not sufficient for local reconciliation")
-        expected_name = "preparation-response.json" if receipt.get("contract") == "clashcookies.immutable-runtime-preparation" else "delivery-result.json"
-        expected_path = manifest_path.parent / expected_name
-        _require(receipt_path.resolve() == expected_path.resolve(), "pre-activation evidence must be the launcher-retained operation evidence")
-        expected_digest = manifest.get("preparationResponseSha256" if expected_name == "preparation-response.json" else "deliveryEvidenceSha256")
-        observed_digest, _ = _local_digest(expected_path)
-        _require(isinstance(expected_digest, str) and observed_digest == expected_digest, "launcher-retained pre-activation evidence digest is unavailable or changed")
-        candidate_identity = manifest.get("candidateIdentitySha256")
-        if receipt.get("contract") == "clashcookies.immutable-runtime-preparation":
-            _require(receipt.get("version") == 1 and receipt.get("status") == "prepared-not-activated", "captured preparation evidence is not a completed non-activated result")
-            _require(isinstance(receipt.get("candidate"), dict) and receipt["candidate"].get("identity_sha256") == candidate_identity, "captured preparation evidence candidate conflicts with local operation evidence")
-            source = "captured-canonical-preparation"
-        else:
-            expected_delivery_fields = {"status", "publication", "identitySha256", "artifactServiceZipSha256", "artifactServiceZipBytes", "archiveSha256", "archiveBytes", "offlineAttestation", "authorizationReserved"}
-            _require(set(receipt) == expected_delivery_fields and receipt.get("status") in {"published", "retry-success"} and receipt.get("identitySha256") == candidate_identity and receipt.get("offlineAttestation") is True and receipt.get("authorizationReserved") is True, "captured delivery evidence is not an exact successful receiver acknowledgment")
-            source = "captured-canonical-delivery"
-        manifest.update({"phase": "pre-activation-reconciled", "resolution": {"source": source, "evidence": str(receipt_path), "priorPhase": prior_phase, "disposition": "no activation request was published; retry may begin with a fresh operation"}})
-    _write_manifest(manifest_path.parent, manifest)
-    print(f"Recorded bounded reconciliation for {operation_id} ({manifest['phase']}).")
+    with _local_orchestration_lock(workspace_root):
+        manifest_path = workspace_root / operation_id / "orchestration.json"
+        manifest = _read_json(manifest_path, "operation evidence")
+        _require(manifest.get("operationId") == operation_id, "operation evidence identity does not match the requested operation")
+        _require(manifest.get("phase") == "reconciliation-required" and manifest.get("mutationStarted") is True, "only an unresolved receiver-mutating operation can be manually reconciled")
+        _require(evidence_path.is_file() and not evidence_path.is_symlink(), "local reconciliation evidence is unavailable")
+        evidence_digest, evidence_bytes = _local_digest(evidence_path)
+        _require(_confirm("Confirm the existing canonical manual procedure is complete, the receiver was inspected, and all deployment uncertainty is resolved? [y/N] ", input_fn), "owner did not acknowledge completed canonical manual reconciliation", EXIT_DECLINED)
+        manifest.update({"phase": "manual-reconciled", "resolution": {"source": "manual-owner-reconciliation", "evidencePath": str(evidence_path), "evidenceSha256": evidence_digest, "evidenceBytes": evidence_bytes, "acknowledgedAt": _now_stamp(), "ownerAcknowledged": True}})
+        _write_manifest(manifest_path.parent, manifest)
+    print(f"Recorded manual reconciliation for {operation_id}; no receiver action or authorization was performed.")
     return EXIT_OK
 
 
@@ -1109,7 +1124,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--config")
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--resolve-operation")
-    parser.add_argument("--resolution-evidence", "--resolution-receipt", dest="resolution_evidence")
+    parser.add_argument("--resolution-evidence")
     args = parser.parse_args(argv)
     try:
         repository_root = _absolute(args.repository_root, "repository root").resolve()

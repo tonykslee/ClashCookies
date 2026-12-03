@@ -29,25 +29,21 @@ operation, binding, authorization, request, dispatch, and verification values
 are derived into a new owner-local workspace for that operation; historical
 release values are not reused.
 
-Before starting an operation, the owner must review the exact producer and
-signer revisions recorded by the verified candidate and make the same explicit
-revision entries available to both the owner-local authorization allowlist and
-the receiver's protected authorization policy. This is an owner-operated
-allowlist update through the existing policy mechanism, not launcher-generated
-trust expansion:
+The owner-operated order is deliberately explicit because the canonical
+candidate verifier requires the allowlist that the owner must establish:
 
-1. Run the exact candidate verifier with `--authorization-allowlist` and retain
-   the candidate identity/context. Record only its `producer_workflow`,
-   `producer_revision`, `signer_workflow`, and `signer_revision` values.
-2. In the owner-controlled allowlist, admit exactly those two workflow/revision
-   pairs in `producer_workflow`, `producer_revisions`, `signer_workflow`, and
-   `signer_revisions`; do not add a moving ref, latest revision, wildcard, or
-   revision from another release.
-3. Through the existing protected receiver-policy procedure, make the receiver
-   allowlist referenced by `authorization-policy.json` contain the same pairs.
-   Compare the two files byte-for-byte or by reviewed digest before signing.
-4. Rerun the launcher only after both policies already admit the candidate. A
-   mismatch is a refusal; the launcher never appends or silently expands trust.
+1. Start the launcher’s candidate discovery. It displays proposed candidate
+   metadata—not independently verified evidence—including the exact main SHA,
+   producer/signer workflow revisions, local allowlist path, and both run IDs
+   and attempts.
+2. Review those exact workflow revisions against the reviewed workflow files.
+3. Through the existing owner-local and protected receiver-policy procedures,
+   authorize exactly those producer and signer workflow/revision entries. Do
+   not add a moving ref, latest revision, wildcard, or revision from another
+   release; the launcher never updates either allowlist.
+4. Run independent candidate verification and continue only if it succeeds.
+   Missing revisions or a missing/mismatched allowlist stop before receiver
+   contact or signing.
 
 Repository visibility and workflow name are taken from the verified GitHub run
 metadata; they are not supplied as configuration defaults.
@@ -75,20 +71,34 @@ stale/conflicting receiver custody, changed binding state, transport failure,
 missing prerequisite, unresolved prior operation, or incomplete final
 verification. It never falls back to direct SSH activation.
 
+The supported workflows are limited to three cases: (1) an ordinary fresh
+release for a candidate with no prior receiver-mutating operation; (2) a safe
+refusal before receiver mutation, which may be retried after the owner corrects
+the local prerequisite; or (3) exceptional manual reconciliation after
+receiver mutation, using the original operation and canonical receiver
+procedure. A fresh launcher invocation cannot resume an existing immutable
+publication.
+
 Evidence is retained below the configured owner-local custody workspace under
 an operation-specific directory. `scripts\deploy-prod.cmd --status` reports
-only sanitized local operation phases. An interrupted or uncertain operation
-must be reconciled using the existing immutable deployment runbook; the
-launcher does not blindly redispatch, reset replay protection, or roll back.
-After canonical receiver reconciliation produces a terminal wrapper receipt,
-the owner may record that existing result locally with
-`scripts\deploy-prod.cmd --resolve-operation <operation-id> --resolution-evidence <receipt-or-captured-evidence.json>`.
-For a pre-activation interruption, only the launcher-retained successful
-delivery acknowledgment or preparation response is accepted; this records a
-bounded no-activation disposition and does not authorize recovery or
-activation. A failure before such evidence exists, or any request/dispatch
-uncertainty, remains blocked until the existing receiver reconciliation
-procedure supplies its evidence.
+only sanitized local operation phases. A confirmed refusal before receiver
+mutation is retryable. After receiver mutation, an interruption or failure is
+unresolved and must be handled by the existing manual deployment/reconciliation
+procedure; the launcher does not resume an immutable publication, redispatch,
+reset replay protection, roll back, or remove retained material. A fresh
+invocation also refuses the same candidate SHA after any receiver-mutating
+operation, even if the original manifest was manually reconciled. A different
+future SHA may proceed only after the unresolved operation is manually
+reconciled and all ordinary admission checks pass.
+
+After that manual procedure is complete, the owner may record local bookkeeping
+with `scripts\deploy-prod.cmd --resolve-operation <operation-id>
+--resolution-evidence <local-evidence-file>`. The command acquires the local
+launcher lock, requires the exact unresolved operation and existing evidence,
+and requires explicit owner acknowledgment that the receiver was inspected and
+uncertainty is resolved. It records the evidence path/digest/time and marks the
+manifest `manual-reconciled`; it does not authenticate the evidence, contact
+the receiver, grant authorization, or permit a same-SHA retry.
 
 Dispatch correlation binds the unique operation ID into the workflow run name,
 retains the exact run ID and attempt before monitoring, and retains a

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime, timedelta, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -31,6 +33,20 @@ class DeployProdTests(unittest.TestCase):
         self.assertIn("where python", cmd)
         self.assertIn("deploy_prod.py", cmd)
         self.assertNotIn("deploy_main.py", cmd)
+
+    def test_missing_allowlist_revision_displays_proposal_before_refusing(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, _candidate, _ = self._fixture(root)
+            workspace = config.custody_path("workspace") / "proposal"
+            workspace.mkdir(parents=True)
+            request = {"source_sha": "a" * 40, "signer_workflow": ".github/workflows/runtime-artifact.yml", "producer_revision": None, "signer_revision": "a" * 40, "run_id": 11, "run_attempt": 1, "standard_ci_run_id": 12, "standard_ci_run_attempt": 1}
+            with patch.object(deploy_prod, "_git_origin_main_sha", return_value="a" * 40), patch.object(deploy_prod, "_run_candidates", side_effect=[{"id": 12, "run_attempt": 1}, {"id": 11, "run_attempt": 1}]), patch.object(deploy_prod, "_selection_request", return_value=request), patch.object(deploy_prod, "_prepare_authorization", side_effect=AssertionError("signing must not run")), patch.object(deploy_prod, "_verify_receiver_revision_policy", side_effect=AssertionError("receiver contact must not run")):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output), self.assertRaisesRegex(deploy_prod.DeployProdError, "proposed candidate revisions"):
+                    deploy_prod.resolve_candidate(config, workspace, runner=lambda *args, **kwargs: deploy_prod.CommandResult(0))
+            self.assertIn("proposed candidate metadata", output.getvalue())
+            self.assertIn("a" * 40, output.getvalue())
 
     def test_deploy_workflow_parses_and_executes_independent_parity_probe(self) -> None:
         bash = shutil.which("bash")
@@ -514,35 +530,90 @@ class DeployProdTests(unittest.TestCase):
             self.assertEqual(len(manifests), 2)
             self.assertTrue(all(json.loads(path.read_text(encoding="utf-8"))["phase"] == "declined" for path in manifests))
 
-    def test_record_resolution_requires_existing_canonical_terminal_receipt(self) -> None:
+    def test_same_candidate_after_mutation_refuses_before_signing_or_receiver_contact(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, candidate, _ = self._fixture(root, "same-candidate")
+            prior = config.custody_path("workspace") / "activate-prior"
+            prior.mkdir(parents=True)
+            deploy_prod._write_json(prior / "orchestration.json", {"phase": "manual-reconciled", "operationId": "activate-prior", "targetSha": candidate["targetSha"], "candidateIdentitySha256": candidate["identityDigest"], "mutationStarted": True})
+            with patch.object(deploy_prod, "resolve_candidate", return_value=candidate), patch.object(deploy_prod, "_prepare_authorization", side_effect=AssertionError("signing must not run")), patch.object(deploy_prod, "_verify_receiver_revision_policy", side_effect=AssertionError("receiver contact must not run")):
+                with self.assertRaisesRegex(deploy_prod.DeployProdError, "same-candidate deployment"):
+                    deploy_prod.deploy(config, runner=lambda *args, **kwargs: deploy_prod.CommandResult(0), input_fn=lambda _prompt: "y")
+
+    def test_same_candidate_remains_blocked_after_manual_reconciliation(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, candidate, _ = self._fixture(root, "same-candidate-manual")
+            prior = config.custody_path("workspace") / "activate-prior"
+            prior.mkdir(parents=True)
+            evidence = prior / "manual-inspection.txt"
+            evidence.write_text("owner retained canonical inspection\n", encoding="utf-8")
+            deploy_prod._write_json(prior / "orchestration.json", {"phase": "reconciliation-required", "operationId": "activate-prior", "targetSha": candidate["targetSha"], "candidateIdentitySha256": candidate["identityDigest"], "mutationStarted": True, "failure": "uncertain"})
+            self.assertEqual(deploy_prod.record_resolution(config, "activate-prior", evidence, input_fn=lambda _prompt: "y"), deploy_prod.EXIT_OK)
+            with patch.object(deploy_prod, "resolve_candidate", return_value=candidate):
+                with self.assertRaisesRegex(deploy_prod.DeployProdError, "same-candidate deployment"):
+                    deploy_prod.deploy(config, runner=lambda *args, **kwargs: deploy_prod.CommandResult(0), input_fn=lambda _prompt: "y")
+
+    def test_distinct_candidate_is_not_blocked_by_reconciled_different_sha(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, candidate, _ = self._fixture(root, "distinct-candidate")
+            prior = config.custody_path("workspace") / "activate-prior"
+            prior.mkdir(parents=True)
+            deploy_prod._write_json(prior / "orchestration.json", {"phase": "manual-reconciled", "operationId": "activate-prior", "targetSha": "b" * 40, "mutationStarted": True})
+            with patch.object(deploy_prod, "resolve_candidate", return_value=candidate):
+                with self.assertRaisesRegex(deploy_prod.DeployProdError, "prerequisites"):
+                    deploy_prod.deploy(config, runner=lambda *args, **kwargs: deploy_prod.CommandResult(0), input_fn=lambda prompt: "n" if "prerequisites" in prompt else "y")
+
+    def test_existing_receiver_publication_refuses_before_delivery_signing(self) -> None:
+        with TemporaryDirectory() as directory:
+            config, candidate, _ = self._fixture(Path(directory), "retained-candidate")
+            response = {"policySha256": "a" * 64, "allowlistReady": True, "publicationName": f"release-{candidate['identityDigest']}", "publicationAbsent": False}
+            with patch.object(deploy_prod, "_remote", return_value=deploy_prod.CommandResult(0, json.dumps(response), "")):
+                with self.assertRaisesRegex(deploy_prod.DeployProdError, "immutable publication already exists"):
+                    deploy_prod._verify_receiver_revision_policy(config, candidate, lambda *args, **kwargs: deploy_prod.CommandResult(0))
+
+    def test_manual_reconciliation_requires_evidence_and_acknowledgment(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)
             config, candidate, _ = self._fixture(root)
             operation_id = "activate-needs-reconcile"
             operation_root = config.custody_path("workspace") / operation_id
             operation_root.mkdir()
-            deploy_prod._write_json(operation_root / "orchestration.json", {"phase": "reconciliation-required", "operationId": operation_id, "candidateIdentitySha256": candidate["identityDigest"]})
-            receipt = root / "receiver-receipt.json"
-            receipt.write_bytes(deploy_prod._canonical({"contract": "clashcookies.production-wrapper-immutable-runtime", "version": 1, "operation_id": operation_id, "candidate_release": candidate["identityDigest"], "phase": "successful-activation"}) + b"\n")
-            self.assertEqual(deploy_prod.record_resolution(config, operation_id, receipt), deploy_prod.EXIT_OK)
+            deploy_prod._write_json(operation_root / "orchestration.json", {"phase": "reconciliation-required", "operationId": operation_id, "targetSha": candidate["targetSha"], "candidateIdentitySha256": candidate["identityDigest"], "mutationStarted": True, "failure": "receiver request publication did not complete"})
+            evidence = root / "manual-reconciliation.txt"
+            evidence.write_text("canonical receiver inspection retained by owner\n", encoding="utf-8")
+            with self.assertRaisesRegex(deploy_prod.DeployProdError, "evidence is unavailable"):
+                deploy_prod.record_resolution(config, operation_id, root / "missing-evidence.json", input_fn=lambda _prompt: "y")
+            with self.assertRaisesRegex(deploy_prod.DeployProdError, "did not acknowledge"):
+                deploy_prod.record_resolution(config, operation_id, evidence, input_fn=lambda _prompt: "n")
             manifest = json.loads((operation_root / "orchestration.json").read_text(encoding="utf-8"))
-            self.assertEqual(manifest["phase"], "reconciled")
+            self.assertEqual(manifest["phase"], "reconciliation-required")
+            self.assertEqual(deploy_prod.record_resolution(config, operation_id, evidence, input_fn=lambda _prompt: "y"), deploy_prod.EXIT_OK)
+            manifest = json.loads((operation_root / "orchestration.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["phase"], "manual-reconciled")
+            self.assertEqual(manifest["mutationStarted"], True)
+            self.assertEqual(manifest["failure"], "receiver request publication did not complete")
+            self.assertEqual(manifest["resolution"]["source"], "manual-owner-reconciliation")
             deploy_prod._ensure_no_unresolved_operations(config.custody_path("workspace"))
 
-    def test_pre_activation_reconciliation_uses_captured_preparation_evidence(self) -> None:
+    def test_manual_reconciliation_preserves_uncertain_phase_and_does_not_create_receipt(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)
             config, candidate, _ = self._fixture(root)
-            operation_id = "activate-preparation-reconcile"
+            operation_id = "activate-manual-reconcile"
             operation_root = config.custody_path("workspace") / operation_id
             operation_root.mkdir()
-            evidence = operation_root / "preparation-response.json"
-            deploy_prod._write_json(evidence, {"contract": "clashcookies.immutable-runtime-preparation", "version": 1, "status": "prepared-not-activated", "candidate": {"identity_sha256": candidate["identityDigest"]}})
-            evidence_digest, _ = deploy_prod._local_digest(evidence)
-            deploy_prod._write_json(operation_root / "orchestration.json", {"phase": "reconciliation-required", "uncertainFromPhase": "prepared", "operationId": operation_id, "candidateIdentitySha256": candidate["identityDigest"], "mutationStarted": True, "preparationResponseSha256": evidence_digest})
-            self.assertEqual(deploy_prod.record_resolution(config, operation_id, evidence), deploy_prod.EXIT_OK)
+            deploy_prod._write_json(operation_root / "orchestration.json", {"phase": "reconciliation-required", "uncertainFromPhase": "prepared", "operationId": operation_id, "candidateIdentitySha256": candidate["identityDigest"], "mutationStarted": True, "failure": "immutable preparation did not complete"})
+            evidence = operation_root / "canonical-inspection.json"
+            deploy_prod._write_json(evidence, {"observed": "manual-reconciliation"})
+            self.assertEqual(deploy_prod.record_resolution(config, operation_id, evidence, input_fn=lambda _prompt: "y"), deploy_prod.EXIT_OK)
             manifest = json.loads((operation_root / "orchestration.json").read_text(encoding="utf-8"))
-            self.assertEqual(manifest["phase"], "pre-activation-reconciled")
+            self.assertEqual(manifest["phase"], "manual-reconciled")
+            self.assertEqual(manifest["uncertainFromPhase"], "prepared")
+            self.assertEqual(manifest["candidateIdentitySha256"], candidate["identityDigest"])
+            self.assertEqual(manifest["failure"], "immutable preparation did not complete")
             deploy_prod._ensure_no_unresolved_operations(config.custody_path("workspace"))
 
     def test_interrupted_receiver_mutation_is_recorded_without_fabricating_activation_receipt(self) -> None:
@@ -557,7 +628,7 @@ class DeployProdTests(unittest.TestCase):
             self.assertEqual(manifest["phase"], "reconciliation-required")
             self.assertEqual(manifest["uncertainFromPhase"], "receiver-expectations-started")
             with self.assertRaisesRegex(deploy_prod.DeployProdError, "evidence is unavailable"):
-                deploy_prod.record_resolution(config, manifest["operationId"], root / "missing-evidence.json")
+                deploy_prod.record_resolution(config, manifest["operationId"], root / "missing-evidence.json", input_fn=lambda _prompt: "y")
 
     def test_authorization_uses_fractional_issue_time_after_verification(self) -> None:
         with TemporaryDirectory() as directory:
@@ -597,22 +668,29 @@ class DeployProdTests(unittest.TestCase):
             self.skipTest("bash is required for custody shell execution")
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            cygpath = shutil.which("cygpath")
-            self.assertIsNotNone(cygpath)
+            windows = os.name == "nt"
+            cygpath = shutil.which("cygpath") if windows else None
+            if windows:
+                self.assertIsNotNone(cygpath)
             def bash_path(path: Path) -> str:
+                if not windows:
+                    return str(path)
                 return subprocess.run([cygpath, "-u", str(path)], capture_output=True, text=True, check=True).stdout.strip()
             digest = hashlib.sha256(b"payload\n").hexdigest()
             portable_bin = root / "portable-bin"
-            portable_bin.mkdir()
-            (portable_bin / "stat").write_text("#!/bin/sh\nif [ \"$1\" = \"-c\" ] && [ \"$2\" = \"%a\" ]; then echo 600; else /usr/bin/stat \"$@\"; fi\n", encoding="utf-8")
-            subprocess.run([bash, "-c", f"chmod +x {bash_path(portable_bin / 'stat')}"], check=True, capture_output=True)
             portable_environment = dict(os.environ)
-            portable_environment["PATH"] = bash_path(portable_bin) + ":" + portable_environment.get("PATH", "").replace(";", ":")
+            shell_prefix = ""
+            if windows:
+                portable_bin.mkdir()
+                (portable_bin / "stat").write_text("#!/bin/sh\nif [ \"$1\" = \"-c\" ] && [ \"$2\" = \"%a\" ]; then echo 600; else /usr/bin/stat \"$@\"; fi\n", encoding="utf-8")
+                subprocess.run([bash, "-c", f"chmod +x {bash_path(portable_bin / 'stat')}"], check=True, capture_output=True)
+                portable_environment["PATH"] = bash_path(portable_bin) + ":" + portable_environment.get("PATH", "").replace(";", ":")
+                shell_prefix = f"PATH='{bash_path(portable_bin)}':$PATH; "
             temporary = root / ".request.tmp"
             final = root / "request.json"
             temporary.write_bytes(b"payload\n")
             shell = deploy_prod._private_no_replace_shell(bash_path(temporary), bash_path(final), digest, len(b"payload\n"))
-            success = subprocess.run([bash, "-x", "-c", f"PATH='{bash_path(portable_bin)}':$PATH; {shell}"], cwd=root, env=portable_environment, capture_output=True, text=True, timeout=30)
+            success = subprocess.run([bash, "-x", "-c", shell_prefix + shell], cwd=root, env=portable_environment, capture_output=True, text=True, timeout=30)
             self.assertEqual(success.returncode, 0, success.stderr + "\n" + shell)
             self.assertEqual(final.read_bytes(), b"payload\n")
             self.assertFalse(temporary.exists())
@@ -622,7 +700,7 @@ class DeployProdTests(unittest.TestCase):
             conflict_final = root / "conflict.json"
             conflict_temp.write_bytes(b"payload\n")
             conflict_final.write_bytes(b"incumbent\n")
-            conflict = subprocess.run([bash, "-c", deploy_prod._private_no_replace_shell(bash_path(conflict_temp), bash_path(conflict_final), digest, len(b"payload\n"))], cwd=root, capture_output=True, text=True, timeout=30)
+            conflict = subprocess.run([bash, "-c", shell_prefix + deploy_prod._private_no_replace_shell(bash_path(conflict_temp), bash_path(conflict_final), digest, len(b"payload\n"))], cwd=root, env=portable_environment, capture_output=True, text=True, timeout=30)
             self.assertNotEqual(conflict.returncode, 0)
             self.assertEqual(conflict_final.read_bytes(), b"incumbent\n")
             self.assertTrue(conflict_temp.exists())
@@ -635,8 +713,16 @@ class DeployProdTests(unittest.TestCase):
             permission_final = root / "permission.json"
             permission_temp.write_bytes(b"payload\n")
             environment = dict(os.environ)
-            environment["PATH"] = bash_path(failing_bin) + ":" + environment.get("PATH", "").replace(";", ":")
-            permission = subprocess.run([bash, "-c", deploy_prod._private_no_replace_shell(bash_path(permission_temp), bash_path(permission_final), digest, len(b"payload\n"))], cwd=root, env=environment, capture_output=True, text=True, timeout=30)
+            if windows:
+                environment["PATH"] = bash_path(failing_bin) + ":" + environment.get("PATH", "").replace(";", ":")
+                permission_prefix = f"PATH='{bash_path(failing_bin)}':$PATH; "
+            else:
+                chmod_path = shutil.which("chmod")
+                self.assertIsNotNone(chmod_path)
+                permission_prefix = ""
+                environment["PATH"] = str(failing_bin) + os.pathsep + environment.get("PATH", "")
+                (failing_bin / "chmod").chmod(0o755)
+            permission = subprocess.run([bash, "-c", permission_prefix + deploy_prod._private_no_replace_shell(bash_path(permission_temp), bash_path(permission_final), digest, len(b"payload\n"))], cwd=root, env=environment, capture_output=True, text=True, timeout=30)
             self.assertNotEqual(permission.returncode, 0)
             self.assertTrue(permission_temp.exists())
             self.assertFalse(permission_final.exists())

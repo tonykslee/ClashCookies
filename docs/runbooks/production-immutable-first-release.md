@@ -49,6 +49,12 @@ successful synthetic test or workflow exit is not a real production
 verification; the owner must still satisfy the live prerequisites and review
 the final authoritative lifecycle evidence below.
 
+The launcher supports only three operational workflows: an ordinary fresh
+release; a safe refusal before receiver mutation that may be retried after the
+owner corrects the prerequisite; or exceptional manual reconciliation after
+receiver mutation using the original operation and canonical receiver
+procedure. A fresh invocation cannot resume an existing immutable publication.
+
 ## 1. Pre-release operational verification
 
 The owner verifies, outside this repository workflow, the current production
@@ -144,25 +150,19 @@ the signed envelope, or a credential in workflow inputs or logs.
 
 ### Owner-operated revision allowlist procedure
 
-The verified candidate's producer and signer revisions are the only revisions
-eligible for this release. Before signing, the owner compares those exact
-values with the reviewed workflow and receiver files, then updates the
-existing owner-local authorization allowlist and the protected receiver
-authorization policy through the normal owner-controlled policy process. The
-two policies must contain matching explicit entries for the exact producer
-and signer revisions before the launcher is run. The bounded procedure is:
+The launcher first displays proposed candidate metadata—not independently
+verified evidence—including the exact main SHA, producer/signer workflow
+revisions, local allowlist path, and both CI/artifact run IDs and attempts. The
+owner then follows this bounded order:
 
-1. Run the exact candidate verifier with `--authorization-allowlist` and retain
-   the candidate identity/context. Copy only its exact producer workflow and
-   revision and signer workflow and revision into the owner allowlist's
-   `producer_workflow`, `producer_revisions`, `signer_workflow`, and
-   `signer_revisions` fields.
-2. Through the existing protected receiver-policy process, update the allowlist
-   referenced by `authorization-policy.json` with the same four exact values.
-   Compare both files or their reviewed digests before signing. Do not use
-   `main`, `latest`, a wildcard, or a revision from another release.
-3. Run the launcher only after both allowlists already match. It verifies the
-   entries and refuses mismatches; it never appends or widens trust.
+1. Review the displayed workflow revisions against the reviewed workflow files.
+2. Through the existing owner-local and protected receiver-policy procedures,
+   authorize exactly those producer and signer workflow/revision entries. Do
+   not use `main`, `latest`, a wildcard, or a revision from another release;
+   the launcher never edits either allowlist.
+3. Run independent candidate verification with the required allowlist and
+   continue only after it succeeds. Missing revisions or a missing/mismatched
+   allowlist stop before receiver contact or signing.
 
 Repository visibility and workflow name come from the independently verified
 GitHub run metadata, so they must not be filled from a static configuration
@@ -389,20 +389,23 @@ forward delivery or activation authority for rollback. After interruption,
 reconcile the durable operation and replay journals before retrying. Preserve
 the legacy baseline, active/previous-known-good releases, retained evidence,
 and unresolved operations until an explicit bounded retirement decision.
-After canonical reconciliation produces a terminal wrapper receipt, record
-that existing result in the owner-local launcher evidence with:
+After the existing manual deployment/reconciliation procedure is complete,
+record only local bookkeeping with:
 
 ```cmd
 scripts\deploy-prod.cmd --resolve-operation <operation-id> --resolution-evidence <terminal-wrapper-receipt.json>
 ```
 
-For a pre-activation interruption, the same command accepts only the
-launcher-retained successful delivery acknowledgment or preparation response
-from the exact operation workspace and records a bounded no-activation
-disposition. It does not fabricate an activation receipt, add recovery
-authority, or perform receiver action. Missing evidence and request/dispatch
-uncertainty remain blocked until the existing canonical receiver reconciliation
-procedure resolves them.
+The command acquires the existing local launcher lock, requires the exact
+unresolved operation, an existing local evidence file, and explicit owner
+acknowledgment that the canonical manual procedure is complete, the receiver
+was inspected, and uncertainty is resolved. It records the evidence path,
+digest, time, and acknowledgment in the existing manifest and marks it
+`manual-reconciled`. The evidence and acknowledgment are not cryptographic
+proof, do not create a recovery authority, and do not perform receiver action.
+A fresh invocation cannot resume an existing immutable publication and refuses
+the same candidate SHA after receiver mutation. Missing evidence or declined
+acknowledgment leaves the operation unresolved.
 
 ## Failure outcomes and remaining prerequisites
 
