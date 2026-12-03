@@ -29,6 +29,16 @@ operation, binding, authorization, request, dispatch, and verification values
 are derived into a new owner-local workspace for that operation; historical
 release values are not reused.
 
+Before starting an operation, the owner must review the exact producer and
+signer revisions recorded by the verified candidate and make the same explicit
+revision entries available to both the owner-local authorization allowlist and
+the receiver's protected authorization policy. This is an owner-operated
+allowlist update through the existing policy mechanism, not launcher-generated
+trust expansion: compare the two exact files, confirm the revisions against
+the reviewed workflow files, and rerun only after both policies already admit
+the candidate. Repository visibility and workflow name are taken from the
+verified GitHub run metadata; they are not supplied as configuration defaults.
+
 The routine flow is: exact `origin/main` and successful CI/artifact selection;
 canonical candidate verification; owner confirmation of current runbook
 prerequisites; read-only receiver policy/allowlist readiness verification;
@@ -50,6 +60,10 @@ an operation-specific directory. `scripts\deploy-prod.cmd --status` reports
 only sanitized local operation phases. An interrupted or uncertain operation
 must be reconciled using the existing immutable deployment runbook; the
 launcher does not blindly redispatch, reset replay protection, or roll back.
+After canonical receiver reconciliation produces a terminal wrapper receipt,
+the owner may record that existing result locally with
+`scripts\deploy-prod.cmd --resolve-operation <operation-id> --resolution-receipt <receipt.json>`;
+this records bookkeeping only and does not authorize recovery or activation.
 
 Dispatch correlation binds the unique operation ID into the workflow run name,
 retains the exact run ID and attempt before monitoring, and retains a

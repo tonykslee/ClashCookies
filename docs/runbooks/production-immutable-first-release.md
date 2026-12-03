@@ -142,6 +142,21 @@ separate Ed25519 delivery authorization with the existing
 `runtime_artifact_provenance.py`. Keep the private key local; never put it,
 the signed envelope, or a credential in workflow inputs or logs.
 
+### Owner-operated revision allowlist procedure
+
+The verified candidate's producer and signer revisions are the only revisions
+eligible for this release. Before signing, the owner compares those exact
+values with the reviewed workflow and receiver files, then updates the
+existing owner-local authorization allowlist and the protected receiver
+authorization policy through the normal owner-controlled policy process. The
+two policies must contain matching explicit entries for the exact producer
+and signer revisions before the launcher is run. The launcher checks the
+entries; it never appends, widens, or silently substitutes revisions. A missing
+or contradictory entry is a refusal and requires the owner to correct both
+policy files and start a fresh operation. Repository visibility and workflow
+name come from the independently verified GitHub run metadata, so they must
+not be filled from a static configuration default.
+
 ## 5. Trusted delivery and immutable preparation
 
 Use the existing `trusted_ssh_artifact_delivery.py` sender API with the exact
@@ -357,6 +372,15 @@ forward delivery or activation authority for rollback. After interruption,
 reconcile the durable operation and replay journals before retrying. Preserve
 the legacy baseline, active/previous-known-good releases, retained evidence,
 and unresolved operations until an explicit bounded retirement decision.
+After canonical reconciliation produces a terminal wrapper receipt, record
+that existing result in the owner-local launcher evidence with:
+
+```cmd
+scripts\deploy-prod.cmd --resolve-operation <operation-id> --resolution-receipt <terminal-wrapper-receipt.json>
+```
+
+This accepts only the existing wrapper contract and a matching terminal
+operation. It adds no recovery authority and performs no receiver action.
 
 ## Failure outcomes and remaining prerequisites
 
