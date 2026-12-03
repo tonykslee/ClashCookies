@@ -67,33 +67,7 @@ jobs:
             export CC_IMMUTABLE_RUNTIME_APPROVED_DISPATCH_SHA256=50fd91a8de65a6b71125e6a133760ef564db84e2f7f4c098c94bd1fc155e4575
             check_parity() {
               local path="$1" expected="$2" label="$3"
-              python3 -c 'import hashlib,os,stat,sys
-from pathlib import Path
-p=Path(sys.argv[1]); expected=sys.argv[2]; label=sys.argv[3]
-if not p.is_absolute() or p.is_symlink() or not p.is_file(): raise SystemExit(label+" is missing or substituted")
-current=p.parent
-for _ in range(64):
-    parent=os.lstat(current)
-    if not stat.S_ISDIR(parent.st_mode) or stat.S_ISLNK(parent.st_mode): raise SystemExit(label+" ancestor is unsafe")
-    if current.parent == current: break
-    current=current.parent
-else: raise SystemExit(label+" ancestor chain is unbounded")
-before=os.lstat(p)
-if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > 16777216: raise SystemExit(label+" is not a bounded regular file")
-fd=os.open(p, os.O_RDONLY | getattr(os,"O_NOFOLLOW",0))
-try:
-    opened=os.fstat(fd)
-    if (opened.st_dev,opened.st_ino,opened.st_size)!=(before.st_dev,before.st_ino,before.st_size): raise SystemExit(label+" changed before read")
-    digest=hashlib.sha256()
-    while True:
-        chunk=os.read(fd,1048576)
-        if not chunk: break
-        digest.update(chunk)
-    after=os.fstat(fd)
-    if (after.st_dev,after.st_ino,after.st_size)!=(opened.st_dev,opened.st_ino,opened.st_size): raise SystemExit(label+" changed during read")
-finally: os.close(fd)
-if digest.hexdigest()!=expected: raise SystemExit(label+" does not match exact reviewed material")
-' "$path" "$expected" "$label"
+              python3 -c 'import hashlib,os,stat,sys; from pathlib import Path; p=Path(sys.argv[1]); expected=sys.argv[2]; label=sys.argv[3]; check=lambda ok,msg: ok or (_ for _ in ()).throw(SystemExit(msg)); check(p.is_absolute() and not p.is_symlink() and p.is_file(),label+" is missing or substituted"); check(len(p.parents)<=64,label+" ancestor chain is unbounded"); check(all((lambda m: stat.S_ISDIR(m.st_mode) and not stat.S_ISLNK(m.st_mode))(os.lstat(parent)) for parent in p.parents),label+" ancestor is unsafe"); before=os.lstat(p); check(stat.S_ISREG(before.st_mode) and before.st_nlink==1 and before.st_size<=16777216,label+" is not a bounded regular file"); fd=os.open(p,os.O_RDONLY|getattr(os,"O_BINARY",0)|getattr(os,"O_NOFOLLOW",0)); opened=os.fstat(fd); check((opened.st_dev,opened.st_ino,opened.st_size)==(before.st_dev,before.st_ino,before.st_size),label+" changed before read"); digest=hashlib.sha256(b"".join(iter(lambda:os.read(fd,1048576),b""))).hexdigest(); after=os.fstat(fd); os.close(fd); check((after.st_dev,after.st_ino,after.st_size)==(opened.st_dev,opened.st_ino,opened.st_size),label+" changed during read"); check(digest==expected,label+" does not match exact reviewed material")' "$path" "$expected" "$label"
             }
             check_parity "$HOME/deploy-prod.sh" "$CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256" "wrapper"
             check_parity "$HOME/.local/lib/clashcookies/production_wrapper_immutable_runtime.py" "$CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256" "adapter"

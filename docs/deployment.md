@@ -34,10 +34,30 @@ signer revisions recorded by the verified candidate and make the same explicit
 revision entries available to both the owner-local authorization allowlist and
 the receiver's protected authorization policy. This is an owner-operated
 allowlist update through the existing policy mechanism, not launcher-generated
-trust expansion: compare the two exact files, confirm the revisions against
-the reviewed workflow files, and rerun only after both policies already admit
-the candidate. Repository visibility and workflow name are taken from the
-verified GitHub run metadata; they are not supplied as configuration defaults.
+trust expansion:
+
+1. Run the exact candidate verifier with `--authorization-allowlist` and retain
+   the candidate identity/context. Record only its `producer_workflow`,
+   `producer_revision`, `signer_workflow`, and `signer_revision` values.
+2. In the owner-controlled allowlist, admit exactly those two workflow/revision
+   pairs in `producer_workflow`, `producer_revisions`, `signer_workflow`, and
+   `signer_revisions`; do not add a moving ref, latest revision, wildcard, or
+   revision from another release.
+3. Through the existing protected receiver-policy procedure, make the receiver
+   allowlist referenced by `authorization-policy.json` contain the same pairs.
+   Compare the two files byte-for-byte or by reviewed digest before signing.
+4. Rerun the launcher only after both policies already admit the candidate. A
+   mismatch is a refusal; the launcher never appends or silently expands trust.
+
+Repository visibility and workflow name are taken from the verified GitHub run
+metadata; they are not supplied as configuration defaults.
+
+The changed parity pins also require one separately authorized, one-time
+receiver maintenance step before the first real use: install the reviewed
+`deploy-prod.sh`, immutable wrapper adapter, and workflow-dispatch helper at
+the receiver-owned paths, then independently verify all three SHA-256 values
+against the workflow pins and retain that parity evidence. This installation
+is outside the launcher and is not performed by this change.
 
 The routine flow is: exact `origin/main` and successful CI/artifact selection;
 canonical candidate verification; owner confirmation of current runbook
@@ -62,8 +82,13 @@ must be reconciled using the existing immutable deployment runbook; the
 launcher does not blindly redispatch, reset replay protection, or roll back.
 After canonical receiver reconciliation produces a terminal wrapper receipt,
 the owner may record that existing result locally with
-`scripts\deploy-prod.cmd --resolve-operation <operation-id> --resolution-receipt <receipt.json>`;
-this records bookkeeping only and does not authorize recovery or activation.
+`scripts\deploy-prod.cmd --resolve-operation <operation-id> --resolution-evidence <receipt-or-captured-evidence.json>`.
+For a pre-activation interruption, only the launcher-retained successful
+delivery acknowledgment or preparation response is accepted; this records a
+bounded no-activation disposition and does not authorize recovery or
+activation. A failure before such evidence exists, or any request/dispatch
+uncertainty, remains blocked until the existing receiver reconciliation
+procedure supplies its evidence.
 
 Dispatch correlation binds the unique operation ID into the workflow run name,
 retains the exact run ID and attempt before monitoring, and retains a

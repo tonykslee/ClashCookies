@@ -32,6 +32,39 @@ class DeployProdTests(unittest.TestCase):
         self.assertIn("deploy_prod.py", cmd)
         self.assertNotIn("deploy_main.py", cmd)
 
+    def test_deploy_workflow_parses_and_executes_independent_parity_probe(self) -> None:
+        bash = shutil.which("bash")
+        node = shutil.which("node")
+        if bash is None or node is None:
+            self.skipTest("bash and node are required for workflow parity execution")
+        workflow = ROOT / ".github" / "workflows" / "deploy-prod.yml"
+        reader = "const fs=require('fs'); const yaml=require('js-yaml'); const v=yaml.load(fs.readFileSync(process.argv[1],'utf8')); process.stdout.write(v.jobs.deploy.steps[1].with.script);"
+        parsed = subprocess.run([node, "-e", reader, str(workflow)], cwd=ROOT, capture_output=True, text=True, check=True, timeout=30)
+        script = parsed.stdout
+        self.assertIn("check_parity()", script)
+        self.assertNotIn("from pathlib import Path\n", script)
+        parity = script.split('check_parity "$HOME/deploy-prod.sh"', 1)[0]
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            cygpath = shutil.which("cygpath")
+            self.assertIsNotNone(cygpath)
+            def bash_path(path: Path) -> str:
+                return subprocess.run([cygpath, "-u", str(path)], capture_output=True, text=True, check=True).stdout.strip()
+            python_shim = root / "python3"
+            python_shim.write_text(f"#!/bin/sh\np=\"$(cygpath -w \"$3\")\"\nexec {bash_path(Path(sys.executable))} -c \"$2\" \"$p\" \"$4\" \"$5\"\n", encoding="utf-8")
+            subprocess.run([bash, "-c", f"chmod +x {bash_path(python_shim)}"], check=True, capture_output=True)
+            material = root / "adapter.py"
+            material.write_text("matching\n", encoding="utf-8")
+            expected = hashlib.sha256(material.read_bytes()).hexdigest()
+            command = f"PATH='{bash_path(root)}':$PATH;\n" + parity + "\ncheck_parity \"$1\" \"$2\" \"$3\"\n"
+            environment = dict(os.environ)
+            environment["PATH"] = bash_path(root) + ":" + environment.get("PATH", "").replace(";", ":")
+            matched = subprocess.run([bash, "-c", command, "parity", bash_path(material), expected, "synthetic"], cwd=ROOT, env=environment, capture_output=True, text=True, timeout=30)
+            self.assertEqual(matched.returncode, 0, matched.stderr + f" expected={expected} actual={hashlib.sha256(material.read_bytes()).hexdigest()}")
+            material.write_text("substituted\n", encoding="utf-8")
+            substituted = subprocess.run([bash, "-c", command, "parity", bash_path(material), expected, "synthetic"], cwd=ROOT, env=environment, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(substituted.returncode, 0)
+
     def test_missing_configuration_is_refused_without_creation(self) -> None:
         with TemporaryDirectory() as directory:
             repo = Path(directory) / "repo"
@@ -496,6 +529,36 @@ class DeployProdTests(unittest.TestCase):
             self.assertEqual(manifest["phase"], "reconciled")
             deploy_prod._ensure_no_unresolved_operations(config.custody_path("workspace"))
 
+    def test_pre_activation_reconciliation_uses_captured_preparation_evidence(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, candidate, _ = self._fixture(root)
+            operation_id = "activate-preparation-reconcile"
+            operation_root = config.custody_path("workspace") / operation_id
+            operation_root.mkdir()
+            evidence = operation_root / "preparation-response.json"
+            deploy_prod._write_json(evidence, {"contract": "clashcookies.immutable-runtime-preparation", "version": 1, "status": "prepared-not-activated", "candidate": {"identity_sha256": candidate["identityDigest"]}})
+            evidence_digest, _ = deploy_prod._local_digest(evidence)
+            deploy_prod._write_json(operation_root / "orchestration.json", {"phase": "reconciliation-required", "uncertainFromPhase": "prepared", "operationId": operation_id, "candidateIdentitySha256": candidate["identityDigest"], "mutationStarted": True, "preparationResponseSha256": evidence_digest})
+            self.assertEqual(deploy_prod.record_resolution(config, operation_id, evidence), deploy_prod.EXIT_OK)
+            manifest = json.loads((operation_root / "orchestration.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["phase"], "pre-activation-reconciled")
+            deploy_prod._ensure_no_unresolved_operations(config.custody_path("workspace"))
+
+    def test_interrupted_receiver_mutation_is_recorded_without_fabricating_activation_receipt(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, candidate, _ = self._fixture(root, "interrupt")
+            with patch.object(deploy_prod, "resolve_candidate", return_value=candidate), patch.object(deploy_prod, "_verify_receiver_revision_policy", return_value={"policySha256": "a" * 64, "allowlistReady": True}), patch.object(deploy_prod, "_prepare_authorization", return_value=root / "delivery.json"), patch.object(deploy_prod, "_prepare_receiver_expectations", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    deploy_prod.deploy(config, runner=lambda *args, **kwargs: deploy_prod.CommandResult(0), input_fn=lambda _prompt: "y")
+            manifest_path = next((root / "workspace").glob("activate-*/orchestration.json"))
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["phase"], "reconciliation-required")
+            self.assertEqual(manifest["uncertainFromPhase"], "receiver-expectations-started")
+            with self.assertRaisesRegex(deploy_prod.DeployProdError, "evidence is unavailable"):
+                deploy_prod.record_resolution(config, manifest["operationId"], root / "missing-evidence.json")
+
     def test_authorization_uses_fractional_issue_time_after_verification(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -527,6 +590,56 @@ class DeployProdTests(unittest.TestCase):
             self.assertIn("ln --", commands[0])
             self.assertIn("&&", commands[0])
             self.assertLess(commands[0].index("ln --"), commands[0].index("rm --"))
+
+    def test_private_publication_shell_executes_success_conflict_and_permission_failure(self) -> None:
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("bash is required for custody shell execution")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            cygpath = shutil.which("cygpath")
+            self.assertIsNotNone(cygpath)
+            def bash_path(path: Path) -> str:
+                return subprocess.run([cygpath, "-u", str(path)], capture_output=True, text=True, check=True).stdout.strip()
+            digest = hashlib.sha256(b"payload\n").hexdigest()
+            portable_bin = root / "portable-bin"
+            portable_bin.mkdir()
+            (portable_bin / "stat").write_text("#!/bin/sh\nif [ \"$1\" = \"-c\" ] && [ \"$2\" = \"%a\" ]; then echo 600; else /usr/bin/stat \"$@\"; fi\n", encoding="utf-8")
+            subprocess.run([bash, "-c", f"chmod +x {bash_path(portable_bin / 'stat')}"], check=True, capture_output=True)
+            portable_environment = dict(os.environ)
+            portable_environment["PATH"] = bash_path(portable_bin) + ":" + portable_environment.get("PATH", "").replace(";", ":")
+            temporary = root / ".request.tmp"
+            final = root / "request.json"
+            temporary.write_bytes(b"payload\n")
+            shell = deploy_prod._private_no_replace_shell(bash_path(temporary), bash_path(final), digest, len(b"payload\n"))
+            success = subprocess.run([bash, "-x", "-c", f"PATH='{bash_path(portable_bin)}':$PATH; {shell}"], cwd=root, env=portable_environment, capture_output=True, text=True, timeout=30)
+            self.assertEqual(success.returncode, 0, success.stderr + "\n" + shell)
+            self.assertEqual(final.read_bytes(), b"payload\n")
+            self.assertFalse(temporary.exists())
+            self.assertEqual(final.stat().st_nlink, 1)
+
+            conflict_temp = root / ".conflict.tmp"
+            conflict_final = root / "conflict.json"
+            conflict_temp.write_bytes(b"payload\n")
+            conflict_final.write_bytes(b"incumbent\n")
+            conflict = subprocess.run([bash, "-c", deploy_prod._private_no_replace_shell(bash_path(conflict_temp), bash_path(conflict_final), digest, len(b"payload\n"))], cwd=root, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(conflict.returncode, 0)
+            self.assertEqual(conflict_final.read_bytes(), b"incumbent\n")
+            self.assertTrue(conflict_temp.exists())
+
+            failing_bin = root / "failing-bin"
+            failing_bin.mkdir()
+            (failing_bin / "chmod").write_text("#!/bin/sh\nexit 23\n", encoding="utf-8")
+            subprocess.run([bash, "-c", f"chmod +x {bash_path(failing_bin / 'chmod')}"], check=True, capture_output=True)
+            permission_temp = root / ".permission.tmp"
+            permission_final = root / "permission.json"
+            permission_temp.write_bytes(b"payload\n")
+            environment = dict(os.environ)
+            environment["PATH"] = bash_path(failing_bin) + ":" + environment.get("PATH", "").replace(";", ":")
+            permission = subprocess.run([bash, "-c", deploy_prod._private_no_replace_shell(bash_path(permission_temp), bash_path(permission_final), digest, len(b"payload\n"))], cwd=root, env=environment, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(permission.returncode, 0)
+            self.assertTrue(permission_temp.exists())
+            self.assertFalse(permission_final.exists())
 
 
 if __name__ == "__main__":

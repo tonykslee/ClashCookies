@@ -521,7 +521,7 @@ def _fresh_receiver_expectation(candidate: dict[str, Any], config: DeployConfig)
 def _verify_receiver_revision_policy(config: DeployConfig, candidate: dict[str, Any], runner: Runner) -> dict[str, Any]:
     policy_path = config.receiver_path("authorization_policy")
     identity = candidate["identity"]
-    command = [str(config.receiver.get("receiver_python_executable", "python3")), "-c", "import hashlib,json,sys; p=sys.argv[1]; raw=open(p,'rb').read(); policy=json.loads(raw.decode('utf-8')); a=json.loads(open(policy['allowlist_path'],'rb').read()); assert policy.get('contract') == 'clashcookies.receiver-authorization-policy' and policy.get('version') == 1; assert a.get('producer_workflow') == sys.argv[2] and a.get('signer_workflow') == sys.argv[3]; assert sys.argv[4] in a.get('producer_revisions',[]) and sys.argv[5] in a.get('signer_revisions',[]); print(json.dumps({'policySha256':hashlib.sha256(raw).hexdigest(),'allowlistReady':True}))", policy_path, identity.producer_workflow, identity.signer_workflow, identity.producer_revision, identity.signer_revision]
+    command = [str(config.receiver.get("receiver_python_executable", "python3")), "-c", "import hashlib,json,sys; check=lambda ok,msg: None if ok else (_ for _ in ()).throw(SystemExit(msg)); p=sys.argv[1]; raw=open(p,'rb').read(); policy=json.loads(raw.decode('utf-8')); a=json.loads(open(policy['allowlist_path'],'rb').read()); check(policy.get('contract') == 'clashcookies.receiver-authorization-policy' and policy.get('version') == 1,'receiver authorization policy contract is invalid'); check(a.get('producer_workflow') == sys.argv[2] and a.get('signer_workflow') == sys.argv[3],'receiver authorization workflow is not exact'); check(sys.argv[4] in a.get('producer_revisions',[]) and sys.argv[5] in a.get('signer_revisions',[]),'receiver authorization revision is not allowlisted'); print(json.dumps({'policySha256':hashlib.sha256(raw).hexdigest(),'allowlistReady':True}))", policy_path, identity.producer_workflow, identity.signer_workflow, identity.producer_revision, identity.signer_revision]
     result = _remote(config, command, runner, timeout=60)
     try:
         evidence = json.loads(result.stdout)
@@ -529,6 +529,25 @@ def _verify_receiver_revision_policy(config: DeployConfig, candidate: dict[str, 
         _fail("receiver authorization policy probe returned malformed evidence", EXIT_AUTHORIZATION)
     _require(isinstance(evidence, dict) and evidence.get("allowlistReady") is True and SHA256_RE.fullmatch(str(evidence.get("policySha256", ""))) is not None, "receiver revision allowlist is not ready for the exact candidate", EXIT_AUTHORIZATION)
     return evidence
+
+
+def _private_no_replace_shell(remote_temp: str, remote_final: str, digest: str, size: int) -> str:
+    quoted_temp = shlex.quote(remote_temp)
+    quoted_final = shlex.quote(remote_final)
+    return (
+        f"set -eu; test -f {quoted_temp}; test ! -L {quoted_temp}; "
+        f"test \"$(stat -c '%h' -- {quoted_temp})\" = 1; "
+        f"chmod 600 -- {quoted_temp} && test \"$(stat -c '%a' -- {quoted_temp})\" = 600 && "
+        f"test \"$(stat -c '%s' -- {quoted_temp})\" = {size} && "
+        f"test \"$(sha256sum -- {quoted_temp} | awk '{{print $1}}')\" = {digest} && "
+        f"test ! -e {quoted_final} && test ! -L {quoted_final} && ln -- {quoted_temp} {quoted_final} && test -f {quoted_final} && test ! -L {quoted_final} && "
+        f"test \"$(stat -c '%h' -- {quoted_final})\" = 2 && test \"$(stat -c '%a' -- {quoted_final})\" = 600 && "
+        f"test \"$(stat -c '%s' -- {quoted_final})\" = {size} && "
+        f"test \"$(sha256sum -- {quoted_final} | awk '{{print $1}}')\" = {digest} && "
+        f"rm -- {quoted_temp} && test ! -e {quoted_temp} && test \"$(stat -c '%h' -- {quoted_final})\" = 1 && "
+        f"test \"$(stat -c '%a' -- {quoted_final})\" = 600 && test \"$(stat -c '%s' -- {quoted_final})\" = {size} && "
+        f"test \"$(sha256sum -- {quoted_final} | awk '{{print $1}}')\" = {digest}"
+    )
 
 
 def _publish_private_no_replace(config: DeployConfig, local_path: Path, remote_dir: str, remote_name: str, runner: Runner, *, label: str) -> str:
@@ -540,20 +559,7 @@ def _publish_private_no_replace(config: DeployConfig, local_path: Path, remote_d
     remote_temp = f"{remote_dir}/.{remote_name}.{uuid.uuid4().hex}.tmp"
     result = runner(_ssh_args(config, scp=True) + [str(local_path), f"{host}:{remote_temp}"], cwd=config.repository_root, timeout=120)
     _require(result.returncode == 0, _safe_failure(f"{label} staging", result), EXIT_RECONCILIATION)
-    quoted_temp = shlex.quote(remote_temp)
-    quoted_final = shlex.quote(remote_final)
-    finalize = (
-        f"set -eu; test -f {quoted_temp}; test ! -L {quoted_temp}; "
-        f"test \"$(stat -c '%h' -- {quoted_temp})\" = 1; "
-        f"chmod 600 -- {quoted_temp} && test \"$(stat -c '%a' -- {quoted_temp})\" = 600 && "
-        f"test \"$(stat -c '%s' -- {quoted_temp})\" = {size} && "
-        f"test \"$(sha256sum -- {quoted_temp} | awk '{{print $1}}')\" = {digest} && "
-        f"test ! -e {quoted_final} && test ! -L {quoted_final} && ln -- {quoted_temp} {quoted_final} && test -f {quoted_final} && test ! -L {quoted_final} && "
-        f"test \"$(stat -c '%h' -- {quoted_final})\" = 1 && test \"$(stat -c '%a' -- {quoted_final})\" = 600 && "
-        f"test \"$(stat -c '%s' -- {quoted_final})\" = {size} && "
-        f"test \"$(sha256sum -- {quoted_final} | awk '{{print $1}}')\" = {digest} && "
-        f"rm -- {quoted_temp}"
-    )
+    finalize = _private_no_replace_shell(remote_temp, remote_final, digest, size)
     _remote_shell(config, finalize, runner, timeout=60)
     return remote_final
 
@@ -577,7 +583,7 @@ def _prepare_receiver_expectations(config: DeployConfig, candidate: dict[str, An
     return {"expected_identity": remote_identity, "offline_expectation": remote_expectation}
 
 
-def _invoke_preparation(config: DeployConfig, candidate: dict[str, Any], runner: Runner) -> tuple[str, str]:
+def _invoke_preparation(config: DeployConfig, candidate: dict[str, Any], runner: Runner) -> tuple[str, str, dict[str, Any]]:
     identity_file = candidate.get("receiverExpectationPaths", {}).get("expected_identity", config.receiver_path("expected_identity"))
     command = [str(config.receiver.get("receiver_python_executable", "python3")), config.receiver_path("preparation_script"), "prepare", "--publication-root", config.receiver_path("publication_root"), "--prepared-root", config.receiver_path("prepared_root"), "--repository-root", config.receiver_path("repository_root"), "--identity-sha256", candidate["identityDigest"], "--identity-file", identity_file, "--authorization-policy", config.receiver_path("authorization_policy"), "--trusted-root", config.receiver_path("trusted_root"), "--trusted-root-version", str(config.receiver["trusted_root_version"]), "--legacy-source", config.receiver_path("legacy_source"), "--deployment-lock-file", config.receiver_path("deployment_lock_file"), "--database-headroom-bytes", str(int(config.receiver.get("database_headroom_bytes", 0))), "--host-headroom-bytes", str(int(config.receiver.get("host_headroom_bytes", 0)))]
     result = _remote(config, command, runner, timeout=1800)
@@ -600,7 +606,7 @@ def _invoke_preparation(config: DeployConfig, candidate: dict[str, Any], runner:
         _fail("immutable preparation digest probe returned malformed evidence", EXIT_RECONCILIATION)
     metadata = evidence.get("metadataSha256") if isinstance(evidence, dict) else None
     _require(isinstance(metadata, str) and SHA256_RE.fullmatch(metadata) is not None, "immutable preparation did not expose the authoritative metadata digest", EXIT_RECONCILIATION)
-    return metadata, "receiver preparation completed; authoritative preparation.json digest verified"
+    return metadata, "receiver preparation completed; authoritative preparation.json digest verified", payload
 
 
 _BINDING_PROBE = r'''import hashlib, json, os, sys
@@ -852,7 +858,7 @@ def _verify_final(config: DeployConfig, candidate: dict[str, Any], operation_id:
 
 
 def _ensure_no_unresolved_operations(workspace_root: Path) -> None:
-    terminal = {"verified", "declined", "reconciled"}
+    terminal = {"verified", "declined", "reconciled", "pre-activation-reconciled"}
     for manifest_path in workspace_root.glob("activate-*/orchestration.json"):
         value = _read_json(manifest_path, "prior operation evidence")
         phase = value.get("phase")
@@ -861,8 +867,28 @@ def _ensure_no_unresolved_operations(workspace_root: Path) -> None:
 
 
 def _record_stop(workspace: Path, manifest: dict[str, Any], *, uncertain: bool, reason: str) -> None:
+    previous = manifest.get("phase")
     manifest.update({"phase": "reconciliation-required" if uncertain else "declined", "stopReason": reason, "mutationStarted": uncertain})
+    if uncertain:
+        manifest["uncertainFromPhase"] = previous
     _write_manifest(workspace, manifest)
+
+
+def _mark_reconciliation(workspace: Path, manifest: dict[str, Any], reason: str) -> None:
+    previous = manifest.get("phase")
+    manifest.update({"phase": "reconciliation-required", "uncertainFromPhase": previous, "failure": reason, "mutationStarted": True})
+    _write_manifest(workspace, manifest)
+
+
+def _record_interrupted_operation(workspace_root: Path) -> None:
+    manifests = sorted(workspace_root.glob("activate-*/orchestration.json"), key=lambda path: path.stat().st_mtime, reverse=True)
+    for manifest_path in manifests:
+        manifest = _read_json(manifest_path, "interrupted operation evidence")
+        if manifest.get("phase") in {"verified", "declined", "reconciled", "pre-activation-reconciled"}:
+            continue
+        uncertain = bool(manifest.get("mutationStarted")) or manifest.get("phase") in {"receiver-expectations-started", "receiver-expectations-published", "delivered", "prepared", "binding-inspected", "activation-authorized", "request-publication-started", "request-published", "dispatch-started", "activation-dispatched"}
+        _record_stop(manifest_path.parent, manifest, uncertain=uncertain, reason="launcher interrupted; follow the existing canonical reconciliation procedure")
+        return
 
 
 def _new_operation_id() -> str:
@@ -924,8 +950,7 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
     try:
         receiver_expectations = _prepare_receiver_expectations(config, candidate, operation_id, workspace, runner)
     except Exception as error:
-        manifest.update({"phase": "reconciliation-required", "failure": "receiver expectation publication did not complete"})
-        _write_manifest(workspace, manifest)
+        _mark_reconciliation(workspace, manifest, "receiver expectation publication did not complete")
         _fail(f"receiver expectation publication requires reconciliation: {type(error).__name__}", EXIT_RECONCILIATION)
     candidate["receiverExpectationPaths"] = receiver_expectations
     manifest.update({"phase": "receiver-expectations-published", "receiverExpectationPaths": receiver_expectations})
@@ -933,27 +958,30 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
     try:
         delivery_result = sender.deliver_exact_artifact_over_ssh(_endpoint(config, sender, receiver_expectations), candidate["serviceZip"], candidate["identity"], config.repository_root, attestation_bundle=candidate["attestation"], authorization_envelope=delivery_envelope, candidate_verification_context=candidate["contextPath"])
     except Exception as error:
-        manifest.update({"phase": "reconciliation-required", "failure": "trusted delivery failed after authorization"})
-        _write_manifest(workspace, manifest)
+        _mark_reconciliation(workspace, manifest, "trusted delivery failed after authorization")
         _fail(f"trusted delivery failed after authorization; reconcile the exact operation: {type(error).__name__}", EXIT_RECONCILIATION)
-    _write_json(workspace / "delivery-result.json", {"status": delivery_result.status, "publication": delivery_result.publication, "identitySha256": delivery_result.identity_sha256, "artifactServiceZipSha256": delivery_result.artifact_service_zip_sha256, "artifactServiceZipBytes": delivery_result.artifact_service_zip_bytes, "archiveSha256": delivery_result.archive_sha256, "archiveBytes": delivery_result.archive_bytes, "offlineAttestation": delivery_result.offline_attestation, "authorizationReserved": delivery_result.authorization_reserved})
-    manifest["phase"] = "delivered"
+    delivery_evidence = {"status": delivery_result.status, "publication": delivery_result.publication, "identitySha256": delivery_result.identity_sha256, "artifactServiceZipSha256": delivery_result.artifact_service_zip_sha256, "artifactServiceZipBytes": delivery_result.artifact_service_zip_bytes, "archiveSha256": delivery_result.archive_sha256, "archiveBytes": delivery_result.archive_bytes, "offlineAttestation": delivery_result.offline_attestation, "authorizationReserved": delivery_result.authorization_reserved}
+    delivery_evidence_path = workspace / "delivery-result.json"
+    _write_json(delivery_evidence_path, delivery_evidence)
+    delivery_evidence_sha256, _ = _local_digest(delivery_evidence_path)
+    manifest.update({"phase": "delivered", "deliveryEvidence": "delivery-result.json", "deliveryEvidenceSha256": delivery_evidence_sha256})
     _write_manifest(workspace, manifest)
     try:
-        metadata_sha, prep_note = _invoke_preparation(config, {**candidate, "preparationMetadataSha256": "0" * 64}, runner)
+        metadata_sha, prep_note, preparation_response = _invoke_preparation(config, {**candidate, "preparationMetadataSha256": "0" * 64}, runner)
     except Exception as error:
-        manifest.update({"phase": "reconciliation-required", "failure": "immutable preparation did not complete"})
-        _write_manifest(workspace, manifest)
+        _mark_reconciliation(workspace, manifest, "immutable preparation did not complete")
         _fail(f"immutable preparation requires reconciliation: {type(error).__name__}", EXIT_RECONCILIATION)
     candidate["preparationMetadataSha256"] = metadata_sha
-    manifest.update({"phase": "prepared", "preparationMetadataSha256": metadata_sha, "preparation": prep_note})
+    preparation_response_path = workspace / "preparation-response.json"
+    _write_json(preparation_response_path, preparation_response)
+    preparation_response_sha256, _ = _local_digest(preparation_response_path)
+    manifest.update({"phase": "prepared", "preparationMetadataSha256": metadata_sha, "preparation": prep_note, "preparationResponse": "preparation-response.json", "preparationResponseSha256": preparation_response_sha256})
     _write_manifest(workspace, manifest)
     approve("Authorize one receiver-side read-only inspection to calculate the exact operational binding? [y/N] ", "owner declined receiver binding inspection")
     try:
         binding_result = _probe_binding(config, candidate, operation_id, retry_key, runner)
     except Exception as error:
-        manifest.update({"phase": "reconciliation-required", "failure": "operational binding inspection did not complete"})
-        _write_manifest(workspace, manifest)
+        _mark_reconciliation(workspace, manifest, "operational binding inspection did not complete")
         _fail(f"operational binding inspection requires reconciliation: {type(error).__name__}", EXIT_RECONCILIATION)
     binding = binding_result["binding"]
     binding_digest = binding_result["bindingDigest"]
@@ -968,8 +996,7 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
     try:
         activation_envelope = _prepare_authorization(provenance, candidate["identity"], authorization_id=operation_id, scope="activation-forward", verification_digest=binding_digest, destination=None, verification_completed_at=None, config=config, workspace=workspace, input_fn=lambda _prompt: "y", runner=runner)
     except Exception as error:
-        manifest.update({"phase": "reconciliation-required", "failure": "activation authorization signing did not complete"})
-        _write_manifest(workspace, manifest)
+        _mark_reconciliation(workspace, manifest, "activation authorization signing did not complete")
         _fail(f"activation authorization requires reconciliation: {type(error).__name__}", EXIT_RECONCILIATION)
     request = _build_request(config, candidate, delivery_envelope, activation_envelope, operation_id, retry_key, binding)
     request_path = workspace / "activation-request.json"
@@ -982,8 +1009,7 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
     try:
         _publish_request(config, request_path, activation_envelope, operation_id, runner)
     except Exception as error:
-        manifest.update({"phase": "reconciliation-required", "failure": "receiver request publication did not complete"})
-        _write_manifest(workspace, manifest)
+        _mark_reconciliation(workspace, manifest, "receiver request publication did not complete")
         _fail(f"receiver request publication requires reconciliation: {type(error).__name__}", EXIT_RECONCILIATION)
     manifest["phase"] = "request-published"
     _write_manifest(workspace, manifest)
@@ -993,8 +1019,7 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
     try:
         dispatch = _dispatch_workflow(config, operation_id, candidate["targetSha"], runner, receipt_path=workspace / "activation-dispatch-receipt.json")
     except DeployProdError:
-        manifest.update({"phase": "reconciliation-required", "failure": "activation dispatch did not produce a verified terminal result"})
-        _write_manifest(workspace, manifest)
+        _mark_reconciliation(workspace, manifest, "activation dispatch did not produce a verified terminal result")
         raise
     _write_json(workspace / "activation-dispatch-receipt.json", dispatch)
     manifest.update({"phase": "activation-dispatched", "dispatch": dispatch})
@@ -1003,8 +1028,7 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
     try:
         verification = _verify_final(config, candidate, operation_id, dispatch, runner)
     except Exception as error:
-        manifest.update({"phase": "reconciliation-required", "failure": "final receiver verification did not complete"})
-        _write_manifest(workspace, manifest)
+        _mark_reconciliation(workspace, manifest, "final receiver verification did not complete")
         _fail(f"final receiver verification requires reconciliation: {type(error).__name__}", EXIT_RECONCILIATION)
     _write_json(workspace / "verification-evidence.json", verification)
     manifest.update({"phase": "verified", "verification": "verification-evidence.json"})
@@ -1021,7 +1045,11 @@ def deploy(config: DeployConfig, *, runner: Runner = _run, input_fn: Callable[[s
     _require(workspace_root is not None, "owner-local custody is incomplete")
     workspace_root.mkdir(parents=True, exist_ok=True)
     with _local_orchestration_lock(workspace_root):
-        return _deploy_locked(config, runner=runner, input_fn=input_fn)
+        try:
+            return _deploy_locked(config, runner=runner, input_fn=input_fn)
+        except KeyboardInterrupt:
+            _record_interrupted_operation(workspace_root)
+            raise
 
 
 def record_resolution(config: DeployConfig, operation_id: str, receipt_path: Path) -> int:
@@ -1030,15 +1058,37 @@ def record_resolution(config: DeployConfig, operation_id: str, receipt_path: Pat
     _require(workspace_root is not None and workspace_root.is_dir(), "owner-local workspace is unavailable")
     manifest_path = workspace_root / operation_id / "orchestration.json"
     manifest = _read_json(manifest_path, "operation evidence")
-    _require(manifest.get("phase") == "reconciliation-required", "only an unresolved operation can be marked reconciled")
+    phase = manifest.get("phase")
+    terminal = {"verified", "declined", "reconciled", "pre-activation-reconciled"}
+    _require(phase not in terminal and (phase == "reconciliation-required" or manifest.get("mutationStarted") is True), "only an unresolved operation can be resolved")
+    _require(receipt_path.is_file() and not receipt_path.is_symlink(), "canonical receiver reconciliation evidence is unavailable")
     receipt = _read_json(receipt_path, "canonical receiver reconciliation receipt")
-    _require(receipt.get("contract") == "clashcookies.production-wrapper-immutable-runtime" and receipt.get("version") == 1, "receipt is not from the existing canonical receiver wrapper")
-    _require(receipt.get("operation_id") == operation_id and receipt.get("phase") in {"successful-activation", "successful-rollback"}, "canonical receiver reconciliation receipt is not a terminal exact operation result")
-    if manifest.get("candidateIdentitySha256") is not None:
-        _require(receipt.get("candidate_release") == manifest["candidateIdentitySha256"], "canonical reconciliation receipt candidate conflicts with local operation evidence")
-    manifest.update({"phase": "reconciled", "resolution": {"source": "canonical-receiver-wrapper", "receipt": str(receipt_path), "terminalPhase": receipt["phase"]}})
+    if receipt.get("contract") == "clashcookies.production-wrapper-immutable-runtime" and receipt.get("version") == 1:
+        _require(receipt.get("operation_id") == operation_id and receipt.get("phase") in {"successful-activation", "successful-rollback"}, "canonical receiver reconciliation receipt is not a terminal exact operation result")
+        if manifest.get("candidateIdentitySha256") is not None:
+            _require(receipt.get("candidate_release") == manifest["candidateIdentitySha256"], "canonical reconciliation receipt candidate conflicts with local operation evidence")
+        manifest.update({"phase": "reconciled", "resolution": {"source": "canonical-receiver-wrapper", "receipt": str(receipt_path), "terminalPhase": receipt["phase"]}})
+    else:
+        prior_phase = manifest.get("uncertainFromPhase") or phase
+        _require(prior_phase in {"delivered", "prepared", "binding-inspected", "activation-authorized"}, "pre-activation evidence is not sufficient for local reconciliation")
+        expected_name = "preparation-response.json" if receipt.get("contract") == "clashcookies.immutable-runtime-preparation" else "delivery-result.json"
+        expected_path = manifest_path.parent / expected_name
+        _require(receipt_path.resolve() == expected_path.resolve(), "pre-activation evidence must be the launcher-retained operation evidence")
+        expected_digest = manifest.get("preparationResponseSha256" if expected_name == "preparation-response.json" else "deliveryEvidenceSha256")
+        observed_digest, _ = _local_digest(expected_path)
+        _require(isinstance(expected_digest, str) and observed_digest == expected_digest, "launcher-retained pre-activation evidence digest is unavailable or changed")
+        candidate_identity = manifest.get("candidateIdentitySha256")
+        if receipt.get("contract") == "clashcookies.immutable-runtime-preparation":
+            _require(receipt.get("version") == 1 and receipt.get("status") == "prepared-not-activated", "captured preparation evidence is not a completed non-activated result")
+            _require(isinstance(receipt.get("candidate"), dict) and receipt["candidate"].get("identity_sha256") == candidate_identity, "captured preparation evidence candidate conflicts with local operation evidence")
+            source = "captured-canonical-preparation"
+        else:
+            expected_delivery_fields = {"status", "publication", "identitySha256", "artifactServiceZipSha256", "artifactServiceZipBytes", "archiveSha256", "archiveBytes", "offlineAttestation", "authorizationReserved"}
+            _require(set(receipt) == expected_delivery_fields and receipt.get("status") in {"published", "retry-success"} and receipt.get("identitySha256") == candidate_identity and receipt.get("offlineAttestation") is True and receipt.get("authorizationReserved") is True, "captured delivery evidence is not an exact successful receiver acknowledgment")
+            source = "captured-canonical-delivery"
+        manifest.update({"phase": "pre-activation-reconciled", "resolution": {"source": source, "evidence": str(receipt_path), "priorPhase": prior_phase, "disposition": "no activation request was published; retry may begin with a fresh operation"}})
     _write_manifest(manifest_path.parent, manifest)
-    print(f"Recorded canonical reconciliation for {operation_id} ({receipt['phase']}).")
+    print(f"Recorded bounded reconciliation for {operation_id} ({manifest['phase']}).")
     return EXIT_OK
 
 
@@ -1059,17 +1109,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--config")
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--resolve-operation")
-    parser.add_argument("--resolution-receipt")
+    parser.add_argument("--resolution-evidence", "--resolution-receipt", dest="resolution_evidence")
     args = parser.parse_args(argv)
     try:
         repository_root = _absolute(args.repository_root, "repository root").resolve()
         config = load_config(_absolute(args.config, "--config") if args.config else default_config_path(), repository_root)
         if args.status:
             return status(config)
-        if bool(args.resolve_operation) != bool(args.resolution_receipt):
-            _fail("--resolve-operation and --resolution-receipt must be supplied together")
+        if bool(args.resolve_operation) != bool(args.resolution_evidence):
+            _fail("--resolve-operation and --resolution-evidence must be supplied together")
         if args.resolve_operation:
-            return record_resolution(config, args.resolve_operation, _absolute(args.resolution_receipt, "--resolution-receipt"))
+            return record_resolution(config, args.resolve_operation, _absolute(args.resolution_evidence, "--resolution-evidence"))
         return deploy(config)
     except KeyboardInterrupt:
         print("[deploy-prod] interrupted; do not redispatch; inspect the retained operation evidence and follow reconciliation.", file=sys.stderr)

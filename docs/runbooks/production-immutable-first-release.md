@@ -150,12 +150,29 @@ values with the reviewed workflow and receiver files, then updates the
 existing owner-local authorization allowlist and the protected receiver
 authorization policy through the normal owner-controlled policy process. The
 two policies must contain matching explicit entries for the exact producer
-and signer revisions before the launcher is run. The launcher checks the
-entries; it never appends, widens, or silently substitutes revisions. A missing
-or contradictory entry is a refusal and requires the owner to correct both
-policy files and start a fresh operation. Repository visibility and workflow
-name come from the independently verified GitHub run metadata, so they must
-not be filled from a static configuration default.
+and signer revisions before the launcher is run. The bounded procedure is:
+
+1. Run the exact candidate verifier with `--authorization-allowlist` and retain
+   the candidate identity/context. Copy only its exact producer workflow and
+   revision and signer workflow and revision into the owner allowlist's
+   `producer_workflow`, `producer_revisions`, `signer_workflow`, and
+   `signer_revisions` fields.
+2. Through the existing protected receiver-policy process, update the allowlist
+   referenced by `authorization-policy.json` with the same four exact values.
+   Compare both files or their reviewed digests before signing. Do not use
+   `main`, `latest`, a wildcard, or a revision from another release.
+3. Run the launcher only after both allowlists already match. It verifies the
+   entries and refuses mismatches; it never appends or widens trust.
+
+Repository visibility and workflow name come from the independently verified
+GitHub run metadata, so they must not be filled from a static configuration
+default.
+
+The changed parity pins require one separately authorized, one-time receiver
+maintenance step before real use: install the reviewed `deploy-prod.sh`,
+immutable wrapper adapter, and workflow-dispatch helper at the receiver-owned
+paths, verify each SHA-256 against the workflow pins, and retain that parity
+evidence. The launcher does not install or modify these files.
 
 ## 5. Trusted delivery and immutable preparation
 
@@ -376,11 +393,16 @@ After canonical reconciliation produces a terminal wrapper receipt, record
 that existing result in the owner-local launcher evidence with:
 
 ```cmd
-scripts\deploy-prod.cmd --resolve-operation <operation-id> --resolution-receipt <terminal-wrapper-receipt.json>
+scripts\deploy-prod.cmd --resolve-operation <operation-id> --resolution-evidence <terminal-wrapper-receipt.json>
 ```
 
-This accepts only the existing wrapper contract and a matching terminal
-operation. It adds no recovery authority and performs no receiver action.
+For a pre-activation interruption, the same command accepts only the
+launcher-retained successful delivery acknowledgment or preparation response
+from the exact operation workspace and records a bounded no-activation
+disposition. It does not fabricate an activation receipt, add recovery
+authority, or perform receiver action. Missing evidence and request/dispatch
+uncertainty remain blocked until the existing canonical receiver reconciliation
+procedure resolves them.
 
 ## Failure outcomes and remaining prerequisites
 
