@@ -12,6 +12,8 @@ on:
         required: true
         type: string
 
+run-name: Deploy Production ${{ inputs.request_id }}
+
 permissions:
   contents: read
 
@@ -61,59 +63,15 @@ jobs:
           script: |
             set -euo pipefail
             export CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256=d48ca1152fa1de40032b7e29545ce7531f4133679514223b94d986e427920a91
-            export CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256=9139acf2e2fc9c36e44ab4045c9d055c6310ef354dee21effa6d7cd62ac8d64f
-            export CC_IMMUTABLE_RUNTIME_APPROVED_DISPATCH_SHA256=23e4fbd67cefff136fda0de41f5c99a43b525dbe4aea2070ecff8febdd588027
-            python3 - "$HOME/deploy-prod.sh" "$HOME/.local/lib/clashcookies/production_wrapper_immutable_runtime.py" "$HOME/.local/lib/clashcookies/production_workflow_dispatch.py" "$CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256" "$CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256" "$CC_IMMUTABLE_RUNTIME_APPROVED_DISPATCH_SHA256" <<'PY'
-            import hashlib
-            import os
-            from pathlib import Path
-            import stat
-            import sys
-
-            def fail(message):
-                raise SystemExit("immutable wrapper parity refused: " + message)
-
-            def digest(path_text, expected, label):
-                path = Path(path_text)
-                if not path.is_absolute() or path.is_symlink() or not path.is_file():
-                    fail(label + " is missing or substituted")
-                current = path.parent
-                depth = 0
-                while current != current.parent:
-                    metadata = current.lstat()
-                    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
-                        fail(label + " has an unsafe ancestor")
-                    depth += 1
-                    if depth > 64:
-                        fail(label + " ancestor chain is unbounded")
-                    current = current.parent
-                metadata = path.lstat()
-                if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or metadata.st_size > 16 * 1024 * 1024:
-                    fail(label + " is not a bounded regular file")
-                digest = hashlib.sha256()
-                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                descriptor = os.open(path, flags)
-                try:
-                    opened = os.fstat(descriptor)
-                    if (opened.st_dev, opened.st_ino, opened.st_size) != (metadata.st_dev, metadata.st_ino, metadata.st_size):
-                        fail(label + " changed before read")
-                    while True:
-                        chunk = os.read(descriptor, 1024 * 1024)
-                        if not chunk:
-                            break
-                        digest.update(chunk)
-                    after = os.fstat(descriptor)
-                    if (after.st_dev, after.st_ino, after.st_size) != (opened.st_dev, opened.st_ino, opened.st_size):
-                        fail(label + " changed during read")
-                finally:
-                    os.close(descriptor)
-                if digest.hexdigest() != expected:
-                    fail(label + " does not match the exact reviewed material")
-
-            digest(sys.argv[1], sys.argv[4], "installed deploy wrapper")
-            digest(sys.argv[2], sys.argv[5], "installed immutable adapter")
-            digest(sys.argv[3], sys.argv[6], "installed immutable dispatch preflight")
-            PY
+            export CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256=f6b17cecd37bab6665dda94bc8e9dc1840dc490d3301450ee312347ec0dedb72
+            export CC_IMMUTABLE_RUNTIME_APPROVED_DISPATCH_SHA256=50fd91a8de65a6b71125e6a133760ef564db84e2f7f4c098c94bd1fc155e4575
+            check_parity() {
+              local path="$1" expected="$2" label="$3"
+              python3 -c 'import hashlib,os,stat,sys; from pathlib import Path; p=Path(sys.argv[1]); expected=sys.argv[2]; label=sys.argv[3]; check=lambda ok,msg: ok or (_ for _ in ()).throw(SystemExit(msg)); check(p.is_absolute() and not p.is_symlink() and p.is_file(),label+" is missing or substituted"); check(len(p.parents)<=64,label+" ancestor chain is unbounded"); check(all((lambda m: stat.S_ISDIR(m.st_mode) and not stat.S_ISLNK(m.st_mode))(os.lstat(parent)) for parent in p.parents),label+" ancestor is unsafe"); before=os.lstat(p); check(stat.S_ISREG(before.st_mode) and before.st_nlink==1 and before.st_size<=16777216,label+" is not a bounded regular file"); fd=os.open(p,os.O_RDONLY|getattr(os,"O_BINARY",0)|getattr(os,"O_NOFOLLOW",0)); opened=os.fstat(fd); check((opened.st_dev,opened.st_ino,opened.st_size)==(before.st_dev,before.st_ino,before.st_size),label+" changed before read"); digest=hashlib.sha256(b"".join(iter(lambda:os.read(fd,1048576),b""))).hexdigest(); after=os.fstat(fd); os.close(fd); check((after.st_dev,after.st_ino,after.st_size)==(opened.st_dev,opened.st_ino,opened.st_size),label+" changed during read"); check(digest==expected,label+" does not match exact reviewed material")' "$path" "$expected" "$label"
+            }
+            check_parity "$HOME/deploy-prod.sh" "$CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256" "wrapper"
+            check_parity "$HOME/.local/lib/clashcookies/production_wrapper_immutable_runtime.py" "$CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256" "adapter"
+            check_parity "$HOME/.local/lib/clashcookies/production_workflow_dispatch.py" "$CC_IMMUTABLE_RUNTIME_APPROVED_DISPATCH_SHA256" "dispatch"
             export CC_IMMUTABLE_RUNTIME_MODE=activate
             export CC_IMMUTABLE_RUNTIME_REQUEST_ID="$IMMUTABLE_REQUEST_ID"
             export CC_IMMUTABLE_RUNTIME_APPROVED_MAIN_SHA="$IMMUTABLE_APPROVED_MAIN_SHA"

@@ -35,6 +35,26 @@ lifecycle` jobs in the retained verification context. The candidate artifact
 run and the Standard CI run are separate exact run/attempt identities; neither
 may be replaced by a latest-by-name lookup.
 
+For routine owner operation on Windows, `scripts\deploy-prod.cmd` is the
+repository convenience entry point. It is an orchestration layer over the
+procedure below, not a new authority: it derives a fresh exact candidate and
+operation, uses the canonical provenance and transaction functions, obtains
+explicit owner approval before delivery, receiver inspection, signing, and
+activation, and retains sanitized operation evidence outside the checkout.
+It verifies receiver-side revision-allowlist readiness, publishes fresh
+release-bound expectation files with private no-replace custody, consumes the
+actual preparation interface and digest, binds the unique operation ID into
+workflow dispatch correlation, and has no direct-SSH activation fallback. A
+successful synthetic test or workflow exit is not a real production
+verification; the owner must still satisfy the live prerequisites and review
+the final authoritative lifecycle evidence below.
+
+The launcher supports only three operational workflows: an ordinary fresh
+release; a safe refusal before receiver mutation that may be retried after the
+owner corrects the prerequisite; or exceptional manual reconciliation after
+receiver mutation using the original operation and canonical receiver
+procedure. A fresh invocation cannot resume an existing immutable publication.
+
 ## 1. Pre-release operational verification
 
 The owner verifies, outside this repository workflow, the current production
@@ -127,6 +147,32 @@ separate Ed25519 delivery authorization with the existing
 `--prepare-authorization` and `--assemble-authorization` command paths in
 `runtime_artifact_provenance.py`. Keep the private key local; never put it,
 the signed envelope, or a credential in workflow inputs or logs.
+
+### Owner-operated revision allowlist procedure
+
+The launcher first displays proposed candidate metadata—not independently
+verified evidence—including the exact main SHA, producer/signer workflow
+revisions, local allowlist path, and both CI/artifact run IDs and attempts. The
+owner then follows this bounded order:
+
+1. Review the displayed workflow revisions against the reviewed workflow files.
+2. Through the existing owner-local and protected receiver-policy procedures,
+   authorize exactly those producer and signer workflow/revision entries. Do
+   not use `main`, `latest`, a wildcard, or a revision from another release;
+   the launcher never edits either allowlist.
+3. Run independent candidate verification with the required allowlist and
+   continue only after it succeeds. Missing revisions or a missing/mismatched
+   allowlist stop before receiver contact or signing.
+
+Repository visibility and workflow name come from the independently verified
+GitHub run metadata, so they must not be filled from a static configuration
+default.
+
+The changed parity pins require one separately authorized, one-time receiver
+maintenance step before real use: install the reviewed `deploy-prod.sh`,
+immutable wrapper adapter, and workflow-dispatch helper at the receiver-owned
+paths, verify each SHA-256 against the workflow pins, and retain that parity
+evidence. The launcher does not install or modify these files.
 
 ## 5. Trusted delivery and immutable preparation
 
@@ -343,6 +389,23 @@ forward delivery or activation authority for rollback. After interruption,
 reconcile the durable operation and replay journals before retrying. Preserve
 the legacy baseline, active/previous-known-good releases, retained evidence,
 and unresolved operations until an explicit bounded retirement decision.
+After the existing manual deployment/reconciliation procedure is complete,
+record only local bookkeeping with:
+
+```cmd
+scripts\deploy-prod.cmd --resolve-operation <operation-id> --resolution-evidence <terminal-wrapper-receipt.json>
+```
+
+The command acquires the existing local launcher lock, requires the exact
+unresolved operation, an existing local evidence file, and explicit owner
+acknowledgment that the canonical manual procedure is complete, the receiver
+was inspected, and uncertainty is resolved. It records the evidence path,
+digest, time, and acknowledgment in the existing manifest and marks it
+`manual-reconciled`. The evidence and acknowledgment are not cryptographic
+proof, do not create a recovery authority, and do not perform receiver action.
+A fresh invocation cannot resume an existing immutable publication and refuses
+the same candidate SHA after receiver mutation. Missing evidence or declined
+acknowledgment leaves the operation unresolved.
 
 ## Failure outcomes and remaining prerequisites
 

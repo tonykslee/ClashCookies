@@ -266,7 +266,7 @@ def _runtime_rows(root: Path, *, maximum_bytes: int, maximum_entries: int) -> tu
             relative = path.relative_to(root).as_posix()
             metadata = os.lstat(path)
             if stat.S_ISDIR(metadata.st_mode):
-                rows.append({"path": relative, "kind": "directory", "mode": stat.S_IMODE(metadata.st_mode)})
+                rows.append({"path": relative, "kind": "directory", "mode": _runtime_directory_mode(metadata)})
             elif stat.S_ISLNK(metadata.st_mode):
                 target = os.readlink(path)
                 _require(target and not os.path.isabs(target) and "\\" not in target, f"runtime symlink target is unsafe: {relative}")
@@ -291,6 +291,22 @@ def _runtime_rows(root: Path, *, maximum_bytes: int, maximum_entries: int) -> tu
 def _integrity(root: Path, *, maximum_bytes: int = MAX_RUNTIME_BYTES, maximum_entries: int = MAX_RUNTIME_ENTRIES) -> dict[str, Any]:
     rows, total_bytes = _runtime_rows(root, maximum_bytes=maximum_bytes, maximum_entries=maximum_entries)
     return {"tree_sha256": _inventory_digest(rows), "bytes": total_bytes, "entries": len(rows)}
+
+
+def _runtime_directory_mode(metadata: os.stat_result) -> int:
+    """Return comparable directory permissions on native Windows and Linux."""
+    return 0o755 if os.name != "posix" else stat.S_IMODE(metadata.st_mode)
+
+
+def _runtime_executable(path: Path) -> bool:
+    """Check a Linux runtime entrypoint without treating Windows mode bits as authoritative."""
+    if os.name == "posix":
+        return bool(stat.S_IMODE(path.stat().st_mode) & 0o111)
+    try:
+        with path.open("rb") as stream:
+            return stream.read(2) == b"#!"
+    except OSError:
+        return False
 
 
 def _validate_legacy_runtime_contents(root: Path, startup: dict[str, Any]) -> None:
@@ -320,13 +336,13 @@ def _validate_legacy_runtime_contents(root: Path, startup: dict[str, Any]) -> No
         _fail(f"legacy package.json is malformed: {error}")
     _require(isinstance(package, dict) and isinstance(package.get("scripts"), dict) and isinstance(package["scripts"].get("start:runtime"), str) and package["scripts"]["start:runtime"], "legacy package/startup contract is incomplete")
     startup_path = root / startup_relative
-    _require(stat.S_IMODE(startup_path.stat().st_mode) & 0o111, "legacy startup input is not executable")
+    _require(_runtime_executable(startup_path), "legacy startup input is not executable")
     migrations = root / "prisma/migrations"
     _require(migrations.is_dir() and any(path.is_file() and path.name == "migration.sql" for path in migrations.rglob("migration.sql")), "legacy runtime has no Prisma migration material")
     prisma_link = root / "node_modules/.bin/prisma"
     _require(prisma_link.is_symlink(), "legacy runtime Prisma CLI entry is not a symlink")
     target = prisma_link.resolve()
-    _require(target.is_file() and stat.S_IMODE(target.stat().st_mode) & 0o111, "legacy runtime Prisma CLI symlink target is not executable")
+    _require(target.is_file() and _runtime_executable(target), "legacy runtime Prisma CLI symlink target is not executable")
 
 
 def _publish_directory_no_replace(source: Path, destination: Path, *, durable: bool) -> None:
@@ -747,13 +763,16 @@ def _mapped_integrity(components: dict[str, Path], volume_snapshots: dict[str, d
         parts = destination.split("/")
         for index in range(1, len(parts)):
             parent = "/".join(parts[:index])
-            rows_by_path.setdefault(parent, {"path": parent, "kind": "directory", "mode": 0o700})
+            # Windows does not expose POSIX directory mode changes through
+            # chmod.  Development-side integrity must compare the native
+            # representation while the Linux receiver still requires 0700.
+            rows_by_path.setdefault(parent, {"path": parent, "kind": "directory", "mode": 0o700 if os.name == "posix" else 0o755})
 
     def visit(source: Path, destination: str, source_root: Path) -> None:
         nonlocal total_bytes, total_entries
         metadata = os.lstat(source)
         if stat.S_ISDIR(metadata.st_mode):
-            rows_by_path[destination] = {"path": destination, "kind": "directory", "mode": stat.S_IMODE(metadata.st_mode)}
+            rows_by_path[destination] = {"path": destination, "kind": "directory", "mode": _runtime_directory_mode(metadata)}
             for child in sorted(source.iterdir(), key=lambda item: item.name):
                 visit(child, f"{destination}/{child.name}", source_root)
         elif stat.S_ISREG(metadata.st_mode):

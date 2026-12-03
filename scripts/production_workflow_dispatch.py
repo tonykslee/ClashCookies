@@ -25,6 +25,7 @@ WORKFLOW_REVISION_ENV = "CC_IMMUTABLE_RUNTIME_WORKFLOW_REVISION"
 DISPATCH_REF_ENV = "CC_IMMUTABLE_RUNTIME_GITHUB_REF"
 APPROVED_WRAPPER_SHA_ENV = "CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256"
 APPROVED_ADAPTER_SHA_ENV = "CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256"
+APPROVED_DISPATCH_SHA_ENV = "CC_IMMUTABLE_RUNTIME_APPROVED_DISPATCH_SHA256"
 REQUEST_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 GIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -86,13 +87,17 @@ def _bounded_digest(path: Path, expected: str, label: str) -> None:
     _require(digest.hexdigest() == expected, f"{label} does not match exact reviewed material")
 
 
-def verify_installed_parity(*, wrapper_path: Path, adapter_path: Path) -> None:
+def verify_installed_parity(*, wrapper_path: Path, adapter_path: Path, dispatch_path: Path | None = None) -> None:
     expected_wrapper = os.environ.get(APPROVED_WRAPPER_SHA_ENV)
     expected_adapter = os.environ.get(APPROVED_ADAPTER_SHA_ENV)
     _require(isinstance(expected_wrapper, str) and SHA256_RE.fullmatch(expected_wrapper) is not None, f"{APPROVED_WRAPPER_SHA_ENV} is missing or malformed")
     _require(isinstance(expected_adapter, str) and SHA256_RE.fullmatch(expected_adapter) is not None, f"{APPROVED_ADAPTER_SHA_ENV} is missing or malformed")
     _bounded_digest(wrapper_path, expected_wrapper, "installed deploy wrapper")
     _bounded_digest(adapter_path, expected_adapter, "installed immutable adapter")
+    if dispatch_path is not None:
+        expected_dispatch = os.environ.get(APPROVED_DISPATCH_SHA_ENV)
+        _require(isinstance(expected_dispatch, str) and SHA256_RE.fullmatch(expected_dispatch) is not None, f"{APPROVED_DISPATCH_SHA_ENV} is missing or malformed")
+        _bounded_digest(dispatch_path, expected_dispatch, "installed immutable dispatch preflight")
 
 
 def prepare_dispatch_environment() -> tuple[Path, dict[str, Any]]:
@@ -102,7 +107,8 @@ def prepare_dispatch_environment() -> tuple[Path, dict[str, Any]]:
     validate_dispatch_inputs(ref=os.environ.get(DISPATCH_REF_ENV, ""), request_id=request_id or "", approved_main_sha=approved_main_sha or "", workflow_revision=workflow_revision or "")
     wrapper_path = Path.home() / "deploy-prod.sh"
     adapter_path = Path.home() / ".local" / "lib" / "clashcookies" / "production_wrapper_immutable_runtime.py"
-    verify_installed_parity(wrapper_path=wrapper_path, adapter_path=adapter_path)
+    dispatch_path = Path.home() / ".local" / "lib" / "clashcookies" / "production_workflow_dispatch.py"
+    verify_installed_parity(wrapper_path=wrapper_path, adapter_path=adapter_path, dispatch_path=dispatch_path)
     import immutable_runtime_preparation as preparation
     import production_wrapper_immutable_runtime as wrapper
 
