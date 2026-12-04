@@ -147,6 +147,31 @@ class DeployProdTests(unittest.TestCase):
                 resolved = deploy_prod.resolve_candidate(config, workspace, runner=lambda *args, **kwargs: deploy_prod.CommandResult(0))
             self.assertEqual(resolved["verificationMetadata"], {"repository_visibility": "public", "workflow_name": "Runtime Artifact Round Trip"})
 
+    def test_ssh_execution_timeout_defaults_to_receiver_bound_and_rejects_overrides(self) -> None:
+        with TemporaryDirectory() as directory:
+            config, _candidate, _ = self._fixture(Path(directory))
+            endpoint = deploy_prod._endpoint(config, deploy_prod.sender)
+            self.assertEqual(endpoint.execution_timeout_seconds, deploy_prod.sender.MAX_RECEIVING_SECONDS)
+
+            config.local["ssh_execution_timeout_seconds"] = deploy_prod.sender.MAX_RECEIVING_SECONDS + 1
+            blockers = deploy_prod._validate_config(config)
+            self.assertTrue(any("ssh_execution_timeout_seconds" in blocker for blocker in blockers))
+
+    def test_receiver_policy_probe_requires_operation_expectation_selection(self) -> None:
+        with TemporaryDirectory() as directory:
+            config, candidate, _ = self._fixture(Path(directory), "operation-expectation")
+            response = {"policySha256": "a" * 64, "allowlistReady": True, "publicationName": f"release-{candidate['identityDigest']}", "publicationAbsent": True}
+            with patch.object(deploy_prod, "_remote", return_value=deploy_prod.CommandResult(0, json.dumps(response), "")):
+                with self.assertRaisesRegex(deploy_prod.DeployProdError, "expectation selection"):
+                    deploy_prod._verify_receiver_revision_policy(config, candidate, lambda *args, **kwargs: deploy_prod.CommandResult(0))
+
+    def test_delivery_failure_diagnostic_is_bounded_and_sanitized(self) -> None:
+        error = deploy_prod.sender.DeliveryError("receiver expectation mismatch at /private/secret and token=top-secret")
+        diagnostic = deploy_prod._safe_delivery_failure(error)
+        self.assertEqual(diagnostic, "receiver expectation selection was rejected")
+        self.assertNotIn("/private/secret", diagnostic)
+        self.assertNotIn("top-secret", diagnostic)
+
     def test_authoritative_repository_metadata_rejects_conflict(self) -> None:
         with TemporaryDirectory() as directory:
             config, candidate, _ = self._fixture(Path(directory))
