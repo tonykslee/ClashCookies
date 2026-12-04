@@ -13,13 +13,15 @@ source or status message; this feature does not add a second claim state owner.
   participating-clan denominator. Missing, malformed, duplicate, or
   contradictory entries invalidate the snapshot; the parser never reduces it
   to a smaller valid list.
-- Active claims from the root and active status children are unioned by
-  normalized clan tag. A child must belong to the same guild/root and carry
+- Root claims are reminder opt-ins only and never count as spin confirmations.
+  Only claims on active, validated status children whose `referenceId` points
+  to this canonical root count toward completion. They are unioned by
+  normalized clan tag; a child must belong to the same guild/root and carry
   the same sync identity and participant snapshot before its claims are
-  eligible. Multiple users and multiple posts count once.
-- Spin Status uses the same validated root/status claim union, so its visible
-  count and clan lines do not disagree with announcement eligibility. Reminder
-  DMs retain their existing per-user aggregation and wording.
+  eligible. Multiple users and multiple status posts count once.
+- Spin Status uses the same validated status-child confirmation aggregation,
+  so its visible count and clan lines agree with all-spun eligibility. Reminder
+  DMs retain their existing per-user root-claim aggregation and wording.
 - The announcement is sent only after the exact metadata sync time, and only
   when the root, metadata, expiration, and destination checks succeed.
 - The message content is exactly `all spun` and uses the configured typed

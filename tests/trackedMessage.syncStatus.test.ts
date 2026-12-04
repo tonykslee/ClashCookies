@@ -368,7 +368,7 @@ describe("TrackedMessageService sync spin status", () => {
     expect(userSend).toHaveBeenCalledTimes(1);
   });
 
-  it("posts the scheduled status embed once and reacts with every clan badge", async () => {
+  it("posts the scheduled status embed unclaimed when only root reminder opt-ins exist", async () => {
     const trackedRow = makeTrackedRow({
       claims: [
         { clanTag: "#PYLQ", userId: "user-1" },
@@ -397,9 +397,9 @@ describe("TrackedMessageService sync spin status", () => {
     const payload = send.mock.calls[0]?.[0] as any;
     const embed = payload.embeds[0].toJSON() as any;
     expect(embed.title).toBe("Sync Spin Status");
-    expect(embed.description).toContain("Claimed: **2/2**");
-    expect(embed.description).toContain("✅ <:rr:111> **RR** (Rocky Road)");
-    expect(embed.description).toContain("✅ <:twc:222> **TWC** (TheWiseCowboys)");
+    expect(embed.description).toContain("Claimed: **0/2**");
+    expect(embed.description).toContain("- <:rr:111> **RR** (Rocky Road)");
+    expect(embed.description).toContain("- <:twc:222> **TWC** (TheWiseCowboys)");
     expect(payload.components[0].components[0].data.label).toBe("My Leader Accounts");
     expect(payload.components[0].components[0].data.custom_id).toBe(
       "sync-leaders:v1:sync-message-1:0",
@@ -709,14 +709,32 @@ describe("TrackedMessageService sync spin status", () => {
     prismaMock.trackedMessage.findFirst.mockResolvedValue({ messageId: "sync-message-1" });
     prismaMock.trackedMessage.findMany
       .mockResolvedValueOnce([
-      makeTrackedRow({
-        messageId: "sync-message-1",
-        channelId: "source-channel",
-        claims: [{ clanTag: "#PYLQ", userId: "user-1" }],
-      }),
+        makeTrackedRow({
+          messageId: "sync-message-1",
+          channelId: "source-channel",
+          claims: [{ clanTag: "#PYLQ", userId: "user-1" }],
+        }),
+        makeTrackedRow({
+          id: "status-tracked-1",
+          messageId: "status-message-1",
+          channelId: "typed-sync-channel",
+          referenceId: "sync-message-1",
+          claims: [{ clanTag: "#PYLQ", userId: "user-1" }],
+        }),
       ])
       .mockResolvedValueOnce([
-        makeTrackedRow({ messageId: "sync-message-1", channelId: "source-channel", claims: [] }),
+        makeTrackedRow({
+          messageId: "sync-message-1",
+          channelId: "source-channel",
+          claims: [{ clanTag: "#PYLQ", userId: "user-1" }],
+        }),
+        makeTrackedRow({
+          id: "status-tracked-1",
+          messageId: "status-message-1",
+          channelId: "typed-sync-channel",
+          referenceId: "sync-message-1",
+          claims: [],
+        }),
       ]);
 
     const edit = vi.fn().mockResolvedValue(undefined);
@@ -757,7 +775,7 @@ describe("TrackedMessageService sync spin status", () => {
     );
   });
 
-  it("refreshes every eligible status child from one root claim snapshot", async () => {
+  it("refreshes every eligible status child from one validated confirmation snapshot", async () => {
     const root = makeTrackedRow({
       claims: [{ clanTag: "#PYLQ", userId: "user-1" }],
     });
@@ -806,9 +824,21 @@ describe("TrackedMessageService sync spin status", () => {
     expect(edits[1]).toHaveBeenCalledTimes(1);
     expect(
       (edits[0].mock.calls[0]?.[0] as any).embeds[0].toJSON().description,
-    ).toContain("Claimed: **2/2**");
+    ).toContain("Claimed: **1/2**");
     expect(
       (edits[1].mock.calls[0]?.[0] as any).embeds[0].toJSON().description,
-    ).toContain("Claimed: **2/2**");
+    ).toContain("Claimed: **1/2**");
+
+    statusOne.claims = [];
+    edits.forEach((edit) => edit.mockClear());
+    await expect(
+      trackedMessageService.refreshSyncSpinStatusMessages(client, root.messageId),
+    ).resolves.toBe(2);
+    expect(
+      (edits[0].mock.calls[0]?.[0] as any).embeds[0].toJSON().description,
+    ).toContain("Claimed: **0/2**");
+    expect(
+      (edits[1].mock.calls[0]?.[0] as any).embeds[0].toJSON().description,
+    ).toContain("Claimed: **0/2**");
   });
 });
