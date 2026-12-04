@@ -34,6 +34,145 @@ class DeployProdTests(unittest.TestCase):
         self.assertIn("deploy_prod.py", cmd)
         self.assertNotIn("deploy_main.py", cmd)
 
+    @unittest.skipUnless(os.name == "nt", "native Windows CMD is required")
+    def test_cmd_entrypoint_forwards_arguments_and_exit_codes_with_fallback(self) -> None:
+        command_interpreter = os.environ.get("COMSPEC", "cmd.exe")
+        compiler = next(
+            (
+                candidate
+                for candidate in (
+                    Path(os.environ.get("SystemRoot", "C:\\Windows")) / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe",
+                    Path(os.environ.get("SystemRoot", "C:\\Windows")) / "Microsoft.NET" / "Framework" / "v4.0.30319" / "csc.exe",
+                )
+                if candidate.is_file()
+            ),
+            None,
+        )
+        if compiler is None:
+            self.skipTest("a native Windows C# compiler is required for isolated interpreter shims")
+
+        def run_case(*, py_discovery: int, include_python: bool, execution: int) -> tuple[subprocess.CompletedProcess[str], str]:
+            with TemporaryDirectory() as directory:
+                root = Path(directory)
+                log = root / "invocation.txt"
+                source = root / "interpreter-shim.cs"
+                source.write_text(
+                    "using System;\n"
+                    "using System.IO;\n"
+                    "class Program {\n"
+                    "  static int Exit(string name) { int value; return Int32.TryParse(Environment.GetEnvironmentVariable(name), out value) ? value : 0; }\n"
+                    "  static int Main(string[] args) {\n"
+                    "    if (args.Length >= 2 && args[0] == \"-3\" && args[1] == \"--version\") return Exit(\"DEPLOY_TEST_DISCOVERY_EXIT\");\n"
+                    "    File.WriteAllText(Environment.GetEnvironmentVariable(\"DEPLOY_TEST_LOG\"), String.Join(\" \", args));\n"
+                    "    return Exit(\"DEPLOY_TEST_EXECUTION_EXIT\");\n"
+                    "  }\n"
+                    "}\n",
+                    encoding="ascii",
+                )
+                py_executable = root / "py.exe"
+                subprocess.run([str(compiler), "/nologo", "/target:exe", f"/out:{py_executable}", str(source)], check=True, capture_output=True, text=True, timeout=30)
+                if include_python:
+                    shutil.copy2(py_executable, root / "python.exe")
+                environment = os.environ.copy()
+                environment.update(
+                    {
+                        "PATH": str(root) + os.pathsep + str(Path(os.environ["SystemRoot"]) / "System32"),
+                        "PATHEXT": ".COM;.EXE;.BAT;.CMD",
+                        "DEPLOY_TEST_DISCOVERY_EXIT": str(py_discovery),
+                        "DEPLOY_TEST_EXECUTION_EXIT": str(execution),
+                        "DEPLOY_TEST_LOG": str(log),
+                    }
+                )
+                result = subprocess.run(
+                    [command_interpreter, "/d", "/c", "call", str(ROOT / "scripts" / "deploy-prod.cmd"), "--synthetic-arg", "two words"],
+                    cwd=ROOT,
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                return result, log.read_text(encoding="ascii") if log.exists() else ""
+
+        primary, primary_invocation = run_case(py_discovery=0, include_python=True, execution=37)
+        self.assertEqual(primary.returncode, 37, primary.stderr + primary.stdout + primary_invocation)
+        self.assertIn("-3", primary_invocation)
+        self.assertIn("--synthetic-arg", primary_invocation)
+        self.assertIn("two words", primary_invocation)
+        self.assertIn("deploy_prod.py", primary_invocation)
+
+        fallback, fallback_invocation = run_case(py_discovery=1, include_python=True, execution=41)
+        self.assertEqual(fallback.returncode, 41, fallback.stderr)
+        self.assertNotIn("-3", fallback_invocation)
+        self.assertIn("--synthetic-arg", fallback_invocation)
+
+        missing, _ = run_case(py_discovery=1, include_python=False, execution=0)
+        self.assertEqual(missing.returncode, 2, missing.stdout + missing.stderr)
+        self.assertIn("Python 3", missing.stderr)
+        self.assertNotIn("unexpected at this time", missing.stderr.lower())
+
+    def test_owner_security_paths_use_local_or_custody_consistently(self) -> None:
+        with TemporaryDirectory() as directory:
+            config, candidate, _ = self._fixture(Path(directory))
+            expected_paths = {}
+            for name in ("allowlist", "known_hosts", "ssh_identity", "signing_private_key", "signing_public_key"):
+                expected_paths[name] = Path(config.local.pop(name))
+                config.custody[name] = str(expected_paths[name])
+
+            blockers = deploy_prod._validate_config(config)
+            self.assertEqual(blockers, [])
+            for name, expected in expected_paths.items():
+                self.assertEqual(config.operator_path(name), expected)
+
+            workspace = config.custody_path("workspace") / "candidate"
+            workspace.mkdir(parents=True)
+            identity = candidate["identity"]
+            runs = [
+                {"id": 47076815302, "run_attempt": 1},
+                {
+                    "id": 47076815329,
+                    "run_attempt": 1,
+                    "name": "Runtime Artifact Round Trip",
+                    "repository": {"id": identity.repository_id, "full_name": identity.repository, "owner": {"id": identity.repository_owner_id}, "private": False},
+                },
+            ]
+            request = deploy_prod._selection_request(provenance, config, candidate["targetSha"], runs[1], runs[0])
+            authoritative = {"id": identity.repository_id, "full_name": identity.repository, "owner": {"id": identity.repository_owner_id}, "private": False, "visibility": "public"}
+            exact_run = {"id": 47076815329, "run_attempt": 1, "name": "Runtime Artifact Round Trip", "repository": authoritative}
+
+            def verify(request_value, **kwargs):
+                self.assertEqual(kwargs["revision_allowlist"].producer_revisions, (identity.producer_revision,))
+                return identity, object(), candidate["verificationContext"], "c" * 64
+
+            with patch.object(deploy_prod, "_git_origin_main_sha", return_value=candidate["targetSha"]), patch.object(deploy_prod, "_run_candidates", side_effect=runs), patch.object(deploy_prod, "_selection_request", return_value=request), patch.object(deploy_prod.provenance, "verify_completed_candidate_selection", side_effect=verify), patch.object(deploy_prod, "_gh_json", side_effect=[authoritative, exact_run]):
+                resolved = deploy_prod.resolve_candidate(config, workspace, runner=lambda *args, **kwargs: deploy_prod.CommandResult(0))
+            self.assertEqual(resolved["verificationMetadata"], {"repository_visibility": "public", "workflow_name": "Runtime Artifact Round Trip"})
+
+    def test_authoritative_repository_metadata_rejects_conflict(self) -> None:
+        with TemporaryDirectory() as directory:
+            config, candidate, _ = self._fixture(Path(directory))
+            identity = candidate["identity"]
+            candidate_run = {"id": 47076815329, "run_attempt": 1, "name": "Runtime Artifact Round Trip", "repository": {"id": identity.repository_id, "full_name": identity.repository, "owner": {"id": identity.repository_owner_id}, "private": False}}
+            conflicting = {"id": identity.repository_id, "full_name": identity.repository, "owner": {"id": identity.repository_owner_id}, "private": True, "visibility": "private"}
+            exact_run = {"id": 47076815329, "run_attempt": 1, "name": "Runtime Artifact Round Trip", "repository": candidate_run["repository"]}
+            with self.assertRaisesRegex(deploy_prod.DeployProdError, "repository visibility evidence conflicts"):
+                deploy_prod._verified_repository_metadata(config, candidate_run, identity, runner=lambda *args, **kwargs: deploy_prod.CommandResult(0, json.dumps(conflicting if "repos/tonykslee/ClashCookies" in args[0] else exact_run), ""))
+
+    def test_missing_or_ambiguous_security_path_stops_before_deploy(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, _candidate, _ = self._fixture(root / "missing")
+            config.local.pop("allowlist")
+            with patch.object(deploy_prod, "_deploy_locked", side_effect=AssertionError("receiver orchestration must not start")):
+                with self.assertRaisesRegex(deploy_prod.DeployProdError, "allowlist is required"):
+                    deploy_prod.deploy(config, runner=lambda *args, **kwargs: deploy_prod.CommandResult(0))
+
+            config, _candidate, _ = self._fixture(root / "ambiguous")
+            alternate = root / "ambiguous" / "different-known-hosts"
+            alternate.write_text("synthetic\n", encoding="utf-8")
+            config.custody["known_hosts"] = str(alternate)
+            blockers = deploy_prod._validate_config(config)
+            self.assertTrue(any("known_hosts are ambiguous" in blocker for blocker in blockers))
+
     def test_missing_allowlist_revision_displays_proposal_before_refusing(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)
