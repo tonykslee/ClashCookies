@@ -2,6 +2,7 @@ import { ChannelType, PermissionFlagsBits } from "discord.js";
 import { describe, expect, it, vi } from "vitest";
 import { dozzleLog } from "../src/helper/dozzleLogger";
 import {
+  SYNC_ALL_SPUN_EVENT_TYPE,
   SYNC_ALL_SPUN_MESSAGE,
   SyncAllSpunAnnouncementService,
 } from "../src/services/SyncAllSpunAnnouncementService";
@@ -174,27 +175,47 @@ describe("SyncAllSpunAnnouncementService", () => {
     expect(deps.events.size).toBe(0);
   });
 
-  it("aggregates status-only and mixed-post claims by normalized clan once", async () => {
-    const statusOnly = makeDependencies();
-    statusOnly.rows[1].claims = [
-      { clanTag: "#aaa111", userId: "user-a" },
-      { clanTag: "#BBB222", userId: "user-b" },
+  it("ignores root opt-ins, counts duplicate child confirmations once, and completes across eligible children", async () => {
+    const deps = makeDependencies();
+    deps.rows.push({
+      ...deps.rows[1],
+      id: "status-id-2",
+      messageId: "status-message-2",
+      claims: [],
+    });
+    deps.rows[0].claims = [
+      { clanTag: "#AAA111", userId: "root-user-a" },
+      { clanTag: "#BBB222", userId: "root-user-b" },
     ];
-    await expect(statusOnly.service.evaluateAfterAdd(statusOnly.client, "status-message", now))
-      .resolves.toMatchObject({ state: "delivered" });
-
-    const mixed = makeDependencies();
-    mixed.rows[0].claims = [
-      { clanTag: "#AAA111", userId: "user-a" },
+    deps.rows[1].claims = [
+      { clanTag: "#aaa111", userId: "user-a" },
       { clanTag: "#AAA111", userId: "user-b" },
     ];
-    mixed.rows[1].claims = [
-      { clanTag: "#aaa111", userId: "user-c" },
-      { clanTag: "#BBB222", userId: "user-d" },
-    ];
-    await expect(mixed.service.evaluateAfterAdd(mixed.client, "status-message", now))
-      .resolves.toMatchObject({ state: "delivered" });
-    expect(mixed.send).toHaveBeenCalledTimes(1);
+
+    await expect(deps.service.evaluateAfterAdd(deps.client, "status-message", now))
+      .resolves.toMatchObject({
+        state: "incomplete",
+        participatingClanCount: 2,
+        claimedClanCount: 1,
+      });
+    expect(deps.send).not.toHaveBeenCalled();
+
+    deps.rows[2].claims = [{ clanTag: "#bbb222", userId: "user-c" }];
+    await expect(deps.service.evaluateAfterAdd(deps.client, "status-message-2", now))
+      .resolves.toMatchObject({ state: "delivered", channelId: "channel-1", messageId: "announcement-1" });
+    expect(deps.send).toHaveBeenCalledWith(SYNC_ALL_SPUN_MESSAGE);
+    expect(deps.send).toHaveBeenCalledTimes(1);
+    expect(deps.events.get(`guild-1|${syncTime.toISOString()}||${SYNC_ALL_SPUN_EVENT_TYPE}`).payload)
+      .toMatchObject({
+        kind: "sync_all_spun_delivery",
+        status: "delivered",
+        rootMessageId: "root-message",
+        participatingClanCount: 2,
+        claimedClanCount: 2,
+        invalidChildIdentityCount: 0,
+        channelId: "channel-1",
+        messageId: "announcement-1",
+      });
   });
 
   it("requires every distinct participant in the canonical root snapshot", async () => {

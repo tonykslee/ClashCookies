@@ -775,7 +775,7 @@ describe("TrackedMessageService sync spin status", () => {
     );
   });
 
-  it("refreshes every eligible status child from one root claim snapshot", async () => {
+  it("refreshes every eligible status child from one validated confirmation snapshot", async () => {
     const root = makeTrackedRow({
       claims: [{ clanTag: "#PYLQ", userId: "user-1" }],
     });
