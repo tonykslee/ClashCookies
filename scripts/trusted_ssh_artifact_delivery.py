@@ -770,7 +770,7 @@ def _safe_receiver_diagnostic(raw: bytes | str) -> str:
     text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
     text = " ".join(text.split()).lower()
     categories = (
-        ("host key", "SSH host key verification failed"),
+        ("host key", "SSH Host key verification failed"),
         ("receiver configuration", "receiver-owned configuration rejected the request"),
         ("expectation", "receiver expectation selection was rejected"),
         ("allowlist", "receiver authorization allowlist rejected the request"),
