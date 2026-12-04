@@ -160,7 +160,7 @@ function makeDependencies(options: {
 }
 
 describe("SyncAllSpunAnnouncementService", () => {
-  it("completes from source-only claims and sends the exact plain-text message", async () => {
+  it("does not complete from root reminder opt-ins during evaluation or recovery", async () => {
     const deps = makeDependencies();
     deps.rows[0].claims = [
       { clanTag: "#AAA111", userId: "user-a" },
@@ -168,33 +168,54 @@ describe("SyncAllSpunAnnouncementService", () => {
     ];
 
     await expect(deps.service.evaluateAfterAdd(deps.client, "root-message", now))
-      .resolves.toMatchObject({ state: "delivered", channelId: "channel-1" });
-    expect(deps.send).toHaveBeenCalledWith(SYNC_ALL_SPUN_MESSAGE);
-    expect(deps.events.get(`guild-1|${syncTime.toISOString()}||${SYNC_ALL_SPUN_EVENT_TYPE}`).payload)
-      .toMatchObject({ status: "delivered", rootMessageId: "root-message", participatingClanCount: 2 });
+      .resolves.toMatchObject({ state: "incomplete", participatingClanCount: 2, claimedClanCount: 0 });
+    await expect(deps.service.reconcileDue(deps.client, now))
+      .resolves.toMatchObject({ delivered: 0, failed: 0 });
+    expect(deps.send).not.toHaveBeenCalled();
+    expect(deps.events.size).toBe(0);
   });
 
-  it("aggregates status-only and mixed-post claims by normalized clan once", async () => {
-    const statusOnly = makeDependencies();
-    statusOnly.rows[1].claims = [
-      { clanTag: "#aaa111", userId: "user-a" },
-      { clanTag: "#BBB222", userId: "user-b" },
+  it("ignores root opt-ins, counts duplicate child confirmations once, and completes across eligible children", async () => {
+    const deps = makeDependencies();
+    deps.rows.push({
+      ...deps.rows[1],
+      id: "status-id-2",
+      messageId: "status-message-2",
+      claims: [],
+    });
+    deps.rows[0].claims = [
+      { clanTag: "#AAA111", userId: "root-user-a" },
+      { clanTag: "#BBB222", userId: "root-user-b" },
     ];
-    await expect(statusOnly.service.evaluateAfterAdd(statusOnly.client, "status-message", now))
-      .resolves.toMatchObject({ state: "delivered" });
-
-    const mixed = makeDependencies();
-    mixed.rows[0].claims = [
-      { clanTag: "#AAA111", userId: "user-a" },
+    deps.rows[1].claims = [
+      { clanTag: "#aaa111", userId: "user-a" },
       { clanTag: "#AAA111", userId: "user-b" },
     ];
-    mixed.rows[1].claims = [
-      { clanTag: "#aaa111", userId: "user-c" },
-      { clanTag: "#BBB222", userId: "user-d" },
-    ];
-    await expect(mixed.service.evaluateAfterAdd(mixed.client, "status-message", now))
-      .resolves.toMatchObject({ state: "delivered" });
-    expect(mixed.send).toHaveBeenCalledTimes(1);
+
+    await expect(deps.service.evaluateAfterAdd(deps.client, "status-message", now))
+      .resolves.toMatchObject({
+        state: "incomplete",
+        participatingClanCount: 2,
+        claimedClanCount: 1,
+      });
+    expect(deps.send).not.toHaveBeenCalled();
+
+    deps.rows[2].claims = [{ clanTag: "#bbb222", userId: "user-c" }];
+    await expect(deps.service.evaluateAfterAdd(deps.client, "status-message-2", now))
+      .resolves.toMatchObject({ state: "delivered", channelId: "channel-1", messageId: "announcement-1" });
+    expect(deps.send).toHaveBeenCalledWith(SYNC_ALL_SPUN_MESSAGE);
+    expect(deps.send).toHaveBeenCalledTimes(1);
+    expect(deps.events.get(`guild-1|${syncTime.toISOString()}||${SYNC_ALL_SPUN_EVENT_TYPE}`).payload)
+      .toMatchObject({
+        kind: "sync_all_spun_delivery",
+        status: "delivered",
+        rootMessageId: "root-message",
+        participatingClanCount: 2,
+        claimedClanCount: 2,
+        invalidChildIdentityCount: 0,
+        channelId: "channel-1",
+        messageId: "announcement-1",
+      });
   });
 
   it("requires every distinct participant in the canonical root snapshot", async () => {
@@ -205,7 +226,7 @@ describe("SyncAllSpunAnnouncementService", () => {
       ],
     });
     const deps = makeDependencies({ rows: makeRows(threeClanMetadata) });
-    deps.rows[0].claims = [
+    deps.rows[1].claims = [
       { clanTag: "#AAA111", userId: "user-a" },
       { clanTag: "#BBB222", userId: "user-b" },
     ];
@@ -214,14 +235,14 @@ describe("SyncAllSpunAnnouncementService", () => {
       .resolves.toMatchObject({ state: "incomplete", participatingClanCount: 3, claimedClanCount: 2 });
     expect(deps.send).not.toHaveBeenCalled();
 
-    deps.rows[0].claims.push({ clanTag: "#CCC333", userId: "user-c" });
+    deps.rows[1].claims.push({ clanTag: "#CCC333", userId: "user-c" });
     await expect(deps.service.evaluateAfterAdd(deps.client, "root-message", now))
       .resolves.toMatchObject({ state: "delivered" });
   });
 
   it("allows a legitimate single-clan sync to complete at one of one", async () => {
     const single = makeDependencies({ rows: makeRows(metadata({ clans: [metadata().clans[0]] })) });
-    single.rows[0].claims = [{ clanTag: "#AAA111", userId: "user-a" }];
+    single.rows[1].claims = [{ clanTag: "#AAA111", userId: "user-a" }];
     await expect(single.service.evaluateAfterAdd(single.client, "root-message", now))
       .resolves.toMatchObject({ state: "delivered" });
     expect(single.send).toHaveBeenCalledWith(SYNC_ALL_SPUN_MESSAGE);
@@ -238,7 +259,7 @@ describe("SyncAllSpunAnnouncementService", () => {
 
   it("fails closed when the claims query returns a replaced canonical root", async () => {
     const deps = makeDependencies();
-    deps.rows[0].claims = [
+    deps.rows[1].claims = [
       { clanTag: "#AAA111", userId: "user-a" },
       { clanTag: "#BBB222", userId: "user-b" },
     ];
@@ -259,7 +280,7 @@ describe("SyncAllSpunAnnouncementService", () => {
 
   it("fails closed when the canonical root metadata changes before claim aggregation", async () => {
     const deps = makeDependencies();
-    deps.rows[0].claims = [
+    deps.rows[1].claims = [
       { clanTag: "#AAA111", userId: "user-a" },
       { clanTag: "#BBB222", userId: "user-b" },
     ];
@@ -287,7 +308,7 @@ describe("SyncAllSpunAnnouncementService", () => {
 
   it("releases the reservation when a claim is removed during delivery preparation", async () => {
     const deps = makeDependencies();
-    deps.rows[0].claims = [
+    deps.rows[1].claims = [
       { clanTag: "#AAA111", userId: "user-a" },
       { clanTag: "#BBB222", userId: "user-b" },
     ];
@@ -295,7 +316,7 @@ describe("SyncAllSpunAnnouncementService", () => {
     deps.guild.channels.fetch.mockImplementation(async () => {
       channelFetchCount += 1;
       if (channelFetchCount === 2) {
-        deps.rows[0].claims = [{ clanTag: "#AAA111", userId: "user-a" }];
+        deps.rows[1].claims = [{ clanTag: "#AAA111", userId: "user-a" }];
       }
       return deps.channel;
     });
@@ -312,7 +333,7 @@ describe("SyncAllSpunAnnouncementService", () => {
     });
     deps.rows[0].expiresAt = new Date("2026-08-15T12:30:00.000Z");
     deps.rows[1].expiresAt = new Date("2026-08-15T12:30:00.000Z");
-    deps.rows[0].claims = [
+    deps.rows[1].claims = [
       { clanTag: "#AAA111", userId: "user-a" },
       { clanTag: "#BBB222", userId: "user-b" },
     ];
@@ -328,7 +349,7 @@ describe("SyncAllSpunAnnouncementService", () => {
 
   it("suppresses duplicate completion attempts through the durable event", async () => {
     const deps = makeDependencies();
-    deps.rows[0].claims = [
+    deps.rows[1].claims = [
       { clanTag: "#AAA111", userId: "user-a" },
       { clanTag: "#BBB222", userId: "user-b" },
     ];
@@ -345,7 +366,7 @@ describe("SyncAllSpunAnnouncementService", () => {
       .mockRejectedValueOnce(new Error("discord unavailable"))
       .mockResolvedValueOnce({ id: "announcement-2" });
     const deps = makeDependencies({ send });
-    deps.rows[0].claims = [
+    deps.rows[1].claims = [
       { clanTag: "#AAA111", userId: "user-a" },
       { clanTag: "#BBB222", userId: "user-b" },
     ];
@@ -359,7 +380,7 @@ describe("SyncAllSpunAnnouncementService", () => {
 
   it("skips terminal roots before repeated recovery redoes routing or claim aggregation", async () => {
     const deps = makeDependencies();
-    deps.rows[0].claims = [
+    deps.rows[1].claims = [
       { clanTag: "#AAA111", userId: "user-a" },
       { clanTag: "#BBB222", userId: "user-b" },
     ];
@@ -381,7 +402,7 @@ describe("SyncAllSpunAnnouncementService", () => {
 
   it("preserves terminal delivery state across a new service instance", async () => {
     const deps = makeDependencies();
-    deps.rows[0].claims = [
+    deps.rows[1].claims = [
       { clanTag: "#AAA111", userId: "user-a" },
       { clanTag: "#BBB222", userId: "user-b" },
     ];
@@ -399,7 +420,7 @@ describe("SyncAllSpunAnnouncementService", () => {
 
   it("fails closed when the configured sync destination is unavailable", async () => {
     const deps = makeDependencies();
-    deps.rows[0].claims = [
+    deps.rows[1].claims = [
       { clanTag: "#AAA111", userId: "user-a" },
       { clanTag: "#BBB222", userId: "user-b" },
     ];
@@ -412,7 +433,7 @@ describe("SyncAllSpunAnnouncementService", () => {
 
   it("excludes unrelated and expired child claims from the current root", async () => {
     const deps = makeDependencies();
-    deps.rows[0].claims = [{ clanTag: "#AAA111", userId: "user-a" }];
+    deps.rows[1].claims = [{ clanTag: "#AAA111", userId: "user-a" }];
     deps.rows.push(
       {
         ...deps.rows[1],
@@ -445,7 +466,7 @@ describe("SyncAllSpunAnnouncementService", () => {
       syncTimeIso: "2026-08-15T13:00:00.000Z",
       syncEpochSeconds: Math.floor(new Date("2026-08-15T13:00:00.000Z").getTime() / 1000),
     })) });
-    early.rows[0].claims = [
+    early.rows[1].claims = [
       { clanTag: "#AAA111", userId: "user-a" },
       { clanTag: "#BBB222", userId: "user-b" },
     ];
@@ -455,7 +476,7 @@ describe("SyncAllSpunAnnouncementService", () => {
 
     const replaced = makeDependencies();
     replaced.rows[0].status = "REPLACED";
-    replaced.rows[0].claims = [
+    replaced.rows[1].claims = [
       { clanTag: "#AAA111", userId: "user-a" },
       { clanTag: "#BBB222", userId: "user-b" },
     ];
@@ -481,7 +502,7 @@ describe("SyncAllSpunAnnouncementService", () => {
       })),
     });
     for (const row of deps.rows) row.expiresAt = new Date("2026-08-15T15:00:00.000Z");
-    deps.rows[0].claims = [
+    deps.rows[1].claims = [
       { clanTag: "#AAA111", userId: "user-a" },
       { clanTag: "#BBB222", userId: "user-b" },
     ];
@@ -503,7 +524,7 @@ describe("SyncAllSpunAnnouncementService", () => {
 
   it("does not send from mirror or staging runtimes", async () => {
     const mirror = makeDependencies({ env: { POLLING_MODE: "mirror", DEPLOY_ENV: "prod" } });
-    mirror.rows[0].claims = [
+    mirror.rows[1].claims = [
       { clanTag: "#AAA111", userId: "user-a" },
       { clanTag: "#BBB222", userId: "user-b" },
     ];

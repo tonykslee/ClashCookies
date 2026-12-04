@@ -366,14 +366,27 @@ class TrustedSshDeliveryTests(unittest.TestCase):
             root = Path(root_name)
             checkout = root / "checkout"
             checkout.mkdir(mode=0o700)
+            receiving = root / "receiving"
+            publication = root / "publication"
+            receiving.mkdir(mode=0o700)
+            publication.mkdir(mode=0o700)
+            trusted_root = root / "trusted-root.jsonl"
+            offline = root / "offline-expectation.json"
+            attestation_cli = root / "gh-network-disabled"
+            trusted_root.write_text("root\n", encoding="utf-8")
+            offline.write_text("{}", encoding="utf-8")
+            attestation_cli.write_text("#!/bin/sh\n", encoding="utf-8")
+            for path in (trusted_root, offline, attestation_cli):
+                path.chmod(0o600)
             expected = root / "expected-identity.json"
             expected.write_bytes(delivery.provenance._canonical_json(delivery._identity_payload(identity)) + b"\n")
             expected.chmod(0o600)
             args = SimpleNamespace(
-                repository_root=str(checkout), receiving_root=str(root / "receiving"), publication_root=str(root / "publication"), expected_identity=str(expected),
-                authorization_policy=None,
+                repository_root=str(checkout), receiving_root=str(receiving), publication_root=str(publication), expected_identity=str(expected), trusted_root=str(trusted_root), offline_expectation=str(offline), attestation_cli=str(attestation_cli), authorization_policy=None,
             )
-            with self.assertRaisesRegex(delivery.DeliveryError, "receiver-side authorization policy"):
+            environment = {variable: getattr(args, argument) for argument, variable in delivery.RECEIVER_CONFIG_ENV.items()}
+            environment["GH_ATTESTATION_CLI"] = str(attestation_cli)
+            with patch.dict(os.environ, environment, clear=True), patch.object(delivery, "_enforce_receiver_configuration", return_value={"mode": "fixed"}), patch.object(delivery, "_load_identity_file", return_value=identity), self.assertRaisesRegex(delivery.DeliveryError, "receiver-side authorization policy"):
                 delivery.receive_command(args)
 
     def test_delivery_storage_admission_includes_candidate_context_and_journal_bounds(self) -> None:
@@ -1037,6 +1050,101 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                     with self.assertRaisesRegex(delivery.DeliveryError, "normalized absolute path"):
                         delivery._validate_endpoint(unsafe, root)
 
+    def test_operation_expectation_pairs_are_receiver_selected_and_authorization_bound(self) -> None:
+        fixed = {
+            "repository_root": "/srv/repository",
+            "receiving_root": "/srv/receiving",
+            "publication_root": "/srv/publication",
+            "expected_identity": "/srv/custody/expected-identity.json",
+            "trusted_root": "/srv/custody/trusted-root.jsonl",
+            "offline_expectation": "/srv/custody/offline-expectation.json",
+            "attestation_cli": "/srv/bin/gh",
+        }
+        args = SimpleNamespace(**fixed)
+        environment = {variable: fixed[argument] for argument, variable in delivery.RECEIVER_CONFIG_ENV.items()}
+        environment["GH_ATTESTATION_CLI"] = fixed["attestation_cli"]
+        environment[delivery.RECEIVER_EXPECTATION_ROOT_ENV] = "/srv/custody/.candidate-expectations"
+        with patch.dict(os.environ, environment, clear=True):
+            selections = []
+            for operation_id in ("alpha", "beta"):
+                args.expected_identity = f"/srv/custody/.candidate-expectations/{operation_id}/expected-identity.json"
+                args.offline_expectation = f"/srv/custody/.candidate-expectations/{operation_id}/offline-expectation.json"
+                selection = delivery._enforce_receiver_configuration(args)
+                selections.append(selection)
+                delivery._bind_operation_expectations_to_authorization(selection, SimpleNamespace(authorization_id=f"delivery-{operation_id}", retry_key=f"delivery-{operation_id}"))
+            self.assertEqual([selection["operation_id"] for selection in selections], ["alpha", "beta"])
+            with self.assertRaisesRegex(delivery.DeliveryError, "does not match"):
+                delivery._bind_operation_expectations_to_authorization(selections[0], SimpleNamespace(authorization_id="delivery-beta", retry_key="delivery-beta"))
+
+    def test_operation_expectation_selection_rejects_mixed_pair_and_missing_root(self) -> None:
+        fixed = {
+            "repository_root": "/srv/repository",
+            "receiving_root": "/srv/receiving",
+            "publication_root": "/srv/publication",
+            "expected_identity": "/srv/custody/expected-identity.json",
+            "trusted_root": "/srv/custody/trusted-root.jsonl",
+            "offline_expectation": "/srv/custody/offline-expectation.json",
+            "attestation_cli": "/srv/bin/gh",
+        }
+        args = SimpleNamespace(**fixed)
+        environment = {variable: fixed[argument] for argument, variable in delivery.RECEIVER_CONFIG_ENV.items()}
+        environment["GH_ATTESTATION_CLI"] = fixed["attestation_cli"]
+        environment[delivery.RECEIVER_EXPECTATION_ROOT_ENV] = "/srv/custody/.candidate-expectations"
+        with patch.dict(os.environ, environment, clear=True):
+            args.expected_identity = "/srv/custody/.candidate-expectations/alpha/expected-identity.json"
+            args.offline_expectation = "/srv/custody/.candidate-expectations/beta/offline-expectation.json"
+            with self.assertRaisesRegex(delivery.DeliveryError, "pair"):
+                delivery._enforce_receiver_configuration(args)
+            without_root = dict(environment)
+            del without_root[delivery.RECEIVER_EXPECTATION_ROOT_ENV]
+            with patch.dict(os.environ, without_root, clear=True):
+                with self.assertRaisesRegex(delivery.DeliveryError, "expectation root"):
+                    delivery._enforce_receiver_configuration(args)
+
+    def test_expectation_selection_rejects_noncanonical_paths_and_fixed_paths_inside_operation_root(self) -> None:
+        fixed = {
+            "repository_root": "/srv/repository",
+            "receiving_root": "/srv/receiving",
+            "publication_root": "/srv/publication",
+            "expected_identity": "/srv/custody/.candidate-expectations/legacy/expected-identity.json",
+            "trusted_root": "/srv/custody/trusted-root.jsonl",
+            "offline_expectation": "/srv/custody/.candidate-expectations/legacy/offline-expectation.json",
+            "attestation_cli": "/srv/bin/gh",
+        }
+        args = SimpleNamespace(**fixed)
+        environment = {variable: fixed[argument] for argument, variable in delivery.RECEIVER_CONFIG_ENV.items()}
+        environment["GH_ATTESTATION_CLI"] = fixed["attestation_cli"]
+        environment[delivery.RECEIVER_EXPECTATION_ROOT_ENV] = "/srv/custody/.candidate-expectations"
+        with patch.dict(os.environ, environment, clear=True):
+            with self.assertRaisesRegex(delivery.DeliveryError, "fixed expectation paths"):
+                delivery._enforce_receiver_configuration(args)
+
+            args.expected_identity = "/srv/custody/.candidate-expectations/legacy/../expected-identity.json"
+            args.offline_expectation = "/srv/custody/.candidate-expectations/legacy/../offline-expectation.json"
+            environment[delivery.RECEIVER_CONFIG_ENV["expected_identity"]] = fixed["expected_identity"]
+            environment[delivery.RECEIVER_CONFIG_ENV["offline_expectation"]] = fixed["offline_expectation"]
+            with patch.dict(os.environ, environment, clear=True):
+                with self.assertRaisesRegex(delivery.DeliveryError, "normalized absolute path"):
+                    delivery._enforce_receiver_configuration(args)
+
+    def test_operation_selection_is_checked_before_identity_load_and_requires_candidate_authorization(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository = root / "repository"
+            receiving = root / "receiving"
+            publication = root / "publication"
+            for path in (repository, receiving, publication):
+                path.mkdir(mode=0o700)
+            args = SimpleNamespace(repository_root=str(repository), receiving_root=str(receiving), publication_root=str(publication), expected_identity=str(root / "expected.json"), trusted_root=str(root / "trusted-root"), offline_expectation=str(root / "offline.json"), authorization_policy=str(root / "policy.json"))
+            operation_selection = {"mode": "operation", "root": str(root / "expectations"), "operation_id": "operation-one"}
+            with patch.object(delivery, "_enforce_receiver_configuration", return_value=operation_selection), patch.object(delivery, "_validate_operation_expectation_custody", side_effect=delivery.DeliveryError("selected custody is invalid")), patch.object(delivery, "_load_identity_file", side_effect=AssertionError("identity must not load before custody")):
+                with self.assertRaisesRegex(delivery.DeliveryError, "selected custody"):
+                    delivery.receive_command(args)
+
+            with patch.object(delivery, "_enforce_receiver_configuration", return_value=operation_selection), patch.object(delivery, "_validate_operation_expectation_custody"), patch.object(delivery, "_load_identity_file", return_value=development_identity()):
+                with self.assertRaisesRegex(delivery.DeliveryError, "production-candidate authorization"):
+                    delivery.receive_command(args)
+
     def test_endpoint_accepts_posix_remote_paths_on_native_windows(self) -> None:
         with TemporaryDirectory() as root_name:
             root = Path(root_name) / "checkout"
@@ -1565,6 +1673,13 @@ delivery.publish_synthetic_authorized_delivery_for_test(
             context_path = root / "independent-verification-context.json"
             context_path.write_bytes(delivery.provenance._canonical_json(context) + b"\n")
 
+            candidate_identity_two = replace(candidate_identity, artifact_id=candidate_identity.artifact_id + 1)
+            delivery.provenance.validate_trusted_release_identity(candidate_identity_two)
+            context_two = dict(context)
+            context_two["identitySha256"] = delivery.provenance._identity_fingerprint(candidate_identity_two)
+            context_two_path = root / "independent-verification-context-two.json"
+            context_two_path.write_bytes(delivery.provenance._canonical_json(context_two) + b"\n")
+
             expectation = {"repository": candidate_identity.repository, "repository_id": str(candidate_identity.repository_id), "repository_owner_id": str(candidate_identity.repository_owner_id), "repository_visibility": "public", "producer_workflow": candidate_identity.producer_workflow, "producer_revision": candidate_identity.producer_revision, "signer_workflow": candidate_identity.signer_workflow, "signer_revision": candidate_identity.signer_revision, "source_ref": candidate_identity.source_ref, "source_sha": candidate_identity.source_sha, "event": candidate_identity.event, "workflow_name": CANDIDATE_WORKFLOW_DISPLAY_NAME, "run_id": candidate_identity.run_id, "run_attempt": candidate_identity.run_attempt, "artifact_class": candidate_identity.artifact_class, "platform": candidate_identity.platform, "image": candidate_identity.image, "image_digest": candidate_identity.image_digest, "archive_name": candidate_identity.archive_name, "archive_sha256": candidate_identity.archive_sha256, "archive_bytes": candidate_identity.archive_bytes, "verifier_version": delivery.provenance.SUPPORTED_GH_VERSION}
             verifier_output = root / "synthetic-verifier-output.json"
             repository_uri = f"https://github.com/{candidate_identity.repository}"
@@ -1623,7 +1738,7 @@ delivery.publish_synthetic_authorized_delivery_for_test(
             key_fingerprint = hashlib.sha256(der.read_bytes()).hexdigest()
             allowlist = material / "revision-allowlist.json"
             allowlist.write_bytes(delivery.provenance._canonical_json({"producer_workflow": candidate_identity.producer_workflow, "producer_revisions": [producer_revision], "signer_workflow": candidate_identity.signer_workflow, "signer_revisions": [signer_revision]}) + b"\n")
-            authorization_record = delivery.provenance.prepare_owner_authorization_record(candidate_identity, authorization_id="candidate-ssh-test", issued_at=now.isoformat().replace("+00:00", "Z"), expires_at=(now + timedelta(hours=24)).isoformat().replace("+00:00", "Z"), signing_key_id="candidate-test-key", verification_context_sha256=hashlib.sha256(context_path.read_bytes()).hexdigest(), delivery_destination=str(root / "publication"), verification_completed_at=verification_completed)
+            authorization_record = delivery.provenance.prepare_owner_authorization_record(candidate_identity, authorization_id="delivery-operation-one", issued_at=now.isoformat().replace("+00:00", "Z"), expires_at=(now + timedelta(hours=24)).isoformat().replace("+00:00", "Z"), signing_key_id="candidate-test-key", verification_context_sha256=hashlib.sha256(context_path.read_bytes()).hexdigest(), delivery_destination=str(root / "publication"), verification_completed_at=verification_completed)
             record_path = material / "authorization-record.json"
             signature_path = material / "authorization-record.sig"
             record_path.write_bytes(delivery.provenance._canonical_json(authorization_record))
@@ -1631,6 +1746,14 @@ delivery.publish_synthetic_authorized_delivery_for_test(
             envelope = delivery.provenance.assemble_owner_authorization_envelope(authorization_record, signature_path.read_bytes(), "candidate-test-key")
             envelope_path = root / "authorization-envelope.json"
             envelope_path.write_bytes(delivery.provenance._canonical_json(envelope) + b"\n")
+            authorization_record_two = delivery.provenance.prepare_owner_authorization_record(candidate_identity_two, authorization_id="delivery-operation-two", issued_at=now.isoformat().replace("+00:00", "Z"), expires_at=(now + timedelta(hours=24)).isoformat().replace("+00:00", "Z"), signing_key_id="candidate-test-key", verification_context_sha256=hashlib.sha256(context_two_path.read_bytes()).hexdigest(), delivery_destination=str(root / "publication"), verification_completed_at=verification_completed)
+            record_two_path = material / "authorization-record-two.json"
+            signature_two_path = material / "authorization-record-two.sig"
+            record_two_path.write_bytes(delivery.provenance._canonical_json(authorization_record_two))
+            subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(private_key), "-in", str(record_two_path), "-out", str(signature_two_path)], check=True, capture_output=True)
+            envelope_two = delivery.provenance.assemble_owner_authorization_envelope(authorization_record_two, signature_two_path.read_bytes(), "candidate-test-key")
+            envelope_two_path = root / "authorization-envelope-two.json"
+            envelope_two_path.write_bytes(delivery.provenance._canonical_json(envelope_two) + b"\n")
             journal = root / "authorization-journal"
             journal.mkdir(mode=0o700)
             candidate_trust = delivery.provenance.AuthorizationTrustConfig(public_key, "candidate-test-key", key_fingerprint, checkout)
@@ -1651,6 +1774,13 @@ delivery.publish_synthetic_authorized_delivery_for_test(
             publication = root / "publication"
             receiving.mkdir(mode=0o700)
             publication.mkdir(mode=0o700)
+            expectation_root = root / "candidate-expectations"
+            operation_one_root = expectation_root / "operation-one"
+            operation_two_root = expectation_root / "operation-two"
+            for path in (expectation_root, operation_one_root, operation_two_root):
+                path.mkdir(mode=0o700)
+            identity_path_two = root / "candidate-identity-two.json"
+            identity_path_two.write_bytes(delivery.provenance._canonical_json(delivery._identity_payload(candidate_identity_two)) + b"\n")
             server_key = root / "server_key"
             client_key = root / "client_key"
             subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(server_key)], check=True, capture_output=True)
@@ -1667,9 +1797,13 @@ delivery.publish_synthetic_authorized_delivery_for_test(
             port.close()
             user = getpass.getuser()
             config = root / "sshd_config"
-            set_env = sshd_setenv({"PYTHONPATH": SCRIPT.parent, "CC_RECEIVER_REPOSITORY_ROOT": checkout, "CC_RECEIVER_RECEIVING_ROOT": receiving, "CC_RECEIVER_PUBLICATION_ROOT": publication, "CC_RECEIVER_EXPECTED_IDENTITY": identity_path, "CC_RECEIVER_TRUSTED_ROOT": trusted_root, "CC_RECEIVER_OFFLINE_EXPECTATION": root / "expectation.json", "CC_RECEIVER_ATTESTATION_CLI": gh_wrapper, "CC_RECEIVER_AUTHORIZATION_POLICY": policy_path, "CC_SYNTHETIC_VERIFIER_OUTPUT": verifier_output})
+            set_env = sshd_setenv({"PYTHONPATH": SCRIPT.parent, "CC_RECEIVER_REPOSITORY_ROOT": checkout, "CC_RECEIVER_RECEIVING_ROOT": receiving, "CC_RECEIVER_PUBLICATION_ROOT": publication, "CC_RECEIVER_EXPECTED_IDENTITY": identity_path, "CC_RECEIVER_TRUSTED_ROOT": trusted_root, "CC_RECEIVER_OFFLINE_EXPECTATION": root / "expectation.json", "CC_RECEIVER_EXPECTATION_ROOT": expectation_root, "CC_RECEIVER_ATTESTATION_CLI": gh_wrapper, "CC_RECEIVER_AUTHORIZATION_POLICY": policy_path, "CC_SYNTHETIC_VERIFIER_OUTPUT": verifier_output})
             (root / "expectation.json").write_bytes(json.dumps(expectation, sort_keys=True, separators=(",", ":")).encode())
-            for private_input in (service_zip, context_path, envelope_path, identity_path, trusted_root, bundle, verifier_output, policy_path, allowlist, root / "expectation.json"):
+            (operation_one_root / "expected-identity.json").write_bytes(identity_path.read_bytes())
+            (operation_one_root / "offline-expectation.json").write_bytes((root / "expectation.json").read_bytes())
+            (operation_two_root / "expected-identity.json").write_bytes(identity_path_two.read_bytes())
+            (operation_two_root / "offline-expectation.json").write_bytes((root / "expectation.json").read_bytes())
+            for private_input in (service_zip, context_path, context_two_path, envelope_path, envelope_two_path, identity_path, identity_path_two, trusted_root, bundle, verifier_output, policy_path, allowlist, root / "expectation.json", operation_one_root / "expected-identity.json", operation_one_root / "offline-expectation.json", operation_two_root / "expected-identity.json", operation_two_root / "offline-expectation.json"):
                 private_input.chmod(0o600)
             config.write_text("\n".join([f"Port {port_number}", "ListenAddress 127.0.0.1", f"HostKey {server_key}", f"AuthorizedKeysFile {authorized}", "PasswordAuthentication no", "KbdInteractiveAuthentication no", "PubkeyAuthentication yes", "UsePAM no", "StrictModes no", "LogLevel QUIET", "PermitUserEnvironment no", set_env]) + "\n", encoding="utf-8")
             config.chmod(0o600)
@@ -1684,7 +1818,7 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                     self.fail("candidate disposable sshd did not become ready")
 
                 def assert_receiver_environment(expected_paths: dict[str, Path]) -> None:
-                    environment_names = ["PYTHONPATH", *delivery.RECEIVER_CONFIG_ENV.values(), delivery.RECEIVER_AUTHORIZATION_POLICY_ENV, "CC_SYNTHETIC_VERIFIER_OUTPUT"]
+                    environment_names = ["PYTHONPATH", *delivery.RECEIVER_CONFIG_ENV.values(), delivery.RECEIVER_EXPECTATION_ROOT_ENV, delivery.RECEIVER_AUTHORIZATION_POLICY_ENV, "CC_SYNTHETIC_VERIFIER_OUTPUT"]
                     environment_probe = "import json,os; print(json.dumps({key: os.environ.get(key) for key in " + repr(environment_names) + "}, sort_keys=True))"
                     remote_environment = subprocess.run([
                         "ssh", "-F", "none", "-T", "-o", "BatchMode=yes", "-o", "RequestTTY=no",
@@ -1701,6 +1835,7 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                         "CC_RECEIVER_EXPECTED_IDENTITY": str(identity_path),
                         "CC_RECEIVER_TRUSTED_ROOT": str(trusted_root),
                         "CC_RECEIVER_OFFLINE_EXPECTATION": str(root / "expectation.json"),
+                        "CC_RECEIVER_EXPECTATION_ROOT": str(expectation_root),
                         "CC_RECEIVER_ATTESTATION_CLI": str(gh_wrapper),
                         "CC_RECEIVER_AUTHORIZATION_POLICY": str(expected_paths["policy"]),
                         "CC_SYNTHETIC_VERIFIER_OUTPUT": str(verifier_output),
@@ -1711,12 +1846,18 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                 known_hosts.write_text(f"[127.0.0.1]:{port_number} {server_pub[0]} {server_pub[1]}\n", encoding="utf-8")
                 known_hosts.chmod(0o600)
                 assert_receiver_environment({"receiving": receiving, "publication": publication, "policy": policy_path})
-                endpoint = delivery.SshDeliveryEndpoint(host="127.0.0.1", user=user, known_hosts=known_hosts, identity_file=client_key, destination=str(publication), remote_repository_root=str(checkout), remote_receiving_root=str(receiving), remote_publication_root=str(publication), remote_expected_identity=str(identity_path), remote_trusted_root=str(trusted_root), remote_offline_expectation=str(root / "expectation.json"), remote_attestation_cli=str(gh_wrapper), remote_authorization_policy=str(policy_path), port=port_number, execution_timeout_seconds=delivery.MAX_RECEIVING_SECONDS)
-                deliver = lambda: delivery.deliver_exact_artifact_over_ssh(endpoint, service_zip, candidate_identity, checkout, attestation_bundle=bundle, authorization_envelope=envelope_path, candidate_verification_context=context_path)
-                normal = deliver()
+                def endpoint(expected_identity: Path, offline_expectation: Path) -> delivery.SshDeliveryEndpoint:
+                    return delivery.SshDeliveryEndpoint(host="127.0.0.1", user=user, known_hosts=known_hosts, identity_file=client_key, destination=str(publication), remote_repository_root=str(checkout), remote_receiving_root=str(receiving), remote_publication_root=str(publication), remote_expected_identity=str(expected_identity), remote_trusted_root=str(trusted_root), remote_offline_expectation=str(offline_expectation), remote_attestation_cli=str(gh_wrapper), remote_authorization_policy=str(policy_path), port=port_number, execution_timeout_seconds=delivery.MAX_RECEIVING_SECONDS)
+
+                normal = delivery.deliver_exact_artifact_over_ssh(endpoint(operation_one_root / "expected-identity.json", operation_one_root / "offline-expectation.json"), service_zip, candidate_identity, checkout, attestation_bundle=bundle, authorization_envelope=envelope_path, candidate_verification_context=context_path)
                 self.assertEqual(normal.status, "published")
                 publication_path = publication / f"release-{delivery._identity_digest(candidate_identity)}"
                 self.assertTrue(publication_path.is_dir(), "normal candidate delivery did not publish")
+                second = delivery.deliver_exact_artifact_over_ssh(endpoint(operation_two_root / "expected-identity.json", operation_two_root / "offline-expectation.json"), service_zip, candidate_identity_two, checkout, attestation_bundle=bundle, authorization_envelope=envelope_two_path, candidate_verification_context=context_two_path)
+                self.assertEqual(second.status, "published")
+                second_publication_path = publication / f"release-{delivery._identity_digest(candidate_identity_two)}"
+                self.assertTrue(second_publication_path.is_dir(), "second candidate delivery did not publish")
+                self.assertNotEqual(publication_path, second_publication_path)
                 store = delivery.retention.RetentionStore(publication, repository_root=checkout, require_durable=False)
                 retained_state = store.load()
                 retained_record = retained_state["releases"][normal.identity_sha256]
@@ -1724,6 +1865,10 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                 self.assertEqual(set(retained_record["evidence"]), {"artifact-service.zip", "attestation-bundle.json", "authorization-envelope.json", "independent-verification-context.json", "verification-expectation.json", "verification-receipt.json", "trusted-root.jsonl"})
                 self.assertEqual(retained_record["roles"], ["pending", "reserved"])
                 delivery.provenance.AuthorizationReplayJournal(journal, repository_root=checkout).assert_reserved(envelope, candidate_identity, candidate_allowlist, candidate_trust, operation="forward-release")
+                second_retained_record = retained_state["releases"][second.identity_sha256]
+                self.assertEqual(second_retained_record["identity"], delivery._identity_payload(candidate_identity_two))
+                self.assertEqual(second_retained_record["roles"], ["pending", "reserved"])
+                delivery.provenance.AuthorizationReplayJournal(journal, repository_root=checkout).assert_reserved(envelope_two, candidate_identity_two, candidate_allowlist, candidate_trust, operation="forward-release")
 
                 # Full preparation integration: reuse this real retained
                 # candidate, signed reservation, hardened validator, and only
@@ -1911,7 +2056,7 @@ module.prepare_immutable_runtime(**args)
                 lost_policy_path = lost_root / "receiver-authorization-policy.json"
                 lost_policy_path.write_bytes(delivery.provenance._canonical_json({"contract": "clashcookies.receiver-authorization-policy", "version": 1, "repository": candidate_identity.repository, "destination": str(lost_publication), "artifact_class": candidate_identity.artifact_class, "authorization_context": delivery.provenance.OWNER_APPROVED_CANDIDATE_AUTHORIZATION_CONTEXT, "public_key_path": str(public_key), "key_id": "candidate-test-key", "key_fingerprint": key_fingerprint, "allowlist_path": str(allowlist), "journal_path": str(lost_journal)}))
                 lost_policy_path.chmod(0o600)
-                lost_receiver_env = sshd_setenv({"PYTHONPATH": SCRIPT.parent, "CC_RECEIVER_REPOSITORY_ROOT": checkout, "CC_RECEIVER_RECEIVING_ROOT": lost_receiving, "CC_RECEIVER_PUBLICATION_ROOT": lost_publication, "CC_RECEIVER_EXPECTED_IDENTITY": identity_path, "CC_RECEIVER_TRUSTED_ROOT": trusted_root, "CC_RECEIVER_OFFLINE_EXPECTATION": root / "expectation.json", "CC_RECEIVER_ATTESTATION_CLI": gh_wrapper, "CC_RECEIVER_AUTHORIZATION_POLICY": lost_policy_path, "CC_SYNTHETIC_VERIFIER_OUTPUT": verifier_output})
+                lost_receiver_env = sshd_setenv({"PYTHONPATH": SCRIPT.parent, "CC_RECEIVER_REPOSITORY_ROOT": checkout, "CC_RECEIVER_RECEIVING_ROOT": lost_receiving, "CC_RECEIVER_PUBLICATION_ROOT": lost_publication, "CC_RECEIVER_EXPECTED_IDENTITY": identity_path, "CC_RECEIVER_TRUSTED_ROOT": trusted_root, "CC_RECEIVER_OFFLINE_EXPECTATION": root / "expectation.json", "CC_RECEIVER_EXPECTATION_ROOT": expectation_root, "CC_RECEIVER_ATTESTATION_CLI": gh_wrapper, "CC_RECEIVER_AUTHORIZATION_POLICY": lost_policy_path, "CC_SYNTHETIC_VERIFIER_OUTPUT": verifier_output})
                 config.write_text("\n".join([f"Port {port_number}", "ListenAddress 127.0.0.1", f"HostKey {server_key}", f"AuthorizedKeysFile {authorized}", "PasswordAuthentication no", "KbdInteractiveAuthentication no", "PubkeyAuthentication yes", "UsePAM no", "StrictModes no", "LogLevel QUIET", "PermitUserEnvironment no", lost_receiver_env]) + "\n", encoding="utf-8")
                 config.chmod(0o600)
                 server.terminate()
@@ -1930,8 +2075,9 @@ module.prepare_immutable_runtime(**args)
                 drop_ssh.write_text(f"#!/bin/sh\n{shlex.quote(real_ssh)} \"$@\" >/dev/null\nstatus=$?\nif [ \"$status\" -eq 0 ]; then\n  printf '%s\\n' 'synthetic acknowledgment loss after successful receiver execution' >&2\n  exit 75\nfi\nexit \"$status\"\n", encoding="utf-8")
                 drop_ssh.chmod(0o700)
                 with patch.dict(os.environ, {"PATH": str(drop_directory) + os.pathsep + os.environ["PATH"]}):
-                    with self.assertRaisesRegex(delivery.DeliveryError, "synthetic acknowledgment loss after successful receiver execution"):
+                    with self.assertRaisesRegex(delivery.DeliveryError, "receiver rejected the trusted delivery") as loss:
                         lost_deliver()
+                    self.assertNotIn("synthetic acknowledgment loss after successful receiver execution", str(loss.exception))
                 lost_publication_path = lost_publication / f"release-{delivery._identity_digest(candidate_identity)}"
                 self.assertTrue(lost_publication_path.is_dir(), "receiver did not complete publication before the acknowledgment was lost")
                 lost_store = delivery.retention.RetentionStore(lost_publication, repository_root=checkout, require_durable=False)

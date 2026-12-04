@@ -7,7 +7,7 @@ py -3 --version >nul 2>nul
 if errorlevel 1 (
   where python >nul 2>nul
   if errorlevel 1 (
-    echo [deploy-prod] Python 3 (py -3 or python) is required. 1>&2
+    echo [deploy-prod] Python 3 ^(py -3 or python^) is required. 1>&2
     exit /b 2
   )
   set "DEPLOY_PROD_PYTHON=python"

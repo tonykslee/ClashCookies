@@ -149,6 +149,12 @@ def _remote_path(value: Any, label: str) -> str:
     return value
 
 
+def _receiver_expectation_root(config: DeployConfig) -> str:
+    request_root = config.receiver_path("activation_request_root")
+    root = f"{request_root}/.candidate-expectations"
+    return _remote_path(root, "receiver expectation root")
+
+
 def _run(command: Sequence[str], *, cwd: Path | None = None, timeout: int = 60, input_text: str | None = None) -> CommandResult:
     try:
         result = subprocess.run(list(command), cwd=str(cwd) if cwd else None, input=input_text, capture_output=True, text=True, timeout=timeout, check=False)
@@ -162,7 +168,33 @@ def _run(command: Sequence[str], *, cwd: Path | None = None, timeout: int = 60, 
 def _safe_failure(label: str, result: CommandResult) -> str:
     # Never echo command output: SSH, signing, and GitHub tools may include
     # operator-local paths or credential-bearing diagnostics.
-    return f"{label} failed with exit code {result.returncode}"
+    diagnostic = " ".join((result.stderr or result.stdout).split()).lower()
+    categories = (
+        ("expectation", "receiver expectation selection is incompatible"),
+        ("allowlist", "receiver authorization allowlist rejected the request"),
+        ("authorization", "receiver authorization evidence was rejected"),
+        ("host key", "SSH host key verification failed"),
+        ("timed out", "operation timed out"),
+        ("timeout", "operation exceeded its timeout"),
+    )
+    detail = next((message for marker, message in categories if marker in diagnostic), "no safe diagnostic detail available")
+    return f"{label} failed with exit code {result.returncode}: {detail}"
+
+
+def _safe_delivery_failure(error: BaseException) -> str:
+    diagnostic = " ".join(str(error).split()).lower()
+    categories = (
+        ("execution timeout", "SSH execution timeout is out of bounds"),
+        ("expectation", "receiver expectation selection was rejected"),
+        ("allowlist", "receiver authorization allowlist rejected the request"),
+        ("authorization", "receiver authorization evidence was rejected"),
+        ("host key", "SSH host key verification failed"),
+        ("timed out", "trusted SSH delivery timed out"),
+        ("deadline", "trusted SSH delivery exceeded its deadline"),
+        ("acknowledgment", "receiver acknowledgment was invalid"),
+        ("publication", "receiver immutable publication failed"),
+    )
+    return next((message for marker, message in categories if marker in diagnostic), "trusted SSH delivery was rejected")
 
 
 def _local_digest(path: Path) -> tuple[str, int]:
@@ -243,6 +275,22 @@ class DeployConfig:
             return None
         return _absolute(value, f"custody.{name}")
 
+    def operator_path(self, name: str, *, required: bool = True) -> Path | None:
+        """Resolve a security-sensitive owner input from one unambiguous section."""
+        local_present = name in self.local
+        custody_present = name in self.custody
+        if not local_present and not custody_present:
+            if not required:
+                return None
+            _fail(f"local.{name} or custody.{name} is required")
+        local = self.local_path(name) if local_present else None
+        custody = self.custody_path(name) if custody_present else None
+        if local is not None and custody is not None:
+            local_key = os.path.normcase(str(local.resolve(strict=False)))
+            custody_key = os.path.normcase(str(custody.resolve(strict=False)))
+            _require(local_key == custody_key, f"local.{name} and custody.{name} are ambiguous")
+        return local or custody
+
     def receiver_path(self, name: str, *, required: bool = True) -> str | None:
         value = self.receiver.get(name)
         if value is None and not required:
@@ -290,7 +338,7 @@ def _validate_config(config: DeployConfig) -> list[str]:
             _fail(f"custody.{name} must remain outside the repository")
         capture(check_custody_path)
     for name in ("allowlist", "known_hosts", "ssh_identity", "signing_private_key", "signing_public_key"):
-        capture(lambda name=name: _safe_local(config.local_path(name) if name in config.local else config.custody_path(name), name, directory=False))
+        capture(lambda name=name: _safe_local(config.operator_path(name), name, directory=False))
     for name in ("ssh_executable", "openssl_executable", "gh_executable", "git_executable", "python_executable"):
         def check_executable(name: str = name) -> None:
             value = config.local.get(name)
@@ -303,6 +351,8 @@ def _validate_config(config: DeployConfig) -> list[str]:
     capture(lambda: _require(isinstance(config.local.get("ssh_host"), str) and bool(re.fullmatch(r"[A-Za-z0-9._-]+", config.local["ssh_host"])), "local.ssh_host is required and malformed"))
     capture(lambda: _require(isinstance(config.local.get("ssh_user"), str) and bool(re.fullmatch(r"[A-Za-z0-9._-]+", config.local["ssh_user"])), "local.ssh_user is required and malformed"))
     capture(lambda: _require(type(config.local.get("ssh_port", 22)) is int and 1 <= config.local.get("ssh_port", 22) <= 65535, "local.ssh_port is malformed"))
+    capture(lambda: _require(type(config.local.get("ssh_connect_timeout_seconds", 10)) is int and 1 <= config.local.get("ssh_connect_timeout_seconds", 10) <= 60, "local.ssh_connect_timeout_seconds must be between 1 and 60 seconds"))
+    capture(lambda: _require(type(config.local.get("ssh_execution_timeout_seconds", sender.MAX_RECEIVING_SECONDS)) is int and 1 <= config.local.get("ssh_execution_timeout_seconds", sender.MAX_RECEIVING_SECONDS) <= sender.MAX_RECEIVING_SECONDS, f"local.ssh_execution_timeout_seconds must be between 1 and {sender.MAX_RECEIVING_SECONDS} seconds"))
     capture(lambda: _require(config.transport.get("delivery", "ssh") == "ssh", "delivery transport must remain trusted SSH"))
     capture(lambda: _require(config.transport.get("activation", "workflow") == "workflow", "activation transport must be workflow; direct SSH fallback is not supported"))
     capture(lambda: _require(isinstance(config.transport.get("workflow_name", "Deploy Production"), str), "workflow name is malformed"))
@@ -341,6 +391,50 @@ def _run_candidates(config: DeployConfig, workflow: str, target_sha: str, runner
     matches = [row for row in rows if isinstance(row, dict) and row.get("head_sha") == target_sha and row.get("event") == "push" and row.get("head_branch") == "main" and row.get("status") == "completed" and row.get("conclusion") == "success"]
     _require(len(matches) == 1, f"successful {workflow} run for origin/main is missing or ambiguous")
     return matches[0]
+
+
+def _repository_identity(metadata: Any, label: str, identity: Any) -> dict[str, Any]:
+    _require(isinstance(metadata, dict), f"{label} repository metadata is missing")
+    _require(metadata.get("id") == identity.repository_id and metadata.get("full_name") == identity.repository, f"{label} repository identity is contradictory")
+    owner = metadata.get("owner")
+    _require(isinstance(owner, dict) and owner.get("id") == identity.repository_owner_id, f"{label} repository owner identity is contradictory")
+    return metadata
+
+
+def _verified_repository_metadata(config: DeployConfig, candidate_run: dict[str, Any], identity: Any, runner: Runner) -> dict[str, str]:
+    """Bind launcher metadata to the verified run identity and GitHub's repo endpoint."""
+    listed_repository = _repository_identity(candidate_run.get("repository"), "candidate run", identity)
+    authoritative = _repository_identity(_gh_json(config, f"repos/{identity.repository}", runner), "authoritative", identity)
+    authoritative_private = authoritative.get("private")
+    authoritative_visibility = authoritative.get("visibility")
+    _require(type(authoritative_private) is bool and authoritative_visibility in {"public", "private", "internal"}, "authoritative repository visibility metadata is malformed")
+    if authoritative_private:
+        _require(authoritative_visibility == "private", "repository visibility evidence conflicts")
+    else:
+        _require(authoritative_visibility in {"public", "internal"}, "repository visibility evidence conflicts")
+
+    listed_private = listed_repository.get("private")
+    if listed_private is not None:
+        _require(type(listed_private) is bool, "candidate run repository private metadata is malformed")
+        _require(listed_private == authoritative_private, "repository visibility evidence conflicts")
+    listed_visibility = listed_repository.get("visibility")
+    if listed_visibility is not None:
+        _require(listed_visibility in {"public", "private", "internal"}, "candidate run repository visibility metadata is malformed")
+        _require(listed_visibility == authoritative_visibility, "repository visibility evidence conflicts")
+
+    exact_run = _gh_json(config, f"repos/{identity.repository}/actions/runs/{candidate_run['id']}/attempts/{candidate_run['run_attempt']}", runner)
+    exact_repository = _repository_identity(exact_run.get("repository") if isinstance(exact_run, dict) else None, "exact candidate run", identity)
+    exact_private = exact_repository.get("private")
+    _require(type(exact_private) is bool and exact_private == authoritative_private, "repository visibility evidence conflicts")
+    exact_visibility = exact_repository.get("visibility")
+    if exact_visibility is not None:
+        _require(exact_visibility in {"public", "private", "internal"} and exact_visibility == authoritative_visibility, "repository visibility evidence conflicts")
+    workflow_name = exact_run.get("name") if isinstance(exact_run, dict) else None
+    _require(isinstance(workflow_name, str) and workflow_name != "", "candidate workflow name is missing from exact run metadata")
+    listed_workflow_name = candidate_run.get("name")
+    if listed_workflow_name is not None:
+        _require(isinstance(listed_workflow_name, str) and listed_workflow_name == workflow_name, "candidate workflow name evidence is contradictory")
+    return {"repository_visibility": authoritative_visibility, "workflow_name": workflow_name}
 
 
 def _selection_request(provenance: Any, config: DeployConfig, target_sha: str, candidate_run: dict[str, Any], standard_run: dict[str, Any]) -> dict[str, Any]:
@@ -388,7 +482,7 @@ def resolve_candidate(config: DeployConfig, workspace: Path, runner: Runner = _r
     request = _selection_request(provenance, config, target_sha, candidate_run, standard_run)
     selection_path = workspace / "selection-request.json"
     _write_json(selection_path, request)
-    allowlist_path = config.local_path("allowlist")
+    allowlist_path = config.operator_path("allowlist")
     print(json.dumps({
         "label": "proposed candidate metadata (not independently verified)",
         "mainSha": request.get("source_sha"),
@@ -419,13 +513,8 @@ def resolve_candidate(config: DeployConfig, workspace: Path, runner: Runner = _r
     identity_path.write_bytes(provenance._canonical_json(provenance._authorization_identity_payload(identity)) + b"\n")
     context_path.write_bytes(provenance._canonical_json(context) + b"\n")
     identity_digest = provenance._identity_fingerprint(identity)
-    repository_metadata = candidate_run.get("repository")
-    _require(isinstance(repository_metadata, dict), "candidate run repository metadata is missing")
-    repository_visibility = repository_metadata.get("visibility")
-    workflow_name = candidate_run.get("name")
-    _require(repository_visibility in {"public", "private", "internal"}, "candidate run repository visibility is missing or unsupported")
-    _require(isinstance(workflow_name, str) and workflow_name != "", "candidate run workflow name is missing")
-    return {"targetSha": target_sha, "identity": identity, "identityPath": identity_path, "contextPath": context_path, "verificationContext": context, "verificationMetadata": {"repository_visibility": repository_visibility, "workflow_name": workflow_name}, "identityDigest": identity_digest, "contextDigest": context_digest, "serviceZip": workspace / "artifact-service.zip", "attestation": workspace / "attestation-bundle.json", "selection": selection, "candidateRun": {"id": candidate_run["id"], "attempt": candidate_run["run_attempt"]}, "standardCiRun": {"id": standard_run["id"], "attempt": standard_run["run_attempt"]}}
+    verification_metadata = _verified_repository_metadata(config, candidate_run, identity, runner)
+    return {"targetSha": target_sha, "identity": identity, "identityPath": identity_path, "contextPath": context_path, "verificationContext": context, "verificationMetadata": verification_metadata, "identityDigest": identity_digest, "contextDigest": context_digest, "serviceZip": workspace / "artifact-service.zip", "attestation": workspace / "attestation-bundle.json", "selection": selection, "candidateRun": {"id": candidate_run["id"], "attempt": candidate_run["run_attempt"]}, "standardCiRun": {"id": standard_run["id"], "attempt": standard_run["run_attempt"]}}
 
 
 def _confirm(prompt: str, input_fn: Callable[[str], str]) -> bool:
@@ -437,8 +526,8 @@ def _confirm(prompt: str, input_fn: Callable[[str], str]) -> bool:
 
 def _ssh_args(config: DeployConfig, *, scp: bool = False) -> list[str]:
     executable = str(config.local.get("scp_executable" if scp else "ssh_executable", "scp" if scp else "ssh"))
-    known_hosts = config.local_path("known_hosts")
-    identity = config.local_path("ssh_identity")
+    known_hosts = config.operator_path("known_hosts")
+    identity = config.operator_path("ssh_identity")
     _require(known_hosts is not None and identity is not None, "SSH trust files are required", EXIT_AUTHORIZATION)
     host = f"{config.local.get('ssh_user')}@{config.local.get('ssh_host')}"
     args = [executable, "-F", "none", "-o", "BatchMode=yes", "-o", "RequestTTY=no", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "ProxyCommand=none", "-o", "ProxyJump=none", "-o", "ControlMaster=no", "-o", "GlobalKnownHostsFile=none", "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}", "-o", f"IdentityFile={identity}", "-o", "IdentitiesOnly=yes", "-o", "ConnectionAttempts=1", "-o", f"ConnectTimeout={int(config.local.get('ssh_connect_timeout_seconds', 10))}"]
@@ -487,9 +576,9 @@ def _prepare_authorization(provenance: Any, identity: Any, *, authorization_id: 
     # the human-readable newline used by retained JSON evidence files.
     record_path.write_bytes(provenance._canonical_json(record))
     _require(_confirm(f"Sign and authorize {scope} for this exact release? [y/N] ", input_fn), f"owner declined {scope} authorization", EXIT_DECLINED)
-    private_key = config.local_path("signing_private_key")
-    public_key = config.local_path("signing_public_key")
-    allowlist_path = config.local_path("allowlist")
+    private_key = config.operator_path("signing_private_key")
+    public_key = config.operator_path("signing_public_key")
+    allowlist_path = config.operator_path("allowlist")
     _require(private_key is not None and public_key is not None and allowlist_path is not None, "signing custody is incomplete", EXIT_AUTHORIZATION)
     result = runner([str(config.local.get("openssl_executable", "openssl")), "pkeyutl", "-sign", "-rawin", "-inkey", str(private_key), "-in", str(record_path), "-out", str(signature_path)], cwd=config.repository_root, timeout=60)
     _require(result.returncode == 0, _safe_failure("owner signing", result), EXIT_AUTHORIZATION)
@@ -505,7 +594,7 @@ def _prepare_authorization(provenance: Any, identity: Any, *, authorization_id: 
 
 def _endpoint(config: DeployConfig, sender_module: Any, receiver_paths: dict[str, str] | None = None) -> Any:
     paths = receiver_paths or {}
-    return sender_module.SshDeliveryEndpoint(host=str(config.local["ssh_host"]), user=str(config.local["ssh_user"]), known_hosts=config.local_path("known_hosts"), identity_file=config.local_path("ssh_identity"), destination=config.receiver_path("destination"), remote_repository_root=config.receiver_path("repository_root"), remote_receiving_root=config.receiver_path("receiving_root"), remote_publication_root=config.receiver_path("publication_root"), remote_expected_identity=paths.get("expected_identity", config.receiver_path("expected_identity")), remote_trusted_root=config.receiver_path("trusted_root"), remote_offline_expectation=paths.get("offline_expectation", config.receiver_path("offline_expectation")), remote_attestation_cli=config.receiver_path("attestation_cli"), remote_authorization_policy=config.receiver_path("authorization_policy"), port=int(config.local.get("ssh_port", 22)), connect_timeout_seconds=int(config.local.get("ssh_connect_timeout_seconds", 10)), execution_timeout_seconds=int(config.local.get("ssh_execution_timeout_seconds", 10800)), ssh_executable=str(config.local.get("ssh_executable", "ssh")))
+    return sender_module.SshDeliveryEndpoint(host=str(config.local["ssh_host"]), user=str(config.local["ssh_user"]), known_hosts=config.operator_path("known_hosts"), identity_file=config.operator_path("ssh_identity"), destination=config.receiver_path("destination"), remote_repository_root=config.receiver_path("repository_root"), remote_receiving_root=config.receiver_path("receiving_root"), remote_publication_root=config.receiver_path("publication_root"), remote_expected_identity=paths.get("expected_identity", config.receiver_path("expected_identity")), remote_trusted_root=config.receiver_path("trusted_root"), remote_offline_expectation=paths.get("offline_expectation", config.receiver_path("offline_expectation")), remote_attestation_cli=config.receiver_path("attestation_cli"), remote_authorization_policy=config.receiver_path("authorization_policy"), port=int(config.local.get("ssh_port", 22)), connect_timeout_seconds=int(config.local.get("ssh_connect_timeout_seconds", 10)), execution_timeout_seconds=int(config.local.get("ssh_execution_timeout_seconds", sender_module.MAX_RECEIVING_SECONDS)), ssh_executable=str(config.local.get("ssh_executable", "ssh")))
 
 
 def _fresh_receiver_expectation(candidate: dict[str, Any], config: DeployConfig) -> dict[str, Any]:
@@ -535,7 +624,47 @@ def _fresh_receiver_expectation(candidate: dict[str, Any], config: DeployConfig)
 def _verify_receiver_revision_policy(config: DeployConfig, candidate: dict[str, Any], runner: Runner) -> dict[str, Any]:
     policy_path = config.receiver_path("authorization_policy")
     identity = candidate["identity"]
-    command = [str(config.receiver.get("receiver_python_executable", "python3")), "-c", "import hashlib,json,os,sys; check=lambda ok,msg: None if ok else (_ for _ in ()).throw(SystemExit(msg)); p=sys.argv[1]; raw=open(p,'rb').read(); policy=json.loads(raw.decode('utf-8')); a=json.loads(open(policy['allowlist_path'],'rb').read()); check(policy.get('contract') == 'clashcookies.receiver-authorization-policy' and policy.get('version') == 1,'receiver authorization policy contract is invalid'); check(a.get('producer_workflow') == sys.argv[2] and a.get('signer_workflow') == sys.argv[3],'receiver authorization workflow is not exact'); check(sys.argv[4] in a.get('producer_revisions',[]) and sys.argv[5] in a.get('signer_revisions',[]),'receiver authorization revision is not allowlisted'); publication=sys.argv[6]; check(os.path.isdir(publication) and not os.path.islink(publication),'receiver publication root is not a real directory'); publication_name='release-'+sys.argv[7]; check(not os.path.lexists(os.path.join(publication,publication_name)),'exact candidate immutable publication already exists'); print(json.dumps({'policySha256':hashlib.sha256(raw).hexdigest(),'allowlistReady':True,'publicationName':publication_name,'publicationAbsent':True}))", policy_path, identity.producer_workflow, identity.signer_workflow, identity.producer_revision, identity.signer_revision, config.receiver_path("publication_root"), candidate["identityDigest"]]
+    expectation_root = _receiver_expectation_root(config)
+    policy_probe = """
+import hashlib, json, os, stat, sys
+def check(ok, message):
+    if not ok:
+        raise SystemExit(message)
+policy_path = sys.argv[1]
+raw = open(policy_path, "rb").read()
+policy = json.loads(raw.decode("utf-8"))
+allowlist = json.loads(open(policy["allowlist_path"], "rb").read())
+check(policy.get("contract") == "clashcookies.receiver-authorization-policy" and policy.get("version") == 1, "receiver authorization policy contract is invalid")
+check(allowlist.get("producer_workflow") == sys.argv[2] and allowlist.get("signer_workflow") == sys.argv[3], "receiver authorization workflow is not exact")
+check(sys.argv[4] in allowlist.get("producer_revisions", []) and sys.argv[5] in allowlist.get("signer_revisions", []), "receiver authorization revision is not allowlisted")
+publication = sys.argv[6]
+check(os.path.isdir(publication) and not os.path.islink(publication), "receiver publication root is not a real directory")
+publication_name = "release-" + sys.argv[7]
+check(not os.path.lexists(os.path.join(publication, publication_name)), "exact candidate immutable publication already exists")
+configured_root = os.environ.get("CC_RECEIVER_EXPECTATION_ROOT")
+check(configured_root == sys.argv[8], "receiver expectation root is not configured for operation-specific selection")
+def check_external_directory(path, label):
+    current = path
+    while True:
+        metadata = os.lstat(current)
+        check(stat.S_ISDIR(metadata.st_mode) and not stat.S_ISLNK(metadata.st_mode), label + " ancestor is not a real directory")
+        if current == path:
+            check(metadata.st_uid == os.geteuid(), label + " is not owner-controlled")
+            check(stat.S_IMODE(metadata.st_mode) & 0o077 == 0, label + " is not private")
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+check_external_directory(configured_root, "receiver expectation root")
+fixed_identity = os.environ.get("CC_RECEIVER_EXPECTED_IDENTITY")
+fixed_offline = os.environ.get("CC_RECEIVER_OFFLINE_EXPECTATION")
+check(fixed_identity == sys.argv[9] and fixed_offline == sys.argv[10], "receiver fixed expectation configuration is not exact")
+def is_below(path, root):
+    return path == root or path.startswith(root.rstrip("/") + "/")
+check(not is_below(fixed_identity, configured_root) and not is_below(fixed_offline, configured_root), "receiver fixed expectation paths are inside the operation-specific root")
+print(json.dumps({"policySha256": hashlib.sha256(raw).hexdigest(), "allowlistReady": True, "publicationName": publication_name, "publicationAbsent": True, "expectationSelection": "operation-specific", "expectationRoot": configured_root}))
+"""
+    command = [str(config.receiver.get("receiver_python_executable", "python3")), "-c", policy_probe, policy_path, identity.producer_workflow, identity.signer_workflow, identity.producer_revision, identity.signer_revision, config.receiver_path("publication_root"), candidate["identityDigest"], expectation_root, config.receiver_path("expected_identity"), config.receiver_path("offline_expectation")]
     result = _remote(config, command, runner, timeout=60)
     try:
         evidence = json.loads(result.stdout)
@@ -543,6 +672,7 @@ def _verify_receiver_revision_policy(config: DeployConfig, candidate: dict[str, 
         _fail("receiver authorization policy probe returned malformed evidence", EXIT_AUTHORIZATION)
     _require(isinstance(evidence, dict) and evidence.get("allowlistReady") is True and SHA256_RE.fullmatch(str(evidence.get("policySha256", ""))) is not None, "receiver revision allowlist is not ready for the exact candidate", EXIT_AUTHORIZATION)
     _require(evidence.get("publicationAbsent") is True and evidence.get("publicationName") == f"release-{candidate['identityDigest']}", "exact candidate immutable publication already exists", EXIT_RECONCILIATION)
+    _require(evidence.get("expectationSelection") == "operation-specific" and evidence.get("expectationRoot") == expectation_root, "receiver expectation selection is incompatible with the operation-specific launcher flow", EXIT_AUTHORIZATION)
     return evidence
 
 
@@ -580,14 +710,14 @@ def _publish_private_no_replace(config: DeployConfig, local_path: Path, remote_d
 
 
 def _prepare_receiver_expectations(config: DeployConfig, candidate: dict[str, Any], operation_id: str, workspace: Path, runner: Runner) -> dict[str, str]:
+    _require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", operation_id) is not None, "operation ID is not valid for receiver expectation custody", EXIT_RECONCILIATION)
     expectation = _fresh_receiver_expectation(candidate, config)
     identity_path = workspace / "receiver-expected-identity.json"
     expectation_path = workspace / "receiver-offline-expectation.json"
     _write_json(identity_path, provenance._authorization_identity_payload(candidate["identity"]))
     _write_json(expectation_path, expectation)
-    request_root = config.receiver_path("activation_request_root")
-    remote_dir = f"{request_root}/.candidate-expectations/{operation_id}"
-    remote_parent = f"{request_root}/.candidate-expectations"
+    remote_parent = _receiver_expectation_root(config)
+    remote_dir = f"{remote_parent}/{operation_id}"
     _remote_path(remote_parent, "receiver expectation parent")
     _remote_path(remote_dir, "receiver expectation directory")
     _remote_shell(config, f"set -eu; umask 077; mkdir -m 700 -p -- {shlex.quote(remote_parent)}; test -d {shlex.quote(remote_parent)}; test ! -L {shlex.quote(remote_parent)}; test \"$(stat -c '%a' -- {shlex.quote(remote_parent)})\" = 700; test ! -e {shlex.quote(remote_dir)}; mkdir -m 700 -- {shlex.quote(remote_dir)}; test \"$(stat -c '%a' -- {shlex.quote(remote_dir)})\" = 700", runner, timeout=60)
@@ -996,7 +1126,7 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
         delivery_result = sender.deliver_exact_artifact_over_ssh(_endpoint(config, sender, receiver_expectations), candidate["serviceZip"], candidate["identity"], config.repository_root, attestation_bundle=candidate["attestation"], authorization_envelope=delivery_envelope, candidate_verification_context=candidate["contextPath"])
     except Exception as error:
         _mark_reconciliation(workspace, manifest, "trusted delivery failed after authorization")
-        _fail(f"trusted delivery failed after authorization; reconcile the exact operation: {type(error).__name__}", EXIT_RECONCILIATION)
+        _fail(f"trusted delivery failed after authorization; reconcile the exact operation: {_safe_delivery_failure(error)}", EXIT_RECONCILIATION)
     delivery_evidence = {"status": delivery_result.status, "publication": delivery_result.publication, "identitySha256": delivery_result.identity_sha256, "artifactServiceZipSha256": delivery_result.artifact_service_zip_sha256, "artifactServiceZipBytes": delivery_result.artifact_service_zip_bytes, "archiveSha256": delivery_result.archive_sha256, "archiveBytes": delivery_result.archive_bytes, "offlineAttestation": delivery_result.offline_attestation, "authorizationReserved": delivery_result.authorization_reserved}
     delivery_evidence_path = workspace / "delivery-result.json"
     _write_json(delivery_evidence_path, delivery_evidence)

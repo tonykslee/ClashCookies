@@ -67,6 +67,7 @@ DEFAULT_DATABASE_HEADROOM_BYTES = 512 * 1024 * 1024
 DEFAULT_HOST_HEADROOM_BYTES = 256 * 1024 * 1024
 DEFAULT_INCREMENTAL_PRESERVATION_BYTES = 0
 RECEIVER_AUTHORIZATION_POLICY_ENV = "CC_RECEIVER_AUTHORIZATION_POLICY"
+RECEIVER_EXPECTATION_ROOT_ENV = "CC_RECEIVER_EXPECTATION_ROOT"
 RECEIVER_CONFIG_ENV = {
     "repository_root": "CC_RECEIVER_REPOSITORY_ROOT",
     "receiving_root": "CC_RECEIVER_RECEIVING_ROOT",
@@ -77,6 +78,7 @@ RECEIVER_CONFIG_ENV = {
     "attestation_cli": "CC_RECEIVER_ATTESTATION_CLI",
 }
 ALLOWED_FILES = {"artifact-service.zip", "attestation-bundle.json", "authorization-envelope.json", "independent-verification-context.json"}
+OPERATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 class DeliveryError(RuntimeError):
@@ -690,17 +692,98 @@ def _validate_provenance_binding(identity: Any, expectation: dict[str, Any], ver
         _fail(str(error))
 
 
-def _enforce_receiver_configuration(args: argparse.Namespace) -> None:
-    """Require SSH entry arguments to equal receiver-owned immutable configuration."""
+def _enforce_receiver_configuration(args: argparse.Namespace) -> dict[str, str]:
+    """Require SSH entry arguments to use receiver-owned expectation custody."""
+    def canonical_path(value: Any, label: str) -> str:
+        _require(isinstance(value, str) and re.fullmatch(r"/[A-Za-z0-9_./:-]*", value) is not None, f"{label} must be an explicit normalized absolute path")
+        parsed = PurePosixPath(value)
+        _require(parsed.is_absolute() and posixpath.normpath(value) == value and ".." not in parsed.parts, f"{label} must be an explicit normalized absolute path")
+        return value
+
+    def is_below(path: str, root: str) -> bool:
+        try:
+            PurePosixPath(path).relative_to(PurePosixPath(root))
+            return True
+        except ValueError:
+            return False
+
     for argument, variable in RECEIVER_CONFIG_ENV.items():
         configured = os.environ.get(variable)
         _require(isinstance(configured, str) and configured != "", f"receiver configuration {variable} is not set")
-        if argument == "attestation_cli":
+        configured = canonical_path(configured, f"receiver configuration {variable}")
+        if argument in {"attestation_cli", "expected_identity", "offline_expectation"}:
             continue
         supplied = str(getattr(args, argument))
-        _require(os.path.abspath(configured) == os.path.abspath(supplied), f"receiver argument {argument} does not match receiver-owned configuration")
+        _require(canonical_path(supplied, f"receiver argument {argument}") == configured, f"receiver argument {argument} does not match receiver-owned configuration")
     configured_cli = os.environ.get(RECEIVER_CONFIG_ENV["attestation_cli"])
     _require(os.environ.get("GH_ATTESTATION_CLI") == configured_cli, "SSH verifier executable is not the receiver-owned pinned executable")
+    configured_identity = canonical_path(os.environ[RECEIVER_CONFIG_ENV["expected_identity"]], "receiver configured expected identity")
+    configured_offline = canonical_path(os.environ[RECEIVER_CONFIG_ENV["offline_expectation"]], "receiver configured offline expectation")
+    supplied_identity = canonical_path(str(args.expected_identity), "receiver argument expected identity")
+    supplied_offline = canonical_path(str(args.offline_expectation), "receiver argument offline expectation")
+    root_value = os.environ.get(RECEIVER_EXPECTATION_ROOT_ENV)
+    root = canonical_path(root_value, f"receiver expectation root {RECEIVER_EXPECTATION_ROOT_ENV}") if root_value is not None else None
+    fixed_identity = configured_identity == supplied_identity
+    fixed_offline = configured_offline == supplied_offline
+    _require(fixed_identity == fixed_offline, "receiver expectation selection mixes fixed and operation-specific paths")
+    if fixed_identity:
+        if root is not None:
+            _require(not is_below(configured_identity, root) and not is_below(configured_offline, root), "receiver fixed expectation paths must remain outside the operation-specific root")
+        return {"mode": "fixed"}
+    _require(root is not None, f"receiver expectation root {RECEIVER_EXPECTATION_ROOT_ENV} is not configured")
+    identity_path = supplied_identity
+    offline_path = supplied_offline
+    identity_relative = posixpath.relpath(identity_path, root)
+    offline_relative = posixpath.relpath(offline_path, root)
+    identity_parts = PurePosixPath(identity_relative).parts
+    offline_parts = PurePosixPath(offline_relative).parts
+    _require(len(identity_parts) == 2 and identity_parts[1] == "expected-identity.json", "receiver expected identity is outside the configured expectation root")
+    _require(len(offline_parts) == 2 and offline_parts[1] == "offline-expectation.json", "receiver offline expectation is outside the configured expectation root")
+    _require(identity_parts[0] == offline_parts[0] and OPERATION_ID_RE.fullmatch(identity_parts[0]) is not None, "receiver expectation pair is not operation-specific")
+    return {"mode": "operation", "root": root, "operation_id": identity_parts[0]}
+
+
+def _validate_operation_expectation_custody(selection: dict[str, str], repository_root: Path, receiving_root: Path, publication_root: Path) -> None:
+    if selection.get("mode") != "operation":
+        return
+    root = Path(selection["root"])
+    operation_root = root / selection["operation_id"]
+    _assert_external_directory(root, repository_root, "receiver expectation root")
+    _assert_external_directory(operation_root, repository_root, "receiver operation expectation directory")
+    _require(stat.S_IMODE(os.lstat(root).st_mode) & 0o077 == 0, "receiver expectation root is not private")
+    _require(stat.S_IMODE(os.lstat(operation_root).st_mode) & 0o077 == 0, "receiver operation expectation directory is not private")
+    _assert_non_overlapping([(root, "receiver expectation root"), (receiving_root, "receiving workspace"), (publication_root, "publication directory")])
+
+
+def _bind_operation_expectations_to_authorization(selection: dict[str, str], authorization: Any) -> None:
+    if selection.get("mode") != "operation":
+        return
+    authorization_id = getattr(authorization, "authorization_id", "")
+    retry_key = getattr(authorization, "retry_key", "")
+    _require(authorization_id.startswith("delivery-"), "operation expectation path is not bound to a delivery authorization")
+    operation_id = authorization_id.removeprefix("delivery-")
+    _require(operation_id == selection["operation_id"] and retry_key == authorization_id, "operation expectation path does not match the verified delivery authorization")
+
+
+def _safe_receiver_diagnostic(raw: bytes | str) -> str:
+    """Return one bounded, non-sensitive category for receiver diagnostics."""
+    text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+    text = " ".join(text.split()).lower()
+    categories = (
+        ("host key", "SSH Host key verification failed"),
+        ("receiver configuration", "receiver-owned configuration rejected the request"),
+        ("expectation", "receiver expectation selection was rejected"),
+        ("allowlist", "receiver authorization allowlist rejected the request"),
+        ("authorization", "receiver authorization evidence was rejected"),
+        ("attestation", "receiver attestation verification failed"),
+        ("publication", "receiver immutable publication failed"),
+        ("timed out", "trusted SSH delivery timed out"),
+        ("deadline", "trusted SSH delivery exceeded its deadline"),
+    )
+    for marker, category in categories:
+        if marker in text:
+            return category
+    return "receiver rejected the trusted delivery"
 
 
 def _safe_publication_name(identity: Any) -> str:
@@ -1372,10 +1455,10 @@ def _ssh_stream(endpoint: SshDeliveryEndpoint, repository_root: Path, header: by
         process.wait(timeout=max(0.1, min(1.0, deadline - time.monotonic())))
         if write_error:
             diagnostics = bytes(collected["stderr"]).decode("utf-8", "replace")[-400:]
-            _fail(f"SSH artifact stream failed: {write_error[0]}; receiver diagnostics: {diagnostics}")
+            _fail(f"SSH artifact stream failed: {write_error[0]}; {_safe_receiver_diagnostic(diagnostics)}")
         if output_errors:
             _fail(f"SSH receiver output drain failed: {output_errors[0]}")
-        _require(process.returncode == 0, f"SSH artifact receiver failed: {bytes(collected['stderr']).decode('utf-8', 'replace')[-400:]}")
+        _require(process.returncode == 0, f"SSH artifact receiver failed: {_safe_receiver_diagnostic(bytes(collected['stderr']))}")
         try:
             acknowledgment = json.loads(bytes(collected["stdout"]).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -1496,6 +1579,10 @@ def receive_command(args: argparse.Namespace) -> int:
     repository_root = Path(args.repository_root)
     receiving_root = Path(args.receiving_root)
     publication_root = Path(args.publication_root)
+    expectation_selection = _enforce_receiver_configuration(args)
+    _assert_external_directory(receiving_root, repository_root, "receiving workspace")
+    _assert_external_directory(publication_root, repository_root, "publication directory")
+    _validate_operation_expectation_custody(expectation_selection, repository_root, receiving_root, publication_root)
     expected_identity_path = Path(args.expected_identity)
     expected_identity = _load_identity_file(expected_identity_path, repository_root)
     candidate_delivery = expected_identity.artifact_class == provenance.PRODUCTION_CANDIDATE_ARTIFACT_CLASS
@@ -1503,9 +1590,7 @@ def receive_command(args: argparse.Namespace) -> int:
     authorization_public_key = authorization_allowlist_path = authorization_journal_path = None
     if candidate_delivery:
         _require(authorization_policy_path is not None, "candidate receiver requires an explicit receiver-side authorization policy")
-    _enforce_receiver_configuration(args)
-    _assert_external_directory(receiving_root, repository_root, "receiving workspace")
-    _assert_external_directory(publication_root, repository_root, "publication directory")
+    _require(expectation_selection.get("mode") != "operation" or candidate_delivery, "operation-specific receiver expectations require a production-candidate authorization")
     _assert_non_overlapping([(receiving_root, "receiving workspace"), (publication_root, "publication directory"), (expected_identity_path, "expected identity"), *([(authorization_policy_path, "authorization policy")] if candidate_delivery else [])])
     limits = DeliveryLimits()
     maximum_evidence = limits.max_bundle_bytes + (limits.max_authorization_bytes + limits.max_bundle_bytes if candidate_delivery else 0)
@@ -1602,6 +1687,7 @@ def receive_command(args: argparse.Namespace) -> int:
                 _require(files["authorization-envelope.json"].read_bytes() == provenance._canonical_json(envelope) + b"\n", "authorization envelope is not canonical")
                 authorization = provenance.verify_signed_authorization_record(envelope, trust, expected_identity, allowlist)
                 _require(authorization.scope == "forward-release" and authorization.context == provenance.OWNER_APPROVED_CANDIDATE_AUTHORIZATION_CONTEXT and authorization.verification_context_sha256 == candidate_context_digest and authorization.delivery_destination == str(publication_root), "candidate authorization is not an independently approved forward authorization bound to the exact verification context and receiver destination")
+                _bind_operation_expectations_to_authorization(expectation_selection, authorization)
                 _candidate_context_file(candidate_context_path, expected_identity, authorization)
                 journal = provenance.AuthorizationReplayJournal(authorization_journal_path, repository_root=repository_root)
                 _assert_delivery_storage(receiving_root, limits, publication_root, additional_paths=(authorization_journal_path,), storage_plan=storage_plan)

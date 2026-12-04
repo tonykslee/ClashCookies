@@ -1828,9 +1828,13 @@ export async function loadValidatedSyncClaimAggregation(
       claims: Array.isArray(row.claims) ? row.claims : [],
     };
     eligibleRows.push(eligibleRow);
-    for (const claim of eligibleRow.claims) {
-      const clanTag = normalizeSyncMetadataClanTag(String(claim.clanTag ?? ""));
-      if (clanTag && participatingClanTags.has(clanTag)) claimedClanTags.add(clanTag);
+    if (!isRoot) {
+      // Root claims are reminder opt-ins. Only claims owned by an eligible
+      // status child are spin confirmations and may affect completion.
+      for (const claim of eligibleRow.claims) {
+        const clanTag = normalizeSyncMetadataClanTag(String(claim.clanTag ?? ""));
+        if (clanTag && participatingClanTags.has(clanTag)) claimedClanTags.add(clanTag);
+      }
     }
   }
 
