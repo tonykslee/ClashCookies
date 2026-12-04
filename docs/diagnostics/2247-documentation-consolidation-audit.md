@@ -27,6 +27,10 @@ Baseline: [dev@1681f1f](https://github.com/tonykslee/ClashCookies/commit/1681f1f
 
 At baseline, [runtime-artifact.yml](https://github.com/tonykslee/ClashCookies/blob/1681f1fbba837448782844641cbac85785ca36cc/.github/workflows/runtime-artifact.yml#L1268) publishes a validated non-authoritative main-push candidate handoff; its SSH integration tests are disposable, not production deployment. [deploy-prod.yml](https://github.com/tonykslee/ClashCookies/blob/1681f1fbba837448782844641cbac85785ca36cc/.github/workflows/deploy-prod.yml) is workflow_dispatch only, checks main and exact approved SHA, invokes SSH with pinned wrapper/adapter/dispatch parity. [deploy-prod.cmd](https://github.com/tonykslee/ClashCookies/blob/1681f1fbba837448782844641cbac85785ca36cc/scripts/deploy-prod.cmd) calls deploy_prod.py, which checks exact successful main CI and artifact runs and revision allowlists. [First-release runbook](../runbooks/production-immutable-first-release.md) confirms separate candidate and activation authorization. Staging workflow is manual only, not proof of staging existence. Owner reports latest dev deployed; no live VM/backup verification performed. Historical NO-GO and backup statements are not current state. No script/runtime changes.
 
+## General startup size
+
+AGENTS, priorities, workflow and ChatGPT adapter total 1517 whitespace-delimited words, 12769 UTF-8 bytes and 101 lines at the first PR head; relevant task context is additional. No actual token or billing measurement.
+
 ## Remaining validation
 
 Review exact PR diff, links, required CI and mergeability; confirm startup size after rewrite and compatibility with owner-managed ChatGPT Project Settings. No measured token reduction or first-pass improvement until representative task trial. Further domain extraction deferred unless useful; no safety requirement is intentionally retired. Existing authority split remains unchanged.

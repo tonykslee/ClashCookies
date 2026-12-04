@@ -219,7 +219,7 @@ Rules:
 Production and optional staging/mirror are droplet-based architectural modes. Staging was previously decommissioned; verify current availability before assuming or provisioning it.
 
 - Production runs in active polling mode.
-- Staging runs in mirror mode against production runtime data.
+- Staging, when provisioned, runs in mirror mode against production runtime data.
 - The app exposes `/livez` and `/healthz`.
 - External observability on the droplet is documented separately in `docs/observability.md`.
 
