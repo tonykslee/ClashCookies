@@ -56,14 +56,24 @@ against the workflow pins and retain that parity evidence. This installation
 is outside the launcher and is not performed by this change.
 
 The trusted SSH receiver also requires a separately approved, one-time
-configuration/module update setting the receiver-owned private
+configuration/module alignment. Set the receiver-owned private selectors to
+stable legacy custody paths outside the operation-specific root, and set
 `CC_RECEIVER_EXPECTATION_ROOT` to the existing
-`immutable-activation-requests/.candidate-expectations` directory. This
+`immutable-activation-requests/.candidate-expectations` directory:
+
+```text
+CC_RECEIVER_EXPECTED_IDENTITY=~/.config/clashcookies/custody/receiver-expected-identity.json
+CC_RECEIVER_OFFLINE_EXPECTATION=~/.config/clashcookies/custody/receiver-offline-expectation.json
+CC_RECEIVER_EXPECTATION_ROOT=~/.config/clashcookies/immutable-activation-requests/.candidate-expectations
+```
+
+The exact stable paths are installation-specific, but the fixed selectors
+must not point into an operation directory beneath the expectation root. This
 allows the launcher to select exact operation-specific expectation pairs
 without editing receiver configuration per release. Legacy fixed expectation
-paths remain supported; unsafe, mixed, or authorization-mismatched pairs are
-rejected before publication. This update is not performed by the launcher
-change.
+paths remain supported for compatibility; unsafe, mixed, noncanonical, or
+authorization-mismatched pairs are rejected before publication. This update is
+not performed by the launcher change.
 
 The routine flow is: exact `origin/main` and successful CI/artifact selection;
 canonical candidate verification; owner confirmation of current runbook

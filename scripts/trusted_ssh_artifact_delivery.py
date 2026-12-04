@@ -694,31 +694,45 @@ def _validate_provenance_binding(identity: Any, expectation: dict[str, Any], ver
 
 def _enforce_receiver_configuration(args: argparse.Namespace) -> dict[str, str]:
     """Require SSH entry arguments to use receiver-owned expectation custody."""
+    def canonical_path(value: Any, label: str) -> str:
+        _require(isinstance(value, str) and re.fullmatch(r"/[A-Za-z0-9_./:-]*", value) is not None, f"{label} must be an explicit normalized absolute path")
+        parsed = PurePosixPath(value)
+        _require(parsed.is_absolute() and posixpath.normpath(value) == value and ".." not in parsed.parts, f"{label} must be an explicit normalized absolute path")
+        return value
+
+    def is_below(path: str, root: str) -> bool:
+        try:
+            PurePosixPath(path).relative_to(PurePosixPath(root))
+            return True
+        except ValueError:
+            return False
+
     for argument, variable in RECEIVER_CONFIG_ENV.items():
         configured = os.environ.get(variable)
         _require(isinstance(configured, str) and configured != "", f"receiver configuration {variable} is not set")
+        configured = canonical_path(configured, f"receiver configuration {variable}")
         if argument in {"attestation_cli", "expected_identity", "offline_expectation"}:
             continue
         supplied = str(getattr(args, argument))
-        _require(os.path.abspath(configured) == os.path.abspath(supplied), f"receiver argument {argument} does not match receiver-owned configuration")
+        _require(canonical_path(supplied, f"receiver argument {argument}") == configured, f"receiver argument {argument} does not match receiver-owned configuration")
     configured_cli = os.environ.get(RECEIVER_CONFIG_ENV["attestation_cli"])
     _require(os.environ.get("GH_ATTESTATION_CLI") == configured_cli, "SSH verifier executable is not the receiver-owned pinned executable")
-    configured_identity = os.environ[RECEIVER_CONFIG_ENV["expected_identity"]]
-    configured_offline = os.environ[RECEIVER_CONFIG_ENV["offline_expectation"]]
-    supplied_identity = str(args.expected_identity)
-    supplied_offline = str(args.offline_expectation)
-    fixed_identity = os.path.abspath(configured_identity) == os.path.abspath(supplied_identity)
-    fixed_offline = os.path.abspath(configured_offline) == os.path.abspath(supplied_offline)
+    configured_identity = canonical_path(os.environ[RECEIVER_CONFIG_ENV["expected_identity"]], "receiver configured expected identity")
+    configured_offline = canonical_path(os.environ[RECEIVER_CONFIG_ENV["offline_expectation"]], "receiver configured offline expectation")
+    supplied_identity = canonical_path(str(args.expected_identity), "receiver argument expected identity")
+    supplied_offline = canonical_path(str(args.offline_expectation), "receiver argument offline expectation")
+    root_value = os.environ.get(RECEIVER_EXPECTATION_ROOT_ENV)
+    root = canonical_path(root_value, f"receiver expectation root {RECEIVER_EXPECTATION_ROOT_ENV}") if root_value is not None else None
+    fixed_identity = configured_identity == supplied_identity
+    fixed_offline = configured_offline == supplied_offline
     _require(fixed_identity == fixed_offline, "receiver expectation selection mixes fixed and operation-specific paths")
     if fixed_identity:
+        if root is not None:
+            _require(not is_below(configured_identity, root) and not is_below(configured_offline, root), "receiver fixed expectation paths must remain outside the operation-specific root")
         return {"mode": "fixed"}
-    root = os.environ.get(RECEIVER_EXPECTATION_ROOT_ENV)
-    _require(isinstance(root, str) and root != "", f"receiver expectation root {RECEIVER_EXPECTATION_ROOT_ENV} is not configured")
-    root = posixpath.normpath(root)
-    _require(root.startswith("/") and ".." not in PurePosixPath(root).parts, "receiver expectation root is not a normalized absolute path")
-    identity_path = posixpath.normpath(supplied_identity)
-    offline_path = posixpath.normpath(supplied_offline)
-    _require(identity_path.startswith("/") and offline_path.startswith("/"), "receiver expectation paths must be absolute")
+    _require(root is not None, f"receiver expectation root {RECEIVER_EXPECTATION_ROOT_ENV} is not configured")
+    identity_path = supplied_identity
+    offline_path = supplied_offline
     identity_relative = posixpath.relpath(identity_path, root)
     offline_relative = posixpath.relpath(offline_path, root)
     identity_parts = PurePosixPath(identity_relative).parts
@@ -756,7 +770,7 @@ def _safe_receiver_diagnostic(raw: bytes | str) -> str:
     text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
     text = " ".join(text.split()).lower()
     categories = (
-        ("host key", "SSH host-key verification failed"),
+        ("host key", "SSH host key verification failed"),
         ("receiver configuration", "receiver-owned configuration rejected the request"),
         ("expectation", "receiver expectation selection was rejected"),
         ("allowlist", "receiver authorization allowlist rejected the request"),
@@ -1565,6 +1579,10 @@ def receive_command(args: argparse.Namespace) -> int:
     repository_root = Path(args.repository_root)
     receiving_root = Path(args.receiving_root)
     publication_root = Path(args.publication_root)
+    expectation_selection = _enforce_receiver_configuration(args)
+    _assert_external_directory(receiving_root, repository_root, "receiving workspace")
+    _assert_external_directory(publication_root, repository_root, "publication directory")
+    _validate_operation_expectation_custody(expectation_selection, repository_root, receiving_root, publication_root)
     expected_identity_path = Path(args.expected_identity)
     expected_identity = _load_identity_file(expected_identity_path, repository_root)
     candidate_delivery = expected_identity.artifact_class == provenance.PRODUCTION_CANDIDATE_ARTIFACT_CLASS
@@ -1572,10 +1590,7 @@ def receive_command(args: argparse.Namespace) -> int:
     authorization_public_key = authorization_allowlist_path = authorization_journal_path = None
     if candidate_delivery:
         _require(authorization_policy_path is not None, "candidate receiver requires an explicit receiver-side authorization policy")
-    expectation_selection = _enforce_receiver_configuration(args)
-    _assert_external_directory(receiving_root, repository_root, "receiving workspace")
-    _assert_external_directory(publication_root, repository_root, "publication directory")
-    _validate_operation_expectation_custody(expectation_selection, repository_root, receiving_root, publication_root)
+    _require(expectation_selection.get("mode") != "operation" or candidate_delivery, "operation-specific receiver expectations require a production-candidate authorization")
     _assert_non_overlapping([(receiving_root, "receiving workspace"), (publication_root, "publication directory"), (expected_identity_path, "expected identity"), *([(authorization_policy_path, "authorization policy")] if candidate_delivery else [])])
     limits = DeliveryLimits()
     maximum_evidence = limits.max_bundle_bytes + (limits.max_authorization_bytes + limits.max_bundle_bytes if candidate_delivery else 0)

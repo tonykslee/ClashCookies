@@ -173,7 +173,7 @@ def _safe_failure(label: str, result: CommandResult) -> str:
         ("expectation", "receiver expectation selection is incompatible"),
         ("allowlist", "receiver authorization allowlist rejected the request"),
         ("authorization", "receiver authorization evidence was rejected"),
-        ("host key", "SSH host-key verification failed"),
+        ("host key", "SSH host key verification failed"),
         ("timed out", "operation timed out"),
         ("timeout", "operation exceeded its timeout"),
     )
@@ -188,7 +188,7 @@ def _safe_delivery_failure(error: BaseException) -> str:
         ("expectation", "receiver expectation selection was rejected"),
         ("allowlist", "receiver authorization allowlist rejected the request"),
         ("authorization", "receiver authorization evidence was rejected"),
-        ("host key", "SSH host-key verification failed"),
+        ("host key", "SSH host key verification failed"),
         ("timed out", "trusted SSH delivery timed out"),
         ("deadline", "trusted SSH delivery exceeded its deadline"),
         ("acknowledgment", "receiver acknowledgment was invalid"),
@@ -643,9 +643,25 @@ publication_name = "release-" + sys.argv[7]
 check(not os.path.lexists(os.path.join(publication, publication_name)), "exact candidate immutable publication already exists")
 configured_root = os.environ.get("CC_RECEIVER_EXPECTATION_ROOT")
 check(configured_root == sys.argv[8], "receiver expectation root is not configured for operation-specific selection")
-root_stat = os.lstat(configured_root)
-check(stat.S_ISDIR(root_stat.st_mode) and not stat.S_ISLNK(root_stat.st_mode) and stat.S_IMODE(root_stat.st_mode) & 0o077 == 0, "receiver expectation root is not private")
-check(os.environ.get("CC_RECEIVER_EXPECTED_IDENTITY") == sys.argv[9] and os.environ.get("CC_RECEIVER_OFFLINE_EXPECTATION") == sys.argv[10], "receiver fixed expectation configuration is not exact")
+def check_external_directory(path, label):
+    current = path
+    while True:
+        metadata = os.lstat(current)
+        check(stat.S_ISDIR(metadata.st_mode) and not stat.S_ISLNK(metadata.st_mode), label + " ancestor is not a real directory")
+        if current == path:
+            check(metadata.st_uid == os.geteuid(), label + " is not owner-controlled")
+            check(stat.S_IMODE(metadata.st_mode) & 0o077 == 0, label + " is not private")
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+check_external_directory(configured_root, "receiver expectation root")
+fixed_identity = os.environ.get("CC_RECEIVER_EXPECTED_IDENTITY")
+fixed_offline = os.environ.get("CC_RECEIVER_OFFLINE_EXPECTATION")
+check(fixed_identity == sys.argv[9] and fixed_offline == sys.argv[10], "receiver fixed expectation configuration is not exact")
+def is_below(path, root):
+    return path == root or path.startswith(root.rstrip("/") + "/")
+check(not is_below(fixed_identity, configured_root) and not is_below(fixed_offline, configured_root), "receiver fixed expectation paths are inside the operation-specific root")
 print(json.dumps({"policySha256": hashlib.sha256(raw).hexdigest(), "allowlistReady": True, "publicationName": publication_name, "publicationAbsent": True, "expectationSelection": "operation-specific", "expectationRoot": configured_root}))
 """
     command = [str(config.receiver.get("receiver_python_executable", "python3")), "-c", policy_probe, policy_path, identity.producer_workflow, identity.signer_workflow, identity.producer_revision, identity.signer_revision, config.receiver_path("publication_root"), candidate["identityDigest"], expectation_root, config.receiver_path("expected_identity"), config.receiver_path("offline_expectation")]

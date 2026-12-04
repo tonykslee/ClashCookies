@@ -362,15 +362,18 @@ CC_RECEIVER_ACTIVATION_JOURNAL=/srv/clashcookies/custody/activation-journal/
 CC_RECEIVER_EXPECTATION_ROOT=~/.config/clashcookies/immutable-activation-requests/.candidate-expectations
 ```
 
-The last variable is a one-time receiver-owned configuration/module update
+The last variable is a one-time receiver-owned configuration/module alignment
 that must be separately approved and parity-verified before routine launcher
-use. It is a private directory containing operation-specific expectation
-directories; the launcher supplies only the exact `expected-identity.json`
-and `offline-expectation.json` filenames beneath the verified operation
-directory. The receiver continues to support its legacy fixed expectation
-paths, but operation-specific delivery refuses to proceed if this root is
-missing, unsafe, or not receiver-owned. Do not perform this update as part of
-the launcher change.
+use. The fixed `CC_RECEIVER_EXPECTED_IDENTITY` and
+`CC_RECEIVER_OFFLINE_EXPECTATION` selectors must be moved or aligned to stable
+legacy custody files outside this root; they must not reference a prior
+operation directory. The root is a private directory containing
+operation-specific expectation directories; the launcher supplies only the
+exact `expected-identity.json` and `offline-expectation.json` filenames
+beneath the verified operation directory. The receiver continues to support
+its legacy fixed expectation paths, but operation-specific delivery refuses to
+proceed if this root is missing, unsafe, noncanonical, or not receiver-owned.
+Do not perform this update as part of the launcher change.
 
 The reviewed receiver dependency layout is fixed: `~/deploy-prod.sh`,
 `~/.local/lib/clashcookies/production_wrapper_immutable_runtime.py`, and
