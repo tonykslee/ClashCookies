@@ -55,6 +55,16 @@ the receiver-owned paths, then independently verify all three SHA-256 values
 against the workflow pins and retain that parity evidence. This installation
 is outside the launcher and is not performed by this change.
 
+The trusted SSH receiver also requires a separately approved, one-time
+configuration/module update setting the receiver-owned private
+`CC_RECEIVER_EXPECTATION_ROOT` to the existing
+`immutable-activation-requests/.candidate-expectations` directory. This
+allows the launcher to select exact operation-specific expectation pairs
+without editing receiver configuration per release. Legacy fixed expectation
+paths remain supported; unsafe, mixed, or authorization-mismatched pairs are
+rejected before publication. This update is not performed by the launcher
+change.
+
 The routine flow is: exact `origin/main` and successful CI/artifact selection;
 canonical candidate verification; owner confirmation of current runbook
 prerequisites; read-only receiver policy/allowlist readiness verification;

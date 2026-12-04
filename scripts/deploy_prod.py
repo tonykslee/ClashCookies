@@ -149,6 +149,12 @@ def _remote_path(value: Any, label: str) -> str:
     return value
 
 
+def _receiver_expectation_root(config: DeployConfig) -> str:
+    request_root = config.receiver_path("activation_request_root")
+    root = f"{request_root}/.candidate-expectations"
+    return _remote_path(root, "receiver expectation root")
+
+
 def _run(command: Sequence[str], *, cwd: Path | None = None, timeout: int = 60, input_text: str | None = None) -> CommandResult:
     try:
         result = subprocess.run(list(command), cwd=str(cwd) if cwd else None, input=input_text, capture_output=True, text=True, timeout=timeout, check=False)
@@ -162,7 +168,33 @@ def _run(command: Sequence[str], *, cwd: Path | None = None, timeout: int = 60, 
 def _safe_failure(label: str, result: CommandResult) -> str:
     # Never echo command output: SSH, signing, and GitHub tools may include
     # operator-local paths or credential-bearing diagnostics.
-    return f"{label} failed with exit code {result.returncode}"
+    diagnostic = " ".join((result.stderr or result.stdout).split()).lower()
+    categories = (
+        ("expectation", "receiver expectation selection is incompatible"),
+        ("allowlist", "receiver authorization allowlist rejected the request"),
+        ("authorization", "receiver authorization evidence was rejected"),
+        ("host key", "SSH host-key verification failed"),
+        ("timed out", "operation timed out"),
+        ("timeout", "operation exceeded its timeout"),
+    )
+    detail = next((message for marker, message in categories if marker in diagnostic), "no safe diagnostic detail available")
+    return f"{label} failed with exit code {result.returncode}: {detail}"
+
+
+def _safe_delivery_failure(error: BaseException) -> str:
+    diagnostic = " ".join(str(error).split()).lower()
+    categories = (
+        ("execution timeout", "SSH execution timeout is out of bounds"),
+        ("expectation", "receiver expectation selection was rejected"),
+        ("allowlist", "receiver authorization allowlist rejected the request"),
+        ("authorization", "receiver authorization evidence was rejected"),
+        ("host key", "SSH host-key verification failed"),
+        ("timed out", "trusted SSH delivery timed out"),
+        ("deadline", "trusted SSH delivery exceeded its deadline"),
+        ("acknowledgment", "receiver acknowledgment was invalid"),
+        ("publication", "receiver immutable publication failed"),
+    )
+    return next((message for marker, message in categories if marker in diagnostic), "trusted SSH delivery was rejected")
 
 
 def _local_digest(path: Path) -> tuple[str, int]:
@@ -319,6 +351,8 @@ def _validate_config(config: DeployConfig) -> list[str]:
     capture(lambda: _require(isinstance(config.local.get("ssh_host"), str) and bool(re.fullmatch(r"[A-Za-z0-9._-]+", config.local["ssh_host"])), "local.ssh_host is required and malformed"))
     capture(lambda: _require(isinstance(config.local.get("ssh_user"), str) and bool(re.fullmatch(r"[A-Za-z0-9._-]+", config.local["ssh_user"])), "local.ssh_user is required and malformed"))
     capture(lambda: _require(type(config.local.get("ssh_port", 22)) is int and 1 <= config.local.get("ssh_port", 22) <= 65535, "local.ssh_port is malformed"))
+    capture(lambda: _require(type(config.local.get("ssh_connect_timeout_seconds", 10)) is int and 1 <= config.local.get("ssh_connect_timeout_seconds", 10) <= 60, "local.ssh_connect_timeout_seconds must be between 1 and 60 seconds"))
+    capture(lambda: _require(type(config.local.get("ssh_execution_timeout_seconds", sender.MAX_RECEIVING_SECONDS)) is int and 1 <= config.local.get("ssh_execution_timeout_seconds", sender.MAX_RECEIVING_SECONDS) <= sender.MAX_RECEIVING_SECONDS, f"local.ssh_execution_timeout_seconds must be between 1 and {sender.MAX_RECEIVING_SECONDS} seconds"))
     capture(lambda: _require(config.transport.get("delivery", "ssh") == "ssh", "delivery transport must remain trusted SSH"))
     capture(lambda: _require(config.transport.get("activation", "workflow") == "workflow", "activation transport must be workflow; direct SSH fallback is not supported"))
     capture(lambda: _require(isinstance(config.transport.get("workflow_name", "Deploy Production"), str), "workflow name is malformed"))
@@ -560,7 +594,7 @@ def _prepare_authorization(provenance: Any, identity: Any, *, authorization_id: 
 
 def _endpoint(config: DeployConfig, sender_module: Any, receiver_paths: dict[str, str] | None = None) -> Any:
     paths = receiver_paths or {}
-    return sender_module.SshDeliveryEndpoint(host=str(config.local["ssh_host"]), user=str(config.local["ssh_user"]), known_hosts=config.operator_path("known_hosts"), identity_file=config.operator_path("ssh_identity"), destination=config.receiver_path("destination"), remote_repository_root=config.receiver_path("repository_root"), remote_receiving_root=config.receiver_path("receiving_root"), remote_publication_root=config.receiver_path("publication_root"), remote_expected_identity=paths.get("expected_identity", config.receiver_path("expected_identity")), remote_trusted_root=config.receiver_path("trusted_root"), remote_offline_expectation=paths.get("offline_expectation", config.receiver_path("offline_expectation")), remote_attestation_cli=config.receiver_path("attestation_cli"), remote_authorization_policy=config.receiver_path("authorization_policy"), port=int(config.local.get("ssh_port", 22)), connect_timeout_seconds=int(config.local.get("ssh_connect_timeout_seconds", 10)), execution_timeout_seconds=int(config.local.get("ssh_execution_timeout_seconds", 10800)), ssh_executable=str(config.local.get("ssh_executable", "ssh")))
+    return sender_module.SshDeliveryEndpoint(host=str(config.local["ssh_host"]), user=str(config.local["ssh_user"]), known_hosts=config.operator_path("known_hosts"), identity_file=config.operator_path("ssh_identity"), destination=config.receiver_path("destination"), remote_repository_root=config.receiver_path("repository_root"), remote_receiving_root=config.receiver_path("receiving_root"), remote_publication_root=config.receiver_path("publication_root"), remote_expected_identity=paths.get("expected_identity", config.receiver_path("expected_identity")), remote_trusted_root=config.receiver_path("trusted_root"), remote_offline_expectation=paths.get("offline_expectation", config.receiver_path("offline_expectation")), remote_attestation_cli=config.receiver_path("attestation_cli"), remote_authorization_policy=config.receiver_path("authorization_policy"), port=int(config.local.get("ssh_port", 22)), connect_timeout_seconds=int(config.local.get("ssh_connect_timeout_seconds", 10)), execution_timeout_seconds=int(config.local.get("ssh_execution_timeout_seconds", sender_module.MAX_RECEIVING_SECONDS)), ssh_executable=str(config.local.get("ssh_executable", "ssh")))
 
 
 def _fresh_receiver_expectation(candidate: dict[str, Any], config: DeployConfig) -> dict[str, Any]:
@@ -590,7 +624,31 @@ def _fresh_receiver_expectation(candidate: dict[str, Any], config: DeployConfig)
 def _verify_receiver_revision_policy(config: DeployConfig, candidate: dict[str, Any], runner: Runner) -> dict[str, Any]:
     policy_path = config.receiver_path("authorization_policy")
     identity = candidate["identity"]
-    command = [str(config.receiver.get("receiver_python_executable", "python3")), "-c", "import hashlib,json,os,sys; check=lambda ok,msg: None if ok else (_ for _ in ()).throw(SystemExit(msg)); p=sys.argv[1]; raw=open(p,'rb').read(); policy=json.loads(raw.decode('utf-8')); a=json.loads(open(policy['allowlist_path'],'rb').read()); check(policy.get('contract') == 'clashcookies.receiver-authorization-policy' and policy.get('version') == 1,'receiver authorization policy contract is invalid'); check(a.get('producer_workflow') == sys.argv[2] and a.get('signer_workflow') == sys.argv[3],'receiver authorization workflow is not exact'); check(sys.argv[4] in a.get('producer_revisions',[]) and sys.argv[5] in a.get('signer_revisions',[]),'receiver authorization revision is not allowlisted'); publication=sys.argv[6]; check(os.path.isdir(publication) and not os.path.islink(publication),'receiver publication root is not a real directory'); publication_name='release-'+sys.argv[7]; check(not os.path.lexists(os.path.join(publication,publication_name)),'exact candidate immutable publication already exists'); print(json.dumps({'policySha256':hashlib.sha256(raw).hexdigest(),'allowlistReady':True,'publicationName':publication_name,'publicationAbsent':True}))", policy_path, identity.producer_workflow, identity.signer_workflow, identity.producer_revision, identity.signer_revision, config.receiver_path("publication_root"), candidate["identityDigest"]]
+    expectation_root = _receiver_expectation_root(config)
+    policy_probe = """
+import hashlib, json, os, stat, sys
+def check(ok, message):
+    if not ok:
+        raise SystemExit(message)
+policy_path = sys.argv[1]
+raw = open(policy_path, "rb").read()
+policy = json.loads(raw.decode("utf-8"))
+allowlist = json.loads(open(policy["allowlist_path"], "rb").read())
+check(policy.get("contract") == "clashcookies.receiver-authorization-policy" and policy.get("version") == 1, "receiver authorization policy contract is invalid")
+check(allowlist.get("producer_workflow") == sys.argv[2] and allowlist.get("signer_workflow") == sys.argv[3], "receiver authorization workflow is not exact")
+check(sys.argv[4] in allowlist.get("producer_revisions", []) and sys.argv[5] in allowlist.get("signer_revisions", []), "receiver authorization revision is not allowlisted")
+publication = sys.argv[6]
+check(os.path.isdir(publication) and not os.path.islink(publication), "receiver publication root is not a real directory")
+publication_name = "release-" + sys.argv[7]
+check(not os.path.lexists(os.path.join(publication, publication_name)), "exact candidate immutable publication already exists")
+configured_root = os.environ.get("CC_RECEIVER_EXPECTATION_ROOT")
+check(configured_root == sys.argv[8], "receiver expectation root is not configured for operation-specific selection")
+root_stat = os.lstat(configured_root)
+check(stat.S_ISDIR(root_stat.st_mode) and not stat.S_ISLNK(root_stat.st_mode) and stat.S_IMODE(root_stat.st_mode) & 0o077 == 0, "receiver expectation root is not private")
+check(os.environ.get("CC_RECEIVER_EXPECTED_IDENTITY") == sys.argv[9] and os.environ.get("CC_RECEIVER_OFFLINE_EXPECTATION") == sys.argv[10], "receiver fixed expectation configuration is not exact")
+print(json.dumps({"policySha256": hashlib.sha256(raw).hexdigest(), "allowlistReady": True, "publicationName": publication_name, "publicationAbsent": True, "expectationSelection": "operation-specific", "expectationRoot": configured_root}))
+"""
+    command = [str(config.receiver.get("receiver_python_executable", "python3")), "-c", policy_probe, policy_path, identity.producer_workflow, identity.signer_workflow, identity.producer_revision, identity.signer_revision, config.receiver_path("publication_root"), candidate["identityDigest"], expectation_root, config.receiver_path("expected_identity"), config.receiver_path("offline_expectation")]
     result = _remote(config, command, runner, timeout=60)
     try:
         evidence = json.loads(result.stdout)
@@ -598,6 +656,7 @@ def _verify_receiver_revision_policy(config: DeployConfig, candidate: dict[str, 
         _fail("receiver authorization policy probe returned malformed evidence", EXIT_AUTHORIZATION)
     _require(isinstance(evidence, dict) and evidence.get("allowlistReady") is True and SHA256_RE.fullmatch(str(evidence.get("policySha256", ""))) is not None, "receiver revision allowlist is not ready for the exact candidate", EXIT_AUTHORIZATION)
     _require(evidence.get("publicationAbsent") is True and evidence.get("publicationName") == f"release-{candidate['identityDigest']}", "exact candidate immutable publication already exists", EXIT_RECONCILIATION)
+    _require(evidence.get("expectationSelection") == "operation-specific" and evidence.get("expectationRoot") == expectation_root, "receiver expectation selection is incompatible with the operation-specific launcher flow", EXIT_AUTHORIZATION)
     return evidence
 
 
@@ -635,14 +694,14 @@ def _publish_private_no_replace(config: DeployConfig, local_path: Path, remote_d
 
 
 def _prepare_receiver_expectations(config: DeployConfig, candidate: dict[str, Any], operation_id: str, workspace: Path, runner: Runner) -> dict[str, str]:
+    _require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", operation_id) is not None, "operation ID is not valid for receiver expectation custody", EXIT_RECONCILIATION)
     expectation = _fresh_receiver_expectation(candidate, config)
     identity_path = workspace / "receiver-expected-identity.json"
     expectation_path = workspace / "receiver-offline-expectation.json"
     _write_json(identity_path, provenance._authorization_identity_payload(candidate["identity"]))
     _write_json(expectation_path, expectation)
-    request_root = config.receiver_path("activation_request_root")
-    remote_dir = f"{request_root}/.candidate-expectations/{operation_id}"
-    remote_parent = f"{request_root}/.candidate-expectations"
+    remote_parent = _receiver_expectation_root(config)
+    remote_dir = f"{remote_parent}/{operation_id}"
     _remote_path(remote_parent, "receiver expectation parent")
     _remote_path(remote_dir, "receiver expectation directory")
     _remote_shell(config, f"set -eu; umask 077; mkdir -m 700 -p -- {shlex.quote(remote_parent)}; test -d {shlex.quote(remote_parent)}; test ! -L {shlex.quote(remote_parent)}; test \"$(stat -c '%a' -- {shlex.quote(remote_parent)})\" = 700; test ! -e {shlex.quote(remote_dir)}; mkdir -m 700 -- {shlex.quote(remote_dir)}; test \"$(stat -c '%a' -- {shlex.quote(remote_dir)})\" = 700", runner, timeout=60)
@@ -1051,7 +1110,7 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
         delivery_result = sender.deliver_exact_artifact_over_ssh(_endpoint(config, sender, receiver_expectations), candidate["serviceZip"], candidate["identity"], config.repository_root, attestation_bundle=candidate["attestation"], authorization_envelope=delivery_envelope, candidate_verification_context=candidate["contextPath"])
     except Exception as error:
         _mark_reconciliation(workspace, manifest, "trusted delivery failed after authorization")
-        _fail(f"trusted delivery failed after authorization; reconcile the exact operation: {type(error).__name__}", EXIT_RECONCILIATION)
+        _fail(f"trusted delivery failed after authorization; reconcile the exact operation: {_safe_delivery_failure(error)}", EXIT_RECONCILIATION)
     delivery_evidence = {"status": delivery_result.status, "publication": delivery_result.publication, "identitySha256": delivery_result.identity_sha256, "artifactServiceZipSha256": delivery_result.artifact_service_zip_sha256, "artifactServiceZipBytes": delivery_result.artifact_service_zip_bytes, "archiveSha256": delivery_result.archive_sha256, "archiveBytes": delivery_result.archive_bytes, "offlineAttestation": delivery_result.offline_attestation, "authorizationReserved": delivery_result.authorization_reserved}
     delivery_evidence_path = workspace / "delivery-result.json"
     _write_json(delivery_evidence_path, delivery_evidence)

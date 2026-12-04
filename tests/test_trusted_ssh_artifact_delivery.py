@@ -1037,6 +1037,57 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                     with self.assertRaisesRegex(delivery.DeliveryError, "normalized absolute path"):
                         delivery._validate_endpoint(unsafe, root)
 
+    def test_operation_expectation_pairs_are_receiver_selected_and_authorization_bound(self) -> None:
+        fixed = {
+            "repository_root": "/srv/repository",
+            "receiving_root": "/srv/receiving",
+            "publication_root": "/srv/publication",
+            "expected_identity": "/srv/custody/expected-identity.json",
+            "trusted_root": "/srv/custody/trusted-root.jsonl",
+            "offline_expectation": "/srv/custody/offline-expectation.json",
+            "attestation_cli": "/srv/bin/gh",
+        }
+        args = SimpleNamespace(**fixed)
+        environment = {variable: fixed[argument] for argument, variable in delivery.RECEIVER_CONFIG_ENV.items()}
+        environment["GH_ATTESTATION_CLI"] = fixed["attestation_cli"]
+        environment[delivery.RECEIVER_EXPECTATION_ROOT_ENV] = "/srv/custody/.candidate-expectations"
+        with patch.dict(os.environ, environment, clear=True):
+            selections = []
+            for operation_id in ("alpha", "beta"):
+                args.expected_identity = f"/srv/custody/.candidate-expectations/{operation_id}/expected-identity.json"
+                args.offline_expectation = f"/srv/custody/.candidate-expectations/{operation_id}/offline-expectation.json"
+                selection = delivery._enforce_receiver_configuration(args)
+                selections.append(selection)
+                delivery._bind_operation_expectations_to_authorization(selection, SimpleNamespace(authorization_id=f"delivery-{operation_id}", retry_key=f"delivery-{operation_id}"))
+            self.assertEqual([selection["operation_id"] for selection in selections], ["alpha", "beta"])
+            with self.assertRaisesRegex(delivery.DeliveryError, "does not match"):
+                delivery._bind_operation_expectations_to_authorization(selections[0], SimpleNamespace(authorization_id="delivery-beta", retry_key="delivery-beta"))
+
+    def test_operation_expectation_selection_rejects_mixed_pair_and_missing_root(self) -> None:
+        fixed = {
+            "repository_root": "/srv/repository",
+            "receiving_root": "/srv/receiving",
+            "publication_root": "/srv/publication",
+            "expected_identity": "/srv/custody/expected-identity.json",
+            "trusted_root": "/srv/custody/trusted-root.jsonl",
+            "offline_expectation": "/srv/custody/offline-expectation.json",
+            "attestation_cli": "/srv/bin/gh",
+        }
+        args = SimpleNamespace(**fixed)
+        environment = {variable: fixed[argument] for argument, variable in delivery.RECEIVER_CONFIG_ENV.items()}
+        environment["GH_ATTESTATION_CLI"] = fixed["attestation_cli"]
+        environment[delivery.RECEIVER_EXPECTATION_ROOT_ENV] = "/srv/custody/.candidate-expectations"
+        with patch.dict(os.environ, environment, clear=True):
+            args.expected_identity = "/srv/custody/.candidate-expectations/alpha/expected-identity.json"
+            args.offline_expectation = "/srv/custody/.candidate-expectations/beta/offline-expectation.json"
+            with self.assertRaisesRegex(delivery.DeliveryError, "pair"):
+                delivery._enforce_receiver_configuration(args)
+            without_root = dict(environment)
+            del without_root[delivery.RECEIVER_EXPECTATION_ROOT_ENV]
+            with patch.dict(os.environ, without_root, clear=True):
+                with self.assertRaisesRegex(delivery.DeliveryError, "expectation root"):
+                    delivery._enforce_receiver_configuration(args)
+
     def test_endpoint_accepts_posix_remote_paths_on_native_windows(self) -> None:
         with TemporaryDirectory() as root_name:
             root = Path(root_name) / "checkout"
