@@ -7,10 +7,13 @@ assignees: ""
 ---
 
 ## Original objective
-What user problem are we solving? Why now?
+Preserve the owner's original wording, then state the actual user problem and why now.
 
-## Requirements
-- [ ] Required outcome or behavior
+## Expected behavior and requirements
+- [ ] Concrete acceptance scenarios (inputs, expected outputs, edge cases) or required behavior
+
+## Current behavior and evidence
+Verified facts, reproduction, relevant code or observed evidence; distinguish assumptions.
 
 ## Non-goals
 - Explicitly excluded work

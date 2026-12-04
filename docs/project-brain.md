@@ -1,23 +1,6 @@
-IMPORTANT:
-
-> **Owner deployment decision — 2026-11-19:** The replacement broker/immutable-executor/systemd deployment project was withdrawn; the existing SSH `~/deploy-prod.sh` workflow was restored by [PR #2086](https://github.com/tonykslee/ClashCookies/pull/2086) (`f98b2c4`). A reviewed and explicitly owner-approved `dev` → `main` merge automatically deploys through this established workflow. Feature code and migrations should be production-ready before merging into `dev`; current backup/recovery/runtime checks remain release-time operator verification, not a second infrastructure project. Historical Gate 1/broker proposals below are superseded.
-Before implementing any code changes, read:
-
-- architecture-contract.md
-- core-priorities.md
-
 # ClashCookies - Project Brain
 
-This file defines the architectural context for the project.
-All AI tasks should read this file before making changes.
-
-Related documents:
-- docs/core-priorities.md
-- docs/architecture-contract.md
-- docs/deployment.md
-- docs/observability.md
-
----
+Domain reference, not mandatory general startup. Use [agent context routing](../AGENTS.md) and read affected sections alongside the [architecture contract](architecture-contract.md). Current deployment procedure and authorization are governed by [deployment](deployment.md) and applicable runbooks. Main promotion produces a candidate, not deployment. Dated checkpoints below are historical evidence only; do not use them as current readiness, permission or task scope.
 
 # Project Goals
 
@@ -210,7 +193,7 @@ Rules:
 
 **Gate 1 live operator report (2026-11-19, after repaired packet merge):** The owner ran one protected-terminal Gate B remote check and the first one-shot repaired Gate C prerequisite inspection. The visible fixed summaries were manually schema-consistent; four pinned artifact hashes matched; existing wrapper syntax and tracked-clean checkout were reconfirmed; groups/read permissions passed. This is operator-shared transient-terminal observation only, **not** validated retained evidence or verified SSH-exit provenance. Historical lock/executor/credential/release-record candidates were absent, but their actual canonical paths remain **UNKNOWN/BLOCKED**; the observed `.env` candidate was mode `0664`, unsafe if selected as a protected migration credential source. Gate C's authorization is consumed; do not retry or execute the collector. Installation and draft PR #1983 remain **BLOCKED / NO-GO**. The canonical detailed record is in the installation-readiness diagnostic and backup-readiness roadmap.
 
-# Deployment Model
+# Deployment Model (historical checkpoints; see current deployment documentation)
 
 ## FB-028B-2b-3 retention/readiness checkpoint (repository-verified, 2026-11-25)
 
@@ -233,7 +216,7 @@ Rules:
 - Preparation rechecks simultaneous byte/inode admission under the existing retention lock and supports FB-027 deployment-lock coordination before Docker/runtime discovery. Stable retries reuse verified material; interrupted or conflicting publication remains recovery-protected. No active/previous pointer, workflow, wrapper, migration, image store, authorization lifecycle, VM, credential, or production eligibility path changed.
 - Windows checks cover repository behavior only. Linux fsync/no-replacement, Docker mounts, pinned-image/native ABI, disposable PostgreSQL, and exact-head CI evidence remain required. The detailed contract and handoff boundary are in `docs/diagnostics/fb-028b-3c-immutable-runtime-preparation.md`.
 
-Current production and staging deployments are droplet-based.
+Production and optional staging/mirror are droplet-based architectural modes. Staging was previously decommissioned; verify current availability before assuming or provisioning it.
 
 - Production runs in active polling mode.
 - Staging runs in mirror mode against production runtime data.
@@ -277,7 +260,7 @@ Design should support:
 
 Follow repository workflow defined in:
 
-docs/core-priorities.md
+docs/ai-development-workflow.md
 
 Important expectations:
 
