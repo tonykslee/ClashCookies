@@ -53,11 +53,13 @@ successful synthetic test or workflow exit is not a real production
 verification; the owner must still satisfy the live prerequisites and review
 the final authoritative lifecycle evidence below.
 
-The launcher supports only three operational workflows: an ordinary fresh
-release; a safe refusal before receiver mutation that may be retried after the
-owner corrects the prerequisite; or exceptional manual reconciliation after
-receiver mutation using the original operation and canonical receiver
-procedure. A fresh invocation cannot resume an existing immutable publication.
+The launcher supports four operational workflows: an ordinary fresh release; a
+safe pre-mutation retry when retained local evidence establishes that receiver
+mutation did not begin; bounded observation of an exact existing request-bound
+workflow after dispatch uncertainty followed by canonical terminal verification;
+or exceptional manual reconciliation for every other receiver-mutating
+interruption. A fresh invocation never resumes delivery or preparation, and
+never redispatches when workflow discovery is empty or ambiguous.
 
 ## 1. Pre-release operational verification
 
@@ -213,7 +215,13 @@ applicable scoped read-only inspection permission:
 Declining any decision stops the operation and cannot trigger the associated
 signed authority or receiver mutation. The authoritative migration binding
 remains bound after preparation and is revalidated by the existing under-lock
-downstream path. M2 continuation/recovery is outside this slice.
+downstream path. The narrow post-dispatch path reuses the retained canonical
+request, signed authorities, binding and evidence; it asks for scoped terminal
+inspection permission, observes only an exact existing workflow, retries only
+transient receiver-lock contention, and marks local bookkeeping complete only
+after canonical terminal evidence proves the original operation succeeded.
+Mid-delivery/preparation recovery and automatic recovery signing remain outside
+this slice.
 
 ## 6. Trusted delivery and immutable preparation
 

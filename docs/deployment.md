@@ -112,24 +112,26 @@ read-only inspection remains separately represented in the evidence. The
 launcher refuses declined approval, ambiguous candidate or workflow run,
 stale/conflicting custody, changed binding state, transport failure, or any
 `BLOCKED`/`UNKNOWN` preflight result. It never invents backup evidence,
-grants trust, falls back to direct SSH activation, or implements M2
-continuation/recovery.
+grants trust, falls back to direct SSH activation, or reconstructs delivery or
+preparation state after receiver mutation.
 
-The supported workflows are limited to three cases: (1) an ordinary fresh
-release for a candidate with no prior receiver-mutating operation; (2) a safe
-refusal before receiver mutation, which may be retried after the owner corrects
-the local prerequisite; or (3) exceptional manual reconciliation after
-receiver mutation, using the original operation and canonical receiver
-procedure. A fresh launcher invocation cannot resume an existing immutable
-publication.
+The supported workflows are limited to four cases: (1) an ordinary fresh
+release; (2) a safe pre-mutation retry when the retained manifest establishes
+that receiver mutation did not begin; (3) bounded observation of an existing
+request-bound workflow after dispatch uncertainty, followed only by canonical
+terminal verification; or (4) exceptional manual reconciliation after any
+other receiver mutation. Missing or ambiguous workflow discovery never causes
+redispatch, and missing local dispatch receipts do not justify reconstruction.
 
 Evidence is retained below the configured owner-local custody workspace under
 an operation-specific directory. `scripts\deploy-prod.cmd --status` reports
 only sanitized local operation phases. A confirmed refusal before receiver
-mutation is retryable. After receiver mutation, an interruption or failure is
-unresolved and must be handled by the existing manual deployment/reconciliation
-procedure; the launcher does not resume an immutable publication, redispatch,
-reset replay protection, roll back, or remove retained material. A fresh
+mutation is retryable. After receiver mutation, only an exact existing
+request-bound workflow plus canonical terminal evidence can finish local
+bookkeeping; all other interruptions require the existing manual
+deployment/reconciliation procedure. The launcher does not resume delivery or
+preparation, redispatch, reset replay protection, roll back, or remove retained
+material. A fresh
 invocation also refuses the same candidate SHA after any receiver-mutating
 operation, even if the original manifest was manually reconciled. A different
 future SHA may proceed only after the unresolved operation is manually
