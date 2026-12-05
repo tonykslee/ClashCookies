@@ -742,6 +742,61 @@ class RuntimeArtifactProvenanceTests(unittest.TestCase):
         with self.assertRaises(provenance.ProvenanceError):
             provenance.validate_exact_run_attempt_request_metadata(contradictory, request, now=now)
 
+    def test_one_second_creation_start_inversion_survives_candidate_and_context_round_trip(self) -> None:
+        request = main_selection_request()
+        candidate_metadata = candidate_run_metadata(request)
+        candidate_metadata["created_at"] = "2026-11-25T19:45:16Z"
+        candidate_metadata["run_started_at"] = "2026-11-25T19:45:15Z"
+        standard_metadata = standard_ci_run_metadata(request)
+        standard_metadata["created_at"] = "2026-11-25T19:40:16Z"
+        standard_metadata["run_started_at"] = "2026-11-25T19:40:15Z"
+
+        context = provenance.validate_completed_candidate_run(
+            request,
+            candidate_metadata,
+            candidate_jobs(),
+            standard_ci_metadata=standard_metadata,
+            standard_ci_jobs=standard_ci_jobs(request),
+            now=datetime(2026, 11, 25, 20, tzinfo=timezone.utc),
+        )
+        identity = trusted_identity()
+        context.update({
+            "attestation": {"status": "official-verifier-authenticated", "authenticated": True, "verifier": "official-gh", "verifierVersion": provenance.SUPPORTED_GH_VERSION, "subjectDigest": identity.archive_sha256},
+            "archiveValidation": {"status": "hardened-validated", "archiveName": identity.archive_name, "archiveSha256": identity.archive_sha256, "archiveBytes": identity.archive_bytes, "extracted": True},
+            "workflowIdentity": {"producerWorkflow": identity.producer_workflow, "producerRevision": identity.producer_revision, "signerWorkflow": identity.signer_workflow, "signerRevision": identity.signer_revision, "policy": "immutable-owner-allowlist"},
+            "verificationCompletedAt": "2026-11-25T19:50:00Z",
+        })
+        retained, _ = provenance.independent_candidate_verification_context(context, identity)
+        with TemporaryDirectory() as directory:
+            context_path = Path(directory) / "independent-verification-context.json"
+            context_path.write_bytes(provenance._canonical_json(retained) + b"\n")
+            loaded, _digest, _verified_at = provenance.load_owner_approval_context(context_path, identity)
+        self.assertEqual(loaded["standardCi"]["createdAt"], "2026-11-25T19:40:16Z")
+        self.assertEqual(loaded["run"]["createdAt"], "2026-11-25T19:45:16Z")
+        self.assertEqual(loaded["standardCi"]["jobs"][0]["startedAt"], "2026-11-25T19:40:16Z")
+        self.assertEqual(loaded["jobs"][0]["startedAt"], "2026-11-25T19:45:16Z")
+
+    def test_job_start_must_follow_both_run_boundaries_and_creation_inversion_tolerance(self) -> None:
+        request = main_selection_request()
+        candidate_metadata = candidate_run_metadata(request)
+        candidate_metadata["created_at"] = "2026-11-25T19:45:16Z"
+        candidate_metadata["run_started_at"] = "2026-11-25T19:45:15Z"
+        early_job = candidate_jobs()
+        early_job[0]["started_at"] = "2026-11-25T19:45:15Z"
+        with self.assertRaisesRegex(provenance.ProvenanceError, "job chronology"):
+            provenance.validate_completed_candidate_run(request, candidate_metadata, early_job, standard_ci_metadata=standard_ci_run_metadata(request), standard_ci_jobs=standard_ci_jobs(request))
+
+        excessive = copy.deepcopy(candidate_metadata)
+        excessive["created_at"] = "2026-11-25T19:45:17Z"
+        with self.assertRaisesRegex(provenance.ProvenanceError, "creation/start"):
+            provenance.validate_completed_candidate_run(request, excessive, candidate_jobs(), standard_ci_metadata=standard_ci_run_metadata(request), standard_ci_jobs=standard_ci_jobs(request))
+
+        excessive_standard = standard_ci_run_metadata(request)
+        excessive_standard["created_at"] = "2026-11-25T19:40:17Z"
+        excessive_standard["run_started_at"] = "2026-11-25T19:40:15Z"
+        with self.assertRaisesRegex(provenance.ProvenanceError, "creation/start"):
+            provenance.validate_completed_candidate_run(request, candidate_run_metadata(request), candidate_jobs(), standard_ci_metadata=excessive_standard, standard_ci_jobs=standard_ci_jobs(request))
+
     def test_selection_rejects_incomplete_api_pages_future_artifacts_and_contradictory_time(self) -> None:
         request = selection_request()
         run = selection_run_metadata(request)

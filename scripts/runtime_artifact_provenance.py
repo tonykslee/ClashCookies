@@ -567,6 +567,12 @@ def _parse_timestamp(value: Any, path: str) -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
+def _run_start_boundary(created: datetime, started: datetime, label: str) -> datetime:
+    """Accept GitHub's bounded creation/start inversion and fence jobs after both."""
+    require(created <= started + timedelta(seconds=MAX_RUN_CREATION_START_INVERSION_SECONDS), f"{label} creation/start chronology is contradictory")
+    return max(created, started)
+
+
 def _now_utc() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -775,7 +781,7 @@ def validate_exact_run_attempt_request_metadata(metadata: dict[str, Any], reques
     started = _parse_timestamp(metadata.get("run_started_at"), "run.run_started_at")
     updated = _parse_timestamp(metadata.get("updated_at"), "run.updated_at")
     current = (now or _now_utc()).astimezone(timezone.utc)
-    require(created <= started + timedelta(seconds=MAX_RUN_CREATION_START_INVERSION_SECONDS), "run-attempt creation/start chronology is contradictory")
+    _run_start_boundary(created, started, "run-attempt")
     require(created <= updated and started <= updated <= current, "run-attempt chronology is contradictory or future-dated")
     if request.event == "push":
         require(head_sha == request.source_sha, "main/development push source SHA mismatch")
@@ -2080,7 +2086,8 @@ def _validate_job_chronology(job: dict[str, Any], run_metadata: dict[str, Any]) 
     run_updated = _parse_timestamp(run_metadata.get("updated_at"), "run.updated_at")
     started = _parse_timestamp(job.get("started_at"), "job.started_at")
     completed = _parse_timestamp(job.get("completed_at"), "job.completed_at")
-    require(run_created <= run_started <= started <= completed <= run_updated, "exact-attempt job chronology is contradictory")
+    job_boundary = _run_start_boundary(run_created, run_started, "exact-attempt run")
+    require(job_boundary <= started <= completed <= run_updated, "exact-attempt job chronology is contradictory")
     require(type(job.get("run_id")) is int and job.get("run_id") == run_metadata.get("id"), "job is not bound to the exact run")
     require(type(job.get("run_attempt")) is int and job.get("run_attempt") == run_metadata.get("run_attempt"), "job is not bound to the exact run attempt")
     return completed
@@ -2101,7 +2108,7 @@ def validate_standard_ci_run(source_sha: str, run_id: int, run_attempt: int, run
     started = _parse_timestamp(run_metadata.get("run_started_at"), "standard CI run.run_started_at")
     updated = _parse_timestamp(run_metadata.get("updated_at"), "standard CI run.updated_at")
     current = (now or _now_utc()).astimezone(timezone.utc)
-    require(created <= started + timedelta(seconds=MAX_RUN_CREATION_START_INVERSION_SECONDS), "standard CI creation/start chronology is contradictory")
+    _run_start_boundary(created, started, "standard CI")
     require(created <= updated and started <= updated <= current, "standard CI chronology is contradictory or future-dated")
     require(isinstance(jobs, list) and len(jobs) == len(STANDARD_CI_REQUIRED_JOBS), "standard CI jobs are incomplete or ambiguous")
     seen: set[str] = set()
@@ -2235,7 +2242,8 @@ def _validate_standard_ci_context(value: Any, identity: TrustedReleaseIdentity) 
     run_created = _parse_timestamp(value["createdAt"], "context.standardCi.createdAt")
     run_started = _parse_timestamp(value["startedAt"], "context.standardCi.startedAt")
     run_updated = _parse_timestamp(value["updatedAt"], "context.standardCi.updatedAt")
-    require(run_created <= run_started <= run_updated, "candidate verification context Standard CI chronology is contradictory")
+    standard_ci_boundary = _run_start_boundary(run_created, run_started, "candidate verification context Standard CI")
+    require(standard_ci_boundary <= run_updated, "candidate verification context Standard CI chronology is contradictory")
     jobs = value["jobs"]
     require(isinstance(jobs, list) and len(jobs) == len(STANDARD_CI_REQUIRED_JOBS), "candidate verification context Standard CI jobs are incomplete")
     names: set[str] = set()
@@ -2246,7 +2254,7 @@ def _validate_standard_ci_context(value: Any, identity: TrustedReleaseIdentity) 
         require(job["runId"] == value["runId"] and job["runAttempt"] == value["runAttempt"] and job["headSha"] == identity.source_sha and job["status"] == "completed" and job["conclusion"] == "success", "candidate verification context Standard CI job completion is contradictory")
         job_started = _parse_timestamp(job["startedAt"], "context.standardCi.job.startedAt")
         job_completed = _parse_timestamp(job["completedAt"], "context.standardCi.job.completedAt")
-        require(run_created <= run_started <= job_started <= job_completed <= run_updated, "candidate verification context Standard CI job chronology is contradictory")
+        require(standard_ci_boundary <= job_started <= job_completed <= run_updated, "candidate verification context Standard CI job chronology is contradictory")
         steps = job["steps"]
         require(isinstance(steps, list) and {step.get("name") for step in steps if isinstance(step, dict)} == STANDARD_CI_REQUIRED_JOBS[job["name"]], "candidate verification context Standard CI mandatory steps are incomplete")
         for step in steps:
@@ -2270,7 +2278,8 @@ def validate_candidate_verification_context(context: Any, identity: TrustedRelea
     run_started = _parse_timestamp(run["startedAt"], "context.run.startedAt")
     run_updated = _parse_timestamp(run["updatedAt"], "context.run.updatedAt")
     boundary = _parse_timestamp(run["jobCompletionBoundary"], "context.run.jobCompletionBoundary")
-    require(run_created <= run_started <= run_updated, "candidate verification context run timestamp chronology is contradictory")
+    run_start_boundary = _run_start_boundary(run_created, run_started, "candidate verification context run")
+    require(run_start_boundary <= run_updated, "candidate verification context run timestamp chronology is contradictory")
     current_profile = context.get("workflowProfile")
     if current_profile is None:
         required_jobs = LEGACY_CANDIDATE_REQUIRED_JOBS
@@ -2294,7 +2303,7 @@ def validate_candidate_verification_context(context: Any, identity: TrustedRelea
         require(type(job["runId"]) is int and job["runId"] == identity.run_id and type(job["runAttempt"]) is int and job["runAttempt"] == identity.run_attempt and job["headSha"] == identity.source_sha and job["status"] == "completed" and job["conclusion"] == "success", f"candidate verification context job identity or completion is invalid: {name}")
         job_started = _parse_timestamp(job["startedAt"], f"context.jobs.{name}.startedAt")
         job_completed = _parse_timestamp(job["completedAt"], f"context.jobs.{name}.completedAt")
-        require(run_created <= run_started <= job_started <= job_completed <= run_updated, f"candidate verification context job timestamp chronology is contradictory: {name}")
+        require(run_start_boundary <= job_started <= job_completed <= run_updated, f"candidate verification context job timestamp chronology is contradictory: {name}")
         completion_times.append(job_completed)
         steps = job["steps"]
         expected_steps = required_jobs[name] | (CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS.get(name, set()) if current_profile is not None else set())
