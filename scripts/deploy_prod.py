@@ -101,6 +101,18 @@ def _read_json(path: Path, label: str) -> dict[str, Any]:
     return value
 
 
+def _read_canonical_json(path: Path, label: str) -> dict[str, Any]:
+    _require(path.is_file() and not path.is_symlink(), f"{label} is unavailable")
+    try:
+        raw = path.read_bytes()
+        value = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        _fail(f"{label} is unreadable: {error}")
+    _require(isinstance(value, dict), f"{label} must be an object")
+    _require(raw == _canonical(value) + b"\n", f"{label} is not canonical", EXIT_RECONCILIATION)
+    return value
+
+
 def _write_json(path: Path, value: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -708,6 +720,22 @@ def _prepare_authorization(provenance: Any, identity: Any, *, authorization_id: 
     return envelope_path
 
 
+def _load_retained_authorization(config: DeployConfig, path: Path, candidate: dict[str, Any], *, scope: str, verification_digest: str, destination: str | None, historical: bool = False) -> dict[str, Any]:
+    """Revalidate one retained signed envelope with the existing provenance contract."""
+    envelope = _read_canonical_json(path, f"retained {scope} authorization")
+    public_key = config.operator_path("signing_public_key")
+    allowlist_path = config.operator_path("allowlist")
+    _require(public_key is not None and allowlist_path is not None, "local authorization verification custody is incomplete", EXIT_RECONCILIATION)
+    trust = provenance.AuthorizationTrustConfig(public_key, str(config.local["signing_key_id"]), str(config.local["signing_key_fingerprint"]), config.repository_root)
+    allowlist = provenance.authorization_revision_allowlist_from_json(_read_canonical_json(allowlist_path, "revision allowlist"))
+    try:
+        authorization = provenance.verify_signed_authorization_record(envelope, trust, candidate["identity"], allowlist, historical=historical)
+    except (provenance.ProvenanceError, TypeError, ValueError) as error:
+        _fail(f"retained {scope} authorization failed canonical validation: {error}", EXIT_RECONCILIATION)
+    _require(authorization.scope == scope and authorization.verification_context_sha256 == verification_digest and authorization.delivery_destination == destination, f"retained {scope} authorization is not bound to the exact continuation evidence", EXIT_RECONCILIATION)
+    return envelope
+
+
 def _endpoint(config: DeployConfig, sender_module: Any, receiver_paths: dict[str, str] | None = None) -> Any:
     paths = receiver_paths or {}
     return sender_module.SshDeliveryEndpoint(host=str(config.local["ssh_host"]), user=str(config.local["ssh_user"]), known_hosts=config.operator_path("known_hosts"), identity_file=config.operator_path("ssh_identity"), destination=config.receiver_path("destination"), remote_repository_root=config.receiver_path("repository_root"), remote_receiving_root=config.receiver_path("receiving_root"), remote_publication_root=config.receiver_path("publication_root"), remote_expected_identity=paths.get("expected_identity", config.receiver_path("expected_identity")), remote_trusted_root=config.receiver_path("trusted_root"), remote_offline_expectation=paths.get("offline_expectation", config.receiver_path("offline_expectation")), remote_attestation_cli=config.receiver_path("attestation_cli"), remote_authorization_policy=config.receiver_path("authorization_policy"), port=int(config.local.get("ssh_port", 22)), connect_timeout_seconds=int(config.local.get("ssh_connect_timeout_seconds", 10)), execution_timeout_seconds=int(config.local.get("ssh_execution_timeout_seconds", sender_module.MAX_RECEIVING_SECONDS)), ssh_executable=str(config.local.get("ssh_executable", "ssh")))
@@ -1281,28 +1309,36 @@ def _verify_final_with_retries(config: DeployConfig, candidate: dict[str, Any], 
     _fail("final receiver verification did not complete", EXIT_RECONCILIATION)
 
 
-def _validate_activation_request_binding(request: dict[str, Any], candidate: dict[str, Any], operation_id: str, retry_key: str, binding: dict[str, Any]) -> None:
+def _validate_activation_request_binding(request: dict[str, Any], candidate: dict[str, Any], operation_id: str, retry_key: str, binding: dict[str, Any], *, delivery_envelope: dict[str, Any] | None = None, activation_envelope: dict[str, Any] | None = None) -> None:
     """Validate the exact local request before it can be published or dispatched."""
+    _require(set(request) == {"contract", "version", "requestId", "mode", "approvedMain", "candidate", "preparation", "operation", "activationAuthorizationFile", "runtime"}, "activation request schema is incomplete or ambiguous", EXIT_RECONCILIATION)
+    _require(request.get("contract") == "clashcookies.production-activation-request" and request.get("version") == 1, "activation request contract is unsupported", EXIT_RECONCILIATION)
     _require(request.get("requestId") == operation_id and request.get("mode") == "activate", "activation request identity does not match the retained operation", EXIT_RECONCILIATION)
     approved = request.get("approvedMain")
-    _require(isinstance(approved, dict), "activation request approved-main binding is incomplete", EXIT_RECONCILIATION)
+    _require(isinstance(approved, dict) and set(approved) == {"sourceSha", "sourceRef", "event", "producerRunId", "producerRunAttempt", "artifactServiceZipSha256", "archiveSha256", "standardCi"}, "activation request approved-main binding is incomplete", EXIT_RECONCILIATION)
     identity = candidate["identity"]
-    _require(approved.get("sourceSha") == identity.source_sha and approved.get("sourceRef") == identity.source_ref and approved.get("event") == identity.event, "activation request source binding does not match retained identity", EXIT_RECONCILIATION)
-    _require(approved.get("producerRunId") == identity.run_id and approved.get("producerRunAttempt") == identity.run_attempt, "activation request producer run binding does not match retained identity", EXIT_RECONCILIATION)
+    _require(approved.get("sourceSha") == identity.source_sha and approved.get("sourceRef") == provenance.RELEASE_SOURCE_REF and approved.get("event") == provenance.RELEASE_EVENT, "activation request source binding does not match retained identity", EXIT_RECONCILIATION)
+    _require(type(approved.get("producerRunId")) is int and approved.get("producerRunId") == identity.run_id and type(approved.get("producerRunAttempt")) is int and approved.get("producerRunAttempt") == identity.run_attempt, "activation request producer run binding does not match retained identity", EXIT_RECONCILIATION)
+    _require(approved.get("artifactServiceZipSha256") == identity.artifact_service_zip_sha256 and approved.get("archiveSha256") == identity.archive_sha256, "activation request artifact binding does not match retained identity", EXIT_RECONCILIATION)
     standard = approved.get("standardCi")
     expected_standard = candidate.get("standardCiRun") or {}
     producer_run = candidate.get("candidateRun") or {}
     _require((producer_run.get("id"), producer_run.get("attempt")) != (expected_standard.get("id"), expected_standard.get("attempt")), "activation request producer and Standard CI run identities must remain distinct", EXIT_RECONCILIATION)
-    _require(isinstance(standard, dict) and standard.get("workflow") == provenance.STANDARD_CI_WORKFLOW and standard.get("runId") == expected_standard.get("id") and standard.get("runAttempt") == expected_standard.get("attempt") and standard.get("sourceSha") == identity.source_sha and standard.get("status") == "completed" and standard.get("conclusion") == "success", "activation request Standard CI binding does not match the retained Standard CI run", EXIT_RECONCILIATION)
+    _require(isinstance(standard, dict) and set(standard) == {"workflow", "runId", "runAttempt", "sourceSha", "status", "conclusion"} and standard.get("workflow") == provenance.STANDARD_CI_WORKFLOW and type(standard.get("runId")) is int and standard.get("runId") == expected_standard.get("id") and type(standard.get("runAttempt")) is int and standard.get("runAttempt") == expected_standard.get("attempt") and standard.get("sourceSha") == identity.source_sha and standard.get("status") == "completed" and standard.get("conclusion") == "success", "activation request Standard CI binding does not match the retained Standard CI run", EXIT_RECONCILIATION)
     retained_standard = (candidate.get("verificationContext") or {}).get("standardCi")
     if isinstance(retained_standard, dict):
         _require(all(retained_standard.get(field) == standard.get(field) for field in ("workflow", "runId", "runAttempt", "sourceSha", "status", "conclusion")), "activation request Standard CI binding does not match retained verification context", EXIT_RECONCILIATION)
     candidate_binding = request.get("candidate")
-    _require(isinstance(candidate_binding, dict) and candidate_binding.get("identitySha256") == candidate["identityDigest"] and candidate_binding.get("verificationContextSha256") == candidate["contextDigest"] and candidate_binding.get("artifactServiceZipSha256") == identity.artifact_service_zip_sha256 and candidate_binding.get("archiveSha256") == identity.archive_sha256, "activation request candidate binding does not match retained evidence", EXIT_RECONCILIATION)
+    _require(isinstance(candidate_binding, dict) and set(candidate_binding) == {"identitySha256", "verificationContextSha256", "artifactServiceZipSha256", "archiveSha256"} and candidate_binding.get("identitySha256") == candidate["identityDigest"] and candidate_binding.get("verificationContextSha256") == candidate["contextDigest"] and candidate_binding.get("artifactServiceZipSha256") == identity.artifact_service_zip_sha256 and candidate_binding.get("archiveSha256") == identity.archive_sha256, "activation request candidate binding does not match retained evidence", EXIT_RECONCILIATION)
     preparation_binding = request.get("preparation")
-    _require(isinstance(preparation_binding, dict) and preparation_binding.get("metadataSha256") == candidate.get("preparationMetadataSha256"), "activation request preparation binding does not match retained preparation", EXIT_RECONCILIATION)
+    _require(isinstance(preparation_binding, dict) and set(preparation_binding) == {"metadataSha256"} and preparation_binding.get("metadataSha256") == candidate.get("preparationMetadataSha256"), "activation request preparation binding does not match retained preparation", EXIT_RECONCILIATION)
     operation = request.get("operation")
-    _require(isinstance(operation, dict) and operation.get("id") == operation_id and operation.get("retryKey") == retry_key and operation.get("incumbentPointerGeneration") == binding.get("expected_pointer_generation"), "activation request durable binding does not match the retained activation binding", EXIT_RECONCILIATION)
+    _require(isinstance(operation, dict) and set(operation) == {"id", "retryKey", "incumbentPointerGeneration", "deliveryAuthorizationRecordSha256", "activationAuthorizationRecordSha256"} and operation.get("id") == operation_id and operation.get("retryKey") == retry_key and type(operation.get("incumbentPointerGeneration")) is int and operation.get("incumbentPointerGeneration") == binding.get("expected_pointer_generation") and SHA256_RE.fullmatch(str(operation.get("deliveryAuthorizationRecordSha256"))) is not None and SHA256_RE.fullmatch(str(operation.get("activationAuthorizationRecordSha256"))) is not None, "activation request durable binding does not match the retained activation binding", EXIT_RECONCILIATION)
+    _require(request.get("activationAuthorizationFile") == "activation-authorization.json", "activation request activation authorization filename is not receiver-fixed", EXIT_RECONCILIATION)
+    if delivery_envelope is not None:
+        _require(operation["deliveryAuthorizationRecordSha256"] == activation.authorization_record_digest(delivery_envelope), "activation request delivery authorization digest does not match the retained envelope", EXIT_RECONCILIATION)
+    if activation_envelope is not None:
+        _require(operation["activationAuthorizationRecordSha256"] == activation.authorization_record_digest(activation_envelope), "activation request activation authorization digest does not match the retained envelope", EXIT_RECONCILIATION)
 
 
 _RECEIVER_STATE_PROBE = r'''import hashlib, json, os, sys
@@ -1333,10 +1369,33 @@ if request_root:
         result["request"]["requestSha256"] = hashlib.sha256(request_path.read_bytes()).hexdigest()
     if authorization_path.is_file():
         result["request"]["authorizationSha256"] = hashlib.sha256(authorization_path.read_bytes()).hexdigest()
+    if request_path.is_file():
+        try:
+            os.environ["CC_IMMUTABLE_RUNTIME_REQUEST_ID"] = operation_id
+            os.environ["CC_IMMUTABLE_RUNTIME_REQUEST_ROOT"] = request_root
+            os.environ["CC_IMMUTABLE_RUNTIME_APPROVED_MAIN_SHA"] = identity_sha
+            os.environ["CC_RECEIVER_TRUSTED_ROOT"] = os.environ["CC_STATE_TRUSTED_ROOT"]
+            os.environ["CC_RECEIVER_ACTIVATION_JOURNAL"] = os.environ["CC_STATE_ACTIVATION_JOURNAL"]
+            import production_wrapper_immutable_runtime as wrapper
+            wrapper._load_receiver_request("activate")
+            result["request"]["schemaValid"] = True
+        except Exception:
+            result["status"] = "BLOCKED"
+            result["diagnostic"] = "retained activation request failed the canonical receiver request validator"
 if isinstance(record, dict) and record.get("identity_sha256") == identity_sha:
     release_path = publication / str(record.get("publication_name", ""))
     result["retainedCandidate"] = release_path.is_dir() and not release_path.is_symlink()
     context_path = release_path / "independent-verification-context.json"
+    try:
+        identity = provenance.TrustedReleaseIdentity(**record["identity"])
+        context_raw = context_path.read_bytes()
+        context = json.loads(context_raw.decode("utf-8"))
+        provenance.validate_candidate_verification_context(context, identity)
+        if context_raw != provenance._canonical_json(context) + b"\n":
+            raise ValueError("context is not canonical")
+    except Exception:
+        result["status"] = "BLOCKED"
+        result["diagnostic"] = "retained candidate identity or verification context failed the canonical validator"
     if result["retainedCandidate"] and context_sha:
         result["retainedContextSha256"] = hashlib.sha256(context_path.read_bytes()).hexdigest() if context_path.is_file() else None
         if result["retainedContextSha256"] != context_sha:
@@ -1364,7 +1423,12 @@ if isinstance(record, dict) and record.get("identity_sha256") == identity_sha:
         observed_metadata = preparation_metadata[0]
         result["preparedMetadataSha256"] = observed_metadata
         metadata_path = prepared_root / ("candidate-" + identity_sha) / "preparation.json"
-        result["prepared"] = metadata_path.is_file() and hashlib.sha256(metadata_path.read_bytes()).hexdigest() == observed_metadata and (not metadata_sha or observed_metadata == metadata_sha)
+        try:
+            preparation._read_preparation(metadata_path)
+            metadata_digest = hashlib.sha256(metadata_path.read_bytes()).hexdigest()
+        except Exception:
+            metadata_digest = None
+        result["prepared"] = metadata_digest == observed_metadata and (not metadata_sha or observed_metadata == metadata_sha)
         if not result["prepared"]:
             result["status"] = "BLOCKED"
             result["diagnostic"] = "receiver completed preparation evidence is missing, conflicting, or not bound to the original metadata"
@@ -1392,6 +1456,7 @@ def _inspect_receiver_state(config: DeployConfig, candidate: dict[str, Any], ope
         "CC_STATE_REPOSITORY_ROOT": config.receiver_path("repository_root"),
         "CC_STATE_AUTHORIZATION_POLICY": config.receiver_path("authorization_policy"),
         "CC_STATE_TRUSTED_ROOT": config.receiver_path("trusted_root"),
+        "CC_STATE_ACTIVATION_JOURNAL": config.receiver_path("activation_journal"),
         "CC_RECEIVER_AUTHORIZATION_POLICY": config.receiver_path("authorization_policy"),
         "CC_STATE_IDENTITY_SHA256": candidate["identityDigest"],
         "CC_STATE_CONTEXT_SHA256": candidate["contextDigest"],
@@ -1423,27 +1488,34 @@ def _find_unresolved_manifest(workspace_root: Path) -> tuple[Path, dict[str, Any
 
 def _load_continuation_candidate(workspace: Path, manifest: dict[str, Any]) -> dict[str, Any]:
     """Rehydrate only exact bytes retained by the interrupted launcher operation."""
-    identity_payload = _read_json(workspace / "candidate-identity.json", "retained candidate identity")
+    identity_path = workspace / "candidate-identity.json"
+    identity_payload = _read_canonical_json(identity_path, "retained candidate identity")
     try:
         identity = provenance.TrustedReleaseIdentity(**identity_payload)
-    except (TypeError, ValueError) as error:
+        provenance.validate_trusted_release_identity(identity)
+    except (TypeError, ValueError, provenance.ProvenanceError) as error:
         _fail(f"continuation candidate identity is malformed: {error}", EXIT_RECONCILIATION)
+    _require(identity_payload == provenance._authorization_identity_payload(identity), "retained candidate identity is not the exact canonical authorization identity", EXIT_RECONCILIATION)
     context_path = workspace / "verification-context.json"
     service_zip = workspace / "artifact-service.zip"
     attestation = workspace / "attestation-bundle.json"
     for path, label in ((context_path, "retained verification context"), (service_zip, "retained artifact-service ZIP"), (attestation, "retained attestation bundle")):
         _safe_local(path, label, directory=False)
     identity_digest = provenance._identity_fingerprint(identity)
-    context_digest, _ = _local_digest(context_path)
+    try:
+        context, context_digest, _verified_at = provenance.load_owner_approval_context(context_path, identity)
+    except (OSError, TypeError, ValueError, provenance.ProvenanceError) as error:
+        _fail(f"retained verification context failed canonical validation: {error}", EXIT_RECONCILIATION)
     _require(manifest.get("candidateIdentitySha256") in {None, identity_digest} and manifest.get("verificationContextSha256") in {None, context_digest}, "continuation retained evidence conflicts with the original manifest", EXIT_RECONCILIATION)
     candidate_run = manifest.get("candidateRun")
     standard_run = manifest.get("standardCiRun")
     _require(isinstance(candidate_run, dict) and isinstance(standard_run, dict), "continuation is missing distinct producer and Standard CI run identities", EXIT_RECONCILIATION)
     _require((candidate_run.get("id"), candidate_run.get("attempt")) != (standard_run.get("id"), standard_run.get("attempt")), "continuation producer and Standard CI run identities must remain distinct", EXIT_RECONCILIATION)
-    retained_standard = (_read_json(context_path, "retained verification context")).get("standardCi")
+    _require(candidate_run.get("id") == identity.run_id and candidate_run.get("attempt") == identity.run_attempt, "continuation producer run identity conflicts with retained identity", EXIT_RECONCILIATION)
+    retained_standard = context.get("standardCi")
     if isinstance(retained_standard, dict):
         _require(retained_standard.get("workflow") == provenance.STANDARD_CI_WORKFLOW and retained_standard.get("runId") == standard_run.get("id") and retained_standard.get("runAttempt") == standard_run.get("attempt") and retained_standard.get("sourceSha") == identity.source_sha and retained_standard.get("status") == "completed" and retained_standard.get("conclusion") == "success", "continuation Standard CI identity conflicts with retained verification context", EXIT_RECONCILIATION)
-    return {"targetSha": manifest.get("targetSha") or identity.source_sha, "identity": identity, "identityPath": workspace / "candidate-identity.json", "contextPath": context_path, "verificationContext": _read_json(context_path, "retained verification context"), "identityDigest": identity_digest, "contextDigest": context_digest, "serviceZip": service_zip, "attestation": attestation, "candidateRun": candidate_run, "standardCiRun": standard_run}
+    return {"targetSha": manifest.get("targetSha") or identity.source_sha, "identity": identity, "identityPath": identity_path, "contextPath": context_path, "verificationContext": context, "identityDigest": identity_digest, "contextDigest": context_digest, "serviceZip": service_zip, "attestation": attestation, "candidateRun": candidate_run, "standardCiRun": standard_run}
 
 
 def _continuation_decision(manifest: dict[str, Any], receiver: dict[str, Any]) -> str:
@@ -1451,8 +1523,9 @@ def _continuation_decision(manifest: dict[str, Any], receiver: dict[str, Any]) -
     if receiver.get("status") != "PASS":
         _fail("prior operation is unresolved; receiver state is not authoritative enough for safe continuation: " + str(receiver.get("diagnostic", "inspect current receiver custody and durable state")), EXIT_RECONCILIATION)
     phase = manifest.get("phase")
-    if phase in {"receiver-expectations-started", "receiver-expectations-published"}:
-        _fail("prior operation is unresolved; delivery evidence is incomplete and receiver state does not prove an exact retained publication", EXIT_RECONCILIATION)
+    resume_phase = manifest.get("uncertainFromPhase") if phase == "reconciliation-required" else phase
+    if phase == "reconciliation-required":
+        _require(isinstance(resume_phase, str) and resume_phase != "reconciliation-required", "prior operation is unresolved; reconciliation evidence does not preserve the original uncertain phase", EXIT_RECONCILIATION)
     if receiver.get("retainedCandidate") is not True:
         _fail("prior operation is unresolved; exact retained candidate is not established, so delivery cannot be retried safely", EXIT_RECONCILIATION)
     operation = receiver.get("activationOperation")
@@ -1463,15 +1536,23 @@ def _continuation_decision(manifest: dict[str, Any], receiver: dict[str, Any]) -
         if operation.get("phase") in {"recovery-required", "rollback-intent", "rollback-observed", "compensation-authorization-consumption-pending"}:
             _fail("prior operation is unresolved; receiver durable state requires separately authorized canonical recovery", EXIT_RECONCILIATION)
         return "activation-continuation"
-    if phase == "delivered":
+    if resume_phase in {"receiver-expectations-started", "receiver-expectations-published"}:
+        _fail("prior operation is unresolved; delivery evidence is incomplete and receiver state does not prove an exact retained publication", EXIT_RECONCILIATION)
+    if resume_phase == "delivered":
         return "binding" if receiver.get("prepared") is True else "preparation"
-    if phase == "prepared":
+    if resume_phase == "prepared":
         _require(receiver.get("prepared") is True, "prior operation is unresolved; exact retained preparation is not established", EXIT_RECONCILIATION)
         return "binding"
-    if phase in {"binding-inspected", "activation-authorized", "request-publication-started", "request-published", "dispatch-started", "activation-dispatched", "reconciliation-required"}:
+    if resume_phase == "binding-inspected":
         _require(receiver.get("prepared") is True, "prior operation is unresolved; exact retained preparation is not established", EXIT_RECONCILIATION)
-        return "activation-continuation" if phase != "binding-inspected" else "activation-authorization"
-    _fail(f"prior operation is unresolved; no safe continuation is defined for receiver-confirmed local phase {phase}", EXIT_RECONCILIATION)
+        return "activation-authorization"
+    if resume_phase in {"activation-authorized", "request-publication-started", "request-published"}:
+        _require(receiver.get("prepared") is True, "prior operation is unresolved; exact retained preparation is not established", EXIT_RECONCILIATION)
+        return "activation-continuation"
+    if resume_phase in {"dispatch-started", "activation-dispatched"}:
+        _require(receiver.get("prepared") is True, "prior operation is unresolved; exact retained preparation is not established", EXIT_RECONCILIATION)
+        return "dispatch-continuation"
+    _fail(f"prior operation is unresolved; no safe continuation is defined for receiver-confirmed local phase {resume_phase}", EXIT_RECONCILIATION)
 
 
 def _path_in_workspace(value: Any, workspace: Path, label: str) -> Path:
@@ -1496,6 +1577,7 @@ def _continue_locked(config: DeployConfig, manifest_path: Path, manifest: dict[s
     if metadata_sha is not None:
         _require(isinstance(metadata_sha, str) and SHA256_RE.fullmatch(metadata_sha) is not None, "prior operation is unresolved; preparation metadata digest is malformed", EXIT_RECONCILIATION)
         candidate["preparationMetadataSha256"] = metadata_sha
+    _authorize_continuation_inspection(workspace, manifest, candidate, operation_id, input_fn)
     state = _inspect_receiver_state(config, candidate, operation_id, metadata_sha if isinstance(metadata_sha, str) else None, runner)
     if metadata_sha is None:
         observed_metadata = state.get("preparedMetadataSha256")
@@ -1505,6 +1587,9 @@ def _continue_locked(config: DeployConfig, manifest_path: Path, manifest: dict[s
             metadata_sha = observed_metadata
             manifest["preparationMetadataSha256"] = observed_metadata
     decision = _continuation_decision(manifest, state)
+    _require(state.get("deliveryReplayState") in {"reserved", "consumed"}, "prior operation is unresolved; exact retained delivery replay state is unavailable or ambiguous", EXIT_RECONCILIATION)
+    if isinstance(state.get("request"), dict) and state["request"].get("requestPresent"):
+        _require(state["request"].get("schemaValid") is True, "prior operation is unresolved; retained activation request did not pass the canonical receiver validator", EXIT_RECONCILIATION)
     manifest.update({"continuation": {"observedAt": _now_stamp(), "receiverState": {key: state.get(key) for key in ("status", "retainedCandidate", "prepared", "pointerGeneration", "activeRelease", "activationOperation", "request") if key in state}, "decision": decision}})
     _write_manifest(workspace, manifest)
 
@@ -1535,20 +1620,24 @@ def _continue_locked(config: DeployConfig, manifest_path: Path, manifest: dict[s
         binding_result = _probe_binding(config, candidate, operation_id, retry_key, runner)
         binding = binding_result["binding"]
         binding_digest = binding_result["bindingDigest"]
-        _require(binding.get("operation_id") == operation_id and binding.get("retry_key") == retry_key, "receiver continuation binding does not match the original operation", EXIT_RECONCILIATION)
+        _require(binding.get("operation_id") == operation_id and binding.get("retry_key") == retry_key and binding.get("candidate_release") == candidate["identityDigest"] and binding.get("preparation_metadata_sha256") == candidate["preparationMetadataSha256"], "receiver continuation binding does not match the original operation", EXIT_RECONCILIATION)
         _write_json(binding_path, binding)
         manifest.update({"phase": "binding-inspected", "activationBindingSha256": binding_digest, "incumbentPointerGeneration": binding["expected_pointer_generation"], "migration": binding.get("migration")})
         _write_manifest(workspace, manifest)
+        decision = "activation-authorization"
     else:
         _require(binding_path.is_file() and not binding_path.is_symlink(), "prior operation is unresolved; exact activation binding evidence is unavailable", EXIT_RECONCILIATION)
         binding = _read_json(binding_path, "retained activation binding")
         binding_digest = activation.activation_binding_digest(binding)
         _require(manifest.get("activationBindingSha256") in {None, binding_digest}, "prior operation is unresolved; activation binding evidence conflicts with the original manifest", EXIT_RECONCILIATION)
+        _require(binding.get("operation_id") == operation_id and binding.get("retry_key") == retry_key and binding.get("candidate_release") == candidate["identityDigest"] and binding.get("preparation_metadata_sha256") == candidate["preparationMetadataSha256"], "prior operation is unresolved; retained activation binding is not exact", EXIT_RECONCILIATION)
         candidate["bindingDigest"] = binding_digest
     candidate["binding"] = binding
     candidate["bindingDigest"] = binding_digest
 
-    delivery_envelope = _path_in_workspace(manifest.get("deliveryAuthorization"), workspace, "retained delivery authorization")
+    delivery_envelope_path = _path_in_workspace(manifest.get("deliveryAuthorization"), workspace, "retained delivery authorization")
+    durable_operation = state.get("activationOperation")
+    delivery_envelope = _load_retained_authorization(config, delivery_envelope_path, candidate, scope="forward-release", verification_digest=candidate["contextDigest"], destination=config.receiver_path("destination"), historical=state.get("deliveryReplayState") == "consumed" or isinstance(durable_operation, dict))
     activation_value = manifest.get("activationAuthorization")
     activation_envelope_path = _path_in_workspace(activation_value, workspace, "retained activation authorization") if activation_value else None
     if activation_envelope_path is None:
@@ -1557,6 +1646,7 @@ def _continue_locked(config: DeployConfig, manifest_path: Path, manifest: dict[s
         activation_envelope_path = _prepare_authorization(provenance, candidate["identity"], authorization_id=operation_id, scope="activation-forward", verification_digest=binding_digest, destination=None, verification_completed_at=None, config=config, workspace=workspace, input_fn=lambda _prompt: "y", runner=runner)
         manifest.update({"phase": "activation-authorized", "activationAuthorization": str(activation_envelope_path)})
         _write_manifest(workspace, manifest)
+    activation_envelope = _load_retained_authorization(config, activation_envelope_path, candidate, scope="activation-forward", verification_digest=binding_digest, destination=None, historical=isinstance(durable_operation, dict))
 
     request_value: dict[str, Any]
     request_value_path = _path_in_workspace(manifest.get("request"), workspace, "retained activation request") if manifest.get("request") else workspace / "activation-request.json"
@@ -1564,33 +1654,46 @@ def _continue_locked(config: DeployConfig, manifest_path: Path, manifest: dict[s
         request_value = _read_json(request_value_path, "retained activation request")
     else:
         _require(decision == "activation-authorization", "prior operation is unresolved; exact activation request is unavailable", EXIT_RECONCILIATION)
-        request_value = _build_request(config, candidate, delivery_envelope, activation_envelope_path, operation_id, retry_key, binding)
+        request_value = _build_request(config, candidate, delivery_envelope_path, activation_envelope_path, operation_id, retry_key, binding)
         _write_json(request_value_path, request_value)
         manifest["request"] = str(request_value_path)
         _write_manifest(workspace, manifest)
-    _validate_activation_request_binding(request_value, candidate, operation_id, retry_key, binding)
+    _validate_activation_request_binding(request_value, candidate, operation_id, retry_key, binding, delivery_envelope=delivery_envelope, activation_envelope=activation_envelope)
 
     phase = manifest.get("phase")
-    if phase in {"activation-authorized", "request-publication-started"}:
+    resume_phase = manifest.get("uncertainFromPhase") if phase == "reconciliation-required" else phase
+    request_digest, _ = _local_digest(request_value_path)
+    activation_digest, _ = _local_digest(activation_envelope_path)
+    remote_request = state.get("request") if isinstance(state.get("request"), dict) else {}
+    if resume_phase in {"request-published", "dispatch-started", "activation-dispatched"}:
+        _require(remote_request.get("requestPresent") is True and remote_request.get("authorizationPresent") is True and remote_request.get("requestSha256") == request_digest and remote_request.get("authorizationSha256") == activation_digest, "prior operation is unresolved; receiver request custody is missing or conflicts with the retained request, so continuation is refused", EXIT_RECONCILIATION)
+    if resume_phase in {"activation-authorized", "request-publication-started"}:
         manifest["phase"] = "request-publication-started"
         _write_manifest(workspace, manifest)
-        request_digest, _ = _local_digest(request_value_path)
-        activation_digest, _ = _local_digest(activation_envelope_path)
-        remote_request = state.get("request") if isinstance(state.get("request"), dict) else {}
         exact_remote = remote_request.get("requestPresent") is True and remote_request.get("authorizationPresent") is True and remote_request.get("requestSha256") == request_digest and remote_request.get("authorizationSha256") == activation_digest
         if not exact_remote:
             _publish_request(config, request_value_path, activation_envelope_path, operation_id, runner)
         manifest["phase"] = "request-published"
         _write_manifest(workspace, manifest)
+        decision = "activation-continuation"
 
     phase = manifest.get("phase")
-    if phase in {"request-published", "dispatch-started", "activation-dispatched"}:
-        manifest["phase"] = "dispatch-started"
-        _write_manifest(workspace, manifest)
+    if decision == "final-verification":
+        dispatch = manifest.get("dispatch")
+        _require(isinstance(dispatch, dict), "prior operation is unresolved; committed activation has no preserved workflow receipt", EXIT_RECONCILIATION)
+    elif phase in {"request-published", "dispatch-started", "activation-dispatched", "reconciliation-required"} and decision in {"activation-continuation", "dispatch-continuation"}:
+        uncertain_dispatch = resume_phase in {"dispatch-started", "activation-dispatched"}
+        if not uncertain_dispatch:
+            manifest["phase"] = "dispatch-started"
+            _write_manifest(workspace, manifest)
         existing_operation = isinstance(state.get("activationOperation"), dict)
-        dispatch = _dispatch_workflow(config, operation_id, candidate["targetSha"], runner, receipt_path=workspace / "activation-dispatch-receipt.json", allow_dispatch=not existing_operation)
-        _write_json(workspace / "activation-dispatch-receipt.json", dispatch)
-        manifest.update({"phase": "activation-dispatched", "dispatch": dispatch})
+        observation_path = workspace / "continuation-dispatch-observation.json" if uncertain_dispatch else workspace / "activation-dispatch-receipt.json"
+        dispatch = _dispatch_workflow(config, operation_id, candidate["targetSha"], runner, receipt_path=observation_path, allow_dispatch=False if uncertain_dispatch or existing_operation else True)
+        _write_json(observation_path, dispatch)
+        if uncertain_dispatch:
+            manifest.update({"phase": "activation-dispatched", "continuationDispatchObservation": str(observation_path), "dispatch": dispatch})
+        else:
+            manifest.update({"phase": "activation-dispatched", "dispatch": dispatch})
         _write_manifest(workspace, manifest)
     else:
         dispatch = manifest.get("dispatch")
@@ -1671,6 +1774,23 @@ def _authorize_read_only_inspection(workspace: Path, manifest: dict[str, Any], c
         _record_stop(workspace, manifest, uncertain=False, reason="owner declined scoped read-only receiver inspection permission")
         _fail("owner declined scoped read-only receiver inspection permission", EXIT_DECLINED)
     manifest.update({"phase": "read-only-inspection-authorized", "inspectionPermission": {"scope": "receiver-policy-and-installed-parity-preflight", "candidateIdentitySha256": candidate["identityDigest"], "authorizedAt": _now_stamp()}})
+    _write_manifest(workspace, manifest)
+
+
+def _authorize_continuation_inspection(workspace: Path, manifest: dict[str, Any], candidate: dict[str, Any], operation_id: str, input_fn: Callable[[str], str]) -> None:
+    """Obtain scoped permission before inspecting receiver state for an unresolved operation."""
+    original_phase = manifest.get("phase")
+    permission = {"scope": "continuation-receiver-state", "operationId": operation_id, "candidateIdentitySha256": candidate["identityDigest"], "requestedAt": _now_stamp()}
+    manifest["continuationInspectionPermission"] = permission
+    _write_manifest(workspace, manifest)
+    if not _confirm("Authorize bounded read-only receiver inspection for this exact unresolved operation and retained candidate? [y/N] ", input_fn):
+        permission.update({"status": "declined", "declinedAt": _now_stamp()})
+        manifest["continuationInspectionPermission"] = permission
+        _write_manifest(workspace, manifest)
+        _record_stop(workspace, manifest, uncertain=bool(manifest.get("mutationStarted")) or original_phase in _MUTATION_PHASES, reason="owner declined scoped continuation receiver inspection permission")
+        _fail("owner declined scoped continuation receiver inspection permission", EXIT_DECLINED)
+    permission.update({"status": "authorized", "authorizedAt": _now_stamp()})
+    manifest["continuationInspectionPermission"] = permission
     _write_manifest(workspace, manifest)
 
 
@@ -1824,7 +1944,7 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
         _fail(f"operational binding inspection requires reconciliation: {type(error).__name__}", EXIT_RECONCILIATION)
     binding = binding_result["binding"]
     binding_digest = binding_result["bindingDigest"]
-    _require(binding.get("operation_id") == operation_id and binding.get("retry_key") == retry_key, "receiver binding operation identity does not match the fresh local operation", EXIT_RECONCILIATION)
+    _require(binding.get("operation_id") == operation_id and binding.get("retry_key") == retry_key and binding.get("candidate_release") == candidate["identityDigest"] and binding.get("preparation_metadata_sha256") == candidate["preparationMetadataSha256"], "receiver binding operation identity does not match the fresh local operation", EXIT_RECONCILIATION)
     candidate["binding"] = binding
     candidate["bindingDigest"] = binding_digest
     _write_json(workspace / "activation-binding.json", binding)
@@ -1840,7 +1960,9 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
     request = _build_request(config, candidate, delivery_envelope, activation_envelope, operation_id, retry_key, binding)
     request_path = workspace / "activation-request.json"
     _write_json(request_path, request)
-    _validate_activation_request_binding(request, candidate, operation_id, retry_key, binding)
+    delivery_value = _read_canonical_json(Path(delivery_envelope), "delivery authorization")
+    activation_value = _read_canonical_json(Path(activation_envelope), "activation authorization")
+    _validate_activation_request_binding(request, candidate, operation_id, retry_key, binding, delivery_envelope=delivery_value, activation_envelope=activation_value)
     manifest.update({"phase": "activation-authorized", "activationAuthorization": str(activation_envelope), "request": str(request_path)})
     _write_manifest(workspace, manifest)
     manifest["phase"] = "request-publication-started"

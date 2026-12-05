@@ -219,6 +219,11 @@ missing, expired, conflicting, or ambiguous state remains blocked. Final
 verification may retry only transient receiver-lock contention. It never resets
 replay protection, consumes a different authority, blindly redispatches, or
 performs direct SSH activation.
+Continuation inspection itself requires a separately recorded, operation- and
+candidate-scoped owner permission before receiver contact. If the preserved
+uncertain phase is dispatch-started or activation-dispatched, empty receiver
+activation state or workflow discovery is fail-closed; preserve the original
+dispatch evidence and do not redispatch.
 
 ## 6. Trusted delivery and immutable preparation
 

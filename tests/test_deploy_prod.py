@@ -1083,8 +1083,73 @@ class DeployProdTests(unittest.TestCase):
         manifest = {"phase": "delivered", "candidateIdentitySha256": "a" * 64}
         self.assertEqual(deploy_prod._continuation_decision(manifest, receiver), "preparation")
 
+    @unittest.skipUnless(os.name == "posix", "the disposable receiver continuation probe requires POSIX private custody")
+    def test_actual_receiver_continuation_probe_validates_retention_context_and_replay(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, candidate, private_key = self._fixture(root, "continuation-probe")
+            identity = candidate["identity"]
+            identity_payload = provenance._authorization_identity_payload(identity)
+            publication = root / "publication"
+            repository = root / "repository"
+            prepared = root / "prepared"
+            journal_root = root / "journal"
+            request_root = root / "requests"
+            for path in (publication, repository, prepared, journal_root, request_root):
+                path.mkdir(mode=0o700)
+            trusted_root = root / "trusted-root.jsonl"
+            trusted_root.write_text("trusted\n", encoding="utf-8")
+            trusted_root.chmod(0o600)
+            allowlist_path = Path(config.local["allowlist"])
+            allowlist_path.chmod(0o600)
+            public_key = Path(config.local["signing_public_key"])
+            public_key.chmod(0o600)
+            context_time = "2026-12-01T00:00:00Z"
+            jobs = []
+            for index, (name, steps) in enumerate(provenance.LEGACY_CANDIDATE_REQUIRED_JOBS.items(), start=1):
+                jobs.append({"id": 1000 + index, "runId": identity.run_id, "runAttempt": identity.run_attempt, "headSha": identity.source_sha, "name": name, "status": "completed", "conclusion": "success", "startedAt": "2026-12-01T00:00:0{}Z".format(index), "completedAt": "2026-12-01T00:00:1{}Z".format(index), "steps": [{"name": step, "status": "completed", "conclusion": "success"} for step in sorted(steps)]})
+            context = {"contract": provenance.CANDIDATE_VERIFICATION_CONTEXT_CONTRACT, "version": 1, "authoritative": False, "independentlyCompleted": True, "identitySha256": candidate["identityDigest"], "sourceSha": identity.source_sha, "artifactClass": identity.artifact_class, "run": {"id": identity.run_id, "attempt": identity.run_attempt, "status": "completed", "conclusion": "success", "createdAt": context_time, "startedAt": "2026-12-01T00:00:01Z", "updatedAt": "2026-12-01T00:01:00Z", "jobCompletionBoundary": "2026-12-01T00:00:13Z"}, "jobs": jobs, "attestation": {"status": "official-verifier-authenticated", "authenticated": True, "verifier": "gh", "verifierVersion": "2", "subjectDigest": identity.archive_sha256}, "archiveValidation": {"status": "hardened-validated", "archiveName": identity.archive_name, "archiveSha256": identity.archive_sha256, "archiveBytes": identity.archive_bytes, "extracted": True}, "workflowIdentity": {"producerWorkflow": identity.producer_workflow, "producerRevision": identity.producer_revision, "signerWorkflow": identity.signer_workflow, "signerRevision": identity.signer_revision, "policy": "immutable-owner-allowlist"}, "verificationCompletedAt": "2026-12-01T00:01:01Z"}
+            provenance.validate_candidate_verification_context(context, identity)
+            context_path = publication / f"release-{candidate['identityDigest']}" / "independent-verification-context.json"
+            release = context_path.parent
+            release.mkdir(mode=0o700)
+            (release / "artifact-service.zip").write_bytes(b"artifact")
+            context_path.write_bytes(provenance._canonical_json(context) + b"\n")
+            for name in ("attestation-bundle.json", "verification-expectation.json", "verification-receipt.json", "trusted-root.jsonl"):
+                (release / name).write_bytes(b"evidence")
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            fingerprint = hashlib.sha256(Path(root / "owner-public.der").read_bytes()).hexdigest()
+            allowlist = provenance.AuthorizationRevisionAllowlist(identity.producer_workflow, (identity.producer_revision,), identity.signer_workflow, (identity.signer_revision,))
+            trust = provenance.AuthorizationTrustConfig(public_key, "synthetic-owner-key", fingerprint, repository)
+            policy_path = root / "authorization-policy.json"
+            deploy_prod._write_json(policy_path, {"contract": "clashcookies.receiver-authorization-policy", "version": 1, "repository": provenance.RELEASE_REPOSITORY, "destination": str(publication), "artifact_class": provenance.PRODUCTION_CANDIDATE_ARTIFACT_CLASS, "authorization_context": provenance.OWNER_APPROVED_CANDIDATE_AUTHORIZATION_CONTEXT, "public_key_path": str(public_key), "key_id": "synthetic-owner-key", "key_fingerprint": fingerprint, "allowlist_path": str(allowlist_path), "journal_path": str(journal_root)})
+            policy_path.chmod(0o600)
+            record = provenance.prepare_owner_authorization_record(identity, authorization_id="delivery-continuation-probe", issued_at=now.isoformat().replace("+00:00", "Z"), expires_at=(now + timedelta(hours=24)).isoformat().replace("+00:00", "Z"), signing_key_id="synthetic-owner-key", scope="forward-release", verification_context_sha256=hashlib.sha256(context_path.read_bytes()).hexdigest(), destination=str(publication), verification_completed_at="2026-12-01T00:01:01Z")
+            record_path = root / "record.json"
+            signature_path = root / "record.sig"
+            record_path.write_bytes(provenance._canonical_json(record))
+            subprocess.run([str(config.local["openssl_executable"]), "pkeyutl", "-sign", "-rawin", "-inkey", str(private_key), "-in", str(record_path), "-out", str(signature_path)], check=True, capture_output=True)
+            envelope = provenance.assemble_owner_authorization_envelope(record, signature_path.read_bytes(), "synthetic-owner-key")
+            (release / "authorization-envelope.json").write_bytes(provenance._canonical_json(envelope) + b"\n")
+            journal = provenance.AuthorizationReplayJournal(journal_root, repository_root=repository, development_mode=True)
+            journal.reserve(envelope, identity, allowlist, trust, operation="forward-release", now=now)
+            store = retention.RetentionStore(publication, repository_root=repository, require_durable=False)
+            store.initialize()
+            state = store.load()
+            evidence = {name: {"sha256": "a" * 64, "bytes": 1} for name in ("artifact-service.zip", "attestation-bundle.json", "authorization-envelope.json", "independent-verification-context.json", "verification-expectation.json", "verification-receipt.json", "trusted-root.jsonl")}
+            retention.RetentionStore._record(state, identity_payload, f"release-{candidate['identityDigest']}", evidence, ["pending", "reserved"])
+            store._save(state)
+            environment = os.environ.copy()
+            environment.update({"CC_RECEIVER_MODULE_ROOT": str(ROOT / "scripts"), "CC_STATE_PUBLICATION_ROOT": str(publication), "CC_STATE_PREPARED_ROOT": str(prepared), "CC_STATE_REPOSITORY_ROOT": str(repository), "CC_STATE_AUTHORIZATION_POLICY": str(policy_path), "CC_RECEIVER_AUTHORIZATION_POLICY": str(policy_path), "CC_STATE_TRUSTED_ROOT": str(trusted_root), "CC_STATE_ACTIVATION_JOURNAL": str(root / "activation-journal"), "CC_STATE_IDENTITY_SHA256": candidate["identityDigest"], "CC_STATE_CONTEXT_SHA256": hashlib.sha256(context_path.read_bytes()).hexdigest(), "CC_STATE_OPERATION_ID": "activate-continuation-probe", "CC_STATE_REQUEST_ROOT": str(request_root)})
+            result = subprocess.run([sys.executable, "-"], input=deploy_prod._RECEIVER_STATE_PROBE, text=True, capture_output=True, env=environment, cwd=ROOT, check=True)
+            observed = json.loads(result.stdout)
+            self.assertEqual(observed["status"], "PASS", result.stderr)
+            self.assertTrue(observed["retainedCandidate"])
+            self.assertEqual(observed["deliveryReplayState"], "reserved")
+            self.assertFalse(observed["prepared"])
+
     def test_continuation_refuses_incomplete_delivery_even_when_local_phase_suggests_retry(self) -> None:
-        with self.assertRaisesRegex(deploy_prod.DeployProdError, "delivery evidence is incomplete"):
+        with self.assertRaisesRegex(deploy_prod.DeployProdError, "exact retained candidate is not established"):
             deploy_prod._continuation_decision(
                 {"phase": "receiver-expectations-started", "candidateIdentitySha256": "a" * 64},
                 {"status": "PASS", "retainedCandidate": False, "activationOperation": None},
@@ -1103,7 +1168,7 @@ class DeployProdTests(unittest.TestCase):
             "activationOperation": {"operation_id": "activate-1", "candidate_release": "a" * 64, "phase": "recovery-required"},
         }
         with self.assertRaisesRegex(deploy_prod.DeployProdError, "separately authorized canonical recovery"):
-            deploy_prod._continuation_decision({"phase": "reconciliation-required", "operationId": "activate-1", "candidateIdentitySha256": "a" * 64}, receiver)
+            deploy_prod._continuation_decision({"phase": "reconciliation-required", "uncertainFromPhase": "dispatch-started", "operationId": "activate-1", "candidateIdentitySha256": "a" * 64}, receiver)
 
     def test_continuation_refuses_expired_or_untrusted_receiver_authority(self) -> None:
         with self.assertRaisesRegex(deploy_prod.DeployProdError, "authority expired"):
@@ -1119,28 +1184,110 @@ class DeployProdTests(unittest.TestCase):
             operation_id = "activate-continuation-success"
             candidate["preparationMetadataSha256"] = "d" * 64
             binding, binding_digest = self._binding(candidate, operation_id)
-            delivery = root / "delivery-authorization.json"
-            activation_file = root / "activation-authorization.json"
-            deploy_prod._write_json(delivery, {"record": {"scope": "forward-release"}})
-            deploy_prod._write_json(activation_file, {"record": {"scope": "activation-forward"}})
-            request = deploy_prod._build_request(config, candidate, delivery, activation_file, operation_id, operation_id, binding)
-            request_path = root / "activation-request.json"
-            deploy_prod._write_json(request_path, request)
             workspace = config.custody_path("workspace") / operation_id
             workspace.mkdir()
-            workspace_request_path = workspace / "activation-request.json"
-            shutil.copy2(request_path, workspace_request_path)
+            delivery = deploy_prod._prepare_authorization(provenance, candidate["identity"], authorization_id=f"delivery-{operation_id}", scope="forward-release", verification_digest=candidate["contextDigest"], destination=config.receiver_path("destination"), verification_completed_at="2026-12-02T00:00:00Z", config=config, workspace=workspace, input_fn=lambda _prompt: "y", runner=deploy_prod._run)
+            activation_file = deploy_prod._prepare_authorization(provenance, candidate["identity"], authorization_id=operation_id, scope="activation-forward", verification_digest=binding_digest, destination=None, verification_completed_at=None, config=config, workspace=workspace, input_fn=lambda _prompt: "y", runner=deploy_prod._run)
+            request = deploy_prod._build_request(config, candidate, delivery, activation_file, operation_id, operation_id, binding)
+            request_path = workspace / "activation-request.json"
+            deploy_prod._write_json(request_path, request)
             deploy_prod._write_json(workspace / "delivery-result.json", {"status": "published", "identitySha256": candidate["identityDigest"]})
             deploy_prod._write_json(workspace / "activation-binding.json", binding)
-            manifest = {"phase": "request-published", "operationId": operation_id, "retryKey": operation_id, "targetSha": candidate["targetSha"], "candidateIdentitySha256": candidate["identityDigest"], "verificationContextSha256": candidate["contextDigest"], "preparationMetadataSha256": candidate["preparationMetadataSha256"], "deliveryAuthorization": str(delivery), "activationAuthorization": str(activation_file), "request": str(workspace_request_path), "activationBindingSha256": binding_digest, "mutationStarted": True}
+            manifest = {"phase": "request-published", "operationId": operation_id, "retryKey": operation_id, "targetSha": candidate["targetSha"], "candidateIdentitySha256": candidate["identityDigest"], "verificationContextSha256": candidate["contextDigest"], "preparationMetadataSha256": candidate["preparationMetadataSha256"], "deliveryAuthorization": str(delivery), "activationAuthorization": str(activation_file), "request": str(request_path), "activationBindingSha256": binding_digest, "mutationStarted": True}
             manifest_path = workspace / "orchestration.json"
             deploy_prod._write_json(manifest_path, manifest)
-            state = {"status": "PASS", "retainedCandidate": True, "prepared": True, "activationOperation": None, "request": {"requestPresent": True, "authorizationPresent": True}}
+            state = {"status": "PASS", "retainedCandidate": True, "prepared": True, "deliveryReplayState": "reserved", "activationOperation": None, "request": {"requestPresent": True, "authorizationPresent": True, "schemaValid": True, "requestSha256": hashlib.sha256(request_path.read_bytes()).hexdigest(), "authorizationSha256": hashlib.sha256(activation_file.read_bytes()).hexdigest()}}
             with patch.object(deploy_prod, "_load_continuation_candidate", return_value=candidate), patch.object(deploy_prod, "_inspect_receiver_state", return_value=state), patch.object(deploy_prod, "_publish_request", side_effect=AssertionError("request must not be republished")), patch.object(deploy_prod, "_dispatch_workflow", return_value={"status": "success", "runId": 17, "runAttempt": 1}), patch.object(deploy_prod, "_verify_final_with_retries", return_value={"status": "PASS"}) as verify:
                 self.assertEqual(deploy_prod._continue_locked(config, manifest_path, manifest, runner=lambda *args, **kwargs: deploy_prod.CommandResult(0), input_fn=lambda _prompt: "y"), deploy_prod.EXIT_OK)
             updated = json.loads(manifest_path.read_text(encoding="utf-8"))
             self.assertEqual(updated["phase"], "verified")
             verify.assert_called_once()
+
+    def _continuation_workspace_fixture(self, root: Path, operation_id: str, *, uncertain_from: str, activation_operation: dict[str, Any] | None) -> tuple[deploy_prod.DeployConfig, dict[str, Any], Path, dict[str, Any], dict[str, Any]]:
+        config, candidate, _private_key = self._fixture(root, operation_id)
+        candidate["preparationMetadataSha256"] = "d" * 64
+        binding, binding_digest = self._binding(candidate, operation_id)
+        workspace = config.custody_path("workspace") / operation_id
+        workspace.mkdir()
+        delivery = deploy_prod._prepare_authorization(provenance, candidate["identity"], authorization_id=f"delivery-{operation_id}", scope="forward-release", verification_digest=candidate["contextDigest"], destination=config.receiver_path("destination"), verification_completed_at="2026-12-02T00:00:00Z", config=config, workspace=workspace, input_fn=lambda _prompt: "y", runner=deploy_prod._run)
+        activation_file = deploy_prod._prepare_authorization(provenance, candidate["identity"], authorization_id=operation_id, scope="activation-forward", verification_digest=binding_digest, destination=None, verification_completed_at=None, config=config, workspace=workspace, input_fn=lambda _prompt: "y", runner=deploy_prod._run)
+        request = deploy_prod._build_request(config, candidate, delivery, activation_file, operation_id, operation_id, binding)
+        request_path = workspace / "activation-request.json"
+        deploy_prod._write_json(request_path, request)
+        deploy_prod._write_json(workspace / "delivery-result.json", {"status": "published", "identitySha256": candidate["identityDigest"]})
+        deploy_prod._write_json(workspace / "activation-binding.json", binding)
+        dispatch = {"contract": "clashcookies.deploy-prod-dispatch-receipt", "version": 1, "status": "success", "requestId": operation_id, "targetSha": candidate["targetSha"], "workflow": "Deploy Production", "runId": 17, "runAttempt": 1}
+        manifest = {"phase": "reconciliation-required", "uncertainFromPhase": uncertain_from, "operationId": operation_id, "retryKey": operation_id, "targetSha": candidate["targetSha"], "candidateIdentitySha256": candidate["identityDigest"], "verificationContextSha256": candidate["contextDigest"], "preparationMetadataSha256": candidate["preparationMetadataSha256"], "deliveryAuthorization": str(delivery), "activationAuthorization": str(activation_file), "request": str(request_path), "activationBindingSha256": binding_digest, "dispatch": dispatch, "mutationStarted": True}
+        manifest_path = workspace / "orchestration.json"
+        deploy_prod._write_json(manifest_path, manifest)
+        state = {"status": "PASS", "retainedCandidate": True, "prepared": True, "deliveryReplayState": "consumed" if activation_operation else "reserved", "activationOperation": activation_operation, "request": {"requestPresent": True, "authorizationPresent": True, "schemaValid": True, "requestSha256": hashlib.sha256(request_path.read_bytes()).hexdigest(), "authorizationSha256": hashlib.sha256(activation_file.read_bytes()).hexdigest()}}
+        return config, candidate, manifest_path, manifest, state
+
+    def test_continuation_committed_activation_uses_preserved_dispatch_receipt(self) -> None:
+        with TemporaryDirectory() as directory:
+            operation_id = "activate-committed-continuation"
+            config, candidate, manifest_path, manifest, state = self._continuation_workspace_fixture(Path(directory), operation_id, uncertain_from="dispatch-started", activation_operation={"operation_id": operation_id, "candidate_release": "a" * 64, "preparation_metadata_sha256": "d" * 64, "phase": "successful-activation"})
+            # The fixture candidate identity is deterministic but not necessarily all 'a's.
+            state["activationOperation"]["candidate_release"] = candidate["identityDigest"]
+            deploy_prod._write_json(manifest_path, manifest)
+            with patch.object(deploy_prod, "_load_continuation_candidate", return_value=candidate), patch.object(deploy_prod, "_inspect_receiver_state", return_value=state), patch.object(deploy_prod, "_dispatch_workflow", side_effect=AssertionError("committed activation must not redispatch")), patch.object(deploy_prod, "_verify_final_with_retries", return_value={"status": "PASS"}) as verify:
+                self.assertEqual(deploy_prod._continue_locked(config, manifest_path, manifest, runner=lambda *args, **kwargs: deploy_prod.CommandResult(0), input_fn=lambda _prompt: "y"), deploy_prod.EXIT_OK)
+            self.assertEqual(json.loads(manifest_path.read_text(encoding="utf-8"))["phase"], "verified")
+            verify.assert_called_once()
+
+    def test_continuation_uncertain_dispatch_refuses_empty_discovery_without_redispatch(self) -> None:
+        with TemporaryDirectory() as directory:
+            operation_id = "activate-uncertain-continuation"
+            config, candidate, manifest_path, manifest, state = self._continuation_workspace_fixture(Path(directory), operation_id, uncertain_from="dispatch-started", activation_operation=None)
+            original_receipt = {"status": "dispatch-started", "requestId": operation_id, "targetSha": candidate["targetSha"], "evidence": "preserve-me"}
+            receipt_path = manifest_path.parent / "activation-dispatch-receipt.json"
+            deploy_prod._write_json(receipt_path, original_receipt)
+            manifest["dispatch"] = original_receipt
+            deploy_prod._write_json(manifest_path, manifest)
+            commands: list[list[str]] = []
+            def empty_runs(command, **kwargs):
+                commands.append(command)
+                if command[1:3] == ["run", "list"]:
+                    return deploy_prod.CommandResult(0, "[]", "")
+                self.fail(f"unexpected redispatch or receiver command: {command}")
+            with patch.object(deploy_prod, "_load_continuation_candidate", return_value=candidate), patch.object(deploy_prod, "_inspect_receiver_state", return_value=state):
+                with self.assertRaisesRegex(deploy_prod.DeployProdError, "refusing to redispatch"):
+                    deploy_prod._continue_locked(config, manifest_path, manifest, runner=empty_runs, input_fn=lambda _prompt: "y")
+            self.assertEqual(json.loads(receipt_path.read_text(encoding="utf-8")), original_receipt)
+            self.assertFalse(any(command[1:3] == ["workflow", "run"] for command in commands))
+
+    def test_launcher_generated_prepared_interruption_continues_through_binding_authorization_and_activation(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, candidate, _private_key = self._fixture(root, "launcher-prepared-interruption")
+            operation_id = "activate-launcher-prepared"
+            candidate["preparationMetadataSha256"] = "d" * 64
+            delivery_result = deploy_prod.sender.DeliveryResult("published", f"/srv/clashcookies/publication/release-{candidate['identityDigest']}", candidate["identityDigest"], candidate["identity"].artifact_service_zip_sha256, candidate["identity"].artifact_service_zip_bytes, candidate["identity"].archive_sha256, candidate["identity"].archive_bytes, True, True)
+            preparation_response = {"contract": "clashcookies.immutable-runtime-preparation", "version": 1, "status": "prepared-not-activated", "candidate": {"identity_sha256": candidate["identityDigest"]}}
+            def resolve(_config, workspace, _runner):
+                deploy_prod._write_json(workspace / "candidate-identity.json", provenance._authorization_identity_payload(candidate["identity"]))
+                shutil.copy2(candidate["contextPath"], workspace / "verification-context.json")
+                shutil.copy2(candidate["serviceZip"], workspace / "artifact-service.zip")
+                shutil.copy2(candidate["attestation"], workspace / "attestation-bundle.json")
+                return candidate
+            def binding_probe(_config, _candidate, generated_operation_id, _retry_key, _runner):
+                self.assertEqual(generated_operation_id, operation_id)
+                return {"binding": self._binding(candidate, generated_operation_id)[0], "bindingDigest": self._binding(candidate, generated_operation_id)[1]}
+            with patch.object(deploy_prod, "_new_operation_id", return_value=operation_id), patch.object(deploy_prod, "resolve_candidate", side_effect=resolve), patch.object(deploy_prod, "_verify_receiver_revision_policy", return_value={"status": "PASS", "policySha256": "a" * 64, "allowlistReady": True}), patch.object(deploy_prod, "_prepare_receiver_expectations", return_value={"expected_identity": "/srv/expectations/expected.json", "offline_expectation": "/srv/expectations/offline.json"}), patch.object(deploy_prod.sender, "deliver_exact_artifact_over_ssh", return_value=delivery_result), patch.object(deploy_prod, "_invoke_preparation", return_value=(candidate["preparationMetadataSha256"], "retained preparation", preparation_response)), patch.object(deploy_prod, "_probe_binding", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    deploy_prod.deploy(config, runner=deploy_prod._run, input_fn=lambda _prompt: "y")
+            workspace = config.custody_path("workspace") / operation_id
+            manifest_path = workspace / "orchestration.json"
+            interrupted = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(interrupted["phase"], "reconciliation-required")
+            self.assertEqual(interrupted["uncertainFromPhase"], "prepared")
+            self.assertTrue((workspace / "delivery-result.json").is_file())
+            with patch.object(deploy_prod, "_load_continuation_candidate", return_value=candidate), patch.object(deploy_prod, "_inspect_receiver_state", return_value={"status": "PASS", "retainedCandidate": True, "prepared": True, "deliveryReplayState": "reserved", "activationOperation": None, "request": {"requestPresent": False, "authorizationPresent": False}}), patch.object(deploy_prod, "_probe_binding", side_effect=binding_probe), patch.object(deploy_prod, "_publish_request"), patch.object(deploy_prod, "_dispatch_workflow", return_value={"status": "success", "runId": 19, "runAttempt": 1}), patch.object(deploy_prod, "_verify_final_with_retries", return_value={"status": "PASS"}):
+                self.assertEqual(deploy_prod.deploy(config, runner=deploy_prod._run, input_fn=lambda _prompt: "y"), deploy_prod.EXIT_OK)
+            completed = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(completed["phase"], "verified")
+            self.assertEqual(completed["uncertainFromPhase"], "prepared")
+            self.assertIn("continuationInspectionPermission", completed)
 
     def test_activation_request_validation_rejects_producer_run_in_standard_ci_slot(self) -> None:
         with TemporaryDirectory() as directory:

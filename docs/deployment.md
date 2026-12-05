@@ -123,6 +123,11 @@ refusal before receiver mutation, which may be retried after the owner corrects
 the local prerequisite; or (4) canonical recovery/reconciliation when the
 receiver reports a separately authorized recovery boundary. A continuation
 never selects its next step from the local phase label alone.
+Before receiver contact, continuation obtains a separately recorded,
+operation- and candidate-scoped permission for bounded read-only inspection.
+For a preserved dispatch-started phase, empty receiver activation state or
+workflow discovery is refusal evidence: the original dispatch receipt remains
+authoritative evidence and is never replaced by a redispatch.
 
 Evidence is retained below the configured owner-local custody workspace under
 an operation-specific directory. `scripts\deploy-prod.cmd --status` reports
