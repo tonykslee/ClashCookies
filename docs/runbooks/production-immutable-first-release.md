@@ -213,7 +213,12 @@ applicable scoped read-only inspection permission:
 Declining any decision stops the operation and cannot trigger the associated
 signed authority or receiver mutation. The authoritative migration binding
 remains bound after preparation and is revalidated by the existing under-lock
-downstream path. M2 continuation/recovery is outside this slice.
+downstream path. If an operation is interrupted, the launcher performs a
+bounded read-only receiver inspection and reuses only exact retained evidence;
+missing, expired, conflicting, or ambiguous state remains blocked. Final
+verification may retry only transient receiver-lock contention. It never resets
+replay protection, consumes a different authority, blindly redispatches, or
+performs direct SSH activation.
 
 ## 6. Trusted delivery and immutable preparation
 

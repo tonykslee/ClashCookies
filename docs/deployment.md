@@ -112,28 +112,30 @@ read-only inspection remains separately represented in the evidence. The
 launcher refuses declined approval, ambiguous candidate or workflow run,
 stale/conflicting custody, changed binding state, transport failure, or any
 `BLOCKED`/`UNKNOWN` preflight result. It never invents backup evidence,
-grants trust, falls back to direct SSH activation, or implements M2
-continuation/recovery.
+grants trust, falls back to direct SSH activation, or reconstructs production
+evidence.
 
-The supported workflows are limited to three cases: (1) an ordinary fresh
-release for a candidate with no prior receiver-mutating operation; (2) a safe
+The supported workflows are: (1) an ordinary fresh release for a candidate
+with no prior receiver-mutating operation; (2) bounded continuation of one
+unresolved operation when the receiver confirms the exact retained candidate,
+preparation, request, replay state, and durable activation state; (3) a safe
 refusal before receiver mutation, which may be retried after the owner corrects
-the local prerequisite; or (3) exceptional manual reconciliation after
-receiver mutation, using the original operation and canonical receiver
-procedure. A fresh launcher invocation cannot resume an existing immutable
-publication.
+the local prerequisite; or (4) canonical recovery/reconciliation when the
+receiver reports a separately authorized recovery boundary. A continuation
+never selects its next step from the local phase label alone.
 
 Evidence is retained below the configured owner-local custody workspace under
 an operation-specific directory. `scripts\deploy-prod.cmd --status` reports
 only sanitized local operation phases. A confirmed refusal before receiver
 mutation is retryable. After receiver mutation, an interruption or failure is
-unresolved and must be handled by the existing manual deployment/reconciliation
-procedure; the launcher does not resume an immutable publication, redispatch,
-reset replay protection, roll back, or remove retained material. A fresh
-invocation also refuses the same candidate SHA after any receiver-mutating
-operation, even if the original manifest was manually reconciled. A different
-future SHA may proceed only after the unresolved operation is manually
-reconciled and all ordinary admission checks pass.
+unresolved and must be handled by the bounded continuation or existing canonical
+deployment/reconciliation procedure. The launcher never resets replay
+protection, consumes a different authority, blindly redispatches, rolls back, or
+removes retained material. A new ordinary operation still refuses the same
+candidate SHA after any receiver-mutating operation, even if the original
+manifest was manually reconciled. A different future SHA may proceed only
+after the unresolved operation is manually reconciled and all ordinary
+admission checks pass.
 
 After that manual procedure is complete, the owner may record local bookkeeping
 with `scripts\deploy-prod.cmd --resolve-operation <operation-id>

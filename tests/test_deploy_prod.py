@@ -840,6 +840,54 @@ class DeployProdTests(unittest.TestCase):
             self.assertEqual(calls["dispatch"], 1)
             self.assertEqual(json.loads(receipt_path.read_text(encoding="utf-8"))["status"], "watch-failed")
 
+    def test_uncertain_dispatch_failure_adopts_the_unique_discovered_run(self) -> None:
+        with TemporaryDirectory() as directory:
+            config = self._config(Path(directory))
+            target = "b" * 40
+            created = "2999-01-01T00:00:00Z"
+            row = {"databaseId": 12, "headSha": target, "status": "queued", "conclusion": None, "createdAt": created, "workflowName": "Deploy Production", "displayTitle": "Deploy Production activate-uncertain"}
+            queued = {"id": 12, "path": ".github/workflows/deploy-prod.yml", "event": "workflow_dispatch", "head_branch": "main", "head_sha": target, "status": "queued", "conclusion": None, "run_attempt": 1, "created_at": created, "display_title": "Deploy Production activate-uncertain"}
+            completed = {**queued, "status": "completed", "conclusion": "success", "updated_at": created}
+            calls = {"dispatch": 0, "list": 0}
+            def runner(command, **_kwargs):
+                if command[1:3] == ["run", "list"]:
+                    calls["list"] += 1
+                    return deploy_prod.CommandResult(0, json.dumps([] if calls["list"] == 1 else [row]), "")
+                if command[1:3] == ["workflow", "run"]:
+                    calls["dispatch"] += 1
+                    return deploy_prod.CommandResult(1, "", "dispatch request timed out")
+                if command[1:3] == ["run", "watch"]:
+                    return deploy_prod.CommandResult(0, "", "")
+                if command[1] == "api":
+                    return deploy_prod.CommandResult(0, json.dumps(completed), "")
+                raise AssertionError(command)
+            result = deploy_prod._dispatch_workflow(config, "activate-uncertain", target, runner, sleep_fn=lambda _seconds: None)
+            self.assertEqual(result["runId"], 12)
+            self.assertEqual(calls["dispatch"], 1)
+
+    def test_existing_exact_run_is_adopted_without_redispatch(self) -> None:
+        with TemporaryDirectory() as directory:
+            config = self._config(Path(directory))
+            target = "c" * 40
+            created = "2999-01-01T00:00:00Z"
+            row = {"databaseId": 13, "headSha": target, "status": "queued", "conclusion": None, "createdAt": created, "workflowName": "Deploy Production", "displayTitle": "Deploy Production activate-existing"}
+            metadata = {"id": 13, "path": ".github/workflows/deploy-prod.yml", "event": "workflow_dispatch", "head_branch": "main", "head_sha": target, "status": "completed", "conclusion": "success", "run_attempt": 1, "created_at": created, "updated_at": created, "display_title": "Deploy Production activate-existing"}
+            calls = {"dispatch": 0}
+            def runner(command, **_kwargs):
+                if command[1:3] == ["run", "list"]:
+                    return deploy_prod.CommandResult(0, json.dumps([row]), "")
+                if command[1:3] == ["workflow", "run"]:
+                    calls["dispatch"] += 1
+                    return deploy_prod.CommandResult(0, "", "")
+                if command[1:3] == ["run", "watch"]:
+                    return deploy_prod.CommandResult(0, "", "")
+                if command[1] == "api":
+                    return deploy_prod.CommandResult(0, json.dumps(metadata), "")
+                raise AssertionError(command)
+            result = deploy_prod._dispatch_workflow(config, "activate-existing", target, runner, allow_dispatch=False)
+            self.assertEqual(result["runId"], 13)
+            self.assertEqual(calls["dispatch"], 0)
+
     def test_deploy_refusal_at_each_approval_boundary_stops_the_orchestration(self) -> None:
         markers = ("read-only receiver inspection", "prerequisites", "production activation")
         for index, marker in enumerate(markers):
@@ -1029,6 +1077,101 @@ class DeployProdTests(unittest.TestCase):
             self.assertEqual(manifest["uncertainFromPhase"], "receiver-expectations-started")
             with self.assertRaisesRegex(deploy_prod.DeployProdError, "evidence is unavailable"):
                 deploy_prod.record_resolution(config, manifest["operationId"], root / "missing-evidence.json", input_fn=lambda _prompt: "y")
+
+    def test_continuation_uses_receiver_state_for_interrupted_preparation(self) -> None:
+        receiver = {"status": "PASS", "retainedCandidate": True, "prepared": False, "activationOperation": None}
+        manifest = {"phase": "delivered", "candidateIdentitySha256": "a" * 64}
+        self.assertEqual(deploy_prod._continuation_decision(manifest, receiver), "preparation")
+
+    def test_continuation_refuses_incomplete_delivery_even_when_local_phase_suggests_retry(self) -> None:
+        with self.assertRaisesRegex(deploy_prod.DeployProdError, "delivery evidence is incomplete"):
+            deploy_prod._continuation_decision(
+                {"phase": "receiver-expectations-started", "candidateIdentitySha256": "a" * 64},
+                {"status": "PASS", "retainedCandidate": False, "activationOperation": None},
+            )
+
+    def test_continuation_committed_activation_only_runs_final_verification(self) -> None:
+        receiver = {
+            "status": "PASS", "retainedCandidate": True,
+            "activationOperation": {"operation_id": "activate-1", "candidate_release": "a" * 64, "phase": "successful-activation"},
+        }
+        self.assertEqual(deploy_prod._continuation_decision({"phase": "dispatch-started", "operationId": "activate-1", "candidateIdentitySha256": "a" * 64}, receiver), "final-verification")
+
+    def test_continuation_refuses_ambiguous_recovery_state(self) -> None:
+        receiver = {
+            "status": "PASS", "retainedCandidate": True,
+            "activationOperation": {"operation_id": "activate-1", "candidate_release": "a" * 64, "phase": "recovery-required"},
+        }
+        with self.assertRaisesRegex(deploy_prod.DeployProdError, "separately authorized canonical recovery"):
+            deploy_prod._continuation_decision({"phase": "reconciliation-required", "operationId": "activate-1", "candidateIdentitySha256": "a" * 64}, receiver)
+
+    def test_continuation_refuses_expired_or_untrusted_receiver_authority(self) -> None:
+        with self.assertRaisesRegex(deploy_prod.DeployProdError, "authority expired"):
+            deploy_prod._continuation_decision(
+                {"phase": "dispatch-started", "operationId": "activate-1", "candidateIdentitySha256": "a" * 64},
+                {"status": "BLOCKED", "diagnostic": "receiver activation authority expired before continuation"},
+            )
+
+    def test_continuation_completes_from_retained_request_without_republishing_or_redispatching(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, candidate, _private_key = self._fixture(root, "continuation-success")
+            operation_id = "activate-continuation-success"
+            candidate["preparationMetadataSha256"] = "d" * 64
+            binding, binding_digest = self._binding(candidate, operation_id)
+            delivery = root / "delivery-authorization.json"
+            activation_file = root / "activation-authorization.json"
+            deploy_prod._write_json(delivery, {"record": {"scope": "forward-release"}})
+            deploy_prod._write_json(activation_file, {"record": {"scope": "activation-forward"}})
+            request = deploy_prod._build_request(config, candidate, delivery, activation_file, operation_id, operation_id, binding)
+            request_path = root / "activation-request.json"
+            deploy_prod._write_json(request_path, request)
+            workspace = config.custody_path("workspace") / operation_id
+            workspace.mkdir()
+            workspace_request_path = workspace / "activation-request.json"
+            shutil.copy2(request_path, workspace_request_path)
+            deploy_prod._write_json(workspace / "delivery-result.json", {"status": "published", "identitySha256": candidate["identityDigest"]})
+            deploy_prod._write_json(workspace / "activation-binding.json", binding)
+            manifest = {"phase": "request-published", "operationId": operation_id, "retryKey": operation_id, "targetSha": candidate["targetSha"], "candidateIdentitySha256": candidate["identityDigest"], "verificationContextSha256": candidate["contextDigest"], "preparationMetadataSha256": candidate["preparationMetadataSha256"], "deliveryAuthorization": str(delivery), "activationAuthorization": str(activation_file), "request": str(workspace_request_path), "activationBindingSha256": binding_digest, "mutationStarted": True}
+            manifest_path = workspace / "orchestration.json"
+            deploy_prod._write_json(manifest_path, manifest)
+            state = {"status": "PASS", "retainedCandidate": True, "prepared": True, "activationOperation": None, "request": {"requestPresent": True, "authorizationPresent": True}}
+            with patch.object(deploy_prod, "_load_continuation_candidate", return_value=candidate), patch.object(deploy_prod, "_inspect_receiver_state", return_value=state), patch.object(deploy_prod, "_publish_request", side_effect=AssertionError("request must not be republished")), patch.object(deploy_prod, "_dispatch_workflow", return_value={"status": "success", "runId": 17, "runAttempt": 1}), patch.object(deploy_prod, "_verify_final_with_retries", return_value={"status": "PASS"}) as verify:
+                self.assertEqual(deploy_prod._continue_locked(config, manifest_path, manifest, runner=lambda *args, **kwargs: deploy_prod.CommandResult(0), input_fn=lambda _prompt: "y"), deploy_prod.EXIT_OK)
+            updated = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated["phase"], "verified")
+            verify.assert_called_once()
+
+    def test_activation_request_validation_rejects_producer_run_in_standard_ci_slot(self) -> None:
+        with TemporaryDirectory() as directory:
+            config, candidate, _private_key = self._fixture(Path(directory), "request-binding")
+            candidate["preparationMetadataSha256"] = "d" * 64
+            binding, _binding_digest = self._binding(candidate, "activate-request-binding")
+            delivery = Path(directory) / "delivery.json"
+            activation_file = Path(directory) / "activation.json"
+            deploy_prod._write_json(delivery, {"record": {"authorization": "delivery"}})
+            deploy_prod._write_json(activation_file, {"record": {"authorization": "activation"}})
+            request = deploy_prod._build_request(config, candidate, delivery, activation_file, "activate-request-binding", "activate-request-binding", binding)
+            request["approvedMain"]["standardCi"]["runId"] = candidate["identity"].run_id
+            with self.assertRaisesRegex(deploy_prod.DeployProdError, "Standard CI binding"):
+                deploy_prod._validate_activation_request_binding(request, candidate, "activate-request-binding", "activate-request-binding", binding)
+
+    def test_final_verification_retries_only_transient_lock_contention(self) -> None:
+        with TemporaryDirectory() as directory:
+            config, candidate, _ = self._fixture(Path(directory), "verification-retry")
+            sleeps: list[float] = []
+            with patch.object(deploy_prod, "_verify_final", side_effect=[deploy_prod.DeployProdError("receiver deployment lock contention"), {"status": "PASS"}]):
+                result = deploy_prod._verify_final_with_retries(config, candidate, "activate-verification-retry", {"status": "success"}, lambda *_args, **_kwargs: deploy_prod.CommandResult(0), sleep_fn=sleeps.append)
+            self.assertEqual(result["status"], "PASS")
+            self.assertEqual(sleeps, [1.0])
+
+    def test_final_verification_does_not_retry_nontransient_refusal(self) -> None:
+        with TemporaryDirectory() as directory:
+            config, candidate, _ = self._fixture(Path(directory), "verification-refusal")
+            with patch.object(deploy_prod, "_verify_final", side_effect=deploy_prod.DeployProdError("final receiver verification is not exact")) as verify:
+                with self.assertRaisesRegex(deploy_prod.DeployProdError, "not exact"):
+                    deploy_prod._verify_final_with_retries(config, candidate, "activate-verification-refusal", {"status": "success"}, lambda *_args, **_kwargs: deploy_prod.CommandResult(0), sleep_fn=lambda _delay: self.fail("unexpected retry"))
+            verify.assert_called_once()
 
     def test_authorization_uses_fractional_issue_time_after_verification(self) -> None:
         with TemporaryDirectory() as directory:
