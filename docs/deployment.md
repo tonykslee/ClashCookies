@@ -81,6 +81,17 @@ paths remain supported for compatibility; unsafe, mixed, noncanonical, or
 authorization-mismatched pairs are rejected before publication. This update is
 not performed by the launcher change.
 
+The unified preflight reads the receiver's independently configured policy,
+expectation, readiness, and authorized-operator-evidence selectors; it never
+injects launcher-selected values into the probe environment. Mechanical checks
+use the canonical downstream validators and exact parity pins from the reviewed
+main workflow against the installed receiver paths. Health, singleton, backup,
+rollback, staging-waiver, and database-baseline checks require fresh authorized
+operator verification (or an existing canonical live verification); the
+readiness collector's untrusted evidence path cannot establish `PASS`.
+Missing, stale, malformed, or conflicting evidence remains actionable
+`BLOCKED`/`UNKNOWN`.
+
 The routine flow is: exact `origin/main` and successful CI/artifact selection;
 canonical candidate verification; one scoped owner decision for
 delivery/preparation; read-only receiver preflight and, only when needed, an

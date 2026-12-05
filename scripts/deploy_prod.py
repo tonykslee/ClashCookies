@@ -160,13 +160,29 @@ def _receiver_preflight_spec(config: DeployConfig) -> dict[str, Any]:
     value = config.receiver.get("preflight", {})
     _require(isinstance(value, dict), "receiver.preflight must be an object", EXIT_AUTHORIZATION)
     spec = dict(value)
-    for name in ("readiness_config", "backup_evidence_path", "rollback_evidence_path", "wrapper_path", "adapter_path", "dispatch_path"):
-        if name in spec:
-            spec[name] = _remote_path(spec[name], f"receiver.preflight.{name}")
+    for name in ("readiness_config", "backup_evidence_path", "rollback_evidence_path", "operator_evidence_path", "wrapper_path", "adapter_path", "dispatch_path"):
+        _require(name not in spec, f"receiver.preflight.{name} must remain an independently configured receiver selector", EXIT_AUTHORIZATION)
     for name in ("wrapper_sha256", "adapter_sha256", "dispatch_sha256"):
         if name in spec:
             _require(SHA256_RE.fullmatch(str(spec[name])) is not None, f"receiver.preflight.{name} is malformed", EXIT_AUTHORIZATION)
     return spec
+
+
+def _workflow_parity_pins(config: DeployConfig) -> dict[str, str]:
+    """Read the exact parity pins from the reviewed main workflow."""
+    path = config.repository_root / ".github" / "workflows" / "deploy-prod.yml"
+    _safe_local(path, "Deploy Production workflow", directory=False)
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        _fail(f"Deploy Production workflow is unreadable: {error}", EXIT_AUTHORIZATION)
+    pins: dict[str, str] = {}
+    for name in ("WRAPPER", "ADAPTER", "DISPATCH"):
+        marker = f"CC_IMMUTABLE_RUNTIME_APPROVED_{name}_SHA256"
+        matches = re.findall(rf"{re.escape(marker)}=([0-9a-f]{{64}})", raw)
+        _require(len(matches) == 1, f"{marker} is missing or ambiguous in the reviewed main workflow", EXIT_AUTHORIZATION)
+        pins[f"{name.lower()}_sha256"] = matches[0]
+    return pins
 
 
 def _run(command: Sequence[str], *, cwd: Path | None = None, timeout: int = 60, input_text: str | None = None) -> CommandResult:
@@ -184,6 +200,8 @@ def _safe_failure(label: str, result: CommandResult) -> str:
     # operator-local paths or credential-bearing diagnostics.
     diagnostic = " ".join((result.stderr or result.stdout).split()).lower()
     categories = (
+        ("selector", "receiver-owned configuration selector mismatch; inspect the independently configured receiver selectors"),
+        ("configuration", "receiver-owned configuration rejected the request; inspect the independently configured receiver selectors"),
         ("expectation", "receiver expectation selection is incompatible"),
         ("not canonical", "receiver authorization custody is not canonical; rewrite the exact decoded value through the protected custody procedure"),
         ("malformed", "receiver authorization or operational preflight evidence is malformed"),
@@ -715,10 +733,11 @@ def _verify_receiver_revision_policy(config: DeployConfig, candidate: dict[str, 
     identity = candidate["identity"]
     expectation_root = _receiver_expectation_root(config)
     policy_probe = """
-import hashlib, json, os, stat, sys
+import hashlib, json, os, stat, sys, time
 from pathlib import Path
 from types import SimpleNamespace
-sys.path.insert(0, os.environ["CC_RECEIVER_MODULE_ROOT"])
+installed_adapter = Path.home() / ".local" / "lib" / "clashcookies" / "production_wrapper_immutable_runtime.py"
+sys.path.insert(0, str(installed_adapter.parent))
 import immutable_runtime_preparation as preparation
 import trusted_ssh_artifact_delivery as delivery
 def check(ok, message):
@@ -731,7 +750,8 @@ policy = preparation._read_json(policy_path, 256 * 1024, "receiver authorization
 allowlist_path = Path(policy["allowlist_path"])
 allowlist_raw = allowlist_path.read_bytes()
 allowlist = preparation._read_json(allowlist_path, 256 * 1024, "authorization revision allowlist")
-os.environ["CC_RECEIVER_AUTHORIZATION_POLICY"] = str(policy_path)
+configured_policy = os.environ.get(delivery.RECEIVER_AUTHORIZATION_POLICY_ENV)
+check(configured_policy is not None and os.path.abspath(configured_policy) == os.path.abspath(str(policy_path)), "receiver authorization policy selector does not match the independently configured receiver selector")
 expected_identity = SimpleNamespace(repository="tonykslee/ClashCookies", artifact_class="production-candidate", authorization_context="owner-approved-production-candidate-delivery-v1")
 _trust, validated_allowlist, _journal = delivery._load_receiver_authorization_policy(policy_path, Path(sys.argv[11]), Path(sys.argv[12]), Path(sys.argv[6]), expected_identity)
 check(policy.get("contract") == "clashcookies.receiver-authorization-policy" and policy.get("version") == 1, "receiver authorization policy contract is invalid")
@@ -741,7 +761,7 @@ check(os.path.isdir(publication) and not os.path.islink(publication), "receiver 
 publication_name = "release-" + sys.argv[7]
 check(not os.path.lexists(os.path.join(publication, publication_name)), "exact candidate immutable publication already exists")
 configured_root = os.environ.get("CC_RECEIVER_EXPECTATION_ROOT")
-check(configured_root == sys.argv[8], "receiver expectation root is not configured for operation-specific selection")
+check(configured_root == sys.argv[8], "receiver expectation root does not match the independently configured receiver selector")
 def check_external_directory(path, label):
     current = path
     while True:
@@ -755,8 +775,9 @@ def check_external_directory(path, label):
             break
         current = parent
 check_external_directory(configured_root, "receiver expectation root")
-fixed_identity = os.environ.get("CC_RECEIVER_EXPECTED_IDENTITY")
-fixed_offline = os.environ.get("CC_RECEIVER_OFFLINE_EXPECTATION")
+fixed_identity = os.environ.get(delivery.RECEIVER_CONFIG_ENV["expected_identity"])
+fixed_offline = os.environ.get(delivery.RECEIVER_CONFIG_ENV["offline_expectation"])
+check(fixed_identity is not None and fixed_offline is not None, "receiver expectation selectors are not independently configured")
 check(fixed_identity == sys.argv[9] and fixed_offline == sys.argv[10], "receiver fixed expectation configuration is not exact")
 def is_below(path, root):
     return path == root or path.startswith(root.rstrip("/") + "/")
@@ -769,21 +790,21 @@ def aggregate(items):
     statuses = [item["status"] for item in items]
     return "BLOCKED" if "BLOCKED" in statuses else "UNKNOWN" if "UNKNOWN" in statuses else "PASS"
 finding("trust-custody", "PASS", "canonical-policy-validator", "receiver policy, trust custody, replay journal, and exact allowlist were accepted by the downstream delivery validator")
-parity_names = ("wrapper_path", "adapter_path", "dispatch_path", "wrapper_sha256", "adapter_sha256", "dispatch_sha256")
+parity_names = ("wrapper_sha256", "adapter_sha256", "dispatch_sha256")
 if all(name in preflight for name in parity_names):
     try:
         import production_workflow_dispatch as dispatch
         os.environ[dispatch.APPROVED_WRAPPER_SHA_ENV] = preflight["wrapper_sha256"]
         os.environ[dispatch.APPROVED_ADAPTER_SHA_ENV] = preflight["adapter_sha256"]
         os.environ[dispatch.APPROVED_DISPATCH_SHA_ENV] = preflight["dispatch_sha256"]
-        dispatch.verify_installed_parity(wrapper_path=Path(preflight["wrapper_path"]), adapter_path=Path(preflight["adapter_path"]), dispatch_path=Path(preflight["dispatch_path"]))
+        dispatch.verify_installed_parity(wrapper_path=Path.home() / "deploy-prod.sh", adapter_path=installed_adapter, dispatch_path=Path.home() / ".local" / "lib" / "clashcookies" / "production_workflow_dispatch.py")
         finding("installed-parity", "PASS", "exact-reviewed-material", "installed wrapper, immutable adapter, and dispatch helper match the exact configured review digests")
     except Exception:
         finding("installed-parity", "BLOCKED", "parity-mismatch-or-unavailable", "installed wrapper, adapter, and dispatch parity could not be proven against the exact configured digests")
 else:
     finding("installed-parity", "UNKNOWN", "parity-input-missing", "explicit installed wrapper, adapter, dispatch paths and review digests are required")
 readiness = None
-readiness_path = preflight.get("readiness_config")
+readiness_path = os.environ.get("CC_RECEIVER_PREFLIGHT_READINESS_CONFIG")
 if isinstance(readiness_path, str):
     try:
         import vm_readiness
@@ -805,18 +826,39 @@ if readiness is not None:
         else:
             item = matches[0]
             finding(output_name, item.get("status") if item.get("status") in {"PASS", "BLOCKED", "UNKNOWN"} else "UNKNOWN", str(item.get("code", "evidence-invalid")), "existing bounded readiness collector evaluated the required evidence")
-def evidence_status(path_value, name):
-    if not isinstance(path_value, str):
-        finding(name, "UNKNOWN", "evidence-input-missing", "fresh authenticated evidence path is required")
-        return
+operator_path = os.environ.get("CC_RECEIVER_OPERATOR_PREFLIGHT_EVIDENCE")
+if not isinstance(operator_path, str) or not operator_path:
+    for name in ("health", "singleton", "backup-evidence", "rollback-readiness", "staging", "database-baseline"):
+        finding(name, "UNKNOWN", "operator-evidence-missing", "fresh authorized operator verification is required for this non-mechanical prerequisite")
+else:
+    def op_check(ok, message):
+        if not ok:
+            raise ValueError(message)
     try:
-        import vm_readiness
-        item = vm_readiness._evidence_finding(name, path_value, required=True)
-        finding(name, item.status, item.code, item.detail)
+        operator = preparation._read_json(Path(operator_path), 256 * 1024, "authorized operator preflight evidence")
+        op_check(operator.get("contract") == "clashcookies.authorized-deployment-preflight" and operator.get("version") == 1, "authorized operator preflight evidence contract is invalid")
+        op_check(operator.get("status") == "PASS" and operator.get("authorized") is True and operator.get("authorizationScope") == "owner-approved-production-preflight-v1", "authorized operator preflight evidence is not explicitly authorized")
+        subject = operator.get("subject")
+        op_check(isinstance(subject, dict) and subject.get("sourceSha") == sys.argv[14] and subject.get("identitySha256") == sys.argv[15], "authorized operator preflight evidence is bound to a different candidate")
+        observed_at = operator.get("observedAt")
+        observed = __import__("datetime").datetime.fromisoformat(str(observed_at).replace("Z", "+00:00")).timestamp()
+        op_check(abs(time.time() - observed) <= 300, "authorized operator preflight evidence is stale")
+        checks_value = operator.get("checks")
+        op_check(isinstance(checks_value, dict), "authorized operator preflight checks are missing")
+        for name, key in (("health", "health"), ("singleton", "singleton"), ("backup-evidence", "backup"), ("rollback-readiness", "rollback"), ("database-baseline", "databaseBaseline")):
+            op_check(checks_value.get(key) == "PASS", "authorized operator preflight check is not PASS: " + key)
+            finding(name, "PASS", "authorized-operator-verification", "fresh authorized operator verification passed this prerequisite")
+        staging = checks_value.get("staging")
+        if staging == "PASS":
+            finding("staging", "PASS", "authorized-operator-verification", "fresh authorized operator verification passed the staging gate")
+        else:
+            op_check(staging == "WAIVED" and isinstance(operator.get("stagingWaiver"), dict) and operator["stagingWaiver"].get("approved") is True and operator["stagingWaiver"].get("reason"), "staging is neither passed nor covered by an explicit approved waiver")
+            finding("staging", "PASS", "approved-staging-waiver", "fresh authorized operator verification recorded the applicable staging waiver")
+        finding("operator-evidence", "PASS", "authorized-operator-verification", "fresh authorized operator verification is bound to the exact candidate")
     except Exception:
-        finding(name, "UNKNOWN", "evidence-unavailable", "fresh authenticated evidence could not be inspected")
-evidence_status(preflight.get("backup_evidence_path"), "backup-evidence")
-evidence_status(preflight.get("rollback_evidence_path"), "rollback-evidence")
+        finding("operator-evidence", "BLOCKED", "operator-evidence-invalid", "authorized operator preflight evidence is malformed, stale, conflicting, or not bound to the exact candidate")
+        for name in ("health", "singleton", "backup-evidence", "rollback-readiness", "staging", "database-baseline"):
+            finding(name, "UNKNOWN", "operator-evidence-invalid", "required authorized operator verification could not be established")
 operational_status = aggregate(checks)
 missing = []
 if sys.argv[4] not in validated_allowlist.producer_revisions:
@@ -824,13 +866,16 @@ if sys.argv[4] not in validated_allowlist.producer_revisions:
 if sys.argv[5] not in validated_allowlist.signer_revisions:
     missing.append("signer revision")
 if missing:
-    print(json.dumps({"status": "BLOCKED", "code": "missing-exact-revision", "message": "receiver allowlist is missing the exact reviewed workflow revision", "missing": missing, "authorizationStatus": "BLOCKED", "operationalStatus": operational_status, "checks": checks, "policySha256": hashlib.sha256(raw).hexdigest(), "allowlistSha256": hashlib.sha256(allowlist_raw).hexdigest(), "publicationName": publication_name, "publicationAbsent": True, "expectationSelection": "operation-specific", "expectationRoot": configured_root}))
+    status = "BLOCKED" if operational_status == "PASS" else operational_status
+    code = "missing-exact-revision" if operational_status == "PASS" else "operational-preflight"
+    message = "receiver allowlist is missing the exact reviewed workflow revision" if operational_status == "PASS" else "receiver operational prerequisites must pass before an exact revision update can be considered"
+    print(json.dumps({"status": status, "code": code, "message": message, "missing": missing, "authorizationStatus": "BLOCKED", "operationalStatus": operational_status, "checks": checks, "policySha256": hashlib.sha256(raw).hexdigest(), "allowlistSha256": hashlib.sha256(allowlist_raw).hexdigest(), "publicationName": publication_name, "publicationAbsent": True, "expectationSelection": "operation-specific", "expectationRoot": configured_root}))
 else:
     print(json.dumps({"status": operational_status, "code": "operational-preflight", "message": "receiver operational prerequisites were inspected using existing bounded validators", "authorizationStatus": "PASS", "operationalStatus": operational_status, "checks": checks, "policySha256": hashlib.sha256(raw).hexdigest(), "allowlistSha256": hashlib.sha256(allowlist_raw).hexdigest(), "allowlistReady": True, "publicationName": publication_name, "publicationAbsent": True, "expectationSelection": "operation-specific", "expectationRoot": configured_root}))
 """
-    module_root = str(PurePosixPath(config.receiver_path("adapter_script")).parent)
     preflight_spec = _receiver_preflight_spec(config)
-    command = ["env", f"CC_RECEIVER_MODULE_ROOT={module_root}", f"CC_RECEIVER_AUTHORIZATION_POLICY={policy_path}", f"CC_RECEIVER_EXPECTATION_ROOT={expectation_root}", f"CC_RECEIVER_EXPECTED_IDENTITY={config.receiver_path('expected_identity')}", f"CC_RECEIVER_OFFLINE_EXPECTATION={config.receiver_path('offline_expectation')}", str(config.receiver.get("receiver_python_executable", "python3")), "-c", policy_probe, policy_path, identity.producer_workflow, identity.signer_workflow, identity.producer_revision, identity.signer_revision, config.receiver_path("publication_root"), candidate["identityDigest"], expectation_root, config.receiver_path("expected_identity"), config.receiver_path("offline_expectation"), config.receiver_path("repository_root"), config.receiver_path("receiving_root"), json.dumps(preflight_spec, sort_keys=True, separators=(",", ":"))]
+    preflight_spec.update(_workflow_parity_pins(config))
+    command = [str(config.receiver.get("receiver_python_executable", "python3")), "-c", policy_probe, policy_path, identity.producer_workflow, identity.signer_workflow, identity.producer_revision, identity.signer_revision, config.receiver_path("publication_root"), candidate["identityDigest"], expectation_root, config.receiver_path("expected_identity"), config.receiver_path("offline_expectation"), config.receiver_path("repository_root"), config.receiver_path("receiving_root"), json.dumps(preflight_spec, sort_keys=True, separators=(",", ":")), identity.source_sha, candidate["identityDigest"]]
     result = _remote(config, command, runner, timeout=60)
     if result.returncode != 0:
         _fail(_safe_failure("receiver authorization and operational preflight", result), EXIT_AUTHORIZATION)
@@ -845,22 +890,24 @@ else:
     _require(isinstance(evidence, dict) and evidence.get("status") in {"PASS", "BLOCKED", "UNKNOWN"} and SHA256_RE.fullmatch(str(evidence.get("policySha256", ""))) is not None, "receiver preflight returned incomplete evidence", EXIT_AUTHORIZATION)
     _require(evidence.get("publicationAbsent") is True and evidence.get("publicationName") == f"release-{candidate['identityDigest']}", "exact candidate immutable publication already exists", EXIT_RECONCILIATION)
     _require(evidence.get("expectationSelection") == "operation-specific" and evidence.get("expectationRoot") == expectation_root, "receiver expectation selection is incompatible with the operation-specific launcher flow", EXIT_AUTHORIZATION)
+    _require(SHA256_RE.fullmatch(str(evidence.get("allowlistSha256", ""))) is not None, "receiver preflight omitted the exact allowlist digest", EXIT_AUTHORIZATION)
     if evidence.get("status") in {"BLOCKED", "UNKNOWN"}:
         return evidence
-    _require(evidence.get("allowlistReady") is True and SHA256_RE.fullmatch(str(evidence.get("allowlistSha256", ""))) is not None, "receiver revision allowlist is not ready for the exact candidate", EXIT_AUTHORIZATION)
+    _require(evidence.get("allowlistReady") is True, "receiver revision allowlist is not ready for the exact candidate", EXIT_AUTHORIZATION)
     return evidence
 
 
-def _update_receiver_revision_allowlist(config: DeployConfig, candidate: dict[str, Any], runner: Runner) -> dict[str, Any]:
+def _update_receiver_revision_allowlist(config: DeployConfig, candidate: dict[str, Any], expected_allowlist_sha256: str, runner: Runner) -> dict[str, Any]:
     """Append the exact candidate revision under the existing receiver lock."""
     policy_path = config.receiver_path("authorization_policy")
     lock_path = config.receiver_path("deployment_lock_file")
     identity = candidate["identity"]
     update_script = r'''
-import fcntl, hashlib, json, os, stat, sys
+import hashlib, json, os, stat, sys
 from pathlib import Path
 from types import SimpleNamespace
-sys.path.insert(0, os.environ["CC_RECEIVER_MODULE_ROOT"])
+installed_adapter = Path.home() / ".local" / "lib" / "clashcookies" / "production_wrapper_immutable_runtime.py"
+sys.path.insert(0, str(installed_adapter.parent))
 import immutable_runtime_preparation as preparation
 import trusted_ssh_artifact_delivery as delivery
 import runtime_artifact_provenance as provenance
@@ -868,15 +915,15 @@ import runtime_artifact_provenance as provenance
 policy_path = Path(sys.argv[1])
 lock_path = Path(sys.argv[2])
 required_revision = sys.argv[3]
-os.environ["CC_RECEIVER_AUTHORIZATION_POLICY"] = str(policy_path)
+expected_allowlist_sha256 = sys.argv[4]
 expected = SimpleNamespace(repository="tonykslee/ClashCookies", artifact_class="production-candidate", authorization_context="owner-approved-production-candidate-delivery-v1")
-fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-try:
-    fcntl.flock(fd, fcntl.LOCK_EX)
+with preparation._operation_lock(lock_path):
     policy = preparation._read_json(policy_path, 256 * 1024, "receiver authorization policy")
-    _trust, allowlist, _journal = delivery._load_receiver_authorization_policy(policy_path, Path(sys.argv[4]), Path(sys.argv[5]), Path(policy["destination"]), expected)
+    _trust, allowlist, _journal = delivery._load_receiver_authorization_policy(policy_path, Path(sys.argv[5]), Path(sys.argv[6]), Path(policy["destination"]), expected)
     allowlist_path = Path(policy["allowlist_path"])
     before = allowlist_path.read_bytes()
+    if hashlib.sha256(before).hexdigest() != expected_allowlist_sha256:
+        raise SystemExit("receiver authorization allowlist changed after preflight")
     value = preparation._read_json(allowlist_path, 256 * 1024, "authorization revision allowlist")
     updated = dict(value)
     for field in ("producer_revisions", "signer_revisions"):
@@ -894,13 +941,9 @@ try:
     preparation._read_json(allowlist_path, 256 * 1024, "updated authorization revision allowlist")
     if after != check_bytes:
         raise SystemExit("receiver allowlist changed during protected update")
-finally:
-    fcntl.flock(fd, fcntl.LOCK_UN)
-    os.close(fd)
 print(json.dumps({"status": "PASS", "allowlistSha256Before": hashlib.sha256(before).hexdigest(), "allowlistSha256After": hashlib.sha256(after).hexdigest(), "allowlistBytesBefore": len(before), "allowlistBytesAfter": len(after), "requiredRevision": required_revision}))
 '''
-    module_root = str(PurePosixPath(config.receiver_path("adapter_script")).parent)
-    command = ["env", f"CC_RECEIVER_MODULE_ROOT={module_root}", f"CC_RECEIVER_AUTHORIZATION_POLICY={policy_path}", str(config.receiver.get("receiver_python_executable", "python3")), "-c", update_script, policy_path, lock_path, identity.producer_revision, config.receiver_path("repository_root"), config.receiver_path("receiving_root")]
+    command = [str(config.receiver.get("receiver_python_executable", "python3")), "-c", update_script, policy_path, lock_path, identity.producer_revision, expected_allowlist_sha256, config.receiver_path("repository_root"), config.receiver_path("receiving_root")]
     result = _remote(config, command, runner, timeout=60)
     try:
         evidence = json.loads(result.stdout)
@@ -1329,7 +1372,6 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
     print(f"Verified exact candidate {candidate['targetSha']} with CI/artifact attempts {candidate['standardCiRun']['id']}/{candidate['standardCiRun']['attempt']} and {candidate['candidateRun']['id']}/{candidate['candidateRun']['attempt']}.")
     allowlist_plan = candidate.get("allowlistPlan") or {"needed": False, "updates": {}, "requiredRevision": candidate["targetSha"]}
     print(json.dumps({"status": "PASS", "check": "local-candidate-and-custody", "allowlistUpdate": allowlist_plan, "diagnostic": "exact candidate, local provenance, signing custody, and canonical allowlist bytes passed; receiver operational checks remain required before mutation"}, sort_keys=True))
-    approve("Authorize delivery/preparation for this exact candidate, including the collected prerequisites, read-only receiver checks, and only the displayed exact allowlist update? [y/N] ", "owner declined delivery/preparation authorization after prerequisites review")
     try:
         policy_evidence = _verify_receiver_revision_policy(config, candidate, runner)
     except (DeployProdError, OSError, ValueError, KeyError):
@@ -1343,6 +1385,7 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
         _fail("receiver operational prerequisites are UNKNOWN; provide fresh actionable evidence for parity, headroom, health, singleton, backup, and rollback readiness", EXIT_AUTHORIZATION)
     if policy_evidence.get("status") == "BLOCKED":
         _require(policy_evidence.get("code") == "missing-exact-revision", "receiver preflight is blocked: " + str(policy_evidence.get("message", "actionable prerequisite is missing")), EXIT_AUTHORIZATION)
+    approve("Authorize delivery/preparation for this exact candidate, including the displayed PASS preflight, collected prerequisites, and only the displayed exact allowlist update? [y/N] ", "owner declined delivery/preparation authorization after prerequisites review")
     receiver_allowlist_update = None
     if policy_evidence.get("status") == "BLOCKED":
         _require(policy_evidence.get("code") == "missing-exact-revision", "receiver preflight is blocked: " + str(policy_evidence.get("message", "actionable prerequisite is missing")), EXIT_AUTHORIZATION)
@@ -1350,12 +1393,14 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
         manifest.update({"phase": "receiver-allowlist-update-started", "mutationStarted": True})
         _write_manifest(workspace, manifest)
         try:
-            receiver_allowlist_update = _update_receiver_revision_allowlist(config, candidate, runner)
+            receiver_allowlist_update = _update_receiver_revision_allowlist(config, candidate, str(policy_evidence.get("allowlistSha256", "")), runner)
             policy_evidence = _verify_receiver_revision_policy(config, candidate, runner)
         except (DeployProdError, OSError, ValueError, KeyError):
-            _record_stop(workspace, manifest, uncertain=False, reason="receiver allowlist update or revalidation failed before receiver mutation")
+            _record_stop(workspace, manifest, uncertain=True, reason="receiver allowlist update or revalidation failed; receiver mutation state is uncertain")
             raise
-        _require(policy_evidence.get("status") == "PASS", "receiver preflight remains blocked after the exact allowlist update", EXIT_AUTHORIZATION)
+        if policy_evidence.get("status") != "PASS":
+            _mark_reconciliation(workspace, manifest, "receiver preflight remains blocked after the exact allowlist update")
+            _fail("receiver preflight remains blocked after the exact allowlist update", EXIT_RECONCILIATION)
     try:
         local_allowlist_update = _write_local_allowlist_update(config, allowlist_plan)
     except (DeployProdError, OSError, ValueError, KeyError):
@@ -1369,7 +1414,7 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
     try:
         delivery_envelope = _prepare_authorization(provenance, candidate["identity"], authorization_id=f"delivery-{operation_id}", scope="forward-release", verification_digest=candidate["contextDigest"], destination=config.receiver_path("destination"), verification_completed_at=json.loads(candidate["contextPath"].read_text(encoding="utf-8"))["verificationCompletedAt"], config=config, workspace=workspace, input_fn=lambda _prompt: "y", runner=runner)
     except (DeployProdError, OSError, ValueError, KeyError):
-        _record_stop(workspace, manifest, uncertain=False, reason="delivery authorization was declined or failed before receiver mutation")
+        _record_stop(workspace, manifest, uncertain=mutation_started, reason="delivery authorization was declined or failed after receiver mutation state began" if mutation_started else "delivery authorization was declined or failed before receiver mutation")
         raise
     manifest.update({"phase": "delivery-authorized", "deliveryAuthorization": str(delivery_envelope)})
     _write_manifest(workspace, manifest)

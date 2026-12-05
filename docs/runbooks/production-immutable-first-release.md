@@ -188,13 +188,18 @@ evidence. The launcher does not install or modify these files.
 Before receiver expectation publication, the launcher reports a sanitized
 `PASS`, `BLOCKED`, or `UNKNOWN` preflight. It reuses the downstream policy,
 allowlist, trust-custody, replay, and revision validators, and invokes the
-existing installed-parity and bounded readiness mechanisms for wrapper/
-adapter/dispatch parity, resource headroom, incumbent health and singleton,
-backup evidence, and rollback readiness. Missing, stale, malformed, or
-conflicting evidence is actionable `BLOCKED`/`UNKNOWN`; it is never inferred
-from historical notes or a green CI run. Receiver-owned preflight inputs must
-be explicit and owner-controlled. The launcher does not run backups, install
-receiver files, grant trust, sign production authority, or create a waiver.
+existing installed-parity and bounded readiness mechanisms for exact
+wrapper/adapter/dispatch parity and resource headroom. Health, singleton,
+backup, rollback, staging-waiver, and database-baseline checks require fresh
+authorized operator verification or an existing canonical live verification;
+`vm_readiness._evidence_finding` cannot establish authenticity and therefore
+cannot produce a preflight `PASS`. Receiver-owned policy, expectation,
+readiness, and operator-evidence selectors are read independently from the
+receiver environment, never injected by the launcher. Missing, stale,
+malformed, or conflicting evidence is actionable `BLOCKED`/`UNKNOWN`; it is
+never inferred from historical notes or a green CI run. The launcher does not
+run backups, install receiver files, grant trust, sign production authority,
+or create a waiver.
 
 An ordinary release has exactly two routine launcher prompts:
 

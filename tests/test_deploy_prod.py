@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -161,9 +162,195 @@ class DeployProdTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             config, candidate, _ = self._fixture(Path(directory), "operation-expectation")
             response = {"policySha256": "a" * 64, "allowlistReady": True, "publicationName": f"release-{candidate['identityDigest']}", "publicationAbsent": True}
-            with patch.object(deploy_prod, "_remote", return_value=deploy_prod.CommandResult(0, json.dumps(response), "")):
+            with patch.object(deploy_prod, "_workflow_parity_pins", return_value={"wrapper_sha256": "c" * 64, "adapter_sha256": "d" * 64, "dispatch_sha256": "e" * 64}), patch.object(deploy_prod, "_remote", return_value=deploy_prod.CommandResult(0, json.dumps(response), "")):
                 with self.assertRaisesRegex(deploy_prod.DeployProdError, "expectation selection"):
                     deploy_prod._verify_receiver_revision_policy(config, candidate, lambda *args, **kwargs: deploy_prod.CommandResult(0))
+
+    @unittest.skipUnless(os.name == "posix", "the disposable receiver probe requires POSIX custody and flock semantics")
+    def test_actual_receiver_preflight_probe_uses_disposable_receiver_configuration(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, candidate, _ = self._fixture(root / "local", "actual-receiver-preflight")
+            checkout = config.repository_root
+            (checkout / ".github" / "workflows").mkdir(parents=True)
+            shutil.copy2(ROOT / ".github" / "workflows" / "deploy-prod.yml", checkout / ".github" / "workflows" / "deploy-prod.yml")
+
+            receiver = root / "receiver"
+            custody = receiver / "custody"
+            receiving = receiver / "receiving"
+            publication = receiver / "publication"
+            request_root = receiver / "requests"
+            expectation_root = request_root / ".candidate-expectations"
+            repository = receiver / "repository"
+            readiness = receiver / "readiness.json"
+            operator_evidence = receiver / "operator-preflight.json"
+            lock_path = receiver / "deploy.lock.flock"
+            for path in (custody, receiving, publication, request_root, expectation_root, repository):
+                path.mkdir(mode=0o700, parents=True)
+
+            installed = root / "home" / ".local" / "lib" / "clashcookies"
+            installed.mkdir(mode=0o700, parents=True)
+            for source in (ROOT / "scripts").glob("*.py"):
+                shutil.copy2(source, installed / source.name)
+            shutil.copy2(ROOT / "ops" / "deploy" / "deploy-prod.sh", root / "home" / "deploy-prod.sh")
+
+            identity = candidate["identity"]
+            policy_path = custody / "authorization-policy.json"
+            allowlist_path = custody / "revision-allowlist.json"
+            public_key_path = custody / "owner-public.pem"
+            journal_path = custody / "authorization-journal"
+            journal_path.mkdir(mode=0o700)
+            public_key_path.write_bytes(b"synthetic receiver trust material")
+            public_key_path.chmod(0o600)
+            allowlist_value = {
+                "producer_workflow": identity.producer_workflow,
+                "producer_revisions": [identity.producer_revision],
+                "signer_workflow": identity.signer_workflow,
+                "signer_revisions": [identity.signer_revision],
+            }
+            allowlist_path.write_bytes(provenance._canonical_json(allowlist_value) + b"\n")
+            allowlist_path.chmod(0o600)
+            policy_value = {
+                "contract": "clashcookies.receiver-authorization-policy",
+                "version": 1,
+                "repository": identity.repository,
+                "destination": str(publication),
+                "artifact_class": provenance.PRODUCTION_CANDIDATE_ARTIFACT_CLASS,
+                "authorization_context": provenance.OWNER_APPROVED_CANDIDATE_AUTHORIZATION_CONTEXT,
+                "public_key_path": str(public_key_path),
+                "key_id": "synthetic-owner-key",
+                "key_fingerprint": "a" * 64,
+                "allowlist_path": str(allowlist_path),
+                "journal_path": str(journal_path),
+            }
+            policy_path.write_bytes(provenance._canonical_json(policy_value))
+            policy_path.chmod(0o600)
+
+            cgroup = receiver / "cgroup"
+            cgroup.mkdir(mode=0o700)
+            for name, value in (("memory.max", "100000000"), ("memory.current", "1"), ("pids.max", "1000"), ("pids.current", "1")):
+                (cgroup / name).write_text(value, encoding="ascii")
+            readiness_value = {
+                "expected_system": __import__("platform").system(),
+                "expected_architecture": __import__("platform").machine(),
+                "storage_paths": [str(receiver)],
+                "database_headroom_bytes": 0,
+                "host_headroom_bytes": 0,
+                "temporary_bytes": 0,
+                "persistent_bytes": 0,
+                "preserved_runtime_bytes": 0,
+                "minimum_memory_available_kib": 0,
+                "minimum_swap_free_kib": 0,
+                "allow_no_swap": True,
+                "maximum_load_1m": 999999,
+                "minimum_pid_headroom": 0,
+                "cgroup_path": str(cgroup),
+                "minimum_cgroup_memory_headroom_bytes": 0,
+                "minimum_cgroup_pid_headroom": 0,
+                "durability_probe_path": str(receiver),
+                "wrapper_path": str(root / "home" / "deploy-prod.sh"),
+                "expected_wrapper_sha256": hashlib.sha256((root / "home" / "deploy-prod.sh").read_bytes()).hexdigest(),
+                "legacy_runtime_path": str(receiver / "legacy"),
+                "trust_root": str(public_key_path),
+                "authorization_journal": str(journal_path),
+            }
+            readiness.write_bytes(provenance._canonical_json(readiness_value) + b"\n")
+            readiness.chmod(0o600)
+            operator_value = {
+                "contract": "clashcookies.authorized-deployment-preflight",
+                "version": 1,
+                "status": "PASS",
+                "authorized": True,
+                "authorizationScope": "owner-approved-production-preflight-v1",
+                "subject": {"sourceSha": identity.source_sha, "identitySha256": candidate["identityDigest"]},
+                "observedAt": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+                "checks": {"health": "PASS", "singleton": "PASS", "backup": "PASS", "rollback": "PASS", "databaseBaseline": "PASS", "staging": "WAIVED"},
+                "stagingWaiver": {"approved": True, "reason": "disposable receiver fixture"},
+            }
+            operator_evidence.write_bytes(provenance._canonical_json(operator_value) + b"\n")
+            operator_evidence.chmod(0o600)
+
+            receiver_values = {
+                "destination": str(publication),
+                "repository_root": str(repository),
+                "receiving_root": str(receiving),
+                "publication_root": str(publication),
+                "prepared_root": str(receiver / "prepared"),
+                "expected_identity": str(custody / "expected-identity.json"),
+                "trusted_root": str(custody / "trusted-root.jsonl"),
+                "offline_expectation": str(custody / "offline-expectation.json"),
+                "attestation_cli": str(root / "home" / "gh"),
+                "authorization_policy": str(policy_path),
+                "activation_journal": str(custody / "activation-journal"),
+                "activation_request_root": str(request_root),
+                "preparation_script": str(installed / "immutable_runtime_preparation.py"),
+                "dispatch_script": str(installed / "production_workflow_dispatch.py"),
+                "adapter_script": str(installed / "production_wrapper_immutable_runtime.py"),
+                "deployment_lock_file": str(lock_path),
+                "legacy_source": str(custody / "legacy"),
+                "trusted_root_version": "a" * 16,
+                "receiver_python_executable": sys.executable,
+            }
+            config.receiver.update(receiver_values)
+            config.local["ssh_executable"] = sys.executable
+
+            fixed_identity = Path(receiver_values["expected_identity"])
+            fixed_offline = Path(receiver_values["offline_expectation"])
+            fixed_identity.write_bytes(b"{}")
+            fixed_offline.write_bytes(b"{}")
+            fixed_identity.chmod(0o600)
+            fixed_offline.chmod(0o600)
+            receiver_environment = {
+                "CC_RECEIVER_AUTHORIZATION_POLICY": str(policy_path),
+                "CC_RECEIVER_EXPECTATION_ROOT": str(expectation_root),
+                "CC_RECEIVER_EXPECTED_IDENTITY": str(fixed_identity),
+                "CC_RECEIVER_OFFLINE_EXPECTATION": str(fixed_offline),
+                "CC_RECEIVER_PREFLIGHT_READINESS_CONFIG": str(readiness),
+                "CC_RECEIVER_OPERATOR_PREFLIGHT_EVIDENCE": str(operator_evidence),
+                "DEPLOY_LOCK_FILE": str(lock_path),
+            }
+
+            def runner(command, **kwargs):
+                remote_command = shlex.split(command[-1])
+                environment = os.environ.copy()
+                environment.update({
+                    "HOME": str(root / "home"),
+                    "PYTHONPATH": str(ROOT / "scripts"),
+                })
+                environment.update(receiver_environment)
+                completed = subprocess.run(remote_command, cwd=str(checkout), env=environment, capture_output=True, text=True, timeout=kwargs.get("timeout", 60))
+                return deploy_prod.CommandResult(completed.returncode, completed.stdout, completed.stderr)
+
+            evidence = deploy_prod._verify_receiver_revision_policy(config, candidate, runner)
+            self.assertEqual(evidence["status"], "PASS")
+            self.assertEqual(evidence["checks"][0]["name"], "trust-custody")
+            self.assertTrue(any(item["name"] == "installed-parity" and item["status"] == "PASS" for item in evidence["checks"]))
+            self.assertTrue(any(item["name"] == "resource-headroom" and item["status"] == "PASS" for item in evidence["checks"]))
+            self.assertTrue(all(item["status"] == "PASS" for item in evidence["checks"] if item["name"] in {"health", "singleton", "backup-evidence", "rollback-readiness", "staging", "database-baseline"}))
+            receiver_environment["CC_RECEIVER_EXPECTED_IDENTITY"] = str(receiver / "wrong-identity.json")
+            with self.assertRaisesRegex(deploy_prod.DeployProdError, "selector mismatch"):
+                deploy_prod._verify_receiver_revision_policy(config, candidate, runner)
+
+            receiver_environment["CC_RECEIVER_EXPECTED_IDENTITY"] = str(fixed_identity)
+            stale_value = dict(allowlist_value)
+            stale_value["producer_revisions"] = ["f" * 40]
+            stale_value["signer_revisions"] = ["f" * 40]
+            allowlist_path.write_bytes(provenance._canonical_json(stale_value) + b"\n")
+            stale_bytes = allowlist_path.read_bytes()
+            with self.assertRaises(deploy_prod.DeployProdError):
+                deploy_prod._update_receiver_revision_allowlist(config, candidate, evidence["allowlistSha256"], runner)
+            self.assertEqual(allowlist_path.read_bytes(), stale_bytes)
+
+            allowlist_path.write_bytes(provenance._canonical_json(allowlist_value) + b"\n")
+            current_digest = hashlib.sha256(allowlist_path.read_bytes()).hexdigest()
+            lock_path.touch(mode=0o600)
+            lock_path.chmod(0o600)
+            import fcntl
+            with lock_path.open("a+b") as lock_stream:
+                fcntl.flock(lock_stream.fileno(), fcntl.LOCK_EX)
+                with self.assertRaises(deploy_prod.DeployProdError):
+                    deploy_prod._update_receiver_revision_allowlist(config, candidate, current_digest, runner)
+                fcntl.flock(lock_stream.fileno(), fcntl.LOCK_UN)
 
     def test_local_allowlist_rejects_noncanonical_bytes_before_candidate_use(self) -> None:
         with TemporaryDirectory() as directory:
@@ -179,7 +366,7 @@ class DeployProdTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             config, candidate, _ = self._fixture(Path(directory), "noncanonical-receiver")
             response = "authorization revision allowlist is not canonical"
-            with patch.object(deploy_prod, "_remote", return_value=deploy_prod.CommandResult(1, "", response)):
+            with patch.object(deploy_prod, "_workflow_parity_pins", return_value={"wrapper_sha256": "c" * 64, "adapter_sha256": "d" * 64, "dispatch_sha256": "e" * 64}), patch.object(deploy_prod, "_remote", return_value=deploy_prod.CommandResult(1, "", response)):
                 with self.assertRaisesRegex(deploy_prod.DeployProdError, "not canonical"):
                     deploy_prod._verify_receiver_revision_policy(config, candidate, lambda *args, **kwargs: deploy_prod.CommandResult(0))
 
@@ -723,7 +910,7 @@ class DeployProdTests(unittest.TestCase):
             self.assertEqual(len(manifests), 2)
             self.assertTrue(all(json.loads(path.read_text(encoding="utf-8"))["phase"] == "declined" for path in manifests))
 
-    def test_same_candidate_after_mutation_refuses_before_signing_or_receiver_contact(self) -> None:
+    def test_same_candidate_after_mutation_refuses_before_signing(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)
             config, candidate, _ = self._fixture(root, "same-candidate")
@@ -734,7 +921,7 @@ class DeployProdTests(unittest.TestCase):
             candidate_b = dict(candidate)
             candidate_b["targetSha"] = "b" * 40
             prompts: list[str] = []
-            with patch.object(deploy_prod, "resolve_candidate", side_effect=[candidate, candidate_b]), patch.object(deploy_prod, "_prepare_authorization", side_effect=AssertionError("signing must not run")), patch.object(deploy_prod, "_verify_receiver_revision_policy", side_effect=AssertionError("receiver contact must not run")):
+            with patch.object(deploy_prod, "resolve_candidate", side_effect=[candidate, candidate_b]), patch.object(deploy_prod, "_prepare_authorization", side_effect=AssertionError("signing must not run")), patch.object(deploy_prod, "_verify_receiver_revision_policy", return_value={"status": "PASS", "policySha256": "a" * 64, "allowlistSha256": "b" * 64, "allowlistReady": True, "publicationName": f"release-{candidate_b['identityDigest']}", "publicationAbsent": True, "expectationSelection": "operation-specific", "expectationRoot": "/srv/expectations/.candidate-expectations"}):
                 with self.assertRaisesRegex(deploy_prod.DeployProdError, "same-candidate deployment"):
                     deploy_prod.deploy(config, runner=lambda *args, **kwargs: deploy_prod.CommandResult(0), input_fn=lambda _prompt: "y")
                 attempts = [path for path in config.custody_path("workspace").glob("activate-*/orchestration.json") if path.parent.name != "activate-prior"]
@@ -757,7 +944,7 @@ class DeployProdTests(unittest.TestCase):
             evidence.write_text("owner retained canonical inspection\n", encoding="utf-8")
             deploy_prod._write_json(prior / "orchestration.json", {"phase": "reconciliation-required", "operationId": "activate-prior", "targetSha": candidate["targetSha"], "candidateIdentitySha256": candidate["identityDigest"], "mutationStarted": True, "failure": "uncertain"})
             self.assertEqual(deploy_prod.record_resolution(config, "activate-prior", evidence, input_fn=lambda _prompt: "y"), deploy_prod.EXIT_OK)
-            with patch.object(deploy_prod, "resolve_candidate", return_value=candidate):
+            with patch.object(deploy_prod, "resolve_candidate", return_value=candidate), patch.object(deploy_prod, "_verify_receiver_revision_policy", return_value={"status": "PASS", "policySha256": "a" * 64, "allowlistSha256": "b" * 64, "allowlistReady": True, "publicationName": f"release-{candidate['identityDigest']}", "publicationAbsent": True, "expectationSelection": "operation-specific", "expectationRoot": "/srv/expectations/.candidate-expectations"}):
                 with self.assertRaisesRegex(deploy_prod.DeployProdError, "same-candidate deployment"):
                     deploy_prod.deploy(config, runner=lambda *args, **kwargs: deploy_prod.CommandResult(0), input_fn=lambda _prompt: "y")
 
@@ -768,7 +955,7 @@ class DeployProdTests(unittest.TestCase):
             prior = config.custody_path("workspace") / "activate-prior"
             prior.mkdir(parents=True)
             deploy_prod._write_json(prior / "orchestration.json", {"phase": "manual-reconciled", "operationId": "activate-prior", "targetSha": "b" * 40, "mutationStarted": True})
-            with patch.object(deploy_prod, "resolve_candidate", return_value=candidate):
+            with patch.object(deploy_prod, "resolve_candidate", return_value=candidate), patch.object(deploy_prod, "_verify_receiver_revision_policy", return_value={"status": "PASS", "policySha256": "a" * 64, "allowlistSha256": "b" * 64, "allowlistReady": True, "publicationName": f"release-{candidate['identityDigest']}", "publicationAbsent": True, "expectationSelection": "operation-specific", "expectationRoot": "/srv/expectations/.candidate-expectations"}):
                 with self.assertRaisesRegex(deploy_prod.DeployProdError, "prerequisites"):
                     deploy_prod.deploy(config, runner=lambda *args, **kwargs: deploy_prod.CommandResult(0), input_fn=lambda prompt: "n" if "prerequisites" in prompt else "y")
 
@@ -776,7 +963,7 @@ class DeployProdTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             config, candidate, _ = self._fixture(Path(directory), "retained-candidate")
             response = {"policySha256": "a" * 64, "allowlistReady": True, "publicationName": f"release-{candidate['identityDigest']}", "publicationAbsent": False}
-            with patch.object(deploy_prod, "_remote", return_value=deploy_prod.CommandResult(0, json.dumps(response), "")):
+            with patch.object(deploy_prod, "_workflow_parity_pins", return_value={"wrapper_sha256": "c" * 64, "adapter_sha256": "d" * 64, "dispatch_sha256": "e" * 64}), patch.object(deploy_prod, "_remote", return_value=deploy_prod.CommandResult(0, json.dumps(response), "")):
                 with self.assertRaisesRegex(deploy_prod.DeployProdError, "immutable publication already exists"):
                     deploy_prod._verify_receiver_revision_policy(config, candidate, lambda *args, **kwargs: deploy_prod.CommandResult(0))
 
