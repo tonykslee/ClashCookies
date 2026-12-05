@@ -434,12 +434,18 @@ class DeployProdTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             cygpath = shutil.which("cygpath")
-            self.assertIsNotNone(cygpath)
             def bash_path(path: Path) -> str:
+                if os.name == "posix":
+                    return str(path)
+                self.assertIsNotNone(cygpath)
                 return subprocess.run([cygpath, "-u", str(path)], capture_output=True, text=True, check=True).stdout.strip()
             python_shim = root / "python3"
-            python_shim.write_text(f"#!/bin/sh\np=\"$(cygpath -w \"$3\")\"\nexec {bash_path(Path(sys.executable))} -c \"$2\" \"$p\" \"$4\" \"$5\"\n", encoding="utf-8")
-            subprocess.run([bash, "-c", f"chmod +x {bash_path(python_shim)}"], check=True, capture_output=True)
+            if os.name == "posix":
+                python_shim.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c \"$2\" \"$3\" \"$4\" \"$5\"\n", encoding="utf-8")
+                python_shim.chmod(0o700)
+            else:
+                python_shim.write_text(f"#!/bin/sh\np=\"$(cygpath -w \"$3\")\"\nexec {bash_path(Path(sys.executable))} -c \"$2\" \"$p\" \"$4\" \"$5\"\n", encoding="utf-8")
+                subprocess.run([bash, "-c", f"chmod +x {bash_path(python_shim)}"], check=True, capture_output=True)
             material = root / "adapter.py"
             material.write_text("matching\n", encoding="utf-8")
             expected = hashlib.sha256(material.read_bytes()).hexdigest()
@@ -669,6 +675,7 @@ class DeployProdTests(unittest.TestCase):
             prepared = root / "probe-prepared"
             trusted_root = root / "probe-trusted-root.jsonl"
             journal_root = root / "probe-journal"
+            request_root.mkdir(mode=0o700, parents=True, exist_ok=True)
             for path in (request_dir, publication, repository, prepared, journal_root):
                 path.mkdir(mode=0o700, parents=True, exist_ok=True)
             trusted_root.write_text("synthetic trusted root\n", encoding="utf-8")
