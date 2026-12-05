@@ -112,35 +112,30 @@ read-only inspection remains separately represented in the evidence. The
 launcher refuses declined approval, ambiguous candidate or workflow run,
 stale/conflicting custody, changed binding state, transport failure, or any
 `BLOCKED`/`UNKNOWN` preflight result. It never invents backup evidence,
-grants trust, falls back to direct SSH activation, or reconstructs production
-evidence.
+grants trust, falls back to direct SSH activation, or reconstructs delivery or
+preparation state after receiver mutation.
 
-The supported workflows are: (1) an ordinary fresh release for a candidate
-with no prior receiver-mutating operation; (2) bounded continuation of one
-unresolved operation when the receiver confirms the exact retained candidate,
-preparation, request, replay state, and durable activation state; (3) a safe
-refusal before receiver mutation, which may be retried after the owner corrects
-the local prerequisite; or (4) canonical recovery/reconciliation when the
-receiver reports a separately authorized recovery boundary. A continuation
-never selects its next step from the local phase label alone.
-Before receiver contact, continuation obtains a separately recorded,
-operation- and candidate-scoped permission for bounded read-only inspection.
-For a preserved dispatch-started phase, empty receiver activation state or
-workflow discovery is refusal evidence: the original dispatch receipt remains
-authoritative evidence and is never replaced by a redispatch.
+The supported workflows are limited to four cases: (1) an ordinary fresh
+release; (2) a safe pre-mutation retry when the retained manifest establishes
+that receiver mutation did not begin; (3) bounded observation of an existing
+request-bound workflow after dispatch uncertainty, followed only by canonical
+terminal verification; or (4) exceptional manual reconciliation after any
+other receiver mutation. Missing or ambiguous workflow discovery never causes
+redispatch, and missing local dispatch receipts do not justify reconstruction.
 
 Evidence is retained below the configured owner-local custody workspace under
 an operation-specific directory. `scripts\deploy-prod.cmd --status` reports
 only sanitized local operation phases. A confirmed refusal before receiver
-mutation is retryable. After receiver mutation, an interruption or failure is
-unresolved and must be handled by the bounded continuation or existing canonical
-deployment/reconciliation procedure. The launcher never resets replay
-protection, consumes a different authority, blindly redispatches, rolls back, or
-removes retained material. A new ordinary operation still refuses the same
-candidate SHA after any receiver-mutating operation, even if the original
-manifest was manually reconciled. A different future SHA may proceed only
-after the unresolved operation is manually reconciled and all ordinary
-admission checks pass.
+mutation is retryable. After receiver mutation, only an exact existing
+request-bound workflow plus canonical terminal evidence can finish local
+bookkeeping; all other interruptions require the existing manual
+deployment/reconciliation procedure. The launcher does not resume delivery or
+preparation, redispatch, reset replay protection, roll back, or remove retained
+material. A fresh
+invocation also refuses the same candidate SHA after any receiver-mutating
+operation, even if the original manifest was manually reconciled. A different
+future SHA may proceed only after the unresolved operation is manually
+reconciled and all ordinary admission checks pass.
 
 After that manual procedure is complete, the owner may record local bookkeeping
 with `scripts\deploy-prod.cmd --resolve-operation <operation-id>
