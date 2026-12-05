@@ -49,6 +49,7 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 MAX_OUTPUT = 4 * 1024 * 1024
+DEPLOYMENT_LOCK_CONTENTION_DIAGNOSTIC = "canonical deployment lock contention"
 
 EXIT_OK = 0
 EXIT_BLOCKED = 2
@@ -200,8 +201,10 @@ def _run(command: Sequence[str], *, cwd: Path | None = None, timeout: int = 60, 
 def _safe_failure(label: str, result: CommandResult) -> str:
     # Never echo command output: SSH, signing, and GitHub tools may include
     # operator-local paths or credential-bearing diagnostics.
-    diagnostic = " ".join((result.stderr or result.stdout).split()).lower()
+    diagnostic = " ".join(f"{result.stderr or ''} {result.stdout or ''}".split()).lower()
     categories = (
+        ("fb-027 deployment lock acquisition deadline exceeded", f"{DEPLOYMENT_LOCK_CONTENTION_DIAGNOSTIC}; bounded retry is permitted"),
+        ("deployment lock acquisition deadline exceeded", f"{DEPLOYMENT_LOCK_CONTENTION_DIAGNOSTIC}; bounded retry is permitted"),
         ("fixed expectation configuration", "receiver-owned selector mismatch; inspect the independently configured receiver selectors"),
         ("policy changed after preflight", "receiver authorization policy changed after preflight; rediscover the exact receiver custody"),
         ("selector", "receiver-owned configuration selector mismatch; inspect the independently configured receiver selectors"),
@@ -1143,7 +1146,28 @@ def _workflow_runs(config: DeployConfig, workflow: str, runner: Runner) -> list[
     return value
 
 
-def _dispatch_workflow(config: DeployConfig, operation_id: str, target_sha: str, runner: Runner, *, receipt_path: Path | None = None, sleep_fn: Callable[[float], None] = time.sleep, allow_dispatch: bool = True) -> dict[str, Any]:
+def _validate_preserved_dispatch(preserved: dict[str, Any] | None, *, operation_id: str, target_sha: str, workflow: str, run_name: str, run_id: int | None = None, run_attempt: int | None = None) -> None:
+    if preserved is None:
+        return
+    _require(isinstance(preserved, dict), "preserved dispatch evidence is malformed", EXIT_RECONCILIATION)
+    for field in ("runId", "runAttempt"):
+        value = preserved.get(field)
+        _require(value is None or (type(value) is int and value > 0), f"preserved dispatch {field} is malformed", EXIT_RECONCILIATION)
+    expected = {
+        "requestId": operation_id,
+        "targetSha": target_sha,
+        "workflow": workflow,
+        "runName": run_name,
+        "runId": run_id,
+        "runAttempt": run_attempt,
+    }
+    for field, actual in expected.items():
+        retained = preserved.get(field)
+        if retained is not None and actual is not None:
+            _require(retained == actual, f"discovered workflow identity conflicts with preserved dispatch evidence ({field})", EXIT_RECONCILIATION)
+
+
+def _dispatch_workflow(config: DeployConfig, operation_id: str, target_sha: str, runner: Runner, *, receipt_path: Path | None = None, sleep_fn: Callable[[float], None] = time.sleep, allow_dispatch: bool = True, preserved_dispatch: dict[str, Any] | None = None) -> dict[str, Any]:
     """Correlate one exact request-bound run; never dispatch when continuation is uncertain."""
     workflow = str(config.transport.get("workflow_name", "Deploy Production"))
     request_run_name = f"Deploy Production {operation_id}"
@@ -1153,10 +1177,17 @@ def _dispatch_workflow(config: DeployConfig, operation_id: str, target_sha: str,
     def matches(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [item for item in rows if item.get("headSha") == target_sha and item.get("displayTitle") == request_run_name and item.get("workflowName") in {None, workflow}]
     receipt({"contract": "clashcookies.deploy-prod-dispatch-receipt", "version": 1, "status": "dispatch-started", "requestId": operation_id, "targetSha": target_sha, "workflow": workflow, "runId": None, "runAttempt": None})
-    existing = matches(_workflow_runs(config, workflow, runner))
+    listed = _workflow_runs(config, workflow, runner)
+    preserved_run_id = preserved_dispatch.get("runId") if isinstance(preserved_dispatch, dict) else None
+    if type(preserved_run_id) is int:
+        preserved_rows = [item for item in listed if item.get("databaseId") == preserved_run_id]
+        for item in preserved_rows:
+            _validate_preserved_dispatch(preserved_dispatch, operation_id=operation_id, target_sha=item.get("headSha", ""), workflow=str(item.get("workflowName") or workflow), run_name=str(item.get("displayTitle") or request_run_name))
+    existing = matches(listed)
     if len(existing) > 1:
         _fail("multiple ambiguous exact request-bound workflow runs were observed; refusing to assume latest", EXIT_RECONCILIATION)
     run_id = existing[0].get("databaseId") if existing else None
+    _validate_preserved_dispatch(preserved_dispatch, operation_id=operation_id, target_sha=target_sha, workflow=workflow, run_name=request_run_name, run_id=run_id)
     if run_id is None:
         if not allow_dispatch:
             _fail("no exact existing request-bound workflow run was discoverable; refusing to redispatch", EXIT_RECONCILIATION)
@@ -1181,6 +1212,7 @@ def _dispatch_workflow(config: DeployConfig, operation_id: str, target_sha: str,
     metadata = _gh_json(config, f"repos/{config.repository}/actions/runs/{run_id}", runner, timeout=60)
     exact = isinstance(metadata, dict) and metadata.get("id") == run_id and metadata.get("path") == ".github/workflows/deploy-prod.yml" and metadata.get("event") == "workflow_dispatch" and metadata.get("head_branch") == "main" and metadata.get("head_sha") == target_sha and metadata.get("display_title") == request_run_name
     _require(exact and type(metadata.get("run_attempt")) is int and metadata["run_attempt"] > 0, "workflow run identity is not exact", EXIT_RECONCILIATION)
+    _validate_preserved_dispatch(preserved_dispatch, operation_id=operation_id, target_sha=target_sha, workflow=workflow, run_name=request_run_name, run_id=run_id, run_attempt=metadata["run_attempt"])
     identified = {"contract": "clashcookies.deploy-prod-dispatch-receipt", "version": 1, "status": "run-identified", "requestId": operation_id, "targetSha": target_sha, "workflow": workflow, "runId": run_id, "runAttempt": metadata["run_attempt"], "headSha": target_sha, "createdAt": metadata.get("created_at"), "runName": request_run_name, "url": metadata.get("html_url")}
     receipt(identified)
     watched = runner([str(config.local.get("gh_executable", "gh")), "run", "watch", str(run_id), "--repo", config.repository, "--exit-status"], cwd=config.repository_root, timeout=10800)
@@ -1303,14 +1335,17 @@ def _verify_final_with_retries(config: DeployConfig, candidate: dict[str, Any], 
             return _verify_final(config, candidate, operation_id, dispatch, runner)
         except DeployProdError as error:
             message = " ".join(str(error).split()).lower()
-            if delay is None or not any(marker in message for marker in ("deployment lock", "lock contention", "lock is held", "lock acquisition")):
+            if delay is None or DEPLOYMENT_LOCK_CONTENTION_DIAGNOSTIC not in message:
                 raise
             print(f"Final verification is waiting for the receiver deployment lock (bounded retry {attempt}/2).")
             sleep_fn(delay)
     _fail("final receiver verification did not complete", EXIT_RECONCILIATION)
 
 
-_MUTATION_PHASES = {"receiver-expectations-started", "receiver-expectations-published", "delivered", "prepared", "binding-inspected", "activation-authorized", "request-publication-started", "request-published", "dispatch-started", "activation-dispatched", "reconciliation-required", "reconciled", "manual-reconciled"}
+_TERMINAL_PHASES = {"verified", "declined", "reconciled", "manual-reconciled"}
+_SAFE_PRE_MUTATION_PHASES = {"started", "candidate-verified", "read-only-inspection-permission-requested", "read-only-inspection-authorized", "receiver-policy-verified", "delivery-authorized"}
+_DISPATCH_PHASES = {"request-published", "dispatch-started", "activation-dispatched"}
+_MUTATION_PHASES = {"receiver-allowlist-update-started", "receiver-expectations-started", "receiver-expectations-published", "delivered", "prepared", "binding-inspected", "activation-authorized", "request-publication-started", "request-published", "dispatch-started", "activation-dispatched", "reconciliation-required", "reconciled", "manual-reconciled"}
 
 
 def _dispatch_resume_phase(manifest: dict[str, Any]) -> str | None:
@@ -1318,18 +1353,34 @@ def _dispatch_resume_phase(manifest: dict[str, Any]) -> str | None:
     return manifest.get("uncertainFromPhase") if phase == "reconciliation-required" else phase
 
 
+def _classify_prior_manifest(manifest: dict[str, Any]) -> str:
+    phase = manifest.get("phase")
+    _require(isinstance(phase, str) and phase != "", "prior operation manifest has an unknown phase; use the existing recovery runbook", EXIT_RECONCILIATION)
+    mutation_started = manifest.get("mutationStarted")
+    if phase == "declined":
+        _require(mutation_started is not True, "declined operation manifest contradicts its mutation state; use the existing recovery runbook", EXIT_RECONCILIATION)
+        return "terminal"
+    if phase in _TERMINAL_PHASES - {"declined"}:
+        _require(mutation_started is True, "terminal receiver operation manifest contradicts its mutation state; use the existing recovery runbook", EXIT_RECONCILIATION)
+        return "terminal"
+    if phase in _SAFE_PRE_MUTATION_PHASES:
+        _require(mutation_started is not True, "pre-mutation operation manifest contradicts its mutation state; use the existing recovery runbook", EXIT_RECONCILIATION)
+        return "safe-pre-mutation"
+    if phase == "reconciliation-required":
+        _require(mutation_started is True and _dispatch_resume_phase(manifest) in _DISPATCH_PHASES, f"unresolved operation {manifest.get('operationId', 'unknown')} is outside the bounded dispatch continuation; use the existing recovery runbook", EXIT_RECONCILIATION)
+        return "dispatch"
+    if phase in _DISPATCH_PHASES:
+        _require(mutation_started is True, f"dispatch operation {manifest.get('operationId', 'unknown')} has contradictory mutation state; use the existing recovery runbook", EXIT_RECONCILIATION)
+        return "dispatch"
+    _fail(f"unresolved operation {manifest.get('operationId', 'unknown')} has an unknown or unsafe phase; use the existing recovery runbook", EXIT_RECONCILIATION)
+
+
 def _find_dispatch_operation(workspace_root: Path) -> tuple[Path, dict[str, Any]] | None:
-    terminal = {"verified", "declined", "reconciled", "manual-reconciled"}
     eligible: list[tuple[Path, dict[str, Any]]] = []
     for manifest_path in workspace_root.glob("activate-*/orchestration.json"):
         manifest = _read_json(manifest_path, "prior operation evidence")
-        phase = manifest.get("phase")
-        if phase in terminal or not (manifest.get("mutationStarted") is True or phase in _MUTATION_PHASES):
-            continue
-        if _dispatch_resume_phase(manifest) in {"request-published", "dispatch-started", "activation-dispatched"}:
+        if _classify_prior_manifest(manifest) == "dispatch":
             eligible.append((manifest_path, manifest))
-        else:
-            _fail(f"prior operation {manifest.get('operationId', manifest_path.parent.name)} is unresolved before dispatch; use the existing recovery runbook", EXIT_RECONCILIATION)
     if len(eligible) > 1:
         _fail("multiple unresolved dispatch operations exist; use the existing recovery runbook", EXIT_RECONCILIATION)
     return eligible[0] if eligible else None
@@ -1414,8 +1465,12 @@ def _continue_dispatch_locked(config: DeployConfig, manifest_path: Path, manifes
     _require(delivery_result.get("identitySha256") == candidate["identityDigest"], "retained delivery result names a different candidate", EXIT_RECONCILIATION)
     _authorize_terminal_inspection(workspace, manifest, candidate, operation_id, input_fn)
     observation_path = workspace / "continuation-dispatch-observation.json"
+    preserved_dispatch = manifest.get("dispatch")
+    original_receipt = workspace / "activation-dispatch-receipt.json"
+    if preserved_dispatch is None and original_receipt.is_file() and not original_receipt.is_symlink():
+        preserved_dispatch = _read_json(original_receipt, "original dispatch evidence")
     try:
-        dispatch = _dispatch_workflow(config, operation_id, candidate["targetSha"], runner, receipt_path=observation_path, allow_dispatch=False)
+        dispatch = _dispatch_workflow(config, operation_id, candidate["targetSha"], runner, receipt_path=observation_path, allow_dispatch=False, preserved_dispatch=preserved_dispatch)
         verification = _verify_final_with_retries(config, candidate, operation_id, dispatch, runner)
     except DeployProdError:
         _mark_reconciliation(workspace, manifest, "exact workflow discovery or canonical terminal verification did not prove successful completion")
@@ -1428,11 +1483,10 @@ def _continue_dispatch_locked(config: DeployConfig, manifest_path: Path, manifes
 
 
 def _ensure_no_unresolved_operations(workspace_root: Path) -> None:
-    terminal = {"verified", "declined", "reconciled", "manual-reconciled"}
     for manifest_path in workspace_root.glob("activate-*/orchestration.json"):
         value = _read_json(manifest_path, "prior operation evidence")
-        phase = value.get("phase")
-        if phase not in terminal and (value.get("mutationStarted") is True or phase in _MUTATION_PHASES):
+        classification = _classify_prior_manifest(value)
+        if classification not in {"terminal", "safe-pre-mutation"}:
             _fail(f"prior operation {value.get('operationId', manifest_path.parent.name)} is unresolved; reconcile it before starting another deployment", EXIT_RECONCILIATION)
 
 

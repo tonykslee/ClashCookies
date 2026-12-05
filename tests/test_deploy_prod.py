@@ -539,6 +539,26 @@ class DeployProdTests(unittest.TestCase):
         message = deploy_prod._safe_failure("synthetic command", deploy_prod.CommandResult(1, "", secret))
         self.assertNotIn(secret, message)
 
+    def test_canonical_lock_contention_diagnostic_survives_sanitization_and_retries(self) -> None:
+        with TemporaryDirectory() as directory:
+            config, candidate, _ = self._fixture(Path(directory), "lock-retry")
+            diagnostic = deploy_prod._safe_failure("receiver operation", deploy_prod.CommandResult(1, "", "FB-027 deployment lock acquisition deadline exceeded"))
+            self.assertIn(deploy_prod.DEPLOYMENT_LOCK_CONTENTION_DIAGNOSTIC, diagnostic)
+            attempts: list[int] = []
+
+            def verify(*_args, **_kwargs):
+                attempts.append(1)
+                if len(attempts) < 3:
+                    raise deploy_prod.DeployProdError(diagnostic, deploy_prod.EXIT_RECONCILIATION)
+                return {"status": "PASS"}
+
+            sleeps: list[float] = []
+            with patch.object(deploy_prod, "_verify_final", side_effect=verify):
+                result = deploy_prod._verify_final_with_retries(config, candidate, "activate-lock-retry", {"status": "success"}, lambda *_args, **_kwargs: deploy_prod.CommandResult(0), sleep_fn=sleeps.append)
+            self.assertEqual(result["status"], "PASS")
+            self.assertEqual(len(attempts), 3)
+            self.assertEqual(sleeps, [1.0, 2.0])
+
     def _identity(self, nonce: str) -> provenance.TrustedReleaseIdentity:
         source_sha = hashlib.sha256(nonce.encode()).hexdigest()[:40]
         revision = hashlib.sha256((nonce + ":revision").encode()).hexdigest()[:40]
@@ -840,6 +860,21 @@ class DeployProdTests(unittest.TestCase):
             self.assertEqual(calls["dispatch"], 1)
             self.assertEqual(json.loads(receipt_path.read_text(encoding="utf-8"))["status"], "watch-failed")
 
+    def test_discovered_workflow_conflict_with_preserved_dispatch_is_refused(self) -> None:
+        with TemporaryDirectory() as directory:
+            config = self._config(Path(directory))
+            target = "a" * 40
+            row = {"databaseId": 12, "headSha": target, "status": "completed", "conclusion": "success", "createdAt": "2999-01-01T00:00:00Z", "workflowName": "Deploy Production", "displayTitle": "Deploy Production activate-conflict"}
+            preserved = {"requestId": "activate-conflict", "targetSha": target, "workflow": "Deploy Production", "runName": "Deploy Production activate-conflict", "runId": 11, "runAttempt": 1}
+
+            def runner(command, **_kwargs):
+                if command[1:3] == ["run", "list"]:
+                    return deploy_prod.CommandResult(0, json.dumps([row]), "")
+                self.fail(command)
+
+            with self.assertRaisesRegex(deploy_prod.DeployProdError, "conflicts with preserved dispatch"):
+                deploy_prod._dispatch_workflow(config, "activate-conflict", target, runner, allow_dispatch=False, preserved_dispatch=preserved)
+
     def test_deploy_refusal_at_each_approval_boundary_stops_the_orchestration(self) -> None:
         markers = ("read-only receiver inspection", "prerequisites", "production activation")
         for index, marker in enumerate(markers):
@@ -888,12 +923,41 @@ class DeployProdTests(unittest.TestCase):
                 deploy_prod._dispatch_workflow(config, "activate-test", target, runner, sleep_fn=lambda _seconds: None)
             self.assertEqual(calls["watch"], 0)
 
+    def _valid_retained_context(self, identity: provenance.TrustedReleaseIdentity, standard_run: dict[str, int]) -> dict[str, object]:
+        created = "2026-12-02T00:00:00Z"
+        started = "2026-12-02T00:01:00Z"
+        job_started = "2026-12-02T00:02:00Z"
+        completed = "2026-12-02T00:03:00Z"
+        updated = "2026-12-02T00:10:00Z"
+        verification_completed = "2026-12-02T00:11:00Z"
+        standard_jobs = []
+        for index, (name, step_names) in enumerate(sorted(provenance.STANDARD_CI_REQUIRED_JOBS.items()), start=1):
+            standard_jobs.append({"id": 800000 + index, "runId": standard_run["id"], "runAttempt": standard_run["attempt"], "headSha": identity.source_sha, "name": name, "status": "completed", "conclusion": "success", "startedAt": job_started, "completedAt": completed, "steps": [{"name": step, "status": "completed", "conclusion": "success"} for step in sorted(step_names)]})
+        candidate_jobs = []
+        for index, (name, step_names) in enumerate(sorted(provenance.CANDIDATE_REQUIRED_JOBS.items()), start=1):
+            steps = [{"name": step, "status": "completed", "conclusion": "success"} for step in sorted(step_names)]
+            steps.extend({"name": step, "status": "completed", "conclusion": "skipped"} for step in sorted(provenance.CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS.get(name, set())))
+            candidate_jobs.append({"id": 810000 + index, "runId": identity.run_id, "runAttempt": identity.run_attempt, "headSha": identity.source_sha, "name": name, "status": "completed", "conclusion": "success", "startedAt": job_started, "completedAt": completed, "steps": steps})
+        return {"contract": provenance.CANDIDATE_VERIFICATION_CONTEXT_CONTRACT, "version": provenance.CANDIDATE_VERIFICATION_CONTEXT_VERSION, "authoritative": False, "independentlyCompleted": True, "workflowProfile": provenance.PRODUCTION_CANDIDATE_PROFILE, "standardCi": {"workflow": provenance.STANDARD_CI_WORKFLOW, "runId": standard_run["id"], "runAttempt": standard_run["attempt"], "sourceSha": identity.source_sha, "status": "completed", "conclusion": "success", "createdAt": created, "startedAt": started, "updatedAt": updated, "jobs": standard_jobs}, "identitySha256": provenance._identity_fingerprint(identity), "sourceSha": identity.source_sha, "artifactClass": identity.artifact_class, "run": {"id": identity.run_id, "attempt": identity.run_attempt, "status": "completed", "conclusion": "success", "createdAt": created, "startedAt": started, "updatedAt": updated, "jobCompletionBoundary": completed}, "jobs": candidate_jobs, "attestation": {"status": "official-verifier-authenticated", "authenticated": True, "verifier": "synthetic-official-verifier", "verifierVersion": "1", "subjectDigest": identity.archive_sha256}, "archiveValidation": {"status": "hardened-validated", "archiveName": identity.archive_name, "archiveSha256": identity.archive_sha256, "archiveBytes": identity.archive_bytes, "extracted": True}, "workflowIdentity": {"producerWorkflow": identity.producer_workflow, "producerRevision": identity.producer_revision, "signerWorkflow": identity.signer_workflow, "signerRevision": identity.signer_revision, "policy": "immutable-owner-allowlist"}, "verificationCompletedAt": verification_completed}
+
     def _narrow_dispatch_fixture(self, root: Path, operation_id: str):
         config, candidate, _private_key = self._fixture(root, operation_id)
+        candidate_context = self._valid_retained_context(candidate["identity"], candidate["standardCiRun"])
+        provenance.validate_candidate_verification_context(candidate_context, candidate["identity"])
+        candidate["contextPath"].write_bytes(provenance._canonical_json(candidate_context) + b"\n")
+        candidate["verificationContext"] = candidate_context
+        candidate["contextDigest"] = hashlib.sha256(candidate["contextPath"].read_bytes()).hexdigest()
         candidate["preparationMetadataSha256"] = "d" * 64
         binding, binding_digest = self._binding(candidate, operation_id)
+        binding = {key: value for key, value in binding.items() if key != "migration"}
+        binding["destination"] = str(root / "terminal-prepared")
+        binding_digest = activation.activation_binding_digest(binding)
         workspace = config.custody_path("workspace") / operation_id
         workspace.mkdir()
+        (workspace / "candidate-identity.json").write_bytes(provenance._canonical_json(provenance._authorization_identity_payload(candidate["identity"])) + b"\n")
+        (workspace / "verification-context.json").write_bytes(candidate["contextPath"].read_bytes())
+        (workspace / "artifact-service.zip").write_bytes(candidate["serviceZip"].read_bytes())
+        (workspace / "attestation-bundle.json").write_bytes(candidate["attestation"].read_bytes())
         delivery = deploy_prod._prepare_authorization(provenance, candidate["identity"], authorization_id=f"delivery-{operation_id}", scope="forward-release", verification_digest=candidate["contextDigest"], destination=config.receiver_path("destination"), verification_completed_at="2026-12-02T00:00:00Z", config=config, workspace=workspace, input_fn=lambda _prompt: "y", runner=deploy_prod._run)
         activation_file = deploy_prod._prepare_authorization(provenance, candidate["identity"], authorization_id=operation_id, scope="activation-forward", verification_digest=binding_digest, destination=None, verification_completed_at=None, config=config, workspace=workspace, input_fn=lambda _prompt: "y", runner=deploy_prod._run)
         request = deploy_prod._build_request(config, candidate, delivery, activation_file, operation_id, operation_id, binding)
@@ -905,6 +969,115 @@ class DeployProdTests(unittest.TestCase):
         manifest_path = workspace / "orchestration.json"
         deploy_prod._write_json(manifest_path, manifest)
         return config, candidate, manifest_path, manifest, binding, binding_digest
+
+    def _actual_terminal_remote(self, root: Path, config: deploy_prod.DeployConfig, candidate: dict[str, object], binding: dict[str, object], operation_id: str):
+        import durable_artifact_retention as retention
+        import immutable_runtime_lifecycle as lifecycle
+        import production_wrapper_immutable_runtime as wrapper
+        from types import SimpleNamespace
+
+        identity = candidate["identity"]
+        identity_sha = str(candidate["identityDigest"])
+        metadata_sha = str(candidate["preparationMetadataSha256"])
+        workspace = config.custody_path("workspace") / operation_id
+        request_root = root / "receiver-requests"
+        request_dir = request_root / operation_id
+        publication = root / "terminal-publication"
+        repository = root / "terminal-repository"
+        prepared = root / "terminal-prepared"
+        trusted_root = root / "terminal-trusted-root.jsonl"
+        journal_root = root / "terminal-journal"
+        legacy_source = root / "terminal-legacy"
+        for path in (request_dir, publication, repository, prepared, journal_root):
+            path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        trusted_root.write_text("synthetic trusted root\n", encoding="utf-8")
+        trusted_root.chmod(0o600)
+        legacy_source.write_text("legacy baseline\n", encoding="utf-8")
+        legacy_source.chmod(0o600)
+        context = candidate["verificationContext"]
+        retained = publication / f"release-{identity_sha}"
+        retained.mkdir(mode=0o700)
+        (retained / "independent-verification-context.json").write_bytes(provenance._canonical_json(context) + b"\n")
+        (retained / "independent-verification-context.json").chmod(0o600)
+
+        manifest = json.loads((workspace / "orchestration.json").read_text(encoding="utf-8"))
+        delivery_envelope = deploy_prod._read_canonical_json(Path(manifest["deliveryAuthorization"]), "delivery authorization")
+        activation_envelope = deploy_prod._read_canonical_json(Path(manifest["activationAuthorization"]), "activation authorization")
+        request = deploy_prod._read_canonical_json(Path(manifest["request"]), "activation request")
+        request["runtime"].update({"publicationRoot": str(publication), "preparedRoot": str(prepared), "repositoryRoot": str(repository), "trustedRoot": str(trusted_root), "activationJournal": str(journal_root), "authorizationPolicy": str(root / "terminal-policy.json")})
+        (root / "terminal-policy.json").write_text("{}\n", encoding="utf-8")
+        deploy_prod._write_json(request_dir / "request.json", request)
+        (request_dir / "activation-authorization.json").write_bytes(provenance._canonical_json(activation_envelope) + b"\n")
+        (request_dir / "activation-authorization.json").chmod(0o600)
+
+        allowlist_path = config.operator_path("allowlist")
+        public_key = config.operator_path("signing_public_key")
+        self.assertIsNotNone(allowlist_path)
+        self.assertIsNotNone(public_key)
+        allowlist = provenance.authorization_revision_allowlist_from_json(deploy_prod._read_canonical_json(allowlist_path, "revision allowlist"))
+        trust = provenance.AuthorizationTrustConfig(public_key, str(config.local["signing_key_id"]), str(config.local["signing_key_fingerprint"]), repository)
+        journal = provenance.AuthorizationReplayJournal(journal_root, repository_root=repository, development_mode=True)
+        now = datetime.now(timezone.utc)
+        journal.reserve(activation_envelope, identity, allowlist, trust, operation="activation-forward", now=now)
+        journal.consume(activation_envelope, identity, allowlist, trust, operation="activation-forward", now=now)
+        consumed = journal.inspect_consumed_record(operation_id, record_sha256=activation.authorization_record_digest(activation_envelope), retry_key=operation_id, scope="activation-forward", operation="activation-forward")
+        migration = {"required": False, "candidate_inventory_sha256": "b" * 64, "incumbent_inventory_sha256": "b" * 64, "candidate_schema_sha256": "b" * 64, "incumbent_schema_sha256": "b" * 64, "incumbent_runtime_integrity_sha256": "b" * 64, "database_identity_sha256": None, "rollback_compatibility_sha256": "b" * 64, "phase": "not-required", "outcome": None, "evidence_sha256": None, "observed_at": None}
+        operation = {"operation_id": operation_id, "retry_key": operation_id, "candidate_release": identity_sha, "preparation_metadata_sha256": metadata_sha, "incumbent_release": binding["incumbent_release"], "previous_known_good_release": binding["previous_known_good_release"], "rollback_target": binding["rollback_target"], "expected_pointer_generation": binding["expected_pointer_generation"], "phase": "successful-activation", "migration": migration, "execution_mode": "operational", "observations": {"candidate-health-verified": {"outcome": "healthy", "evidence": {"operation_id": operation_id, "subject_release": identity_sha, "preparation_metadata_sha256": metadata_sha, "image_id": "sha256:image"}}}, "authorization_record_sha256": consumed["record_sha256"], "forward_consumption": {"operation_id": operation_id, "candidate_release": identity_sha, "preparation_metadata_sha256": metadata_sha, "record_sha256": consumed["record_sha256"], "authorization_id": operation_id, "retry_key": operation_id, "scope": "activation-forward", "state": "consumed", "pointer_generation": binding["expected_pointer_generation"], "observed_at": now.isoformat().replace("+00:00", "Z")}, "rollback_consumption": None, "delivery_consumption": None}
+
+        class Store:
+            root = publication
+            repository_root = repository
+
+            def load(self):
+                return {"active_release": identity_sha, "previous_known_good_release": retention.LEGACY_BASELINE_ID, "pointer_generation": binding["expected_pointer_generation"] + 1, "activation_operations": {operation_id: operation}}
+
+            def legacy_baseline_status(self):
+                return {"status": "preserved-verified"}
+
+            def _authority_from_journal(self, **kwargs):
+                entry = journal.inspect_consumed_record(kwargs["authorization_id"], record_sha256=kwargs["record_sha256"], retry_key=kwargs["retry_key"], scope=kwargs["scope"], operation=kwargs["operation"])
+                return retention.RetentionStore._authority_from_replay_entry(entry, operation_id=kwargs["operation_id"], candidate_release=kwargs["candidate_release"], preparation_metadata_sha256=kwargs["preparation_metadata_sha256"], pointer_generation=kwargs["pointer_generation"], expected_scope=kwargs["scope"], expected_state=kwargs["state"], expected_record_sha256=kwargs["record_sha256"], expected_authorization_id=kwargs["authorization_id"], expected_retry_key=kwargs["retry_key"])
+
+        store = Store()
+        tx = activation.ActivationTransaction(store, prepared_root=prepared, deployment_lock_file=root / "terminal-deployment.lock", journal=journal, delivery_journal=journal, delivery_envelope=delivery_envelope, trust=trust, revision_allowlist=allowlist, authorization_allowlist_path=allowlist_path, trusted_root=trusted_root, trusted_root_version=str(config.receiver["trusted_root_version"]), run_metadata={"synthetic": True})
+        tx.admit_prepared_material = lambda *_args, **_kwargs: SimpleNamespace(preparation_metadata_sha256=metadata_sha)
+        tx._operation_binding(operation)
+
+        class Docker:
+            def container_ids(self, **_kwargs):
+                return ["container"]
+
+        class Coordinator:
+            def __init__(self, _transaction, _config):
+                self.docker = Docker()
+
+            def _candidate_contract(self, *_args, **_kwargs):
+                return SimpleNamespace(image_id="sha256:image", command=["node", "dist/ClashCookies.js"])
+
+            def _inspect_exact(self, *_args, **_kwargs):
+                return ({"Id": "container"}, {"container_id": "container"})
+
+            def _assert_singleton(self, **_kwargs):
+                return None
+
+            def _health(self, *_args, **_kwargs):
+                return {"runtime": {"runtime_identity_sha256": identity_sha, "preparation_metadata_sha256": metadata_sha, "operation_id": operation_id, "build_sha": identity.source_sha}}
+
+            def _assert_migration_database_compatibility(self, *_args, **_kwargs):
+                return None
+
+        environment = {"CC_RECEIVER_MODULE_ROOT": str(ROOT / "scripts"), "CC_IMMUTABLE_RUNTIME_REQUEST_ID": operation_id, "CC_IMMUTABLE_RUNTIME_REQUEST_ROOT": str(request_root), "CC_IMMUTABLE_RUNTIME_OPERATION_ID": operation_id, "CC_IMMUTABLE_RUNTIME_RETRY_KEY": operation_id, "CC_IMMUTABLE_RUNTIME_IDENTITY_SHA256": identity_sha, "CC_IMMUTABLE_RUNTIME_PREPARATION_METADATA_SHA256": metadata_sha, "CC_IMMUTABLE_RUNTIME_APPROVED_MAIN_SHA": identity.source_sha, "CC_IMMUTABLE_RUNTIME_APPROVED_BINDING_SHA256": activation.activation_binding_digest(binding), "CC_IMMUTABLE_RUNTIME_EXPECTED_POINTER_GENERATION": str(binding["expected_pointer_generation"]), "CC_IMMUTABLE_RUNTIME_PUBLICATION_ROOT": str(publication), "CC_IMMUTABLE_RUNTIME_PREPARED_ROOT": str(prepared), "CC_IMMUTABLE_RUNTIME_REPOSITORY_ROOT": str(repository), "CC_IMMUTABLE_RUNTIME_TRUSTED_ROOT": str(trusted_root), "CC_RECEIVER_TRUSTED_ROOT": str(trusted_root), "CC_IMMUTABLE_RUNTIME_TRUSTED_ROOT_VERSION": str(config.receiver["trusted_root_version"]), "CC_IMMUTABLE_RUNTIME_ACTIVATION_JOURNAL": str(journal_root), "CC_RECEIVER_ACTIVATION_JOURNAL": str(journal_root), "CC_RECEIVER_AUTHORIZATION_POLICY": str(root / "terminal-policy.json"), "CC_IMMUTABLE_RUNTIME_LEGACY_SOURCE_FILE": str(legacy_source), "DEPLOY_LOCK_FILE": str(root / "terminal-deployment.lock"), "DEPLOY_RUNTIME_ENV_FILE": str(root / "terminal-runtime.env"), "CC_IMMUTABLE_RUNTIME_CONTAINER_NAME": "clashcookies-app", "CC_IMMUTABLE_RUNTIME_NETWORK": "bridge", "CC_IMMUTABLE_RUNTIME_HOST_PORT": "8085", "CC_IMMUTABLE_RUNTIME_HEALTH_PATH": "/healthz"}
+
+        def remote(_config, _command, _runner, **_kwargs):
+            output = io.StringIO()
+            try:
+                with patch.dict(os.environ, environment, clear=False), patch.object(wrapper, "_transaction", return_value=(tx, lifecycle.LifecycleConfig(container_name="clashcookies-app", network="bridge", host_port=8085, env_file=None, health_path="/healthz", health_provenance="application", stop_timeout_seconds=20, docker_timeout_seconds=15, health_timeout_seconds=1, poll_interval_seconds=0.01), contextlib.ExitStack(), dict(identity.__dict__), activation_envelope, store)), patch.object(lifecycle, "ImmutableRuntimeLifecycle", Coordinator), contextlib.redirect_stdout(output):
+                    exec(deploy_prod._VERIFY_PROBE, {"__name__": "__main__"})
+            finally:
+                journal.close()
+            return deploy_prod.CommandResult(0, output.getvalue(), "")
+
+        return remote
 
     def test_narrow_continuation_uses_published_request_and_missing_receipt(self) -> None:
         with TemporaryDirectory() as directory:
@@ -922,8 +1095,8 @@ class DeployProdTests(unittest.TestCase):
                 if command[1:3] == ["workflow", "run"]:
                     self.fail("uncertain continuation must not redispatch")
                 raise AssertionError(command)
-            retained = {**candidate, "binding": binding, "bindingDigest": binding_digest, "deliveryPath": Path(manifest["deliveryAuthorization"]), "activationPath": Path(manifest["activationAuthorization"])}
-            with patch.object(deploy_prod, "_load_dispatch_candidate", return_value=retained), patch.object(deploy_prod, "_verify_final", return_value={"status": "PASS"}):
+            actual_terminal_remote = self._actual_terminal_remote(Path(directory), config, candidate, binding, operation_id)
+            with patch.object(deploy_prod, "_remote", side_effect=actual_terminal_remote):
                 self.assertEqual(deploy_prod.deploy(config, runner=runner, input_fn=lambda _prompt: "y"), deploy_prod.EXIT_OK)
             updated = json.loads(manifest_path.read_text(encoding="utf-8"))
             self.assertEqual(updated["phase"], "verified")
@@ -984,6 +1157,18 @@ class DeployProdTests(unittest.TestCase):
                     deploy_prod.deploy(config, runner=lambda *args, **kwargs: deploy_prod.CommandResult(0), input_fn=lambda prompt: "n" if "read-only receiver inspection" in prompt else "y")
             self.assertEqual(json.loads((prior / "orchestration.json").read_text(encoding="utf-8")), original)
             self.assertEqual(len(list(config.custody_path("workspace").glob("activate-*/orchestration.json"))), 2)
+
+    def test_unknown_or_contradictory_manifest_blocks_fresh_retry(self) -> None:
+        cases = (("unknown-phase", {"phase": "future-phase", "mutationStarted": False}, "unknown"), ("contradictory-pre-mutation", {"phase": "candidate-verified", "mutationStarted": True}, "contradicts"), ("contradictory-dispatch", {"phase": "activation-dispatched", "mutationStarted": False}, "contradictory"))
+        for nonce, value, marker in cases:
+            with self.subTest(case=nonce), TemporaryDirectory() as directory:
+                config, _candidate, _ = self._fixture(Path(directory), nonce)
+                prior = config.custody_path("workspace") / "activate-prior"
+                prior.mkdir()
+                value = {**value, "operationId": "activate-prior"}
+                deploy_prod._write_json(prior / "orchestration.json", value)
+                with self.assertRaisesRegex(deploy_prod.DeployProdError, marker):
+                    deploy_prod.deploy(config, runner=lambda *args, **kwargs: self.fail("unsafe manifest must block before fresh retry"), input_fn=lambda _prompt: "y")
 
     def test_declined_prerequisite_is_terminal_and_allows_a_subsequent_attempt(self) -> None:
         with TemporaryDirectory() as directory:
