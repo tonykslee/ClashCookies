@@ -1156,7 +1156,46 @@ class DeployProdTests(unittest.TestCase):
                 with self.assertRaisesRegex(deploy_prod.DeployProdError, "declined"):
                     deploy_prod.deploy(config, runner=lambda *args, **kwargs: deploy_prod.CommandResult(0), input_fn=lambda prompt: "n" if "read-only receiver inspection" in prompt else "y")
             self.assertEqual(json.loads((prior / "orchestration.json").read_text(encoding="utf-8")), original)
-            self.assertEqual(len(list(config.custody_path("workspace").glob("activate-*/orchestration.json"))), 2)
+            manifests = list(config.custody_path("workspace").glob("activate-*/orchestration.json"))
+            self.assertEqual(len(manifests), 2)
+            self.assertTrue(any(json.loads(path.read_text(encoding="utf-8")).get("mutationStarted") is False for path in manifests if path != prior / "orchestration.json"))
+
+    def test_manifest_rejects_non_boolean_mutation_started(self) -> None:
+        for value in ("false", 0, 1, None, []):
+            with self.subTest(value=repr(value)), TemporaryDirectory() as directory:
+                config, _candidate, _ = self._fixture(Path(directory), f"malformed-{type(value).__name__}")
+                prior = config.custody_path("workspace") / "activate-prior"
+                prior.mkdir()
+                deploy_prod._write_json(prior / "orchestration.json", {"phase": "candidate-verified", "operationId": "activate-prior", "mutationStarted": value})
+                with self.assertRaisesRegex(deploy_prod.DeployProdError, "mutationStarted must be boolean"):
+                    deploy_prod._find_dispatch_operation(config.custody_path("workspace"))
+
+    def test_legacy_safe_manifest_without_mutation_started_remains_retryable(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, candidate, _ = self._fixture(root, "legacy-safe")
+            prior = config.custody_path("workspace") / "activate-prior"
+            prior.mkdir()
+            original = {"phase": "candidate-verified", "operationId": "activate-prior", "targetSha": candidate["targetSha"]}
+            deploy_prod._write_json(prior / "orchestration.json", original)
+            with patch.object(deploy_prod, "resolve_candidate", return_value=candidate):
+                with self.assertRaisesRegex(deploy_prod.DeployProdError, "declined"):
+                    deploy_prod.deploy(config, runner=lambda *args, **kwargs: deploy_prod.CommandResult(0), input_fn=lambda prompt: "n" if "read-only receiver inspection" in prompt else "y")
+            self.assertEqual(json.loads((prior / "orchestration.json").read_text(encoding="utf-8")), original)
+            new_manifests = [path for path in config.custody_path("workspace").glob("activate-*/orchestration.json") if path != prior / "orchestration.json"]
+            self.assertEqual(len(new_manifests), 1)
+            self.assertIs(json.loads(new_manifests[0].read_text(encoding="utf-8"))["mutationStarted"], False)
+
+    def test_manifest_mutation_started_contradictions_block(self) -> None:
+        cases = (("safe-phase-marked-mutated", {"phase": "candidate-verified", "mutationStarted": True}), ("dispatch-phase-marked-unmutated", {"phase": "activation-dispatched", "mutationStarted": False}))
+        for nonce, value in cases:
+            with self.subTest(case=nonce), TemporaryDirectory() as directory:
+                config, _candidate, _ = self._fixture(Path(directory), nonce)
+                prior = config.custody_path("workspace") / "activate-prior"
+                prior.mkdir()
+                deploy_prod._write_json(prior / "orchestration.json", {**value, "operationId": "activate-prior"})
+                with self.assertRaisesRegex(deploy_prod.DeployProdError, "contradict"):
+                    deploy_prod._find_dispatch_operation(config.custody_path("workspace"))
 
     def test_unknown_or_contradictory_manifest_blocks_fresh_retry(self) -> None:
         cases = (("unknown-phase", {"phase": "future-phase", "mutationStarted": False}, "unknown"), ("contradictory-pre-mutation", {"phase": "candidate-verified", "mutationStarted": True}, "contradicts"), ("contradictory-dispatch", {"phase": "activation-dispatched", "mutationStarted": False}, "contradictory"))

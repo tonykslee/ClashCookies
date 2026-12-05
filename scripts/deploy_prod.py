@@ -1353,10 +1353,18 @@ def _dispatch_resume_phase(manifest: dict[str, Any]) -> str | None:
     return manifest.get("uncertainFromPhase") if phase == "reconciliation-required" else phase
 
 
+def _manifest_mutation_started(manifest: dict[str, Any]) -> bool | None:
+    if "mutationStarted" not in manifest:
+        return None
+    value = manifest["mutationStarted"]
+    _require(type(value) is bool, "prior operation manifest mutationStarted must be boolean when present; use the existing recovery runbook", EXIT_RECONCILIATION)
+    return value
+
+
 def _classify_prior_manifest(manifest: dict[str, Any]) -> str:
     phase = manifest.get("phase")
     _require(isinstance(phase, str) and phase != "", "prior operation manifest has an unknown phase; use the existing recovery runbook", EXIT_RECONCILIATION)
-    mutation_started = manifest.get("mutationStarted")
+    mutation_started = _manifest_mutation_started(manifest)
     if phase == "declined":
         _require(mutation_started is not True, "declined operation manifest contradicts its mutation state; use the existing recovery runbook", EXIT_RECONCILIATION)
         return "terminal"
@@ -1526,9 +1534,10 @@ def _record_interrupted_operation(workspace_root: Path) -> None:
     manifests = sorted(workspace_root.glob("activate-*/orchestration.json"), key=lambda path: path.stat().st_mtime, reverse=True)
     for manifest_path in manifests:
         manifest = _read_json(manifest_path, "interrupted operation evidence")
+        mutation_started = _manifest_mutation_started(manifest)
         if manifest.get("phase") in {"verified", "declined", "reconciled", "manual-reconciled"}:
             continue
-        uncertain = bool(manifest.get("mutationStarted")) or manifest.get("phase") in {"receiver-expectations-started", "receiver-expectations-published", "delivered", "prepared", "binding-inspected", "activation-authorized", "request-publication-started", "request-published", "dispatch-started", "activation-dispatched"}
+        uncertain = mutation_started is True or manifest.get("phase") in {"receiver-expectations-started", "receiver-expectations-published", "delivered", "prepared", "binding-inspected", "activation-authorized", "request-publication-started", "request-published", "dispatch-started", "activation-dispatched"}
         _record_stop(manifest_path.parent, manifest, uncertain=uncertain, reason="launcher interrupted; follow the existing canonical reconciliation procedure")
         return
 
@@ -1571,7 +1580,7 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
     retry_key = operation_id
     workspace = workspace_root / operation_id
     workspace.mkdir(mode=0o700, parents=False, exist_ok=False)
-    manifest: dict[str, Any] = {"phase": "started", "operationId": operation_id, "retryKey": retry_key, "repository": config.repository}
+    manifest: dict[str, Any] = {"phase": "started", "operationId": operation_id, "retryKey": retry_key, "repository": config.repository, "mutationStarted": False}
     _write_manifest(workspace, manifest)
     mutation_started = False
 
@@ -1771,6 +1780,7 @@ def record_resolution(config: DeployConfig, operation_id: str, evidence_path: Pa
     with _local_orchestration_lock(workspace_root):
         manifest_path = workspace_root / operation_id / "orchestration.json"
         manifest = _read_json(manifest_path, "operation evidence")
+        _manifest_mutation_started(manifest)
         _require(manifest.get("operationId") == operation_id, "operation evidence identity does not match the requested operation")
         phase = manifest.get("phase")
         has_mutation_evidence = manifest.get("mutationStarted") is True or phase in _MUTATION_PHASES
