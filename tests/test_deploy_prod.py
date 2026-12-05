@@ -140,7 +140,7 @@ class DeployProdTests(unittest.TestCase):
             exact_run = {"id": 47076815329, "run_attempt": 1, "name": "Runtime Artifact Round Trip", "repository": authoritative}
 
             def verify(request_value, **kwargs):
-                self.assertEqual(kwargs["revision_allowlist"].producer_revisions, (identity.producer_revision,))
+                self.assertEqual(kwargs["revision_allowlist"].producer_revisions, (identity.producer_revision, candidate["targetSha"]))
                 return identity, object(), candidate["verificationContext"], "c" * 64
 
             with patch.object(deploy_prod, "_git_origin_main_sha", return_value=candidate["targetSha"]), patch.object(deploy_prod, "_run_candidates", side_effect=runs), patch.object(deploy_prod, "_selection_request", return_value=request), patch.object(deploy_prod.provenance, "verify_completed_candidate_selection", side_effect=verify), patch.object(deploy_prod, "_gh_json", side_effect=[authoritative, exact_run]):
@@ -164,6 +164,31 @@ class DeployProdTests(unittest.TestCase):
             with patch.object(deploy_prod, "_remote", return_value=deploy_prod.CommandResult(0, json.dumps(response), "")):
                 with self.assertRaisesRegex(deploy_prod.DeployProdError, "expectation selection"):
                     deploy_prod._verify_receiver_revision_policy(config, candidate, lambda *args, **kwargs: deploy_prod.CommandResult(0))
+
+    def test_local_allowlist_rejects_noncanonical_bytes_before_candidate_use(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, _candidate, _ = self._fixture(root, "noncanonical-local")
+            path = config.operator_path("allowlist")
+            value = json.loads(path.read_text(encoding="utf-8"))
+            path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(deploy_prod.DeployProdError, "not canonical"):
+                deploy_prod._read_canonical_allowlist(path)
+
+    def test_noncanonical_receiver_allowlist_is_blocked_before_delivery(self) -> None:
+        with TemporaryDirectory() as directory:
+            config, candidate, _ = self._fixture(Path(directory), "noncanonical-receiver")
+            response = "authorization revision allowlist is not canonical"
+            with patch.object(deploy_prod, "_remote", return_value=deploy_prod.CommandResult(1, "", response)):
+                with self.assertRaisesRegex(deploy_prod.DeployProdError, "not canonical"):
+                    deploy_prod._verify_receiver_revision_policy(config, candidate, lambda *args, **kwargs: deploy_prod.CommandResult(0))
+
+    def test_unknown_receiver_operational_preflight_blocks_before_expectation_publication(self) -> None:
+        with TemporaryDirectory() as directory:
+            config, candidate, _ = self._fixture(Path(directory), "receiver-unknown")
+            with patch.object(deploy_prod, "resolve_candidate", return_value=candidate), patch.object(deploy_prod, "_verify_receiver_revision_policy", return_value={"status": "UNKNOWN", "policySha256": "a" * 64, "message": "fresh operational evidence is unavailable"}), patch.object(deploy_prod, "_prepare_receiver_expectations", side_effect=AssertionError("expectations must not publish")):
+                with self.assertRaisesRegex(deploy_prod.DeployProdError, "UNKNOWN"):
+                    deploy_prod.deploy(config, runner=lambda *args, **kwargs: deploy_prod.CommandResult(0), input_fn=lambda _prompt: "y")
 
     def test_delivery_failure_diagnostic_is_bounded_and_sanitized(self) -> None:
         error = deploy_prod.sender.DeliveryError("receiver expectation mismatch at /private/secret and token=top-secret")
@@ -404,6 +429,7 @@ class DeployProdTests(unittest.TestCase):
             delivery = deploy_prod.sender.DeliveryResult("published", f"/srv/clashcookies/publication/release-{candidate['identityDigest']}", candidate["identityDigest"], candidate["identity"].artifact_service_zip_sha256, candidate["identity"].artifact_service_zip_bytes, candidate["identity"].archive_sha256, candidate["identity"].archive_bytes, True, True)
             prep_payload = {"contract": "clashcookies.immutable-runtime-preparation", "version": 1, "status": "prepared-not-activated", "candidate": {"identity_sha256": candidate["identityDigest"]}}
             observed: dict[str, str] = {}
+            prompts: list[str] = []
             def runner(command, **kwargs):
                 if len(command) >= 3 and command[1:3] == ["pkeyutl", "-sign"]:
                     return deploy_prod._run(command, **kwargs)
@@ -422,7 +448,10 @@ class DeployProdTests(unittest.TestCase):
                 self.assertEqual(generated_operation_id, observed["operation_id"])
                 return {"status": "PASS", "operationId": generated_operation_id, "candidateRelease": candidate["identityDigest"], "preparationMetadataSha256": "d" * 64, "pointerGeneration": 5, "expectedPointerGeneration": 4, "migration": {"required": False, "phase": "not-required", "outcome": None}, "runtime": {"identitySha256": candidate["identityDigest"], "preparationMetadataSha256": "d" * 64, "operationId": generated_operation_id, "buildSha": candidate["targetSha"]}, "singleton": {"count": 1, "containerId": "synthetic-container"}, "authorization": {"pointerGeneration": 4}, "preparation": {"metadataSha256": "d" * 64}, "rollback": {"name": "legacy-runtime-baseline"}}
             with patch.object(deploy_prod, "resolve_candidate", return_value=candidate), patch.object(deploy_prod, "_verify_receiver_revision_policy", return_value={"policySha256": "a" * 64, "allowlistReady": True}), patch.object(deploy_prod, "_prepare_receiver_expectations", side_effect=expectations), patch.object(deploy_prod.sender, "deliver_exact_artifact_over_ssh", return_value=delivery), patch.object(deploy_prod, "_probe_binding", side_effect=binding_probe), patch.object(deploy_prod, "_publish_request"), patch.object(deploy_prod, "_dispatch_workflow", side_effect=lambda _config, generated_operation_id, *_args, **_kwargs: {"status": "success", "runId": 123, "runAttempt": 1, "requestId": generated_operation_id}), patch.object(deploy_prod, "_verify_final", side_effect=final_verification):
-                self.assertEqual(deploy_prod.deploy(config, runner=runner, input_fn=lambda _prompt: "y"), deploy_prod.EXIT_OK)
+                self.assertEqual(deploy_prod.deploy(config, runner=runner, input_fn=lambda prompt: (prompts.append(prompt) or "y")), deploy_prod.EXIT_OK)
+            self.assertEqual(len(prompts), 2)
+            self.assertIn("delivery/preparation", prompts[0])
+            self.assertIn("production activation", prompts[1])
             self.assertRegex(observed["operation_id"], r"^activate-\d{8}T\d{6}Z-[0-9a-f]{8}$")
             manifest = json.loads(next((Path(directory) / "workspace").glob("activate-*/orchestration.json")).read_text(encoding="utf-8"))
             self.assertEqual(manifest["phase"], "verified")
@@ -619,7 +648,7 @@ class DeployProdTests(unittest.TestCase):
             self.assertEqual(json.loads(receipt_path.read_text(encoding="utf-8"))["status"], "watch-failed")
 
     def test_deploy_refusal_at_each_approval_boundary_stops_the_orchestration(self) -> None:
-        markers = ("prerequisites", "policy", "forward-release", "fresh receiver", "read-only inspection", "activation-forward", "private no-replace", "exact main-only", "final receiver")
+        markers = ("prerequisites", "production activation")
         for index, marker in enumerate(markers):
             with self.subTest(marker=marker), TemporaryDirectory() as directory:
                 config, candidate, _ = self._fixture(Path(directory), f"refusal-{index}")
@@ -643,7 +672,7 @@ class DeployProdTests(unittest.TestCase):
                     with self.assertRaises(deploy_prod.DeployProdError):
                         deploy_prod.deploy(config, runner=runner, input_fn=answer)
                 manifest = json.loads(next((Path(directory) / "workspace").glob("activate-*/orchestration.json")).read_text(encoding="utf-8"))
-                self.assertEqual(manifest["phase"], "declined" if marker in {"prerequisites", "policy", "forward-release", "fresh receiver"} else "reconciliation-required")
+                self.assertEqual(manifest["phase"], "declined" if marker == "prerequisites" else "reconciliation-required")
 
     def test_concurrent_same_sha_request_bound_dispatches_are_ambiguous(self) -> None:
         with TemporaryDirectory() as directory:

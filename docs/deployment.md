@@ -30,20 +30,26 @@ are derived into a new owner-local workspace for that operation; historical
 release values are not reused.
 
 The owner-operated order is deliberately explicit because the canonical
-candidate verifier requires the allowlist that the owner must establish:
+candidate verifier requires exact, canonical allowlist bytes:
 
 1. Start the launcher’s candidate discovery. It displays proposed candidate
    metadata—not independently verified evidence—including the exact main SHA,
    producer/signer workflow revisions, local allowlist path, and both run IDs
    and attempts.
 2. Review those exact workflow revisions against the reviewed workflow files.
-3. Through the existing owner-local and protected receiver-policy procedures,
-   authorize exactly those producer and signer workflow/revision entries. Do
-   not add a moving ref, latest revision, wildcard, or revision from another
-   release; the launcher never updates either allowlist.
+3. The launcher rejects malformed, stale, conflicting, or noncanonical local
+   bytes before receiver contact. After the first scoped delivery/preparation
+   decision, a missing exact revision may be appended to both local and
+   receiver allowlists only through the existing protected custody boundaries.
+   The append is exact, preserves every historical entry, is re-read and
+   revalidated, and stops if either custody boundary cannot support the safe
+   update. No moving ref, latest revision, wildcard, or unrelated release is
+   accepted.
 4. Run independent candidate verification and continue only if it succeeds.
-   Missing revisions or a missing/mismatched allowlist stop before receiver
-   contact or signing.
+   The receiver uses the same downstream canonical policy, custody, trust,
+   replay, and revision validators; a December 4-style parseable but
+   noncanonical receiver allowlist is rejected before expectation publication
+   or delivery.
 
 Repository visibility and workflow name are taken from the verified GitHub run
 metadata; they are not supplied as configuration defaults.
@@ -76,20 +82,22 @@ authorization-mismatched pairs are rejected before publication. This update is
 not performed by the launcher change.
 
 The routine flow is: exact `origin/main` and successful CI/artifact selection;
-canonical candidate verification; owner confirmation of current runbook
-prerequisites; read-only receiver policy/allowlist readiness verification;
-separate delivery authorization; explicit authorization to publish fresh
-candidate identity and offline expectation files; trusted SSH delivery;
-immutable preparation through its actual CLI and authoritative
-`preparation.json` digest; explicit authorization for one receiver-side
-read-only binding inspection; canonical operational binding calculation;
-separate activation-forward authorization; private no-replace receiver-owned
-request publication; exact request-name-bound main-only `Deploy Production`
-workflow dispatch; and authoritative receiver/runtime verification. The
-launcher refuses a declined approval, ambiguous candidate or workflow run,
-stale/conflicting receiver custody, changed binding state, transport failure,
-missing prerequisite, unresolved prior operation, or incomplete final
-verification. It never falls back to direct SSH activation.
+canonical candidate verification; one scoped owner decision for
+delivery/preparation; read-only receiver preflight and, only when needed, an
+exact append-only allowlist update through protected custody; trusted SSH
+delivery; immutable preparation through its actual CLI and authoritative
+`preparation.json` digest; authoritative migration-bound binding inspection;
+one scoped owner decision for production activation; private no-replace
+receiver-owned request publication; exact request-name-bound main-only
+`Deploy Production` workflow dispatch; and authoritative receiver/runtime
+verification. The two prompts are the only routine launcher approvals.
+Separate signed delivery and activation authorities remain mandatory, and
+read-only inspection remains separately represented in the evidence. The
+launcher refuses declined approval, ambiguous candidate or workflow run,
+stale/conflicting custody, changed binding state, transport failure, or any
+`BLOCKED`/`UNKNOWN` preflight result. It never invents backup evidence,
+grants trust, falls back to direct SSH activation, or implements M2
+continuation/recovery.
 
 The supported workflows are limited to three cases: (1) an ordinary fresh
 release for a candidate with no prior receiver-mutating operation; (2) a safe
