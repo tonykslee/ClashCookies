@@ -1007,9 +1007,13 @@ class DeployProdTests(unittest.TestCase):
         delivery_envelope = deploy_prod._read_canonical_json(Path(manifest["deliveryAuthorization"]), "delivery authorization")
         activation_envelope = deploy_prod._read_canonical_json(Path(manifest["activationAuthorization"]), "activation authorization")
         request = deploy_prod._read_canonical_json(Path(manifest["request"]), "activation request")
-        request["runtime"].update({"publicationRoot": str(publication), "preparedRoot": str(prepared), "repositoryRoot": str(repository), "trustedRoot": str(trusted_root), "activationJournal": str(journal_root), "authorizationPolicy": str(root / "terminal-policy.json")})
-        (root / "terminal-policy.json").write_text("{}\n", encoding="utf-8")
-        deploy_prod._write_json(request_dir / "request.json", request)
+        terminal_policy = root / "terminal-policy.json"
+        request["runtime"].update({"publicationRoot": str(publication), "preparedRoot": str(prepared), "repositoryRoot": str(repository), "trustedRoot": str(trusted_root), "activationJournal": str(journal_root), "authorizationPolicy": str(terminal_policy)})
+        terminal_policy.write_text("{}\n", encoding="utf-8")
+        terminal_policy.chmod(0o600)
+        request_path = request_dir / "request.json"
+        deploy_prod._write_json(request_path, request)
+        request_path.chmod(0o600)
         (request_dir / "activation-authorization.json").write_bytes(provenance._canonical_json(activation_envelope) + b"\n")
         (request_dir / "activation-authorization.json").chmod(0o600)
 
