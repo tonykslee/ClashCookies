@@ -39,8 +39,12 @@ For routine owner operation on Windows, `scripts\deploy-prod.cmd` is the
 repository convenience entry point. It is an orchestration layer over the
 procedure below, not a new authority: it derives a fresh exact candidate and
 operation, uses the canonical provenance and transaction functions, obtains
-explicit owner approval before delivery, receiver inspection, signing, and
-activation, and retains sanitized operation evidence outside the checkout.
+exactly two scoped owner decisions—delivery/preparation and production
+activation—and retains sanitized operation evidence outside the checkout.
+The delivery and activation signatures remain distinct authorities; the first
+decision covers the launcher’s read-only receiver inspection and any displayed
+exact allowlist update, while the second covers only the displayed binding and
+activation path.
 It verifies receiver-side revision-allowlist readiness, publishes fresh
 release-bound expectation files with private no-replace custody, consumes the
 actual preparation interface and digest, binds the unique operation ID into
@@ -49,11 +53,13 @@ successful synthetic test or workflow exit is not a real production
 verification; the owner must still satisfy the live prerequisites and review
 the final authoritative lifecycle evidence below.
 
-The launcher supports only three operational workflows: an ordinary fresh
-release; a safe refusal before receiver mutation that may be retried after the
-owner corrects the prerequisite; or exceptional manual reconciliation after
-receiver mutation using the original operation and canonical receiver
-procedure. A fresh invocation cannot resume an existing immutable publication.
+The launcher supports four operational workflows: an ordinary fresh release; a
+safe pre-mutation retry when retained local evidence establishes that receiver
+mutation did not begin; bounded observation of an exact existing request-bound
+workflow after dispatch uncertainty followed by canonical terminal verification;
+or exceptional manual reconciliation for every other receiver-mutating
+interruption. A fresh invocation never resumes delivery or preparation, and
+never redispatches when workflow discovery is empty or ambiguous.
 
 ## 1. Pre-release operational verification
 
@@ -156,13 +162,18 @@ revisions, local allowlist path, and both CI/artifact run IDs and attempts. The
 owner then follows this bounded order:
 
 1. Review the displayed workflow revisions against the reviewed workflow files.
-2. Through the existing owner-local and protected receiver-policy procedures,
-   authorize exactly those producer and signer workflow/revision entries. Do
-   not use `main`, `latest`, a wildcard, or a revision from another release;
-   the launcher never edits either allowlist.
-3. Run independent candidate verification with the required allowlist and
-   continue only after it succeeds. Missing revisions or a missing/mismatched
-   allowlist stop before receiver contact or signing.
+2. The launcher requires canonical bytes accepted by the downstream
+   `immutable_runtime_preparation.py` and trusted-delivery validators. A
+   missing exact producer/signer revision is shown as an append-only update;
+   after the delivery/preparation decision, the launcher may apply only that
+   exact update under the existing local and receiver custody boundaries,
+   preserving historical entries and revalidating the bytes. It stops if
+   either protected boundary cannot safely update. Do not use `main`,
+   `latest`, a wildcard, or a revision from another release.
+3. Run independent candidate verification with the exact reviewed values and
+   continue only after it succeeds. A parseable but noncanonical allowlist,
+   stale policy, custody conflict, or revision mismatch is a specific
+   preflight blocker before receiver expectation publication or delivery.
 
 Repository visibility and workflow name come from the independently verified
 GitHub run metadata, so they must not be filled from a static configuration
@@ -174,7 +185,45 @@ immutable wrapper adapter, and workflow-dispatch helper at the receiver-owned
 paths, verify each SHA-256 against the workflow pins, and retain that parity
 evidence. The launcher does not install or modify these files.
 
-## 5. Trusted delivery and immutable preparation
+## 5. Unified preflight and routine approvals
+
+Before receiver expectation publication, the launcher requests the applicable
+scoped read-only inspection permission and then reports a sanitized `PASS`,
+`BLOCKED`, or `UNKNOWN` preflight. It reuses the downstream policy, allowlist,
+trust-custody, replay, revision, and installed-parity validators. Parity is
+bound to the exact approved `main` workflow revision and the actual installed
+receiver paths, never to the launcher's working tree. `vm_readiness` remains
+unchanged and cannot turn untrusted evidence into `PASS`.
+
+Health, singleton, backup/restore, rollback, staging/waiver, database
+baseline, headroom, retention, trust, and SSH prerequisites that are not
+independently established by canonical checks remain existing runbook owner
+facts. They are shown as `OWNER_CONFIRMATION_REQUIRED` until the owner
+confirms them; missing, stale, malformed, or conflicting facts remain
+actionable `BLOCKED`/`UNKNOWN`. The launcher does not run backups, install
+receiver files, grant trust, sign production authority, or create a waiver.
+
+An ordinary release has exactly two routine launcher decisions, plus the
+applicable scoped read-only inspection permission:
+
+1. delivery/preparation for the displayed candidate, collected preflight, and
+   displayed exact producer/signer revision update plan; and
+2. production activation for the displayed migration-bound binding, separate
+   activation signature, request publication, main-only dispatch, and final
+   read-only verification.
+
+Declining any decision stops the operation and cannot trigger the associated
+signed authority or receiver mutation. The authoritative migration binding
+remains bound after preparation and is revalidated by the existing under-lock
+downstream path. The narrow post-dispatch path reuses the retained canonical
+request, signed authorities, binding and evidence; it asks for scoped terminal
+inspection permission, observes only an exact existing workflow, retries only
+transient receiver-lock contention, and marks local bookkeeping complete only
+after canonical terminal evidence proves the original operation succeeded.
+Mid-delivery/preparation recovery and automatic recovery signing remain outside
+this slice.
+
+## 6. Trusted delivery and immutable preparation
 
 Use the existing `trusted_ssh_artifact_delivery.py` sender API with the exact
 service ZIP, identity, attestation, verification context, delivery envelope,
@@ -216,7 +265,7 @@ Preparation must finish as `prepared-not-activated` and produce the exact
 `preparation.json` digest. Any mismatch or interruption requires the existing
 reconciliation/recovery path; it must not choose another candidate.
 
-## 6. Exact activation authorization and explicit invocation
+## 7. Exact activation authorization and explicit invocation
 
 Create a receiver-owned private request directory containing canonical
 `request.json` and the separately signed `activation-authorization.json`. The
@@ -385,7 +434,7 @@ and bounded. The custody paths above, including the policy, trusted root and
 activation journal, remain outside request-selected authority and must be
 owner-private before the wrapper is invoked.
 
-## 7. Health verification and durable activation commit
+## 8. Health verification and durable activation commit
 
 The existing lifecycle performs incumbent stop, candidate start, readiness and
 singleton checks, then commits the exact pointer generation and activation
@@ -394,7 +443,7 @@ leave a known incumbent or enter the durable recovery boundary. A successful
 process exit alone is not a successful activation; inspect the durable result,
 health evidence, pointer generation, and retained candidate identity.
 
-## 8. Restart, rollback, and interruption recovery
+## 9. Restart, rollback, and interruption recovery
 
 Use the existing wrapper modes only with the same durable operation binding:
 `restart` reuses the committed operation, while `rollback` and recovery

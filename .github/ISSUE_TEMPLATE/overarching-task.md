@@ -7,10 +7,13 @@ assignees: ""
 ---
 
 ## Original objective
-What user problem are we solving? Why now?
+Preserve the owner's original wording, then state the actual user problem and why now.
 
-## Requirements
-- [ ] Required outcome or behavior
+## Expected behavior and requirements
+- [ ] Observable user outcome or required behavior
+
+## Current behavior and evidence
+Verified facts, reproduction, relevant code or observed evidence; distinguish assumptions.
 
 ## Non-goals
 - Explicitly excluded work
@@ -19,7 +22,7 @@ What user problem are we solving? Why now?
 Existing architecture, compatibility, data ownership, safety and approval boundaries. Issue creation does not authorize code merge or production operations.
 
 ## Acceptance criteria / definition of done
-- [ ] Observable user outcome
+- [ ] Concrete acceptance scenarios (inputs, expected outputs, edge cases)
 - [ ] Relevant regression evidence and required exact-head CI
 - [ ] Operational verification when required by the objective
 

@@ -30,20 +30,26 @@ are derived into a new owner-local workspace for that operation; historical
 release values are not reused.
 
 The owner-operated order is deliberately explicit because the canonical
-candidate verifier requires the allowlist that the owner must establish:
+candidate verifier requires exact, canonical allowlist bytes:
 
 1. Start the launcher’s candidate discovery. It displays proposed candidate
    metadata—not independently verified evidence—including the exact main SHA,
    producer/signer workflow revisions, local allowlist path, and both run IDs
    and attempts.
 2. Review those exact workflow revisions against the reviewed workflow files.
-3. Through the existing owner-local and protected receiver-policy procedures,
-   authorize exactly those producer and signer workflow/revision entries. Do
-   not add a moving ref, latest revision, wildcard, or revision from another
-   release; the launcher never updates either allowlist.
+3. The launcher rejects malformed, stale, conflicting, or noncanonical local
+   bytes before receiver contact. After the first scoped delivery/preparation
+   decision, a missing exact revision may be appended to both local and
+   receiver allowlists only through the existing protected custody boundaries.
+   The append is exact, preserves every historical entry, is re-read and
+   revalidated, and stops if either custody boundary cannot support the safe
+   update. No moving ref, latest revision, wildcard, or unrelated release is
+   accepted.
 4. Run independent candidate verification and continue only if it succeeds.
-   Missing revisions or a missing/mismatched allowlist stop before receiver
-   contact or signing.
+   The receiver uses the same downstream canonical policy, custody, trust,
+   replay, and revision validators; a December 4-style parseable but
+   noncanonical receiver allowlist is rejected before expectation publication
+   or delivery.
 
 Repository visibility and workflow name are taken from the verified GitHub run
 metadata; they are not supplied as configuration defaults.
@@ -75,37 +81,57 @@ paths remain supported for compatibility; unsafe, mixed, noncanonical, or
 authorization-mismatched pairs are rejected before publication. This update is
 not performed by the launcher change.
 
-The routine flow is: exact `origin/main` and successful CI/artifact selection;
-canonical candidate verification; owner confirmation of current runbook
-prerequisites; read-only receiver policy/allowlist readiness verification;
-separate delivery authorization; explicit authorization to publish fresh
-candidate identity and offline expectation files; trusted SSH delivery;
-immutable preparation through its actual CLI and authoritative
-`preparation.json` digest; explicit authorization for one receiver-side
-read-only binding inspection; canonical operational binding calculation;
-separate activation-forward authorization; private no-replace receiver-owned
-request publication; exact request-name-bound main-only `Deploy Production`
-workflow dispatch; and authoritative receiver/runtime verification. The
-launcher refuses a declined approval, ambiguous candidate or workflow run,
-stale/conflicting receiver custody, changed binding state, transport failure,
-missing prerequisite, unresolved prior operation, or incomplete final
-verification. It never falls back to direct SSH activation.
+The unified preflight first obtains the applicable scoped read-only inspection
+permission, then reads the receiver's independently configured policy and
+expectation selectors without injecting launcher-selected values. Mechanical
+checks use the canonical downstream validators and exact parity pins from the
+approved `main` workflow revision against the actual installed receiver paths.
+`vm_readiness` remains unchanged; its untrusted evidence path cannot establish
+`PASS`. Health, singleton, backup/restore, rollback, staging-waiver, database
+baseline, headroom, retention, trust, and SSH prerequisites not independently
+established by canonical checks remain existing runbook owner facts. The
+launcher displays them as owner confirmation requirements; unresolved, stale,
+malformed, or conflicting facts remain actionable `BLOCKED`/`UNKNOWN`.
 
-The supported workflows are limited to three cases: (1) an ordinary fresh
-release for a candidate with no prior receiver-mutating operation; (2) a safe
-refusal before receiver mutation, which may be retried after the owner corrects
-the local prerequisite; or (3) exceptional manual reconciliation after
-receiver mutation, using the original operation and canonical receiver
-procedure. A fresh launcher invocation cannot resume an existing immutable
-publication.
+The routine flow is: exact `origin/main` and successful CI/artifact selection;
+canonical candidate verification; applicable scoped read-only inspection
+permission; receiver preflight and display of the exact producer/signer
+revision update plan; one consolidated owner decision for runbook
+confirmation and delivery/preparation; and, only when needed, an exact
+append-only allowlist update through protected custody; trusted SSH
+delivery; immutable preparation through its actual CLI and authoritative
+`preparation.json` digest; authoritative migration-bound binding inspection;
+one scoped owner decision for production activation; private no-replace
+receiver-owned request publication; exact request-name-bound main-only
+`Deploy Production` workflow dispatch; and authoritative receiver/runtime
+verification. The two routine decisions are the only routine launcher
+approvals; the applicable read-only inspection permission remains separately
+represented and scoped.
+Separate signed delivery and activation authorities remain mandatory, and
+read-only inspection remains separately represented in the evidence. The
+launcher refuses declined approval, ambiguous candidate or workflow run,
+stale/conflicting custody, changed binding state, transport failure, or any
+`BLOCKED`/`UNKNOWN` preflight result. It never invents backup evidence,
+grants trust, falls back to direct SSH activation, or reconstructs delivery or
+preparation state after receiver mutation.
+
+The supported workflows are limited to four cases: (1) an ordinary fresh
+release; (2) a safe pre-mutation retry when the retained manifest establishes
+that receiver mutation did not begin; (3) bounded observation of an existing
+request-bound workflow after dispatch uncertainty, followed only by canonical
+terminal verification; or (4) exceptional manual reconciliation after any
+other receiver mutation. Missing or ambiguous workflow discovery never causes
+redispatch, and missing local dispatch receipts do not justify reconstruction.
 
 Evidence is retained below the configured owner-local custody workspace under
 an operation-specific directory. `scripts\deploy-prod.cmd --status` reports
 only sanitized local operation phases. A confirmed refusal before receiver
-mutation is retryable. After receiver mutation, an interruption or failure is
-unresolved and must be handled by the existing manual deployment/reconciliation
-procedure; the launcher does not resume an immutable publication, redispatch,
-reset replay protection, roll back, or remove retained material. A fresh
+mutation is retryable. After receiver mutation, only an exact existing
+request-bound workflow plus canonical terminal evidence can finish local
+bookkeeping; all other interruptions require the existing manual
+deployment/reconciliation procedure. The launcher does not resume delivery or
+preparation, redispatch, reset replay protection, roll back, or remove retained
+material. A fresh
 invocation also refuses the same candidate SHA after any receiver-mutating
 operation, even if the original manifest was manually reconciled. A different
 future SHA may proceed only after the unresolved operation is manually
