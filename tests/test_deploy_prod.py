@@ -988,8 +988,11 @@ class DeployProdTests(unittest.TestCase):
         trusted_root = root / "terminal-trusted-root.jsonl"
         journal_root = root / "terminal-journal"
         legacy_source = root / "terminal-legacy"
+        request_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        request_root.chmod(0o700)
         for path in (request_dir, publication, repository, prepared, journal_root):
             path.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path.chmod(0o700)
         trusted_root.write_text("synthetic trusted root\n", encoding="utf-8")
         trusted_root.chmod(0o600)
         legacy_source.write_text("legacy baseline\n", encoding="utf-8")
