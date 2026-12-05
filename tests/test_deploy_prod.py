@@ -567,6 +567,7 @@ class DeployProdTests(unittest.TestCase):
 
     def _fixture(self, root: Path, nonce: str = "e2e") -> tuple[deploy_prod.DeployConfig, dict[str, object], Path]:
         root.mkdir(parents=True, exist_ok=True)
+        root.chmod(0o700)
         checkout = root / "checkout"
         checkout.mkdir()
         workspace = root / "workspace"
@@ -588,6 +589,7 @@ class DeployProdTests(unittest.TestCase):
         subprocess.run([openssl, "genpkey", "-algorithm", "ED25519", "-out", str(private_key)], check=True, capture_output=True)
         subprocess.run([openssl, "pkey", "-in", str(private_key), "-pubout", "-out", str(public_key)], check=True, capture_output=True)
         subprocess.run([openssl, "pkey", "-pubin", "-in", str(public_key), "-outform", "DER", "-out", str(der_key)], check=True, capture_output=True)
+        public_key.chmod(0o600)
         python_executable = str(Path(sys.executable).resolve())
         context_path = root / "verification-context.json"
         context = {"verificationCompletedAt": "2026-12-02T00:00:00Z"}

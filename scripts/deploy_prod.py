@@ -191,6 +191,7 @@ def _safe_failure(label: str, result: CommandResult) -> str:
     diagnostic = " ".join((result.stderr or result.stdout).split()).lower()
     categories = (
         ("fixed expectation configuration", "receiver-owned selector mismatch; inspect the independently configured receiver selectors"),
+        ("policy changed after preflight", "receiver authorization policy changed after preflight; rediscover the exact receiver custody"),
         ("selector", "receiver-owned configuration selector mismatch; inspect the independently configured receiver selectors"),
         ("configuration", "receiver-owned configuration rejected the request; inspect the independently configured receiver selectors"),
         ("expectation", "receiver expectation selection is incompatible"),

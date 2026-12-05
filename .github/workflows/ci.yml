@@ -78,7 +78,10 @@ jobs:
 
       - name: Test
         if: steps.changes.outputs.run_full == 'true'
-        run: npm run test
+        run: |
+          set -euo pipefail
+          npm run test
+          python -m unittest tests.test_deploy_prod
 
       - name: Build
         if: steps.changes.outputs.run_full == 'true'
