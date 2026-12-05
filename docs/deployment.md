@@ -81,27 +81,32 @@ paths remain supported for compatibility; unsafe, mixed, noncanonical, or
 authorization-mismatched pairs are rejected before publication. This update is
 not performed by the launcher change.
 
-The unified preflight reads the receiver's independently configured policy,
-expectation, readiness, and authorized-operator-evidence selectors; it never
-injects launcher-selected values into the probe environment. Mechanical checks
-use the canonical downstream validators and exact parity pins from the reviewed
-main workflow against the installed receiver paths. Health, singleton, backup,
-rollback, staging-waiver, and database-baseline checks require fresh authorized
-operator verification (or an existing canonical live verification); the
-readiness collector's untrusted evidence path cannot establish `PASS`.
-Missing, stale, malformed, or conflicting evidence remains actionable
-`BLOCKED`/`UNKNOWN`.
+The unified preflight first obtains the applicable scoped read-only inspection
+permission, then reads the receiver's independently configured policy and
+expectation selectors without injecting launcher-selected values. Mechanical
+checks use the canonical downstream validators and exact parity pins from the
+approved `main` workflow revision against the actual installed receiver paths.
+`vm_readiness` remains unchanged; its untrusted evidence path cannot establish
+`PASS`. Health, singleton, backup/restore, rollback, staging-waiver, database
+baseline, headroom, retention, trust, and SSH prerequisites not independently
+established by canonical checks remain existing runbook owner facts. The
+launcher displays them as owner confirmation requirements; unresolved, stale,
+malformed, or conflicting facts remain actionable `BLOCKED`/`UNKNOWN`.
 
 The routine flow is: exact `origin/main` and successful CI/artifact selection;
-canonical candidate verification; one scoped owner decision for
-delivery/preparation; read-only receiver preflight and, only when needed, an
-exact append-only allowlist update through protected custody; trusted SSH
+canonical candidate verification; applicable scoped read-only inspection
+permission; receiver preflight and display of the exact producer/signer
+revision update plan; one consolidated owner decision for runbook
+confirmation and delivery/preparation; and, only when needed, an exact
+append-only allowlist update through protected custody; trusted SSH
 delivery; immutable preparation through its actual CLI and authoritative
 `preparation.json` digest; authoritative migration-bound binding inspection;
 one scoped owner decision for production activation; private no-replace
 receiver-owned request publication; exact request-name-bound main-only
 `Deploy Production` workflow dispatch; and authoritative receiver/runtime
-verification. The two prompts are the only routine launcher approvals.
+verification. The two routine decisions are the only routine launcher
+approvals; the applicable read-only inspection permission remains separately
+represented and scoped.
 Separate signed delivery and activation authorities remain mandatory, and
 read-only inspection remains separately represented in the evidence. The
 launcher refuses declined approval, ambiguous candidate or workflow run,

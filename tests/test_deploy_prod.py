@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
 import io
@@ -182,8 +183,6 @@ class DeployProdTests(unittest.TestCase):
             request_root = receiver / "requests"
             expectation_root = request_root / ".candidate-expectations"
             repository = receiver / "repository"
-            readiness = receiver / "readiness.json"
-            operator_evidence = receiver / "operator-preflight.json"
             lock_path = receiver / "deploy.lock.flock"
             for path in (custody, receiving, publication, request_root, expectation_root, repository):
                 path.mkdir(mode=0o700, parents=True)
@@ -226,50 +225,6 @@ class DeployProdTests(unittest.TestCase):
             policy_path.write_bytes(provenance._canonical_json(policy_value))
             policy_path.chmod(0o600)
 
-            cgroup = receiver / "cgroup"
-            cgroup.mkdir(mode=0o700)
-            for name, value in (("memory.max", "100000000"), ("memory.current", "1"), ("pids.max", "1000"), ("pids.current", "1")):
-                (cgroup / name).write_text(value, encoding="ascii")
-            readiness_value = {
-                "expected_system": __import__("platform").system(),
-                "expected_architecture": __import__("platform").machine(),
-                "storage_paths": [str(receiver)],
-                "database_headroom_bytes": 0,
-                "host_headroom_bytes": 0,
-                "temporary_bytes": 0,
-                "persistent_bytes": 0,
-                "preserved_runtime_bytes": 0,
-                "minimum_memory_available_kib": 0,
-                "minimum_swap_free_kib": 0,
-                "allow_no_swap": True,
-                "maximum_load_1m": 999999,
-                "minimum_pid_headroom": 0,
-                "cgroup_path": str(cgroup),
-                "minimum_cgroup_memory_headroom_bytes": 0,
-                "minimum_cgroup_pid_headroom": 0,
-                "durability_probe_path": str(receiver),
-                "wrapper_path": str(root / "home" / "deploy-prod.sh"),
-                "expected_wrapper_sha256": hashlib.sha256((root / "home" / "deploy-prod.sh").read_bytes()).hexdigest(),
-                "legacy_runtime_path": str(receiver / "legacy"),
-                "trust_root": str(public_key_path),
-                "authorization_journal": str(journal_path),
-            }
-            readiness.write_bytes(provenance._canonical_json(readiness_value) + b"\n")
-            readiness.chmod(0o600)
-            operator_value = {
-                "contract": "clashcookies.authorized-deployment-preflight",
-                "version": 1,
-                "status": "PASS",
-                "authorized": True,
-                "authorizationScope": "owner-approved-production-preflight-v1",
-                "subject": {"sourceSha": identity.source_sha, "identitySha256": candidate["identityDigest"]},
-                "observedAt": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-                "checks": {"health": "PASS", "singleton": "PASS", "backup": "PASS", "rollback": "PASS", "databaseBaseline": "PASS", "staging": "WAIVED"},
-                "stagingWaiver": {"approved": True, "reason": "disposable receiver fixture"},
-            }
-            operator_evidence.write_bytes(provenance._canonical_json(operator_value) + b"\n")
-            operator_evidence.chmod(0o600)
-
             receiver_values = {
                 "destination": str(publication),
                 "repository_root": str(repository),
@@ -305,12 +260,13 @@ class DeployProdTests(unittest.TestCase):
                 "CC_RECEIVER_EXPECTATION_ROOT": str(expectation_root),
                 "CC_RECEIVER_EXPECTED_IDENTITY": str(fixed_identity),
                 "CC_RECEIVER_OFFLINE_EXPECTATION": str(fixed_offline),
-                "CC_RECEIVER_PREFLIGHT_READINESS_CONFIG": str(readiness),
-                "CC_RECEIVER_OPERATOR_PREFLIGHT_EVIDENCE": str(operator_evidence),
                 "DEPLOY_LOCK_FILE": str(lock_path),
             }
 
             def runner(command, **kwargs):
+                if len(command) >= 3 and command[1] == "api":
+                    workflow = checkout / ".github" / "workflows" / "deploy-prod.yml"
+                    return deploy_prod.CommandResult(0, json.dumps({"path": ".github/workflows/deploy-prod.yml", "encoding": "base64", "content": base64.b64encode(workflow.read_bytes()).decode("ascii")}), "")
                 remote_command = shlex.split(command[-1])
                 environment = os.environ.copy()
                 environment.update({
@@ -325,21 +281,41 @@ class DeployProdTests(unittest.TestCase):
             self.assertEqual(evidence["status"], "PASS")
             self.assertEqual(evidence["checks"][0]["name"], "trust-custody")
             self.assertTrue(any(item["name"] == "installed-parity" and item["status"] == "PASS" for item in evidence["checks"]))
-            self.assertTrue(any(item["name"] == "resource-headroom" and item["status"] == "PASS" for item in evidence["checks"]))
-            self.assertTrue(all(item["status"] == "PASS" for item in evidence["checks"] if item["name"] in {"health", "singleton", "backup-evidence", "rollback-readiness", "staging", "database-baseline"}))
             receiver_environment["CC_RECEIVER_EXPECTED_IDENTITY"] = str(receiver / "wrong-identity.json")
             with self.assertRaisesRegex(deploy_prod.DeployProdError, "selector mismatch"):
                 deploy_prod._verify_receiver_revision_policy(config, candidate, runner)
 
             receiver_environment["CC_RECEIVER_EXPECTED_IDENTITY"] = str(fixed_identity)
+            missing_value = dict(allowlist_value)
+            missing_value["producer_revisions"] = ["f" * 40]
+            missing_value["signer_revisions"] = ["f" * 40]
+            allowlist_path.write_bytes(provenance._canonical_json(missing_value) + b"\n")
+            blocked = deploy_prod._verify_receiver_revision_policy(config, candidate, runner)
+            self.assertEqual(blocked["status"], "BLOCKED")
+            self.assertEqual(blocked["code"], "missing-exact-revision")
+            updated = deploy_prod._update_receiver_revision_allowlist(config, candidate, blocked["policySha256"], blocked["allowlistSha256"], runner)
+            self.assertEqual(updated["status"], "PASS")
+            updated_value = json.loads(allowlist_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated_value["producer_revisions"][-1], identity.producer_revision)
+            self.assertEqual(updated_value["signer_revisions"][-1], identity.signer_revision)
+
             stale_value = dict(allowlist_value)
             stale_value["producer_revisions"] = ["f" * 40]
             stale_value["signer_revisions"] = ["f" * 40]
             allowlist_path.write_bytes(provenance._canonical_json(stale_value) + b"\n")
             stale_bytes = allowlist_path.read_bytes()
             with self.assertRaises(deploy_prod.DeployProdError):
-                deploy_prod._update_receiver_revision_allowlist(config, candidate, evidence["allowlistSha256"], runner)
+                deploy_prod._update_receiver_revision_allowlist(config, candidate, evidence["policySha256"], evidence["allowlistSha256"], runner)
             self.assertEqual(allowlist_path.read_bytes(), stale_bytes)
+
+            allowlist_path.write_bytes(provenance._canonical_json(allowlist_value) + b"\n")
+            policy_bytes = policy_path.read_bytes()
+            policy_value["key_id"] = "changed-after-preflight"
+            policy_path.write_bytes(provenance._canonical_json(policy_value))
+            with self.assertRaisesRegex(deploy_prod.DeployProdError, "policy changed"):
+                deploy_prod._update_receiver_revision_allowlist(config, candidate, hashlib.sha256(policy_bytes).hexdigest(), hashlib.sha256(allowlist_path.read_bytes()).hexdigest(), runner)
+            self.assertEqual(policy_path.read_bytes(), provenance._canonical_json(policy_value))
+            policy_path.write_bytes(policy_bytes)
 
             allowlist_path.write_bytes(provenance._canonical_json(allowlist_value) + b"\n")
             current_digest = hashlib.sha256(allowlist_path.read_bytes()).hexdigest()
@@ -349,7 +325,7 @@ class DeployProdTests(unittest.TestCase):
             with lock_path.open("a+b") as lock_stream:
                 fcntl.flock(lock_stream.fileno(), fcntl.LOCK_EX)
                 with self.assertRaises(deploy_prod.DeployProdError):
-                    deploy_prod._update_receiver_revision_allowlist(config, candidate, current_digest, runner)
+                    deploy_prod._update_receiver_revision_allowlist(config, candidate, hashlib.sha256(policy_path.read_bytes()).hexdigest(), current_digest, runner)
                 fcntl.flock(lock_stream.fileno(), fcntl.LOCK_UN)
 
     def test_local_allowlist_rejects_noncanonical_bytes_before_candidate_use(self) -> None:
@@ -361,6 +337,25 @@ class DeployProdTests(unittest.TestCase):
             path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
             with self.assertRaisesRegex(deploy_prod.DeployProdError, "not canonical"):
                 deploy_prod._read_canonical_allowlist(path)
+
+    def test_local_allowlist_update_is_append_only_and_durable(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, candidate, _ = self._fixture(root, "local-allowlist-update")
+            path = config.operator_path("allowlist")
+            value = json.loads(path.read_text(encoding="utf-8"))
+            value["producer_revisions"] = ["f" * 40]
+            value["signer_revisions"] = ["f" * 40]
+            path.write_bytes(provenance._canonical_json(value) + b"\n")
+            before = hashlib.sha256(path.read_bytes()).hexdigest()
+            plan = deploy_prod._allowlist_update_plan(value, candidate["identity"].producer_revision, candidate["identity"].signer_revision)
+            plan["allowlistSha256"] = before
+            result = deploy_prod._write_local_allowlist_update(config, plan)
+            self.assertEqual(result["beforeSha256"], before)
+            updated = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(updated["producer_revisions"][-1], candidate["identity"].producer_revision)
+            self.assertEqual(updated["signer_revisions"][-1], candidate["identity"].signer_revision)
+            self.assertEqual(path.read_bytes(), provenance._canonical_json(updated) + b"\n")
 
     def test_noncanonical_receiver_allowlist_is_blocked_before_delivery(self) -> None:
         with TemporaryDirectory() as directory:
@@ -636,9 +631,10 @@ class DeployProdTests(unittest.TestCase):
                 return {"status": "PASS", "operationId": generated_operation_id, "candidateRelease": candidate["identityDigest"], "preparationMetadataSha256": "d" * 64, "pointerGeneration": 5, "expectedPointerGeneration": 4, "migration": {"required": False, "phase": "not-required", "outcome": None}, "runtime": {"identitySha256": candidate["identityDigest"], "preparationMetadataSha256": "d" * 64, "operationId": generated_operation_id, "buildSha": candidate["targetSha"]}, "singleton": {"count": 1, "containerId": "synthetic-container"}, "authorization": {"pointerGeneration": 4}, "preparation": {"metadataSha256": "d" * 64}, "rollback": {"name": "legacy-runtime-baseline"}}
             with patch.object(deploy_prod, "resolve_candidate", return_value=candidate), patch.object(deploy_prod, "_verify_receiver_revision_policy", return_value={"policySha256": "a" * 64, "allowlistReady": True}), patch.object(deploy_prod, "_prepare_receiver_expectations", side_effect=expectations), patch.object(deploy_prod.sender, "deliver_exact_artifact_over_ssh", return_value=delivery), patch.object(deploy_prod, "_probe_binding", side_effect=binding_probe), patch.object(deploy_prod, "_publish_request"), patch.object(deploy_prod, "_dispatch_workflow", side_effect=lambda _config, generated_operation_id, *_args, **_kwargs: {"status": "success", "runId": 123, "runAttempt": 1, "requestId": generated_operation_id}), patch.object(deploy_prod, "_verify_final", side_effect=final_verification):
                 self.assertEqual(deploy_prod.deploy(config, runner=runner, input_fn=lambda prompt: (prompts.append(prompt) or "y")), deploy_prod.EXIT_OK)
-            self.assertEqual(len(prompts), 2)
-            self.assertIn("delivery/preparation", prompts[0])
-            self.assertIn("production activation", prompts[1])
+            self.assertEqual(len(prompts), 3)
+            self.assertIn("read-only receiver inspection", prompts[0])
+            self.assertIn("delivery/preparation", prompts[1])
+            self.assertIn("production activation", prompts[2])
             self.assertRegex(observed["operation_id"], r"^activate-\d{8}T\d{6}Z-[0-9a-f]{8}$")
             manifest = json.loads(next((Path(directory) / "workspace").glob("activate-*/orchestration.json")).read_text(encoding="utf-8"))
             self.assertEqual(manifest["phase"], "verified")
@@ -835,7 +831,7 @@ class DeployProdTests(unittest.TestCase):
             self.assertEqual(json.loads(receipt_path.read_text(encoding="utf-8"))["status"], "watch-failed")
 
     def test_deploy_refusal_at_each_approval_boundary_stops_the_orchestration(self) -> None:
-        markers = ("prerequisites", "production activation")
+        markers = ("read-only receiver inspection", "prerequisites", "production activation")
         for index, marker in enumerate(markers):
             with self.subTest(marker=marker), TemporaryDirectory() as directory:
                 config, candidate, _ = self._fixture(Path(directory), f"refusal-{index}")
@@ -859,7 +855,7 @@ class DeployProdTests(unittest.TestCase):
                     with self.assertRaises(deploy_prod.DeployProdError):
                         deploy_prod.deploy(config, runner=runner, input_fn=answer)
                 manifest = json.loads(next((Path(directory) / "workspace").glob("activate-*/orchestration.json")).read_text(encoding="utf-8"))
-                self.assertEqual(manifest["phase"], "declined" if marker == "prerequisites" else "reconciliation-required")
+                self.assertEqual(manifest["phase"], "declined" if marker in {"read-only receiver inspection", "prerequisites"} else "reconciliation-required")
 
     def test_concurrent_same_sha_request_bound_dispatches_are_ambiguous(self) -> None:
         with TemporaryDirectory() as directory:

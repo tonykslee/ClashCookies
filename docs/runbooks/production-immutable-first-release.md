@@ -185,31 +185,32 @@ evidence. The launcher does not install or modify these files.
 
 ## 5. Unified preflight and routine approvals
 
-Before receiver expectation publication, the launcher reports a sanitized
-`PASS`, `BLOCKED`, or `UNKNOWN` preflight. It reuses the downstream policy,
-allowlist, trust-custody, replay, and revision validators, and invokes the
-existing installed-parity and bounded readiness mechanisms for exact
-wrapper/adapter/dispatch parity and resource headroom. Health, singleton,
-backup, rollback, staging-waiver, and database-baseline checks require fresh
-authorized operator verification or an existing canonical live verification;
-`vm_readiness._evidence_finding` cannot establish authenticity and therefore
-cannot produce a preflight `PASS`. Receiver-owned policy, expectation,
-readiness, and operator-evidence selectors are read independently from the
-receiver environment, never injected by the launcher. Missing, stale,
-malformed, or conflicting evidence is actionable `BLOCKED`/`UNKNOWN`; it is
-never inferred from historical notes or a green CI run. The launcher does not
-run backups, install receiver files, grant trust, sign production authority,
-or create a waiver.
+Before receiver expectation publication, the launcher requests the applicable
+scoped read-only inspection permission and then reports a sanitized `PASS`,
+`BLOCKED`, or `UNKNOWN` preflight. It reuses the downstream policy, allowlist,
+trust-custody, replay, revision, and installed-parity validators. Parity is
+bound to the exact approved `main` workflow revision and the actual installed
+receiver paths, never to the launcher's working tree. `vm_readiness` remains
+unchanged and cannot turn untrusted evidence into `PASS`.
 
-An ordinary release has exactly two routine launcher prompts:
+Health, singleton, backup/restore, rollback, staging/waiver, database
+baseline, headroom, retention, trust, and SSH prerequisites that are not
+independently established by canonical checks remain existing runbook owner
+facts. They are shown as `OWNER_CONFIRMATION_REQUIRED` until the owner
+confirms them; missing, stale, malformed, or conflicting facts remain
+actionable `BLOCKED`/`UNKNOWN`. The launcher does not run backups, install
+receiver files, grant trust, sign production authority, or create a waiver.
+
+An ordinary release has exactly two routine launcher decisions, plus the
+applicable scoped read-only inspection permission:
 
 1. delivery/preparation for the displayed candidate, collected preflight, and
-   displayed exact allowlist update; and
+   displayed exact producer/signer revision update plan; and
 2. production activation for the displayed migration-bound binding, separate
    activation signature, request publication, main-only dispatch, and final
    read-only verification.
 
-Declining either prompt stops the operation and cannot trigger the associated
+Declining any decision stops the operation and cannot trigger the associated
 signed authority or receiver mutation. The authoritative migration binding
 remains bound after preparation and is revalidated by the existing under-lock
 downstream path. M2 continuation/recovery is outside this slice.
