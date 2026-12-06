@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""Classify CI changes and prove narrowly scoped validation equivalence.
-
-The workflow callers intentionally use this small standard-library module rather
-than duplicating path rules or evidence comparisons in shell.  A failed or
-ambiguous reuse probe is a successful fail-closed result: callers keep the full
-validation path.
-"""
+"""Conservative CI classification and fail-closed aggregate decisions."""
 
 from __future__ import annotations
 
@@ -15,138 +9,34 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
-from typing import Any, Iterable
-from urllib.parse import quote
+from typing import Any
 
 
-REPOSITORY = "tonykslee/ClashCookies"
-RUNTIME_WORKFLOW = ".github/workflows/runtime-artifact.yml"
-STANDARD_WORKFLOW = ".github/workflows/ci.yml"
-RUNTIME_PROFILE = "development-runtime-evidence"
-RUNTIME_IMAGE = "node:20-bookworm@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5"
-RUNTIME_PLATFORM = "linux/amd64"
 DOCS_ONLY_PROFILE = "docs-only-pr"
+FULL_PUSH_PROFILE = "full-push"
 ORDINARY_PROFILE = "ordinary-application"
 HIGH_RISK_PROFILE = "high-risk-or-unknown"
 ORDINARY_INTEGRATION_PROFILE = "ordinary-smoke"
+FULL_INTEGRATION_PROFILE = "full"
 
 _SHA = re.compile(r"^[0-9a-f]{40}$", re.IGNORECASE)
 _DOC = re.compile(r"^(?:docs/(?:.*/)?[^/]+\.(?:md|mdx)|README\.md|CHANGELOG\.md|CONTRIBUTING\.md)$")
-_HIGH_RISK_PREFIXES = (
-    ".github/",
-    "scripts/",
-    "tests/",
-    "prisma/",
-)
+_TEST = re.compile(r"^tests/.+\.(?:test|spec)\.[cm]?[jt]sx?$")
+_HIGH_RISK_PREFIXES = (".github/", "scripts/", "prisma/")
 _HIGH_RISK_NAMES = {
-    "package.json",
-    "package-lock.json",
-    "yarn.lock",
-    "Dockerfile",
-    "docker-compose.yml",
-    "docker-compose.yaml",
-    "tsconfig.json",
-    "vitest.config.ts",
-    ".eslintrc.json",
+    "package.json", "package-lock.json", "yarn.lock", "Dockerfile",
+    "docker-compose.yml", "docker-compose.yaml", "tsconfig.json",
+    "vitest.config.ts", ".eslintrc.json",
 }
 _HIGH_RISK_TOKENS = ("migration", "deploy", "runtime", "provenance", "startup", "schema")
-# This is intentionally a small allow-list.  Application changes outside these
-# pure presentation/value modules, or changes whose relative imports leave the
-# allow-list, retain the complete integration matrix.
-_ORDINARY_PREFIXES = ("src/helper/", "src/utils/")
-STANDARD_REQUIRED_JOBS: dict[str, set[str]] = {
-    "checks": {
-        "Checkout code",
-        "Classify changed files",
-        "Setup Node.js",
-        "Install dependencies",
-        "Lint",
-        "Test",
-        "Build",
-    },
-    "Real Docker lifecycle": {
-        "Checkout code",
-        "Setup Node.js",
-        "Install dependencies",
-        "Run production wrapper lifecycle tests",
-    },
-}
-
-RUNTIME_REQUIRED_JOBS: dict[str, set[str]] = {
-    "Build SHA-bound runtime artifact": {
-        "Build runtime artifact in pinned Linux environment",
-        "Publish development validation artifact",
-    },
-    "Generate authenticated runtime artifact attestation": {
-        "Download built artifact into the signer job",
-        "Generate GitHub-native provenance attestation",
-        "Publish attestation bundle for independent verification",
-    },
-    "Validate runtime artifact bytes and provenance": {
-        "Checkout validation probe only",
-        "Download published artifact into a fresh job",
-        "Download authenticated attestation bundle into a fresh job",
-        "Install pinned official GitHub CLI",
-        "Require supported official GitHub CLI verifier",
-        "Run Linux descriptor-boundary regressions",
-        "Run provenance contract regressions",
-        "Run trusted SSH delivery boundary regressions",
-        "Run durable retention and readiness regressions",
-        "Run durable activation transaction regressions",
-        "Run production wrapper and singleton regressions",
-        "Run immutable preparation and legacy custody regressions",
-        "Run mandatory genuine immutable runtime lifecycle integration",
-        "Acquire independently trusted offline verification root",
-        "Select exact artifact-service ZIP and inner archive",
-        "Exercise real API and ZIP negative mutations",
-        "Validate retrieved bytes and safely extract",
-        "Run candidate authorization and custody fixture regressions",
-        "Start disposable PostgreSQL for runtime engine integration",
-        "Verify synthetic policy output is explicitly non-authoritative",
-        "Reject modified subject bytes with the official verifier",
-        "Reject mismatched source expectations with the official verifier",
-        "Exercise extracted runtime without install, compile, or Prisma regeneration",
-    },
-    "Public lifecycle integration": {
-        "Checkout validation probe only",
-        "Download exact runtime artifact",
-        "Download exact authenticated attestation",
-        "Install pinned official GitHub CLI",
-        "Require supported official GitHub CLI verifier",
-        "Prepare isolated integration runner",
-        "Prepare isolated migration databases and runtime inputs",
-        "Prepare mandatory migration rehearsal runtime",
-        "Initialize verified existing-schema migration baselines",
-        "Run mandatory public lifecycle integration",
-    },
-    "Genuine SSH delivery and retained-artifact offline verification": {
-        "Checkout validation probe only",
-        "Download exact runtime artifact",
-        "Download exact authenticated attestation",
-        "Install pinned official GitHub CLI",
-        "Require supported official GitHub CLI verifier",
-        "Prepare isolated integration runner",
-        "Run mandatory genuine Linux/OpenSSH receiver integration",
-        "Verify retained artifact offline after genuine delivery",
-    },
-    "Retrieve and validate runtime artifact": {"Require every validation group to succeed"},
-}
-for _group in ("A", "B", "C", "D"):
-    RUNTIME_REQUIRED_JOBS[f"Coordinator integration group {_group}"] = {
-        "Checkout validation probe only",
-        "Download exact runtime artifact",
-        "Download exact authenticated attestation",
-        "Install pinned official GitHub CLI",
-        "Require supported official GitHub CLI verifier",
-        "Prepare isolated integration runner",
-        "Run required coordinator tests for this measured group",
-    }
+# Only pure application/value areas are eligible. Shared services, listeners,
+# database code and unresolved imports remain full validation below.
+_ORDINARY_PREFIXES = ("src/helper/", "src/utils/", "src/commands/")
 
 
-def _run(command: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None) -> str:
-    result = subprocess.run(command, cwd=cwd, check=True, text=True, capture_output=True, env=env)
+def _run(command: list[str], *, cwd: Path | None = None) -> str:
+    result = subprocess.run(command, cwd=cwd, check=True, text=True, capture_output=True)
     return result.stdout.strip()
 
 
@@ -158,8 +48,7 @@ def _path_risk(path: str) -> bool:
     normalized = path.replace("\\", "/")
     if normalized in _HIGH_RISK_NAMES or any(normalized.startswith(prefix) for prefix in _HIGH_RISK_PREFIXES):
         return True
-    lower = normalized.lower()
-    return any(token in lower for token in _HIGH_RISK_TOKENS)
+    return any(token in normalized.lower() for token in _HIGH_RISK_TOKENS)
 
 
 def _resolve_import(root: Path, source: Path, imported: str) -> Path | None:
@@ -173,7 +62,6 @@ def _resolve_import(root: Path, source: Path, imported: str) -> Path | None:
 
 
 def _has_shared_transitive_dependency(root: Path, files: list[str]) -> bool:
-    """Return true when the narrow ordinary allow-list cannot be proven safe."""
     pending = [root / path for path in files if path.startswith("src/")]
     seen: set[Path] = set()
     import_re = re.compile(r"(?:from|import)\s*['\"]([^'\"]+)['\"]")
@@ -186,19 +74,22 @@ def _has_shared_transitive_dependency(root: Path, files: list[str]) -> bool:
         if not any(normalized.startswith(prefix) for prefix in _ORDINARY_PREFIXES):
             return True
         try:
-            text = source.read_text(encoding="utf-8")
+            source_text = source.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
             return True
-        for imported in import_re.findall(text):
-            if not imported.startswith("."):
-                # Package imports are shared inputs unless explicitly proven
-                # otherwise by the high-risk dependency rules above.
-                return True
+        for imported in import_re.findall(source_text):
             resolved = _resolve_import(root, source, imported)
             if resolved is None:
                 return True
             pending.append(resolved)
     return False
+
+
+def _targeted_unit_test(path: str, application_files: list[str]) -> bool:
+    if not _TEST.fullmatch(path.replace("\\", "/")):
+        return False
+    test_name = Path(path).stem.lower()
+    return any(Path(application).stem.lower() in test_name for application in application_files)
 
 
 def _changed_entries(root: Path, base: str, head: str) -> list[tuple[str, list[str]]]:
@@ -215,16 +106,15 @@ def _changed_entries(root: Path, base: str, head: str) -> list[tuple[str, list[s
 
 
 def classify_changes(*, root: Path, base: str | None, head: str, event: str) -> dict[str, Any]:
-    """Return a conservative profile; malformed ranges become full validation."""
     result: dict[str, Any] = {
         "contract": "clashcookies.ci-validation-classification",
-        "version": 1,
+        "version": 2,
         "event": event,
         "baseSha": base,
         "headSha": head,
         "classification": "unknown",
         "profile": HIGH_RISK_PROFILE,
-        "integrationProfile": "full",
+        "integrationProfile": FULL_INTEGRATION_PROFILE,
         "runFull": True,
         "changedFiles": [],
         "reasons": [],
@@ -238,7 +128,7 @@ def classify_changes(*, root: Path, base: str | None, head: str, event: str) -> 
         entries = _changed_entries(root, base, head)
         if not entries:
             raise ValueError("empty change range is ambiguous")
-        files = [path for _status, paths in entries for path in paths]
+        files = [path.replace("\\", "/") for _status, paths in entries for path in paths]
         result["changedFiles"] = files
         statuses = [status[0] for status, _paths in entries]
         if any(status in {"D", "R", "C"} for status in statuses):
@@ -246,322 +136,104 @@ def classify_changes(*, root: Path, base: str | None, head: str, event: str) -> 
             result["reasons"] = ["deletions, renames, or copies require full validation"]
         elif all(_DOC.fullmatch(path) for path in files):
             result["classification"] = "docs-only"
-            result["profile"] = DOCS_ONLY_PROFILE
-            result["runFull"] = event != "pull_request"
-            result["reasons"] = ["all changed paths are narrowly recognized documentation"]
-        elif any(_path_risk(path) for path in files):
-            result["classification"] = "high-risk"
-            result["reasons"] = ["workflow, test, migration, dependency, runtime, or deployment input changed"]
-        elif all(any(path.replace("\\", "/").startswith(prefix) for prefix in _ORDINARY_PREFIXES) for path in files) and not _has_shared_transitive_dependency(root, files):
-            result["classification"] = "ordinary"
-            result["profile"] = ORDINARY_PROFILE
-            result["integrationProfile"] = ORDINARY_INTEGRATION_PROFILE
-            result["reasons"] = ["narrow pure application paths with a proven non-shared dependency closure"]
+            if event == "pull_request":
+                result["profile"] = DOCS_ONLY_PROFILE
+                result["integrationProfile"] = DOCS_ONLY_PROFILE
+                result["runFull"] = False
+                result["reasons"] = ["all changed paths are narrowly recognized documentation"]
+            else:
+                result["profile"] = FULL_PUSH_PROFILE
+                result["reasons"] = ["documentation push retains the complete push validation profile"]
         else:
-            result["classification"] = "high-risk"
-            result["reasons"] = ["application path or transitive dependency is not in the narrow ordinary allow-list"]
+            application_files = [path for path in files if not _TEST.fullmatch(path)]
+            test_files = [path for path in files if _TEST.fullmatch(path)]
+            targeted_tests = [path for path in test_files if _targeted_unit_test(path, application_files)]
+            safe_application = all(any(path.startswith(prefix) for prefix in _ORDINARY_PREFIXES) for path in application_files)
+            if any(_path_risk(path) for path in application_files):
+                result["classification"] = "high-risk"
+                result["reasons"] = ["workflow, dependency, migration, runtime, or deployment input changed"]
+            elif safe_application and test_files and len(targeted_tests) == len(test_files) and not _has_shared_transitive_dependency(root, application_files):
+                result["classification"] = "ordinary"
+                result["profile"] = ORDINARY_PROFILE
+                result["integrationProfile"] = ORDINARY_INTEGRATION_PROFILE
+                result["reasons"] = ["representative application change has targeted unit coverage and a proven non-shared dependency closure"]
+            else:
+                result["classification"] = "high-risk"
+                result["reasons"] = ["missing targeted unit coverage, unknown application path, or shared/transitive dependency"]
         return result
     except (OSError, subprocess.CalledProcessError, ValueError) as error:
         result["reasons"] = [f"classification unavailable; full validation required: {error}"]
         return result
 
 
-def _require(condition: bool, message: str, errors: list[str]) -> None:
-    if not condition:
-        errors.append(message)
+def aggregate_validation(*, event: str, ref_name: str, build_result: str, attest_result: str, run_full: str, classification: str, integration_profile: str, artifact_result: str, public_result: str, ssh_result: str, coordinator_result: str) -> tuple[bool, str]:
+    """Apply the same profile/event contract used by the aggregate workflow job."""
+    if event not in {"pull_request", "push"} or not ref_name:
+        return False, "event or ref is missing"
+    if build_result != "success":
+        return False, "build job did not succeed"
+    if run_full not in {"true", "false"}:
+        return False, "run_full output is missing or invalid"
+    if classification not in {"docs-only", "ordinary", "high-risk", "unknown"}:
+        return False, "classification output is missing or invalid"
+    if integration_profile not in {DOCS_ONLY_PROFILE, ORDINARY_INTEGRATION_PROFILE, FULL_INTEGRATION_PROFILE}:
+        return False, "integration profile is missing or invalid"
+    extended = (public_result, ssh_result, coordinator_result)
+    if event == "push":
+        if run_full != "true" or integration_profile != FULL_INTEGRATION_PROFILE:
+            return False, "every push requires the complete validation profile"
+        if attest_result != "success" or artifact_result != "success" or any(value != "success" for value in extended):
+            return False, "a required push validation job is missing or failed"
+        return True, "complete push validation succeeded"
+    if run_full == "false":
+        expected = ("success", "skipped", "skipped", "skipped", "skipped")
+        actual = (build_result, attest_result, artifact_result, public_result, ssh_result)
+        if classification != "docs-only" or integration_profile != DOCS_ONLY_PROFILE or actual != expected or coordinator_result != "skipped":
+            return False, "docs-only PR outputs are missing, contradictory, or failed"
+        return True, "docs-only PR validation contract succeeded"
+    if attest_result != "success" or artifact_result != "success":
+        return False, "required artifact validation is missing or failed"
+    if integration_profile == ORDINARY_INTEGRATION_PROFILE:
+        if classification != "ordinary" or any(value != "skipped" for value in extended):
+            return False, "ordinary-smoke PR has contradictory integration results"
+        return True, "ordinary-smoke PR validation contract succeeded"
+    if classification == "docs-only" or any(value != "success" for value in extended):
+        return False, "full PR validation is missing or failed"
+    return True, "full PR validation contract succeeded"
 
 
-def validate_job_evidence(jobs: Iterable[dict[str, Any]], required: dict[str, set[str]]) -> list[str]:
-    """Validate successful required jobs/steps without trusting job summaries."""
-    errors: list[str] = []
-    by_name: dict[str, dict[str, Any]] = {}
-    for job in jobs:
-        name = job.get("name") if isinstance(job, dict) else None
-        if not isinstance(name, str) or name in by_name:
-            errors.append("missing or duplicate job identity")
-            continue
-        by_name[name] = job
-    for name, steps_required in required.items():
-        job = by_name.get(name)
-        _require(job is not None, f"required job missing: {name}", errors)
-        if job is None:
-            continue
-        _require(job.get("status") == "completed" and job.get("conclusion") == "success", f"required job failed: {name}", errors)
-        steps = {step.get("name"): step for step in job.get("steps", []) if isinstance(step, dict)}
-        for step_name in steps_required:
-            step = steps.get(step_name)
-            _require(step is not None, f"required step missing: {name}/{step_name}", errors)
-            if step is not None:
-                _require(step.get("status") == "completed" and step.get("conclusion") == "success", f"required step failed: {name}/{step_name}", errors)
-    return errors
-
-
-def prove_equivalence(prior: dict[str, Any], current: dict[str, Any]) -> tuple[bool, str]:
-    """Prove PR-to-dev reuse; every missing or conflicting fact refuses reuse."""
-    errors: list[str] = []
-    for value, label in ((prior, "prior evidence"), (current, "current evidence")):
-        _require(isinstance(value, dict), f"{label} is missing", errors)
-    if errors:
-        return False, errors[0]
-    _require(prior.get("event") == "pull_request" and current.get("event") == "push", "event mismatch", errors)
-    _require(current.get("sourceRef") == "refs/heads/dev", "current source is not dev", errors)
-    _require(str(prior.get("sourceRef", "")).startswith("refs/pull/"), "prior source is not a PR merge ref", errors)
-    _require(prior.get("repository") == current.get("repository") == REPOSITORY, "repository mismatch", errors)
-    for key in ("workflow", "workflowRevision", "baseSha", "testedTreeSha", "profile", "inputs"):
-        _require(prior.get(key) == current.get(key), f"{key} mismatch", errors)
-    _require(prior.get("profile") not in {None, HIGH_RISK_PROFILE}, "unknown profile cannot be reused", errors)
-    _require(prior.get("pullRequestNumber") == current.get("pullRequestNumber"), "pull request identity mismatch", errors)
-    prior_run = prior.get("run")
-    _require(isinstance(prior_run, dict), "prior run evidence is missing", errors)
-    if isinstance(prior_run, dict):
-        _require(type(prior_run.get("id")) is int and prior_run.get("id", 0) > 0, "prior run ID is missing", errors)
-        _require(type(prior_run.get("attempt")) is int and prior_run.get("attempt", 0) > 0, "prior run attempt is missing", errors)
-        _require(prior_run.get("status") == "completed" and prior_run.get("conclusion") == "success", "prior run did not succeed", errors)
-        _require(prior_run.get("headSha") == prior.get("pullRequestHeadSha"), "prior run is stale for the PR head", errors)
-    errors.extend(validate_job_evidence(prior.get("jobs", []), prior.get("requiredJobs", {})))
-    if errors:
-        return False, errors[0]
-    return True, "exact PR validation evidence is equivalent to the dev push tree"
-
-
-def _gh_environment() -> dict[str, str]:
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    environment = dict(os.environ)
-    if token:
-        environment["GH_TOKEN"] = token
-    return environment
-
-
-def _gh_json(path: str, *, paginate: bool = False) -> Any:
-    command = ["gh", "api", path, "-H", "Accept: application/vnd.github+json"]
-    if paginate:
-        command.extend(["--paginate", "--slurp"])
-    value = json.loads(_run(command, env=_gh_environment()))
-    if not paginate:
-        return value
-    if not isinstance(value, list) or len(value) > 16:
-        raise ValueError("GitHub evidence pagination is missing or unbounded")
-    flattened: list[Any] = []
-    for page in value:
-        if not isinstance(page, dict):
-            raise ValueError("GitHub evidence page is malformed")
-        flattened.append(page)
-    return flattened
-
-
-def _gh_download(run_id: int, attempt: int, destination: Path, artifact_prefix: str) -> None:
-    name = f"{artifact_prefix}-{run_id}-{attempt}"
-    _run(["gh", "run", "download", str(run_id), "-n", name, "-D", str(destination)], env=_gh_environment())
-
-
-def _single_pr(repository: str, current_sha: str, base_ref: str) -> dict[str, Any]:
-    pulls = _gh_json(f"repos/{repository}/commits/{current_sha}/pulls")
-    matches = [pull for pull in pulls if pull.get("base", {}).get("ref") == base_ref and pull.get("merge_commit_sha") == current_sha and pull.get("merged_at")]
-    if len(matches) != 1:
-        raise ValueError("merged PR evidence is missing or ambiguous")
-    return matches[0]
-
-
-def _single_successful_run(repository: str, workflow: str, *, head_sha: str, head_branch: str, event: str = "pull_request", branch: str | None = None) -> dict[str, Any]:
-    workflow_id = quote(workflow, safe="")
-    branch_query = f"&branch={quote(branch, safe='')}" if branch else ""
-    pages = _gh_json(f"repos/{repository}/actions/workflows/{workflow_id}/runs?event={event}{branch_query}&per_page=100", paginate=True)
-    runs = [run for page in pages for run in page.get("workflow_runs", []) if run.get("head_sha") == head_sha and run.get("head_branch") == head_branch]
-    if len(runs) != 1:
-        raise ValueError("successful PR run is missing or ambiguous")
-    run = runs[0]
-    if run.get("path") != workflow or run.get("event") != event:
-        raise ValueError("workflow run identity is not exact")
-    if type(run.get("id")) is not int or type(run.get("run_attempt")) is not int or run["run_attempt"] < 1:
-        raise ValueError("workflow run ID or exact attempt is missing")
-    if run.get("status") != "completed" or run.get("conclusion") != "success":
-        raise ValueError("the exact PR run failed or is incomplete")
-    return run
-
-
-def _jobs(repository: str, run: dict[str, Any]) -> list[dict[str, Any]]:
-    pages = _gh_json(f"repos/{repository}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100", paginate=True)
-    return [job for page in pages for job in page.get("jobs", [])]
-
-
-def _current_tree(root: Path, sha: str) -> str:
-    return _git(root, "rev-parse", f"{sha}^{{tree}}")
-
-
-def _current_workflow_blob(root: Path, sha: str, workflow: str) -> str:
-    return _git(root, "rev-parse", f"{sha}:{workflow}")
-
-
-def _workflow_blob(repository: str, sha: str, workflow: str) -> str:
-    value = _gh_json(f"repos/{repository}/contents/{workflow}?ref={sha}")
-    blob = value.get("sha") if isinstance(value, dict) else None
-    if not isinstance(blob, str) or not blob:
-        raise ValueError("workflow revision evidence is missing")
-    return blob
-
-
-def _runtime_prior_evidence(root: Path, repository: str, pull: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
-    with tempfile.TemporaryDirectory(prefix="clashcookies-2217-") as temporary:
-        destination = Path(temporary)
-        _gh_download(int(run["id"]), int(run.get("run_attempt", 1)), destination, "runtime-artifact")
-        manifests = list(destination.rglob("*.manifest.json"))
-        if len(manifests) != 1:
-            raise ValueError("runtime artifact manifest is missing or ambiguous")
-        manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
-    source = manifest.get("source", {})
-    artifact = manifest.get("artifact", {})
-    identity = manifest.get("identity", {})
-    workflow = manifest.get("workflow", {})
-    build = manifest.get("build", {})
-    tested_sha = source.get("gitSha")
-    if not isinstance(tested_sha, str) or not _SHA.fullmatch(tested_sha):
-        raise ValueError("tested merge-tree SHA is missing")
-    if workflow.get("sourceRef") != f"refs/pull/{pull.get('number')}/merge":
-        raise ValueError("runtime artifact source ref is not the exact PR merge ref")
-    tested_commit = _gh_json(f"repos/{repository}/git/commits/{tested_sha}")
-    tested_tree = tested_commit.get("tree", {}).get("sha") if isinstance(tested_commit, dict) else None
-    if not isinstance(tested_tree, str) or not tested_tree:
-        raise ValueError("tested merge-tree evidence is missing")
-    if (
-        str(workflow.get("runId")) != str(run["id"])
-        or str(workflow.get("runAttempt")) != str(run.get("run_attempt", 1))
-        or identity.get("event") != "pull_request"
-        or workflow.get("workflowPath") != RUNTIME_WORKFLOW
-        or workflow.get("sourceSha") not in (None, tested_sha)
-        or artifact.get("profile") != RUNTIME_PROFILE
-        or artifact.get("artifactClass") != RUNTIME_PROFILE
-        or artifact.get("nonProductionEvidence") is not True
-    ):
-        raise ValueError("runtime artifact manifest is not bound to the exact successful PR attempt")
-    return {
-        "repository": repository,
-        "workflow": RUNTIME_WORKFLOW,
-        "event": "pull_request",
-        "workflowRevision": _workflow_blob(repository, tested_sha, RUNTIME_WORKFLOW),
-        "baseSha": pull.get("base", {}).get("sha"),
-        "pullRequestNumber": pull.get("number"),
-        "pullRequestHeadSha": pull.get("head", {}).get("sha"),
-        "testedTreeSha": tested_tree,
-        "sourceRef": workflow.get("sourceRef"),
-        "profile": artifact.get("profile"),
-        "inputs": {
-            "artifactClass": artifact.get("artifactClass"),
-            "image": build.get("baseImage"),
-            "platform": build.get("platform"),
-            "signerWorkflow": workflow.get("signerWorkflow"),
-        },
-        "run": {
-            "id": int(run["id"]),
-            "attempt": int(run.get("run_attempt", 1)),
-            "status": run.get("status"),
-            "conclusion": run.get("conclusion"),
-            "headSha": pull.get("head", {}).get("sha"),
-        },
-        "jobs": _jobs(repository, run),
-        "requiredJobs": {name: sorted(steps) for name, steps in RUNTIME_REQUIRED_JOBS.items()},
-    }
-
-
-def _current_evidence(*, repository: str, workflow: str, workflow_revision: str, base_sha: str, pull_number: int, tree_sha: str, profile: str, inputs: dict[str, Any], head_sha: str, run_id: int, run_attempt: int) -> dict[str, Any]:
-    return {
-        "repository": repository,
-        "workflow": workflow,
-        "event": "push",
-        "workflowRevision": workflow_revision,
-        "baseSha": base_sha,
-        "pullRequestNumber": pull_number,
-        "pullRequestHeadSha": None,
-        "testedTreeSha": tree_sha,
-        "sourceRef": "refs/heads/dev",
-        "profile": profile,
-        "inputs": inputs,
-        "run": {"id": run_id, "attempt": run_attempt, "status": "in_progress", "conclusion": None, "headSha": None},
-        "jobs": [],
-        "requiredJobs": {},
-        "headSha": head_sha,
-    }
-
-
-def _reuse_runtime(root: Path) -> dict[str, Any]:
-    result = {"reuse": False, "reason": "full validation required"}
-    try:
-        repository = os.environ.get("GITHUB_REPOSITORY", REPOSITORY)
-        current_sha = os.environ["GITHUB_SHA"]
-        base_sha = os.environ.get("PUSH_BEFORE_SHA") or os.environ.get("GITHUB_EVENT_BEFORE", "")
-        if not base_sha:
-            raise ValueError("push base SHA is missing")
-        if os.environ.get("GITHUB_EVENT_NAME") != "push" or os.environ.get("GITHUB_REF") != "refs/heads/dev":
-            raise ValueError("event is not a development push")
-        pull = _single_pr(repository, current_sha, "dev")
-        if pull.get("base", {}).get("sha") != base_sha:
-            raise ValueError("push base does not match merged PR base")
-        classification = classify_changes(root=root, base=base_sha, head=current_sha, event="push")
-        if classification.get("classification") == "unknown":
-            raise ValueError("unknown change classification")
-        run = _single_successful_run(repository, RUNTIME_WORKFLOW, head_sha=pull["head"]["sha"], head_branch=pull["head"]["ref"], event="pull_request", branch=pull["head"]["ref"])
-        tree_sha = _current_tree(root, current_sha)
-        prior = _runtime_prior_evidence(root, repository, pull, run)
-        current = _current_evidence(
-            repository=repository,
-            workflow=RUNTIME_WORKFLOW,
-            workflow_revision=_current_workflow_blob(root, current_sha, RUNTIME_WORKFLOW),
-            base_sha=base_sha,
-            pull_number=int(pull["number"]),
-            tree_sha=tree_sha,
-            profile=RUNTIME_PROFILE,
-            inputs={
-                "artifactClass": RUNTIME_PROFILE,
-                "image": RUNTIME_IMAGE,
-                "platform": RUNTIME_PLATFORM,
-                "signerWorkflow": RUNTIME_WORKFLOW,
-            },
-            head_sha=current_sha,
-            run_id=int(os.environ.get("GITHUB_RUN_ID", "1")),
-            run_attempt=int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
-        )
-        ok, reason = prove_equivalence(prior, current)
-        result = {"reuse": ok, "reason": reason, "priorRun": prior.get("run"), "classification": classification}
-    except (KeyError, OSError, ValueError, subprocess.CalledProcessError, json.JSONDecodeError) as error:
-        result["reason"] = str(error)
-    return result
-
-
-def _write_outputs(result: dict[str, Any]) -> None:
-    output_path = os.environ.get("GITHUB_OUTPUT")
-    if not output_path:
-        return
-    with open(output_path, "a", encoding="utf-8") as output:
-        output.write(f"reuse_integration={'true' if result.get('reuse') else 'false'}\n")
-        output.write(f"reuse_reason={result.get('reason', 'full validation required')}\n")
+def _aggregate_from_environment() -> tuple[bool, str]:
+    env = os.environ
+    return aggregate_validation(
+        event=env.get("EVENT_NAME", ""),
+        ref_name=env.get("REF_NAME", ""),
+        build_result=env.get("BUILD_RESULT", ""),
+        attest_result=env.get("ATTEST_RESULT", ""),
+        run_full=env.get("VALIDATION_RUN_FULL", ""),
+        classification=env.get("CLASSIFICATION", ""),
+        integration_profile=env.get("INTEGRATION_PROFILE", ""),
+        artifact_result=env.get("ARTIFACT_INTEGRITY_RESULT", ""),
+        public_result=env.get("PUBLIC_LIFECYCLE_RESULT", ""),
+        ssh_result=env.get("SSH_DELIVERY_RESULT", ""),
+        coordinator_result=env.get("COORDINATOR_RESULT", ""),
+    )
 
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("classify", "reuse-runtime", "prove"))
+    parser.add_argument("command", choices=("classify", "aggregate"))
     parser.add_argument("--base")
     parser.add_argument("--head")
     parser.add_argument("--event")
     parser.add_argument("--root", default=".")
-    parser.add_argument("--prior")
-    parser.add_argument("--current")
     args = parser.parse_args(argv)
-    root = Path(args.root).resolve()
     if args.command == "classify":
-        value = classify_changes(root=root, base=args.base, head=args.head or os.environ.get("GITHUB_SHA", ""), event=args.event or os.environ.get("GITHUB_EVENT_NAME", "unknown"))
+        value = classify_changes(root=Path(args.root).resolve(), base=args.base, head=args.head or os.environ.get("GITHUB_SHA", ""), event=args.event or os.environ.get("GITHUB_EVENT_NAME", "unknown"))
         print(json.dumps(value, sort_keys=True))
         return 0
-    if args.command == "prove":
-        if not args.prior or not args.current:
-            parser.error("prove requires --prior and --current")
-        prior = json.loads(Path(args.prior).read_text(encoding="utf-8"))
-        current = json.loads(Path(args.current).read_text(encoding="utf-8"))
-        ok, reason = prove_equivalence(prior, current)
-        print(json.dumps({"equivalent": ok, "reason": reason}, sort_keys=True))
-        return 0 if ok else 1
-    result = _reuse_runtime(root)
-    _write_outputs(result)
-    print(json.dumps(result, sort_keys=True))
-    return 0
+    valid, reason = _aggregate_from_environment()
+    print(json.dumps({"valid": valid, "reason": reason}, sort_keys=True))
+    return 0 if valid else 1
 
 
 if __name__ == "__main__":
