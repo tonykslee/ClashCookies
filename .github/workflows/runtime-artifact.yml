@@ -40,6 +40,7 @@ jobs:
     outputs:
       run_full: ${{ steps.build.outputs.run_full }}
       classification: ${{ steps.build.outputs.classification }}
+      profile: ${{ steps.build.outputs.profile }}
       integration_profile: ${{ steps.build.outputs.integration_profile }}
     runs-on: ubuntu-latest
     permissions:
@@ -80,6 +81,7 @@ jobs:
           integration_profile="$(printf '%s' "$classification" | jq -r '.integrationProfile')"
           echo "run_full=$run_full" >> "$GITHUB_OUTPUT"
           echo "classification=$(printf '%s' "$classification" | jq -r '.classification')" >> "$GITHUB_OUTPUT"
+          echo "profile=$(printf '%s' "$classification" | jq -r '.profile')" >> "$GITHUB_OUTPUT"
           echo "integration_profile=$integration_profile" >> "$GITHUB_OUTPUT"
           if [[ "$run_full" != "true" ]]; then
             echo "Docs-only pull request: runtime artifact and integration jobs are not required."
@@ -1333,12 +1335,19 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Checkout exact workflow revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+
       - name: Require every validation group to succeed
         env:
           BUILD_RESULT: ${{ needs.build-runtime-artifact.result }}
           ATTEST_RESULT: ${{ needs.attest-runtime-artifact.result }}
           VALIDATION_RUN_FULL: ${{ needs.build-runtime-artifact.outputs.run_full }}
           CLASSIFICATION: ${{ needs.build-runtime-artifact.outputs.classification }}
+          PROFILE: ${{ needs.build-runtime-artifact.outputs.profile }}
           INTEGRATION_PROFILE: ${{ needs.build-runtime-artifact.outputs.integration_profile }}
           ARTIFACT_INTEGRITY_RESULT: ${{ needs.artifact-integrity-validation.result }}
           PUBLIC_LIFECYCLE_RESULT: ${{ needs.public-lifecycle-integration.result }}
