@@ -13,8 +13,16 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # Only supersede runs for the same PR.  Push evidence on dev/main remains
+  # independent and is never canceled by a later PR update.
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('push-{0}-{1}', github.ref_name, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   checks:
+    outputs:
+      run_full: ${{ steps.changes.outputs.run_full }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -22,44 +30,32 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Keep the same "checks" job/check-run for branch protection. Only the
-      # expensive steps are skipped for narrowly recognized Markdown changes.
+      # Keep the same "checks" job/check-run for branch protection. The shared
+      # classifier is fail-closed; only a docs-only PR may be lightweight.
       - name: Classify changed files
         id: changes
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          run_full=true
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
             base="$PR_BASE_SHA"
           else
             base="$PUSH_BEFORE_SHA"
           fi
 
-          # Initial pushes and uncertain change ranges run full CI.
-          if [[ -n "$base" && "$base" != "0000000000000000000000000000000000000000" ]]; then
-            changed_files="$(git diff --name-only "$base" "$GITHUB_SHA")"
-            if [[ -n "$changed_files" ]]; then
-              run_full=false
-              while IFS= read -r file; do
-                case "$file" in
-                  docs/*.md|docs/*.mdx|README.md|CHANGELOG.md|CONTRIBUTING.md) ;;
-                  *) run_full=true; break ;;
-                esac
-              done <<< "$changed_files"
-            fi
-          fi
-
+          classification="$(python scripts/ci_validation.py classify --base "$base" --head "$GITHUB_SHA" --event "$EVENT_NAME")"
+          printf '%s\n' "$classification" | jq -r '"Classification: \(.classification) / \(.profile)\nChanged paths: \(.changedFiles | join(", "))\nReason: \(.reasons | join("; "))"' >> "$GITHUB_STEP_SUMMARY"
+          run_full="$(printf '%s' "$classification" | jq -r '.runFull')"
           echo "run_full=$run_full" >> "$GITHUB_OUTPUT"
-          if [[ "$run_full" == "true" ]]; then
-            echo "Full CI required"
-          else
-            echo "Documentation-only change: skipping npm install, lint, test and build"
-          fi
+          if [[ "$run_full" == "true" ]]; then echo "Full Standard CI required"; else echo "Docs-only PR: application Standard CI is not required"; fi
 
       - name: Setup Node.js
         if: steps.changes.outputs.run_full == 'true'
@@ -81,6 +77,7 @@ jobs:
         run: |
           set -euo pipefail
           npm run test
+          python -m unittest tests.test_ci_validation
           python -m unittest tests.test_deploy_prod
 
       - name: Build
@@ -95,14 +92,30 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Classify changed files
+        id: changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then base="$PR_BASE_SHA"; else base="$PUSH_BEFORE_SHA"; fi
+          classification="$(python scripts/ci_validation.py classify --base "$base" --head "$GITHUB_SHA" --event "$EVENT_NAME")"
+          echo "run_full=$(printf '%s' "$classification" | jq -r '.runFull')" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$classification" | jq -r '"Docker profile: \(.classification) / \(.profile)"' >> "$GITHUB_STEP_SUMMARY"
       - name: Setup Node.js
+        if: steps.changes.outputs.run_full == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: npm
       - name: Install dependencies
+        if: steps.changes.outputs.run_full == 'true'
         run: npm ci
       - name: Run production wrapper lifecycle tests
+        if: steps.changes.outputs.run_full == 'true'
         env:
           REQUIRE_DOCKER_LIFECYCLE: "1"
         run: npx vitest run tests/deploy-prod-docker.integration.test.ts
