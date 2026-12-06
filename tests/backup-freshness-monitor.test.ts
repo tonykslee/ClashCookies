@@ -1,8 +1,10 @@
 import { readFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
 
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 const monitor = require("../scripts/backup-freshness-monitor.js") as typeof import("../scripts/backup-freshness-monitor.js");
+const nativeHttps = require("node:https") as { request: typeof import("node:https").request };
 
 const config = {
   keyId: "monitor-key-id",
@@ -18,17 +20,27 @@ const evaluationAt = new Date("2026-11-01T05:37:00.000Z");
 
 function file(retention: string, backupId = "20261101T021500000Z-abc123", overrides: Record<string, unknown> = {}) {
   const datePath = "2026/11/01";
-  const uploadTimestamp = Date.parse("2026-11-01T02:15:00.000Z");
+  const stamp = backupId.slice(0, 19);
+  const captureTimestamp = Date.UTC(
+    Number(stamp.slice(0, 4)),
+    Number(stamp.slice(4, 6)) - 1,
+    Number(stamp.slice(6, 8)),
+    Number(stamp.slice(9, 11)),
+    Number(stamp.slice(11, 13)),
+    Number(stamp.slice(13, 15)),
+    Number(stamp.slice(15, 18))
+  );
+  const uploadTimestamp = captureTimestamp + 30_000;
   return {
     action: "upload",
-    fileId: `file-${retention}`,
+    fileId: `file-${retention}-${backupId}`,
     fileName: `clashcookies-prod/${retention}/${datePath}/clashcookies-prod-${backupId}.dump.age`,
     contentLength: 29_919_562,
-    contentSha1: "a".repeat(40),
+    contentSha1: "none",
     fileInfo: { backupid: backupId, retention, sha256: "b".repeat(64) },
     fileRetention: {
       isClientAuthorizedToRead: true,
-      value: { mode: "GOVERNANCE", retainUntilTimestamp: uploadTimestamp + monitor.RETENTION_DAYS[retention] * 86_400_000 + 3_600_000 },
+      value: { mode: "governance", retainUntilTimestamp: captureTimestamp + monitor.RETENTION_DAYS[retention] * 86_400_000 + 3_600_000 },
     },
     serverSideEncryption: { algorithm: "AES256", mode: "SSE-B2" },
     uploadTimestamp: String(uploadTimestamp),
@@ -70,9 +82,9 @@ describe("M7c backup freshness verifier", () => {
   it("rejects mismatched retention copies, malformed metadata, and weak retention", async () => {
     await expect(
       verify({
-        "clashcookies-prod/daily/2026/11/01/": [file("daily", "daily-id")],
-        "clashcookies-prod/weekly/2026/11/01/": [file("weekly", "weekly-id")],
-        "clashcookies-prod/monthly/2026/11/01/": [file("monthly", "daily-id")],
+        "clashcookies-prod/daily/2026/11/01/": [file("daily", "20261101T021500000Z-daily111", { contentLength: 29_919_562 })],
+        "clashcookies-prod/weekly/2026/11/01/": [file("weekly", "20261101T021500000Z-daily111", { contentLength: 29_919_561 })],
+        "clashcookies-prod/monthly/2026/11/01/": [file("monthly", "20261101T021500000Z-daily111")],
       })
     ).rejects.toMatchObject({ code: "mismatched_copy" });
     await expect(verify({ "clashcookies-prod/daily/2026/11/01/": [file("daily", undefined, { fileInfo: {} })] })).rejects.toMatchObject({
@@ -81,10 +93,46 @@ describe("M7c backup freshness verifier", () => {
     await expect(
       verify({
         "clashcookies-prod/daily/2026/11/01/": [
-          file("daily", undefined, { fileRetention: { isClientAuthorizedToRead: true, value: { mode: "GOVERNANCE", retainUntilTimestamp: 1 } } }),
+          file("daily", undefined, { fileRetention: { isClientAuthorizedToRead: true, value: { mode: "governance", retainUntilTimestamp: Date.parse("2026-11-01T02:15:30.000Z") + monitor.RETENTION_DAYS.daily * 86_400_000 - 1 } } }),
         ],
       })
     ).rejects.toMatchObject({ code: "retention_too_short" });
+  });
+
+  it("selects the latest complete same-day set and rejects newer incomplete coverage", async () => {
+    const older = "20261101T021500000Z-aaa111";
+    const newer = "20261101T031500000Z-bbb222";
+    await expect(
+      verify({
+        "clashcookies-prod/daily/2026/11/01/": [file("daily", older), file("daily", newer)],
+        "clashcookies-prod/weekly/2026/11/01/": [file("weekly", newer)],
+        "clashcookies-prod/monthly/2026/11/01/": [file("monthly", newer)],
+      })
+    ).resolves.toMatchObject({ objectCount: 3 });
+    await expect(
+      verify({
+        "clashcookies-prod/daily/2026/11/01/": [file("daily", older), file("daily", newer)],
+        "clashcookies-prod/weekly/2026/11/01/": [file("weekly", older)],
+        "clashcookies-prod/monthly/2026/11/01/": [file("monthly", older)],
+      })
+    ).rejects.toMatchObject({ code: "incomplete_retention_coverage" });
+  });
+
+  it("rejects invalid capture IDs, future uploads, and absent pagination terminators", async () => {
+    await expect(verify({ "clashcookies-prod/daily/2026/11/01/": [file("daily", "not-a-producer-id")] })).rejects.toMatchObject({
+      code: "invalid_capture_id",
+    });
+    await expect(
+      verify({ "clashcookies-prod/daily/2026/11/01/": [file("daily", undefined, { uploadTimestamp: String(Date.parse("2026-11-02T00:00:00.000Z")) })] })
+    ).rejects.toMatchObject({ code: "invalid_capture_timing" });
+    await expect(
+      monitor.listFilesForPrefix(
+        { apiUrl: "https://api001.backblazeb2.com", authorizationToken: "token", bucketId: "bucket-id" },
+        "clashcookies-prod/daily/2026/11/01/",
+        Date.now() + 10_000,
+        async () => ({ files: [] })
+      )
+    ).rejects.toMatchObject({ code: "incomplete_listing" });
   });
 
   it("fails closed on provider errors and rejects privileged or mis-scoped credentials", async () => {
@@ -137,12 +185,61 @@ describe("M7c backup freshness verifier", () => {
           throw new Error("synthetic notification error");
         },
       })
-    ).rejects.toMatchObject({ code: "notification_failure" });
+    ).rejects.toMatchObject({ code: "missing_object", notificationFailed: true });
   });
+
+  it("bounds slow and truncated provider responses at the HTTP adapter", async () => {
+    const request = new EventEmitter() as EventEmitter & { destroy: ReturnType<typeof vi.fn>; end: ReturnType<typeof vi.fn>; write: ReturnType<typeof vi.fn> };
+    request.destroy = vi.fn();
+    request.end = vi.fn();
+    request.write = vi.fn();
+    const slowResponse = new EventEmitter() as EventEmitter & { statusCode: number };
+    slowResponse.statusCode = 200;
+    const originalRequest = nativeHttps.request;
+    nativeHttps.request = ((...args: unknown[]) => {
+      const callback = args.at(-1) as (response: EventEmitter) => void;
+      queueMicrotask(() => callback(slowResponse));
+      return request;
+    }) as typeof nativeHttps.request;
+    try {
+      await expect(monitor.requestJson("https://api001.backblazeb2.com/test", { method: "GET" }, Date.now() + 25)).rejects.toMatchObject({
+        code: "provider_deadline",
+      });
+      expect(request.destroy).toHaveBeenCalled();
+    } finally {
+      nativeHttps.request = originalRequest;
+    }
+
+    const truncatedRequest = new EventEmitter() as EventEmitter & { destroy: ReturnType<typeof vi.fn>; end: ReturnType<typeof vi.fn>; write: ReturnType<typeof vi.fn> };
+    truncatedRequest.destroy = vi.fn();
+    truncatedRequest.end = vi.fn();
+    truncatedRequest.write = vi.fn();
+    const truncatedResponse = new EventEmitter() as EventEmitter & { statusCode: number };
+    truncatedResponse.statusCode = 200;
+    nativeHttps.request = ((...args: unknown[]) => {
+      const callback = args.at(-1) as (response: EventEmitter) => void;
+      queueMicrotask(() => {
+        callback(truncatedResponse);
+        truncatedResponse.emit("aborted");
+      });
+      return truncatedRequest;
+    }) as typeof nativeHttps.request;
+    try {
+      await expect(monitor.requestJson("https://api001.backblazeb2.com/test", { method: "GET" }, Date.now() + 1_000)).rejects.toMatchObject({
+        code: "provider_response_aborted",
+      });
+    } finally {
+      nativeHttps.request = originalRequest;
+    }
+  });
+
+  afterEach(() => vi.restoreAllMocks());
 
   it("uses a schedule-only default-branch workflow with isolated monitor secrets", () => {
     const workflow = readFileSync(".github/workflows/backup-freshness.yml", "utf8");
     expect(workflow).toContain('cron: "37 5 * * *"');
+    expect(workflow).toContain("CLASHCOOKIES_M7C_MONITOR_ENABLED");
+    expect(workflow).toContain("persist-credentials: false");
     expect(workflow).not.toContain("pull_request:");
     expect(workflow).not.toContain("push:");
     expect(workflow).toContain("CLASHCOOKIES_M7C_B2_KEY_ID");

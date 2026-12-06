@@ -25,8 +25,8 @@ const FORBIDDEN_CAPABILITIES = new Set([
   "writeBucketRetentions",
 ]);
 const RETENTION_DAYS = Object.freeze({ daily: 14, weekly: 56, monthly: 186 });
-const RETENTION_SAFETY_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const FAILURE_NOTIFICATION_RESERVE_MS = 5_000;
 const MAX_LIST_PAGES = 8;
 const MAX_FILES_PER_PAGE = 1000;
 const MAX_RESPONSE_BYTES = 256 * 1024;
@@ -96,6 +96,14 @@ function requestJson(url, options, deadline) {
   const body = options.body === undefined ? "" : JSON.stringify(options.body);
   return new Promise((resolve, reject) => {
     assertWithinDeadline(deadline);
+    let settled = false;
+    let wallTimer;
+    const finish = (callback, value) => {
+      if (settled) return;
+      settled = true;
+      if (wallTimer) clearTimeout(wallTimer);
+      callback(value);
+    };
     const request = https.request(
       parsedUrl,
       {
@@ -110,32 +118,40 @@ function requestJson(url, options, deadline) {
       (response) => {
         let responseBytes = 0;
         const chunks = [];
+        response.on("aborted", () => finish(reject, fail("provider_response_aborted", true)));
+        response.on("error", () => finish(reject, fail("provider_network", true)));
         response.on("data", (chunk) => {
+          if (settled) return;
           responseBytes += chunk.length;
           if (responseBytes > MAX_RESPONSE_BYTES) {
             response.destroy();
-            reject(fail("provider_response_too_large"));
+            finish(reject, fail("provider_response_too_large"));
             return;
           }
           chunks.push(chunk);
         });
         response.on("end", () => {
+          if (settled) return;
           const status = response.statusCode ?? 0;
           const text = Buffer.concat(chunks).toString("utf8");
           if (status < 200 || status >= 300) {
-            reject(fail(`provider_http_${status}`, isRetryableStatus(status)));
+            finish(reject, fail(`provider_http_${status}`, isRetryableStatus(status)));
             return;
           }
           try {
-            resolve(JSON.parse(text));
+            finish(resolve, JSON.parse(text));
           } catch {
-            reject(fail("provider_invalid_json"));
+            finish(reject, fail("provider_invalid_json"));
           }
         });
       }
     );
+    wallTimer = setTimeout(() => {
+      finish(reject, fail("provider_deadline", true));
+      request.destroy();
+    }, Math.max(1, deadline - Date.now()));
     request.on("timeout", () => request.destroy(fail("provider_timeout", true)));
-    request.on("error", (error) => reject(error instanceof FreshnessError ? error : fail("provider_network", true)));
+    request.on("error", (error) => finish(reject, error instanceof FreshnessError ? error : fail("provider_network", true)));
     if (body) request.write(body);
     request.end();
   });
@@ -145,20 +161,35 @@ function requestStatus(url, deadline) {
   const parsedUrl = validateHttpsUrl(url, "invalid_healthcheck_url");
   return new Promise((resolve, reject) => {
     assertWithinDeadline(deadline);
+    let settled = false;
+    let wallTimer;
+    const finish = (callback, value) => {
+      if (settled) return;
+      settled = true;
+      if (wallTimer) clearTimeout(wallTimer);
+      callback(value);
+    };
     const request = https.request(
       parsedUrl,
       { method: "GET", headers: { accept: "text/plain" }, timeout: Math.min(REQUEST_TIMEOUT_MS, Math.max(1, deadline - Date.now())) },
       (response) => {
         response.resume();
+        response.on("aborted", () => finish(reject, fail("healthcheck_response_aborted", true)));
+        response.on("error", () => finish(reject, fail("healthcheck_network", true)));
         response.on("end", () => {
+          if (settled) return;
           const status = response.statusCode ?? 0;
-          if (status < 200 || status >= 300) reject(fail("healthcheck_http", isRetryableStatus(status)));
-          else resolve();
+          if (status < 200 || status >= 300) finish(reject, fail("healthcheck_http", isRetryableStatus(status)));
+          else finish(resolve);
         });
       }
     );
+    wallTimer = setTimeout(() => {
+      finish(reject, fail("healthcheck_deadline", true));
+      request.destroy();
+    }, Math.max(1, deadline - Date.now()));
     request.on("timeout", () => request.destroy(fail("healthcheck_timeout", true)));
-    request.on("error", (error) => reject(error instanceof FreshnessError ? error : fail("healthcheck_network", true)));
+    request.on("error", (error) => finish(reject, error instanceof FreshnessError ? error : fail("healthcheck_network", true)));
     request.end();
   });
 }
@@ -233,7 +264,8 @@ async function listFilesForPrefix(session, prefix, deadline, request = requestJs
     );
     if (!Array.isArray(response.files) || response.files.length > MAX_FILES_PER_PAGE) throw fail("incomplete_listing");
     files.push(...response.files);
-    if (response.nextFileName === null || response.nextFileName === undefined) return files;
+    if (!Object.prototype.hasOwnProperty.call(response, "nextFileName")) throw fail("incomplete_listing");
+    if (response.nextFileName === null) return files;
     if (typeof response.nextFileName !== "string" || !response.nextFileName || (startFileName !== undefined && response.nextFileName <= startFileName)) {
       throw fail("incomplete_listing");
     }
@@ -254,35 +286,74 @@ function expectedClasses(date, config) {
   return classes;
 }
 
+function parseProviderTimestamp(value, code = "malformed_metadata") {
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value <= 0) throw fail(code);
+    return value;
+  }
+  if (typeof value === "string" && /^[0-9]+$/.test(value)) {
+    const parsed = Number(value);
+    if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+  }
+  throw fail(code);
+}
+
+function parseBackupCaptureTimestamp(backupId, expectedDate) {
+  const match = /^([0-9]{8}T[0-9]{9}Z)-([A-Za-z0-9._-]+)$/.exec(backupId);
+  if (!match) throw fail("invalid_capture_id");
+  const stamp = match[1];
+  const capture = Date.UTC(
+    Number(stamp.slice(0, 4)),
+    Number(stamp.slice(4, 6)) - 1,
+    Number(stamp.slice(6, 8)),
+    Number(stamp.slice(9, 11)),
+    Number(stamp.slice(11, 13)),
+    Number(stamp.slice(13, 15)),
+    Number(stamp.slice(15, 18))
+  );
+  const date = new Date(capture);
+  const canonical = date.toISOString().replace(/[-:.]/g, "");
+  if (canonical !== stamp || date.toISOString().slice(0, 10) !== expectedDate.toISOString().slice(0, 10)) {
+    throw fail("stale_object");
+  }
+  return capture;
+}
+
 function escaped(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function validateCandidate(file, retentionClass, expectedPrefix, now) {
+function validateCandidate(file, retentionClass, expectedPrefix, expectedDate, now) {
   if (!file || typeof file !== "object" || file.action !== "upload" || typeof file.fileName !== "string") throw fail("malformed_object");
   const pattern = new RegExp(`^${escaped(expectedPrefix)}clashcookies-prod-([A-Za-z0-9._-]+)\\.dump\\.age$`);
   const match = file.fileName.match(pattern);
   if (!match) throw fail("missing_object");
   const backupId = match[1];
+  const captureTimestamp = parseBackupCaptureTimestamp(backupId, expectedDate);
   const metadata = file.fileInfo;
   if (!metadata || typeof metadata !== "object") throw fail("malformed_metadata");
   const sha256 = typeof metadata.sha256 === "string" ? metadata.sha256.toLowerCase() : "";
   if (!/^[a-f0-9]{64}$/.test(sha256) || metadata.backupid !== backupId || metadata.retention !== retentionClass) throw fail("malformed_metadata");
   if (typeof file.fileId !== "string" || !file.fileId || !Number.isSafeInteger(file.contentLength) || file.contentLength <= 0) throw fail("malformed_metadata");
-  if (!/^[a-f0-9]{40}$/i.test(String(file.contentSha1 ?? ""))) throw fail("malformed_metadata");
-  if (!Number.isSafeInteger(Number(file.uploadTimestamp))) throw fail("malformed_metadata");
-  const uploadedAt = Number(file.uploadTimestamp);
-  if (uploadedAt > now.getTime()) throw fail("malformed_metadata");
+  const contentSha1 = file.contentSha1;
+  if (contentSha1 !== "none" && !/^[a-f0-9]{40}$/i.test(String(contentSha1 ?? ""))) throw fail("malformed_metadata");
+  const uploadedAt = parseProviderTimestamp(file.uploadTimestamp);
+  if (captureTimestamp > uploadedAt || uploadedAt > now.getTime()) throw fail("invalid_capture_timing");
   const encryption = file.serverSideEncryption;
   if (encryption?.algorithm !== "AES256" || encryption?.mode !== "SSE-B2") throw fail("encryption_metadata");
   const retention = file.fileRetention;
-  const retainUntil = Number(retention?.value?.retainUntilTimestamp);
-  if (retention?.isClientAuthorizedToRead !== true || retention?.value?.mode !== "GOVERNANCE" || !Number.isSafeInteger(retainUntil)) {
+  let retainUntil;
+  try {
+    retainUntil = parseProviderTimestamp(retention?.value?.retainUntilTimestamp, "retention_metadata");
+  } catch {
     throw fail("retention_metadata");
   }
-  const minimumRetention = uploadedAt + RETENTION_DAYS[retentionClass] * DAY_MS + RETENTION_SAFETY_MS;
+  if (retention?.isClientAuthorizedToRead !== true || retention?.value?.mode !== "governance") {
+    throw fail("retention_metadata");
+  }
+  const minimumRetention = uploadedAt + RETENTION_DAYS[retentionClass] * DAY_MS;
   if (retainUntil < minimumRetention) throw fail("retention_too_short");
-  return { backupId, bytes: file.contentLength, sha256 };
+  return { backupId, bytes: file.contentLength, sha256, captureTimestamp };
 }
 
 async function verifyClass(retentionClass, date, config, session, deadline, listFiles, now) {
@@ -295,12 +366,11 @@ async function verifyClass(retentionClass, date, config, session, deadline, list
     const expectedName = new RegExp(`^${escaped(prefix)}clashcookies-prod-[A-Za-z0-9._-]+\\.dump\\.age$`);
     if (expectedName.test(file.fileName)) {
       if (file.action !== "upload") throw fail("incomplete_object");
-      candidates.push(validateCandidate(file, retentionClass, prefix, now));
+      candidates.push(validateCandidate(file, retentionClass, prefix, date, now));
     }
   }
   if (candidates.length === 0) throw fail("missing_object");
-  if (candidates.length !== 1) throw fail("ambiguous_object");
-  return candidates[0];
+  return candidates;
 }
 
 async function verifyFreshness(config, options = {}) {
@@ -312,13 +382,24 @@ async function verifyFreshness(config, options = {}) {
   const classes = expectedClasses(now, config);
   const verified = [];
   for (const retentionClass of classes) {
-    verified.push({ retentionClass, ...(await verifyClass(retentionClass, now, config, session, deadline, listFiles, now)) });
+    verified.push({ retentionClass, candidates: await verifyClass(retentionClass, now, config, session, deadline, listFiles, now) });
   }
-  const identity = verified[0];
-  if (verified.some((item) => item.backupId !== identity.backupId || item.bytes !== identity.bytes || item.sha256 !== identity.sha256)) {
-    throw fail("mismatched_copy");
+  const daily = verified.find((item) => item.retentionClass === "daily").candidates;
+  const latest = [...daily].sort((left, right) => right.captureTimestamp - left.captureTimestamp)[0];
+  if (daily.filter((item) => item.captureTimestamp === latest.captureTimestamp && item.backupId !== latest.backupId).length > 0) {
+    throw fail("ambiguous_object");
   }
-  return { date: now.toISOString().slice(0, 10), classes: classes.length, objectCount: verified.length };
+  const selected = [latest];
+  for (const copySet of verified.filter((item) => item.retentionClass !== "daily")) {
+    const matching = copySet.candidates.filter((item) => item.backupId === latest.backupId);
+    if (matching.length !== 1) throw fail("incomplete_retention_coverage");
+    if (copySet.candidates.some((item) => item.captureTimestamp > latest.captureTimestamp && item.backupId !== latest.backupId)) {
+      throw fail("incomplete_retention_coverage");
+    }
+    selected.push(matching[0]);
+  }
+  if (selected.some((item) => item.bytes !== latest.bytes || item.sha256 !== latest.sha256)) throw fail("mismatched_copy");
+  return { date: now.toISOString().slice(0, 10), classes: classes.length, objectCount: selected.length };
 }
 
 function healthcheckUrl(baseUrl, failure) {
@@ -331,18 +412,32 @@ async function runMonitor(options = {}) {
   const config = options.config ?? loadConfig(options.env ?? process.env);
   const notify = options.notify ?? ((url, failure, deadline) => withRetries(() => requestStatus(healthcheckUrl(url, failure), deadline), deadline));
   const deadline = options.deadline ?? Date.now() + EXECUTION_DEADLINE_MS;
-  try {
-    const result = await (options.verify ?? ((value) => verifyFreshness(value, { ...options, deadline })))(config);
-    await notify(config.healthcheckUrl, false, deadline);
-    return result;
-  } catch (error) {
+  const verificationDeadline = Math.min(deadline - FAILURE_NOTIFICATION_RESERVE_MS, Date.now() + EXECUTION_DEADLINE_MS - FAILURE_NOTIFICATION_RESERVE_MS);
+  const preserveFailure = (error) => {
+    const normalized = error instanceof FreshnessError ? error : fail("monitor_failed");
+    normalized.notificationFailed = true;
+    return normalized;
+  };
+  const notifyFailure = async (error) => {
     try {
       await notify(config.healthcheckUrl, true, deadline);
     } catch {
-      throw fail("notification_failure");
+      throw preserveFailure(error);
     }
-    throw error instanceof FreshnessError ? error : fail("monitor_failed");
+    throw error;
+  };
+  let result;
+  try {
+    result = await (options.verify ?? ((value) => verifyFreshness(value, { ...options, deadline: verificationDeadline })))(config);
+  } catch (error) {
+    return notifyFailure(error);
   }
+  try {
+    await notify(config.healthcheckUrl, false, deadline);
+  } catch {
+    return notifyFailure(fail("success_notification_failure"));
+  }
+  return result;
 }
 
 async function main() {
@@ -351,7 +446,8 @@ async function main() {
     console.log(`[backup-freshness] success date=${result.date} classes=${result.classes} objects=${result.objectCount}`);
   } catch (error) {
     const code = error instanceof FreshnessError && /^[a-z0-9_]+$/.test(error.code) ? error.code : "monitor_failed";
-    console.error(`[backup-freshness] failure code=${code}`);
+    const notification = error?.notificationFailed === true ? " notification=failure" : "";
+    console.error(`[backup-freshness] failure code=${code}${notification}`);
     process.exitCode = 1;
   }
 }
@@ -364,6 +460,8 @@ module.exports = {
   healthcheckUrl,
   listFilesForPrefix,
   loadConfig,
+  requestJson,
+  requestStatus,
   runMonitor,
   validateAuthorization,
   verifyFreshness,
