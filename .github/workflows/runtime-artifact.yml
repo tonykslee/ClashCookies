@@ -9,6 +9,12 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # PR runs are superseded independently from Standard CI. Development and
+  # main push evidence remains uncanceled and independently attributable.
+  group: runtime-artifact-${{ github.event.pull_request.number || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   RUNTIME_ARTIFACT_IMAGE: node:20-bookworm@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5
   RUNTIME_ARTIFACT_PLATFORM: linux/amd64
@@ -31,7 +37,14 @@ env:
 jobs:
   build-runtime-artifact:
     name: Build SHA-bound runtime artifact
+    outputs:
+      run_full: ${{ steps.build.outputs.run_full }}
+      classification: ${{ steps.build.outputs.classification }}
+      reuse_integration: ${{ steps.build.outputs.reuse_integration }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: Checkout exact workflow revision
         uses: actions/checkout@v4
@@ -39,6 +52,7 @@ jobs:
           fetch-depth: 0
 
       - name: Build runtime artifact in pinned Linux environment
+        id: build
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           GITHUB_WORKFLOW: ${{ github.workflow }}
@@ -47,6 +61,7 @@ jobs:
           GITHUB_REF: ${{ github.ref }}
           GITHUB_WORKFLOW_PATH: .github/workflows/runtime-artifact.yml
           GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_REPOSITORY_ID: ${{ github.repository_id }}
           GITHUB_REPOSITORY_OWNER_ID: ${{ github.repository_owner_id }}
@@ -54,6 +69,27 @@ jobs:
           GITHUB_SERVER_URL: ${{ github.server_url }}
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            validation_base="$RUNTIME_ARTIFACT_PR_BASE_SHA"
+          else
+            validation_base="$PUSH_BEFORE_SHA"
+          fi
+          classification="$(python scripts/ci_validation.py classify --base "$validation_base" --head "$GITHUB_SHA" --event "$GITHUB_EVENT_NAME")"
+          printf '%s\n' "$classification" | jq -r '"Classification: \(.classification) / \(.profile)\nChanged paths: \(.changedFiles | join(", "))\nReason: \(.reasons | join("; "))"' >> "$GITHUB_STEP_SUMMARY"
+          run_full="$(printf '%s' "$classification" | jq -r '.runFull')"
+          reuse_integration=false
+          if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF" == "refs/heads/dev" && "$run_full" == "true" ]]; then
+            reuse="$(python scripts/ci_validation.py reuse-runtime)"
+            printf '%s\n' "$reuse" | jq -r '"Post-merge integration evidence reuse: \(.reuse) — \(.reason)"' >> "$GITHUB_STEP_SUMMARY"
+            reuse_integration="$(printf '%s' "$reuse" | jq -r '.reuse')"
+          fi
+          echo "run_full=$run_full" >> "$GITHUB_OUTPUT"
+          echo "classification=$(printf '%s' "$classification" | jq -r '.classification')" >> "$GITHUB_OUTPUT"
+          echo "reuse_integration=$reuse_integration" >> "$GITHUB_OUTPUT"
+          if [[ "$run_full" != "true" ]]; then
+            echo "Docs-only pull request: runtime artifact and integration jobs are not required."
+            exit 0
+          fi
           mkdir -p "$RUNNER_TEMP/runtime-artifact"
           bash ./scripts/build-runtime-artifact.sh \
             --output "$RUNNER_TEMP/runtime-artifact" \
@@ -69,6 +105,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish development validation artifact
+        if: steps.build.outputs.run_full == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: runtime-artifact-${{ github.run_id }}-${{ github.run_attempt }}
@@ -80,6 +117,9 @@ jobs:
   attest-runtime-artifact:
     name: Generate authenticated runtime artifact attestation
     needs: build-runtime-artifact
+    if: needs.build-runtime-artifact.outputs.run_full == 'true'
+    outputs:
+      reuse_integration: ${{ needs.build-runtime-artifact.outputs.reuse_integration }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -745,6 +785,7 @@ jobs:
   public-lifecycle-integration:
     name: Public lifecycle integration
     needs: attest-runtime-artifact
+    if: needs.attest-runtime-artifact.result == 'success' && needs.attest-runtime-artifact.outputs.reuse_integration != 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -976,7 +1017,10 @@ jobs:
           docker exec -i -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d artifact_raid_noop -v ON_ERROR_STOP=1 < "$raid_noop_sql"
 
       - name: Run mandatory existing-schema baseline migration rehearsal
-        if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
+        # The four scenario steps below remain explicit skipped steps for the
+        # main candidate contract. Development executes their same coverage in
+        # one isolated, parallel harness step.
+        if: ${{ false }}
         run: |
           set -euo pipefail
           test "$CC_REAL_RECEIVER" = 1
@@ -990,7 +1034,7 @@ jobs:
           echo "Full historical clean initialization, WarAttacks repair, and historical CWL bootstrap are deferred to #2216; they are not supported-path pass criteria."
 
       - name: Run mandatory migration-bearing wrapper lifecycle rehearsal
-        if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
+        if: ${{ false }}
         run: |
           set -euo pipefail
           test "$CC_REAL_RECEIVER" = 1
@@ -1014,11 +1058,46 @@ jobs:
           test "$CC_REAL_RECEIVER" = 1
           test "$CC_RECEIVER_NETWORK_DISABLED" = 1
           export CC_REAL_RUNTIME_LIFECYCLE=1
-          export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_PUBLIC_LIFECYCLE_DATABASE_URL"
           docker pull --platform "$RUNTIME_ARTIFACT_PLATFORM" "$RUNTIME_ARTIFACT_IMAGE"
-          python -m unittest tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_activate_and_restart_with_signed_fixture -v
-          export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_RAID_NOOP_DATABASE_URL"
-          python -m unittest tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_historical_raid_noop_restart_and_legacy_rollback -v
+          scenario_root="$RUNNER_TEMP/public-lifecycle-scenarios"
+          mkdir -m 700 -p "$scenario_root"
+          run_scenario() {
+            local name="$1"
+            shift
+            ("$@") > "$scenario_root/$name.log" 2>&1 &
+            echo "$!"
+          }
+          baseline() {
+            CC_REAL_MIGRATION_REHEARSAL=1 python -m unittest \
+              tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_real_existing_schema_baseline_and_repeated_deployment \
+              tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_partial_interruption_is_classified_uncertain -v
+          }
+          migration_lifecycle() {
+            export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_PREPARED_CANDIDATE_DATABASE_URL"
+            python -m unittest \
+              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback -v
+            export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_INTERRUPTION_DATABASE_URL"
+            python -m unittest \
+              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_migration_interruption_reconciles -v
+          }
+          public_lifecycle() {
+            export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_PUBLIC_LIFECYCLE_DATABASE_URL"
+            python -m unittest tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_activate_and_restart_with_signed_fixture -v
+          }
+          raid_noop() {
+            export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_RAID_NOOP_DATABASE_URL"
+            python -m unittest tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_historical_raid_noop_restart_and_legacy_rollback -v
+          }
+          pids=("$(run_scenario baseline baseline)" "$(run_scenario migration-lifecycle migration_lifecycle)" "$(run_scenario public-lifecycle public_lifecycle)" "$(run_scenario raid-noop raid_noop)")
+          status=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || status=1
+          done
+          for log in "$scenario_root"/*.log; do
+            echo "--- $(basename "$log") ---"
+            cat "$log"
+          done
+          exit "$status"
 
       - name: Clean isolated integration services
         if: always()
@@ -1029,6 +1108,7 @@ jobs:
   ssh-delivery-retention-integration:
     name: Genuine SSH delivery and retained-artifact offline verification
     needs: attest-runtime-artifact
+    if: needs.attest-runtime-artifact.result == 'success' && needs.attest-runtime-artifact.outputs.reuse_integration != 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1134,6 +1214,7 @@ jobs:
   coordinator-integration:
     name: Coordinator integration group ${{ matrix.group }}
     needs: attest-runtime-artifact
+    if: needs.attest-runtime-artifact.result == 'success' && needs.attest-runtime-artifact.outputs.reuse_integration != 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -1144,21 +1225,21 @@ jobs:
               tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_failed_runtime_observations_compensate
               tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_reconciliation_and_interrupted_rollback
               tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_forward_authority_failure_leaves_delivery_reserved
+              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_first_activation_and_first_rollback
           - group: B
             tests: >-
               tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_failed_rollback_recovers_with_same_authority
               tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_subprocess_termination_at_journal_boundaries
               tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_fsync_failure_requires_durable_retry
+              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_lock_durability_and_gc_boundaries
           - group: C
             tests: >-
               tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_three_successive_activations_and_subsequent_rollback
               tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_rejects_substituted_historical_terminal_observations
               tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_terminal_rollback_reconciliation_requires_durable_retry
+              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_delivery_proof_is_required_before_disruption
           - group: D
             tests: >-
-              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_first_activation_and_first_rollback
-              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_lock_durability_and_gc_boundaries
-              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_delivery_proof_is_required_before_disruption
               tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_pending_rollback_authorization_retries_durably_after_rename
               tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_direct_consumption_requires_durable_intent_and_reconciles_delivery
               tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_rejects_mutated_terminal_rollback_and_recovery_records
@@ -1238,6 +1319,7 @@ jobs:
   validate-runtime-artifact:
     name: Retrieve and validate runtime artifact
     needs:
+      - build-runtime-artifact
       - artifact-integrity-validation
       - public-lifecycle-integration
       - ssh-delivery-retention-integration
@@ -1249,12 +1331,26 @@ jobs:
     steps:
       - name: Require every validation group to succeed
         env:
+          VALIDATION_RUN_FULL: ${{ needs.build-runtime-artifact.outputs.run_full }}
+          REUSE_INTEGRATION: ${{ needs.build-runtime-artifact.outputs.reuse_integration }}
           ARTIFACT_INTEGRITY_RESULT: ${{ needs.artifact-integrity-validation.result }}
           PUBLIC_LIFECYCLE_RESULT: ${{ needs.public-lifecycle-integration.result }}
           SSH_DELIVERY_RESULT: ${{ needs.ssh-delivery-retention-integration.result }}
           COORDINATOR_RESULT: ${{ needs.coordinator-integration.result }}
         run: |
           set -euo pipefail
+          if [ "$VALIDATION_RUN_FULL" != "true" ]; then
+            echo "Docs-only pull request: no application/runtime validation was required."
+            exit 0
+          fi
+          if [ "$REUSE_INTEGRATION" = "true" ]; then
+            test "$ARTIFACT_INTEGRITY_RESULT" = success
+            test "$PUBLIC_LIFECYCLE_RESULT" = skipped
+            test "$SSH_DELIVERY_RESULT" = skipped
+            test "$COORDINATOR_RESULT" = skipped
+            echo "Exact successful PR integration evidence was reused for this dev push."
+            exit 0
+          fi
           printf '%s\n' \
             "artifact-integrity-validation=$ARTIFACT_INTEGRITY_RESULT" \
             "public-lifecycle-integration=$PUBLIC_LIFECYCLE_RESULT" \

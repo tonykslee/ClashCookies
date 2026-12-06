@@ -13,8 +13,17 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # Only supersede runs for the same PR.  Push evidence on dev/main remains
+  # independent and is never canceled by a later PR update.
+  group: ci-${{ github.event.pull_request.number || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   checks:
+    outputs:
+      run_full: ${{ steps.changes.outputs.run_full }}
+      push_evidence_reused: ${{ steps.changes.outputs.push_evidence_reused }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -22,44 +31,55 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Keep the same "checks" job/check-run for branch protection. Only the
-      # expensive steps are skipped for narrowly recognized Markdown changes.
+      # Keep the same "checks" job/check-run for branch protection. The shared
+      # classifier is fail-closed; only a docs-only PR may be lightweight.
       - name: Classify changed files
         id: changes
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          run_full=true
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
             base="$PR_BASE_SHA"
           else
             base="$PUSH_BEFORE_SHA"
           fi
 
-          # Initial pushes and uncertain change ranges run full CI.
-          if [[ -n "$base" && "$base" != "0000000000000000000000000000000000000000" ]]; then
-            changed_files="$(git diff --name-only "$base" "$GITHUB_SHA")"
-            if [[ -n "$changed_files" ]]; then
+          classification="$(python scripts/ci_validation.py classify --base "$base" --head "$GITHUB_SHA" --event "$EVENT_NAME")"
+          printf '%s\n' "$classification" | jq -r '"Classification: \(.classification) / \(.profile)\nChanged paths: \(.changedFiles | join(", "))\nReason: \(.reasons | join("; "))"' >> "$GITHUB_STEP_SUMMARY"
+          run_full="$(printf '%s' "$classification" | jq -r '.runFull')"
+          push_evidence_reused=false
+
+          # A dev push may skip only the exact PR-equivalent Standard CI jobs.
+          # The verifier falls back to full validation for missing, stale,
+          # failed, ambiguous, or event-mismatched evidence.
+          if [[ "$EVENT_NAME" == "push" && "$GITHUB_REF_NAME" == "dev" && "$(printf '%s' "$classification" | jq -r '.classification')" == "ordinary" ]]; then
+            reuse="$(python scripts/ci_validation.py reuse-standard)"
+            printf '%s\n' "$reuse" | jq -r '"Standard CI evidence reuse: \(.reuse) — \(.reason)"' >> "$GITHUB_STEP_SUMMARY"
+            push_evidence_reused="$(printf '%s' "$reuse" | jq -r '.reuse')"
+            if [[ "$push_evidence_reused" == "true" ]]; then
               run_full=false
-              while IFS= read -r file; do
-                case "$file" in
-                  docs/*.md|docs/*.mdx|README.md|CHANGELOG.md|CONTRIBUTING.md) ;;
-                  *) run_full=true; break ;;
-                esac
-              done <<< "$changed_files"
+            fi
+          fi
+          if [[ "$EVENT_NAME" == "pull_request" && "$PR_BASE_REF" == "main" && "$PR_HEAD_REF" == "dev" && "$(printf '%s' "$classification" | jq -r '.classification')" == "ordinary" ]]; then
+            reuse="$(python scripts/ci_validation.py reuse-promotion)"
+            printf '%s\n' "$reuse" | jq -r '"Promotion Standard CI evidence reuse: \(.reuse) — \(.reason)"' >> "$GITHUB_STEP_SUMMARY"
+            push_evidence_reused="$(printf '%s' "$reuse" | jq -r '.reuse')"
+            if [[ "$push_evidence_reused" == "true" ]]; then
+              run_full=false
             fi
           fi
 
           echo "run_full=$run_full" >> "$GITHUB_OUTPUT"
-          if [[ "$run_full" == "true" ]]; then
-            echo "Full CI required"
-          else
-            echo "Documentation-only change: skipping npm install, lint, test and build"
-          fi
+          echo "push_evidence_reused=$push_evidence_reused" >> "$GITHUB_OUTPUT"
+          if [[ "$run_full" == "true" ]]; then echo "Full Standard CI required"; else echo "Standard CI application steps are covered by exact equivalent evidence"; fi
 
       - name: Setup Node.js
         if: steps.changes.outputs.run_full == 'true'
@@ -89,6 +109,8 @@ jobs:
 
   docker-lifecycle:
     name: Real Docker lifecycle
+    needs: checks
+    if: needs.checks.outputs.push_evidence_reused != 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
