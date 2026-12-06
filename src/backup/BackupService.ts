@@ -4,6 +4,7 @@ import { lstat, mkdtemp, readFile, readdir, rm, stat, statfs, writeFile } from "
 import { spawn } from "node:child_process";
 import { request } from "node:https";
 import { join, resolve } from "node:path";
+import { finished } from "node:stream/promises";
 
 export const BACKUP_RETENTION_DAYS = {
   daily: 14,
@@ -786,6 +787,7 @@ export function createB2ObjectStore(
 export async function sha256File(filePath: string, assertCanContinue: () => void = () => undefined): Promise<string> {
   const hash = createHash("sha256");
   const stream = createReadStream(filePath, { highWaterMark: BACKUP_CHECKSUM_HIGH_WATER_MARK_BYTES });
+  const streamClosed = finished(stream).catch(() => undefined);
   try {
     assertCanContinue();
     for await (const chunk of stream) {
@@ -796,6 +798,7 @@ export async function sha256File(filePath: string, assertCanContinue: () => void
     return hash.digest("hex");
   } finally {
     stream.destroy();
+    await streamClosed;
   }
 }
 

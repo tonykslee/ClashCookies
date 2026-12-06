@@ -550,6 +550,48 @@ describe("runBackup", () => {
     expect(await readdir(directory)).toEqual([]);
   });
 
+  it("interrupts during a multichunk checksum before upload, notification, and cleanup", async () => {
+    const directory = await makeDirectory();
+    const uploads: string[] = [];
+    const notifications: string[] = [];
+    let lockHeld = false;
+    let releaseCalls = 0;
+    let interruptionChecks = 0;
+    const dependencies = makeDependencies(
+      makeStore({ put: async ({ key }) => uploads.push(key) })
+    );
+    dependencies.encryptDump = async (_inputPath, outputPath) => {
+      await writeFile(outputPath, Buffer.alloc(128 * 1024 + 1, 0x5a));
+    };
+    dependencies.isInterrupted = () => {
+      interruptionChecks += 1;
+      return interruptionChecks >= 4;
+    };
+    dependencies.executionGuard = {
+      acquire: async () => {
+        lockHeld = true;
+        return {
+          assertHeld: () => expect(lockHeld).toBe(true),
+          release: async () => {
+            releaseCalls += 1;
+            lockHeld = false;
+          },
+        };
+      },
+    };
+    dependencies.notify = async (notification) => notifications.push(notification.event);
+
+    await expect(runBackup({ ...baseConfig, stagingDirectory: directory }, dependencies)).rejects.toMatchObject({
+      code: "backup_interrupted",
+    });
+    expect(interruptionChecks).toBeGreaterThanOrEqual(4);
+    expect(uploads).toEqual([]);
+    expect(notifications).toEqual(["backup_failed"]);
+    expect(await readdir(directory)).toEqual([]);
+    expect(releaseCalls).toBe(1);
+    expect(lockHeld).toBe(false);
+  });
+
   it("re-admits resources after acquiring the deployment lock", async () => {
     const directory = await makeDirectory();
     const dependencies = makeDependencies(makeStore());
