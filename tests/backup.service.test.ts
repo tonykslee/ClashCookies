@@ -24,6 +24,7 @@ import {
   formatBackupError,
   loadBackupConfig,
   runBackup,
+  sha256File,
   verifyBackupRunnerIntegrity,
 } from "../src/backup/BackupService";
 
@@ -401,6 +402,39 @@ describe("command adapters", () => {
   });
 });
 
+describe("sha256File", () => {
+  it("matches the digest of the same binary contents read at once", async () => {
+    const directory = await makeDirectory();
+    const filePath = join(directory, "archive.dump.age");
+    const contents = Buffer.alloc(256 * 1024 + 17);
+    for (let index = 0; index < contents.length; index += 1) contents[index] = index % 251;
+    await writeFile(filePath, contents);
+
+    const expected = createHash("sha256").update(contents).digest("hex");
+    await expect(sha256File(filePath)).resolves.toBe(expected);
+  });
+
+  it("propagates a checksum read failure", async () => {
+    const directory = await makeDirectory();
+    await expect(sha256File(join(directory, "missing.dump.age"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("stops checksum work when the continuation guard reports interruption", async () => {
+    const directory = await makeDirectory();
+    const filePath = join(directory, "archive.dump.age");
+    await writeFile(filePath, Buffer.alloc(256 * 1024, 0x5a));
+    let guardCalls = 0;
+
+    await expect(
+      sha256File(filePath, () => {
+        guardCalls += 1;
+        if (guardCalls > 1) throw new BackupExecutionError("backup_interrupted", { exitStatus: 143 });
+      })
+    ).rejects.toMatchObject({ code: "backup_interrupted" });
+    expect(guardCalls).toBeGreaterThan(1);
+  });
+});
+
 describe("runBackup", () => {
   it("uploads daily and weekly copies with governance retention", async () => {
     const directory = await makeDirectory();
@@ -500,6 +534,62 @@ describe("runBackup", () => {
     );
     expect((await stat(directory)).isDirectory()).toBe(true);
     expect(await readdir(directory)).toEqual([]);
+  });
+
+  it("cleans its owned directory when checksum reading fails", async () => {
+    const directory = await makeDirectory();
+    const dependencies = makeDependencies(makeStore());
+    dependencies.encryptDump = async (_inputPath, outputPath) => {
+      await writeFile(outputPath, "encrypted-dump");
+      await rm(outputPath);
+    };
+
+    await expect(runBackup({ ...baseConfig, stagingDirectory: directory }, dependencies)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect(await readdir(directory)).toEqual([]);
+  });
+
+  it("interrupts during a multichunk checksum before upload, notification, and cleanup", async () => {
+    const directory = await makeDirectory();
+    const uploads: string[] = [];
+    const notifications: string[] = [];
+    let lockHeld = false;
+    let releaseCalls = 0;
+    let interruptionChecks = 0;
+    const dependencies = makeDependencies(
+      makeStore({ put: async ({ key }) => uploads.push(key) })
+    );
+    dependencies.encryptDump = async (_inputPath, outputPath) => {
+      await writeFile(outputPath, Buffer.alloc(128 * 1024 + 1, 0x5a));
+    };
+    dependencies.isInterrupted = () => {
+      interruptionChecks += 1;
+      return interruptionChecks >= 4;
+    };
+    dependencies.executionGuard = {
+      acquire: async () => {
+        lockHeld = true;
+        return {
+          assertHeld: () => expect(lockHeld).toBe(true),
+          release: async () => {
+            releaseCalls += 1;
+            lockHeld = false;
+          },
+        };
+      },
+    };
+    dependencies.notify = async (notification) => notifications.push(notification.event);
+
+    await expect(runBackup({ ...baseConfig, stagingDirectory: directory }, dependencies)).rejects.toMatchObject({
+      code: "backup_interrupted",
+    });
+    expect(interruptionChecks).toBeGreaterThanOrEqual(4);
+    expect(uploads).toEqual([]);
+    expect(notifications).toEqual(["backup_failed"]);
+    expect(await readdir(directory)).toEqual([]);
+    expect(releaseCalls).toBe(1);
+    expect(lockHeld).toBe(false);
   });
 
   it("re-admits resources after acquiring the deployment lock", async () => {
