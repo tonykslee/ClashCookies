@@ -1,0 +1,42 @@
+name: Independent backup freshness
+
+on:
+  schedule:
+    - cron: "37 5 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify expected B2 backup objects
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check explicit activation gate
+        id: activation
+        env:
+          MONITOR_ENABLED: ${{ vars.CLASHCOOKIES_M7C_MONITOR_ENABLED || 'false' }}
+        run: |
+          set -euo pipefail
+          if [[ "$MONITOR_ENABLED" == "true" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "M7c monitor is disabled; no secrets or checkout will be used."
+          fi
+      - name: Checkout default-branch verifier
+        if: steps.activation.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify B2 object freshness
+        if: steps.activation.outputs.enabled == 'true'
+        env:
+          B2_KEY_ID: ${{ secrets.CLASHCOOKIES_M7C_B2_KEY_ID }}
+          B2_APP_KEY: ${{ secrets.CLASHCOOKIES_M7C_B2_APP_KEY }}
+          B2_BUCKET_NAME: clashcookies-prod-backups
+          B2_PREFIX: clashcookies-prod
+          HEALTHCHECKS_URL: ${{ secrets.CLASHCOOKIES_M7C_HEALTHCHECKS_URL }}
+        run: node scripts/backup-freshness-monitor.js
