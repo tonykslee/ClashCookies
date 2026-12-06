@@ -44,6 +44,7 @@ const baseConfig: Omit<BackupConfig, "stagingDirectory"> = {
   maxAttempts: 3,
   executionAttempts: 3,
   deploymentLockFile: "/tmp/clashcookies-deploy.lock.flock",
+  deploymentLockOwnerUid: 1000,
   runnerSha256: "a".repeat(64),
   serviceSha256: "b".repeat(64),
 };
@@ -112,6 +113,7 @@ describe("loadBackupConfig", () => {
     BACKUP_AGE_RECIPIENT_PRIMARY: "age1primary",
     BACKUP_AGE_RECIPIENT_EMERGENCY: "age1emergency",
     BACKUP_DEPLOYMENT_LOCK_FILE: "/home/tilo/apps/clashcookies-prod-deploy.lock.flock",
+    BACKUP_DEPLOYMENT_LOCK_OWNER_UID: "1000",
     BACKUP_RUNNER_SHA256: "a".repeat(64),
     BACKUP_SERVICE_SHA256: "b".repeat(64),
   };
@@ -145,6 +147,9 @@ describe("loadBackupConfig", () => {
     expect(() => loadBackupConfig({ ...configEnv, BACKUP_SERVICE_SHA256: "not-a-digest" })).toThrow(
       "BACKUP_SERVICE_SHA256"
     );
+    expect(() => loadBackupConfig({ ...configEnv, BACKUP_DEPLOYMENT_LOCK_OWNER_UID: "" })).toThrow(
+      "BACKUP_DEPLOYMENT_LOCK_OWNER_UID"
+    );
     expect(loadBackupConfig(configEnv).executionAttempts).toBe(3);
   });
 
@@ -167,6 +172,7 @@ describe("loadBackupConfig", () => {
     expect(backupEnvExample).toContain("BACKUP_DEPLOYMENT_LOCK_FILE=/home/tilo/apps/clashcookies-prod-deploy.lock.flock");
     expect(backupEnvExample).toContain("BACKUP_RUNNER_SHA256=");
     expect(backupEnvExample).toContain("BACKUP_SERVICE_SHA256=");
+    expect(backupEnvExample).toContain("BACKUP_DEPLOYMENT_LOCK_OWNER_UID=");
   });
 
   it("documents readable service files and strict service-account password permissions", async () => {
@@ -244,6 +250,7 @@ describe("M7b resource and lock admission", () => {
     const directory = await makeDirectory();
     const lockPath = join(directory, "deployment.lock.flock");
     writeFileSync(lockPath, "", { mode: 0o600 });
+    const lockStats = await stat(lockPath);
     const holder = spawn("/usr/bin/flock", ["-n", lockPath, process.execPath, "-e", "process.stdout.write('ready'); setTimeout(() => undefined, 2000)"], {
       stdio: ["ignore", "pipe", "ignore"],
     });
@@ -254,7 +261,7 @@ describe("M7b resource and lock admission", () => {
     const descriptor = openSync(lockPath, "r");
     const env = { LISTEN_FDS: "1", LISTEN_FDNAMES: "fb027-deploy-lock" };
     const guard = createDeploymentLockGuard(
-      { ...baseConfig, deploymentLockFile: lockPath },
+      { ...baseConfig, deploymentLockFile: lockPath, deploymentLockOwnerUid: lockStats.uid },
       { descriptorFd: descriptor, environment: env }
     );
     await expect(guard.acquire()).rejects.toMatchObject({ reason: "deployment_busy" });

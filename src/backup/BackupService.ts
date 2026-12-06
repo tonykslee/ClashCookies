@@ -52,6 +52,7 @@ export type BackupConfig = {
   maxAttempts: number;
   executionAttempts: number;
   deploymentLockFile: string;
+  deploymentLockOwnerUid: number;
   runnerSha256: string;
   serviceSha256: string;
   heartbeatUrl?: string;
@@ -251,6 +252,7 @@ export function loadBackupConfig(env: NodeJS.ProcessEnv = process.env): BackupCo
   if (!/^[a-f0-9]{64}$/.test(serviceSha256)) throw new Error("BACKUP_SERVICE_SHA256 must be a 64-character SHA-256 digest");
   const deploymentLockFile = requiredValue(env, "BACKUP_DEPLOYMENT_LOCK_FILE");
   if (!deploymentLockFile.startsWith("/")) throw new Error("BACKUP_DEPLOYMENT_LOCK_FILE must be absolute");
+  const deploymentLockOwnerUid = parsePositiveInteger(env, "BACKUP_DEPLOYMENT_LOCK_OWNER_UID", 0);
 
   return {
     databaseService: requiredValue(env, "BACKUP_DATABASE_SERVICE"),
@@ -271,6 +273,7 @@ export function loadBackupConfig(env: NodeJS.ProcessEnv = process.env): BackupCo
       BACKUP_RESOURCE_THRESHOLDS.maximumExecutionAttempts
     ),
     deploymentLockFile,
+    deploymentLockOwnerUid,
     runnerSha256,
     serviceSha256,
     heartbeatUrl: env.BACKUP_HEARTBEAT_URL?.trim() || undefined,
@@ -386,7 +389,12 @@ function validateDeploymentLockDescriptor(config: BackupConfig, options: Require
   }
   try {
     const descriptorStats = fstatSync(options.descriptorFd);
-    if (!descriptorStats.isFile() || descriptorStats.nlink !== 1 || (descriptorStats.mode & 0o077) !== 0) {
+    if (
+      !descriptorStats.isFile() ||
+      descriptorStats.nlink !== 1 ||
+      (descriptorStats.mode & 0o077) !== 0 ||
+      descriptorStats.uid !== config.deploymentLockOwnerUid
+    ) {
       throw deferredError("lock_descriptor_invalid", false);
     }
   } catch (error) {
