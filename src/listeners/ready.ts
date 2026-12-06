@@ -114,7 +114,10 @@ import {
   resolveWarEventPollIntervalMsFromEnv,
 } from "../services/WarEventPollScheduleService";
 import { MirrorSyncService } from "../services/MirrorSyncService";
-import { MemoryAttributionService } from "../services/MemoryAttributionService";
+import {
+  MemoryAttributionService,
+  runWithAcceptedMemoryWorkload,
+} from "../services/MemoryAttributionService";
 import {
   AllianceClanMembershipIntervalService,
   type AllianceClanRosterObservation,
@@ -672,7 +675,7 @@ export default (client: Client, cocService: CoCService): void => {
         warLookupInFlight: warLookupCache.size,
       },
     }));
-    memoryAttributionService.logBaseline();
+    memoryAttributionService.startSampler();
     dozzleLog.info(`[polling-mode] mode=${pollingMode}`);
 
     const observeTrackedClans = async (activityObserveCycleId: string, scheduledAtMs: number): Promise<{
@@ -893,7 +896,11 @@ export default (client: Client, cocService: CoCService): void => {
           nextScheduledAtMs: scheduledAtMs + intervalMs,
         },
         async () => {
-          await pollCycleGuard.run("activity_observe_cycle", async () => {
+          await runWithAcceptedMemoryWorkload(
+            (execute) => pollCycleGuard.run("activity_observe_cycle", execute),
+            "activity_observe_cycle",
+            memoryAttributionService,
+            async () => {
             const queueStatus = cocRequestQueueService.getStatus();
             if (queueStatus.degraded) {
               console.warn(
@@ -998,7 +1005,8 @@ export default (client: Client, cocService: CoCService): void => {
                 console.error(`observe run timestamp write failed: ${formatError(err)}`);
               }
             });
-          });
+            },
+          );
         },
       );
       dozzleLog.info(
@@ -1030,15 +1038,6 @@ export default (client: Client, cocService: CoCService): void => {
       return Math.max(0, intervalMs - elapsedMs);
     };
 
-    const runObservedCycleWithMemory = async (scheduledAtMs: number = Date.now()) => {
-      const memoryScope = memoryAttributionService.beginWorkload("activity_observe_cycle");
-      try {
-        await runObservedCycle(scheduledAtMs);
-      } finally {
-        memoryScope.complete();
-      }
-    };
-
     const configuredIntervalMinutes = Number(
       process.env.ACTIVITY_OBSERVE_INTERVAL_MINUTES ?? DEFAULT_OBSERVE_INTERVAL_MINUTES
     );
@@ -1055,7 +1054,7 @@ export default (client: Client, cocService: CoCService): void => {
       intervalMinutes,
       intervalMs,
       initialObserveDelayMs,
-      runObservedCycle: runObservedCycleWithMemory,
+      runObservedCycle,
     });
 
     if (activePollingEnabled) {
@@ -1448,7 +1447,11 @@ export default (client: Client, cocService: CoCService): void => {
           nextScheduledAtMs: scheduledAtMs + warEventPollMs,
         },
         async () => {
-          const guardResult = await pollCycleGuard.run("war_event_poll_cycle", async () => {
+          const guardResult = await runWithAcceptedMemoryWorkload(
+            (execute) => pollCycleGuard.run("war_event_poll_cycle", execute),
+            "war_event_poll_cycle",
+            memoryAttributionService,
+            async () => {
             const queueStatus = cocRequestQueueService.getStatus();
             if (queueStatus.degraded) {
               console.warn(
@@ -1553,7 +1556,8 @@ export default (client: Client, cocService: CoCService): void => {
                 `[cwl-fetch-cycle] event=war_event_poll_cycle group_hit_count=${cwlFetchStats.groupHitCount} group_miss_count=${cwlFetchStats.groupMissCount} war_hit_count=${cwlFetchStats.warHitCount} war_miss_count=${cwlFetchStats.warMissCount} cached_group_count=${cwlFetchStats.cachedGroupCount} cached_war_count=${cwlFetchStats.cachedWarCount}`,
               );
             });
-          });
+            },
+          );
           guardRan = guardResult.ran;
         },
       );
@@ -1611,25 +1615,16 @@ export default (client: Client, cocService: CoCService): void => {
       });
     };
 
-    const runWarEventPollWithMemory = async (scheduledAtMs: number = Date.now()) => {
-      const memoryScope = memoryAttributionService.beginWorkload("war_event_poll_cycle");
-      try {
-        await runWarEventPoll(scheduledAtMs);
-      } finally {
-        memoryScope.complete();
-      }
-    };
-
     if (activePollingEnabled) {
       startupPhase = "war_event_poll";
       await markStartupPhase(startupPhase, { pollingMode });
       setNextNotifyRefreshAtMs(Date.now() + warEventPollMs);
       setNextWarMailRefreshAtMs(Date.now() + warEventPollMs);
-      await runWarEventPollWithMemory(Date.now());
+      await runWarEventPoll(Date.now());
       setInterval(() => {
         setNextNotifyRefreshAtMs(Date.now() + warEventPollMs);
         setNextWarMailRefreshAtMs(Date.now() + warEventPollMs);
-        runWarEventPollWithMemory(Date.now()).catch((err) => {
+        runWarEventPoll(Date.now()).catch((err) => {
           if (isCoCQueueSkippedError(err)) {
             console.warn(`[war-events] poll_skipped reason=${err.message}`);
             return;

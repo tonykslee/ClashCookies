@@ -1,6 +1,7 @@
 import { dozzleLog } from "../helper/dozzleLogger";
 
-type NumericRecord = Record<string, number>;
+type NumericMetric = number | null;
+type NumericRecord = Record<string, NumericMetric>;
 
 export type MemoryAttributionQueueStatus = {
   queueDepth: number;
@@ -12,15 +13,15 @@ export type MemoryAttributionQueueStatus = {
 export type MemoryAttributionSources = {
   discordClient?: unknown;
   queueStatus?: Partial<MemoryAttributionQueueStatus> | null;
-  cacheSizes?: NumericRecord | null;
+  cacheSizes?: Record<string, unknown> | null;
 };
 
 export type MemoryAttributionSnapshot = {
-  rssBytes: number;
-  heapUsedBytes: number;
-  heapTotalBytes: number;
-  externalBytes: number;
-  arrayBuffersBytes: number;
+  rssBytes: NumericMetric;
+  heapUsedBytes: NumericMetric;
+  heapTotalBytes: NumericMetric;
+  externalBytes: NumericMetric;
+  arrayBuffersBytes: NumericMetric;
   discordCacheCardinality: NumericRecord;
   cacheSizes: NumericRecord;
   queueDepths: NumericRecord;
@@ -36,31 +37,77 @@ export type MemoryAttributionWorkload =
   | "fwa_tracked_clan_wars_watch"
   | "fwa_global_clan_wars_sweep";
 
-type MemoryAttributionScope = {
-  complete: (sources?: MemoryAttributionSources) => void;
+export type MemoryAttributionMeasurement = {
+  workload: MemoryAttributionWorkload;
+  durationMs: number;
+  observedSampleCount: number;
+  peakConcurrentWorkloadCount: number;
+  peakOverlapWorkloadCount: number;
+  observedMaxRssBytes: NumericMetric;
+  observedMaxHeapUsedBytes: NumericMetric;
+  observedMaxHeapTotalBytes: NumericMetric;
+  observedMaxExternalBytes: NumericMetric;
+  observedMaxArrayBuffersBytes: NumericMetric;
+};
+
+export type MemoryAttributionScope = {
+  complete: (sources?: MemoryAttributionSources) => MemoryAttributionMeasurement | null;
 };
 
 type SourceProvider = () => MemoryAttributionSources;
+type SnapshotCapture = (sources: MemoryAttributionSources) => MemoryAttributionSnapshot;
+type LogFunction = (message: string) => void;
 
-function finiteNonNegativeInteger(value: unknown): number {
+type ActiveWorkload = {
+  workload: MemoryAttributionWorkload;
+  startedAtMs: number;
+  before: MemoryAttributionSnapshot;
+  observedMax: MemoryAttributionSnapshot;
+  observedSampleCount: number;
+  peakConcurrentWorkloadCount: number;
+  peakOverlapWorkloadCount: number;
+};
+
+export type MemoryAttributionServiceOptions = {
+  enabled?: boolean;
+  sampleIntervalMs?: number;
+  capture?: SnapshotCapture;
+  log?: LogFunction;
+  now?: () => number;
+  setInterval?: typeof setInterval;
+  clearInterval?: typeof clearInterval;
+};
+
+export type MemoryAttributionGuardResult<T> = {
+  ran: boolean;
+  value?: T;
+};
+
+function finiteNonNegativeInteger(value: unknown): number | null {
+  if (value === null || value === undefined) return null;
   const parsed = Number(value);
-  if (!Number.isFinite(parsed) || parsed < 0) return 0;
+  if (!Number.isFinite(parsed) || parsed < 0) return null;
   return Math.trunc(parsed);
 }
 
-function readSize(value: unknown): number {
+function readSize(value: unknown): number | null {
   return finiteNonNegativeInteger((value as { size?: unknown } | null)?.size);
 }
 
-function readCacheSize(value: unknown): number {
+function readCacheSize(value: unknown): number | null {
   const cache = (value as { cache?: unknown } | null)?.cache;
   return readSize(cache);
 }
 
-function readCollectionValues(value: unknown): Iterable<unknown> {
+function readCollectionValues(value: unknown): Iterable<unknown> | null {
   const collection = value as { values?: (() => IterableIterator<unknown>) | null } | null;
-  if (typeof collection?.values !== "function") return [];
+  if (typeof collection?.values !== "function") return null;
   return collection.values();
+}
+
+function addNullable(left: number | null, right: number | null): number | null {
+  if (left === null || right === null) return null;
+  return left + right;
 }
 
 /** Purpose: count only aggregate Discord cache cardinalities without retaining Discord objects. */
@@ -70,32 +117,38 @@ export function collectDiscordCacheCardinality(client: unknown): NumericRecord {
     users?: unknown;
     channels?: unknown;
   } | null;
-  const guilds = readCollectionValues((clientValue?.guilds as { cache?: unknown } | null)?.cache);
-  const channels = readCollectionValues((clientValue?.channels as { cache?: unknown } | null)?.cache);
+  const guildCache = (clientValue?.guilds as { cache?: unknown } | null)?.cache;
+  const channelCache = (clientValue?.channels as { cache?: unknown } | null)?.cache;
+  const guilds = readCollectionValues(guildCache);
+  const channels = readCollectionValues(channelCache);
 
-  let guildMembers = 0;
-  let guildRoles = 0;
-  let guildChannels = 0;
-  let guildThreads = 0;
-  let guildPresences = 0;
-  for (const guild of guilds) {
-    const guildValue = guild as {
-      members?: unknown;
-      roles?: unknown;
-      channels?: unknown;
-      threads?: unknown;
-      presences?: unknown;
-    };
-    guildMembers += readCacheSize(guildValue.members);
-    guildRoles += readCacheSize(guildValue.roles);
-    guildChannels += readCacheSize(guildValue.channels);
-    guildThreads += readCacheSize(guildValue.threads);
-    guildPresences += readCacheSize(guildValue.presences);
+  let guildMembers: number | null = guilds === null ? null : 0;
+  let guildRoles: number | null = guilds === null ? null : 0;
+  let guildChannels: number | null = guilds === null ? null : 0;
+  let guildThreads: number | null = guilds === null ? null : 0;
+  let guildPresences: number | null = guilds === null ? null : 0;
+  if (guilds !== null) {
+    for (const guild of guilds) {
+      const guildValue = guild as {
+        members?: unknown;
+        roles?: unknown;
+        channels?: unknown;
+        threads?: unknown;
+        presences?: unknown;
+      };
+      guildMembers = addNullable(guildMembers, readCacheSize(guildValue.members));
+      guildRoles = addNullable(guildRoles, readCacheSize(guildValue.roles));
+      guildChannels = addNullable(guildChannels, readCacheSize(guildValue.channels));
+      guildThreads = addNullable(guildThreads, readCacheSize(guildValue.threads));
+      guildPresences = addNullable(guildPresences, readCacheSize(guildValue.presences));
+    }
   }
 
-  let messageCaches = 0;
-  for (const channel of channels) {
-    messageCaches += readCacheSize((channel as { messages?: unknown }).messages);
+  let messageCaches: number | null = channels === null ? null : 0;
+  if (channels !== null) {
+    for (const channel of channels) {
+      messageCaches = addNullable(messageCaches, readCacheSize((channel as { messages?: unknown }).messages));
+    }
   }
 
   return {
@@ -121,11 +174,29 @@ function normalizeNumericRecord(input: Record<string, unknown> | null | undefine
   return result;
 }
 
+function unavailableSnapshot(): MemoryAttributionSnapshot {
+  return {
+    rssBytes: null,
+    heapUsedBytes: null,
+    heapTotalBytes: null,
+    externalBytes: null,
+    arrayBuffersBytes: null,
+    discordCacheCardinality: {},
+    cacheSizes: {},
+    queueDepths: {},
+  };
+}
+
 /** Purpose: capture non-overlapping labels for process memory plus bounded aggregate cache/queue evidence. */
 export function captureMemoryAttributionSnapshot(
   sources: MemoryAttributionSources = {},
 ): MemoryAttributionSnapshot {
-  const usage = process.memoryUsage();
+  let usage: Partial<NodeJS.MemoryUsage> = {};
+  try {
+    usage = process.memoryUsage();
+  } catch {
+    usage = {};
+  }
   let discordCacheCardinality: NumericRecord = {};
   try {
     discordCacheCardinality = collectDiscordCacheCardinality(sources.discordClient);
@@ -151,39 +222,73 @@ export function captureMemoryAttributionSnapshot(
 
 function formatSnapshot(prefix: string, snapshot: MemoryAttributionSnapshot): string {
   return [
-    `${prefix}rss_bytes=${snapshot.rssBytes}`,
-    `${prefix}heap_used_bytes=${snapshot.heapUsedBytes}`,
-    `${prefix}heap_total_bytes=${snapshot.heapTotalBytes}`,
-    `${prefix}external_bytes=${snapshot.externalBytes}`,
-    `${prefix}array_buffers_bytes=${snapshot.arrayBuffersBytes}`,
+    `${prefix}rss_bytes=${snapshot.rssBytes ?? "unavailable"}`,
+    `${prefix}heap_used_bytes=${snapshot.heapUsedBytes ?? "unavailable"}`,
+    `${prefix}heap_total_bytes=${snapshot.heapTotalBytes ?? "unavailable"}`,
+    `${prefix}external_bytes=${snapshot.externalBytes ?? "unavailable"}`,
+    `${prefix}array_buffers_bytes=${snapshot.arrayBuffersBytes ?? "unavailable"}`,
     `${prefix}discord_cache=${JSON.stringify(snapshot.discordCacheCardinality)}`,
     `${prefix}app_cache=${JSON.stringify(snapshot.cacheSizes)}`,
     `${prefix}queue=${JSON.stringify(snapshot.queueDepths)}`,
   ].join(" ");
 }
 
+function delta(left: number | null, right: number | null): number | "unavailable" {
+  return left === null || right === null ? "unavailable" : right - left;
+}
+
 function formatDeltas(before: MemoryAttributionSnapshot, after: MemoryAttributionSnapshot): string {
   return [
-    `delta_rss_bytes=${after.rssBytes - before.rssBytes}`,
-    `delta_heap_used_bytes=${after.heapUsedBytes - before.heapUsedBytes}`,
-    `delta_heap_total_bytes=${after.heapTotalBytes - before.heapTotalBytes}`,
-    `delta_external_bytes=${after.externalBytes - before.externalBytes}`,
-    `delta_array_buffers_bytes=${after.arrayBuffersBytes - before.arrayBuffersBytes}`,
+    `delta_rss_bytes=${delta(before.rssBytes, after.rssBytes)}`,
+    `delta_heap_used_bytes=${delta(before.heapUsedBytes, after.heapUsedBytes)}`,
+    `delta_heap_total_bytes=${delta(before.heapTotalBytes, after.heapTotalBytes)}`,
+    `delta_external_bytes=${delta(before.externalBytes, after.externalBytes)}`,
+    `delta_array_buffers_bytes=${delta(before.arrayBuffersBytes, after.arrayBuffersBytes)}`,
   ].join(" ");
 }
 
-/** Purpose: emit bounded workload snapshots while tracking overlapping scheduler execution. */
+function parseEnabled(value: string | undefined): boolean {
+  return value?.trim().toLowerCase() === "true";
+}
+
+function resolveSampleIntervalMs(value: number | undefined): number {
+  const parsed = finiteNonNegativeInteger(value ?? process.env.MEMORY_ATTRIBUTION_SAMPLE_INTERVAL_MS);
+  return Math.min(60 * 60 * 1000, Math.max(1000, parsed ?? 60 * 1000));
+}
+
+function maxMetric(left: number | null, right: number | null): number | null {
+  if (left === null) return right;
+  if (right === null) return left;
+  return Math.max(left, right);
+}
+
+/** Purpose: emit bounded process samples while tracking overlapping scheduler execution. */
 export class MemoryAttributionService {
   private static singleton: MemoryAttributionService | null = null;
 
-  private readonly activeWorkloads = new Map<MemoryAttributionWorkload, number>();
-  private readonly sampleEvery = Math.max(
-    1,
-    finiteNonNegativeInteger(process.env.MEMORY_ATTRIBUTION_SAMPLE_EVERY) || 1,
-  );
+  private readonly enabled: boolean;
+  private readonly sampleIntervalMs: number;
+  private readonly capture: SnapshotCapture;
+  private readonly log: LogFunction;
+  private readonly now: () => number;
+  private readonly setIntervalFn: typeof setInterval;
+  private readonly clearIntervalFn: typeof clearInterval;
+  private readonly activeWorkloads = new Map<number, ActiveWorkload>();
+  private nextWorkloadId = 1;
   private sampleCount = 0;
   private peakConcurrentWorkloads = 0;
   private sourceProvider: SourceProvider | null = null;
+  private sampler: ReturnType<typeof setInterval> | null = null;
+
+  constructor(options: MemoryAttributionServiceOptions = {}) {
+    this.enabled = options.enabled ?? parseEnabled(process.env.MEMORY_ATTRIBUTION_ENABLED);
+    this.sampleIntervalMs = resolveSampleIntervalMs(options.sampleIntervalMs);
+    this.capture = options.capture ?? captureMemoryAttributionSnapshot;
+    this.log = options.log ?? ((message) => dozzleLog.info(message));
+    this.now = options.now ?? Date.now;
+    this.setIntervalFn = options.setInterval ?? setInterval;
+    this.clearIntervalFn = options.clearInterval ?? clearInterval;
+  }
 
   static getInstance(): MemoryAttributionService {
     if (!MemoryAttributionService.singleton) {
@@ -197,50 +302,127 @@ export class MemoryAttributionService {
     this.sourceProvider = provider;
   }
 
-  /** Purpose: emit one startup snapshot using only aggregate numeric measurements. */
-  logBaseline(sources: MemoryAttributionSources = {}): void {
-    const snapshot = captureMemoryAttributionSnapshot(this.mergeSources(sources));
-    dozzleLog.info(
-      `[memory-attribution] event=baseline workload=startup_baseline active_workload_count=${this.totalActiveWorkloads()} peak_concurrent_workload_count=${this.peakConcurrentWorkloads} ${formatSnapshot("", snapshot)} note=rss_is_process_envelope_heap_total_includes_heap_used_array_buffers_are_reported_separately_and_may_be_in_external`,
-    );
+  /** Purpose: start one process-wide sampler; disabled diagnostics do no capture or logging. */
+  startSampler(sources: MemoryAttributionSources = {}): void {
+    if (!this.enabled || this.sampler !== null) return;
+    this.sampleNow(sources);
+    try {
+      this.sampler = this.setIntervalFn(() => {
+        this.sampleNow();
+      }, this.sampleIntervalMs);
+    } catch {
+      this.sampler = null;
+    }
+  }
+
+  stopSampler(): void {
+    if (this.sampler === null) return;
+    try {
+      this.clearIntervalFn(this.sampler);
+    } catch {
+      // Diagnostics must never affect runtime shutdown or scheduler progress.
+    }
+    this.sampler = null;
+  }
+
+  sampleNow(sources: MemoryAttributionSources = {}): MemoryAttributionSnapshot | null {
+    if (!this.enabled) return null;
+    const snapshot = this.captureSnapshot(sources);
+    this.sampleCount += 1;
+    if (this.activeWorkloads.size === 0) {
+      this.safeLog(
+        `[memory-attribution] event=sample phase=idle sample_count=${this.sampleCount} ${formatSnapshot("", snapshot)} note=categories_are_not_additive`,
+      );
+      return snapshot;
+    }
+    for (const workload of this.activeWorkloads.values()) {
+      workload.observedMax = this.mergeProcessMaxima(workload.observedMax, snapshot);
+      workload.observedSampleCount += 1;
+    }
+    this.updateOverlapPeaks();
+    return snapshot;
   }
 
   /** Purpose: expose aggregate tracker state for deterministic diagnostics tests. */
-  getRuntimeDiagnostics(): Record<string, number> {
+  getRuntimeDiagnostics(): Record<string, number | boolean> {
     return {
-      activeWorkloadCount: this.totalActiveWorkloads(),
+      enabled: this.enabled,
+      activeWorkloadCount: this.activeWorkloads.size,
       peakConcurrentWorkloadCount: this.peakConcurrentWorkloads,
       sampleCount: this.sampleCount,
+      samplerRunning: this.sampler !== null,
     };
   }
 
-  /** Purpose: begin one bounded before/after workload measurement. */
+  /** Purpose: begin one bounded workload measurement after its poll guard has accepted execution. */
   beginWorkload(
     workload: MemoryAttributionWorkload,
     sources: MemoryAttributionSources = {},
   ): MemoryAttributionScope {
-    this.sampleCount += 1;
-    const shouldLog = this.sampleCount % this.sampleEvery === 0;
-    const startedAtMs = Date.now();
-    const before = shouldLog
-      ? captureMemoryAttributionSnapshot(this.mergeSources(sources))
-      : null;
-    const activeCount = this.incrementWorkload(workload);
-    this.peakConcurrentWorkloads = Math.max(this.peakConcurrentWorkloads, activeCount);
+    if (!this.enabled) return { complete: () => null };
+    const before = this.captureSnapshot(sources);
+    const state: ActiveWorkload = {
+      workload,
+      startedAtMs: this.now(),
+      before,
+      observedMax: before,
+      observedSampleCount: 0,
+      peakConcurrentWorkloadCount: 0,
+      peakOverlapWorkloadCount: 0,
+    };
+    const id = this.nextWorkloadId;
+    this.nextWorkloadId += 1;
+    this.activeWorkloads.set(id, state);
+    this.updateOverlapPeaks();
     let completed = false;
 
     return {
       complete: (completionSources = {}) => {
-        if (completed) return;
+        if (completed) return null;
         completed = true;
-        const remaining = this.decrementWorkload(workload);
-        if (!shouldLog || !before) return;
-        const after = captureMemoryAttributionSnapshot(this.mergeSources(completionSources));
-        dozzleLog.info(
-          `[memory-attribution] event=workload_complete workload=${workload} duration_ms=${Math.max(0, Date.now() - startedAtMs)} active_workload_count=${this.totalActiveWorkloads()} peak_concurrent_workload_count=${this.peakConcurrentWorkloads} ${formatSnapshot("before_", before)} ${formatSnapshot("after_", after)} ${formatDeltas(before, after)} remaining_workload_count=${remaining} note=categories_are_not_additive`,
-        );
+        let measurement: MemoryAttributionMeasurement | null = null;
+        try {
+          const after = this.captureSnapshot(completionSources);
+          state.observedMax = this.mergeProcessMaxima(state.observedMax, after);
+          measurement = {
+            workload: state.workload,
+            durationMs: Math.max(0, this.now() - state.startedAtMs),
+            observedSampleCount: state.observedSampleCount,
+            peakConcurrentWorkloadCount: state.peakConcurrentWorkloadCount,
+            peakOverlapWorkloadCount: state.peakOverlapWorkloadCount,
+            observedMaxRssBytes: state.observedMax.rssBytes,
+            observedMaxHeapUsedBytes: state.observedMax.heapUsedBytes,
+            observedMaxHeapTotalBytes: state.observedMax.heapTotalBytes,
+            observedMaxExternalBytes: state.observedMax.externalBytes,
+            observedMaxArrayBuffersBytes: state.observedMax.arrayBuffersBytes,
+          };
+          this.safeLog(
+            `[memory-attribution] event=workload_complete workload=${state.workload} duration_ms=${measurement.durationMs} observed_sample_count=${measurement.observedSampleCount} peak_concurrent_workload_count=${measurement.peakConcurrentWorkloadCount} peak_overlap_workload_count=${measurement.peakOverlapWorkloadCount} ${formatSnapshot("before_", state.before)} ${formatSnapshot("after_", after)} observed_max_rss_bytes=${measurement.observedMaxRssBytes ?? "unavailable"} observed_max_heap_used_bytes=${measurement.observedMaxHeapUsedBytes ?? "unavailable"} observed_max_heap_total_bytes=${measurement.observedMaxHeapTotalBytes ?? "unavailable"} observed_max_external_bytes=${measurement.observedMaxExternalBytes ?? "unavailable"} observed_max_array_buffers_bytes=${measurement.observedMaxArrayBuffersBytes ?? "unavailable"} ${formatDeltas(state.before, after)} note=categories_are_not_additive_and_observed_maxima_are_sampled`,
+          );
+        } catch {
+          // Capture and logging are diagnostic-only and cannot mask the workload.
+        } finally {
+          this.activeWorkloads.delete(id);
+        }
+        return measurement;
       },
     };
+  }
+
+  private captureSnapshot(sources: MemoryAttributionSources): MemoryAttributionSnapshot {
+    try {
+      return this.capture(this.mergeSources(sources));
+    } catch {
+      return unavailableSnapshot();
+    }
+  }
+
+  private safeLog(message: string): void {
+    try {
+      this.log(message);
+    } catch {
+      // Diagnostic logging is best effort and must not affect application work.
+    }
   }
 
   private mergeSources(sources: MemoryAttributionSources): MemoryAttributionSources {
@@ -262,21 +444,46 @@ export class MemoryAttributionService {
     };
   }
 
-  private incrementWorkload(workload: MemoryAttributionWorkload): number {
-    this.activeWorkloads.set(workload, (this.activeWorkloads.get(workload) ?? 0) + 1);
-    return this.totalActiveWorkloads();
+  private mergeProcessMaxima(
+    left: MemoryAttributionSnapshot,
+    right: MemoryAttributionSnapshot,
+  ): MemoryAttributionSnapshot {
+    return {
+      ...left,
+      rssBytes: maxMetric(left.rssBytes, right.rssBytes),
+      heapUsedBytes: maxMetric(left.heapUsedBytes, right.heapUsedBytes),
+      heapTotalBytes: maxMetric(left.heapTotalBytes, right.heapTotalBytes),
+      externalBytes: maxMetric(left.externalBytes, right.externalBytes),
+      arrayBuffersBytes: maxMetric(left.arrayBuffersBytes, right.arrayBuffersBytes),
+    };
   }
 
-  private decrementWorkload(workload: MemoryAttributionWorkload): number {
-    const next = Math.max(0, (this.activeWorkloads.get(workload) ?? 1) - 1);
-    if (next === 0) this.activeWorkloads.delete(workload);
-    else this.activeWorkloads.set(workload, next);
-    return this.totalActiveWorkloads();
+  private updateOverlapPeaks(): void {
+    const activeCount = this.activeWorkloads.size;
+    this.peakConcurrentWorkloads = Math.max(this.peakConcurrentWorkloads, activeCount);
+    for (const workload of this.activeWorkloads.values()) {
+      workload.peakConcurrentWorkloadCount = Math.max(workload.peakConcurrentWorkloadCount, activeCount);
+      workload.peakOverlapWorkloadCount = Math.max(
+        workload.peakOverlapWorkloadCount,
+        Math.max(0, activeCount - 1),
+      );
+    }
   }
+}
 
-  private totalActiveWorkloads(): number {
-    let total = 0;
-    for (const count of this.activeWorkloads.values()) total += count;
-    return total;
-  }
+/** Purpose: keep memory scopes inside accepted poll-guard callbacks so skipped attempts are not measured. */
+export async function runWithAcceptedMemoryWorkload<T>(
+  runGuard: (execute: () => Promise<T>) => Promise<MemoryAttributionGuardResult<T>>,
+  workload: MemoryAttributionWorkload,
+  service: MemoryAttributionService,
+  execute: () => Promise<T>,
+): Promise<MemoryAttributionGuardResult<T>> {
+  return runGuard(async () => {
+    const scope = service.beginWorkload(workload);
+    try {
+      return await execute();
+    } finally {
+      scope.complete();
+    }
+  });
 }
