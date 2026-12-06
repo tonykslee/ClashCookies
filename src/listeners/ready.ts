@@ -115,6 +115,10 @@ import {
 } from "../services/WarEventPollScheduleService";
 import { MirrorSyncService } from "../services/MirrorSyncService";
 import {
+  MemoryAttributionService,
+  runWithAcceptedMemoryWorkload,
+} from "../services/MemoryAttributionService";
+import {
   AllianceClanMembershipIntervalService,
   type AllianceClanRosterObservation,
 } from "../services/AllianceClanMembershipIntervalService";
@@ -660,6 +664,18 @@ export default (client: Client, cocService: CoCService): void => {
     const mirrorSyncService = new MirrorSyncService();
     const heatMapRefRebuildService = new HeatMapRefRebuildService();
     const warLookupCache: Map<string, Promise<unknown>> = new Map();
+    const memoryAttributionService = MemoryAttributionService.getInstance();
+    const telemetryIngest = TelemetryIngestService.getInstance();
+    memoryAttributionService.setSourceProvider(() => ({
+      discordClient: client,
+      queueStatus: cocRequestQueueService.getStatus(),
+      cacheSizes: {
+        ...telemetryIngest.getMemoryDiagnostics(),
+        ...todoSnapshotService.getMemoryDiagnostics(),
+        warLookupInFlight: warLookupCache.size,
+      },
+    }));
+    memoryAttributionService.startSampler();
     dozzleLog.info(`[polling-mode] mode=${pollingMode}`);
 
     const observeTrackedClans = async (activityObserveCycleId: string, scheduledAtMs: number): Promise<{
@@ -880,7 +896,11 @@ export default (client: Client, cocService: CoCService): void => {
           nextScheduledAtMs: scheduledAtMs + intervalMs,
         },
         async () => {
-          await pollCycleGuard.run("activity_observe_cycle", async () => {
+          await runWithAcceptedMemoryWorkload(
+            (execute) => pollCycleGuard.run("activity_observe_cycle", execute),
+            "activity_observe_cycle",
+            memoryAttributionService,
+            async () => {
             const queueStatus = cocRequestQueueService.getStatus();
             if (queueStatus.degraded) {
               console.warn(
@@ -985,7 +1005,8 @@ export default (client: Client, cocService: CoCService): void => {
                 console.error(`observe run timestamp write failed: ${formatError(err)}`);
               }
             });
-          });
+            },
+          );
         },
       );
       dozzleLog.info(
@@ -1426,7 +1447,11 @@ export default (client: Client, cocService: CoCService): void => {
           nextScheduledAtMs: scheduledAtMs + warEventPollMs,
         },
         async () => {
-          const guardResult = await pollCycleGuard.run("war_event_poll_cycle", async () => {
+          const guardResult = await runWithAcceptedMemoryWorkload(
+            (execute) => pollCycleGuard.run("war_event_poll_cycle", execute),
+            "war_event_poll_cycle",
+            memoryAttributionService,
+            async () => {
             const queueStatus = cocRequestQueueService.getStatus();
             if (queueStatus.degraded) {
               console.warn(
@@ -1531,7 +1556,8 @@ export default (client: Client, cocService: CoCService): void => {
                 `[cwl-fetch-cycle] event=war_event_poll_cycle group_hit_count=${cwlFetchStats.groupHitCount} group_miss_count=${cwlFetchStats.groupMissCount} war_hit_count=${cwlFetchStats.warHitCount} war_miss_count=${cwlFetchStats.warMissCount} cached_group_count=${cwlFetchStats.cachedGroupCount} cached_war_count=${cwlFetchStats.cachedWarCount}`,
               );
             });
-          });
+            },
+          );
           guardRan = guardResult.ran;
         },
       );

@@ -7,6 +7,7 @@ import { FwaWarMembersSyncService } from "./FwaWarMembersSyncService";
 import { FwaClanWarsSyncService } from "./FwaClanWarsSyncService";
 import { FwaClanWarsWatchService } from "./FwaClanWarsWatchService";
 import { FwaFeedSyncStateService } from "./FwaFeedSyncStateService";
+import { MemoryAttributionService } from "../MemoryAttributionService";
 
 type SchedulerConfig = {
   clansEnabled: boolean;
@@ -116,6 +117,7 @@ export class FwaFeedSchedulerService {
   private watchInProgress = false;
   private globalWarsInProgress = false;
   private readonly trackedClanWarsWatchSummaryLogGate = new SteadyStateLogGate();
+  private readonly memoryAttributionService = MemoryAttributionService.getInstance();
 
   /** Purpose: initialize scheduler config from env with safe minimum intervals and bounded defaults. */
   constructor(options: FwaFeedSchedulerOptions = {}) {
@@ -211,6 +213,7 @@ export class FwaFeedSchedulerService {
   async runClansJob(): Promise<void> {
     if (this.clansInProgress) return;
     this.clansInProgress = true;
+    const memoryScope = this.memoryAttributionService.beginWorkload("fwa_clans_catalog_sync");
     const now = new Date();
     const scope = { feedType: "CLANS" as const, scopeType: "GLOBAL" as const, scopeKey: null };
     try {
@@ -265,6 +268,7 @@ export class FwaFeedSchedulerService {
       throw error;
     } finally {
       this.clansInProgress = false;
+      memoryScope.complete();
     }
   }
 
@@ -272,6 +276,7 @@ export class FwaFeedSchedulerService {
   async runTrackedClanMembersJob(): Promise<void> {
     if (this.membersInProgress) return;
     this.membersInProgress = true;
+    const memoryScope = this.memoryAttributionService.beginWorkload("fwa_clan_members_sync");
     const now = new Date();
     const scope = {
       feedType: "CLAN_MEMBERS" as const,
@@ -319,6 +324,7 @@ export class FwaFeedSchedulerService {
       throw error;
     } finally {
       this.membersInProgress = false;
+      memoryScope.complete();
     }
   }
 
@@ -326,6 +332,7 @@ export class FwaFeedSchedulerService {
   async runWarMembersSweepJob(): Promise<void> {
     if (this.warMembersInProgress) return;
     this.warMembersInProgress = true;
+    const memoryScope = this.memoryAttributionService.beginWorkload("fwa_war_members_sweep");
     const now = new Date();
     const scope = { feedType: "WAR_MEMBERS" as const, scopeType: "GLOBAL" as const, scopeKey: "SWEEP" };
     const nextEligibleAt = new Date(now.getTime() + this.config.sweepTickIntervalMs);
@@ -370,6 +377,7 @@ export class FwaFeedSchedulerService {
       throw error;
     } finally {
       this.warMembersInProgress = false;
+      memoryScope.complete();
     }
   }
 
@@ -377,6 +385,7 @@ export class FwaFeedSchedulerService {
   async runTrackedClanWarsWatchJob(): Promise<void> {
     if (this.watchInProgress) return;
     this.watchInProgress = true;
+    const memoryScope = this.memoryAttributionService.beginWorkload("fwa_tracked_clan_wars_watch");
     const now = new Date();
     const scope = {
       feedType: "CLAN_WARS" as const,
@@ -434,6 +443,7 @@ export class FwaFeedSchedulerService {
       throw error;
     } finally {
       this.watchInProgress = false;
+      memoryScope.complete();
     }
   }
 
@@ -441,6 +451,7 @@ export class FwaFeedSchedulerService {
   async runGlobalClanWarsSweepJob(): Promise<void> {
     if (this.globalWarsInProgress) return;
     this.globalWarsInProgress = true;
+    const memoryScope = this.memoryAttributionService.beginWorkload("fwa_global_clan_wars_sweep");
     const now = new Date();
     const scope = { feedType: "CLAN_WARS" as const, scopeType: "GLOBAL" as const, scopeKey: "SWEEP" };
     const nextEligibleAt = new Date(now.getTime() + this.config.sweepTickIntervalMs);
@@ -485,6 +496,7 @@ export class FwaFeedSchedulerService {
       throw error;
     } finally {
       this.globalWarsInProgress = false;
+      memoryScope.complete();
     }
   }
 

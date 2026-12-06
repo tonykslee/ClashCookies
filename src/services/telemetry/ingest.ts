@@ -268,6 +268,17 @@ export class TelemetryIngestService {
     return TelemetryIngestService.singleton;
   }
 
+  /** Purpose: expose bounded in-memory aggregate cardinality for memory attribution only. */
+  getMemoryDiagnostics(): Record<string, number> {
+    return {
+      telemetryCommandRollups: this.commandRollups.size,
+      telemetryUserRollups: this.userRollups.size,
+      telemetryApiRollups: this.apiRollups.size,
+      telemetryStageRollups: this.stageRollups.size,
+      telemetrySampleCounters: this.sampleCounters.size,
+    };
+  }
+
   /** Purpose: begin periodic aggregate flushes from in-memory rollups to the database. */
   startAutoFlush(): void {
     if (this.flushIntervalHandle) return;
