@@ -281,19 +281,22 @@ class ImmutableRuntimeLifecycle:
             _fail(f"runtime configuration file cannot be read safely: {error}")
         return raw, self._parse_env(raw)
 
-    def _restart_config_path(self, operation_id: str) -> Path:
+    def _restart_config_path(self, operation_id: str, role: str = "original") -> Path:
         _require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", operation_id) is not None, "restart operation identity is malformed")
+        _require(role in {"original", "proposed"}, "restart configuration custody role is invalid")
         root = self.transaction.store.root
         _require(root.is_absolute() and root.is_dir() and not root.is_symlink(), "retention root is unavailable for restart configuration custody")
-        return root / f".restart-config-{operation_id}"
+        return root / f".restart-config-{operation_id}-{role}"
 
-    def _preserve_restart_config(self, operation_id: str, raw: bytes, digest: str) -> Path:
-        path = self._restart_config_path(operation_id)
+    def _preserve_restart_config(self, operation_id: str, raw: bytes, digest: str, *, role: str = "original", replace_existing: bool = False) -> Path:
+        path = self._restart_config_path(operation_id, role)
         if path.exists():
             _require(not path.is_symlink(), "restart configuration custody file is a symlink")
             existing, _ = self._read_env_snapshot(path)
-            _require(hashlib.sha256(existing).hexdigest() == digest or (not existing and digest == hashlib.sha256(b"{}").hexdigest()), "restart configuration custody changed")
-            return path
+            if hashlib.sha256(existing).hexdigest() == digest or (not existing and digest == hashlib.sha256(b"{}").hexdigest()):
+                return path
+            _require(replace_existing, "restart configuration custody changed")
+            path.unlink()
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(prefix=f".{path.name}.", dir=path.parent, delete=False) as handle:
@@ -317,6 +320,40 @@ class ImmutableRuntimeLifecycle:
                 except OSError:
                     pass
 
+    def _publish_canonical_config(self, configuration: dict[str, Any], raw: bytes, digest: str) -> None:
+        canonical_value = configuration.get("canonical_path")
+        if canonical_value is None:
+            return
+        canonical = Path(str(canonical_value))
+        _require(self._env_file is not None and canonical == self._env_file, "restart canonical configuration path is not the committed runtime file")
+        _require(canonical.is_absolute() and canonical.is_file() and not canonical.is_symlink(), "restart canonical configuration file is unavailable")
+        current_raw, _ = self._read_env_snapshot(canonical)
+        current_digest = hashlib.sha256(current_raw).hexdigest()
+        _require(current_digest in {configuration["original_sha256"], configuration["proposed_sha256"], digest}, "restart canonical configuration changed unexpectedly")
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(prefix=f".{canonical.name}.", dir=canonical.parent, delete=False) as handle:
+                temporary = Path(handle.name)
+                if os.name == "posix":
+                    os.chmod(handle.fileno(), 0o600)
+                handle.write(raw)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, canonical)
+            if os.name == "posix":
+                os.chmod(canonical, 0o600)
+            retention._fsync_directory(canonical.parent, required=getattr(self.transaction.store, "require_durable", False))
+            committed, _ = self._read_env_snapshot(canonical)
+            _require(committed == raw and hashlib.sha256(committed).hexdigest() == digest, "restart canonical configuration commit could not be verified")
+        except OSError as error:
+            _fail(f"restart canonical configuration cannot be committed: {error}")
+        finally:
+            if temporary is not None and temporary.exists():
+                try:
+                    temporary.unlink()
+                except OSError:
+                    pass
+
     def _restart_lifecycle(self, env_file: Path | None, *, env_bytes: bytes | None = None, env_sha256: str | None = None, internal_snapshot: bool = False) -> "ImmutableRuntimeLifecycle":
         config = replace(self.config, env_file=None if internal_snapshot else env_file, restart_env_file=None, restart_env_sha256=None)
         result = ImmutableRuntimeLifecycle(self.transaction, config, docker=self.docker)
@@ -332,18 +369,20 @@ class ImmutableRuntimeLifecycle:
     def _restart_configuration(self, operation_id: str, restart: dict[str, Any] | None) -> tuple["ImmutableRuntimeLifecycle", "ImmutableRuntimeLifecycle", dict[str, Any]]:
         if restart is not None and restart.get("phase") != "complete" and isinstance(restart.get("configuration"), dict):
             configuration = restart["configuration"]
-            recovery_path = Path(str(configuration["recovery_path"]))
-            _require(recovery_path == self._restart_config_path(operation_id), "restart configuration custody path is not exact")
+            recovery_path = Path(str(configuration.get("original_path") or configuration["recovery_path"]))
+            _require(recovery_path.is_absolute() and recovery_path == Path(str(configuration["recovery_path"])), "restart configuration custody path is not exact")
             original_bytes, _ = self._read_env_snapshot(recovery_path)
             original_sha = hashlib.sha256(original_bytes).hexdigest()
             _require(original_sha == configuration["original_sha256"] or (not original_bytes and configuration["original_sha256"] == hashlib.sha256(b"{}").hexdigest()), "restart original configuration custody digest changed")
             original = self._restart_lifecycle(recovery_path, env_bytes=original_bytes, env_sha256=configuration["original_sha256"], internal_snapshot=True)
-            proposed_path = self.config.restart_env_file
+            proposed_value = configuration.get("proposed_path")
+            proposed_path = Path(str(proposed_value)) if proposed_value else self.config.restart_env_file
             if proposed_path is None:
                 _require(configuration["proposed_sha256"] == original_sha, "restart proposed configuration is missing")
                 proposed = original
             else:
-                proposed = self._restart_lifecycle(proposed_path)
+                proposed_bytes, _ = self._read_env_snapshot(proposed_path)
+                proposed = self._restart_lifecycle(proposed_path, env_bytes=proposed_bytes, env_sha256=configuration["proposed_sha256"], internal_snapshot=True)
             _require(proposed._env_file_sha256 == configuration["proposed_sha256"], "restart proposed configuration changed")
             return original, proposed, configuration
 
@@ -352,8 +391,13 @@ class ImmutableRuntimeLifecycle:
         proposed_sha = proposed._env_file_sha256
         if self.config.restart_env_sha256 is not None:
             _require(proposed_sha == self.config.restart_env_sha256, "restart proposed configuration digest is not approved")
-        recovery_path = self._preserve_restart_config(operation_id, self._env_file_bytes, self._env_file_sha256)
-        configuration = {"contract": "clashcookies.committed-restart-configuration", "version": 1, "original_sha256": self._env_file_sha256, "proposed_sha256": proposed_sha, "recovery_path": str(recovery_path)}
+        replace_existing = restart is None or restart.get("phase") == "complete"
+        recovery_path = self._preserve_restart_config(operation_id, self._env_file_bytes, self._env_file_sha256, role="original", replace_existing=replace_existing)
+        proposed_path = None
+        if self.config.restart_env_file is not None:
+            proposed_path = self._preserve_restart_config(operation_id, proposed._env_file_bytes, proposed_sha, role="proposed", replace_existing=replace_existing)
+            proposed = self._restart_lifecycle(proposed_path, env_bytes=proposed._env_file_bytes, env_sha256=proposed_sha, internal_snapshot=True)
+        configuration = {"contract": "clashcookies.committed-restart-configuration", "version": 2, "original_sha256": self._env_file_sha256, "proposed_sha256": proposed_sha, "recovery_path": str(recovery_path), "original_path": str(recovery_path), "proposed_path": str(proposed_path) if proposed_path else None, "canonical_path": str(self._env_file) if self._env_file is not None else None, "effective_sha256": None}
         return original, proposed, configuration
 
     def _configuration_digest(self, contract: RuntimeExecutionContract, *, actual: dict[str, Any] | None = None) -> str:
@@ -998,25 +1042,48 @@ class ImmutableRuntimeLifecycle:
                 replacement._assert_migration_database_compatibility(operation, replacement_contract, expected="candidate")
             ids = self.docker.container_ids(name=self.config.container_name, timeout=self.config.docker_timeout_seconds)
             _require(len(ids) <= 1, "committed runtime container is ambiguous")
-            expected_container_id = str(ids[0]) if ids else str(prior.get("container_id", ""))
+            existing_restart = operation.get("restart")
+            if isinstance(existing_restart, dict) and existing_restart.get("phase") != "complete":
+                expected_container_id = str(existing_restart.get("container_id", ""))
+            else:
+                expected_container_id = str(ids[0]) if ids else str(prior.get("container_id", ""))
             _require(expected_container_id, "committed runtime identity is unavailable for restart intent")
             expected_image = str(expected_image_id or original_contract.image_id)
             operation = self.transaction.begin_restart(operation_id, container_id=expected_container_id, image_id=expected_image, configuration=configuration, assume_locked=True)
-            recovery_mode = False
+            recovery_mode = operation["restart"].get("recovery_direction") == "restore-original" or operation["restart"]["phase"] == "recovery-required"
             try:
                 restart = operation["restart"]
+                if recovery_mode and restart["phase"] in {"started", "health-verified"}:
+                    self.transaction.transition_restart(operation_id, "recovery-required", recovery_direction="restore-original", assume_locked=True)
+                    restart = self._operation(operation_id)["restart"]
                 if restart["phase"] == "recovery-required":
                     recovery_mode = True
                     self.transaction.revalidate_lifecycle_boundary(operation_id, expected_phase="successful-activation", expected_pointer_generation=restart["expected_pointer_generation"], assume_locked=True)
                     ids = self.docker.container_ids(name=self.config.container_name, timeout=self.config.docker_timeout_seconds)
                     _require(len(ids) <= 1, "restart recovery found an ambiguous same-name runtime")
                     if ids:
-                        _require(str(ids[0]).startswith(restart["container_id"]), "restart recovery found a substituted runtime")
-                        current = self.docker.inspect_container(ids[0], timeout=self.config.docker_timeout_seconds)
+                        candidate_id = str(ids[0])
+                        replacement_id = restart.get("replacement_container_id")
+                        if replacement_id is not None:
+                            _require(candidate_id.startswith(str(replacement_id)), "restart recovery found a substituted replacement identity")
+                            recovery_runtime = replacement
+                            recovery_contract = replacement_contract
+                            current, _ = recovery_runtime._inspect_exact(candidate_id, recovery_contract, require_running=False)
+                        else:
+                            try:
+                                current, _ = original._inspect_exact(candidate_id, original_contract, require_running=False)
+                                recovery_runtime = original
+                                recovery_contract = original_contract
+                            except LifecycleError:
+                                current, _ = replacement._inspect_exact(candidate_id, replacement_contract, require_running=False)
+                                recovery_runtime = replacement
+                                recovery_contract = replacement_contract
+                                self.transaction.transition_restart(operation_id, "recovery-required", replacement_container_id=candidate_id, recovery_direction="restore-original", assume_locked=True)
+                        _require(str(current.get("Id", candidate_id)).startswith(candidate_id), "restart recovery identity changed during inspection")
                         state = current.get("State") or {}
                         _require(state.get("Restarting") is not True, "restart recovery found a runtime with ambiguous state")
                         if state.get("Running") is True:
-                            original._stop_exact(str(current["Id"]), expected_release=operation["candidate_release"], expected_image_id=restart["image_id"])
+                            recovery_runtime._stop_exact(str(current["Id"]), expected_release=operation["candidate_release"], expected_image_id=restart["image_id"])
                         self.transaction.transition_restart(operation_id, "stopped", assume_locked=True)
                     else:
                         self.transaction.transition_restart(operation_id, "removed", assume_locked=True)
@@ -1042,7 +1109,8 @@ class ImmutableRuntimeLifecycle:
                     ids = self.docker.container_ids(name=self.config.container_name, timeout=self.config.docker_timeout_seconds)
                     _require(len(ids) <= 1, "restart removal identity is ambiguous")
                     if ids:
-                        _require(str(ids[0]).startswith(restart["container_id"]), "restart removal found a substituted container identity")
+                        removal_id = restart.get("replacement_container_id") if recovery_mode else restart["container_id"]
+                        _require(removal_id is not None and str(ids[0]).startswith(str(removal_id)), "restart removal found a substituted container identity")
                         result = self.docker.run(["container", "rm", str(ids[0])], timeout=self.config.docker_timeout_seconds)
                         _require(result.returncode == 0, "exact committed runtime could not be removed after bounded stop")
                         _require(not self.docker.container_ids(name=self.config.container_name, timeout=self.config.docker_timeout_seconds), "removed runtime reappeared before restart")
@@ -1051,26 +1119,30 @@ class ImmutableRuntimeLifecycle:
                 if operation["restart"]["phase"] == "removed":
                     self.transaction.revalidate_lifecycle_boundary(operation_id, expected_phase="successful-activation", expected_pointer_generation=operation["restart"]["expected_pointer_generation"], assume_locked=True)
                     runtime = original if recovery_mode else replacement
-                    replacement_contract = runtime._candidate_contract(operation_id, expected_image_id=operation["restart"]["image_id"])
+                    active_contract = runtime._candidate_contract(operation_id, expected_image_id=operation["restart"]["image_id"])
                     if (operation.get("migration") or {}).get("database_identity_sha256") is not None:
-                        runtime._assert_migration_database_compatibility(operation, replacement_contract, expected="candidate")
+                        runtime._assert_migration_database_compatibility(operation, active_contract, expected="candidate")
                     self._assert_singleton()
-                    runtime._run_candidate(operation_id, replacement_contract)
-                    self.transaction.transition_restart(operation_id, "started", assume_locked=True)
+                    replacement_id, _ = runtime._run_candidate(operation_id, active_contract)
+                    self.transaction.transition_restart(operation_id, "started", replacement_container_id=replacement_id, recovery_direction="restore-original", assume_locked=True)
                     operation = self._operation(operation_id)
                 if operation["restart"]["phase"] == "started":
                     _require(self.config.health_provenance == "application", "fixture health cannot complete an operational restart")
                     ids = self.docker.container_ids(name=self.config.container_name, timeout=self.config.docker_timeout_seconds)
                     _require(len(ids) == 1, "restarted committed runtime identity is ambiguous")
                     runtime = original if recovery_mode else replacement
-                    inspected, inspection = runtime._inspect_exact(ids[0], replacement_contract, require_running=True)
-                    health = runtime._health(replacement_contract, inspected)
+                    active_contract = runtime._candidate_contract(operation_id, expected_image_id=operation["restart"]["image_id"])
+                    inspected, inspection = runtime._inspect_exact(ids[0], active_contract, require_running=True)
+                    health = runtime._health(active_contract, inspected)
                     after = self.docker.inspect_container(ids[0], timeout=self.config.docker_timeout_seconds)
-                    _require(after.get("Id") == inspected.get("Id") and after.get("Image") == replacement_contract.image_id and (after.get("State") or {}).get("StartedAt") == (inspected.get("State") or {}).get("StartedAt"), "restarted runtime identity changed before commit")
+                    _require(after.get("Id") == inspected.get("Id") and after.get("Image") == active_contract.image_id and (after.get("State") or {}).get("StartedAt") == (inspected.get("State") or {}).get("StartedAt"), "restarted runtime identity changed before commit")
                     self._assert_singleton(exact_id=str(inspected.get("Id")))
-                    evidence = runtime._evidence("candidate-health-verified", "candidate", operation["candidate_release"], replacement_contract, inspection, health=health)
+                    effective_raw = original._env_file_bytes if recovery_mode else replacement._env_file_bytes
+                    effective_sha = original._env_file_sha256 if recovery_mode else replacement._env_file_sha256
+                    self._publish_canonical_config(configuration, effective_raw, effective_sha)
+                    evidence = runtime._evidence("candidate-health-verified", "candidate", operation["candidate_release"], active_contract, inspection, health=health)
                     self.transaction.observe_runtime(operation_id, phase="candidate-health-verified", outcome="healthy", evidence=evidence, ticket=self.transaction._issue_runtime_observation_ticket(operation_id, "candidate-health-verified", evidence, "healthy"), assume_locked=True)
-                    self.transaction.transition_restart(operation_id, "health-verified", assume_locked=True)
+                    self.transaction.transition_restart(operation_id, "health-verified", effective_sha256=effective_sha, assume_locked=True)
                     self.transaction.transition_restart(operation_id, "complete", assume_locked=True)
                 return self._operation(operation_id)
             except Exception:
@@ -1078,8 +1150,8 @@ class ImmutableRuntimeLifecycle:
                 if isinstance(current.get("restart"), dict) and current["restart"]["phase"] not in {"complete", "recovery-required"}:
                     try:
                         self.transaction.transition_restart(operation_id, "recovery-required", assume_locked=True)
-                    except Exception:
-                        pass
+                    except Exception as recovery_error:
+                        raise LifecycleError(f"restart failure could not be durably recorded for recovery: {recovery_error}") from recovery_error
                 raise
 
     def rollback(self, operation_id: str, recovery_envelope: dict[str, Any]) -> dict[str, Any]:

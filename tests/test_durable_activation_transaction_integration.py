@@ -472,7 +472,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         self.assertNotIn("\n", database_url)
         self.assertNotIn("\r", database_url)
         runtime_env = root / "application-runtime.env"
-        runtime_env.write_text(f"DATABASE_URL={database_url}\n", encoding="utf-8")
+        runtime_env.write_text(f"DATABASE_URL={database_url}\nMEMORY_ATTRIBUTION_ENABLED=false\nMEMORY_ATTRIBUTION_SAMPLE_INTERVAL_MS=0\n", encoding="utf-8")
         runtime_env.chmod(0o600)
         if legacy_baseline is None:
             legacy_runtime = legacy_root / "runtime"
@@ -551,7 +551,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         fixture["database_migration_result"] = {"status": "existing-schema-baseline", "observed_history_count": len(observed.applied), "database_identity_sha256": observed.identity_sha256}
         return fixture
 
-    def _run_production_wrapper(self, fixture: dict[str, object], *, mode: str, operation_id: str, retry_key: str, port: int, envelope: dict[str, object] | None = None, wait: bool = True) -> subprocess.CompletedProcess[str] | subprocess.Popen[str]:
+    def _run_production_wrapper(self, fixture: dict[str, object], *, mode: str, operation_id: str, retry_key: str, port: int, envelope: dict[str, object] | None = None, wait: bool = True, restart_env_file: Path | None = None, restart_env_sha256: str | None = None) -> subprocess.CompletedProcess[str] | subprocess.Popen[str]:
         app_dir = Path(fixture["root"]) / "wrapper-app"
         app_dir.mkdir(exist_ok=True)
         authorization_path = Path(fixture["custody"]) / f"{operation_id}-{mode}-authorization.json"
@@ -583,6 +583,12 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             environment["CC_IMMUTABLE_RUNTIME_AUTHORIZATION_FILE"] = str(authorization_path)
         else:
             environment.pop("CC_IMMUTABLE_RUNTIME_AUTHORIZATION_FILE", None)
+        if restart_env_file is not None:
+            environment["CC_IMMUTABLE_RUNTIME_RESTART_ENV_FILE"] = str(restart_env_file)
+            environment["CC_IMMUTABLE_RUNTIME_RESTART_ENV_SHA256"] = str(restart_env_sha256 or hashlib.sha256(restart_env_file.read_bytes()).hexdigest())
+        else:
+            environment.pop("CC_IMMUTABLE_RUNTIME_RESTART_ENV_FILE", None)
+            environment.pop("CC_IMMUTABLE_RUNTIME_RESTART_ENV_SHA256", None)
         command = ["bash", str(ROOT / "ops" / "deploy" / "deploy-prod.sh")]
         if not wait:
             return subprocess.Popen(command, cwd=ROOT, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -916,6 +922,21 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 restarted_again = tx.store.load()["activation_operations"][operation_id]
                 self.assertEqual(restarted_again["restart"]["phase"], "complete")
                 self.assertEqual(tx.store.load()["pointer_generation"], first_generation)
+
+                database_url = next(line.split("=", 1)[1] for line in Path(fixture["runtime_env"]).read_text(encoding="utf-8").splitlines() if line.startswith("DATABASE_URL="))
+                enabled_env = Path(directory_name) / "memory-enabled.env"
+                enabled_env.write_text(f"DATABASE_URL={database_url}\nMEMORY_ATTRIBUTION_ENABLED=true\nMEMORY_ATTRIBUTION_SAMPLE_INTERVAL_MS=1000\n", encoding="utf-8")
+                enabled_env.chmod(0o600)
+                enabled_restart = self._run_production_wrapper(fixture, mode="restart", operation_id=operation_id, retry_key=retry_key, port=port, restart_env_file=enabled_env)
+                self.assertEqual(enabled_restart.returncode, 0, enabled_restart.stderr)
+                self.assertIn("MEMORY_ATTRIBUTION_ENABLED=true", Path(fixture["runtime_env"]).read_text(encoding="utf-8"))
+
+                disabled_env = Path(directory_name) / "memory-disabled.env"
+                disabled_env.write_text(f"DATABASE_URL={database_url}\nMEMORY_ATTRIBUTION_ENABLED=false\nMEMORY_ATTRIBUTION_SAMPLE_INTERVAL_MS=0\n", encoding="utf-8")
+                disabled_env.chmod(0o600)
+                disabled_restart = self._run_production_wrapper(fixture, mode="restart", operation_id=operation_id, retry_key=retry_key, port=port, restart_env_file=disabled_env)
+                self.assertEqual(disabled_restart.returncode, 0, disabled_restart.stderr)
+                self.assertIn("MEMORY_ATTRIBUTION_ENABLED=false", Path(fixture["runtime_env"]).read_text(encoding="utf-8"))
 
                 # A subsequent signed candidate exercises incumbent
                 # containment, authenticated target custody, and the public

@@ -468,17 +468,28 @@ Owner-operated procedure (non-production rehearsal first):
    identity/health verification procedure; do not call Docker directly.
 3. Confirm the durable restart reaches `complete`, the exact release/image/
    preparation identity and singleton remain unchanged, and application
-   health is fresh. For memory attribution, the proposed file may enable both
-   `MEMORY_ATTRIBUTION_ENABLED` and its bounded interval setting; repeat the
-   same procedure with the reviewed file that disables both settings.
+   health is fresh. For memory attribution, the proposed file may enable
+   `MEMORY_ATTRIBUTION_ENABLED=true` and a bounded
+   `MEMORY_ATTRIBUTION_SAMPLE_INTERVAL_MS` value; repeat the same procedure
+   with the reviewed file that disables both settings.
 4. If verification fails, stop at the existing `recovery-required` boundary
    and retry through the same wrapper so the retained original configuration
    is restored and health-gated. Do not replace the proposed file in place.
 
+On successful health verification the exact approved bytes are atomically
+committed to the canonical `DEPLOY_RUNTIME_ENV_FILE`; the retained original
+and proposed custody files are fixed per operation and replaced only when a
+later transition starts, so custody does not grow without bound. The durable
+restart record retains the incumbent and replacement identities and the
+restore-original direction across a fresh process.
+
 The installed receiver must pass the two restart environment variables through
-to the version-controlled immutable wrapper and install the matching lifecycle,
-retention, and transaction modules from the reviewed revision. The receiver
-does not need a new workflow, database table, state owner, or dependency. This
-procedure is documentation only until the separately approved receiver module
-update, live parity checks, and owner-authorized production maintenance are
-complete.
+to the version-controlled immutable wrapper, install the matching lifecycle,
+retention, and transaction modules from the reviewed revision, and update the
+workflow adapter parity pin to the exact installed adapter bytes. Receiver
+maintenance is a separately approved owner operation; it must update those
+modules and the pin as one compatibility set, then run ordinary deployment,
+terminal-verification, and retention-reader parity checks. The receiver does
+not need a new workflow, database table, state owner, or dependency. This
+procedure is documentation only until that receiver maintenance, live parity
+checks, and owner-authorized production operation are complete.

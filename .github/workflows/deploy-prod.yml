@@ -63,7 +63,7 @@ jobs:
           script: |
             set -euo pipefail
             export CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256=d48ca1152fa1de40032b7e29545ce7531f4133679514223b94d986e427920a91
-            export CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256=f6b17cecd37bab6665dda94bc8e9dc1840dc490d3301450ee312347ec0dedb72
+            export CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256=fc4e06e344bd388b123e4beb21badc1618a0ff6ed19dc022d241da17f80db196
             export CC_IMMUTABLE_RUNTIME_APPROVED_DISPATCH_SHA256=50fd91a8de65a6b71125e6a133760ef564db84e2f7f4c098c94bd1fc155e4575
             check_parity() {
               local path="$1" expected="$2" label="$3"

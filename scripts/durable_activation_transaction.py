@@ -665,13 +665,13 @@ class ActivationTransaction:
             self.store._reestablish_state_durability()
             return self.store.begin_restart(operation_id, container_id=container_id, image_id=image_id, configuration=configuration, assume_locked=True)
 
-    def transition_restart(self, operation_id: str, phase: str, *, assume_locked: bool = False) -> dict[str, Any]:
+    def transition_restart(self, operation_id: str, phase: str, *, replacement_container_id: str | None = None, recovery_direction: str | None = None, effective_sha256: str | None = None, assume_locked: bool = False) -> dict[str, Any]:
         if assume_locked:
             self._require_lock_owner()
         if assume_locked:
-            return self.store.transition_restart(operation_id, phase, assume_locked=True)
+            return self.store.transition_restart(operation_id, phase, replacement_container_id=replacement_container_id, recovery_direction=recovery_direction, effective_sha256=effective_sha256, assume_locked=True)
         with self._locked():
-            return self.store.transition_restart(operation_id, phase, assume_locked=True)
+            return self.store.transition_restart(operation_id, phase, replacement_container_id=replacement_container_id, recovery_direction=recovery_direction, effective_sha256=effective_sha256, assume_locked=True)
 
     def begin_rollback_progress(self, operation_id: str, *, container_id: str, image_id: str, assume_locked: bool = False) -> dict[str, Any]:
         if assume_locked:

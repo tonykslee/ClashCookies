@@ -646,10 +646,13 @@ def _validate_state(state: Any) -> dict[str, Any]:
         for history_phase, entries in operation["observation_history"].items():
             _require(history_phase in ACTIVATION_OBSERVED_PHASES and isinstance(entries, list) and len(entries) <= 32 and all(isinstance(entry, dict) for entry in entries), "activation observation history is malformed")
         restart = operation["restart"]
-        restart_fields = {"phase", "expected_pointer_generation", "container_id", "image_id", "started_at", "updated_at", "configuration"}
-        legacy_restart_fields = restart_fields - {"configuration"}
+        restart_fields = {"phase", "expected_pointer_generation", "container_id", "image_id", "started_at", "updated_at", "configuration", "replacement_container_id", "recovery_direction"}
+        legacy_restart_fields = {"phase", "expected_pointer_generation", "container_id", "image_id", "started_at", "updated_at"}
         if isinstance(restart, dict) and set(restart) == legacy_restart_fields:
             restart["configuration"] = None
+        if isinstance(restart, dict) and set(restart) == restart_fields - {"replacement_container_id", "recovery_direction"}:
+            restart["replacement_container_id"] = None
+            restart["recovery_direction"] = None
         _require(restart is None or (isinstance(restart, dict) and set(restart) == restart_fields), "restart intent is malformed")
         if restart is not None:
             _require(restart["phase"] in {"intent", "stopped", "removed", "started", "health-verified", "complete", "recovery-required"}, "restart phase is malformed")
@@ -660,11 +663,24 @@ def _validate_state(state: Any) -> dict[str, Any]:
             _timestamp(restart["updated_at"], "restart intent updated_at")
             configuration = restart["configuration"]
             if configuration is not None:
-                _require(isinstance(configuration, dict) and set(configuration) == {"contract", "version", "original_sha256", "proposed_sha256", "recovery_path"}, "restart configuration binding is malformed")
-                _require(configuration["contract"] == "clashcookies.committed-restart-configuration" and configuration["version"] == 1, "restart configuration contract is unsupported")
+                legacy_configuration_fields = {"contract", "version", "original_sha256", "proposed_sha256", "recovery_path"}
+                current_configuration_fields = legacy_configuration_fields | {"original_path", "proposed_path", "canonical_path", "effective_sha256"}
+                _require(isinstance(configuration, dict) and set(configuration) in {legacy_configuration_fields, current_configuration_fields}, "restart configuration binding is malformed")
+                if set(configuration) == legacy_configuration_fields:
+                    configuration["original_path"] = configuration["recovery_path"]
+                    configuration["proposed_path"] = None
+                    configuration["canonical_path"] = None
+                    configuration["effective_sha256"] = None
+                _require(configuration["contract"] == "clashcookies.committed-restart-configuration" and configuration["version"] in {1, 2}, "restart configuration contract is unsupported")
                 for field in ("original_sha256", "proposed_sha256"):
                     _require(provenance.SHA256_RE.fullmatch(str(configuration[field])) is not None, f"restart configuration {field} is malformed")
                 _require(isinstance(configuration["recovery_path"], str) and Path(configuration["recovery_path"]).is_absolute(), "restart configuration custody path is malformed")
+                _require(isinstance(configuration["original_path"], str) and Path(configuration["original_path"]).is_absolute(), "restart configuration original_path is malformed")
+                _require(configuration["canonical_path"] is None or (isinstance(configuration["canonical_path"], str) and Path(configuration["canonical_path"]).is_absolute()), "restart configuration canonical_path is malformed")
+                _require(configuration["proposed_path"] is None or (isinstance(configuration["proposed_path"], str) and Path(configuration["proposed_path"]).is_absolute()), "restart configuration proposed_path is malformed")
+                _require(configuration["effective_sha256"] is None or provenance.SHA256_RE.fullmatch(str(configuration["effective_sha256"])) is not None, "restart configuration effective digest is malformed")
+            _require(restart["replacement_container_id"] is None or isinstance(restart["replacement_container_id"], str) and restart["replacement_container_id"], "restart replacement identity is malformed")
+            _require(restart["recovery_direction"] in {None, "restore-original"}, "restart recovery direction is malformed")
         rollback_progress = operation["rollback_progress"]
         _require(rollback_progress is None or (isinstance(rollback_progress, dict) and set(rollback_progress) == {"phase", "expected_pointer_generation", "container_id", "image_id", "started_at", "updated_at"}), "rollback progress is malformed")
         if rollback_progress is not None:
@@ -1657,6 +1673,8 @@ class RetentionStore:
                     restart["started_at"] = now
                     restart["updated_at"] = now
                     restart["configuration"] = copy.deepcopy(configuration)
+                    restart["replacement_container_id"] = None
+                    restart["recovery_direction"] = None
                     operation["updated_at"] = now
                     self._save(state)
                     return state["activation_operations"][operation_id]
@@ -1671,7 +1689,7 @@ class RetentionStore:
                 self._reestablish_state_durability()
                 return operation
             now = _now()
-            operation["restart"] = {"phase": "intent", "expected_pointer_generation": state["pointer_generation"], "container_id": container_id, "image_id": image_id, "started_at": now, "updated_at": now, "configuration": copy.deepcopy(configuration)}
+            operation["restart"] = {"phase": "intent", "expected_pointer_generation": state["pointer_generation"], "container_id": container_id, "image_id": image_id, "started_at": now, "updated_at": now, "configuration": copy.deepcopy(configuration), "replacement_container_id": None, "recovery_direction": None}
             operation["updated_at"] = now
             self._save(state)
             return operation
@@ -1680,7 +1698,7 @@ class RetentionStore:
         with activity_lock(self.root):
             return apply()
 
-    def transition_restart(self, operation_id: str, phase: str, *, assume_locked: bool = False) -> dict[str, Any]:
+    def transition_restart(self, operation_id: str, phase: str, *, replacement_container_id: str | None = None, recovery_direction: str | None = None, effective_sha256: str | None = None, assume_locked: bool = False) -> dict[str, Any]:
         _require(phase in {"intent", "stopped", "removed", "started", "health-verified", "complete", "recovery-required"}, "restart phase is invalid")
         legal = {"intent": {"stopped", "removed", "recovery-required"}, "stopped": {"removed", "recovery-required"}, "removed": {"started", "recovery-required"}, "started": {"health-verified", "recovery-required"}, "health-verified": {"complete", "recovery-required"}, "complete": set(), "recovery-required": {"intent", "stopped", "removed", "started", "health-verified"}}
         def apply() -> dict[str, Any]:
@@ -1689,9 +1707,47 @@ class RetentionStore:
             _require(operation is not None and isinstance(operation.get("restart"), dict), "restart intent is missing")
             current = operation["restart"]["phase"]
             if current == phase:
-                self._reestablish_state_durability()
+                changed = False
+                if replacement_container_id is not None:
+                    _require(isinstance(replacement_container_id, str) and replacement_container_id, "restart replacement identity is malformed")
+                    if operation["restart"].get("replacement_container_id") != replacement_container_id:
+                        operation["restart"]["replacement_container_id"] = replacement_container_id
+                        changed = True
+                if recovery_direction is not None:
+                    _require(recovery_direction == "restore-original", "restart recovery direction is invalid")
+                    if operation["restart"].get("recovery_direction") != recovery_direction:
+                        operation["restart"]["recovery_direction"] = recovery_direction
+                        changed = True
+                if effective_sha256 is not None:
+                    _require(provenance.SHA256_RE.fullmatch(effective_sha256) is not None, "restart effective configuration digest is malformed")
+                    configuration = operation["restart"].get("configuration")
+                    _require(isinstance(configuration, dict), "restart configuration binding is missing")
+                    if configuration.get("effective_sha256") != effective_sha256:
+                        configuration["effective_sha256"] = effective_sha256
+                        changed = True
+                if changed:
+                    operation["restart"]["updated_at"] = _now()
+                    operation["updated_at"] = operation["restart"]["updated_at"]
+                    self._save(state)
+                else:
+                    self._reestablish_state_durability()
                 return operation
             _require(phase in legal[current], f"illegal restart phase transition: {current} -> {phase}")
+            if replacement_container_id is not None:
+                _require(isinstance(replacement_container_id, str) and replacement_container_id, "restart replacement identity is malformed")
+                operation["restart"]["replacement_container_id"] = replacement_container_id
+            if recovery_direction is not None:
+                _require(recovery_direction == "restore-original", "restart recovery direction is invalid")
+                operation["restart"]["recovery_direction"] = recovery_direction
+            if effective_sha256 is not None:
+                _require(provenance.SHA256_RE.fullmatch(effective_sha256) is not None, "restart effective configuration digest is malformed")
+                configuration = operation["restart"].get("configuration")
+                _require(isinstance(configuration, dict), "restart configuration binding is missing")
+                configuration["effective_sha256"] = effective_sha256
+            if phase == "started" and recovery_direction is None:
+                operation["restart"]["recovery_direction"] = "restore-original"
+            if phase == "complete":
+                operation["restart"]["recovery_direction"] = None
             operation["restart"]["phase"] = phase
             operation["restart"]["updated_at"] = _now()
             operation["updated_at"] = operation["restart"]["updated_at"]
