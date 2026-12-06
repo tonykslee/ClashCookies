@@ -18,6 +18,7 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import quote
 
 
 REPOSITORY = "tonykslee/ClashCookies"
@@ -29,6 +30,7 @@ RUNTIME_PLATFORM = "linux/amd64"
 DOCS_ONLY_PROFILE = "docs-only-pr"
 ORDINARY_PROFILE = "ordinary-application"
 HIGH_RISK_PROFILE = "high-risk-or-unknown"
+ORDINARY_INTEGRATION_PROFILE = "ordinary-smoke"
 
 _SHA = re.compile(r"^[0-9a-f]{40}$", re.IGNORECASE)
 _DOC = re.compile(r"^(?:docs/(?:.*/)?[^/]+\.(?:md|mdx)|README\.md|CHANGELOG\.md|CONTRIBUTING\.md)$")
@@ -50,7 +52,10 @@ _HIGH_RISK_NAMES = {
     ".eslintrc.json",
 }
 _HIGH_RISK_TOKENS = ("migration", "deploy", "runtime", "provenance", "startup", "schema")
-
+# This is intentionally a small allow-list.  Application changes outside these
+# pure presentation/value modules, or changes whose relative imports leave the
+# allow-list, retain the complete integration matrix.
+_ORDINARY_PREFIXES = ("src/helper/", "src/utils/")
 STANDARD_REQUIRED_JOBS: dict[str, set[str]] = {
     "checks": {
         "Checkout code",
@@ -97,8 +102,6 @@ RUNTIME_REQUIRED_JOBS: dict[str, set[str]] = {
         "Select exact artifact-service ZIP and inner archive",
         "Exercise real API and ZIP negative mutations",
         "Validate retrieved bytes and safely extract",
-        "Produce non-authoritative production-candidate evidence",
-        "Publish non-authoritative production-candidate evidence",
         "Run candidate authorization and custody fixture regressions",
         "Start disposable PostgreSQL for runtime engine integration",
         "Verify synthetic policy output is explicitly non-authoritative",
@@ -112,6 +115,10 @@ RUNTIME_REQUIRED_JOBS: dict[str, set[str]] = {
         "Download exact authenticated attestation",
         "Install pinned official GitHub CLI",
         "Require supported official GitHub CLI verifier",
+        "Prepare isolated integration runner",
+        "Prepare isolated migration databases and runtime inputs",
+        "Prepare mandatory migration rehearsal runtime",
+        "Initialize verified existing-schema migration baselines",
         "Run mandatory public lifecycle integration",
     },
     "Genuine SSH delivery and retained-artifact offline verification": {
@@ -120,6 +127,7 @@ RUNTIME_REQUIRED_JOBS: dict[str, set[str]] = {
         "Download exact authenticated attestation",
         "Install pinned official GitHub CLI",
         "Require supported official GitHub CLI verifier",
+        "Prepare isolated integration runner",
         "Run mandatory genuine Linux/OpenSSH receiver integration",
         "Verify retained artifact offline after genuine delivery",
     },
@@ -132,12 +140,13 @@ for _group in ("A", "B", "C", "D"):
         "Download exact authenticated attestation",
         "Install pinned official GitHub CLI",
         "Require supported official GitHub CLI verifier",
+        "Prepare isolated integration runner",
         "Run required coordinator tests for this measured group",
     }
 
 
-def _run(command: list[str], *, cwd: Path | None = None) -> str:
-    result = subprocess.run(command, cwd=cwd, check=True, text=True, capture_output=True)
+def _run(command: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None) -> str:
+    result = subprocess.run(command, cwd=cwd, check=True, text=True, capture_output=True, env=env)
     return result.stdout.strip()
 
 
@@ -151,6 +160,45 @@ def _path_risk(path: str) -> bool:
         return True
     lower = normalized.lower()
     return any(token in lower for token in _HIGH_RISK_TOKENS)
+
+
+def _resolve_import(root: Path, source: Path, imported: str) -> Path | None:
+    if not imported.startswith("."):
+        return None
+    candidate = (source.parent / imported).resolve()
+    for value in (candidate, candidate.with_suffix(".ts"), candidate.with_suffix(".tsx"), candidate / "index.ts"):
+        if value.is_file() and root.resolve() in value.parents:
+            return value
+    return None
+
+
+def _has_shared_transitive_dependency(root: Path, files: list[str]) -> bool:
+    """Return true when the narrow ordinary allow-list cannot be proven safe."""
+    pending = [root / path for path in files if path.startswith("src/")]
+    seen: set[Path] = set()
+    import_re = re.compile(r"(?:from|import)\s*['\"]([^'\"]+)['\"]")
+    while pending:
+        source = pending.pop()
+        if source in seen:
+            continue
+        seen.add(source)
+        normalized = source.relative_to(root).as_posix()
+        if not any(normalized.startswith(prefix) for prefix in _ORDINARY_PREFIXES):
+            return True
+        try:
+            text = source.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return True
+        for imported in import_re.findall(text):
+            if not imported.startswith("."):
+                # Package imports are shared inputs unless explicitly proven
+                # otherwise by the high-risk dependency rules above.
+                return True
+            resolved = _resolve_import(root, source, imported)
+            if resolved is None:
+                return True
+            pending.append(resolved)
+    return False
 
 
 def _changed_entries(root: Path, base: str, head: str) -> list[tuple[str, list[str]]]:
@@ -176,6 +224,7 @@ def classify_changes(*, root: Path, base: str | None, head: str, event: str) -> 
         "headSha": head,
         "classification": "unknown",
         "profile": HIGH_RISK_PROFILE,
+        "integrationProfile": "full",
         "runFull": True,
         "changedFiles": [],
         "reasons": [],
@@ -203,10 +252,14 @@ def classify_changes(*, root: Path, base: str | None, head: str, event: str) -> 
         elif any(_path_risk(path) for path in files):
             result["classification"] = "high-risk"
             result["reasons"] = ["workflow, test, migration, dependency, runtime, or deployment input changed"]
-        else:
+        elif all(any(path.replace("\\", "/").startswith(prefix) for prefix in _ORDINARY_PREFIXES) for path in files) and not _has_shared_transitive_dependency(root, files):
             result["classification"] = "ordinary"
             result["profile"] = ORDINARY_PROFILE
-            result["reasons"] = ["application paths changed without a recognized high-risk input"]
+            result["integrationProfile"] = ORDINARY_INTEGRATION_PROFILE
+            result["reasons"] = ["narrow pure application paths with a proven non-shared dependency closure"]
+        else:
+            result["classification"] = "high-risk"
+            result["reasons"] = ["application path or transitive dependency is not in the narrow ordinary allow-list"]
         return result
     except (OSError, subprocess.CalledProcessError, ValueError) as error:
         result["reasons"] = [f"classification unavailable; full validation required: {error}"]
@@ -271,40 +324,34 @@ def prove_equivalence(prior: dict[str, Any], current: dict[str, Any]) -> tuple[b
     return True, "exact PR validation evidence is equivalent to the dev push tree"
 
 
-def prove_promotion_equivalence(prior: dict[str, Any], current: dict[str, Any]) -> tuple[bool, str]:
-    """Prove a dev-push Standard CI run covers an identical main promotion tree."""
-    errors: list[str] = []
-    _require(isinstance(prior, dict) and isinstance(current, dict), "promotion evidence is missing", errors)
-    _require(prior.get("event") == "push" and current.get("event") == "pull_request", "promotion event mismatch", errors)
-    _require(prior.get("sourceRef") == "refs/heads/dev", "promotion prior source is not dev", errors)
-    _require(str(current.get("sourceRef", "")).startswith("refs/pull/"), "promotion source is not a PR merge ref", errors)
-    _require(prior.get("repository") == current.get("repository") == REPOSITORY, "repository mismatch", errors)
-    for key in ("workflow", "workflowRevision", "testedTreeSha", "profile", "inputs", "pullRequestNumber", "pullRequestHeadSha"):
-        _require(prior.get(key) == current.get(key), f"promotion {key} mismatch", errors)
-    prior_run = prior.get("run")
-    _require(isinstance(prior_run, dict), "promotion prior run evidence is missing", errors)
-    if isinstance(prior_run, dict):
-        _require(type(prior_run.get("id")) is int and prior_run.get("id", 0) > 0, "promotion prior run ID is missing", errors)
-        _require(type(prior_run.get("attempt")) is int and prior_run.get("attempt", 0) > 0, "promotion prior run attempt is missing", errors)
-        _require(prior_run.get("status") == "completed" and prior_run.get("conclusion") == "success", "promotion prior run did not succeed", errors)
-        _require(prior_run.get("headSha") == current.get("pullRequestHeadSha"), "promotion prior run is stale for the PR head", errors)
-    errors.extend(validate_job_evidence(prior.get("jobs", []), prior.get("requiredJobs", {})))
-    if errors:
-        return False, errors[0]
-    return True, "exact dev-push Standard CI evidence covers the promotion merge tree"
-
-
-def _gh_json(path: str) -> Any:
+def _gh_environment() -> dict[str, str]:
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     environment = dict(os.environ)
     if token:
         environment["GH_TOKEN"] = token
-    return json.loads(_run(["gh", "api", path, "-H", "Accept: application/vnd.github+json"]))
+    return environment
+
+
+def _gh_json(path: str, *, paginate: bool = False) -> Any:
+    command = ["gh", "api", path, "-H", "Accept: application/vnd.github+json"]
+    if paginate:
+        command.extend(["--paginate", "--slurp"])
+    value = json.loads(_run(command, env=_gh_environment()))
+    if not paginate:
+        return value
+    if not isinstance(value, list) or len(value) > 16:
+        raise ValueError("GitHub evidence pagination is missing or unbounded")
+    flattened: list[Any] = []
+    for page in value:
+        if not isinstance(page, dict):
+            raise ValueError("GitHub evidence page is malformed")
+        flattened.append(page)
+    return flattened
 
 
 def _gh_download(run_id: int, attempt: int, destination: Path, artifact_prefix: str) -> None:
     name = f"{artifact_prefix}-{run_id}-{attempt}"
-    _run(["gh", "run", "download", str(run_id), "-n", name, "-D", str(destination)])
+    _run(["gh", "run", "download", str(run_id), "-n", name, "-D", str(destination)], env=_gh_environment())
 
 
 def _single_pr(repository: str, current_sha: str, base_ref: str) -> dict[str, Any]:
@@ -315,22 +362,26 @@ def _single_pr(repository: str, current_sha: str, base_ref: str) -> dict[str, An
     return matches[0]
 
 
-def _single_successful_run(repository: str, workflow: str, *, head_sha: str, head_branch: str, event: str = "pull_request", branch: str = "dev") -> dict[str, Any]:
-    data = _gh_json(f"repos/{repository}/actions/workflows/{workflow}/runs?event={event}&branch={branch}&per_page=100")
-    runs = [run for run in data.get("workflow_runs", []) if run.get("head_sha") == head_sha and run.get("head_branch") == head_branch]
+def _single_successful_run(repository: str, workflow: str, *, head_sha: str, head_branch: str, event: str = "pull_request", branch: str | None = None) -> dict[str, Any]:
+    workflow_id = quote(workflow, safe="")
+    branch_query = f"&branch={quote(branch, safe='')}" if branch else ""
+    pages = _gh_json(f"repos/{repository}/actions/workflows/{workflow_id}/runs?event={event}{branch_query}&per_page=100", paginate=True)
+    runs = [run for page in pages for run in page.get("workflow_runs", []) if run.get("head_sha") == head_sha and run.get("head_branch") == head_branch]
     if len(runs) != 1:
         raise ValueError("successful PR run is missing or ambiguous")
     run = runs[0]
-    if run.get("path") not in (None, workflow) or run.get("event") not in (None, event):
+    if run.get("path") != workflow or run.get("event") != event:
         raise ValueError("workflow run identity is not exact")
+    if type(run.get("id")) is not int or type(run.get("run_attempt")) is not int or run["run_attempt"] < 1:
+        raise ValueError("workflow run ID or exact attempt is missing")
     if run.get("status") != "completed" or run.get("conclusion") != "success":
         raise ValueError("the exact PR run failed or is incomplete")
     return run
 
 
 def _jobs(repository: str, run: dict[str, Any]) -> list[dict[str, Any]]:
-    data = _gh_json(f"repos/{repository}/actions/runs/{run['id']}/attempts/{run.get('run_attempt', 1)}/jobs?per_page=100")
-    return data.get("jobs", [])
+    pages = _gh_json(f"repos/{repository}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100", paginate=True)
+    return [job for page in pages for job in page.get("jobs", [])]
 
 
 def _current_tree(root: Path, sha: str) -> str:
@@ -359,19 +410,24 @@ def _runtime_prior_evidence(root: Path, repository: str, pull: dict[str, Any], r
         manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
     source = manifest.get("source", {})
     artifact = manifest.get("artifact", {})
+    identity = manifest.get("identity", {})
     workflow = manifest.get("workflow", {})
     build = manifest.get("build", {})
     tested_sha = source.get("gitSha")
     if not isinstance(tested_sha, str) or not _SHA.fullmatch(tested_sha):
         raise ValueError("tested merge-tree SHA is missing")
-    tested_tree = _gh_json(f"repos/{repository}/git/commits/{tested_sha}").get("tree", {}).get("sha")
+    if workflow.get("sourceRef") != f"refs/pull/{pull.get('number')}/merge":
+        raise ValueError("runtime artifact source ref is not the exact PR merge ref")
+    tested_commit = _gh_json(f"repos/{repository}/git/commits/{tested_sha}")
+    tested_tree = tested_commit.get("tree", {}).get("sha") if isinstance(tested_commit, dict) else None
     if not isinstance(tested_tree, str) or not tested_tree:
         raise ValueError("tested merge-tree evidence is missing")
     if (
         str(workflow.get("runId")) != str(run["id"])
         or str(workflow.get("runAttempt")) != str(run.get("run_attempt", 1))
-        or workflow.get("event") != "pull_request"
+        or identity.get("event") != "pull_request"
         or workflow.get("workflowPath") != RUNTIME_WORKFLOW
+        or workflow.get("sourceSha") not in (None, tested_sha)
         or artifact.get("profile") != RUNTIME_PROFILE
         or artifact.get("artifactClass") != RUNTIME_PROFILE
         or artifact.get("nonProductionEvidence") is not True
@@ -406,32 +462,6 @@ def _runtime_prior_evidence(root: Path, repository: str, pull: dict[str, Any], r
     }
 
 
-def _standard_prior_evidence(root: Path, repository: str, pull: dict[str, Any], run: dict[str, Any], current_sha: str, current_tree: str) -> dict[str, Any]:
-    base_sha = pull.get("base", {}).get("sha")
-    return {
-        "repository": repository,
-        "workflow": STANDARD_WORKFLOW,
-        "event": "pull_request",
-        "workflowRevision": _current_workflow_blob(root, base_sha, STANDARD_WORKFLOW),
-        "baseSha": base_sha,
-        "pullRequestNumber": pull.get("number"),
-        "pullRequestHeadSha": pull.get("head", {}).get("sha"),
-        "testedTreeSha": current_tree,
-        "sourceRef": f"refs/pull/{pull.get('number')}/merge",
-        "profile": "standard-ci",
-        "inputs": {"nodeVersion": "20", "testContract": "full-application"},
-        "run": {
-            "id": int(run["id"]),
-            "attempt": int(run.get("run_attempt", 1)),
-            "status": run.get("status"),
-            "conclusion": run.get("conclusion"),
-            "headSha": pull.get("head", {}).get("sha"),
-        },
-        "jobs": _jobs(repository, run),
-        "requiredJobs": {name: sorted(steps) for name, steps in STANDARD_REQUIRED_JOBS.items()},
-    }
-
-
 def _current_evidence(*, repository: str, workflow: str, workflow_revision: str, base_sha: str, pull_number: int, tree_sha: str, profile: str, inputs: dict[str, Any], head_sha: str, run_id: int, run_attempt: int) -> dict[str, Any]:
     return {
         "repository": repository,
@@ -452,61 +482,11 @@ def _current_evidence(*, repository: str, workflow: str, workflow_revision: str,
     }
 
 
-def _reuse(kind: str, root: Path) -> dict[str, Any]:
+def _reuse_runtime(root: Path) -> dict[str, Any]:
     result = {"reuse": False, "reason": "full validation required"}
     try:
         repository = os.environ.get("GITHUB_REPOSITORY", REPOSITORY)
         current_sha = os.environ["GITHUB_SHA"]
-        if kind == "promotion":
-            if os.environ.get("GITHUB_EVENT_NAME") != "pull_request" or os.environ.get("GITHUB_BASE_REF") != "main" or os.environ.get("GITHUB_HEAD_REF") != "dev":
-                raise ValueError("event is not a dev-to-main promotion pull request")
-            number = os.environ.get("PR_NUMBER")
-            if not number:
-                raise ValueError("promotion pull request number is missing")
-            pull = _gh_json(f"repos/{repository}/pulls/{number}")
-            if pull.get("base", {}).get("ref") != "main" or pull.get("head", {}).get("ref") != "dev":
-                raise ValueError("promotion pull request branches are not exact")
-            run = _single_successful_run(repository, STANDARD_WORKFLOW, head_sha=pull["head"]["sha"], head_branch="dev", event="push", branch="dev")
-            tree_sha = _current_tree(root, current_sha)
-            prior_tree = _gh_json(f"repos/{repository}/git/commits/{pull['head']['sha']}").get("tree", {}).get("sha")
-            if prior_tree != tree_sha:
-                raise ValueError("promotion merge tree differs from the tested dev tree")
-            prior = {
-                "repository": repository,
-                "workflow": STANDARD_WORKFLOW,
-                "event": "push",
-                "workflowRevision": _workflow_blob(repository, pull["head"]["sha"], STANDARD_WORKFLOW),
-                "baseSha": pull.get("base", {}).get("sha"),
-                "pullRequestNumber": pull.get("number"),
-                "pullRequestHeadSha": pull.get("head", {}).get("sha"),
-                "testedTreeSha": prior_tree,
-                "sourceRef": "refs/heads/dev",
-                "profile": "standard-ci",
-                "inputs": {"nodeVersion": "20", "testContract": "full-application"},
-                "run": {"id": int(run["id"]), "attempt": int(run.get("run_attempt", 1)), "status": run.get("status"), "conclusion": run.get("conclusion"), "headSha": pull.get("head", {}).get("sha")},
-                "jobs": _jobs(repository, run),
-                "requiredJobs": {name: sorted(steps) for name, steps in STANDARD_REQUIRED_JOBS.items()},
-            }
-            current = {
-                "repository": repository,
-                "workflow": STANDARD_WORKFLOW,
-                "event": "pull_request",
-                "workflowRevision": _current_workflow_blob(root, current_sha, STANDARD_WORKFLOW),
-                "baseSha": pull.get("base", {}).get("sha"),
-                "pullRequestNumber": pull.get("number"),
-                "pullRequestHeadSha": pull.get("head", {}).get("sha"),
-                "testedTreeSha": tree_sha,
-                "sourceRef": f"refs/pull/{pull.get('number')}/merge",
-                "profile": "standard-ci",
-                "inputs": {"nodeVersion": "20", "testContract": "full-application"},
-                "run": {"id": int(os.environ.get("GITHUB_RUN_ID", "1")), "attempt": int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")), "status": "in_progress", "conclusion": None, "headSha": None},
-                "jobs": [],
-                "requiredJobs": {},
-            }
-            ok, reason = prove_promotion_equivalence(prior, current)
-            result = {"reuse": ok, "reason": reason, "priorRun": prior.get("run")}
-            return result
-
         base_sha = os.environ.get("PUSH_BEFORE_SHA") or os.environ.get("GITHUB_EVENT_BEFORE", "")
         if not base_sha:
             raise ValueError("push base SHA is missing")
@@ -518,47 +498,27 @@ def _reuse(kind: str, root: Path) -> dict[str, Any]:
         classification = classify_changes(root=root, base=base_sha, head=current_sha, event="push")
         if classification.get("classification") == "unknown":
             raise ValueError("unknown change classification")
-        workflow = RUNTIME_WORKFLOW if kind == "runtime" else STANDARD_WORKFLOW
-        run = _single_successful_run(repository, workflow, head_sha=pull["head"]["sha"], head_branch=pull["head"]["ref"], event="pull_request", branch="dev")
+        run = _single_successful_run(repository, RUNTIME_WORKFLOW, head_sha=pull["head"]["sha"], head_branch=pull["head"]["ref"], event="pull_request", branch=pull["head"]["ref"])
         tree_sha = _current_tree(root, current_sha)
-        if kind == "runtime":
-            prior = _runtime_prior_evidence(root, repository, pull, run)
-            current = _current_evidence(
-                repository=repository,
-                workflow=workflow,
-                workflow_revision=_current_workflow_blob(root, current_sha, workflow),
-                base_sha=base_sha,
-                pull_number=int(pull["number"]),
-                tree_sha=tree_sha,
-                profile=RUNTIME_PROFILE,
-                inputs={
-                    "artifactClass": RUNTIME_PROFILE,
-                    "image": RUNTIME_IMAGE,
-                    "platform": RUNTIME_PLATFORM,
-                    "signerWorkflow": RUNTIME_WORKFLOW,
-                },
-                head_sha=current_sha,
-                run_id=int(os.environ.get("GITHUB_RUN_ID", "1")),
-                run_attempt=int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
-            )
-        else:
-            current_revision = _current_workflow_blob(root, current_sha, workflow)
-            if current_revision != _current_workflow_blob(root, base_sha, workflow):
-                raise ValueError("workflow changed in the merged PR")
-            prior = _standard_prior_evidence(root, repository, pull, run, current_sha, tree_sha)
-            current = _current_evidence(
-                repository=repository,
-                workflow=workflow,
-                workflow_revision=current_revision,
-                base_sha=base_sha,
-                pull_number=int(pull["number"]),
-                tree_sha=tree_sha,
-                profile="standard-ci",
-                inputs=prior["inputs"],
-                head_sha=current_sha,
-                run_id=int(os.environ.get("GITHUB_RUN_ID", "1")),
-                run_attempt=int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
-            )
+        prior = _runtime_prior_evidence(root, repository, pull, run)
+        current = _current_evidence(
+            repository=repository,
+            workflow=RUNTIME_WORKFLOW,
+            workflow_revision=_current_workflow_blob(root, current_sha, RUNTIME_WORKFLOW),
+            base_sha=base_sha,
+            pull_number=int(pull["number"]),
+            tree_sha=tree_sha,
+            profile=RUNTIME_PROFILE,
+            inputs={
+                "artifactClass": RUNTIME_PROFILE,
+                "image": RUNTIME_IMAGE,
+                "platform": RUNTIME_PLATFORM,
+                "signerWorkflow": RUNTIME_WORKFLOW,
+            },
+            head_sha=current_sha,
+            run_id=int(os.environ.get("GITHUB_RUN_ID", "1")),
+            run_attempt=int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
+        )
         ok, reason = prove_equivalence(prior, current)
         result = {"reuse": ok, "reason": reason, "priorRun": prior.get("run"), "classification": classification}
     except (KeyError, OSError, ValueError, subprocess.CalledProcessError, json.JSONDecodeError) as error:
@@ -577,7 +537,7 @@ def _write_outputs(result: dict[str, Any]) -> None:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("classify", "reuse-runtime", "reuse-standard", "reuse-promotion", "prove"))
+    parser.add_argument("command", choices=("classify", "reuse-runtime", "prove"))
     parser.add_argument("--base")
     parser.add_argument("--head")
     parser.add_argument("--event")
@@ -598,8 +558,7 @@ def main(argv: list[str]) -> int:
         ok, reason = prove_equivalence(prior, current)
         print(json.dumps({"equivalent": ok, "reason": reason}, sort_keys=True))
         return 0 if ok else 1
-    kind = "runtime" if args.command == "reuse-runtime" else "promotion" if args.command == "reuse-promotion" else "standard"
-    result = _reuse(kind, root)
+    result = _reuse_runtime(root)
     _write_outputs(result)
     print(json.dumps(result, sort_keys=True))
     return 0

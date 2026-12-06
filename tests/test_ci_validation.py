@@ -1,3 +1,5 @@
+import shutil
+import subprocess
 import unittest
 
 from scripts import ci_validation
@@ -69,6 +71,53 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(value["classification"], "unknown")
         self.assertTrue(value["runFull"])
 
+    def test_unrecognized_application_path_and_shared_dependency_are_full(self):
+        original = ci_validation._changed_entries
+        original_git = ci_validation._git
+        original_shared = ci_validation._has_shared_transitive_dependency
+        ci_validation._changed_entries = lambda *_args: [("M", ["src/new-module.ts"])]
+        ci_validation._git = lambda *_args: "tree"
+        try:
+            unknown = ci_validation.classify_changes(root=ci_validation.Path("."), base="a" * 40, head="b" * 40, event="pull_request")
+            ci_validation._changed_entries = lambda *_args: [("M", ["src/helper/formatError.ts"])]
+            ci_validation._has_shared_transitive_dependency = lambda *_args: False
+            ordinary = ci_validation.classify_changes(root=ci_validation.Path("."), base="a" * 40, head="b" * 40, event="pull_request")
+            ci_validation._has_shared_transitive_dependency = lambda *_args: True
+            shared = ci_validation.classify_changes(root=ci_validation.Path("."), base="a" * 40, head="b" * 40, event="pull_request")
+        finally:
+            ci_validation._changed_entries = original
+            ci_validation._git = original_git
+            ci_validation._has_shared_transitive_dependency = original_shared
+        self.assertEqual(unknown["classification"], "high-risk")
+        self.assertEqual(unknown["integrationProfile"], "full")
+        self.assertEqual(ordinary["integrationProfile"], ci_validation.ORDINARY_INTEGRATION_PROFILE)
+        self.assertEqual(shared["classification"], "high-risk")
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required for lifecycle harness regression")
+    def test_parent_owned_lifecycle_workers_propagate_failure(self):
+        script = r'''
+set -euo pipefail
+root="$(mktemp -d)"
+trap 'rm -rf "$root"' EXIT
+pids=()
+run_scenario() {
+  local name="$1"; shift
+  "$@" >"$root/$name.log" 2>&1 &
+  pids+=("$!")
+}
+ok() { echo ok; }
+bad() { echo bad >&2; return 7; }
+run_scenario ok ok
+run_scenario bad bad
+status=0
+for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+test "$status" = 1
+test "$(cat "$root/ok.log")" = ok
+test "$(cat "$root/bad.log")" = bad
+'''
+        result = subprocess.run(["bash", "-lc", script], text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
 
 class EquivalenceTests(unittest.TestCase):
     def test_exact_tree_base_workflow_jobs_and_inputs_reuse(self):
@@ -122,21 +171,15 @@ class EquivalenceTests(unittest.TestCase):
         ok, _reason = ci_validation.prove_equivalence(prior, current)
         self.assertFalse(ok)
 
-    def test_exact_dev_push_evidence_covers_promotion_tree(self):
-        prior = evidence(event="push", source_ref="refs/heads/dev")
-        current = evidence(event="pull_request", source_ref="refs/pull/2217/merge")
-        ok, reason = ci_validation.prove_promotion_equivalence(prior, current)
-        self.assertTrue(ok, reason)
-
-    def test_promotion_event_or_tree_mismatch_refuses_reuse(self):
-        prior = evidence(event="pull_request")
-        current = evidence(event="pull_request", source_ref="refs/pull/2217/merge")
-        ok, _reason = ci_validation.prove_promotion_equivalence(prior, current)
+    def test_missing_or_contradictory_job_evidence_refuses_reuse(self):
+        prior = evidence()
+        current = evidence(event="push", source_ref="refs/heads/dev")
+        prior["jobs"] = []
+        ok, _reason = ci_validation.prove_equivalence(prior, current)
         self.assertFalse(ok)
-        prior = evidence(event="push", source_ref="refs/heads/dev")
-        current = evidence(event="pull_request", source_ref="refs/pull/2217/merge")
-        current["testedTreeSha"] = "different"
-        ok, _reason = ci_validation.prove_promotion_equivalence(prior, current)
+        prior = evidence()
+        prior["jobs"][0]["conclusion"] = "failure"
+        ok, _reason = ci_validation.prove_equivalence(prior, current)
         self.assertFalse(ok)
         prior = evidence(profile=ci_validation.HIGH_RISK_PROFILE)
         current = evidence(event="push", source_ref="refs/heads/dev")

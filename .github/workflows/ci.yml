@@ -16,14 +16,13 @@ permissions:
 concurrency:
   # Only supersede runs for the same PR.  Push evidence on dev/main remains
   # independent and is never canceled by a later PR update.
-  group: ci-${{ github.event.pull_request.number || github.ref_name }}
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('push-{0}-{1}', github.ref_name, github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   checks:
     outputs:
       run_full: ${{ steps.changes.outputs.run_full }}
-      push_evidence_reused: ${{ steps.changes.outputs.push_evidence_reused }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -55,31 +54,8 @@ jobs:
           classification="$(python scripts/ci_validation.py classify --base "$base" --head "$GITHUB_SHA" --event "$EVENT_NAME")"
           printf '%s\n' "$classification" | jq -r '"Classification: \(.classification) / \(.profile)\nChanged paths: \(.changedFiles | join(", "))\nReason: \(.reasons | join("; "))"' >> "$GITHUB_STEP_SUMMARY"
           run_full="$(printf '%s' "$classification" | jq -r '.runFull')"
-          push_evidence_reused=false
-
-          # A dev push may skip only the exact PR-equivalent Standard CI jobs.
-          # The verifier falls back to full validation for missing, stale,
-          # failed, ambiguous, or event-mismatched evidence.
-          if [[ "$EVENT_NAME" == "push" && "$GITHUB_REF_NAME" == "dev" && "$(printf '%s' "$classification" | jq -r '.classification')" == "ordinary" ]]; then
-            reuse="$(python scripts/ci_validation.py reuse-standard)"
-            printf '%s\n' "$reuse" | jq -r '"Standard CI evidence reuse: \(.reuse) — \(.reason)"' >> "$GITHUB_STEP_SUMMARY"
-            push_evidence_reused="$(printf '%s' "$reuse" | jq -r '.reuse')"
-            if [[ "$push_evidence_reused" == "true" ]]; then
-              run_full=false
-            fi
-          fi
-          if [[ "$EVENT_NAME" == "pull_request" && "$PR_BASE_REF" == "main" && "$PR_HEAD_REF" == "dev" && "$(printf '%s' "$classification" | jq -r '.classification')" == "ordinary" ]]; then
-            reuse="$(python scripts/ci_validation.py reuse-promotion)"
-            printf '%s\n' "$reuse" | jq -r '"Promotion Standard CI evidence reuse: \(.reuse) — \(.reason)"' >> "$GITHUB_STEP_SUMMARY"
-            push_evidence_reused="$(printf '%s' "$reuse" | jq -r '.reuse')"
-            if [[ "$push_evidence_reused" == "true" ]]; then
-              run_full=false
-            fi
-          fi
-
           echo "run_full=$run_full" >> "$GITHUB_OUTPUT"
-          echo "push_evidence_reused=$push_evidence_reused" >> "$GITHUB_OUTPUT"
-          if [[ "$run_full" == "true" ]]; then echo "Full Standard CI required"; else echo "Standard CI application steps are covered by exact equivalent evidence"; fi
+          if [[ "$run_full" == "true" ]]; then echo "Full Standard CI required"; else echo "Docs-only PR: application Standard CI is not required"; fi
 
       - name: Setup Node.js
         if: steps.changes.outputs.run_full == 'true'
@@ -109,22 +85,36 @@ jobs:
 
   docker-lifecycle:
     name: Real Docker lifecycle
-    needs: checks
-    if: needs.checks.outputs.push_evidence_reused != 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Classify changed files
+        id: changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then base="$PR_BASE_SHA"; else base="$PUSH_BEFORE_SHA"; fi
+          classification="$(python scripts/ci_validation.py classify --base "$base" --head "$GITHUB_SHA" --event "$EVENT_NAME")"
+          echo "run_full=$(printf '%s' "$classification" | jq -r '.runFull')" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$classification" | jq -r '"Docker profile: \(.classification) / \(.profile)"' >> "$GITHUB_STEP_SUMMARY"
       - name: Setup Node.js
+        if: steps.changes.outputs.run_full == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: npm
       - name: Install dependencies
+        if: steps.changes.outputs.run_full == 'true'
         run: npm ci
       - name: Run production wrapper lifecycle tests
+        if: steps.changes.outputs.run_full == 'true'
         env:
           REQUIRE_DOCKER_LIFECYCLE: "1"
         run: npx vitest run tests/deploy-prod-docker.integration.test.ts

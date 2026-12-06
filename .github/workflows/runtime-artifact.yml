@@ -12,7 +12,7 @@ permissions:
 concurrency:
   # PR runs are superseded independently from Standard CI. Development and
   # main push evidence remains uncanceled and independently attributable.
-  group: runtime-artifact-${{ github.event.pull_request.number || github.ref_name }}
+  group: runtime-artifact-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('push-{0}-{1}', github.ref_name, github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -40,6 +40,7 @@ jobs:
     outputs:
       run_full: ${{ steps.build.outputs.run_full }}
       classification: ${{ steps.build.outputs.classification }}
+      integration_profile: ${{ steps.build.outputs.integration_profile }}
       reuse_integration: ${{ steps.build.outputs.reuse_integration }}
     runs-on: ubuntu-latest
     permissions:
@@ -67,6 +68,7 @@ jobs:
           GITHUB_REPOSITORY_OWNER_ID: ${{ github.repository_owner_id }}
           GITHUB_SHA: ${{ github.sha }}
           GITHUB_SERVER_URL: ${{ github.server_url }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
@@ -77,6 +79,7 @@ jobs:
           classification="$(python scripts/ci_validation.py classify --base "$validation_base" --head "$GITHUB_SHA" --event "$GITHUB_EVENT_NAME")"
           printf '%s\n' "$classification" | jq -r '"Classification: \(.classification) / \(.profile)\nChanged paths: \(.changedFiles | join(", "))\nReason: \(.reasons | join("; "))"' >> "$GITHUB_STEP_SUMMARY"
           run_full="$(printf '%s' "$classification" | jq -r '.runFull')"
+          integration_profile="$(printf '%s' "$classification" | jq -r '.integrationProfile')"
           reuse_integration=false
           if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF" == "refs/heads/dev" && "$run_full" == "true" ]]; then
             reuse="$(python scripts/ci_validation.py reuse-runtime)"
@@ -85,6 +88,7 @@ jobs:
           fi
           echo "run_full=$run_full" >> "$GITHUB_OUTPUT"
           echo "classification=$(printf '%s' "$classification" | jq -r '.classification')" >> "$GITHUB_OUTPUT"
+          echo "integration_profile=$integration_profile" >> "$GITHUB_OUTPUT"
           echo "reuse_integration=$reuse_integration" >> "$GITHUB_OUTPUT"
           if [[ "$run_full" != "true" ]]; then
             echo "Docs-only pull request: runtime artifact and integration jobs are not required."
@@ -120,6 +124,7 @@ jobs:
     if: needs.build-runtime-artifact.outputs.run_full == 'true'
     outputs:
       reuse_integration: ${{ needs.build-runtime-artifact.outputs.reuse_integration }}
+      integration_profile: ${{ needs.build-runtime-artifact.outputs.integration_profile }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -785,7 +790,7 @@ jobs:
   public-lifecycle-integration:
     name: Public lifecycle integration
     needs: attest-runtime-artifact
-    if: needs.attest-runtime-artifact.result == 'success' && needs.attest-runtime-artifact.outputs.reuse_integration != 'true'
+    if: needs.attest-runtime-artifact.result == 'success' && needs.attest-runtime-artifact.outputs.reuse_integration != 'true' && needs.attest-runtime-artifact.outputs.integration_profile == 'full'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1064,15 +1069,17 @@ jobs:
           run_scenario() {
             local name="$1"
             shift
-            ("$@") > "$scenario_root/$name.log" 2>&1 &
-            echo "$!"
+            "$@" > "$scenario_root/$name.log" 2>&1 &
+            scenario_pids+=("$!")
           }
           baseline() {
+            export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_MIGRATION_DATABASE_URL"
             CC_REAL_MIGRATION_REHEARSAL=1 python -m unittest \
               tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_real_existing_schema_baseline_and_repeated_deployment \
               tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_partial_interruption_is_classified_uncertain -v
           }
           migration_lifecycle() {
+            test -n "$CC_PREPARED_CANDIDATE_DATABASE_URL"
             export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_PREPARED_CANDIDATE_DATABASE_URL"
             python -m unittest \
               tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback -v
@@ -1081,16 +1088,22 @@ jobs:
               tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_migration_interruption_reconciles -v
           }
           public_lifecycle() {
+            test -n "$CC_PUBLIC_LIFECYCLE_DATABASE_URL"
             export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_PUBLIC_LIFECYCLE_DATABASE_URL"
             python -m unittest tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_activate_and_restart_with_signed_fixture -v
           }
           raid_noop() {
+            test -n "$CC_RAID_NOOP_DATABASE_URL"
             export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_RAID_NOOP_DATABASE_URL"
             python -m unittest tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_historical_raid_noop_restart_and_legacy_rollback -v
           }
-          pids=("$(run_scenario baseline baseline)" "$(run_scenario migration-lifecycle migration_lifecycle)" "$(run_scenario public-lifecycle public_lifecycle)" "$(run_scenario raid-noop raid_noop)")
+          scenario_pids=()
+          run_scenario baseline baseline
+          run_scenario migration-lifecycle migration_lifecycle
+          run_scenario public-lifecycle public_lifecycle
+          run_scenario raid-noop raid_noop
           status=0
-          for pid in "${pids[@]}"; do
+          for pid in "${scenario_pids[@]}"; do
             wait "$pid" || status=1
           done
           for log in "$scenario_root"/*.log; do
@@ -1108,7 +1121,7 @@ jobs:
   ssh-delivery-retention-integration:
     name: Genuine SSH delivery and retained-artifact offline verification
     needs: attest-runtime-artifact
-    if: needs.attest-runtime-artifact.result == 'success' && needs.attest-runtime-artifact.outputs.reuse_integration != 'true'
+    if: needs.attest-runtime-artifact.result == 'success' && needs.attest-runtime-artifact.outputs.reuse_integration != 'true' && needs.attest-runtime-artifact.outputs.integration_profile == 'full'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1214,7 +1227,7 @@ jobs:
   coordinator-integration:
     name: Coordinator integration group ${{ matrix.group }}
     needs: attest-runtime-artifact
-    if: needs.attest-runtime-artifact.result == 'success' && needs.attest-runtime-artifact.outputs.reuse_integration != 'true'
+    if: needs.attest-runtime-artifact.result == 'success' && needs.attest-runtime-artifact.outputs.reuse_integration != 'true' && needs.attest-runtime-artifact.outputs.integration_profile == 'full'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -1320,6 +1333,7 @@ jobs:
     name: Retrieve and validate runtime artifact
     needs:
       - build-runtime-artifact
+      - attest-runtime-artifact
       - artifact-integrity-validation
       - public-lifecycle-integration
       - ssh-delivery-retention-integration
@@ -1331,24 +1345,58 @@ jobs:
     steps:
       - name: Require every validation group to succeed
         env:
+          BUILD_RESULT: ${{ needs.build-runtime-artifact.result }}
+          ATTEST_RESULT: ${{ needs.attest-runtime-artifact.result }}
           VALIDATION_RUN_FULL: ${{ needs.build-runtime-artifact.outputs.run_full }}
+          CLASSIFICATION: ${{ needs.build-runtime-artifact.outputs.classification }}
+          INTEGRATION_PROFILE: ${{ needs.build-runtime-artifact.outputs.integration_profile }}
           REUSE_INTEGRATION: ${{ needs.build-runtime-artifact.outputs.reuse_integration }}
           ARTIFACT_INTEGRITY_RESULT: ${{ needs.artifact-integrity-validation.result }}
           PUBLIC_LIFECYCLE_RESULT: ${{ needs.public-lifecycle-integration.result }}
           SSH_DELIVERY_RESULT: ${{ needs.ssh-delivery-retention-integration.result }}
           COORDINATOR_RESULT: ${{ needs.coordinator-integration.result }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if [ "$VALIDATION_RUN_FULL" != "true" ]; then
+          test "$BUILD_RESULT" = success
+          case "$VALIDATION_RUN_FULL" in true|false) ;; *) echo "missing or invalid classification output" >&2; exit 1;; esac
+          case "$CLASSIFICATION" in docs-only|ordinary|high-risk) ;; *) echo "missing or invalid classification" >&2; exit 1;; esac
+          case "$INTEGRATION_PROFILE" in docs-only-pr|ordinary-smoke|full) ;; *) echo "missing or invalid integration profile" >&2; exit 1;; esac
+          case "$REUSE_INTEGRATION" in true|false) ;; *) echo "missing or invalid reuse result" >&2; exit 1;; esac
+          if [ "$VALIDATION_RUN_FULL" = "false" ]; then
+            test "$EVENT_NAME" = pull_request
+            test "$CLASSIFICATION" = docs-only
+            test "$INTEGRATION_PROFILE" = docs-only-pr
+            test "$ATTEST_RESULT" = skipped
+            test "$ARTIFACT_INTEGRITY_RESULT" = skipped
+            test "$PUBLIC_LIFECYCLE_RESULT" = skipped
+            test "$SSH_DELIVERY_RESULT" = skipped
+            test "$COORDINATOR_RESULT" = skipped
+            test "$REUSE_INTEGRATION" = false
             echo "Docs-only pull request: no application/runtime validation was required."
             exit 0
           fi
+          test "$ATTEST_RESULT" = success
+          test "$CLASSIFICATION" != docs-only
+          test "$INTEGRATION_PROFILE" != docs-only-pr
+          test "$ARTIFACT_INTEGRITY_RESULT" = success
           if [ "$REUSE_INTEGRATION" = "true" ]; then
-            test "$ARTIFACT_INTEGRITY_RESULT" = success
+            test "$EVENT_NAME" = push
+            test "$REF_NAME" = dev
             test "$PUBLIC_LIFECYCLE_RESULT" = skipped
             test "$SSH_DELIVERY_RESULT" = skipped
             test "$COORDINATOR_RESULT" = skipped
             echo "Exact successful PR integration evidence was reused for this dev push."
+            exit 0
+          fi
+          if [ "$INTEGRATION_PROFILE" = "ordinary-smoke" ]; then
+            test "$EVENT_NAME" = pull_request
+            test "$CLASSIFICATION" = ordinary
+            test "$PUBLIC_LIFECYCLE_RESULT" = skipped
+            test "$SSH_DELIVERY_RESULT" = skipped
+            test "$COORDINATOR_RESULT" = skipped
+            echo "Ordinary application change: build, attestation, integrity, and native smoke remain required; unaffected lifecycle groups are skipped."
             exit 0
           fi
           printf '%s\n' \
