@@ -33,6 +33,7 @@ function file(retention: string, backupId = "20261101T021500000Z-abc123", overri
   const uploadTimestamp = captureTimestamp + 30_000;
   return {
     action: "upload",
+    bucketId: "bucket-id",
     fileId: `file-${retention}-${backupId}`,
     fileName: `clashcookies-prod/${retention}/${datePath}/clashcookies-prod-${backupId}.dump.age`,
     contentLength: 29_919_562,
@@ -133,6 +134,18 @@ describe("M7c backup freshness verifier", () => {
         async () => ({ files: [] })
       )
     ).rejects.toMatchObject({ code: "incomplete_listing" });
+  });
+
+  it("rejects missing or contradictory bucket identity and out-of-prefix responses", async () => {
+    await expect(
+      verify({ "clashcookies-prod/daily/2026/11/01/": [file("daily", undefined, { bucketId: "other-bucket" })] })
+    ).rejects.toMatchObject({ code: "bucket_mismatch" });
+    await expect(
+      verify({ "clashcookies-prod/daily/2026/11/01/": [file("daily", undefined, { bucketId: undefined })] })
+    ).rejects.toMatchObject({ code: "bucket_mismatch" });
+    await expect(
+      verify({ "clashcookies-prod/daily/2026/11/01/": [file("daily", undefined, { fileName: "clashcookies-other/daily/2026/11/01/object.dump.age" })] })
+    ).rejects.toMatchObject({ code: "prefix_mismatch" });
   });
 
   it("fails closed on provider errors and rejects privileged or mis-scoped credentials", async () => {

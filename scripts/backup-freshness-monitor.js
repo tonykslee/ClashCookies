@@ -362,7 +362,8 @@ async function verifyClass(retentionClass, date, config, session, deadline, list
   const candidates = [];
   for (const file of files) {
     if (!file || typeof file !== "object" || typeof file.fileName !== "string") throw fail("incomplete_listing");
-    if (!file.fileName.startsWith(prefix)) continue;
+    if (typeof file.bucketId !== "string" || file.bucketId !== session.bucketId) throw fail("bucket_mismatch");
+    if (!file.fileName.startsWith(prefix)) throw fail("prefix_mismatch");
     const expectedName = new RegExp(`^${escaped(prefix)}clashcookies-prod-[A-Za-z0-9._-]+\\.dump\\.age$`);
     if (expectedName.test(file.fileName)) {
       if (file.action !== "upload") throw fail("incomplete_object");
