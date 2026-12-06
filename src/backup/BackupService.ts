@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { fstatSync, readlinkSync } from "node:fs";
+import { lstat, mkdtemp, readFile, rm, stat, statfs } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { request } from "node:https";
 import { join, resolve } from "node:path";
@@ -11,6 +12,24 @@ export const BACKUP_RETENTION_DAYS = {
 } as const;
 
 const BACKUP_RETENTION_SAFETY_MS = 60 * 60 * 1000;
+const MEBIBYTE = 1024 * 1024;
+const GIBIBYTE = 1024 * MEBIBYTE;
+
+/**
+ * The historical peak was 234.7 MiB.  The successful post-retirement
+ * preflight observed roughly 345 MiB available, so admission preserves a
+ * 100 MiB operational margin below that observed headroom.
+ */
+export const BACKUP_RESOURCE_THRESHOLDS = {
+  historicalPeakBytes: Math.ceil(234.7 * MEBIBYTE),
+  minimumAvailableBytes: Math.ceil(334.7 * MEBIBYTE),
+  minimumSwapFreeBytes: 64 * MEBIBYTE,
+  maximumMemoryPsiSomeAvg10: 1,
+  maximumMemoryPsiFullAvg10: 0.1,
+  minimumDiskFreeBytes: GIBIBYTE,
+  minimumInodeFree: 10_000,
+  maximumExecutionAttempts: 3,
+} as const;
 
 export type RetentionClass = keyof typeof BACKUP_RETENTION_DAYS;
 
@@ -28,6 +47,9 @@ export type BackupConfig = {
   weeklyUtcDay: number;
   monthlyUtcDay: number;
   maxAttempts: number;
+  executionAttempts: number;
+  deploymentLockFile: string;
+  runnerSha256: string;
   heartbeatUrl?: string;
   failureAlertUrl?: string;
 };
@@ -40,7 +62,7 @@ export type CommandResult = {
 export type CommandRunner = (
   command: string,
   args: string[],
-  options?: { env?: NodeJS.ProcessEnv }
+  options?: { env?: NodeJS.ProcessEnv; signal?: AbortSignal }
 ) => Promise<CommandResult>;
 
 export type PutObjectInput = {
@@ -68,8 +90,34 @@ export type ObjectStore = {
 
 export type BackupNotification = {
   backupId: string;
-  event: "backup_failed" | "backup_succeeded";
+  event: "backup_deferred" | "backup_failed" | "backup_succeeded";
   objectCount?: number;
+  reason?: BackupDeferralReason;
+};
+
+export type BackupDeferralReason =
+  | "deployment_busy"
+  | "lock_descriptor_invalid"
+  | "lock_lost"
+  | "resource_admission"
+  | "retry_exhausted";
+
+export type BackupResourceSnapshot = {
+  availableMemoryBytes: number;
+  freeSwapBytes: number;
+  memoryPsiSomeAvg10: number;
+  memoryPsiFullAvg10: number;
+  diskFreeBytes: number;
+  inodeFree: number;
+};
+
+export type BackupLockLease = {
+  assertHeld: () => void;
+  release: () => Promise<void>;
+};
+
+export type BackupExecutionGuard = {
+  acquire: () => Promise<BackupLockLease>;
 };
 
 export type BackupDependencies = {
@@ -80,6 +128,9 @@ export type BackupDependencies = {
   randomId?: () => string;
   sleep?: (milliseconds: number) => Promise<void>;
   notify?: (notification: BackupNotification) => Promise<void>;
+  executionGuard?: BackupExecutionGuard;
+  admitResources?: () => Promise<void>;
+  isInterrupted?: () => boolean;
   logger?: Pick<Console, "error" | "log">;
 };
 
@@ -107,6 +158,34 @@ type BackupError = Error & {
   stage?: BackupStage;
 };
 
+const ALLOWED_ERROR_CODES = [
+  "backup_cleanup_failed",
+  "backup_command_failed",
+  "backup_deferred",
+  "backup_interrupted",
+  "backup_object_retention_invalid",
+  "backup_runner_integrity",
+] as const;
+
+export class BackupExecutionError extends Error {
+  readonly code: (typeof ALLOWED_ERROR_CODES)[number];
+  readonly reason?: BackupDeferralReason;
+  readonly retryable: boolean;
+  readonly exitStatus: number;
+
+  constructor(
+    code: (typeof ALLOWED_ERROR_CODES)[number],
+    options: { reason?: BackupDeferralReason; retryable?: boolean; exitStatus?: number } = {}
+  ) {
+    super(code);
+    this.name = "BackupExecutionError";
+    this.code = code;
+    this.reason = options.reason;
+    this.retryable = options.retryable ?? false;
+    this.exitStatus = options.exitStatus ?? 1;
+  }
+}
+
 /**
  * Journald is persistent: never log arbitrary exception text or subprocess stderr.
  * Only explicitly known fields/categories can cross this diagnostic boundary.
@@ -116,7 +195,7 @@ export function formatBackupError(error: unknown): string {
   const stages: readonly string[] = [
     "database_dump", "age_encryption", "daily_object", "weekly_object", "monthly_object", "success_notification",
   ];
-  const codes: readonly string[] = ["backup_command_failed", "backup_object_retention_invalid"];
+  const codes: readonly string[] = ALLOWED_ERROR_CODES;
   const parts = ["[backup] failed"];
   if (typeof details.stage === "string" && stages.includes(details.stage)) parts.push(`stage=${details.stage}`);
   if (typeof details.code === "string" && codes.includes(details.code)) parts.push(`code=${details.code}`);
@@ -162,6 +241,10 @@ export function loadBackupConfig(env: NodeJS.ProcessEnv = process.env): BackupCo
   ];
   const prefix = requiredValue(env, "BACKUP_B2_PREFIX").replace(/^\/+|\/+$/g, "");
   if (!prefix) throw new Error("BACKUP_B2_PREFIX must not be empty");
+  const runnerSha256 = requiredValue(env, "BACKUP_RUNNER_SHA256").toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(runnerSha256)) throw new Error("BACKUP_RUNNER_SHA256 must be a 64-character SHA-256 digest");
+  const deploymentLockFile = requiredValue(env, "BACKUP_DEPLOYMENT_LOCK_FILE");
+  if (!deploymentLockFile.startsWith("/")) throw new Error("BACKUP_DEPLOYMENT_LOCK_FILE must be absolute");
 
   return {
     databaseService: requiredValue(env, "BACKUP_DATABASE_SERVICE"),
@@ -177,17 +260,217 @@ export function loadBackupConfig(env: NodeJS.ProcessEnv = process.env): BackupCo
     weeklyUtcDay: parseDay(env, "BACKUP_WEEKLY_UTC_DAY", 0),
     monthlyUtcDay: parseCalendarDay(env, "BACKUP_MONTHLY_UTC_DAY", 1),
     maxAttempts: parsePositiveInteger(env, "BACKUP_MAX_ATTEMPTS", 3),
+    executionAttempts: Math.min(
+      parsePositiveInteger(env, "BACKUP_EXECUTION_ATTEMPTS", BACKUP_RESOURCE_THRESHOLDS.maximumExecutionAttempts),
+      BACKUP_RESOURCE_THRESHOLDS.maximumExecutionAttempts
+    ),
+    deploymentLockFile,
+    runnerSha256,
     heartbeatUrl: env.BACKUP_HEARTBEAT_URL?.trim() || undefined,
     failureAlertUrl: env.BACKUP_FAILURE_ALERT_URL?.trim() || undefined,
   };
 }
 
+function deferredError(reason: BackupDeferralReason, retryable = true): BackupExecutionError {
+  return new BackupExecutionError("backup_deferred", { reason, retryable, exitStatus: 75 });
+}
+
+function parseMemoryValue(text: string, key: string): number {
+  const match = text.match(new RegExp(`^${key}:[ \\t]+([0-9]+) kB$`, "m"));
+  if (!match) throw deferredError("resource_admission", false);
+  const value = Number(match[1]) * 1024;
+  if (!Number.isSafeInteger(value)) throw deferredError("resource_admission", false);
+  return value;
+}
+
+function parsePressureValue(text: string, category: "some" | "full"): number {
+  const match = text.match(new RegExp(`^${category} .*\\bavg10=([0-9]+(?:\\.[0-9]+)?)`, "m"));
+  const value = Number(match?.[1]);
+  if (!Number.isFinite(value)) throw deferredError("resource_admission", false);
+  return value;
+}
+
+export function assertBackupResourceAdmission(snapshot: BackupResourceSnapshot): void {
+  const values = Object.values(snapshot);
+  if (!values.every((value) => Number.isFinite(value) && value >= 0)) {
+    throw deferredError("resource_admission", false);
+  }
+  if (
+    snapshot.availableMemoryBytes < BACKUP_RESOURCE_THRESHOLDS.minimumAvailableBytes ||
+    snapshot.freeSwapBytes < BACKUP_RESOURCE_THRESHOLDS.minimumSwapFreeBytes ||
+    snapshot.memoryPsiSomeAvg10 > BACKUP_RESOURCE_THRESHOLDS.maximumMemoryPsiSomeAvg10 ||
+    snapshot.memoryPsiFullAvg10 > BACKUP_RESOURCE_THRESHOLDS.maximumMemoryPsiFullAvg10 ||
+    snapshot.diskFreeBytes < BACKUP_RESOURCE_THRESHOLDS.minimumDiskFreeBytes ||
+    snapshot.inodeFree < BACKUP_RESOURCE_THRESHOLDS.minimumInodeFree
+  ) {
+    throw deferredError("resource_admission");
+  }
+}
+
+export async function readBackupResourceSnapshot(stagingDirectory: string): Promise<BackupResourceSnapshot> {
+  const stagingStats = await lstat(stagingDirectory);
+  if (!stagingStats.isDirectory() || stagingStats.isSymbolicLink()) {
+    throw deferredError("resource_admission", false);
+  }
+  const [memoryInfo, pressureInfo, filesystem] = await Promise.all([
+    readFile("/proc/meminfo", "utf8"),
+    readFile("/proc/pressure/memory", "utf8"),
+    statfs(stagingDirectory),
+  ]);
+  const snapshot = {
+    availableMemoryBytes: parseMemoryValue(memoryInfo, "MemAvailable"),
+    freeSwapBytes: parseMemoryValue(memoryInfo, "SwapFree"),
+    memoryPsiSomeAvg10: parsePressureValue(pressureInfo, "some"),
+    memoryPsiFullAvg10: parsePressureValue(pressureInfo, "full"),
+    diskFreeBytes: Number(filesystem.bavail) * Number(filesystem.bsize),
+    inodeFree: Number(filesystem.ffree),
+  } satisfies BackupResourceSnapshot;
+  if (!Object.values(snapshot).every((value) => Number.isSafeInteger(value))) {
+    throw deferredError("resource_admission", false);
+  }
+  return snapshot;
+}
+
+export function createBackupResourceAdmission(config: BackupConfig): () => Promise<void> {
+  return async () => assertBackupResourceAdmission(await readBackupResourceSnapshot(config.stagingDirectory));
+}
+
+type LockCoordinatorOptions = {
+  descriptorFd?: number;
+  environment?: NodeJS.ProcessEnv;
+  flockPath?: string;
+};
+
+function validateDeploymentLockDescriptor(config: BackupConfig, options: Required<LockCoordinatorOptions>): number {
+  const fdCount = options.environment.LISTEN_FDS;
+  const fdNames = options.environment.LISTEN_FDNAMES?.split(":") ?? [];
+  if (fdCount !== "1" || fdNames.length !== 1 || fdNames[0] !== "fb027-deploy-lock") {
+    throw deferredError("lock_descriptor_invalid", false);
+  }
+  if (!config.deploymentLockFile.startsWith("/")) {
+    throw deferredError("lock_descriptor_invalid", false);
+  }
+  const descriptorPath = `/proc/self/fd/${options.descriptorFd}`;
+  let actualPath: string;
+  try {
+    actualPath = readlinkSync(descriptorPath);
+  } catch {
+    throw deferredError("lock_descriptor_invalid", false);
+  }
+  if (actualPath !== config.deploymentLockFile) {
+    throw deferredError("lock_descriptor_invalid", false);
+  }
+  try {
+    const descriptorStats = fstatSync(options.descriptorFd);
+    if (!descriptorStats.isFile() || descriptorStats.nlink !== 1 || (descriptorStats.mode & 0o077) !== 0) {
+      throw deferredError("lock_descriptor_invalid", false);
+    }
+  } catch (error) {
+    if (error instanceof BackupExecutionError) throw error;
+    throw deferredError("lock_descriptor_invalid", false);
+  }
+  return options.descriptorFd;
+}
+
+/** Uses systemd OpenFile's read-only descriptor and the canonical shared lock. */
+export function createDeploymentLockGuard(
+  config: BackupConfig,
+  suppliedOptions: LockCoordinatorOptions = {}
+): BackupExecutionGuard {
+  const options: Required<LockCoordinatorOptions> = {
+    descriptorFd: suppliedOptions.descriptorFd ?? 3,
+    environment: suppliedOptions.environment ?? process.env,
+    flockPath: suppliedOptions.flockPath ?? "/usr/bin/flock",
+  };
+  return {
+    acquire: async () => {
+      const descriptorFd = validateDeploymentLockDescriptor(config, options);
+      const child = spawn(
+        options.flockPath,
+        ["-n", "-s", String(descriptorFd), "/bin/sh", "-c", "printf ready; IFS= read -r _"],
+        {
+          env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+          stdio: ["pipe", "pipe", "ignore", descriptorFd],
+          windowsHide: true,
+        }
+      );
+      let ready = false;
+      let released = false;
+      let unexpectedlyExited = false;
+      let readyBuffer = "";
+      const acquireExitCode = await new Promise<number>((resolvePromise, reject) => {
+        const timeout = setTimeout(() => {
+          child.kill("SIGTERM");
+          reject(deferredError("lock_descriptor_invalid", false));
+        }, 5_000);
+        child.stdout?.setEncoding("utf8");
+        child.stdout?.on("data", (chunk: string) => {
+          readyBuffer += chunk;
+          if (!ready && readyBuffer.includes("ready")) {
+            ready = true;
+            clearTimeout(timeout);
+            resolvePromise(0);
+          }
+        });
+        child.once("error", () => {
+          clearTimeout(timeout);
+          if (!ready) reject(deferredError("lock_descriptor_invalid", false));
+          else unexpectedlyExited = true;
+        });
+        child.once("close", (exitCode: number | null) => {
+          clearTimeout(timeout);
+          if (!ready) {
+            resolvePromise(exitCode === 0 ? 255 : exitCode ?? 255);
+          } else if (!released) {
+            unexpectedlyExited = true;
+          }
+        });
+      });
+      if (acquireExitCode !== 0) {
+        throw deferredError(acquireExitCode === 1 ? "deployment_busy" : "lock_descriptor_invalid", acquireExitCode === 1);
+      }
+      return {
+        assertHeld: () => {
+          if (released || unexpectedlyExited) throw deferredError("lock_lost", false);
+          validateDeploymentLockDescriptor(config, options);
+        },
+        release: async () => {
+          if (released) return;
+          if (unexpectedlyExited) throw deferredError("lock_lost", false);
+          child.stdin?.end("\n");
+          const releaseExitCode = await new Promise<number>((resolvePromise) => {
+            child.once("close", (exitCode: number | null) => resolvePromise(exitCode ?? 255));
+          });
+          if (releaseExitCode !== 0) throw deferredError("lock_lost", false);
+          released = true;
+        },
+      } satisfies BackupLockLease;
+    },
+  };
+}
+
+export async function verifyBackupRunnerIntegrity(runnerPath: string, expectedSha256: string): Promise<void> {
+  if (!/^[a-f0-9]{64}$/i.test(expectedSha256)) {
+    throw new BackupExecutionError("backup_runner_integrity", { exitStatus: 78 });
+  }
+  const runnerStats = await lstat(runnerPath);
+  if (!runnerStats.isFile() || runnerStats.isSymbolicLink()) {
+    throw new BackupExecutionError("backup_runner_integrity", { exitStatus: 78 });
+  }
+  const runnerContents = await readFile(runnerPath);
+  const actualSha256 = createHash("sha256").update(runnerContents as unknown as Uint8Array<ArrayBuffer>).digest("hex");
+  if (actualSha256 !== expectedSha256.toLowerCase()) {
+    throw new BackupExecutionError("backup_runner_integrity", { exitStatus: 78 });
+  }
+}
+
 /** Creates a child-process runner that never logs command arguments or environment values. */
-export function createCommandRunner(): CommandRunner {
+export function createCommandRunner(signal?: AbortSignal): CommandRunner {
   return (command, args, options = {}) =>
     new Promise((resolvePromise, reject) => {
       const child = spawn(command, args, {
         env: options.env,
+        signal: options.signal ?? signal,
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
       });
@@ -427,27 +710,59 @@ async function uploadWithRetry(
   throw new Error("Backup upload did not complete");
 }
 
-/** Runs one encrypted dump upload and removes every temporary artifact on success or failure. */
-export async function runBackup(
+const EXECUTION_RETRY_DELAYS_MS = [5_000, 15_000] as const;
+
+function assertBackupNotInterrupted(dependencies: BackupDependencies): void {
+  if (dependencies.isInterrupted?.()) {
+    throw new BackupExecutionError("backup_interrupted", { exitStatus: 143 });
+  }
+}
+
+async function cleanupOwnedTemporaryDirectory(path: string, createdByUid: number | undefined): Promise<void> {
+  let current;
+  try {
+    current = await lstat(path);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
+    throw new BackupExecutionError("backup_cleanup_failed", { exitStatus: 1 });
+  }
+  if (!current.isDirectory() || current.isSymbolicLink() || (createdByUid !== undefined && current.uid !== createdByUid)) {
+    throw new BackupExecutionError("backup_cleanup_failed", { exitStatus: 1 });
+  }
+  try {
+    await rm(path, { recursive: true, force: true });
+  } catch {
+    throw new BackupExecutionError("backup_cleanup_failed", { exitStatus: 1 });
+  }
+}
+
+async function executeBackupOnce(
   config: BackupConfig,
-  dependencies: BackupDependencies
+  dependencies: BackupDependencies,
+  createdAt: Date,
+  backupId: string,
+  sleep: (milliseconds: number) => Promise<void>,
+  now: () => Date
 ): Promise<BackupResult> {
-  const now = dependencies.now ?? (() => new Date());
-  const randomId = dependencies.randomId ?? (() => randomBytes(6).toString("hex"));
-  const sleep = dependencies.sleep ?? ((milliseconds) => new Promise((resolvePromise) => setTimeout(resolvePromise, milliseconds)));
-  const logger = dependencies.logger ?? console;
-  const createdAt = now();
-  const backupId = createBackupId(createdAt, randomId);
   const temporaryDirectory = await mkdtemp(join(resolve(config.stagingDirectory), ".clashcookies-backup-"));
+  const temporaryDirectoryStats = await lstat(temporaryDirectory);
+  const createdByUid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  if (!temporaryDirectoryStats.isDirectory() || temporaryDirectoryStats.isSymbolicLink() || (createdByUid !== undefined && temporaryDirectoryStats.uid !== createdByUid)) {
+    throw new BackupExecutionError("backup_cleanup_failed", { exitStatus: 1 });
+  }
   const dumpPath = join(temporaryDirectory, `${backupId}.dump`);
   const encryptedPath = join(temporaryDirectory, `${backupId}.dump.age`);
   let stage: BackupStage = "database_dump";
+  let result: BackupResult | undefined;
+  let primaryError: unknown;
 
   try {
+    assertBackupNotInterrupted(dependencies);
     await dependencies.runDump(dumpPath);
     const dumpStats = await stat(dumpPath);
     if (dumpStats.size <= 0) throw new Error("pg_dump produced an empty archive");
     stage = "age_encryption";
+    assertBackupNotInterrupted(dependencies);
     await dependencies.encryptDump(dumpPath, encryptedPath, config.ageRecipients);
     const encryptedStats = await stat(encryptedPath);
     if (encryptedStats.size <= 0) throw new Error("age produced an empty archive");
@@ -456,6 +771,7 @@ export async function runBackup(
 
     for (const retentionClass of selectRetentionClasses(createdAt, config)) {
       stage = `${retentionClass}_object` as BackupStage;
+      assertBackupNotInterrupted(dependencies);
       const key = objectKey(config, createdAt, retentionClass, backupId);
       const retainUntil = await uploadWithRetry(
         dependencies.objectStore,
@@ -479,33 +795,90 @@ export async function runBackup(
         bytes: encryptedStats.size,
       });
     }
-
-    stage = "success_notification";
-    if (dependencies.notify) {
-      await dependencies.notify({ backupId, event: "backup_succeeded", objectCount: objects.length });
-    }
-    logger.log(`[backup] completed backupId=${backupId} objects=${objects.length} bytes=${encryptedStats.size}`);
-    return { backupId, createdAt: createdAt.toISOString(), bytes: encryptedStats.size, sha256, objects };
+    assertBackupNotInterrupted(dependencies);
+    result = { backupId, createdAt: createdAt.toISOString(), bytes: encryptedStats.size, sha256, objects };
   } catch (error) {
     if (error instanceof Error) (error as BackupError).stage = stage;
-    if (dependencies.notify) {
-      try {
-        await dependencies.notify({ backupId, event: "backup_failed" });
-      } catch {
-        logger.error(`[backup] failure alert delivery failed backupId=${backupId}`);
-      }
-    }
-    throw error;
-  } finally {
-    await rm(temporaryDirectory, { recursive: true, force: true });
+    primaryError = error;
   }
+
+  let cleanupError: unknown;
+  try {
+    await cleanupOwnedTemporaryDirectory(temporaryDirectory, createdByUid);
+  } catch (error) {
+    cleanupError = error;
+  }
+  if (cleanupError) throw cleanupError;
+  if (primaryError) throw primaryError;
+  return result as BackupResult;
+}
+
+/** Runs one encrypted dump upload with bounded admission/lock retries. */
+export async function runBackup(
+  config: BackupConfig,
+  dependencies: BackupDependencies
+): Promise<BackupResult> {
+  const now = dependencies.now ?? (() => new Date());
+  const randomId = dependencies.randomId ?? (() => randomBytes(6).toString("hex"));
+  const sleep = dependencies.sleep ?? ((milliseconds) => new Promise((resolvePromise) => setTimeout(resolvePromise, milliseconds)));
+  const logger = dependencies.logger ?? console;
+  const createdAt = now();
+  const backupId = createBackupId(createdAt, randomId);
+  const attempts = Math.min(Math.max(config.executionAttempts, 1), BACKUP_RESOURCE_THRESHOLDS.maximumExecutionAttempts);
+
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    let lease: BackupLockLease | undefined;
+    try {
+      if (dependencies.admitResources) {
+        try {
+          await dependencies.admitResources();
+        } catch (error) {
+          if (error instanceof BackupExecutionError) throw error;
+          throw deferredError("resource_admission", false);
+        }
+      }
+      lease = await dependencies.executionGuard?.acquire();
+      lease?.assertHeld();
+      const result = await executeBackupOnce(config, dependencies, createdAt, backupId, sleep, now);
+      lease?.assertHeld();
+      assertBackupNotInterrupted(dependencies);
+      if (dependencies.notify) {
+        await dependencies.notify({ backupId, event: "backup_succeeded", objectCount: result.objects.length });
+      }
+      logger.log(`[backup] completed backupId=${backupId} objects=${result.objects.length} bytes=${result.bytes}`);
+      return result;
+    } catch (error) {
+      const normalized = error instanceof BackupExecutionError ? error : error;
+      const retryable = normalized instanceof BackupExecutionError && normalized.retryable;
+      if (retryable && attempt < attempts) {
+        await sleep(EXECUTION_RETRY_DELAYS_MS[attempt - 1] ?? EXECUTION_RETRY_DELAYS_MS.at(-1)!);
+        continue;
+      }
+      if (dependencies.notify) {
+        try {
+          if (normalized instanceof BackupExecutionError && normalized.code === "backup_deferred") {
+            await dependencies.notify({ backupId, event: "backup_deferred", reason: normalized.reason ?? "retry_exhausted" });
+          } else {
+            await dependencies.notify({ backupId, event: "backup_failed" });
+          }
+        } catch {
+          logger.error(`[backup] failure alert delivery failed backupId=${backupId}`);
+        }
+      }
+      throw normalized;
+    } finally {
+      if (lease) await lease.release();
+    }
+  }
+  throw deferredError("retry_exhausted", false);
 }
 
 /** Sends a bounded status notification without including database, credential, or command details. */
 export async function sendBackupNotification(
   notification: BackupNotification,
   heartbeatUrl?: string,
-  failureAlertUrl?: string
+  failureAlertUrl?: string,
+  signal?: AbortSignal
 ): Promise<void> {
   const url = notification.event === "backup_succeeded" ? heartbeatUrl : failureAlertUrl;
   if (!url) return;
@@ -519,11 +892,13 @@ export async function sendBackupNotification(
       backup_id: notification.backupId,
       event: notification.event,
       object_count: notification.objectCount,
+      reason: notification.reason,
     });
     const notificationRequest = request(
       target,
       {
         method: "POST",
+        signal,
         headers: {
           "content-type": "application/json",
           "content-length": Buffer.byteLength(requestBody),

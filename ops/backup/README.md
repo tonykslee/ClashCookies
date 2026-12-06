@@ -38,6 +38,16 @@ The service calculates each Object Lock deadline immediately before its upload, 
 
 The production upload key must not have `bypassGovernance`, `deleteFiles`, bucket-configuration, or lifecycle-rule permissions. It needs only bucket/prefix-scoped list/read/write and per-object retention read/write capabilities required by the chosen B2 API client. Keep a separate read-only recovery key and an off-host administrative key.
 
+## M7b execution hardening
+
+The service receives the receiver-configured FB-027 deployment lock through systemd `OpenFile=` as the named read-only descriptor `fb027-deploy-lock`. The runner verifies the descriptor name, `/proc/self/fd/3` identity, regular-file/link-count/private-mode contract, and then takes a nonblocking shared `flock` on that descriptor. Deployment retains its exclusive lock, so preparation and activation cannot overlap backup execution without changing the lock file's private permissions or granting backup sudo access. The descriptor remains inherited by the runner until process exit.
+
+Before creating a temporary directory, the runner reads fresh `/proc/meminfo`, memory PSI, and staging-filesystem disk/inode counters. Admission requires at least 334.7 MiB available memory, 64 MiB free swap, low memory PSI, 1 GiB free staging-filesystem space, and 10,000 free inodes. These thresholds preserve a 100 MiB margin below the observed successful approximately 345 MiB headroom over the retained 234.7 MiB backup peak; they are conservative admission gates, not universal host guarantees.
+
+The unit bounds execution at 15 minutes, termination at 90 seconds, memory at 384 MiB, and swap at 64 MiB. Resource or deployment contention defers with bounded retries and a non-success notification; ordinary upload retries remain bounded by `BACKUP_MAX_ATTEMPTS`. Cleanup removes only the exact private temporary directory created by the current attempt after rechecking its directory, symlink, and owner identity. The three pre-existing unidentified staging entries are never scanned or removed by this runner.
+
+`BACKUP_RUNNER_SHA256` must match the installed regular `dist/scripts/backup.js` file. `BACKUP_DEPLOYMENT_LOCK_FILE` must exactly match the `OpenFile=` path and the receiver configuration. Both values are non-secret installation metadata and belong in the root-owned `0600` environment file, not in Git-populated production configuration.
+
 ## Manual Backblaze setup
 
 An authorized operator must perform these steps in Backblaze before activation:
