@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { fstatSync, readlinkSync } from "node:fs";
-import { lstat, mkdtemp, readFile, rm, stat, statfs } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, readdir, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { request } from "node:https";
 import { join, resolve } from "node:path";
@@ -14,18 +14,26 @@ export const BACKUP_RETENTION_DAYS = {
 const BACKUP_RETENTION_SAFETY_MS = 60 * 60 * 1000;
 const MEBIBYTE = 1024 * 1024;
 const GIBIBYTE = 1024 * MEBIBYTE;
+const HISTORICAL_BACKUP_PEAK_BYTES = Math.ceil(234.7 * MEBIBYTE);
+const PRODUCTION_MEMORY_RESERVE_BYTES = 100 * MEBIBYTE;
+const BACKUP_MEMORY_MAX_BYTES = 256 * MEBIBYTE;
 export const BACKUP_EXECUTION_DEADLINE_MS = 14 * 60 * 1000;
 const COMMAND_TERMINATION_GRACE_MS = 5_000;
 const LOCK_CHILD_DESCRIPTOR_FD = 3;
+const ATTEMPT_DIRECTORY_PREFIX = ".clashcookies-backup-attempt-v1-";
+const ATTEMPT_MARKER_FILE = ".clashcookies-backup-attempt-owner";
+const ATTEMPT_MARKER_MAX_BYTES = 256;
 
 /**
- * The historical peak was 234.7 MiB.  The successful post-retirement
- * preflight observed roughly 345 MiB available, so admission preserves a
- * 100 MiB operational margin below that observed headroom.
+ * Admission requires the historical 234.7 MiB peak plus a separate 100 MiB
+ * production reserve. The service cgroup cap is independently bounded below
+ * that admission threshold while remaining above the observed peak.
  */
 export const BACKUP_RESOURCE_THRESHOLDS = {
-  historicalPeakBytes: Math.ceil(234.7 * MEBIBYTE),
-  minimumAvailableBytes: Math.ceil(334.7 * MEBIBYTE),
+  historicalPeakBytes: HISTORICAL_BACKUP_PEAK_BYTES,
+  productionReserveBytes: PRODUCTION_MEMORY_RESERVE_BYTES,
+  minimumAvailableBytes: HISTORICAL_BACKUP_PEAK_BYTES + PRODUCTION_MEMORY_RESERVE_BYTES,
+  memoryMaxBytes: BACKUP_MEMORY_MAX_BYTES,
   minimumSwapFreeBytes: 64 * MEBIBYTE,
   maximumMemoryPsiSomeAvg10: 1,
   maximumMemoryPsiFullAvg10: 0.1,
@@ -104,6 +112,7 @@ export type BackupDeferralReason =
   | "deployment_busy"
   | "lock_descriptor_invalid"
   | "lock_lost"
+  | "interrupted_artifact"
   | "resource_admission"
   | "retry_exhausted";
 
@@ -360,6 +369,78 @@ export async function readBackupResourceSnapshot(stagingDirectory: string): Prom
 
 export function createBackupResourceAdmission(config: BackupConfig): () => Promise<void> {
   return async () => assertBackupResourceAdmission(await readBackupResourceSnapshot(config.stagingDirectory));
+}
+
+type BackupAttemptIdentity = {
+  attemptPath: string;
+  directoryDev: number;
+  directoryIno: number;
+  markerPath: string;
+  markerDev: number;
+  markerIno: number;
+  markerContents: string;
+  ownerUid?: number;
+};
+
+function getCurrentUid(): number | undefined {
+  return typeof process.getuid === "function" ? process.getuid() : undefined;
+}
+
+function isSameOwnedIdentity(actual: { dev: number; ino: number; uid?: number }, expected: { dev: number; ino: number; uid?: number }): boolean {
+  return actual.dev === expected.dev && actual.ino === expected.ino && (expected.uid === undefined || actual.uid === expected.uid);
+}
+
+function isValidAttemptMarker(contents: string): boolean {
+  return /^clashcookies-backup-attempt-v1\npid=[1-9][0-9]*\nbackup_id=[A-Za-z0-9._-]+\ntoken=[a-f0-9]{32}\n$/.test(contents);
+}
+
+async function readAttemptMarker(markerPath: string, ownerUid: number | undefined): Promise<{ contents: string; dev: number; ino: number }> {
+  const markerStats = await lstat(markerPath);
+  if (
+    !markerStats.isFile() ||
+    markerStats.isSymbolicLink() ||
+    markerStats.size > ATTEMPT_MARKER_MAX_BYTES ||
+    (ownerUid !== undefined && markerStats.uid !== ownerUid)
+  ) {
+    throw deferredError("interrupted_artifact", false);
+  }
+  const contents = await readFile(markerPath, "utf8");
+  if (!isValidAttemptMarker(contents)) throw deferredError("interrupted_artifact", false);
+  return { contents, dev: markerStats.dev, ino: markerStats.ino };
+}
+
+/** Fails closed on only the new, positively identified attempt format. Other staging entries remain untouched. */
+async function assertNoInterruptedBackupArtifacts(stagingDirectory: string): Promise<void> {
+  const ownerUid = getCurrentUid();
+  let entries;
+  try {
+    const stagingStats = await lstat(stagingDirectory);
+    if (!stagingStats.isDirectory() || stagingStats.isSymbolicLink()) throw deferredError("interrupted_artifact", false);
+    entries = await readdir(stagingDirectory, { withFileTypes: true });
+  } catch (error) {
+    if (error instanceof BackupExecutionError) throw error;
+    throw deferredError("interrupted_artifact", false);
+  }
+  for (const entry of entries) {
+    if (!entry.name.startsWith(ATTEMPT_DIRECTORY_PREFIX)) continue;
+    const attemptPath = join(stagingDirectory, entry.name);
+    let attemptStats;
+    try {
+      attemptStats = await lstat(attemptPath);
+    } catch {
+      throw deferredError("interrupted_artifact", false);
+    }
+    if (!attemptStats.isDirectory() || attemptStats.isSymbolicLink() || (ownerUid !== undefined && attemptStats.uid !== ownerUid)) {
+      throw deferredError("interrupted_artifact", false);
+    }
+    try {
+      await readAttemptMarker(join(attemptPath, ATTEMPT_MARKER_FILE), ownerUid);
+    } catch (error) {
+      if (error instanceof BackupExecutionError) throw error;
+      throw deferredError("interrupted_artifact", false);
+    }
+    throw deferredError("interrupted_artifact", false);
+  }
 }
 
 type LockCoordinatorOptions = {
@@ -790,19 +871,32 @@ function assertBackupNotInterrupted(dependencies: BackupDependencies): void {
   }
 }
 
-async function cleanupOwnedTemporaryDirectory(path: string, createdByUid: number | undefined): Promise<void> {
+async function cleanupOwnedTemporaryDirectory(identity: BackupAttemptIdentity): Promise<void> {
   let current;
   try {
-    current = await lstat(path);
+    current = await lstat(identity.attemptPath);
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
     throw new BackupExecutionError("backup_cleanup_failed", { exitStatus: 1 });
   }
-  if (!current.isDirectory() || current.isSymbolicLink() || (createdByUid !== undefined && current.uid !== createdByUid)) {
+  if (
+    !current.isDirectory() ||
+    current.isSymbolicLink() ||
+    !isSameOwnedIdentity(current, { dev: identity.directoryDev, ino: identity.directoryIno, uid: identity.ownerUid })
+  ) {
     throw new BackupExecutionError("backup_cleanup_failed", { exitStatus: 1 });
   }
   try {
-    await rm(path, { recursive: true, force: true });
+    const marker = await lstat(identity.markerPath);
+    if (
+      !marker.isFile() ||
+      marker.isSymbolicLink() ||
+      !isSameOwnedIdentity(marker, { dev: identity.markerDev, ino: identity.markerIno, uid: identity.ownerUid }) ||
+      (await readFile(identity.markerPath, "utf8")) !== identity.markerContents
+    ) {
+      throw new Error("attempt identity changed");
+    }
+    await rm(identity.attemptPath, { recursive: true, force: true });
   } catch {
     throw new BackupExecutionError("backup_cleanup_failed", { exitStatus: 1 });
   }
@@ -816,12 +910,29 @@ async function executeBackupOnce(
   sleep: (milliseconds: number) => Promise<void>,
   now: () => Date
 ): Promise<BackupResult> {
-  const temporaryDirectory = await mkdtemp(join(resolve(config.stagingDirectory), ".clashcookies-backup-"));
+  const temporaryDirectory = await mkdtemp(join(resolve(config.stagingDirectory), ATTEMPT_DIRECTORY_PREFIX));
   const temporaryDirectoryStats = await lstat(temporaryDirectory);
-  const createdByUid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  const createdByUid = getCurrentUid();
   if (!temporaryDirectoryStats.isDirectory() || temporaryDirectoryStats.isSymbolicLink() || (createdByUid !== undefined && temporaryDirectoryStats.uid !== createdByUid)) {
     throw new BackupExecutionError("backup_cleanup_failed", { exitStatus: 1 });
   }
+  const markerPath = join(temporaryDirectory, ATTEMPT_MARKER_FILE);
+  const markerContents = `clashcookies-backup-attempt-v1\npid=${process.pid}\nbackup_id=${backupId}\ntoken=${randomBytes(16).toString("hex")}\n`;
+  await writeFile(markerPath, markerContents, { flag: "wx", mode: 0o600 });
+  const markerStats = await lstat(markerPath);
+  if (!markerStats.isFile() || markerStats.isSymbolicLink() || (createdByUid !== undefined && markerStats.uid !== createdByUid)) {
+    throw new BackupExecutionError("backup_cleanup_failed", { exitStatus: 1 });
+  }
+  const attemptIdentity: BackupAttemptIdentity = {
+    attemptPath: temporaryDirectory,
+    directoryDev: temporaryDirectoryStats.dev,
+    directoryIno: temporaryDirectoryStats.ino,
+    markerPath,
+    markerDev: markerStats.dev,
+    markerIno: markerStats.ino,
+    markerContents,
+    ownerUid: createdByUid,
+  };
   const dumpPath = join(temporaryDirectory, `${backupId}.dump`);
   const encryptedPath = join(temporaryDirectory, `${backupId}.dump.age`);
   let stage: BackupStage = "database_dump";
@@ -876,7 +987,7 @@ async function executeBackupOnce(
 
   let cleanupError: unknown;
   try {
-    await cleanupOwnedTemporaryDirectory(temporaryDirectory, createdByUid);
+    await cleanupOwnedTemporaryDirectory(attemptIdentity);
   } catch (error) {
     cleanupError = error;
   }
@@ -915,6 +1026,7 @@ export async function runBackup(
     let failure: unknown;
     try {
       assertWithinDeadline();
+      await assertNoInterruptedBackupArtifacts(config.stagingDirectory);
       if (dependencies.admitResources) {
         try {
           await dependencies.admitResources();

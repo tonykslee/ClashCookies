@@ -187,14 +187,14 @@ describe("loadBackupConfig", () => {
       "OpenFile=/home/tilo/apps/clashcookies-prod-deploy.lock.flock:fb027-deploy-lock:read-only"
     );
     expect(systemdService).toContain("TimeoutStartSec=15min");
-    expect(systemdService).toContain("MemoryMax=384M");
+    expect(systemdService).toContain("MemoryMax=256M");
     expect(systemdService).toContain("MemorySwapMax=64M");
     expect(systemdService).not.toContain("Restart=on-failure");
     expect(systemdService).toContain("ProtectHome=true");
     expect(systemdService).toContain("OpenFile=/home/tilo/apps/clashcookies-prod-deploy.lock.flock:fb027-deploy-lock:read-only");
   });
 
-  it.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/systemd-analyze"))("accepts the OpenFile and ProtectHome contract in systemd-analyze", async () => {
+  it.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/systemd-analyze"))("syntax-checks the OpenFile and ProtectHome contract with systemd-analyze", async () => {
     const directory = await makeDirectory();
     const lockPath = join(directory, "deployment.lock.flock");
     const unitPath = join(directory, "clashcookies-backup.service");
@@ -211,6 +211,7 @@ describe("loadBackupConfig", () => {
     await writeFile(unitPath, fixture);
     const result = spawnSync("/usr/bin/systemd-analyze", ["verify", unitPath], { encoding: "utf8" });
     expect(result.status, result.stderr || result.stdout).toBe(0);
+    // This fixture is deliberately root/tmp/true: runtime OpenFile handoff is a separate installation gate.
   });
 });
 
@@ -225,7 +226,18 @@ describe("M7b resource and lock admission", () => {
       inodeFree: BACKUP_RESOURCE_THRESHOLDS.minimumInodeFree,
     };
     expect(() => assertBackupResourceAdmission(good)).not.toThrow();
+    expect(BACKUP_RESOURCE_THRESHOLDS.minimumAvailableBytes).toBe(
+      BACKUP_RESOURCE_THRESHOLDS.historicalPeakBytes + BACKUP_RESOURCE_THRESHOLDS.productionReserveBytes
+    );
+    expect(BACKUP_RESOURCE_THRESHOLDS.memoryMaxBytes).toBeGreaterThan(BACKUP_RESOURCE_THRESHOLDS.historicalPeakBytes);
+    expect(BACKUP_RESOURCE_THRESHOLDS.memoryMaxBytes).toBeLessThan(BACKUP_RESOURCE_THRESHOLDS.minimumAvailableBytes);
     expect(() => assertBackupResourceAdmission({ ...good, memoryPsiSomeAvg10: 0.25, memoryPsiFullAvg10: 0.05 })).not.toThrow();
+    expect(() =>
+      assertBackupResourceAdmission({
+        ...good,
+        memoryPsiSomeAvg10: BACKUP_RESOURCE_THRESHOLDS.maximumMemoryPsiSomeAvg10 + 0.01,
+      })
+    ).toThrow(BackupExecutionError);
     expect(() => assertBackupResourceAdmission({ ...good, memoryPsiSomeAvg10: Number.NaN })).toThrow(BackupExecutionError);
     expect(() => assertBackupResourceAdmission({ ...good, availableMemoryBytes: good.availableMemoryBytes - 1 })).toThrow(
       BackupExecutionError
@@ -514,6 +526,41 @@ describe("runBackup", () => {
     await expect(runBackup({ ...baseConfig, stagingDirectory: directory }, dependencies)).resolves.toBeDefined();
     expect(admissionCalls).toBe(2);
     expect(locked).toBe(false);
+  });
+
+  it("fails closed on a positively identified interrupted attempt before dumping", async () => {
+    const directory = await makeDirectory();
+    const residual = await mkdtemp(join(directory, ".clashcookies-backup-attempt-v1-"));
+    await writeFile(
+      join(residual, ".clashcookies-backup-attempt-owner"),
+      `clashcookies-backup-attempt-v1\npid=${process.pid}\nbackup_id=20261115T021500000Z-abc123\ntoken=${"a".repeat(32)}\n`,
+      { mode: 0o600 }
+    );
+    const dependencies = makeDependencies(makeStore());
+    const dump = vi.spyOn(dependencies, "runDump");
+    const notifications: string[] = [];
+    dependencies.notify = async (notification) => notifications.push(notification.event);
+
+    await expect(runBackup({ ...baseConfig, stagingDirectory: directory }, dependencies)).rejects.toMatchObject({
+      code: "backup_deferred",
+      reason: "interrupted_artifact",
+    });
+    expect(dump).not.toHaveBeenCalled();
+    expect(await stat(residual)).toBeDefined();
+    expect(notifications).toEqual(["backup_deferred"]);
+  });
+
+  it("fails closed on an unresolved new-format residual and preserves legacy staging entries", async () => {
+    const directory = await makeDirectory();
+    const unresolved = await mkdtemp(join(directory, ".clashcookies-backup-attempt-v1-"));
+    const legacyEntry = join(directory, ".clashcookies-backup-legacy-entry");
+    await writeFile(legacyEntry, "preserve");
+    await expect(runBackup({ ...baseConfig, stagingDirectory: directory }, makeDependencies(makeStore()))).rejects.toMatchObject({
+      code: "backup_deferred",
+      reason: "interrupted_artifact",
+    });
+    expect(await stat(unresolved)).toBeDefined();
+    expect(await readFile(legacyEntry, "utf8")).toBe("preserve");
   });
 
   it("defers after bounded admission retries without emitting success", async () => {
