@@ -40,13 +40,13 @@ The production upload key must not have `bypassGovernance`, `deleteFiles`, bucke
 
 ## M7b execution hardening
 
-The service receives the receiver-configured FB-027 deployment lock through systemd `OpenFile=` as the named read-only descriptor `fb027-deploy-lock`. The runner verifies the descriptor name, `/proc/self/fd/3` identity, regular-file/link-count/private-mode contract, and then takes a nonblocking shared `flock` on that descriptor. Deployment retains its exclusive lock, so preparation and activation cannot overlap backup execution without changing the lock file's private permissions or granting backup sudo access. The descriptor remains inherited by the runner until process exit.
+The service receives the receiver-configured FB-027 deployment lock through systemd `OpenFile=` as the named read-only descriptor `fb027-deploy-lock`. The runner verifies the descriptor name, `/proc/self/fd/3` identity, regular-file/link-count/private-mode contract, and then starts a supervised shell that takes a nonblocking shared `flock` in numeric descriptor-only mode on child fd 3. The helper remains alive, reports its PID/name, and explicitly unlocks before exit; deployment retains its exclusive lock, so preparation and activation cannot overlap backup execution without changing the lock file's private permissions or granting backup sudo access. `ProtectHome=true` remains enabled because systemd opens the private lock before applying the service sandbox and only the inherited descriptor is used by the runner.
 
-Before creating a temporary directory, the runner reads fresh `/proc/meminfo`, memory PSI, and staging-filesystem disk/inode counters. Admission requires at least 334.7 MiB available memory, 64 MiB free swap, low memory PSI, 1 GiB free staging-filesystem space, and 10,000 free inodes. These thresholds preserve a 100 MiB margin below the observed successful approximately 345 MiB headroom over the retained 234.7 MiB backup peak; they are conservative admission gates, not universal host guarantees.
+Before creating a temporary directory, the runner reads fresh `/proc/meminfo`, memory PSI, and staging-filesystem disk/inode counters both before lock acquisition and again after acquiring the shared deployment lock. Admission requires at least 334.7 MiB available memory, 64 MiB free swap, low memory PSI, 1 GiB free staging-filesystem space, and 10,000 free inodes. Byte/count fields are integral; PSI percentages may be fractional. These thresholds preserve a 100 MiB margin below the observed successful approximately 345 MiB headroom over the retained 234.7 MiB backup peak; they are conservative admission gates, not universal host guarantees. `MemoryMax=384M` and `MemorySwapMax=64M` are independent cgroup ceilings, not substitutes for backup-specific admission.
 
-The unit bounds execution at 15 minutes, termination at 90 seconds, memory at 384 MiB, and swap at 64 MiB. Resource or deployment contention defers with bounded retries and a non-success notification; ordinary upload retries remain bounded by `BACKUP_MAX_ATTEMPTS`. Cleanup removes only the exact private temporary directory created by the current attempt after rechecking its directory, symlink, and owner identity. The three pre-existing unidentified staging entries are never scanned or removed by this runner.
+The unit bounds execution at 15 minutes, termination at 90 seconds, memory at 384 MiB, and swap at 64 MiB. The runner has a 14-minute overall deadline, at most three resource/lock attempts with 5/15-second backoff, and no service-level automatic restart loop. Resource or deployment contention defers with a non-success notification; ordinary upload retries remain bounded by `BACKUP_MAX_ATTEMPTS`. Subprocess termination is confirmed before cleanup and lock release. Cleanup removes only the exact private temporary directory created by the current attempt after rechecking its directory, symlink, and owner identity. The three pre-existing unidentified staging entries are never scanned or removed by this runner.
 
-`BACKUP_RUNNER_SHA256` must match the installed regular `dist/scripts/backup.js` file. `BACKUP_DEPLOYMENT_LOCK_FILE` must exactly match the `OpenFile=` path and the receiver configuration. Both values are non-secret installation metadata and belong in the root-owned `0600` environment file, not in Git-populated production configuration.
+`BACKUP_RUNNER_SHA256` and `BACKUP_SERVICE_SHA256` must match the installed regular `dist/scripts/backup.js` and `dist/backup/BackupService.js` files. The entry script verifies both hashes before dynamically loading backup behavior. `BACKUP_DEPLOYMENT_LOCK_FILE` must exactly match the `OpenFile=` path and the receiver configuration. These values are non-secret installation metadata and belong in the root-owned `0600` environment file, not in Git-populated production configuration.
 
 ## Manual Backblaze setup
 
@@ -130,8 +130,8 @@ This section is an operator runbook. The 2026-11-14 operator subsequently execut
    The service repeats this check and refuses to run unless the reported major version is exactly 17.
 5. Use a dedicated PostgreSQL role with `CONNECT`, schema usage, and `SELECT` on tables/sequences only. Do not reuse the application role. Configure default privileges for future tables/sequences through a separately approved database operation.
 6. Create `/var/lib/clashcookies-backup`, owned by `clashcookies-backup`, with a disk-space alert threshold and enough room for at least two current dumps.
-7. Build the repository so `dist/scripts/backup.js` exists.
-8. Install the systemd unit and timer from this directory, but leave the timer disabled until the configuration, B2 capabilities, Object Lock metadata, and key custody are reviewed.
+7. Build the repository so `dist/scripts/backup.js` and `dist/backup/BackupService.js` exist. Record their SHA-256 digests in the protected root-owned `0600` environment file as `BACKUP_RUNNER_SHA256` and `BACKUP_SERVICE_SHA256`; do not derive either value from a Git checkout marker.
+8. Install the systemd unit and timer from this directory, but leave the timer disabled until the configuration, B2 capabilities, Object Lock metadata, key custody, exact receiver-configured lock identity, and systemd compatibility validation are reviewed. Do not change the lock file or parent permissions.
 9. Perform one operator-approved test run and verify the object metadata and retention with the read-only recovery key.
 
 The service sends only these notification fields:
@@ -140,7 +140,7 @@ The service sends only these notification fields:
 {"backup_id":"...","event":"backup_succeeded","object_count":2}
 ```
 
-Failure notifications omit command output, database URLs, credentials, row data, and Discord information.
+Deferred notifications may add one allowlisted `reason` such as `deployment_busy` or `resource_admission`. Failure notifications omit command output, database URLs, credentials, row data, and Discord information. Startup integrity/configuration failures emit no success heartbeat and are therefore detected by the separate freshness-monitoring gate; that independent expected-object monitor remains M7c and is not implemented by this runner.
 
 ## Recovery
 

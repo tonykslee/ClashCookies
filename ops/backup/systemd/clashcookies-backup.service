@@ -2,8 +2,6 @@
 Description=ClashCookies encrypted PostgreSQL backup
 Wants=network-online.target
 After=network-online.target
-StartLimitIntervalSec=30min
-StartLimitBurst=3
 
 [Service]
 Type=oneshot
@@ -15,9 +13,6 @@ ExecStart=/opt/clashcookies-node24/bin/node /opt/clashcookies/dist/scripts/backu
 OpenFile=/home/tilo/apps/clashcookies-prod-deploy.lock.flock:fb027-deploy-lock:read-only
 TimeoutStartSec=15min
 TimeoutStopSec=90s
-Restart=on-failure
-RestartSec=60s
-RestartPreventExitStatus=1 78 143
 MemoryAccounting=true
 MemoryMax=384M
 MemorySwapMax=64M

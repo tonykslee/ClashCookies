@@ -14,6 +14,9 @@ export const BACKUP_RETENTION_DAYS = {
 const BACKUP_RETENTION_SAFETY_MS = 60 * 60 * 1000;
 const MEBIBYTE = 1024 * 1024;
 const GIBIBYTE = 1024 * MEBIBYTE;
+export const BACKUP_EXECUTION_DEADLINE_MS = 14 * 60 * 1000;
+const COMMAND_TERMINATION_GRACE_MS = 5_000;
+const LOCK_CHILD_DESCRIPTOR_FD = 3;
 
 /**
  * The historical peak was 234.7 MiB.  The successful post-retirement
@@ -50,6 +53,7 @@ export type BackupConfig = {
   executionAttempts: number;
   deploymentLockFile: string;
   runnerSha256: string;
+  serviceSha256: string;
   heartbeatUrl?: string;
   failureAlertUrl?: string;
 };
@@ -243,6 +247,8 @@ export function loadBackupConfig(env: NodeJS.ProcessEnv = process.env): BackupCo
   if (!prefix) throw new Error("BACKUP_B2_PREFIX must not be empty");
   const runnerSha256 = requiredValue(env, "BACKUP_RUNNER_SHA256").toLowerCase();
   if (!/^[a-f0-9]{64}$/.test(runnerSha256)) throw new Error("BACKUP_RUNNER_SHA256 must be a 64-character SHA-256 digest");
+  const serviceSha256 = requiredValue(env, "BACKUP_SERVICE_SHA256").toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(serviceSha256)) throw new Error("BACKUP_SERVICE_SHA256 must be a 64-character SHA-256 digest");
   const deploymentLockFile = requiredValue(env, "BACKUP_DEPLOYMENT_LOCK_FILE");
   if (!deploymentLockFile.startsWith("/")) throw new Error("BACKUP_DEPLOYMENT_LOCK_FILE must be absolute");
 
@@ -266,6 +272,7 @@ export function loadBackupConfig(env: NodeJS.ProcessEnv = process.env): BackupCo
     ),
     deploymentLockFile,
     runnerSha256,
+    serviceSha256,
     heartbeatUrl: env.BACKUP_HEARTBEAT_URL?.trim() || undefined,
     failureAlertUrl: env.BACKUP_FAILURE_ALERT_URL?.trim() || undefined,
   };
@@ -291,8 +298,17 @@ function parsePressureValue(text: string, category: "some" | "full"): number {
 }
 
 export function assertBackupResourceAdmission(snapshot: BackupResourceSnapshot): void {
-  const values = Object.values(snapshot);
-  if (!values.every((value) => Number.isFinite(value) && value >= 0)) {
+  const byteAndCountValues = [
+    snapshot.availableMemoryBytes,
+    snapshot.freeSwapBytes,
+    snapshot.diskFreeBytes,
+    snapshot.inodeFree,
+  ];
+  const pressureValues = [snapshot.memoryPsiSomeAvg10, snapshot.memoryPsiFullAvg10];
+  if (
+    !byteAndCountValues.every((value) => Number.isSafeInteger(value) && value >= 0) ||
+    !pressureValues.every((value) => Number.isFinite(value) && value >= 0)
+  ) {
     throw deferredError("resource_admission", false);
   }
   if (
@@ -325,7 +341,15 @@ export async function readBackupResourceSnapshot(stagingDirectory: string): Prom
     diskFreeBytes: Number(filesystem.bavail) * Number(filesystem.bsize),
     inodeFree: Number(filesystem.ffree),
   } satisfies BackupResourceSnapshot;
-  if (!Object.values(snapshot).every((value) => Number.isSafeInteger(value))) {
+  if (
+    ![
+      snapshot.availableMemoryBytes,
+      snapshot.freeSwapBytes,
+      snapshot.diskFreeBytes,
+      snapshot.inodeFree,
+    ].every((value) => Number.isSafeInteger(value)) ||
+    ![snapshot.memoryPsiSomeAvg10, snapshot.memoryPsiFullAvg10].every((value) => Number.isFinite(value) && value >= 0)
+  ) {
     throw deferredError("resource_admission", false);
   }
   return snapshot;
@@ -386,27 +410,39 @@ export function createDeploymentLockGuard(
     acquire: async () => {
       const descriptorFd = validateDeploymentLockDescriptor(config, options);
       const child = spawn(
-        options.flockPath,
-        ["-n", "-s", String(descriptorFd), "/bin/sh", "-c", "printf ready; IFS= read -r _"],
+        "/bin/sh",
+        [
+          "-c",
+          `if "$1" -n -s ${LOCK_CHILD_DESCRIPTOR_FD}; then printf 'ready:%s:%s\\n' "$$" "$0"; IFS= read -r _; "$1" -u ${LOCK_CHILD_DESCRIPTOR_FD}; else exit $?; fi`,
+          "clashcookies-lock",
+          options.flockPath,
+        ],
         {
           env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
           stdio: ["pipe", "pipe", "ignore", descriptorFd],
           windowsHide: true,
         }
       );
+      const childPid = child.pid;
+      if (typeof childPid !== "number" || !Number.isInteger(childPid) || childPid <= 0) {
+        throw deferredError("lock_descriptor_invalid", false);
+      }
       let ready = false;
       let released = false;
+      let releaseRequested = false;
       let unexpectedlyExited = false;
       let readyBuffer = "";
-      const acquireExitCode = await new Promise<number>((resolvePromise, reject) => {
+      let timedOut = false;
+      const acquireExitCode = await new Promise<number>((resolvePromise) => {
         const timeout = setTimeout(() => {
+          timedOut = true;
           child.kill("SIGTERM");
-          reject(deferredError("lock_descriptor_invalid", false));
         }, 5_000);
         child.stdout?.setEncoding("utf8");
         child.stdout?.on("data", (chunk: string) => {
           readyBuffer += chunk;
-          if (!ready && readyBuffer.includes("ready")) {
+          const readyMatch = readyBuffer.match(/ready:([0-9]+):clashcookies-lock\n/);
+          if (!timedOut && !ready && readyMatch && Number(readyMatch[1]) === childPid) {
             ready = true;
             clearTimeout(timeout);
             resolvePromise(0);
@@ -414,14 +450,13 @@ export function createDeploymentLockGuard(
         });
         child.once("error", () => {
           clearTimeout(timeout);
-          if (!ready) reject(deferredError("lock_descriptor_invalid", false));
-          else unexpectedlyExited = true;
+          if (ready) unexpectedlyExited = true;
         });
         child.once("close", (exitCode: number | null) => {
           clearTimeout(timeout);
           if (!ready) {
-            resolvePromise(exitCode === 0 ? 255 : exitCode ?? 255);
-          } else if (!released) {
+            resolvePromise(timedOut ? 124 : exitCode === 0 ? 255 : exitCode ?? 255);
+          } else if (!releaseRequested) {
             unexpectedlyExited = true;
           }
         });
@@ -437,9 +472,21 @@ export function createDeploymentLockGuard(
         release: async () => {
           if (released) return;
           if (unexpectedlyExited) throw deferredError("lock_lost", false);
+          releaseRequested = true;
           child.stdin?.end("\n");
           const releaseExitCode = await new Promise<number>((resolvePromise) => {
-            child.once("close", (exitCode: number | null) => resolvePromise(exitCode ?? 255));
+            let escalated = false;
+            let escalationTimer: NodeJS.Timeout | undefined;
+            const timeout = setTimeout(() => {
+              escalated = true;
+              child.kill("SIGTERM");
+              escalationTimer = setTimeout(() => child.kill("SIGKILL"), COMMAND_TERMINATION_GRACE_MS);
+            }, COMMAND_TERMINATION_GRACE_MS);
+            child.once("close", (exitCode: number | null) => {
+              clearTimeout(timeout);
+              if (escalationTimer) clearTimeout(escalationTimer);
+              resolvePromise(escalated ? 124 : exitCode ?? 255);
+            });
           });
           if (releaseExitCode !== 0) throw deferredError("lock_lost", false);
           released = true;
@@ -468,22 +515,35 @@ export async function verifyBackupRunnerIntegrity(runnerPath: string, expectedSh
 export function createCommandRunner(signal?: AbortSignal): CommandRunner {
   return (command, args, options = {}) =>
     new Promise((resolvePromise, reject) => {
+      const activeSignal = options.signal ?? signal;
       const child = spawn(command, args, {
         env: options.env,
-        signal: options.signal ?? signal,
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
       });
       let stdout = "";
       let stderr = "";
+      let closed = false;
+      let terminationTimer: NodeJS.Timeout | undefined;
+      const terminate = () => {
+        if (closed) return;
+        child.kill("SIGTERM");
+        terminationTimer = setTimeout(() => {
+          if (!closed) child.kill("SIGKILL");
+        }, COMMAND_TERMINATION_GRACE_MS);
+      };
+      if (activeSignal?.aborted) terminate();
+      else activeSignal?.addEventListener("abort", terminate, { once: true });
       child.stdout.on("data", (chunk: Buffer) => {
         stdout += chunk.toString();
       });
       child.stderr.on("data", (chunk: Buffer) => {
         stderr += chunk.toString();
       });
-      child.on("error", reject);
       child.on("close", (exitCode) => {
+        closed = true;
+        if (terminationTimer) clearTimeout(terminationTimer);
+        activeSignal?.removeEventListener("abort", terminate);
         if (exitCode === 0) {
           resolvePromise({ stdout, stderr });
           return;
@@ -493,6 +553,10 @@ export function createCommandRunner(signal?: AbortSignal): CommandRunner {
         error.exitStatus = exitCode ?? undefined;
         error.stderr = stderr;
         reject(error);
+      });
+      child.on("error", (error) => {
+        // Wait for close so callers never begin cleanup while this child is alive.
+        if (!child.pid) reject(error);
       });
     });
 }
@@ -825,10 +889,24 @@ export async function runBackup(
   const createdAt = now();
   const backupId = createBackupId(createdAt, randomId);
   const attempts = Math.min(Math.max(config.executionAttempts, 1), BACKUP_RESOURCE_THRESHOLDS.maximumExecutionAttempts);
+  const deadline = Date.now() + BACKUP_EXECUTION_DEADLINE_MS;
+  const assertWithinDeadline = (): void => {
+    if (Date.now() >= deadline) {
+      throw new BackupExecutionError("backup_interrupted", { exitStatus: 124 });
+    }
+  };
+  const boundedSleep = async (milliseconds: number): Promise<void> => {
+    assertWithinDeadline();
+    await sleep(Math.min(milliseconds, Math.max(0, deadline - Date.now())));
+    assertWithinDeadline();
+  };
 
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     let lease: BackupLockLease | undefined;
+    let result: BackupResult | undefined;
+    let failure: unknown;
     try {
+      assertWithinDeadline();
       if (dependencies.admitResources) {
         try {
           await dependencies.admitResources();
@@ -839,20 +917,40 @@ export async function runBackup(
       }
       lease = await dependencies.executionGuard?.acquire();
       lease?.assertHeld();
-      const result = await executeBackupOnce(config, dependencies, createdAt, backupId, sleep, now);
+      if (dependencies.admitResources) {
+        try {
+          await dependencies.admitResources();
+        } catch (error) {
+          if (error instanceof BackupExecutionError) throw error;
+          throw deferredError("resource_admission", false);
+        }
+      }
+      lease?.assertHeld();
+      result = await executeBackupOnce(config, dependencies, createdAt, backupId, boundedSleep, now);
       lease?.assertHeld();
       assertBackupNotInterrupted(dependencies);
-      if (dependencies.notify) {
-        await dependencies.notify({ backupId, event: "backup_succeeded", objectCount: result.objects.length });
-      }
-      logger.log(`[backup] completed backupId=${backupId} objects=${result.objects.length} bytes=${result.bytes}`);
-      return result;
     } catch (error) {
-      const normalized = error instanceof BackupExecutionError ? error : error;
+      failure = error;
+    } finally {
+      if (lease) {
+        try {
+          await lease.release();
+        } catch (error) {
+          failure = error;
+        }
+      }
+    }
+
+    if (failure) {
+      let normalized: unknown = failure;
       const retryable = normalized instanceof BackupExecutionError && normalized.retryable;
       if (retryable && attempt < attempts) {
-        await sleep(EXECUTION_RETRY_DELAYS_MS[attempt - 1] ?? EXECUTION_RETRY_DELAYS_MS.at(-1)!);
-        continue;
+        try {
+          await boundedSleep(EXECUTION_RETRY_DELAYS_MS[attempt - 1] ?? EXECUTION_RETRY_DELAYS_MS.at(-1)!);
+          continue;
+        } catch (error) {
+          normalized = error;
+        }
       }
       if (dependencies.notify) {
         try {
@@ -866,8 +964,28 @@ export async function runBackup(
         }
       }
       throw normalized;
-    } finally {
-      if (lease) await lease.release();
+    }
+
+    if (!result) {
+      throw new BackupExecutionError("backup_cleanup_failed", { exitStatus: 1 });
+    }
+    try {
+      assertWithinDeadline();
+      assertBackupNotInterrupted(dependencies);
+      if (dependencies.notify) {
+        await dependencies.notify({ backupId, event: "backup_succeeded", objectCount: result.objects.length });
+      }
+      logger.log(`[backup] completed backupId=${backupId} objects=${result.objects.length} bytes=${result.bytes}`);
+      return result;
+    } catch (error) {
+      if (dependencies.notify) {
+        try {
+          await dependencies.notify({ backupId, event: "backup_failed" });
+        } catch {
+          logger.error(`[backup] failure alert delivery failed backupId=${backupId}`);
+        }
+      }
+      throw error;
     }
   }
   throw deferredError("retry_exhausted", false);

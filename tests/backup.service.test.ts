@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +17,7 @@ import {
   ObjectRetention,
   ObjectStore,
   assertBackupResourceAdmission,
+  createCommandRunner,
   createDeploymentLockGuard,
   createB2ObjectStore,
   createPgDumpRunner,
@@ -42,6 +45,7 @@ const baseConfig: Omit<BackupConfig, "stagingDirectory"> = {
   executionAttempts: 3,
   deploymentLockFile: "/tmp/clashcookies-deploy.lock.flock",
   runnerSha256: "a".repeat(64),
+  serviceSha256: "b".repeat(64),
 };
 
 async function makeDirectory(): Promise<string> {
@@ -109,6 +113,7 @@ describe("loadBackupConfig", () => {
     BACKUP_AGE_RECIPIENT_EMERGENCY: "age1emergency",
     BACKUP_DEPLOYMENT_LOCK_FILE: "/home/tilo/apps/clashcookies-prod-deploy.lock.flock",
     BACKUP_RUNNER_SHA256: "a".repeat(64),
+    BACKUP_SERVICE_SHA256: "b".repeat(64),
   };
 
   it("requires public recipients and a service-file database identity", () => {
@@ -137,6 +142,9 @@ describe("loadBackupConfig", () => {
     expect(() => loadBackupConfig({ ...configEnv, BACKUP_RUNNER_SHA256: "not-a-digest" })).toThrow(
       "BACKUP_RUNNER_SHA256"
     );
+    expect(() => loadBackupConfig({ ...configEnv, BACKUP_SERVICE_SHA256: "not-a-digest" })).toThrow(
+      "BACKUP_SERVICE_SHA256"
+    );
     expect(loadBackupConfig(configEnv).executionAttempts).toBe(3);
   });
 
@@ -158,6 +166,7 @@ describe("loadBackupConfig", () => {
     expect(backupEnvExample).not.toContain("AWS_DEFAULT_REGION=us-east-1");
     expect(backupEnvExample).toContain("BACKUP_DEPLOYMENT_LOCK_FILE=/home/tilo/apps/clashcookies-prod-deploy.lock.flock");
     expect(backupEnvExample).toContain("BACKUP_RUNNER_SHA256=");
+    expect(backupEnvExample).toContain("BACKUP_SERVICE_SHA256=");
   });
 
   it("documents readable service files and strict service-account password permissions", async () => {
@@ -174,7 +183,28 @@ describe("loadBackupConfig", () => {
     expect(systemdService).toContain("TimeoutStartSec=15min");
     expect(systemdService).toContain("MemoryMax=384M");
     expect(systemdService).toContain("MemorySwapMax=64M");
-    expect(systemdService).toContain("RestartPreventExitStatus=1 78 143");
+    expect(systemdService).not.toContain("Restart=on-failure");
+    expect(systemdService).toContain("ProtectHome=true");
+    expect(systemdService).toContain("OpenFile=/home/tilo/apps/clashcookies-prod-deploy.lock.flock:fb027-deploy-lock:read-only");
+  });
+
+  it.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/systemd-analyze"))("accepts the OpenFile and ProtectHome contract in systemd-analyze", async () => {
+    const directory = await makeDirectory();
+    const lockPath = join(directory, "deployment.lock.flock");
+    const unitPath = join(directory, "clashcookies-backup.service");
+    await writeFile(lockPath, "", { mode: 0o600 });
+    const source = await readFile("ops/backup/systemd/clashcookies-backup.service", "utf8");
+    const fixture = source
+      .replace("User=clashcookies-backup", "User=root")
+      .replace("Group=clashcookies-backup", "Group=root")
+      .replace("EnvironmentFile=/etc/clashcookies/backup.env\n", "")
+      .replace("WorkingDirectory=/opt/clashcookies", "WorkingDirectory=/tmp")
+      .replace("ExecStart=/opt/clashcookies-node24/bin/node /opt/clashcookies/dist/scripts/backup.js", "ExecStart=/bin/true")
+      .replace("OpenFile=/home/tilo/apps/clashcookies-prod-deploy.lock.flock", `OpenFile=${lockPath}`)
+      .replace("ReadWritePaths=/var/lib/clashcookies-backup", "ReadWritePaths=/tmp");
+    await writeFile(unitPath, fixture);
+    const result = spawnSync("/usr/bin/systemd-analyze", ["verify", unitPath], { encoding: "utf8" });
+    expect(result.status, result.stderr || result.stdout).toBe(0);
   });
 });
 
@@ -189,6 +219,8 @@ describe("M7b resource and lock admission", () => {
       inodeFree: BACKUP_RESOURCE_THRESHOLDS.minimumInodeFree,
     };
     expect(() => assertBackupResourceAdmission(good)).not.toThrow();
+    expect(() => assertBackupResourceAdmission({ ...good, memoryPsiSomeAvg10: 0.25, memoryPsiFullAvg10: 0.05 })).not.toThrow();
+    expect(() => assertBackupResourceAdmission({ ...good, memoryPsiSomeAvg10: Number.NaN })).toThrow(BackupExecutionError);
     expect(() => assertBackupResourceAdmission({ ...good, availableMemoryBytes: good.availableMemoryBytes - 1 })).toThrow(
       BackupExecutionError
     );
@@ -212,8 +244,13 @@ describe("M7b resource and lock admission", () => {
     const directory = await makeDirectory();
     const lockPath = join(directory, "deployment.lock.flock");
     writeFileSync(lockPath, "", { mode: 0o600 });
-    const holder = spawn("/usr/bin/flock", ["-n", lockPath, "sleep", "2"], { stdio: "ignore" });
-    await new Promise((resolvePromise) => setTimeout(resolvePromise, 50));
+    const holder = spawn("/usr/bin/flock", ["-n", lockPath, process.execPath, "-e", "process.stdout.write('ready'); setTimeout(() => undefined, 2000)"], {
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    await new Promise<void>((resolvePromise, reject) => {
+      holder.stdout?.once("data", () => resolvePromise());
+      holder.once("error", reject);
+    });
     const descriptor = openSync(lockPath, "r");
     const env = { LISTEN_FDS: "1", LISTEN_FDNAMES: "fb027-deploy-lock" };
     const guard = createDeploymentLockGuard(
@@ -225,7 +262,13 @@ describe("M7b resource and lock admission", () => {
     await new Promise((resolvePromise) => holder.once("close", resolvePromise));
     const lease = await guard.acquire();
     lease.assertHeld();
+    const deploymentHolder = spawn("/usr/bin/flock", ["-n", lockPath, "sleep", "2"], { stdio: "ignore" });
+    await new Promise((resolvePromise) => deploymentHolder.once("close", resolvePromise));
+    expect(deploymentHolder.exitCode).toBe(1);
     await lease.release();
+    const postReleaseHolder = spawn("/usr/bin/flock", ["-n", lockPath, "sleep", "0.1"], { stdio: "ignore" });
+    await new Promise((resolvePromise) => postReleaseHolder.once("close", resolvePromise));
+    expect(postReleaseHolder.exitCode).toBe(0);
     closeSync(descriptor);
   });
 
@@ -252,6 +295,27 @@ describe("M7b resource and lock admission", () => {
 });
 
 describe("command adapters", () => {
+  it.skipIf(process.platform !== "linux")("waits for an interrupted subprocess to exit before rejecting", async () => {
+    const controller = new AbortController();
+    const runner = createCommandRunner(controller.signal);
+    const command = runner(process.execPath, [
+      "-e",
+      "process.on('SIGTERM', () => setTimeout(() => process.exit(143), 100)); setTimeout(() => undefined, 30000)",
+    ]);
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
+    controller.abort();
+    await expect(command).rejects.toMatchObject({ code: "backup_command_failed" });
+  });
+
+  it.skipIf(process.platform !== "linux")("escalates a subprocess that ignores termination", async () => {
+    const controller = new AbortController();
+    const runner = createCommandRunner(controller.signal);
+    const command = runner(process.execPath, ["-e", "process.on('SIGTERM', () => undefined); setTimeout(() => undefined, 30000)"]);
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
+    controller.abort();
+    await expect(command).rejects.toMatchObject({ code: "backup_command_failed" });
+  }, 12_000);
+
   it("uses a PostgreSQL service identity and read-only guard without a URL", async () => {
     const calls: Array<{ command: string; args: string[]; env?: NodeJS.ProcessEnv }> = [];
     const commandRunner = async (command: string, args: string[], options?: { env?: NodeJS.ProcessEnv }) => {
@@ -419,6 +483,32 @@ describe("runBackup", () => {
     expect(await readdir(directory)).toEqual([]);
   });
 
+  it("re-admits resources after acquiring the deployment lock", async () => {
+    const directory = await makeDirectory();
+    const dependencies = makeDependencies(makeStore());
+    let locked = false;
+    let admissionCalls = 0;
+    dependencies.admitResources = async () => {
+      admissionCalls += 1;
+      if (admissionCalls === 2) expect(locked).toBe(true);
+    };
+    dependencies.executionGuard = {
+      acquire: async () => {
+        locked = true;
+        return {
+          assertHeld: () => expect(locked).toBe(true),
+          release: async () => {
+            locked = false;
+          },
+        };
+      },
+    };
+
+    await expect(runBackup({ ...baseConfig, stagingDirectory: directory }, dependencies)).resolves.toBeDefined();
+    expect(admissionCalls).toBe(2);
+    expect(locked).toBe(false);
+  });
+
   it("defers after bounded admission retries without emitting success", async () => {
     const directory = await makeDirectory();
     const notifications: Array<{ backupId: string; event: string; reason?: string }> = [];
@@ -454,6 +544,24 @@ describe("runBackup", () => {
       code: "backup_interrupted",
     });
     expect(notifications).toEqual(["backup_failed"]);
+    expect(await readdir(directory)).toEqual([]);
+  });
+
+  it.skipIf(process.platform !== "linux")("waits for an actual interrupted child before owned staging cleanup", async () => {
+    const directory = await makeDirectory();
+    const controller = new AbortController();
+    const runner = createCommandRunner(controller.signal);
+    const dependencies = makeDependencies(makeStore());
+    dependencies.runDump = async () => {
+      await runner(process.execPath, [
+        "-e",
+        "process.on('SIGTERM', () => setTimeout(() => process.exit(143), 100)); setTimeout(() => undefined, 30000)",
+      ]);
+    };
+    const backup = runBackup({ ...baseConfig, stagingDirectory: directory }, dependencies);
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
+    controller.abort();
+    await expect(backup).rejects.toBeDefined();
     expect(await readdir(directory)).toEqual([]);
   });
 
