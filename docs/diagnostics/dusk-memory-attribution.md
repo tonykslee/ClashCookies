@@ -43,4 +43,3 @@ No confirmed application leak has been established. The current source review id
 6. Backup checksum buffering remains a separate #2151/#2259 M3 concern. This M1 change does not alter `BackupService` or execute a backup.
 
 The measurements cannot distinguish retained versus transient allocations, identify an individual object, attribute PostgreSQL memory to Dusk, prove a leak, or establish backup coexistence. Those require repeated comparable workload evidence and separately authorized operational checks.
-
