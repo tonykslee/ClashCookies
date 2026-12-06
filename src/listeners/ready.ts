@@ -114,6 +114,7 @@ import {
   resolveWarEventPollIntervalMsFromEnv,
 } from "../services/WarEventPollScheduleService";
 import { MirrorSyncService } from "../services/MirrorSyncService";
+import { MemoryAttributionService } from "../services/MemoryAttributionService";
 import {
   AllianceClanMembershipIntervalService,
   type AllianceClanRosterObservation,
@@ -660,6 +661,18 @@ export default (client: Client, cocService: CoCService): void => {
     const mirrorSyncService = new MirrorSyncService();
     const heatMapRefRebuildService = new HeatMapRefRebuildService();
     const warLookupCache: Map<string, Promise<unknown>> = new Map();
+    const memoryAttributionService = MemoryAttributionService.getInstance();
+    const telemetryIngest = TelemetryIngestService.getInstance();
+    memoryAttributionService.setSourceProvider(() => ({
+      discordClient: client,
+      queueStatus: cocRequestQueueService.getStatus(),
+      cacheSizes: {
+        ...telemetryIngest.getMemoryDiagnostics(),
+        ...todoSnapshotService.getMemoryDiagnostics(),
+        warLookupInFlight: warLookupCache.size,
+      },
+    }));
+    memoryAttributionService.logBaseline();
     dozzleLog.info(`[polling-mode] mode=${pollingMode}`);
 
     const observeTrackedClans = async (activityObserveCycleId: string, scheduledAtMs: number): Promise<{
@@ -1017,6 +1030,15 @@ export default (client: Client, cocService: CoCService): void => {
       return Math.max(0, intervalMs - elapsedMs);
     };
 
+    const runObservedCycleWithMemory = async (scheduledAtMs: number = Date.now()) => {
+      const memoryScope = memoryAttributionService.beginWorkload("activity_observe_cycle");
+      try {
+        await runObservedCycle(scheduledAtMs);
+      } finally {
+        memoryScope.complete();
+      }
+    };
+
     const configuredIntervalMinutes = Number(
       process.env.ACTIVITY_OBSERVE_INTERVAL_MINUTES ?? DEFAULT_OBSERVE_INTERVAL_MINUTES
     );
@@ -1033,7 +1055,7 @@ export default (client: Client, cocService: CoCService): void => {
       intervalMinutes,
       intervalMs,
       initialObserveDelayMs,
-      runObservedCycle,
+      runObservedCycle: runObservedCycleWithMemory,
     });
 
     if (activePollingEnabled) {
@@ -1589,16 +1611,25 @@ export default (client: Client, cocService: CoCService): void => {
       });
     };
 
+    const runWarEventPollWithMemory = async (scheduledAtMs: number = Date.now()) => {
+      const memoryScope = memoryAttributionService.beginWorkload("war_event_poll_cycle");
+      try {
+        await runWarEventPoll(scheduledAtMs);
+      } finally {
+        memoryScope.complete();
+      }
+    };
+
     if (activePollingEnabled) {
       startupPhase = "war_event_poll";
       await markStartupPhase(startupPhase, { pollingMode });
       setNextNotifyRefreshAtMs(Date.now() + warEventPollMs);
       setNextWarMailRefreshAtMs(Date.now() + warEventPollMs);
-      await runWarEventPoll(Date.now());
+      await runWarEventPollWithMemory(Date.now());
       setInterval(() => {
         setNextNotifyRefreshAtMs(Date.now() + warEventPollMs);
         setNextWarMailRefreshAtMs(Date.now() + warEventPollMs);
-        runWarEventPoll(Date.now()).catch((err) => {
+        runWarEventPollWithMemory(Date.now()).catch((err) => {
           if (isCoCQueueSkippedError(err)) {
             console.warn(`[war-events] poll_skipped reason=${err.message}`);
             return;

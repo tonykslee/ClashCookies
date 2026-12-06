@@ -149,6 +149,10 @@ Queue observability now includes:
 
 - interactive vs background CoC queue depth in runtime status/logs
 - queue wait timing telemetry for interactive and background CoC work
+
+### Dusk memory attribution (M1, #2259)
+
+The runtime emits bounded `[memory-attribution]` startup and scheduler-workload records. They contain process RSS, V8 heap used/total, external memory, array-buffer memory, aggregate Discord cache cardinality, existing application-cache cardinality, CoC queue depths, before/after deltas, and aggregate concurrent-workload counts. RSS is the process envelope; heap total includes heap used; array buffers may be included in external memory. These categories are intentionally not additive. No payloads, identifiers, heap snapshots, new tables, or optimization policy changes are part of M1. The reproducible non-production procedure and current evidence are in `docs/diagnostics/dusk-memory-attribution.md`.
 - stale background skip counts and logs
 - degraded-delay and 429 recovery logs from the shared CoC pacing owner
 - bounded `[raids-overview]` history and dependency summaries with clan/request counts, successful/empty/failed history counts, failure codes, selected weekend, defender metadata duration, layout-mark lookup duration, and defender-upgrade lookup duration; `[raids]` overview completion/failure events include source, clan count, selected weekend, outcome, and total command duration

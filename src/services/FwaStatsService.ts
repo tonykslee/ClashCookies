@@ -23,6 +23,19 @@ export class FwaStatsService {
     this.inFlight.clear();
   }
 
+  /** Purpose: expose aggregate cache cardinality without retaining or returning opponent data. */
+  getMemoryDiagnostics(): Record<string, number> {
+    let cachedOpponentCount = 0;
+    for (const entry of this.cache.values()) {
+      cachedOpponentCount += entry.opponents.size;
+    }
+    return {
+      fwaStatsOpponentCacheEntries: this.cache.size,
+      fwaStatsOpponentCacheValues: cachedOpponentCount,
+      fwaStatsOpponentInFlight: this.inFlight.size,
+    };
+  }
+
   /** Purpose: check whether opponent appears in the active wars list for a clan. */
   async isOpponentInActiveWars(
     clanTag: string,

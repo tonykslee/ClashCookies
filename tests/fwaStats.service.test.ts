@@ -41,6 +41,22 @@ describe("FwaStatsService", () => {
     expect(fetchClanWars).toHaveBeenCalledTimes(1);
   });
 
+  it("exposes only aggregate cache cardinality for diagnostics", async () => {
+    fetchClanWars.mockResolvedValue([
+      { opponentTag: "#ABC123", matched: true, synced: true },
+      { opponentTag: "#DEF456", matched: true, synced: true },
+    ]);
+    const service = new FwaStatsService({ fetchClanWars } as any);
+
+    await service.isOpponentInActiveWars("#TAG1", "#ABC123");
+
+    expect(service.getMemoryDiagnostics()).toEqual({
+      fwaStatsOpponentCacheEntries: 1,
+      fwaStatsOpponentCacheValues: 2,
+      fwaStatsOpponentInFlight: 0,
+    });
+  });
+
   it("returns null when fwastats request fails", async () => {
     fetchClanWars.mockRejectedValue(new Error("boom"));
     const service = new FwaStatsService({ fetchClanWars } as any);
