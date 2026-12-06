@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { fstatSync, readlinkSync } from "node:fs";
+import { createReadStream, fstatSync, readlinkSync } from "node:fs";
 import { lstat, mkdtemp, readFile, readdir, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { request } from "node:https";
@@ -23,6 +23,7 @@ const LOCK_CHILD_DESCRIPTOR_FD = 3;
 const ATTEMPT_DIRECTORY_PREFIX = ".clashcookies-backup-attempt-v1-";
 const ATTEMPT_MARKER_FILE = ".clashcookies-backup-attempt-owner";
 const ATTEMPT_MARKER_MAX_BYTES = 256;
+const BACKUP_CHECKSUM_HIGH_WATER_MARK_BYTES = 64 * 1024;
 
 /**
  * Admission requires the historical 234.7 MiB peak plus a separate 100 MiB
@@ -781,10 +782,21 @@ export function createB2ObjectStore(
   };
 }
 
-/** Computes a SHA-256 checksum without retaining database contents in memory. */
-async function sha256File(filePath: string): Promise<string> {
-  const contents = await readFile(filePath);
-  return createHash("sha256").update(contents as unknown as Uint8Array<ArrayBuffer>).digest("hex");
+/** Computes a SHA-256 checksum with a bounded read buffer and caller-owned continuation guard. */
+export async function sha256File(filePath: string, assertCanContinue: () => void = () => undefined): Promise<string> {
+  const hash = createHash("sha256");
+  const stream = createReadStream(filePath, { highWaterMark: BACKUP_CHECKSUM_HIGH_WATER_MARK_BYTES });
+  try {
+    assertCanContinue();
+    for await (const chunk of stream) {
+      assertCanContinue();
+      hash.update(chunk);
+    }
+    assertCanContinue();
+    return hash.digest("hex");
+  } finally {
+    stream.destroy();
+  }
 }
 
 /** Produces a filesystem-safe unique backup identifier from UTC time and random bytes. */
@@ -908,7 +920,8 @@ async function executeBackupOnce(
   createdAt: Date,
   backupId: string,
   sleep: (milliseconds: number) => Promise<void>,
-  now: () => Date
+  now: () => Date,
+  assertCanContinue: () => void
 ): Promise<BackupResult> {
   const temporaryDirectory = await mkdtemp(join(resolve(config.stagingDirectory), ATTEMPT_DIRECTORY_PREFIX));
   const temporaryDirectoryStats = await lstat(temporaryDirectory);
@@ -949,7 +962,7 @@ async function executeBackupOnce(
     await dependencies.encryptDump(dumpPath, encryptedPath, config.ageRecipients);
     const encryptedStats = await stat(encryptedPath);
     if (encryptedStats.size <= 0) throw new Error("age produced an empty archive");
-    const sha256 = await sha256File(encryptedPath);
+    const sha256 = await sha256File(encryptedPath, assertCanContinue);
     const objects: BackupObject[] = [];
 
     for (const retentionClass of selectRetentionClasses(createdAt, config)) {
@@ -1019,6 +1032,10 @@ export async function runBackup(
     await sleep(Math.min(milliseconds, Math.max(0, deadline - Date.now())));
     assertWithinDeadline();
   };
+  const assertCanContinue = (): void => {
+    assertWithinDeadline();
+    assertBackupNotInterrupted(dependencies);
+  };
 
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     let lease: BackupLockLease | undefined;
@@ -1046,7 +1063,7 @@ export async function runBackup(
         }
       }
       lease?.assertHeld();
-      result = await executeBackupOnce(config, dependencies, createdAt, backupId, boundedSleep, now);
+      result = await executeBackupOnce(config, dependencies, createdAt, backupId, boundedSleep, now, assertCanContinue);
       lease?.assertHeld();
       assertBackupNotInterrupted(dependencies);
     } catch (error) {
