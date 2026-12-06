@@ -390,6 +390,13 @@ export class TodoSnapshotService {
     this.refreshByBatchKey.clear();
   }
 
+  /** Purpose: expose only the bounded in-flight refresh-lock count for memory attribution. */
+  getMemoryDiagnostics(): Record<string, number> {
+    return {
+      todoRefreshInFlight: this.refreshByBatchKey.size,
+    };
+  }
+
   /** Purpose: load ordered snapshot rows for one player-tag set. */
   async listSnapshotsByPlayerTags(input: {
     playerTags: string[];
