@@ -43,6 +43,8 @@ TRUSTED_ROOT_ENV = "CC_IMMUTABLE_RUNTIME_TRUSTED_ROOT"
 TRUSTED_ROOT_VERSION_ENV = "CC_IMMUTABLE_RUNTIME_TRUSTED_ROOT_VERSION"
 LEGACY_SOURCE_ENV = "CC_IMMUTABLE_RUNTIME_LEGACY_SOURCE_FILE"
 REQUEST_ID_ENV = "CC_IMMUTABLE_RUNTIME_REQUEST_ID"
+RESTART_ENV_FILE_ENV = "CC_IMMUTABLE_RUNTIME_RESTART_ENV_FILE"
+RESTART_ENV_SHA256_ENV = "CC_IMMUTABLE_RUNTIME_RESTART_ENV_SHA256"
 REQUEST_ROOT_ENV = "CC_IMMUTABLE_RUNTIME_REQUEST_ROOT"
 APPROVED_MAIN_SHA_ENV = "CC_IMMUTABLE_RUNTIME_APPROVED_MAIN_SHA"
 RECEIVER_TRUSTED_ROOT_ENV = "CC_RECEIVER_TRUSTED_ROOT"
@@ -347,7 +349,9 @@ def _transaction(mode: str = "activate", *, require_inherited_lock: bool = True)
     stack.callback(activation_journal.close)
     stack.callback(delivery_journal.close)
     transaction = activation.ActivationTransaction(store, prepared_root=prepared_root, deployment_lock_file=deployment_lock, journal=activation_journal, delivery_journal=delivery_journal, delivery_envelope=delivery_envelope, trust=trust, revision_allowlist=allowlist, authorization_allowlist_path=authorization_allowlist_path, trusted_root=_path(TRUSTED_ROOT_ENV), trusted_root_version=trusted_root_version, run_metadata=run_metadata)
-    config = lifecycle.LifecycleConfig(container_name=os.environ.get("CC_IMMUTABLE_RUNTIME_CONTAINER_NAME", os.environ.get("NORMAL_CONTAINER", "clashcookies-app")), network=os.environ.get("CC_IMMUTABLE_RUNTIME_NETWORK", os.environ.get("PROD_NETWORK", "clashcookies-prod_default")), host_port=_port(), env_file=_path("DEPLOY_RUNTIME_ENV_FILE") if os.environ.get("DEPLOY_RUNTIME_ENV_FILE") else _path("RUNTIME_ENV_FILE") if os.environ.get("RUNTIME_ENV_FILE") else None, health_path=os.environ.get("CC_IMMUTABLE_RUNTIME_HEALTH_PATH", "/healthz"), health_provenance="application", stop_timeout_seconds=_positive_float("DEPLOY_CONTAINER_STOP_TIMEOUT_SECONDS", "20"), docker_timeout_seconds=_positive_float("DEPLOY_CONTAINER_OPERATION_TIMEOUT_SECONDS", "15"), health_timeout_seconds=_positive_float("CC_IMMUTABLE_RUNTIME_HEALTH_TIMEOUT_SECONDS", "300"), poll_interval_seconds=_positive_float("CC_IMMUTABLE_RUNTIME_POLL_INTERVAL_SECONDS", "0.2"))
+    restart_env_file = _path(RESTART_ENV_FILE_ENV) if mode == "restart" and os.environ.get(RESTART_ENV_FILE_ENV) else None
+    restart_env_sha256 = os.environ.get(RESTART_ENV_SHA256_ENV) if mode == "restart" else None
+    config = lifecycle.LifecycleConfig(container_name=os.environ.get("CC_IMMUTABLE_RUNTIME_CONTAINER_NAME", os.environ.get("NORMAL_CONTAINER", "clashcookies-app")), network=os.environ.get("CC_IMMUTABLE_RUNTIME_NETWORK", os.environ.get("PROD_NETWORK", "clashcookies-prod_default")), host_port=_port(), env_file=_path("DEPLOY_RUNTIME_ENV_FILE") if os.environ.get("DEPLOY_RUNTIME_ENV_FILE") else _path("RUNTIME_ENV_FILE") if os.environ.get("RUNTIME_ENV_FILE") else None, restart_env_file=restart_env_file, restart_env_sha256=restart_env_sha256, health_path=os.environ.get("CC_IMMUTABLE_RUNTIME_HEALTH_PATH", "/healthz"), health_provenance="application", stop_timeout_seconds=_positive_float("DEPLOY_CONTAINER_STOP_TIMEOUT_SECONDS", "20"), docker_timeout_seconds=_positive_float("DEPLOY_CONTAINER_OPERATION_TIMEOUT_SECONDS", "15"), health_timeout_seconds=_positive_float("CC_IMMUTABLE_RUNTIME_HEALTH_TIMEOUT_SECONDS", "300"), poll_interval_seconds=_positive_float("CC_IMMUTABLE_RUNTIME_POLL_INTERVAL_SECONDS", "0.2"))
     return transaction, config, stack, identity, activation_envelope, store
 
 

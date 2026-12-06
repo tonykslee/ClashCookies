@@ -655,15 +655,15 @@ class ActivationTransaction:
         with self._locked():
             return apply()
 
-    def begin_restart(self, operation_id: str, *, container_id: str, image_id: str, assume_locked: bool = False) -> dict[str, Any]:
+    def begin_restart(self, operation_id: str, *, container_id: str, image_id: str, configuration: dict[str, Any] | None = None, assume_locked: bool = False) -> dict[str, Any]:
         if assume_locked:
             self._require_lock_owner()
         if assume_locked:
             self.store._reestablish_state_durability()
-            return self.store.begin_restart(operation_id, container_id=container_id, image_id=image_id, assume_locked=True)
+            return self.store.begin_restart(operation_id, container_id=container_id, image_id=image_id, configuration=configuration, assume_locked=True)
         with self._locked():
             self.store._reestablish_state_durability()
-            return self.store.begin_restart(operation_id, container_id=container_id, image_id=image_id, assume_locked=True)
+            return self.store.begin_restart(operation_id, container_id=container_id, image_id=image_id, configuration=configuration, assume_locked=True)
 
     def transition_restart(self, operation_id: str, phase: str, *, assume_locked: bool = False) -> dict[str, Any]:
         if assume_locked:

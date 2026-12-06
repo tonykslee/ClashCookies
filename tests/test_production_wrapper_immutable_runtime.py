@@ -231,8 +231,10 @@ class ProductionWrapperAdapterContractTests(unittest.TestCase):
                 patch.object(wrapper, "_path", side_effect=fake_path), \
                 patch.object(wrapper.provenance, "AuthorizationReplayJournal", return_value=journal), \
                 patch.object(wrapper.activation, "ActivationTransaction", return_value=fake_transaction):
-            transaction, _config, stack, _identity, _activation_envelope, _store = wrapper._transaction()
+            transaction, config, stack, _identity, _activation_envelope, _store = wrapper._transaction()
             self.assertIs(transaction, fake_transaction)
+            self.assertIsNone(config.restart_env_file)
+            self.assertIsNone(config.restart_env_sha256)
             kwargs = wrapper.activation.ActivationTransaction.call_args.kwargs
             self.assertIs(kwargs["delivery_envelope"], retained_envelope)
             self.assertIs(kwargs["run_metadata"], run_metadata)

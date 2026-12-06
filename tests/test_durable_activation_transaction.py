@@ -207,6 +207,31 @@ class DurableActivationBoundaryTests(unittest.TestCase):
         self.assertEqual(restart["image_id"], "sha256:unfinished-image")
         store._reestablish_state_durability.assert_not_called()
 
+    def test_restart_configuration_is_durably_bound_to_identity_retry_and_generation(self) -> None:
+        store = object.__new__(retention.RetentionStore)
+        state = {
+            "active_release": "candidate-release",
+            "pointer_generation": 9,
+            "activation_operations": {
+                "restart-config-test": {
+                    "phase": "successful-activation",
+                    "candidate_release": "candidate-release",
+                    "restart": None,
+                }
+            },
+        }
+        store.load = lambda: state  # type: ignore[method-assign]
+        store._save = Mock()  # type: ignore[method-assign]
+        store._reestablish_state_durability = Mock()  # type: ignore[method-assign]
+        configuration = {"contract": "clashcookies.committed-restart-configuration", "version": 1, "original_sha256": "a" * 64, "proposed_sha256": "b" * 64, "recovery_path": "/private/restart-config"}
+
+        rebound = retention.RetentionStore.begin_restart(store, "restart-config-test", container_id="old-container", image_id="sha256:old-image", configuration=configuration, assume_locked=True)
+
+        self.assertEqual(rebound["restart"]["configuration"], configuration)
+        self.assertEqual(rebound["restart"]["expected_pointer_generation"], 9)
+        with self.assertRaisesRegex(retention.RetentionError, "durable configuration"):
+            retention.RetentionStore.begin_restart(store, "restart-config-test", container_id="old-container", image_id="sha256:old-image", configuration={**configuration, "proposed_sha256": "c" * 64}, assume_locked=True)
+
     def test_rollback_terminal_commit_persists_pointer_and_progress_together(self) -> None:
         operation_id = "rollback-atomic-commit"
         candidate_release = "a" * 64

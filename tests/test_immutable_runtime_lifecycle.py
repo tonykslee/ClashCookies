@@ -1,4 +1,5 @@
 import importlib.util
+from dataclasses import replace
 import hashlib
 import json
 import os
@@ -10,7 +11,7 @@ import tempfile
 import unittest
 import sys
 from unittest.mock import patch
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -129,6 +130,147 @@ class ImmutableRuntimeLifecycleTests(unittest.TestCase):
 
         self.assertEqual(calls[0][1]["input"], "SELECT 1;\n")
         self.assertTrue(calls[0][1]["shell"] is False)
+
+    def test_runtime_configuration_snapshot_prevents_committed_restart_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            retention_root = root / "retention"
+            retention_root.mkdir()
+            env_file = root / "runtime.env"
+            env_file.write_text("DISCORD_TOKEN=fixture\nMEMORY_ATTRIBUTION_ENABLED=false\n", encoding="utf-8")
+            tx = SimpleNamespace(prepared_root=root / "prepared", store=SimpleNamespace(root=retention_root, repository_root=root / "checkout"), trusted_root=root / "trusted")
+            runtime = lifecycle_module.ImmutableRuntimeLifecycle(tx, lifecycle_module.LifecycleConfig(container_name="cc", network="cc", host_port=18080, env_file=env_file))
+            contract = self._contract(root)
+            before = runtime._expected_env(contract)
+            env_file.write_text("DISCORD_TOKEN=fixture\nMEMORY_ATTRIBUTION_ENABLED=true\n", encoding="utf-8")
+
+            self.assertEqual(runtime._expected_env(contract), before)
+            self.assertEqual(runtime._env_file_sha256, hashlib.sha256(runtime._env_file_bytes).hexdigest())
+
+    def test_authorized_restart_binds_original_and_proposed_private_config(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            retention_root = root / "retention"
+            retention_root.mkdir()
+            original_path = root / "runtime.env"
+            proposed_path = root / "restart.env"
+            original_path.write_text("MEMORY_ATTRIBUTION_ENABLED=false\nMEMORY_ATTRIBUTION_INTERVAL_SECONDS=0\n", encoding="utf-8")
+            proposed_path.write_text("MEMORY_ATTRIBUTION_ENABLED=true\nMEMORY_ATTRIBUTION_INTERVAL_SECONDS=60\n", encoding="utf-8")
+            tx = SimpleNamespace(prepared_root=root / "prepared", store=SimpleNamespace(root=retention_root, repository_root=root / "checkout"), trusted_root=root / "trusted")
+            runtime = lifecycle_module.ImmutableRuntimeLifecycle(tx, lifecycle_module.LifecycleConfig(container_name="cc", network="cc", host_port=18080, env_file=original_path, restart_env_file=proposed_path, restart_env_sha256=hashlib.sha256(proposed_path.read_bytes()).hexdigest()))
+
+            incumbent, replacement, binding = runtime._restart_configuration("restart-fixture", None)
+
+            self.assertEqual(incumbent._env_values["MEMORY_ATTRIBUTION_ENABLED"], "false")
+            self.assertEqual(replacement._env_values["MEMORY_ATTRIBUTION_ENABLED"], "true")
+            self.assertEqual(binding["original_sha256"], hashlib.sha256(original_path.read_bytes()).hexdigest())
+            self.assertEqual(binding["proposed_sha256"], hashlib.sha256(proposed_path.read_bytes()).hexdigest())
+            custody = Path(binding["recovery_path"])
+            self.assertEqual(custody.read_bytes(), original_path.read_bytes())
+            self.assertEqual(custody.parent, retention_root)
+
+    def test_restart_rejects_changed_approved_proposed_configuration(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            retention_root = root / "retention"
+            retention_root.mkdir()
+            original_path = root / "runtime.env"
+            proposed_path = root / "restart.env"
+            original_path.write_text("MEMORY_ATTRIBUTION_ENABLED=false\n", encoding="utf-8")
+            proposed_path.write_text("MEMORY_ATTRIBUTION_ENABLED=true\n", encoding="utf-8")
+            approved = hashlib.sha256(proposed_path.read_bytes()).hexdigest()
+            proposed_path.write_text("MEMORY_ATTRIBUTION_ENABLED=false\n", encoding="utf-8")
+            tx = SimpleNamespace(prepared_root=root / "prepared", store=SimpleNamespace(root=retention_root, repository_root=root / "checkout"), trusted_root=root / "trusted")
+            runtime = lifecycle_module.ImmutableRuntimeLifecycle(tx, lifecycle_module.LifecycleConfig(container_name="cc", network="cc", host_port=18080, env_file=original_path, restart_env_file=proposed_path, restart_env_sha256=approved))
+
+            with self.assertRaisesRegex(lifecycle_module.LifecycleError, "approved"):
+                runtime._restart_configuration("restart-fixture", None)
+
+    def test_restart_validates_incumbent_and_replacement_configurations_and_recovers_failures(self) -> None:
+        for proposed_enabled, failure in (("true", None), ("false", "health"), ("true", "start")):
+            with self.subTest(proposed_enabled=proposed_enabled, failure=failure), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                retention_root = root / "retention"
+                retention_root.mkdir()
+                original_path = root / "runtime.env"
+                proposed_path = root / "restart.env"
+                original_path.write_text("MEMORY_ATTRIBUTION_ENABLED=false\n", encoding="utf-8")
+                proposed_path.write_text(f"MEMORY_ATTRIBUTION_ENABLED={proposed_enabled}\n", encoding="utf-8")
+                operation = {"phase": "successful-activation", "candidate_release": "a" * 64, "observations": {}, "migration": {}}
+                state = {"active_release": operation["candidate_release"], "activation_operations": {"restart-fixture": operation}}
+                current = ["old-container"]
+                observed_configs: list[tuple[str, bool]] = []
+
+                class Docker:
+                    def container_ids(self, **_kwargs):
+                        return list(current)
+
+                    def inspect_container(self, container_id, **_kwargs):
+                        return {"Id": container_id, "Image": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "State": {"StartedAt": "2026-12-06T00:00:00Z"}}
+
+                    def run(self, arguments, **_kwargs):
+                        if arguments[:2] == ["container", "rm"]:
+                            current.clear()
+                        return subprocess.CompletedProcess(arguments, 0, "", "")
+
+                class Transaction:
+                    prepared_root = root / "prepared"
+                    trusted_root = root / "trusted"
+                    store = SimpleNamespace(root=retention_root, repository_root=root / "checkout", require_durable=False)
+                    lifecycle_lock = lambda _self: nullcontext()
+                    revalidate_lifecycle_boundary = lambda *_args, **_kwargs: None
+                    observe_runtime = lambda *_args, **_kwargs: None
+                    _issue_runtime_observation_ticket = lambda *_args, **_kwargs: object()
+
+                    def load(self):
+                        return state
+
+                    def begin_restart(self, _operation_id, **kwargs):
+                        operation["restart"] = {"phase": "intent", "expected_pointer_generation": 1, "container_id": kwargs["container_id"], "image_id": kwargs["image_id"], "configuration": kwargs["configuration"]}
+                        return operation
+
+                    def transition_restart(self, _operation_id, phase, **_kwargs):
+                        operation["restart"]["phase"] = phase
+                        return operation
+
+                tx = Transaction()
+                tx.store.load = lambda: state
+                runtime = lifecycle_module.ImmutableRuntimeLifecycle(tx, lifecycle_module.LifecycleConfig(container_name="cc", network="cc", host_port=18080, env_file=original_path, restart_env_file=proposed_path, restart_env_sha256=hashlib.sha256(proposed_path.read_bytes()).hexdigest()), docker=Docker())
+                base = self._contract(root)
+                operation["observations"] = {"candidate-health-verified": {"evidence": {"container_id": "old-container", "image_id": base.image_id, "configuration_sha256": runtime._configuration_digest(base)}}}
+
+                def contract_for(owner, _operation_id, **_kwargs):
+                    contract = self._contract(root)
+                    return replace(contract, configuration_sha256=owner._configuration_digest(contract))
+
+                def inspect(owner, container_id, contract, *, require_running):
+                    observed_configs.append((owner._env_values["MEMORY_ATTRIBUTION_ENABLED"], require_running))
+                    inspected = {"Id": container_id, "Image": contract.image_id, "State": {"StartedAt": "2026-12-06T00:00:00Z"}}
+                    return inspected, {"container_id": container_id, "image_id": contract.image_id, "process_incarnation": {}, "mounts": [], "configuration_sha256": contract.configuration_sha256}
+
+                def run_candidate(owner, *_args):
+                    if failure == "start":
+                        raise lifecycle_module.LifecycleError("simulated start failure")
+                    current[:] = ["new-container"]
+                    return "new-container", {"container_id": "new-container", "image_id": "image", "process_incarnation": {}}
+
+                health_side_effect = lifecycle_module.LifecycleError("simulated health failure") if failure == "health" else None
+                with patch.object(lifecycle_module.ImmutableRuntimeLifecycle, "_candidate_contract", new=contract_for), \
+                        patch.object(lifecycle_module.ImmutableRuntimeLifecycle, "_inspect_exact", new=inspect), \
+                        patch.object(lifecycle_module.ImmutableRuntimeLifecycle, "_stop_exact", new=lambda *_args, **_kwargs: None), \
+                        patch.object(lifecycle_module.ImmutableRuntimeLifecycle, "_run_candidate", new=run_candidate), \
+                        patch.object(lifecycle_module.ImmutableRuntimeLifecycle, "_assert_singleton", new=lambda *_args, **_kwargs: None), \
+                        patch.object(lifecycle_module.ImmutableRuntimeLifecycle, "_health", side_effect=health_side_effect, return_value={"status": "ok"}), \
+                        patch.object(lifecycle_module.ImmutableRuntimeLifecycle, "_evidence", return_value={"operation_id": "restart-fixture"}):
+                    if failure is None:
+                        result = runtime.restart_committed("restart-fixture")
+                        self.assertEqual(result["restart"]["phase"], "complete")
+                        self.assertEqual(observed_configs[0], ("false", False))
+                        self.assertEqual(observed_configs[-1], (proposed_enabled, True))
+                    else:
+                        with self.assertRaisesRegex(lifecycle_module.LifecycleError, "simulated"):
+                            runtime.restart_committed("restart-fixture")
+                        self.assertEqual(operation["restart"]["phase"], "recovery-required")
 
     def test_exact_interrupted_candidate_is_adopted_without_empty_singleton_gate(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

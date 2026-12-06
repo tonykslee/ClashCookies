@@ -646,7 +646,11 @@ def _validate_state(state: Any) -> dict[str, Any]:
         for history_phase, entries in operation["observation_history"].items():
             _require(history_phase in ACTIVATION_OBSERVED_PHASES and isinstance(entries, list) and len(entries) <= 32 and all(isinstance(entry, dict) for entry in entries), "activation observation history is malformed")
         restart = operation["restart"]
-        _require(restart is None or (isinstance(restart, dict) and set(restart) == {"phase", "expected_pointer_generation", "container_id", "image_id", "started_at", "updated_at"}), "restart intent is malformed")
+        restart_fields = {"phase", "expected_pointer_generation", "container_id", "image_id", "started_at", "updated_at", "configuration"}
+        legacy_restart_fields = restart_fields - {"configuration"}
+        if isinstance(restart, dict) and set(restart) == legacy_restart_fields:
+            restart["configuration"] = None
+        _require(restart is None or (isinstance(restart, dict) and set(restart) == restart_fields), "restart intent is malformed")
         if restart is not None:
             _require(restart["phase"] in {"intent", "stopped", "removed", "started", "health-verified", "complete", "recovery-required"}, "restart phase is malformed")
             _require(type(restart["expected_pointer_generation"]) is int and (restart["phase"] == "complete" or restart["expected_pointer_generation"] == state["pointer_generation"]), "restart pointer generation is stale")
@@ -654,6 +658,13 @@ def _validate_state(state: Any) -> dict[str, Any]:
             _require(isinstance(restart["image_id"], str) and restart["image_id"].startswith("sha256:"), "restart image identity is malformed")
             _timestamp(restart["started_at"], "restart intent started_at")
             _timestamp(restart["updated_at"], "restart intent updated_at")
+            configuration = restart["configuration"]
+            if configuration is not None:
+                _require(isinstance(configuration, dict) and set(configuration) == {"contract", "version", "original_sha256", "proposed_sha256", "recovery_path"}, "restart configuration binding is malformed")
+                _require(configuration["contract"] == "clashcookies.committed-restart-configuration" and configuration["version"] == 1, "restart configuration contract is unsupported")
+                for field in ("original_sha256", "proposed_sha256"):
+                    _require(provenance.SHA256_RE.fullmatch(str(configuration[field])) is not None, f"restart configuration {field} is malformed")
+                _require(isinstance(configuration["recovery_path"], str) and Path(configuration["recovery_path"]).is_absolute(), "restart configuration custody path is malformed")
         rollback_progress = operation["rollback_progress"]
         _require(rollback_progress is None or (isinstance(rollback_progress, dict) and set(rollback_progress) == {"phase", "expected_pointer_generation", "container_id", "image_id", "started_at", "updated_at"}), "rollback progress is malformed")
         if rollback_progress is not None:
@@ -1628,7 +1639,7 @@ class RetentionStore:
         with activity_lock(self.root):
             return apply()
 
-    def begin_restart(self, operation_id: str, *, container_id: str, image_id: str, assume_locked: bool = False) -> dict[str, Any]:
+    def begin_restart(self, operation_id: str, *, container_id: str, image_id: str, configuration: dict[str, Any] | None = None, assume_locked: bool = False) -> dict[str, Any]:
         """Publish a restart intent before the first Docker disruption."""
         def apply() -> dict[str, Any]:
             state = self.load()
@@ -1645,14 +1656,22 @@ class RetentionStore:
                     restart["image_id"] = image_id
                     restart["started_at"] = now
                     restart["updated_at"] = now
+                    restart["configuration"] = copy.deepcopy(configuration)
                     operation["updated_at"] = now
                     self._save(state)
                     return state["activation_operations"][operation_id]
                 _require(restart["container_id"] == container_id and restart["image_id"] == image_id, "restart retry conflicts with durable identity")
+                if configuration is not None:
+                    if restart.get("configuration") is None:
+                        restart["configuration"] = copy.deepcopy(configuration)
+                        operation["updated_at"] = _now()
+                        self._save(state)
+                    else:
+                        _require(restart["configuration"] == configuration, "restart retry conflicts with durable configuration")
                 self._reestablish_state_durability()
                 return operation
             now = _now()
-            operation["restart"] = {"phase": "intent", "expected_pointer_generation": state["pointer_generation"], "container_id": container_id, "image_id": image_id, "started_at": now, "updated_at": now}
+            operation["restart"] = {"phase": "intent", "expected_pointer_generation": state["pointer_generation"], "container_id": container_id, "image_id": image_id, "started_at": now, "updated_at": now, "configuration": copy.deepcopy(configuration)}
             operation["updated_at"] = now
             self._save(state)
             return operation

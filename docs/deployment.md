@@ -443,3 +443,42 @@ Automatic restart is disabled; explicit committed-runtime restart is allowed
 only after revalidating the same immutable inputs. Production status remains
 `NO-GO` pending wrapper integration, live VM evidence, trust/authorization
 custody, migration policy, and controlled owner-approved release.
+
+### Configuration-aware committed restart
+
+The existing committed-restart lifecycle supports one explicitly owner-approved
+private replacement environment file without rebuilding the release. The
+ordinary restart remains unchanged when no replacement file is provided. The
+lifecycle snapshots the incumbent environment into the existing private
+retention root before disruption, binds the original and proposed digests to
+the durable restart intent, validates the incumbent against the original
+snapshot, and validates the replacement against the proposed snapshot. If a
+transition is interrupted or the replacement fails health, retry enters the
+existing recovery boundary and restores the original configuration before
+health is re-established. No environment contents or secrets are logged.
+
+Owner-operated procedure (non-production rehearsal first):
+
+1. Keep the currently committed private runtime environment unchanged. Create
+   a separate owner-reviewed `0600` proposed file outside the checkout.
+2. Set `CC_IMMUTABLE_RUNTIME_MODE=restart`,
+   `CC_IMMUTABLE_RUNTIME_RESTART_ENV_FILE` to that proposed file, and
+   `CC_IMMUTABLE_RUNTIME_RESTART_ENV_SHA256` to its exact SHA-256. Use the
+   existing wrapper, operation identity, inherited deployment lock, and
+   identity/health verification procedure; do not call Docker directly.
+3. Confirm the durable restart reaches `complete`, the exact release/image/
+   preparation identity and singleton remain unchanged, and application
+   health is fresh. For memory attribution, the proposed file may enable both
+   `MEMORY_ATTRIBUTION_ENABLED` and its bounded interval setting; repeat the
+   same procedure with the reviewed file that disables both settings.
+4. If verification fails, stop at the existing `recovery-required` boundary
+   and retry through the same wrapper so the retained original configuration
+   is restored and health-gated. Do not replace the proposed file in place.
+
+The installed receiver must pass the two restart environment variables through
+to the version-controlled immutable wrapper and install the matching lifecycle,
+retention, and transaction modules from the reviewed revision. The receiver
+does not need a new workflow, database table, state owner, or dependency. This
+procedure is documentation only until the separately approved receiver module
+update, live parity checks, and owner-authorized production maintenance are
+complete.
