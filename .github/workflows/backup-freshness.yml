@@ -1,0 +1,27 @@
+name: Independent backup freshness
+
+on:
+  schedule:
+    - cron: "37 5 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify expected B2 backup objects
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      B2_KEY_ID: ${{ secrets.CLASHCOOKIES_M7C_B2_KEY_ID }}
+      B2_APP_KEY: ${{ secrets.CLASHCOOKIES_M7C_B2_APP_KEY }}
+      B2_BUCKET_NAME: clashcookies-prod-backups
+      B2_PREFIX: clashcookies-prod
+      HEALTHCHECKS_URL: ${{ secrets.CLASHCOOKIES_M7C_HEALTHCHECKS_URL }}
+    steps:
+      - name: Checkout default-branch verifier
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Verify B2 object freshness
+        run: node scripts/backup-freshness-monitor.js
