@@ -13,11 +13,28 @@ from scripts import ci_validation
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def workflow_aggregate_script():
+    workflow = (ROOT / ".github/workflows/runtime-artifact.yml").read_text(encoding="utf-8")
+    start = workflow.index("      - name: Require every validation group to succeed")
+    run_start = workflow.index("        run: |", start) + len("        run: |\n")
+    script_lines = []
+    for line in workflow[run_start:].splitlines():
+        if line.startswith("  publish-production-candidate-handoff:"):
+            break
+        if line.startswith("          "):
+            script_lines.append(line[10:])
+        elif not line.strip():
+            script_lines.append("")
+        else:
+            break
+    return "\n".join(script_lines)
+
+
 def aggregate_process(**overrides):
     values = {
         "EVENT_NAME": "pull_request",
         "REF_NAME": "feature/example",
-        "PROFILE": ci_validation.HIGH_RISK_PROFILE,
+        "PROFILE": "high-risk-or-unknown",
         "BUILD_RESULT": "success",
         "ATTEST_RESULT": "success",
         "VALIDATION_RUN_FULL": "true",
@@ -32,20 +49,23 @@ def aggregate_process(**overrides):
     environment = os.environ.copy()
     environment.update(values)
     result = subprocess.run(
-        [sys.executable, "scripts/ci_validation.py", "aggregate"],
+        ["bash", "-euo", "pipefail", "-c", workflow_aggregate_script()],
         cwd=ROOT,
         env=environment,
         text=True,
         capture_output=True,
     )
-    payload = json.loads(result.stdout)
-    return result.returncode, payload
+    return result.returncode, result.stdout + result.stderr
 
 
-def classify_process(changes, event, *, invalid_base=False):
+def classify_process(changes, event, *, invalid_base=False, base_files=None):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         (root / "README.md").write_text("base\n", encoding="utf-8")
+        for path, content in (base_files or {}).items():
+            target = root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
         run = lambda *args: subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True)
         run("init", "--initial-branch=main")
         run("config", "user.email", "ci-test@example.invalid")
@@ -225,17 +245,44 @@ class AggregateWorkflowDecisionTests(unittest.TestCase):
     def test_workflow_uses_aggregate_and_keeps_all_lifecycle_scenarios(self):
         runtime = (ROOT / ".github/workflows/runtime-artifact.yml").read_text(encoding="utf-8")
         ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertIn("python scripts/ci_validation.py aggregate", runtime)
-        self.assertIn("- name: Checkout exact workflow revision", runtime)
-        self.assertIn("ref: ${{ github.sha }}", runtime)
+        aggregate = runtime[runtime.index("  validate-runtime-artifact:"):runtime.index("  publish-production-candidate-handoff:")]
+        self.assertNotIn("python scripts/ci_validation.py aggregate", aggregate)
+        self.assertNotIn("actions/checkout", aggregate)
+        self.assertIn('test "$BUILD_RESULT" = success', aggregate)
+        self.assertIn('test "$PROFILE" = full-push', aggregate)
         self.assertIn("python -m unittest tests.test_ci_validation", ci)
         self.assertNotIn("reuse-runtime", runtime)
         self.assertIn("github.event_name != 'pull_request'", runtime)
-        for scenario in ("baseline", "migration-lifecycle", "public-lifecycle", "raid-noop"):
-            self.assertIn(f"run_scenario {scenario}", runtime)
+        self.assertNotIn("scenario_pids+=", runtime)
+        self.assertIn("if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'", runtime)
+        self.assertIn("test_real_existing_schema_baseline_and_repeated_deployment", runtime)
+        self.assertIn("test_partial_interruption_is_classified_uncertain", runtime)
+        self.assertIn("test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback", runtime)
+        self.assertIn("test_real_public_lifecycle_migration_interruption_reconciles", runtime)
+        self.assertIn("test_real_public_lifecycle_activate_and_restart_with_signed_fixture", runtime)
+        self.assertIn("test_real_public_lifecycle_historical_raid_noop_restart_and_legacy_rollback", runtime)
+        self.assertLess(runtime.index("CC_PUBLIC_LIFECYCLE_DATABASE_URL"), runtime.index("CC_RAID_NOOP_DATABASE_URL"))
         self.assertIn("CC_PUBLIC_LIFECYCLE_DATABASE_URL", runtime)
         self.assertIn("CC_RAID_NOOP_DATABASE_URL", runtime)
-        self.assertIn("scenario_pids+=(\"$!\")", runtime)
+
+    def test_ambiguous_imports_and_shared_consumers_remain_full(self):
+        dynamic = classify_process(
+            {
+                "src/helper/score.ts": "export const score = () => import(`../services/shared`);\n",
+                "tests/score.test.ts": "import { score } from '../src/helper/score';\ntest('score', () => score());\n",
+            },
+            "pull_request",
+        )
+        self.assertEqual(dynamic["classification"], "high-risk")
+        consumer = classify_process(
+            {
+                "src/helper/score.ts": "export const score = (value: number) => value + 1;\n",
+                "tests/score.test.ts": "import { score } from '../src/helper/score';\ntest('score', () => expect(score(1)).toBe(2));\n",
+            },
+            "pull_request",
+            base_files={"src/services/consumer.ts": "import { score } from '../helper/score';\nexport const consumer = score(1);\n"},
+        )
+        self.assertEqual(consumer["classification"], "high-risk")
 
 
 if __name__ == "__main__":

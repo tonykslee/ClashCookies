@@ -1014,10 +1014,7 @@ jobs:
           docker exec -i -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d artifact_raid_noop -v ON_ERROR_STOP=1 < "$raid_noop_sql"
 
       - name: Run mandatory existing-schema baseline migration rehearsal
-        # The four scenario steps below remain explicit skipped steps for the
-        # main candidate contract. Development executes their same coverage in
-        # one isolated, parallel harness step.
-        if: ${{ false }}
+        if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
         run: |
           set -euo pipefail
           test "$CC_REAL_RECEIVER" = 1
@@ -1031,7 +1028,7 @@ jobs:
           echo "Full historical clean initialization, WarAttacks repair, and historical CWL bootstrap are deferred to #2216; they are not supported-path pass criteria."
 
       - name: Run mandatory migration-bearing wrapper lifecycle rehearsal
-        if: ${{ false }}
+        if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
         run: |
           set -euo pipefail
           test "$CC_REAL_RECEIVER" = 1
@@ -1056,53 +1053,10 @@ jobs:
           test "$CC_RECEIVER_NETWORK_DISABLED" = 1
           export CC_REAL_RUNTIME_LIFECYCLE=1
           docker pull --platform "$RUNTIME_ARTIFACT_PLATFORM" "$RUNTIME_ARTIFACT_IMAGE"
-          scenario_root="$RUNNER_TEMP/public-lifecycle-scenarios"
-          mkdir -m 700 -p "$scenario_root"
-          run_scenario() {
-            local name="$1"
-            shift
-            "$@" > "$scenario_root/$name.log" 2>&1 &
-            scenario_pids+=("$!")
-          }
-          baseline() {
-            export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_MIGRATION_DATABASE_URL"
-            CC_REAL_MIGRATION_REHEARSAL=1 python -m unittest \
-              tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_real_existing_schema_baseline_and_repeated_deployment \
-              tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_partial_interruption_is_classified_uncertain -v
-          }
-          migration_lifecycle() {
-            test -n "$CC_PREPARED_CANDIDATE_DATABASE_URL"
-            export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_PREPARED_CANDIDATE_DATABASE_URL"
-            python -m unittest \
-              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback -v
-            export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_INTERRUPTION_DATABASE_URL"
-            python -m unittest \
-              tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_migration_interruption_reconciles -v
-          }
-          public_lifecycle() {
-            test -n "$CC_PUBLIC_LIFECYCLE_DATABASE_URL"
-            export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_PUBLIC_LIFECYCLE_DATABASE_URL"
-            python -m unittest tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_activate_and_restart_with_signed_fixture -v
-          }
-          raid_noop() {
-            test -n "$CC_RAID_NOOP_DATABASE_URL"
-            export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_RAID_NOOP_DATABASE_URL"
-            python -m unittest tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_historical_raid_noop_restart_and_legacy_rollback -v
-          }
-          scenario_pids=()
-          run_scenario baseline baseline
-          run_scenario migration-lifecycle migration_lifecycle
-          run_scenario public-lifecycle public_lifecycle
-          run_scenario raid-noop raid_noop
-          status=0
-          for pid in "${scenario_pids[@]}"; do
-            wait "$pid" || status=1
-          done
-          for log in "$scenario_root"/*.log; do
-            echo "--- $(basename "$log") ---"
-            cat "$log"
-          done
-          exit "$status"
+          export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_PUBLIC_LIFECYCLE_DATABASE_URL"
+          python -m unittest tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_activate_and_restart_with_signed_fixture -v
+          export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_RAID_NOOP_DATABASE_URL"
+          python -m unittest tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_historical_raid_noop_restart_and_legacy_rollback -v
 
       - name: Clean isolated integration services
         if: always()
@@ -1335,12 +1289,6 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Checkout exact workflow revision
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 1
-
       - name: Require every validation group to succeed
         env:
           BUILD_RESULT: ${{ needs.build-runtime-artifact.result }}
@@ -1357,7 +1305,66 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          python scripts/ci_validation.py aggregate
+          test -n "$EVENT_NAME"
+          test -n "$REF_NAME"
+          test "$BUILD_RESULT" = success
+          case "$VALIDATION_RUN_FULL" in
+            true|false) ;;
+            *) exit 1 ;;
+          esac
+          case "$CLASSIFICATION" in
+            docs-only|ordinary|high-risk|unknown) ;;
+            *) exit 1 ;;
+          esac
+          case "$PROFILE" in
+            docs-only-pr|ordinary-application|high-risk-or-unknown|full-push) ;;
+            *) exit 1 ;;
+          esac
+          case "$INTEGRATION_PROFILE" in
+            docs-only-pr|ordinary-smoke|full) ;;
+            *) exit 1 ;;
+          esac
+          if [ "$EVENT_NAME" = push ]; then
+            test "$PROFILE" = full-push
+            test "$VALIDATION_RUN_FULL" = true
+            test "$INTEGRATION_PROFILE" = full
+            test "$ATTEST_RESULT" = success
+            test "$ARTIFACT_INTEGRITY_RESULT" = success
+            test "$PUBLIC_LIFECYCLE_RESULT" = success
+            test "$SSH_DELIVERY_RESULT" = success
+            test "$COORDINATOR_RESULT" = success
+            exit 0
+          fi
+          if [ "$EVENT_NAME" != pull_request ]; then
+            exit 1
+          fi
+          if [ "$VALIDATION_RUN_FULL" = false ]; then
+            test "$PROFILE" = docs-only-pr
+            test "$CLASSIFICATION" = docs-only
+            test "$INTEGRATION_PROFILE" = docs-only-pr
+            test "$ATTEST_RESULT" = skipped
+            test "$ARTIFACT_INTEGRITY_RESULT" = skipped
+            test "$PUBLIC_LIFECYCLE_RESULT" = skipped
+            test "$SSH_DELIVERY_RESULT" = skipped
+            test "$COORDINATOR_RESULT" = skipped
+            exit 0
+          fi
+          test "$ATTEST_RESULT" = success
+          test "$ARTIFACT_INTEGRITY_RESULT" = success
+          if [ "$INTEGRATION_PROFILE" = ordinary-smoke ]; then
+            test "$PROFILE" = ordinary-application
+            test "$CLASSIFICATION" = ordinary
+            test "$PUBLIC_LIFECYCLE_RESULT" = skipped
+            test "$SSH_DELIVERY_RESULT" = skipped
+            test "$COORDINATOR_RESULT" = skipped
+            exit 0
+          fi
+          test "$PROFILE" = high-risk-or-unknown
+          test "$CLASSIFICATION" != docs-only
+          test "$INTEGRATION_PROFILE" = full
+          test "$PUBLIC_LIFECYCLE_RESULT" = success
+          test "$SSH_DELIVERY_RESULT" = success
+          test "$COORDINATOR_RESULT" = success
 
   publish-production-candidate-handoff:
     name: Publish validated production candidate handoff
