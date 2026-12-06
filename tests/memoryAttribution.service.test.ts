@@ -30,39 +30,64 @@ function snapshot(rssBytes: number): MemoryAttributionSnapshot {
 }
 
 describe("MemoryAttributionService", () => {
-  it("reports aggregate Discord cache cardinality without exposing entries", () => {
+  it("handles a realistic mixed Discord.js v14 channel cache", () => {
+    const textChannel = {
+      isTextBased: () => true,
+      isThread: () => false,
+      messages: { cache: collection([{}, {}]) },
+    };
+    const voiceChannel = {
+      isTextBased: () => false,
+      isThread: () => false,
+    };
+    const threadChannel = {
+      isTextBased: () => true,
+      isThread: () => true,
+      messages: { cache: collection([{}]) },
+    };
+    const guildChannelCache = collection([textChannel, voiceChannel, threadChannel]);
     const client = {
       guilds: {
         cache: collection([
           {
             members: { cache: collection([{}, {}]) },
             roles: { cache: collection([{}]) },
-            channels: { cache: collection([{}, {}]) },
-            threads: { cache: collection([{}]) },
+            channels: { cache: guildChannelCache },
             presences: { cache: collection([{}, {}]) },
           },
         ]),
       },
       users: { cache: collection([{}, {}, {}]) },
-      channels: {
-        cache: collection([
-          { messages: { cache: collection([{}, {}]) } },
-          { messages: { cache: collection([{}]) } },
-        ]),
-      },
+      channels: { cache: guildChannelCache },
     };
 
     expect(collectDiscordCacheCardinality(client)).toEqual({
       discordGuilds: 1,
       discordUsers: 3,
-      discordChannels: 2,
+      discordChannels: 3,
       discordGuildMembers: 2,
       discordGuildRoles: 1,
-      discordGuildChannels: 2,
+      discordGuildChannels: 3,
       discordGuildThreads: 1,
       discordGuildPresences: 2,
       discordMessageCaches: 3,
     });
+  });
+
+  it("does not claim thread counts when the Discord channel representation is unsupported", () => {
+    const result = collectDiscordCacheCardinality({
+      guilds: {
+        cache: collection([
+          {
+            channels: { cache: collection([{}]) },
+          },
+        ]),
+      },
+      channels: { cache: collection([]) },
+    });
+
+    expect(result.discordGuildThreads).toBeNull();
+    expect(result.discordMessageCaches).toBe(0);
   });
 
   it("keeps process memory categories separate and distinguishes unavailable from zero", () => {
