@@ -12,9 +12,9 @@ Production and staging *when provisioned* use droplet-hosted containers with hea
 
 ## Owner-operated Windows entry point (#2235)
 
-After an independently approved `dev` → `main` promotion and successful main
-candidate workflows, the owner may run this one native Windows CMD entry point
-from `C:\Projects\ClashCookies>`:
+After an independently approved `dev` → `main` promotion, the owner runs this
+one native Windows CMD entry point from `C:\Projects\ClashCookies>`; it waits
+for the main workflows itself:
 
 ```cmd
 scripts\deploy-prod.cmd
@@ -32,14 +32,15 @@ release values are not reused.
 The owner-operated order is deliberately explicit because the canonical
 candidate verifier requires exact, canonical allowlist bytes:
 
-1. Start the launcher’s candidate discovery. It displays proposed candidate
-   metadata—not independently verified evidence—including the exact main SHA,
-   producer/signer workflow revisions, local allowlist path, and both run IDs
-   and attempts.
-2. Review those exact workflow revisions against the reviewed workflow files.
+1. The launcher waits for the exact-main workflows, then displays proposed
+   candidate metadata—not independently verified evidence—including the exact
+   main SHA, producer/signer workflow revisions, local allowlist path, and both
+   run IDs and attempts.
+2. The producer and signer revisions must be that exact promoted main SHA; the
+   owner's promotion review covers the workflow files at that revision.
 3. The launcher rejects malformed, stale, conflicting, or noncanonical local
-   bytes before receiver contact. After the first scoped delivery/preparation
-   decision, a missing exact revision may be appended to both local and
+   bytes before receiver contact. After the release confirmation, a missing
+   exact revision is appended to both local and
    receiver allowlists only through the existing protected custody boundaries.
    The append is exact, preserves every historical entry, is re-read and
    revalidated, and stops if either custody boundary cannot support the safe
@@ -81,39 +82,77 @@ paths remain supported for compatibility; unsafe, mixed, noncanonical, or
 authorization-mismatched pairs are rejected before publication. This update is
 not performed by the launcher change.
 
-The unified preflight first obtains the applicable scoped read-only inspection
-permission, then reads the receiver's independently configured policy and
-expectation selectors without injecting launcher-selected values. Mechanical
-checks use the canonical downstream validators and exact parity pins from the
-approved `main` workflow revision against the actual installed receiver paths.
-`vm_readiness` remains unchanged; its untrusted evidence path cannot establish
-`PASS`. Health, singleton, backup/restore, rollback, staging-waiver, database
-baseline, headroom, retention, trust, and SSH prerequisites not independently
-established by canonical checks remain existing runbook owner facts. The
-launcher displays them as owner confirmation requirements; unresolved, stale,
-malformed, or conflicting facts remain actionable `BLOCKED`/`UNKNOWN`.
+### Authorization and the single interim confirmation
 
-The routine flow is: exact `origin/main` and successful CI/artifact selection;
-canonical candidate verification; applicable scoped read-only inspection
-permission; receiver preflight and display of the exact producer/signer
-revision update plan; one consolidated owner decision for runbook
-confirmation and delivery/preparation; and, only when needed, an exact
-append-only allowlist update through protected custody; trusted SSH
-delivery; immutable preparation through its actual CLI and authoritative
-`preparation.json` digest; authoritative migration-bound binding inspection;
-one scoped owner decision for production activation; private no-replace
-receiver-owned request publication; exact request-name-bound main-only
-`Deploy Production` workflow dispatch; and authoritative receiver/runtime
-verification. The two routine decisions are the only routine launcher
-approvals; the applicable read-only inspection permission remains separately
-represented and scoped.
-Separate signed delivery and activation authorities remain mandatory, and
-read-only inspection remains separately represented in the evidence. The
-launcher refuses declined approval, ambiguous candidate or workflow run,
-stale/conflicting custody, changed binding state, transport failure, or any
-`BLOCKED`/`UNKNOWN` preflight result. It never invents backup evidence,
-grants trust, falls back to direct SSH activation, or reconstructs delivery or
-preparation state after receiver mutation.
+Invoking the launcher authorizes the routine steps of exactly the verified
+current `main` release: read-only receiver inspection, the exact
+producer/signer revision append, delivery and preparation, both separate signed
+authorities, request publication, the main-only dispatch, and final
+verification. The manifest records this as `invocationAuthorization`. It
+certifies no fact and authorizes no waiver, recovery, new trust material,
+receiver installation, or backup operation.
+
+Until #2151 supplies machine-checkable backup readiness, every release asks one
+`y/N` confirmation before any receiver mutation: the owner has checked actual
+evidence of a sufficiently recent, recoverable production database backup; the
+staging gate is satisfied or waived for this release; and a failed activation
+may leave production unavailable until manual recovery (#2270). When the
+verified artifact's Prisma inputs differ from the incumbent's, the same
+confirmation names the migration. The answer is recorded as `OWNER_CONFIRMED`
+with `independentlyVerified: false`, never as a mechanical `PASS`. Declining or
+interrupting at this point changes nothing on the receiver or in the allowlists
+and the same command may be run again.
+
+If the receiver's authoritative binding requires a migration that the
+confirmation did not cover, the launcher asks again after preparation.
+Declining then leaves a delivered and prepared operation that needs manual
+reconciliation, and the same SHA is not retried.
+
+Removing the backup question for ordinary releases is future work that depends
+on #2151; migrations will keep one confirmation. The staging gate or waiver is
+currently part of that question, so a zero-prompt release also needs an explicit
+standing staging decision from the owner.
+
+### Waiting, preflight, and refusals
+
+- Exact-main Standard CI and the candidate workflow are polled every 30 seconds
+  for at most 60 minutes. A failed or ambiguous run, a timeout, or three
+  consecutive unanswered GitHub reads stops before receiver contact.
+- `origin/main` must stay the selected SHA. It must be a promotion merge commit,
+  and no known failure or in-progress re-run may exist on the `dev` push
+  Standard CI or runtime artifact runs of its promoted parent. Pending or
+  unobserved `dev` runs are reported and do not block. Pull request runs are not
+  inspected; they remain part of the merge and promotion review. This check
+  runs before inspection, again before the first mutation, and again before
+  activation is signed. A failure at the last point needs reconciliation.
+- Receiver tooling: the installed modules the receiver executes must be
+  byte-identical to `scripts/` at the approved `main` SHA, and the wrapper,
+  adapter, and dispatch parity pins must match. Drift is `BLOCKED` and names the
+  modules. Aligning them is separately authorized receiver maintenance; the
+  launcher never installs or updates receiver files.
+- Incumbent: exactly one running application runtime, fresh identity-bound
+  `/healthz` with database and Discord `ok`, and retained publication and
+  runtime material for rollback. A legacy or unreadable incumbent is `UNKNOWN`
+  and follows the runbook instead.
+- Policy, selectors, allowlist, custody, and trust use the canonical downstream
+  validators. `vm_readiness` remains unchanged; its untrusted evidence path
+  cannot establish `PASS`.
+- Preparation headroom admission, database identity and migration admission,
+  and binding, replay, and pointer checks are enforced later by the receiver.
+  Backup recoverability and the staging gate are not verified by the launcher.
+
+Any `BLOCKED` or `UNKNOWN` result refuses. The launcher never invents backup
+evidence, grants trust, falls back to direct SSH activation, or reconstructs
+delivery or preparation state after receiver mutation. If activation is
+dispatched but not proven successful, it warns that production may be
+unavailable and points to
+[runbook section 9](runbooks/production-immutable-first-release.md); automatic
+rollback is not implemented (#2270).
+
+Stage durations (CI wait, verification, preflight, delivery, preparation,
+dispatch, activation, final verification) are printed and written to
+`timings.json` in the operation directory. Time spent at a prompt is excluded.
+Timing failures never change the deployment result.
 
 The supported workflows are limited to four cases: (1) an ordinary fresh
 release; (2) a safe pre-mutation retry when the retained manifest establishes

@@ -25,9 +25,12 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 import uuid
 from typing import Any, Callable, Sequence
+import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,6 +41,7 @@ if str(SCRIPTS) not in sys.path:
 import durable_activation_transaction as activation
 import durable_artifact_retention as retention
 import immutable_runtime_lifecycle as lifecycle
+import migration_compatibility as migrations
 import runtime_artifact_provenance as provenance
 import trusted_ssh_artifact_delivery as sender
 
@@ -50,6 +54,26 @@ GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 MAX_OUTPUT = 4 * 1024 * 1024
 DEPLOYMENT_LOCK_CONTENTION_DIAGNOSTIC = "canonical deployment lock contention"
+CI_WAIT_TIMEOUT_SECONDS = 3600
+CI_POLL_INTERVAL_SECONDS = 30
+MAX_CONSECUTIVE_POLL_ERRORS = 3
+MAIN_VALIDATION_WORKFLOWS = ((".github/workflows/ci.yml", "Standard CI"), (".github/workflows/runtime-artifact.yml", "production candidate"))
+# Receiver-executed modules: the import closure of the installed wrapper,
+# dispatch, preparation, and delivery entry points. A regression test keeps this
+# list equal to the repository imports.
+RECEIVER_MODULES = (
+    "durable_activation_transaction.py",
+    "durable_artifact_retention.py",
+    "immutable_runtime_lifecycle.py",
+    "immutable_runtime_preparation.py",
+    "migration_compatibility.py",
+    "production_workflow_dispatch.py",
+    "production_wrapper_immutable_runtime.py",
+    "runtime_artifact_provenance.py",
+    "trusted_ssh_artifact_delivery.py",
+    "validate-runtime-artifact.py",
+)
+RECOVERY_PROCEDURE = "docs/runbooks/production-immutable-first-release.md section 9 (restart, rollback, and interruption recovery)"
 
 EXIT_OK = 0
 EXIT_BLOCKED = 2
@@ -71,6 +95,10 @@ class CommandResult:
     returncode: int
     stdout: str = ""
     stderr: str = ""
+
+
+class GitHubQueryError(DeployProdError):
+    """A GitHub read did not answer; distinct from an answer that refuses."""
 
 
 Runner = Callable[..., CommandResult]
@@ -488,7 +516,8 @@ def _validate_config(config: DeployConfig) -> list[str]:
 def _git_origin_main_sha(config: DeployConfig, runner: Runner) -> str:
     executable = str(config.local.get("git_executable", "git"))
     result = runner([executable, "ls-remote", "--exit-code", "origin", "refs/heads/main"], cwd=config.repository_root, timeout=30)
-    _require(result.returncode == 0, _safe_failure("origin/main resolution", result))
+    if result.returncode != 0:
+        raise GitHubQueryError(_safe_failure("origin/main resolution", result))
     match = re.fullmatch(r"([0-9a-f]{40})\s+refs/heads/main\s*", result.stdout.strip(), re.IGNORECASE)
     _require(match is not None, "origin/main returned an unexpected ref")
     return match.group(1).lower()
@@ -496,22 +525,88 @@ def _git_origin_main_sha(config: DeployConfig, runner: Runner) -> str:
 
 def _gh_json(config: DeployConfig, endpoint: str, runner: Runner, *, timeout: int = 60) -> Any:
     result = runner([str(config.local.get("gh_executable", "gh")), "api", endpoint], cwd=config.repository_root, timeout=timeout)
-    _require(result.returncode == 0, _safe_failure("GitHub API request", result))
+    if result.returncode != 0:
+        raise GitHubQueryError(_safe_failure("GitHub API request", result))
     try:
         return json.loads(result.stdout)
     except json.JSONDecodeError:
-        _fail("GitHub API returned malformed JSON")
+        raise GitHubQueryError("GitHub API returned malformed JSON") from None
 
 
-def _run_candidates(config: DeployConfig, workflow: str, target_sha: str, runner: Runner) -> dict[str, Any]:
+def _workflow_push_runs(config: DeployConfig, workflow: str, branch: str, head_sha: str, runner: Runner) -> list[dict[str, Any]]:
     workflow_id = Path(workflow).name
-    endpoint = f"repos/{config.repository}/actions/workflows/{workflow_id}/runs?branch=main&event=push&head_sha={target_sha}&per_page=100"
+    endpoint = f"repos/{config.repository}/actions/workflows/{workflow_id}/runs?branch={branch}&event=push&head_sha={head_sha}&per_page=100"
     value = _gh_json(config, endpoint, runner)
     rows = value.get("workflow_runs") if isinstance(value, dict) else None
     _require(isinstance(rows, list), "GitHub workflow run listing is malformed")
-    matches = [row for row in rows if isinstance(row, dict) and row.get("head_sha") == target_sha and row.get("event") == "push" and row.get("head_branch") == "main" and row.get("status") == "completed" and row.get("conclusion") == "success"]
-    _require(len(matches) == 1, f"successful {workflow} run for origin/main is missing or ambiguous")
+    return [row for row in rows if isinstance(row, dict) and row.get("head_sha") == head_sha and row.get("event") == "push" and row.get("head_branch") == branch]
+
+
+def _run_candidates(config: DeployConfig, workflow: str, target_sha: str, runner: Runner) -> dict[str, Any] | None:
+    """Return the one successful exact-main run, or None while it is pending."""
+    matches = _workflow_push_runs(config, workflow, "main", target_sha, runner)
+    _require(len(matches) <= 1, f"{workflow} run for origin/main is ambiguous")
+    if not matches or matches[0].get("status") != "completed":
+        return None
+    _require(matches[0].get("conclusion") == "success", f"{workflow} run {matches[0].get('id')} for origin/main did not succeed")
     return matches[0]
+
+
+def _await_main_validation(config: DeployConfig, target_sha: str, runner: Runner, *, sleep_fn: Callable[[float], None] | None = None, clock: Callable[[], float] | None = None) -> list[dict[str, Any]]:
+    """Wait, bounded, for exact-main Standard CI and candidate completion."""
+    sleep_fn = sleep_fn or time.sleep
+    clock = clock or time.monotonic
+    started = clock()
+    errors = 0
+    pending = [label for _workflow, label in MAIN_VALIDATION_WORKFLOWS]
+    while True:
+        try:
+            runs = [_run_candidates(config, workflow, target_sha, runner) for workflow, _label in MAIN_VALIDATION_WORKFLOWS]
+            errors = 0
+            if all(run is not None for run in runs):
+                return runs
+            pending = [label for run, (_workflow, label) in zip(runs, MAIN_VALIDATION_WORKFLOWS) if run is None]
+        except GitHubQueryError:
+            errors += 1
+            if errors >= MAX_CONSECUTIVE_POLL_ERRORS:
+                raise
+        elapsed = clock() - started
+        _require(elapsed < CI_WAIT_TIMEOUT_SECONDS, f"exact-main validation did not complete within {CI_WAIT_TIMEOUT_SECONDS} seconds ({', '.join(pending)} not complete for {target_sha}); nothing was sent to the receiver")
+        print(f"Waiting for exact-main validation of {target_sha}: {', '.join(pending)} not complete ({int(elapsed)}s of {CI_WAIT_TIMEOUT_SECONDS}s).", flush=True)
+        sleep_fn(CI_POLL_INTERVAL_SECONDS)
+
+
+def _assert_release_current(config: DeployConfig, target_sha: str, runner: Runner) -> dict[str, Any]:
+    """Require unchanged main and no known failure on the promoted dev revision.
+
+    Pending or unobserved dev push runs are reported and do not block.
+    """
+    _require(_git_origin_main_sha(config, runner) == target_sha, "origin/main moved after this release was selected; start again for the current main")
+    commit = _gh_json(config, f"repos/{config.repository}/commits/{target_sha}", runner)
+    parents = commit.get("parents") if isinstance(commit, dict) else None
+    _require(isinstance(parents, list) and len(parents) == 2 and isinstance(parents[1], dict) and GIT_SHA_RE.fullmatch(str(parents[1].get("sha"))) is not None, "origin/main is not a promotion merge commit; known dev validation failures cannot be ruled out")
+    dev_sha = parents[1]["sha"]
+    states: dict[str, str] = {}
+    for workflow, label in MAIN_VALIDATION_WORKFLOWS:
+        rows = _workflow_push_runs(config, workflow, "dev", dev_sha, runner)
+        for row in rows:
+            completed = row.get("status") == "completed"
+            _require(not completed or row.get("conclusion") in {"success", "skipped", "neutral"}, f"known validation failure: dev push {workflow} run {row.get('id')} for {dev_sha} did not succeed")
+            _require(completed or row.get("run_attempt") in (None, 1), f"dev push {workflow} run {row.get('id')} is being re-run; wait for it to succeed")
+        states[label] = "not-observed" if not rows else "success" if all(row.get("status") == "completed" for row in rows) else "pending"
+    return {"devSha": dev_sha, "devPushRuns": states}
+
+
+def _assert_release_current_with_retries(config: DeployConfig, target_sha: str, runner: Runner, *, sleep_fn: Callable[[float], None] | None = None) -> dict[str, Any]:
+    """Retry unanswered reads only; a refusing answer is final."""
+    for attempt in range(1, MAX_CONSECUTIVE_POLL_ERRORS + 1):
+        try:
+            return _assert_release_current(config, target_sha, runner)
+        except GitHubQueryError:
+            if attempt == MAX_CONSECUTIVE_POLL_ERRORS:
+                raise
+            (sleep_fn or time.sleep)(CI_POLL_INTERVAL_SECONDS)
+    _fail("release state could not be confirmed")
 
 
 def _repository_identity(metadata: Any, label: str, identity: Any) -> dict[str, Any]:
@@ -598,8 +693,9 @@ def _selection_request(provenance: Any, config: DeployConfig, target_sha: str, c
 
 def resolve_candidate(config: DeployConfig, workspace: Path, runner: Runner = _run) -> dict[str, Any]:
     target_sha = _git_origin_main_sha(config, runner)
-    standard_run = _run_candidates(config, ".github/workflows/ci.yml", target_sha, runner)
-    candidate_run = _run_candidates(config, ".github/workflows/runtime-artifact.yml", target_sha, runner)
+    wait_started = time.perf_counter()
+    standard_run, candidate_run = _await_main_validation(config, target_sha, runner)
+    ci_wait_seconds = time.perf_counter() - wait_started
     request = _selection_request(provenance, config, target_sha, candidate_run, standard_run)
     selection_path = workspace / "selection-request.json"
     _write_json(selection_path, request)
@@ -643,7 +739,7 @@ def resolve_candidate(config: DeployConfig, workspace: Path, runner: Runner = _r
     context_path.write_bytes(provenance._canonical_json(context) + b"\n")
     identity_digest = provenance._identity_fingerprint(identity)
     verification_metadata = _verified_repository_metadata(config, candidate_run, identity, runner)
-    return {"targetSha": target_sha, "identity": identity, "identityPath": identity_path, "contextPath": context_path, "verificationContext": context, "verificationMetadata": verification_metadata, "identityDigest": identity_digest, "contextDigest": context_digest, "serviceZip": workspace / "artifact-service.zip", "attestation": workspace / "attestation-bundle.json", "selection": selection, "candidateRun": {"id": candidate_run["id"], "attempt": candidate_run["run_attempt"]}, "standardCiRun": {"id": standard_run["id"], "attempt": standard_run["run_attempt"]}, "allowlistPlan": allowlist_plan, "allowlistSha256": allowlist_sha256, "allowlistBytes": allowlist_bytes}
+    return {"targetSha": target_sha, "identity": identity, "identityPath": identity_path, "contextPath": context_path, "verificationContext": context, "verificationMetadata": verification_metadata, "identityDigest": identity_digest, "contextDigest": context_digest, "serviceZip": workspace / "artifact-service.zip", "attestation": workspace / "attestation-bundle.json", "selection": selection, "candidateRun": {"id": candidate_run["id"], "attempt": candidate_run["run_attempt"]}, "standardCiRun": {"id": standard_run["id"], "attempt": standard_run["run_attempt"]}, "allowlistPlan": allowlist_plan, "allowlistSha256": allowlist_sha256, "allowlistBytes": allowlist_bytes, "ciWaitSeconds": ci_wait_seconds}
 
 
 def _confirm(prompt: str, input_fn: Callable[[str], str]) -> bool:
@@ -690,7 +786,7 @@ def _write_manifest(workspace: Path, manifest: dict[str, Any]) -> None:
     _write_json(workspace / "orchestration.json", manifest)
 
 
-def _prepare_authorization(provenance: Any, identity: Any, *, authorization_id: str, scope: str, verification_digest: str, destination: str | None, verification_completed_at: str | None, config: DeployConfig, workspace: Path, input_fn: Callable[[str], str], runner: Runner) -> Path:
+def _prepare_authorization(provenance: Any, identity: Any, *, authorization_id: str, scope: str, verification_digest: str, destination: str | None, verification_completed_at: str | None, config: DeployConfig, workspace: Path, runner: Runner) -> Path:
     now = datetime.now(timezone.utc)
     if verification_completed_at is not None:
         verified_at = _timestamp(verification_completed_at)
@@ -704,7 +800,6 @@ def _prepare_authorization(provenance: Any, identity: Any, *, authorization_id: 
     # The verifier signs exactly provenance._canonical_json(record), without
     # the human-readable newline used by retained JSON evidence files.
     record_path.write_bytes(provenance._canonical_json(record))
-    _require(_confirm(f"Sign and authorize {scope} for this exact release? [y/N] ", input_fn), f"owner declined {scope} authorization", EXIT_DECLINED)
     private_key = config.operator_path("signing_private_key")
     public_key = config.operator_path("signing_public_key")
     allowlist_path = config.operator_path("allowlist")
@@ -957,6 +1052,212 @@ print(json.dumps({"status": "PASS", "policySha256": hashlib.sha256(policy_before
     return evidence
 
 
+_INCUMBENT_PROBE = r'''import hashlib, importlib.util, json, sys
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.request import urlopen
+sys.dont_write_bytecode = True
+args = json.loads(sys.argv[1])
+checks = []
+def finding(name, status, code, diagnostic):
+    checks.append({"name": name, "status": status, "code": code, "diagnostic": diagnostic})
+def report(incumbent=None):
+    statuses = [item["status"] for item in checks]
+    status = "BLOCKED" if "BLOCKED" in statuses else "UNKNOWN" if "UNKNOWN" in statuses else "PASS"
+    print(json.dumps({"status": status, "checks": checks, "incumbent": incumbent}, sort_keys=True))
+    raise SystemExit(0)
+def require(ok):
+    if not ok:
+        raise ValueError("requirement not met")
+
+# Drift is established with the standard library only, before any installed import.
+adapter_dir = Path(args["adapterScript"]).parent
+delivery = importlib.util.find_spec("trusted_ssh_artifact_delivery")
+locations = [(adapter_dir, set(args["modules"])), (Path(args["preparationScript"]).parent, {"immutable_runtime_preparation.py"})]
+drift = set()
+if delivery is None or not delivery.origin:
+    drift.add("trusted_ssh_artifact_delivery.py")
+else:
+    locations.append((Path(delivery.origin).parent, {"trusted_ssh_artifact_delivery.py"}))
+for directory, required in locations:
+    for name, expected in args["modules"].items():
+        path = directory / name
+        if path.is_file():
+            raw = path.read_bytes()
+            if hashlib.sha1(b"blob " + str(len(raw)).encode("ascii") + bytes(1) + raw).hexdigest() != expected:
+                drift.add(name)
+        elif name in required:
+            drift.add(name)
+if drift:
+    finding("receiver-tooling", "BLOCKED", "receiver-drift", "installed receiver modules differ from, or are missing for, the exact approved main revision: " + ", ".join(sorted(drift)))
+    report()
+finding("receiver-tooling", "PASS", "exact-approved-main-modules", "installed receiver modules match the exact approved main revision")
+
+try:
+    sys.path.insert(0, str(adapter_dir))
+    import durable_artifact_retention as retention
+    import immutable_runtime_lifecycle as lifecycle
+    import migration_compatibility as migrations
+    import production_wrapper_immutable_runtime as wrapper
+    store = retention.RetentionStore(Path(args["publicationRoot"]), repository_root=Path(args["repositoryRoot"]))
+    state = store.load()
+    active = state.get("active_release")
+    require(active and active != retention.LEGACY_BASELINE_ID)
+except Exception:
+    finding("incumbent-state", "UNKNOWN", "incumbent-unavailable", "no immutable incumbent could be read from receiver retention state")
+    report()
+
+try:
+    config = lifecycle.LifecycleConfig(container_name=args["containerName"], network=args["network"], host_port=args["hostPort"], health_path=args["healthPath"])
+    coordinator = lifecycle.ImmutableRuntimeLifecycle(SimpleNamespace(store=store), config)
+    ids = coordinator.docker.container_ids(name=config.container_name, timeout=config.docker_timeout_seconds)
+    require(len(ids) == 1)
+    inspected = coordinator.docker.inspect_container(ids[0], timeout=config.docker_timeout_seconds)
+    require((inspected.get("State") or {}).get("Running") is True)
+    coordinator._assert_singleton(exact_id=str(inspected.get("Id")))
+    finding("incumbent-singleton", "PASS", "single-running-runtime", "exactly one application runtime is running")
+except Exception:
+    finding("incumbent-singleton", "BLOCKED", "singleton-not-proven", "a single running application runtime could not be proven")
+
+try:
+    with urlopen("http://127.0.0.1:%d%s" % (args["hostPort"], args["healthPath"]), timeout=5) as response:
+        require(response.status == 200)
+        payload = json.loads(response.read(65536).decode("utf-8"))
+    require(payload.get("status") == "ok" and payload.get("service") == "clashcookies")
+    require(payload["checks"].get("database") == "ok" and payload["checks"].get("discord") == "ok")
+    require(payload["runtime"].get("runtime_identity_sha256") == active)
+    observed = datetime.fromisoformat(payload["timestamp"].replace("Z", "+00:00"))
+    require(-5 <= (datetime.now(timezone.utc) - observed).total_seconds() <= 60)
+    finding("incumbent-health", "PASS", "fresh-application-health", "the incumbent reports fresh application health for the active release")
+except Exception:
+    finding("incumbent-health", "BLOCKED", "incumbent-unhealthy", "the incumbent did not report fresh, identity-bound application health")
+
+incumbent = None
+try:
+    wrapper._rollback_target_metadata(store, state, {"rollback_target": active}, store.root)
+    runtime_root = wrapper._incumbent_runtime_root(SimpleNamespace(store=store, prepared_root=Path(args["preparedRoot"])), state)
+    inventory = migrations.migration_inventory(runtime_root)
+    incumbent = {"release": active, "inventorySha256": migrations.inventory_digest(inventory), "schemaSha256": migrations.schema_digest(runtime_root), "migrationNames": [item["name"] for item in inventory]}
+    finding("rollback-material", "PASS", "incumbent-retained", "incumbent publication and runtime material are retained for rollback")
+except Exception:
+    finding("rollback-material", "BLOCKED", "rollback-not-ready", "incumbent retained publication or runtime material could not be verified")
+report(incumbent)
+'''
+
+
+def _receiver_module_pins(config: DeployConfig, approved_main_sha: str, runner: Runner) -> dict[str, str]:
+    """Git blob digests of the receiver modules at the exact approved main."""
+    value = _gh_json(config, f"repos/{config.repository}/contents/scripts?ref={approved_main_sha}", runner)
+    _require(isinstance(value, list), "approved main script listing is malformed", EXIT_AUTHORIZATION)
+    listed = {item.get("name"): item.get("sha") for item in value if isinstance(item, dict) and item.get("type") == "file"}
+    _require(all(GIT_SHA_RE.fullmatch(str(listed.get(name))) is not None for name in RECEIVER_MODULES), "approved main receiver module listing is incomplete", EXIT_AUTHORIZATION)
+    return {name: listed[name] for name in RECEIVER_MODULES}
+
+
+def _inspect_incumbent(config: DeployConfig, candidate: dict[str, Any], runner: Runner) -> dict[str, Any]:
+    """Read-only receiver drift, incumbent health, and rollback material checks."""
+    arguments = {"modules": _receiver_module_pins(config, candidate["identity"].source_sha, runner), "adapterScript": config.receiver_path("adapter_script"), "preparationScript": config.receiver_path("preparation_script"), "publicationRoot": config.receiver_path("publication_root"), "preparedRoot": config.receiver_path("prepared_root"), "repositoryRoot": config.receiver_path("repository_root"), "containerName": str(config.receiver.get("container_name", "clashcookies-app")), "network": str(config.receiver.get("network", "clashcookies-prod_default")), "hostPort": int(config.receiver.get("host_port", 8085)), "healthPath": str(config.receiver.get("health_path", "/healthz"))}
+    command = [str(config.receiver.get("receiver_python_executable", "python3")), "-", json.dumps(arguments, sort_keys=True, separators=(",", ":"))]
+    result = _remote(config, command, runner, timeout=120, input_text=_INCUMBENT_PROBE)
+    try:
+        value = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        _fail("receiver incumbent inspection returned malformed evidence", EXIT_AUTHORIZATION)
+    _require(isinstance(value, dict) and value.get("status") in {"PASS", "BLOCKED", "UNKNOWN"} and isinstance(value.get("checks"), list), "receiver incumbent inspection is incomplete", EXIT_AUTHORIZATION)
+    if value["status"] != "PASS":
+        reasons = "; ".join(str(item.get("diagnostic")) for item in value["checks"] if isinstance(item, dict) and item.get("status") != "PASS")
+        _fail(f"receiver incumbent preflight is {value['status']}: {reasons or 'no actionable evidence was returned'}", EXIT_AUTHORIZATION)
+    incumbent = value.get("incumbent")
+    _require(isinstance(incumbent, dict) and all(SHA256_RE.fullmatch(str(incumbent.get(key))) is not None for key in ("release", "inventorySha256", "schemaSha256")) and isinstance(incumbent.get("migrationNames"), list), "receiver incumbent evidence is incomplete", EXIT_AUTHORIZATION)
+    return value
+
+
+def _candidate_migration_summary(candidate: dict[str, Any]) -> dict[str, Any]:
+    """Digest the verified artifact's Prisma inputs with the canonical functions."""
+    wanted = re.compile(r"prisma/(schema\.prisma|migrations/[0-9]{14}_[A-Za-z0-9_]+/migration\.sql)")
+    try:
+        with tempfile.TemporaryDirectory() as directory, zipfile.ZipFile(candidate["serviceZip"]) as service:
+            root = Path(directory)
+            with service.open(candidate["identity"].archive_name) as stream, tarfile.open(fileobj=stream, mode="r|gz") as archive:
+                for member in archive:
+                    name = member.name.removeprefix("./")
+                    if member.isfile() and wanted.fullmatch(name):
+                        target = root / name
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(archive.extractfile(member).read())
+            inventory = migrations.migration_inventory(root)
+            return {"inventorySha256": migrations.inventory_digest(inventory), "schemaSha256": migrations.schema_digest(root), "migrationNames": [item["name"] for item in inventory]}
+    except (OSError, KeyError, ValueError, tarfile.TarError, zipfile.BadZipFile, migrations.MigrationCompatibilityError) as error:
+        _fail(f"candidate migration inputs could not be read from the verified artifact: {type(error).__name__}")
+
+
+def _migration_expectation(candidate: dict[str, Any], incumbent: dict[str, Any]) -> dict[str, Any]:
+    summary = _candidate_migration_summary(candidate)
+    required = summary["inventorySha256"] != incumbent["inventorySha256"] or summary["schemaSha256"] != incumbent["schemaSha256"]
+    return {"expected": required, "candidateInventorySha256": summary["inventorySha256"], "incumbentInventorySha256": incumbent["inventorySha256"], "candidateSchemaSha256": summary["schemaSha256"], "incumbentSchemaSha256": incumbent["schemaSha256"], "newMigrations": sorted(set(summary["migrationNames"]) - set(incumbent["migrationNames"]))}
+
+
+def _migration_is_covered(migration: dict[str, Any], expectation: dict[str, Any]) -> bool:
+    """Whether the release confirmation covered the receiver's exact migration."""
+    if not migration["required"]:
+        return True
+    pairs = (("candidate_inventory_sha256", "candidateInventorySha256"), ("incumbent_inventory_sha256", "incumbentInventorySha256"), ("candidate_schema_sha256", "candidateSchemaSha256"), ("incumbent_schema_sha256", "incumbentSchemaSha256"))
+    return expectation["expected"] and all(migration.get(bound) == expectation[confirmed] for bound, confirmed in pairs)
+
+
+def _release_confirmation_prompt(target_sha: str, expectation: dict[str, Any]) -> str:
+    lines = [
+        "",
+        f"Release confirmation for {target_sha}.",
+        "The launcher has NOT verified backup evidence (#2151). Answer y only if all of these are true:",
+        "  - you have checked actual evidence of a sufficiently recent, recoverable production database backup;",
+        "  - the staging gate is satisfied, or you waive it for this release;",
+        "  - you accept that a failed activation can leave production unavailable until manual recovery (#2270).",
+    ]
+    if expectation["expected"]:
+        names = ", ".join(expectation["newMigrations"]) or "schema or migration content changed without a new migration name"
+        lines.append(f"  - you approve this release's DATABASE MIGRATION: {names}.")
+    else:
+        lines.append("No database migration is expected.")
+    lines.append("Proceed with this release? [y/N] ")
+    return "\n".join(lines)
+
+
+def _warn_production_may_be_unavailable(workspace: Path, operation_id: str) -> None:
+    print(f"[deploy-prod] WARNING: production may be unavailable. Activation of {operation_id} was not verified and the incumbent may already be stopped.", file=sys.stderr)
+    print(f"[deploy-prod] Check the bot now. Do not dispatch again. Follow {RECOVERY_PROCEDURE}. Evidence: {workspace}", file=sys.stderr)
+
+
+class _Timings:
+    """Best-effort stage durations; never changes a deployment outcome."""
+
+    def __init__(self) -> None:
+        self.stages: dict[str, float] = {}
+        self._current: tuple[str, float] | None = None
+
+    def start(self, name: str) -> None:
+        self.stop()
+        self._current = (name, time.perf_counter())
+
+    def stop(self) -> None:
+        if self._current is not None:
+            self.add(self._current[0], time.perf_counter() - self._current[1])
+            self._current = None
+
+    def add(self, name: str, seconds: float) -> None:
+        self.stages[name] = round(self.stages.get(name, 0.0) + max(0.0, seconds), 3)
+
+    def report(self, workspace: Path) -> None:
+        try:
+            self.stop()
+            record = {"check": "timings", "stageSeconds": self.stages}
+            print(json.dumps(record, sort_keys=True))
+            _write_json(workspace / "timings.json", record)
+        except Exception:
+            print("[deploy-prod] timing evidence could not be recorded.", file=sys.stderr)
+
+
 def _private_no_replace_shell(remote_temp: str, remote_final: str, digest: str, size: int) -> str:
     quoted_temp = shlex.quote(remote_temp)
     quoted_final = shlex.quote(remote_final)
@@ -1167,7 +1468,7 @@ def _validate_preserved_dispatch(preserved: dict[str, Any] | None, *, operation_
             _require(retained == actual, f"discovered workflow identity conflicts with preserved dispatch evidence ({field})", EXIT_RECONCILIATION)
 
 
-def _dispatch_workflow(config: DeployConfig, operation_id: str, target_sha: str, runner: Runner, *, receipt_path: Path | None = None, sleep_fn: Callable[[float], None] = time.sleep, allow_dispatch: bool = True, preserved_dispatch: dict[str, Any] | None = None) -> dict[str, Any]:
+def _dispatch_workflow(config: DeployConfig, operation_id: str, target_sha: str, runner: Runner, *, receipt_path: Path | None = None, sleep_fn: Callable[[float], None] = time.sleep, allow_dispatch: bool = True, preserved_dispatch: dict[str, Any] | None = None, on_identified: Callable[[], None] | None = None) -> dict[str, Any]:
     """Correlate one exact request-bound run; never dispatch when continuation is uncertain."""
     workflow = str(config.transport.get("workflow_name", "Deploy Production"))
     request_run_name = f"Deploy Production {operation_id}"
@@ -1215,6 +1516,8 @@ def _dispatch_workflow(config: DeployConfig, operation_id: str, target_sha: str,
     _validate_preserved_dispatch(preserved_dispatch, operation_id=operation_id, target_sha=target_sha, workflow=workflow, run_name=request_run_name, run_id=run_id, run_attempt=metadata["run_attempt"])
     identified = {"contract": "clashcookies.deploy-prod-dispatch-receipt", "version": 1, "status": "run-identified", "requestId": operation_id, "targetSha": target_sha, "workflow": workflow, "runId": run_id, "runAttempt": metadata["run_attempt"], "headSha": target_sha, "createdAt": metadata.get("created_at"), "runName": request_run_name, "url": metadata.get("html_url")}
     receipt(identified)
+    if on_identified is not None:
+        on_identified()
     watched = runner([str(config.local.get("gh_executable", "gh")), "run", "watch", str(run_id), "--repo", config.repository, "--exit-status"], cwd=config.repository_root, timeout=10800)
     if watched.returncode != 0:
         receipt({**identified, "status": "watch-failed", "failure": "exact correlated workflow did not complete successfully"})
@@ -1343,7 +1646,7 @@ def _verify_final_with_retries(config: DeployConfig, candidate: dict[str, Any], 
 
 
 _TERMINAL_PHASES = {"verified", "declined", "reconciled", "manual-reconciled"}
-_SAFE_PRE_MUTATION_PHASES = {"started", "candidate-verified", "read-only-inspection-permission-requested", "read-only-inspection-authorized", "receiver-policy-verified", "delivery-authorized"}
+_SAFE_PRE_MUTATION_PHASES = {"started", "invocation-authorized", "preflight-passed", "candidate-verified", "read-only-inspection-permission-requested", "read-only-inspection-authorized", "receiver-policy-verified", "delivery-authorized"}
 _DISPATCH_PHASES = {"request-published", "dispatch-started", "activation-dispatched"}
 _MUTATION_PHASES = {"receiver-allowlist-update-started", "receiver-expectations-started", "receiver-expectations-published", "delivered", "prepared", "binding-inspected", "activation-authorized", "request-publication-started", "request-published", "dispatch-started", "activation-dispatched", "reconciliation-required", "reconciled", "manual-reconciled"}
 
@@ -1444,21 +1747,12 @@ def _load_dispatch_candidate(workspace: Path, manifest: dict[str, Any]) -> dict[
     return candidate | {"deliveryPath": delivery_path, "activationPath": activation_path}
 
 
-def _authorize_terminal_inspection(workspace: Path, manifest: dict[str, Any], candidate: dict[str, Any], operation_id: str, input_fn: Callable[[str], str]) -> None:
-    permission = manifest.get("terminalVerificationPermission")
-    if isinstance(permission, dict) and permission.get("status") == "authorized" and permission.get("operationId") == operation_id and permission.get("candidateIdentitySha256") == candidate["identityDigest"]:
-        return
-    permission = {"scope": "terminal-verification", "operationId": operation_id, "candidateIdentitySha256": candidate["identityDigest"], "requestedAt": _now_stamp()}
-    manifest["terminalVerificationPermission"] = permission
-    _write_manifest(workspace, manifest)
-    if not _confirm("Authorize bounded read-only terminal verification for this exact retained operation and candidate? [y/N] ", input_fn):
-        _record_stop(workspace, manifest, uncertain=True, reason="owner declined scoped terminal verification")
-        _fail("owner declined scoped terminal verification", EXIT_DECLINED)
-    permission.update({"status": "authorized", "authorizedAt": _now_stamp()})
+def _record_terminal_inspection(workspace: Path, manifest: dict[str, Any], candidate: dict[str, Any], operation_id: str) -> None:
+    manifest["terminalVerificationPermission"] = {"scope": "terminal-verification", "operationId": operation_id, "candidateIdentitySha256": candidate["identityDigest"], "status": "authorized", "source": "owner-invoked-launcher", "authorizedAt": _now_stamp()}
     _write_manifest(workspace, manifest)
 
 
-def _continue_dispatch_locked(config: DeployConfig, manifest_path: Path, manifest: dict[str, Any], *, runner: Runner, input_fn: Callable[[str], str]) -> int:
+def _continue_dispatch_locked(config: DeployConfig, manifest_path: Path, manifest: dict[str, Any], *, runner: Runner) -> int:
     workspace = manifest_path.parent
     resume_phase = _dispatch_resume_phase(manifest)
     _require(resume_phase in {"request-published", "dispatch-started", "activation-dispatched"}, "prior operation is unresolved before exact dispatch observation; use the existing recovery runbook", EXIT_RECONCILIATION)
@@ -1471,7 +1765,7 @@ def _continue_dispatch_locked(config: DeployConfig, manifest_path: Path, manifes
     _validate_activation_request_binding(request, candidate, operation_id, manifest["retryKey"], candidate["binding"], delivery_envelope=delivery_envelope, activation_envelope=activation_envelope, config=config)
     delivery_result = _read_json(workspace / "delivery-result.json", "retained delivery result")
     _require(delivery_result.get("identitySha256") == candidate["identityDigest"], "retained delivery result names a different candidate", EXIT_RECONCILIATION)
-    _authorize_terminal_inspection(workspace, manifest, candidate, operation_id, input_fn)
+    _record_terminal_inspection(workspace, manifest, candidate, operation_id)
     observation_path = workspace / "continuation-dispatch-observation.json"
     preserved_dispatch = manifest.get("dispatch")
     original_receipt = workspace / "activation-dispatch-receipt.json"
@@ -1482,6 +1776,7 @@ def _continue_dispatch_locked(config: DeployConfig, manifest_path: Path, manifes
         verification = _verify_final_with_retries(config, candidate, operation_id, dispatch, runner)
     except DeployProdError:
         _mark_reconciliation(workspace, manifest, "exact workflow discovery or canonical terminal verification did not prove successful completion")
+        _warn_production_may_be_unavailable(workspace, operation_id)
         raise
     _write_json(workspace / "verification-evidence.json", verification)
     manifest.update({"phase": "verified", "verification": "verification-evidence.json", "continuationDispatchObservation": str(observation_path), "dispatch": dispatch})
@@ -1538,29 +1833,15 @@ def _record_interrupted_operation(workspace_root: Path) -> None:
         if manifest.get("phase") in {"verified", "declined", "reconciled", "manual-reconciled"}:
             continue
         uncertain = mutation_started is True or manifest.get("phase") in {"receiver-expectations-started", "receiver-expectations-published", "delivered", "prepared", "binding-inspected", "activation-authorized", "request-publication-started", "request-published", "dispatch-started", "activation-dispatched"}
+        dispatched = manifest.get("phase") in _DISPATCH_PHASES
         _record_stop(manifest_path.parent, manifest, uncertain=uncertain, reason="launcher interrupted; follow the existing canonical reconciliation procedure")
+        if dispatched:
+            _warn_production_may_be_unavailable(manifest_path.parent, str(manifest.get("operationId")))
         return
 
 
 def _new_operation_id() -> str:
     return f"activate-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
-
-
-def _authorize_read_only_inspection(workspace: Path, manifest: dict[str, Any], candidate: dict[str, Any], input_fn: Callable[[str], str]) -> None:
-    """Obtain the applicable owner permission before any receiver contact."""
-    manifest.update({"phase": "read-only-inspection-permission-requested", "inspectionScope": "receiver-policy-and-installed-parity-preflight"})
-    _write_manifest(workspace, manifest)
-    if not _confirm("Authorize bounded read-only receiver inspection for this exact candidate's policy, selectors, allowlist, and installed parity? [y/N] ", input_fn):
-        _record_stop(workspace, manifest, uncertain=False, reason="owner declined scoped read-only receiver inspection permission")
-        _fail("owner declined scoped read-only receiver inspection permission", EXIT_DECLINED)
-    manifest.update({"phase": "read-only-inspection-authorized", "inspectionPermission": {"scope": "receiver-policy-and-installed-parity-preflight", "candidateIdentitySha256": candidate["identityDigest"], "authorizedAt": _now_stamp()}})
-    _write_manifest(workspace, manifest)
-
-
-def _runbook_prerequisite_findings() -> list[dict[str, str]]:
-    return [
-        {"name": "runbook-owner-prerequisites", "status": "OWNER_CONFIRMATION_REQUIRED", "code": "runbook-confirmation", "diagnostic": "confirm current database identity and migration baseline, recoverable backup/restore path, host headroom and singleton, application health, incumbent and rollback readiness, staging state or waiver, retention, trust, and SSH boundaries from the existing runbook"},
-    ]
 
 
 def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Callable[[str], str] = input) -> int:
@@ -1574,7 +1855,7 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
     prior_dispatch = _find_dispatch_operation(workspace_root)
     if prior_dispatch is not None:
         manifest_path, manifest = prior_dispatch
-        return _continue_dispatch_locked(config, manifest_path, manifest, runner=runner, input_fn=input_fn)
+        return _continue_dispatch_locked(config, manifest_path, manifest, runner=runner)
     _ensure_no_unresolved_operations(workspace_root)
     operation_id = _new_operation_id()
     retry_key = operation_id
@@ -1582,6 +1863,16 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
     workspace.mkdir(mode=0o700, parents=False, exist_ok=False)
     manifest: dict[str, Any] = {"phase": "started", "operationId": operation_id, "retryKey": retry_key, "repository": config.repository, "mutationStarted": False}
     _write_manifest(workspace, manifest)
+    timings = _Timings()
+    try:
+        return _release_locked(config, workspace_root, workspace, manifest, timings, runner=runner, input_fn=input_fn)
+    finally:
+        timings.report(workspace)
+
+
+def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path, manifest: dict[str, Any], timings: _Timings, *, runner: Runner, input_fn: Callable[[str], str]) -> int:
+    operation_id = manifest["operationId"]
+    retry_key = manifest["retryKey"]
     mutation_started = False
 
     def approve(prompt: str, reason: str) -> None:
@@ -1591,7 +1882,11 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
         _fail(reason, EXIT_RECONCILIATION if mutation_started else EXIT_DECLINED)
 
     try:
+        resolve_started = time.perf_counter()
         candidate = resolve_candidate(config, workspace, runner)
+        ci_wait = float(candidate.get("ciWaitSeconds", 0.0))
+        timings.add("ciWait", ci_wait)
+        timings.add("verification", time.perf_counter() - resolve_started - ci_wait)
         _refuse_same_candidate_after_mutation(workspace_root, candidate)
     except (DeployProdError, OSError, ValueError, KeyError):
         _record_stop(workspace, manifest, uncertain=False, reason="candidate verification or same-candidate reuse was refused before receiver mutation")
@@ -1602,40 +1897,38 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
     identity = candidate["identity"]
     allowlist_plan = candidate.get("allowlistPlan") or {"needed": False, "updates": {}, "producerRevision": identity.producer_revision, "signerRevision": identity.signer_revision, "allowlistSha256": candidate.get("allowlistSha256")}
     print(json.dumps({"status": "PASS", "check": "local-candidate-and-custody", "allowlistUpdate": allowlist_plan, "diagnostic": "exact candidate, local provenance, signing custody, and canonical allowlist bytes passed; receiver operational checks remain required before mutation"}, sort_keys=True))
-    _authorize_read_only_inspection(workspace, manifest, candidate, input_fn)
+    # Invoking the launcher authorizes this exact release's routine steps. It
+    # certifies no fact: backup and staging stay in the explicit confirmation.
+    manifest.update({"phase": "invocation-authorized", "invocationAuthorization": {"source": "owner-invoked-launcher", "targetSha": candidate["targetSha"], "candidateIdentitySha256": candidate["identityDigest"], "scope": ["read-only-receiver-inspection", "exact-revision-allowlist-append", "delivery-preparation", "activation", "terminal-verification"], "recordedAt": _now_stamp()}})
+    _write_manifest(workspace, manifest)
     try:
+        timings.start("preflight")
+        dev_validation = _assert_release_current(config, candidate["targetSha"], runner)
+        incumbent_evidence = _inspect_incumbent(config, candidate, runner)
         policy_evidence = _verify_receiver_revision_policy(config, candidate, runner)
-    except (DeployProdError, OSError, ValueError, KeyError):
-        _record_stop(workspace, manifest, uncertain=False, reason="receiver policy inspection failed before receiver mutation")
-        raise
-    if policy_evidence.get("status") is None and policy_evidence.get("allowlistReady") is True:
-        policy_evidence["status"] = "PASS"
-    mechanical_status = policy_evidence.get("status", "UNKNOWN")
-    mechanical_code = policy_evidence.get("code", "operational-preflight")
-    policy_evidence["mechanicalStatus"] = mechanical_status
-    policy_evidence["mechanicalCode"] = mechanical_code
-    policy_evidence["exactRevisionUpdatePlan"] = {"producerRevision": identity.producer_revision, "signerRevision": identity.signer_revision, "missing": policy_evidence.get("missing", []), "local": allowlist_plan, "receiver": {"policySha256": policy_evidence.get("policySha256"), "allowlistSha256": policy_evidence.get("allowlistSha256")}}
-    policy_evidence["runbookPrerequisites"] = _runbook_prerequisite_findings()
-    if mechanical_status == "PASS" or (mechanical_status == "BLOCKED" and mechanical_code == "missing-exact-revision"):
-        policy_evidence["status"] = "BLOCKED"
-        policy_evidence["code"] = "owner-prerequisites"
-        policy_evidence["message"] = "current runbook prerequisites require owner confirmation before delivery/preparation authorization"
-        policy_evidence["ownerConfirmationRequired"] = True
-    print(json.dumps({"status": policy_evidence.get("status", "UNKNOWN"), "check": "receiver-preflight", "diagnostic": policy_evidence.get("message", "canonical policy, custody, revision and operational prerequisites were inspected before receiver mutation"), "evidence": policy_evidence}, sort_keys=True))
-    if policy_evidence.get("status") == "UNKNOWN":
-        _record_stop(workspace, manifest, uncertain=False, reason="receiver operational prerequisites are UNKNOWN and require fresh actionable evidence")
-        _fail("receiver operational prerequisites are UNKNOWN; provide fresh actionable evidence for parity, headroom, health, singleton, backup, and rollback readiness", EXIT_AUTHORIZATION)
-    if policy_evidence.get("status") == "BLOCKED":
-        _require(policy_evidence.get("code") == "owner-prerequisites", "receiver preflight is blocked: " + str(policy_evidence.get("message", "actionable prerequisite is missing")), EXIT_AUTHORIZATION)
-    approve("Confirm the current runbook prerequisites and authorize delivery/preparation for this exact candidate, including the displayed preflight and exact producer/signer revision update plan? [y/N] ", "owner declined runbook prerequisites confirmation or delivery/preparation authorization")
-    if policy_evidence.get("ownerConfirmationRequired"):
-        manifest["ownerPrerequisitesConfirmed"] = {"status": "OWNER_CONFIRMED", "confirmedAt": _now_stamp(), "scope": "current-production-runbook-prerequisites"}
-        policy_evidence["runbookPrerequisites"] = [{**finding, "status": "OWNER_CONFIRMED", "code": "owner-runbook-confirmation"} for finding in policy_evidence["runbookPrerequisites"]]
-        policy_evidence["ownerConfirmationRequired"] = False
-        policy_evidence["status"] = mechanical_status
-        policy_evidence["code"] = mechanical_code
-        policy_evidence["message"] = "canonical mechanical preflight passed; current runbook prerequisites were confirmed by the owner"
+        if policy_evidence.get("status") is None and policy_evidence.get("allowlistReady") is True:
+            policy_evidence["status"] = "PASS"
+        mechanical_status = policy_evidence.get("status", "UNKNOWN")
+        mechanical_code = policy_evidence.get("code", "operational-preflight")
+        if mechanical_status != "PASS" and not (mechanical_status == "BLOCKED" and mechanical_code == "missing-exact-revision"):
+            _fail(f"receiver preflight is {mechanical_status}: {policy_evidence.get('message', 'fresh actionable evidence is required')}", EXIT_AUTHORIZATION)
+        policy_evidence["exactRevisionUpdatePlan"] = {"producerRevision": identity.producer_revision, "signerRevision": identity.signer_revision, "missing": policy_evidence.get("missing", []), "local": allowlist_plan, "receiver": {"policySha256": policy_evidence.get("policySha256"), "allowlistSha256": policy_evidence.get("allowlistSha256")}}
+        incumbent = incumbent_evidence["incumbent"]
+        expectation = _migration_expectation(candidate, incumbent)
+        print(json.dumps({"check": "receiver-preflight", "devValidation": dev_validation, "incumbent": {"release": incumbent["release"], "checks": incumbent_evidence["checks"]}, "evidence": policy_evidence, "migrationExpectation": expectation, "enforcedLaterByReceiver": ["preparation headroom admission", "database identity and migration admission", "binding, replay, and pointer checks under lock"], "notVerified": ["recent recoverable backup", "staging gate or waiver"]}, sort_keys=True))
+        manifest.update({"phase": "preflight-passed", "devValidation": dev_validation, "migrationExpectation": expectation})
         _write_manifest(workspace, manifest)
+        timings.stop()
+        approve(_release_confirmation_prompt(candidate["targetSha"], expectation), "owner declined the release confirmation; nothing was changed on the receiver")
+        manifest["releaseConfirmation"] = {"status": "OWNER_CONFIRMED", "independentlyVerified": False, "scope": ["recent-recoverable-backup", "staging-gate-or-waiver", "activation-failure-risk", *(["database-migration"] if expectation["expected"] else [])], "confirmedAt": _now_stamp()}
+        _write_manifest(workspace, manifest)
+        timings.start("preflight")
+        _assert_release_current(config, candidate["targetSha"], runner)
+    except (DeployProdError, OSError, ValueError, KeyError) as error:
+        if manifest.get("phase") != "declined":
+            _record_stop(workspace, manifest, uncertain=False, reason=f"preflight refused before receiver mutation: {error}")
+        raise
+    timings.start("delivery")
     receiver_allowlist_update = None
     if policy_evidence.get("status") == "BLOCKED":
         _require(policy_evidence.get("code") == "missing-exact-revision", "receiver preflight is blocked: " + str(policy_evidence.get("message", "actionable prerequisite is missing")), EXIT_AUTHORIZATION)
@@ -1662,9 +1955,9 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
     manifest.update({"phase": "receiver-policy-verified", "receiverPolicy": policy_evidence, "allowlistUpdate": {"local": local_allowlist_update, "receiver": receiver_allowlist_update}})
     _write_manifest(workspace, manifest)
     try:
-        delivery_envelope = _prepare_authorization(provenance, candidate["identity"], authorization_id=f"delivery-{operation_id}", scope="forward-release", verification_digest=candidate["contextDigest"], destination=config.receiver_path("destination"), verification_completed_at=json.loads(candidate["contextPath"].read_text(encoding="utf-8"))["verificationCompletedAt"], config=config, workspace=workspace, input_fn=lambda _prompt: "y", runner=runner)
+        delivery_envelope = _prepare_authorization(provenance, candidate["identity"], authorization_id=f"delivery-{operation_id}", scope="forward-release", verification_digest=candidate["contextDigest"], destination=config.receiver_path("destination"), verification_completed_at=json.loads(candidate["contextPath"].read_text(encoding="utf-8"))["verificationCompletedAt"], config=config, workspace=workspace, runner=runner)
     except (DeployProdError, OSError, ValueError, KeyError):
-        _record_stop(workspace, manifest, uncertain=mutation_started, reason="delivery authorization was declined or failed after receiver mutation state began" if mutation_started else "delivery authorization was declined or failed before receiver mutation")
+        _record_stop(workspace, manifest, uncertain=mutation_started, reason="delivery authorization failed after receiver mutation state began" if mutation_started else "delivery authorization failed before receiver mutation")
         raise
     manifest.update({"phase": "delivery-authorized", "deliveryAuthorization": str(delivery_envelope)})
     _write_manifest(workspace, manifest)
@@ -1690,6 +1983,7 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
     delivery_evidence_sha256, _ = _local_digest(delivery_evidence_path)
     manifest.update({"phase": "delivered", "deliveryEvidence": "delivery-result.json", "deliveryEvidenceSha256": delivery_evidence_sha256})
     _write_manifest(workspace, manifest)
+    timings.start("preparation")
     try:
         metadata_sha, prep_note, preparation_response = _invoke_preparation(config, {**candidate, "preparationMetadataSha256": "0" * 64}, runner)
     except Exception as error:
@@ -1715,9 +2009,23 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
     manifest.update({"phase": "binding-inspected", "activationBindingSha256": binding_digest, "incumbentPointerGeneration": binding["expected_pointer_generation"], "migration": binding.get("migration")})
     _write_manifest(workspace, manifest)
     print(json.dumps({"targetSha": candidate["targetSha"], "candidateIdentitySha256": candidate["identityDigest"], "operationId": operation_id, "preparationMetadataSha256": candidate["preparationMetadataSha256"], "activationBindingSha256": binding_digest, "incumbentRelease": binding.get("incumbent_release"), "previousKnownGoodRelease": binding.get("previous_known_good_release"), "rollbackTarget": binding.get("rollback_target"), "expectedPointerGeneration": binding["expected_pointer_generation"], "migration": binding.get("migration")}, sort_keys=True))
-    approve("Authorize production activation for this exact displayed binding, including the separate activation signature, private request publication, main-only dispatch, and final read-only verification? [y/N] ", "owner declined production activation authorization")
+    migration = binding.get("migration")
+    if binding.get("incumbent_release") != incumbent["release"] or not isinstance(migration, dict) or type(migration.get("required")) is not bool:
+        _mark_reconciliation(workspace, manifest, "receiver binding does not match the preflight incumbent or omits the migration plan")
+        _fail("receiver binding does not match the preflight incumbent or omits the migration plan; activation was not authorized", EXIT_RECONCILIATION)
+    if not _migration_is_covered(migration, expectation):
+        timings.stop()
+        approve("\nUNEXPECTED DATABASE MIGRATION: the receiver binding requires a migration that your release confirmation did not cover. Review the binding above and your backup evidence. Approve this migration and continue to activation? [y/N] ", "owner declined an unexpected database migration after preparation")
+        manifest["unexpectedMigrationConfirmation"] = {"status": "OWNER_CONFIRMED", "activationBindingSha256": binding_digest, "confirmedAt": _now_stamp()}
+        _write_manifest(workspace, manifest)
+    timings.start("dispatch")
     try:
-        activation_envelope = _prepare_authorization(provenance, candidate["identity"], authorization_id=operation_id, scope="activation-forward", verification_digest=binding_digest, destination=None, verification_completed_at=None, config=config, workspace=workspace, input_fn=lambda _prompt: "y", runner=runner)
+        _assert_release_current_with_retries(config, candidate["targetSha"], runner)
+    except (DeployProdError, OSError, ValueError, KeyError) as error:
+        _mark_reconciliation(workspace, manifest, f"release changed or validation failed before activation: {error}")
+        _fail(f"activation was not authorized or dispatched; reconcile the prepared operation: {error}", EXIT_RECONCILIATION)
+    try:
+        activation_envelope = _prepare_authorization(provenance, candidate["identity"], authorization_id=operation_id, scope="activation-forward", verification_digest=binding_digest, destination=None, verification_completed_at=None, config=config, workspace=workspace, runner=runner)
     except Exception as error:
         _mark_reconciliation(workspace, manifest, "activation authorization signing did not complete")
         _fail(f"activation authorization requires reconciliation: {type(error).__name__}", EXIT_RECONCILIATION)
@@ -1739,17 +2047,20 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
     manifest["phase"] = "dispatch-started"
     _write_manifest(workspace, manifest)
     try:
-        dispatch = _dispatch_workflow(config, operation_id, candidate["targetSha"], runner, receipt_path=workspace / "activation-dispatch-receipt.json")
+        dispatch = _dispatch_workflow(config, operation_id, candidate["targetSha"], runner, receipt_path=workspace / "activation-dispatch-receipt.json", on_identified=lambda: timings.start("activation"))
     except DeployProdError:
         _mark_reconciliation(workspace, manifest, "activation dispatch did not produce a verified terminal result")
+        _warn_production_may_be_unavailable(workspace, operation_id)
         raise
     _write_json(workspace / "activation-dispatch-receipt.json", dispatch)
     manifest.update({"phase": "activation-dispatched", "dispatch": dispatch})
     _write_manifest(workspace, manifest)
+    timings.start("finalVerification")
     try:
         verification = _verify_final_with_retries(config, candidate, operation_id, dispatch, runner)
     except Exception as error:
         _mark_reconciliation(workspace, manifest, "final receiver verification did not complete")
+        _warn_production_may_be_unavailable(workspace, operation_id)
         _fail(f"final receiver verification requires reconciliation: {type(error).__name__}", EXIT_RECONCILIATION)
     _write_json(workspace / "verification-evidence.json", verification)
     manifest.update({"phase": "verified", "verification": "verification-evidence.json"})
