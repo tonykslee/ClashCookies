@@ -1,11 +1,13 @@
 import json
 import os
 import copy
+from io import BytesIO
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from zipfile import ZipFile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -151,7 +153,7 @@ class ClassificationTests(unittest.TestCase):
             return {"name": name, "status": "completed", "conclusion": conclusion}
 
         ci_jobs = [
-            {"name": "checks", "status": "completed", "conclusion": "success", "steps": [step("Classify changed files"), step("Test"), step("Build"), step("Publish validation evidence")]},
+            {"name": "checks", "status": "completed", "conclusion": "success", "steps": [step("Classify changed files"), step("Lint"), step("Test"), step("Build"), step("Publish validation evidence")]},
             {"name": "Real Docker lifecycle", "status": "completed", "conclusion": "success", "steps": [step("Run production wrapper lifecycle tests")]},
         ]
         runtime_jobs = [
@@ -167,8 +169,8 @@ class ClassificationTests(unittest.TestCase):
         ci_run = {"id": 123, "run_attempt": 2, "event": "pull_request", "path": ci_validation.CI_WORKFLOW_PATH, "head_sha": "b" * 40, "status": "completed", "conclusion": "success", "repository": {"full_name": "tonykslee/ClashCookies"}}
         runtime_run = {**ci_run, "id": 124, "path": ci_validation.RUNTIME_WORKFLOW_PATH}
         with patch.object(ci_validation, "_run_jobs", side_effect=[ci_jobs, runtime_jobs]), patch.object(ci_validation, "_verify_trusted_workflow_inputs"):
-            ci_result = ci_validation._verify_feature_run("tonykslee/ClashCookies", ci_validation.CI_WORKFLOW_PATH, ci_run, evidence(ci_validation.CI_WORKFLOW_PATH, ci_validation.ORDINARY_INTEGRATION_PROFILE))
-            runtime_result = ci_validation._verify_feature_run("tonykslee/ClashCookies", ci_validation.RUNTIME_WORKFLOW_PATH, runtime_run, evidence(ci_validation.RUNTIME_WORKFLOW_PATH, ci_validation.ORDINARY_INTEGRATION_PROFILE))
+            ci_result = ci_validation._verify_feature_run("tonykslee/ClashCookies", ci_validation.CI_WORKFLOW_PATH, ci_run, evidence(ci_validation.CI_WORKFLOW_PATH, ci_validation.ORDINARY_INTEGRATION_PROFILE), trusted_workflow_revision="f" * 40)
+            runtime_result = ci_validation._verify_feature_run("tonykslee/ClashCookies", ci_validation.RUNTIME_WORKFLOW_PATH, runtime_run, evidence(ci_validation.RUNTIME_WORKFLOW_PATH, ci_validation.ORDINARY_INTEGRATION_PROFILE), trusted_workflow_revision="f" * 40)
         self.assertEqual(ci_result["headSha"], "b" * 40)
         self.assertEqual(ci_result["testedSha"], "c" * 40)
         self.assertEqual(runtime_result["profile"]["integration"], ci_validation.ORDINARY_INTEGRATION_PROFILE)
@@ -199,7 +201,7 @@ class ClassificationTests(unittest.TestCase):
             return {"name": name, "status": "completed", "conclusion": conclusion}
 
         ci_jobs = [
-            {"name": "checks", "status": "completed", "conclusion": "success", "steps": [step("Classify changed files"), step("Test"), step("Build"), step("Publish validation evidence")]},
+            {"name": "checks", "status": "completed", "conclusion": "success", "steps": [step("Classify changed files"), step("Lint"), step("Test"), step("Build"), step("Publish validation evidence")]},
             {"name": "Real Docker lifecycle", "status": "completed", "conclusion": "success", "steps": [step("Run production wrapper lifecycle tests")]},
         ]
         runtime_jobs = [
@@ -233,6 +235,37 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(record["target"]["treeSha"], "d" * 40)
         self.assertEqual(record["feature"]["testedSha"], "c" * 40)
         self.assertEqual(record["feature"]["ci"]["headSha"], "b" * 40)
+        self.assertEqual(record["feature"]["ci"]["workflowRevision"], "c" * 40)
+        self.assertEqual(record["feature"]["ci"]["observedWorkflowRevision"], "a" * 40)
+        tampered = json.loads(json.dumps(record))
+        tampered["feature"]["ci"]["workflowRevision"] = "a" * 40
+        with self.assertRaisesRegex(ValueError, "run identity"):
+            ci_validation._verify_equivalence_record(tampered, repository="tonykslee/ClashCookies", target_sha="c" * 40, target_ref="refs/heads/dev", target_tree_sha="d" * 40, root=Path(directory))
+
+    def test_workflow_input_digest_uses_admitted_revision_not_evidence_claim(self):
+        evidence = {"workflow": {"revision": "a" * 40, "inputsSha256": "e" * 64}}
+        with patch.object(ci_validation, "_remote_validation_input_digest", return_value="e" * 64) as digest:
+            ci_validation._verify_trusted_workflow_inputs("tonykslee/ClashCookies", ci_validation.CI_WORKFLOW_PATH, evidence, "f" * 40)
+        digest.assert_called_once_with("tonykslee/ClashCookies", ci_validation.CI_WORKFLOW_PATH, "f" * 40)
+
+    def test_equivalence_artifact_reader_accepts_its_real_zip_member_name(self):
+        payload = {"contract": "clashcookies.validation-equivalence", "version": 1}
+        stream = BytesIO()
+        with ZipFile(stream, "w") as archive:
+            archive.writestr("validation-equivalence-evidence.json", json.dumps(payload))
+        completed = subprocess.CompletedProcess(["gh"], 0, stdout=stream.getvalue(), stderr=b"")
+        with patch.object(ci_validation, "_gh_json", return_value={"artifacts": [{"id": 123, "name": "validation-equivalence-evidence-1-1", "expired": False}]}), patch.object(ci_validation.subprocess, "run", return_value=completed):
+            self.assertEqual(ci_validation._download_artifact_json("tonykslee/ClashCookies", 1, "validation-equivalence-evidence-1-1", member_name="validation-equivalence-evidence.json"), payload)
+
+    def test_push_evidence_always_uses_full_push_profile_even_for_docs(self):
+        evidence = ci_validation.build_validation_evidence(
+            repository="tonykslee/ClashCookies", workflow_path=ci_validation.CI_WORKFLOW_PATH,
+            workflow_revision="a" * 40, workflow_inputs_sha256="e" * 64, run_id=123, run_attempt=1,
+            event="push", source_head_sha="b" * 40, tested_sha="c" * 40, tested_tree_sha="d" * 40,
+            source_ref="refs/heads/dev", base_sha="f" * 40, base_ref="dev", classification="docs-only",
+            profile=ci_validation.FULL_PUSH_PROFILE, integration_profile=ci_validation.FULL_INTEGRATION_PROFILE, run_full=True,
+        )
+        self.assertEqual(evidence["profile"]["validation"], ci_validation.FULL_PUSH_PROFILE)
 
     def test_docs_classifier_differs_by_event_and_push_is_full(self):
         original_entries = ci_validation._changed_entries

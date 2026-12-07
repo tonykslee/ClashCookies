@@ -883,7 +883,7 @@ class RuntimeArtifactProvenanceTests(unittest.TestCase):
         provenance._validate_standard_ci_context(context, identity)
         missing = copy.deepcopy(jobs)
         missing_checks = next(job for job in missing if job["name"] == "checks")
-        missing_checks["steps"] = [step for step in missing_checks["steps"] if step["name"] != "Publish validation evidence"]
+        missing_checks["steps"] = [step for step in missing_checks["steps"] if step["name"] != "Record validation equivalence reuse"]
         with self.assertRaisesRegex(provenance.ProvenanceError, "equivalence step"):
             provenance.validate_standard_ci_run(ACTUAL_STANDARD_CI_SOURCE_SHA, ACTUAL_STANDARD_CI_RUN_ID, 3, metadata, missing)
 
@@ -912,6 +912,75 @@ class RuntimeArtifactProvenanceTests(unittest.TestCase):
         result = provenance.validate_standard_ci_run(ACTUAL_STANDARD_CI_SOURCE_SHA, ACTUAL_STANDARD_CI_RUN_ID, 3, metadata, jobs)
         self.assertNotIn("validationProfile", result)
         self.assertEqual({job["name"] for job in result["jobs"]}, set(provenance.STANDARD_CI_REQUIRED_JOBS))
+
+    def test_candidate_admission_accepts_genuine_standard_ci_equivalence(self) -> None:
+        request = replace(main_selection_request(), standard_ci_run_id=ACTUAL_STANDARD_CI_RUN_ID, standard_ci_run_attempt=3)
+        metadata = actual_standard_ci_run_metadata(3)
+        metadata["head_sha"] = request.source_sha
+        jobs = actual_standard_ci_jobs(3)
+        for job in jobs:
+            job["head_sha"] = request.source_sha
+        checks = next(job for job in jobs if job["name"] == "checks")
+        checks["steps"] = [
+            {"name": name, "status": "completed", "conclusion": "success"}
+            for name in sorted(provenance.STANDARD_CI_EQUIVALENCE_REQUIRED_STEPS)
+        ] + [
+            {"name": name, "status": "completed", "conclusion": "skipped"}
+            for name in ("Test", "Build")
+        ]
+        docker = next(job for job in jobs if job["name"] == "Real Docker lifecycle")
+        docker["status"] = "completed"
+        docker["conclusion"] = "skipped"
+        docker["steps"] = []
+        context = provenance.validate_completed_candidate_run(
+            request,
+            candidate_run_metadata(request),
+            candidate_jobs(),
+            standard_ci_metadata=metadata,
+            standard_ci_jobs=jobs,
+        )
+        self.assertEqual(context["standardCi"]["validationProfile"], provenance.STANDARD_CI_EQUIVALENCE_PROFILE)
+
+    def test_historical_v1_candidate_context_with_removed_jobs_remains_verifiable(self) -> None:
+        identity = trusted_identity()
+        context = provenance.validate_completed_candidate_run(
+            main_selection_request(),
+            candidate_run_metadata(),
+            candidate_jobs(),
+            standard_ci_metadata=standard_ci_run_metadata(),
+            standard_ci_jobs=standard_ci_jobs(),
+        )
+        current = {job["name"]: job for job in context["jobs"]}
+        historical_jobs = []
+        for index, (name, required) in enumerate(provenance.HISTORICAL_CANDIDATE_REQUIRED_JOBS.items(), 1):
+            if name in current:
+                job = copy.deepcopy(current[name])
+            else:
+                skipped = provenance.HISTORICAL_CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS.get(name, set())
+                steps = [
+                    {"name": step, "status": "completed", "conclusion": "success"}
+                    for step in sorted(required)
+                ] + [
+                    {"name": step, "status": "completed", "conclusion": "skipped"}
+                    for step in sorted(skipped)
+                ]
+                job = {
+                    "id": 100 + index,
+                    "runId": RUN_ID,
+                    "runAttempt": RUN_ATTEMPT,
+                    "headSha": MAIN_SOURCE_SHA,
+                    "name": name,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "startedAt": "2026-11-25T19:45:16Z",
+                    "completedAt": "2026-11-25T19:48:12Z",
+                    "steps": steps,
+                }
+            historical_jobs.append(job)
+        context["workflowProfile"] = provenance.PRODUCTION_CANDIDATE_PROFILE
+        context["jobs"] = historical_jobs
+        enriched, _ = provenance.independent_candidate_verification_context(context, identity)
+        self.assertEqual(len(enriched["jobs"]), len(provenance.HISTORICAL_CANDIDATE_REQUIRED_JOBS))
 
     def test_standard_ci_still_rejects_identity_and_incomplete_success_evidence(self) -> None:
         metadata = actual_standard_ci_run_metadata(3)

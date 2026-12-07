@@ -143,6 +143,7 @@ jobs:
           include-hidden-files: true
 
       - name: Publish validation evidence
+        if: steps.build.outputs.reused_validation != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           VALIDATION_EVIDENCE_OUTPUT: ${{ runner.temp }}/validation-evidence.json
@@ -161,6 +162,7 @@ jobs:
         run: python scripts/ci_validation.py emit-evidence
 
       - name: Upload runtime validation evidence
+        if: steps.build.outputs.reused_validation != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: runtime-validation-evidence-${{ github.run_id }}-${{ github.run_attempt }}

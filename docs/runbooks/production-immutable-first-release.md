@@ -148,9 +148,12 @@ The selection request must include `standard_ci_run_id` and
 `.github/workflows/ci.yml`. The verifier fetches both exact attempts and
 rejects a missing, failed, substituted, future-dated, or incorrectly sourced
 Standard CI run. The retained context is not eligible for signing until the
-current `production-candidate-main-push-v1` workflow profile, all mandatory
-jobs, explicit development-only skipped steps, final aggregate gate, and
-candidate handoff are present.
+current `production-candidate-main-push-v2` workflow profile, all current
+mandatory jobs, explicit development-only skipped steps, final aggregate gate,
+and candidate handoff are present. Historical
+`production-candidate-main-push-v1` and legacy contexts remain readable under
+their original job/step contracts; they are not upgraded by relabeling or by
+accepting a mixed profile.
 
 Review the canonical identity and verification context. Prepare and sign the
 separate Ed25519 delivery authorization with the existing

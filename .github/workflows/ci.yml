@@ -109,9 +109,11 @@ jobs:
 
       - name: Record validation equivalence reuse
         if: steps.profile.outputs.reused == 'true'
+        env:
+          TARGET_REF: ${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.base_ref) || github.ref }}
         run: |
           set -euo pipefail
-          jq -e '.contract == "clashcookies.validation-equivalence" and .version == 1 and .repository == env.GITHUB_REPOSITORY and .target.ref == "refs/heads/dev"' "$RUNNER_TEMP/validation-equivalence-evidence.json" >/dev/null
+          jq -e --arg target_ref "$TARGET_REF" '.contract == "clashcookies.validation-equivalence" and .version == 1 and .repository == env.GITHUB_REPOSITORY and .target.ref == $target_ref and .target.sha == env.GITHUB_SHA' "$RUNNER_TEMP/validation-equivalence-evidence.json" >/dev/null
 
       - name: Upload validation-equivalence evidence
         if: steps.profile.outputs.reused == 'true'
@@ -198,6 +200,7 @@ jobs:
         run: npm run build
 
       - name: Publish validation evidence
+        if: steps.profile.outputs.reused != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           VALIDATION_EVIDENCE_OUTPUT: ${{ runner.temp }}/validation-evidence.json
@@ -216,6 +219,7 @@ jobs:
         run: python scripts/ci_validation.py emit-evidence
 
       - name: Upload CI validation evidence
+        if: steps.profile.outputs.reused != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ci-validation-evidence-${{ github.run_id }}-${{ github.run_attempt }}

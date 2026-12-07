@@ -98,10 +98,12 @@ def validation_input_digest(root: Path, workflow_path: str) -> str:
 
 
 def _validate_profile_consistency(event: str, classification: str, profile: str, integration_profile: str, run_full: bool) -> None:
-    if classification == "docs-only":
+    if event == "push":
+        expected = (FULL_PUSH_PROFILE, FULL_INTEGRATION_PROFILE, True)
+    elif classification == "docs-only":
         expected = (DOCS_ONLY_PROFILE, DOCS_ONLY_PROFILE, False)
     elif classification == "ordinary":
-        expected = (ORDINARY_PROFILE, ORDINARY_INTEGRATION_PROFILE, True) if event == "pull_request" else (FULL_PUSH_PROFILE, FULL_INTEGRATION_PROFILE, True)
+        expected = (ORDINARY_PROFILE, ORDINARY_INTEGRATION_PROFILE, True)
     else:
         expected = (HIGH_RISK_PROFILE, FULL_INTEGRATION_PROFILE, True)
     if (profile, integration_profile, run_full) != expected:
@@ -283,10 +285,12 @@ def _remote_validation_input_digest(repository: str, workflow_path: str, revisio
     return _validation_input_digest_from_bytes(workflow_path, files)
 
 
-def _verify_trusted_workflow_inputs(repository: str, workflow_path: str, evidence: dict[str, Any]) -> None:
+def _verify_trusted_workflow_inputs(repository: str, workflow_path: str, evidence: dict[str, Any], trusted_revision: str) -> None:
     workflow = evidence["workflow"]
-    if _remote_validation_input_digest(repository, workflow_path, workflow["revision"]) != workflow["inputsSha256"]:
-        raise ValueError("validation workflow or validator inputs do not match trusted GitHub contents")
+    if not _valid_sha(trusted_revision):
+        raise ValueError("trusted validation input revision is not an immutable Git commit")
+    if _remote_validation_input_digest(repository, workflow_path, trusted_revision) != workflow["inputsSha256"]:
+        raise ValueError("validation workflow or validator inputs do not match the admitted Git tree")
 
 
 def _run_jobs(repository: str, run_id: int, attempt: int) -> list[dict[str, Any]]:
@@ -324,7 +328,7 @@ def _workflow_run(repository: str, workflow_path: str, event: str, branch: str, 
     return selected
 
 
-def _download_artifact_json(repository: str, run_id: int, artifact_name: str) -> dict[str, Any]:
+def _download_artifact_json(repository: str, run_id: int, artifact_name: str, *, member_name: str = "validation-evidence.json") -> dict[str, Any]:
     response = _gh_json(f"repos/{repository}/actions/runs/{run_id}/artifacts?per_page=100")
     artifacts = response.get("artifacts") if isinstance(response, dict) else None
     if not isinstance(artifacts, list):
@@ -340,7 +344,7 @@ def _download_artifact_json(repository: str, run_id: int, artifact_name: str) ->
         raise ValueError("validation artifact download failed")
     try:
         with ZipFile(io.BytesIO(result.stdout)) as archive:
-            names = [name for name in archive.namelist() if name.rsplit("/", 1)[-1] == "validation-evidence.json"]
+            names = [name for name in archive.namelist() if name.rsplit("/", 1)[-1] == member_name]
             if len(names) != 1:
                 raise ValueError("validation artifact contents are missing or ambiguous")
             value = json.loads(archive.read(names[0]))
@@ -381,7 +385,7 @@ def _successful_step(job: dict[str, Any], name: str, *, skipped: bool = False) -
         raise ValueError(f"validation step did not have the required result: {job.get('name')}/{name}")
 
 
-def _verify_feature_run(repository: str, workflow_path: str, run: dict[str, Any], evidence: dict[str, Any]) -> dict[str, Any]:
+def _verify_feature_run(repository: str, workflow_path: str, run: dict[str, Any], evidence: dict[str, Any], *, trusted_workflow_revision: str) -> dict[str, Any]:
     source = evidence["source"]
     head_sha = source["headSha"]
     tested_sha = source["testedSha"]
@@ -392,7 +396,7 @@ def _verify_feature_run(repository: str, workflow_path: str, run: dict[str, Any]
     run_repository = run.get("repository", {}).get("full_name") if isinstance(run.get("repository"), dict) else None
     if run_repository is not None and run_repository != repository:
         raise ValueError("feature validation run repository does not match")
-    _verify_trusted_workflow_inputs(repository, workflow_path, evidence)
+    _verify_trusted_workflow_inputs(repository, workflow_path, evidence, trusted_workflow_revision)
     jobs = _run_jobs(repository, run["id"], run["run_attempt"])
     if workflow_path == CI_WORKFLOW_PATH:
         checks = _required_job(jobs, "checks")
@@ -400,11 +404,13 @@ def _verify_feature_run(repository: str, workflow_path: str, run: dict[str, Any]
         profile = evidence["profile"]
         if profile["runFull"]:
             docker = _required_job(jobs, "Real Docker lifecycle")
+            _successful_step(checks, "Lint")
             _successful_step(checks, "Test")
             _successful_step(checks, "Build")
             _successful_step(docker, "Run production wrapper lifecycle tests")
         else:
             docker = _skipped_job(jobs, "Real Docker lifecycle")
+            _successful_step(checks, "Lint", skipped=True)
             _successful_step(checks, "Test", skipped=True)
             _successful_step(checks, "Build", skipped=True)
             _successful_step(docker, "Run production wrapper lifecycle tests", skipped=True)
@@ -432,7 +438,11 @@ def _verify_feature_run(repository: str, workflow_path: str, run: dict[str, Any]
         "headSha": head_sha,
         "testedSha": tested_sha,
         "treeSha": source["treeSha"],
-        "workflowRevision": evidence["workflow"]["revision"],
+        # GitHub's workflow_sha may be absent or synthetic for PR runs. Keep
+        # it as observed metadata, but make the independently admitted commit
+        # explicit as the trust anchor for the workflow/validator bytes.
+        "workflowRevision": trusted_workflow_revision,
+        "observedWorkflowRevision": evidence["workflow"]["revision"],
         "profile": evidence["profile"],
     }
 
@@ -447,35 +457,31 @@ def _merged_pull_request(repository: str, target_sha: str, target_ref: str) -> d
     return matches[0]
 
 
-def _verify_feature_validation(repository: str, pull: dict[str, Any], root: Path) -> dict[str, Any]:
+def _verify_feature_validation(repository: str, pull: dict[str, Any], root: Path, *, trusted_workflow_revision: str) -> dict[str, Any]:
     head = pull.get("head", {})
     base = pull.get("base", {})
     source_sha = head.get("sha")
-    tested_sha = pull.get("merge_commit_sha")
     head_ref = head.get("ref")
     base_sha = base.get("sha")
     base_ref = base.get("ref")
-    if not _valid_sha(source_sha) or not _valid_sha(tested_sha) or not _valid_sha(base_sha) or not isinstance(head_ref, str) or not isinstance(base_ref, str):
+    if not _valid_sha(source_sha) or not _valid_sha(base_sha) or not isinstance(head_ref, str) or not isinstance(base_ref, str):
         raise ValueError("pull request source identity is incomplete")
-    tested_tree = _git_tree(root, tested_sha)
     ci_run = _workflow_run(repository, CI_WORKFLOW_PATH, "pull_request", head_ref, source_sha)
     runtime_run = _workflow_run(repository, RUNTIME_WORKFLOW_PATH, "pull_request", head_ref, source_sha)
-    ci_evidence = validate_validation_evidence(
-        _download_artifact_json(repository, ci_run["id"], f"{CI_EVIDENCE_ARTIFACT_PREFIX}-{ci_run['id']}-{ci_run['run_attempt']}"),
-        repository=repository, workflow_path=CI_WORKFLOW_PATH, source_head_sha=source_sha, tested_sha=tested_sha, source_tree_sha=tested_tree, event="pull_request",
-    )
-    runtime_evidence = validate_validation_evidence(
-        _download_artifact_json(repository, runtime_run["id"], f"{RUNTIME_EVIDENCE_ARTIFACT_PREFIX}-{runtime_run['id']}-{runtime_run['run_attempt']}"),
-        repository=repository, workflow_path=RUNTIME_WORKFLOW_PATH, source_head_sha=source_sha, tested_sha=tested_sha, source_tree_sha=tested_tree, event="pull_request",
-    )
+    ci_evidence = validate_validation_evidence(_download_artifact_json(repository, ci_run["id"], f"{CI_EVIDENCE_ARTIFACT_PREFIX}-{ci_run['id']}-{ci_run['run_attempt']}"), repository=repository, workflow_path=CI_WORKFLOW_PATH, source_head_sha=source_sha, event="pull_request")
+    runtime_evidence = validate_validation_evidence(_download_artifact_json(repository, runtime_run["id"], f"{RUNTIME_EVIDENCE_ARTIFACT_PREFIX}-{runtime_run['id']}-{runtime_run['run_attempt']}"), repository=repository, workflow_path=RUNTIME_WORKFLOW_PATH, source_head_sha=source_sha, event="pull_request")
     if ci_evidence["source"]["baseSha"] != base_sha or runtime_evidence["source"]["baseSha"] != base_sha or ci_evidence["source"]["baseRef"] != base_ref or runtime_evidence["source"]["baseRef"] != base_ref:
         raise ValueError("feature validation base evidence does not match the merged pull request")
+    if ci_evidence["source"]["testedSha"] != runtime_evidence["source"]["testedSha"] or ci_evidence["source"]["treeSha"] != runtime_evidence["source"]["treeSha"]:
+        raise ValueError("feature validation workflows tested different source identities")
+    tested_sha = ci_evidence["source"]["testedSha"]
+    tested_tree = ci_evidence["source"]["treeSha"]
     return {
         "pullRequest": {"number": pull.get("number"), "baseSha": base_sha, "baseRef": base_ref, "headSha": source_sha, "headRef": head_ref, "repository": head.get("repo", {}).get("full_name")},
         "testedSha": tested_sha,
         "testedTreeSha": tested_tree,
-        "ci": _verify_feature_run(repository, CI_WORKFLOW_PATH, ci_run, ci_evidence),
-        "runtime": _verify_feature_run(repository, RUNTIME_WORKFLOW_PATH, runtime_run, runtime_evidence),
+        "ci": _verify_feature_run(repository, CI_WORKFLOW_PATH, ci_run, ci_evidence, trusted_workflow_revision=trusted_workflow_revision),
+        "runtime": _verify_feature_run(repository, RUNTIME_WORKFLOW_PATH, runtime_run, runtime_evidence, trusted_workflow_revision=trusted_workflow_revision),
     }
 
 
@@ -497,7 +503,7 @@ def _verify_equivalence_record(record: Any, *, repository: str, target_sha: str,
         raise ValueError("validated feature tree does not equal target tree")
     for key in ("ci", "runtime"):
         value = feature.get(key)
-        if not isinstance(value, dict) or not _valid_positive_int(value.get("runId")) or not _valid_positive_int(value.get("runAttempt")) or not _valid_sha(value.get("headSha")) or not _valid_sha(value.get("testedSha")) or not _valid_sha(value.get("treeSha")):
+        if not isinstance(value, dict) or not _valid_positive_int(value.get("runId")) or not _valid_positive_int(value.get("runAttempt")) or not _valid_sha(value.get("headSha")) or not _valid_sha(value.get("testedSha")) or not _valid_sha(value.get("treeSha")) or value.get("workflowRevision") != target_sha or not _valid_sha(value.get("observedWorkflowRevision")):
             raise ValueError("validation equivalence run identity is malformed")
         metadata = _gh_json(f"repos/{repository}/actions/runs/{value['runId']}/attempts/{value['runAttempt']}")
         if metadata.get("path") != value.get("workflow") or metadata.get("event") != "pull_request" or metadata.get("head_sha") != value.get("headSha") or metadata.get("status") != "completed" or metadata.get("conclusion") != "success":
@@ -506,7 +512,7 @@ def _verify_equivalence_record(record: Any, *, repository: str, target_sha: str,
             raise ValueError("validation equivalence run source does not match the pull request")
         evidence = _download_artifact_json(repository, value["runId"], f"{CI_EVIDENCE_ARTIFACT_PREFIX}-{value['runId']}-{value['runAttempt']}" if key == "ci" else f"{RUNTIME_EVIDENCE_ARTIFACT_PREFIX}-{value['runId']}-{value['runAttempt']}")
         evidence = validate_validation_evidence(evidence, repository=repository, workflow_path=value["workflow"], source_head_sha=value["headSha"], tested_sha=value["testedSha"], source_tree_sha=value["treeSha"], event="pull_request")
-        _verify_feature_run(repository, value["workflow"], metadata, evidence)
+        _verify_feature_run(repository, value["workflow"], metadata, evidence, trusted_workflow_revision=target_sha)
     return record
 
 
@@ -515,7 +521,7 @@ def verify_equivalence(*, root: Path, repository: str, target_sha: str, target_r
     target_tree = _git_tree(root, target_sha)
     if event == "push" and target_ref == "refs/heads/dev":
         pull = _merged_pull_request(repository, target_sha, "dev")
-        feature = _verify_feature_validation(repository, pull, root)
+        feature = _verify_feature_validation(repository, pull, root, trusted_workflow_revision=target_sha)
         if feature["testedTreeSha"] != target_tree:
             raise ValueError("merged dev tree differs from the validated feature tree")
         record = {"contract": "clashcookies.validation-equivalence", "version": 1, "repository": repository, "target": {"sha": target_sha, "treeSha": target_tree, "ref": target_ref}, "feature": feature}
@@ -528,7 +534,7 @@ def verify_equivalence(*, root: Path, repository: str, target_sha: str, target_r
         if not _valid_sha(source_sha) or expected_base is None:
             raise ValueError("promotion equivalence source is not an exact dev tree")
         dev_run = _workflow_run(repository, CI_WORKFLOW_PATH, "push", "dev", source_sha)
-        evidence = _download_artifact_json(repository, dev_run["id"], f"{EQUIVALENCE_ARTIFACT_PREFIX}-{dev_run['id']}-{dev_run['run_attempt']}")
+        evidence = _download_artifact_json(repository, dev_run["id"], f"{EQUIVALENCE_ARTIFACT_PREFIX}-{dev_run['id']}-{dev_run['run_attempt']}", member_name="validation-equivalence-evidence.json")
         record = _verify_equivalence_record(evidence, repository=repository, target_sha=source_sha, target_ref="refs/heads/dev", target_tree_sha=_git_tree(root, source_sha), root=root)
         if target_tree != record["target"]["treeSha"]:
             raise ValueError("promotion or main tree differs from the validated dev tree")

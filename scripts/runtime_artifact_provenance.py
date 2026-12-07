@@ -74,6 +74,7 @@ RELEASE_IMAGE = "node:20-bookworm@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a
 PRODUCTION_CANDIDATE_ARTIFACT_CLASS = "production-candidate-runtime-evidence-v1"
 PRODUCTION_CANDIDATE_PROFILE = "production-candidate-main-push-v1"
 LEGACY_PRODUCTION_CANDIDATE_PROFILE = "production-candidate-main-push-legacy-v1"
+CURRENT_CANDIDATE_VERIFICATION_PROFILE = "production-candidate-main-push-v2"
 STANDARD_CI_WORKFLOW = ".github/workflows/ci.yml"
 STANDARD_CI_REQUIRED_JOBS = {
     "checks": {
@@ -101,7 +102,6 @@ STANDARD_CI_EQUIVALENCE_REQUIRED_STEPS = {
     "Classify changed files",
     "Select validation profile",
     "Record validation equivalence reuse",
-    "Publish validation evidence",
 }
 CANDIDATE_EVIDENCE_CONTRACT = "clashcookies.production-candidate-evidence"
 CANDIDATE_EVIDENCE_VERSION = 1
@@ -198,6 +198,27 @@ CANDIDATE_REQUIRED_JOBS = {
         "Publish validation-gated candidate handoff",
     },
 }
+
+# Profile v1 retained the development-only lifecycle/coordinator jobs in the
+# main-push candidate context. Keep that exact schema readable even though the
+# current workflow no longer makes those skipped jobs part of admission.
+HISTORICAL_CANDIDATE_REQUIRED_JOBS = dict(CANDIDATE_REQUIRED_JOBS)
+HISTORICAL_CANDIDATE_REQUIRED_JOBS.update({
+    "Public lifecycle integration": {
+        "Checkout validation probe only", "Download exact runtime artifact", "Download exact authenticated attestation",
+        "Install pinned official GitHub CLI", "Require supported official GitHub CLI verifier", "Run mandatory public lifecycle integration",
+    },
+    "Genuine SSH delivery and retained-artifact offline verification": {
+        "Checkout validation probe only", "Download exact runtime artifact", "Download exact authenticated attestation",
+        "Install pinned official GitHub CLI", "Require supported official GitHub CLI verifier", "Run mandatory genuine Linux/OpenSSH receiver integration",
+        "Verify retained artifact offline after genuine delivery",
+    },
+})
+for _historical_group in ("A", "B", "C", "D"):
+    HISTORICAL_CANDIDATE_REQUIRED_JOBS[f"Coordinator integration group {_historical_group}"] = {
+        "Checkout validation probe only", "Download exact runtime artifact", "Download exact authenticated attestation",
+        "Install pinned official GitHub CLI", "Require supported official GitHub CLI verifier", "Run required coordinator tests for this measured group",
+    }
 CANDIDATE_REMOVED_MAIN_JOBS = {
     "Public lifecycle integration",
     "Genuine SSH delivery and retained-artifact offline verification",
@@ -213,11 +234,20 @@ CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS = {
         "Verify genuine attestation offline without token or network",
     },
 }
+HISTORICAL_CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS = dict(CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS)
+HISTORICAL_CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS.update({
+    "Public lifecycle integration": {
+        "Prepare isolated integration runner", "Prepare isolated migration databases and runtime inputs", "Prepare mandatory migration rehearsal runtime",
+        "Initialize verified existing-schema migration baselines", "Run mandatory existing-schema baseline migration rehearsal", "Run mandatory migration-bearing wrapper lifecycle rehearsal",
+    },
+    "Genuine SSH delivery and retained-artifact offline verification": {"Prepare isolated integration runner"},
+})
+for _historical_group in ("A", "B", "C", "D"):
+    HISTORICAL_CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS[f"Coordinator integration group {_historical_group}"] = {"Prepare isolated integration runner"}
 CANDIDATE_ALLOWED_OPTIONAL_STEPS = {
     "Build SHA-bound runtime artifact": {"Checkout exact workflow revision", "Publish validation evidence", "Upload runtime validation evidence"},
     "Validate runtime artifact bytes and provenance": {"Clean disposable validation services"},
 }
-
 # GitHub adds these bounded housekeeping steps to API job responses. They are
 # accepted only for the exact action steps used by this workflow; arbitrary
 # extra steps remain a verification failure.
@@ -228,8 +258,6 @@ CANDIDATE_PLATFORM_GENERATED_STEPS = {
     "Retrieve and validate runtime artifact": {"Set up job", "Complete job"},
     "Publish validated production candidate handoff": {"Set up job", "Post Checkout handoff validator", "Complete job"},
 }
-
-
 class ProvenanceError(RuntimeError):
     """Raised when authenticated provenance or release eligibility is invalid."""
 
@@ -2239,7 +2267,7 @@ def validate_completed_candidate_run(request: ArtifactSelectionRequest, run_meta
         "version": CANDIDATE_VERIFICATION_CONTEXT_VERSION,
         "authoritative": False,
         "independentlyCompleted": True,
-        "workflowProfile": PRODUCTION_CANDIDATE_PROFILE,
+        "workflowProfile": CURRENT_CANDIDATE_VERIFICATION_PROFILE,
         "standardCi": standard_ci,
         "run": {
             "id": request.run_id,
@@ -2327,10 +2355,25 @@ def validate_candidate_verification_context(context: Any, identity: TrustedRelea
     current_profile = context.get("workflowProfile")
     if current_profile is None:
         required_jobs = LEGACY_CANDIDATE_REQUIRED_JOBS
-    else:
-        require(current_profile == PRODUCTION_CANDIDATE_PROFILE, "candidate verification context workflow profile is unsupported")
-        required_jobs = CANDIDATE_REQUIRED_JOBS
+        skipped_steps = {}
+    elif current_profile in {PRODUCTION_CANDIDATE_PROFILE, LEGACY_PRODUCTION_CANDIDATE_PROFILE}:
+        # v1 is retained for historical contexts. A few contexts were issued
+        # after the no-op jobs had already been removed but before the profile
+        # was versioned, so select the exact schema by the retained job set.
+        retained_names = {job.get("name") for job in context.get("jobs", []) if isinstance(job, dict)}
+        if retained_names == set(CANDIDATE_REQUIRED_JOBS):
+            required_jobs = CANDIDATE_REQUIRED_JOBS
+            skipped_steps = CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS
+        else:
+            required_jobs = HISTORICAL_CANDIDATE_REQUIRED_JOBS
+            skipped_steps = HISTORICAL_CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS
         _validate_standard_ci_context(context.get("standardCi"), identity)
+    elif current_profile == CURRENT_CANDIDATE_VERIFICATION_PROFILE:
+        required_jobs = CANDIDATE_REQUIRED_JOBS
+        skipped_steps = CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS
+        _validate_standard_ci_context(context.get("standardCi"), identity)
+    else:
+        fail("candidate verification context workflow profile is unsupported")
     jobs = context.get("jobs")
     require(isinstance(jobs, list) and len(jobs) == len(required_jobs), "candidate verification context jobs are incomplete")
     names: set[str] = set()
@@ -2350,7 +2393,7 @@ def validate_candidate_verification_context(context: Any, identity: TrustedRelea
         require(run_start_boundary <= job_started <= job_completed <= run_updated, f"candidate verification context job timestamp chronology is contradictory: {name}")
         completion_times.append(job_completed)
         steps = job["steps"]
-        expected_steps = required_jobs[name] | (CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS.get(name, set()) if current_profile is not None else set())
+        expected_steps = required_jobs[name] | skipped_steps.get(name, set())
         require(isinstance(steps, list) and len(steps) == len(expected_steps), f"candidate verification context steps are missing or unbounded: {name}")
         step_names: set[str] = set()
         for step in steps:
@@ -2361,7 +2404,7 @@ def validate_candidate_verification_context(context: Any, identity: TrustedRelea
             if step_name in required_jobs[name]:
                 require(step["status"] == "completed" and step["conclusion"] == "success", f"candidate verification context mandatory step is contradictory: {name}/{step_name}")
             else:
-                require(current_profile is not None and step_name in CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS.get(name, set()) and step["status"] == "completed" and step["conclusion"] == "skipped", f"candidate verification context development-only step is contradictory: {name}/{step_name}")
+                require(current_profile is not None and step_name in skipped_steps.get(name, set()) and step["status"] == "completed" and step["conclusion"] == "skipped", f"candidate verification context development-only step is contradictory: {name}/{step_name}")
         require(step_names == expected_steps, f"candidate verification context mandatory steps are incomplete: {name}")
     require(names == set(required_jobs), "candidate verification context job set is incomplete")
     require(boundary == max(completion_times), "candidate verification context job completion boundary is not the exact maximum")
@@ -2394,7 +2437,7 @@ def load_owner_approval_context(path: Path, identity: TrustedReleaseIdentity) ->
     current_fields = legacy_fields | {"workflowProfile", "standardCi"}
     require(set(context) == legacy_fields or set(context) == current_fields, "independent candidate verification context has missing or unexpected evidence")
     if "workflowProfile" in context:
-        require(context.get("workflowProfile") == PRODUCTION_CANDIDATE_PROFILE, "independent candidate verification context workflow profile is unsupported")
+        require(context.get("workflowProfile") in {PRODUCTION_CANDIDATE_PROFILE, LEGACY_PRODUCTION_CANDIDATE_PROFILE, CURRENT_CANDIDATE_VERIFICATION_PROFILE}, "independent candidate verification context workflow profile is unsupported")
         _validate_standard_ci_context(context.get("standardCi"), identity)
     attestation = context.get("attestation")
     require(isinstance(attestation, dict) and set(attestation) == {"status", "authenticated", "verifier", "verifierVersion", "subjectDigest"} and attestation.get("status") == "official-verifier-authenticated" and attestation.get("authenticated") is True and attestation.get("subjectDigest") == identity.archive_sha256, "independent context lacks authenticated official provenance")
