@@ -115,8 +115,8 @@ def classify_changes(
         result["treeSha"] = _git(root, "rev-parse", f"{head}^{{tree}}")
 
         # A same-repository dev -> main promotion adds nothing to dev only when
-        # the tested merge tree is the dev head tree. Dev pushes validate that
-        # tree and the main push validates it again before any candidate use.
+        # the tested merge tree is the dev head tree. This proves nothing about
+        # dev's own validation; the main push runs fresh CI before candidate use.
         if (
             event == "pull_request"
             and pr_base_ref == "main"
