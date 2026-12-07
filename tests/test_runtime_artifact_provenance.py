@@ -379,6 +379,7 @@ def candidate_jobs() -> list[dict[str, object]]:
     required = provenance.CANDIDATE_REQUIRED_JOBS
     skipped = provenance.CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS
     actual = actual_candidate_workflow_steps()
+    actual = {name: steps for name, steps in actual.items() if name not in provenance.CANDIDATE_REMOVED_MAIN_JOBS}
     if set(actual) != set(required):
         raise AssertionError(f"checked-in candidate workflow jobs drifted: {sorted(set(actual) ^ set(required))}")
     # These names mirror the GitHub job-response shape from the checked-in
@@ -388,13 +389,9 @@ def candidate_jobs() -> list[dict[str, object]]:
         "Build SHA-bound runtime artifact": {"Set up job", "Post Checkout exact workflow revision", "Complete job"},
         "Generate authenticated runtime artifact attestation": {"Set up job", "Complete job"},
         "Validate runtime artifact bytes and provenance": {"Set up job", "Post Checkout validation probe only", "Complete job"},
-        "Public lifecycle integration": {"Set up job", "Post Checkout validation probe only", "Complete job"},
-        "Genuine SSH delivery and retained-artifact offline verification": {"Set up job", "Post Checkout validation probe only", "Complete job"},
         "Retrieve and validate runtime artifact": {"Set up job", "Complete job"},
         "Publish validated production candidate handoff": {"Set up job", "Post Checkout handoff validator", "Complete job"},
     }
-    for group in ("A", "B", "C", "D"):
-        platform_steps[f"Coordinator integration group {group}"] = {"Set up job", "Post Checkout validation probe only", "Complete job"}
     jobs: list[dict[str, object]] = []
     for index, (name, steps) in enumerate(actual.items(), 1):
         step_rows = [{"name": step, "status": "completed", "conclusion": "skipped" if step in skipped.get(name, set()) else "success"} for step in sorted(steps)]
@@ -889,6 +886,32 @@ class RuntimeArtifactProvenanceTests(unittest.TestCase):
         missing_checks["steps"] = [step for step in missing_checks["steps"] if step["name"] != "Publish validation evidence"]
         with self.assertRaisesRegex(provenance.ProvenanceError, "equivalence step"):
             provenance.validate_standard_ci_run(ACTUAL_STANDARD_CI_SOURCE_SHA, ACTUAL_STANDARD_CI_RUN_ID, 3, metadata, missing)
+
+    def test_standard_ci_fresh_full_fallback_accepts_failed_equivalence_probe(self) -> None:
+        metadata = actual_standard_ci_run_metadata(3)
+        jobs = actual_standard_ci_jobs(3)
+        jobs.append({
+            "id": 999,
+            "name": provenance.STANDARD_CI_PROFILE_SELECTOR_JOB,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": ACTUAL_STANDARD_CI_SOURCE_SHA,
+            "run_id": ACTUAL_STANDARD_CI_RUN_ID,
+            "run_attempt": 3,
+            "started_at": "2026-11-25T19:40:16Z",
+            "completed_at": "2026-11-25T19:40:20Z",
+            "steps": [
+                {"name": "Checkout code", "status": "completed", "conclusion": "success"},
+                {"name": "Verify validation equivalence", "status": "completed", "conclusion": "failure"},
+                {"name": "Classify changed files", "status": "completed", "conclusion": "success"},
+                {"name": "Select validation profile", "status": "completed", "conclusion": "success"},
+                {"name": "Record validation equivalence reuse", "status": "completed", "conclusion": "skipped"},
+                {"name": "Upload validation-equivalence evidence", "status": "completed", "conclusion": "skipped"},
+            ],
+        })
+        result = provenance.validate_standard_ci_run(ACTUAL_STANDARD_CI_SOURCE_SHA, ACTUAL_STANDARD_CI_RUN_ID, 3, metadata, jobs)
+        self.assertNotIn("validationProfile", result)
+        self.assertEqual({job["name"] for job in result["jobs"]}, set(provenance.STANDARD_CI_REQUIRED_JOBS))
 
     def test_standard_ci_still_rejects_identity_and_incomplete_success_evidence(self) -> None:
         metadata = actual_standard_ci_run_metadata(3)

@@ -2,32 +2,27 @@ name: CI
 
 on:
   push:
-    branches:
-      - dev
-      - main
+    branches: [dev, main]
   pull_request:
-    branches:
-      - dev
-      - main
+    branches: [dev, main]
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  # Only supersede runs for the same PR. Push evidence on dev/main remains
-  # independent and is never canceled by a later PR update.
   group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('push-{0}-{1}', github.ref_name, github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  checks:
+  select-validation-profile:
+    name: Select validation profile
     outputs:
+      reused: ${{ steps.profile.outputs.reused }}
       run_full: ${{ steps.profile.outputs.run_full }}
       classification: ${{ steps.profile.outputs.classification }}
       profile: ${{ steps.profile.outputs.profile }}
       integration_profile: ${{ steps.profile.outputs.integration_profile }}
-      reused: ${{ steps.equivalence.outputs.reused }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -38,6 +33,7 @@ jobs:
       - name: Verify validation equivalence
         id: equivalence
         if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.base_ref == 'main' && github.head_ref == 'dev')
+        continue-on-error: true
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -61,12 +57,11 @@ jobs:
           status=$?
           if [[ "$status" -eq 0 ]]; then
             echo 'reused=true' >> "$GITHUB_OUTPUT"
-            echo 'Trusted exact-tree feature validation evidence matched; full follow-up validation is not required.'
             cat "$RUNNER_TEMP/validation-equivalence.log"
           else
             echo 'reused=false' >> "$GITHUB_OUTPUT"
-            echo 'No trustworthy equivalent validation evidence was established; falling back to the applicable full profile.'
             cat "$RUNNER_TEMP/validation-equivalence.log" >&2
+            exit 1
           fi
 
       - name: Classify changed files
@@ -75,18 +70,10 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
-          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
-          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "pull_request" ]]; then
-            base="$PR_BASE_SHA"
-          else
-            base="$PUSH_BEFORE_SHA"
-          fi
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then base="$PR_BASE_SHA"; else base="$PUSH_BEFORE_SHA"; fi
           classification="$(python scripts/ci_validation.py classify --base "$base" --head "$GITHUB_SHA" --event "$EVENT_NAME")"
           printf '%s\n' "$classification" | jq -r '"Classification: \(.classification) / \(.profile)\nChanged paths: \(.changedFiles | join(", "))\nReason: \(.reasons | join("; "))"' >> "$GITHUB_STEP_SUMMARY"
           echo "classification=$(printf '%s' "$classification" | jq -r '.classification')" >> "$GITHUB_OUTPUT"
@@ -106,16 +93,82 @@ jobs:
           set -euo pipefail
           if [[ "$REUSED" == true ]]; then
             evidence="$RUNNER_TEMP/validation-equivalence-evidence.json"
+            test -s "$evidence"
             echo "classification=$(jq -r '.feature.ci.profile.classification' "$evidence")" >> "$GITHUB_OUTPUT"
             echo "profile=$(jq -r '.feature.ci.profile.validation' "$evidence")" >> "$GITHUB_OUTPUT"
             echo "integration_profile=$(jq -r '.feature.ci.profile.integration' "$evidence")" >> "$GITHUB_OUTPUT"
             echo 'run_full=false' >> "$GITHUB_OUTPUT"
+            echo 'reused=true' >> "$GITHUB_OUTPUT"
           else
             echo "classification=$CLASSIFICATION" >> "$GITHUB_OUTPUT"
             echo "profile=$PROFILE" >> "$GITHUB_OUTPUT"
             echo "integration_profile=$INTEGRATION_PROFILE" >> "$GITHUB_OUTPUT"
             echo "run_full=$CLASSIFIED_RUN_FULL" >> "$GITHUB_OUTPUT"
+            echo 'reused=false' >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Record validation equivalence reuse
+        if: steps.profile.outputs.reused == 'true'
+        run: |
+          set -euo pipefail
+          jq -e '.contract == "clashcookies.validation-equivalence" and .version == 1 and .repository == env.GITHUB_REPOSITORY and .target.ref == "refs/heads/dev"' "$RUNNER_TEMP/validation-equivalence-evidence.json" >/dev/null
+
+      - name: Upload validation-equivalence evidence
+        if: steps.profile.outputs.reused == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: validation-equivalence-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/validation-equivalence-evidence.json
+          if-no-files-found: error
+          retention-days: 7
+          include-hidden-files: true
+
+  checks:
+    name: checks
+    needs: select-validation-profile
+    outputs:
+      run_full: ${{ steps.profile.outputs.run_full }}
+      classification: ${{ steps.profile.outputs.classification }}
+      profile: ${{ steps.profile.outputs.profile }}
+      integration_profile: ${{ steps.profile.outputs.integration_profile }}
+      reused: ${{ steps.profile.outputs.reused }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download validation-equivalence evidence
+        if: needs.select-validation-profile.outputs.reused == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: validation-equivalence-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}
+
+      - name: Verify validation equivalence
+        if: needs.select-validation-profile.outputs.reused == 'true'
+        run: jq -e '.contract == "clashcookies.validation-equivalence" and .version == 1' "$RUNNER_TEMP/validation-equivalence-evidence.json" >/dev/null
+
+      - name: Classify changed files
+        run: |
+          set -euo pipefail
+          test -n "${{ needs.select-validation-profile.outputs.classification }}"
+          echo 'Profile selection was independently completed in the lightweight selector job.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Select validation profile
+        id: profile
+        run: |
+          set -euo pipefail
+          echo 'reused=${{ needs.select-validation-profile.outputs.reused }}' >> "$GITHUB_OUTPUT"
+          echo 'run_full=${{ needs.select-validation-profile.outputs.run_full }}' >> "$GITHUB_OUTPUT"
+          echo 'classification=${{ needs.select-validation-profile.outputs.classification }}' >> "$GITHUB_OUTPUT"
+          echo 'profile=${{ needs.select-validation-profile.outputs.profile }}' >> "$GITHUB_OUTPUT"
+          echo 'integration_profile=${{ needs.select-validation-profile.outputs.integration_profile }}' >> "$GITHUB_OUTPUT"
+
+      - name: Record validation equivalence reuse
+        if: steps.profile.outputs.reused == 'true'
+        run: test -s "$RUNNER_TEMP/validation-equivalence-evidence.json"
 
       - name: Setup Node.js
         if: steps.profile.outputs.run_full == 'true'
@@ -146,13 +199,17 @@ jobs:
 
       - name: Publish validation evidence
         env:
+          GH_TOKEN: ${{ github.token }}
           VALIDATION_EVIDENCE_OUTPUT: ${{ runner.temp }}/validation-evidence.json
           VALIDATION_WORKFLOW_PATH: .github/workflows/ci.yml
+          VALIDATION_WORKFLOW_REVISION: ${{ github.workflow_sha }}
           VALIDATION_CLASSIFICATION: ${{ steps.profile.outputs.classification }}
           VALIDATION_PROFILE: ${{ steps.profile.outputs.profile }}
           VALIDATION_INTEGRATION_PROFILE: ${{ steps.profile.outputs.integration_profile }}
           VALIDATION_RUN_FULL: ${{ steps.profile.outputs.run_full }}
-          VALIDATION_ORIGIN: ${{ steps.equivalence.outputs.reused == 'true' && 'equivalent-feature' || 'hosted-validation' }}
+          VALIDATION_ORIGIN: ${{ steps.profile.outputs.reused == 'true' && 'equivalent-feature' || 'hosted-validation' }}
+          SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          TESTED_SHA: ${{ github.sha }}
           SOURCE_REF: ${{ github.event_name == 'pull_request' && github.head_ref || github.ref }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           BASE_REF: ${{ github.event.pull_request.base.ref || github.ref_name }}
@@ -167,20 +224,10 @@ jobs:
           retention-days: 7
           include-hidden-files: true
 
-      - name: Upload validation-equivalence evidence
-        if: steps.equivalence.outputs.reused == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: validation-equivalence-evidence-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/validation-equivalence-evidence.json
-          if-no-files-found: error
-          retention-days: 7
-          include-hidden-files: true
-
   docker-lifecycle:
     name: Real Docker lifecycle
-    needs: checks
-    if: needs.checks.outputs.run_full == 'true'
+    needs: select-validation-profile
+    if: needs.select-validation-profile.outputs.run_full == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code

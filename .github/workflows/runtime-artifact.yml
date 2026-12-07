@@ -144,13 +144,17 @@ jobs:
 
       - name: Publish validation evidence
         env:
+          GH_TOKEN: ${{ github.token }}
           VALIDATION_EVIDENCE_OUTPUT: ${{ runner.temp }}/validation-evidence.json
           VALIDATION_WORKFLOW_PATH: .github/workflows/runtime-artifact.yml
+          VALIDATION_WORKFLOW_REVISION: ${{ github.workflow_sha }}
           VALIDATION_CLASSIFICATION: ${{ steps.build.outputs.classification }}
           VALIDATION_PROFILE: ${{ steps.build.outputs.profile }}
           VALIDATION_INTEGRATION_PROFILE: ${{ steps.build.outputs.integration_profile }}
           VALIDATION_RUN_FULL: ${{ steps.build.outputs.run_full }}
           VALIDATION_ORIGIN: ${{ github.event_name == 'pull_request' && 'feature-pr' || 'hosted-validation' }}
+          SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          TESTED_SHA: ${{ github.sha }}
           SOURCE_REF: ${{ github.head_ref || github.ref }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           BASE_REF: ${{ github.event.pull_request.base.ref || github.ref_name }}
@@ -836,7 +840,7 @@ jobs:
   public-lifecycle-integration:
     name: Public lifecycle integration
     needs: attest-runtime-artifact
-    if: needs.attest-runtime-artifact.result == 'success' && (github.event_name != 'pull_request' || needs.attest-runtime-artifact.outputs.integration_profile == 'full')
+    if: needs.attest-runtime-artifact.result == 'success' && (github.event_name != 'push' || github.ref != 'refs/heads/main') && (github.event_name != 'pull_request' || needs.attest-runtime-artifact.outputs.integration_profile == 'full')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1121,7 +1125,7 @@ jobs:
   ssh-delivery-retention-integration:
     name: Genuine SSH delivery and retained-artifact offline verification
     needs: attest-runtime-artifact
-    if: needs.attest-runtime-artifact.result == 'success' && (github.event_name != 'pull_request' || needs.attest-runtime-artifact.outputs.integration_profile == 'full')
+    if: needs.attest-runtime-artifact.result == 'success' && (github.event_name != 'push' || github.ref != 'refs/heads/main') && (github.event_name != 'pull_request' || needs.attest-runtime-artifact.outputs.integration_profile == 'full')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1227,7 +1231,7 @@ jobs:
   coordinator-integration:
     name: Coordinator integration group ${{ matrix.group }}
     needs: attest-runtime-artifact
-    if: needs.attest-runtime-artifact.result == 'success' && (github.event_name != 'pull_request' || needs.attest-runtime-artifact.outputs.integration_profile == 'full')
+    if: needs.attest-runtime-artifact.result == 'success' && (github.event_name != 'push' || github.ref != 'refs/heads/main') && (github.event_name != 'pull_request' || needs.attest-runtime-artifact.outputs.integration_profile == 'full')
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -1389,9 +1393,15 @@ jobs:
             test "$INTEGRATION_PROFILE" = full
             test "$ATTEST_RESULT" = success
             test "$ARTIFACT_INTEGRITY_RESULT" = success
-            test "$PUBLIC_LIFECYCLE_RESULT" = success
-            test "$SSH_DELIVERY_RESULT" = success
-            test "$COORDINATOR_RESULT" = success
+            if [ "$REF_NAME" = main ]; then
+              test "$PUBLIC_LIFECYCLE_RESULT" = skipped
+              test "$SSH_DELIVERY_RESULT" = skipped
+              test "$COORDINATOR_RESULT" = skipped
+            else
+              test "$PUBLIC_LIFECYCLE_RESULT" = success
+              test "$SSH_DELIVERY_RESULT" = success
+              test "$COORDINATOR_RESULT" = success
+            fi
             exit 0
           fi
           if [ "$EVENT_NAME" != pull_request ]; then
@@ -1429,20 +1439,15 @@ jobs:
     name: Publish validated production candidate handoff
     needs:
       - artifact-integrity-validation
-      - public-lifecycle-integration
-      - ssh-delivery-retention-integration
-      - coordinator-integration
       - validate-runtime-artifact
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.artifact-integrity-validation.result == 'success' && needs.public-lifecycle-integration.result == 'success' && needs.ssh-delivery-retention-integration.result == 'success' && needs.coordinator-integration.result == 'success' && needs.validate-runtime-artifact.result == 'success' }}
+    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.artifact-integrity-validation.result == 'success' && needs.validate-runtime-artifact.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
       actions: read
     env:
       ARTIFACT_INTEGRITY_RESULT: ${{ needs.artifact-integrity-validation.result }}
-      PUBLIC_LIFECYCLE_RESULT: ${{ needs.public-lifecycle-integration.result }}
-      SSH_DELIVERY_RESULT: ${{ needs.ssh-delivery-retention-integration.result }}
-      COORDINATOR_RESULT: ${{ needs.coordinator-integration.result }}
+      VALIDATE_RUNTIME_ARTIFACT_RESULT: ${{ needs.validate-runtime-artifact.result }}
     steps:
       - name: Checkout handoff validator
         uses: actions/checkout@v4
@@ -1469,9 +1474,7 @@ jobs:
             --run-id "$GITHUB_RUN_ID" \
             --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --artifact-integrity-validation-result "$ARTIFACT_INTEGRITY_RESULT" \
-            --public-lifecycle-integration-result "$PUBLIC_LIFECYCLE_RESULT" \
-            --ssh-delivery-retention-integration-result "$SSH_DELIVERY_RESULT" \
-            --coordinator-integration-result "$COORDINATOR_RESULT"
+            --validate-runtime-artifact-result "$VALIDATE_RUNTIME_ARTIFACT_RESULT"
           jq -e '.authoritative == false and .productionEligible == false and .authorizationRequired == true and .activationAuthorized == false and .run.sourceSha == $sha and .run.id == ($run|tonumber) and .run.attempt == ($attempt|tonumber)' \
             --arg sha "$GITHUB_SHA" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
             "$RUNNER_TEMP/production-candidate-handoff.json" >/dev/null

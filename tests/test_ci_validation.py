@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from scripts import ci_validation
 
@@ -97,22 +98,24 @@ class ClassificationTests(unittest.TestCase):
             repository="tonykslee/ClashCookies",
             workflow_path=ci_validation.CI_WORKFLOW_PATH,
             workflow_revision="a" * 40,
+            workflow_inputs_sha256="e" * 64,
             run_id=123,
             run_attempt=2,
             event="pull_request",
-            source_sha="b" * 40,
-            source_tree_sha="c" * 40,
+            source_head_sha="b" * 40,
+            tested_sha="c" * 40,
+            tested_tree_sha="d" * 40,
             source_ref="feature/example",
-            base_sha="d" * 40,
+            base_sha="f" * 40,
             base_ref="dev",
             classification="high-risk",
             profile=ci_validation.HIGH_RISK_PROFILE,
             integration_profile=ci_validation.FULL_INTEGRATION_PROFILE,
             run_full=True,
         )
-        self.assertEqual(ci_validation.validate_validation_evidence(evidence, repository="tonykslee/ClashCookies", workflow_revision="a" * 40, run_id=123, run_attempt=2, source_sha="b" * 40, source_tree_sha="c" * 40)["run"]["attempt"], 2)
+        self.assertEqual(ci_validation.validate_validation_evidence(evidence, repository="tonykslee/ClashCookies", workflow_revision="a" * 40, workflow_inputs_sha256="e" * 64, run_id=123, run_attempt=2, source_head_sha="b" * 40, tested_sha="c" * 40, source_tree_sha="d" * 40)["run"]["attempt"], 2)
         for mutation in (
-            lambda value: value["source"].update(treeSha="e" * 40),
+            lambda value: value["source"].update(treeSha="a" * 40),
             lambda value: value["workflow"].update(path=ci_validation.RUNTIME_WORKFLOW_PATH),
             lambda value: value["workflow"].update(revision="f" * 40),
             lambda value: value["run"].update(attempt=3),
@@ -120,7 +123,116 @@ class ClassificationTests(unittest.TestCase):
             changed = copy.deepcopy(evidence)
             mutation(changed)
             with self.assertRaises(ValueError):
-                ci_validation.validate_validation_evidence(changed, repository="tonykslee/ClashCookies", workflow_path=ci_validation.CI_WORKFLOW_PATH, workflow_revision="a" * 40, run_id=123, run_attempt=2, source_sha="b" * 40, source_tree_sha="c" * 40)
+                ci_validation.validate_validation_evidence(changed, repository="tonykslee/ClashCookies", workflow_path=ci_validation.CI_WORKFLOW_PATH, workflow_revision="a" * 40, workflow_inputs_sha256="e" * 64, run_id=123, run_attempt=2, source_head_sha="b" * 40, tested_sha="c" * 40, source_tree_sha="d" * 40)
+
+    def test_api_shaped_feature_runs_bind_head_merge_tree_and_ordinary_smoke(self):
+        def evidence(path, integration):
+            return ci_validation.build_validation_evidence(
+                repository="tonykslee/ClashCookies",
+                workflow_path=path,
+                workflow_revision="a" * 40,
+                workflow_inputs_sha256="e" * 64,
+                run_id=123 if path == ci_validation.CI_WORKFLOW_PATH else 124,
+                run_attempt=2,
+                event="pull_request",
+                source_head_sha="b" * 40,
+                tested_sha="c" * 40,
+                tested_tree_sha="d" * 40,
+                source_ref="feature/example",
+                base_sha="f" * 40,
+                base_ref="dev",
+                classification="ordinary",
+                profile=ci_validation.ORDINARY_PROFILE,
+                integration_profile=integration,
+                run_full=True,
+            )
+
+        def step(name, conclusion="success"):
+            return {"name": name, "status": "completed", "conclusion": conclusion}
+
+        ci_jobs = [
+            {"name": "checks", "status": "completed", "conclusion": "success", "steps": [step("Classify changed files"), step("Test"), step("Build"), step("Publish validation evidence")]},
+            {"name": "Real Docker lifecycle", "status": "completed", "conclusion": "success", "steps": [step("Run production wrapper lifecycle tests")]},
+        ]
+        runtime_jobs = [
+            {"name": "Build SHA-bound runtime artifact", "status": "completed", "conclusion": "success", "steps": [step("Publish validation evidence")]},
+            {"name": "Generate authenticated runtime artifact attestation", "status": "completed", "conclusion": "success", "steps": []},
+            {"name": "Validate runtime artifact bytes and provenance", "status": "completed", "conclusion": "success", "steps": []},
+            {"name": "Retrieve and validate runtime artifact", "status": "completed", "conclusion": "success", "steps": [step("Require every validation group to succeed")]},
+        ]
+        for job in runtime_jobs[2:3]:
+            job["status"] = "completed"
+        for name in ("Public lifecycle integration", "Genuine SSH delivery and retained-artifact offline verification", "Coordinator integration group A", "Coordinator integration group B", "Coordinator integration group C", "Coordinator integration group D"):
+            runtime_jobs.append({"name": name, "status": "completed", "conclusion": "skipped", "steps": []})
+        ci_run = {"id": 123, "run_attempt": 2, "event": "pull_request", "path": ci_validation.CI_WORKFLOW_PATH, "head_sha": "b" * 40, "status": "completed", "conclusion": "success", "repository": {"full_name": "tonykslee/ClashCookies"}}
+        runtime_run = {**ci_run, "id": 124, "path": ci_validation.RUNTIME_WORKFLOW_PATH}
+        with patch.object(ci_validation, "_run_jobs", side_effect=[ci_jobs, runtime_jobs]), patch.object(ci_validation, "_verify_trusted_workflow_inputs"):
+            ci_result = ci_validation._verify_feature_run("tonykslee/ClashCookies", ci_validation.CI_WORKFLOW_PATH, ci_run, evidence(ci_validation.CI_WORKFLOW_PATH, ci_validation.ORDINARY_INTEGRATION_PROFILE))
+            runtime_result = ci_validation._verify_feature_run("tonykslee/ClashCookies", ci_validation.RUNTIME_WORKFLOW_PATH, runtime_run, evidence(ci_validation.RUNTIME_WORKFLOW_PATH, ci_validation.ORDINARY_INTEGRATION_PROFILE))
+        self.assertEqual(ci_result["headSha"], "b" * 40)
+        self.assertEqual(ci_result["testedSha"], "c" * 40)
+        self.assertEqual(runtime_result["profile"]["integration"], ci_validation.ORDINARY_INTEGRATION_PROFILE)
+
+    def test_equivalence_path_accepts_actual_api_run_shape_without_workflow_sha(self):
+        def evidence(path, integration):
+            return ci_validation.build_validation_evidence(
+                repository="tonykslee/ClashCookies",
+                workflow_path=path,
+                workflow_revision="a" * 40,
+                workflow_inputs_sha256="e" * 64,
+                run_id=123 if path == ci_validation.CI_WORKFLOW_PATH else 124,
+                run_attempt=2,
+                event="pull_request",
+                source_head_sha="b" * 40,
+                tested_sha="c" * 40,
+                tested_tree_sha="d" * 40,
+                source_ref="feature/example",
+                base_sha="f" * 40,
+                base_ref="dev",
+                classification="ordinary",
+                profile=ci_validation.ORDINARY_PROFILE,
+                integration_profile=integration,
+                run_full=True,
+            )
+
+        def step(name, conclusion="success"):
+            return {"name": name, "status": "completed", "conclusion": conclusion}
+
+        ci_jobs = [
+            {"name": "checks", "status": "completed", "conclusion": "success", "steps": [step("Classify changed files"), step("Test"), step("Build"), step("Publish validation evidence")]},
+            {"name": "Real Docker lifecycle", "status": "completed", "conclusion": "success", "steps": [step("Run production wrapper lifecycle tests")]},
+        ]
+        runtime_jobs = [
+            {"name": "Build SHA-bound runtime artifact", "status": "completed", "conclusion": "success", "steps": [step("Publish validation evidence")]},
+            {"name": "Generate authenticated runtime artifact attestation", "status": "completed", "conclusion": "success", "steps": []},
+            {"name": "Validate runtime artifact bytes and provenance", "status": "completed", "conclusion": "success", "steps": []},
+            {"name": "Retrieve and validate runtime artifact", "status": "completed", "conclusion": "success", "steps": [step("Require every validation group to succeed")]},
+        ]
+        for name in ("Public lifecycle integration", "Genuine SSH delivery and retained-artifact offline verification", "Coordinator integration group A", "Coordinator integration group B", "Coordinator integration group C", "Coordinator integration group D"):
+            runtime_jobs.append({"name": name, "status": "completed", "conclusion": "skipped", "steps": []})
+        run_base = {"run_attempt": 2, "event": "pull_request", "status": "completed", "conclusion": "success", "repository": {"full_name": "tonykslee/ClashCookies"}}
+        ci_run = {**run_base, "id": 123, "path": ci_validation.CI_WORKFLOW_PATH, "head_sha": "b" * 40}
+        runtime_run = {**run_base, "id": 124, "path": ci_validation.RUNTIME_WORKFLOW_PATH, "head_sha": "b" * 40}
+        pull = {
+            "number": 2268,
+            "head": {"sha": "b" * 40, "ref": "feature/example", "repo": {"full_name": "tonykslee/ClashCookies"}},
+            "base": {"sha": "f" * 40, "ref": "dev"},
+            "merge_commit_sha": "c" * 40,
+        }
+        with tempfile.TemporaryDirectory() as directory, patch.object(ci_validation, "_git_tree", return_value="d" * 40), patch.object(ci_validation, "_merged_pull_request", return_value=pull), patch.object(ci_validation, "_workflow_run", side_effect=[ci_run, runtime_run]), patch.object(ci_validation, "_download_artifact_json", side_effect=[evidence(ci_validation.CI_WORKFLOW_PATH, ci_validation.ORDINARY_INTEGRATION_PROFILE), evidence(ci_validation.RUNTIME_WORKFLOW_PATH, ci_validation.ORDINARY_INTEGRATION_PROFILE)]), patch.object(ci_validation, "_run_jobs", side_effect=[ci_jobs, runtime_jobs]), patch.object(ci_validation, "_remote_validation_input_digest", return_value="e" * 64):
+            record = ci_validation.verify_equivalence(
+                root=Path(directory),
+                repository="tonykslee/ClashCookies",
+                target_sha="c" * 40,
+                target_ref="refs/heads/dev",
+                event="push",
+                base_ref=None,
+                head_sha=None,
+                output=Path(directory) / "equivalence.json",
+            )
+        self.assertEqual(record["target"]["treeSha"], "d" * 40)
+        self.assertEqual(record["feature"]["testedSha"], "c" * 40)
+        self.assertEqual(record["feature"]["ci"]["headSha"], "b" * 40)
 
     def test_docs_classifier_differs_by_event_and_push_is_full(self):
         original_entries = ci_validation._changed_entries
@@ -242,6 +354,8 @@ class AggregateWorkflowDecisionTests(unittest.TestCase):
                 overrides.update({"ATTEST_RESULT": "skipped", "ARTIFACT_INTEGRITY_RESULT": "skipped", "PUBLIC_LIFECYCLE_RESULT": "skipped", "SSH_DELIVERY_RESULT": "skipped", "COORDINATOR_RESULT": "skipped"})
             elif event == "pull_request" and classification["integrationProfile"] == ci_validation.ORDINARY_INTEGRATION_PROFILE:
                 overrides.update({"PUBLIC_LIFECYCLE_RESULT": "skipped", "SSH_DELIVERY_RESULT": "skipped", "COORDINATOR_RESULT": "skipped"})
+            elif event == "push":
+                overrides.update({"PUBLIC_LIFECYCLE_RESULT": "skipped", "SSH_DELIVERY_RESULT": "skipped", "COORDINATOR_RESULT": "skipped"})
             code, payload = aggregate_process(**overrides)
             self.assertEqual(code, 0, payload)
 
@@ -252,7 +366,7 @@ class AggregateWorkflowDecisionTests(unittest.TestCase):
             ({"EVENT_NAME": "pull_request", "REF_NAME": "feature/high-risk", "PROFILE": "high-risk-or-unknown", "CLASSIFICATION": "high-risk", "INTEGRATION_PROFILE": "full"}, True),
             ({"EVENT_NAME": "pull_request", "REF_NAME": "feature/unknown", "PROFILE": "high-risk-or-unknown", "CLASSIFICATION": "unknown", "INTEGRATION_PROFILE": "full"}, True),
             ({"EVENT_NAME": "push", "REF_NAME": "dev", "PROFILE": "full-push", "CLASSIFICATION": "ordinary", "INTEGRATION_PROFILE": "full"}, True),
-            ({"EVENT_NAME": "push", "REF_NAME": "main", "PROFILE": "full-push", "CLASSIFICATION": "docs-only", "INTEGRATION_PROFILE": "full"}, True),
+            ({"EVENT_NAME": "push", "REF_NAME": "main", "PROFILE": "full-push", "CLASSIFICATION": "docs-only", "INTEGRATION_PROFILE": "full", "PUBLIC_LIFECYCLE_RESULT": "skipped", "SSH_DELIVERY_RESULT": "skipped", "COORDINATOR_RESULT": "skipped"}, True),
         ]
         for overrides, expected in cases:
             code, payload = aggregate_process(**overrides)
@@ -295,6 +409,22 @@ class AggregateWorkflowDecisionTests(unittest.TestCase):
         self.assertLess(runtime.index("CC_PUBLIC_LIFECYCLE_DATABASE_URL"), runtime.index("CC_RAID_NOOP_DATABASE_URL"))
         self.assertIn("CC_PUBLIC_LIFECYCLE_DATABASE_URL", runtime)
         self.assertIn("CC_RAID_NOOP_DATABASE_URL", runtime)
+
+    def test_workflows_record_positive_reuse_and_keep_fallback_fail_closed(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        runtime = (ROOT / ".github/workflows/runtime-artifact.yml").read_text(encoding="utf-8")
+        self.assertIn("continue-on-error: true", ci)
+        self.assertIn("echo 'reused=false'", ci)
+        self.assertIn("exit 1", ci)
+        self.assertIn("Record validation equivalence reuse", ci)
+        self.assertIn("VALIDATION_WORKFLOW_REVISION", ci)
+        self.assertIn("SOURCE_HEAD_SHA", ci)
+        self.assertIn("TESTED_SHA", ci)
+        self.assertIn("needs: select-validation-profile", ci)
+        self.assertIn("needs.select-validation-profile.outputs.run_full == 'true'", ci)
+        self.assertNotIn("--public-lifecycle-integration-result", runtime)
+        self.assertNotIn("--ssh-delivery-retention-integration-result", runtime)
+        self.assertNotIn("--coordinator-integration-result", runtime)
 
     def test_ambiguous_imports_and_shared_consumers_remain_full(self):
         dynamic = classify_process(

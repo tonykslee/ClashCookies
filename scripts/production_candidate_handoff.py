@@ -24,9 +24,7 @@ import runtime_artifact_provenance as provenance
 MAX_INPUT_BYTES = 4 * 1024 * 1024
 GATE_NAMES = (
     "artifact-integrity-validation",
-    "public-lifecycle-integration",
-    "ssh-delivery-retention-integration",
-    "coordinator-integration",
+    "validate-runtime-artifact",
 )
 
 

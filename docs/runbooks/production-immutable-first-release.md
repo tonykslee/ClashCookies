@@ -30,10 +30,14 @@ lifecycle modules remain the authorities for delivery, preparation, activation,
 replay, readiness, rollback, and recovery.
 
 The candidate verifier also requires the exact successful main validation
-attempt/profile (`.github/workflows/ci.yml`) and records its `checks` and, when
-present, `Real Docker lifecycle` job in the retained verification context. The
-candidate artifact run and the main validation run are separate exact
-run/attempt identities; neither may be replaced by a latest-by-name lookup.
+attempt/profile (`.github/workflows/ci.yml`) and records its `checks` and, for
+the full fallback, `Real Docker lifecycle` job in the retained verification
+context. The candidate artifact run and the main validation run are separate
+exact run/attempt identities; neither may be replaced by a latest-by-name
+lookup. A receiver installation coordinated with M2 must first accept the
+equivalence profile’s checks-only Standard CI context and positive reuse marker
+while retaining legacy full-profile contexts; M1 does not install receiver
+modules or change production admission.
 
 For routine owner operation on Windows, `scripts\deploy-prod.cmd` is the
 repository convenience entry point. It is an orchestration layer over the

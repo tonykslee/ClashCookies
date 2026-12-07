@@ -93,11 +93,14 @@ STANDARD_CI_REQUIRED_JOBS = {
     },
 }
 STANDARD_CI_EQUIVALENCE_PROFILE = "equivalent-feature-validation"
+STANDARD_CI_PROFILE_SELECTOR_JOB = "Select validation profile"
+STANDARD_CI_PROFILE_SELECTOR_STEPS = {"Checkout code", "Classify changed files", "Select validation profile"}
 STANDARD_CI_EQUIVALENCE_REQUIRED_STEPS = {
     "Checkout code",
     "Verify validation equivalence",
     "Classify changed files",
     "Select validation profile",
+    "Record validation equivalence reuse",
     "Publish validation evidence",
 }
 CANDIDATE_EVIDENCE_CONTRACT = "clashcookies.production-candidate-evidence"
@@ -185,23 +188,6 @@ CANDIDATE_REQUIRED_JOBS = {
         "Reject mismatched source expectations with the official verifier",
         "Exercise extracted runtime without install, compile, or Prisma regeneration",
     },
-    "Public lifecycle integration": {
-        "Checkout validation probe only",
-        "Download exact runtime artifact",
-        "Download exact authenticated attestation",
-        "Install pinned official GitHub CLI",
-        "Require supported official GitHub CLI verifier",
-        "Run mandatory public lifecycle integration",
-    },
-    "Genuine SSH delivery and retained-artifact offline verification": {
-        "Checkout validation probe only",
-        "Download exact runtime artifact",
-        "Download exact authenticated attestation",
-        "Install pinned official GitHub CLI",
-        "Require supported official GitHub CLI verifier",
-        "Run mandatory genuine Linux/OpenSSH receiver integration",
-        "Verify retained artifact offline after genuine delivery",
-    },
     "Retrieve and validate runtime artifact": {
         "Require every validation group to succeed",
     },
@@ -212,42 +198,25 @@ CANDIDATE_REQUIRED_JOBS = {
         "Publish validation-gated candidate handoff",
     },
 }
-for _group in ("A", "B", "C", "D"):
-    CANDIDATE_REQUIRED_JOBS[f"Coordinator integration group {_group}"] = {
-        "Checkout validation probe only",
-        "Download exact runtime artifact",
-        "Download exact authenticated attestation",
-        "Install pinned official GitHub CLI",
-        "Require supported official GitHub CLI verifier",
-        "Run required coordinator tests for this measured group",
-    }
-
+CANDIDATE_REMOVED_MAIN_JOBS = {
+    "Public lifecycle integration",
+    "Genuine SSH delivery and retained-artifact offline verification",
+    "Coordinator integration group A",
+    "Coordinator integration group B",
+    "Coordinator integration group C",
+    "Coordinator integration group D",
+}
 CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS = {
     "Validate runtime artifact bytes and provenance": {
         "Install disposable OpenSSH receiver for integration evidence",
         "Prepare exact receiver identity and offline expectation",
         "Verify genuine attestation offline without token or network",
     },
-    "Public lifecycle integration": {
-        "Prepare isolated integration runner",
-        "Prepare isolated migration databases and runtime inputs",
-        "Prepare mandatory migration rehearsal runtime",
-        "Initialize verified existing-schema migration baselines",
-        "Run mandatory existing-schema baseline migration rehearsal",
-        "Run mandatory migration-bearing wrapper lifecycle rehearsal",
-    },
-    "Genuine SSH delivery and retained-artifact offline verification": {
-        "Prepare isolated integration runner",
-    },
 }
 CANDIDATE_ALLOWED_OPTIONAL_STEPS = {
     "Build SHA-bound runtime artifact": {"Checkout exact workflow revision", "Publish validation evidence", "Upload runtime validation evidence"},
     "Validate runtime artifact bytes and provenance": {"Clean disposable validation services"},
-    "Public lifecycle integration": {"Clean isolated integration services"},
-    "Genuine SSH delivery and retained-artifact offline verification": {"Clean isolated integration services"},
 }
-for _group in ("A", "B", "C", "D"):
-    CANDIDATE_ALLOWED_OPTIONAL_STEPS[f"Coordinator integration group {_group}"] = {"Clean isolated integration services"}
 
 # GitHub adds these bounded housekeeping steps to API job responses. They are
 # accepted only for the exact action steps used by this workflow; arbitrary
@@ -256,14 +225,9 @@ CANDIDATE_PLATFORM_GENERATED_STEPS = {
     "Build SHA-bound runtime artifact": {"Set up job", "Post Checkout exact workflow revision", "Complete job"},
     "Generate authenticated runtime artifact attestation": {"Set up job", "Complete job"},
     "Validate runtime artifact bytes and provenance": {"Set up job", "Post Checkout validation probe only", "Complete job"},
-    "Public lifecycle integration": {"Set up job", "Post Checkout validation probe only", "Complete job"},
-    "Genuine SSH delivery and retained-artifact offline verification": {"Set up job", "Post Checkout validation probe only", "Complete job"},
     "Retrieve and validate runtime artifact": {"Set up job", "Complete job"},
     "Publish validated production candidate handoff": {"Set up job", "Post Checkout handoff validator", "Complete job"},
 }
-for _group in ("A", "B", "C", "D"):
-    CANDIDATE_PLATFORM_GENERATED_STEPS[f"Coordinator integration group {_group}"] = {"Set up job", "Post Checkout validation probe only", "Complete job"}
-    CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS[f"Coordinator integration group {_group}"] = {"Prepare isolated integration runner"}
 
 
 class ProvenanceError(RuntimeError):
@@ -2101,6 +2065,36 @@ def _validate_job_chronology(job: dict[str, Any], run_metadata: dict[str, Any]) 
     return completed
 
 
+def _validate_standard_ci_profile_selector(job: dict[str, Any], source_sha: str, run_id: int, run_attempt: int) -> None:
+    require(job.get("status") == "completed" and job.get("conclusion") == "success", "standard CI profile selector did not succeed")
+    require(type(job.get("id")) is int and job["id"] > 0 and job.get("head_sha") == source_sha and job.get("run_id") == run_id and job.get("run_attempt") == run_attempt, "standard CI profile selector identity is not exact")
+    _parse_timestamp(job.get("started_at"), "standard CI profile selector.started_at")
+    _parse_timestamp(job.get("completed_at"), "standard CI profile selector.completed_at")
+    steps = job.get("steps")
+    require(isinstance(steps, list) and len(steps) <= 32, "standard CI profile selector steps are missing or unbounded")
+    by_name: dict[str, dict[str, Any]] = {}
+    for step in steps:
+        require(isinstance(step, dict), "standard CI profile selector step is malformed")
+        step_name = require_string(step.get("name"), "standard CI profile selector step.name")
+        require(step_name not in by_name, "standard CI profile selector step is duplicated")
+        by_name[step_name] = step
+    for step_name in STANDARD_CI_PROFILE_SELECTOR_STEPS:
+        step = by_name.get(step_name)
+        require(step is not None and step.get("status") == "completed" and step.get("conclusion") == "success", f"standard CI profile selector step did not succeed: {step_name}")
+    verify = by_name.get("Verify validation equivalence")
+    require(verify is not None and verify.get("status") == "completed", "standard CI profile selector verifier step is missing")
+    record = by_name.get("Record validation equivalence reuse")
+    upload = by_name.get("Upload validation-equivalence evidence")
+    if verify.get("conclusion") == "success":
+        require(record is not None and record.get("status") == "completed" and record.get("conclusion") == "success", "standard CI profile selector reuse record is missing")
+        require(upload is not None and upload.get("status") == "completed" and upload.get("conclusion") == "success", "standard CI profile selector equivalence artifact is missing")
+    else:
+        require(verify.get("conclusion") == "failure", "standard CI profile selector verifier has an ambiguous conclusion")
+        for step_name in ("Record validation equivalence reuse", "Upload validation-equivalence evidence"):
+            step = by_name.get(step_name)
+            require(step is not None and step.get("status") == "completed" and step.get("conclusion") == "skipped", f"standard CI fallback selector step is contradictory: {step_name}")
+
+
 def validate_standard_ci_run(source_sha: str, run_id: int, run_attempt: int, run_metadata: dict[str, Any], jobs: list[dict[str, Any]], *, now: datetime | None = None) -> dict[str, Any]:
     """Independently prove the exact successful main Standard CI attempt."""
     require_sha(source_sha, "standard CI source SHA")
@@ -2119,13 +2113,16 @@ def validate_standard_ci_run(source_sha: str, run_id: int, run_attempt: int, run
     seen: set[str] = set()
     summaries: list[dict[str, Any]] = []
     job_ids: set[int] = set()
-    has_equivalence_step = False
+    has_equivalence_profile = False
     has_full_steps = False
     for job in jobs:
         require(isinstance(job, dict), "standard CI job is malformed")
         require(type(job.get("id")) is int and job["id"] > 0 and job["id"] not in job_ids, "standard CI job ID is duplicated or malformed")
         job_ids.add(job["id"])
         name = require_string(job.get("name"), "standard CI job.name")
+        if name == STANDARD_CI_PROFILE_SELECTOR_JOB:
+            _validate_standard_ci_profile_selector(job, source_sha, run_id, run_attempt)
+            continue
         require(name in STANDARD_CI_REQUIRED_JOBS and name not in seen, f"unexpected or duplicate standard CI job: {name}")
         seen.add(name)
         is_skipped = job.get("status") == "completed" and job.get("conclusion") == "skipped"
@@ -2143,8 +2140,8 @@ def validate_standard_ci_run(source_sha: str, run_id: int, run_attempt: int, run
             step_name = require_string(step.get("name"), "standard CI job.step.name")
             require(step_name not in step_by_name, f"standard CI job step is duplicated: {name}/{step_name}")
             step_by_name[step_name] = step
-        if name == "checks" and "Verify validation equivalence" in step_by_name:
-            has_equivalence_step = True
+        if name == "checks" and step_by_name.get("Verify validation equivalence", {}).get("conclusion") == "success":
+            has_equivalence_profile = True
             for step_name in STANDARD_CI_EQUIVALENCE_REQUIRED_STEPS:
                 step = step_by_name.get(step_name)
                 require(step is not None and step.get("status") == "completed" and step.get("conclusion") == "success", f"standard CI equivalence step did not succeed: {name}/{step_name}")
@@ -2155,7 +2152,7 @@ def validate_standard_ci_run(source_sha: str, run_id: int, run_attempt: int, run
             has_full_steps = True
         if name == "Real Docker lifecycle" and is_skipped:
             continue
-        if name == "checks" and has_equivalence_step and not has_full_steps:
+        if name == "checks" and has_equivalence_profile and not has_full_steps:
             summaries.append({"id": job["id"], "runId": run_id, "runAttempt": run_attempt, "headSha": source_sha, "name": name, "status": "completed", "conclusion": "success", "startedAt": job["started_at"], "completedAt": job["completed_at"], "steps": [{"name": step_name, "status": "completed", "conclusion": "success"} for step_name in sorted(STANDARD_CI_EQUIVALENCE_REQUIRED_STEPS)]})
             continue
         for step_name in STANDARD_CI_REQUIRED_JOBS[name]:
@@ -2163,7 +2160,7 @@ def validate_standard_ci_run(source_sha: str, run_id: int, run_attempt: int, run
             require(step is not None and step.get("status") == "completed" and step.get("conclusion") == "success", f"standard CI mandatory step did not succeed: {name}/{step_name}")
         summaries.append({"id": job["id"], "runId": run_id, "runAttempt": run_attempt, "headSha": source_sha, "name": name, "status": "completed", "conclusion": "success", "startedAt": job["started_at"], "completedAt": job["completed_at"], "steps": [{"name": step_name, "status": "completed", "conclusion": "success"} for step_name in sorted(STANDARD_CI_REQUIRED_JOBS[name])]})
     require("checks" in seen, "standard CI checks job is missing")
-    if has_equivalence_step and not has_full_steps:
+    if has_equivalence_profile and not has_full_steps:
         require(seen <= {"checks", "Real Docker lifecycle"}, "standard CI equivalence profile contains unexpected jobs")
         if "Real Docker lifecycle" in seen:
             docker = next(job for job in jobs if job["name"] == "Real Docker lifecycle")
@@ -2194,12 +2191,19 @@ def validate_completed_candidate_run(request: ArtifactSelectionRequest, run_meta
     updated_at = _parse_timestamp(run_metadata.get("updated_at"), "run.updated_at")
     require(isinstance(jobs, list) and 0 < len(jobs) <= MAX_ACTIONS_JOBS, "candidate exact-attempt jobs are missing or unbounded")
     by_name: dict[str, dict[str, Any]] = {}
+    seen_job_ids: set[int] = set()
+    seen_removed_names: set[str] = set()
     job_completion_times: list[datetime] = []
     for job in jobs:
         require(isinstance(job, dict), "candidate exact-attempt job is malformed")
         require(type(job.get("id")) is int and job["id"] > 0, "candidate exact-attempt job ID is malformed")
-        require(job["id"] not in {existing.get("id") for existing in by_name.values()}, "candidate exact-attempt job ID is duplicated")
+        require(job["id"] not in seen_job_ids, "candidate exact-attempt job ID is duplicated")
+        seen_job_ids.add(job["id"])
         name = require_string(job.get("name"), "job.name")
+        if name in CANDIDATE_REMOVED_MAIN_JOBS and job.get("status") == "completed" and job.get("conclusion") == "skipped":
+            require(name not in seen_removed_names, f"candidate removed job is duplicated: {name}")
+            seen_removed_names.add(name)
+            continue
         require(name in CANDIDATE_REQUIRED_JOBS, f"unexpected or ambiguous candidate job: {name}")
         require(name not in by_name, f"candidate job is duplicated: {name}")
         require(job.get("status") == "completed" and job.get("conclusion") == "success", f"candidate mandatory job did not succeed: {name}")
