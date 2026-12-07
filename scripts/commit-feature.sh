@@ -25,8 +25,20 @@ if [ -z "${pr_title// }" ]; then
   exit 1
 fi
 
-if [ -z "$(git status --porcelain)" ]; then
+# Publish only what was explicitly staged. This script never stages files, and
+# refuses untracked or unstaged ones so local files cannot be swept into a commit.
+# --untracked-files=all overrides any local setting that hides untracked files.
+worktree_status="$(git status --porcelain --untracked-files=all)"
+if [ -z "$worktree_status" ]; then
   echo "No changes to commit."
+  exit 1
+fi
+
+not_staged="$(printf '%s\n' "$worktree_status" | grep '^.[^ ]' || true)"
+if [ -n "$not_staged" ]; then
+  echo "Refusing to publish: these files are untracked or have unstaged changes." >&2
+  printf '%s\n' "$not_staged" >&2
+  echo "Stage each intended file with 'git add -- <path>'. Move unrelated files out of the checkout, or list local-only files in .git/info/exclude." >&2
   exit 1
 fi
 
@@ -73,7 +85,8 @@ fi
   fi
 } > "$pr_body_file"
 
-git add -A
+echo "Publishing staged files:"
+git diff --cached --name-status
 git commit -F "$commit_msg_file"
 git push -u origin HEAD
 
