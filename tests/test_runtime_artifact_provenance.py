@@ -49,6 +49,8 @@ RUN_ATTEMPT = 2
 STANDARD_CI_RUN_ID = 45506759752
 STANDARD_CI_RUN_ATTEMPT = 1
 MAIN_SOURCE_SHA = "1" * 40
+ACTUAL_STANDARD_CI_SOURCE_SHA = "33a01086c4035d6d3039c815e371298e4dcca468"
+ACTUAL_STANDARD_CI_RUN_ID = 47705880647
 ARTIFACT_ID = 1234567890
 ARTIFACT_ZIP_SHA = "9" * 64
 ARTIFACT_ZIP_BYTES = 2048
@@ -435,6 +437,58 @@ def standard_ci_jobs(request: object | None = None) -> list[dict[str, object]]:
     } for index, (name, steps) in enumerate(provenance.STANDARD_CI_REQUIRED_JOBS.items(), 20)]
 
 
+def actual_standard_ci_run_metadata(attempt: int) -> dict[str, object]:
+    """Return the exact run-level API evidence from Standard CI run 47705880647."""
+    timestamps = {
+        2: ("2026-12-06T21:50:45Z", "2026-12-06T21:50:44Z", "2026-12-06T21:56:37Z"),
+        3: ("2026-12-06T23:19:17Z", "2026-12-06T23:19:15Z", "2026-12-06T23:24:09Z"),
+    }
+    created_at, run_started_at, updated_at = timestamps[attempt]
+    return {
+        "id": ACTUAL_STANDARD_CI_RUN_ID,
+        "run_attempt": attempt,
+        "event": "push",
+        "status": "completed",
+        "conclusion": "success",
+        "path": provenance.STANDARD_CI_WORKFLOW,
+        "created_at": created_at,
+        "run_started_at": run_started_at,
+        "updated_at": updated_at,
+        "head_sha": ACTUAL_STANDARD_CI_SOURCE_SHA,
+        "head_branch": "main",
+        "pull_requests": [],
+    }
+
+
+def actual_standard_ci_jobs(attempt: int) -> list[dict[str, object]]:
+    """Return required job identity/timing fields from the exact API attempts."""
+    job_times = {
+        2: {
+            "checks": (146261791662, "2026-12-06T21:50:48Z", "2026-12-06T21:56:36Z"),
+            "Real Docker lifecycle": (146261793686, "2026-12-06T21:45:46Z", "2026-12-06T21:47:55Z"),
+        },
+        3: {
+            "checks": (146290665230, "2026-12-06T23:19:19Z", "2026-12-06T23:24:09Z"),
+            "Real Docker lifecycle": (146290665598, "2026-12-06T23:19:19Z", "2026-12-06T23:21:23Z"),
+        },
+    }
+    return [
+        {
+            "id": job_times[attempt][name][0],
+            "name": name,
+            "status": "completed",
+            "conclusion": "success",
+            "run_id": ACTUAL_STANDARD_CI_RUN_ID,
+            "run_attempt": attempt,
+            "head_sha": ACTUAL_STANDARD_CI_SOURCE_SHA,
+            "started_at": job_times[attempt][name][1],
+            "completed_at": job_times[attempt][name][2],
+            "steps": [{"name": step, "status": "completed", "conclusion": "success"} for step in sorted(steps)],
+        }
+        for name, steps in provenance.STANDARD_CI_REQUIRED_JOBS.items()
+    ]
+
+
 def authoritative_evidence_for(identity: object) -> object:
     return replace(
         validate(),
@@ -776,6 +830,68 @@ class RuntimeArtifactProvenanceTests(unittest.TestCase):
         self.assertEqual(loaded["standardCi"]["jobs"][0]["startedAt"], "2026-11-25T19:40:16Z")
         self.assertEqual(loaded["jobs"][0]["startedAt"], "2026-11-25T19:45:16Z")
 
+    def test_actual_standard_ci_partial_and_full_reruns_ignore_timestamp_ordering(self) -> None:
+        identity = replace(trusted_identity(), source_sha=ACTUAL_STANDARD_CI_SOURCE_SHA, archive_name=f"clashcookies-runtime-{ACTUAL_STANDARD_CI_SOURCE_SHA}.tar.gz")
+        for attempt in (2, 3):
+            with self.subTest(attempt=attempt):
+                metadata = actual_standard_ci_run_metadata(attempt)
+                jobs = actual_standard_ci_jobs(attempt)
+                result = provenance.validate_standard_ci_run(
+                    ACTUAL_STANDARD_CI_SOURCE_SHA,
+                    ACTUAL_STANDARD_CI_RUN_ID,
+                    attempt,
+                    metadata,
+                    jobs,
+                    now=datetime(2026, 12, 7, tzinfo=timezone.utc),
+                )
+                retained = {
+                    "workflow": result["workflow"],
+                    "runId": result["runId"],
+                    "runAttempt": result["runAttempt"],
+                    "sourceSha": result["sourceSha"],
+                    "status": result["status"],
+                    "conclusion": result["conclusion"],
+                    "createdAt": result["createdAt"],
+                    "startedAt": result["startedAt"],
+                    "updatedAt": result["updatedAt"],
+                    "jobs": result["jobs"],
+                }
+                provenance._validate_standard_ci_context(retained, identity)
+
+    def test_standard_ci_still_rejects_identity_and_incomplete_success_evidence(self) -> None:
+        metadata = actual_standard_ci_run_metadata(3)
+        jobs = actual_standard_ci_jobs(3)
+        cases = []
+
+        wrong_source = copy.deepcopy(metadata)
+        wrong_source["head_sha"] = "4" * 40
+        cases.append((wrong_source, jobs, ACTUAL_STANDARD_CI_SOURCE_SHA, ACTUAL_STANDARD_CI_RUN_ID, 3, "source"))
+
+        wrong_run = copy.deepcopy(metadata)
+        wrong_run["id"] += 1
+        cases.append((wrong_run, jobs, ACTUAL_STANDARD_CI_SOURCE_SHA, ACTUAL_STANDARD_CI_RUN_ID, 3, "run identity"))
+
+        wrong_attempt = copy.deepcopy(metadata)
+        wrong_attempt["run_attempt"] = 2
+        cases.append((wrong_attempt, jobs, ACTUAL_STANDARD_CI_SOURCE_SHA, ACTUAL_STANDARD_CI_RUN_ID, 3, "run identity"))
+
+        wrong_workflow = copy.deepcopy(metadata)
+        wrong_workflow["path"] = ".github/workflows/other.yml"
+        cases.append((wrong_workflow, jobs, ACTUAL_STANDARD_CI_SOURCE_SHA, ACTUAL_STANDARD_CI_RUN_ID, 3, "workflow"))
+
+        failed_job = copy.deepcopy(jobs)
+        failed_job[0]["conclusion"] = "failure"
+        cases.append((metadata, failed_job, ACTUAL_STANDARD_CI_SOURCE_SHA, ACTUAL_STANDARD_CI_RUN_ID, 3, "did not succeed"))
+
+        missing_step = copy.deepcopy(jobs)
+        missing_step[0]["steps"] = [step for step in missing_step[0]["steps"] if step["name"] != "Build"]
+        cases.append((metadata, missing_step, ACTUAL_STANDARD_CI_SOURCE_SHA, ACTUAL_STANDARD_CI_RUN_ID, 3, "mandatory step"))
+
+        for case_metadata, case_jobs, source_sha, run_id, attempt, message in cases:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(provenance.ProvenanceError, message):
+                    provenance.validate_standard_ci_run(source_sha, run_id, attempt, case_metadata, case_jobs)
+
     def test_job_start_must_follow_both_run_boundaries_and_creation_inversion_tolerance(self) -> None:
         request = main_selection_request()
         candidate_metadata = candidate_run_metadata(request)
@@ -790,12 +906,6 @@ class RuntimeArtifactProvenanceTests(unittest.TestCase):
         excessive["created_at"] = "2026-11-25T19:45:17Z"
         with self.assertRaisesRegex(provenance.ProvenanceError, "creation/start"):
             provenance.validate_completed_candidate_run(request, excessive, candidate_jobs(), standard_ci_metadata=standard_ci_run_metadata(request), standard_ci_jobs=standard_ci_jobs(request))
-
-        excessive_standard = standard_ci_run_metadata(request)
-        excessive_standard["created_at"] = "2026-11-25T19:40:17Z"
-        excessive_standard["run_started_at"] = "2026-11-25T19:40:15Z"
-        with self.assertRaisesRegex(provenance.ProvenanceError, "creation/start"):
-            provenance.validate_completed_candidate_run(request, candidate_run_metadata(request), candidate_jobs(), standard_ci_metadata=excessive_standard, standard_ci_jobs=standard_ci_jobs(request))
 
     def test_selection_rejects_incomplete_api_pages_future_artifacts_and_contradictory_time(self) -> None:
         request = selection_request()
