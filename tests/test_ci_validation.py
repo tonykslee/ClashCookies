@@ -1,5 +1,6 @@
 import json
 import os
+import copy
 import shutil
 import subprocess
 import sys
@@ -91,6 +92,36 @@ def classify_process(changes, event, *, invalid_base=False, base_files=None):
 
 
 class ClassificationTests(unittest.TestCase):
+    def test_validation_evidence_binds_tree_workflow_profile_and_attempt(self):
+        evidence = ci_validation.build_validation_evidence(
+            repository="tonykslee/ClashCookies",
+            workflow_path=ci_validation.CI_WORKFLOW_PATH,
+            workflow_revision="a" * 40,
+            run_id=123,
+            run_attempt=2,
+            event="pull_request",
+            source_sha="b" * 40,
+            source_tree_sha="c" * 40,
+            source_ref="feature/example",
+            base_sha="d" * 40,
+            base_ref="dev",
+            classification="high-risk",
+            profile=ci_validation.HIGH_RISK_PROFILE,
+            integration_profile=ci_validation.FULL_INTEGRATION_PROFILE,
+            run_full=True,
+        )
+        self.assertEqual(ci_validation.validate_validation_evidence(evidence, repository="tonykslee/ClashCookies", workflow_revision="a" * 40, run_id=123, run_attempt=2, source_sha="b" * 40, source_tree_sha="c" * 40)["run"]["attempt"], 2)
+        for mutation in (
+            lambda value: value["source"].update(treeSha="e" * 40),
+            lambda value: value["workflow"].update(path=ci_validation.RUNTIME_WORKFLOW_PATH),
+            lambda value: value["workflow"].update(revision="f" * 40),
+            lambda value: value["run"].update(attempt=3),
+        ):
+            changed = copy.deepcopy(evidence)
+            mutation(changed)
+            with self.assertRaises(ValueError):
+                ci_validation.validate_validation_evidence(changed, repository="tonykslee/ClashCookies", workflow_path=ci_validation.CI_WORKFLOW_PATH, workflow_revision="a" * 40, run_id=123, run_attempt=2, source_sha="b" * 40, source_tree_sha="c" * 40)
+
     def test_docs_classifier_differs_by_event_and_push_is_full(self):
         original_entries = ci_validation._changed_entries
         original_git = ci_validation._git

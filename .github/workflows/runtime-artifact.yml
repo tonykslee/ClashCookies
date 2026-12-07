@@ -42,6 +42,7 @@ jobs:
       classification: ${{ steps.build.outputs.classification }}
       profile: ${{ steps.build.outputs.profile }}
       integration_profile: ${{ steps.build.outputs.integration_profile }}
+      reused_validation: ${{ steps.build.outputs.reused_validation }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -68,23 +69,53 @@ jobs:
           GITHUB_REPOSITORY_OWNER_ID: ${{ github.repository_owner_id }}
           GITHUB_SHA: ${{ github.sha }}
           GITHUB_SERVER_URL: ${{ github.server_url }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          reused_validation=false
+          if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF" == "refs/heads/dev" ]]; then
+            set +e
+            python scripts/ci_validation.py verify-equivalence \
+              --repository "$GITHUB_REPOSITORY" \
+              --event "$GITHUB_EVENT_NAME" \
+              --target-sha "$GITHUB_SHA" \
+              --target-ref "$GITHUB_REF" \
+              --output "$RUNNER_TEMP/validation-equivalence-evidence.json" \
+              >"$RUNNER_TEMP/validation-equivalence.log" 2>&1
+            equivalence_status=$?
+            set -e
+            if [[ "$equivalence_status" -eq 0 ]]; then
+              reused_validation=true
+              cat "$RUNNER_TEMP/validation-equivalence.log"
+            else
+              cat "$RUNNER_TEMP/validation-equivalence.log" >&2
+            fi
+          fi
           if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
             validation_base="$RUNTIME_ARTIFACT_PR_BASE_SHA"
           else
             validation_base="$PUSH_BEFORE_SHA"
           fi
           classification="$(python scripts/ci_validation.py classify --base "$validation_base" --head "$GITHUB_SHA" --event "$GITHUB_EVENT_NAME")"
+          if [[ "$reused_validation" == true ]]; then
+            classification_name="$(jq -r '.feature.ci.profile.classification' "$RUNNER_TEMP/validation-equivalence-evidence.json")"
+            profile="$(jq -r '.feature.ci.profile.validation' "$RUNNER_TEMP/validation-equivalence-evidence.json")"
+            integration_profile="$(jq -r '.feature.ci.profile.integration' "$RUNNER_TEMP/validation-equivalence-evidence.json")"
+            run_full=false
+          else
+            classification_name="$(printf '%s' "$classification" | jq -r '.classification')"
+            profile="$(printf '%s' "$classification" | jq -r '.profile')"
+            integration_profile="$(printf '%s' "$classification" | jq -r '.integrationProfile')"
+            run_full="$(printf '%s' "$classification" | jq -r '.runFull')"
+          fi
           printf '%s\n' "$classification" | jq -r '"Classification: \(.classification) / \(.profile)\nChanged paths: \(.changedFiles | join(", "))\nReason: \(.reasons | join("; "))"' >> "$GITHUB_STEP_SUMMARY"
-          run_full="$(printf '%s' "$classification" | jq -r '.runFull')"
-          integration_profile="$(printf '%s' "$classification" | jq -r '.integrationProfile')"
           echo "run_full=$run_full" >> "$GITHUB_OUTPUT"
-          echo "classification=$(printf '%s' "$classification" | jq -r '.classification')" >> "$GITHUB_OUTPUT"
-          echo "profile=$(printf '%s' "$classification" | jq -r '.profile')" >> "$GITHUB_OUTPUT"
+          echo "classification=$classification_name" >> "$GITHUB_OUTPUT"
+          echo "profile=$profile" >> "$GITHUB_OUTPUT"
           echo "integration_profile=$integration_profile" >> "$GITHUB_OUTPUT"
+          echo "reused_validation=$reused_validation" >> "$GITHUB_OUTPUT"
           if [[ "$run_full" != "true" ]]; then
-            echo "Docs-only pull request: runtime artifact and integration jobs are not required."
+            echo "No runtime artifact is required for this validation profile."
             exit 0
           fi
           mkdir -p "$RUNNER_TEMP/runtime-artifact"
@@ -109,6 +140,29 @@ jobs:
           path: ${{ runner.temp }}/runtime-artifact
           if-no-files-found: error
           retention-days: 3
+          include-hidden-files: true
+
+      - name: Publish validation evidence
+        env:
+          VALIDATION_EVIDENCE_OUTPUT: ${{ runner.temp }}/validation-evidence.json
+          VALIDATION_WORKFLOW_PATH: .github/workflows/runtime-artifact.yml
+          VALIDATION_CLASSIFICATION: ${{ steps.build.outputs.classification }}
+          VALIDATION_PROFILE: ${{ steps.build.outputs.profile }}
+          VALIDATION_INTEGRATION_PROFILE: ${{ steps.build.outputs.integration_profile }}
+          VALIDATION_RUN_FULL: ${{ steps.build.outputs.run_full }}
+          VALIDATION_ORIGIN: ${{ github.event_name == 'pull_request' && 'feature-pr' || 'hosted-validation' }}
+          SOURCE_REF: ${{ github.head_ref || github.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE_REF: ${{ github.event.pull_request.base.ref || github.ref_name }}
+        run: python scripts/ci_validation.py emit-evidence
+
+      - name: Upload runtime validation evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-validation-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/validation-evidence.json
+          if-no-files-found: error
+          retention-days: 7
           include-hidden-files: true
 
   attest-runtime-artifact:
@@ -1297,6 +1351,7 @@ jobs:
           CLASSIFICATION: ${{ needs.build-runtime-artifact.outputs.classification }}
           PROFILE: ${{ needs.build-runtime-artifact.outputs.profile }}
           INTEGRATION_PROFILE: ${{ needs.build-runtime-artifact.outputs.integration_profile }}
+          VALIDATION_REUSED: ${{ needs.build-runtime-artifact.outputs.reused_validation || 'false' }}
           ARTIFACT_INTEGRITY_RESULT: ${{ needs.artifact-integrity-validation.result }}
           PUBLIC_LIFECYCLE_RESULT: ${{ needs.public-lifecycle-integration.result }}
           SSH_DELIVERY_RESULT: ${{ needs.ssh-delivery-retention-integration.result }}
@@ -1308,6 +1363,10 @@ jobs:
           test -n "$EVENT_NAME"
           test -n "$REF_NAME"
           test "$BUILD_RESULT" = success
+          if [ "$EVENT_NAME" = push ] && [ "$REF_NAME" = dev ] && [ "${VALIDATION_REUSED:-false}" = true ]; then
+             echo 'Exact validated feature evidence was reused for this dev push.' >> "$GITHUB_STEP_SUMMARY"
+             exit 0
+           fi
           case "$VALIDATION_RUN_FULL" in
             true|false) ;;
             *) exit 1 ;;

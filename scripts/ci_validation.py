@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import re
 import subprocess
 import sys
+from urllib.parse import quote
+from zipfile import BadZipFile, ZipFile
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +22,15 @@ ORDINARY_PROFILE = "ordinary-application"
 HIGH_RISK_PROFILE = "high-risk-or-unknown"
 ORDINARY_INTEGRATION_PROFILE = "ordinary-smoke"
 FULL_INTEGRATION_PROFILE = "full"
+VALIDATION_EVIDENCE_CONTRACT = "clashcookies.feature-validation-evidence"
+VALIDATION_EVIDENCE_VERSION = 1
+VALIDATION_EQUIVALENCE_PROFILE = "equivalent-feature-validation"
+VALIDATION_FRESH_PUSH_PROFILE = "fresh-push-validation"
+CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
+RUNTIME_WORKFLOW_PATH = ".github/workflows/runtime-artifact.yml"
+EQUIVALENCE_ARTIFACT_PREFIX = "validation-equivalence-evidence"
+CI_EVIDENCE_ARTIFACT_PREFIX = "ci-validation-evidence"
+RUNTIME_EVIDENCE_ARTIFACT_PREFIX = "runtime-validation-evidence"
 
 _SHA = re.compile(r"^[0-9a-f]{40}$", re.IGNORECASE)
 _DOC = re.compile(r"^(?:docs/(?:.*/)?[^/]+\.(?:md|mdx)|README\.md|CHANGELOG\.md|CONTRIBUTING\.md)$")
@@ -41,6 +53,145 @@ _HIGH_RISK_TOKENS = ("migration", "deploy", "runtime", "provenance", "startup", 
 _ORDINARY_PREFIXES = ("src/helper/", "src/utils/", "src/commands/")
 
 
+def _valid_sha(value: Any) -> bool:
+    return isinstance(value, str) and _SHA.fullmatch(value) is not None
+
+
+def _valid_positive_int(value: Any) -> bool:
+    return type(value) is int and value > 0
+
+
+def build_validation_evidence(
+    *,
+    repository: str,
+    workflow_path: str,
+    workflow_revision: str,
+    run_id: int,
+    run_attempt: int,
+    event: str,
+    source_sha: str,
+    source_tree_sha: str,
+    source_ref: str,
+    base_sha: str | None,
+    base_ref: str | None,
+    classification: str,
+    profile: str,
+    integration_profile: str,
+    run_full: bool,
+    origin: str = "feature-pr",
+) -> dict[str, Any]:
+    """Create the bounded evidence record emitted by a hosted validation run."""
+    if not repository or workflow_path not in {CI_WORKFLOW_PATH, RUNTIME_WORKFLOW_PATH}:
+        raise ValueError("validation evidence repository or workflow is unsupported")
+    if not _valid_sha(workflow_revision) or not _valid_sha(source_sha) or not _valid_sha(source_tree_sha):
+        raise ValueError("validation evidence requires immutable Git SHAs")
+    if not _valid_positive_int(run_id) or not _valid_positive_int(run_attempt):
+        raise ValueError("validation evidence run identity is invalid")
+    if event not in {"pull_request", "push"} or not source_ref:
+        raise ValueError("validation evidence event or source ref is invalid")
+    if classification not in {"docs-only", "ordinary", "high-risk", "unknown"}:
+        raise ValueError("validation evidence classification is invalid")
+    if profile not in {DOCS_ONLY_PROFILE, ORDINARY_PROFILE, HIGH_RISK_PROFILE, FULL_PUSH_PROFILE}:
+        raise ValueError("validation evidence profile is invalid")
+    if integration_profile not in {DOCS_ONLY_PROFILE, ORDINARY_INTEGRATION_PROFILE, FULL_INTEGRATION_PROFILE}:
+        raise ValueError("validation evidence integration profile is invalid")
+    if not isinstance(run_full, bool):
+        raise ValueError("validation evidence run_full is invalid")
+    return {
+        "contract": VALIDATION_EVIDENCE_CONTRACT,
+        "version": VALIDATION_EVIDENCE_VERSION,
+        "repository": repository,
+        "workflow": {
+            "path": workflow_path,
+            "revision": workflow_revision.lower(),
+        },
+        "run": {
+            "id": run_id,
+            "attempt": run_attempt,
+            "event": event,
+            "sourceSha": source_sha.lower(),
+        },
+        "source": {
+            "sha": source_sha.lower(),
+            "treeSha": source_tree_sha.lower(),
+            "ref": source_ref,
+            "baseSha": base_sha.lower() if isinstance(base_sha, str) else None,
+            "baseRef": base_ref,
+        },
+        "profile": {
+            "classification": classification,
+            "validation": profile,
+            "integration": integration_profile,
+            "runFull": run_full,
+        },
+        "origin": origin,
+    }
+
+
+def validate_validation_evidence(
+    evidence: Any,
+    *,
+    repository: str | None = None,
+    workflow_path: str | None = None,
+    workflow_revision: str | None = None,
+    run_id: int | None = None,
+    run_attempt: int | None = None,
+    source_sha: str | None = None,
+    source_tree_sha: str | None = None,
+    event: str | None = None,
+) -> dict[str, Any]:
+    """Validate hosted evidence shape before any equivalence decision."""
+    if not isinstance(evidence, dict) or set(evidence) != {"contract", "version", "repository", "workflow", "run", "source", "profile", "origin"}:
+        raise ValueError("validation evidence is missing or has unexpected fields")
+    if evidence["contract"] != VALIDATION_EVIDENCE_CONTRACT or evidence["version"] != VALIDATION_EVIDENCE_VERSION:
+        raise ValueError("validation evidence contract is unsupported")
+    if repository is not None and evidence["repository"] != repository:
+        raise ValueError("validation evidence repository mismatch")
+    workflow = evidence["workflow"]
+    run = evidence["run"]
+    source = evidence["source"]
+    profile = evidence["profile"]
+    if not isinstance(workflow, dict) or set(workflow) != {"path", "revision"} or not _valid_sha(workflow.get("revision")):
+        raise ValueError("validation evidence workflow identity is malformed")
+    if workflow_path is not None and workflow.get("path") != workflow_path:
+        raise ValueError("validation evidence workflow mismatch")
+    if workflow_revision is not None and workflow.get("revision") != workflow_revision:
+        raise ValueError("validation evidence workflow revision mismatch")
+    if not isinstance(run, dict) or set(run) != {"id", "attempt", "event", "sourceSha"}:
+        raise ValueError("validation evidence run identity is malformed")
+    if not _valid_positive_int(run.get("id")) or not _valid_positive_int(run.get("attempt")) or run.get("event") not in {"pull_request", "push"} or not _valid_sha(run.get("sourceSha")):
+        raise ValueError("validation evidence run identity is invalid")
+    if not isinstance(source, dict) or set(source) != {"sha", "treeSha", "ref", "baseSha", "baseRef"}:
+        raise ValueError("validation evidence source identity is malformed")
+    if not _valid_sha(source.get("sha")) or not _valid_sha(source.get("treeSha")) or source.get("sha") != run.get("sourceSha"):
+        raise ValueError("validation evidence source SHA is inconsistent")
+    if source.get("baseSha") is not None and not _valid_sha(source.get("baseSha")):
+        raise ValueError("validation evidence base SHA is invalid")
+    if not isinstance(source.get("ref"), str) or not source["ref"]:
+        raise ValueError("validation evidence source ref is invalid")
+    if source_sha is not None and source.get("sha") != source_sha:
+        raise ValueError("validation evidence source SHA mismatch")
+    if source_tree_sha is not None and source.get("treeSha") != source_tree_sha:
+        raise ValueError("validation evidence source tree mismatch")
+    if event is not None and run.get("event") != event:
+        raise ValueError("validation evidence event mismatch")
+    if run_id is not None and run.get("id") != run_id:
+        raise ValueError("validation evidence run ID mismatch")
+    if run_attempt is not None and run.get("attempt") != run_attempt:
+        raise ValueError("validation evidence run attempt mismatch")
+    if not isinstance(profile, dict) or set(profile) != {"classification", "validation", "integration", "runFull"}:
+        raise ValueError("validation evidence profile is malformed")
+    if profile.get("classification") not in {"docs-only", "ordinary", "high-risk", "unknown"}:
+        raise ValueError("validation evidence classification is invalid")
+    if profile.get("validation") not in {DOCS_ONLY_PROFILE, ORDINARY_PROFILE, HIGH_RISK_PROFILE, FULL_PUSH_PROFILE}:
+        raise ValueError("validation evidence profile is invalid")
+    if profile.get("integration") not in {DOCS_ONLY_PROFILE, ORDINARY_INTEGRATION_PROFILE, FULL_INTEGRATION_PROFILE} or type(profile.get("runFull")) is not bool:
+        raise ValueError("validation evidence integration profile is invalid")
+    if not isinstance(evidence["origin"], str) or not evidence["origin"]:
+        raise ValueError("validation evidence origin is invalid")
+    return evidence
+
+
 def _run(command: list[str], *, cwd: Path | None = None) -> str:
     result = subprocess.run(command, cwd=cwd, check=True, text=True, capture_output=True)
     return result.stdout.strip()
@@ -48,6 +199,258 @@ def _run(command: list[str], *, cwd: Path | None = None) -> str:
 
 def _git(root: Path, *arguments: str) -> str:
     return _run(["git", *arguments], cwd=root)
+
+
+def _gh_json(endpoint: str) -> Any:
+    result = subprocess.run(["gh", "api", endpoint], check=False, text=True, capture_output=True)
+    if result.returncode != 0:
+        raise ValueError(f"GitHub API request failed: {result.stderr.strip()[-300:]}")
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"GitHub API response was not JSON: {error}") from error
+
+
+def _git_tree(root: Path, sha: str) -> str:
+    try:
+        return _git(root, "rev-parse", f"{sha}^{{tree}}")
+    except (subprocess.CalledProcessError, ValueError):
+        value = _gh_json(f"repos/{os.environ.get('GITHUB_REPOSITORY', '')}/git/commits/{sha}")
+        tree = value.get("tree", {}).get("sha") if isinstance(value, dict) else None
+        if not _valid_sha(tree):
+            raise ValueError("Git tree evidence is unavailable")
+        return tree
+
+
+def _run_jobs(repository: str, run_id: int, attempt: int) -> list[dict[str, Any]]:
+    jobs: list[dict[str, Any]] = []
+    expected_total: int | None = None
+    for page in range(1, 17):
+        response = _gh_json(f"repos/{repository}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100&page={page}")
+        if not isinstance(response, dict) or not isinstance(response.get("jobs"), list) or not isinstance(response.get("total_count"), int):
+            raise ValueError("exact validation job evidence is incomplete")
+        if expected_total is None:
+            expected_total = response["total_count"]
+        if response["total_count"] != expected_total:
+            raise ValueError("exact validation job evidence total changed")
+        jobs.extend(response["jobs"])
+        if len(jobs) == expected_total:
+            return jobs
+        if not response["jobs"]:
+            break
+    raise ValueError("exact validation job evidence is incomplete")
+
+
+def _workflow_run(repository: str, workflow_path: str, event: str, branch: str, source_sha: str) -> dict[str, Any]:
+    endpoint = f"repos/{repository}/actions/workflows/{quote(workflow_path, safe='')}/runs?event={quote(event)}&branch={quote(branch, safe='')}&per_page=100"
+    response = _gh_json(endpoint)
+    runs = response.get("workflow_runs") if isinstance(response, dict) else None
+    if not isinstance(runs, list):
+        raise ValueError("workflow run evidence is malformed")
+    matches = [run for run in runs if isinstance(run, dict) and run.get("path") == workflow_path and run.get("head_sha") == source_sha]
+    if not matches:
+        raise ValueError(f"no exact {workflow_path} run exists for {source_sha}")
+    matches.sort(key=lambda run: (str(run.get("created_at", "")), int(run.get("id", 0))))
+    selected = matches[-1]
+    if selected.get("status") != "completed" or selected.get("conclusion") != "success":
+        raise ValueError(f"latest {workflow_path} run for {source_sha} did not succeed")
+    return selected
+
+
+def _download_artifact_json(repository: str, run_id: int, artifact_name: str) -> dict[str, Any]:
+    response = _gh_json(f"repos/{repository}/actions/runs/{run_id}/artifacts?per_page=100")
+    artifacts = response.get("artifacts") if isinstance(response, dict) else None
+    if not isinstance(artifacts, list):
+        raise ValueError("validation artifact listing is malformed")
+    matching = [artifact for artifact in artifacts if isinstance(artifact, dict) and artifact.get("name") == artifact_name and artifact.get("expired") is False]
+    if len(matching) != 1:
+        raise ValueError("validation artifact is missing or ambiguous")
+    artifact_id = matching[0].get("id")
+    if not _valid_positive_int(artifact_id):
+        raise ValueError("validation artifact identity is invalid")
+    result = subprocess.run(["gh", "api", f"repos/{repository}/actions/artifacts/{artifact_id}/zip"], check=False, capture_output=True)
+    if result.returncode != 0:
+        raise ValueError("validation artifact download failed")
+    try:
+        with ZipFile(io.BytesIO(result.stdout)) as archive:
+            names = [name for name in archive.namelist() if name.rsplit("/", 1)[-1] == "validation-evidence.json"]
+            if len(names) != 1:
+                raise ValueError("validation artifact contents are missing or ambiguous")
+            value = json.loads(archive.read(names[0]))
+    except (BadZipFile, OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"validation artifact is malformed: {error}") from error
+    return value
+
+
+def _required_job(jobs: list[dict[str, Any]], name: str) -> dict[str, Any]:
+    matching = [job for job in jobs if isinstance(job, dict) and job.get("name") == name]
+    if len(matching) != 1:
+        raise ValueError(f"required validation job is missing or ambiguous: {name}")
+    job = matching[0]
+    if job.get("status") != "completed" or job.get("conclusion") != "success":
+        raise ValueError(f"required validation job did not succeed: {name}")
+    return job
+
+
+def _skipped_job(jobs: list[dict[str, Any]], name: str) -> dict[str, Any]:
+    matching = [job for job in jobs if isinstance(job, dict) and job.get("name") == name]
+    if len(matching) != 1:
+        raise ValueError(f"required validation job is missing or ambiguous: {name}")
+    job = matching[0]
+    if job.get("status") != "completed" or job.get("conclusion") != "skipped":
+        raise ValueError(f"development-only validation job was not skipped: {name}")
+    return job
+
+
+def _successful_step(job: dict[str, Any], name: str, *, skipped: bool = False) -> None:
+    steps = job.get("steps")
+    if not isinstance(steps, list):
+        raise ValueError(f"validation job steps are missing: {job.get('name')}")
+    matching = [step for step in steps if isinstance(step, dict) and step.get("name") == name]
+    if len(matching) != 1:
+        raise ValueError(f"validation step is missing or ambiguous: {job.get('name')}/{name}")
+    expected = "skipped" if skipped else "success"
+    if matching[0].get("status") != "completed" or matching[0].get("conclusion") != expected:
+        raise ValueError(f"validation step did not have the required result: {job.get('name')}/{name}")
+
+
+def _verify_feature_run(repository: str, workflow_path: str, run: dict[str, Any], evidence: dict[str, Any]) -> dict[str, Any]:
+    source_sha = evidence["source"]["sha"]
+    if run.get("id") != evidence["run"]["id"] or run.get("run_attempt") != evidence["run"]["attempt"] or run.get("event") != "pull_request" or run.get("head_sha") != source_sha or run.get("workflow_sha") != evidence["workflow"]["revision"]:
+        raise ValueError("feature validation run identity does not match its hosted evidence")
+    if run.get("path") != workflow_path or run.get("status") != "completed" or run.get("conclusion") != "success":
+        raise ValueError("feature validation run is not the exact successful workflow")
+    jobs = _run_jobs(repository, run["id"], run["run_attempt"])
+    if workflow_path == CI_WORKFLOW_PATH:
+        checks = _required_job(jobs, "checks")
+        _successful_step(checks, "Classify changed files")
+        profile = evidence["profile"]
+        if profile["runFull"]:
+            docker = _required_job(jobs, "Real Docker lifecycle")
+            _successful_step(checks, "Test")
+            _successful_step(checks, "Build")
+            _successful_step(docker, "Run production wrapper lifecycle tests")
+        else:
+            docker = _skipped_job(jobs, "Real Docker lifecycle")
+            _successful_step(checks, "Test", skipped=True)
+            _successful_step(checks, "Build", skipped=True)
+            _successful_step(docker, "Run production wrapper lifecycle tests", skipped=True)
+        _successful_step(checks, "Publish validation evidence")
+    else:
+        build = _required_job(jobs, "Build SHA-bound runtime artifact")
+        _successful_step(build, "Publish validation evidence")
+        aggregate = _required_job(jobs, "Retrieve and validate runtime artifact")
+        _successful_step(aggregate, "Require every validation group to succeed")
+        if evidence["profile"]["runFull"]:
+            for job_name in ("Validate runtime artifact bytes and provenance", "Public lifecycle integration", "Genuine SSH delivery and retained-artifact offline verification", "Coordinator integration group A", "Coordinator integration group B", "Coordinator integration group C", "Coordinator integration group D"):
+                _required_job(jobs, job_name)
+    return {
+        "workflow": workflow_path,
+        "runId": run["id"],
+        "runAttempt": run["run_attempt"],
+        "sourceSha": source_sha,
+        "workflowRevision": evidence["workflow"]["revision"],
+        "profile": evidence["profile"],
+    }
+
+
+def _merged_pull_request(repository: str, target_sha: str, target_ref: str) -> dict[str, Any]:
+    response = _gh_json(f"repos/{repository}/commits/{target_sha}/pulls?per_page=20")
+    if not isinstance(response, list):
+        raise ValueError("merged pull request evidence is malformed")
+    matches = [item for item in response if isinstance(item, dict) and item.get("base", {}).get("ref") == target_ref and item.get("merge_commit_sha") == target_sha]
+    if len(matches) != 1:
+        raise ValueError("merged pull request is missing or ambiguous")
+    return matches[0]
+
+
+def _verify_feature_validation(repository: str, pull: dict[str, Any], root: Path) -> dict[str, Any]:
+    head = pull.get("head", {})
+    base = pull.get("base", {})
+    source_sha = head.get("sha")
+    head_ref = head.get("ref")
+    base_sha = base.get("sha")
+    base_ref = base.get("ref")
+    if not _valid_sha(source_sha) or not _valid_sha(base_sha) or not isinstance(head_ref, str) or not isinstance(base_ref, str):
+        raise ValueError("pull request source identity is incomplete")
+    source_tree = _git_tree(root, source_sha)
+    ci_run = _workflow_run(repository, CI_WORKFLOW_PATH, "pull_request", head_ref, source_sha)
+    runtime_run = _workflow_run(repository, RUNTIME_WORKFLOW_PATH, "pull_request", head_ref, source_sha)
+    ci_evidence = validate_validation_evidence(
+        _download_artifact_json(repository, ci_run["id"], f"{CI_EVIDENCE_ARTIFACT_PREFIX}-{ci_run['id']}-{ci_run['run_attempt']}"),
+        repository=repository, workflow_path=CI_WORKFLOW_PATH, source_sha=source_sha, source_tree_sha=source_tree, event="pull_request",
+    )
+    runtime_evidence = validate_validation_evidence(
+        _download_artifact_json(repository, runtime_run["id"], f"{RUNTIME_EVIDENCE_ARTIFACT_PREFIX}-{runtime_run['id']}-{runtime_run['run_attempt']}"),
+        repository=repository, workflow_path=RUNTIME_WORKFLOW_PATH, source_sha=source_sha, source_tree_sha=source_tree, event="pull_request",
+    )
+    if ci_evidence["source"]["baseSha"] != base_sha or runtime_evidence["source"]["baseSha"] != base_sha or ci_evidence["source"]["baseRef"] != base_ref or runtime_evidence["source"]["baseRef"] != base_ref:
+        raise ValueError("feature validation base evidence does not match the merged pull request")
+    return {
+        "pullRequest": {"number": pull.get("number"), "baseSha": base_sha, "baseRef": base_ref, "headSha": source_sha, "headRef": head_ref, "repository": head.get("repo", {}).get("full_name")},
+        "sourceTreeSha": source_tree,
+        "ci": _verify_feature_run(repository, CI_WORKFLOW_PATH, ci_run, ci_evidence),
+        "runtime": _verify_feature_run(repository, RUNTIME_WORKFLOW_PATH, runtime_run, runtime_evidence),
+    }
+
+
+def _verify_equivalence_record(record: Any, *, repository: str, target_sha: str, target_ref: str, target_tree_sha: str, root: Path) -> dict[str, Any]:
+    if not isinstance(record, dict) or set(record) != {"contract", "version", "repository", "target", "feature"}:
+        raise ValueError("validation equivalence evidence is malformed")
+    if record.get("contract") != "clashcookies.validation-equivalence" or record.get("version") != 1 or record.get("repository") != repository:
+        raise ValueError("validation equivalence contract is unsupported")
+    target = record.get("target")
+    feature = record.get("feature")
+    if not isinstance(target, dict) or set(target) != {"sha", "treeSha", "ref"} or target.get("sha") != target_sha or target.get("treeSha") != target_tree_sha or target.get("ref") != target_ref:
+        raise ValueError("validation equivalence target identity does not match")
+    if not isinstance(feature, dict) or not isinstance(feature.get("pullRequest"), dict):
+        raise ValueError("validation equivalence feature evidence is missing")
+    pull = feature["pullRequest"]
+    if pull.get("baseRef") != target_ref.removeprefix("refs/heads/") or not _valid_sha(pull.get("headSha")):
+        raise ValueError("validation equivalence pull request boundary is invalid")
+    if feature.get("sourceTreeSha") != target_tree_sha:
+        raise ValueError("validated feature tree does not equal target tree")
+    for key in ("ci", "runtime"):
+        value = feature.get(key)
+        if not isinstance(value, dict) or not _valid_positive_int(value.get("runId")) or not _valid_positive_int(value.get("runAttempt")) or not _valid_sha(value.get("sourceSha")):
+            raise ValueError("validation equivalence run identity is malformed")
+        metadata = _gh_json(f"repos/{repository}/actions/runs/{value['runId']}/attempts/{value['runAttempt']}")
+        if metadata.get("path") != value.get("workflow") or metadata.get("event") != "pull_request" or metadata.get("head_sha") != value.get("sourceSha") or metadata.get("status") != "completed" or metadata.get("conclusion") != "success":
+            raise ValueError("validation equivalence references a non-successful or mismatched run")
+        if value.get("sourceSha") != pull.get("headSha"):
+            raise ValueError("validation equivalence run source does not match the pull request")
+        evidence = _download_artifact_json(repository, value["runId"], f"{CI_EVIDENCE_ARTIFACT_PREFIX}-{value['runId']}-{value['runAttempt']}" if key == "ci" else f"{RUNTIME_EVIDENCE_ARTIFACT_PREFIX}-{value['runId']}-{value['runAttempt']}")
+        evidence = validate_validation_evidence(evidence, repository=repository, workflow_path=value["workflow"], source_sha=value["sourceSha"], event="pull_request")
+        _verify_feature_run(repository, value["workflow"], metadata, evidence)
+    return record
+
+
+def verify_equivalence(*, root: Path, repository: str, target_sha: str, target_ref: str, event: str, base_ref: str | None, head_sha: str | None, output: Path) -> dict[str, Any]:
+    """Verify direct feature evidence for a post-merge or promotion tree."""
+    target_tree = _git_tree(root, target_sha)
+    if event == "push" and target_ref == "refs/heads/dev":
+        pull = _merged_pull_request(repository, target_sha, "dev")
+        feature = _verify_feature_validation(repository, pull, root)
+        if feature["sourceTreeSha"] != target_tree:
+            raise ValueError("merged dev tree differs from the validated feature tree")
+        record = {"contract": "clashcookies.validation-equivalence", "version": 1, "repository": repository, "target": {"sha": target_sha, "treeSha": target_tree, "ref": target_ref}, "feature": feature}
+    else:
+        source_sha = head_sha
+        if event == "push" and target_ref == "refs/heads/main":
+            pull = _merged_pull_request(repository, target_sha, "main")
+            source_sha = pull.get("head", {}).get("sha")
+        expected_base = "main" if target_ref == "refs/heads/main" or base_ref == "main" else None
+        if not _valid_sha(source_sha) or expected_base is None:
+            raise ValueError("promotion equivalence source is not an exact dev tree")
+        dev_run = _workflow_run(repository, CI_WORKFLOW_PATH, "push", "dev", source_sha)
+        evidence = _download_artifact_json(repository, dev_run["id"], f"{EQUIVALENCE_ARTIFACT_PREFIX}-{dev_run['id']}-{dev_run['run_attempt']}")
+        record = _verify_equivalence_record(evidence, repository=repository, target_sha=source_sha, target_ref="refs/heads/dev", target_tree_sha=_git_tree(root, source_sha), root=root)
+        if target_tree != record["target"]["treeSha"]:
+            raise ValueError("promotion or main tree differs from the validated dev tree")
+        record = {**record, "target": {"sha": target_sha, "treeSha": target_tree, "ref": target_ref}}
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
+    return record
 
 
 def _path_risk(path: str) -> bool:
@@ -224,15 +627,74 @@ def classify_changes(*, root: Path, base: str | None, head: str, event: str) -> 
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("classify",))
+    parser.add_argument("command", choices=("classify", "emit-evidence", "verify-equivalence"))
     parser.add_argument("--base")
     parser.add_argument("--head")
     parser.add_argument("--event")
     parser.add_argument("--root", default=".")
+    parser.add_argument("--repository")
+    parser.add_argument("--target-sha")
+    parser.add_argument("--target-ref")
+    parser.add_argument("--base-ref")
+    parser.add_argument("--head-sha")
+    parser.add_argument("--workflow-path")
+    parser.add_argument("--workflow-revision")
+    parser.add_argument("--run-id", type=int)
+    parser.add_argument("--run-attempt", type=int)
+    parser.add_argument("--source-ref")
+    parser.add_argument("--source-tree-sha")
+    parser.add_argument("--classification")
+    parser.add_argument("--profile")
+    parser.add_argument("--integration-profile")
+    parser.add_argument("--run-full")
+    parser.add_argument("--output")
     args = parser.parse_args(argv)
     if args.command == "classify":
         value = classify_changes(root=Path(args.root).resolve(), base=args.base, head=args.head or os.environ.get("GITHUB_SHA", ""), event=args.event or os.environ.get("GITHUB_EVENT_NAME", "unknown"))
         print(json.dumps(value, sort_keys=True))
+        return 0
+    root = Path(args.root).resolve()
+    if args.command == "emit-evidence":
+        output = Path(args.output or os.environ.get("VALIDATION_EVIDENCE_OUTPUT", "validation-evidence.json"))
+        source_sha = args.head or os.environ.get("GITHUB_SHA", "")
+        source_ref = args.source_ref or os.environ.get("SOURCE_REF") or os.environ.get("GITHUB_REF", "")
+        base_sha = args.base or os.environ.get("BASE_SHA")
+        base_ref = args.base_ref or os.environ.get("BASE_REF")
+        evidence = build_validation_evidence(
+            repository=args.repository or os.environ.get("GITHUB_REPOSITORY", ""),
+            workflow_path=args.workflow_path or os.environ.get("VALIDATION_WORKFLOW_PATH", ""),
+            workflow_revision=args.workflow_revision or os.environ.get("GITHUB_WORKFLOW_SHA", ""),
+            run_id=args.run_id or int(os.environ.get("GITHUB_RUN_ID", "0")),
+            run_attempt=args.run_attempt or int(os.environ.get("GITHUB_RUN_ATTEMPT", "0")),
+            event=args.event or os.environ.get("GITHUB_EVENT_NAME", ""),
+            source_sha=source_sha,
+            source_tree_sha=args.source_tree_sha or _git_tree(root, source_sha),
+            source_ref=source_ref,
+            base_sha=base_sha,
+            base_ref=base_ref,
+            classification=args.classification or os.environ.get("VALIDATION_CLASSIFICATION", ""),
+            profile=args.profile or os.environ.get("VALIDATION_PROFILE", ""),
+            integration_profile=args.integration_profile or os.environ.get("VALIDATION_INTEGRATION_PROFILE", ""),
+            run_full=(args.run_full or os.environ.get("VALIDATION_RUN_FULL", "")).lower() == "true",
+            origin=os.environ.get("VALIDATION_ORIGIN", "feature-pr"),
+        )
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(evidence, sort_keys=True) + "\n", encoding="utf-8")
+        print(json.dumps(evidence, sort_keys=True))
+        return 0
+    if args.command == "verify-equivalence":
+        output = Path(args.output or os.environ.get("VALIDATION_EQUIVALENCE_OUTPUT", "validation-equivalence-evidence.json"))
+        record = verify_equivalence(
+            root=root,
+            repository=args.repository or os.environ.get("GITHUB_REPOSITORY", ""),
+            target_sha=args.target_sha or os.environ.get("GITHUB_SHA", ""),
+            target_ref=args.target_ref or os.environ.get("GITHUB_REF", ""),
+            event=args.event or os.environ.get("GITHUB_EVENT_NAME", ""),
+            base_ref=args.base_ref or os.environ.get("GITHUB_BASE_REF") or None,
+            head_sha=args.head_sha or os.environ.get("GITHUB_HEAD_SHA") or None,
+            output=output,
+        )
+        print(json.dumps(record, sort_keys=True))
         return 0
     return 2
 

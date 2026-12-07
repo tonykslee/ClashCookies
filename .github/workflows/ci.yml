@@ -12,9 +12,10 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
-  # Only supersede runs for the same PR.  Push evidence on dev/main remains
+  # Only supersede runs for the same PR. Push evidence on dev/main remains
   # independent and is never canceled by a later PR update.
   group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('push-{0}-{1}', github.ref_name, github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -22,7 +23,11 @@ concurrency:
 jobs:
   checks:
     outputs:
-      run_full: ${{ steps.changes.outputs.run_full }}
+      run_full: ${{ steps.profile.outputs.run_full }}
+      classification: ${{ steps.profile.outputs.classification }}
+      profile: ${{ steps.profile.outputs.profile }}
+      integration_profile: ${{ steps.profile.outputs.integration_profile }}
+      reused: ${{ steps.equivalence.outputs.reused }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -30,8 +35,40 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Keep the same "checks" job/check-run for branch protection. The shared
-      # classifier is fail-closed; only a docs-only PR may be lightweight.
+      - name: Verify validation equivalence
+        id: equivalence
+        if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.base_ref == 'main' && github.head_ref == 'dev')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_SHA: ${{ github.sha }}
+          TARGET_REF: ${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.base_ref) || github.ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set +e
+          python scripts/ci_validation.py verify-equivalence \
+            --repository "$REPOSITORY" \
+            --event "$EVENT_NAME" \
+            --target-sha "$TARGET_SHA" \
+            --target-ref "$TARGET_REF" \
+            --base-ref "$BASE_REF" \
+            --head-sha "$HEAD_SHA" \
+            --output "$RUNNER_TEMP/validation-equivalence-evidence.json" \
+            >"$RUNNER_TEMP/validation-equivalence.log" 2>&1
+          status=$?
+          if [[ "$status" -eq 0 ]]; then
+            echo 'reused=true' >> "$GITHUB_OUTPUT"
+            echo 'Trusted exact-tree feature validation evidence matched; full follow-up validation is not required.'
+            cat "$RUNNER_TEMP/validation-equivalence.log"
+          else
+            echo 'reused=false' >> "$GITHUB_OUTPUT"
+            echo 'No trustworthy equivalent validation evidence was established; falling back to the applicable full profile.'
+            cat "$RUNNER_TEMP/validation-equivalence.log" >&2
+          fi
+
       - name: Classify changed files
         id: changes
         shell: bash
@@ -50,30 +87,53 @@ jobs:
           else
             base="$PUSH_BEFORE_SHA"
           fi
-
           classification="$(python scripts/ci_validation.py classify --base "$base" --head "$GITHUB_SHA" --event "$EVENT_NAME")"
           printf '%s\n' "$classification" | jq -r '"Classification: \(.classification) / \(.profile)\nChanged paths: \(.changedFiles | join(", "))\nReason: \(.reasons | join("; "))"' >> "$GITHUB_STEP_SUMMARY"
-          run_full="$(printf '%s' "$classification" | jq -r '.runFull')"
-          echo "run_full=$run_full" >> "$GITHUB_OUTPUT"
-          if [[ "$run_full" == "true" ]]; then echo "Full Standard CI required"; else echo "Docs-only PR: application Standard CI is not required"; fi
+          echo "classification=$(printf '%s' "$classification" | jq -r '.classification')" >> "$GITHUB_OUTPUT"
+          echo "profile=$(printf '%s' "$classification" | jq -r '.profile')" >> "$GITHUB_OUTPUT"
+          echo "integration_profile=$(printf '%s' "$classification" | jq -r '.integrationProfile')" >> "$GITHUB_OUTPUT"
+          echo "classified_run_full=$(printf '%s' "$classification" | jq -r '.runFull')" >> "$GITHUB_OUTPUT"
+
+      - name: Select validation profile
+        id: profile
+        env:
+          REUSED: ${{ steps.equivalence.outputs.reused || 'false' }}
+          CLASSIFICATION: ${{ steps.changes.outputs.classification }}
+          PROFILE: ${{ steps.changes.outputs.profile }}
+          INTEGRATION_PROFILE: ${{ steps.changes.outputs.integration_profile }}
+          CLASSIFIED_RUN_FULL: ${{ steps.changes.outputs.classified_run_full }}
+        run: |
+          set -euo pipefail
+          if [[ "$REUSED" == true ]]; then
+            evidence="$RUNNER_TEMP/validation-equivalence-evidence.json"
+            echo "classification=$(jq -r '.feature.ci.profile.classification' "$evidence")" >> "$GITHUB_OUTPUT"
+            echo "profile=$(jq -r '.feature.ci.profile.validation' "$evidence")" >> "$GITHUB_OUTPUT"
+            echo "integration_profile=$(jq -r '.feature.ci.profile.integration' "$evidence")" >> "$GITHUB_OUTPUT"
+            echo 'run_full=false' >> "$GITHUB_OUTPUT"
+          else
+            echo "classification=$CLASSIFICATION" >> "$GITHUB_OUTPUT"
+            echo "profile=$PROFILE" >> "$GITHUB_OUTPUT"
+            echo "integration_profile=$INTEGRATION_PROFILE" >> "$GITHUB_OUTPUT"
+            echo "run_full=$CLASSIFIED_RUN_FULL" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Setup Node.js
-        if: steps.changes.outputs.run_full == 'true'
+        if: steps.profile.outputs.run_full == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: npm
 
       - name: Install dependencies
-        if: steps.changes.outputs.run_full == 'true'
+        if: steps.profile.outputs.run_full == 'true'
         run: npm ci
 
       - name: Lint
-        if: steps.changes.outputs.run_full == 'true'
+        if: steps.profile.outputs.run_full == 'true'
         run: npm run lint
 
       - name: Test
-        if: steps.changes.outputs.run_full == 'true'
+        if: steps.profile.outputs.run_full == 'true'
         run: |
           set -euo pipefail
           npm run test
@@ -81,41 +141,60 @@ jobs:
           python -m unittest tests.test_deploy_prod
 
       - name: Build
-        if: steps.changes.outputs.run_full == 'true'
+        if: steps.profile.outputs.run_full == 'true'
         run: npm run build
+
+      - name: Publish validation evidence
+        env:
+          VALIDATION_EVIDENCE_OUTPUT: ${{ runner.temp }}/validation-evidence.json
+          VALIDATION_WORKFLOW_PATH: .github/workflows/ci.yml
+          VALIDATION_CLASSIFICATION: ${{ steps.profile.outputs.classification }}
+          VALIDATION_PROFILE: ${{ steps.profile.outputs.profile }}
+          VALIDATION_INTEGRATION_PROFILE: ${{ steps.profile.outputs.integration_profile }}
+          VALIDATION_RUN_FULL: ${{ steps.profile.outputs.run_full }}
+          VALIDATION_ORIGIN: ${{ steps.equivalence.outputs.reused == 'true' && 'equivalent-feature' || 'hosted-validation' }}
+          SOURCE_REF: ${{ github.event_name == 'pull_request' && github.head_ref || github.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE_REF: ${{ github.event.pull_request.base.ref || github.ref_name }}
+        run: python scripts/ci_validation.py emit-evidence
+
+      - name: Upload CI validation evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-validation-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/validation-evidence.json
+          if-no-files-found: error
+          retention-days: 7
+          include-hidden-files: true
+
+      - name: Upload validation-equivalence evidence
+        if: steps.equivalence.outputs.reused == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: validation-equivalence-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/validation-equivalence-evidence.json
+          if-no-files-found: error
+          retention-days: 7
+          include-hidden-files: true
 
   docker-lifecycle:
     name: Real Docker lifecycle
+    needs: checks
+    if: needs.checks.outputs.run_full == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Classify changed files
-        id: changes
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE_SHA: ${{ github.event.before }}
-        run: |
-          set -euo pipefail
-          if [[ "$EVENT_NAME" == "pull_request" ]]; then base="$PR_BASE_SHA"; else base="$PUSH_BEFORE_SHA"; fi
-          classification="$(python scripts/ci_validation.py classify --base "$base" --head "$GITHUB_SHA" --event "$EVENT_NAME")"
-          echo "run_full=$(printf '%s' "$classification" | jq -r '.runFull')" >> "$GITHUB_OUTPUT"
-          printf '%s\n' "$classification" | jq -r '"Docker profile: \(.classification) / \(.profile)"' >> "$GITHUB_STEP_SUMMARY"
       - name: Setup Node.js
-        if: steps.changes.outputs.run_full == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: npm
       - name: Install dependencies
-        if: steps.changes.outputs.run_full == 'true'
         run: npm ci
       - name: Run production wrapper lifecycle tests
-        if: steps.changes.outputs.run_full == 'true'
         env:
           REQUIRE_DOCKER_LIFECYCLE: "1"
         run: npx vitest run tests/deploy-prod-docker.integration.test.ts

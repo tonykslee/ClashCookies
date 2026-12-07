@@ -29,11 +29,11 @@ attestation and inner archive. `scripts/trusted_ssh_artifact_delivery.py`,
 lifecycle modules remain the authorities for delivery, preparation, activation,
 replay, readiness, rollback, and recovery.
 
-The candidate verifier also requires the exact successful main Standard CI
-attempt (`.github/workflows/ci.yml`) and records its `checks` and `Real Docker
-lifecycle` jobs in the retained verification context. The candidate artifact
-run and the Standard CI run are separate exact run/attempt identities; neither
-may be replaced by a latest-by-name lookup.
+The candidate verifier also requires the exact successful main validation
+attempt/profile (`.github/workflows/ci.yml`) and records its `checks` and, when
+present, `Real Docker lifecycle` job in the retained verification context. The
+candidate artifact run and the main validation run are separate exact
+run/attempt identities; neither may be replaced by a latest-by-name lookup.
 
 For routine owner operation on Windows, `scripts\deploy-prod.cmd` is the
 repository convenience entry point. It is an orchestration layer over the

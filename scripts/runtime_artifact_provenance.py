@@ -92,6 +92,14 @@ STANDARD_CI_REQUIRED_JOBS = {
         "Run production wrapper lifecycle tests",
     },
 }
+STANDARD_CI_EQUIVALENCE_PROFILE = "equivalent-feature-validation"
+STANDARD_CI_EQUIVALENCE_REQUIRED_STEPS = {
+    "Checkout code",
+    "Verify validation equivalence",
+    "Classify changed files",
+    "Select validation profile",
+    "Publish validation evidence",
+}
 CANDIDATE_EVIDENCE_CONTRACT = "clashcookies.production-candidate-evidence"
 CANDIDATE_EVIDENCE_VERSION = 1
 CANDIDATE_EVIDENCE_AUTHORIZATION_CONTEXT = "production-candidate-selection-only"
@@ -233,7 +241,7 @@ CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS = {
     },
 }
 CANDIDATE_ALLOWED_OPTIONAL_STEPS = {
-    "Build SHA-bound runtime artifact": {"Checkout exact workflow revision"},
+    "Build SHA-bound runtime artifact": {"Checkout exact workflow revision", "Publish validation evidence", "Upload runtime validation evidence"},
     "Validate runtime artifact bytes and provenance": {"Clean disposable validation services"},
     "Public lifecycle integration": {"Clean isolated integration services"},
     "Genuine SSH delivery and retained-artifact offline verification": {"Clean isolated integration services"},
@@ -2107,10 +2115,12 @@ def validate_standard_ci_run(source_sha: str, run_id: int, run_attempt: int, run
     _parse_timestamp(run_metadata.get("created_at"), "standard CI run.created_at")
     _parse_timestamp(run_metadata.get("run_started_at"), "standard CI run.run_started_at")
     _parse_timestamp(run_metadata.get("updated_at"), "standard CI run.updated_at")
-    require(isinstance(jobs, list) and len(jobs) == len(STANDARD_CI_REQUIRED_JOBS), "standard CI jobs are incomplete or ambiguous")
+    require(isinstance(jobs, list) and 0 < len(jobs) <= 16, "standard CI jobs are incomplete or ambiguous")
     seen: set[str] = set()
     summaries: list[dict[str, Any]] = []
     job_ids: set[int] = set()
+    has_equivalence_step = False
+    has_full_steps = False
     for job in jobs:
         require(isinstance(job, dict), "standard CI job is malformed")
         require(type(job.get("id")) is int and job["id"] > 0 and job["id"] not in job_ids, "standard CI job ID is duplicated or malformed")
@@ -2118,7 +2128,8 @@ def validate_standard_ci_run(source_sha: str, run_id: int, run_attempt: int, run
         name = require_string(job.get("name"), "standard CI job.name")
         require(name in STANDARD_CI_REQUIRED_JOBS and name not in seen, f"unexpected or duplicate standard CI job: {name}")
         seen.add(name)
-        require(job.get("status") == "completed" and job.get("conclusion") == "success", f"standard CI job did not succeed: {name}")
+        is_skipped = job.get("status") == "completed" and job.get("conclusion") == "skipped"
+        require((job.get("status") == "completed" and job.get("conclusion") == "success") or (name == "Real Docker lifecycle" and is_skipped), f"standard CI job did not succeed: {name}")
         require(job.get("head_sha") == source_sha, f"standard CI job SHA does not match the approved main SHA: {name}")
         _parse_timestamp(job.get("started_at"), f"standard CI job.started_at: {name}")
         _parse_timestamp(job.get("completed_at"), f"standard CI job.completed_at: {name}")
@@ -2132,12 +2143,39 @@ def validate_standard_ci_run(source_sha: str, run_id: int, run_attempt: int, run
             step_name = require_string(step.get("name"), "standard CI job.step.name")
             require(step_name not in step_by_name, f"standard CI job step is duplicated: {name}/{step_name}")
             step_by_name[step_name] = step
+        if name == "checks" and "Verify validation equivalence" in step_by_name:
+            has_equivalence_step = True
+            for step_name in STANDARD_CI_EQUIVALENCE_REQUIRED_STEPS:
+                step = step_by_name.get(step_name)
+                require(step is not None and step.get("status") == "completed" and step.get("conclusion") == "success", f"standard CI equivalence step did not succeed: {name}/{step_name}")
+            for step_name in ("Test", "Build"):
+                step = step_by_name.get(step_name)
+                require(step is not None and step.get("status") == "completed" and step.get("conclusion") == "skipped", f"standard CI equivalence profile requires the development-only step to be skipped: {name}/{step_name}")
+        if name == "checks" and all(step_by_name.get(step_name, {}).get("conclusion") == "success" for step_name in ("Test", "Build")):
+            has_full_steps = True
+        if name == "Real Docker lifecycle" and is_skipped:
+            continue
+        if name == "checks" and has_equivalence_step and not has_full_steps:
+            summaries.append({"id": job["id"], "runId": run_id, "runAttempt": run_attempt, "headSha": source_sha, "name": name, "status": "completed", "conclusion": "success", "startedAt": job["started_at"], "completedAt": job["completed_at"], "steps": [{"name": step_name, "status": "completed", "conclusion": "success"} for step_name in sorted(STANDARD_CI_EQUIVALENCE_REQUIRED_STEPS)]})
+            continue
         for step_name in STANDARD_CI_REQUIRED_JOBS[name]:
             step = step_by_name.get(step_name)
             require(step is not None and step.get("status") == "completed" and step.get("conclusion") == "success", f"standard CI mandatory step did not succeed: {name}/{step_name}")
         summaries.append({"id": job["id"], "runId": run_id, "runAttempt": run_attempt, "headSha": source_sha, "name": name, "status": "completed", "conclusion": "success", "startedAt": job["started_at"], "completedAt": job["completed_at"], "steps": [{"name": step_name, "status": "completed", "conclusion": "success"} for step_name in sorted(STANDARD_CI_REQUIRED_JOBS[name])]})
-    require(seen == set(STANDARD_CI_REQUIRED_JOBS), "standard CI job set is incomplete")
-    return {"workflow": STANDARD_CI_WORKFLOW, "runId": run_id, "runAttempt": run_attempt, "sourceSha": source_sha, "status": "completed", "conclusion": "success", "createdAt": run_metadata["created_at"], "startedAt": run_metadata["run_started_at"], "updatedAt": run_metadata["updated_at"], "jobs": sorted(summaries, key=lambda item: item["name"])}
+    require("checks" in seen, "standard CI checks job is missing")
+    if has_equivalence_step and not has_full_steps:
+        require(seen <= {"checks", "Real Docker lifecycle"}, "standard CI equivalence profile contains unexpected jobs")
+        if "Real Docker lifecycle" in seen:
+            docker = next(job for job in jobs if job["name"] == "Real Docker lifecycle")
+            require(docker.get("conclusion") == "skipped", "standard CI equivalence profile Docker job must be skipped")
+        profile = STANDARD_CI_EQUIVALENCE_PROFILE
+    else:
+        require(seen == set(STANDARD_CI_REQUIRED_JOBS), "standard CI job set is incomplete")
+        profile = "full-push"
+    result = {"workflow": STANDARD_CI_WORKFLOW, "runId": run_id, "runAttempt": run_attempt, "sourceSha": source_sha, "status": "completed", "conclusion": "success", "createdAt": run_metadata["created_at"], "startedAt": run_metadata["run_started_at"], "updatedAt": run_metadata["updated_at"], "jobs": sorted(summaries, key=lambda item: item["name"])}
+    if profile == STANDARD_CI_EQUIVALENCE_PROFILE:
+        result["validationProfile"] = profile
+    return result
 
 
 def validate_completed_candidate_run(request: ArtifactSelectionRequest, run_metadata: dict[str, Any], jobs: list[dict[str, Any]], *, standard_ci_metadata: dict[str, Any] | None = None, standard_ci_jobs: list[dict[str, Any]] | None = None, now: datetime | None = None) -> dict[str, Any]:
@@ -2236,27 +2274,32 @@ def _validate_candidate_workflow_identity(value: Any, identity: TrustedReleaseId
 
 
 def _validate_standard_ci_context(value: Any, identity: TrustedReleaseIdentity) -> None:
-    require(isinstance(value, dict) and set(value) == {"workflow", "runId", "runAttempt", "sourceSha", "status", "conclusion", "createdAt", "startedAt", "updatedAt", "jobs"}, "candidate verification context Standard CI evidence is missing or malformed")
+    legacy_fields = {"workflow", "runId", "runAttempt", "sourceSha", "status", "conclusion", "createdAt", "startedAt", "updatedAt", "jobs"}
+    require(isinstance(value, dict) and (set(value) == legacy_fields or set(value) == legacy_fields | {"validationProfile"}), "candidate verification context Standard CI evidence is missing or malformed")
     require(value["workflow"] == STANDARD_CI_WORKFLOW and type(value["runId"]) is int and value["runId"] >= 1 and type(value["runAttempt"]) is int and value["runAttempt"] >= 1, "candidate verification context Standard CI identity is malformed")
     require(value["sourceSha"] == identity.source_sha and value["status"] == "completed" and value["conclusion"] == "success", "candidate verification context Standard CI is not the exact successful main run")
     run_created = _parse_timestamp(value["createdAt"], "context.standardCi.createdAt")
     run_started = _parse_timestamp(value["startedAt"], "context.standardCi.startedAt")
     run_updated = _parse_timestamp(value["updatedAt"], "context.standardCi.updatedAt")
+    profile = value.get("validationProfile")
+    require(profile in (None, STANDARD_CI_EQUIVALENCE_PROFILE), "candidate verification context Standard CI profile is unsupported")
     jobs = value["jobs"]
-    require(isinstance(jobs, list) and len(jobs) == len(STANDARD_CI_REQUIRED_JOBS), "candidate verification context Standard CI jobs are incomplete")
+    require(isinstance(jobs, list) and 0 < len(jobs) <= len(STANDARD_CI_REQUIRED_JOBS), "candidate verification context Standard CI jobs are incomplete")
     names: set[str] = set()
     for job in jobs:
         require(isinstance(job, dict) and set(job) == {"id", "runId", "runAttempt", "headSha", "name", "status", "conclusion", "startedAt", "completedAt", "steps"}, "candidate verification context Standard CI job evidence is malformed")
-        require(type(job["id"]) is int and job["id"] > 0 and job["name"] in STANDARD_CI_REQUIRED_JOBS and job["name"] not in names, "candidate verification context Standard CI job identity is malformed")
+        allowed_names = {"checks"} if profile == STANDARD_CI_EQUIVALENCE_PROFILE else set(STANDARD_CI_REQUIRED_JOBS)
+        require(type(job["id"]) is int and job["id"] > 0 and job["name"] in allowed_names and job["name"] not in names, "candidate verification context Standard CI job identity is malformed")
         names.add(job["name"])
         require(job["runId"] == value["runId"] and job["runAttempt"] == value["runAttempt"] and job["headSha"] == identity.source_sha and job["status"] == "completed" and job["conclusion"] == "success", "candidate verification context Standard CI job completion is contradictory")
         _parse_timestamp(job["startedAt"], "context.standardCi.job.startedAt")
         _parse_timestamp(job["completedAt"], "context.standardCi.job.completedAt")
         steps = job["steps"]
-        require(isinstance(steps, list) and {step.get("name") for step in steps if isinstance(step, dict)} == STANDARD_CI_REQUIRED_JOBS[job["name"]], "candidate verification context Standard CI mandatory steps are incomplete")
+        expected_steps = STANDARD_CI_EQUIVALENCE_REQUIRED_STEPS if profile == STANDARD_CI_EQUIVALENCE_PROFILE else STANDARD_CI_REQUIRED_JOBS[job["name"]]
+        require(isinstance(steps, list) and {step.get("name") for step in steps if isinstance(step, dict)} == expected_steps, "candidate verification context Standard CI mandatory steps are incomplete")
         for step in steps:
-            require(isinstance(step, dict) and set(step) == {"name", "status", "conclusion"} and step["name"] in STANDARD_CI_REQUIRED_JOBS[job["name"]] and step["status"] == "completed" and step["conclusion"] == "success", "candidate verification context Standard CI step is contradictory")
-    require(names == set(STANDARD_CI_REQUIRED_JOBS), "candidate verification context Standard CI job set is incomplete")
+            require(isinstance(step, dict) and set(step) == {"name", "status", "conclusion"} and step["name"] in expected_steps and step["status"] == "completed" and step["conclusion"] == "success", "candidate verification context Standard CI step is contradictory")
+    require(names == ({"checks"} if profile == STANDARD_CI_EQUIVALENCE_PROFILE else set(STANDARD_CI_REQUIRED_JOBS)), "candidate verification context Standard CI job set is incomplete")
 
 
 def validate_candidate_verification_context(context: Any, identity: TrustedReleaseIdentity) -> None:

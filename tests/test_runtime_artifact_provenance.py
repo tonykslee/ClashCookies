@@ -858,6 +858,38 @@ class RuntimeArtifactProvenanceTests(unittest.TestCase):
                 }
                 provenance._validate_standard_ci_context(retained, identity)
 
+    def test_standard_ci_equivalence_profile_requires_real_verifier_steps(self) -> None:
+        metadata = actual_standard_ci_run_metadata(3)
+        jobs = actual_standard_ci_jobs(3)
+        checks = next(job for job in jobs if job["name"] == "checks")
+        checks["steps"] = [
+            {"name": name, "status": "completed", "conclusion": "success"}
+            for name in sorted(provenance.STANDARD_CI_EQUIVALENCE_REQUIRED_STEPS)
+        ] + [
+            {"name": name, "status": "completed", "conclusion": "skipped"}
+            for name in ("Test", "Build")
+        ]
+        docker = next(job for job in jobs if job["name"] == "Real Docker lifecycle")
+        docker["status"] = "completed"
+        docker["conclusion"] = "skipped"
+        docker["steps"] = []
+        result = provenance.validate_standard_ci_run(
+            ACTUAL_STANDARD_CI_SOURCE_SHA,
+            ACTUAL_STANDARD_CI_RUN_ID,
+            3,
+            metadata,
+            jobs,
+        )
+        self.assertEqual(result["validationProfile"], provenance.STANDARD_CI_EQUIVALENCE_PROFILE)
+        identity = replace(trusted_identity(), source_sha=ACTUAL_STANDARD_CI_SOURCE_SHA, archive_name=f"clashcookies-runtime-{ACTUAL_STANDARD_CI_SOURCE_SHA}.tar.gz")
+        context = dict(result)
+        provenance._validate_standard_ci_context(context, identity)
+        missing = copy.deepcopy(jobs)
+        missing_checks = next(job for job in missing if job["name"] == "checks")
+        missing_checks["steps"] = [step for step in missing_checks["steps"] if step["name"] != "Publish validation evidence"]
+        with self.assertRaisesRegex(provenance.ProvenanceError, "equivalence step"):
+            provenance.validate_standard_ci_run(ACTUAL_STANDARD_CI_SOURCE_SHA, ACTUAL_STANDARD_CI_RUN_ID, 3, metadata, missing)
+
     def test_standard_ci_still_rejects_identity_and_incomplete_success_evidence(self) -> None:
         metadata = actual_standard_ci_run_metadata(3)
         jobs = actual_standard_ci_jobs(3)
