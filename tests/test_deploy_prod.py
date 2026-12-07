@@ -30,6 +30,7 @@ import durable_activation_transaction as activation
 import runtime_artifact_provenance as provenance
 
 
+VALIDATION = {"devSha": "d" * 40, "releasedSha": "9" * 40, "devPushRuns": {"Standard CI": "success"}, "supersededFailures": []}
 PASSING_POLICY = {"status": "PASS", "policySha256": "a" * 64, "allowlistSha256": "b" * 64, "allowlistReady": True}
 
 
@@ -40,10 +41,10 @@ class DeployProdTests(unittest.TestCase):
         self.real_assert_release_current = deploy_prod._assert_release_current
         self.real_inspect_incumbent = deploy_prod._inspect_incumbent
         self.real_candidate_migration_summary = deploy_prod._candidate_migration_summary
-        self.incumbent = {"release": None, "inventorySha256": "b" * 64, "schemaSha256": "b" * 64, "migrationNames": ["20260101000000_base"]}
+        self.incumbent = {"release": None, "sourceSha": "9" * 40, "inventorySha256": "b" * 64, "schemaSha256": "b" * 64, "migrationNames": ["20260101000000_base"]}
         self.candidate_migrations = {"inventorySha256": "b" * 64, "schemaSha256": "b" * 64, "migrationNames": ["20260101000000_base"]}
         for name, replacement in (
-            ("_assert_release_current", lambda *_args: {"devSha": "d" * 40, "devPushRuns": {}}),
+            ("_assert_release_current", lambda *_args: dict(VALIDATION)),
             ("_inspect_incumbent", lambda *_args: {"status": "PASS", "checks": [], "incumbent": self.incumbent}),
             ("_candidate_migration_summary", lambda *_args: self.candidate_migrations),
         ):
@@ -561,6 +562,12 @@ class DeployProdTests(unittest.TestCase):
             self.assertEqual(config.transport["activation"], "workflow")
             self.assertNotIn("ssh", deploy_prod._dispatch_workflow.__code__.co_names)
 
+    def test_command_output_is_decoded_as_utf8_on_every_platform(self) -> None:
+        """GitHub responses carry commit messages that the Windows code page cannot decode."""
+        text = "release ⚠️"
+        result = deploy_prod._run([sys.executable, "-c", f"import sys; sys.stdout.buffer.write({text.encode('utf-8')!r})"])
+        self.assertEqual((result.returncode, result.stdout), (0, text))
+
     def test_command_failure_diagnostic_does_not_echo_secret_output(self) -> None:
         secret = "owner-private-passphrase-sentinel"
         message = deploy_prod._safe_failure("synthetic command", deploy_prod.CommandResult(1, "", secret))
@@ -1028,7 +1035,7 @@ class DeployProdTests(unittest.TestCase):
                     calls.append(1)
                     if len(calls) == failing_call:
                         raise deploy_prod.DeployProdError("known validation failure: dev push")
-                    return {"devSha": "d" * 40, "devPushRuns": {}}
+                    return dict(VALIDATION)
 
                 with patch.object(deploy_prod, "_assert_release_current", side_effect=current):
                     _code, failure, _stderr = run()
@@ -1084,42 +1091,81 @@ class DeployProdTests(unittest.TestCase):
             with self.assertRaisesRegex(deploy_prod.DeployProdError, "did not complete within"):
                 deploy_prod._await_main_validation(config, sha, self._ci_runner(config, sha, [{"ci.yml": running, "runtime-artifact.yml": running}]), sleep_fn=lambda _seconds: None, clock=lambda: next(ticks))
 
-    def test_known_dev_failures_block_while_pending_dev_runs_do_not(self) -> None:
-        main_sha, dev_sha = "a" * 40, "d" * 40
+    def _release_gate(self, config, **overrides):
+        """Run the real gate against a synthetic GitHub history.
+
+        released(9) -> older(1) -> tip(d), promoted by main(a).
+        """
+        main_sha, dev_sha, older, released = "a" * 40, "d" * 40, "1" * 40, "9" * 40
+        green = {"status": "completed", "conclusion": "success", "run_attempt": 1}
+        world = {"current": main_sha, "parents": (released, dev_sha), "lineage": "ahead", "range": "ahead", "dev": {older: dict(green), dev_sha: dict(green)}, "main": [dict(green)], "duplicate": False, **overrides}
+        candidate = {"targetSha": main_sha, "standardCiRun": {"id": 11, "attempt": 1}, "candidateRun": {"id": 12, "attempt": 1}}
+        commits = [{"sha": sha, "parents": [{"sha": parent}], "commit": {"committer": {"date": "2026-12-01T00:00:00Z"}}} for sha, parent in ((older, released), (dev_sha, older), (main_sha, dev_sha))]
+
+        def runner(command, **_kwargs):
+            if command[1] == "ls-remote":
+                return deploy_prod.CommandResult(0, f"{world['current']}\trefs/heads/main\n", "")
+            endpoint = command[2]
+            if "/commits/" in endpoint:
+                value = {"parents": [{"sha": item} for item in world["parents"]]}
+            elif f"/compare/{dev_sha}...dev" in endpoint:
+                value = {"status": world["lineage"]}
+            elif "/compare/" in endpoint:
+                value = {"status": world["range"], "total_commits": len(commits), "commits": commits}
+            elif "branch=main" in endpoint:
+                run_id = 11 if "/ci.yml/" in endpoint else 12
+                value = {"workflow_runs": [{"id": run_id, "head_sha": main_sha, "event": "push", "head_branch": "main", **row} for row in world["main"]]}
+            else:
+                rows = [{"id": int(sha[0], 16), "head_sha": sha, "event": "push", "head_branch": "dev", "created_at": "2026-12-02T00:00:00Z", **row} for sha, row in world["dev"].items()]
+                if world["duplicate"]:
+                    rows.append({**rows[0], "id": 99})
+                value = {"workflow_runs": rows}
+            return deploy_prod.CommandResult(0, json.dumps(value), "")
+
+        return self.real_assert_release_current(config, candidate, released, runner)
+
+    def test_release_gate_tracks_unreleased_failures_and_selected_main_runs(self) -> None:
+        older, dev_sha = "1" * 40, "d" * 40
+        green = {"status": "completed", "conclusion": "success", "run_attempt": 1}
+        failed = {"status": "completed", "conclusion": "failure", "run_attempt": 1}
+        pending = {"status": "in_progress", "conclusion": None, "run_attempt": 1}
         with TemporaryDirectory() as directory:
             config = self._config(Path(directory))
-
-            def check(rows, *, current=main_sha, parents=("b" * 40, dev_sha)):
-                def runner(command, **_kwargs):
-                    if command[1] == "ls-remote":
-                        return deploy_prod.CommandResult(0, f"{current}\trefs/heads/main\n", "")
-                    if "/commits/" in command[2]:
-                        return deploy_prod.CommandResult(0, json.dumps({"parents": [{"sha": item} for item in parents]}), "")
-                    return deploy_prod.CommandResult(0, json.dumps({"workflow_runs": [{"id": 7, "head_sha": dev_sha, "event": "push", "head_branch": "dev", **row} for row in rows]}), "")
-
-                return self.real_assert_release_current(config, main_sha, runner)
-
-            pending = check([{"status": "in_progress", "conclusion": None, "run_attempt": 1}])
-            self.assertEqual(set(pending["devPushRuns"].values()), {"pending"})
-            self.assertEqual(set(check([])["devPushRuns"].values()), {"not-observed"})
-            self.assertEqual(set(check([{"status": "completed", "conclusion": "success"}])["devPushRuns"].values()), {"success"})
-            for message, kwargs in (
-                ("known validation failure", {"rows": [{"status": "completed", "conclusion": "failure"}]}),
-                ("being re-run", {"rows": [{"status": "queued", "conclusion": None, "run_attempt": 2}]}),
-                ("moved", {"rows": [], "current": "c" * 40}),
-                ("not a promotion merge commit", {"rows": [], "parents": (dev_sha,)}),
+            clean = self._release_gate(config)
+            self.assertEqual((set(clean["devPushRuns"].values()), clean["supersededFailures"]), ({"success"}, []))
+            for rows, state in (({dev_sha: pending}, "pending"), ({}, "not-observed"), ({dev_sha: {**green, "conclusion": "skipped"}}, "not-observed")):
+                self.assertEqual(set(self._release_gate(config, dev=rows)["devPushRuns"].values()), {state})
+            superseded = self._release_gate(config, dev={older: failed, dev_sha: green})
+            self.assertEqual({(item["workflow"], item["sha"]) for item in superseded["supersededFailures"]}, {("ci.yml", older), ("runtime-artifact.yml", older)})
+            for message, world in (
+                ("no later run on a descendant", {"dev": {older: failed, dev_sha: pending}}),
+                ("no later run on a descendant", {"dev": {older: failed}}),
+                ("no later run on a descendant", {"dev": {older: green, dev_sha: failed}}),
+                ("being re-run", {"dev": {older: {**pending, "run_attempt": 2}}}),
+                ("ambiguous", {"duplicate": True}),
+                ("moved", {"current": "c" * 40}),
+                ("not a promotion merge commit", {"parents": (dev_sha,)}),
+                ("did not promote a dev revision", {"lineage": "diverged"}),
+                ("does not contain the running release", {"range": "diverged"}),
+                ("selected exact-main", {"main": []}),
+                ("selected exact-main", {"main": [green, green]}),
+                ("selected exact-main", {"main": [{**green, "run_attempt": 2}]}),
+                ("selected exact-main", {"main": [failed]}),
+                ("selected exact-main", {"main": [pending]}),
             ):
-                with self.subTest(message=message), self.assertRaisesRegex(deploy_prod.DeployProdError, message):
-                    check(**kwargs)
+                with self.subTest(message=message, world=world), self.assertRaisesRegex(deploy_prod.DeployProdError, message):
+                    self._release_gate(config, **world)
 
     def test_activation_gate_retries_unanswered_reads_but_not_refusals(self) -> None:
+        failure = {"workflow": "ci.yml", "runId": 1, "sha": "1" * 40}
         for errors, calls, outcome in (
-            ([deploy_prod.GitHubQueryError("no answer"), None], 2, None),
+            ([deploy_prod.GitHubQueryError("no answer"), dict(VALIDATION)], 2, None),
             ([deploy_prod.GitHubQueryError("no answer")] * 3, 3, "no answer"),
             ([deploy_prod.DeployProdError("known validation failure")], 1, "known validation failure"),
+            ([{**VALIDATION, "supersededFailures": [failure]}], 1, "appeared after the release confirmation"),
         ):
-            with self.subTest(calls=calls), TemporaryDirectory() as directory, patch.object(deploy_prod, "_assert_release_current", side_effect=errors) as current:
-                invoke = lambda: deploy_prod._assert_release_current_with_retries(self._config(Path(directory)), "a" * 40, deploy_prod._run, sleep_fn=lambda _seconds: None)
+            with self.subTest(calls=calls, outcome=outcome), TemporaryDirectory() as directory, patch.object(deploy_prod, "_assert_release_current", side_effect=errors) as current:
+                invoke = lambda: deploy_prod._assert_release_current_with_retries(self._config(Path(directory)), {"targetSha": "a" * 40}, dict(VALIDATION), deploy_prod._run, sleep_fn=lambda _seconds: None)
                 if outcome is None:
                     invoke()
                 else:
@@ -1127,38 +1173,51 @@ class DeployProdTests(unittest.TestCase):
                         invoke()
                 self.assertEqual(current.call_count, calls)
 
+    def test_confirmation_states_headroom_and_incomplete_or_superseded_validation(self) -> None:
+        expectation = {"expected": False, "newMigrations": []}
+        clean = deploy_prod._release_confirmation_prompt("a" * 40, expectation, VALIDATION)
+        self.assertIn("free memory and disk", clean)
+        self.assertNotIn("NOT complete", clean)
+        prompt = deploy_prod._release_confirmation_prompt("a" * 40, expectation, {**VALIDATION, "devPushRuns": {"Standard CI": "pending"}, "supersededFailures": [{"workflow": "ci.yml", "runId": 77, "sha": "1" * 40}]})
+        self.assertIn("NOT complete (Standard CI)", prompt)
+        self.assertIn("ci.yml run 77", prompt)
+
     def test_receiver_module_list_matches_repository_imports(self) -> None:
         scripts = ROOT / "scripts"
-        pending = ["production_wrapper_immutable_runtime.py", "production_workflow_dispatch.py", "immutable_runtime_preparation.py", "trusted_ssh_artifact_delivery.py"]
-        closure: set[str] = set()
-        while pending:
-            name = pending.pop()
-            if name in closure:
-                continue
-            closure.add(name)
-            for node in ast.walk(ast.parse((scripts / name).read_text(encoding="utf-8"))):
-                if isinstance(node, ast.Import):
-                    pending.extend(f"{item.name}.py" for item in node.names if (scripts / f"{item.name}.py").is_file())
-                elif isinstance(node, ast.ImportFrom) and node.module and (scripts / f"{node.module}.py").is_file():
-                    pending.append(f"{node.module}.py")
-                elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.endswith(".py") and "/" not in node.value and (scripts / node.value).is_file():
-                    pending.append(node.value)
-        self.assertEqual(sorted(closure), sorted(deploy_prod.RECEIVER_MODULES))
+        for entry, expected in deploy_prod.RECEIVER_ENTRY_MODULES.items():
+            pending, closure = [entry], set()
+            while pending:
+                name = pending.pop()
+                if name in closure:
+                    continue
+                closure.add(name)
+                for node in ast.walk(ast.parse((scripts / name).read_text(encoding="utf-8"))):
+                    if isinstance(node, ast.Import):
+                        pending.extend(f"{item.name}.py" for item in node.names if (scripts / f"{item.name}.py").is_file())
+                    elif isinstance(node, ast.ImportFrom) and node.module and (scripts / f"{node.module}.py").is_file():
+                        pending.append(f"{node.module}.py")
+                    elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.endswith(".py") and "/" not in node.value and (scripts / node.value).is_file():
+                        pending.append(node.value)
+            with self.subTest(entry=entry):
+                self.assertEqual(sorted(closure), sorted(expected))
 
     def test_actual_incumbent_probe_checks_drift_health_singleton_and_rollback(self) -> None:
-        """Run the receiver probe with the real lifecycle and migration code."""
-        import durable_artifact_retention as retention
-        import immutable_runtime_lifecycle as lifecycle
-        import production_wrapper_immutable_runtime as wrapper
+        """Run the receiver probe in a fresh interpreter against separate installs.
 
-        active = "e" * 64
-        health = {"identity": active, "database": "ok", "age": 0}
-        containers = [{"Id": "app-container", "Name": "/clashcookies-app", "State": {"Running": True}, "Config": {}}]
+        The real lifecycle, health and migration code run. Retention state, the
+        Docker client and publication verification are stand-ins.
+        """
+        active, preparation_sha, source_sha, operation = "e" * 64, "7" * 64, "9" * 40, "activate-prior"
+        container_id = "c0ffee" * 8
+        started = "2026-01-01T00:00:00Z"
+        runtime_payload = {"runtime_identity_sha256": active, "preparation_metadata_sha256": preparation_sha, "operation_id": operation, "build_sha": source_sha, "provenance": "application", "container_id": container_id[:12]}
+        health = {"runtime": dict(runtime_payload), "database": "ok", "age": 0}
+        containers = [{"Id": container_id, "Name": "/clashcookies-app", "Image": "sha256:image", "State": {"Running": True, "StartedAt": started}, "Config": {"Hostname": container_id[:12]}}]
 
         class Health(BaseHTTPRequestHandler):
             def do_GET(self):
                 observed = datetime.now(timezone.utc) - timedelta(seconds=health["age"])
-                body = json.dumps({"status": "ok", "service": "clashcookies", "checks": {"database": health["database"], "discord": "ok"}, "runtime": {"runtime_identity_sha256": health["identity"]}, "timestamp": observed.isoformat()}).encode("utf-8")
+                body = json.dumps({"status": "ok", "service": "clashcookies", "checks": {"database": health["database"], "discord": "ok"}, "runtime": health["runtime"], "timestamp": observed.isoformat()}).encode("utf-8")
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(body)
@@ -1166,12 +1225,34 @@ class DeployProdTests(unittest.TestCase):
             def log_message(self, *_args):
                 return None
 
-        class Docker:
-            def container_ids(self, **_kwargs):
-                return [item["Id"] for item in containers]
-
-            def inspect_container(self, container, **_kwargs):
-                return next(item for item in containers if item["Id"] == container)
+        # Applied after each installed module imports naturally.
+        stand_ins = '''import builtins, json, os
+from pathlib import Path
+_world = json.loads(Path(os.environ["CC_TEST_WORLD"]).read_text(encoding="utf-8"))
+_import = builtins.__import__
+class _Store:
+    def __init__(self, root, **_kwargs):
+        self.root = Path(root)
+    def load(self):
+        return _world["state"]
+    def legacy_baseline_status(self):
+        return {}
+class _Docker:
+    def container_ids(self, **_kwargs):
+        return [item["Id"] for item in _world["containers"]]
+    def inspect_container(self, container, **_kwargs):
+        return next(item for item in _world["containers"] if item["Id"] == container)
+def _hooked(name, *args, **kwargs):
+    module = _import(name, *args, **kwargs)
+    if name == "durable_artifact_retention":
+        module.RetentionStore = _Store
+    elif name == "immutable_runtime_lifecycle":
+        module.DockerClient = _Docker
+    elif name == "production_wrapper_immutable_runtime":
+        module._rollback_target_metadata = lambda *_args: {"name": "synthetic"}
+    return module
+builtins.__import__ = _hooked
+'''
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Health)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -1180,6 +1261,14 @@ class DeployProdTests(unittest.TestCase):
             with TemporaryDirectory() as directory:
                 root = Path(directory)
                 config, candidate, _ = self._fixture(root / "local", "incumbent-probe")
+                installs = {"adapter": ("production_wrapper_immutable_runtime.py", "production_workflow_dispatch.py"), "preparation": ("immutable_runtime_preparation.py",), "delivery": ("trusted_ssh_artifact_delivery.py",)}
+                for install, entries in installs.items():
+                    (root / install).mkdir()
+                    for entry in entries:
+                        for name in deploy_prod.RECEIVER_ENTRY_MODULES[entry]:
+                            shutil.copyfile(ROOT / "scripts" / name, root / install / name)
+                # No blanket duplication: the adapter install has no delivery sender.
+                self.assertFalse((root / "adapter" / "trusted_ssh_artifact_delivery.py").exists())
                 prepared = root / "prepared"
                 runtime = prepared / f"candidate-{active}" / "runtime"
                 migration = runtime / "prisma" / "migrations" / "20260101000000_base"
@@ -1187,16 +1276,8 @@ class DeployProdTests(unittest.TestCase):
                 (migration / "migration.sql").write_text("SELECT 1;\n", encoding="utf-8")
                 (runtime / "prisma" / "schema.prisma").write_text("// schema\n", encoding="utf-8")
                 config.receiver["host_port"] = server.server_address[1]
-
-                class Store:
-                    def __init__(self, *_args, **_kwargs):
-                        self.root = root / "publication"
-
-                    def load(self):
-                        return {"active_release": active, "activation_operations": {"activate-prior": {"candidate_release": active, "phase": "successful-activation"}}}
-
-                    def legacy_baseline_status(self):
-                        return {}
+                observation = {"evidence": {"container_id": container_id, "image_id": "sha256:image", "health": {"runtime": runtime_payload}}}
+                state = {"active_release": active, "activation_operations": {operation: {"candidate_release": active, "phase": "successful-activation", "observations": {"candidate-health-verified": observation}}}}
 
                 def blob(name: str) -> str:
                     data = (ROOT / "scripts" / name).read_bytes()
@@ -1207,31 +1288,45 @@ class DeployProdTests(unittest.TestCase):
                 def remote(_config, command, _runner, **kwargs):
                     arguments = json.loads(command[-1])
                     # The fixture config requires POSIX receiver paths; point the
-                    # probe at the disposable local directories instead.
-                    arguments.update({"adapterScript": str(ROOT / "scripts" / "production_wrapper_immutable_runtime.py"), "preparationScript": str(ROOT / "scripts" / "immutable_runtime_preparation.py"), "preparedRoot": str(prepared)})
-                    output = io.StringIO()
-                    with patch.object(sys, "argv", ["-", json.dumps(arguments)]), patch.object(sys, "path", list(sys.path)), patch.object(sys, "dont_write_bytecode", True), contextlib.redirect_stdout(output):
-                        try:
-                            exec(kwargs["input_text"], {"__name__": "__main__"})
-                        except SystemExit as stop:
-                            self.assertEqual(stop.code, 0)
-                    return deploy_prod.CommandResult(0, output.getvalue(), "")
+                    # probe at the disposable local installs instead.
+                    arguments.update({"adapterScript": str(root / "adapter" / "production_wrapper_immutable_runtime.py"), "preparationScript": str(root / "preparation" / "immutable_runtime_preparation.py"), "preparedRoot": str(prepared), "publicationRoot": str(root / "publication"), "repositoryRoot": str(root)})
+                    world = root / "world.json"
+                    world.write_text(json.dumps({"state": state, "containers": containers}), encoding="utf-8")
+                    environment = {**os.environ, "PYTHONPATH": str(root / "delivery"), "CC_TEST_WORLD": str(world), "PYTHONDONTWRITEBYTECODE": "1"}
+                    result = subprocess.run([sys.executable, "-", json.dumps(arguments)], input=stand_ins + kwargs["input_text"], cwd=root, env=environment, capture_output=True, text=True, timeout=90)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    return deploy_prod.CommandResult(0, result.stdout, "")
 
-                def inspect(module_pins=pins):
-                    with patch.object(deploy_prod, "_receiver_module_pins", return_value=module_pins), patch.object(deploy_prod, "_remote", side_effect=remote), patch.object(retention, "RetentionStore", Store), patch.object(lifecycle, "DockerClient", Docker), patch.object(wrapper, "_rollback_target_metadata", return_value={"name": "synthetic"}):
+                def inspect():
+                    with patch.object(deploy_prod, "_receiver_module_pins", return_value=pins), patch.object(deploy_prod, "_remote", side_effect=remote):
                         return self.real_inspect_incumbent(config, candidate, lambda *_args, **_kwargs: deploy_prod.CommandResult(0))
 
                 evidence = inspect()
                 self.assertEqual(evidence["status"], "PASS")
-                self.assertEqual(evidence["incumbent"]["release"], active)
+                self.assertEqual((evidence["incumbent"]["release"], evidence["incumbent"]["sourceSha"]), (active, source_sha))
                 self.assertEqual(evidence["incumbent"]["migrationNames"], ["20260101000000_base"])
-                with self.assertRaisesRegex(deploy_prod.DeployProdError, "BLOCKED.*runtime_artifact_provenance.py"):
-                    inspect({**pins, "runtime_artifact_provenance.py": "0" * 40})
-                for field, value in (("database", "error"), ("identity", "f" * 64), ("age", 600)):
+                for install, name in (("delivery", "trusted_ssh_artifact_delivery.py"), ("preparation", "runtime_artifact_provenance.py"), ("adapter", "migration_compatibility.py")):
+                    path = root / install / name
+                    original = path.read_bytes()
+                    path.write_bytes(original + b"# drift\n")
+                    with self.subTest(drift=install), self.assertRaisesRegex(deploy_prod.DeployProdError, f"BLOCKED.*{name}"):
+                        inspect()
+                    path.write_bytes(original)
+                for field, value in (("operation_id", "activate-other"), ("preparation_metadata_sha256", "8" * 64), ("build_sha", "8" * 40), ("container_id", "f" * 12), ("provenance", "fixture"), ("runtime_identity_sha256", "f" * 64)):
+                    health["runtime"] = {**runtime_payload, field: value}
+                    with self.subTest(health=field), self.assertRaisesRegex(deploy_prod.DeployProdError, "canonical identity-bound"):
+                        inspect()
+                health["runtime"] = dict(runtime_payload)
+                for field, value in (("database", "error"), ("age", 600)):
                     previous, health[field] = health[field], value
-                    with self.subTest(health=field), self.assertRaisesRegex(deploy_prod.DeployProdError, "application health"):
+                    with self.subTest(health=field), self.assertRaisesRegex(deploy_prod.DeployProdError, "canonical identity-bound"):
                         inspect()
                     health[field] = previous
+                # A healthy-looking container that is not the durably recorded one.
+                observation["evidence"]["container_id"] = "b" * 48
+                with self.assertRaisesRegex(deploy_prod.DeployProdError, "canonical identity-bound"):
+                    inspect()
+                observation["evidence"]["container_id"] = container_id
                 containers.append({"Id": "second", "Name": "/clashcookies-old", "State": {"Running": False}, "Config": {"Image": "clashcookies:old"}})
                 with self.assertRaisesRegex(deploy_prod.DeployProdError, "single running application runtime"):
                     inspect()
@@ -1473,6 +1568,19 @@ class DeployProdTests(unittest.TestCase):
             self.assertEqual(updated["phase"], "verified")
             self.assertFalse((manifest_path.parent / "activation-dispatch-receipt.json").exists())
             self.assertTrue((manifest_path.parent / "continuation-dispatch-observation.json").is_file())
+
+    def test_continuation_warns_when_retained_evidence_cannot_be_validated(self) -> None:
+        for broken in ("delivery-result.json", "activation-binding.json"):
+            with self.subTest(broken=broken), TemporaryDirectory() as directory:
+                config, _candidate, manifest_path, _manifest, _binding, _digest = self._narrow_dispatch_fixture(Path(directory), "activate-broken-evidence")
+                (manifest_path.parent / broken).write_text("{}", encoding="utf-8")
+                before = manifest_path.read_bytes()
+                stderr = io.StringIO()
+                runner = lambda command, **_kwargs: self.fail(f"no workflow command may run: {command}")
+                with contextlib.redirect_stderr(stderr), self.assertRaises(Exception):
+                    deploy_prod.deploy(config, runner=runner, input_fn=lambda prompt: self.fail(prompt))
+                self.assertIn("production may be unavailable", stderr.getvalue())
+                self.assertEqual(manifest_path.read_bytes(), before)
 
     def test_narrow_continuation_refuses_ambiguous_existing_workflow_without_redispatch(self) -> None:
         with TemporaryDirectory() as directory:

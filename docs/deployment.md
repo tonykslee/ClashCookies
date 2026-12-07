@@ -95,8 +95,13 @@ receiver installation, or backup operation.
 Until #2151 supplies machine-checkable backup readiness, every release asks one
 `y/N` confirmation before any receiver mutation: the owner has checked actual
 evidence of a sufficiently recent, recoverable production database backup; the
-staging gate is satisfied or waived for this release; and a failed activation
-may leave production unavailable until manual recovery (#2270). When the
+staging gate is satisfied or waived for this release; the production host has
+enough free memory and disk (the launcher does not measure memory; see #2259);
+and a failed activation may leave production unavailable until manual recovery
+(#2270). When `dev` push validation of the promoted revision is not complete,
+the owner also confirms that every change merged through an independently
+reviewed, green PR with verified tested-tree equivalence, and each earlier
+superseded failure is listed by run ID for explicit disposition. When the
 verified artifact's Prisma inputs differ from the incumbent's, the same
 confirmation names the migration. The answer is recorded as `OWNER_CONFIRMED`
 with `independentlyVerified: false`, never as a mechanical `PASS`. Declining or
@@ -106,7 +111,12 @@ and the same command may be run again.
 If the receiver's authoritative binding requires a migration that the
 confirmation did not cover, the launcher asks again after preparation.
 Declining then leaves a delivered and prepared operation that needs manual
-reconciliation, and the same SHA is not retried.
+reconciliation, and the same SHA is not retried. The next action is
+[runbook section 9](runbooks/production-immutable-first-release.md) for the
+named operation, then
+`scripts\deploy-prod.cmd --resolve-operation <operation-id> --resolution-evidence <absolute-file>`
+to record the completed reconciliation; a later release needs a new promoted
+SHA. The same applies to any other unresolved receiver mutation.
 
 Removing the backup question for ordinary releases is future work that depends
 on #2151; migrations will keep one confirmation. The staging gate or waiver is
@@ -118,22 +128,33 @@ standing staging decision from the owner.
 - Exact-main Standard CI and the candidate workflow are polled every 30 seconds
   for at most 60 minutes. A failed or ambiguous run, a timeout, or three
   consecutive unanswered GitHub reads stops before receiver contact.
-- `origin/main` must stay the selected SHA. It must be a promotion merge commit,
-  and no known failure or in-progress re-run may exist on the `dev` push
-  Standard CI or runtime artifact runs of its promoted parent. Pending or
-  unobserved `dev` runs are reported and do not block. Pull request runs are not
-  inspected; they remain part of the merge and promotion review. This check
-  runs before inspection, again before the first mutation, and again before
-  activation is signed. A failure at the last point needs reconciliation.
-- Receiver tooling: the installed modules the receiver executes must be
-  byte-identical to `scripts/` at the approved `main` SHA, and the wrapper,
-  adapter, and dispatch parity pins must match. Drift is `BLOCKED` and names the
-  modules. Aligning them is separately authorized receiver maintenance; the
-  launcher never installs or updates receiver files.
-- Incumbent: exactly one running application runtime, fresh identity-bound
-  `/healthz` with database and Discord `ok`, and retained publication and
-  runtime material for rollback. A legacy or unreadable incumbent is `UNKNOWN`
-  and follows the runbook instead.
+- `origin/main` must stay the selected SHA, the two selected exact-`main` runs
+  must still be the single successful run and attempt, and `main` must be a
+  merge commit whose promoted parent is a `dev` revision.
+- Unreleased validation: the range runs from the source revision of the running
+  release to the selected SHA (at most 500 commits). A failed `dev` push
+  Standard CI or runtime artifact run in it blocks unless a later run of the
+  same workflow succeeded on a descendant; such a superseded failure needs the
+  owner's explicit disposition in the confirmation. An in-progress re-run or
+  ambiguous evidence blocks. Pending or unobserved `dev` runs are reported and
+  do not block, and are never counted as passed. Pull request runs are not
+  inspected; they remain part of the merge and promotion review.
+- Both checks run before the confirmation, again before the first mutation, and
+  again before activation is signed. A failure at the last point needs
+  reconciliation.
+- Receiver tooling: for the wrapper, dispatch, preparation, and delivery entry
+  points, each module in its import closure is resolved as that entry point
+  would resolve it and must be byte-identical to `scripts/` at the approved
+  `main` SHA; the wrapper, adapter, and dispatch parity pins must also match.
+  Drift is `BLOCKED` and names the modules. Aligning them is separately
+  authorized receiver maintenance; the launcher never installs or updates
+  receiver files.
+- Incumbent: exactly one running application runtime, which is the container and
+  image durably recorded for the active release and passes the canonical
+  lifecycle health check (release, preparation, operation, provenance, build,
+  container identity, database, Discord, and freshness), with retained
+  publication and runtime material for rollback. A legacy or unreadable
+  incumbent is `UNKNOWN` or `BLOCKED` and follows the runbook instead.
 - Policy, selectors, allowlist, custody, and trust use the canonical downstream
   validators. `vm_readiness` remains unchanged; its untrusted evidence path
   cannot establish `PASS`.
