@@ -67,7 +67,9 @@ never redispatches when workflow discovery is empty or ambiguous.
 For a routine launcher release, health, singleton, incumbent rollback material,
 installed receiver tooling, trust and policy custody, and database migration
 admission are checked mechanically. The owner still verifies backup
-recoverability and the staging gate for the release confirmation. The list
+recoverability, the staging gate, and host memory and disk headroom for the
+release confirmation (preparation enforces only configured storage admission;
+nothing measures memory). The list
 below applies in full to the manual procedure and to any exceptional operation.
 
 The owner verifies, outside this repository workflow, the current production
@@ -115,10 +117,10 @@ execution on any mismatch. Do not install or modify these files as part of this 
 task.
 
 The launcher additionally requires every receiver-executed module to be
-byte-identical to `scripts/` at the approved `main` SHA: the modules listed in
-`RECEIVER_MODULES` in `scripts/deploy_prod.py`, in the installed adapter
-directory and wherever preparation and delivery load them. A release that
-changes one of them therefore needs separately authorized receiver maintenance
+byte-identical to `scripts/` at the approved `main` SHA, resolved the way each
+entry point loads it (`RECEIVER_ENTRY_MODULES` in `scripts/deploy_prod.py`). A
+module need not be installed beside an entry point that does not import it. A
+release that changes one of them therefore needs separately authorized receiver maintenance
 before the launcher will proceed.
 
 ## 3. Main promotion and candidate generation
@@ -207,8 +209,9 @@ The contract is defined once in
 In summary: invoking the launcher authorizes the routine steps for the exact
 verified `main` release; mechanical checks report `PASS`, `BLOCKED`, or
 `UNKNOWN`; and one confirmation before receiver mutation covers backup
-evidence, the staging gate or waiver, activation-failure risk, and any expected
-migration. The launcher does not run backups, install receiver files, grant
+evidence, the staging gate or waiver, host memory and disk headroom,
+activation-failure risk, incomplete or superseded `dev` validation, and any
+expected migration. The launcher does not run backups, install receiver files, grant
 trust, or create a waiver of its own. Separate signed delivery and activation
 authorities are still produced and verified.
 
