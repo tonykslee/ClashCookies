@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Conservative CI classification and fail-closed aggregate decisions."""
+"""Conservative path-based CI classification."""
 
 from __future__ import annotations
 
@@ -19,26 +19,25 @@ ORDINARY_PROFILE = "ordinary-application"
 HIGH_RISK_PROFILE = "high-risk-or-unknown"
 ORDINARY_INTEGRATION_PROFILE = "ordinary-smoke"
 FULL_INTEGRATION_PROFILE = "full"
+PROMOTION_PROFILE = "promotion-pr"
 
 _SHA = re.compile(r"^[0-9a-f]{40}$", re.IGNORECASE)
 _DOC = re.compile(r"^(?:docs/(?:.*/)?[^/]+\.(?:md|mdx)|README\.md|CHANGELOG\.md|CONTRIBUTING\.md)$")
-_TEST = re.compile(r"^tests/.+\.(?:test|spec)\.[cm]?[jt]sx?$")
-_IMPORT = re.compile(r"(?:from|import|require)\s*(?:\(\s*)?['\"]([^'\"]+)['\"]")
-# Literal import()/require() calls are followed like static imports. Any
-# non-quoted expression, including a template literal, is ambiguous and must
-# keep the full-validation fallback.
-_DYNAMIC_IMPORT = re.compile(r"\b(?:import|require)\s*\(\s*(?!['\"])" )
-_UNRESOLVED_IMPORT_SYNTAX = re.compile(r"\b(?:require|import)\s*\.")
-_HIGH_RISK_PREFIXES = (".github/", "scripts/", "prisma/")
-_HIGH_RISK_NAMES = {
-    "package.json", "package-lock.json", "yarn.lock", "Dockerfile",
-    "docker-compose.yml", "docker-compose.yaml", "tsconfig.json",
-    "vitest.config.ts", ".eslintrc.json",
-}
-_HIGH_RISK_TOKENS = ("migration", "deploy", "runtime", "provenance", "startup", "schema")
-# Only pure application/value areas are eligible. Shared services, listeners,
-# database code and unresolved imports remain full validation below.
-_ORDINARY_PREFIXES = ("src/helper/", "src/utils/", "src/commands/")
+# Only these shapes can be ordinary. Every other path is unknown and receives
+# full validation, so new areas are covered until deliberately listed here.
+_ORDINARY = re.compile(
+    r"^(?:src/(?:commands|helper|listeners|services|utils)/.+\.ts"
+    r"|src/Commands?\.ts"
+    r"|tests/.+\.(?:test|spec)\.[cm]?[jt]sx?)$"
+)
+# Startup/shutdown, database initialization, migration and deployment inputs
+# that live inside otherwise ordinary directories.
+_HIGH_RISK_FILES = {"src/listeners/ready.ts"}
+_HIGH_RISK_TOKENS = (
+    "bootstrap", "database", "deploy", "healthcheck", "migration", "mirrorsync",
+    "prisma", "provenance", "runtime", "schema", "shutdown", "startup",
+)
+_HIGH_RISK_TEST_TOKENS = ("docker", "e2e", "integration")
 
 
 def _run(command: list[str], *, cwd: Path | None = None) -> str:
@@ -50,98 +49,12 @@ def _git(root: Path, *arguments: str) -> str:
     return _run(["git", *arguments], cwd=root)
 
 
-def _path_risk(path: str) -> bool:
-    normalized = path.replace("\\", "/")
-    if normalized in _HIGH_RISK_NAMES or any(normalized.startswith(prefix) for prefix in _HIGH_RISK_PREFIXES):
-        return True
-    return any(token in normalized.lower() for token in _HIGH_RISK_TOKENS)
-
-
-def _resolve_import(root: Path, source: Path, imported: str) -> Path | None:
-    if not imported.startswith("."):
-        return None
-    candidate = (source.parent / imported).resolve()
-    extensions = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
-    candidates = (candidate, *(candidate.with_suffix(extension) for extension in extensions), *(candidate / f"index{extension}" for extension in extensions))
-    for value in candidates:
-        if value.is_file() and root.resolve() in value.parents:
-            return value
-    return None
-
-
-def _has_shared_transitive_dependency(root: Path, files: list[str]) -> bool:
-    pending = [root / path for path in files if path.startswith("src/")]
-    seen: set[Path] = set()
-    while pending:
-        source = pending.pop()
-        if source in seen:
-            continue
-        seen.add(source)
-        normalized = source.relative_to(root).as_posix()
-        if not any(normalized.startswith(prefix) for prefix in _ORDINARY_PREFIXES):
-            return True
-        try:
-            source_text = source.read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
-            return True
-        if _DYNAMIC_IMPORT.search(source_text) or _UNRESOLVED_IMPORT_SYNTAX.search(source_text):
-            return True
-        for imported in _IMPORT.findall(source_text):
-            resolved = _resolve_import(root, source, imported)
-            if resolved is None:
-                return True
-            pending.append(resolved)
-    return False
-
-
-def _has_unproven_shared_consumer(root: Path, changed_files: list[str]) -> bool:
-    """Reject ordinary classification when an unchanged source consumer is ambiguous/shared."""
-    changed = {Path(path).as_posix() for path in changed_files}
-    targets = {(root / path).resolve() for path in changed_files if path.startswith("src/")}
-    src_root = root / "src"
-    if not targets or not src_root.is_dir():
+def _is_ordinary_path(path: str) -> bool:
+    if path in _HIGH_RISK_FILES or not _ORDINARY.fullmatch(path):
         return False
-    source_suffixes = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
-    for source in src_root.rglob("*"):
-        if not source.is_file() or source.suffix not in source_suffixes:
-            continue
-        if source.relative_to(root).as_posix() in changed:
-            continue
-        try:
-            source_text = source.read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
-            return True
-        if _DYNAMIC_IMPORT.search(source_text) or _UNRESOLVED_IMPORT_SYNTAX.search(source_text):
-            return True
-        for imported in _IMPORT.findall(source_text):
-            resolved = _resolve_import(root, source, imported)
-            if resolved is None:
-                if imported.startswith("."):
-                    return True
-                continue
-            if resolved in targets:
-                return True
-    return False
-
-
-def _targeted_unit_test(root: Path, path: str, application_files: list[str]) -> bool:
-    if not _TEST.fullmatch(path.replace("\\", "/")):
-        return False
-    try:
-        test_source = (root / path).read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
-        return False
-    expected = {Path(application).as_posix() for application in application_files}
-    for imported in _IMPORT.findall(test_source):
-        resolved = _resolve_import(root, root / path, imported)
-        if resolved is not None and resolved.relative_to(root).as_posix() in expected:
-            return True
-    return False
-
-
-def _is_affected_integration_test(path: str) -> bool:
-    normalized = path.replace("\\", "/").lower()
-    return _TEST.fullmatch(normalized) is not None and any(token in normalized for token in ("integration", "e2e", "lifecycle", "migration", "coordinator", "docker"))
+    lowered = path.lower()
+    tokens = _HIGH_RISK_TOKENS + (_HIGH_RISK_TEST_TOKENS if lowered.startswith("tests/") else ())
+    return not any(token in lowered for token in tokens)
 
 
 def _changed_entries(root: Path, base: str, head: str) -> list[tuple[str, list[str]]]:
@@ -157,10 +70,35 @@ def _changed_entries(root: Path, base: str, head: str) -> list[tuple[str, list[s
     return entries
 
 
-def classify_changes(*, root: Path, base: str | None, head: str, event: str) -> dict[str, Any]:
+def _path_classification(entries: list[tuple[str, list[str]]]) -> tuple[str, str]:
+    files = [path.replace("\\", "/") for _status, paths in entries for path in paths]
+    if any(status[0] not in {"M", "A"} for status, _paths in entries):
+        return "high-risk", "deletions, renames, copies or type changes require full validation"
+    if all(_DOC.fullmatch(path) for path in files):
+        return "docs-only", "all changed paths are narrowly recognized documentation"
+    risky = [path for path in files if not _DOC.fullmatch(path) and not _is_ordinary_path(path)]
+    if risky:
+        return "high-risk", f"high-risk or unknown path: {risky[0]}"
+    return "ordinary", "only ordinary application, unit test and documentation paths changed"
+
+
+def classify_changes(
+    *,
+    root: Path,
+    base: str | None,
+    head: str,
+    event: str,
+    ref_name: str | None = None,
+    pr_base_ref: str | None = None,
+    pr_head_ref: str | None = None,
+    pr_head_sha: str | None = None,
+    pr_head_repository: str | None = None,
+    repository: str | None = None,
+) -> dict[str, Any]:
+    dev_push = event == "push" and ref_name == "dev"
     result: dict[str, Any] = {
         "contract": "clashcookies.ci-validation-classification",
-        "version": 2,
+        "version": 3,
         "event": event,
         "baseSha": base,
         "headSha": head,
@@ -175,47 +113,51 @@ def classify_changes(*, root: Path, base: str | None, head: str, event: str) -> 
         if not _SHA.fullmatch(head):
             raise ValueError("head SHA is not immutable")
         result["treeSha"] = _git(root, "rev-parse", f"{head}^{{tree}}")
+
+        # A same-repository dev -> main promotion adds nothing to dev only when
+        # the tested merge tree is the dev head tree. Dev pushes validate that
+        # tree and the main push validates it again before any candidate use.
+        if (
+            event == "pull_request"
+            and pr_base_ref == "main"
+            and pr_head_ref == "dev"
+            and repository
+            and pr_head_repository == repository
+            and pr_head_sha
+            and _SHA.fullmatch(pr_head_sha)
+            and _git(root, "rev-parse", f"{pr_head_sha}^{{tree}}") == result["treeSha"]
+        ):
+            result.update(classification="promotion", profile=PROMOTION_PROFILE, integrationProfile=PROMOTION_PROFILE, runFull=False)
+            result["reasons"] = ["same-repository dev to main promotion whose merge tree equals the dev head tree"]
+            return result
+
+        # A dev push carries every unreleased change, so its risk is measured
+        # against main rather than against the previous dev push.
+        if dev_push:
+            base = _git(root, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
+            result["baseSha"] = base
         if not base or not _SHA.fullmatch(base) or base == "0" * 40:
             raise ValueError("base SHA is missing or is an initial push")
         entries = _changed_entries(root, base, head)
         if not entries:
             raise ValueError("empty change range is ambiguous")
-        files = [path.replace("\\", "/") for _status, paths in entries for path in paths]
-        result["changedFiles"] = files
-        statuses = [status[0] for status, _paths in entries]
-        if any(status not in {"M", "A"} for status in statuses):
-            result["classification"] = "high-risk"
-            result["reasons"] = ["deletions, renames, or copies require full validation"]
-        elif all(_DOC.fullmatch(path) for path in files):
-            result["classification"] = "docs-only"
-            if event == "pull_request":
-                result["profile"] = DOCS_ONLY_PROFILE
-                result["integrationProfile"] = DOCS_ONLY_PROFILE
-                result["runFull"] = False
-                result["reasons"] = ["all changed paths are narrowly recognized documentation"]
-            else:
-                result["profile"] = FULL_PUSH_PROFILE
-                result["reasons"] = ["documentation push retains the complete push validation profile"]
+        result["changedFiles"] = [path.replace("\\", "/") for _status, paths in entries for path in paths]
+        classification, reason = _path_classification(entries)
+        result["classification"] = classification
+        result["reasons"] = [reason]
+
+        if event == "pull_request" and pr_base_ref == "dev":
+            if classification == "docs-only":
+                result.update(profile=DOCS_ONLY_PROFILE, integrationProfile=DOCS_ONLY_PROFILE, runFull=False)
+            elif classification == "ordinary":
+                result.update(profile=ORDINARY_PROFILE, integrationProfile=ORDINARY_INTEGRATION_PROFILE)
+        elif dev_push and classification in {"docs-only", "ordinary"}:
+            result.update(profile=ORDINARY_PROFILE, integrationProfile=ORDINARY_INTEGRATION_PROFILE)
+            result["reasons"] = [f"cumulative dev-against-main change: {reason}"]
+        elif event == "pull_request":
+            result["reasons"].append("only dev pull requests and dev promotions may reduce validation")
         else:
-            application_files = [path for path in files if not _TEST.fullmatch(path)]
-            test_files = [path for path in files if _TEST.fullmatch(path)]
-            targeted_tests = [path for path in test_files if _targeted_unit_test(root, path, application_files)]
-            safe_application = all(any(path.startswith(prefix) for prefix in _ORDINARY_PREFIXES) for path in application_files)
-            if any(_path_risk(path) for path in application_files) or any(_is_affected_integration_test(path) for path in test_files):
-                result["classification"] = "high-risk"
-                result["reasons"] = ["workflow, dependency, migration, runtime, deployment, or affected integration input changed"]
-            elif safe_application and test_files and len(targeted_tests) == len(test_files) and not _has_shared_transitive_dependency(root, application_files) and not _has_unproven_shared_consumer(root, application_files):
-                result["classification"] = "ordinary"
-                if event == "pull_request":
-                    result["profile"] = ORDINARY_PROFILE
-                    result["integrationProfile"] = ORDINARY_INTEGRATION_PROFILE
-                    result["reasons"] = ["representative application change has imported targeted unit coverage and a proven non-shared dependency closure"]
-                else:
-                    result["profile"] = FULL_PUSH_PROFILE
-                    result["reasons"] = ["ordinary application push retains the complete push validation profile"]
-            else:
-                result["classification"] = "high-risk"
-                result["reasons"] = ["missing targeted unit coverage, unknown application path, or shared/transitive dependency"]
+            result["reasons"].append("this push retains the complete validation profile")
         return result
     except (OSError, subprocess.CalledProcessError, ValueError) as error:
         result["reasons"] = [f"classification unavailable; full validation required: {error}"]
@@ -228,13 +170,28 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--base")
     parser.add_argument("--head")
     parser.add_argument("--event")
+    parser.add_argument("--ref-name")
+    parser.add_argument("--pr-base-ref")
+    parser.add_argument("--pr-head-ref")
+    parser.add_argument("--pr-head-sha")
+    parser.add_argument("--pr-head-repository")
+    parser.add_argument("--repository")
     parser.add_argument("--root", default=".")
     args = parser.parse_args(argv)
-    if args.command == "classify":
-        value = classify_changes(root=Path(args.root).resolve(), base=args.base, head=args.head or os.environ.get("GITHUB_SHA", ""), event=args.event or os.environ.get("GITHUB_EVENT_NAME", "unknown"))
-        print(json.dumps(value, sort_keys=True))
-        return 0
-    return 2
+    value = classify_changes(
+        root=Path(args.root).resolve(),
+        base=args.base,
+        head=args.head or os.environ.get("GITHUB_SHA", ""),
+        event=args.event or os.environ.get("GITHUB_EVENT_NAME", "unknown"),
+        ref_name=args.ref_name,
+        pr_base_ref=args.pr_base_ref,
+        pr_head_ref=args.pr_head_ref,
+        pr_head_sha=args.pr_head_sha,
+        pr_head_repository=args.pr_head_repository,
+        repository=args.repository,
+    )
+    print(json.dumps(value, sort_keys=True))
+    return 0
 
 
 if __name__ == "__main__":

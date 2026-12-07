@@ -31,7 +31,8 @@ jobs:
           fetch-depth: 0
 
       # Keep the same "checks" job/check-run for branch protection. The shared
-      # classifier is fail-closed; only a docs-only PR may be lightweight.
+      # classifier is fail-closed; only a docs-only dev PR or an unchanged-tree
+      # dev-to-main promotion PR may be lightweight.
       - name: Classify changed files
         id: changes
         shell: bash
@@ -40,9 +41,9 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
           PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
-          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
@@ -51,11 +52,11 @@ jobs:
             base="$PUSH_BEFORE_SHA"
           fi
 
-          classification="$(python scripts/ci_validation.py classify --base "$base" --head "$GITHUB_SHA" --event "$EVENT_NAME")"
+          classification="$(python scripts/ci_validation.py classify --base "$base" --head "$GITHUB_SHA" --event "$EVENT_NAME" --ref-name "$GITHUB_REF_NAME" --pr-base-ref "$PR_BASE_REF" --pr-head-ref "$PR_HEAD_REF" --pr-head-sha "$PR_HEAD_SHA" --pr-head-repository "$PR_HEAD_REPOSITORY" --repository "$GITHUB_REPOSITORY")"
           printf '%s\n' "$classification" | jq -r '"Classification: \(.classification) / \(.profile)\nChanged paths: \(.changedFiles | join(", "))\nReason: \(.reasons | join("; "))"' >> "$GITHUB_STEP_SUMMARY"
           run_full="$(printf '%s' "$classification" | jq -r '.runFull')"
           echo "run_full=$run_full" >> "$GITHUB_OUTPUT"
-          if [[ "$run_full" == "true" ]]; then echo "Full Standard CI required"; else echo "Docs-only PR: application Standard CI is not required"; fi
+          if [[ "$run_full" == "true" ]]; then echo "Full Standard CI required"; else echo "Lightweight PR: application Standard CI is not required"; fi
 
       - name: Setup Node.js
         if: steps.changes.outputs.run_full == 'true'
@@ -98,11 +99,15 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
           if [[ "$EVENT_NAME" == "pull_request" ]]; then base="$PR_BASE_SHA"; else base="$PUSH_BEFORE_SHA"; fi
-          classification="$(python scripts/ci_validation.py classify --base "$base" --head "$GITHUB_SHA" --event "$EVENT_NAME")"
+          classification="$(python scripts/ci_validation.py classify --base "$base" --head "$GITHUB_SHA" --event "$EVENT_NAME" --ref-name "$GITHUB_REF_NAME" --pr-base-ref "$PR_BASE_REF" --pr-head-ref "$PR_HEAD_REF" --pr-head-sha "$PR_HEAD_SHA" --pr-head-repository "$PR_HEAD_REPOSITORY" --repository "$GITHUB_REPOSITORY")"
           echo "run_full=$(printf '%s' "$classification" | jq -r '.runFull')" >> "$GITHUB_OUTPUT"
           printf '%s\n' "$classification" | jq -r '"Docker profile: \(.classification) / \(.profile)"' >> "$GITHUB_STEP_SUMMARY"
       - name: Setup Node.js
