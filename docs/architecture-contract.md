@@ -286,6 +286,7 @@ Rules:
 - Completed evaluations with unchanged canonical history are immutable; canonical match/outcome corrections may re-finalize the same evaluation id, while canonical changes away from FWA terminalize the evaluation so it leaves the retry queue.
 - Reconciliation must not select rows that are currently leased by another worker.
 - `/inactive` and other historical commands must read ended-war tables, not historical reuse of `WarAttacks`.
+- The operator-run historical import (`importHistoricalWars`) is insert-only and takes saved war pages that have no attack times or war-wide attack order. Those fields stay null, participant `trueStars` is only the provable lower bound (so it can sum to less than the war's stars), `WarLookup.payload.source` marks the origin, and `compliance.canonical.attacks` is empty on purpose so compliance reports insufficient data. Consumers must not fill these gaps from array position, war end time or other defaults.
 
 ## 4) Points sync ownership
 

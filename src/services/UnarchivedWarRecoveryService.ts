@@ -94,7 +94,7 @@ function normalizeTag(value: unknown): string {
 }
 
 /** Purpose: parse the official war log timestamp format, e.g. 20260101T120000.000Z. */
-function parseWarLogTime(value: unknown): Date | null {
+export function parseWarLogTime(value: unknown): Date | null {
   const match = String(value ?? "").match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})\.\d{3}Z$/);
   if (!match) return null;
   const [, year, month, day, hour, minute, second] = match;
@@ -115,7 +115,7 @@ function isPercentage(value: unknown): boolean {
 }
 
 /** Purpose: apply the game's rule: stars decide, then destruction. */
-function decideOutcome(log: RecoveryWarLogEntry): Outcome {
+export function decideOutcome(log: RecoveryWarLogEntry): Outcome {
   const difference =
     log.clan.stars - log.opponent.stars ||
     log.clan.destructionPercentage - log.opponent.destructionPercentage;
@@ -136,7 +136,7 @@ function destructionFromAttacks(rows: StagedRow[], teamSize: number): number {
 }
 
 /** Purpose: serialize with sorted keys so equal content always fingerprints equally. */
-function canonicalJson(value: unknown): string {
+export function canonicalJson(value: unknown): string {
   if (value instanceof Date) return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
   if (value && typeof value === "object") {
