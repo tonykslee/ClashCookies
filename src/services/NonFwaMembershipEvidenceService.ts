@@ -1,5 +1,6 @@
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { prisma } from "../prisma";
+import { SYNC_CYCLE_SCHEDULE_LOOKBACK_MS } from "./SyncCycleService";
 
 export type NonFwaMembershipEvidenceStatus = "RESOLVED" | "AMBIGUOUS" | "ABSENT" | "UNKNOWN";
 
@@ -110,6 +111,25 @@ function historyMatchesGroup(history: CanonicalHistory, group: RosterGroup): boo
     sameOptionalTag(history.opponentTag, group.opponentTag);
 }
 
+/**
+ * Purpose: find the boundaries an ended war without a sync assignment could belong to.
+ * This only withholds proof of absence; it never assigns the war or grants membership.
+ */
+function possibleBoundariesForUnassignedWar(
+  row: { prepStartTime?: unknown; warStartTime?: unknown },
+  boundaries: NonFwaMembershipEvidenceInput["boundaries"],
+): NonFwaMembershipEvidenceInput["boundaries"] {
+  const prepStartTime = validDate(row.prepStartTime) ? row.prepStartTime : null;
+  const anchor = prepStartTime ?? (validDate(row.warStartTime) ? row.warStartTime : null);
+  if (!anchor) return [];
+  // Without a preparation time, widen the window to also cover the preparation day.
+  const lookbackMs = SYNC_CYCLE_SCHEDULE_LOOKBACK_MS * (prepStartTime ? 1 : 2);
+  return boundaries.filter((boundary) => {
+    const elapsedMs = anchor.getTime() - boundary.syncTime.getTime();
+    return elapsedMs >= 0 && elapsedMs <= lookbackMs;
+  });
+}
+
 function emptyResult(): NonFwaMembershipEvidenceResult {
   return {
     byBoundary: new Map(),
@@ -133,14 +153,21 @@ export class NonFwaMembershipEvidenceService {
 
     const syncNumbers = [...new Set(boundaries.map((boundary) => boundary.syncNumber))];
     const syncTimeByNumber = new Map(boundaries.map((boundary) => [boundary.syncNumber, boundary.syncTime]));
+    const oldestSyncTime = new Date(Math.min(...boundaries.map((boundary) => boundary.syncTime.getTime())));
     const historyRows = await this.db.clanWarHistory.findMany({
-      where: { syncNumber: { in: syncNumbers } },
+      where: {
+        OR: [
+          { syncNumber: { in: syncNumbers } },
+          { syncNumber: null, warStartTime: { gte: oldestSyncTime } },
+        ],
+      },
       orderBy: [{ syncNumber: "desc" }, { clanTag: "asc" }, { warId: "asc" }],
       select: {
         warId: true,
         syncNumber: true,
         matchType: true,
         clanTag: true,
+        prepStartTime: true,
         warStartTime: true,
         opponentTag: true,
       },
@@ -277,6 +304,21 @@ export class NonFwaMembershipEvidenceService {
       for (const playerTag of relevantPlayers) unknownByPlayerBoundary.add(`${boundaryKey(syncTime)}|${playerTag}`);
     }
 
+    const unassignedByPlayerBoundary = new Set<string>();
+    for (const row of candidateHistoryRows) {
+      const warId = positiveInteger(row?.warId);
+      const relevantPlayers = warId === null ? undefined : playerTagsByWarId.get(String(warId));
+      if (positiveInteger(row?.syncNumber) !== null || !relevantPlayers) continue;
+      const possibleBoundaries = possibleBoundariesForUnassignedWar(row, boundaries);
+      if (possibleBoundaries.length === 0) continue;
+      result.rejectedProofs += 1;
+      for (const boundary of possibleBoundaries) {
+        for (const playerTag of relevantPlayers) {
+          unassignedByPlayerBoundary.add(`${boundaryKey(boundary.syncTime)}|${playerTag}`);
+        }
+      }
+    }
+
     const acceptedByBoundary = new Map<string, CanonicalHistory[]>();
     for (const history of acceptedHistories) {
       const key = boundaryKey(history.syncTime);
@@ -337,9 +379,11 @@ export class NonFwaMembershipEvidenceService {
       const candidates = acceptedByBoundary.get(key) ?? [];
       for (const playerTag of playerTags) {
         const playerKey = `${key}|${playerTag}`;
-        const coverageUnknown = rejectedByPlayerBoundary.has(playerKey) || unknownByPlayerBoundary.has(playerKey);
         const clanTags = positiveByBoundaryAndPlayer.get(`${playerTag}|${key}`) ?? new Set<string>();
         const physicalTags = uniqueSorted(clanTags);
+        const coverageUnknown = rejectedByPlayerBoundary.has(playerKey) ||
+          unknownByPlayerBoundary.has(playerKey) ||
+          (physicalTags.length === 0 && unassignedByPlayerBoundary.has(playerKey));
         if (physicalTags.length > 1) {
           result.conflictingProofs += 1;
           conflictingByPlayerBoundary.add(playerKey);

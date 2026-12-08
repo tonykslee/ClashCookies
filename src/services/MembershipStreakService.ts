@@ -488,6 +488,15 @@ function mergeNonFwaBoundaryEvidence(
   return { observed: left.observed || right.observed, physical, alliance };
 }
 
+/** Purpose: represent ended BL/MM evidence that could not be read, so FWA omission is not proof of absence. */
+function unavailableNonFwaEvidence(): NonFwaBoundaryEvidence {
+  return {
+    observed: true,
+    physical: { status: "UNKNOWN", clanTag: null, clanTags: [], conflicting: false },
+    alliance: { status: "UNKNOWN", positive: false, clanTags: [], ambiguous: false, conflicting: false },
+  };
+}
+
 /** Purpose: retain the existing FWA axis while combining physical S/A continuity evidence. */
 function combinePhysicalEvidence(
   fwa: MembershipFwaEvidence,
@@ -1173,6 +1182,7 @@ export class MembershipStreakService {
     }));
 
     let nonFwaEvidence = { byBoundary: new Map<string, NonFwaBoundaryEvidence>(), acceptedProofs: 0, rejectedProofs: 0, conflictingProofs: 0 } as NonFwaMembershipEvidenceResult;
+    let nonFwaReadFailed = false;
     if (this.nonFwaMembershipReader && boundedCycles.length > 0) {
       try {
         nonFwaEvidence = await this.nonFwaMembershipReader.getEvidence({
@@ -1181,6 +1191,7 @@ export class MembershipStreakService {
           boundaries: boundedCycles,
         });
       } catch (error) {
+        nonFwaReadFailed = true;
         console.warn(
           `[membership-streak] event=bl_mm_evidence_read_failed guild_id=${guildId} reason=${String(error)}`,
         );
@@ -1688,10 +1699,14 @@ export class MembershipStreakService {
           completeCoverage !== undefined,
           positiveSource,
         );
-        const nonFwa = mergeNonFwaBoundaryEvidence(
-          nonFwaEvidence.byBoundary.get(`${dateKey(boundaryTime)}|${playerTag}`),
-          activeNonFwaEvidenceByKey.get(key),
-        );
+        const activeNonFwa = activeNonFwaEvidenceByKey.get(key);
+        // A verified active BL/MM observation stands on its own when the ended-war read fails.
+        const endedNonFwa = !nonFwaReadFailed
+          ? nonFwaEvidence.byBoundary.get(`${dateKey(boundaryTime)}|${playerTag}`)
+          : activeNonFwa?.physical.status === "RESOLVED"
+            ? undefined
+            : unavailableNonFwaEvidence();
+        const nonFwa = mergeNonFwaBoundaryEvidence(endedNonFwa, activeNonFwa);
         return {
           playerTag,
           boundaryTime,

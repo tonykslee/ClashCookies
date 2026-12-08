@@ -2207,6 +2207,207 @@ describe("MembershipStreakService", () => {
     expect(evidence[playerTag][0].fwa.status).toBe("UNKNOWN");
   });
 
+  function fwaBridgeFixture(middleMatchType: "BL" | "MM") {
+    const older = historical(586, 1, rockyRoad);
+    const middleFwaElsewhere = historical(587, 2, partyBlizzard, [otherPlayerTag], 100587);
+    const middleNonFwa = nonFwaHistorical(587, 2, rockyRoad, middleMatchType);
+    const latest = historical(588, 3, rockyRoad);
+    return {
+      cycles: [older, middleFwaElsewhere, latest].map((row) => ({ guildId, syncNumber: row.history.syncNumber, syncTime: row.history.warStartTime })),
+      points: [older.point, middleFwaElsewhere.point, latest.point],
+      histories: [older.history, middleFwaElsewhere.history, middleNonFwa.history, latest.history] as any[],
+      participation: [...older.participation, ...middleFwaElsewhere.participation, ...middleNonFwa.participation, ...latest.participation],
+    };
+  }
+
+  function withFailingNonFwaReader(fixture: Fixture, candidates: any[] = []) {
+    const built = serviceFor(fixture, candidates);
+    const reader = { getEvidence: vi.fn(async () => { throw new Error("bl/mm read unavailable"); }) };
+    return new MembershipStreakService(built.db, built.activeReader, null, reader);
+  }
+
+  async function homeAnalytics(service: MembershipStreakService) {
+    const [result] = await new HomeMembershipAnalyticsService(
+      { getActiveHomeMembershipsForPlayers: vi.fn(async () => [{
+        id: "home-1",
+        guildId,
+        playerTag,
+        clanTag: rockyRoad,
+        startedAtSyncTime: time(1),
+        qualifiedAtSyncTime: time(1),
+        endedAtSyncTime: null,
+        establishmentSource: "AUTO_3_SYNC",
+        endReason: null,
+      }]) },
+      service,
+    ).getAnalyticsForPlayers(input());
+    return result;
+  }
+
+  it.each(["BL", "MM"] as const)("keeps S/A lower-bounded instead of resetting when the %s evidence read fails", async (matchType) => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const service = withFailingNonFwaReader(fwaBridgeFixture(matchType));
+
+    const batch = await service.getMembershipStreakBatchForPlayers(input());
+
+    expect(batch.evidenceByPlayer[playerTag][1]).toMatchObject({
+      fwa: { status: "ABSENT" },
+      physical: { status: "UNKNOWN" },
+      alliance: { status: "UNKNOWN", positive: false },
+    });
+    expect(batch.streaks[0]).toMatchObject({
+      clanStreakSyncs: 1,
+      clanStreakIsLowerBound: true,
+      allianceStreakSyncs: 1,
+      allianceStreakIsLowerBound: true,
+    });
+    expect(await homeAnalytics(service)).toMatchObject({
+      clanTenureSyncs: 2,
+      clanTenureIsLowerBound: false,
+      clanStreakSyncs: 1,
+      clanStreakIsLowerBound: true,
+      allianceStreakSyncs: 1,
+      allianceStreakIsLowerBound: true,
+    });
+  });
+
+  it("keeps verified FWA clan moves breaking S when the BL/MM evidence read fails", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const service = withFailingNonFwaReader(historicalFixture([
+      historical(586, 1, otherAllianceClan),
+      historical(587, 2, otherAllianceClan),
+      historical(588, 3, rockyRoad),
+    ]));
+
+    const [result] = await service.getMembershipStreaksForPlayers(input());
+
+    expect(result).toMatchObject({
+      clanStreakSyncs: 1,
+      clanStreakIsLowerBound: false,
+      allianceStreakSyncs: 3,
+      allianceStreakIsLowerBound: false,
+    });
+  });
+
+  it("holds prior S/A as pending when the newest boundary has only FWA absence and the BL/MM read fails", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const service = withFailingNonFwaReader(historicalFixture([
+      historical(587, 2, rockyRoad),
+      historical(588, 3, rockyRoad, [otherPlayerTag]),
+    ]));
+
+    const [result] = await service.getMembershipStreaksForPlayers(input());
+
+    expect(result).toMatchObject({
+      latestFwaEvidenceStatus: "ABSENT",
+      latestPhysicalEvidenceStatus: "UNKNOWN",
+      latestAllianceEvidenceStatus: "UNKNOWN",
+      latestEvidencePending: true,
+      clanStreakSyncs: 1,
+      allianceStreakSyncs: 1,
+    });
+  });
+
+  it("keeps verified active BL participation when the ended BL/MM evidence read fails", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const older = historical(587, 2, rockyRoad);
+    const blWar = activeCurrentWar(588, 3, rockyRoad, "BL", 300588, 1);
+    const service = withFailingNonFwaReader({
+      ...historicalFixture([older]),
+      cycles: [{ guildId, syncNumber: 588, syncTime: time(3) }, { guildId, syncNumber: 587, syncTime: time(2) }],
+      currentWars: [blWar],
+      warAttacks: activeRosterForCurrentWar(blWar, [playerTag]),
+    });
+
+    const [result] = await service.getMembershipStreaksForPlayers(input());
+
+    expect(result).toMatchObject({
+      latestPhysicalEvidenceStatus: "RESOLVED",
+      latestAllianceEvidenceStatus: "RESOLVED",
+      clanStreakSyncs: 1,
+      allianceStreakSyncs: 1,
+    });
+  });
+
+  it.each([
+    ["BL", new Date(time(2).getTime() + 60 * 60 * 1000)],
+    ["MM", null],
+  ] as const)("does not report exact absence when the player's %s war has no canonical sync assignment", async (matchType, prepStartTime) => {
+    const fixture = fwaBridgeFixture(matchType);
+    fixture.histories = fixture.histories.map((history) => history.matchType === matchType
+      ? { ...history, syncNumber: null, prepStartTime }
+      : history);
+    const { service, db } = serviceFor(fixture);
+
+    const [result] = await service.getMembershipStreaksForPlayers(input());
+
+    expect(db.clanWarHistory.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { OR: [
+        { syncNumber: { in: [588, 587, 586] } },
+        { syncNumber: null, warStartTime: { gte: time(1) } },
+      ] },
+    }));
+    expect(result).toMatchObject({
+      clanStreakSyncs: 1,
+      clanStreakIsLowerBound: true,
+      allianceStreakSyncs: 1,
+      allianceStreakIsLowerBound: true,
+    });
+    const evidence = await service.getRecentFwaEvidenceForPlayers(input());
+    expect(evidence[playerTag][1].physical?.status).toBe("UNKNOWN");
+    expect(evidence[playerTag][2].physical?.status).toBe("RESOLVED");
+    expect(await homeAnalytics(service)).toMatchObject({ clanTenureSyncs: 2, clanTenureIsLowerBound: false });
+  });
+
+  it("keeps absence exact when an unassigned BL war has no participation by the player", async () => {
+    const fixture = fwaBridgeFixture("BL");
+    fixture.histories = fixture.histories.map((history) => history.matchType === "BL"
+      ? { ...history, syncNumber: null, prepStartTime: new Date(time(2).getTime() + 60 * 60 * 1000) }
+      : history);
+    fixture.participation = fixture.participation.filter((row: any) => row.matchType !== "BL");
+    const { service } = serviceFor(fixture);
+
+    const [result] = await service.getMembershipStreaksForPlayers(input());
+
+    expect(result).toMatchObject({
+      clanStreakSyncs: 1,
+      clanStreakIsLowerBound: false,
+      allianceStreakSyncs: 1,
+      allianceStreakIsLowerBound: false,
+    });
+  });
+
+  it("preserves the same S/A when an active BL roster is archived", async () => {
+    const older = historical(587, 2, rockyRoad);
+    const fwaElsewhere = historical(588, 3, partyBlizzard, [otherPlayerTag], 100588);
+    const blWar = activeCurrentWar(588, 3, rockyRoad, "BL", 300588, 1);
+    const blArchived = nonFwaHistorical(588, 3, rockyRoad, "BL", [playerTag], 300588);
+    const cycles = [{ guildId, syncNumber: 588, syncTime: time(3) }, { guildId, syncNumber: 587, syncTime: time(2) }];
+    const shared = {
+      cycles,
+      points: [older.point, fwaElsewhere.point],
+      participation: [...older.participation, ...fwaElsewhere.participation],
+      histories: [older.history, fwaElsewhere.history],
+    };
+    const active = serviceFor({ ...shared, currentWars: [blWar], warAttacks: activeRosterForCurrentWar(blWar, [playerTag]) });
+    const archived = serviceFor({
+      ...shared,
+      histories: [...shared.histories, blArchived.history],
+      participation: [...shared.participation, ...blArchived.participation],
+    });
+
+    for (const { service } of [active, archived]) {
+      const [result] = await service.getMembershipStreaksForPlayers(input());
+      expect(result).toMatchObject({
+        latestPhysicalEvidenceStatus: "RESOLVED",
+        clanStreakSyncs: 1,
+        clanStreakIsLowerBound: false,
+        allianceStreakSyncs: 1,
+        allianceStreakIsLowerBound: false,
+      });
+    }
+  });
+
   it("resolves a 50-player batch with bounded bulk reads", async () => {
     const alphabet = ["2", "8", "9"];
     const players = Array.from({ length: 50 }, (_, index) => {
