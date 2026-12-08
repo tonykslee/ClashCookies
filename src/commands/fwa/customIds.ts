@@ -59,6 +59,8 @@ export type MatchSkipSyncActionParams = {
   userId: string;
   key: string;
   tag: string;
+  /** Sync that Confirm and Undo are bound to; absent on buttons rendered before binding. */
+  syncToken?: string | null;
 };
 
 export type FwaMatchTieBreakerParams = {
@@ -369,14 +371,22 @@ export function isFwaMatchSkipSyncActionButtonCustomId(customId: string): boolea
 
 /** Purpose: build custom-id for skip-sync confirmation button. */
 export function buildMatchSkipSyncConfirmCustomId(params: MatchSkipSyncActionParams): string {
-  return `${FWA_MATCH_SKIP_SYNC_CONFIRM_PREFIX}:${params.userId}:${params.key}:${normalizeTag(params.tag)}`;
+  const id = `${FWA_MATCH_SKIP_SYNC_CONFIRM_PREFIX}:${params.userId}:${params.key}:${normalizeTag(params.tag)}`;
+  return params.syncToken ? `${id}:${params.syncToken}` : id;
 }
 
 /** Purpose: parse skip-sync confirmation custom-id payload. */
 export function parseMatchSkipSyncConfirmCustomId(customId: string): MatchSkipSyncActionParams | null {
-  const values = parseCustomIdParts(customId, FWA_MATCH_SKIP_SYNC_CONFIRM_PREFIX, 4);
+  const values =
+    parseCustomIdParts(customId, FWA_MATCH_SKIP_SYNC_CONFIRM_PREFIX, 5) ??
+    parseCustomIdParts(customId, FWA_MATCH_SKIP_SYNC_CONFIRM_PREFIX, 4);
   if (!values) return null;
-  return { userId: values[0], key: values[1], tag: normalizeTag(values[2]) };
+  return {
+    userId: values[0],
+    key: values[1],
+    tag: normalizeTag(values[2]),
+    ...(values[3] ? { syncToken: values[3] } : {}),
+  };
 }
 
 /** Purpose: detect skip-sync confirmation button prefix. */
@@ -386,14 +396,22 @@ export function isFwaMatchSkipSyncConfirmButtonCustomId(customId: string): boole
 
 /** Purpose: build custom-id for skip-sync undo button. */
 export function buildMatchSkipSyncUndoCustomId(params: MatchSkipSyncActionParams): string {
-  return `${FWA_MATCH_SKIP_SYNC_UNDO_PREFIX}:${params.userId}:${params.key}:${normalizeTag(params.tag)}`;
+  const id = `${FWA_MATCH_SKIP_SYNC_UNDO_PREFIX}:${params.userId}:${params.key}:${normalizeTag(params.tag)}`;
+  return params.syncToken ? `${id}:${params.syncToken}` : id;
 }
 
 /** Purpose: parse skip-sync undo custom-id payload. */
 export function parseMatchSkipSyncUndoCustomId(customId: string): MatchSkipSyncActionParams | null {
-  const values = parseCustomIdParts(customId, FWA_MATCH_SKIP_SYNC_UNDO_PREFIX, 4);
+  const values =
+    parseCustomIdParts(customId, FWA_MATCH_SKIP_SYNC_UNDO_PREFIX, 5) ??
+    parseCustomIdParts(customId, FWA_MATCH_SKIP_SYNC_UNDO_PREFIX, 4);
   if (!values) return null;
-  return { userId: values[0], key: values[1], tag: normalizeTag(values[2]) };
+  return {
+    userId: values[0],
+    key: values[1],
+    tag: normalizeTag(values[2]),
+    ...(values[3] ? { syncToken: values[3] } : {}),
+  };
 }
 
 /** Purpose: detect skip-sync undo button prefix. */

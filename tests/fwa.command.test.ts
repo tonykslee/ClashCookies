@@ -101,6 +101,7 @@ import {
   setPointsSnapshotCacheForTest,
 } from "../src/commands/Fwa";
 import { trackedMessageService } from "../src/services/TrackedMessageService";
+import * as skipSyncService from "../src/services/SkipSyncService";
 
 function mockBasesCompletionTransition(params: { checked?: boolean; completionActorUserId?: string | null }) {
   return {
@@ -2537,5 +2538,60 @@ describe("/fwa match response normalization", () => {
         content: "Only administrators can use this command.",
       }),
     );
+  });
+});
+
+describe("/fwa match SKIP status", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    clearPointsSnapshotCachesForTest();
+    prismaMock.$queryRaw.mockResolvedValue([]);
+    prismaMock.clanPointsSync.findFirst.mockResolvedValue(null);
+    prismaMock.clanPointsSync.findMany.mockResolvedValue([]);
+    prismaMock.trackedClan.findMany.mockResolvedValue([
+      { tag: "#HOME", name: "Home", shortName: "H", mailChannelId: null },
+    ]);
+    prismaMock.trackedClan.findUnique.mockResolvedValue(null);
+    prismaMock.currentWar.findFirst.mockResolvedValue(null);
+    prismaMock.currentWar.findUnique.mockResolvedValue(null);
+    prismaMock.warMailLifecycle.findFirst.mockResolvedValue(null);
+    prismaMock.trackedMessage.findMany.mockResolvedValue([]);
+    prismaMock.trackedMessage.findFirst.mockResolvedValue(null);
+  });
+
+  async function renderNotInWar(skippedTags: string[], storedMatchType: string) {
+    prismaMock.currentWar.findMany.mockResolvedValue([
+      { clanTag: "#HOME", state: "notInWar", matchType: storedMatchType, inferredMatchType: false },
+    ]);
+    const skipSpy = vi.spyOn(skipSyncService, "findSkippedClans").mockResolvedValue({
+      syncToken: "abc-598",
+      clanTags: new Set(skippedTags),
+    });
+    const result = await buildTrackedMatchOverviewForTest(
+      { getCurrentWar: vi.fn().mockResolvedValue({ state: "notInWar" }) } as any,
+      102,
+      "guild-1",
+      undefined,
+      null,
+      { includeActualSheet: false, pointsSnapshotProvider: vi.fn(async () => null as any) },
+    );
+    expect(skipSpy).toHaveBeenCalledWith("guild-1", ["#HOME"]);
+    return result.singleViews.HOME;
+  }
+
+  it("takes SKIP and its Undo binding from the sync's history record", async () => {
+    const view = await renderNotInWar(["HOME"], "FWA");
+
+    expect(view.matchTypeCurrent).toBe("SKIP");
+    expect(view.skipSyncAction).toBeNull();
+    expect(view.undoSkipSyncAction).toEqual({ tag: "HOME", syncToken: "abc-598" });
+  });
+
+  it("ignores a SKIP left on CurrentWar when the sync has no record", async () => {
+    const view = await renderNotInWar([], "SKIP");
+
+    expect(view.matchTypeCurrent).toBeNull();
+    expect(view.skipSyncAction).toEqual({ tag: "HOME" });
+    expect(view.undoSkipSyncAction).toBeNull();
   });
 });
