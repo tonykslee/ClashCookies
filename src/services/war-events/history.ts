@@ -40,6 +40,12 @@ export function resolveParticipationGuildId(input: {
   return null;
 }
 
+const RECOVERY_TRANSACTION_OPTIONS = {
+  isolationLevel: "Serializable" as const,
+  maxWait: 10_000,
+  timeout: 30_000,
+};
+
 class RetryableArchiveInputError extends Error {
   readonly code = "archive_input_retryable";
   readonly retryable = true;
@@ -249,6 +255,20 @@ function logWarEndTimestampDecision(input: {
   if (level === "info") console.info(message);
   else console.warn(message);
 }
+
+/**
+ * One-time historical recovery only (#2279). Live archival never sets this. It makes the
+ * archive insert-only, ignores CurrentWar, writes neither CurrentWar nor points records,
+ * and re-checks the caller's conditions inside a serializable transaction.
+ */
+export type HistoricalRecoveryOptions = {
+  /** Official result; star counts alone cannot decide an equal-star war. */
+  actualOutcome: "WIN" | "LOSE" | "TIE";
+  /** Throws to abort before any write. */
+  assertWriteBoundary: (tx: Prisma.TransactionClient) => Promise<void>;
+  /** Throws to roll back, after the archive rows exist and before staged evidence is deleted. */
+  assertBeforeCommit: (tx: Prisma.TransactionClient, warId: number) => Promise<void>;
+};
 
 /** Purpose: encapsulate war-end history, compliance, and war-plan related logic. */
 export class WarEventHistoryService {
@@ -761,6 +781,7 @@ export class WarEventHistoryService {
     prepStartTime: Date | null;
     warStartTime: Date | null;
     preserveCurrentWar?: boolean;
+    recovery?: HistoricalRecoveryOptions;
   }): Promise<number | null> {
     if (payload.eventType !== "war_ended") return null;
 
@@ -830,8 +851,9 @@ export class WarEventHistoryService {
       endTime: true,
       updatedAt: true,
     };
-    const currentRows =
-      typeof prisma.currentWar.findMany === "function"
+    const currentRows = payload.recovery
+      ? []
+      : typeof prisma.currentWar.findMany === "function"
         ? await prisma.currentWar.findMany({ where: currentWhere, select: currentSelect })
         : await prisma.currentWar
             .findFirst({ where: currentWhere, select: currentSelect })
@@ -936,9 +958,10 @@ export class WarEventHistoryService {
           ? payload.warStartFwaPoints + pointsDelta
           : null;
     const resolvedActualOutcome: "WIN" | "LOSE" | "TIE" | "UNKNOWN" =
-      finalResult.resultLabel === "UNKNOWN" && payload.outcome
+      payload.recovery?.actualOutcome ??
+      (finalResult.resultLabel === "UNKNOWN" && payload.outcome
         ? payload.outcome
-        : finalResult.resultLabel;
+        : finalResult.resultLabel);
 
     const participationGuildId = resolveParticipationGuildId({
       payloadGuildId: scopedGuildId,
@@ -966,6 +989,7 @@ export class WarEventHistoryService {
         : null);
 
     const warIdResult = await prisma.$transaction(async (tx) => {
+      if (payload.recovery) await payload.recovery.assertWriteBoundary(tx);
       if (
         timestampDecision.source === "CURRENT_WAR" &&
         currentSnapshot &&
@@ -1010,12 +1034,10 @@ export class WarEventHistoryService {
           );
         }
       }
-      const row = await tx.$queryRaw<Array<{ warId: number; warEndTime: Date | null }>>(
-        Prisma.sql`
-          INSERT INTO "ClanWarHistory"
-            ("syncNumber","matchType","clanStars","clanDestruction","opponentStars","opponentDestruction","pointsAfterWar","expectedOutcome","actualOutcome","prepStartTime","warStartTime","warEndTime","clanName","clanTag","opponentName","opponentTag","updatedAt")
-          VALUES
-            (${payload.syncNumber}, CAST(${payload.matchType} AS "WarMatchType"), ${finalResult.clanStars}, ${finalResult.clanDestruction}, ${finalResult.opponentStars}, ${finalResult.opponentDestruction}, ${resolvedPointsAfterWar}, ${resolvedExpectedOutcome}, ${resolvedActualOutcome}, ${payload.prepStartTime}, ${warStartTime}, ${finalResult.warEndTime}, ${payload.clanName}, ${clanTag}, ${payload.opponentName}, ${opponentTag}, NOW())
+      // Recovery never overwrites: a row created since preflight leaves nothing returned.
+      const historyConflictClause = payload.recovery
+        ? Prisma.sql`ON CONFLICT DO NOTHING`
+        : Prisma.sql`
           ON CONFLICT ("warStartTime","clanTag","opponentTag")
           DO UPDATE SET
             "syncNumber" = EXCLUDED."syncNumber",
@@ -1032,12 +1054,22 @@ export class WarEventHistoryService {
             "clanName" = EXCLUDED."clanName",
             "opponentName" = EXCLUDED."opponentName",
             "opponentTag" = EXCLUDED."opponentTag",
-            "updatedAt" = NOW()
+            "updatedAt" = NOW()`;
+      const row = await tx.$queryRaw<Array<{ warId: number; warEndTime: Date | null }>>(
+        Prisma.sql`
+          INSERT INTO "ClanWarHistory"
+            ("syncNumber","matchType","clanStars","clanDestruction","opponentStars","opponentDestruction","pointsAfterWar","expectedOutcome","actualOutcome","prepStartTime","warStartTime","warEndTime","clanName","clanTag","opponentName","opponentTag","updatedAt")
+          VALUES
+            (${payload.syncNumber}, CAST(${payload.matchType} AS "WarMatchType"), ${finalResult.clanStars}, ${finalResult.clanDestruction}, ${finalResult.opponentStars}, ${finalResult.opponentDestruction}, ${resolvedPointsAfterWar}, ${resolvedExpectedOutcome}, ${resolvedActualOutcome}, ${payload.prepStartTime}, ${warStartTime}, ${finalResult.warEndTime}, ${payload.clanName}, ${clanTag}, ${payload.opponentName}, ${opponentTag}, NOW())
+          ${historyConflictClause}
           RETURNING "warId", "warEndTime"
         `,
       );
       const persistedWarId = Number(row[0]?.warId ?? NaN);
-      if (!Number.isFinite(persistedWarId)) return null;
+      if (!Number.isFinite(persistedWarId)) {
+        if (payload.recovery) throw new RetryableArchiveInputError("recovery_history_conflict");
+        return null;
+      }
       const persistedWarEndTime = row[0]?.warEndTime ?? null;
       let archiveTransition:
         | Awaited<
@@ -1201,10 +1233,9 @@ export class WarEventHistoryService {
             }
             return existingPayload;
           });
-      await tx.$executeRaw(
-        Prisma.sql`
-          INSERT INTO "WarLookup" ("warId","clanTag","opponentTag","startTime","endTime","result","payload","createdAt")
-          VALUES (${String(persistedWarId)}, ${clanTag}, ${opponentTag}, ${warStartTime}, ${persistedWarEndTime}, ${resolvedActualOutcome.toLowerCase()}, ${JSON.stringify(lookupPayload)}::jsonb, NOW())
+      const lookupConflictClause = payload.recovery
+        ? Prisma.sql`ON CONFLICT DO NOTHING`
+        : Prisma.sql`
           ON CONFLICT ("warId")
           DO UPDATE SET
             "clanTag" = EXCLUDED."clanTag",
@@ -1212,9 +1243,17 @@ export class WarEventHistoryService {
             "startTime" = EXCLUDED."startTime",
             "endTime" = COALESCE("WarLookup"."endTime", EXCLUDED."endTime"),
             "result" = EXCLUDED."result",
-          "payload" = EXCLUDED."payload"
+          "payload" = EXCLUDED."payload"`;
+      const lookupWritten = await tx.$executeRaw(
+        Prisma.sql`
+          INSERT INTO "WarLookup" ("warId","clanTag","opponentTag","startTime","endTime","result","payload","createdAt")
+          VALUES (${String(persistedWarId)}, ${clanTag}, ${opponentTag}, ${warStartTime}, ${persistedWarEndTime}, ${resolvedActualOutcome.toLowerCase()}, ${JSON.stringify(lookupPayload)}::jsonb, NOW())
+          ${lookupConflictClause}
         `,
       );
+      if (payload.recovery && lookupWritten !== 1) {
+        throw new RetryableArchiveInputError("recovery_lookup_conflict");
+      }
       const durableLookupRows = await tx.$queryRaw<Array<{ payload: Prisma.JsonValue }>>(
         Prisma.sql`
           SELECT "payload"
@@ -1327,6 +1366,7 @@ export class WarEventHistoryService {
           }
         }
       }
+      if (payload.recovery) await payload.recovery.assertBeforeCommit(tx, persistedWarId);
       if (
         typeof tx.warAttacks?.deleteMany === "function" &&
         (attacks.length > 0 || (stagedAtCommit?.length ?? 0) > 0)
@@ -1344,7 +1384,7 @@ export class WarEventHistoryService {
         persistedWarId,
         archiveTransition,
       };
-    });
+    }, payload.recovery ? RECOVERY_TRANSACTION_OPTIONS : undefined);
     if (
       warIdResult === null ||
       warIdResult === undefined ||
@@ -1385,15 +1425,18 @@ export class WarEventHistoryService {
     }
 
     // Normalize the retained CurrentWar row before the optional active-row cleanup.
-    await prisma.currentWar.updateMany({
-      where: { clanTag, startTime: warStartTime, warId: null },
-      data: { warId: persistedWarId },
-    });
-    await this.pointsSync.attachWarId({
-      clanTag,
-      warStartTime,
-      warId: String(persistedWarId),
-    });
+    // Both writes below are not guild-scoped, so historical recovery skips them.
+    if (!payload.recovery) {
+      await prisma.currentWar.updateMany({
+        where: { clanTag, startTime: warStartTime, warId: null },
+        data: { warId: persistedWarId },
+      });
+      await this.pointsSync.attachWarId({
+        clanTag,
+        warStartTime,
+        warId: String(persistedWarId),
+      });
+    }
 
     if (participationGuildId) {
       try {
@@ -1437,7 +1480,7 @@ export class WarEventHistoryService {
     }
 
     // Ephemeral lifecycle: staged WarAttacks were cleared atomically in the archive transaction.
-    if (!payload.preserveCurrentWar) {
+    if (!payload.preserveCurrentWar && !payload.recovery) {
       await prisma.currentWar.deleteMany({
         where: { warId: persistedWarId },
       });
