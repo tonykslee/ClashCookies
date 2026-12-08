@@ -9,6 +9,9 @@ import {
 
 // Usage: node dist/scripts/recoverUnarchivedWars.js [--apply] < input.json
 // Plan mode (the default) only reads. The input is private operator data and is never committed.
+// Apply needs each war's evidenceDigest copied from the reviewed plan output.
+// Each war commits separately. After a "failed" result or a lost connection, rerun plan mode:
+// it reports already_recovered, ready, or the exact disagreement for that war.
 
 /** Purpose: keep apply opt-in and reject unknown arguments. */
 export function parseRecoverUnarchivedWarsArgs(argv: string[]): { apply: boolean } {
