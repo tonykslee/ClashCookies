@@ -213,7 +213,10 @@ jobs:
         run: python -m unittest discover -s tests -p 'test_durable_artifact_retention.py' -v
 
       - name: Run durable activation transaction regressions
-        run: python -m unittest discover -s tests -p 'test_durable_activation_transaction.py' -v
+        run: |
+          set -euo pipefail
+          python -m unittest discover -s tests -p 'test_durable_activation_transaction.py' -v
+          python -m unittest tests.test_host_transition -v
 
       - name: Run production wrapper and singleton regressions
         run: |
@@ -1063,6 +1066,8 @@ jobs:
           python -m unittest tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_activate_and_restart_with_signed_fixture -v
           export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_RAID_NOOP_DATABASE_URL"
           python -m unittest tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_historical_raid_noop_restart_and_legacy_rollback -v
+          export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_PUBLIC_LIFECYCLE_DATABASE_URL"
+          python -m unittest tests.test_host_transition_integration -v
 
       - name: Clean isolated integration services
         if: always()

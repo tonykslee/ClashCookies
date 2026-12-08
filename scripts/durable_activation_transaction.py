@@ -146,6 +146,8 @@ class ActivationTransaction:
         self._runtime_observation_token = object()
         self._migration_observation_token = object()
         self._operational_commit_fences: dict[str, tuple[str, int, str]] = {}
+        # Set only by the one-time host transition procedure.
+        self.host_transition_pending = False
         self._lock_state = threading.local()
         _require(prepared_root.is_absolute() and prepared_root.is_dir() and not prepared_root.is_symlink(), "prepared runtime root is unavailable")
         _require(prepared_root.resolve() != store.root.resolve(), "prepared runtime root must be separate from retention publication")
@@ -167,6 +169,7 @@ class ActivationTransaction:
     @contextmanager
     def _locked(self):
         with preparation._operation_lock(self.deployment_lock_file), retention.activity_lock(self.store.root):
+            self.store.assert_host_operations_permitted(trust=self.trust, pending_transition=self.host_transition_pending)
             depth = int(getattr(self._lock_state, "depth", 0))
             self._lock_state.depth = depth + 1
             try:
