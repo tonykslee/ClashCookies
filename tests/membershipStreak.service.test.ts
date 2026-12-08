@@ -5,6 +5,7 @@ import {
 } from "../src/services/MembershipStreakService";
 import { HomeMembershipAnalyticsService } from "../src/services/HomeMembershipAnalyticsService";
 import { cwlContinuityPairKey } from "../src/services/CwlContinuityEvidenceService";
+import { NonFwaMembershipEvidenceService } from "../src/services/NonFwaMembershipEvidenceService";
 
 const guildId = "guild-1";
 const playerTag = "#P2222";
@@ -321,6 +322,50 @@ function pureEvidence(
 
 function canonicalIdentities(boundaries: Date[], startSync = 556) {
   return boundaries.map((boundaryTime, index) => ({ boundaryTime, syncNumber: startSync - index }));
+}
+
+const HOUR_MS = 60 * 60 * 1000;
+
+/** Syncs are two days apart; preparation follows the sync and battle day follows preparation. */
+function syncAt(index: number): Date {
+  return new Date(Date.UTC(2026, 7, 1, 12) + index * 48 * HOUR_MS);
+}
+
+function afterMs(base: Date, ms: number): Date {
+  return new Date(base.getTime() + ms);
+}
+
+function chronological<T extends { history: any; participation: any[]; point?: any }>(row: T, index: number): T {
+  const prepStartTime = afterMs(syncAt(index), HOUR_MS);
+  const warStartTime = afterMs(prepStartTime, 23 * HOUR_MS);
+  return {
+    ...row,
+    history: { ...row.history, prepStartTime, warStartTime },
+    participation: row.participation.map((entry) => ({ ...entry, warStartTime })),
+    ...(row.point ? { point: { ...row.point, warStartTime } } : {}),
+  };
+}
+
+/** Applies the history filters the way the database would, and rejects operators it does not model. */
+function matchesHistoryWhere(row: any, where: any): boolean {
+  return Object.entries<any>(where).every(([field, condition]) => {
+    if (field === "OR") return condition.some((branch: any) => matchesHistoryWhere(row, branch));
+    const value = row[field] ?? null;
+    if (condition === null || typeof condition !== "object") return value === condition;
+    return Object.entries<any>(condition).every(([operator, operand]) => {
+      if (operator === "in") return operand.includes(value);
+      if (operator === "gte") return value !== null && value >= operand;
+      if (operator === "lte") return value !== null && value <= operand;
+      throw new Error(`unsupported history filter: ${operator}`);
+    });
+  });
+}
+
+function queryAwareDb(fixture: Fixture) {
+  const db = makeDb(fixture);
+  db.clanWarHistory.findMany = vi.fn(async (args?: any) =>
+    (fixture.histories ?? []).filter((row) => matchesHistoryWhere(row, args.where)));
+  return db;
 }
 
 describe("MembershipStreakService", () => {
@@ -2337,16 +2382,10 @@ describe("MembershipStreakService", () => {
     fixture.histories = fixture.histories.map((history) => history.matchType === matchType
       ? { ...history, syncNumber: null, prepStartTime }
       : history);
-    const { service, db } = serviceFor(fixture);
+    const { service } = serviceFor(fixture);
 
     const [result] = await service.getMembershipStreaksForPlayers(input());
 
-    expect(db.clanWarHistory.findMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { OR: [
-        { syncNumber: { in: [588, 587, 586] } },
-        { syncNumber: null, warStartTime: { gte: time(1) } },
-      ] },
-    }));
     expect(result).toMatchObject({
       clanStreakSyncs: 1,
       clanStreakIsLowerBound: true,
@@ -2406,6 +2445,135 @@ describe("MembershipStreakService", () => {
         allianceStreakIsLowerBound: false,
       });
     }
+  });
+
+  const unassignedEdgeBoundaries = [{ syncNumber: 587, syncTime: syncAt(0) }, { syncNumber: 588, syncTime: syncAt(1) }];
+
+  async function unassignedEvidence(histories: any[], participation: any[]) {
+    const db = queryAwareDb({ histories, participation });
+    const result = await new NonFwaMembershipEvidenceService(db).getEvidence({
+      guildId,
+      playerTags: [playerTag],
+      boundaries: unassignedEdgeBoundaries,
+    });
+    const retrieved: any[] = await db.clanWarHistory.findMany.mock.results[0].value;
+    const statuses = unassignedEdgeBoundaries.map((boundary) =>
+      // No per-player entry means the reader holds no BL/MM observation at all.
+      result.byBoundary.get(`${boundary.syncTime.getTime()}|${playerTag}`)?.physical.status ?? "ABSENT");
+    return { retrieved, statuses };
+  }
+
+  function unassignedWar(prepStartTime: Date | null, warStartTime: Date) {
+    const war = nonFwaHistorical(587, 1, rockyRoad, "BL", [playerTag], 900587);
+    return {
+      history: { ...war.history, syncNumber: null, prepStartTime, warStartTime },
+      participation: war.participation.map((row) => ({ ...row, warStartTime })),
+    };
+  }
+
+  const oldestSync = syncAt(0);
+  const newestSync = syncAt(1);
+  const prepWar = (prepStartTime: Date) => unassignedWar(prepStartTime, afterMs(prepStartTime, 23 * HOUR_MS));
+  const noPrepWar = (warStartTime: Date) => unassignedWar(null, warStartTime);
+
+  it.each([
+    ["preparation at the oldest sync", prepWar(oldestSync), true, ["UNKNOWN", "ABSENT"]],
+    ["preparation just before the oldest sync", prepWar(afterMs(oldestSync, -1)), false, ["ABSENT", "ABSENT"]],
+    ["preparation 24h after the newest sync", prepWar(afterMs(newestSync, 24 * HOUR_MS)), true, ["ABSENT", "UNKNOWN"]],
+    ["preparation just past 24h", prepWar(afterMs(newestSync, 24 * HOUR_MS + 1)), false, ["ABSENT", "ABSENT"]],
+    ["war start at the oldest sync", noPrepWar(oldestSync), true, ["UNKNOWN", "ABSENT"]],
+    ["war start just before the oldest sync", noPrepWar(afterMs(oldestSync, -1)), false, ["ABSENT", "ABSENT"]],
+    ["war start 48h after the newest sync", noPrepWar(afterMs(newestSync, 48 * HOUR_MS)), true, ["ABSENT", "UNKNOWN"]],
+    ["war start just past 48h", noPrepWar(afterMs(newestSync, 48 * HOUR_MS + 1)), false, ["ABSENT", "ABSENT"]],
+  ])("bounds unassigned BL/MM history: %s", async (_label, war, isRetrieved, statuses) => {
+    const evidence = await unassignedEvidence([war.history], war.participation);
+
+    expect(evidence.retrieved).toHaveLength(isRetrieved ? 1 : 0);
+    expect(evidence.statuses).toEqual(statuses);
+  });
+
+  it.each([
+    ["another guild", { guildId: "other-guild" }],
+    ["another player", { playerTag: otherPlayerTag }],
+  ])("ignores an unassigned BL war fought by %s", async (_label, override) => {
+    const war = prepWar(afterMs(oldestSync, HOUR_MS));
+
+    const evidence = await unassignedEvidence([war.history], war.participation.map((row) => ({ ...row, ...override })));
+
+    expect(evidence.retrieved).toHaveLength(1);
+    expect(evidence.statuses).toEqual(["ABSENT", "ABSENT"]);
+  });
+
+  it("keeps assigned BL participation beside an unassigned war at the same boundary", async () => {
+    const assigned = chronological(nonFwaHistorical(587, 1, rockyRoad, "BL"), 0);
+    const unassigned = prepWar(afterMs(oldestSync, HOUR_MS));
+    unassigned.history = { ...unassigned.history, clanTag: otherAllianceClan };
+    unassigned.participation = unassigned.participation.map((row) => ({ ...row, clanTag: otherAllianceClan }));
+
+    const evidence = await unassignedEvidence(
+      [assigned.history, unassigned.history],
+      [...assigned.participation, ...unassigned.participation],
+    );
+
+    expect(evidence.retrieved).toHaveLength(2);
+    expect(evidence.statuses).toEqual(["RESOLVED", "ABSENT"]);
+  });
+
+  function chronologicalBridgeFixture() {
+    const older = chronological(historical(586, 1, rockyRoad), 0);
+    const middleFwaElsewhere = chronological(historical(587, 2, partyBlizzard, [otherPlayerTag], 100587), 1);
+    const middleBl = chronological(nonFwaHistorical(587, 2, rockyRoad, "BL"), 1);
+    const latest = chronological(historical(588, 3, rockyRoad), 2);
+    return {
+      middleBlHistory: middleBl.history as any,
+      fixture: {
+        cycles: [586, 587, 588].map((syncNumber, index) => ({ guildId, syncNumber, syncTime: syncAt(index) })),
+        points: [older.point, middleFwaElsewhere.point, latest.point],
+        histories: [older.history, middleFwaElsewhere.history, middleBl.history, latest.history],
+        participation: [...older.participation, ...middleFwaElsewhere.participation, ...middleBl.participation, ...latest.participation],
+      },
+    };
+  }
+
+  const uncertainBridge = {
+    clanTenureSyncs: 2,
+    clanTenureIsLowerBound: false,
+    clanStreakSyncs: 1,
+    clanStreakIsLowerBound: true,
+    allianceStreakSyncs: 1,
+    allianceStreakIsLowerBound: true,
+  };
+  const recoveredBridge = {
+    clanTenureSyncs: 2,
+    clanTenureIsLowerBound: false,
+    clanStreakSyncs: 2,
+    clanStreakIsLowerBound: false,
+    allianceStreakSyncs: 2,
+    allianceStreakIsLowerBound: false,
+  };
+
+  it("recovers exact C/S/A once the failed BL/MM read succeeds again", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const db = queryAwareDb(chronologicalBridgeFixture().fixture);
+    const realReader = new NonFwaMembershipEvidenceService(db);
+    const reader = {
+      getEvidence: vi.fn((request: Parameters<typeof realReader.getEvidence>[0]) => realReader.getEvidence(request))
+        .mockRejectedValueOnce(new Error("bl/mm read unavailable")),
+    };
+    const service = new MembershipStreakService(db, null, null, reader);
+
+    expect(await homeAnalytics(service)).toMatchObject(uncertainBridge);
+    expect(await homeAnalytics(service)).toMatchObject(recoveredBridge);
+  });
+
+  it("recovers exact C/S/A once an unassigned BL war gets its sync number", async () => {
+    const { fixture, middleBlHistory } = chronologicalBridgeFixture();
+    middleBlHistory.syncNumber = null;
+    const service = new MembershipStreakService(queryAwareDb(fixture), null, null);
+
+    expect(await homeAnalytics(service)).toMatchObject(uncertainBridge);
+    middleBlHistory.syncNumber = 587;
+    expect(await homeAnalytics(service)).toMatchObject(recoveredBridge);
   });
 
   it("resolves a 50-player batch with bounded bulk reads", async () => {

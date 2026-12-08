@@ -49,6 +49,11 @@ type NonFwaMembershipDb = {
 
 const defaultDb = prisma as unknown as NonFwaMembershipDb;
 
+// How long after a sync an unassigned war's anchor time can still belong to it. The war-start
+// fallback is wider because it also has to cover the preparation day.
+const UNASSIGNED_PREP_WINDOW_MS = SYNC_CYCLE_SCHEDULE_LOOKBACK_MS;
+const UNASSIGNED_WAR_START_WINDOW_MS = 2 * SYNC_CYCLE_SCHEDULE_LOOKBACK_MS;
+
 type CanonicalHistory = {
   warId: number;
   syncNumber: number;
@@ -122,11 +127,10 @@ function possibleBoundariesForUnassignedWar(
   const prepStartTime = validDate(row.prepStartTime) ? row.prepStartTime : null;
   const anchor = prepStartTime ?? (validDate(row.warStartTime) ? row.warStartTime : null);
   if (!anchor) return [];
-  // Without a preparation time, widen the window to also cover the preparation day.
-  const lookbackMs = SYNC_CYCLE_SCHEDULE_LOOKBACK_MS * (prepStartTime ? 1 : 2);
+  const windowMs = prepStartTime ? UNASSIGNED_PREP_WINDOW_MS : UNASSIGNED_WAR_START_WINDOW_MS;
   return boundaries.filter((boundary) => {
     const elapsedMs = anchor.getTime() - boundary.syncTime.getTime();
-    return elapsedMs >= 0 && elapsedMs <= lookbackMs;
+    return elapsedMs >= 0 && elapsedMs <= windowMs;
   });
 }
 
@@ -153,12 +157,22 @@ export class NonFwaMembershipEvidenceService {
 
     const syncNumbers = [...new Set(boundaries.map((boundary) => boundary.syncNumber))];
     const syncTimeByNumber = new Map(boundaries.map((boundary) => [boundary.syncNumber, boundary.syncTime]));
-    const oldestSyncTime = new Date(Math.min(...boundaries.map((boundary) => boundary.syncTime.getTime())));
+    const boundaryTimesMs = boundaries.map((boundary) => boundary.syncTime.getTime());
+    const oldestSyncTime = new Date(Math.min(...boundaryTimesMs));
+    const newestSyncTimeMs = Math.max(...boundaryTimesMs);
     const historyRows = await this.db.clanWarHistory.findMany({
       where: {
         OR: [
           { syncNumber: { in: syncNumbers } },
-          { syncNumber: null, warStartTime: { gte: oldestSyncTime } },
+          {
+            syncNumber: null,
+            prepStartTime: { gte: oldestSyncTime, lte: new Date(newestSyncTimeMs + UNASSIGNED_PREP_WINDOW_MS) },
+          },
+          {
+            syncNumber: null,
+            prepStartTime: null,
+            warStartTime: { gte: oldestSyncTime, lte: new Date(newestSyncTimeMs + UNASSIGNED_WAR_START_WINDOW_MS) },
+          },
         ],
       },
       orderBy: [{ syncNumber: "desc" }, { clanTag: "asc" }, { warId: "asc" }],
