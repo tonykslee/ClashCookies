@@ -8,8 +8,10 @@ fresh runtime evidence while the pointer, activation journal and replay
 journals stay exactly as they were.
 
 Order: ``fence`` (source), ``plan`` (target), owner signature, ``adopt`` and
-``activate`` (target).  ``abort`` (target) followed by ``release-source``
-(source) is the only way back, and only before target writes were possible.
+``activate`` (target).  ``abort`` permanently retires one target copy that
+never wrote.  Nothing here releases a fenced source: no command can prove that
+every other copy of the custody is unable to start, so returning to the source
+is the owner-reviewed recovery procedure in the runbook.
 
 It reads the same receiver environment as ``deploy-prod.sh`` immutable modes.
 See docs/runbooks/production-host-transition.md.
@@ -48,9 +50,15 @@ TOOLING_MODULES = (
     "validate-runtime-artifact.py",
 )
 BACKUP_CONTRACT = "clashcookies.host-transition-backup"
-ABORT_CONTRACT = "clashcookies.host-transition-abort"
 MAX_AUTHORITY_LIFETIME = timedelta(hours=24)
+MINIMUM_BACKUP_RETENTION = timedelta(days=14)
 MAX_EVIDENCE_BYTES = 4 * 1024 * 1024
+# Every section of ops/deploy/host-transition-reconciliation.sql, in order, with
+# the line kind that must be present for that section to prove anything.
+RECONCILIATION_SECTIONS = (
+    ("data", "data|"), ("sequences", None), ("migrations", "migration|"), ("schema", "column|"),
+    ("roles", "role|"), ("privileges", "grant|"), ("end", None),
+)
 _SESSION_SCRIPT = (
     "const { PrismaClient } = require('@prisma/client');"
     "(async () => { const p = new PrismaClient(); try {"
@@ -113,18 +121,50 @@ def _read_object(path: Path, label: str) -> dict[str, Any]:
     return value
 
 
-def _write_durable(path: Path, value: dict[str, Any]) -> None:
-    """Atomically publish one private record and flush its directory entry."""
-    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    temporary.unlink(missing_ok=True)
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o600)
+def _record_bytes(value: dict[str, Any]) -> bytes:
+    return _canonical(value) + b"\n"
+
+
+def _confirm_durable(path: Path, value: dict[str, Any]) -> None:
+    """Flush the visible record and its directory entry, then reread it exactly.
+
+    A rename can be visible while its directory flush failed, so seeing a record
+    is never enough to act on it or to acknowledge a retry.
+    """
     try:
-        os.write(descriptor, _canonical(value) + b"\n")
-        os.fsync(descriptor)
+        descriptor = os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        retention._fsync_directory(path.parent, required=os.name == "posix")
+        observed = path.read_bytes()
+    except OSError as error:
+        raise TransitionError(f"transition record durability is not established: {error}") from error
+    _require(observed == _record_bytes(value), "transition record differs from the intended record")
+
+
+def _write_durable(path: Path, value: dict[str, Any]) -> None:
+    """Atomically publish one private record and prove it is durable."""
+    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    try:
+        temporary.unlink(missing_ok=True)
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o600)
+        try:
+            remaining = memoryview(_record_bytes(value))
+            while remaining:
+                written = os.write(descriptor, remaining)
+                _require(written > 0, "transition record write made no progress")
+                remaining = remaining[written:]
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        os.replace(temporary, path)
+    except OSError as error:
+        raise TransitionError(f"transition record publication failed: {error}") from error
     finally:
-        os.close(descriptor)
-    os.replace(temporary, path)
-    retention._fsync_directory(path.parent, required=os.name == "posix")
+        temporary.unlink(missing_ok=True)
+    _confirm_durable(path, value)
 
 
 def tooling_digests() -> dict[str, str]:
@@ -157,6 +197,52 @@ def assert_quiescent_state(state: dict[str, Any]) -> None:
     _require(not state["gc_transactions"] and not state["prepared_gc_transactions"], "retention garbage collection is unresolved")
 
 
+def validate_reconciliation(raw: bytes, label: str) -> None:
+    """Reject truncated, hand-made or partial reconciliation output."""
+    try:
+        lines = raw.decode("utf-8").splitlines()
+    except UnicodeDecodeError as error:
+        raise TransitionError(f"{label} reconciliation is not UTF-8") from error
+    headers = [index for index, line in enumerate(lines) if line.startswith("section|")]
+    _require([lines[index] for index in headers] == [f"section|{name}" for name, _ in RECONCILIATION_SECTIONS] and headers[0] == 0 and headers[-1] == len(lines) - 1, f"{label} reconciliation is incomplete; use the reviewed reconciliation SQL")
+    for position, (name, required) in enumerate(RECONCILIATION_SECTIONS[:-1]):
+        body = lines[headers[position] + 1:headers[position + 1]]
+        _require(required is None or any(line.startswith(required) for line in body), f"{label} reconciliation has no {name} evidence")
+
+
+def validate_backup_receipt(receipt: dict[str, Any], *, fenced_at: datetime, target_host_sha256: str, reconciliation_sha256: str) -> None:
+    """One backup object, retained in B2, retrieved independently and restored here.
+
+    The values are owner-attested; nothing here contacts B2 or reads the archive.
+    """
+    shape = {
+        "object": {"bucket", "key", "version_id", "bytes", "sha256", "retention_mode", "retain_until"},
+        "retrieval": {"bytes", "sha256", "retrieved_at"},
+        "restore": {"archive_sha256", "target_host_sha256", "pg_restore_exit_status", "completed_at", "reconciliation_sha256"},
+    }
+    _require(set(receipt) == {"contract", "version", "snapshot_started_at", *shape}, "final backup receipt is incomplete or has unexpected fields")
+    _require(receipt["contract"] == BACKUP_CONTRACT and receipt["version"] == 1, "final backup receipt contract is unsupported")
+    for name, fields in shape.items():
+        _require(isinstance(receipt[name], dict) and set(receipt[name]) == fields, f"final backup receipt {name} evidence is incomplete or has unexpected fields")
+    stored, retrieved, restored = receipt["object"], receipt["retrieval"], receipt["restore"]
+    for field in ("bucket", "key", "version_id"):
+        # Identifiers only: no URLs, query strings or signed-request material.
+        _require(isinstance(stored[field], str) and 0 < len(stored[field]) <= 1024 and not any(mark in stored[field] for mark in ("://", "?", "&", "\n")), f"backup object {field} is missing or not a plain identifier")
+    _require(provenance.SHA256_RE.fullmatch(str(stored["sha256"])) is not None and type(stored["bytes"]) is int and stored["bytes"] > 0, "backup object identity is malformed")
+    _require(retrieved["sha256"] == stored["sha256"] and retrieved["bytes"] == stored["bytes"], "independently retrieved backup differs from the stored object")
+    _require(restored["archive_sha256"] == stored["sha256"], "restore used a different backup archive")
+    _require(type(restored["pg_restore_exit_status"]) is int and restored["pg_restore_exit_status"] == 0, "independent restore did not succeed")
+    _require(restored["target_host_sha256"] == target_host_sha256, "restore evidence is for a different host")
+    _require(restored["reconciliation_sha256"] == reconciliation_sha256, "restore evidence names a different reconciliation result")
+    snapshot = _parse_time(receipt["snapshot_started_at"], "backup snapshot time")
+    downloaded = _parse_time(retrieved["retrieved_at"], "backup retrieval time")
+    completed = _parse_time(restored["completed_at"], "restore completion time")
+    _require(snapshot >= fenced_at, "final backup predates source fencing")
+    _require(snapshot <= downloaded <= completed, "backup, retrieval and restore times are out of order")
+    _require(str(stored["retention_mode"]).upper() in {"GOVERNANCE", "COMPLIANCE"}, "backup object has no Object Lock retention")
+    _require(_parse_time(stored["retain_until"], "backup retention time") >= snapshot + MINIMUM_BACKUP_RETENTION, "backup object retention is shorter than the daily backup policy")
+
+
 class HostTransition:
     """The transition steps over one configured receiver."""
 
@@ -170,6 +256,34 @@ class HostTransition:
         self.state_path = self.store.root / retention.HOST_TRANSITION_FILENAME
 
     # -- shared observations -------------------------------------------------
+
+    @contextmanager
+    def _serialized(self) -> Iterator[None]:
+        """One transition command at a time, including across the restart handoff.
+
+        The deployment lock cannot be held while the committed-restart path takes
+        it again, so this separate kernel lock covers the whole command.
+        """
+        path = self.store.root / ".host-transition.lock"
+        try:
+            descriptor = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except OSError as error:
+            raise TransitionError(f"host transition lock is unavailable: {error}") from error
+        try:
+            try:
+                if os.name == "posix":
+                    import fcntl
+
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:
+                    import msvcrt
+
+                    msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+            except OSError as error:
+                raise TransitionError("another host transition command is running") from error
+            yield
+        finally:
+            os.close(descriptor)
 
     @contextmanager
     def _exclusive(self) -> Iterator[None]:
@@ -306,11 +420,12 @@ class HostTransition:
 
     def fence(self) -> dict[str, Any]:
         """Block source lifecycle operations once its writer is provably stopped."""
-        with self._exclusive():
+        with self._serialized(), self._exclusive():
             _require(self.store.host_transition() is None, "this host already has transition target state")
             if self.fence_path.exists():
                 fence, _ = self.read_fence()
                 _require(fence["source"]["host_sha256"] == retention.current_host_identity() and fence["custody_sha256"] == self.custody_digest(), "an existing fence conflicts with this host's custody")
+                _confirm_durable(self.fence_path, fence)
                 return fence
             state = self.store.load()
             assert_quiescent_state(state)
@@ -345,39 +460,25 @@ class HostTransition:
             _write_durable(self.fence_path, fence)
             return fence
 
-    def release_source(self, receipt_path: Path, *, confirmed: bool) -> Path:
-        """Return to the source only after the target proved it never wrote."""
-        _require(confirmed, "releasing the source fence requires explicit confirmation")
-        with self._exclusive():
-            fence, fence_sha256 = self.read_fence()
-            _require(self.store.host_transition() is None and fence["source"]["host_sha256"] == retention.current_host_identity(), "only the exact fenced source can be released")
-            receipt = _read_object(receipt_path, "target abort receipt")
-            _require(set(receipt) == {"contract", "version", "fence_sha256", "target_host_sha256", "aborted_at", "target_writes_possible"}, "target abort receipt is incomplete")
-            _require(receipt["contract"] == ABORT_CONTRACT and receipt["version"] == 1 and receipt["fence_sha256"] == fence_sha256, "target abort receipt does not belong to this fence")
-            _require(receipt["target_writes_possible"] is False and receipt["target_host_sha256"] != fence["source"]["host_sha256"], "target writes may have occurred; the source is stale until reconciled")
-            _require(self.custody_digest() == fence["custody_sha256"], "source custody changed after fencing")
-            for item in self.application_containers():
-                _require((item.get("State") or {}).get("Running") is not True, "a source application container is already running")
-            released = self.fence_path.with_name(f"host-fence.released-{_utcnow().strftime('%Y%m%dT%H%M%SZ')}.json")
-            os.replace(self.fence_path, released)
-            retention._fsync_directory(self.store.root, required=os.name == "posix")
-            return released
-
     # -- target --------------------------------------------------------------
 
     def _evidence(self, fence: dict[str, Any], fence_sha256: str, backup: Path, source_reconciliation: Path, target_reconciliation: Path) -> dict[str, str]:
-        receipt = _read_object(backup, "final backup receipt")
-        _require(set(receipt) == {"contract", "version", "archive_sha256", "archive_bytes", "retrieved_sha256", "snapshot_started_at"}, "final backup receipt is incomplete")
-        _require(receipt["contract"] == BACKUP_CONTRACT and receipt["version"] == 1, "final backup receipt contract is unsupported")
-        _require(provenance.SHA256_RE.fullmatch(str(receipt["archive_sha256"])) is not None and type(receipt["archive_bytes"]) is int and receipt["archive_bytes"] > 0, "final backup identity is malformed")
-        _require(receipt["retrieved_sha256"] == receipt["archive_sha256"], "independently retrieved backup checksum differs")
-        _require(_parse_time(receipt["snapshot_started_at"], "backup snapshot time") >= _parse_time(fence["fenced_at"], "fence time"), "final backup predates source fencing")
+        """Hash the exact evidence the owner reviews, after checking it is consistent."""
         source = _read_bytes(source_reconciliation, "source reconciliation evidence")
         target = _read_bytes(target_reconciliation, "target reconciliation evidence")
+        validate_reconciliation(source, "source")
+        validate_reconciliation(target, "target")
         _require(source == target, "source and target reconciliation differ")
+        raw = _read_bytes(backup, "final backup receipt")
+        validate_backup_receipt(
+            _read_object(backup, "final backup receipt"),
+            fenced_at=_parse_time(fence["fenced_at"], "fence time"),
+            target_host_sha256=retention.current_host_identity(),
+            reconciliation_sha256=_sha256(target),
+        )
         return {
             "fence_sha256": fence_sha256,
-            "backup_receipt_sha256": _sha256(_read_bytes(backup, "final backup receipt")),
+            "backup_receipt_sha256": _sha256(raw),
             "source_reconciliation_sha256": _sha256(source),
             "target_reconciliation_sha256": _sha256(target),
         }
@@ -436,10 +537,11 @@ class HostTransition:
     def adopt(self, envelope: dict[str, Any], *, backup: Path, source_reconciliation: Path, target_reconciliation: Path) -> dict[str, Any]:
         """Bind the copied custody to this host under the owner's exact signature."""
         record = retention.verify_host_transition_authority(envelope, self.transaction.trust)
-        with self._exclusive():
+        with self._serialized(), self._exclusive():
             existing = self.store.host_transition()
             if existing is not None:
                 _require(existing["phase"] != "aborted" and existing["authority"] == envelope, "a different or aborted transition already owns this custody")
+                _confirm_durable(self.state_path, existing)
                 return existing
             self._assert_current(record)
             _require(record["tooling"]["modules"] == tooling_digests(), "installed transition tooling differs from the authorized modules")
@@ -501,16 +603,21 @@ class HostTransition:
 
     def activate(self) -> dict[str, Any]:
         """Start the adopted release.  Also the idempotent interrupted-start recovery."""
-        self.transaction.host_transition_pending = True
-        try:
-            return self._activate()
-        finally:
-            self.transaction.host_transition_pending = False
+        with self._serialized():
+            self.transaction.host_transition_pending = True
+            try:
+                return self._activate()
+            finally:
+                self.transaction.host_transition_pending = False
 
     def _activate(self) -> dict[str, Any]:
         with self.transaction.lifecycle_lock():
             state = self.store.host_transition()
-            _require(state is not None and state["phase"] in {"adopted", "writes-possible"}, "activation requires an adopted, uncommitted transition; use ordinary restart after commit")
+            _require(state is not None and state["phase"] in {"adopted", "writes-possible", "committed"}, "activation requires an adopted transition")
+            if state["phase"] == "committed":
+                # Acknowledge a retried commit; later starts are ordinary restarts.
+                _confirm_durable(self.state_path, state)
+                return state
             record = state["authority"]["record"]
             _require(record["tooling"]["modules"] == tooling_digests(), "installed transition tooling differs from the authorized modules")
             _require(_sha256(Path(self.config.env_file).read_bytes()) == record["target"]["runtime_env_sha256"], "runtime configuration changed after authorization")
@@ -523,17 +630,24 @@ class HostTransition:
                 # Durable before Docker can start a writer.  There is no way back from here.
                 state = self._set_phase(state, "writes-possible")
             else:
+                _confirm_durable(self.state_path, state)
                 completed = self._reconcile_interrupted_start(record)
         if not completed:
             self.coordinator.restart_committed(record["release"]["operation_id"])
         with self.transaction.lifecycle_lock():
-            operation = self.store.load()["activation_operations"][record["release"]["operation_id"]]
+            _require(self.store.host_transition() == state, "transition state changed during activation; nothing was committed")
+            retained = self.store.load()
+            _require(self.release_binding(retained)["pointer_generation"] == record["release"]["pointer_generation"] and retained["active_release"] == record["release"]["identity_sha256"], "the committed release changed during activation")
+            operation = retained["activation_operations"][record["release"]["operation_id"]]
             _require((operation.get("restart") or {}).get("phase") == "complete" and self._observed_running(operation), "target runtime is not verified healthy; rerun activate to recover")
             return self._set_phase(state, "committed")
 
     def abort(self) -> dict[str, Any]:
-        """Permanently retire this target copy while it provably never wrote."""
-        with self._exclusive():
+        """Permanently retire this target copy while it provably never wrote.
+
+        This speaks only for this copy.  It authorizes nothing on the source.
+        """
+        with self._serialized(), self._exclusive():
             fence, fence_sha256 = self.read_fence()
             _require(retention.current_host_identity() != fence["source"]["host_sha256"], "abort runs on the target, not the fenced source")
             state = self.store.host_transition()
@@ -542,8 +656,15 @@ class HostTransition:
             _require(state["phase"] in {"adopted", "aborted"}, "target writes may have occurred; reconcile data instead of returning to the source")
             _require(state["fence_sha256"] == fence_sha256, "target fence is substituted")
             _require(not self.application_containers(), "remove every target application container before abort")
-            _write_durable(self.state_path, {**state, "phase": "aborted"})
-            return {"contract": ABORT_CONTRACT, "version": 1, "fence_sha256": fence_sha256, "target_host_sha256": retention.current_host_identity(), "aborted_at": _stamp(_utcnow()), "target_writes_possible": False}
+            authority = state["authority"]
+            self._set_phase(state, "aborted")
+            return {
+                "phase": "aborted",
+                "target_host_sha256": retention.current_host_identity(),
+                "fence_sha256": fence_sha256,
+                "authority_expires_at": None if authority is None else authority["record"]["expires_at"],
+                "releases_source": False,
+            }
 
     def status(self) -> dict[str, Any]:
         state = self.store.host_transition()
@@ -585,11 +706,7 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--source-reconciliation", type=Path, required=True)
         command.add_argument("--target-reconciliation", type=Path, required=True)
     commands.add_parser("activate", help="target: start the adopted release (rerun to recover)")
-    abort = commands.add_parser("abort", help="target: retire this copy before any write was possible")
-    abort.add_argument("--receipt-out", type=Path, required=True)
-    release = commands.add_parser("release-source", help="source: lift the fence after a target abort")
-    release.add_argument("--abort-receipt", type=Path, required=True)
-    release.add_argument("--confirm-target-never-wrote", action="store_true")
+    commands.add_parser("abort", help="target: retire this copy before any write was possible (does not release the source)")
     return parser
 
 
@@ -610,11 +727,8 @@ def main(argv: list[str] | None = None) -> int:
             result = {"phase": transition.adopt(envelope, backup=args.backup_receipt, source_reconciliation=args.source_reconciliation, target_reconciliation=args.target_reconciliation)["phase"]}
         elif args.command == "activate":
             result = {"phase": transition.activate()["phase"]}
-        elif args.command == "abort":
-            result = transition.abort()
-            args.receipt_out.write_bytes(_canonical(result) + b"\n")
         else:
-            result = {"released_fence": str(transition.release_source(args.abort_receipt, confirmed=args.confirm_target_never_wrote))}
+            result = transition.abort()
     print(json.dumps(result, sort_keys=True))
     return 0
 

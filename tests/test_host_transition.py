@@ -13,6 +13,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -44,6 +45,11 @@ SOURCE_ANCHOR = "7" * 64
 TARGET_ANCHOR = "8" * 64
 SOURCE_CONTAINER = "9" * 64
 TARGET_CONTAINER = "c" * 64
+RECONCILIATION = (
+    "section|data\ndata|public.wars|3|1|2\nsection|sequences\nsection|migrations\nmigration|m1|abc|t|f\n"
+    "section|schema\ncolumn|public.wars|id|integer|t|||d41d\nsection|roles\nrole|app|f|t|f|f|t|f|f|-1\n"
+    "section|privileges\ngrant|schema|public|app|app|USAGE|f\nsection|end\n"
+)
 
 
 class FakeStore(retention.RetentionStore):
@@ -101,6 +107,8 @@ class FakeCoordinator:
         self.docker = FakeDocker()
         self.transition = transition_getter
         self.fail_at = None
+        self.during_handoff = None
+        self.after_start = None
         self.starts = 0
         self.phases_seen = []
 
@@ -111,6 +119,8 @@ class FakeCoordinator:
         transition = self.transition()
         tx = transition.transaction
         store = transition.store
+        if self.during_handoff:
+            self.during_handoff()
         with tx.lifecycle_lock():
             self.phases_seen.append(store.host_transition()["phase"])
             if self.fail_at == "before-intent":
@@ -134,6 +144,8 @@ class FakeCoordinator:
                 raise RuntimeError("interrupted after health evidence")
             tx.transition_restart(operation_id, "health-verified", assume_locked=True)
             tx.transition_restart(operation_id, "complete", assume_locked=True)
+        if self.after_start:
+            self.after_start()
 
 
 class Host:
@@ -253,14 +265,24 @@ class World:
             shutil.copytree(self.source.root / item, host.root / item)
         return host.build()
 
-    def evidence_files(self, fenced_at=None):
+    def evidence_files(self, fenced_at=None, host="target"):
         backup = self.root / "backup.json"
-        later = (datetime.now(timezone.utc) + timedelta(seconds=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        backup.write_text(json.dumps({"contract": host_transition.BACKUP_CONTRACT, "version": 1, "archive_sha256": "a" * 64, "archive_bytes": 10, "retrieved_sha256": "a" * 64, "snapshot_started_at": fenced_at or later}))
+        moment = datetime.now(timezone.utc) + timedelta(seconds=2)
+        stamp = fenced_at or moment.strftime("%Y-%m-%dT%H:%M:%SZ")
         source = self.root / "source-reconciliation.txt"
         target = self.root / "target-reconciliation.txt"
-        source.write_text("table,count\nwars,3\n")
-        target.write_text("table,count\nwars,3\n")
+        source.write_bytes(RECONCILIATION.encode())
+        target.write_bytes(RECONCILIATION.encode())
+        identity = self.root / f"{host}-restore-identity"
+        identity.write_text(host + "\n")
+        with patch.object(retention, "HOST_IDENTITY_PATH", identity):
+            restored_on = retention.current_host_identity()
+        backup.write_text(json.dumps({
+            "contract": host_transition.BACKUP_CONTRACT, "version": 1, "snapshot_started_at": stamp,
+            "object": {"bucket": "synthetic", "key": "daily/final.dump.age", "version_id": "v1", "bytes": 10, "sha256": "a" * 64, "retention_mode": "GOVERNANCE", "retain_until": (moment + timedelta(days=15)).strftime("%Y-%m-%dT%H:%M:%SZ")},
+            "retrieval": {"bytes": 10, "sha256": "a" * 64, "retrieved_at": stamp},
+            "restore": {"archive_sha256": "a" * 64, "target_host_sha256": restored_on, "pg_restore_exit_status": 0, "completed_at": stamp, "reconciliation_sha256": host_transition._sha256(RECONCILIATION.encode())},
+        }))
         return {"backup": backup, "source_reconciliation": source, "target_reconciliation": target}
 
     def sign(self, record, key=None):
@@ -439,19 +461,61 @@ class EvidenceAndCustodyTests(HostTransitionTestCase):
         with self.assertRaisesRegex(RuntimeError, "source fence is unavailable"):
             self.plan(target, files)
 
-    def test_backup_and_reconciliation_evidence_must_be_final_and_exact(self):
+    def test_backup_retention_retrieval_and_restore_evidence_is_bound(self):
         target, files = self.prepare_target()
         with self.assertRaisesRegex(RuntimeError, "predates source fencing"):
             self.plan(target, self.world.evidence_files(fenced_at="2026-01-01T00:00:00Z"))
         files = self.world.evidence_files()
-        receipt = json.loads(files["backup"].read_bytes())
-        files["backup"].write_text(json.dumps({**receipt, "retrieved_sha256": "b" * 64}))
-        with self.assertRaisesRegex(RuntimeError, "checksum differs"):
+        original = json.loads(files["backup"].read_bytes())
+        cases = (
+            (("object", "retention_mode", None), "no Object Lock retention"),
+            (("object", "retain_until", original["snapshot_started_at"]), "retention is shorter"),
+            (("object", "version_id", ""), "version_id is missing"),
+            (("object", "key", "https://example.invalid/x?token=1"), "not a plain identifier"),
+            (("retrieval", "sha256", "b" * 64), "retrieved backup differs"),
+            (("retrieval", "bytes", 9), "retrieved backup differs"),
+            (("retrieval", "retrieved_at", "2026-01-01T00:00:00Z"), "out of order"),
+            (("restore", "archive_sha256", "b" * 64), "different backup archive"),
+            (("restore", "pg_restore_exit_status", 1), "did not succeed"),
+            (("restore", "target_host_sha256", "0" * 64), "different host"),
+            (("restore", "reconciliation_sha256", "0" * 64), "different reconciliation result"),
+            (("restore", "database_url", "postgresql://secret"), "unexpected fields"),
+        )
+        for (section, field, value), pattern in cases:
+            with self.subTest(pattern):
+                receipt = copy.deepcopy(original)
+                receipt[section][field] = value
+                files["backup"].write_text(json.dumps(receipt))
+                with self.assertRaisesRegex(RuntimeError, pattern):
+                    self.plan(target, files)
+        files["backup"].write_text(json.dumps({key: value for key, value in original.items() if key != "restore"}))
+        with self.assertRaisesRegex(RuntimeError, "incomplete"):
             self.plan(target, files)
+
+    def test_reconciliation_must_be_complete_and_identical(self):
+        target, files = self.prepare_target()
+        cases = {
+            "arbitrary bytes": "table,count\nwars,3\n",
+            "truncated": RECONCILIATION.replace("section|end\n", ""),
+            "no roles": RECONCILIATION.replace("role|app|f|t|f|f|t|f|f|-1\n", ""),
+            "no grants": RECONCILIATION.replace("grant|schema|public|app|app|USAGE|f\n", ""),
+        }
+        for label, content in cases.items():
+            with self.subTest(label):
+                for name in ("source_reconciliation", "target_reconciliation"):
+                    files[name].write_bytes(content.encode())
+                with self.assertRaisesRegex(RuntimeError, "reconciliation (is incomplete|has no)"):
+                    self.plan(target, files)
         files = self.world.evidence_files()
-        files["target_reconciliation"].write_text("table,count\nwars,2\n")
+        files["target_reconciliation"].write_bytes(RECONCILIATION.replace("USAGE", "CREATE").encode())
         with self.assertRaisesRegex(RuntimeError, "reconciliation differ"):
             self.plan(target, files)
+
+    def test_reconciliation_sql_matches_the_validated_sections(self):
+        sql = (ROOT / "ops" / "deploy" / "host-transition-reconciliation.sql").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"SELECT 'section\|([a-z]+)';", sql), [name for name, _ in host_transition.RECONCILIATION_SECTIONS])
+        # `ORDER BY 2 COLLATE` sorts the integer 2 and PostgreSQL rejects it.
+        self.assertIsNone(re.search(r"ORDER BY\s+\d+\s+COLLATE", sql))
 
     def test_missing_reset_or_inconsistent_custody_is_refused(self):
         target, files = self.prepare_target()
@@ -521,8 +585,9 @@ class ActivationAndRecoveryTests(HostTransitionTestCase):
                 target.store.assert_host_operations_permitted()
             self.assertEqual(target.store.host_bound_database_identity(SOURCE_DATABASE), SOURCE_DATABASE)
         with target.on() as transition:
-            with self.assertRaisesRegex(RuntimeError, "use ordinary restart"):
-                transition.activate()
+            # A retry only re-establishes the commit; it never starts Docker again.
+            self.assertEqual(transition.activate()["phase"], "committed")
+            self.assertEqual(target.coordinator.starts, 1)
             with self.assertRaisesRegex(RuntimeError, "writes may have occurred"):
                 transition.abort()
 
@@ -558,42 +623,152 @@ class ActivationAndRecoveryTests(HostTransitionTestCase):
         self.assertEqual(target.coordinator.docker.removed, [])
 
 
-class ReturnToSourceTests(HostTransitionTestCase):
-    def test_pre_write_abort_allows_only_an_explicit_exact_return(self):
-        target, files, envelope = self.adopted()
+class DurabilityAndSerializationTests(HostTransitionTestCase):
+    def failing_directory_flush(self):
+        return patch.object(retention, "_fsync_directory", side_effect=retention.RetentionError("retention directory fsync failed"))
+
+    def test_short_writes_publish_the_whole_record(self):
+        path = self.world.root / "record.json"
+        real = os.write
+        with patch.object(host_transition.os, "write", side_effect=lambda descriptor, data: real(descriptor, bytes(data[:7]))):
+            host_transition._write_durable(path, {"phase": "writes-possible"})
+        self.assertEqual(json.loads(path.read_bytes()), {"phase": "writes-possible"})
+        with patch.object(host_transition.os, "write", return_value=0):
+            with self.assertRaisesRegex(RuntimeError, "no progress"):
+                host_transition._write_durable(path, {"phase": "committed"})
+        self.assertEqual(json.loads(path.read_bytes()), {"phase": "writes-possible"})
+        self.assertEqual([item.name for item in path.parent.glob(".record.json.tmp-*")], [])
+
+    def test_docker_never_starts_until_the_write_boundary_is_durable(self):
+        target, _, _ = self.adopted()
         with target.on() as transition:
-            receipt = transition.abort()
+            # The record becomes visible on the first attempt; retries must not trust it.
+            for _ in range(2):
+                with self.failing_directory_flush(), self.assertRaisesRegex(RuntimeError, "fsync failed"):
+                    transition.activate()
+            record = (target.publication / retention.HOST_TRANSITION_FILENAME).stat()
+            real_fsync = os.fsync
+
+            def fail_record_flush(descriptor):
+                if os.fstat(descriptor).st_ino == record.st_ino:
+                    raise OSError("file flush failed")
+                real_fsync(descriptor)
+
+            with patch.object(host_transition.os, "fsync", side_effect=fail_record_flush):
+                with self.assertRaisesRegex(RuntimeError, "durability is not established"):
+                    transition.activate()
+            self.assertEqual(target.coordinator.starts, 0)
+            with self.assertRaisesRegex(RuntimeError, "writes may have occurred"):
+                transition.abort()
+            self.assertEqual(transition.activate()["phase"], "committed")
+        self.assertEqual(target.coordinator.starts, 1)
+
+    def test_retries_are_not_acknowledged_while_flushes_fail(self):
+        with self.failing_directory_flush():
+            for _ in range(2):
+                with self.assertRaisesRegex(RuntimeError, "fsync failed"):
+                    self.fence()
+        self.fence()
+        target = self.world.copy_to("target")
+        files = self.world.evidence_files()
+        envelope = self.world.sign(self.plan(target, files))
+        with target.on() as transition:
+            with self.failing_directory_flush():
+                for _ in range(2):
+                    with self.assertRaisesRegex(RuntimeError, "fsync failed"):
+                        transition.adopt(envelope, **files)
+            transition.activate()
+            with self.failing_directory_flush(), self.assertRaisesRegex(RuntimeError, "fsync failed"):
+                transition.activate()
+        other = self.world.copy_to("other")
+        with other.on() as transition, self.failing_directory_flush():
+            for _ in range(2):
+                with self.assertRaisesRegex(RuntimeError, "fsync failed"):
+                    transition.abort()
+
+    def test_competing_commands_are_refused_during_the_restart_handoff(self):
+        target, files, envelope = self.adopted()
+        competitor = host_transition.HostTransition(target.transaction, target.transition.config, coordinator=target.coordinator)
+        refused = []
+
+        def compete():
+            for command in (competitor.activate, competitor.abort, lambda: competitor.adopt(envelope, **files)):
+                with self.assertRaisesRegex(RuntimeError, "another host transition command is running"):
+                    command()
+                refused.append(True)
+
+        target.coordinator.during_handoff = compete
+        with target.on() as transition:
+            self.assertEqual(transition.activate()["phase"], "committed")
+        self.assertEqual((len(refused), target.coordinator.starts), (3, 1))
+
+    def test_commit_revalidates_the_exact_state_and_release(self):
+        def rewrite_phase(target):
+            path = target.publication / retention.HOST_TRANSITION_FILENAME
+            host_transition._write_durable(path, {**json.loads(path.read_bytes()), "phase": "adopted"})
+
+        def move_pointer(target):
+            state = target.store.load()
+            state["pointer_generation"] += 1
+            target.store._save(state)
+
+        for pattern, change in (("state changed during activation", rewrite_phase), ("release changed during activation", move_pointer)):
+            with self.subTest(pattern):
+                self.setUp()
+                target, _, _ = self.adopted()
+                target.coordinator.after_start = lambda: change(target)
+                with target.on() as transition:
+                    with self.assertRaisesRegex(RuntimeError, pattern):
+                        transition.activate()
+                self.assertNotEqual(target.store.host_transition()["phase"], "committed")
+
+
+class ReturnToSourceTests(HostTransitionTestCase):
+    def test_no_command_releases_a_fenced_source(self):
+        """A copy cannot speak for other copies, so the tool offers no release."""
+        target, _, _ = self.adopted()
+        other = self.world.copy_to("other")
+        with target.on() as transition:
+            transition.activate()
+        with other.on() as transition:
+            result = transition.abort()
+        self.assertFalse(result["releases_source"])
+        self.assertFalse(hasattr(host_transition.HostTransition, "release_source"))
+        with self.assertRaises(SystemExit), patch("sys.stderr"):
+            host_transition._parser().parse_args(["release-source"])
+        with self.source.on() as transition:
+            self.assertTrue(transition.status()["fenced"])
+        self.assert_refused(self.source, "fenced")
+
+    def test_abort_retires_the_copy_and_expiry_retires_stale_copies(self):
+        target, files = self.prepare_target()
+        pristine = self.world.root / "pristine"
+        shutil.copytree(target.publication, pristine)
+        envelope = self.world.sign(self.plan(target, files))
+        with target.on() as transition:
+            transition.adopt(envelope, **files)
+        adopted_copy = self.world.root / "adopted-copy"
+        shutil.copytree(target.publication, adopted_copy)
+        with target.on() as transition:
+            result = transition.abort()
+            self.assertEqual(result["authority_expires_at"], envelope["record"]["expires_at"])
+            self.assertEqual(transition.abort()["phase"], "aborted")
             with self.assertRaisesRegex(RuntimeError, "aborted"):
                 transition.adopt(envelope, **files)
             with self.assertRaisesRegex(RuntimeError, "aborted"):
                 transition.activate()
         self.assert_refused(target, "aborted")
-        self.assert_refused(self.source, "fenced")
-        path = self.world.root / "abort.json"
-        path.write_text(json.dumps(receipt))
-        with self.source.on() as transition:
-            with self.assertRaisesRegex(RuntimeError, "explicit confirmation"):
-                transition.release_source(path, confirmed=False)
-            for field, value, pattern in (("target_writes_possible", True, "stale until reconciled"), ("fence_sha256", "0" * 64, "does not belong")):
-                path.write_text(json.dumps({**receipt, field: value}))
-                with self.assertRaisesRegex(RuntimeError, pattern):
-                    transition.release_source(path, confirmed=True)
-            path.write_text(json.dumps(receipt))
-            released = transition.release_source(path, confirmed=True)
-        self.assertTrue(released.exists())
-        self.assert_permitted(self.source)
-
-    def test_abort_before_adoption_and_changed_source_custody(self):
-        target, _ = self.prepare_target()
-        with target.on() as transition:
-            receipt = transition.abort()
-        path = self.world.root / "abort.json"
-        path.write_text(json.dumps(receipt))
-        (self.source.root / "delivery-journal" / "later.json").write_text("{}\n")
-        with self.source.on() as transition:
-            with self.assertRaisesRegex(RuntimeError, "custody changed"):
-                transition.release_source(path, confirmed=True)
-        self.assert_refused(self.source, "fenced")
+        # A restored stale copy is only inert once the signed authority expired,
+        # which is why owner recovery waits for expiry before touching the source.
+        expired = datetime.now(timezone.utc) + timedelta(hours=25)
+        with patch.object(host_transition, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = expired
+            for snapshot, command in ((pristine, "adopt"), (adopted_copy, "activate")):
+                shutil.rmtree(target.publication)
+                shutil.copytree(snapshot, target.publication)
+                with target.on() as transition, self.assertRaisesRegex(RuntimeError, "stale"):
+                    transition.adopt(envelope, **files) if command == "adopt" else transition.activate()
+        self.assertEqual(target.coordinator.starts, 0)
 
 
 if __name__ == "__main__":

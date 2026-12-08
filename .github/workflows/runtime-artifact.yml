@@ -213,10 +213,10 @@ jobs:
         run: python -m unittest discover -s tests -p 'test_durable_artifact_retention.py' -v
 
       - name: Run durable activation transaction regressions
-        run: python -m unittest discover -s tests -p 'test_durable_activation_transaction.py' -v
-
-      - name: Validate production host transition safety
-        run: python -m unittest tests.test_host_transition -v
+        run: |
+          set -euo pipefail
+          python -m unittest discover -s tests -p 'test_durable_activation_transaction.py' -v
+          python -m unittest tests.test_host_transition -v
 
       - name: Run production wrapper and singleton regressions
         run: |

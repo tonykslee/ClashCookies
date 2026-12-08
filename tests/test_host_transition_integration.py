@@ -12,7 +12,7 @@ are test seams.
 from __future__ import annotations
 
 import contextlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
 import io
@@ -100,7 +100,24 @@ class HostTransitionIntegrationTests(unittest.TestCase):
         return name, urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
 
     def _psql(self, container: str, database: str, script: bytes) -> bytes:
-        return _docker("exec", "-i", container, "psql", "-X", "-At", "-F,", "-h", "127.0.0.1", "-U", "postgres", "-d", database, "-v", "ON_ERROR_STOP=1", input_bytes=script).stdout
+        return _docker("exec", "-i", container, "psql", "-X", "-q", "-At", "-h", "127.0.0.1", "-U", "postgres", "-d", database, "-v", "ON_ERROR_STOP=1", input_bytes=script).stdout
+
+    def _seed_privileges(self, container: str, database: str) -> str:
+        """A role, a column grant and a row, so parity covers more than defaults."""
+        role = f"cc_transition_{self.token}"
+        table = f"public.cc_transition_probe_{self.token}"
+        self._psql(container, database, f"CREATE ROLE {role} NOLOGIN; CREATE TABLE {table} (id serial PRIMARY KEY, kind text CHECK (kind IN ('a', 'b'))); INSERT INTO {table} (kind) VALUES ('a'), ('b'); GRANT SELECT (kind) ON {table} TO {role}; GRANT INSERT ON {table} TO {role};".encode())
+        self.addCleanup(self._psql, container, database, f"DROP TABLE IF EXISTS {table}; DROP OWNED BY {role}; DROP ROLE {role};".encode())
+        return role
+
+    def _copy_database(self, source: str, target: str, database: str) -> bytes:
+        """Global roles first, then a custom-format dump keeping owners and grants."""
+        roles = _docker("exec", source, "pg_dumpall", "-h", "127.0.0.1", "-U", "postgres", "--roles-only", "--no-role-passwords").stdout
+        # The bootstrap role already exists on the target; parity is checked below.
+        _docker("exec", "-i", target, "psql", "-X", "-q", "-h", "127.0.0.1", "-U", "postgres", "-d", "postgres", input_bytes=roles)
+        dump = _docker("exec", source, "pg_dump", "-h", "127.0.0.1", "-U", "postgres", "-Fc", database).stdout
+        _docker("exec", "-i", target, "pg_restore", "-h", "127.0.0.1", "-U", "postgres", "-d", database, "--exit-on-error", "--single-transaction", input_bytes=dump)
+        return dump
 
     def _reopen(self, fixture: dict) -> None:
         for key in ("activation_journal", "delivery_journal"):
@@ -206,30 +223,51 @@ class HostTransitionIntegrationTests(unittest.TestCase):
             self._source_cli(fixture, port, source_machine, "fence")
             self._wrapper(fixture, mode="restart", operation_id=operation_id, retry_key=retry_key, port=port, refused=True)
 
-            # Pre-write return: abort the copy, then explicitly release the source.
+            # Pre-write return: retiring a target copy releases nothing.  Only the
+            # runbook's owner recovery moves the source fence aside.
             fenced_archive = directory / "fenced.tar"
             self._archive(fixture, fenced_archive)
-            receipt = directory / "abort.json"
             _docker("rm", runtime_name)  # the target copy has no source containers
-            self._target_cli(fixture, port, "abort", "--receipt-out", str(receipt))
+            self.assertFalse(self._target_cli(fixture, port, "abort")["releases_source"])
             self._restore(fixture, fenced_archive)
-            self._source_cli(fixture, port, source_machine, "release-source", "--abort-receipt", str(receipt), "--confirm-target-never-wrote")
+            self._wrapper(fixture, mode="restart", operation_id=operation_id, retry_key=retry_key, port=port, refused=True)
+            fence_path = Path(fixture["publication"]) / retention.HOST_FENCE_FILENAME
+            fence_path.rename(fence_path.with_name("host-fence.released-owner-recovery.json"))
             self._wrapper(fixture, mode="restart", operation_id=operation_id, retry_key=retry_key, port=port)
             _docker("stop", runtime_name)
             self._source_cli(fixture, port, source_machine, "fence")
 
             # Final backup, transfer and restore onto a distinct PostgreSQL 17 server.
             snapshot_started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            dump = _docker("exec", source_postgres, "pg_dump", "-h", "127.0.0.1", "-U", "postgres", "--no-owner", "--no-privileges", database).stdout
+            self._seed_privileges(source_postgres, database)
             target_postgres, target_url = self._target_database(source_url)
-            self._psql(target_postgres, database, dump)
-            source_reconciliation = directory / "source-reconciliation.csv"
-            target_reconciliation = directory / "target-reconciliation.csv"
-            source_reconciliation.write_bytes(self._psql(source_postgres, database, RECONCILIATION_SQL.read_bytes()))
-            target_reconciliation.write_bytes(self._psql(target_postgres, database, RECONCILIATION_SQL.read_bytes()))
-            backup = directory / "backup-receipt.json"
+            dump = self._copy_database(source_postgres, target_postgres, database)
+            restored_at = datetime.now(timezone.utc)
+            sql = RECONCILIATION_SQL.read_bytes()
+            source_reconciliation = directory / "source-reconciliation.txt"
+            target_reconciliation = directory / "target-reconciliation.txt"
+            source_reconciliation.write_bytes(self._psql(source_postgres, database, sql))
+            target_reconciliation.write_bytes(self._psql(target_postgres, database, sql))
+            self.assertEqual(source_reconciliation.read_bytes(), target_reconciliation.read_bytes())
+            # Real PostgreSQL 17: a lost grant and a changed row are both visible.
+            probe_table = f"public.cc_transition_probe_{self.token}"
+            for change, undo in (
+                (f"REVOKE INSERT ON {probe_table} FROM cc_transition_{self.token};", f"GRANT INSERT ON {probe_table} TO cc_transition_{self.token};"),
+                (f"UPDATE {probe_table} SET kind = 'b' WHERE id = 1;", f"UPDATE {probe_table} SET kind = 'a' WHERE id = 1;"),
+            ):
+                self._psql(target_postgres, database, change.encode())
+                self.assertNotEqual(self._psql(target_postgres, database, sql), source_reconciliation.read_bytes())
+                self._psql(target_postgres, database, undo.encode())
+                self.assertEqual(self._psql(target_postgres, database, sql), source_reconciliation.read_bytes())
             digest = hashlib.sha256(dump).hexdigest()
-            backup.write_text(json.dumps({"contract": host_transition.BACKUP_CONTRACT, "version": 1, "archive_sha256": digest, "archive_bytes": len(dump), "retrieved_sha256": digest, "snapshot_started_at": snapshot_started}), encoding="utf-8")
+            stamp = restored_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+            backup = directory / "backup-receipt.json"
+            backup.write_text(json.dumps({
+                "contract": host_transition.BACKUP_CONTRACT, "version": 1, "snapshot_started_at": snapshot_started,
+                "object": {"bucket": "synthetic", "key": "daily/final.dump.age", "version_id": self.token, "bytes": len(dump), "sha256": digest, "retention_mode": "GOVERNANCE", "retain_until": (restored_at + timedelta(days=15)).strftime("%Y-%m-%dT%H:%M:%SZ")},
+                "retrieval": {"bytes": len(dump), "sha256": digest, "retrieved_at": stamp},
+                "restore": {"archive_sha256": digest, "target_host_sha256": retention.current_host_identity(), "pg_restore_exit_status": 0, "completed_at": stamp, "reconciliation_sha256": hashlib.sha256(target_reconciliation.read_bytes()).hexdigest()},
+            }), encoding="utf-8")
 
             # Transfer: same absolute paths, no source containers, new anchor.
             observation = fixture["legacy_identity"]["image_observation"]
@@ -266,7 +304,7 @@ class HostTransitionIntegrationTests(unittest.TestCase):
                 occupied.listen()
                 self._target_cli(fixture, port, "activate", refused="host transition refused")
             self.assertEqual(self._target_cli(fixture, port, "status")["phase"], "writes-possible")
-            self._target_cli(fixture, port, "abort", "--receipt-out", str(directory / "late-abort.json"), refused="writes may have occurred")
+            self._target_cli(fixture, port, "abort", refused="writes may have occurred")
             self.assertEqual(self._target_cli(fixture, port, "activate")["phase"], "committed")
 
             store = self.helpers._transaction(fixture).store
