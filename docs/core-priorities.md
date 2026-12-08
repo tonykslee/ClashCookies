@@ -7,7 +7,7 @@ Deliver reliable, practical Dusk functionality that satisfies the owner's actual
 ## Hard constraints
 
 - AI development expenditure: **$20/month maximum**. No extra paid usage or subscription without explicit owner approval.
-- Droplet expenditure: **$6/month maximum**. No upgrade or additional paid infrastructure without explicit owner approval.
+- Production VPS base expenditure: **$10/month maximum** for the replacement VPS. Existing DigitalOcean base cost is $6/month. For migration [#2273](https://github.com/tonykslee/ClashCookies/issues/2273), the owner approved **up to one month of overlap at $16/month combined base cost** on 2026-12-07. Taxes, add-ons, backup costs and purchase authorization remain subject to checkout review. No further paid infrastructure, extended overlap or spending increase without explicit owner approval.
 - Prefer existing resources; report budget conflicts rather than silently sacrificing safety or correctness. Do not claim a subscription guarantees sufficient usage.
 
 ## Ranked priorities

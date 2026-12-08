@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from scripts import ci_validation
 
@@ -58,14 +59,10 @@ def aggregate_process(**overrides):
     return result.returncode, result.stdout + result.stderr
 
 
-def classify_process(changes, event, *, invalid_base=False, base_files=None):
+def classify_process(changes, event, *, invalid_base=False, ref_name="main", pr_base_ref="dev"):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         (root / "README.md").write_text("base\n", encoding="utf-8")
-        for path, content in (base_files or {}).items():
-            target = root / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
         run = lambda *args: subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True)
         run("init", "--initial-branch=main")
         run("config", "user.email", "ci-test@example.invalid")
@@ -81,7 +78,7 @@ def classify_process(changes, event, *, invalid_base=False, base_files=None):
         run("commit", "-m", "change")
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
         result = subprocess.run(
-            [sys.executable, "scripts/ci_validation.py", "classify", "--root", str(root), "--base", "0" * 40 if invalid_base else base, "--head", head, "--event", event],
+            [sys.executable, "scripts/ci_validation.py", "classify", "--root", str(root), "--base", "0" * 40 if invalid_base else base, "--head", head, "--event", event, "--ref-name", ref_name, "--pr-base-ref", pr_base_ref],
             cwd=ROOT,
             text=True,
             capture_output=True,
@@ -90,18 +87,38 @@ def classify_process(changes, event, *, invalid_base=False, base_files=None):
         return json.loads(result.stdout)
 
 
+def classify_entries(entries, **context):
+    context.setdefault("event", "pull_request")
+    context.setdefault("pr_base_ref", "dev")
+    with mock.patch.object(ci_validation, "_changed_entries", lambda *_args: entries), mock.patch.object(ci_validation, "_git", lambda *_args: "tree"):
+        return ci_validation.classify_changes(root=Path("."), base="a" * 40, head="b" * 40, **context)
+
+
+def git_repository(directory):
+    root = Path(directory)
+
+    def run(*args):
+        return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(path, content):
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        run("add", ".")
+        run("commit", "-m", path)
+        return run("rev-parse", "HEAD")
+
+    run("init", "--initial-branch=main")
+    run("config", "user.email", "ci-test@example.invalid")
+    run("config", "user.name", "CI test")
+    return root, run, commit
+
+
 class ClassificationTests(unittest.TestCase):
-    def test_docs_classifier_differs_by_event_and_push_is_full(self):
-        original_entries = ci_validation._changed_entries
-        original_git = ci_validation._git
-        ci_validation._changed_entries = lambda *_args: [("M", ["docs/ci.md", "README.md"])]
-        ci_validation._git = lambda *_args: "tree"
-        try:
-            pr = ci_validation.classify_changes(root=Path("."), base="a" * 40, head="b" * 40, event="pull_request")
-            push = ci_validation.classify_changes(root=Path("."), base="a" * 40, head="b" * 40, event="push")
-        finally:
-            ci_validation._changed_entries = original_entries
-            ci_validation._git = original_git
+    def test_docs_classifier_differs_by_event_and_main_push_is_full(self):
+        entries = [("M", ["docs/ci.md", "README.md"])]
+        pr = classify_entries(entries)
+        push = classify_entries(entries, event="push", ref_name="main")
         self.assertEqual(pr["classification"], "docs-only")
         self.assertFalse(pr["runFull"])
         self.assertEqual(pr["integrationProfile"], ci_validation.DOCS_ONLY_PROFILE)
@@ -109,54 +126,128 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(push["profile"], ci_validation.FULL_PUSH_PROFILE)
         self.assertEqual(push["integrationProfile"], ci_validation.FULL_INTEGRATION_PROFILE)
 
-    def test_representative_application_and_targeted_test_are_ordinary(self):
-        if not shutil.which("git"):
-            self.skipTest("git is required")
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "src/helper").mkdir(parents=True)
-            (root / "tests").mkdir()
-            (root / "src/helper/score.ts").write_text("export const score = (value: number) => value + 1;\n", encoding="utf-8")
-            (root / "tests/score.test.ts").write_text("import { score } from '../src/helper/score';\ntest('score', () => expect(score(1)).toBe(2));\n", encoding="utf-8")
-            run = lambda *args: subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True)
-            run("init", "--initial-branch=main")
-            run("config", "user.email", "ci-test@example.invalid")
-            run("config", "user.name", "CI test")
-            run("add", ".")
-            run("commit", "-m", "base")
-            base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
-            (root / "src/helper/score.ts").write_text("export const score = (value: number) => value + 2;\n", encoding="utf-8")
-            (root / "tests/score.test.ts").write_text("import { score } from '../src/helper/score';\ntest('score', () => expect(score(1)).toBe(3));\n", encoding="utf-8")
-            run("add", ".")
-            run("commit", "-m", "feature")
-            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
-            value = ci_validation.classify_changes(root=root, base=base, head=head, event="pull_request")
-        self.assertEqual(value["classification"], "ordinary")
-        self.assertEqual(value["integrationProfile"], ci_validation.ORDINARY_INTEGRATION_PROFILE)
+    def test_ordinary_application_paths_use_smoke_integration(self):
+        for path in (
+            "src/commands/ClanHealth.ts",
+            "src/services/TrackedMessageService.ts",
+            "src/services/telemetry/ingest.ts",
+            "src/listeners/interactionCreate.ts",
+            "src/helper/clashTag.ts",
+            "src/Commands.ts",
+            "tests/warMailLifecycle.service.test.ts",
+        ):
+            value = classify_entries([("M", [path]), ("A", ["docs/commands.md"])])
+            self.assertEqual(value["classification"], "ordinary", path)
+            self.assertEqual(value["integrationProfile"], ci_validation.ORDINARY_INTEGRATION_PROFILE, path)
+            self.assertTrue(value["runFull"], path)
 
-    def test_migration_unknown_and_rename_are_full(self):
-        original_entries = ci_validation._changed_entries
-        original_git = ci_validation._git
-        ci_validation._git = lambda *_args: "tree"
-        try:
-            for entries in (
-                [("M", ["prisma/migrations/20261206_gate/migration.sql"])],
-                [("M", ["src/unrecognized.ts"])],
-                [("R100", ["src/helper/old.ts", "src/helper/new.ts"])],
-            ):
-                ci_validation._changed_entries = lambda *_args, entries=entries: entries
-                value = ci_validation.classify_changes(root=Path("."), base="a" * 40, head="b" * 40, event="pull_request")
-                self.assertEqual(value["classification"], "high-risk")
-                self.assertTrue(value["runFull"])
-        finally:
-            ci_validation._changed_entries = original_entries
-            ci_validation._git = original_git
+    def test_high_risk_and_unknown_paths_are_full(self):
+        for path in (
+            ".github/workflows/ci.yml",
+            "scripts/ci_validation.py",
+            "package.json",
+            "package-lock.json",
+            "yarn.lock",
+            "Dockerfile",
+            "tsconfig.json",
+            "prisma/schema.prisma",
+            "prisma/migrations/20261206_gate/migration.sql",
+            "src/ClashCookies.ts",
+            "src/prisma.ts",
+            "src/bootstrap/installDozzleConsole.ts",
+            "src/listeners/ready.ts",
+            "src/services/HealthcheckServer.ts",
+            "src/services/StartupCommandRegistrationService.ts",
+            "src/services/MirrorSyncService.ts",
+            "src/backup/BackupService.ts",
+            "src/scripts/backup.ts",
+            "src/generated/coc-api/api.ts",
+            "src/unrecognized.ts",
+            "ops/deploy/anything",
+            "AGENTS.md",
+            "tests/deploy-prod-docker.integration.test.ts",
+            "tests/cwlEventInstance.migration.test.ts",
+            "tests/test_ci_validation.py",
+            "tests/fixtures/deploy-prod-readiness-harness.sh",
+        ):
+            value = classify_entries([("M", ["src/helper/clashTag.ts"]), ("M", [path])])
+            self.assertEqual(value["classification"], "high-risk", path)
+            self.assertEqual(value["integrationProfile"], ci_validation.FULL_INTEGRATION_PROFILE, path)
+            self.assertTrue(value["runFull"], path)
+
+    def test_deletion_rename_and_type_change_are_full(self):
+        for entries in (
+            [("D", ["src/helper/old.ts"])],
+            [("R100", ["src/helper/old.ts", "src/helper/new.ts"])],
+            [("T", ["src/helper/old.ts"])],
+        ):
+            value = classify_entries(entries)
+            self.assertEqual(value["integrationProfile"], ci_validation.FULL_INTEGRATION_PROFILE, entries)
 
     def test_missing_range_is_unknown_but_full(self):
-        value = ci_validation.classify_changes(root=Path("."), base=None, head="b" * 40, event="pull_request")
+        value = ci_validation.classify_changes(root=Path("."), base=None, head="b" * 40, event="pull_request", pr_base_ref="dev")
         self.assertEqual(value["classification"], "unknown")
         self.assertEqual(value["integrationProfile"], ci_validation.FULL_INTEGRATION_PROFILE)
         self.assertTrue(value["runFull"])
+
+    def test_non_promotion_pull_requests_to_main_are_full(self):
+        for path in ("docs/ci.md", "src/helper/clashTag.ts"):
+            value = classify_entries([("M", [path])], pr_base_ref="main", pr_head_ref="feature/x")
+            self.assertTrue(value["runFull"], path)
+            self.assertEqual(value["integrationProfile"], ci_validation.FULL_INTEGRATION_PROFILE, path)
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_only_unchanged_tree_same_repository_promotion_is_lightweight(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, run, commit = git_repository(directory)
+            base = commit("README.md", "base\n")
+            run("checkout", "-b", "dev")
+            dev = commit("src/prisma.ts", "export const changed = true;\n")
+            run("checkout", "main")
+            run("merge", "--no-ff", "-m", "promotion merge", "dev")
+            merge = run("rev-parse", "HEAD")
+            context = dict(root=root, base=base, head=merge, event="pull_request", pr_base_ref="main", pr_head_ref="dev", pr_head_sha=dev, pr_head_repository="owner/repo", repository="owner/repo")
+            promotion = ci_validation.classify_changes(**context)
+            self.assertEqual(promotion["classification"], "promotion")
+            self.assertFalse(promotion["runFull"])
+            for override in (
+                {"pr_head_repository": "fork/repo"},
+                {"pr_head_repository": "", "repository": ""},
+                {"pr_head_ref": "feature/x"},
+                {"pr_head_sha": None},
+                {"pr_head_sha": base},
+                {"pr_head_sha": "0" * 40},
+            ):
+                value = ci_validation.classify_changes(**{**context, **override})
+                self.assertTrue(value["runFull"], override)
+                self.assertEqual(value["integrationProfile"], ci_validation.FULL_INTEGRATION_PROFILE, override)
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_dev_push_measures_cumulative_risk_against_main(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, run, commit = git_repository(directory)
+            main = commit("README.md", "base\n")
+            context = dict(root=root, event="push", ref_name="dev")
+
+            def classify(base, head):
+                return ci_validation.classify_changes(base=base, head=head, **context)
+
+            ordinary = commit("src/helper/score.ts", "export const score = 1;\n")
+            unavailable = classify(main, ordinary)
+            self.assertEqual(unavailable["classification"], "unknown")
+            self.assertEqual(unavailable["integrationProfile"], ci_validation.FULL_INTEGRATION_PROFILE)
+
+            run("update-ref", "refs/remotes/origin/main", main)
+            value = classify(main, ordinary)
+            self.assertEqual(value["integrationProfile"], ci_validation.ORDINARY_INTEGRATION_PROFILE)
+            self.assertTrue(value["runFull"])
+
+            risky = commit("prisma/schema.prisma", "// schema\n")
+            later = commit("src/helper/score.ts", "export const score = 2;\n")
+            value = classify(risky, later)
+            self.assertEqual(value["baseSha"], main)
+            self.assertEqual(value["classification"], "high-risk")
+            self.assertEqual(value["integrationProfile"], ci_validation.FULL_INTEGRATION_PROFILE)
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required for lifecycle harness regression")
     def test_parent_owned_lifecycle_workers_propagate_failure(self):
@@ -189,11 +280,11 @@ class AggregateWorkflowDecisionTests(unittest.TestCase):
         cases = [
             ({"docs/change.md": "docs\n"}, "pull_request"),
             ({"src/helper/score.ts": "export const score = (value: number) => value + 1;\n", "tests/score.test.ts": "import { score } from '../src/helper/score';\ntest('score', () => expect(score(1)).toBe(2));\n"}, "pull_request"),
-            ({"src/services/Service.ts": "export const service = true;\n"}, "pull_request"),
+            ({"src/prisma.ts": "export const service = true;\n"}, "pull_request"),
             ({"src/helper/ambiguous.ts": "export const ambiguous = true;\n"}, "pull_request", True),
             ({"docs/change.md": "docs\n"}, "push"),
             ({"src/helper/score.ts": "export const score = (value: number) => value + 1;\n", "tests/score.test.ts": "import { score } from '../src/helper/score';\ntest('score', () => expect(score(1)).toBe(2));\n"}, "push"),
-            ({"src/services/Service.ts": "export const service = true;\n"}, "push"),
+            ({"src/prisma.ts": "export const service = true;\n"}, "push"),
             ({"src/helper/ambiguous.ts": "export const ambiguous = true;\n"}, "push", True),
         ]
         for case in cases:
@@ -220,7 +311,11 @@ class AggregateWorkflowDecisionTests(unittest.TestCase):
             ({"EVENT_NAME": "pull_request", "REF_NAME": "feature/ordinary", "PROFILE": "ordinary-application", "CLASSIFICATION": "ordinary", "INTEGRATION_PROFILE": "ordinary-smoke", "PUBLIC_LIFECYCLE_RESULT": "skipped", "SSH_DELIVERY_RESULT": "skipped", "COORDINATOR_RESULT": "skipped"}, True),
             ({"EVENT_NAME": "pull_request", "REF_NAME": "feature/high-risk", "PROFILE": "high-risk-or-unknown", "CLASSIFICATION": "high-risk", "INTEGRATION_PROFILE": "full"}, True),
             ({"EVENT_NAME": "pull_request", "REF_NAME": "feature/unknown", "PROFILE": "high-risk-or-unknown", "CLASSIFICATION": "unknown", "INTEGRATION_PROFILE": "full"}, True),
-            ({"EVENT_NAME": "push", "REF_NAME": "dev", "PROFILE": "full-push", "CLASSIFICATION": "ordinary", "INTEGRATION_PROFILE": "full"}, True),
+            ({"EVENT_NAME": "push", "REF_NAME": "dev", "PROFILE": "full-push", "CLASSIFICATION": "high-risk", "INTEGRATION_PROFILE": "full"}, True),
+            ({"EVENT_NAME": "push", "REF_NAME": "dev", "PROFILE": "ordinary-application", "CLASSIFICATION": "ordinary", "INTEGRATION_PROFILE": "ordinary-smoke", "PUBLIC_LIFECYCLE_RESULT": "skipped", "SSH_DELIVERY_RESULT": "skipped", "COORDINATOR_RESULT": "skipped"}, True),
+            ({"EVENT_NAME": "push", "REF_NAME": "main", "PROFILE": "ordinary-application", "CLASSIFICATION": "ordinary", "INTEGRATION_PROFILE": "ordinary-smoke", "PUBLIC_LIFECYCLE_RESULT": "skipped", "SSH_DELIVERY_RESULT": "skipped", "COORDINATOR_RESULT": "skipped"}, False),
+            ({"EVENT_NAME": "push", "REF_NAME": "dev", "PROFILE": "ordinary-application", "CLASSIFICATION": "high-risk", "INTEGRATION_PROFILE": "ordinary-smoke", "PUBLIC_LIFECYCLE_RESULT": "skipped", "SSH_DELIVERY_RESULT": "skipped", "COORDINATOR_RESULT": "skipped"}, False),
+            ({"EVENT_NAME": "push", "REF_NAME": "dev", "PROFILE": "ordinary-application", "CLASSIFICATION": "ordinary", "INTEGRATION_PROFILE": "ordinary-smoke", "ARTIFACT_INTEGRITY_RESULT": "failure", "PUBLIC_LIFECYCLE_RESULT": "skipped", "SSH_DELIVERY_RESULT": "skipped", "COORDINATOR_RESULT": "skipped"}, False),
             ({"EVENT_NAME": "push", "REF_NAME": "main", "PROFILE": "full-push", "CLASSIFICATION": "docs-only", "INTEGRATION_PROFILE": "full"}, True),
         ]
         for overrides, expected in cases:
@@ -252,7 +347,11 @@ class AggregateWorkflowDecisionTests(unittest.TestCase):
         self.assertIn('test "$PROFILE" = full-push', aggregate)
         self.assertIn("python -m unittest tests.test_ci_validation", ci)
         self.assertNotIn("reuse-runtime", runtime)
-        self.assertIn("github.event_name != 'pull_request'", runtime)
+        self.assertEqual(runtime.count("(github.ref == 'refs/heads/main' || needs.attest-runtime-artifact.outputs.integration_profile == 'full')"), 3)
+        self.assertEqual(runtime.count("retention-days: 14"), 4)
+        self.assertNotIn("retention-days: 3\n", runtime)
+        self.assertIn("bash ./scripts/runtime-boot-smoke.sh", runtime)
+        self.assertEqual(ci.count('--pr-head-sha "$PR_HEAD_SHA"'), 2)
         self.assertNotIn("scenario_pids+=", runtime)
         self.assertIn("if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'", runtime)
         self.assertIn("test_real_existing_schema_baseline_and_repeated_deployment", runtime)
@@ -264,25 +363,6 @@ class AggregateWorkflowDecisionTests(unittest.TestCase):
         self.assertLess(runtime.index("CC_PUBLIC_LIFECYCLE_DATABASE_URL"), runtime.index("CC_RAID_NOOP_DATABASE_URL"))
         self.assertIn("CC_PUBLIC_LIFECYCLE_DATABASE_URL", runtime)
         self.assertIn("CC_RAID_NOOP_DATABASE_URL", runtime)
-
-    def test_ambiguous_imports_and_shared_consumers_remain_full(self):
-        dynamic = classify_process(
-            {
-                "src/helper/score.ts": "export const score = () => import(`../services/shared`);\n",
-                "tests/score.test.ts": "import { score } from '../src/helper/score';\ntest('score', () => score());\n",
-            },
-            "pull_request",
-        )
-        self.assertEqual(dynamic["classification"], "high-risk")
-        consumer = classify_process(
-            {
-                "src/helper/score.ts": "export const score = (value: number) => value + 1;\n",
-                "tests/score.test.ts": "import { score } from '../src/helper/score';\ntest('score', () => expect(score(1)).toBe(2));\n",
-            },
-            "pull_request",
-            base_files={"src/services/consumer.ts": "import { score } from '../helper/score';\nexport const consumer = score(1);\n"},
-        )
-        self.assertEqual(consumer["classification"], "high-risk")
 
 
 if __name__ == "__main__":

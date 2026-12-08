@@ -12,9 +12,9 @@ Production and staging *when provisioned* use droplet-hosted containers with hea
 
 ## Owner-operated Windows entry point (#2235)
 
-After an independently approved `dev` → `main` promotion and successful main
-candidate workflows, the owner may run this one native Windows CMD entry point
-from `C:\Projects\ClashCookies>`:
+After an independently approved `dev` → `main` promotion, the owner runs this
+one native Windows CMD entry point from `C:\Projects\ClashCookies>`; it waits
+for the main workflows itself:
 
 ```cmd
 scripts\deploy-prod.cmd
@@ -32,14 +32,15 @@ release values are not reused.
 The owner-operated order is deliberately explicit because the canonical
 candidate verifier requires exact, canonical allowlist bytes:
 
-1. Start the launcher’s candidate discovery. It displays proposed candidate
-   metadata—not independently verified evidence—including the exact main SHA,
-   producer/signer workflow revisions, local allowlist path, and both run IDs
-   and attempts.
-2. Review those exact workflow revisions against the reviewed workflow files.
+1. The launcher waits for the exact-main workflows, then displays proposed
+   candidate metadata—not independently verified evidence—including the exact
+   main SHA, producer/signer workflow revisions, local allowlist path, and both
+   run IDs and attempts.
+2. The producer and signer revisions must be that exact promoted main SHA; the
+   owner's promotion review covers the workflow files at that revision.
 3. The launcher rejects malformed, stale, conflicting, or noncanonical local
-   bytes before receiver contact. After the first scoped delivery/preparation
-   decision, a missing exact revision may be appended to both local and
+   bytes before receiver contact. After the release confirmation, a missing
+   exact revision is appended to both local and
    receiver allowlists only through the existing protected custody boundaries.
    The append is exact, preserves every historical entry, is re-read and
    revalidated, and stops if either custody boundary cannot support the safe
@@ -81,39 +82,98 @@ paths remain supported for compatibility; unsafe, mixed, noncanonical, or
 authorization-mismatched pairs are rejected before publication. This update is
 not performed by the launcher change.
 
-The unified preflight first obtains the applicable scoped read-only inspection
-permission, then reads the receiver's independently configured policy and
-expectation selectors without injecting launcher-selected values. Mechanical
-checks use the canonical downstream validators and exact parity pins from the
-approved `main` workflow revision against the actual installed receiver paths.
-`vm_readiness` remains unchanged; its untrusted evidence path cannot establish
-`PASS`. Health, singleton, backup/restore, rollback, staging-waiver, database
-baseline, headroom, retention, trust, and SSH prerequisites not independently
-established by canonical checks remain existing runbook owner facts. The
-launcher displays them as owner confirmation requirements; unresolved, stale,
-malformed, or conflicting facts remain actionable `BLOCKED`/`UNKNOWN`.
+### Authorization and the single interim confirmation
 
-The routine flow is: exact `origin/main` and successful CI/artifact selection;
-canonical candidate verification; applicable scoped read-only inspection
-permission; receiver preflight and display of the exact producer/signer
-revision update plan; one consolidated owner decision for runbook
-confirmation and delivery/preparation; and, only when needed, an exact
-append-only allowlist update through protected custody; trusted SSH
-delivery; immutable preparation through its actual CLI and authoritative
-`preparation.json` digest; authoritative migration-bound binding inspection;
-one scoped owner decision for production activation; private no-replace
-receiver-owned request publication; exact request-name-bound main-only
-`Deploy Production` workflow dispatch; and authoritative receiver/runtime
-verification. The two routine decisions are the only routine launcher
-approvals; the applicable read-only inspection permission remains separately
-represented and scoped.
-Separate signed delivery and activation authorities remain mandatory, and
-read-only inspection remains separately represented in the evidence. The
-launcher refuses declined approval, ambiguous candidate or workflow run,
-stale/conflicting custody, changed binding state, transport failure, or any
-`BLOCKED`/`UNKNOWN` preflight result. It never invents backup evidence,
-grants trust, falls back to direct SSH activation, or reconstructs delivery or
-preparation state after receiver mutation.
+Invoking the launcher authorizes the routine steps of exactly the verified
+current `main` release: read-only receiver inspection, the exact
+producer/signer revision append, delivery and preparation, both separate signed
+authorities, request publication, the main-only dispatch, and final
+verification. The manifest records this as `invocationAuthorization`. It
+certifies no fact and authorizes no waiver, recovery, new trust material,
+receiver installation, or backup operation.
+
+Until #2151 supplies machine-checkable backup readiness, every release asks one
+`y/N` confirmation before any receiver mutation: the owner has checked actual
+evidence of a sufficiently recent, recoverable production database backup; the
+staging gate is satisfied or waived for this release; the production host has
+enough free memory and disk (the launcher does not measure memory; see #2259);
+and a failed activation may leave production unavailable until manual recovery
+(#2270). When `dev` push validation of the promoted revision is not complete,
+the owner also confirms that every change merged through an independently
+reviewed, green PR with verified tested-tree equivalence, and each earlier
+superseded failure is listed by run ID for explicit disposition. When the
+verified artifact's Prisma inputs differ from the incumbent's, the same
+confirmation names the migration. The answer is recorded as `OWNER_CONFIRMED`
+with `independentlyVerified: false`, never as a mechanical `PASS`. Declining or
+interrupting at this point changes nothing on the receiver or in the allowlists
+and the same command may be run again.
+
+If the receiver's authoritative binding requires a migration that the
+confirmation did not cover, the launcher asks again after preparation.
+Declining then leaves a delivered and prepared operation that needs manual
+reconciliation, and the same SHA is not retried. The next action is
+[runbook section 9](runbooks/production-immutable-first-release.md) for the
+named operation, then
+`scripts\deploy-prod.cmd --resolve-operation <operation-id> --resolution-evidence <absolute-file>`
+to record the completed reconciliation; a later release needs a new promoted
+SHA. The same applies to any other unresolved receiver mutation.
+
+Removing the backup question for ordinary releases is future work that depends
+on #2151; migrations will keep one confirmation. The staging gate or waiver is
+currently part of that question, so a zero-prompt release also needs an explicit
+standing staging decision from the owner.
+
+### Waiting, preflight, and refusals
+
+- Exact-main Standard CI and the candidate workflow are polled every 30 seconds
+  for at most 60 minutes. A failed or ambiguous run, a timeout, or three
+  consecutive unanswered GitHub reads stops before receiver contact.
+- `origin/main` must stay the selected SHA, the two selected exact-`main` runs
+  must still be the single successful run and attempt, and `main` must be a
+  merge commit whose promoted parent is a `dev` revision.
+- Unreleased validation: the range runs from the source revision of the running
+  release to the selected SHA (at most 500 commits). A failed `dev` push
+  Standard CI or runtime artifact run in it blocks unless a later run of the
+  same workflow succeeded on a descendant; such a superseded failure needs the
+  owner's explicit disposition in the confirmation. An in-progress re-run or
+  ambiguous evidence blocks. Pending or unobserved `dev` runs are reported and
+  do not block, and are never counted as passed. Pull request runs are not
+  inspected; they remain part of the merge and promotion review.
+- Both checks run before the confirmation, again before the first mutation, and
+  again before activation is signed. A failure at the last point needs
+  reconciliation.
+- Receiver tooling: for the wrapper, dispatch, preparation, and delivery entry
+  points, each module in its import closure is resolved as that entry point
+  would resolve it and must be byte-identical to `scripts/` at the approved
+  `main` SHA; the wrapper, adapter, and dispatch parity pins must also match.
+  Drift is `BLOCKED` and names the modules. Aligning them is separately
+  authorized receiver maintenance; the launcher never installs or updates
+  receiver files.
+- Incumbent: exactly one running application runtime, which is the container and
+  image durably recorded for the active release and passes the canonical
+  lifecycle health check (release, preparation, operation, provenance, build,
+  container identity, database, Discord, and freshness), with retained
+  publication and runtime material for rollback. A legacy or unreadable
+  incumbent is `UNKNOWN` or `BLOCKED` and follows the runbook instead.
+- Policy, selectors, allowlist, custody, and trust use the canonical downstream
+  validators. `vm_readiness` remains unchanged; its untrusted evidence path
+  cannot establish `PASS`.
+- Preparation headroom admission, database identity and migration admission,
+  and binding, replay, and pointer checks are enforced later by the receiver.
+  Backup recoverability and the staging gate are not verified by the launcher.
+
+Any `BLOCKED` or `UNKNOWN` result refuses. The launcher never invents backup
+evidence, grants trust, falls back to direct SSH activation, or reconstructs
+delivery or preparation state after receiver mutation. If activation is
+dispatched but not proven successful, it warns that production may be
+unavailable and points to
+[runbook section 9](runbooks/production-immutable-first-release.md); automatic
+rollback is not implemented (#2270).
+
+Stage durations (CI wait, verification, preflight, delivery, preparation,
+dispatch, activation, final verification) are printed and written to
+`timings.json` in the operation directory. Time spent at a prompt is excluded.
+Timing failures never change the deployment result.
 
 The supported workflows are limited to four cases: (1) an ordinary fresh
 release; (2) a safe pre-mutation retry when the retained manifest establishes
@@ -329,15 +389,15 @@ The workflow then downloads the archive into a separate least-privilege signer j
 
 Validation downloads the published bytes in a fresh job, rejects malformed or mismatched metadata, unsafe paths, escaping symlinks, missing runtime files, wrong revisions, and incompatible platforms, then extracts safely. The producer explicitly emits GNU tar format. The accepted physical format is intentionally narrow: regular files, directories, symlinks, and bounded GNU long-name/link extension headers (`L`, `K`); PAX local/global headers (`x`, `g`), hardlinks, sparse/special types, Solaris `X`, legacy NUL-type directories, and unsupported metadata variants are rejected. Before Python `tarfile` sees the archive, a bounded gzip/tar preflight accounts for physical header checksums and supported types, zero extension padding, extension recursion, GNU long-name/link payloads, sparse representations, padded sizes, non-regular payload semantics, legacy NUL-type directory framing, and the complete tar/gzip termination. Rejecting PAX before parser dispatch removes global-dictionary amplification and prevents PAX framing or size overrides from exposing hidden headers. The preflight rejects oversized declared metadata before its body is allocated or parsed. The extracted runtime is checked in the same pinned Linux family without dependency installation, compilation, or Prisma regeneration. A disposable PostgreSQL container supplies a bounded Prisma CLI/schema check and a `SELECT 1` native-engine query probe. This does not prove the full migration chain, live VM compatibility, application readiness, or production deployment safety.
 
-Artifacts and attestation bundles are retained for three days and are explicitly marked non-production evidence. The workflow exercises valid cryptographic verification, modified-subject rejection, source-expectation rejection, authenticated digest binding to the hardened validator, safe extraction, the pinned Linux runtime probe, and the disposable PostgreSQL Prisma/native-engine probe. A valid development envelope is explicitly rejected by the isolated production eligibility policy. Forks or restricted runners that cannot mint attestations must fail as unavailable evidence; they must not be reported as passing and must not receive unsafe permission expansion. The workflow does not start the Discord runtime, use production credentials or services, modify the production deployment workflow, install the live wrapper, consume artifacts in production, promote releases, or provide a fallback to local compilation.
+Artifacts, attestation bundles and candidate evidence are retained for 14 days and are explicitly marked non-production evidence. The workflow exercises valid cryptographic verification, modified-subject rejection, source-expectation rejection, authenticated digest binding to the hardened validator, safe extraction, the pinned Linux runtime probe, and the disposable PostgreSQL Prisma/native-engine probe. A valid development envelope is explicitly rejected by the isolated production eligibility policy. Forks or restricted runners that cannot mint attestations must fail as unavailable evidence; they must not be reported as passing and must not receive unsafe permission expansion. `scripts/runtime-boot-smoke.sh` then starts the compiled application from the extracted artifact in a container with no network and placeholder credentials, and requires `/livez` 200, `/healthz` 503 with Discord not ready, and a retried login. It proves startup module loading and the health server only, not Discord readiness, database initialization, migrations or schedulers. The workflow does not connect to Discord, use production credentials or services, modify the production deployment workflow, install the live wrapper, consume artifacts in production, promote releases, or provide a fallback to local compilation.
 
 ### Development follow-up and validation boundary
 
-PR runs for the same workflow cancel only when superseded by a newer commit on that PR; each `dev` or `main` push has its own non-canceling concurrency key. `dev` and `main` pushes remain independent evidence. Development pushes always execute the complete nonblocking validation profile and build/attest their own non-production runtime artifact; no PR artifact or runtime evidence is reused. After a reviewed green PR merge and independently verified tested-tree equivalence, the owner may begin the next feature immediately. Any subsequent dev, promotion, main, candidate, or deployment validation failure remains a release blocker and must be resolved before release eligibility. Promotion and main validation remain fresh and event-dependent checks are never treated as interchangeable.
+PR runs for the same workflow cancel only when superseded by a newer commit on that PR; each `dev` or `main` push has its own non-canceling concurrency key. `dev` and `main` pushes remain independent evidence. A `dev` push builds and attests its own non-production runtime artifact and runs the lifecycle, SSH and coordinator groups whenever the cumulative difference from `main` contains a high-risk or unknown change; when it holds only ordinary application and documentation changes, those groups are skipped. No PR artifact or runtime evidence is reused. After a reviewed green PR merge and independently verified tested-tree equivalence, the owner may begin the next feature immediately. A same-repository `dev` → `main` promotion pull request whose merge tree equals the `dev` head tree skips application CI. Promotion does not wait for `dev` push runs when the release's feature PRs meet the review, green-validation and tested-tree conditions in the [workflow details](ai-development-details.md); pending runs are not passed runs. Any known or subsequent dev, main, candidate, or deployment validation failure remains a release blocker and must be resolved before release eligibility. Main validation remains fresh and event-dependent checks are never treated as interchangeable. The classifier rules are in the [workflow details](ai-development-details.md).
 
 ### FB-028B-3a production-candidate producer boundary
 
-The same workflow also runs on an exact `push` to `refs/heads/main`. Only that fixed event, the approved repository and stable repository/owner IDs, the immutable workflow revision, the pinned `linux/amd64` image, and the exact checked-out `GITHUB_SHA` produce the versioned `production-candidate-runtime-evidence-v1` profile. PRs, `dev` pushes, local builds, and unsupported contexts remain development evidence or are rejected. The candidate remains `nonProductionEvidence=true`, `deployableRelease=false`, unauthenticated in its legacy manifest, and credential-free with respect to production; it never starts the runtime, accesses a production database, invokes SSH, or changes production eligibility.
+The same workflow also runs on an exact `push` to `refs/heads/main`. Only that fixed event, the approved repository and stable repository/owner IDs, the immutable workflow revision, the pinned `linux/amd64` image, and the exact checked-out `GITHUB_SHA` produce the versioned `production-candidate-runtime-evidence-v1` profile. PRs, `dev` pushes, local builds, and unsupported contexts remain development evidence or are rejected. The candidate remains `nonProductionEvidence=true`, `deployableRelease=false`, unauthenticated in its legacy manifest, and credential-free with respect to production; apart from the networkless boot smoke it never starts the runtime, and it never accesses a production database, invokes SSH, or changes production eligibility.
 
 Candidate validation receives the expected class independently of the delivered manifests. It binds both manifests, the authenticated archive subject digest, source/ref/event, repository IDs, signer workflow and immutable revision, runner, run invocation, exact run attempt, and the pinned image. A development attestation cannot be relabeled as a candidate because the independently supplied main-push expectation and official verifier source claims must both match. The shared descriptor-backed archive preflight, checksum, extraction, file, migration, and native-engine validation boundary remains the only archive parser.
 

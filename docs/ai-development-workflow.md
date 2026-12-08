@@ -12,7 +12,7 @@ Use one issue/PR for small work; independently scoped slices share a parent with
 
 - ChatGPT investigates, scopes, writes one focused task, independently reviews actual PR diff and CI, and diagnoses failures. Ordinary feature requests do not authorize ChatGPT to edit code or create feature branches/PRs directly.
 - Owner creates new ordinary feature branches using `bash ./scripts/start-feature.sh "description"` from verified clean current dev; reuse existing branches/PRs. Read [details: branch freshness and CMD](ai-development-details.md) before branch/publication actions.
-- Assigned coding agent implements/tests/publishes the scoped slice; preserve local worktrees, existing hooks and scripts. Prepare `.git/AI_COMMIT_MSG` (Conventional Commit) and substantive `.git/AI_PR_BODY_CUSTOM.md` (problem, solution, scope, tests, risks, screenshots where relevant). Publish automatically via the unchanged single CMD line:
+- Assigned coding agent implements/tests/publishes the scoped slice; preserve local worktrees, existing hooks and scripts. Prepare `.git/AI_COMMIT_MSG` (Conventional Commit) and substantive `.git/AI_PR_BODY_CUSTOM.md` (problem, solution, scope, tests, risks, screenshots where relevant). Every coding agent (Codex, Claude Code or other) first stages each intended file by path (`git add -- <path>`) and reviews `git diff --cached`; never use `git add -A`, `git add .` or `git commit -a`. The helper commits only the staged changes and refuses untracked or unstaged files; do not delete, discard or stage unrelated work to satisfy it. Publish automatically via the unchanged single CMD line:
   
   `bash ./scripts/commit-feature.sh && gh pr edit --body-file .git/AI_PR_BODY_CUSTOM.md`
   

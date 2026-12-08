@@ -1,5 +1,6 @@
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { prisma } from "../prisma";
+import { SYNC_CYCLE_SCHEDULE_LOOKBACK_MS } from "./SyncCycleService";
 
 export type NonFwaMembershipEvidenceStatus = "RESOLVED" | "AMBIGUOUS" | "ABSENT" | "UNKNOWN";
 
@@ -47,6 +48,11 @@ type NonFwaMembershipDb = {
 };
 
 const defaultDb = prisma as unknown as NonFwaMembershipDb;
+
+// How long after a sync an unassigned war's anchor time can still belong to it. The war-start
+// fallback is wider because it also has to cover the preparation day.
+const UNASSIGNED_PREP_WINDOW_MS = SYNC_CYCLE_SCHEDULE_LOOKBACK_MS;
+const UNASSIGNED_WAR_START_WINDOW_MS = 2 * SYNC_CYCLE_SCHEDULE_LOOKBACK_MS;
 
 type CanonicalHistory = {
   warId: number;
@@ -110,6 +116,24 @@ function historyMatchesGroup(history: CanonicalHistory, group: RosterGroup): boo
     sameOptionalTag(history.opponentTag, group.opponentTag);
 }
 
+/**
+ * Purpose: find the boundaries an ended war without a sync assignment could belong to.
+ * This only withholds proof of absence; it never assigns the war or grants membership.
+ */
+function possibleBoundariesForUnassignedWar(
+  row: { prepStartTime?: unknown; warStartTime?: unknown },
+  boundaries: NonFwaMembershipEvidenceInput["boundaries"],
+): NonFwaMembershipEvidenceInput["boundaries"] {
+  const prepStartTime = validDate(row.prepStartTime) ? row.prepStartTime : null;
+  const anchor = prepStartTime ?? (validDate(row.warStartTime) ? row.warStartTime : null);
+  if (!anchor) return [];
+  const windowMs = prepStartTime ? UNASSIGNED_PREP_WINDOW_MS : UNASSIGNED_WAR_START_WINDOW_MS;
+  return boundaries.filter((boundary) => {
+    const elapsedMs = anchor.getTime() - boundary.syncTime.getTime();
+    return elapsedMs >= 0 && elapsedMs <= windowMs;
+  });
+}
+
 function emptyResult(): NonFwaMembershipEvidenceResult {
   return {
     byBoundary: new Map(),
@@ -133,14 +157,31 @@ export class NonFwaMembershipEvidenceService {
 
     const syncNumbers = [...new Set(boundaries.map((boundary) => boundary.syncNumber))];
     const syncTimeByNumber = new Map(boundaries.map((boundary) => [boundary.syncNumber, boundary.syncTime]));
+    const boundaryTimesMs = boundaries.map((boundary) => boundary.syncTime.getTime());
+    const oldestSyncTime = new Date(Math.min(...boundaryTimesMs));
+    const newestSyncTimeMs = Math.max(...boundaryTimesMs);
     const historyRows = await this.db.clanWarHistory.findMany({
-      where: { syncNumber: { in: syncNumbers } },
+      where: {
+        OR: [
+          { syncNumber: { in: syncNumbers } },
+          {
+            syncNumber: null,
+            prepStartTime: { gte: oldestSyncTime, lte: new Date(newestSyncTimeMs + UNASSIGNED_PREP_WINDOW_MS) },
+          },
+          {
+            syncNumber: null,
+            prepStartTime: null,
+            warStartTime: { gte: oldestSyncTime, lte: new Date(newestSyncTimeMs + UNASSIGNED_WAR_START_WINDOW_MS) },
+          },
+        ],
+      },
       orderBy: [{ syncNumber: "desc" }, { clanTag: "asc" }, { warId: "asc" }],
       select: {
         warId: true,
         syncNumber: true,
         matchType: true,
         clanTag: true,
+        prepStartTime: true,
         warStartTime: true,
         opponentTag: true,
       },
@@ -277,6 +318,21 @@ export class NonFwaMembershipEvidenceService {
       for (const playerTag of relevantPlayers) unknownByPlayerBoundary.add(`${boundaryKey(syncTime)}|${playerTag}`);
     }
 
+    const unassignedByPlayerBoundary = new Set<string>();
+    for (const row of candidateHistoryRows) {
+      const warId = positiveInteger(row?.warId);
+      const relevantPlayers = warId === null ? undefined : playerTagsByWarId.get(String(warId));
+      if (positiveInteger(row?.syncNumber) !== null || !relevantPlayers) continue;
+      const possibleBoundaries = possibleBoundariesForUnassignedWar(row, boundaries);
+      if (possibleBoundaries.length === 0) continue;
+      result.rejectedProofs += 1;
+      for (const boundary of possibleBoundaries) {
+        for (const playerTag of relevantPlayers) {
+          unassignedByPlayerBoundary.add(`${boundaryKey(boundary.syncTime)}|${playerTag}`);
+        }
+      }
+    }
+
     const acceptedByBoundary = new Map<string, CanonicalHistory[]>();
     for (const history of acceptedHistories) {
       const key = boundaryKey(history.syncTime);
@@ -337,9 +393,11 @@ export class NonFwaMembershipEvidenceService {
       const candidates = acceptedByBoundary.get(key) ?? [];
       for (const playerTag of playerTags) {
         const playerKey = `${key}|${playerTag}`;
-        const coverageUnknown = rejectedByPlayerBoundary.has(playerKey) || unknownByPlayerBoundary.has(playerKey);
         const clanTags = positiveByBoundaryAndPlayer.get(`${playerTag}|${key}`) ?? new Set<string>();
         const physicalTags = uniqueSorted(clanTags);
+        const coverageUnknown = rejectedByPlayerBoundary.has(playerKey) ||
+          unknownByPlayerBoundary.has(playerKey) ||
+          (physicalTags.length === 0 && unassignedByPlayerBoundary.has(playerKey));
         if (physicalTags.length > 1) {
           result.conflictingProofs += 1;
           conflictingByPlayerBoundary.add(playerKey);

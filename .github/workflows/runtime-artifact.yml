@@ -60,6 +60,7 @@ jobs:
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
           GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
           GITHUB_WORKFLOW_PATH: .github/workflows/runtime-artifact.yml
           GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
@@ -75,7 +76,7 @@ jobs:
           else
             validation_base="$PUSH_BEFORE_SHA"
           fi
-          classification="$(python scripts/ci_validation.py classify --base "$validation_base" --head "$GITHUB_SHA" --event "$GITHUB_EVENT_NAME")"
+          classification="$(python scripts/ci_validation.py classify --base "$validation_base" --head "$GITHUB_SHA" --event "$GITHUB_EVENT_NAME" --ref-name "$GITHUB_REF_NAME" --pr-base-ref "$RUNTIME_ARTIFACT_PR_BASE_REF" --repository "$GITHUB_REPOSITORY")"
           printf '%s\n' "$classification" | jq -r '"Classification: \(.classification) / \(.profile)\nChanged paths: \(.changedFiles | join(", "))\nReason: \(.reasons | join("; "))"' >> "$GITHUB_STEP_SUMMARY"
           run_full="$(printf '%s' "$classification" | jq -r '.runFull')"
           integration_profile="$(printf '%s' "$classification" | jq -r '.integrationProfile')"
@@ -108,7 +109,7 @@ jobs:
           name: runtime-artifact-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/runtime-artifact
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 14
           include-hidden-files: true
 
   attest-runtime-artifact:
@@ -142,7 +143,7 @@ jobs:
           name: runtime-artifact-attestation-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ steps.attest.outputs.bundle-path }}
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 14
           include-hidden-files: true
 
   artifact-integrity-validation:
@@ -460,7 +461,7 @@ jobs:
           name: runtime-artifact-candidate-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/production-candidate-evidence.json
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 14
           include-hidden-files: true
 
       - name: Run candidate authorization and custody fixture regressions
@@ -772,6 +773,11 @@ jobs:
               /runtime/node_modules/.bin/prisma validate --schema /runtime/prisma/schema.prisma
               RUNTIME_ROOT=/runtime node /probe.js
             '
+          bash ./scripts/runtime-boot-smoke.sh \
+            "$RUNNER_TEMP/extracted-runtime-artifact" \
+            "$RUNTIME_ARTIFACT_IMAGE" \
+            "$RUNTIME_ARTIFACT_PLATFORM" \
+            "${RUNTIME_ARTIFACT_CI_NAMESPACE}-boot-smoke"
 
       - name: Clean disposable validation services
         if: always()
@@ -782,7 +788,7 @@ jobs:
   public-lifecycle-integration:
     name: Public lifecycle integration
     needs: attest-runtime-artifact
-    if: needs.attest-runtime-artifact.result == 'success' && (github.event_name != 'pull_request' || needs.attest-runtime-artifact.outputs.integration_profile == 'full')
+    if: needs.attest-runtime-artifact.result == 'success' && (github.ref == 'refs/heads/main' || needs.attest-runtime-artifact.outputs.integration_profile == 'full')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1067,7 +1073,7 @@ jobs:
   ssh-delivery-retention-integration:
     name: Genuine SSH delivery and retained-artifact offline verification
     needs: attest-runtime-artifact
-    if: needs.attest-runtime-artifact.result == 'success' && (github.event_name != 'pull_request' || needs.attest-runtime-artifact.outputs.integration_profile == 'full')
+    if: needs.attest-runtime-artifact.result == 'success' && (github.ref == 'refs/heads/main' || needs.attest-runtime-artifact.outputs.integration_profile == 'full')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1173,7 +1179,7 @@ jobs:
   coordinator-integration:
     name: Coordinator integration group ${{ matrix.group }}
     needs: attest-runtime-artifact
-    if: needs.attest-runtime-artifact.result == 'success' && (github.event_name != 'pull_request' || needs.attest-runtime-artifact.outputs.integration_profile == 'full')
+    if: needs.attest-runtime-artifact.result == 'success' && (github.ref == 'refs/heads/main' || needs.attest-runtime-artifact.outputs.integration_profile == 'full')
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -1324,6 +1330,21 @@ jobs:
             docs-only-pr|ordinary-smoke|full) ;;
             *) exit 1 ;;
           esac
+          if [ "$EVENT_NAME" = push ] && [ "$REF_NAME" = dev ] && [ "$INTEGRATION_PROFILE" = ordinary-smoke ]; then
+            # Everything dev holds beyond main is ordinary or documentation.
+            test "$PROFILE" = ordinary-application
+            test "$VALIDATION_RUN_FULL" = true
+            case "$CLASSIFICATION" in
+              ordinary|docs-only) ;;
+              *) exit 1 ;;
+            esac
+            test "$ATTEST_RESULT" = success
+            test "$ARTIFACT_INTEGRITY_RESULT" = success
+            test "$PUBLIC_LIFECYCLE_RESULT" = skipped
+            test "$SSH_DELIVERY_RESULT" = skipped
+            test "$COORDINATOR_RESULT" = skipped
+            exit 0
+          fi
           if [ "$EVENT_NAME" = push ]; then
             test "$PROFILE" = full-push
             test "$VALIDATION_RUN_FULL" = true

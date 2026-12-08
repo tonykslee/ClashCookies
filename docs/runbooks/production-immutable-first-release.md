@@ -38,13 +38,14 @@ may be replaced by a latest-by-name lookup.
 For routine owner operation on Windows, `scripts\deploy-prod.cmd` is the
 repository convenience entry point. It is an orchestration layer over the
 procedure below, not a new authority: it derives a fresh exact candidate and
-operation, uses the canonical provenance and transaction functions, obtains
-exactly two scoped owner decisions—delivery/preparation and production
-activation—and retains sanitized operation evidence outside the checkout.
-The delivery and activation signatures remain distinct authorities; the first
-decision covers the launcher’s read-only receiver inspection and any displayed
-exact allowlist update, while the second covers only the displayed binding and
-activation path.
+operation, uses the canonical provenance and transaction functions, and retains
+sanitized operation evidence outside the checkout. Invoking it authorizes the
+routine steps for that exact release; it asks one release confirmation before
+receiver mutation (backup evidence, staging gate or waiver, and any expected
+migration) and asks again only for a migration that confirmation did not cover.
+The delivery and activation signatures remain distinct authorities. See
+[the owner-operated entry point](../deployment.md#owner-operated-windows-entry-point-2235)
+for the waiting, preflight, and refusal contract.
 It verifies receiver-side revision-allowlist readiness, publishes fresh
 release-bound expectation files with private no-replace custody, consumes the
 actual preparation interface and digest, binds the unique operation ID into
@@ -62,6 +63,14 @@ interruption. A fresh invocation never resumes delivery or preparation, and
 never redispatches when workflow discovery is empty or ambiguous.
 
 ## 1. Pre-release operational verification
+
+For a routine launcher release, health, singleton, incumbent rollback material,
+installed receiver tooling, trust and policy custody, and database migration
+admission are checked mechanically. The owner still verifies backup
+recoverability, the staging gate, and host memory and disk headroom for the
+release confirmation (preparation enforces only configured storage admission;
+nothing measures memory). The list
+below applies in full to the manual procedure and to any exceptional operation.
 
 The owner verifies, outside this repository workflow, the current production
 database identity and migration baseline, a fresh recoverable backup/restore
@@ -106,6 +115,13 @@ receiver-owned paths used by the workflow. The workflow contains the reviewed
 SHA-256 parity material for all three files and refuses before wrapper
 execution on any mismatch. Do not install or modify these files as part of this repository
 task.
+
+The launcher additionally requires every receiver-executed module to be
+byte-identical to `scripts/` at the approved `main` SHA, resolved the way each
+entry point loads it (`RECEIVER_ENTRY_MODULES` in `scripts/deploy_prod.py`). A
+module need not be installed beside an entry point that does not import it. A
+release that changes one of them therefore needs separately authorized receiver maintenance
+before the launcher will proceed.
 
 ## 3. Main promotion and candidate generation
 
@@ -159,13 +175,14 @@ the signed envelope, or a credential in workflow inputs or logs.
 The launcher first displays proposed candidate metadata—not independently
 verified evidence—including the exact main SHA, producer/signer workflow
 revisions, local allowlist path, and both CI/artifact run IDs and attempts. The
-owner then follows this bounded order:
+launcher then follows this bounded order:
 
-1. Review the displayed workflow revisions against the reviewed workflow files.
+1. The displayed revisions are the exact promoted `main` SHA, whose workflow
+   files were covered by the promotion review.
 2. The launcher requires canonical bytes accepted by the downstream
    `immutable_runtime_preparation.py` and trusted-delivery validators. A
    missing exact producer/signer revision is shown as an append-only update;
-   after the delivery/preparation decision, the launcher may apply only that
+   after the release confirmation, the launcher applies only that
    exact update under the existing local and receiver custody boundaries,
    preserving historical entries and revalidating the bytes. It stops if
    either protected boundary cannot safely update. Do not use `main`,
@@ -185,43 +202,27 @@ immutable wrapper adapter, and workflow-dispatch helper at the receiver-owned
 paths, verify each SHA-256 against the workflow pins, and retain that parity
 evidence. The launcher does not install or modify these files.
 
-## 5. Unified preflight and routine approvals
+## 5. Launcher preflight and authorization
 
-Before receiver expectation publication, the launcher requests the applicable
-scoped read-only inspection permission and then reports a sanitized `PASS`,
-`BLOCKED`, or `UNKNOWN` preflight. It reuses the downstream policy, allowlist,
-trust-custody, replay, revision, and installed-parity validators. Parity is
-bound to the exact approved `main` workflow revision and the actual installed
-receiver paths, never to the launcher's working tree. `vm_readiness` remains
-unchanged and cannot turn untrusted evidence into `PASS`.
+The contract is defined once in
+[deployment: owner-operated entry point](../deployment.md#owner-operated-windows-entry-point-2235).
+In summary: invoking the launcher authorizes the routine steps for the exact
+verified `main` release; mechanical checks report `PASS`, `BLOCKED`, or
+`UNKNOWN`; and one confirmation before receiver mutation covers backup
+evidence, the staging gate or waiver, host memory and disk headroom,
+activation-failure risk, incomplete or superseded `dev` validation, and any
+expected migration. The launcher does not run backups, install receiver files, grant
+trust, or create a waiver of its own. Separate signed delivery and activation
+authorities are still produced and verified.
 
-Health, singleton, backup/restore, rollback, staging/waiver, database
-baseline, headroom, retention, trust, and SSH prerequisites that are not
-independently established by canonical checks remain existing runbook owner
-facts. They are shown as `OWNER_CONFIRMATION_REQUIRED` until the owner
-confirms them; missing, stale, malformed, or conflicting facts remain
-actionable `BLOCKED`/`UNKNOWN`. The launcher does not run backups, install
-receiver files, grant trust, sign production authority, or create a waiver.
-
-An ordinary release has exactly two routine launcher decisions, plus the
-applicable scoped read-only inspection permission:
-
-1. delivery/preparation for the displayed candidate, collected preflight, and
-   displayed exact producer/signer revision update plan; and
-2. production activation for the displayed migration-bound binding, separate
-   activation signature, request publication, main-only dispatch, and final
-   read-only verification.
-
-Declining any decision stops the operation and cannot trigger the associated
-signed authority or receiver mutation. The authoritative migration binding
-remains bound after preparation and is revalidated by the existing under-lock
-downstream path. The narrow post-dispatch path reuses the retained canonical
-request, signed authorities, binding and evidence; it asks for scoped terminal
-inspection permission, observes only an exact existing workflow, retries only
-transient receiver-lock contention, and marks local bookkeeping complete only
-after canonical terminal evidence proves the original operation succeeded.
-Mid-delivery/preparation recovery and automatic recovery signing remain outside
-this slice.
+The authoritative migration binding is established after preparation. A
+migration not covered by the confirmation needs a second answer before
+activation is signed. The narrow post-dispatch path reuses the retained
+canonical request, signed authorities, binding, and evidence; observes only an
+exact existing workflow; retries only transient receiver-lock contention; and
+marks local bookkeeping complete only after canonical terminal evidence proves
+the original operation succeeded. It asks no question. Mid-delivery or
+preparation recovery and automatic recovery signing remain unsupported.
 
 ## 6. Trusted delivery and immutable preparation
 
