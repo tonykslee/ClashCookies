@@ -268,6 +268,8 @@ Rules:
 - `CurrentWar` may hold materialized per-war notify and mail runtime flags, but those values are derived from persisted config.
 - Do not treat `CurrentWar.syncNum` as the authoritative sync source.
 - Do not turn `CurrentWar` into a historical archive.
+- The war event poller alone changes the war identity or lifecycle state of an existing `CurrentWar` row, because it archives the previous war first. Commands and checklists may create a missing row and may project live war data for display, but must not move an existing row.
+- A command that saves match type, outcome or points must make the war identity (start time and opponent) part of the update itself, and must not change that identity. Buttons act only on the war their view was rendered for: they decline when the live war differs, run the poller for a lagging row, and without a live lookup require the stored row to match.
 
 ## 3) War history ownership
 

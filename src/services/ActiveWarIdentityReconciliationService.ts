@@ -1,3 +1,4 @@
+import type { Prisma } from "@prisma/client";
 import { compareActiveWarIdentities } from "./MatchTypeResolutionService";
 import { parseCocApiTime } from "../utils/cocTime";
 import { prisma } from "../prisma";
@@ -155,7 +156,100 @@ export function resolveActiveWarIdentityPatch(
   };
 }
 
-/** Reconcile a live active-war identity into CurrentWar before resolving match state. */
+/** The war a CurrentWar row, a live lookup or a rendered view refers to. */
+export type CurrentWarIdentity = { startTime: Date; opponentTag: string };
+
+export function toCurrentWarIdentity(
+  startTime: string | Date | null | undefined,
+  opponentTag: string | null | undefined,
+): CurrentWarIdentity | null {
+  const parsedStartTime = parseLiveDate(startTime);
+  const normalizedOpponentTag = normalizeTag(opponentTag);
+  return parsedStartTime && normalizedOpponentTag
+    ? { startTime: parsedStartTime, opponentTag: normalizedOpponentTag }
+    : null;
+}
+
+/** Purpose: compact war identity carried by a view and its action buttons. */
+export function encodeCurrentWarToken(
+  war: CurrentWarIdentity | null,
+): string | null {
+  return war
+    ? `${Math.floor(war.startTime.getTime() / 1000).toString(36)}-${war.opponentTag}`
+    : null;
+}
+
+/**
+ * Purpose: tell whether a persisted CurrentWar row has not yet been moved to the
+ * live war.
+ */
+export function isCurrentWarRowBehindLiveWar(
+  row: { startTime?: Date | null; opponentTag?: string | null } | null | undefined,
+  liveWar: ActiveWarIdentityLiveWarInput | null | undefined,
+): boolean {
+  if (!row) return false;
+  const state = String(liveWar?.state ?? "").trim().toLowerCase();
+  if (state !== "preparation" && state !== "inwar") return false;
+  const live = toCurrentWarIdentity(liveWar?.startTime, liveWar?.opponent?.tag);
+  if (!live) return false;
+  return !compareActiveWarIdentities({
+    persisted: {
+      warStartTime: row.startTime ?? null,
+      opponentTag: row.opponentTag ?? null,
+    },
+    active: { warStartTime: live.startTime, opponentTag: live.opponentTag },
+  }).sameWar;
+}
+
+type CurrentWarWriter = Pick<Prisma.TransactionClient, "currentWar">;
+
+/** Purpose: seed a missing row; a row created concurrently is left untouched. */
+export async function createCurrentWarRowIfMissing(
+  data: Prisma.CurrentWarCreateManyInput,
+  db: CurrentWarWriter = prisma,
+): Promise<void> {
+  await db.currentWar.createMany({ data: [data], skipDuplicates: true });
+}
+
+/**
+ * Purpose: save match state only onto the row that still holds `war`. The identity
+ * condition is part of the update itself, so a concurrent rollover cannot receive
+ * another war's values. Returns false when nothing was saved.
+ */
+export async function saveCurrentWarMatchState(input: {
+  war: CurrentWarIdentity;
+  create: Prisma.CurrentWarCreateManyInput;
+  update: Prisma.CurrentWarUpdateManyMutationInput;
+  db?: CurrentWarWriter;
+}): Promise<boolean> {
+  const db = input.db ?? prisma;
+  await createCurrentWarRowIfMissing(
+    {
+      opponentTag: `#${input.war.opponentTag}`,
+      ...input.create,
+      startTime: input.war.startTime,
+    },
+    db,
+  );
+  const result = await db.currentWar.updateMany({
+    where: {
+      guildId: input.create.guildId,
+      clanTag: input.create.clanTag,
+      startTime: input.war.startTime,
+      opponentTag: {
+        in: [input.war.opponentTag, `#${input.war.opponentTag}`],
+      },
+    },
+    data: input.update,
+  });
+  return result.count > 0;
+}
+
+/**
+ * Project a live active-war identity over CurrentWar before resolving match state.
+ * Only a missing row is created here: the war event poller owns every identity and
+ * lifecycle change of an existing row, so the old war is archived first.
+ */
 export async function reconcileActiveWarIdentity(input: {
   guildId: string;
   clanTag: string;
@@ -178,41 +272,6 @@ export async function reconcileActiveWarIdentity(input: {
     };
   }
 
-  const currentIdentity = {
-    warId: currentWar?.warId ?? null,
-    warStartTime: currentWar?.startTime ?? null,
-    opponentTag: currentWar?.opponentTag ?? null,
-  };
-  const nextIdentity = {
-    warId: identity.patch.warId ?? null,
-    warStartTime: identity.patch.startTime,
-    opponentTag: identity.patch.opponentTag,
-  };
-  const hasMetadataDiff =
-    !currentWar ||
-    currentWar.state !== identity.patch.state ||
-    (currentWar.prepStartTime?.getTime?.() ?? null) !== identity.patch.prepStartTime.getTime() ||
-    (currentWar.endTime?.getTime?.() ?? null) !== (identity.patch.endTime?.getTime() ?? null) ||
-    sanitizeClanName(String(currentWar.opponentName ?? "")) !== identity.patch.opponentName ||
-    sanitizeClanName(String(currentWar.clanName ?? "")) !== identity.patch.clanName ||
-    !compareActiveWarIdentities({ persisted: currentIdentity, active: nextIdentity }).sameWar;
-
-  if (!hasMetadataDiff && currentWar) {
-    return {
-      identity,
-      currentWar: {
-        ...currentWar,
-        clanTag: `#${normalizeTag(input.clanTag) ?? input.clanTag}`,
-      },
-      persisted: false,
-    };
-  }
-
-  if (!identity.sameWar) {
-    console.info(
-      `[fwa-match-identity] action=reconciled guild=${input.guildId} clan=#${normalizeTag(input.clanTag) ?? input.clanTag} warStart=${identity.patch.startTime.toISOString()} opponent=#${identity.patch.opponentTag} source=live_coc`,
-    );
-  }
   const matchType = (identity.sameWar ? (currentWar?.matchType ?? null) : null) as any;
   const inferredMatchType = identity.sameWar ? (currentWar?.inferredMatchType ?? true) : true;
   const outcome = identity.sameWar ? (currentWar?.outcome ?? null) : null;
@@ -240,56 +299,55 @@ export async function reconcileActiveWarIdentity(input: {
     fwaPoints,
     opponentFwaPoints,
     warStartFwaPoints,
+    // A sync number belongs to the war it was resolved for.
+    ...(identity.sameWar ? {} : { syncNumber: null, syncNum: null }),
   };
+  const projection = {
+    identity,
+    currentWar: reconciledCurrentWar,
+    persisted: false,
+  };
+  if (currentWar) {
+    if (!identity.sameWar) {
+      console.info(
+        `[fwa-match-identity] action=awaiting_poller guild=${input.guildId} clan=#${normalizeTag(input.clanTag) ?? input.clanTag} warStart=${identity.patch.startTime.toISOString()} opponent=#${identity.patch.opponentTag} source=live_coc`,
+      );
+    }
+    return projection;
+  }
   try {
-    const persisted = await prisma.currentWar.upsert({
+    await createCurrentWarRowIfMissing({
+      guildId: input.guildId,
+      clanTag: `#${normalizeTag(input.clanTag) ?? input.clanTag}`,
+      channelId: "",
+      notify: false,
+      notifyRole: null,
+      state: identity.patch.state,
+      prepStartTime: identity.patch.prepStartTime,
+      startTime: identity.patch.startTime,
+      endTime: identity.patch.endTime,
+      opponentTag: identity.patch.opponentTag,
+      opponentName: identity.patch.opponentName,
+      clanName: identity.patch.clanName,
+      warId: identity.patch.warId,
+      matchType,
+      inferredMatchType,
+      outcome,
+    });
+    const persisted = await prisma.currentWar.findUnique({
       where: {
         clanTag_guildId: {
           guildId: input.guildId,
           clanTag: `#${normalizeTag(input.clanTag) ?? input.clanTag}`,
         },
       },
-      create: {
-        guildId: input.guildId,
-        clanTag: `#${normalizeTag(input.clanTag) ?? input.clanTag}`,
-        channelId: currentWar?.channelId ?? "",
-        notify: currentWar?.notify ?? false,
-        pingRole: currentWar?.pingRole ?? undefined,
-        notifyRole: currentWar?.notifyRole ?? null,
-        state: identity.patch.state,
-        prepStartTime: identity.patch.prepStartTime,
-        startTime: identity.patch.startTime,
-        endTime: identity.patch.endTime,
-        opponentTag: identity.patch.opponentTag,
-        opponentName: identity.patch.opponentName,
-        clanName: identity.patch.clanName,
-        warId: identity.patch.warId,
-        matchType,
-        inferredMatchType,
-        outcome,
-      },
-      update: {
-        state: identity.patch.state,
-        prepStartTime: identity.patch.prepStartTime,
-        startTime: identity.patch.startTime,
-        endTime: identity.patch.endTime,
-        opponentTag: identity.patch.opponentTag,
-        opponentName: identity.patch.opponentName,
-        clanName: identity.patch.clanName,
-        warId: identity.patch.warId,
-        matchType,
-        inferredMatchType,
-        outcome,
-        ...(identity.sameWar
-          ? {}
-          : {
-              fwaPoints: null,
-              opponentFwaPoints: null,
-              warStartFwaPoints: null,
-            }),
-        updatedAt: identity.patch.updatedAt,
-      },
     });
+    if (
+      persisted &&
+      isCurrentWarRowBehindLiveWar(persisted, input.liveWar)
+    ) {
+      return projection;
+    }
     return {
       identity,
       currentWar: (persisted as any) ?? reconciledCurrentWar,
