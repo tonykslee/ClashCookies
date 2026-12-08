@@ -148,6 +148,7 @@ import {
 } from "../services/ActiveWarSyncResolutionService";
 import type { ActiveWarCycleContext } from "../services/SyncCycleService";
 import {
+  isCurrentWarRowBehindLiveWar,
   reconcileActiveWarIdentity,
   resolveActiveWarIdentityPatch,
 } from "../services/ActiveWarIdentityReconciliationService";
@@ -9600,6 +9601,74 @@ async function showProcessingNotice(
   };
 }
 
+const CURRENT_WAR_NOT_ADVANCED_MESSAGE =
+  "Dusk has not finished switching to the new war, so nothing was saved. Please try again shortly.";
+
+/** Purpose: run the war poller for one clan, waiting once for an in-flight global poll. */
+async function pollClanBeforeCurrentWarSave(params: {
+  client: Client;
+  cocService: CoCService;
+  guildId: string;
+  clanTag: string;
+}): Promise<void> {
+  if (!isActivePollingMode()) return;
+  const warEvents = new WarEventLogService(params.client, params.cocService);
+  const poll = () =>
+    warEvents.pollClan({
+      guildId: params.guildId,
+      clanTag: params.clanTag,
+      sendBattleDaySwapReminders: false,
+    });
+  try {
+    const first = await poll();
+    const observation = first.coordinatorObservation;
+    if (first.processed || !observation?.observedRun) return;
+    const waited = await waitForObservedWarReconciliation(
+      observation,
+      TARGETED_WAR_RECONCILIATION_WAIT_MS,
+    );
+    if (waited.kind !== "timeout") await poll();
+  } catch (error) {
+    console.warn(
+      `[fwa-match-identity] action=targeted_poll_failed guild=${params.guildId} clan=#${params.clanTag} error=${formatError(error)}`,
+    );
+  }
+}
+
+/**
+ * Purpose: before a command saves match state, make the poller move a lagging
+ * CurrentWar row to the live war. Returns false while the row is still behind.
+ */
+async function ensureCurrentWarReadyForSave(params: {
+  client: Client;
+  cocService: CoCService;
+  guildId: string;
+  tag: string;
+  liveWar: Awaited<ReturnType<CoCService["getCurrentWar"]>> | null;
+}): Promise<boolean> {
+  const isBehind = async () =>
+    isCurrentWarRowBehindLiveWar(
+      await prisma.currentWar.findUnique({
+        where: {
+          clanTag_guildId: {
+            guildId: params.guildId,
+            clanTag: `#${params.tag}`,
+          },
+        },
+        select: { startTime: true, opponentTag: true },
+      }),
+      params.liveWar,
+    );
+  if (!(await isBehind())) return true;
+  await pollClanBeforeCurrentWarSave({
+    client: params.client,
+    cocService: params.cocService,
+    guildId: params.guildId,
+    clanTag: params.tag,
+  });
+  return !(await isBehind());
+}
+
 function buildFwaMatchTypeConfirmationUpsertInput(params: {
   guildId: string;
   channelId: string;
@@ -9653,19 +9722,9 @@ function buildFwaMatchTypeConfirmationUpsertInput(params: {
         (params.expectedOutcome === "WIN" || params.expectedOutcome === "LOSE")
           ? params.expectedOutcome
           : null,
-      ...(params.identityPatch
-        ? {
-            state: params.identityPatch.patch.state,
-            prepStartTime: params.identityPatch.patch.prepStartTime,
-            startTime: params.identityPatch.patch.startTime,
-            endTime: params.identityPatch.patch.endTime,
-            opponentTag:
-              canonicalOpponentTag || params.identityPatch.patch.opponentTag,
-            opponentName: params.identityPatch.patch.opponentName,
-            clanName: params.identityPatch.patch.clanName,
-            warId: params.identityPatch.patch.warId,
-          }
-        : {}),
+      // Identity and lifecycle belong to the war poller; only the stored tag
+      // form of the same opponent is normalized here.
+      ...(canonicalOpponentTag ? { opponentTag: canonicalOpponentTag } : {}),
       updatedAt: new Date(),
     },
   };
@@ -9726,6 +9785,24 @@ export async function handleFwaMatchTypeActionButton(
         delete nextDraftByTag[parsed.tag];
       }
       if (selection.explicitConfirmation) {
+        const cocService = new CoCService();
+        const liveCurrentWar = await cocService
+          .getCurrentWar(`#${parsed.tag}`)
+          .catch(() => null);
+        const readyForSave = await ensureCurrentWarReadyForSave({
+          client: interaction.client,
+          cocService,
+          guildId: interaction.guildId,
+          tag: parsed.tag,
+          liveWar: liveCurrentWar,
+        });
+        if (!readyForSave) {
+          await interaction.followUp({
+            ephemeral: true,
+            content: CURRENT_WAR_NOT_ADVANCED_MESSAGE,
+          });
+          return;
+        }
         const confirmationWar = await prisma.currentWar
           .findUnique({
             where: {
@@ -9752,9 +9829,6 @@ export async function handleFwaMatchTypeActionButton(
               notifyRole: true,
             },
           })
-          .catch(() => null);
-        const liveCurrentWar = await new CoCService()
-          .getCurrentWar(`#${parsed.tag}`)
           .catch(() => null);
         const identityPatch = resolveActiveWarIdentityPatch({
           guildId: interaction.guildId,
@@ -10124,6 +10198,23 @@ export async function handleFwaMatchSyncActionButton(
     "⏳ Syncing data...",
   );
   try {
+    const cocService = new CoCService();
+    const readyForSave = await ensureCurrentWarReadyForSave({
+      client: interaction.client,
+      cocService,
+      guildId: interaction.guildId,
+      tag: parsed.tag,
+      liveWar: await cocService
+        .getCurrentWar(`#${parsed.tag}`)
+        .catch(() => null),
+    });
+    if (!readyForSave) {
+      await interaction.followUp({
+        ephemeral: true,
+        content: CURRENT_WAR_NOT_ADVANCED_MESSAGE,
+      });
+      return;
+    }
     const persistedAfterApply = await prisma.$transaction(async (tx) => {
       await tx.currentWar.upsert({
         where: {
@@ -16160,6 +16251,8 @@ async function buildTrackedMatchOverview(
     const clanWarStateLine = formatWarStateLabel(warState);
     const clanTimeRemainingLine = getWarStateRemaining(war, warState);
     let sub = subByTag.get(clanTag);
+    // `sub` may be replaced by a live projection; saves are decided on the stored row.
+    const storedCurrentWar = sub;
     if (warState === "notInWar") {
       const nonActiveMailProjection = await resolveNonActiveMailProjection({
         mode: "pre_war",
@@ -16815,7 +16908,7 @@ async function buildTrackedMatchOverview(
         `[fwa-points-materialization] action=preserve_same_war_points clan=#${clanTag} opponent=#${opponentTag} reason=no_current_evidence`,
       );
     }
-    if (guildId) {
+    if (guildId && !isCurrentWarRowBehindLiveWar(storedCurrentWar, war)) {
       await prisma.currentWar.upsert({
         where: {
           clanTag_guildId: {
@@ -21366,7 +21459,10 @@ export const Fwa: Command = {
           explicitOutcome: effectiveOutcome,
           projectedOutcome: derivedOutcome,
         });
-        if (interaction.guildId) {
+        if (
+          interaction.guildId &&
+          !isCurrentWarRowBehindLiveWar(subscription, war)
+        ) {
           await prisma.currentWar.upsert({
             where: {
               clanTag_guildId: {

@@ -7,6 +7,7 @@ const prismaMock = vi.hoisted(() => ({
 vi.mock("../src/prisma", () => ({ prisma: prismaMock }));
 
 import {
+  isCurrentWarRowBehindLiveWar,
   reconcileActiveWarIdentity,
   resolveActiveWarIdentityPatch,
 } from "../src/services/ActiveWarIdentityReconciliationService";
@@ -27,13 +28,52 @@ describe("reconcileActiveWarIdentity", () => {
     prismaMock.currentWar.upsert.mockResolvedValue(null);
   });
 
-  it("preserves same-war match evidence while converging stale identity", async () => {
-    await reconcileActiveWarIdentity({
+  const storedOldWar = {
+    state: "inWar",
+    startTime: new Date("2026-09-07T18:00:00.000Z"),
+    warId: 5000,
+    opponentTag: "#OLDOPP",
+    matchType: "FWA",
+    inferredMatchType: false,
+    outcome: "LOSE",
+    fwaPoints: 1200,
+    opponentFwaPoints: 980,
+    warStartFwaPoints: 1200,
+    syncNumber: 41,
+  };
+
+  it("never writes a newer live war over an existing row", async () => {
+    const result = await reconcileActiveWarIdentity({
+      guildId: "guild-1",
+      clanTag: "#ALPHA",
+      liveWar,
+      currentWar: storedOldWar,
+    });
+
+    expect(prismaMock.currentWar.upsert).not.toHaveBeenCalled();
+    expect(result.persisted).toBe(false);
+    expect(result.identity?.sameWar).toBe(false);
+    expect(result.currentWar).toMatchObject({
+      state: "inWar",
+      opponentTag: "OPP1",
+      warId: null,
+      matchType: null,
+      inferredMatchType: true,
+      outcome: null,
+      fwaPoints: null,
+      opponentFwaPoints: null,
+      warStartFwaPoints: null,
+      syncNumber: null,
+    });
+  });
+
+  it("leaves same-war lifecycle changes to the poller while projecting them", async () => {
+    const result = await reconcileActiveWarIdentity({
       guildId: "guild-1",
       clanTag: "#ALPHA",
       liveWar,
       currentWar: {
-        state: "notInWar",
+        state: "preparation",
         startTime: new Date("2026-09-09T18:00:00.000Z"),
         warId: 5001,
         opponentTag: "#OPP1",
@@ -41,76 +81,76 @@ describe("reconcileActiveWarIdentity", () => {
         inferredMatchType: true,
         outcome: "WIN",
         fwaPoints: 1200,
-        opponentFwaPoints: 980,
-        warStartFwaPoints: 1200,
       },
     });
 
-    const call = prismaMock.currentWar.upsert.mock.calls[0]?.[0];
-    expect(call.update).toMatchObject({
+    expect(prismaMock.currentWar.upsert).not.toHaveBeenCalled();
+    expect(result.currentWar).toMatchObject({
       state: "inWar",
-      opponentTag: "OPP1",
+      warId: 5001,
       matchType: "FWA",
-      inferredMatchType: true,
       outcome: "WIN",
+      fwaPoints: 1200,
     });
-    expect(call.update).not.toHaveProperty("fwaPoints");
-    expect(call.update).not.toHaveProperty("opponentFwaPoints");
-    expect(call.update).not.toHaveProperty("warStartFwaPoints");
   });
 
-  it("clears prior match evidence for a genuinely new war", async () => {
+  it("creates a missing row without being able to overwrite a concurrent one", async () => {
+    await reconcileActiveWarIdentity({
+      guildId: "guild-1",
+      clanTag: "#ALPHA",
+      liveWar,
+      currentWar: null,
+    });
+
+    const call = prismaMock.currentWar.upsert.mock.calls[0]?.[0];
+    expect(call.update).toEqual({});
+    expect(call.create).toMatchObject({ state: "inWar", opponentTag: "OPP1" });
+  });
+
+  it("projects the live war when a concurrent row holds a different war", async () => {
+    prismaMock.currentWar.upsert.mockResolvedValue(storedOldWar);
+
     const result = await reconcileActiveWarIdentity({
       guildId: "guild-1",
       clanTag: "#ALPHA",
       liveWar,
-      currentWar: {
-        state: "notInWar",
-        startTime: new Date("2026-09-08T18:00:00.000Z"),
-        warId: 5000,
-        opponentTag: "#OLDOPP",
-        matchType: "FWA",
-        inferredMatchType: false,
-        outcome: "LOSE",
-        fwaPoints: 1200,
-        opponentFwaPoints: 980,
-        warStartFwaPoints: 1200,
-      },
+      currentWar: null,
     });
 
-    const call = prismaMock.currentWar.upsert.mock.calls[0]?.[0];
-    expect(call.update).toMatchObject({
-      state: "inWar",
-      opponentTag: "OPP1",
-      matchType: null,
-      inferredMatchType: true,
-      outcome: null,
-      fwaPoints: null,
-      opponentFwaPoints: null,
-      warStartFwaPoints: null,
-    });
-    expect(result.identity?.sameWar).toBe(false);
-    expect(result.currentWar?.matchType).toBeNull();
-    expect(result.currentWar?.outcome).toBeNull();
+    expect(result.persisted).toBe(false);
+    expect(result.currentWar).toMatchObject({ opponentTag: "OPP1", matchType: null });
   });
 
-  it("does not return an in-memory CurrentWar projection when persistence fails", async () => {
-    const error = new Error("database unavailable");
-    prismaMock.currentWar.upsert.mockRejectedValue(error);
+  it("does not return an in-memory CurrentWar projection when creation fails", async () => {
+    prismaMock.currentWar.upsert.mockRejectedValue(new Error("database unavailable"));
 
     await expect(
       reconcileActiveWarIdentity({
         guildId: "guild-1",
         clanTag: "#ALPHA",
         liveWar,
-        currentWar: {
-          state: "notInWar",
-          startTime: new Date("2026-09-08T18:00:00.000Z"),
-          warId: 5000,
-          opponentTag: "#OLDOPP",
-        },
+        currentWar: null,
       }),
     ).rejects.toThrow("database unavailable");
+  });
+});
+
+describe("isCurrentWarRowBehindLiveWar", () => {
+  const row = {
+    startTime: new Date("2026-09-09T18:00:00.000Z"),
+    opponentTag: "#OPP1",
+  };
+
+  it.each([
+    ["same war", row, liveWar, false],
+    ["no row", null, liveWar, false],
+    ["no live war", row, null, false],
+    ["live war ended", row, { ...liveWar, state: "warEnded" }, false],
+    ["older stored war", { ...row, startTime: new Date("2026-09-07T18:00:00.000Z") }, liveWar, true],
+    ["different opponent", { ...row, opponentTag: "#OLDOPP" }, liveWar, true],
+    ["row without identity", { startTime: null, opponentTag: null }, liveWar, true],
+  ])("%s", (_name, stored, live, expected) => {
+    expect(isCurrentWarRowBehindLiveWar(stored, live)).toBe(expected);
   });
 });
 

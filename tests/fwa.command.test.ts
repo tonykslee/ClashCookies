@@ -1358,6 +1358,43 @@ describe("/fwa match response normalization", () => {
     }
   });
 
+  it.each([
+    { name: "behind the live war", storedStart: "2026-05-11T18:00:00.000Z", storedOpponent: "#OLDOPP", writes: 0 },
+    { name: "on the live war", storedStart: "2026-05-13T18:00:00.000Z", storedOpponent: "#OPP", writes: 1 },
+  ])("saves overview match state only when CurrentWar is $name", async ({ storedStart, storedOpponent, writes }) => {
+    const { resolver, cocService } = configurePartialOverviewFixture({
+      clanBalance: 101,
+      opponentBalance: 99,
+    });
+    prismaMock.currentWar.findMany.mockResolvedValue([
+      {
+        clanTag: "#HOME",
+        warId: "7001",
+        startTime: new Date(storedStart),
+        opponentTag: storedOpponent,
+        state: "inWar",
+        matchType: "FWA",
+        inferredMatchType: false,
+        outcome: null,
+      },
+    ]);
+
+    await buildTrackedMatchOverviewForTest(
+      cocService as any,
+      102,
+      "guild-1",
+      undefined,
+      null,
+      {
+        includeActualSheet: false,
+        pointsEstimateResolver: resolver as any,
+        pointsSnapshotProvider: vi.fn(async () => null as any),
+      },
+    );
+
+    expect(prismaMock.currentWar.upsert).toHaveBeenCalledTimes(writes);
+  });
+
   it("shows exact-war stored balances diagnostically after a resolver failure in both views", async () => {
     const { resolver, cocService } = configurePartialOverviewFixture({
       clanBalance: null,

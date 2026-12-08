@@ -3741,16 +3741,8 @@ export const TrackedClan: Command = {
               opponentName: opponentName,
               clanName: saved.name ?? null,
             },
-            update: {
-              clanName: saved.name ?? null,
-              state,
-              prepStartTime,
-              startTime: warStartTime,
-              endTime: warEndTime,
-              opponentTag: opponentTag || null,
-              opponentName: opponentName,
-              updatedAt: new Date(),
-            },
+            // The war poller owns existing war state; configure only seeds a new row.
+            update: {},
           });
         }
 
