@@ -6,6 +6,8 @@ const prismaMock = vi.hoisted(() => ({
   },
   currentWar: {
     findMany: vi.fn(),
+    findUnique: vi.fn(),
+    createMany: vi.fn(),
     upsert: vi.fn(),
   },
   clanPointsSync: {
@@ -750,7 +752,8 @@ describe("FwaMatchChecklistStateService checklist expiry", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-05-13T16:00:00.000Z"));
     vi.clearAllMocks();
-    prismaMock.currentWar.upsert.mockResolvedValue(null);
+    prismaMock.currentWar.createMany.mockResolvedValue({ count: 1 });
+    prismaMock.currentWar.findUnique.mockResolvedValue(null);
     prismaMock.trackedClan.findMany.mockResolvedValue([
       { tag: "#PYPY", clanBadge: "<:rr:111>", name: "Alpha", shortName: "A" },
       { tag: "#PYPL", clanBadge: "<:twc:222>", name: "Bravo", shortName: "B" },
@@ -3399,7 +3402,7 @@ describe("FwaMatchChecklistStateService checklist expiry", () => {
       "A | 🟢 | ❌ Bases not checked ⚠️",
     );
     expect(projectionResolver.resolveMatchup).toHaveBeenCalledTimes(2);
-    expect(prismaMock.currentWar.upsert).toHaveBeenCalled();
+    expect(prismaMock.currentWar.createMany).toHaveBeenCalled();
   });
 
   it("does not project Bases when reconciliation is unavailable for a different live war", async () => {

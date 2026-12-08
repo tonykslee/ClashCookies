@@ -50,6 +50,7 @@ const prismaMock = vi.hoisted(() => {
       findMany: vi.fn(),
     },
     currentWar: {
+      createMany: vi.fn(),
       deleteMany: vi.fn(),
       upsert: vi.fn(),
     },
@@ -3121,7 +3122,7 @@ describe("/clan command behavior", () => {
       name: "Alpha Clan",
       loseStyle: "TRIPLE_TOP_30",
     });
-    prismaMock.currentWar.upsert.mockResolvedValue({});
+    prismaMock.currentWar.createMany.mockResolvedValue({ count: 0 });
     const interaction = createInteraction({
       subcommand: "configure",
       strings: { tag: "#2QG2C08UP" },
@@ -3133,8 +3134,11 @@ describe("/clan command behavior", () => {
 
     await TrackedClan.run({} as any, interaction as any, cocService as any);
 
-    expect(prismaMock.currentWar.upsert).toHaveBeenCalledTimes(1);
-    expect((prismaMock.currentWar.upsert.mock.calls[0]?.[0] as any).update).toEqual({});
+    expect(prismaMock.currentWar.createMany).toHaveBeenCalledTimes(1);
+    expect(prismaMock.currentWar.createMany).toHaveBeenCalledWith(
+      expect.objectContaining({ skipDuplicates: true }),
+    );
+    expect(prismaMock.currentWar.upsert).not.toHaveBeenCalled();
   });
 
   it("preserves an existing chatChannelId when /clan configure omits chat-channel", async () => {

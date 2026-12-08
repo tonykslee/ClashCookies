@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const prismaMock = vi.hoisted(() => ({
-  currentWar: { upsert: vi.fn() },
+  currentWar: { createMany: vi.fn(), findUnique: vi.fn(), upsert: vi.fn() },
 }));
 
 vi.mock("../src/prisma", () => ({ prisma: prismaMock }));
@@ -25,7 +25,8 @@ const liveWar = {
 describe("reconcileActiveWarIdentity", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    prismaMock.currentWar.upsert.mockResolvedValue(null);
+    prismaMock.currentWar.createMany.mockResolvedValue({ count: 1 });
+    prismaMock.currentWar.findUnique.mockResolvedValue(null);
   });
 
   const storedOldWar = {
@@ -50,6 +51,7 @@ describe("reconcileActiveWarIdentity", () => {
       currentWar: storedOldWar,
     });
 
+    expect(prismaMock.currentWar.createMany).not.toHaveBeenCalled();
     expect(prismaMock.currentWar.upsert).not.toHaveBeenCalled();
     expect(result.persisted).toBe(false);
     expect(result.identity?.sameWar).toBe(false);
@@ -84,6 +86,7 @@ describe("reconcileActiveWarIdentity", () => {
       },
     });
 
+    expect(prismaMock.currentWar.createMany).not.toHaveBeenCalled();
     expect(prismaMock.currentWar.upsert).not.toHaveBeenCalled();
     expect(result.currentWar).toMatchObject({
       state: "inWar",
@@ -102,13 +105,14 @@ describe("reconcileActiveWarIdentity", () => {
       currentWar: null,
     });
 
-    const call = prismaMock.currentWar.upsert.mock.calls[0]?.[0];
-    expect(call.update).toEqual({});
-    expect(call.create).toMatchObject({ state: "inWar", opponentTag: "OPP1" });
+    const call = prismaMock.currentWar.createMany.mock.calls[0]?.[0];
+    expect(call.skipDuplicates).toBe(true);
+    expect(call.data[0]).toMatchObject({ state: "inWar", opponentTag: "OPP1" });
+    expect(prismaMock.currentWar.upsert).not.toHaveBeenCalled();
   });
 
   it("projects the live war when a concurrent row holds a different war", async () => {
-    prismaMock.currentWar.upsert.mockResolvedValue(storedOldWar);
+    prismaMock.currentWar.findUnique.mockResolvedValue(storedOldWar);
 
     const result = await reconcileActiveWarIdentity({
       guildId: "guild-1",
@@ -122,7 +126,7 @@ describe("reconcileActiveWarIdentity", () => {
   });
 
   it("does not return an in-memory CurrentWar projection when creation fails", async () => {
-    prismaMock.currentWar.upsert.mockRejectedValue(new Error("database unavailable"));
+    prismaMock.currentWar.createMany.mockRejectedValue(new Error("database unavailable"));
 
     await expect(
       reconcileActiveWarIdentity({
