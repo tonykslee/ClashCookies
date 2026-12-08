@@ -6,6 +6,7 @@ import type { SyncCycleService } from "./SyncCycleService";
 import { WarComplianceService } from "./WarComplianceService";
 import type { WarPlanViolationService } from "./WarPlanViolationService";
 import { WarEventHistoryService } from "./war-events/history";
+import { buildParticipationRows } from "./war-events/participationRowBuilder";
 
 // One-time, operator-run recovery of ended wars that are still held in WarAttacks (#2279).
 // It reuses the normal archive transaction in its insert-only recovery mode, writes neither
@@ -34,8 +35,8 @@ export type RecoveryWar = {
   matchType: "FWA" | "BL" | "MM";
   expectedOutcome: "WIN" | "LOSE" | null;
   warLog: RecoveryWarLogEntry;
-  /** Digest of the staged rows as reviewed in plan mode; apply requires it. */
-  evidenceDigest: string | null;
+  /** Fingerprint of this war as reviewed in plan mode; apply requires it. */
+  planFingerprint: string | null;
 };
 
 export type RecoveryInput = { guildId: string; wars: RecoveryWar[] };
@@ -46,7 +47,9 @@ export type RecoveryResult = {
   syncNumber: number;
   status: "ready" | "recovered" | "already_recovered" | "blocked" | "failed" | "not_attempted";
   reasons: string[];
-  evidenceDigest?: string;
+  planFingerprint?: string;
+  /** What the fingerprint covers, for private operator review. */
+  review?: Record<string, unknown>;
 };
 
 export type RecoveryHistory = Pick<
@@ -64,6 +67,7 @@ export type RecoveryDb = Pick<
   | "syncCycle"
   | "clanPointsSync"
   | "warMailLifecycle"
+  | "warPlanComplianceEvaluation"
 >;
 
 type StagedRow = Awaited<ReturnType<RecoveryDb["warAttacks"]["findMany"]>>[number];
@@ -72,7 +76,8 @@ type Preflight =
   | {
       state: "ready";
       stagedEndTime: Date;
-      evidenceDigest: string;
+      staged: StagedRow[];
+      planFingerprint: string;
       clanName: string;
       opponentName: string;
     }
@@ -112,30 +117,39 @@ function decideOutcome(log: RecoveryWarLogEntry): Outcome {
   return difference > 0 ? "WIN" : difference < 0 ? "LOSE" : "TIE";
 }
 
-/** Purpose: fingerprint the archived content of staged rows, independent of row order. */
-export function digestStagedEvidence(rows: StagedRow[]): string {
-  const lines = rows
-    .map((row) =>
-      JSON.stringify([
-        row.warId,
-        row.opponentClanTag,
-        row.warState,
-        row.warEndTime,
-        row.playerTag,
-        row.playerName,
-        row.playerPosition,
-        row.attackNumber,
-        row.attackOrder,
-        row.defenderTag,
-        row.defenderPosition,
-        row.stars,
-        row.trueStars,
-        row.destruction,
-        row.attackSeenAt,
-      ]),
-    )
+/** Purpose: serialize with sorted keys so equal content always fingerprints equally. */
+function canonicalJson(value: unknown): string {
+  if (value instanceof Date) return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, item]) => item !== undefined)
+      .sort(([left], [right]) => (left < right ? -1 : 1))
+      .map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`);
+    return `{${entries.join(",")}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
+/**
+ * Purpose: bind the guild, the supplied metadata and every staged column to one value.
+ * Only row bookkeeping timestamps are left out; row order does not matter.
+ */
+export function fingerprintRecoveryPlan(
+  guildId: string,
+  war: RecoveryWar,
+  rows: StagedRow[],
+): string {
+  const { planFingerprint: _ignored, ...metadata } = war;
+  const staged = rows
+    .map((row) => {
+      const { createdAt: _createdAt, updatedAt: _updatedAt, ...evidence } = row;
+      return canonicalJson(evidence);
+    })
     .sort();
-  return createHash("sha256").update(lines.join("\n")).digest("hex");
+  return createHash("sha256")
+    .update(canonicalJson({ guildId, metadata, staged }))
+    .digest("hex");
 }
 
 /** Purpose: reject incomplete, out-of-range or contradictory input before any database access. */
@@ -183,9 +197,9 @@ export function parseRecoveryInput(raw: unknown): RecoveryInput {
     if (String(log.result ?? "").toUpperCase() !== decideOutcome(log)) {
       fail("warLog.result contradicts its stars and destruction");
     }
-    const evidenceDigest = value?.evidenceDigest ?? null;
-    if (evidenceDigest !== null && !/^[0-9a-f]{64}$/.test(String(evidenceDigest))) {
-      fail("evidenceDigest must be the value printed by plan mode");
+    const planFingerprint = value?.planFingerprint ?? null;
+    if (planFingerprint !== null && !/^[0-9a-f]{64}$/.test(String(planFingerprint))) {
+      fail("planFingerprint must be the value printed by plan mode");
     }
     const identity = `${clanTag}|${warStartTime.toISOString()}`;
     if (seen.has(identity)) fail("duplicate clan and war start");
@@ -198,7 +212,7 @@ export function parseRecoveryInput(raw: unknown): RecoveryInput {
       matchType,
       expectedOutcome,
       warLog: log,
-      evidenceDigest,
+      planFingerprint,
     };
   });
   return { guildId, wars };
@@ -264,7 +278,7 @@ export class UnarchivedWarRecoveryService {
       const result = (
         status: RecoveryResult["status"],
         reasons: string[] = [],
-        evidenceDigest?: string,
+        plan?: Pick<RecoveryResult, "planFingerprint" | "review">,
       ) => {
         results.push({
           clanTag: war.clanTag,
@@ -272,7 +286,7 @@ export class UnarchivedWarRecoveryService {
           syncNumber: war.syncNumber,
           status,
           reasons,
-          ...(evidenceDigest ? { evidenceDigest } : {}),
+          ...plan,
         });
       };
       if (stopped) {
@@ -284,21 +298,39 @@ export class UnarchivedWarRecoveryService {
         result(check.state, check.reasons);
         continue;
       }
-      if (war.evidenceDigest && war.evidenceDigest !== check.evidenceDigest) {
-        result("blocked", ["staged_evidence_differs_from_approved"], check.evidenceDigest);
+      const plan = {
+        planFingerprint: check.planFingerprint,
+        review: {
+          guildId: input.guildId,
+          opponentTag: war.opponentTag,
+          matchType: war.matchType,
+          expectedOutcome: war.expectedOutcome,
+          actualOutcome: decideOutcome(war.warLog),
+          warLog: war.warLog,
+          stagedEndTime: check.stagedEndTime.toISOString(),
+          stagedRows: check.staged.length,
+        },
+      };
+      if (war.planFingerprint && war.planFingerprint !== check.planFingerprint) {
+        result("blocked", ["plan_fingerprint_differs"], plan);
         continue;
       }
       if (!options.apply) {
-        result("ready", [], check.evidenceDigest);
+        result("ready", [], plan);
         continue;
       }
-      if (!war.evidenceDigest) {
-        result("blocked", ["approved_evidence_digest_required"], check.evidenceDigest);
+      if (!war.planFingerprint) {
+        result("blocked", ["approved_plan_fingerprint_required"], plan);
         continue;
       }
       try {
         await this.archive(input.guildId, war, check);
-        result("recovered");
+        // A row inserted while the archive ran is outside its snapshot: kept, not deleted.
+        const remaining = await this.db.warAttacks.findMany({
+          where: { clanTag: war.clanTag, warStartTime: war.warStartTime },
+          select: { playerTag: true },
+        });
+        result("recovered", remaining.length > 0 ? ["staged_rows_remain_inspect"] : []);
       } catch (error) {
         stopped = true;
         const written = await this.db.clanWarHistory.findMany({
@@ -350,14 +382,31 @@ export class UnarchivedWarRecoveryService {
           if (current.state !== "ready") {
             throw new Error(`write_boundary:${current.reasons.join(",") || current.state}`);
           }
-          if (current.evidenceDigest !== approved.evidenceDigest) {
+          if (current.planFingerprint !== approved.planFingerprint) {
             throw new Error("write_boundary:staged_evidence_changed");
+          }
+        },
+        // Everything stored is compared before commit, so a mismatch rolls the war back
+        // and keeps its staged evidence.
+        assertBeforeCommit: async (tx, writtenWarId) => {
+          const differences = await this.findStoredDifferences(
+            tx as unknown as RecoveryDb,
+            guildId,
+            war,
+            { stagedEndTime: approved.stagedEndTime, approved, warId: writtenWarId },
+          );
+          if (differences.length > 0) {
+            throw new Error(`precommit_differs:${differences.join(",")}`);
           }
         },
       },
     });
     if (warId === null) throw new Error("archive_returned_no_war");
-    const differences = await this.findStoredDifferences(guildId, war, history, approved.stagedEndTime);
+    // Reconciliation after commit, on the pool.
+    const differences = await this.findStoredDifferences(this.db, guildId, war, {
+      stagedEndTime: approved.stagedEndTime,
+      history,
+    });
     if (differences.length > 0) {
       throw new Error(`committed_but_differs:${differences.join(",")}`);
     }
@@ -365,16 +414,26 @@ export class UnarchivedWarRecoveryService {
 
   /** Purpose: compare every stored result of one archived war with the approved input. */
   private async findStoredDifferences(
+    db: RecoveryDb,
     guildId: string,
     war: RecoveryWar,
-    history: RecoveryHistory,
-    stagedEndTime: Date | null,
+    options: {
+      stagedEndTime: Date | null;
+      /** Pool-based completeness check; it cannot see an uncommitted transaction. */
+      history?: RecoveryHistory;
+      /** Staged rows, available only before they are deleted. */
+      approved?: Extract<Preflight, { state: "ready" }>;
+      warId?: number;
+    },
   ): Promise<string[]> {
-    const rows = await this.db.clanWarHistory.findMany({
+    const { stagedEndTime, history, approved } = options;
+    const rows = await db.clanWarHistory.findMany({
       where: { clanTag: war.clanTag, warStartTime: war.warStartTime },
     });
     const row = rows.find((candidate) => normalizeTag(candidate.opponentTag) === war.opponentTag);
-    if (!row || rows.length !== 1) return ["history_row"];
+    if (!row || rows.length !== 1 || (options.warId && row.warId !== options.warId)) {
+      return ["history_row"];
+    }
 
     const log = war.warLog;
     const outcome = decideOutcome(log);
@@ -406,7 +465,7 @@ export class UnarchivedWarRecoveryService {
           : Math.abs(endMs - logEndMs) <= END_TIME_TOLERANCE_MS),
     );
 
-    const lookup = await this.db.warLookup.findUnique({ where: { warId: String(row.warId) } });
+    const lookup = await db.warLookup.findUnique({ where: { warId: String(row.warId) } });
     const score = (lookup?.payload as { score?: Record<string, number | null> } | null)?.score;
     expect("lookupResult", lookup?.result === outcome.toLowerCase());
     expect("lookupEndTime", (lookup?.endTime?.getTime() ?? null) === endMs);
@@ -418,7 +477,7 @@ export class UnarchivedWarRecoveryService {
         near(score?.opponentDestruction, log.opponent.destructionPercentage),
     );
 
-    const participation = await this.db.clanWarParticipation.findMany({
+    const participation = await db.clanWarParticipation.findMany({
       where: { guildId, warId: String(row.warId), clanTag: war.clanTag },
     });
     const total = (pick: (item: (typeof participation)[number]) => number) =>
@@ -436,17 +495,102 @@ export class UnarchivedWarRecoveryService {
       ),
     );
 
-    expect(
-      "archiveCompleteness",
-      await history.isWarEndArchiveComplete({
+    if (approved) {
+      expect(
+        "names",
+        row.clanName === approved.clanName && row.opponentName === approved.opponentName,
+      );
+      expect("prepStartTime", row.prepStartTime === null);
+
+      const attackRows = approved.staged.filter((item) => item.attackOrder > 0);
+      const wanted = buildParticipationRows({
         guildId,
+        warId: String(row.warId),
         clanTag: war.clanTag,
         opponentTag: war.opponentTag,
         warStartTime: war.warStartTime,
-        warId: row.warId,
-        expectedTeamSize: log.teamSize,
-      }),
-    );
+        warEndTime: row.warEndTime,
+        matchType: war.matchType,
+        participantRows: approved.staged.filter((item) => item.attackOrder === 0),
+        attackRows,
+      });
+      const stored = new Map(participation.map((item) => [item.playerTag, item]));
+      expect(
+        "participantRows",
+        wanted.every((want) => {
+          const got = stored.get(want.playerTag) as Record<string, unknown> | undefined;
+          return (
+            got !== undefined &&
+            Object.entries(want).every(
+              ([key, value]) => canonicalJson(got[key]) === canonicalJson(value),
+            )
+          );
+        }),
+      );
+
+      const payload = lookup?.payload as {
+        clan?: { members?: Array<{ tag?: string }> };
+        attacks?: Array<Record<string, unknown>>;
+      } | null;
+      const archivedAttacks = (payload?.attacks ?? [])
+        .map((item) =>
+          canonicalJson([
+            item.attackerTag,
+            item.attackerName,
+            item.defenderTag,
+            item.defenderName,
+            item.defenderPosition,
+            item.stars,
+            item.trueStars,
+            item.destruction,
+            item.order,
+          ]),
+        )
+        .sort();
+      const stagedAttacks = attackRows
+        .map((item) =>
+          canonicalJson([
+            item.playerTag,
+            item.playerName,
+            item.defenderTag,
+            item.defenderName,
+            item.defenderPosition,
+            item.stars,
+            item.trueStars,
+            item.destruction,
+            item.attackOrder,
+          ]),
+        )
+        .sort();
+      expect("lookupAttacks", canonicalJson(archivedAttacks) === canonicalJson(stagedAttacks));
+      expect(
+        "lookupRoster",
+        canonicalJson((payload?.clan?.members ?? []).map((item) => item.tag).sort()) ===
+          canonicalJson(wanted.map((item) => item.playerTag).sort()),
+      );
+      if (war.matchType === "FWA") {
+        const evaluation = await db.warPlanComplianceEvaluation.findUnique({
+          where: { guildId_warId: { guildId, warId: row.warId } },
+        });
+        expect(
+          "skippedEvaluation",
+          evaluation?.status === "SKIPPED" && evaluation.failureCode === "HISTORICAL_RECOVERY",
+        );
+      }
+    }
+    if (history) {
+      expect(
+        "archiveCompleteness",
+        await history.isWarEndArchiveComplete({
+          guildId,
+          clanTag: war.clanTag,
+          opponentTag: war.opponentTag,
+          warStartTime: war.warStartTime,
+          warId: row.warId,
+          expectedTeamSize: log.teamSize,
+        }),
+      );
+    }
     return differences;
   }
 
@@ -498,12 +642,10 @@ export class UnarchivedWarRecoveryService {
       select: { opponentTag: true },
     });
     if (sameStart.some((row) => normalizeTag(row.opponentTag) === war.opponentTag)) {
-      const differences = await this.findStoredDifferences(
-        guildId,
-        war,
-        this.historyFor(war, war.warStartTime),
-        null,
-      );
+      const differences = await this.findStoredDifferences(db, guildId, war, {
+        stagedEndTime: null,
+        history: this.historyFor(war, war.warStartTime),
+      });
       return differences.length === 0
         ? { state: "already_recovered", reasons: [] }
         : blocked("existing_history_differs", ...differences);
@@ -553,6 +695,9 @@ export class UnarchivedWarRecoveryService {
     if (endTimes.size !== 1 || endMs === null || endMs === undefined) {
       reasons.push("staged_end_time_unclear");
     } else {
+      // The archive parses war log times to whole seconds, so a fractional end never
+      // matches and destruction would be lost.
+      if (endMs % 1000 !== 0) reasons.push("staged_end_time_has_fraction");
       if (Math.abs(logEnd.getTime() - endMs) > END_TIME_TOLERANCE_MS) {
         reasons.push("end_time_differs_from_war_log");
       }
@@ -603,7 +748,8 @@ export class UnarchivedWarRecoveryService {
     return {
       state: "ready",
       stagedEndTime: new Date(endMs as number),
-      evidenceDigest: digestStagedEvidence(staged),
+      staged,
+      planFingerprint: fingerprintRecoveryPlan(guildId, war, staged),
       clanName: staged[0].clanName ?? war.clanTag,
       opponentName: staged[0].opponentClanName ?? war.opponentTag,
     };

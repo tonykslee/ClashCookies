@@ -9,7 +9,8 @@ import {
 
 // Usage: node dist/scripts/recoverUnarchivedWars.js [--apply] < input.json
 // Plan mode (the default) only reads. The input is private operator data and is never committed.
-// Apply needs each war's evidenceDigest copied from the reviewed plan output.
+// Apply needs each war's planFingerprint copied from the reviewed plan output, which also prints
+// the metadata it covers. Keep that output private.
 // Each war commits separately. After a "failed" result or a lost connection, rerun plan mode:
 // it reports already_recovered, ready, or the exact disagreement for that war.
 

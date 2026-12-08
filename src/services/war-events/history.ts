@@ -266,6 +266,8 @@ export type HistoricalRecoveryOptions = {
   actualOutcome: "WIN" | "LOSE" | "TIE";
   /** Throws to abort before any write. */
   assertWriteBoundary: (tx: Prisma.TransactionClient) => Promise<void>;
+  /** Throws to roll back, after the archive rows exist and before staged evidence is deleted. */
+  assertBeforeCommit: (tx: Prisma.TransactionClient, warId: number) => Promise<void>;
 };
 
 /** Purpose: encapsulate war-end history, compliance, and war-plan related logic. */
@@ -1364,6 +1366,7 @@ export class WarEventHistoryService {
           }
         }
       }
+      if (payload.recovery) await payload.recovery.assertBeforeCommit(tx, persistedWarId);
       if (
         typeof tx.warAttacks?.deleteMany === "function" &&
         (attacks.length > 0 || (stagedAtCommit?.length ?? 0) > 0)

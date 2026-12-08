@@ -1065,7 +1065,10 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
     const sqlText = (call: any[]) => (call[0]?.strings ?? []).join(" ") +
       (call[0]?.values ?? []).map((value: any) => value?.strings?.join(" ") ?? "").join(" ");
 
-    function runRecovery(boundary = vi.fn(async () => {})) {
+    function runRecovery(
+      boundary = vi.fn(async () => {}),
+      beforeCommit = vi.fn(async () => {}),
+    ) {
       const order: string[] = [];
       const built = buildService(order);
       prismaMock.currentWar.updateMany.mockClear();
@@ -1081,10 +1084,14 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
         built.service.persistWarEndHistory(
           makeArchiveInput({
             preserveCurrentWar: false,
-            recovery: { actualOutcome: "LOSE", assertWriteBoundary: boundary },
+            recovery: {
+              actualOutcome: "LOSE",
+              assertWriteBoundary: boundary,
+              assertBeforeCommit: beforeCommit,
+            },
           }),
         );
-      return { ...built, tx, run, boundary };
+      return { ...built, tx, run, boundary, beforeCommit };
     }
 
     it("never reads or writes CurrentWar and never writes points records", async () => {
@@ -1115,6 +1122,26 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
       }));
       await expect(run()).rejects.toThrow("write_boundary:changed");
       expect(tx.$queryRaw).not.toHaveBeenCalled();
+      expect(tx.warAttacks.deleteMany).not.toHaveBeenCalled();
+    });
+
+    it("verifies the written archive before staged evidence is deleted", async () => {
+      const { run, tx, beforeCommit } = runRecovery();
+      await run();
+      expect(beforeCommit).toHaveBeenCalledWith(tx, 99);
+      expect(beforeCommit.mock.invocationCallOrder[0]).toBeLessThan(
+        tx.warAttacks.deleteMany.mock.invocationCallOrder[0],
+      );
+    });
+
+    it("rolls back without deleting staged evidence when that verification fails", async () => {
+      const { run, tx } = runRecovery(
+        vi.fn(async () => {}),
+        vi.fn(async () => {
+          throw new Error("precommit_differs:clanDestruction");
+        }),
+      );
+      await expect(run()).rejects.toThrow("precommit_differs");
       expect(tx.warAttacks.deleteMany).not.toHaveBeenCalled();
     });
 

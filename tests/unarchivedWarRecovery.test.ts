@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
+import { buildParticipationRows } from "../src/services/war-events/participationRowBuilder";
 import { parseRecoverUnarchivedWarsArgs } from "../src/scripts/recoverUnarchivedWars";
 import {
   createRecoveryHistory,
-  digestStagedEvidence,
+  fingerprintRecoveryPlan,
   parseRecoveryInput,
   UnarchivedWarRecoveryService,
 } from "../src/services/UnarchivedWarRecoveryService";
@@ -44,12 +45,20 @@ const input = (...wars: any[]) => {
   return parsed;
 };
 
-const approved = (overrides: Record<string, unknown> = {}) =>
-  rawWar({ evidenceDigest: digest(), ...overrides });
+const approved = (overrides: Record<string, unknown> = {}) => {
+  const war = rawWar(overrides);
+  return { ...war, planFingerprint: fingerprint(war) };
+};
 
 function stagedRow(playerTag: string, attackOrder: number, trueStars: number) {
   return {
     warId: 700,
+    clanTag: "#AAA111",
+    warStartTime: warStart,
+    attacksUsed: attackOrder > 0 ? 1 : 0,
+    defenderName: null,
+    createdAt: warStart,
+    updatedAt: warStart,
     playerName: playerTag,
     playerPosition: 1,
     attackNumber: attackOrder,
@@ -76,7 +85,8 @@ const stagedRows = () => [
   stagedRow("#P2", 2, 2),
 ];
 
-const digest = (rows: unknown[] = stagedRows()) => digestStagedEvidence(rows as any);
+const fingerprint = (war = rawWar(), rows: unknown[] = stagedRows()) =>
+  fingerprintRecoveryPlan("guild-1", input(war).wars[0], rows as any);
 
 const historyRow = (overrides: Record<string, unknown> = {}) => ({
   warId: 900,
@@ -90,6 +100,9 @@ const historyRow = (overrides: Record<string, unknown> = {}) => ({
   clanDestruction: 91.5,
   opponentDestruction: 60,
   warEndTime: warEnd,
+  clanName: "Alpha",
+  opponentName: "Bravo",
+  prepStartTime: null,
   ...overrides,
 });
 
@@ -98,19 +111,36 @@ const lookupRow = (overrides: Record<string, unknown> = {}) => ({
   endTime: warEnd,
   payload: {
     score: { clanStars: 5, opponentStars: 3, clanDestruction: 91.5, opponentDestruction: 60 },
+    clan: { members: [{ tag: "#P1" }, { tag: "#P2" }] },
+    attacks: stagedRows()
+      .filter((row) => row.attackOrder > 0)
+      .map((row) => ({
+        attackerTag: row.playerTag,
+        attackerName: row.playerName,
+        defenderTag: row.defenderTag,
+        defenderName: row.defenderName,
+        defenderPosition: row.defenderPosition,
+        stars: row.stars,
+        trueStars: row.trueStars,
+        destruction: row.destruction,
+        order: row.attackOrder,
+      })),
   },
   ...overrides,
 });
 
 const participants = (overrides: Record<string, unknown> = {}) =>
-  [3, 2].map((trueStars) => ({
-    attacksUsed: 1,
-    trueStars,
-    matchType: "FWA",
+  buildParticipationRows({
+    guildId: "guild-1",
+    warId: "900",
+    clanTag: "#AAA111",
+    opponentTag: "#BBB222",
     warStartTime: warStart,
     warEndTime: warEnd,
-    ...overrides,
-  }));
+    matchType: "FWA",
+    participantRows: stagedRows().filter((row) => row.attackOrder === 0),
+    attackRows: stagedRows().filter((row) => row.attackOrder > 0),
+  }).map((row) => ({ ...row, ...overrides }));
 
 const pointsRow = (overrides: Record<string, unknown> = {}) => ({
   guildId: "guild-1",
@@ -180,10 +210,23 @@ function setup(options: Options = {}) {
     },
   };
   const committed = historyRow();
+  const skipped = { status: "SKIPPED", failureCode: "HISTORICAL_RECOVERY" };
+  Object.assign(db, {
+    warPlanComplianceEvaluation: { findUnique: vi.fn().mockResolvedValue(skipped) },
+  });
   const history = {
     persistWarEndHistory: vi.fn(async (payload: any) => {
       await payload.recovery.assertWriteBoundary(db);
+      // Mirror the real transaction: a failed pre-commit check leaves nothing behind.
+      const before = { history: state.history, staged: state.staged };
       state.history = [committed];
+      try {
+        await payload.recovery.assertBeforeCommit(db, 900);
+      } catch (error) {
+        Object.assign(state, before);
+        throw error;
+      }
+      state.staged = [];
       return 900;
     }),
     isWarEndArchiveComplete: vi.fn().mockResolvedValue(options.complete ?? true),
@@ -245,7 +288,11 @@ describe("unarchived war recovery run", () => {
   it("does not write in plan mode and prints the evidence digest", async () => {
     const { service, history } = setup();
     const [result] = await service.run(input(), { apply: false });
-    expect(result).toMatchObject({ status: "ready", evidenceDigest: digest() });
+    expect(result).toMatchObject({
+      status: "ready",
+      planFingerprint: fingerprint(),
+      review: { guildId: "guild-1", matchType: "FWA", actualOutcome: "WIN", stagedRows: 4 },
+    });
     expect(history.persistWarEndHistory).not.toHaveBeenCalled();
   });
 
@@ -263,11 +310,11 @@ describe("unarchived war recovery run", () => {
   });
 
   it.each([
-    ["without an approved digest", undefined, "approved_evidence_digest_required"],
-    ["with a stale approved digest", "0".repeat(64), "staged_evidence_differs_from_approved"],
-  ])("does not apply %s", async (_label, evidenceDigest, reason) => {
+    ["without an approved fingerprint", undefined, "approved_plan_fingerprint_required"],
+    ["with a stale fingerprint", "0".repeat(64), "plan_fingerprint_differs"],
+  ])("does not apply %s", async (_label, planFingerprint, reason) => {
     const { service, history } = setup();
-    const [result] = await service.run(input(rawWar({ evidenceDigest })), { apply: true });
+    const [result] = await service.run(input(rawWar({ planFingerprint })), { apply: true });
     expect(result.reasons).toEqual([reason]);
     expect(history.persistWarEndHistory).not.toHaveBeenCalled();
   });
@@ -326,15 +373,78 @@ describe("unarchived war recovery run", () => {
     expect(history.persistWarEndHistory).not.toHaveBeenCalled();
   });
 
-  it("reports a committed war whose stored results differ", async () => {
-    const { service, committed } = setup();
-    committed.clanDestruction = 1;
+  it.each([
+    ["clanDestruction", { clanDestruction: null }],
+    ["actualOutcome", { actualOutcome: "TIE" }],
+    ["names", { opponentName: "Other" }],
+  ])("rolls back before commit when the written %s is wrong", async (field, change) => {
+    const { service, committed, state } = setup();
+    Object.assign(committed, change);
     const [result] = await service.run(input(approved()), { apply: true });
     expect(result.status).toBe("failed");
-    expect(result.reasons).toEqual([
-      "committed_but_differs:clanDestruction",
-      "history_row_present_inspect",
-    ]);
+    expect(result.reasons).toEqual([`precommit_differs:${field}`, "no_history_row_written"]);
+    expect(state.staged).toHaveLength(4);
+  });
+
+  it.each([
+    ["participantRows", "clanWarParticipation", participants({ attacksMissed: 0 })],
+    ["lookupAttacks", "warLookup", lookupRow({ payload: { ...lookupRow().payload, attacks: [] } })],
+  ])("rolls back before commit on wrong %s", async (field, table, value) => {
+    const { service, db } = setup();
+    const target = db[table as "warLookup" | "clanWarParticipation"] as any;
+    target[table === "warLookup" ? "findUnique" : "findMany"].mockResolvedValue(value);
+    const [result] = await service.run(input(approved()), { apply: true });
+    expect(result.reasons[0]).toContain(field);
+    expect(result.reasons[1]).toBe("no_history_row_written");
+  });
+
+  it("reconciles a failure that happens after the commit", async () => {
+    const { service, history, state, committed } = setup();
+    history.persistWarEndHistory.mockImplementationOnce(async () => {
+      state.history = [committed];
+      throw new Error("connection lost");
+    });
+    const [result] = await service.run(input(approved()), { apply: true });
+    expect(result.reasons).toEqual(["connection lost", "history_row_present_inspect"]);
+  });
+
+  it("keeps and reports a staged row that appeared during the archive", async () => {
+    const { service, history, state } = setup();
+    const commit = history.persistWarEndHistory.getMockImplementation()!;
+    history.persistWarEndHistory.mockImplementationOnce(async (payload: any) => {
+      const warId = await commit(payload);
+      state.staged = [stagedRow("#LATE", 0, 0)];
+      return warId;
+    });
+    const [result] = await service.run(input(approved()), { apply: true });
+    expect(result).toMatchObject({ status: "recovered", reasons: ["staged_rows_remain_inspect"] });
+    expect(state.staged).toHaveLength(1);
+  });
+
+  it.each(["attacksUsed", "defenderName", "clanName", "opponentClanName", "playerName"])(
+    "changes the fingerprint when staged %s changes",
+    (field) => {
+      const rows = stagedRows().map((row) => ({ ...row, [field]: "changed" }));
+      expect(fingerprint(rawWar(), rows)).not.toBe(fingerprint());
+    },
+  );
+
+  it.each([
+    ["sync number", { syncNumber: 11 }],
+    ["match type", { matchType: "BL", expectedOutcome: null }],
+    ["war log", { warLog: { ...rawWar().warLog, endTime: "20260103T100005.000Z" } }],
+  ])("changes the fingerprint when the supplied %s changes", (_label, change) => {
+    expect(fingerprint(rawWar(change))).not.toBe(fingerprint());
+  });
+
+  it("binds the guild but ignores row order and bookkeeping timestamps", () => {
+    const rows = stagedRows()
+      .reverse()
+      .map((row) => ({ ...row, updatedAt: warEnd }));
+    expect(fingerprint(rawWar(), rows)).toBe(fingerprint());
+    expect(fingerprintRecoveryPlan("guild-2", input().wars[0], stagedRows() as any)).not.toBe(
+      fingerprint(),
+    );
   });
 
   const otherAttack = stagedRow("#P1", 1, 3);
@@ -362,6 +472,11 @@ describe("unarchived war recovery run", () => {
       "a distant end time",
       { staged: stagedRows().map((row) => ({ ...row, warEndTime: new Date("2026-01-03T09:00:00Z") })) },
       "end_time_differs_from_war_log",
+    ],
+    [
+      "a fractional staged end",
+      { staged: stagedRows().map((row) => ({ ...row, warEndTime: new Date("2026-01-03T10:00:00.500Z") })) },
+      "staged_end_time_has_fraction",
     ],
     ["a recent end", { now: new Date("2026-01-04T00:00:00Z") }, "ended_under_25h_ago"],
     [
