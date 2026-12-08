@@ -10555,7 +10555,6 @@ export async function handleFwaMatchSkipSyncConfirmButton(
       return;
     }
     fwaMatchCopyPayloads.set(parsed.key, refreshed);
-    const showMode = interaction.message.embeds.length > 0 ? "embed" : "copy";
     const nextView = refreshed.singleViews[parsed.tag];
     if (!nextView) {
       await interaction.followUp({
@@ -10564,17 +10563,16 @@ export async function handleFwaMatchSkipSyncConfirmButton(
       });
       return;
     }
-    await interaction.message.edit({
-      content:
-        showMode === "copy"
-          ? limitDiscordContent(nextView.copyText)
-          : undefined,
-      embeds: showMode === "embed" ? [nextView.embed] : [],
+    // The private prompt becomes the updated clan view. Only the interaction can
+    // edit an ephemeral message.
+    await interaction.editReply({
+      content: null,
+      embeds: [nextView.embed],
       components: buildFwaMatchCopyComponents(
         refreshed,
         refreshed.userId,
         parsed.key,
-        showMode,
+        "embed",
       ),
     });
     await interaction.followUp({
@@ -10666,11 +10664,10 @@ export async function handleFwaMatchSkipSyncUndoButton(
       });
       return;
     }
-    await interaction.message.edit({
+    // The view may be ephemeral, which only the interaction can edit.
+    await interaction.editReply({
       content:
-        showMode === "copy"
-          ? limitDiscordContent(nextView.copyText)
-          : undefined,
+        showMode === "copy" ? limitDiscordContent(nextView.copyText) : null,
       embeds: showMode === "embed" ? [nextView.embed] : [],
       components: buildFwaMatchCopyComponents(
         refreshed,
