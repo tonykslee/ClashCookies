@@ -9,6 +9,8 @@ publication root with this module.
 
 from __future__ import annotations
 
+import base64
+import binascii
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -19,8 +21,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
+import subprocess
 import tempfile
 import time
 from typing import Any, Iterator
@@ -84,6 +88,19 @@ _ACTIVATION_OBSERVATION_ORDER = {
 _ACTIVATION_OBSERVATION_OUTCOMES = {"stopped", "started", "healthy", "failed", "unhealthy", "uncertain"}
 OPERATIONAL_OBSERVATION_SOURCE = "trusted-runtime-inspection"
 _OPERATIONAL_OBSERVATION_TOKEN = object()
+
+# One-time cross-host transition (#2273).  The fence marker travels with the
+# copied custody; the binding is the owner-signed adoption of that custody by
+# exactly one target host.  Without either file nothing here changes behavior.
+HOST_FENCE_FILENAME = "host-fence.json"
+HOST_TRANSITION_FILENAME = "host-transition.json"
+HOST_FENCE_CONTRACT = "clashcookies.host-fence"
+HOST_TRANSITION_CONTRACT = "clashcookies.host-transition-state"
+HOST_AUTHORITY_CONTRACT = "clashcookies.host-transition-authority"
+HOST_TRANSITION_PHASES = ("adopted", "writes-possible", "committed", "aborted")
+HOST_IDENTITY_PATH = Path("/etc/machine-id")
+HOST_FACT_FIELDS = {"host_sha256", "database_identity_sha256", "release_image_id", "legacy_image_id", "legacy_anchor_id"}
+HOST_AUTHORITY_FIELDS = {"contract", "version", "transition_id", "key_id", "issued_at", "expires_at", "tooling", "source", "target", "release", "custody_sha256", "evidence"}
 
 
 class RetentionError(RuntimeError):
@@ -756,6 +773,67 @@ def _validate_state(state: Any) -> dict[str, Any]:
     return state
 
 
+def current_host_identity() -> str:
+    """Digest the kernel host identity; the raw machine ID is never recorded."""
+    try:
+        value = HOST_IDENTITY_PATH.read_bytes().strip()
+    except OSError as error:
+        _fail(f"host identity is unavailable: {error}")
+    _require(0 < len(value) <= 256, "host identity is malformed")
+    return hashlib.sha256(value).hexdigest()
+
+
+def validate_host_transition_record(record: Any) -> dict[str, Any]:
+    """Require the exact shape of a transition authority record."""
+    _require(isinstance(record, dict) and set(record) == HOST_AUTHORITY_FIELDS, "host transition authority has missing or unexpected fields")
+    _require(record["contract"] == HOST_AUTHORITY_CONTRACT and record["version"] == 1, "host transition authority contract is unsupported")
+    _require(isinstance(record["transition_id"], str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", record["transition_id"]) is not None, "host transition identity is malformed")
+    _require(isinstance(record["key_id"], str) and record["key_id"] != "", "host transition signing key identity is missing")
+    for field in ("issued_at", "expires_at"):
+        _timestamp(record[field], f"host transition {field}")
+    tooling = record["tooling"]
+    _require(isinstance(tooling, dict) and set(tooling) == {"revision", "modules"} and re.fullmatch(r"[0-9a-f]{40}", str(tooling["revision"])) is not None and isinstance(tooling["modules"], dict) and tooling["modules"], "host transition tooling binding is malformed")
+    _require(isinstance(record["source"], dict) and set(record["source"]) == HOST_FACT_FIELDS, "host transition source binding is incomplete")
+    _require(isinstance(record["target"], dict) and set(record["target"]) == HOST_FACT_FIELDS | {"runtime_env_sha256"}, "host transition target binding is incomplete")
+    for side in (record["source"], record["target"]):
+        for field, value in side.items():
+            _require(isinstance(value, str) and value != "", f"host transition {field} is missing")
+            if field.endswith("sha256"):
+                _require(provenance.SHA256_RE.fullmatch(value) is not None, f"host transition {field} is malformed")
+    _require(record["source"]["host_sha256"] != record["target"]["host_sha256"], "host transition source and target are the same host")
+    release = record["release"]
+    _require(isinstance(release, dict) and set(release) == {"identity_sha256", "preparation_metadata_sha256", "operation_id", "source_sha", "archive_sha256", "pointer_generation", "state_generation"}, "host transition release binding is incomplete")
+    _require(provenance.SHA256_RE.fullmatch(str(record["custody_sha256"])) is not None, "host transition custody digest is malformed")
+    evidence = record["evidence"]
+    _require(isinstance(evidence, dict) and set(evidence) == {"fence_sha256", "backup_receipt_sha256", "source_reconciliation_sha256", "target_reconciliation_sha256"} and all(provenance.SHA256_RE.fullmatch(str(value)) is not None for value in evidence.values()), "host transition evidence binding is incomplete")
+    return record
+
+
+def verify_host_transition_authority(envelope: Any, trust: Any) -> dict[str, Any]:
+    """Verify the owner's Ed25519 signature over one exact transition record."""
+    _require(isinstance(envelope, dict) and set(envelope) == {"record", "signature"} and isinstance(envelope["signature"], str), "host transition authority envelope is malformed")
+    record = validate_host_transition_record(envelope["record"])
+    _require(record["key_id"] == trust.expected_key_id, "host transition signing key is not the independently trusted key")
+    try:
+        signature = base64.b64decode(envelope["signature"], validate=True)
+    except (ValueError, binascii.Error):
+        _fail("host transition signature is malformed")
+    try:
+        with tempfile.TemporaryDirectory(prefix="clashcookies-transition-verify-") as directory_name:
+            directory = Path(directory_name)
+            snapshot = provenance._private_snapshot(trust.public_key_path, directory, "trusted public key")
+            _require(provenance._inspect_ed25519_key(snapshot, directory) == trust.expected_public_key_sha256, "trusted public-key fingerprint does not match policy")
+            record_path = directory / "record.json"
+            signature_path = directory / "record.sig"
+            provenance._write_private_bytes(record_path, provenance._canonical_json(record), "host transition record snapshot")
+            provenance._write_private_bytes(signature_path, signature, "host transition signature snapshot")
+            result = provenance.run_bounded([provenance._openssl_executable(), "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(snapshot), "-in", str(record_path), "-sigfile", str(signature_path)], timeout_seconds=10, max_output_bytes=provenance.MAX_VERIFIER_OUTPUT_BYTES, label="host transition signature verification")
+            _require(result.returncode == 0, "host transition authority signature is invalid")
+    except (OSError, subprocess.TimeoutExpired, provenance.ProvenanceError) as error:
+        _fail(f"host transition authority verification failed: {error}")
+    return record
+
+
 @dataclass(frozen=True)
 class StorageAssessment:
     status: str
@@ -930,6 +1008,66 @@ class RetentionStore:
             record_sha256 = hashlib.sha256(provenance._canonical_json(record)).hexdigest()
             _require(evidence["record_sha256"] == record_sha256 and evidence["authorization_id"] == authorization.get("authorization_id") and evidence["retry_key"] == authorization.get("retry_key") and evidence["scope"] == authorization.get("scope") == "forward-release", "delivery consumption is not bound to the retained signed record")
 
+    def host_fence_sha256(self) -> str | None:
+        """Digest of the source fence carried by this custody, if any."""
+        path = self.root / HOST_FENCE_FILENAME
+        if not os.path.lexists(path):
+            return None
+        return _file_evidence(path, MAX_STATE_BYTES, "host fence")["sha256"]
+
+    def host_transition(self) -> dict[str, Any] | None:
+        """Read the durable target-side transition state, if any."""
+        path = self.root / HOST_TRANSITION_FILENAME
+        if not os.path.lexists(path):
+            return None
+        _private_regular_file(path, "host transition state")
+        value = _read_json(path, MAX_STATE_BYTES, "host transition state")
+        _require(isinstance(value, dict) and set(value) == {"contract", "version", "phase", "fence_sha256", "authority"}, "host transition state is malformed")
+        _require(value["contract"] == HOST_TRANSITION_CONTRACT and value["version"] == 1 and value["phase"] in HOST_TRANSITION_PHASES, "host transition state contract is unsupported")
+        if value["authority"] is None:
+            _require(value["phase"] == "aborted", "host transition state has no authority")
+        else:
+            _require(isinstance(value["authority"], dict), "host transition authority is malformed")
+            record = validate_host_transition_record(value["authority"].get("record"))
+            _require(record["evidence"]["fence_sha256"] == value["fence_sha256"], "host transition state is not bound to its fence")
+        return value
+
+    def _host_binding(self) -> dict[str, Any] | None:
+        """The adopted authority record, only on its exact target host."""
+        state = self.host_transition()
+        if state is None or state["phase"] == "aborted":
+            return None
+        record = state["authority"]["record"]
+        return record if record["target"]["host_sha256"] == current_host_identity() else None
+
+    def assert_host_operations_permitted(self, *, trust: Any = None, pending_transition: bool = False) -> None:
+        """Refuse runtime operations on fenced, unadopted, or foreign custody."""
+        fence = self.host_fence_sha256()
+        state = self.host_transition()
+        if fence is None and state is None:
+            return
+        _require(state is not None, "this custody is fenced for a host transition; runtime operations are refused")
+        _require(state["phase"] != "aborted", "the host transition was aborted; this custody cannot run")
+        _require(fence == state["fence_sha256"], "host transition fence is missing or substituted")
+        _require(self._host_binding() is not None, "host transition custody is bound to a different host")
+        if trust is not None:
+            verify_host_transition_authority(state["authority"], trust)
+        _require(pending_transition or state["phase"] == "committed", "the host transition is not committed; only the transition procedure may run")
+
+    def host_bound_database_identity(self, recorded: str | None) -> str | None:
+        """Translate only the exact fenced source database to its adopted target."""
+        binding = self._host_binding()
+        if binding is not None and recorded == binding["source"]["database_identity_sha256"]:
+            return binding["target"]["database_identity_sha256"]
+        return recorded
+
+    def host_bound_image_id(self, recorded: str | None) -> str | None:
+        """Translate only the exact source-local release image ID."""
+        binding = self._host_binding()
+        if binding is not None and recorded == binding["source"]["release_image_id"]:
+            return binding["target"]["release_image_id"]
+        return recorded
+
     def legacy_baseline_status(self) -> dict[str, Any]:
         """Return durable legacy custody, preserving the v1 placeholder contract.
 
@@ -963,6 +1101,14 @@ class RetentionStore:
                 continue
             _fail("preserved legacy runtime must be outside retention and checkout roots")
         _safe_directory(runtime, "preserved legacy runtime")
+        binding = self._host_binding()
+        if binding is not None:
+            # The record on disk stays immutable.  Image and anchor container
+            # IDs are Docker-local, so the adopted target's exact values apply.
+            observation = record["identity"].get("image_observation")
+            _require(isinstance(observation, dict) and observation.get("image_id") == binding["source"]["legacy_image_id"] and observation.get("protected_container_id") == binding["source"]["legacy_anchor_id"], "legacy custody does not match the transition source binding")
+            observation = {**observation, "image_id": binding["target"]["legacy_image_id"], "protected_container_id": binding["target"]["legacy_anchor_id"]}
+            record = {**record, "identity": {**record["identity"], "image_observation": observation}}
         return record
 
     def register_legacy_baseline(self, record: dict[str, Any], *, assume_locked: bool = False) -> dict[str, Any]:

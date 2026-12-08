@@ -341,7 +341,7 @@ class ImmutableRuntimeLifecycle:
         candidate, incumbent = self._migration_runtime_binding(operation, contract)
         observed = self._inspect_migration_state(operation, contract)
         migration = operation.get("migration") or {}
-        _require(migration.get("database_identity_sha256") == observed.identity_sha256, "database destination or effective schema identity changed")
+        _require(self.transaction.store.host_bound_database_identity(migration.get("database_identity_sha256")) == observed.identity_sha256, "database destination or effective schema identity changed")
         if (migration.get("compatibility") or {}).get("contract") == migrations.RAID_CATALOG_COMPATIBILITY:
             admission = migrations.validate_raid_inventory_transition(applied=list(observed.applied), incumbent=incumbent, candidate=candidate, incumbent_schema_sha256=migration["incumbent_schema_sha256"], candidate_schema_sha256=migration["candidate_schema_sha256"], compatibility=observed.compatibility)
             _require(migration.get("compatibility") == admission, "historical Raid admission evidence changed after authorization")
@@ -783,7 +783,7 @@ class ImmutableRuntimeLifecycle:
                                 for prior in self.transaction.store.load()["activation_operations"].values():
                                     if prior.get("candidate_release") == incumbent_release and prior.get("phase") == "successful-activation":
                                         expected_incumbent_image = ((prior.get("observations") or {}).get("candidate-health-verified", {}).get("evidence", {}) or {}).get("image_id")
-                            stopped = self._stop_exact(incumbent_id, expected_release=incumbent_release, expected_image_id=expected_incumbent_image)
+                            stopped = self._stop_exact(incumbent_id, expected_release=incumbent_release, expected_image_id=self.transaction.store.host_bound_image_id(expected_incumbent_image))
                         else:
                             # A crash may have occurred after exact incumbent
                             # removal but before the observed phase was durable.
@@ -891,7 +891,7 @@ class ImmutableRuntimeLifecycle:
             operation = self._operation(operation_id)
             _require(operation["phase"] == "successful-activation" and self.transaction.store.load()["active_release"] == operation["candidate_release"], "restart requires the exact committed active operation")
             prior = (operation["observations"] or {}).get("candidate-health-verified", {}).get("evidence", {})
-            expected_image_id = prior.get("image_id")
+            expected_image_id = self.transaction.store.host_bound_image_id(prior.get("image_id"))
             contract = self._candidate_contract(operation_id, expected_image_id=expected_image_id)
             if (operation.get("migration") or {}).get("database_identity_sha256") is not None:
                 self._assert_migration_database_compatibility(operation, contract, expected="candidate")
@@ -1103,7 +1103,7 @@ class ImmutableRuntimeLifecycle:
         target_inventory = migrations.migration_inventory(target.runtime_root)
         inspector = self._migration_runners(target)[1]
         observed = migrations.inspect_database(target.runtime_root, target.env_file, timeout_seconds=min(self.config.migration_timeout_seconds, 30.0), inspector=inspector)
-        expected_identity = (operation.get("migration") or {}).get("database_identity_sha256")
+        expected_identity = self.transaction.store.host_bound_database_identity((operation.get("migration") or {}).get("database_identity_sha256"))
         _require(expected_identity is not None and observed.identity_sha256 == expected_identity, "rollback database destination or effective schema identity changed")
         try:
             migration = operation.get("migration") or {}

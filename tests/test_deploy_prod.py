@@ -785,6 +785,9 @@ class DeployProdTests(unittest.TestCase):
                 root = publication
                 repository_root = repository
 
+                def assert_host_operations_permitted(self, **kwargs):
+                    return None
+
                 def load(self):
                     return {"active_release": identity_sha, "previous_known_good_release": retention.LEGACY_BASELINE_ID, "pointer_generation": state_generation, "activation_operations": {operation_id: operation}}
 
@@ -1493,6 +1496,9 @@ builtins.__import__ = _hooked
         class Store:
             root = publication
             repository_root = repository
+
+            def assert_host_operations_permitted(self, **kwargs):
+                return None
 
             def load(self):
                 return {"active_release": identity_sha, "previous_known_good_release": retention.LEGACY_BASELINE_ID, "pointer_generation": binding["expected_pointer_generation"] + 1, "activation_operations": {operation_id: operation}}
