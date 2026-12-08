@@ -47,7 +47,9 @@ const cell = (hits: Hit[], suffix: string) =>
 const member = (side: string, position: number, name: string, css = "") =>
   `<td${css}>${position}</td><td>${name} (<a href="https://cc.test/member.php?tag=${side}${position}">#${side}${position}</a>)</td>`;
 
-function page(options: { ours?: Hit[][]; header?: string; id?: number } = {}): string {
+function page(
+  options: { ours?: Hit[][]; header?: string; status?: string; updated?: string } = {},
+): string {
   const ours = options.ours ?? OURS;
   const rows = ours
     .map(
@@ -56,11 +58,12 @@ function page(options: { ours?: Hit[][]; header?: string; id?: number } = {}): s
         `${member("PB", index + 1, `Theirs${index + 1}`, ' class="lb"')}<td>${cell(THEIRS[index], "")}</td></tr>`,
     )
     .join("");
-  return `<a href="warinspect.php?n=${options.id ?? 42}&amp;showflags">flags</a>
+  return `<a href="warinspect.php?n=42&amp;showflags">flags</a>
     <b>Prep. Day Start: </b>2026-01-01 11:00:00<br>
     <b>Battle Day Start: </b>2026-01-02 10:00:00<br>
     <b>War Ends: </b>2026-01-03 10:00:00<br><br>
-    <b>Status: </b>War Ended<br>
+    <b>Status: </b>${options.status ?? "War Ended"}<br>
+    <b>Last Updated: </b>${options.updated ?? "2026-01-03 12:00:00"}<br>
     <table><tbody><tr><td>&nbsp;</td><td colspan="2" style="width:48%"><b>Clan A</b></td></tr>
     <tr><td style="width:2%">&nbsp;</td>
     <td colspan="2">
@@ -323,6 +326,34 @@ describe("HistoricalWarImportService", () => {
 
     expect(result.reasons).toEqual([]);
     expect(result.status).toBe("ready");
+  });
+
+  it("accepts an approved Battle Day snapshot only when updated after the war", async () => {
+    const approve = rawWar({ acceptBattleDaySnapshot: true });
+    // The war log ends one second after the page says: 10:00:01.
+    const after = page({ status: "Battle Day", updated: "2026-01-03 10:00:24" });
+    const atEnd = page({ status: "Battle Day", updated: "2026-01-03 10:00:01" });
+    const plan = async (war: any, html: string) =>
+      (await service(fakeDb()).run(input(war, html), { apply: false }))[0];
+
+    expect((await plan(approve, after)).status).toBe("ready");
+    expect((await plan(rawWar(), after)).reasons).toEqual(["page_war_not_ended"]);
+    expect((await plan(approve, atEnd)).reasons).toEqual(["page_war_not_ended"]);
+    expect(
+      (await plan(approve, page({ status: "Preparation Day" }))).reasons,
+    ).toEqual(["page_war_not_ended"]);
+
+    // The snapshot approval never covers totals that differ from the war log.
+    const warLog = { ...approve.warLog, clan: { ...approve.warLog.clan, attacks: 6 } };
+    expect((await plan({ ...approve, warLog }, after)).reasons).toEqual([
+      "attack_history_differs_from_war_log",
+    ]);
+    expect(
+      (await plan({ ...approve, warLog, acceptedMissingAttacks: 1 }, after)).reasons,
+    ).toEqual(["page_war_not_ended"]);
+    expect(() => input(rawWar({ acceptBattleDaySnapshot: "yes" }), after)).toThrow(
+      "acceptBattleDaySnapshot",
+    );
   });
 
   it("accepts one approved missing attack and nothing else", async () => {

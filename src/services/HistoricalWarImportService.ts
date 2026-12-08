@@ -37,7 +37,11 @@ const TRANSACTION_OPTIONS = {
   timeout: 30_000,
 };
 
-export type ImportWar = RecoveryWar & { page: WarPage };
+export type ImportWar = RecoveryWar & {
+  page: WarPage;
+  /** Owner-accepted: the page still says "Battle Day" although it was updated after the war. */
+  acceptBattleDaySnapshot: boolean;
+};
 export type ImportInput = { guildId: string; wars: ImportWar[] };
 export type ImportResult = Omit<RecoveryResult, "status"> & {
   chocolateClashWarId: number;
@@ -84,6 +88,9 @@ export function parseImportInput(raw: unknown, readPage: (file: string) => strin
     if (value?.chocolateClashWarId !== page.warPageId) {
       throw new Error(`Invalid war at index ${index}: page is for another chocolateClashWarId`);
     }
+    if (![undefined, true, false].includes(value?.acceptBattleDaySnapshot)) {
+      throw new Error(`Invalid war at index ${index}: acceptBattleDaySnapshot must be true or false`);
+    }
     return page;
   });
   const base = parseRecoveryInput({
@@ -95,7 +102,11 @@ export function parseImportInput(raw: unknown, readPage: (file: string) => strin
   });
   return {
     guildId: base.guildId,
-    wars: base.wars.map((war, index) => ({ ...war, page: pages[index] })),
+    wars: base.wars.map((war, index) => ({
+      ...war,
+      page: pages[index],
+      acceptBattleDaySnapshot: listed[index].acceptBattleDaySnapshot === true,
+    })),
   };
 }
 
@@ -139,7 +150,16 @@ function pageDifferences(war: ImportWar): string[] {
   if (!ours || !theirs || ours === theirs) return ["page_clans_differ"];
   const log = war.warLog;
   const reasons: string[] = [];
-  if (war.page.status !== "War Ended") reasons.push("page_war_not_ended");
+  const logEnd = parseWarLogTime(log.endTime) as Date;
+  // An approved snapshot must be newer than the end and complete: every total below still
+  // has to match the war log, with no missing attack.
+  const approvedSnapshot =
+    war.acceptBattleDaySnapshot &&
+    war.page.status === "Battle Day" &&
+    war.acceptedMissingAttacks === 0 &&
+    war.page.lastUpdatedTime.getTime() >
+      Math.max(logEnd.getTime(), war.page.endTime.getTime());
+  if (war.page.status !== "War Ended" && !approvedSnapshot) reasons.push("page_war_not_ended");
   if (ours.members.length !== log.teamSize || theirs.members.length !== log.teamSize) {
     reasons.push("team_size_differs_from_war_log");
   }
@@ -171,7 +191,6 @@ function pageDifferences(war: ImportWar): string[] {
   ) {
     reasons.push("opponent_totals_differ_from_war_log");
   }
-  const logEnd = parseWarLogTime(log.endTime) as Date;
   if (Math.abs(logEnd.getTime() - war.page.endTime.getTime()) > END_TIME_TOLERANCE_MS) {
     reasons.push("end_time_differs_from_war_log");
   }
@@ -405,6 +424,8 @@ export class HistoricalWarImportService {
           actualOutcome: decideOutcome(war.warLog),
           warLog: war.warLog,
           acceptedMissingAttacks: war.acceptedMissingAttacks,
+          pageStatus: war.page.status,
+          pageLastUpdatedTime: war.page.lastUpdatedTime.toISOString(),
           pageBattleStartTime: war.page.battleStartTime.toISOString(),
           participants: archive.participation.length,
           attacks: archive.lookup.payload.attacks.length,

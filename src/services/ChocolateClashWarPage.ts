@@ -33,6 +33,7 @@ export type WarPage = {
   prepStartTime: Date;
   battleStartTime: Date;
   endTime: Date;
+  lastUpdatedTime: Date;
   sides: [WarPageSide, WarPageSide];
 };
 
@@ -159,6 +160,7 @@ export function parseChocolateClashWarPage(html: string): WarPage {
     prepStartTime: pageTime(html, "Prep\\. Day Start"),
     battleStartTime: pageTime(html, "Battle Day Start"),
     endTime: pageTime(html, "War Ends"),
+    lastUpdatedTime: pageTime(html, "Last Updated"),
     sides: [
       { ...headerSides[0], members: members[0] },
       { ...headerSides[1], members: members[1] },

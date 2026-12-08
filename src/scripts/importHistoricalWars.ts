@@ -10,6 +10,7 @@ import { isMirrorPollingMode } from "../services/PollingModeService";
 //   { "guildId": "...", "wars": [ { "chocolateClashWarId": 1, "pageFile": "1.html",
 //     "clanTag": "#...", "opponentTag": "#...", "syncNumber": 1, "matchType": "FWA",
 //     "expectedOutcome": "WIN", "acceptedMissingAttacks": 0, "planFingerprint": null,
+//     "acceptBattleDaySnapshot": false,
 //     "warLog": { "endTime": "20260101T120000.000Z", "teamSize": 50, "result": "win",
 //       "clan": { "stars": 0, "destructionPercentage": 0, "attacks": 0 },
 //       "opponent": { "tag": "#...", "stars": 0, "destructionPercentage": 0 } } } ] }
