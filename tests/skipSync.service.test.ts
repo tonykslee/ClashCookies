@@ -274,6 +274,24 @@ describe("recordSkipSync", () => {
     });
   });
 
+  it("keeps stored mail settings that predate the versioned wrapper", async () => {
+    state.clans[0].mailConfig = { lastPostedMessageId: "keep-me" };
+
+    await record(during598, token598);
+
+    expect(state.clans[0].mailConfig).toEqual({
+      version: 1,
+      data: {
+        lastPostedMessageId: "keep-me",
+        skipSyncHistory: {
+          warId: state.history[0].warId,
+          warStartUnix: SYNC_598.getTime() / 1000,
+          opponentTag: "SKIP",
+        },
+      },
+    });
+  });
+
   it.each([
     ["history numbered for the sync", () => state.history.push(realWar())],
     ["unnumbered history begun after the sync", () =>

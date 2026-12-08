@@ -1,5 +1,4 @@
 import type { Prisma } from "@prisma/client";
-import { asMailConfigInputJson, parseMatchMailConfig } from "../commands/fwa/mailConfig";
 import { prisma } from "../prisma";
 import { parseCocApiTime } from "../utils/cocTime";
 
@@ -49,6 +48,18 @@ export type SkipSyncDb = SkipSyncReadDb & {
 
 function toHashTag(value: string): string {
   return `#${String(value ?? "").trim().toUpperCase().replace(/^#/, "")}`;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+/** Purpose: read the clan's stored mail settings, which may predate the versioned wrapper. */
+function readMailSettings(stored: unknown): Record<string, unknown> {
+  const root = asRecord(stored) ?? {};
+  return typeof root.version === "number" ? (asRecord(root.data) ?? root) : root;
 }
 
 /** Purpose: bind a button to one exact sync boundary and its number. */
@@ -253,18 +264,21 @@ export async function recordSkipSync(
       select: { mailConfig: true },
     });
     if (!tracked) return declined("clan_not_owned_by_guild");
-    const mailConfig = parseMatchMailConfig(tracked.mailConfig);
+    const settings = readMailSettings(tracked.mailConfig);
     const syncUnix = Math.floor(target.syncTime.getTime() / 1000);
     // Re-recording the same sync after Undo keeps its warId; no other reference is reused.
-    const saved = mailConfig.skipSyncHistory;
+    const saved = asRecord(settings.skipSyncHistory);
+    const savedWarId =
+      saved?.warStartUnix === syncUnix && Number.isInteger(saved.warId)
+        ? (saved.warId as number)
+        : null;
     const reusableWarId =
-      saved?.warId != null &&
-      saved.warStartUnix === syncUnix &&
+      savedWarId !== null &&
       !(await tx.clanWarHistory.findUnique({
-        where: { warId: saved.warId },
+        where: { warId: savedWarId },
         select: { warId: true },
       }))
-        ? saved.warId
+        ? savedWarId
         : null;
     const created = await tx.clanWarHistory.create({
       data: {
@@ -282,14 +296,17 @@ export async function recordSkipSync(
     await tx.trackedClan.update({
       where: { tag: clanTag },
       data: {
-        mailConfig: asMailConfigInputJson({
-          ...mailConfig,
-          skipSyncHistory: {
-            warId: created.warId,
-            warStartUnix: syncUnix,
-            opponentTag: "SKIP",
+        mailConfig: {
+          version: 1,
+          data: {
+            ...settings,
+            skipSyncHistory: {
+              warId: created.warId,
+              warStartUnix: syncUnix,
+              opponentTag: "SKIP",
+            },
           },
-        }),
+        } as Prisma.InputJsonValue,
       },
     });
     return { status: "recorded", target };
