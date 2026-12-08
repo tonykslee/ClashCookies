@@ -578,3 +578,64 @@ describe("recovery archive collaborators", () => {
     }
   });
 });
+
+describe("owner-accepted one-attack difference", () => {
+  const log = rawWar().warLog;
+  const shortWar = (acceptedMissingAttacks: unknown = 1, attacks = 3) =>
+    rawWar({ acceptedMissingAttacks, warLog: { ...log, clan: { ...log.clan, attacks } } });
+  // Two observed attacks that explain the official destruction: (100 + 83) / 2 = 91.5.
+  const rows = (second = 83) =>
+    stagedRows().map((row) =>
+      row.attackOrder === 0
+        ? row
+        : { ...row, defenderTag: `#D${row.attackOrder}`, destruction: row.attackOrder === 1 ? 100 : second },
+    );
+  const lookup = () => {
+    const base = lookupRow();
+    base.payload.attacks = base.payload.attacks.map((attack) => ({
+      ...attack,
+      defenderTag: `#D${attack.order}`,
+      destruction: attack.order === 1 ? 100 : 83,
+    })) as any;
+    return base;
+  };
+  const approvedShort = () => ({ ...shortWar(), planFingerprint: fingerprint(shortWar(), rows()) });
+
+  it("stays blocked unless the war explicitly accepts it", async () => {
+    const { service } = setup({ staged: rows() });
+    const [result] = await service.run(input(shortWar(0)), { apply: false });
+    expect(result.reasons).toEqual(["attack_history_differs_from_war_log"]);
+  });
+
+  it("archives only the observed attacks and keeps every roster member", async () => {
+    const { service } = setup({ staged: rows(), lookup: lookup() });
+    const [plan] = await service.run(input(shortWar()), { apply: false });
+    expect(plan).toMatchObject({ status: "ready", review: { acceptedMissingAttacks: 1 } });
+    const [result] = await service.run(input(approvedShort()), { apply: true });
+    expect(result).toMatchObject({ status: "recovered", reasons: [] });
+  });
+
+  it("recognizes the archived war on a rerun", async () => {
+    const { service } = setup({ history: [historyRow()], staged: [] });
+    const [result] = await service.run(input(approvedShort()), { apply: true });
+    expect(result.status).toBe("already_recovered");
+  });
+
+  it.each([
+    ["two attacks are missing", shortWar(1, 4), rows(), "attack_history_differs_from_war_log"],
+    ["nothing is missing", shortWar(1, 2), rows(), "attack_history_differs_from_war_log"],
+    ["destruction is unexplained", shortWar(), rows(70), "destruction_differs_from_war_log"],
+  ])("blocks when %s", async (_label, war, staged, reason) => {
+    const { service } = setup({ staged });
+    const [result] = await service.run(input(war), { apply: false });
+    expect(result.reasons).toEqual([reason]);
+  });
+
+  it("is covered by the plan fingerprint", () => {
+    expect(fingerprint(shortWar(1), rows())).not.toBe(fingerprint(shortWar(0), rows()));
+  });
+
+  it.each([2, -1, "1", true])("rejects an accepted count of %j", (value) => {
+    expect(() => input(shortWar(value))).toThrow(/Invalid war/);
+  });
+});

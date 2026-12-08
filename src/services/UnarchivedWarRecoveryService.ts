@@ -35,6 +35,11 @@ export type RecoveryWar = {
   matchType: "FWA" | "BL" | "MM";
   expectedOutcome: "WIN" | "LOSE" | null;
   warLog: RecoveryWarLogEntry;
+  /**
+   * Owner-accepted: the war log counts one attack that the staged evidence does not have.
+   * Only the observed attacks are archived, so one player may show one extra missed attack.
+   */
+  acceptedMissingAttacks: 0 | 1;
   /** Fingerprint of this war as reviewed in plan mode; apply requires it. */
   planFingerprint: string | null;
 };
@@ -117,6 +122,19 @@ function decideOutcome(log: RecoveryWarLogEntry): Outcome {
   return difference > 0 ? "WIN" : difference < 0 ? "LOSE" : "TIE";
 }
 
+function observedAttacks(war: RecoveryWar): number {
+  return war.warLog.clan.attacks - war.acceptedMissingAttacks;
+}
+
+/** Purpose: the game's destruction total: each base's best result, averaged over the team. */
+function destructionFromAttacks(rows: StagedRow[], teamSize: number): number {
+  const best = new Map<string | null, number>();
+  for (const row of rows) {
+    best.set(row.defenderTag, Math.max(best.get(row.defenderTag) ?? 0, row.destruction));
+  }
+  return [...best.values()].reduce((sum, value) => sum + value, 0) / teamSize;
+}
+
 /** Purpose: serialize with sorted keys so equal content always fingerprints equally. */
 function canonicalJson(value: unknown): string {
   if (value instanceof Date) return JSON.stringify(value);
@@ -197,6 +215,11 @@ export function parseRecoveryInput(raw: unknown): RecoveryInput {
     if (String(log.result ?? "").toUpperCase() !== decideOutcome(log)) {
       fail("warLog.result contradicts its stars and destruction");
     }
+    const acceptedMissingAttacks = value?.acceptedMissingAttacks ?? 0;
+    if (acceptedMissingAttacks !== 0 && acceptedMissingAttacks !== 1) {
+      fail("acceptedMissingAttacks can only be 0 or 1");
+    }
+    if (acceptedMissingAttacks > log.clan.attacks) fail("acceptedMissingAttacks exceeds the war log");
     const planFingerprint = value?.planFingerprint ?? null;
     if (planFingerprint !== null && !/^[0-9a-f]{64}$/.test(String(planFingerprint))) {
       fail("planFingerprint must be the value printed by plan mode");
@@ -212,6 +235,7 @@ export function parseRecoveryInput(raw: unknown): RecoveryInput {
       matchType,
       expectedOutcome,
       warLog: log,
+      acceptedMissingAttacks,
       planFingerprint,
     };
   });
@@ -307,6 +331,7 @@ export class UnarchivedWarRecoveryService {
           expectedOutcome: war.expectedOutcome,
           actualOutcome: decideOutcome(war.warLog),
           warLog: war.warLog,
+          acceptedMissingAttacks: war.acceptedMissingAttacks,
           stagedEndTime: check.stagedEndTime.toISOString(),
           stagedRows: check.staged.length,
         },
@@ -483,7 +508,7 @@ export class UnarchivedWarRecoveryService {
     const total = (pick: (item: (typeof participation)[number]) => number) =>
       participation.reduce((sum, item) => sum + pick(item), 0);
     expect("participantCount", participation.length === log.teamSize);
-    expect("participantAttacks", total((item) => item.attacksUsed) === log.clan.attacks);
+    expect("participantAttacks", total((item) => item.attacksUsed) === observedAttacks(war));
     expect("participantStars", total((item) => item.trueStars) === log.clan.stars);
     expect(
       "participantIdentity",
@@ -668,9 +693,20 @@ export class UnarchivedWarRecoveryService {
     if (rosterRows.length !== war.warLog.teamSize || roster.size !== war.warLog.teamSize) {
       reasons.push("roster_incomplete");
     }
-    // A missing attack would be stored as a missed attack for a real player.
-    if (attacks.length !== war.warLog.clan.attacks) {
+    // A missing attack is stored as a missed attack for a real player, so any difference
+    // other than the one explicitly accepted for this war blocks it.
+    if (attacks.length !== observedAttacks(war)) {
       reasons.push("attack_history_differs_from_war_log");
+    }
+    // An accepted difference also requires the observed attacks to explain the destruction.
+    if (
+      war.acceptedMissingAttacks > 0 &&
+      Math.abs(
+        destructionFromAttacks(attacks, war.warLog.teamSize) -
+          war.warLog.clan.destructionPercentage,
+      ) >= 0.01
+    ) {
+      reasons.push("destruction_differs_from_war_log");
     }
     const attacksByPlayer = new Map<string, number>();
     for (const row of attacks) {
