@@ -106,16 +106,22 @@ function sidesFor(war: ImportWar): { ours?: WarPageSide; theirs?: WarPageSide } 
   };
 }
 
-/** Purpose: the game's totals: each base's best result, summed (stars) or averaged. */
+/**
+ * Purpose: the game's totals. Each base counts its best attack: most stars, then most
+ * destruction. A higher percentage with fewer stars does not count.
+ */
 function totalsFor(side: WarPageSide) {
   const best = new Map<number, { stars: number; destruction: number }>();
   const attacks = side.members.flatMap((member) => member.attacks);
   for (const attack of attacks) {
-    const current = best.get(attack.defenderPosition) ?? { stars: 0, destruction: 0 };
-    best.set(attack.defenderPosition, {
-      stars: Math.max(current.stars, attack.stars),
-      destruction: Math.max(current.destruction, attack.destruction),
-    });
+    const current = best.get(attack.defenderPosition);
+    if (
+      !current ||
+      attack.stars > current.stars ||
+      (attack.stars === current.stars && attack.destruction > current.destruction)
+    ) {
+      best.set(attack.defenderPosition, attack);
+    }
   }
   const bases = [...best.values()];
   return {

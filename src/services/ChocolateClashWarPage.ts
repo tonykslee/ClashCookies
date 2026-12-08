@@ -106,7 +106,9 @@ function parseAttacks(cell: string): WarPageAttack[] {
   return attacks;
 }
 
-const MEMBER = String.raw`<td(?: class="lb")?>(\d+)</td><td>([^<]*) \(<a href="[^"]*member\.php\?tag=([0-9A-Z]+)">#[0-9A-Z]+</a>\)</td><td>((?:(?!</td>)[\s\S])*)</td>`;
+// The site does not escape names, so a name that looks like markup is saved as an element
+// that may close after the tag link.
+const MEMBER = String.raw`<td(?: class="lb")?>(\d+)</td><td>((?:(?!</td>|<a href)[\s\S])*) \(<a href="[^"]*member\.php\?tag=([0-9A-Z]+)">#[0-9A-Z]+</a>\)(?:</[a-z][\w-]*>)*</td><td>((?:(?!</td>)[\s\S])*)</td>`;
 
 export function parseChocolateClashWarPage(html: string): WarPage {
   const [, warPageId] = required(html.match(/warinspect\.php\?n=(\d+)/), "war_id");
@@ -134,7 +136,8 @@ export function parseChocolateClashWarPage(html: string): WarPage {
       if (Number(position) !== index + 1) throw new Error("war_page_unreadable:positions");
       members[side].push({
         tag: `#${tag}`,
-        name: decodeText(name),
+        // A name read as markup has lost its original text: leave it unknown.
+        name: name.includes("<") ? "" : decodeText(name),
         position: Number(position),
         attacks: parseAttacks(cell),
       });

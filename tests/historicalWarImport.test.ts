@@ -195,6 +195,19 @@ describe("ChocolateClash war page", () => {
     ]);
   });
 
+  it("keeps a player whose name was saved as markup, with the name unknown", () => {
+    const html = page().replace(
+      /<td>Ours3 \((<a [^>]*>#PA3<\/a>)\)<\/td>/,
+      "<td><zz> ($1)</zz></td>",
+    );
+    expect(html).toContain("</zz>");
+
+    const player = parseChocolateClashWarPage(html).sides[0].members[2];
+
+    expect(player).toMatchObject({ tag: "#PA3", name: "" });
+    expect(player.attacks).toHaveLength(1);
+  });
+
   it.each([
     ["a truncated member row", page().replace("No attacks</td></tr>", "</td></tr>")],
     ["unrecognised attack text", page().replace("Hit #3", "Raid #3")],
@@ -295,6 +308,21 @@ describe("HistoricalWarImportService", () => {
 
     expect(applied.status).toBe("imported");
     expect(db.tables.warPlanComplianceEvaluation).toEqual([]);
+  });
+
+  it("totals destruction from each base's best attack, not its highest percentage", async () => {
+    // Base 3 already has 2 stars at 60%; a 1 star 90% attack must not count.
+    const ours = OURS.map((hits, index): Hit[] => (index === 3 ? [[3, 1, 90]] : hits));
+    const war = rawWar();
+    const warLog = { ...war.warLog, clan: { ...war.warLog.clan, attacks: 6 } };
+
+    const [result] = await service(fakeDb()).run(
+      input({ ...war, warLog }, page({ ours, header: "8★\n52%\n6 Attacks" })),
+      { apply: false },
+    );
+
+    expect(result.reasons).toEqual([]);
+    expect(result.status).toBe("ready");
   });
 
   it("accepts one approved missing attack and nothing else", async () => {
