@@ -588,6 +588,65 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
     });
   });
 
+  // A CurrentWar row as Prisma returns it: the war start is `startTime`.
+  const persistedCurrentWar = {
+    guildId: "g1",
+    warId: 99,
+    clanTag: "#AAA111",
+    opponentTag: "#OPP",
+    state: "notInWar",
+    matchType: "FWA",
+    inferredMatchType: false,
+    outcome: "WIN",
+    clanName: "Alpha",
+    opponentName: "Beta",
+    startTime: archiveStart,
+    endTime: archiveEnd,
+    updatedAt: new Date("2026-03-30T01:05:00.000Z"),
+  };
+
+  function configureCurrentWarRecheck(atCommit: Record<string, unknown> | null) {
+    const tx = configureArchiveTransaction({
+      stagedRows: [makeWarAttackRow("#P1")],
+      durablePayload: makeArchivePayload({ tags: ["#P1"], teamSize: 1 }),
+    });
+    prismaMock.currentWar.findFirst.mockResolvedValue(persistedCurrentWar);
+    const findUnique = vi.fn(async (args: { select: Record<string, boolean> }) =>
+      atCommit &&
+      Object.fromEntries(Object.keys(args.select).map((key) => [key, atCommit[key]])),
+    );
+    return Object.assign(tx, { currentWar: { findUnique } });
+  }
+
+  it("archives when the in-transaction CurrentWar row is unchanged", async () => {
+    const { service } = buildService([]);
+    const tx = configureCurrentWarRecheck(persistedCurrentWar);
+
+    await expect(service.persistWarEndHistory(makeArchiveInput())).resolves.toBe(99);
+    expect(tx.currentWar.findUnique).toHaveBeenCalledTimes(1);
+    expect(tx.warAttacks.deleteMany).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["war start", { startTime: new Date("2026-04-01T00:00:00.000Z") }],
+    ["opponent", { opponentTag: "#NEXT" }],
+    ["war id", { warId: 100 }],
+    ["clan", { clanTag: "#BBB222" }],
+    ["end time", { endTime: new Date("2026-03-30T02:00:00.000Z") }],
+    ["revision", { updatedAt: new Date("2026-03-30T01:06:00.000Z") }],
+    ["row removed", null],
+  ])("rejects archival when CurrentWar changed before commit: %s", async (_label, change) => {
+    const { service } = buildService([]);
+    const tx = configureCurrentWarRecheck(change && { ...persistedCurrentWar, ...change });
+
+    await expect(service.persistWarEndHistory(makeArchiveInput())).rejects.toThrow(
+      "current-war identity changed before archive",
+    );
+    expect(tx.currentWar.findUnique).toHaveBeenCalledTimes(1);
+    expect(tx.$queryRaw).not.toHaveBeenCalled();
+    expect(tx.warAttacks.deleteMany).not.toHaveBeenCalled();
+  });
+
   it("archives every canonical war member, including zero-attack members", async () => {
     const order: string[] = [];
     const { service } = buildService(order);

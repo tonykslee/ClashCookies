@@ -995,7 +995,12 @@ export class WarEventHistoryService {
             opponentTag,
             warStartTime,
             warId: compatibleAttackWarId,
-            row: currentAtCommit,
+            row: {
+              clanTag: currentAtCommit.clanTag,
+              opponentTag: currentAtCommit.opponentTag,
+              warStartTime: currentAtCommit.startTime,
+              warId: currentAtCommit.warId,
+            },
           }) &&
           sameDate(currentAtCommit.updatedAt, currentSnapshot.updatedAt) &&
           sameDate(currentAtCommit.endTime, currentSnapshot.endTime);
