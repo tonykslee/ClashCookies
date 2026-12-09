@@ -118,7 +118,7 @@ services:
 EOF
 
 compose=(env "COMPOSE_PROJECT_NAME=$project_name" "GRAFANA_ADMIN_PASSWORD_FILE=$tmp_dir/grafana-password" "VICTORIA_PORT=$victoria_port" "GRAFANA_PORT=$grafana_port" docker compose -f "$compose_file" -f "$tmp_dir/compose-override.yml")
-"${compose[@]}" config >"$tmp_dir/compose.config.yml"
+"${compose[@]}" --profile grafana config >"$tmp_dir/compose.config.yml"
 if grep -E 'clashcookies-(victoria-logs|grafana)|127\.0\.0\.1:(3000|9428):' "$tmp_dir/compose.config.yml"; then
   echo "compose override did not remove fixed names or ports" >&2
   exit 1
