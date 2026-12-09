@@ -47,6 +47,7 @@ require_command() {
 for command_name in docker curl jq python3 sudo sha256sum timeout; do
   require_command "$command_name"
 done
+echo "acceptance: preflight commands available"
 
 if [[ "${GITHUB_ACTIONS:-}" != "true" || "${RUNNER_OS:-}" != "Linux" ]]; then
   echo "refusing runtime acceptance outside a GitHub-hosted Linux runner" >&2
@@ -73,6 +74,7 @@ for port in (3000, 9428):
             continue
         raise SystemExit(f"fixed port {port} is already listening")
 PY
+echo "acceptance: fixed ports and names are available"
 
 choose_port() {
   python3 - <<'PY'
@@ -86,6 +88,7 @@ PY
 grafana_port="$(choose_port)"
 victoria_port="$(choose_port)"
 if [[ "$grafana_port" == "$victoria_port" ]]; then victoria_port="$(choose_port)"; fi
+echo "acceptance: selected disposable ports"
 
 python3 - <<'PY' "$evidence_file"
 from pathlib import Path
@@ -119,8 +122,15 @@ if grep -E 'clashcookies-(victoria-logs|grafana)|127\.0\.0\.1:(3000|9428):' "$tm
   echo "compose override did not remove fixed names or ports" >&2
   exit 1
 fi
-grep -Eq "published: ['\"]?${victoria_port}['\"]?" "$tmp_dir/compose.config.yml"
-grep -Eq "published: ['\"]?${grafana_port}['\"]?" "$tmp_dir/compose.config.yml"
+if ! grep -Eq "published: ['\"]?${victoria_port}['\"]?" "$tmp_dir/compose.config.yml"; then
+  echo "compose config did not publish VictoriaLogs disposable port" >&2
+  exit 1
+fi
+if ! grep -Eq "published: ['\"]?${grafana_port}['\"]?" "$tmp_dir/compose.config.yml"; then
+  echo "compose config did not publish Grafana disposable port" >&2
+  exit 1
+fi
+echo "acceptance: rendered compose config is isolated"
 
 "${compose[@]}" --profile grafana build grafana
 "${compose[@]}" --profile grafana up -d victoria-logs grafana
