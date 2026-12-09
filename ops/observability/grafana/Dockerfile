@@ -11,8 +11,8 @@ RUN set -eux; \
     mkdir -p /usr/share/grafana/plugins; \
     tar --extract --gzip --file=/tmp/victorialogs-datasource.tar.gz --directory=/usr/share/grafana/plugins; \
     test -f /usr/share/grafana/plugins/victoriametrics-logs-datasource/plugin.json; \
-    chown -R grafana:grafana /usr/share/grafana/plugins/victoriametrics-logs-datasource; \
+    chown -R 472:0 /usr/share/grafana/plugins/victoriametrics-logs-datasource; \
     rm -f /tmp/victorialogs-datasource.tar.gz
 
 ENV GF_PATHS_PLUGINS=/usr/share/grafana/plugins
-USER grafana
+USER 472
