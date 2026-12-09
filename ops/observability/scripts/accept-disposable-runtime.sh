@@ -5,6 +5,7 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 compose_file="$repo_root/ops/observability/docker-compose.yml"
 forwarder="$repo_root/ops/observability/scripts/stream-docker-logs.js"
+forwarder_path="/usr/local/libexec/clashcookies-stream-docker-logs.js"
 helper_source="$repo_root/ops/observability/clashcookies-docker-logs"
 sudoers_source="$repo_root/ops/observability/clashcookies-observability.sudoers"
 helper_path="/usr/local/libexec/clashcookies-docker-logs"
@@ -32,7 +33,7 @@ cleanup() {
   COMPOSE_PROJECT_NAME="$project_name" GRAFANA_ADMIN_PASSWORD_FILE="$tmp_dir/grafana-password" \
     VICTORIA_PORT="${victoria_port:-0}" GRAFANA_PORT="${grafana_port:-0}" \
     docker compose -f "$compose_file" -f "$tmp_dir/compose-override.yml" --profile grafana down >/dev/null 2>&1 || true
-  sudo rm -f "$helper_path" "$sudoers_path" >/dev/null 2>&1 || true
+  sudo rm -f "$helper_path" "$forwarder_path" "$sudoers_path" >/dev/null 2>&1 || true
   if [[ "$created_user" == 1 ]]; then
     sudo userdel "$service_user" >/dev/null 2>&1 || true
   fi
@@ -162,6 +163,7 @@ fi
 sudo useradd --system --home-dir /var/empty --shell /usr/sbin/nologin "$service_user"
 created_user=1
 sudo install -o root -g root -m 0755 "$helper_source" "$helper_path"
+sudo install -o root -g root -m 0755 "$forwarder" "$forwarder_path"
 sudo install -o root -g root -m 0440 "$sudoers_source" "$sudoers_path"
 sudo visudo -cf "$sudoers_path" >/dev/null
 if id -nG "$service_user" | tr ' ' '\n' | grep -qx docker; then
@@ -189,7 +191,7 @@ run_fixture() {
 }
 
 run_fixture first
-sudo -u "$service_user" "$node_path" "$forwarder" \
+sudo -u "$service_user" "$node_path" "$forwarder_path" \
   --source=authorized-helper --helper="$helper_path" \
   --endpoint="$victoria_url/insert/jsonline?_msg_field=message&_time_field=timestamp&_stream_fields=app,level" \
   --since=30s >"$tmp_dir/forwarder.log" 2>&1 &
