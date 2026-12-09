@@ -119,6 +119,7 @@ services:
     container_name: !reset null
     environment:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
+      GF_SECURITY_ADMIN_PASSWORD__FILE: !reset null
     ports: !override
       - "127.0.0.1:${GRAFANA_PORT}:3000"
 EOF
