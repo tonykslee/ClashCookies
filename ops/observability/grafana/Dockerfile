@@ -8,6 +8,7 @@ RUN set -eux; \
     plugin_url="https://github.com/VictoriaMetrics/victorialogs-datasource/releases/download/v${VICTORIALOGS_PLUGIN_VERSION}/victoriametrics-logs-datasource-v${VICTORIALOGS_PLUGIN_VERSION}.tar.gz"; \
     wget --no-verbose --output-document=/tmp/victorialogs-datasource.tar.gz "$plugin_url"; \
     echo "${VICTORIALOGS_PLUGIN_SHA256}  /tmp/victorialogs-datasource.tar.gz" | sha256sum -c -; \
+    mkdir -p /usr/share/grafana/plugins; \
     tar --extract --gzip --file=/tmp/victorialogs-datasource.tar.gz --directory=/usr/share/grafana/plugins; \
     test -f /usr/share/grafana/plugins/victoriametrics-logs-datasource/plugin.json; \
     chown -R grafana:grafana /usr/share/grafana/plugins/victoriametrics-logs-datasource; \
