@@ -46,15 +46,42 @@ fails closed if its SHA-256 does not match. Do not replace this with an
 unversioned UI install or a floating plugin tag.
 
 Continuous operational-log ingestion is a separate, optional host service. It
-reads `docker logs --follow` from the existing `json-file` source, performs
-normalization only, posts bounded JSONL batches to loopback VictoriaLogs, and
-drops a failed batch rather than retaining a second raw-log queue. Application
-logging redacts credentials and explicit private payloads at source; the
-forwarder does not maintain an event allowlist or filter operational fields.
-Install the reviewed
-`victorialogs-ingest.service` only after substituting the existing least-
-privileged Docker log-reader identity. It does not mount the Docker socket,
-change Dusk's logging driver, or require a Dusk restart.
+reads both timestamped stdout and stderr from `docker logs --follow`, performs
+normalization only, reconnects after Docker CLI/container replacement, emits
+bounded gap/loss evidence, posts bounded JSONL batches to loopback VictoriaLogs,
+and drops a failed batch rather than retaining a second raw-log queue.
+Application logging redacts credentials and explicit private payloads at source;
+the forwarder does not maintain an event allowlist or filter operational fields.
+
+The reviewed host execution boundary is:
+
+1. Create the dedicated `clashcookies-observability` system identity with no
+   membership in the `docker` group, for example:
+
+   ```bash
+   sudo useradd --system --home-dir /var/empty --shell /usr/sbin/nologin clashcookies-observability
+   ```
+
+2. Install the root-owned mode-0755
+   `ops/observability/clashcookies-docker-logs` helper at
+   `/usr/local/libexec/clashcookies-docker-logs`.
+
+3. Install the root-owned mode-0440
+   `ops/observability/clashcookies-observability.sudoers` file after reviewing
+   it with `visudo`. The helper accepts only a validated `--since` value and
+   fixes the container to `clashcookies-app` and the command to `docker logs`.
+
+4. Verify with `sudo -u clashcookies-observability sudo -n
+   /usr/local/libexec/clashcookies-docker-logs --since=1s` that the narrow rule
+   works, then install the unit after confirming the checkout path in
+   `victorialogs-ingest.service`.
+
+The unit has a 96 MiB memory ceiling and no Docker socket/group access. It uses
+sudo only because the fixed root helper must read the Docker daemon; do not
+replace this with unrestricted Docker-group membership. It does not change
+Dusk's logging driver or require a Dusk restart. Forward only logs emitted by
+the source-redacted application release; historical pre-redaction logs require
+a separate reviewed handling path.
 
 Do not use `down -v`; retain `grafana_data`, `victoria_logs_data`, and the
 historical dormant observability data.

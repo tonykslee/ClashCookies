@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+
+# Root-owned, fixed-scope Docker log reader. The sudoers rule permits this
+# helper only; it never accepts a container name, command, socket, or Docker
+# option from the unprivileged forwarder.
+if [ "$#" -ne 1 ]; then
+  exit 64
+fi
+
+case "$1" in
+  --since=) exit 64 ;;
+  --since=*[!0-9A-Za-z:.,+_-]*) exit 64 ;;
+esac
+
+case "$1" in
+  --since=*) since="${1#--since=}" ;;
+  *) exit 64 ;;
+esac
+
+exec /usr/bin/docker logs --follow --timestamps --since "$since" clashcookies-app

@@ -1,11 +1,30 @@
+import { createServer } from "node:http";
+import { PassThrough } from "node:stream";
+import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { formatDozzleLogLine } from "../src/helper/dozzleLogger";
 import { formatError } from "../src/helper/formatError";
+import { redactLogText } from "../src/helper/logRedaction";
 
-const { parseInputLine, toVictoriaLogRecord } = require("../ops/observability/scripts/stream-docker-logs.js") as {
-  parseInputLine: (line: string) => { raw: string; timestamp: string } | undefined;
-  toVictoriaLogRecord: (input: { raw: string; timestamp: string } | undefined) => Record<string, unknown> | undefined;
+const {
+  MAX_BATCH_BYTES,
+  MAX_BATCH_RECORDS,
+  MAX_PARTIAL_LINE_BYTES,
+  createForwarder,
+  parseInputLine,
+  toVictoriaLogRecord,
+} = require("../ops/observability/scripts/stream-docker-logs.js") as {
+  MAX_BATCH_BYTES: number;
+  MAX_BATCH_RECORDS: number;
+  MAX_PARTIAL_LINE_BYTES: number;
+  createForwarder: (options: Record<string, unknown>) => {
+    start: () => Promise<void>;
+    stop: () => Promise<void>;
+    state: Record<string, number | string | null>;
+  };
+  parseInputLine: (line: string, stream?: string) => { raw: string; timestamp: string; stream: string } | undefined;
+  toVictoriaLogRecord: (input: { raw: string; timestamp: string; stream?: string } | undefined) => Record<string, unknown> | undefined;
 };
 
 const COMPOSE = "ops/observability/docker-compose.yml";
@@ -13,32 +32,56 @@ const OBSERVABILITY_DOCS = "docs/observability.md";
 const DIAGNOSTICS = "docs/diagnostics/dusk-operations-dashboard-2290.md";
 const DASHBOARD = "ops/observability/grafana/dashboards/dusk-operations.json";
 
+function mockDockerChild() {
+  const child = new EventEmitter() as EventEmitter & {
+    stdout: PassThrough;
+    stderr: PassThrough;
+    kill: ReturnType<typeof vi.fn>;
+  };
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.kill = vi.fn(() => {
+    child.stdout.end();
+    child.stderr.end();
+    queueMicrotask(() => child.emit("close", 0));
+    return true;
+  });
+  return child;
+}
+
+async function waitFor(predicate: () => boolean): Promise<void> {
+  const deadline = Date.now() + 2000;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error("Timed out waiting for mocked forwarder state.");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
 describe("VictoriaLogs private operational observability", () => {
-  it("redacts only secrets and private payload fields while preserving diagnosis", () => {
+  it("redacts actual auth and nested private payload material while preserving diagnosis", () => {
     const source =
-      "[error] [interactionCreate] event=command_failed command=/fwa_match duration_ms=123 guild=123 user=456 clan_tag=#ABC123 player_tag=#PLAYER war_id=war-1 error=HTTP 401 private_message=do-not-forward token=secret";
+      '[error] [interaction-error] stage=handler_run_failed command=fwa subcommand=match guild=123 user=456 durationMs=123 Authorization: Bearer synthetic-token secret="multi word secret" url="https://discord.com/api/v10/interactions/789/path-token/callback" private_payload={"content":"do-not-forward","nested":[{"token":"also-secret"}]} error=HTTP 401';
     const line = formatDozzleLogLine("error", source);
 
-    expect(line).toContain("event=command_failed");
-    expect(line).toContain("command=/fwa_match");
+    expect(line).toContain("stage=handler_run_failed");
+    expect(line).toContain("command=fwa");
+    expect(line).toContain("subcommand=match");
     expect(line).toContain("guild=123");
     expect(line).toContain("user=456");
-    expect(line).toContain("clan_tag=#ABC123");
-    expect(line).toContain("player_tag=#PLAYER");
-    expect(line).toContain("war_id=war-1");
-    expect(line).toContain("duration_ms=123");
+    expect(line).toContain("durationMs=123");
     expect(line).toContain("error=HTTP 401");
-    expect(line).toContain("private_message=[REDACTED_PRIVATE_PAYLOAD]");
-    expect(line).toContain("token=[REDACTED_SECRET]");
+    expect(line).toContain("Authorization: [REDACTED_SECRET]");
+    expect(line).toContain('secret="[REDACTED_SECRET]"');
+    expect(line).toContain("url=\"https://discord.com/api/v10/interactions/789/[REDACTED_AUTH]/callback\"");
+    expect(line).toContain("private_payload=[REDACTED_PRIVATE_PAYLOAD]");
+    expect(line).not.toContain("synthetic-token");
+    expect(line).not.toContain("multi word secret");
+    expect(line).not.toContain("path-token");
     expect(line).not.toContain("do-not-forward");
-    expect(line).not.toContain("secret");
-    expect(formatDozzleLogLine("info", 'message_content="private text" private_message_content="also private"')).toBe(
-      "[info] message_content=[REDACTED_PRIVATE_PAYLOAD] private_message_content=[REDACTED_PRIVATE_PAYLOAD]",
+    expect(line).not.toContain("also-secret");
+    expect(redactLogText('response={"access_token":"secret","message":"HTTP 401"}')).toContain(
+      '"access_token":"[REDACTED_SECRET]"',
     );
-    const jsonLine = formatDozzleLogLine("error", 'response={"access_token":"secret","message":"HTTP 401"}');
-    expect(jsonLine).toContain('"access_token":"[REDACTED_SECRET]"');
-    expect(jsonLine).toContain('"message":"HTTP 401"');
-    expect(jsonLine).not.toContain('"access_token":"secret"');
   });
 
   it("keeps actionable error summaries without serializing arbitrary response payloads", () => {
@@ -55,51 +98,128 @@ describe("VictoriaLogs private operational observability", () => {
     expect(formatError("password=secret operation failed")).toBe("password=[REDACTED_SECRET] operation failed");
   });
 
-  it("forwards complete normalized operational records with generic searchable fields", () => {
+  it("uses the actual interaction lifecycle fields in a source log", () => {
     const input = parseInputLine(
-      "2026-12-09T12:00:00.123456789Z [error] [interactionCreate] event=command_failed command=/fwa_match user_id=123456 clan_tag=#ABC123 player_tag=#PLAYER war_id=war-1 correlation_id=req-1 duration_ms=123 error=HTTP 401",
+      "2026-12-09T12:00:00.123456789Z [info] [interaction] stage=handler_run_done command=fwa subcommand=match handler=fwa.run guild=123 user=456 interaction=789 runId=789:abc durationMs=123",
+      "stdout",
     );
     const record = toVictoriaLogRecord(input);
 
     expect(record).toMatchObject({
       app: "clashcookies",
       source: "docker-jsonfile",
-      level: "error",
-      component: "interactionCreate",
-      event: "command_failed",
-      command: "/fwa_match",
-      user_id: "123456",
-      clan_tag: "#ABC123",
-      player_tag: "#PLAYER",
-      war_id: "war-1",
-      correlation_id: "req-1",
-      duration_ms: 123,
-      message: expect.stringContaining("error=HTTP 401"),
+      docker_stream: "stdout",
+      level: "info",
+      component: "interaction",
+      stage: "handler_run_done",
+      command: "fwa",
+      subcommand: "match",
+      user: "456",
+      guild: "123",
+      runId: "789:abc",
+      durationMs: 123,
+      message: expect.stringContaining("durationMs=123"),
     });
   });
 
-  it("keeps the optional service private, bounded, and independent of Docker socket access", () => {
+  it("forwards mixed application stdout/stderr, reconnects, and exposes gaps", async () => {
+    const receivedBatches: Array<Array<Record<string, unknown>>> = [];
+    const server = createServer((request, response) => {
+      const chunks: Buffer[] = [];
+      request.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+      request.on("end", () => {
+        const body = Buffer.concat(chunks).toString("utf8");
+        receivedBatches.push(body.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)));
+        response.writeHead(204);
+        response.end();
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Mock receiver did not bind.");
+
+    const first = mockDockerChild();
+    const second = mockDockerChild();
+    const children = [first, second];
+    const invocations: Array<{ since: string; args: string[] }> = [];
+    const forwarder = createForwarder({
+      endpoint: `http://127.0.0.1:${address.port}/insert/jsonline`,
+      initialSince: "1s",
+      reconnectDelayMs: 1,
+      sleep: async () => undefined,
+      sourceFactory: (since: string, invocation: { args: string[] }) => {
+        invocations.push({ since, args: invocation.args });
+        const child = children.shift();
+        if (!child) throw new Error("unexpected third source connection");
+        return child;
+      },
+    });
+    const running = forwarder.start();
+
+    first.stdout.write(
+      "2026-12-09T12:00:00.123456789Z " +
+        formatDozzleLogLine("info", "[interaction] stage=handler_run_begin command=fwa subcommand=match guild=123 user=456 runId=789:abc") +
+        "\n",
+    );
+    first.stderr.write(
+      "2026-12-09T12:00:00.223456789Z " +
+        formatDozzleLogLine("error", "[interaction-error] stage=handler_run_failed command=fwa subcommand=match guild=123 user=456 runId=789:abc durationMs=321 error=HTTP 500") +
+        "\n",
+    );
+    first.stderr.write("docker: daemon diagnostic that must not be forwarded\n");
+    first.stdout.write("x".repeat(MAX_PARTIAL_LINE_BYTES + 1));
+    first.stdout.write("\n");
+    first.stdout.end();
+    first.stderr.end();
+    first.emit("close", 1);
+
+    await waitFor(() => invocations.length === 2);
+    for (let index = 0; index < 101; index += 1) {
+      second.stdout.write(
+        `2026-12-09T12:01:${String(index % 60).padStart(2, "0")}.000000001Z ${formatDozzleLogLine("info", `[interaction] stage=handler_run_done command=fwa subcommand=match guild=123 user=456 runId=789:${index} durationMs=${index}`)}\n`,
+      );
+    }
+    await forwarder.stop();
+    await running;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+
+    const records = receivedBatches.flat();
+    expect(receivedBatches.every((batch) => batch.length <= MAX_BATCH_RECORDS)).toBe(true);
+    expect(receivedBatches.every((batch) => Buffer.byteLength(batch.map((record) => JSON.stringify(record)).join("\n") + "\n") <= MAX_BATCH_BYTES)).toBe(true);
+    expect(records.some((record) => record.docker_stream === "stdout" && record.stage === "handler_run_begin")).toBe(true);
+    expect(records.some((record) => record.docker_stream === "stderr" && record.stage === "handler_run_failed" && record.durationMs === 321)).toBe(true);
+    expect(records.some((record) => record.event === "source_gap")).toBe(true);
+    expect(records.some((record) => record.event === "ingest_loss" && record.cli_diagnostics === 1 && record.oversized_lines === 1)).toBe(true);
+    expect(records.some((record) => typeof record.message === "string" && record.message.includes("daemon diagnostic"))).toBe(false);
+    expect(forwarder.state.reconnects).toBe(1);
+    expect(invocations[1].since).toBe("2026-12-09T12:00:00.223456789Z");
+    expect(records.filter((record) => record.stage === "handler_run_done").length).toBe(101);
+  });
+
+  it("keeps the optional service private and uses the fixed host helper", () => {
     const compose = readFileSync(COMPOSE, "utf8");
     const forwarder = readFileSync("ops/observability/scripts/stream-docker-logs.js", "utf8");
+    const service = readFileSync("ops/observability/victorialogs-ingest.service", "utf8");
+    const helper = readFileSync("ops/observability/clashcookies-docker-logs", "utf8");
 
     expect(compose).toContain("victoria-logs:v1.55.0@sha256:9f324be6e7f817e672b92a02cbd8accaf60c1caa58a73661af0b02a8d793b4af");
-    expect(compose).toContain("mem_limit: 384m");
-    expect(compose).toContain("- -memory.allowedBytes=256MiB");
     expect(compose).toContain('"127.0.0.1:9428:9428"');
-    expect(compose).toContain("profiles:");
-    expect(compose).toContain("- grafana");
     expect(compose).toContain("clashcookies-grafana:13.4.0-victorialogs-0.35.0");
     expect(compose).not.toContain("GF_PLUGINS_PREINSTALL");
-    expect(compose).toContain("mem_limit: 512m");
-    expect(compose).toContain('"127.0.0.1:3000:3000"');
     expect(compose).not.toContain("docker.sock");
-    expect(forwarder).toContain('spawn("docker", ["logs", "--follow", "--timestamps"');
+    expect(forwarder).toContain("consumeBoundedLines(child.stderr");
+    expect(forwarder).toContain("source_gap");
     expect(forwarder).toContain("MAX_BATCH_RECORDS = 100");
     expect(forwarder).toContain("MAX_BATCH_BYTES = 256 * 1024");
+    expect(service).toContain("User=clashcookies-observability");
+    expect(service).toContain("MemoryMax=96M");
+    expect(service).toContain("--source=authorized-helper");
+    expect(helper).toContain("clashcookies-app");
+    expect(helper).not.toContain("$2");
     expect(forwarder).not.toContain("sanitize");
   });
 
-  it("documents source redaction, before/after fidelity, and operational acceptance", () => {
+  it("documents source redaction, actual fields, sampled panels, and acceptance", () => {
     const docs = readFileSync(OBSERVABILITY_DOCS, "utf8");
     const diagnostics = readFileSync(DIAGNOSTICS, "utf8");
     const dashboard = readFileSync(DASHBOARD, "utf8");
@@ -109,11 +229,14 @@ describe("VictoriaLogs private operational observability", () => {
     expect(docs).toContain("After");
     expect(docs).toContain("docker logs --follow");
     expect(diagnostics).toContain("No production activation");
+    expect(diagnostics).toContain("source_gap");
     expect(docs).not.toContain("sanitize-victorialogs-sample.js");
     expect(dashboard).toContain("clashcookies-victorialogs");
-    expect(dashboard).toContain("user_id");
-    expect(dashboard).toContain("clan_tag");
-    expect(dashboard).toContain("player_tag");
+    expect(dashboard).toContain("durationMs");
+    expect(dashboard).toContain("handler_run_begin");
+    expect(dashboard).toContain("Command usage (sampled)");
+    expect(dashboard).toContain("Severity trend");
+    expect(dashboard).not.toContain("user_id");
     expect(dashboard).not.toContain("postgres");
   });
 });

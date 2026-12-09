@@ -1,0 +1,4 @@
+# Install as root-owned mode 0440 under /etc/sudoers.d/ after creating the
+# dedicated non-Docker-group service identity. The helper validates its only
+# argument and fixes the container and Docker subcommand.
+clashcookies-observability ALL=(root) NOPASSWD: /usr/local/libexec/clashcookies-docker-logs *

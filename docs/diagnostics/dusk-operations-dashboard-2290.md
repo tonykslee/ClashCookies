@@ -7,14 +7,18 @@ connection, or Dusk restart is included.
 ## Delivered boundary
 
 - `ops/observability/scripts/stream-docker-logs.js` is a bounded host-side
-  forwarder. It follows the existing `clashcookies-app` `json-file` stream,
-  retains the complete application message and generic structured fields,
-  sends at most 100 records or 256 KiB per request, and never writes a second
-  raw-log queue to disk. Failed batches are dropped; the Docker log remains the
-  recovery source. This is normalization, not ingestion filtering.
-- `ops/observability/victorialogs-ingest.service` is an installable systemd
-  template. The operator must substitute the existing least-privileged
-  `docker logs` identity. The unit is not enabled by this change.
+  forwarder. It follows both stdout and stderr from the existing
+  `clashcookies-app` `json-file` stream, retains the complete application
+  message and generic structured fields, reconnects after source close/error,
+  resumes from the latest timestamp, and emits `source_gap`/`ingest_loss`
+  evidence without retaining a second raw-log queue. Each request is at most
+  100 records or 256 KiB and partial lines are capped at 64 KiB. This is
+  normalization, not ingestion filtering.
+- `ops/observability/victorialogs-ingest.service` runs as the dedicated
+  `clashcookies-observability` identity with a 96 MiB memory ceiling. It has no
+  Docker-group or socket access; a root-owned fixed-scope helper, authorized
+  by a reviewed sudoers rule, permits only timestamped logs for the fixed
+  `clashcookies-app` container. The unit is not enabled by this change.
 - Grafana is built from the pinned official Grafana image and the exact
   official VictoriaMetrics `victorialogs-datasource` v0.35.0 release. The
   Dockerfile verifies the published tarball SHA-256 before installing it.
@@ -33,6 +37,11 @@ connection, or Dusk restart is included.
   code, HTTP status, and safe error-description details, redacts credential
   material, and replaces arbitrary response-body serialization with
   `unstructured_response`.
+- `src/listeners/interactionCreate.ts` was audited as a non-console boundary:
+  Discord REST error summaries now retain safe names/messages/status/codes,
+  method and request-key evidence without serializing request/response bodies,
+  nested arrays, or interaction/webhook token URLs. The final diagnostic JSON
+  also passes through the same targeted redaction helper.
 - The audited command and scheduler records intentionally emit command names,
   Discord/guild/user IDs, clan/player tags, war/sync/correlation IDs, timings,
   queue state, and failure details. No source inspected intentionally logs
@@ -42,7 +51,8 @@ connection, or Dusk restart is included.
 - A small number of legacy direct `String(error)` paths remain. They are
   covered by the installed console redaction boundary; future cleanup should
   migrate them to `formatError` where the path needs structured error context.
-  This slice does not replace the application logging architecture or create a
+  Historical pre-redaction Docker lines are not backfilled by this unit. This
+  slice does not replace the application logging architecture or create a
   massive event allowlist.
 
 Example source input/output and the search patterns for command, user, clan,
@@ -53,7 +63,7 @@ player, war, sync, and exception investigation are recorded in
 
 | Operational question | Current evidence | Authoritative owner / limitation |
 | --- | --- | --- |
-| Command latency and failures | `TelemetryIngestService` records bounded command, stage, API and user aggregates in PostgreSQL; command lifecycle logs are sampled/failed-path logs. | PostgreSQL telemetry aggregates are authoritative. The Grafana dashboard intentionally does not query them, so it shows complete source-redacted log evidence. |
+| Command latency and failures | `TelemetryIngestService` records bounded command, stage, API and user aggregates in PostgreSQL; `interaction`/`interaction-error` logs emit `command`, `subcommand`, `user`, `guild`, `stage`, `runId`, and `durationMs` for the existing Compo handler watchdog path. | PostgreSQL telemetry aggregates are authoritative. The Grafana command panels are explicitly sampled to the existing handler lifecycle logs and do not claim all-command volume. |
 | API congestion | `CoCRequestQueueService` emits queue depth, in-flight count, penalty, spacing, wait, rate-limit, degraded-delay, and stale-background events; `fetchTelemetry` records API/cache timing. | Queue service owns runtime queue state; persisted API aggregates remain DB-first. The forwarder retains these fields without a per-event allowlist. |
 | Scheduler execution | Scheduler start/cycle/failure records plus `BotPollJobStatus` rows (`lastStartedAt`, `lastFinishedAt`, `lastSuccessAt`, `nextDueAt`, error counters). | `BotPollJobStatus` is the status owner. Logs are execution evidence and do not replace status rows. Mirror mode remains disabled for active pollers. |
 | Player freshness | Activity observe summaries and player-current refresh summaries are already emitted. `PlayerCurrent.lastSeenAt` and activity source timestamps are the actual data evidence. | `PlayerCurrent` / activity services own player freshness. The dashboard labels log completion as evidence, not as a current-row guarantee. |
@@ -79,10 +89,11 @@ The following are gaps, not silently invented dashboard values:
    `row_count`, and safe error code) for FWA feeds, player-current observation,
    active war, and raid source. That should be added at owner write boundaries,
    not by a dashboard-side query or a new database table.
-4. Ingestion health: the collector currently reports bounded counters and
-   failed-batch events to stderr/systemd only. A later optional host metric can
-   export accepted/discarded/dropped-busy/last-success age without exporting
-   raw log content. No new application instrumentation is required here.
+4. Ingestion health: the collector reports bounded counters, source reconnects,
+   source gaps, and failed-batch events to VictoriaLogs plus stderr/systemd.
+   A later optional host metric can export accepted/discarded/dropped-busy/last-
+   success age without exporting raw log content. No new metrics stack or
+   application instrumentation is required here.
 
 ## Dashboard behavior and cost controls
 
@@ -92,8 +103,9 @@ The following are gaps, not silently invented dashboard values:
   internal memory, two concurrent searches, 5 seconds queueing, and 10 seconds
   query duration. Grafana remains capped at 512 MiB.
 - Queries use stream filtering on `app`, bounded event sets, 5-minute range
-  intervals, and a 100-line incident view. No unbounded raw-log panel or
-  PostgreSQL datasource is provisioned.
+  intervals, and a 100-line incident view. Command panels use actual
+  `interaction` lifecycle fields and explicitly say sampled. No unbounded
+  raw-log panel or PostgreSQL datasource is provisioned.
 - No-data text explicitly distinguishes missing ingestion from a quiet window;
   freshness descriptions distinguish log arrival/completed observation from
   authoritative persisted data freshness.
@@ -108,17 +120,25 @@ Run only in a disposable dev/evaluation environment after review:
 2. Start only the existing VictoriaLogs service and optional Grafana profile.
    Confirm Grafana reports the provisioned datasource healthy, the dashboard is
    present after restart, and the dashboard has no PostgreSQL datasource.
-3. Feed representative source-redacted records through the collector with a
-   mock `docker` executable and a loopback HTTP receiver. Verify bounded
-   batches, generic field retention, no raw payload in stderr, and failed-batch
-   dropping. Run the source-redaction and forwarding tests.
-4. Verify Docker's existing `json-file` driver and rotation configuration are
-   unchanged, VictoriaLogs retention/query limits remain configured, and
-   stopping Grafana leaves VictoriaLogs and its volume available.
-5. Review no-data and stale-data states by selecting an empty window and a
+3. Feed representative source-redacted application records through a mocked
+   child process with mixed stdout/stderr and a loopback HTTP receiver. Verify
+   actual `interaction` lifecycle fields, bounded batches/partial lines,
+   reconnect from the latest timestamp, explicit source-gap/loss evidence,
+   no raw CLI diagnostic in VictoriaLogs, and failed-batch dropping. Run the
+   source-redaction and behavioral forwarding tests.
+4. Verify the dedicated host identity has no Docker-group membership, the
+   root-owned helper and sudoers rule accept only the fixed log command, the
+   unit enforces 96 MiB memory, and the endpoint is loopback-only. Verify
+   Docker's existing `json-file` driver and rotation configuration are
+   unchanged.
+5. Verify VictoriaLogs retention/query limits remain configured, stopping
+   Grafana leaves VictoriaLogs and its volume available, and the dashboard
+   command panels are labeled sampled. Verify plugin query types and endpoint
+   behavior on the disposable stack rather than relying on JSON parsing alone.
+6. Review no-data and stale-data states by selecting an empty window and a
    window older than the last forwarded record. Confirm scheduler panels do not
    claim data freshness.
-6. Record exact image/plugin digests, query screenshots or exported panel
+7. Record exact image/plugin digests, query screenshots or exported panel
    results, resource observations, and rollback evidence. Do not enable a host
    unit, touch production data, deploy, or restart Dusk as part of acceptance.
 

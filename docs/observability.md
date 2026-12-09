@@ -215,14 +215,23 @@ the configured free-disk reserve.
 
 ### Complete operational-log forwarder
 
-`ops/observability/scripts/stream-docker-logs.js` follows ordinary
-`docker logs --timestamps` output or Docker JSON log records and forwards the
-complete application log message plus generic `key=value` fields. It performs
-normalization only: timestamp, level, component, application name, source, and
-numeric timing/count fields are made searchable. It has no event allowlist and
-does not discard unknown operational fields, identifiers, exception text, or
-command names. Discord IDs, player/clan tags, war/sync IDs, and correlation IDs
-remain fields rather than VictoriaLogs stream labels.
+`ops/observability/scripts/stream-docker-logs.js` follows both stdout and stderr
+from ordinary `docker logs --timestamps` output or Docker JSON log records and
+forwards the complete application log message plus generic `key=value` fields.
+It performs normalization only: timestamp, level, component, application name,
+Docker stream, and numeric timing/count fields are made searchable. It has no
+event allowlist and does not discard unknown operational fields, identifiers,
+exception text, or command names. Discord IDs, player/clan tags, war/sync IDs,
+and correlation IDs remain fields rather than VictoriaLogs stream labels.
+
+The source lifecycle is bounded and observable: partial lines are capped at
+64 KiB, each batch is capped at 100 records/256 KiB, one request may be in
+flight while one bounded batch accumulates, and oversized/busy/malformed/CLI
+diagnostics are counted without forwarding raw Docker CLI text. A Docker CLI
+close/error reconnects with `--since` set to the latest observed source
+timestamp (duplicates at the boundary are acceptable); `source_gap` and
+`ingest_loss` records plus systemd stderr counters make outages and dropped
+records visible. There is no durable second raw-log queue.
 
 Credential and private-payload protection belongs at the application source.
 `src/helper/logRedaction.ts` is used by `dozzleLogger` for every application
@@ -236,8 +245,9 @@ VictoriaLogs useful for private operations.
 Representative fidelity check:
 
 ```text
-Before: [error] [interactionCreate] event=command_failed command=/fwa_match guild=123 user=456 clan_tag=#ABC123 player_tag=#PLAYER war_id=war-1 duration_ms=123 error=HTTP 401 private_message=do-not-forward token=secret
-After:  [error] [interactionCreate] event=command_failed command=/fwa_match guild=123 user=456 clan_tag=#ABC123 player_tag=#PLAYER war_id=war-1 duration_ms=123 error=HTTP 401 private_message=[REDACTED_PRIVATE_PAYLOAD] token=[REDACTED_SECRET]
+Before: [info] [interaction] stage=handler_run_done command=fwa subcommand=match handler=fwa.run guild=123 user=456 interaction=789 runId=789:abc durationMs=123
+Before: [error] [interaction-error] stage=handler_run_failed command=fwa subcommand=match guild=123 user=456 interaction=789 runId=789:abc durationMs=123 error={"url":"https://discord.com/api/v10/interactions/789/secret-token/callback","responseData":{"private_message_content":"do-not-forward"}}
+After:  [error] [interaction-error] stage=handler_run_failed command=fwa subcommand=match guild=123 user=456 interaction=789 runId=789:abc durationMs=123 error={"url":"https://discord.com/api/v10/interactions/789/[REDACTED_AUTH]/callback","responseData":{"private_message_content":"[REDACTED_PRIVATE_PAYLOAD]"}}
 ```
 
 The `After` message remains searchable by command, Discord user, clan/player,
@@ -251,16 +261,18 @@ continuous unit is optional and is not enabled by this change:
 
 ```bash
 node ops/observability/scripts/stream-docker-logs.js \
-  --container=clashcookies-app \
+  --source=authorized-helper \
+  --helper=/usr/local/libexec/clashcookies-docker-logs \
   --endpoint='http://127.0.0.1:9428/insert/jsonline?_msg_field=message&_time_field=timestamp&_stream_fields=app,level' \
-  --since=24h
+  --since=1s
 
 ```
 
 The forwarder does not write a sample file or retain a second raw-log queue.
 Do not point this procedure at an unreviewed production log stream or expose
-the ingestion endpoint. The systemd unit uses the same command continuously
-after an owner has verified the least-privileged Docker log-reader identity.
+the ingestion endpoint. The systemd unit uses the fixed root helper and a
+dedicated non-Docker-group identity; verify the helper, sudoers rule, checkout
+path, and source-redacted application release before enabling it.
 
 ### Private UI access and useful queries
 
@@ -275,22 +287,22 @@ retained by the normalization-only forwarder:
 
 ```logsql
 {app="clashcookies"} level:error
-| fields _time, level, component, event, failure_code, duration_ms, _msg
+| fields _time, level, component, stage, command, subcommand, user, guild, runId, durationMs, failure_code, _msg
 ```
 
 ```logsql
 {app="clashcookies"} (level:warn OR level:error OR level:fatal)
-| fields _time, level, component, event, failure_code, reason, _msg
+| fields _time, level, component, stage, command, subcommand, user, guild, runId, durationMs, failure_code, reason, _msg
 ```
 
 ```logsql
 {app="clashcookies"} (failed OR failure OR timeout OR error)
-| fields _time, level, component, event, stage, failure_code, duration_ms, _msg
+| fields _time, level, component, stage, command, subcommand, user, guild, runId, failure_code, durationMs, _msg
 ```
 
 ```logsql
-{app="clashcookies"} duration_ms:*
-| stats by (component, event) count() as samples, max(duration_ms) as max_ms
+{app="clashcookies"} component:interaction durationMs:*
+| stats by (command, subcommand) count() as samples, max(durationMs) as max_ms
 ```
 
 ```logsql
@@ -304,8 +316,8 @@ retained by the normalization-only forwarder:
 ```
 
 ```logsql
-{app="clashcookies"} command:/fwa_match user_id:123456
-| fields _time, command, user_id, guild, clan_tag, player_tag, war_id, duration_ms, _msg
+{app="clashcookies"} component:interaction (command:fwa subcommand:match user:123456 guild:987654)
+| fields _time, stage, command, subcommand, user, guild, runId, durationMs, _msg
 ```
 
 ```logsql
@@ -319,7 +331,7 @@ are searchable fields, never stream labels:
 
 ```logsql
 {app="clashcookies"} correlation_id:<value>
-| fields _time, level, component, event, command, correlation_id, duration_ms, _msg
+| fields _time, level, component, event, command, correlation_id, durationMs, _msg
 ```
 
 ### Optional Grafana evaluation
@@ -406,6 +418,9 @@ Docker-unavailable runs are not evidence of lifecycle coverage.
 
 - Compose evaluation service: `ops/observability/docker-compose.yml`
 - Continuous optional forwarder: `ops/observability/scripts/stream-docker-logs.js`
+- Fixed-scope host reader: `ops/observability/clashcookies-docker-logs` and
+  `ops/observability/clashcookies-observability.sudoers`
+- Optional systemd unit: `ops/observability/victorialogs-ingest.service`
 - Source redaction: `src/helper/logRedaction.ts`, `src/helper/dozzleLogger.ts`, and `src/helper/formatError.ts`
 - Optional Grafana provisioning: `ops/observability/grafana/`
 - Grafana password is owner-controlled and never stored in the repository.

@@ -12,6 +12,7 @@ import {
 import { Commands } from "../Commands";
 import { truncateDiscordContent } from "../helper/discordContent";
 import { formatError } from "../helper/formatError";
+import { redactLogText } from "../helper/logRedaction";
 import { buildNonNotifyingPostToChannelPayload } from "../helper/nonNotifyingPostToChannel";
 import { dozzleLog } from "../helper/dozzleLogger";
 import { CoCService } from "../services/CoCService";
@@ -335,9 +336,10 @@ function safeDiagnosticJson(
       2,
     );
     if (!text) return "null";
-    return text.length <= maxLength
-      ? text
-      : `${text.slice(0, maxLength)}...[len=${text.length}]`;
+    const safeText = redactLogText(text);
+    return safeText.length <= maxLength
+      ? safeText
+      : `${safeText.slice(0, maxLength)}...[len=${safeText.length}]`;
   } catch (error) {
     return truncateDiagnosticText(`"<unstringifiable:${formatError(error)}>"`, maxLength);
   }
@@ -357,6 +359,34 @@ function getDiscordRestErrorStatus(err: unknown): number | null {
   if (typeof status === "number" && Number.isFinite(status)) return status;
   if (typeof status === "string" && /^[0-9]+$/.test(status)) return Number(status);
   return null;
+}
+
+function summarizeDiscordPayload(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string") return redactLogText(truncateDiagnosticText(value, 500));
+  if (typeof value === "number" || typeof value === "boolean") return value;
+  if (Array.isArray(value)) {
+    return {
+      kind: "array",
+      length: value.length,
+      samples: value.slice(0, 3).map((item) => summarizeDiscordPayload(item)),
+    };
+  }
+  if (typeof value !== "object") return typeof value;
+
+  const object = value as Record<string, unknown>;
+  const summary: Record<string, unknown> = {
+    keys: Object.keys(object).slice(0, 32),
+  };
+  for (const key of ["code", "status", "name", "message", "error_description", "title", "detail"]) {
+    const item = object[key];
+    if (typeof item === "string" || typeof item === "number" || typeof item === "boolean") {
+      summary[key] = typeof item === "string" ? redactLogText(truncateDiagnosticText(item, 500)) : item;
+    } else if (key === "error" && item && typeof item === "object") {
+      summary[key] = summarizeDiscordPayload(item);
+    }
+  }
+  return summary;
 }
 
 function summarizeDiscordRestError(err: unknown): Record<string, unknown> {
@@ -388,19 +418,19 @@ function summarizeDiscordRestError(err: unknown): Record<string, unknown> {
     name: typeof error.name === "string" ? error.name : typeof err,
     message:
       typeof error.message === "string"
-        ? truncateDiagnosticText(error.message, 500)
-        : String(err ?? ""),
-    stack: typeof error.stack === "string" ? truncateDiagnosticText(error.stack, 2000) : null,
+        ? redactLogText(truncateDiagnosticText(error.message, 500))
+        : redactLogText(String(err ?? "")),
+    stack: typeof error.stack === "string" ? redactLogText(truncateDiagnosticText(error.stack, 2000)) : null,
     code: getDiscordRestErrorCode(err),
     status: getDiscordRestErrorStatus(err),
     method: typeof error.method === "string" ? error.method : null,
-    url: typeof error.url === "string" ? error.url : null,
-    rawError: error.rawError ?? null,
-    errors: error.errors ?? null,
-    requestBody: requestBody ?? null,
+    url: typeof error.url === "string" ? redactLogText(error.url) : null,
+    rawError: summarizeDiscordPayload(error.rawError),
+    errors: summarizeDiscordPayload(error.errors),
+    requestBody: requestBodyJsonKeys.length > 0 ? { json_keys: requestBodyJsonKeys } : null,
     requestBodyJsonKeys,
-    responseData: error.response?.data ?? null,
-    cause: error.cause ?? null,
+    responseData: summarizeDiscordPayload(error.response?.data),
+    cause: summarizeDiscordPayload(error.cause),
   };
 }
 
@@ -422,10 +452,11 @@ function logHandlerRunFailure(input: {
   interaction: ChatInputCommandInteraction;
   runId: string;
   handlerName: string;
+  durationMs: number;
   error: unknown;
 }): void {
   console.error(
-    `[interaction-error] stage=handler_run_failed command=${input.interaction.commandName} subcommand=${getInteractionSubcommandPath(input.interaction)} handler=${input.handlerName} guild=${input.interaction.guildId ?? "DM"} user=${input.interaction.user.id} interaction=${input.interaction.id} runId=${input.runId} deferred=${Boolean(input.interaction.deferred)} replied=${Boolean(input.interaction.replied)} error=${safeDiagnosticJson(summarizeDiscordRestError(input.error), 6000, 800)}`,
+    `[interaction-error] stage=handler_run_failed command=${input.interaction.commandName} subcommand=${getInteractionSubcommandPath(input.interaction)} handler=${input.handlerName} guild=${input.interaction.guildId ?? "DM"} user=${input.interaction.user.id} interaction=${input.interaction.id} runId=${input.runId} durationMs=${input.durationMs} deferred=${Boolean(input.interaction.deferred)} replied=${Boolean(input.interaction.replied)} error=${safeDiagnosticJson(summarizeDiscordRestError(input.error), 6000, 800)}`,
   );
 }
 
@@ -2310,6 +2341,7 @@ const handleSlashCommand = async (
               interaction,
               runId,
               handlerName,
+              durationMs: Date.now() - executionStartedAtMs,
               error: err,
             });
           }
