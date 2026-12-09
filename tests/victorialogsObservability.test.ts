@@ -1,7 +1,10 @@
 import { createServer } from "node:http";
 import { PassThrough } from "node:stream";
 import { EventEmitter } from "node:events";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { formatDozzleLogLine } from "../src/helper/dozzleLogger";
 import { formatError } from "../src/helper/formatError";
@@ -33,6 +36,28 @@ const DIAGNOSTICS = "docs/diagnostics/dusk-operations-dashboard-2290.md";
 const DASHBOARD = "ops/observability/grafana/dashboards/dusk-operations.json";
 const ACCEPTANCE_SCRIPT = "ops/observability/scripts/accept-disposable-runtime.sh";
 const GRAFANA_COMMAND_USAGE_FIXTURE = "tests/fixtures/grafana-command-usage-real-rows.json";
+const GRAFANA_NO_DATA_FIXTURE = "tests/fixtures/grafana-no-data-null-value-response.json";
+const NO_DATA_VALIDATOR = "ops/observability/scripts/assert-grafana-no-data.py";
+// Windows can expose a non-functional `python3` store alias, so probe before using it.
+const PYTHON = spawnSync("python3", ["--version"]).status === 0 ? "python3" : "python";
+
+function runNoDataValidator(body: string): number | null {
+  const directory = mkdtempSync(join(tmpdir(), "grafana-no-data-"));
+  try {
+    const responsePath = join(directory, "response.json");
+    writeFileSync(responsePath, body);
+    return spawnSync(PYTHON, [NO_DATA_VALIDATOR, responsePath]).status;
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+// Same frame schema as the captured response, with different column data.
+function grafanaResponseWithValues(values: unknown[][]): string {
+  const response = JSON.parse(readFileSync(GRAFANA_NO_DATA_FIXTURE, "utf8"));
+  response.results.A.frames[0].data.values = values;
+  return JSON.stringify(response);
+}
 
 function mockDockerChild() {
   const child = new EventEmitter() as EventEmitter & {
@@ -139,6 +164,44 @@ describe("VictoriaLogs private operational observability", () => {
       ]),
     );
     expect(rows.every((row) => metricValue(row, "invocations"))).toBe(true);
+  });
+
+  it("accepts the captured null-valued Grafana response as no data", () => {
+    expect(runNoDataValidator(readFileSync(GRAFANA_NO_DATA_FIXTURE, "utf8"))).toBe(0);
+  });
+
+  it.each([
+    ["no frames", JSON.stringify({ results: { A: { status: 200, frames: [] } } })],
+    ["empty columns", grafanaResponseWithValues([[], []])],
+    ["no columns", grafanaResponseWithValues([])],
+    ["several null samples", grafanaResponseWithValues([[1577923200000, 1577923201000], [null, null]])],
+  ])("accepts a successful empty Grafana response: %s", (_name, body) => {
+    expect(runNoDataValidator(body)).toBe(0);
+  });
+
+  it.each([
+    ["numeric value", grafanaResponseWithValues([[1577923200000], [42]])],
+    ["numeric zero", grafanaResponseWithValues([[1577923200000], [0]])],
+    ["value after a null", grafanaResponseWithValues([[1577923200000, 1577923201000], [null, 1]])],
+    ["string value", grafanaResponseWithValues([[1577923200000], [""]])],
+  ])("rejects a Grafana response containing metric data: %s", (_name, body) => {
+    expect(runNoDataValidator(body)).toBe(1);
+  });
+
+  it.each([
+    ["invalid JSON", "{"],
+    ["non-object body", "[]"],
+    ["missing results", "{}"],
+    ["missing query result", JSON.stringify({ results: {} })],
+    ["query error", JSON.stringify({ results: { A: { status: 200, error: "query failed", frames: [] } } })],
+    ["error status", JSON.stringify({ results: { A: { status: 500, frames: [] } } })],
+    ["missing frames", JSON.stringify({ results: { A: { status: 200 } } })],
+    ["empty frame object", JSON.stringify({ results: { A: { status: 200, frames: [{}] } } })],
+    ["missing value column", grafanaResponseWithValues([[1577923200000]])],
+    ["uneven columns", grafanaResponseWithValues([[1577923200000], []])],
+    ["non-list column", grafanaResponseWithValues([[1577923200000], null as unknown as unknown[]])],
+  ])("rejects a malformed or failed Grafana response: %s", (_name, body) => {
+    expect(runNoDataValidator(body)).toBe(1);
   });
 
   it("forwards mixed application stdout/stderr, reconnects, and exposes gaps", async () => {
@@ -261,6 +324,7 @@ describe("VictoriaLogs private operational observability", () => {
     expect(dashboard).toContain("source:docker-jsonfile");
     expect(dashboard).not.toContain("Current source emission is the Compo handler watchdog");
     expect(readFileSync(ACCEPTANCE_SCRIPT, "utf8")).toContain("/api/ds/query");
+    expect(readFileSync(ACCEPTANCE_SCRIPT, "utf8")).toContain('python3 "$no_data_validator" "$last_result"');
     expect(readFileSync(ACCEPTANCE_SCRIPT, "utf8")).toContain("--tail=all");
   });
 });

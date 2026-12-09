@@ -6,6 +6,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 compose_file="$repo_root/ops/observability/docker-compose.yml"
 forwarder="$repo_root/ops/observability/scripts/stream-docker-logs.js"
 forwarder_path="/usr/local/libexec/clashcookies-stream-docker-logs.js"
+no_data_validator="$repo_root/ops/observability/scripts/assert-grafana-no-data.py"
 helper_source="$repo_root/ops/observability/clashcookies-docker-logs"
 sudoers_source="$repo_root/ops/observability/clashcookies-observability.sudoers"
 helper_path="/usr/local/libexec/clashcookies-docker-logs"
@@ -57,7 +58,7 @@ if [[ "${GITHUB_ACTIONS:-}" != "true" || "${RUNNER_OS:-}" != "Linux" ]]; then
   exit 2
 fi
 
-for required_file in "$compose_file" "$forwarder" "$helper_source" "$sudoers_source"; do
+for required_file in "$compose_file" "$forwarder" "$helper_source" "$sudoers_source" "$no_data_validator"; do
   [[ -r "$required_file" ]] || { echo "missing required repository file: $required_file" >&2; exit 2; }
 done
 
@@ -428,20 +429,9 @@ if ! last_http_status="$(curl --fail-with-body -sS -u "admin:$password" -H 'Cont
 elif ! jq -e '.results.A != null and (.results.A.error // null) == null' "$last_result" >/dev/null; then
   body_excerpt="$(response_excerpt "$last_result")" || body_excerpt="<unable to read response body>"
   record_acceptance_failure "no_data" "response" "$last_http_status" "$body_excerpt"
-elif ! python3 - "$last_result" <<'PY'
-import json, sys
-payload = json.load(open(sys.argv[1], encoding="utf-8"))
-frames = payload.get("results", {}).get("A", {}).get("frames", [])
-assert isinstance(frames, list), payload
-row_count = 0
-for frame in frames:
-    values = frame.get("data", {}).get("values", []) or []
-    row_count += max((len(column) for column in values), default=0)
-assert row_count == 0, payload
-PY
-then
+elif ! python3 "$no_data_validator" "$last_result"; then
   body_excerpt="$(response_excerpt "$last_result")" || body_excerpt="<unable to read response body>"
-  record_acceptance_failure "no_data" "frame_semantics" "expected zero rows in a valid empty frame response" "$body_excerpt"
+  record_acceptance_failure "no_data" "frame_semantics" "expected a valid response with no non-null metric values" "$body_excerpt"
 fi
 
 if ! "${compose[@]}" stop grafana >/dev/null; then
