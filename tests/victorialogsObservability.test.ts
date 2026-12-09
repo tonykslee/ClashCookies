@@ -32,6 +32,7 @@ const OBSERVABILITY_DOCS = "docs/observability.md";
 const DIAGNOSTICS = "docs/diagnostics/dusk-operations-dashboard-2290.md";
 const DASHBOARD = "ops/observability/grafana/dashboards/dusk-operations.json";
 const ACCEPTANCE_SCRIPT = "ops/observability/scripts/accept-disposable-runtime.sh";
+const GRAFANA_COMMAND_USAGE_FIXTURE = "tests/fixtures/grafana-command-usage-real-rows.json";
 
 function mockDockerChild() {
   const child = new EventEmitter() as EventEmitter & {
@@ -124,6 +125,20 @@ describe("VictoriaLogs private operational observability", () => {
       durationMs: 123,
       message: expect.stringContaining("durationMs=123"),
     });
+  });
+
+  it("regresses the captured Grafana metric-name and Value response shape", () => {
+    const rows = JSON.parse(readFileSync(GRAFANA_COMMAND_USAGE_FIXTURE, "utf8")) as Array<Record<string, unknown>>;
+    const metricValue = (row: Record<string, unknown>, name: string) => row.__name__ === name && row.Value === 1;
+
+    expect(rows).toHaveLength(2);
+    expect(rows).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ command: "accounts", user: "123456789012345678" }),
+        expect.objectContaining({ command: "todo", user: "222222222222222222" }),
+      ]),
+    );
+    expect(rows.every((row) => metricValue(row, "invocations"))).toBe(true);
   });
 
   it("forwards mixed application stdout/stderr, reconnects, and exposes gaps", async () => {

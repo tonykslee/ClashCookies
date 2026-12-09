@@ -269,7 +269,29 @@ panel_results="$tmp_dir/panel-results.json"
 printf '{}\n' >"$panel_results"
 panel_failures="$tmp_dir/panel-failures.jsonl"
 : >"$panel_failures"
+acceptance_failures="$tmp_dir/acceptance-failures.jsonl"
+: >"$acceptance_failures"
 panel_target() { jq -c --arg title "$1" '.dashboard.panels[] | select(.title == $title) | .targets[0]' "$dashboard"; }
+
+response_excerpt() {
+  local result="$1"
+  if [[ -s "$result" ]]; then
+    python3 - "$result" <<'PY'
+import sys
+with open(sys.argv[1], encoding="utf-8", errors="replace") as handle:
+    sys.stdout.write(handle.read(4096))
+PY
+  fi
+}
+
+record_acceptance_failure() {
+  local phase="$1"
+  local check="$2"
+  local detail="$3"
+  local body="${4:-}"
+  jq -n --arg phase "$phase" --arg check "$check" --arg detail "$detail" --arg body "$body" \
+    '{phase:$phase,check:$check,detail:$detail,response_body:$body}' >>"$acceptance_failures"
+}
 
 record_panel_failure() {
   local title="$1"
@@ -278,16 +300,10 @@ record_panel_failure() {
   local result="$4"
   local body_excerpt
   body_excerpt=""
-  if [[ -s "$result" ]]; then
-    body_excerpt="$(python3 - "$result" <<'PY'
-import sys
-with open(sys.argv[1], encoding="utf-8", errors="replace") as handle:
-    sys.stdout.write(handle.read(4096))
-PY
-)" || body_excerpt="<unable to read response body>"
-  fi
+  body_excerpt="$(response_excerpt "$result")" || body_excerpt="<unable to read response body>"
   jq -n --arg panel "$title" --arg phase "$phase" --arg http_status "$http_status" --arg body "$body_excerpt" \
     '{panel:$panel,phase:$phase,http_status:$http_status,response_body:$body}' >>"$panel_failures"
+  record_acceptance_failure "panel_query" "$title" "$phase http_status=${http_status:-unknown}" "$body_excerpt"
   if jq --arg title "$title" --arg phase "$phase" --arg http_status "$http_status" --arg body "$body_excerpt" \
     '. + {($title): {ok: false, phase: $phase, http_status: $http_status, response_body: $body}}' "$panel_results" >"$tmp_dir/panel-results.next"; then
     mv "$tmp_dir/panel-results.next" "$panel_results"
@@ -374,27 +390,29 @@ query_panel "Command failures" >"$tmp_dir/command-failures.result"
 query_panel "Severity trend" >"$tmp_dir/severity.result"
 query_panel "Data freshness evidence" >"$tmp_dir/freshness.result"
 
-if [[ -s "$panel_failures" ]]; then
-  echo "Grafana panel outcomes (all panels):" >&2
-  jq '.' "$panel_results" >&2
-  echo "Grafana panel query failures (all panels):" >&2
-  jq -s '.' "$panel_failures" >&2
-  exit 1
-fi
-
-python3 - "$panel_results" "$fixture_user_id" "$fixture_second_user_id" <<'PY'
+semantic_results="$tmp_dir/semantic-results.json"
+python3 - "$panel_results" "$fixture_user_id" "$fixture_second_user_id" >"$semantic_results" <<'PY'
 import json, sys
 panels = json.load(open(sys.argv[1], encoding="utf-8"))
 user_id, second_user_id = sys.argv[2:]
 def number(value): return float(value) if value is not None else None
-def rows(title): return panels[title]["rows"]
-assert any(str(r.get("command")) == "accounts" and str(r.get("user")) == user_id and number(r.get("invocations")) == 1 for r in rows("Command usage")), rows("Command usage")
-assert any(str(r.get("command")) == "todo" and str(r.get("user")) == second_user_id and number(r.get("invocations")) == 1 for r in rows("Command usage")), rows("Command usage")
-assert any(str(r.get("command")) == "accounts" and number(r.get("avg_duration_ms")) == 42 for r in rows("Command latency")), rows("Command latency")
-assert any(str(r.get("command")) == "todo" and str(r.get("errorCategory")) == "upstream_api" and number(r.get("failures")) == 1 for r in rows("Command failures")), rows("Command failures")
-assert any(str(r.get("level")) == "error" and number(r.get("log_count")) == 1 for r in rows("Severity trend")), rows("Severity trend")
-assert any(str(r.get("event")) == "cycle_complete" and number(r.get("completions")) == 2 for r in rows("Data freshness evidence")), rows("Data freshness evidence")
+def rows(title): return panels.get(title, {}).get("rows", [])
+def metric(row, name, value):
+    return str(row.get("__name__")) == name and number(row.get("Value")) == value
+failures = []
+def check(name, condition, title):
+    if not condition:
+        failures.append({"phase": "semantic", "check": name, "detail": "expected Grafana metric-name/Value row", "rows": rows(title)[:5]})
+check("command usage accounts", any(str(r.get("command")) == "accounts" and str(r.get("user")) == user_id and metric(r, "invocations", 1) for r in rows("Command usage")), "Command usage")
+check("command usage todo", any(str(r.get("command")) == "todo" and str(r.get("user")) == second_user_id and metric(r, "invocations", 1) for r in rows("Command usage")), "Command usage")
+check("command latency accounts", any(str(r.get("command")) == "accounts" and metric(r, "avg_duration_ms", 42) for r in rows("Command latency")), "Command latency")
+check("command failures todo", any(str(r.get("command")) == "todo" and str(r.get("errorCategory")) == "upstream_api" and metric(r, "failures", 1) for r in rows("Command failures")), "Command failures")
+check("severity error", any(str(r.get("level")) == "error" and metric(r, "log_count", 1) for r in rows("Severity trend")), "Severity trend")
+check("freshness cycle complete", any(str(r.get("event")) == "cycle_complete" and metric(r, "completions", 2) for r in rows("Data freshness evidence")), "Data freshness evidence")
+print(json.dumps(failures, separators=(",", ":")))
 PY
+
+jq -c '.[]' "$semantic_results" >>"$acceptance_failures"
 
 last_target="$tmp_dir/last-target.json"
 last_request="$tmp_dir/last-request.json"
@@ -402,23 +420,15 @@ last_result="$tmp_dir/last-result.json"
 panel_target "Last forwarded record" >"$last_target"
 jq -n --slurpfile target "$last_target" \
   '{queries:[($target[0] + {refId:"A",datasource:{type:"victoriametrics-logs-datasource",uid:"clashcookies-victorialogs"},intervalMs:(($target[0].intervalMs // 1000) | tostring | tonumber)})],from:"2020-01-01T00:00:00Z",to:"2020-01-02T00:00:00Z"}' >"$last_request"
+last_http_status=""
 if ! last_http_status="$(curl --fail-with-body -sS -u "admin:$password" -H 'Content-Type: application/json' \
   --data-binary @"$last_request" -o "$last_result" -w '%{http_code}' "$grafana_url/api/ds/query" 2>"$last_result.curl-error")"; then
-  echo "Grafana no-data query returned an error" >&2
-  echo "HTTP status: ${last_http_status:-transport error}" >&2
-  python3 - "$last_result" <<'PY' >&2
-import sys
-with open(sys.argv[1], encoding="utf-8", errors="replace") as handle:
-    sys.stderr.write(handle.read(4096))
-PY
-  exit 1
-fi
-if ! jq -e '.results.A != null and (.results.A.error // null) == null' "$last_result" >/dev/null; then
-  echo "Grafana no-data query returned an error" >&2
-  jq -c '{error:(.results.A.error // .error // null), status:(.results.A.status // .status // null), frame_count:([.results.A.frames // [] | .[]] | length)}' "$last_result" >&2
-  exit 1
-fi
-python3 - "$last_result" <<'PY'
+  body_excerpt="$(response_excerpt "$last_result")" || body_excerpt="<unable to read response body>"
+  record_acceptance_failure "no_data" "http" "${last_http_status:-transport error}" "$body_excerpt"
+elif ! jq -e '.results.A != null and (.results.A.error // null) == null' "$last_result" >/dev/null; then
+  body_excerpt="$(response_excerpt "$last_result")" || body_excerpt="<unable to read response body>"
+  record_acceptance_failure "no_data" "response" "$last_http_status" "$body_excerpt"
+elif ! python3 - "$last_result" <<'PY'
 import json, sys
 payload = json.load(open(sys.argv[1], encoding="utf-8"))
 frames = payload.get("results", {}).get("A", {}).get("frames", [])
@@ -429,17 +439,44 @@ for frame in frames:
     row_count += max((len(column) for column in values), default=0)
 assert row_count == 0, payload
 PY
+then
+  body_excerpt="$(response_excerpt "$last_result")" || body_excerpt="<unable to read response body>"
+  record_acceptance_failure "no_data" "frame_semantics" "expected zero rows in a valid empty frame response" "$body_excerpt"
+fi
 
-"${compose[@]}" stop grafana >/dev/null
-if curl -fsS "$grafana_url/api/health" >/dev/null 2>&1; then echo "Grafana remained reachable after stop" >&2; exit 1; fi
-curl -fsS "$victoria_url/health" >/dev/null
-"${compose[@]}" start grafana >/dev/null
-for attempt in $(seq 1 30); do
-  if curl -fsS -u "admin:$password" "$grafana_url/api/health" >/dev/null 2>&1; then break; fi
-  [[ "$attempt" == 30 ]] && { echo "Grafana did not recover after restart" >&2; exit 1; }
-  sleep 2
-done
-curl -fsS -u "admin:$password" "$grafana_url/api/dashboards/uid/dusk-operations" | jq -e '.dashboard.uid == "dusk-operations"' >/dev/null
+if ! "${compose[@]}" stop grafana >/dev/null; then
+  record_acceptance_failure "restart" "stop_grafana" "compose stop failed"
+elif curl -fsS "$grafana_url/api/health" >/dev/null 2>&1; then
+  record_acceptance_failure "restart" "grafana_stopped" "Grafana remained reachable after stop"
+fi
+if ! curl -fsS "$victoria_url/health" >/dev/null; then
+  record_acceptance_failure "restart" "victoria_survived_grafana_stop" "VictoriaLogs health failed while Grafana was stopped"
+fi
+if ! "${compose[@]}" start grafana >/dev/null; then
+  record_acceptance_failure "restart" "start_grafana" "compose start failed"
+else
+  grafana_restarted=0
+  for attempt in $(seq 1 30); do
+    if curl -fsS -u "admin:$password" "$grafana_url/api/health" >/dev/null 2>&1; then
+      grafana_restarted=1
+      break
+    fi
+    [[ "$attempt" == 30 ]] || sleep 2
+  done
+  if [[ "$grafana_restarted" != 1 ]]; then
+    record_acceptance_failure "restart" "grafana_recovered" "Grafana did not recover after restart"
+  elif ! curl -fsS -u "admin:$password" "$grafana_url/api/dashboards/uid/dusk-operations" | jq -e '.dashboard.uid == "dusk-operations"' >/dev/null; then
+    record_acceptance_failure "restart" "dashboard_persisted" "dashboard UID was not readable after Grafana restart"
+  fi
+fi
+
+if [[ -s "$acceptance_failures" ]]; then
+  echo "Grafana panel outcomes (all panels):" >&2
+  jq '.' "$panel_results" >&2
+  echo "Observability acceptance failures (all phases):" >&2
+  jq -s '.' "$acceptance_failures" >&2
+  exit 1
+fi
 
 grafana_container="$("${compose[@]}" ps -q grafana)"
 victoria_container="$("${compose[@]}" ps -q victoria-logs)"
