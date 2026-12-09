@@ -133,6 +133,8 @@ wait_for_health() {
     sleep 2
   done
   echo "VictoriaLogs/Grafana did not become healthy" >&2
+  "${compose[@]}" --profile grafana ps >&2 || true
+  "${compose[@]}" --profile grafana logs --no-color --tail=200 victoria-logs grafana >&2 || true
   exit 1
 }
 wait_for_health
