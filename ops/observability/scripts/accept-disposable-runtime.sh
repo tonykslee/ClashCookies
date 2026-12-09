@@ -193,7 +193,11 @@ sudo -u "$service_user" /usr/bin/node "$forwarder" \
   --since=30s >"$tmp_dir/forwarder.log" 2>&1 &
 forwarder_pid=$!
 sleep 3
-kill -0 "$forwarder_pid"
+if ! kill -0 "$forwarder_pid" 2>/dev/null; then
+  echo "forwarder exited before initial liveness assertion" >&2
+  sed -n '1,120p' "$tmp_dir/forwarder.log" >&2
+  exit 1
+fi
 grep -q 'event=source_connected' "$tmp_dir/forwarder.log"
 
 if timeout 3s sudo -u "$service_user" sudo -n "$helper_path" --since=1s >/dev/null 2>&1; then
@@ -216,7 +220,11 @@ helper_rejected=1
 docker rm -f clashcookies-app >/dev/null
 run_fixture second
 sleep 4
-kill -0 "$forwarder_pid"
+if ! kill -0 "$forwarder_pid" 2>/dev/null; then
+  echo "forwarder exited before reconnect liveness assertion" >&2
+  sed -n '1,160p' "$tmp_dir/forwarder.log" >&2
+  exit 1
+fi
 grep -q 'event=source_gap' "$tmp_dir/forwarder.log"
 grep -q 'event=source_reconnect' "$tmp_dir/forwarder.log"
 
