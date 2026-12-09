@@ -275,13 +275,16 @@ the ingestion endpoint. The systemd unit uses the fixed root helper and a
 dedicated non-Docker-group identity; verify the helper, sudoers rule, checkout
 path, and source-redacted application release before enabling it.
 
-The disposable runtime round trip is prepared in
-`ops/observability/scripts/accept-disposable-runtime.sh`. It builds and starts
-only the optional VictoriaLogs/Grafana evaluation services, seeds disposable
-source-redacted `accounts`/`todo` outcome records, queries Grafana's real
-datasource API for the provisioned panels, and verifies the fixed helper's
-allowed and rejected invocations. It never enables the host unit and does not
-use `docker compose down -v`.
+The disposable runtime round trip is path-gated into the existing GitHub-hosted
+Linux `Real Docker lifecycle` job through
+`ops/observability/scripts/accept-disposable-runtime.sh`. The script creates a
+fresh synthetic Grafana password, unique project/ports and disposable volumes,
+seeds source-redacted `accounts`/`todo` records through real Docker stdout and
+stderr, queries Grafana's real datasource API using the provisioned panel
+targets, and verifies source replacement/reconnect, restricted helper
+allow/deny, no-data, and Grafana restart persistence. It must not be run on
+OVH or a live host, never enables the host unit, and does not use
+`docker compose down -v`.
 
 ### Private UI access and useful queries
 

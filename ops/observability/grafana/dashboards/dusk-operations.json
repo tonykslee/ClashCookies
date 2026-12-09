@@ -22,7 +22,7 @@
       "gridPos": {"h": 5, "w": 6, "x": 0, "y": 4},
       "fieldConfig": {"defaults": {"noValue": "No forwarded records"}, "overrides": []},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "orientation": "auto", "colorMode": "value", "graphMode": "none", "justifyMode": "auto"},
-      "targets": [{"refId": "A", "expr": "{app=\"clashcookies\"} source:docker-jsonfile (component:interaction OR component:interaction-error OR component:console) | stats max(_time) as last_seen", "queryType": "stats", "maxDataPoints": 100}]
+      "targets": [{"refId": "A", "expr": "{app=\"clashcookies\"} source:docker-jsonfile | stats max(_time) as last_seen", "queryType": "stats", "maxDataPoints": 100}]
     },
     {
       "type": "timeseries",
@@ -81,11 +81,11 @@
     {
       "type": "timeseries",
       "title": "Command usage",
-      "description": "One bounded outcome record from the general slash-command lifecycle owner per completed or failed slash command; handler completion is not business-success evidence.",
+      "description": "One bounded outcome record from the general slash-command lifecycle owner per completed or failed slash command, grouped by exact Discord user; handler completion is not business-success evidence.",
       "gridPos": {"h": 8, "w": 8, "x": 0, "y": 20},
       "fieldConfig": {"defaults": {"noValue": "No command outcome records"}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
-      "targets": [{"refId": "A", "expr": "{app=\"clashcookies\"} component:interaction stage:command_outcome | stats by (command, subcommand) count() as invocations", "queryType": "statsRange", "interval": "5m", "maxDataPoints": 144}]
+      "targets": [{"refId": "A", "expr": "{app=\"clashcookies\"} component:interaction stage:command_outcome | stats by (command, subcommand, user) count() as invocations", "queryType": "statsRange", "interval": "5m", "maxDataPoints": 144}]
     },
     {
       "type": "timeseries",
@@ -134,5 +134,5 @@
   "timezone": "browser",
   "title": "Dusk Operations",
   "uid": "dusk-operations",
-  "version": 3
+  "version": 4
 }

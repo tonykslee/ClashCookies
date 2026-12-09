@@ -109,6 +109,15 @@ jobs:
           if [[ "$EVENT_NAME" == "pull_request" ]]; then base="$PR_BASE_SHA"; else base="$PUSH_BEFORE_SHA"; fi
           classification="$(python scripts/ci_validation.py classify --base "$base" --head "$GITHUB_SHA" --event "$EVENT_NAME" --ref-name "$GITHUB_REF_NAME" --pr-base-ref "$PR_BASE_REF" --pr-head-ref "$PR_HEAD_REF" --pr-head-sha "$PR_HEAD_SHA" --pr-head-repository "$PR_HEAD_REPOSITORY" --repository "$GITHUB_REPOSITORY")"
           echo "run_full=$(printf '%s' "$classification" | jq -r '.runFull')" >> "$GITHUB_OUTPUT"
+          head="$GITHUB_SHA"
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_HEAD_SHA" ]]; then head="$PR_HEAD_SHA"; fi
+          changed_paths="$(git diff --name-only "$base" "$head")"
+          if printf '%s\n' "$changed_paths" | grep -Eq '^(ops/observability/|src/helper/logRedaction\.ts$|src/listeners/interactionCreate\.ts$|tests/victorialogsObservability\.test\.ts$|tests/interactionCreate\.test\.ts$|\.github/workflows/ci\.yml$)'; then
+            echo 'run_observability=true' >> "$GITHUB_OUTPUT"
+            echo 'Disposable observability acceptance: enabled for this change set' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'run_observability=false' >> "$GITHUB_OUTPUT"
+          fi
           printf '%s\n' "$classification" | jq -r '"Docker profile: \(.classification) / \(.profile)"' >> "$GITHUB_STEP_SUMMARY"
       - name: Setup Node.js
         if: steps.changes.outputs.run_full == 'true'
@@ -124,3 +133,16 @@ jobs:
         env:
           REQUIRE_DOCKER_LIFECYCLE: "1"
         run: npx vitest run tests/deploy-prod-docker.integration.test.ts
+      - name: Run disposable observability runtime acceptance
+        if: steps.changes.outputs.run_full == 'true' && steps.changes.outputs.run_observability == 'true'
+        env:
+          OBSERVABILITY_EVIDENCE_FILE: ${{ runner.temp }}/clashcookies-observability-runtime-evidence.json
+        run: bash ops/observability/scripts/accept-disposable-runtime.sh
+      - name: Upload disposable observability evidence
+        if: steps.changes.outputs.run_full == 'true' && steps.changes.outputs.run_observability == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: clashcookies-observability-runtime-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/clashcookies-observability-runtime-evidence.json
+          if-no-files-found: error
+          retention-days: 14

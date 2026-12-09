@@ -4,120 +4,314 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 compose_file="$repo_root/ops/observability/docker-compose.yml"
-password_file="${GRAFANA_ADMIN_PASSWORD_FILE:-/etc/clashcookies/grafana-admin-password}"
-project_name="clashcookies-observability-acceptance"
-grafana_url="http://127.0.0.1:3000"
-victoria_url="http://127.0.0.1:9428"
-helper_path="${CLASHCOOKIES_LOG_HELPER:-/usr/local/libexec/clashcookies-docker-logs}"
+forwarder="$repo_root/ops/observability/scripts/stream-docker-logs.js"
+helper_source="$repo_root/ops/observability/clashcookies-docker-logs"
+sudoers_source="$repo_root/ops/observability/clashcookies-observability.sudoers"
+helper_path="/usr/local/libexec/clashcookies-docker-logs"
+sudoers_path="/etc/sudoers.d/clashcookies-observability"
+service_user="clashcookies-observability"
+evidence_file="${OBSERVABILITY_EVIDENCE_FILE:-${RUNNER_TEMP:-/tmp}/clashcookies-observability-runtime-evidence.json}"
 tmp_dir="$(mktemp -d)"
+project_name="clashcookies-observability-acceptance-${GITHUB_RUN_ID:-local}-${RANDOM}"
+grafana_port=""
+victoria_port=""
+forwarder_pid=""
+created_user=0
+fixture_log_path=""
+fixture_user_id="123456789012345678"
+fixture_guild_id="987654321098765432"
+fixture_second_user_id="222222222222222222"
 
 cleanup() {
+  set +e
+  if [[ -n "$forwarder_pid" ]] && kill -0 "$forwarder_pid" 2>/dev/null; then
+    kill -TERM "$forwarder_pid" 2>/dev/null
+    wait "$forwarder_pid" 2>/dev/null
+  fi
+  docker rm -f clashcookies-app >/dev/null 2>&1 || true
+  COMPOSE_PROJECT_NAME="$project_name" GRAFANA_ADMIN_PASSWORD_FILE="$tmp_dir/grafana-password" \
+    VICTORIA_PORT="${victoria_port:-0}" GRAFANA_PORT="${grafana_port:-0}" \
+    docker compose -f "$compose_file" -f "$tmp_dir/compose-override.yml" --profile grafana down >/dev/null 2>&1 || true
+  sudo rm -f "$helper_path" "$sudoers_path" >/dev/null 2>&1 || true
+  if [[ "$created_user" == 1 ]]; then
+    sudo userdel "$service_user" >/dev/null 2>&1 || true
+  fi
   rm -rf "$tmp_dir"
-  COMPOSE_PROJECT_NAME="$project_name" docker compose -f "$compose_file" --profile grafana down >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
 require_command() {
-  command -v "$1" >/dev/null 2>&1 || {
-    echo "missing required command: $1" >&2
-    exit 2
-  }
+  command -v "$1" >/dev/null 2>&1 || { echo "missing required command: $1" >&2; exit 2; }
 }
 
-require_command docker
-require_command curl
-require_command jq
+for command_name in docker curl jq python3 sudo sha256sum timeout; do
+  require_command "$command_name"
+done
 
-if [[ ! -r "$password_file" ]]; then
-  echo "GRAFANA_ADMIN_PASSWORD_FILE is not readable: $password_file" >&2
+if [[ "${GITHUB_ACTIONS:-}" != "true" || "${RUNNER_OS:-}" != "Linux" ]]; then
+  echo "refusing runtime acceptance outside a GitHub-hosted Linux runner" >&2
   exit 2
 fi
 
-password="$(<"$password_file")"
-if [[ -z "$password" || "$password" == *$'\n'* ]]; then
-  echo "Grafana password file must contain one non-empty line" >&2
+for required_file in "$compose_file" "$forwarder" "$helper_source" "$sudoers_source"; do
+  [[ -r "$required_file" ]] || { echo "missing required repository file: $required_file" >&2; exit 2; }
+done
+
+if docker ps -a --format '{{.Names}}' | grep -E -x 'clashcookies-(app|victoria-logs|grafana)'; then
+  echo "refusing fixed-name collision" >&2
   exit 2
 fi
 
-compose=(env COMPOSE_PROJECT_NAME="$project_name" docker compose -f "$compose_file")
+python3 - <<'PY'
+import socket
+for port in (3000, 9428):
+    with socket.socket() as sock:
+        sock.settimeout(0.25)
+        try:
+            sock.connect(("127.0.0.1", port))
+        except OSError:
+            continue
+        raise SystemExit(f"fixed port {port} is already listening")
+PY
+
+choose_port() {
+  python3 - <<'PY'
+import socket
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1", 0))
+    print(sock.getsockname()[1])
+PY
+}
+
+grafana_port="$(choose_port)"
+victoria_port="$(choose_port)"
+if [[ "$grafana_port" == "$victoria_port" ]]; then victoria_port="$(choose_port)"; fi
+
+python3 - <<'PY' "$evidence_file"
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+path.parent.mkdir(parents=True, exist_ok=True)
+PY
+python3 - <<'PY' "$tmp_dir/grafana-password"
+from pathlib import Path
+import secrets, sys
+path = Path(sys.argv[1])
+path.write_text(secrets.token_urlsafe(32) + "\n", encoding="utf-8")
+path.chmod(0o600)
+PY
+
+cat >"$tmp_dir/compose-override.yml" <<'EOF'
+services:
+  victoria-logs:
+    container_name: !reset null
+    ports: !reset
+      - "127.0.0.1:${VICTORIA_PORT}:9428"
+  grafana:
+    container_name: !reset null
+    ports: !reset
+      - "127.0.0.1:${GRAFANA_PORT}:3000"
+EOF
+
+compose=(env "COMPOSE_PROJECT_NAME=$project_name" "GRAFANA_ADMIN_PASSWORD_FILE=$tmp_dir/grafana-password" "VICTORIA_PORT=$victoria_port" "GRAFANA_PORT=$grafana_port" docker compose -f "$compose_file" -f "$tmp_dir/compose-override.yml")
+"${compose[@]}" config >"$tmp_dir/compose.config.yml"
+if grep -E 'clashcookies-(victoria-logs|grafana)|127\.0\.0\.1:(3000|9428):' "$tmp_dir/compose.config.yml"; then
+  echo "compose override did not remove fixed names or ports" >&2
+  exit 1
+fi
+
 "${compose[@]}" --profile grafana build grafana
 "${compose[@]}" --profile grafana up -d victoria-logs grafana
 
-for attempt in $(seq 1 30); do
-  if curl -fsS "$victoria_url/health" >/dev/null 2>&1 &&
-    curl -fsS -u "admin:$password" "$grafana_url/api/health" >/dev/null 2>&1; then
-    break
-  fi
-  if [[ "$attempt" == 30 ]]; then
-    echo "VictoriaLogs/Grafana did not become healthy" >&2
-    exit 1
-  fi
-  sleep 2
-done
+password="$(<"$tmp_dir/grafana-password")"
+grafana_url="http://127.0.0.1:${grafana_port}"
+victoria_url="http://127.0.0.1:${victoria_port}"
+wait_for_health() {
+  local attempt
+  for attempt in $(seq 1 60); do
+    if curl -fsS "$victoria_url/health" >/dev/null 2>&1 && curl -fsS -u "admin:$password" "$grafana_url/api/health" >/dev/null 2>&1; then return 0; fi
+    sleep 2
+  done
+  echo "VictoriaLogs/Grafana did not become healthy" >&2
+  exit 1
+}
+wait_for_health
 
-now="$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"
-cat >"$tmp_dir/seed.jsonl" <<EOF
-$(jq -nc --arg ts "$now" '{timestamp:$ts,app:"clashcookies",level:"info",source:"docker-jsonfile",component:"interaction",stage:"command_outcome",command:"accounts",subcommand:"root",user:"123456789012345678",guild:"987654321098765432",interaction:"111111111111111111",runId:"111111111111111111:accept",durationMs:42,status:"completed",outcome:"handler_completed",message:"[info] [interaction] stage=command_outcome command=accounts subcommand=root user=123456789012345678 guild=987654321098765432 durationMs=42 status=completed outcome=handler_completed"}')
-$(jq -nc --arg ts "$now" '{timestamp:$ts,app:"clashcookies",level:"error",source:"docker-jsonfile",component:"interaction",stage:"command_outcome",command:"todo",subcommand:"root",user:"123456789012345679",guild:"987654321098765432",interaction:"222222222222222222",runId:"222222222222222222:accept",durationMs:91,status:"failed",outcome:"handler_failed",errorCategory:"upstream_api",errorCode:"HTTP_503",message:"[error] [interaction] stage=command_outcome command=todo subcommand=root user=123456789012345679 guild=987654321098765432 durationMs=91 status=failed outcome=handler_failed errorCategory=upstream_api errorCode=HTTP_503"}')
-$(jq -nc --arg ts "$now" '{timestamp:$ts,app:"clashcookies",level:"info",source:"docker-jsonfile",component:"scheduler",event:"cycle_complete",status:"success",message:"[info] [scheduler] event=cycle_complete status=success"}')
-EOF
-curl -fsS --data-binary @"$tmp_dir/seed.jsonl" \
-  "$victoria_url/insert/jsonline?_msg_field=message&_time_field=timestamp&_stream_fields=app,level" >/dev/null
+if getent passwd "$service_user" >/dev/null 2>&1; then
+  echo "refusing existing helper identity collision: $service_user" >&2
+  exit 2
+fi
+sudo useradd --system --home-dir /var/empty --shell /usr/sbin/nologin "$service_user"
+created_user=1
+sudo install -o root -g root -m 0755 "$helper_source" "$helper_path"
+sudo install -o root -g root -m 0440 "$sudoers_source" "$sudoers_path"
+sudo visudo -cf "$sudoers_path" >/dev/null
+if id -nG "$service_user" | tr ' ' '\n' | grep -qx docker; then
+  echo "helper identity must not be in the docker group" >&2
+  exit 1
+fi
+[[ "$(stat -c '%U %a' "$helper_path")" == "root 755" ]]
+
+docker pull alpine:3.20 >/dev/null
+alpine_digests="$(docker image inspect alpine:3.20 --format '{{json .RepoDigests}}')"
+
+run_fixture() {
+  local phase="$1"
+  local script
+  if [[ "$phase" == first ]]; then
+    script='printf "%s\\n" "[info] [interaction] stage=command_outcome command=accounts subcommand=root user=123456789012345678 guild=987654321098765432 interaction=111111111111111111 runId=fixture:first durationMs=42 status=completed outcome=handler_completed token=[REDACTED] privateContent=[REDACTED]"; printf "%s\\n" "[info] [scheduler] event=cycle_complete status=success"; printf "%s\\n" "[warn] [console] event=fixture_stderr status=observed" >&2; sleep 20'
+  else
+    script='printf "%s\\n" "[info] [scheduler] event=cycle_complete status=success"; printf "%s\\n" "[error] [interaction] stage=command_outcome command=todo subcommand=root user=222222222222222222 guild=987654321098765432 interaction=222222222222222222 runId=fixture:second durationMs=91 status=failed outcome=handler_failed errorCategory=upstream_api errorCode=HTTP_503 exception=HTTP_503" >&2; sleep 20'
+  fi
+  docker run -d --name clashcookies-app --log-driver=json-file --log-opt max-size=10m --log-opt max-file=3 alpine:3.20 sh -c "$script" >/dev/null
+  sleep 1
+  fixture_log_path="$(docker inspect --format '{{.LogPath}}' clashcookies-app)"
+  fixture_streams="$(sudo jq -r 'select(.stream != null) | .stream' "$fixture_log_path" | sort -u | tr '\n' ' ')"
+  [[ "$fixture_streams" == *stdout* && "$fixture_streams" == *stderr* ]] || { echo "fixture did not produce both Docker json-file streams" >&2; exit 1; }
+}
+
+run_fixture first
+sudo -u "$service_user" /usr/bin/node "$forwarder" \
+  --source=authorized-helper --helper="$helper_path" \
+  --endpoint="$victoria_url/insert/jsonline?_msg_field=message&_time_field=timestamp&_stream_fields=app,level" \
+  --since=30s >"$tmp_dir/forwarder.log" 2>&1 &
+forwarder_pid=$!
+sleep 3
+kill -0 "$forwarder_pid"
+grep -q 'event=source_connected' "$tmp_dir/forwarder.log"
+
+if timeout 3s sudo -u "$service_user" sudo -n "$helper_path" --since=1s >/dev/null 2>&1; then
+  helper_allowed=1
+else
+  helper_status=$?
+  [[ "$helper_status" == 124 || "$helper_status" == 143 ]] || { echo "restricted helper did not run" >&2; exit 1; }
+  helper_allowed=1
+fi
+if sudo -u "$service_user" sudo -n "$helper_path" --since=1s --tail=all >/dev/null 2>&1; then
+  echo "restricted helper accepted an unexpected argument" >&2
+  exit 1
+fi
+if sudo -u "$service_user" sudo -n /usr/bin/docker ps >/dev/null 2>&1; then
+  echo "helper identity can execute Docker directly" >&2
+  exit 1
+fi
+helper_rejected=1
+
+docker rm -f clashcookies-app >/dev/null
+run_fixture second
+sleep 4
+kill -0 "$forwarder_pid"
+grep -q 'event=source_gap' "$tmp_dir/forwarder.log"
+grep -q 'event=source_reconnect' "$tmp_dir/forwarder.log"
 
 dashboard="$tmp_dir/dashboard.json"
 datasource="$tmp_dir/datasource.json"
+datasources="$tmp_dir/datasources.json"
 curl -fsS -u "admin:$password" "$grafana_url/api/dashboards/uid/dusk-operations" >"$dashboard"
 curl -fsS -u "admin:$password" "$grafana_url/api/datasources/uid/clashcookies-victorialogs/health" >"$datasource"
+curl -fsS -u "admin:$password" "$grafana_url/api/datasources" >"$datasources"
 jq -e '.dashboard.uid == "dusk-operations" and ([.dashboard.panels[]?.targets[]?] | length) >= 8' "$dashboard" >/dev/null
 jq -e '.status == "success" or .message == "Datasource is working"' "$datasource" >/dev/null
+jq -e 'length == 1 and .[0].uid == "clashcookies-victorialogs"' "$datasources" >/dev/null
+
+panel_results="$tmp_dir/panel-results.json"
+printf '{}\n' >"$panel_results"
+panel_target() { jq -c --arg title "$1" '.dashboard.panels[] | select(.title == $title) | .targets[0]' "$dashboard"; }
 
 query_panel() {
-  local title="$1"
-  local query_type="$2"
-  local expression="$3"
-  local result="$tmp_dir/${title// /_}.json"
-  jq -n \
-    --arg expr "$expression" \
-    --arg query_type "$query_type" \
-    '{queries:[{refId:"A",datasource:{type:"victoriametrics-logs-datasource",uid:"clashcookies-victorialogs"},model:{refId:"A",expr:$expr,queryType:$query_type,interval:"5m",maxDataPoints:144}}],from:"now-15m",to:"now"}' |
-    curl -fsS -u "admin:$password" -H 'Content-Type: application/json' -d @- "$grafana_url/api/ds/query" >"$result"
+  local title="$1" target="$tmp_dir/target.json" request="$tmp_dir/request.json" result="$tmp_dir/result-${title// /_}.json" rows
+  panel_target "$title" >"$target"
+  jq -e 'type == "object" and .expr and .queryType' "$target" >/dev/null
+  jq -n --slurpfile target "$target" '{queries:[{refId:"A",datasource:{type:"victoriametrics-logs-datasource",uid:"clashcookies-victorialogs"},model:($target[0] + {refId:"A",datasource:{type:"victoriametrics-logs-datasource",uid:"clashcookies-victorialogs"}})}],from:"now-15m",to:"now"}' >"$request"
+  curl -fsS -u "admin:$password" -H 'Content-Type: application/json' --data-binary @"$request" "$grafana_url/api/ds/query" >"$result"
   jq -e '.results.A.error == null' "$result" >/dev/null
-  local frames
-  frames="$(jq '[.results.A.frames // [] | .[]] | length' "$result")"
-  if [[ "$frames" -lt 1 ]]; then
-    echo "$title: no Grafana data frames returned" >&2
-    exit 1
-  fi
-  echo "$title: frames=$frames"
+  rows="$(python3 - "$result" <<'PY'
+import json, sys
+payload = json.load(open(sys.argv[1], encoding="utf-8"))
+rows = []
+for frame in payload.get("results", {}).get("A", {}).get("frames", []) or []:
+    fields = frame.get("schema", {}).get("fields", [])
+    values = frame.get("data", {}).get("values", [])
+    width = max([len(value) for value in values] or [0])
+    for index in range(width):
+        row = {}
+        for field_index, field in enumerate(fields):
+            column = values[field_index] if field_index < len(values) else []
+            if index < len(column): row[field.get("name", str(field_index))] = column[index]
+        if row: rows.append(row)
+print(json.dumps(rows, separators=(",", ":")))
+PY
+)"
+  jq --arg title "$title" --argjson rows "$rows" --argjson frames "$(jq '[.results.A.frames // [] | .[]] | length' "$result")" '. + {($title): {frames: $frames, rows: $rows}}' "$panel_results" >"$tmp_dir/panel-results.next"
+  mv "$tmp_dir/panel-results.next" "$panel_results"
+  jq -c --arg title "$title" '.[$title]' "$panel_results"
 }
 
-query_panel "command-usage" "statsRange" '{app="clashcookies"} source:docker-jsonfile component:interaction stage:command_outcome | stats by (command, subcommand) count() as invocations'
-query_panel "command-latency" "statsRange" '{app="clashcookies"} source:docker-jsonfile component:interaction stage:command_outcome durationMs:* | stats by (command, subcommand) avg(durationMs) as avg_duration_ms, max(durationMs) as max_duration_ms'
-query_panel "command-failures" "statsRange" '{app="clashcookies"} source:docker-jsonfile component:interaction stage:command_outcome status:failed | stats by (command, subcommand, errorCategory) count() as failures, avg(durationMs) as avg_duration_ms'
-query_panel "severity-trend" "statsRange" '{app="clashcookies"} (level:warn OR level:error OR level:fatal) | stats by (level) count() as log_count'
-query_panel "data-freshness" "statsRange" '{app="clashcookies"} source:docker-jsonfile (event:activity_observe_cycle_summary OR event:live_refresh_summary OR event:cycle_complete) | stats by (component, event) count() as completions'
+query_panel "Command usage" >"$tmp_dir/command-usage.result"
+query_panel "Command latency" >"$tmp_dir/command-latency.result"
+query_panel "Command failures" >"$tmp_dir/command-failures.result"
+query_panel "Severity trend" >"$tmp_dir/severity.result"
+query_panel "Data freshness evidence" >"$tmp_dir/freshness.result"
 
-if [[ "$(uname -s)" == "Linux" && -x "$helper_path" && "$(id -u)" == "0" ]]; then
-  getent passwd clashcookies-observability >/dev/null
-  sudo visudo -cf /etc/sudoers.d/clashcookies-observability >/dev/null
-  if id -nG clashcookies-observability | tr ' ' '\n' | grep -qx docker; then
-    echo "clashcookies-observability must not be in the docker group" >&2
-    exit 1
-  fi
-  test "$(stat -c '%U %a' "$helper_path")" = "root 755"
-  if timeout 3s sudo -u clashcookies-observability sudo -n "$helper_path" --since=1s >"$tmp_dir/helper.out" 2>"$tmp_dir/helper.err"; then
-    helper_status=0
-  else
-    helper_status=$?
-  fi
-  [[ "$helper_status" == 0 || "$helper_status" == 124 || "$helper_status" == 143 ]]
-  if sudo -u clashcookies-observability sudo -n "$helper_path" --since=1s --tail=all >/dev/null 2>&1; then
-    echo "helper accepted an unexpected Docker argument" >&2
-    exit 1
-  fi
-  echo "restricted helper: allowed fixed command and rejected extra argument"
-else
-  echo "restricted helper: SKIPPED (run this script as root on the disposable Linux host)"
+python3 - "$panel_results" "$fixture_user_id" "$fixture_second_user_id" <<'PY'
+import json, sys
+panels = json.load(open(sys.argv[1], encoding="utf-8"))
+user_id, second_user_id = sys.argv[2:]
+def number(value): return float(value) if value is not None else None
+def rows(title): return panels[title]["rows"]
+assert any(str(r.get("command")) == "accounts" and str(r.get("user")) == user_id and number(r.get("invocations")) == 1 for r in rows("Command usage")), rows("Command usage")
+assert any(str(r.get("command")) == "todo" and str(r.get("user")) == second_user_id and number(r.get("invocations")) == 1 for r in rows("Command usage")), rows("Command usage")
+assert any(str(r.get("command")) == "accounts" and number(r.get("avg_duration_ms")) == 42 for r in rows("Command latency")), rows("Command latency")
+assert any(str(r.get("command")) == "todo" and str(r.get("errorCategory")) == "upstream_api" and number(r.get("failures")) == 1 for r in rows("Command failures")), rows("Command failures")
+assert any(str(r.get("level")) == "error" and number(r.get("log_count")) == 1 for r in rows("Severity trend")), rows("Severity trend")
+assert any(str(r.get("event")) == "cycle_complete" and number(r.get("completions")) == 2 for r in rows("Data freshness evidence")), rows("Data freshness evidence")
+PY
+
+last_target="$tmp_dir/last-target.json"
+last_request="$tmp_dir/last-request.json"
+last_result="$tmp_dir/last-result.json"
+panel_target "Last forwarded record" >"$last_target"
+jq -n --slurpfile target "$last_target" '{queries:[{refId:"A",datasource:{type:"victoriametrics-logs-datasource",uid:"clashcookies-victorialogs"},model:($target[0] + {refId:"A",datasource:{type:"victoriametrics-logs-datasource",uid:"clashcookies-victorialogs"}})}],from:"2020-01-01T00:00:00Z",to:"2020-01-02T00:00:00Z"}' >"$last_request"
+curl -fsS -u "admin:$password" -H 'Content-Type: application/json' --data-binary @"$last_request" "$grafana_url/api/ds/query" >"$last_result"
+jq -e '.results.A.error == null' "$last_result" >/dev/null
+python3 - "$last_result" <<'PY'
+import json, sys
+payload = json.load(open(sys.argv[1], encoding="utf-8"))
+for frame in payload.get("results", {}).get("A", {}).get("frames", []) or []:
+    for column in frame.get("data", {}).get("values", []) or []:
+        assert all(value is None for value in column), payload
+PY
+
+"${compose[@]}" stop grafana >/dev/null
+if curl -fsS "$grafana_url/api/health" >/dev/null 2>&1; then echo "Grafana remained reachable after stop" >&2; exit 1; fi
+curl -fsS "$victoria_url/health" >/dev/null
+"${compose[@]}" start grafana >/dev/null
+for attempt in $(seq 1 30); do
+  if curl -fsS -u "admin:$password" "$grafana_url/api/health" >/dev/null 2>&1; then break; fi
+  [[ "$attempt" == 30 ]] && { echo "Grafana did not recover after restart" >&2; exit 1; }
+  sleep 2
+done
+curl -fsS -u "admin:$password" "$grafana_url/api/dashboards/uid/dusk-operations" | jq -e '.dashboard.uid == "dusk-operations"' >/dev/null
+
+grafana_container="$("${compose[@]}" ps -q grafana)"
+victoria_container="$("${compose[@]}" ps -q victoria-logs)"
+grafana_image_id="$(docker inspect --format '{{.Image}}' "$grafana_container")"
+victoria_image_id="$(docker inspect --format '{{.Image}}' "$victoria_container")"
+grafana_repo_digests="$(docker image inspect "$grafana_image_id" --format '{{json .RepoDigests}}')"
+victoria_repo_digests="$(docker image inspect "$victoria_image_id" --format '{{json .RepoDigests}}')"
+plugin_sha="$(sed -n 's/^ARG VICTORIALOGS_PLUGIN_SHA256=//p' "$repo_root/ops/observability/grafana/Dockerfile")"
+compose_sha="$(sha256sum "$tmp_dir/compose.config.yml" | awk '{print $1}')"
+dashboard_sha="$(sha256sum "$repo_root/ops/observability/grafana/dashboards/dusk-operations.json" | awk '{print $1}')"
+helper_sha="$(sha256sum "$helper_source" | awk '{print $1}')"
+sudoers_sha="$(sha256sum "$sudoers_source" | awk '{print $1}')"
+
+jq -n \
+  --arg workflow_sha "${GITHUB_WORKFLOW_SHA:-unknown}" --arg commit_sha "${GITHUB_SHA:-unknown}" --arg run_id "${GITHUB_RUN_ID:-unknown}" --arg workflow "${GITHUB_WORKFLOW:-unknown}" --arg project "$project_name" \
+  --arg compose_sha "$compose_sha" --arg dashboard_sha "$dashboard_sha" --arg helper_sha "$helper_sha" --arg sudoers_sha "$sudoers_sha" --arg plugin_sha "$plugin_sha" \
+  --arg grafana_image_id "$grafana_image_id" --arg victoria_image_id "$victoria_image_id" --argjson grafana_repo_digests "$grafana_repo_digests" --argjson victoria_repo_digests "$victoria_repo_digests" --argjson alpine_repo_digests "$alpine_digests" \
+  --arg user_id "$fixture_user_id" --arg guild_id "$fixture_guild_id" --arg second_user_id "$fixture_second_user_id" --argjson panels "$(cat "$panel_results")" \
+  '{schema:1,workflow_sha:$workflow_sha,commit_sha:$commit_sha,run_id:$run_id,workflow:$workflow,compose_project:$project,compose_config_sha256:$compose_sha,dashboard_sha256:$dashboard_sha,helper_sha256:$helper_sha,sudoers_sha256:$sudoers_sha,plugin_sha256:$plugin_sha,grafana_image_id:$grafana_image_id,grafana_repo_digests:$grafana_repo_digests,victoria_image_id:$victoria_image_id,victoria_repo_digests:$victoria_repo_digests,alpine_repo_digests:$alpine_repo_digests,fixtures:{user_id:$user_id,guild_id:$guild_id,second_user_id:$second_user_id},panel_results:$panels,checks:{mixed_stdout_stderr:true,source_replacement_reconnect:true,restricted_helper_allowed:true,restricted_helper_rejected:true,direct_docker_rejected:true,grafana_datasource_healthy:true,provisioned_dashboard_queries:true,no_data_window:true,victoria_logs_survived_grafana_stop:true,dashboard_persisted_after_grafana_restart:true,cleanup_registered:true}}' >"$evidence_file"
+cat "$evidence_file"
+if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+  { echo "## Disposable observability runtime acceptance"; echo; echo "- Commit: \`${GITHUB_SHA:-unknown}\`"; echo "- Workflow run: \`${GITHUB_RUN_ID:-unknown}\`"; echo "- Grafana image: \`$grafana_image_id\`"; echo "- Plugin SHA-256: \`$plugin_sha\`"; echo "- Mixed stdout/stderr, source replacement/reconnect, restricted helper, no-data, and Grafana restart persistence: passed"; echo; echo '```json'; cat "$panel_results"; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
 fi
-
-echo "disposable VictoriaLogs/Grafana acceptance passed"

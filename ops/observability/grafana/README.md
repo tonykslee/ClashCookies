@@ -39,12 +39,14 @@ docker compose -f ops/observability/docker-compose.yml --profile grafana up -d g
 docker compose -f ops/observability/docker-compose.yml --profile grafana stop grafana
 ```
 
-For disposable runtime acceptance, set `GRAFANA_ADMIN_PASSWORD_FILE` to the
-owner-created password file and run
-`ops/observability/scripts/accept-disposable-runtime.sh`. The script seeds only
-disposable source-redacted command outcome records, queries the actual Grafana
-datasource API for panel results, and checks the fixed helper's permitted and
-rejected argument paths. It does not enable the host ingestion unit.
+Disposable runtime acceptance is path-gated into the existing GitHub-hosted
+Linux `Real Docker lifecycle` job. The script creates a fresh synthetic Grafana
+password, unique project/ports, disposable volumes, and a dedicated helper
+identity; it seeds only source-redacted fixture records, queries the actual
+Grafana datasource API using the provisioned panel targets, and checks mixed
+stdout/stderr ingestion, source replacement/reconnect, helper allow/deny,
+no-data, and Grafana restart persistence. It must not be run on OVH or another
+live host, and it does not enable the host ingestion unit.
 
 The build is intentional: `GF_PLUGINS_PREINSTALL` is not used because a
 catalog lookup does not prove the release asset bytes. The Dockerfile pins the

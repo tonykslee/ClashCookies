@@ -120,7 +120,10 @@ The following are gaps, not silently invented dashboard values:
 
 ## Operational acceptance plan
 
-Run only in a disposable dev/evaluation environment after review:
+Run only in the disposable GitHub-hosted Linux `Real Docker lifecycle` job
+after review. The acceptance script fails closed on fixed-name/port collisions,
+uses a fresh synthetic Grafana password and unique project/ports, and must not
+be run on OVH or any live host:
 
 1. Verify `docker compose ... config` and build the Grafana image. Confirm the
    build downloads the official v0.35.0 asset and rejects a deliberate checksum
@@ -128,12 +131,12 @@ Run only in a disposable dev/evaluation environment after review:
 2. Start only the existing VictoriaLogs service and optional Grafana profile.
    Confirm Grafana reports the provisioned datasource healthy, the dashboard is
    present after restart, and the dashboard has no PostgreSQL datasource.
-3. Feed representative source-redacted application records through a mocked
-   child process with mixed stdout/stderr and a loopback HTTP receiver. Verify
-   actual `interaction` lifecycle fields, bounded batches/partial lines,
-   reconnect from the latest timestamp, explicit source-gap/loss evidence,
+3. Feed representative source-redacted application records through disposable
+   Docker `json-file` stdout/stderr and the real restricted-helper forwarder.
+   Verify actual `interaction` lifecycle fields, bounded batches/partial lines,
+   reconnect after container replacement, explicit source-gap/loss evidence,
    no raw CLI diagnostic in VictoriaLogs, and failed-batch dropping. Run the
-   source-redaction and behavioral forwarding tests.
+   source-redaction and behavioral forwarding tests as the focused unit layer.
 4. Verify the dedicated host identity has no Docker-group membership, the
    root-owned helper and sudoers rule accept only the fixed log command, the
    unit enforces 96 MiB memory, and the endpoint is loopback-only. Verify
@@ -152,9 +155,10 @@ Run only in a disposable dev/evaluation environment after review:
 7. Review no-data and stale-data states by selecting an empty window and a
    window older than the last forwarded record. Confirm scheduler panels do not
    claim data freshness.
-8. Record exact image/plugin digests, query screenshots or exported panel
-   results, resource observations, and rollback evidence. Do not enable a host
-   unit, touch production data, deploy, or restart Dusk as part of acceptance.
+8. Record the exact commit/workflow SHA, image/plugin/helper/config digests,
+   returned panel rows, resource observations, and cleanup evidence as the
+   uploaded runtime artifact. Do not enable a host unit, touch production data,
+   deploy, or restart Dusk as part of acceptance.
 
 Rollback for this slice is limited to stopping/removing the optional collector
 unit and Grafana/VictoriaLogs evaluation services. Preserve the existing
