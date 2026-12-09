@@ -89,6 +89,7 @@ grafana_port="$(choose_port)"
 victoria_port="$(choose_port)"
 if [[ "$grafana_port" == "$victoria_port" ]]; then victoria_port="$(choose_port)"; fi
 echo "acceptance: selected disposable ports"
+echo "acceptance: victoria_port=$victoria_port grafana_port=$grafana_port"
 
 python3 - <<'PY' "$evidence_file"
 from pathlib import Path
@@ -128,6 +129,7 @@ if ! grep -Eq "published: ['\"]?${victoria_port}['\"]?" "$tmp_dir/compose.config
 fi
 if ! grep -Eq "published: ['\"]?${grafana_port}['\"]?" "$tmp_dir/compose.config.yml"; then
   echo "compose config did not publish Grafana disposable port" >&2
+  grep -n -E 'ports:|published:|target:|host_ip:' "$tmp_dir/compose.config.yml" >&2 || true
   exit 1
 fi
 echo "acceptance: rendered compose config is isolated"
