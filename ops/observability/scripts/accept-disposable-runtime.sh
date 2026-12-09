@@ -47,6 +47,8 @@ require_command() {
 for command_name in docker curl jq python3 sudo sha256sum timeout; do
   require_command "$command_name"
 done
+node_path="$(command -v node)"
+[[ -x "$node_path" ]] || { echo "resolved Node executable is not runnable: $node_path" >&2; exit 2; }
 echo "acceptance: preflight commands available"
 
 if [[ "${GITHUB_ACTIONS:-}" != "true" || "${RUNNER_OS:-}" != "Linux" ]]; then
@@ -187,7 +189,7 @@ run_fixture() {
 }
 
 run_fixture first
-sudo -u "$service_user" /usr/bin/node "$forwarder" \
+sudo -u "$service_user" "$node_path" "$forwarder" \
   --source=authorized-helper --helper="$helper_path" \
   --endpoint="$victoria_url/insert/jsonline?_msg_field=message&_time_field=timestamp&_stream_fields=app,level" \
   --since=30s >"$tmp_dir/forwarder.log" 2>&1 &
