@@ -104,7 +104,7 @@ python3 - <<'PY' "$tmp_dir/grafana-password"
 from pathlib import Path
 import secrets, sys
 path = Path(sys.argv[1])
-path.write_text(secrets.token_urlsafe(32) + "\n", encoding="utf-8")
+path.write_text(secrets.token_urlsafe(32), encoding="utf-8")
 path.chmod(0o600)
 PY
 
