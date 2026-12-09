@@ -13,34 +13,47 @@ helper_path="/usr/local/libexec/clashcookies-docker-logs"
 sudoers_path="/etc/sudoers.d/clashcookies-observability"
 service_user="clashcookies-observability"
 evidence_file="${OBSERVABILITY_EVIDENCE_FILE:-${RUNNER_TEMP:-/tmp}/clashcookies-observability-runtime-evidence.json}"
-tmp_dir="$(mktemp -d)"
+tmp_dir=""
 project_name="clashcookies-observability-acceptance-${GITHUB_RUN_ID:-local}-${RANDOM}"
 grafana_port=""
 victoria_port=""
 forwarder_pid=""
 created_user=0
+compose_started=0
+app_container_id=""
+installed_files=()
 fixture_log_path=""
 fixture_user_id="123456789012345678"
 fixture_guild_id="987654321098765432"
 fixture_second_user_id="222222222222222222"
 
+# Removes only what this invocation recorded as created. Preflight refusals happen
+# before the trap is registered, so they leave the host untouched.
 cleanup() {
   set +e
   if [[ -n "$forwarder_pid" ]] && kill -0 "$forwarder_pid" 2>/dev/null; then
     kill -TERM "$forwarder_pid" 2>/dev/null
     wait "$forwarder_pid" 2>/dev/null
   fi
-  docker rm -f clashcookies-app >/dev/null 2>&1 || true
-  COMPOSE_PROJECT_NAME="$project_name" GRAFANA_ADMIN_PASSWORD_FILE="$tmp_dir/grafana-password" \
-    VICTORIA_PORT="${victoria_port:-0}" GRAFANA_PORT="${grafana_port:-0}" \
-    docker compose -f "$compose_file" -f "$tmp_dir/compose-override.yml" --profile grafana down >/dev/null 2>&1 || true
-  sudo rm -f "$helper_path" "$forwarder_path" "$sudoers_path" >/dev/null 2>&1 || true
+  if [[ -n "$app_container_id" ]]; then
+    docker rm -f "$app_container_id" >/dev/null 2>&1 || true
+  fi
+  if [[ "$compose_started" == 1 ]]; then
+    COMPOSE_PROJECT_NAME="$project_name" GRAFANA_ADMIN_PASSWORD_FILE="$tmp_dir/grafana-password" \
+      VICTORIA_PORT="${victoria_port:-0}" GRAFANA_PORT="${grafana_port:-0}" \
+      docker compose -f "$compose_file" -f "$tmp_dir/compose-override.yml" --profile grafana down >/dev/null 2>&1 || true
+  fi
+  local installed_file
+  for installed_file in "${installed_files[@]}"; do
+    sudo rm -f "$installed_file" >/dev/null 2>&1 || true
+  done
   if [[ "$created_user" == 1 ]]; then
     sudo userdel "$service_user" >/dev/null 2>&1 || true
   fi
-  rm -rf "$tmp_dir"
+  if [[ -n "$tmp_dir" ]]; then
+    rm -rf -- "$tmp_dir"
+  fi
 }
-trap cleanup EXIT
 
 require_command() {
   command -v "$1" >/dev/null 2>&1 || { echo "missing required command: $1" >&2; exit 2; }
@@ -62,7 +75,8 @@ for required_file in "$compose_file" "$forwarder" "$helper_source" "$sudoers_sou
   [[ -r "$required_file" ]] || { echo "missing required repository file: $required_file" >&2; exit 2; }
 done
 
-if docker ps -a --format '{{.Names}}' | grep -E -x 'clashcookies-(app|victoria-logs|grafana)'; then
+existing_containers="$(docker ps -a --format '{{.Names}}')"
+if grep -E -x 'clashcookies-(app|victoria-logs|grafana)' <<<"$existing_containers"; then
   echo "refusing fixed-name collision" >&2
   exit 2
 fi
@@ -79,6 +93,23 @@ for port in (3000, 9428):
         raise SystemExit(f"fixed port {port} is already listening")
 PY
 echo "acceptance: fixed ports and names are available"
+
+# Without working sudo an existing helper file would look absent.
+sudo -n true || { echo "refusing without passwordless sudo" >&2; exit 2; }
+if getent passwd "$service_user" >/dev/null 2>&1; then
+  echo "refusing existing helper identity collision: $service_user" >&2
+  exit 2
+fi
+for target_path in "$helper_path" "$forwarder_path" "$sudoers_path"; do
+  if sudo -n test -e "$target_path" || sudo -n test -L "$target_path"; then
+    echo "refusing existing helper file collision: $target_path" >&2
+    exit 2
+  fi
+done
+echo "acceptance: helper identity and files are available"
+
+tmp_dir="$(mktemp -d)"
+trap cleanup EXIT
 
 choose_port() {
   python3 - <<'PY'
@@ -143,6 +174,7 @@ fi
 echo "acceptance: rendered compose config is isolated"
 
 "${compose[@]}" --profile grafana build grafana
+compose_started=1
 "${compose[@]}" --profile grafana up -d victoria-logs grafana
 
 grafana_url="http://127.0.0.1:${grafana_port}"
@@ -161,15 +193,14 @@ wait_for_health() {
 wait_for_health
 echo "acceptance: Grafana and VictoriaLogs healthy"
 
-if getent passwd "$service_user" >/dev/null 2>&1; then
-  echo "refusing existing helper identity collision: $service_user" >&2
-  exit 2
-fi
 sudo useradd --system --home-dir /var/empty --shell /usr/sbin/nologin "$service_user"
 created_user=1
 sudo install -o root -g root -m 0755 "$helper_source" "$helper_path"
+installed_files+=("$helper_path")
 sudo install -o root -g root -m 0755 "$forwarder" "$forwarder_path"
+installed_files+=("$forwarder_path")
 sudo install -o root -g root -m 0440 "$sudoers_source" "$sudoers_path"
+installed_files+=("$sudoers_path")
 sudo visudo -cf "$sudoers_path" >/dev/null
 if grep -qx docker < <(id -nG "$service_user" | tr ' ' '\n'); then
   echo "helper identity must not be in the docker group" >&2
@@ -188,7 +219,9 @@ run_fixture() {
   else
     script='printf "%s\\n" "[info] [scheduler] event=cycle_complete status=success"; printf "%s\\n" "[error] [interaction] stage=command_outcome command=todo subcommand=root user=222222222222222222 guild=987654321098765432 interaction=222222222222222222 runId=fixture:second durationMs=91 status=failed outcome=handler_failed errorCategory=upstream_api errorCode=HTTP_503 exception=HTTP_503" >&2; sleep 20'
   fi
-  docker run -d --name clashcookies-app --log-driver=json-file --log-opt max-size=10m --log-opt max-file=3 alpine:3.20 sh -c "$script" >/dev/null
+  # Create before starting so a container that fails to start is still owned and removed.
+  app_container_id="$(docker create --name clashcookies-app --log-driver=json-file --log-opt max-size=10m --log-opt max-file=3 alpine:3.20 sh -c "$script")"
+  docker start "$app_container_id" >/dev/null
   sleep 1
   fixture_log_path="$(docker inspect --format '{{.LogPath}}' clashcookies-app)"
   fixture_streams="$(sudo jq -r 'select(.stream != null) | .stream' "$fixture_log_path" | sort -u | tr '\n' ' ')"
@@ -231,7 +264,8 @@ if sudo -u "$service_user" sudo -n /usr/bin/docker ps >/dev/null 2>&1; then
 fi
 echo "acceptance: helper allowlist and direct-Docker denial verified"
 
-docker rm -f clashcookies-app >/dev/null
+docker rm -f "$app_container_id" >/dev/null
+app_container_id=""
 run_fixture second
 sleep 4
 if ! kill -0 "$forwarder_pid" 2>/dev/null; then
