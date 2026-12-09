@@ -170,7 +170,7 @@ sudo install -o root -g root -m 0755 "$helper_source" "$helper_path"
 sudo install -o root -g root -m 0755 "$forwarder" "$forwarder_path"
 sudo install -o root -g root -m 0440 "$sudoers_source" "$sudoers_path"
 sudo visudo -cf "$sudoers_path" >/dev/null
-if id -nG "$service_user" | tr ' ' '\n' | grep -qx docker; then
+if grep -qx docker < <(id -nG "$service_user" | tr ' ' '\n'); then
   echo "helper identity must not be in the docker group" >&2
   exit 1
 fi
@@ -196,6 +196,10 @@ run_fixture() {
 
 run_fixture first
 echo "acceptance: first mixed-stream fixture written"
+# The parent shell intentionally opens this runner-owned diagnostic file and passes
+# its descriptor to the restricted forwarder; the service identity cannot traverse
+# the private temporary directory itself.
+# shellcheck disable=SC2024
 sudo -u "$service_user" "$node_path" "$forwarder_path" \
   --source=authorized-helper --helper="$helper_path" \
   --endpoint="$victoria_url/insert/jsonline?_msg_field=message&_time_field=timestamp&_stream_fields=app,level" \
@@ -211,11 +215,10 @@ grep -q 'event=source_connected' "$tmp_dir/forwarder.log"
 echo "acceptance: forwarder connected through restricted helper"
 
 if timeout 3s sudo -u "$service_user" sudo -n "$helper_path" --since=1s >/dev/null 2>&1; then
-  helper_allowed=1
+  :
 else
   helper_status=$?
   [[ "$helper_status" == 124 || "$helper_status" == 143 ]] || { echo "restricted helper did not run" >&2; exit 1; }
-  helper_allowed=1
 fi
 if sudo -u "$service_user" sudo -n "$helper_path" --since=1s --tail=all >/dev/null 2>&1; then
   echo "restricted helper accepted an unexpected argument" >&2
@@ -225,7 +228,6 @@ if sudo -u "$service_user" sudo -n /usr/bin/docker ps >/dev/null 2>&1; then
   echo "helper identity can execute Docker directly" >&2
   exit 1
 fi
-helper_rejected=1
 echo "acceptance: helper allowlist and direct-Docker denial verified"
 
 docker rm -f clashcookies-app >/dev/null
@@ -268,7 +270,9 @@ printf '{}\n' >"$panel_results"
 panel_target() { jq -c --arg title "$1" '.dashboard.panels[] | select(.title == $title) | .targets[0]' "$dashboard"; }
 
 query_panel() {
-  local title="$1" target="$tmp_dir/target.json" request="$tmp_dir/request.json" result="$tmp_dir/result-${title// /_}.json" rows
+  local title="$1"
+  local target="$tmp_dir/target.json" request="$tmp_dir/request.json" rows
+  local result="$tmp_dir/result-${title// /_}.json"
   panel_target "$title" >"$target"
   jq -e 'type == "object" and .expr and .queryType' "$target" >/dev/null
   jq -n --slurpfile target "$target" '{queries:[{refId:"A",datasource:{type:"victoriametrics-logs-datasource",uid:"clashcookies-victorialogs"},model:($target[0] + {refId:"A",datasource:{type:"victoriametrics-logs-datasource",uid:"clashcookies-victorialogs"}})}],from:"now-15m",to:"now"}' >"$request"
