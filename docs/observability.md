@@ -189,9 +189,10 @@ CWL camping logs should stay to one bounded invocation summary: `[cwl-camping] e
 ## VictoriaLogs evaluation and external observability
 
 The active external observability design is a bounded VictoriaLogs evaluation.
-Dozzle, Uptime Kuma, and Netdata are not provisioned. The Compose file contains
-only the pinned VictoriaLogs single-node service; it does not mount the Docker
-socket and it does not continuously collect Dusk logs.
+Dozzle, Uptime Kuma, and Netdata are not provisioned. The default Compose
+profile contains only the pinned VictoriaLogs single-node service; the optional
+Grafana profile is disabled and does not mount the Docker socket or continuously
+collect Dusk logs.
 
 The current Docker `json-file` logging configuration remains authoritative for
 Dusk recovery and rotation. A later continuous-ingestion change requires a
@@ -213,18 +214,22 @@ the configured free-disk reserve.
 
 ### Bounded sanitized sample
 
-The one-shot `sanitize-victorialogs-sample.js` utility accepts Docker JSON log
-records on standard input and emits at most 10,000 records or 5 MiB of input.
-It reconstructs each message from an allowlist of operational fields, drops
-unknown keys and identifiers, records only `error_present=true` for error
-payloads, normalizes the original timestamp, and never emits the raw message.
+The one-shot `sanitize-victorialogs-sample.js` utility accepts ordinary
+`docker logs --timestamps` output or Docker JSON log records on standard input
+and emits at most 10,000 records or 5 MiB of input. It requires a valid source
+UTC timestamp, reconstructs each message from field-specific validators, drops
+unknown keys and identifiers, pseudonymizes only verified operational
+correlation identifiers for this sample, records only `error_present=true` for
+error payloads, and never emits the raw message.
 
-Example evaluation procedure, using a private operator-owned sample file:
+Example evaluation procedure, using the existing authorized Docker access. The
+raw stream is piped directly into the sanitizer and is never written as an
+artifact or printed by the procedure:
 
 ```bash
-node ops/observability/scripts/sanitize-victorialogs-sample.js \
+docker logs --timestamps --since 24h --tail 10000 clashcookies-app \
+  | node ops/observability/scripts/sanitize-victorialogs-sample.js \
   --max-records=10000 --max-bytes=5242880 \
-  < sanitized-dusk-docker.jsonl \
   > victorialogs-sample.jsonl
 
 curl --fail --silent --show-error \
@@ -232,9 +237,10 @@ curl --fail --silent --show-error \
   --data-binary @victorialogs-sample.jsonl
 ```
 
-The sample file is temporary evaluation evidence and must be removed after
-the UI review. Do not point this procedure at an unreviewed production log
-stream or expose the ingestion endpoint.
+The sanitized sample file is temporary evaluation evidence and must be removed
+after the UI review. Invalid or missing source timestamps are dropped. Do not
+point this procedure at an unreviewed production log stream or expose the
+ingestion endpoint.
 
 ### Private UI access and useful queries
 
@@ -277,8 +283,40 @@ and normalized by the bounded sanitizer:
 | fields _time, component, event, status, failure_code, duration_ms, _msg
 ```
 
-To correlate a bounded `run_id` or `activity_observe_cycle_id`, copy its value
-from a result and search it directly. Such identifiers are never stream labels.
+To correlate a safe sample identifier, copy the emitted `correlation_id` from a
+result and search it directly. The sanitizer retains only strict activity-cycle
+IDs and known CUID/interaction-run shapes, replaces them with a per-sample
+HMAC, and never stores the original identifier:
+
+```logsql
+{app="clashcookies"} correlation_id:corr_<value>
+| fields _time, level, component, event, correlation_kind, duration_ms, _msg
+```
+
+Correlation is unavailable when the source does not contain one of those
+verified shapes.
+
+### Optional Grafana evaluation
+
+Grafana is disabled by default through the `grafana` Compose profile. When
+explicitly enabled, it is an independently stoppable UI over VictoriaLogs;
+VictoriaLogs ingestion, storage, the built-in UI, Dusk, and backup monitoring
+do not depend on it.
+
+The optional service uses the official Grafana `13.4.0` image and the official
+VictoriaLogs datasource plugin `0.35.0`, both pinned in Compose. It persists
+Grafana data and dashboards in `grafana_data`, provisions the internal
+VictoriaLogs datasource, binds only to `127.0.0.1:3000`, requires an owner-set
+password file, and has a 512 MiB memory/swap ceiling. See
+`ops/observability/grafana/README.md` for the owner-controlled password and
+start/stop boundary.
+
+Enable only for review:
+
+```bash
+docker compose -f ops/observability/docker-compose.yml --profile grafana up -d grafana
+docker compose -f ops/observability/docker-compose.yml --profile grafana stop grafana
+```
 
 ### Acceptance and rollback
 
@@ -297,10 +335,10 @@ built-in UI and verify:
   are observed in a disposable evaluation;
 - Dusk, PostgreSQL, backup scheduling, and the source fence are unchanged.
 
-Rollback stops only VictoriaLogs and removes only its newly created evaluation
-resources. Do not use `docker compose down -v`, delete the retained Kuma data
-volume, alter Dusk’s Docker logging, or restore a retired observability
-service.
+Rollback stops only the newly added VictoriaLogs and, if enabled, Grafana
+containers. Do not use `docker compose down -v`, delete `grafana_data`, delete
+`victoria_logs_data`, delete the retained Kuma data volume, alter Dusk’s Docker
+logging, or restore a retired observability service.
 
 ### Historical migration and retirement evidence
 
@@ -341,7 +379,8 @@ Docker-unavailable runs are not evidence of lifecycle coverage.
 
 - Compose evaluation service: `ops/observability/docker-compose.yml`
 - Bounded sanitizer: `ops/observability/scripts/sanitize-victorialogs-sample.js`
-- No runtime secrets or notification endpoints are required.
+- Optional Grafana provisioning: `ops/observability/grafana/`
+- Grafana password is owner-controlled and never stored in the repository.
 - Do not change Dusk’s Docker log driver or execute a production ingestion trial without separate approval.
 - Dusk health remains `/livez` and `/healthz`; migration, backup, and deployment workflows remain separate.
 
