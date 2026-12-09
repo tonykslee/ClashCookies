@@ -451,7 +451,7 @@ class DeployProdTests(unittest.TestCase):
         if bash is None or node is None:
             self.skipTest("bash and node are required for workflow parity execution")
         workflow = ROOT / ".github" / "workflows" / "deploy-prod.yml"
-        reader = "const fs=require('fs'); const yaml=require('js-yaml'); const v=yaml.load(fs.readFileSync(process.argv[1],'utf8')); process.stdout.write(v.jobs.deploy.steps[1].with.script);"
+        reader = "const fs=require('fs'); const yaml=require('js-yaml'); const v=yaml.load(fs.readFileSync(process.argv[1],'utf8')); const step=v.jobs.deploy.steps.find(item=>item.uses==='appleboy/ssh-action@v1.0.3'); if(!step) process.exit(2); process.stdout.write(step.with.script);"
         parsed = subprocess.run([node, "-e", reader, str(workflow)], cwd=ROOT, capture_output=True, text=True, check=True, timeout=30)
         script = parsed.stdout
         self.assertIn("check_parity()", script)
@@ -483,6 +483,29 @@ class DeployProdTests(unittest.TestCase):
             material.write_text("substituted\n", encoding="utf-8")
             substituted = subprocess.run([bash, "-c", command, "parity", bash_path(material), expected, "synthetic"], cwd=ROOT, env=environment, capture_output=True, text=True, timeout=30)
             self.assertNotEqual(substituted.returncode, 0)
+
+    def test_deploy_workflow_requires_and_passes_ssh_host_fingerprint(self) -> None:
+        bash = shutil.which("bash")
+        node = shutil.which("node")
+        if bash is None or node is None:
+            self.skipTest("bash and node are required for workflow security validation")
+        workflow = ROOT / ".github" / "workflows" / "deploy-prod.yml"
+        reader = "const fs=require('fs'); const yaml=require('js-yaml'); const v=yaml.load(fs.readFileSync(process.argv[1],'utf8')); process.stdout.write(JSON.stringify(v.jobs.deploy.steps.map(step=>({name:step.name||'',uses:step.uses||'',run:step.run||'',env:step.env||{},with:step.with||{}}))));"
+        parsed = subprocess.run([node, "-e", reader, str(workflow)], cwd=ROOT, capture_output=True, text=True, check=True, timeout=30)
+        steps = json.loads(parsed.stdout)
+        validation_index, validation = next((index, step) for index, step in enumerate(steps) if step["name"] == "Require a valid SSH host fingerprint")
+        ssh_index, ssh = next((index, step) for index, step in enumerate(steps) if step["uses"] == "appleboy/ssh-action@v1.0.3")
+        self.assertLess(validation_index, ssh_index)
+        self.assertEqual(validation["env"].get("SSH_HOST_FINGERPRINT"), "${{ secrets.SSH_HOST_FINGERPRINT }}")
+        self.assertIn('test -n "$SSH_HOST_FINGERPRINT"', validation["run"])
+        self.assertIn("=~ ^SHA256:[A-Za-z0-9+/]{43}$ ]]", validation["run"])
+        self.assertEqual(ssh["with"].get("fingerprint"), "${{ secrets.SSH_HOST_FINGERPRINT }}")
+
+        for value, expected in (("SHA256:" + "A" * 43, 0), ("", 1), ("not-a-fingerprint", 1)):
+            environment = dict(os.environ)
+            environment["SSH_HOST_FINGERPRINT"] = value
+            result = subprocess.run([bash, "-c", validation["run"]], cwd=ROOT, env=environment, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, expected, result.stderr)
 
     def test_missing_configuration_is_refused_without_creation(self) -> None:
         with TemporaryDirectory() as directory:
