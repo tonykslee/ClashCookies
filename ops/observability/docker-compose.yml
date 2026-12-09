@@ -1,47 +1,89 @@
 services:
-  uptime-kuma:
-    image: louislam/uptime-kuma:2
-    container_name: clashcookies-uptime-kuma
+  victoria-logs:
+    image: docker.io/victoriametrics/victoria-logs:v1.55.0@sha256:9f324be6e7f817e672b92a02cbd8accaf60c1caa58a73661af0b02a8d793b4af
+    container_name: clashcookies-victoria-logs
     restart: unless-stopped
     logging:
       driver: json-file
       options:
         max-size: 10m
         max-file: "3"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    ports:
-      - "${UPTIME_KUMA_BIND_ADDRESS:-127.0.0.1}:${UPTIME_KUMA_PORT:-3001}:3001"
-    volumes:
-      - uptime_kuma_data:/app/data
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-
-  dozzle:
-    image: amir20/dozzle:latest
-    container_name: clashcookies-dozzle
-    restart: unless-stopped
-    logging:
-      driver: json-file
-      options:
-        max-size: 10m
-        max-file: "3"
-    environment:
-      DOZZLE_AUTH_PROVIDER: simple
-      DOZZLE_FILTER: ${DOZZLE_FILTER:-name=clashcookies}
-      DOZZLE_NO_ANALYTICS: "true"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cpus: "1.0"
+    mem_limit: 384m
+    memswap_limit: 384m
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    command:
+      - -storageDataPath=/victoria-logs-data
+      - -httpListenAddr=:9428
+      - -retentionPeriod=14d
+      - -retention.maxDiskSpaceUsageBytes=5GiB
+      - -storage.minFreeDiskSpaceBytes=2GiB
+      - -memory.allowedBytes=256MiB
+      - -search.maxConcurrentRequests=2
+      - -search.maxQueueDuration=5s
+      - -search.maxQueryDuration=10s
+      - -search.maxQueryTimeRange=14d
     healthcheck:
-      test: ["CMD", "/dozzle", "healthcheck"]
+      test: ["CMD", "/victoria-logs-prod", "-healthcheck"]
       interval: 30s
-      timeout: 30s
-      retries: 5
-      start_period: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     ports:
-      - "${DOZZLE_BIND_ADDRESS:-127.0.0.1}:${DOZZLE_PORT:-8080}:8080"
+      - "127.0.0.1:9428:9428"
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-      - dozzle_data:/data
-      - ./dozzle/users.yml:/data/users.yml:ro
+      - victoria_logs_data:/victoria-logs-data
+
+  grafana:
+    profiles:
+      - grafana
+    image: docker.io/grafana/grafana:13.4.0@sha256:39ea0b320e028714b493a24fe8b3fc6223bbced72c3af22016fa485e74c0d2f5
+    container_name: clashcookies-grafana
+    restart: unless-stopped
+    depends_on:
+      victoria-logs:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cpus: "1.0"
+    mem_limit: 512m
+    memswap_limit: 512m
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_PLUGINS_PREINSTALL: victoriametrics-logs-datasource@0.35.0
+      GF_PATHS_PROVISIONING: /etc/grafana/provisioning
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin_password
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_LOG_MODE: console
+    ports:
+      - "127.0.0.1:3000:3000"
+    secrets:
+      - grafana_admin_password
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
 
 volumes:
-  dozzle_data:
-  uptime_kuma_data:
+  victoria_logs_data:
+  grafana_data:
+
+secrets:
+  grafana_admin_password:
+    file: ${GRAFANA_ADMIN_PASSWORD_FILE:-/etc/clashcookies/grafana-admin-password}

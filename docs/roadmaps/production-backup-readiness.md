@@ -91,7 +91,7 @@ The eventual bundle should establish or retain `UNKNOWN/BLOCKED` for: (1) live w
 
 - Latest operator check following the 21:33 UTC corrected manual run showed `clashcookies-backup.service` **Result=success, inactive/dead**, `clashcookies-backup.timer` **disabled/inactive**, production `/healthz` **HTTP 200**. Immediately before the run, root filesystem had **6.8 GB free of 24 GB**, 71% used, and inodes were 11% used. Recheck before future dumps.
 - PostgreSQL production server `17.9`, backup client `17.12`. Production checkout is separately maintained on `main` at `/home/tilo/apps/clashcookies-prod`; isolated runner is `/opt/clashcookies` on reviewed `dev`. Do not copy app Discord credentials, start the bot, or run migrations.
-- Staging and Netdata were deliberately removed; Uptime Kuma and Dozzle retained. Do not indiscriminately redeploy old Compose configurations.
+- Staging, Netdata, Uptime Kuma, and Dozzle are retired from active provisioning. Retain historical evidence and dormant data, and do not indiscriminately redeploy old Compose configurations. VictoriaLogs evaluation is documented separately in `docs/observability.md`.
 - The earlier local Windows dump and harmless B2 text-object recovery alone did not satisfy M6; the independently retrieved **real production encrypted daily object** was subsequently restored on November 15. This does not prove scheduled backup success or weekly/monthly coverage.
 - No private SSH identity, password, monitoring ping URL, AWS secret, B2 recovery key or age private identity may appear in repository, chat, or command output.
 

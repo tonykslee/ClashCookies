@@ -6,7 +6,7 @@ The independent [production backup readiness roadmap](roadmaps/production-backup
 
 **Updated 2026-11-15 operator evidence (supersedes the historical 2026-11-14 limitations above):** A separately authorized corrected manual runner completed encrypted daily and Sunday weekly B2 objects, delivered a real Healthchecks.io success ping, and the operator received a real missed-schedule email while the timer remained disabled. An earlier encrypted daily archive was independently retrieved and restored into disposable PostgreSQL 17. Independent B2 expected-object/freshness monitoring, unattended scheduled success, recovery-key disaster retrieval, and release readiness remain unverified. The timer remains disabled; the service is inactive after the completed run. Do not infer that the new daily/weekly objects were independently restored. Never issue a success ping merely to clear a test failure or claim a backup occurred.
 
-**Actual droplet deployment caveat:** Uptime Kuma and Dozzle were preserved, but staging and Netdata were removed by separate explicit authorization to reclaim storage. Netdata is no longer part of the default observability Compose configuration. Do not add retired components back to routine provisioning without a separately reviewed plan.
+**Historical deployment caveat:** Uptime Kuma and Dozzle were previously preserved, while staging and Netdata were retired. That snapshot is retained as migration evidence only. The active observability configuration is VictoriaLogs-only; do not recreate the retired services.
 
 ## Historical participation backfill
 
@@ -52,9 +52,11 @@ Internal telemetry surfaces:
 - `/telemetry schedule disable`
 - `/telemetry schedule run-now`
 
-### Dozzle log levels
+### Application log levels
 
-App-owned log lines are normalized to one of these Dozzle-friendly levels:
+App-owned log lines are normalized to stable level tokens. The helper retains
+its historical `dozzleLogger` name for compatibility; no Dozzle runtime is
+required or provisioned.
 
 - `fatal`: boot-blocking or process-ending failures
 - `error`: failed command, job, API, or database operations
@@ -70,7 +72,8 @@ Representative examples:
 - `[debug] [telemetry-v2] ...`
 - `[trace] [coc-queue] event=enqueue ...`
 
-Filtering Dozzle to `info` hides high-volume trace chatter while keeping startup, command usage, scheduler milestones, and important side effects visible.
+Filtering by `level` hides high-volume trace chatter while keeping startup,
+command usage, scheduler milestones, and important side effects visible.
 
 ### User-activity reminder scheduler failure containment (FB-026)
 
@@ -183,7 +186,175 @@ CWL alliance activity logs should stay structured and compact. The active read-o
 
 CWL camping logs should stay to one bounded invocation summary: `[cwl-camping] event=report_summary` with `guild_id`, `season`, `tracking_coverage`, `interval_rows`, `attributed_accounts`, `campers`, `unattributed_accounts`, `currently_camping`, `overlap_reconciliations`, and `duration_ms`. The service is read-only and emits no per-player success logs.
 
-## External Droplet Observability
+## VictoriaLogs evaluation and external observability
+
+The active external observability design is a bounded VictoriaLogs evaluation.
+Dozzle, Uptime Kuma, and Netdata are not provisioned. The default Compose
+profile contains only the pinned VictoriaLogs single-node service; the optional
+Grafana profile is disabled and does not mount the Docker socket or continuously
+collect Dusk logs.
+
+The current Docker `json-file` logging configuration remains authoritative for
+Dusk recovery and rotation. A later continuous-ingestion change requires a
+separately reviewed least-privilege host path; neither a Docker socket nor a
+direct Docker-managed log-file tailer is approved by this document.
+
+### Pinned evaluation service
+
+`ops/observability/docker-compose.yml` pins VictoriaLogs `v1.55.0` to the
+verified Linux/amd64 image digest and binds its UI only to
+`127.0.0.1:9428`. The container is read-only, drops capabilities, disables
+swap for its 384 MiB container limit, and gives VictoriaLogs an internal
+256 MiB memory budget. Search concurrency and duration are bounded.
+
+The 14-day retention and 5 GiB disk setting is a cleanup threshold, not a
+filesystem quota. VictoriaLogs may temporarily exceed it while old partitions
+are removed. Acceptance must measure actual data-directory growth and preserve
+the configured free-disk reserve.
+
+### Bounded sanitized sample
+
+The one-shot `sanitize-victorialogs-sample.js` utility accepts ordinary
+`docker logs --timestamps` output or Docker JSON log records on standard input
+and emits at most 10,000 records or 5 MiB of input. It requires a valid source
+UTC timestamp, reconstructs each message from field-specific validators, drops
+unknown keys and identifiers, pseudonymizes only verified operational
+correlation identifiers for this sample, records only `error_present=true` for
+error payloads, and never emits the raw message.
+
+Example evaluation procedure, using the existing authorized Docker access. The
+raw stream is piped directly into the sanitizer and is never written as an
+artifact or printed by the procedure:
+
+```bash
+set -euo pipefail
+umask 077
+sample_dir="$(mktemp -d)"
+chmod 700 "$sample_dir"
+trap 'rm -rf -- "$sample_dir"' EXIT
+
+docker logs --timestamps --since 24h --tail 10000 clashcookies-app 2>&1 \
+  | node ops/observability/scripts/sanitize-victorialogs-sample.js \
+      --max-records=10000 --max-bytes=5242880 \
+  > "$sample_dir/victorialogs-sample.jsonl"
+
+curl --fail --silent --show-error \
+  'http://127.0.0.1:9428/insert/jsonline?_msg_field=message&_time_field=timestamp&_stream_fields=app,level' \
+  --data-binary @"$sample_dir/victorialogs-sample.jsonl"
+```
+
+Both Docker output streams are redirected into the sanitizer before any output
+is retained; the raw stderr stream never reaches the terminal or a temporary
+file. The private temporary directory is mode 0700 and is removed by the trap.
+The sanitized sample file is temporary evaluation evidence and must be removed
+after the UI review. Invalid or missing source timestamps are dropped. Do not
+point this procedure at an unreviewed production log stream or expose the
+ingestion endpoint.
+
+### Private UI access and useful queries
+
+Use an SSH tunnel, then open `http://127.0.0.1:9428/select/vmui` locally:
+
+```text
+ssh -N -L 9428:127.0.0.1:9428 clash-ovh
+```
+
+The following LogsQL searches use fields already emitted by the application
+and normalized by the bounded sanitizer:
+
+```logsql
+{app="clashcookies"} level:error
+| fields _time, level, component, event, failure_code, duration_ms, _msg
+```
+
+```logsql
+{app="clashcookies"} (level:warn OR level:error OR level:fatal)
+| fields _time, level, component, event, failure_code, reason, _msg
+```
+
+```logsql
+{app="clashcookies"} (failed OR failure OR timeout OR error)
+| fields _time, level, component, event, stage, failure_code, duration_ms, _msg
+```
+
+```logsql
+{app="clashcookies"} duration_ms:*
+| stats by (component, event) count() as samples, max(duration_ms) as max_ms
+```
+
+```logsql
+{app="clashcookies"} (event:cycle_complete OR event:reconcile_cycle OR event:scheduler_started)
+| stats by (component, event, job) count() as runs, max(_time) as last_seen
+```
+
+```logsql
+{app="clashcookies"} (api OR fetch OR request OR 429 OR timeout) (failed OR error OR unavailable)
+| fields _time, component, event, status, failure_code, duration_ms, _msg
+```
+
+To correlate a safe sample identifier, copy the emitted `correlation_id` from a
+result and search it directly. The sanitizer retains only strict activity-cycle
+IDs and known CUID/interaction-run shapes, replaces them with a per-sample
+HMAC, and never stores the original identifier:
+
+```logsql
+{app="clashcookies"} correlation_id:corr_<value>
+| fields _time, level, component, event, correlation_kind, duration_ms, _msg
+```
+
+Correlation is unavailable when the source does not contain one of those
+verified shapes.
+
+### Optional Grafana evaluation
+
+Grafana is disabled by default through the `grafana` Compose profile. When
+explicitly enabled, it is an independently stoppable UI over VictoriaLogs;
+VictoriaLogs ingestion, storage, the built-in UI, Dusk, and backup monitoring
+do not depend on it.
+
+The optional service uses the official Grafana `13.4.0` image and the official
+VictoriaLogs datasource plugin `0.35.0`, both pinned in Compose. It persists
+Grafana data and dashboards in `grafana_data`, provisions the internal
+VictoriaLogs datasource, binds only to `127.0.0.1:3000`, requires an owner-set
+password file, and has a 512 MiB memory/swap ceiling. See
+`ops/observability/grafana/README.md` for the owner-controlled password and
+start/stop boundary.
+
+Enable only for review:
+
+```bash
+docker compose -f ops/observability/docker-compose.yml --profile grafana up -d grafana
+docker compose -f ops/observability/docker-compose.yml --profile grafana stop grafana
+```
+
+### Acceptance and rollback
+
+Before any continuous-ingestion proposal, review the sanitized sample in the
+built-in UI and verify:
+
+- errors and warnings are filterable without private payloads;
+- command failures and duration fields are useful;
+- scheduler events expose last-seen timestamps where emitted;
+- API failures and latency fields are searchable;
+- correlation works only from explicitly emitted bounded identifiers;
+- source timestamps survive ingestion;
+- malformed input, unknown fields, and error payloads are not retained;
+- the service stays within its internal memory budget and host headroom;
+- restart persistence, cleanup-threshold behavior, and temporary-file cleanup
+  are observed in a disposable evaluation;
+- Dusk, PostgreSQL, backup scheduling, and the source fence are unchanged.
+
+Rollback stops only the newly added VictoriaLogs and, if enabled, Grafana
+containers. Do not use `docker compose down -v`, delete `grafana_data`, delete
+`victoria_logs_data`, delete the retained Kuma data volume, alter Dusk’s Docker
+logging, or restore a retired observability service.
+
+### Historical migration and retirement evidence
+
+The former Kuma/Dozzle deployment notes and the #2246 retirement evidence are
+historical records, not provisioning instructions. Netdata remains retired.
+The retained Kuma data volume and prior host evidence are not deleted by this
+repository change.
 
 ### Deployment-candidate diagnostics (FB-027)
 
@@ -211,149 +382,16 @@ remain untrappable; the attempt journal only enables bounded next-start
 reconciliation. The real-Docker lifecycle test is a required CI job; local
 Docker-unavailable runs are not evidence of lifecycle coverage.
 
-**Observed deployment snapshot (2026-11-14, reconfirmed 2026-11-30):** Uptime Kuma and Dozzle are **running/preserved**; Netdata's container, image and named volumes were **removed** with operator authorization to reclaim disk. The staging app/database were also decommissioned. `ops/observability/docker-compose.yml` intentionally contains only the retained observability services, so routine Compose reconciliation cannot recreate Netdata. See [backup/droplet preflight](diagnostics/backup-operator-preflight-2026-11-14.md). Host/container metrics coverage must be reviewed before production release.
+**Historical snapshot (2026-11-14, reconfirmed 2026-11-30):** Uptime Kuma and Dozzle were reported as running/preserved; Netdata and staging were retired. This is retained migration evidence only. The active Compose configuration is now VictoriaLogs-only and must not be used to recreate any retired service.
 
-The repository's observability design includes:
+## Files and operational boundaries
 
-- Uptime Kuma for status pages, checks, and Discord alerts (currently preserved)
-- Dozzle for live Docker logs (currently preserved)
-- Netdata is retired and is not part of the default observability stack.
-
-The stack is intentionally private by default:
-
-- Uptime Kuma binds to `127.0.0.1:3001`
-- Dozzle binds to `127.0.0.1:8080`
-
-Use SSH port forwarding to access the UIs from your machine instead of exposing them publicly:
-
-```bash
-ssh -i C:\Projects\clashcookies_codex ^
-  -L 3001:127.0.0.1:3001 ^
-  -L 8080:127.0.0.1:8080 ^
-  codex@64.23.164.95
-```
-
-After the tunnel is open:
-
-- Uptime Kuma: `http://127.0.0.1:3001`
-- Dozzle: `http://127.0.0.1:8080`
-
-## Files
-
-- Compose stack: `ops/observability/docker-compose.yml`
-- Runtime env template: `ops/observability/.env.example`
-- Dozzle auth bootstrap script: `ops/observability/scripts/generate-dozzle-users.sh`
-
-## First-Time Setup
-
-1. Copy `ops/observability/.env.example` to `ops/observability/.env`.
-2. Generate a Dozzle user file:
-
-```bash
-cd ops/observability
-./scripts/generate-dozzle-users.sh ops-admin '<strong-password>' ops@example.com 'ClashCookies Ops'
-```
-
-3. Review the Compose file before provisioning or reconciling the stack. Netdata is retired and intentionally absent from the default configuration.
-
-```bash
-docker compose -f ops/observability/docker-compose.yml up -d
-```
-
-4. Open Uptime Kuma through the SSH tunnel and create the first admin account.
-5. In Uptime Kuma, add a Discord notification endpoint using your Discord webhook URL.
-
-## Recommended Monitors
-
-**Current deployment note:** Production monitors are applicable. Staging references below are **design examples for an environment that was removed in November 2026**, not monitors/URLs expected to be live; do not create or re-enable staging automatically.
-
-### Safe default on the droplet
-
-Use Docker Container monitors from inside Uptime Kuma:
-
-- Production app container
-- Staging app container
-
-This works immediately with the localhost-only Uptime Kuma deployment because the Kuma container mounts the Docker socket privately.
-
-### Optional HTTP health monitors
-
-If you also map the app health endpoint to localhost ports, use HTTP monitors:
-### HTTP readiness monitors to add alongside container monitors
-
-Keep the Docker Container monitors above, and add HTTP monitors for app readiness:
-
-- Production URL: `http://host.docker.internal:8085/healthz`
-- Staging URL: `http://host.docker.internal:8086/healthz`
-- Expected status: `200`
-
-If `host.docker.internal` is not available in your Docker runtime, use the droplet host gateway IP from inside the Uptime Kuma container instead.
-
-Result:
-
-- container monitors tell you whether the container is up
-- HTTP monitors tell you whether the bot is actually ready
-
-## Bot Health Endpoint
-
-The bot exposes:
-
-- `/livez` for process liveness
-- `/healthz` for readiness
-
-Readiness returns HTTP `200` only when:
-
-- the Discord client is ready
-- the database probe succeeds
-
-Recommended container port mapping on the droplet:
-
-- Production app: `127.0.0.1:8085:8080`
-- Staging app: `127.0.0.1:8086:8080`
-
-## Secrets And Manual Inputs
-
-- Discord webhook URL for Uptime Kuma notifications
-- Dozzle username/password generated into `ops/observability/dozzle/users.yml`
-- Optional custom bind ports in `ops/observability/.env`
-
-Do not commit `ops/observability/.env` or `ops/observability/dozzle/users.yml`.
-
-## Update And Restart Workflow
-
-Refresh observability images and restart the stack:
-
-```bash
-docker compose -f ops/observability/docker-compose.yml pull
-docker compose -f ops/observability/docker-compose.yml up -d
-```
-
-Restart without image updates:
-
-```bash
-docker compose -f ops/observability/docker-compose.yml restart
-```
-
-Check status:
-
-```bash
-docker compose -f ops/observability/docker-compose.yml ps
-```
-
-Check logs:
-
-```bash
-docker compose -f ops/observability/docker-compose.yml logs --tail=100
-```
-
-## Notes
-
-- Dozzle reads the Docker socket, so keep it localhost-only or put it behind strong auth if you ever expose it.
-- The retired Netdata configuration under `ops/observability/netdata/` is not referenced by the default Compose stack.
-- Docker JSON logs are bounded at `25 MB × 3` for the application and `10 MB × 3` for Uptime Kuma and Dozzle. The PostgreSQL service is externally managed and must use the same `10 MB × 3` policy when it is next recreated; this repository does not restart or mutate that service.
-- Persistent system journal maintenance targets `7 days` and `200 MB`; apply it with supported `journalctl --vacuum-time=7d --vacuum-size=200M` maintenance.
-- The bot and database deployment flow stays separate from the observability compose stack.
-- Keep internal telemetry docs and external stack docs aligned when monitors, health paths, or scheduled report behavior change.
+- Compose evaluation service: `ops/observability/docker-compose.yml`
+- Bounded sanitizer: `ops/observability/scripts/sanitize-victorialogs-sample.js`
+- Optional Grafana provisioning: `ops/observability/grafana/`
+- Grafana password is owner-controlled and never stored in the repository.
+- Do not change Dusk’s Docker log driver or execute a production ingestion trial without separate approval.
+- Dusk health remains `/livez` and `/healthz`; migration, backup, and deployment workflows remain separate.
 
 ## FB-028B runtime artifact validation measurements
 
