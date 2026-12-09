@@ -1,47 +1,44 @@
 services:
-  uptime-kuma:
-    image: louislam/uptime-kuma:2
-    container_name: clashcookies-uptime-kuma
+  victoria-logs:
+    image: docker.io/victoriametrics/victoria-logs:v1.55.0@sha256:9f324be6e7f817e672b92a02cbd8accaf60c1caa58a73661af0b02a8d793b4af
+    container_name: clashcookies-victoria-logs
     restart: unless-stopped
     logging:
       driver: json-file
       options:
         max-size: 10m
         max-file: "3"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    ports:
-      - "${UPTIME_KUMA_BIND_ADDRESS:-127.0.0.1}:${UPTIME_KUMA_PORT:-3001}:3001"
-    volumes:
-      - uptime_kuma_data:/app/data
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-
-  dozzle:
-    image: amir20/dozzle:latest
-    container_name: clashcookies-dozzle
-    restart: unless-stopped
-    logging:
-      driver: json-file
-      options:
-        max-size: 10m
-        max-file: "3"
-    environment:
-      DOZZLE_AUTH_PROVIDER: simple
-      DOZZLE_FILTER: ${DOZZLE_FILTER:-name=clashcookies}
-      DOZZLE_NO_ANALYTICS: "true"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cpus: "1.0"
+    mem_limit: 384m
+    memswap_limit: 384m
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    command:
+      - -storageDataPath=/victoria-logs-data
+      - -httpListenAddr=:9428
+      - -retentionPeriod=14d
+      - -retention.maxDiskSpaceUsageBytes=5GiB
+      - -storage.minFreeDiskSpaceBytes=2GiB
+      - -memory.allowedBytes=256MiB
+      - -search.maxConcurrentRequests=2
+      - -search.maxQueueDuration=5s
+      - -search.maxQueryDuration=10s
+      - -search.maxQueryTimeRange=14d
     healthcheck:
-      test: ["CMD", "/dozzle", "healthcheck"]
+      test: ["CMD", "/victoria-logs-prod", "-healthcheck"]
       interval: 30s
-      timeout: 30s
-      retries: 5
-      start_period: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     ports:
-      - "${DOZZLE_BIND_ADDRESS:-127.0.0.1}:${DOZZLE_PORT:-8080}:8080"
+      - "127.0.0.1:9428:9428"
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-      - dozzle_data:/data
-      - ./dozzle/users.yml:/data/users.yml:ro
+      - victoria_logs_data:/victoria-logs-data
 
 volumes:
-  dozzle_data:
-  uptime_kuma_data:
+  victoria_logs_data:
