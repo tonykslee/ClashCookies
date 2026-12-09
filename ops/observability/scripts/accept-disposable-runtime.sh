@@ -246,9 +246,21 @@ datasources="$tmp_dir/datasources.json"
 curl -fsS -u "admin:$password" "$grafana_url/api/dashboards/uid/dusk-operations" >"$dashboard"
 curl -fsS -u "admin:$password" "$grafana_url/api/datasources/uid/clashcookies-victorialogs/health" >"$datasource"
 curl -fsS -u "admin:$password" "$grafana_url/api/datasources" >"$datasources"
-jq -e '.dashboard.uid == "dusk-operations" and ([.dashboard.panels[]?.targets[]?] | length) >= 8' "$dashboard" >/dev/null
-jq -e '.status == "success" or .message == "Datasource is working"' "$datasource" >/dev/null
-jq -e 'length == 1 and .[0].uid == "clashcookies-victorialogs"' "$datasources" >/dev/null
+if ! jq -e '.dashboard.uid == "dusk-operations" and ([.dashboard.panels[]?.targets[]?] | length) >= 8' "$dashboard" >/dev/null; then
+  echo "provisioned dashboard assertion failed" >&2
+  jq '{uid:.dashboard.uid, panel_target_count:([.dashboard.panels[]?.targets[]?] | length), panel_titles:[.dashboard.panels[]?.title]}' "$dashboard" >&2
+  exit 1
+fi
+if ! jq -e '.status == "success" or .message == "Datasource is working"' "$datasource" >/dev/null; then
+  echo "datasource health assertion failed" >&2
+  jq '.' "$datasource" >&2
+  exit 1
+fi
+if ! jq -e 'length == 1 and .[0].uid == "clashcookies-victorialogs"' "$datasources" >/dev/null; then
+  echo "datasource inventory assertion failed" >&2
+  jq '[.[] | {uid,name,type,url}]' "$datasources" >&2
+  exit 1
+fi
 echo "acceptance: provisioned dashboard and datasource APIs verified"
 
 panel_results="$tmp_dir/panel-results.json"
