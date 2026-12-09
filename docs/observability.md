@@ -227,16 +227,25 @@ raw stream is piped directly into the sanitizer and is never written as an
 artifact or printed by the procedure:
 
 ```bash
-docker logs --timestamps --since 24h --tail 10000 clashcookies-app \
+set -euo pipefail
+umask 077
+sample_dir="$(mktemp -d)"
+chmod 700 "$sample_dir"
+trap 'rm -rf -- "$sample_dir"' EXIT
+
+docker logs --timestamps --since 24h --tail 10000 clashcookies-app 2>&1 \
   | node ops/observability/scripts/sanitize-victorialogs-sample.js \
-  --max-records=10000 --max-bytes=5242880 \
-  > victorialogs-sample.jsonl
+      --max-records=10000 --max-bytes=5242880 \
+  > "$sample_dir/victorialogs-sample.jsonl"
 
 curl --fail --silent --show-error \
   'http://127.0.0.1:9428/insert/jsonline?_msg_field=message&_time_field=timestamp&_stream_fields=app,level' \
-  --data-binary @victorialogs-sample.jsonl
+  --data-binary @"$sample_dir/victorialogs-sample.jsonl"
 ```
 
+Both Docker output streams are redirected into the sanitizer before any output
+is retained; the raw stderr stream never reaches the terminal or a temporary
+file. The private temporary directory is mode 0700 and is removed by the trap.
 The sanitized sample file is temporary evaluation evidence and must be removed
 after the UI review. Invalid or missing source timestamps are dropped. Do not
 point this procedure at an unreviewed production log stream or expose the
