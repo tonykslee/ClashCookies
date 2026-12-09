@@ -237,7 +237,8 @@ Credential and private-payload protection belongs at the application source.
 `src/helper/logRedaction.ts` is used by `dozzleLogger` for every application
 console line and by `formatError` for exception summaries. It redacts actual
 credentials, authentication material, explicit private message/payload fields,
-credential-bearing URLs, PEM blocks, and JWTs. `formatError` retains useful
+including Bearer/Bot/Basic scheme credentials, credential-bearing URLs, PEM
+blocks, and JWTs. `formatError` retains useful
 message/code/status/HTTP/error-description details but does not serialize an
 arbitrary response body. This avoids a second ingestion policy and keeps
 VictoriaLogs useful for private operations.
@@ -274,6 +275,14 @@ the ingestion endpoint. The systemd unit uses the fixed root helper and a
 dedicated non-Docker-group identity; verify the helper, sudoers rule, checkout
 path, and source-redacted application release before enabling it.
 
+The disposable runtime round trip is prepared in
+`ops/observability/scripts/accept-disposable-runtime.sh`. It builds and starts
+only the optional VictoriaLogs/Grafana evaluation services, seeds disposable
+source-redacted `accounts`/`todo` outcome records, queries Grafana's real
+datasource API for the provisioned panels, and verifies the fixed helper's
+allowed and rejected invocations. It never enables the host unit and does not
+use `docker compose down -v`.
+
 ### Private UI access and useful queries
 
 Use an SSH tunnel, then open `http://127.0.0.1:9428/select/vmui` locally:
@@ -301,8 +310,13 @@ retained by the normalization-only forwarder:
 ```
 
 ```logsql
-{app="clashcookies"} component:interaction durationMs:*
+{app="clashcookies"} source:docker-jsonfile component:interaction stage:command_outcome durationMs:*
 | stats by (command, subcommand) count() as samples, max(durationMs) as max_ms
+```
+
+```logsql
+{app="clashcookies"} source:docker-jsonfile component:interaction stage:command_outcome status:failed
+| stats by (command, subcommand, errorCategory) count() as failures, avg(durationMs) as avg_ms
 ```
 
 ```logsql
@@ -316,8 +330,8 @@ retained by the normalization-only forwarder:
 ```
 
 ```logsql
-{app="clashcookies"} component:interaction (command:fwa subcommand:match user:123456 guild:987654)
-| fields _time, stage, command, subcommand, user, guild, runId, durationMs, _msg
+{app="clashcookies"} source:docker-jsonfile component:interaction stage:command_outcome (command:accounts OR command:todo) user:123456 guild:987654
+| fields _time, stage, command, subcommand, user, guild, interaction, runId, durationMs, status, outcome, _msg
 ```
 
 ```logsql
@@ -333,6 +347,18 @@ are searchable fields, never stream labels:
 {app="clashcookies"} correlation_id:<value>
 | fields _time, level, component, event, command, correlation_id, durationMs, _msg
 ```
+
+Every slash command also emits one bounded source record from the existing
+`handleSlashCommand` lifecycle owner:
+
+```text
+[info] [interaction] stage=command_outcome command=accounts subcommand=root guild=987654321098765432 user=123456789012345678 interaction=111111111111111111 runId=111111111111111111:abc durationMs=42 status=completed outcome=handler_completed
+```
+
+This replaces the old option-bearing `[cmd]` diagnostic, so arguments,
+usernames, and guild names are not duplicated into logs. `handler_completed`
+means the handler returned; it is not a claim that every business side effect
+succeeded. Compo's slow-handler watchdog remains a separate bounded diagnostic.
 
 ### Optional Grafana evaluation
 

@@ -20,6 +20,7 @@ const STRUCTURED_FIELD = /([A-Za-z][A-Za-z0-9_.:-]{0,127})=("[^"]*"|'[^']*'|[^\s
 const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
 const SAFE_SINCE = /^(?:\d+(?:\.\d+)?[smhdw]|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z)$/;
 const IDENTIFIER_FIELD = /(?:^|[_:.])(?:id|tag|user|guild|channel|message|interaction|player|clan|war|sync|cycle|run|request|correlation)(?:$|[_:.])/i;
+const CAMEL_IDENTIFIER_FIELD = /(?:Id|Tag|User|Guild|Channel|Message|Interaction|Player|Clan|War|Sync|Cycle|Run|Request|Correlation)$/i;
 
 function option(name, fallback) {
   const prefix = `--${name}=`;
@@ -57,7 +58,12 @@ function parseInputLine(line, stream = "unknown") {
 function parseScalar(key, value) {
   const quoted = value.match(/^("|')(.*)\1$/);
   const text = quoted ? quoted[2] : value;
-  if (!IDENTIFIER_FIELD.test(key) && /^-?\d+(?:\.\d+)?$/.test(text)) {
+  const isIdentifier = IDENTIFIER_FIELD.test(key) || CAMEL_IDENTIFIER_FIELD.test(key);
+  if (/^-?\d+$/.test(text)) {
+    const number = Number(text);
+    return !isIdentifier && Number.isSafeInteger(number) ? number : text;
+  }
+  if (!isIdentifier && /^-?\d+\.\d+$/.test(text)) {
     const number = Number(text);
     if (Number.isFinite(number)) return number;
   }

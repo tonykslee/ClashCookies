@@ -61,7 +61,7 @@ function redactAssignments(input: string, assignment: RegExp, replacement: strin
     const rawValue = input.slice(valueStart, valueEnd).trim();
     if (
       consumeBearerPair &&
-      /^Bearer(?:\s|$)/i.test(input.slice(valueStart)) &&
+      /^(?:Bearer|Bot|Basic)(?:\s|$)/i.test(input.slice(valueStart)) &&
       !['"', "{", "["].includes(rawValue[0] ?? "")
     ) {
       valueEnd = consumeStructuredValue(input, valueEnd);

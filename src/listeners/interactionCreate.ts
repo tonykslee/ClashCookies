@@ -434,20 +434,6 @@ function summarizeDiscordRestError(err: unknown): Record<string, unknown> {
   };
 }
 
-function logHandlerRunCheckpoint(input: {
-  interaction: ChatInputCommandInteraction;
-  runId: string;
-  stage: "before_handler_run" | "after_handler_run";
-  handlerName: string;
-  runFnType?: string;
-  runFnName?: string;
-  handlerKeys?: string[];
-}): void {
-  console.log(
-    `[interaction] stage=${input.stage} command=${input.interaction.commandName} subcommand=${getInteractionSubcommandPath(input.interaction)} handler=${input.handlerName} guild=${input.interaction.guildId ?? "DM"} user=${input.interaction.user.id} interaction=${input.interaction.id} runId=${input.runId}${input.runFnType ? ` runFnType=${input.runFnType}` : ""}${input.runFnName ? ` runFnName=${input.runFnName}` : ""}${input.handlerKeys ? ` handlerKeys=${input.handlerKeys.join(",")}` : ""}`,
-  );
-}
-
 function logHandlerRunFailure(input: {
   interaction: ChatInputCommandInteraction;
   runId: string;
@@ -701,18 +687,6 @@ export default (client: Client, cocService: CoCService): void => {
 
     if (!interaction.isChatInputCommand()) return;
 
-    const user = `${interaction.user.tag} (${interaction.user.id})`;
-    const guild = interaction.guild
-      ? `${interaction.guild.name} (${interaction.guild.id})`
-      : "DM";
-    const options = interaction.options.data
-      .map((opt) => `${opt.name}=${String(opt.value ?? "")}`)
-      .join(", ");
-
-    dozzleLog.info(
-      `[cmd] user=${user} guild=${guild} command=/${interaction.commandName}` +
-        (options ? ` options={${options}}` : "")
-    );
     if (interaction.commandName === "compo") {
       const sub = interaction.options.getSubcommand(false) ?? "unknown";
       dozzleLog.debug(
@@ -2112,9 +2086,46 @@ const handleSlashCommand = async (
   const startedAtMs = Date.now();
   let lifecycleFinalized = false;
 
+  const logCommandOutcome = (input: {
+    status: "completed" | "failed";
+    outcome: "handler_completed" | "handler_failed";
+    durationMs: number;
+    errorCategory?: string;
+    errorCode?: string;
+    timeout?: boolean;
+  }) => {
+    const subcommandField = subcommand || "root";
+    const fields = [
+      "[interaction]",
+      "stage=command_outcome",
+      `command=${commandName}`,
+      `subcommand=${subcommandField}`,
+      `guild=${interaction.guildId ?? "DM"}`,
+      `user=${interaction.user.id}`,
+      `interaction=${interaction.id}`,
+      `runId=${runId}`,
+      `durationMs=${input.durationMs}`,
+      `status=${input.status}`,
+      `outcome=${input.outcome}`,
+    ];
+    if (input.errorCategory) fields.push(`errorCategory=${input.errorCategory}`);
+    if (input.errorCode) fields.push(`errorCode=${input.errorCode}`);
+    if (typeof input.timeout === "boolean") fields.push(`timeout=${input.timeout}`);
+    if (input.status === "failed") {
+      dozzleLog.error(fields.join(" "));
+      return;
+    }
+    dozzleLog.info(fields.join(" "));
+  };
+
   const recordSuccess = () => {
     if (lifecycleFinalized) return;
     lifecycleFinalized = true;
+    logCommandOutcome({
+      status: "completed",
+      outcome: "handler_completed",
+      durationMs: Date.now() - startedAtMs,
+    });
     telemetryIngest.recordCommandLifecycle({
       status: "success",
       guildId: interaction.guildId ?? "global",
@@ -2134,6 +2145,14 @@ const handleSlashCommand = async (
   }) => {
     if (lifecycleFinalized) return;
     lifecycleFinalized = true;
+    logCommandOutcome({
+      status: "failed",
+      outcome: "handler_failed",
+      durationMs: Date.now() - startedAtMs,
+      errorCategory: input.errorCategory,
+      errorCode: input.errorCode,
+      timeout: input.timeout,
+    });
     telemetryIngest.recordCommandLifecycle({
       status: "failure",
       guildId: interaction.guildId ?? "global",

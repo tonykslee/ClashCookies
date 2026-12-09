@@ -31,6 +31,7 @@ const COMPOSE = "ops/observability/docker-compose.yml";
 const OBSERVABILITY_DOCS = "docs/observability.md";
 const DIAGNOSTICS = "docs/diagnostics/dusk-operations-dashboard-2290.md";
 const DASHBOARD = "ops/observability/grafana/dashboards/dusk-operations.json";
+const ACCEPTANCE_SCRIPT = "ops/observability/scripts/accept-disposable-runtime.sh";
 
 function mockDockerChild() {
   const child = new EventEmitter() as EventEmitter & {
@@ -82,6 +83,8 @@ describe("VictoriaLogs private operational observability", () => {
     expect(redactLogText('response={"access_token":"secret","message":"HTTP 401"}')).toContain(
       '"access_token":"[REDACTED_SECRET]"',
     );
+    expect(redactLogText("Authorization: Bot bot-token")).toContain("Authorization: [REDACTED_SECRET]");
+    expect(redactLogText("Authorization: Basic basic-credential")).toContain("Authorization: [REDACTED_SECRET]");
   });
 
   it("keeps actionable error summaries without serializing arbitrary response payloads", () => {
@@ -100,7 +103,7 @@ describe("VictoriaLogs private operational observability", () => {
 
   it("uses the actual interaction lifecycle fields in a source log", () => {
     const input = parseInputLine(
-      "2026-12-09T12:00:00.123456789Z [info] [interaction] stage=handler_run_done command=fwa subcommand=match handler=fwa.run guild=123 user=456 interaction=789 runId=789:abc durationMs=123",
+      "2026-12-09T12:00:00.123456789Z [info] [interaction] stage=handler_run_done command=fwa subcommand=match handler=fwa.run guild=987654321098765432 user=123456789012345678 interaction=789123456789123456 runId=789123456789123456:abc durationMs=123",
       "stdout",
     );
     const record = toVictoriaLogRecord(input);
@@ -114,9 +117,10 @@ describe("VictoriaLogs private operational observability", () => {
       stage: "handler_run_done",
       command: "fwa",
       subcommand: "match",
-      user: "456",
-      guild: "123",
-      runId: "789:abc",
+      user: "123456789012345678",
+      guild: "987654321098765432",
+      interaction: "789123456789123456",
+      runId: "789123456789123456:abc",
       durationMs: 123,
       message: expect.stringContaining("durationMs=123"),
     });
@@ -219,7 +223,7 @@ describe("VictoriaLogs private operational observability", () => {
     expect(forwarder).not.toContain("sanitize");
   });
 
-  it("documents source redaction, actual fields, sampled panels, and acceptance", () => {
+  it("documents source redaction, actual fields, command panels, and acceptance", () => {
     const docs = readFileSync(OBSERVABILITY_DOCS, "utf8");
     const diagnostics = readFileSync(DIAGNOSTICS, "utf8");
     const dashboard = readFileSync(DASHBOARD, "utf8");
@@ -233,10 +237,15 @@ describe("VictoriaLogs private operational observability", () => {
     expect(docs).not.toContain("sanitize-victorialogs-sample.js");
     expect(dashboard).toContain("clashcookies-victorialogs");
     expect(dashboard).toContain("durationMs");
-    expect(dashboard).toContain("handler_run_begin");
-    expect(dashboard).toContain("Command usage (sampled)");
+    expect(dashboard).toContain("Command usage");
+    expect(dashboard).toContain("stage:command_outcome");
+    expect(dashboard).toContain("Forwarder gaps and loss");
     expect(dashboard).toContain("Severity trend");
     expect(dashboard).not.toContain("user_id");
     expect(dashboard).not.toContain("postgres");
+    expect(dashboard).toContain("source:docker-jsonfile");
+    expect(dashboard).not.toContain("Current source emission is the Compo handler watchdog");
+    expect(readFileSync(ACCEPTANCE_SCRIPT, "utf8")).toContain("/api/ds/query");
+    expect(readFileSync(ACCEPTANCE_SCRIPT, "utf8")).toContain("--tail=all");
   });
 });

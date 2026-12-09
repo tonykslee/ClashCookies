@@ -41,7 +41,13 @@ connection, or Dusk restart is included.
   Discord REST error summaries now retain safe names/messages/status/codes,
   method and request-key evidence without serializing request/response bodies,
   nested arrays, or interaction/webhook token URLs. The final diagnostic JSON
-  also passes through the same targeted redaction helper.
+  also passes through the same targeted redaction helper. Known `Authorization:
+  Bearer`, `Bot`, and `Basic` assignments are redacted as scheme-plus-credential.
+- `handleSlashCommand` is the general slash-command lifecycle owner. It replaces
+  the old option-bearing `[cmd]` diagnostic with one bounded outcome record per
+  slash command, carrying exact user/guild/interaction IDs, command/subcommand,
+  duration, status, and handler outcome without arguments, usernames, or guild
+  names. Compo watchdog checkpoints remain only for slow-handler diagnosis.
 - The audited command and scheduler records intentionally emit command names,
   Discord/guild/user IDs, clan/player tags, war/sync/correlation IDs, timings,
   queue state, and failure details. No source inspected intentionally logs
@@ -63,7 +69,7 @@ player, war, sync, and exception investigation are recorded in
 
 | Operational question | Current evidence | Authoritative owner / limitation |
 | --- | --- | --- |
-| Command latency and failures | `TelemetryIngestService` records bounded command, stage, API and user aggregates in PostgreSQL; `interaction`/`interaction-error` logs emit `command`, `subcommand`, `user`, `guild`, `stage`, `runId`, and `durationMs` for the existing Compo handler watchdog path. | PostgreSQL telemetry aggregates are authoritative. The Grafana command panels are explicitly sampled to the existing handler lifecycle logs and do not claim all-command volume. |
+| Command usage, latency and failures | `handleSlashCommand` is the existing general slash-command lifecycle owner. It emits one bounded `interaction` `stage=command_outcome` record per completed or failed slash command with `command`, `subcommand`, `user`, `guild`, `interaction`, `runId`, `durationMs`, `status`, and `outcome`; Compo watchdog records remain separate deep-diagnosis evidence. | PostgreSQL telemetry aggregates remain authoritative for persisted aggregates. Grafana command panels use the all-slash-command outcome record; `outcome=handler_completed` means the handler returned and is not a claim that every business side effect succeeded. |
 | API congestion | `CoCRequestQueueService` emits queue depth, in-flight count, penalty, spacing, wait, rate-limit, degraded-delay, and stale-background events; `fetchTelemetry` records API/cache timing. | Queue service owns runtime queue state; persisted API aggregates remain DB-first. The forwarder retains these fields without a per-event allowlist. |
 | Scheduler execution | Scheduler start/cycle/failure records plus `BotPollJobStatus` rows (`lastStartedAt`, `lastFinishedAt`, `lastSuccessAt`, `nextDueAt`, error counters). | `BotPollJobStatus` is the status owner. Logs are execution evidence and do not replace status rows. Mirror mode remains disabled for active pollers. |
 | Player freshness | Activity observe summaries and player-current refresh summaries are already emitted. `PlayerCurrent.lastSeenAt` and activity source timestamps are the actual data evidence. | `PlayerCurrent` / activity services own player freshness. The dashboard labels log completion as evidence, not as a current-row guarantee. |
@@ -103,8 +109,10 @@ The following are gaps, not silently invented dashboard values:
   internal memory, two concurrent searches, 5 seconds queueing, and 10 seconds
   query duration. Grafana remains capped at 512 MiB.
 - Queries use stream filtering on `app`, bounded event sets, 5-minute range
-  intervals, and a 100-line incident view. Command panels use actual
-  `interaction` lifecycle fields and explicitly say sampled. No unbounded
+  intervals, and a 100-line incident view. Dusk freshness queries require
+  `source:docker-jsonfile`; forwarder gap/loss evidence is shown separately.
+  Command panels use actual all-command `interaction` outcome fields, while
+  Compo watchdog panels remain explicitly sampled. No unbounded
   raw-log panel or PostgreSQL datasource is provisioned.
 - No-data text explicitly distinguishes missing ingestion from a quiet window;
   freshness descriptions distinguish log arrival/completed observation from
@@ -131,14 +139,20 @@ Run only in a disposable dev/evaluation environment after review:
    unit enforces 96 MiB memory, and the endpoint is loopback-only. Verify
    Docker's existing `json-file` driver and rotation configuration are
    unchanged.
-5. Verify VictoriaLogs retention/query limits remain configured, stopping
-   Grafana leaves VictoriaLogs and its volume available, and the dashboard
-   command panels are labeled sampled. Verify plugin query types and endpoint
-   behavior on the disposable stack rather than relying on JSON parsing alone.
-6. Review no-data and stale-data states by selecting an empty window and a
+5. With the disposable Grafana profile running, query the provisioned datasource
+   through Grafana's datasource API using the dashboard's actual command usage,
+   latency, failure, severity, and freshness expressions. Seed only disposable
+   source-redacted `accounts` and `todo` outcome records, capture returned frame
+   counts/labels, and confirm the restricted helper can execute only the fixed
+   `docker logs` command. Do not treat dashboard JSON parsing alone as panel
+   acceptance.
+6. Verify VictoriaLogs retention/query limits remain configured, stopping
+   Grafana leaves VictoriaLogs and its volume available. Verify plugin query
+   types and endpoint behavior on the disposable stack.
+7. Review no-data and stale-data states by selecting an empty window and a
    window older than the last forwarded record. Confirm scheduler panels do not
    claim data freshness.
-7. Record exact image/plugin digests, query screenshots or exported panel
+8. Record exact image/plugin digests, query screenshots or exported panel
    results, resource observations, and rollback evidence. Do not enable a host
    unit, touch production data, deploy, or restart Dusk as part of acceptance.
 
