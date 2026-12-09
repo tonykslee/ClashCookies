@@ -107,6 +107,7 @@ path = Path(sys.argv[1])
 path.write_text(secrets.token_urlsafe(32), encoding="utf-8")
 path.chmod(0o600)
 PY
+password="$(<"$tmp_dir/grafana-password")"
 
 cat >"$tmp_dir/compose-override.yml" <<'EOF'
 services:
@@ -116,11 +117,13 @@ services:
       - "127.0.0.1:${VICTORIA_PORT}:9428"
   grafana:
     container_name: !reset null
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
     ports: !override
       - "127.0.0.1:${GRAFANA_PORT}:3000"
 EOF
 
-compose=(env "COMPOSE_PROJECT_NAME=$project_name" "GRAFANA_ADMIN_PASSWORD_FILE=$tmp_dir/grafana-password" "VICTORIA_PORT=$victoria_port" "GRAFANA_PORT=$grafana_port" docker compose -f "$compose_file" -f "$tmp_dir/compose-override.yml")
+compose=(env "COMPOSE_PROJECT_NAME=$project_name" "GRAFANA_ADMIN_PASSWORD_FILE=$tmp_dir/grafana-password" "GRAFANA_ADMIN_PASSWORD=$password" "VICTORIA_PORT=$victoria_port" "GRAFANA_PORT=$grafana_port" docker compose -f "$compose_file" -f "$tmp_dir/compose-override.yml")
 "${compose[@]}" --profile grafana config >"$tmp_dir/compose.config.yml"
 if grep -Eq '^[[:space:]]*container_name:[[:space:]]*clashcookies-(victoria-logs|grafana)[[:space:]]*$|127\.0\.0\.1:(3000|9428):' "$tmp_dir/compose.config.yml"; then
   echo "compose override did not remove fixed names or ports" >&2
@@ -140,7 +143,6 @@ echo "acceptance: rendered compose config is isolated"
 "${compose[@]}" --profile grafana build grafana
 "${compose[@]}" --profile grafana up -d victoria-logs grafana
 
-password="$(<"$tmp_dir/grafana-password")"
 grafana_url="http://127.0.0.1:${grafana_port}"
 victoria_url="http://127.0.0.1:${victoria_port}"
 wait_for_health() {
