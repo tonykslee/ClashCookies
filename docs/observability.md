@@ -195,9 +195,10 @@ Grafana profile is disabled and does not mount the Docker socket or continuously
 collect Dusk logs.
 
 The current Docker `json-file` logging configuration remains authoritative for
-Dusk recovery and rotation. A later continuous-ingestion change requires a
-separately reviewed least-privilege host path; neither a Docker socket nor a
-direct Docker-managed log-file tailer is approved by this document.
+Dusk recovery and rotation. This reviewed slice adds an independently optional
+least-privilege host forwarder that invokes `docker logs --follow`; it does not
+mount the Docker socket, tail Docker-managed files directly, or change the
+Docker logging driver.
 
 ### Pinned evaluation service
 
@@ -212,44 +213,54 @@ filesystem quota. VictoriaLogs may temporarily exceed it while old partitions
 are removed. Acceptance must measure actual data-directory growth and preserve
 the configured free-disk reserve.
 
-### Bounded sanitized sample
+### Complete operational-log forwarder
 
-The one-shot `sanitize-victorialogs-sample.js` utility accepts ordinary
-`docker logs --timestamps` output or Docker JSON log records on standard input
-and emits at most 10,000 records or 5 MiB of input. It requires a valid source
-UTC timestamp, reconstructs each message from field-specific validators, drops
-unknown keys and identifiers, pseudonymizes only verified operational
-correlation identifiers for this sample, records only `error_present=true` for
-error payloads, and never emits the raw message.
+`ops/observability/scripts/stream-docker-logs.js` follows ordinary
+`docker logs --timestamps` output or Docker JSON log records and forwards the
+complete application log message plus generic `key=value` fields. It performs
+normalization only: timestamp, level, component, application name, source, and
+numeric timing/count fields are made searchable. It has no event allowlist and
+does not discard unknown operational fields, identifiers, exception text, or
+command names. Discord IDs, player/clan tags, war/sync IDs, and correlation IDs
+remain fields rather than VictoriaLogs stream labels.
 
-Example evaluation procedure, using the existing authorized Docker access. The
-raw stream is piped directly into the sanitizer and is never written as an
-artifact or printed by the procedure:
+Credential and private-payload protection belongs at the application source.
+`src/helper/logRedaction.ts` is used by `dozzleLogger` for every application
+console line and by `formatError` for exception summaries. It redacts actual
+credentials, authentication material, explicit private message/payload fields,
+credential-bearing URLs, PEM blocks, and JWTs. `formatError` retains useful
+message/code/status/HTTP/error-description details but does not serialize an
+arbitrary response body. This avoids a second ingestion policy and keeps
+VictoriaLogs useful for private operations.
 
-```bash
-set -euo pipefail
-umask 077
-sample_dir="$(mktemp -d)"
-chmod 700 "$sample_dir"
-trap 'rm -rf -- "$sample_dir"' EXIT
+Representative fidelity check:
 
-docker logs --timestamps --since 24h --tail 10000 clashcookies-app 2>&1 \
-  | node ops/observability/scripts/sanitize-victorialogs-sample.js \
-      --max-records=10000 --max-bytes=5242880 \
-  > "$sample_dir/victorialogs-sample.jsonl"
-
-curl --fail --silent --show-error \
-  'http://127.0.0.1:9428/insert/jsonline?_msg_field=message&_time_field=timestamp&_stream_fields=app,level' \
-  --data-binary @"$sample_dir/victorialogs-sample.jsonl"
+```text
+Before: [error] [interactionCreate] event=command_failed command=/fwa_match guild=123 user=456 clan_tag=#ABC123 player_tag=#PLAYER war_id=war-1 duration_ms=123 error=HTTP 401 private_message=do-not-forward token=secret
+After:  [error] [interactionCreate] event=command_failed command=/fwa_match guild=123 user=456 clan_tag=#ABC123 player_tag=#PLAYER war_id=war-1 duration_ms=123 error=HTTP 401 private_message=[REDACTED_PRIVATE_PAYLOAD] token=[REDACTED_SECRET]
 ```
 
-Both Docker output streams are redirected into the sanitizer before any output
-is retained; the raw stderr stream never reaches the terminal or a temporary
-file. The private temporary directory is mode 0700 and is removed by the trap.
-The sanitized sample file is temporary evaluation evidence and must be removed
-after the UI review. Invalid or missing source timestamps are dropped. Do not
-point this procedure at an unreviewed production log stream or expose the
-ingestion endpoint.
+The `After` message remains searchable by command, Discord user, clan/player,
+war, timing, and actual exception detail. The forwarder keeps the Docker
+`json-file` source as the recovery record and only bounds in-memory batch size;
+it does not create a second raw-log queue. A failed VictoriaLogs batch is
+dropped and reported to systemd, while Docker logging is unchanged.
+
+Example evaluation procedure, using the existing authorized Docker access. The
+continuous unit is optional and is not enabled by this change:
+
+```bash
+node ops/observability/scripts/stream-docker-logs.js \
+  --container=clashcookies-app \
+  --endpoint='http://127.0.0.1:9428/insert/jsonline?_msg_field=message&_time_field=timestamp&_stream_fields=app,level' \
+  --since=24h
+
+```
+
+The forwarder does not write a sample file or retain a second raw-log queue.
+Do not point this procedure at an unreviewed production log stream or expose
+the ingestion endpoint. The systemd unit uses the same command continuously
+after an owner has verified the least-privileged Docker log-reader identity.
 
 ### Private UI access and useful queries
 
@@ -259,8 +270,8 @@ Use an SSH tunnel, then open `http://127.0.0.1:9428/select/vmui` locally:
 ssh -N -L 9428:127.0.0.1:9428 clash-ovh
 ```
 
-The following LogsQL searches use fields already emitted by the application
-and normalized by the bounded sanitizer:
+The following LogsQL searches use fields already emitted by the application and
+retained by the normalization-only forwarder:
 
 ```logsql
 {app="clashcookies"} level:error
@@ -292,18 +303,24 @@ and normalized by the bounded sanitizer:
 | fields _time, component, event, status, failure_code, duration_ms, _msg
 ```
 
-To correlate a safe sample identifier, copy the emitted `correlation_id` from a
-result and search it directly. The sanitizer retains only strict activity-cycle
-IDs and known CUID/interaction-run shapes, replaces them with a per-sample
-HMAC, and never stores the original identifier:
-
 ```logsql
-{app="clashcookies"} correlation_id:corr_<value>
-| fields _time, level, component, event, correlation_kind, duration_ms, _msg
+{app="clashcookies"} command:/fwa_match user_id:123456
+| fields _time, command, user_id, guild, clan_tag, player_tag, war_id, duration_ms, _msg
 ```
 
-Correlation is unavailable when the source does not contain one of those
-verified shapes.
+```logsql
+{app="clashcookies"} (clan_tag="#ABC123" OR clan="#ABC123" OR player_tag="#PLAYER")
+| fields _time, command, clan_tag, player_tag, war_id, sync_id, correlation_id, _msg
+```
+
+To correlate a log identifier, copy the emitted `correlation_id`, `war_id`, or
+`sync_id` from a result and search it directly. These high-cardinality values
+are searchable fields, never stream labels:
+
+```logsql
+{app="clashcookies"} correlation_id:<value>
+| fields _time, level, component, event, command, correlation_id, duration_ms, _msg
+```
 
 ### Optional Grafana evaluation
 
@@ -329,19 +346,20 @@ docker compose -f ops/observability/docker-compose.yml --profile grafana stop gr
 
 ### Acceptance and rollback
 
-Before any continuous-ingestion proposal, review the sanitized sample in the
-built-in UI and verify:
+Before enabling continuous ingestion in an evaluation environment, review the
+complete operational records in the built-in UI and verify:
 
-- errors and warnings are filterable without private payloads;
-- command failures and duration fields are useful;
-- scheduler events expose last-seen timestamps where emitted;
-- API failures and latency fields are searchable;
-- correlation works only from explicitly emitted bounded identifiers;
-- source timestamps survive ingestion;
-- malformed input, unknown fields, and error payloads are not retained;
-- the service stays within its internal memory budget and host headroom;
-- restart persistence, cleanup-threshold behavior, and temporary-file cleanup
-  are observed in a disposable evaluation;
+- command failures, user/clan/player/war/sync identifiers, timings, and actual
+  exception details remain searchable;
+- credentials, authentication material, explicit private payload fields, and
+  arbitrary response bodies are absent from source logs and VictoriaLogs;
+- scheduler events expose execution evidence without being presented as data
+  freshness;
+- API failures, queue pressure, and latency fields are searchable;
+- source timestamps and unknown structured operational fields survive ingestion;
+- the service stays within its in-memory batch bound and host headroom;
+- restart persistence, cleanup-threshold behavior, and Docker json-file
+  recovery are observed in a disposable evaluation;
 - Dusk, PostgreSQL, backup scheduling, and the source fence are unchanged.
 
 Rollback stops only the newly added VictoriaLogs and, if enabled, Grafana
@@ -387,7 +405,8 @@ Docker-unavailable runs are not evidence of lifecycle coverage.
 ## Files and operational boundaries
 
 - Compose evaluation service: `ops/observability/docker-compose.yml`
-- Bounded sanitizer: `ops/observability/scripts/sanitize-victorialogs-sample.js`
+- Continuous optional forwarder: `ops/observability/scripts/stream-docker-logs.js`
+- Source redaction: `src/helper/logRedaction.ts`, `src/helper/dozzleLogger.ts`, and `src/helper/formatError.ts`
 - Optional Grafana provisioning: `ops/observability/grafana/`
 - Grafana password is owner-controlled and never stored in the repository.
 - Do not change Dusk’s Docker log driver or execute a production ingestion trial without separate approval.

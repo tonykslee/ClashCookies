@@ -43,7 +43,13 @@ services:
   grafana:
     profiles:
       - grafana
-    image: docker.io/grafana/grafana:13.4.0@sha256:39ea0b320e028714b493a24fe8b3fc6223bbced72c3af22016fa485e74c0d2f5
+    image: clashcookies-grafana:13.4.0-victorialogs-0.35.0
+    build:
+      context: ./grafana
+      dockerfile: Dockerfile
+      args:
+        VICTORIALOGS_PLUGIN_VERSION: "0.35.0"
+        VICTORIALOGS_PLUGIN_SHA256: 9b172d73c1df0e5c6b2859244f072315f22a0144f9c41fc2cd3bea4e18b6b44d
     container_name: clashcookies-grafana
     restart: unless-stopped
     depends_on:
@@ -66,7 +72,6 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
     environment:
       GF_AUTH_ANONYMOUS_ENABLED: "false"
-      GF_PLUGINS_PREINSTALL: victoriametrics-logs-datasource@0.35.0
       GF_PATHS_PROVISIONING: /etc/grafana/provisioning
       GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin_password
       GF_SECURITY_DISABLE_GRAVATAR: "true"
@@ -79,6 +84,7 @@ services:
     volumes:
       - grafana_data:/var/lib/grafana
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
 
 volumes:
   victoria_logs_data:

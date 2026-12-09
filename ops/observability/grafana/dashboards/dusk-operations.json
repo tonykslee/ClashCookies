@@ -1,0 +1,93 @@
+{
+  "annotations": {"list": []},
+  "datasource": {"type": "victoriametrics-logs-datasource", "uid": "clashcookies-victorialogs"},
+  "editable": false,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "type": "text",
+      "title": "Operating contract",
+      "gridPos": {"h": 4, "w": 24, "x": 0, "y": 0},
+      "options": {
+        "mode": "markdown",
+        "content": "This dashboard is backed only by source-redacted, complete operational logs in VictoriaLogs. It does not connect to PostgreSQL.\n\n**No data** means the optional ingestion path is not running or no records matched the selected window. **Stale data** means the latest `last_seen` or freshness-evidence panel is older than the selected window; scheduler execution does not prove data freshness. The persisted application owners remain authoritative."
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Last forwarded record",
+      "description": "A recent log proves ingestion activity only; it is not a database freshness claim.",
+      "gridPos": {"h": 5, "w": 6, "x": 0, "y": 4},
+      "fieldConfig": {"defaults": {"noValue": "No forwarded records"}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "orientation": "auto", "colorMode": "value", "graphMode": "none", "justifyMode": "auto"},
+      "targets": [{"refId": "A", "expr": "{app=\"clashcookies\"} | stats max(_time) as last_seen", "queryType": "stats", "maxDataPoints": 100}]
+    },
+    {
+      "type": "timeseries",
+      "title": "Scheduler execution",
+      "description": "Execution evidence from scheduler start/complete/failure records. It does not assert that the owned data was fresh.",
+      "gridPos": {"h": 8, "w": 12, "x": 6, "y": 4},
+      "fieldConfig": {"defaults": {"noValue": "No scheduler execution records"}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [{"refId": "A", "expr": "{app=\"clashcookies\"} (event:scheduler_started OR event:cycle_complete OR event:cycle_failed OR event:cycle_skipped OR event:poller_skipped) | stats by (component, event) count() as executions", "queryType": "statsRange", "interval": "5m", "maxDataPoints": 144}]
+    },
+    {
+      "type": "timeseries",
+      "title": "Scheduler failures and API congestion",
+      "description": "Bounded warning/error evidence for failed cycles, queue degradation, rate limiting, and stale background work.",
+      "gridPos": {"h": 8, "w": 6, "x": 18, "y": 4},
+      "fieldConfig": {"defaults": {"noValue": "No failures or congestion records"}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [{"refId": "A", "expr": "{app=\"clashcookies\"} (event:cycle_failed OR event:reconcile_cycle_failed OR event:automatic_cycle_failed OR event:rate_limited OR event:degraded_delay OR event:background_skipped) | stats by (component, event) count() as failures", "queryType": "statsRange", "interval": "5m", "maxDataPoints": 144}]
+    },
+    {
+      "type": "timeseries",
+      "title": "Queue pressure",
+      "description": "Existing CoC queue records only. Values are diagnostic and do not change queue policy.",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 12},
+      "fieldConfig": {"defaults": {"noValue": "No queue-pressure records"}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [{"refId": "A", "expr": "{app=\"clashcookies\"} component:coc-queue (event:degraded_mode OR event:degraded_delay OR event:rate_limited OR event:background_skipped) | stats max(queue_depth) as queue_depth, max(interactive_depth) as interactive_depth, max(background_depth) as background_depth, max(penalty_ms) as penalty_ms", "queryType": "statsRange", "interval": "5m", "maxDataPoints": 144}]
+    },
+    {
+      "type": "timeseries",
+      "title": "Data freshness evidence",
+      "description": "Completion timestamps from existing activity/player/feed observation logs. These are evidence of completed writes/observations, not replacements for FwaFeedSyncState, PlayerCurrent, CurrentWar, or raid-state ownership.",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 12},
+      "fieldConfig": {"defaults": {"noValue": "No freshness evidence records"}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [{"refId": "A", "expr": "{app=\"clashcookies\"} (event:activity_observe_cycle_summary OR event:live_refresh_summary OR event:cycle_complete) | stats by (component, event) count() as completions", "queryType": "statsRange", "interval": "5m", "maxDataPoints": 144}]
+    },
+    {
+      "type": "text",
+      "title": "Private drilldown queries",
+      "description": "Paste an exact identifier into one of these bounded incident queries. High-cardinality IDs remain searchable fields, not stream labels.",
+      "gridPos": {"h": 7, "w": 12, "x": 0, "y": 20},
+      "options": {
+        "mode": "markdown",
+        "content": "**Command and Discord user**\n```logsql\n{app=\"clashcookies\"} command:/fwa_match user_id:123456\n| fields _time, command, user_id, guild, duration_ms, _msg\n```\n\n**Clan/player and war/sync**\n```logsql\n{app=\"clashcookies\"} (clan_tag=\"#ABC123\" OR player_tag=\"#PLAYER\" OR war_id:war-1 OR sync_id:sync-1)\n| fields _time, command, clan_tag, player_tag, war_id, sync_id, correlation_id, _msg\n```\n\n**Actual exception**\n```logsql\n{app=\"clashcookies\"} (level:error OR level:fatal) (ECONNRESET OR HTTP OR exception OR error)\n| limit 100\n```"
+      }
+    },
+    {
+      "type": "logs",
+      "title": "Recent warnings and errors",
+      "description": "Source-redacted incident investigation view. Operational identifiers, command names, timings, and actionable errors remain available; actual secrets and private payloads are redacted at the application logger.",
+      "gridPos": {"h": 10, "w": 12, "x": 12, "y": 20},
+      "fieldConfig": {"defaults": {"noValue": "No warnings or errors in the selected range"}, "overrides": []},
+      "options": {"showTime": true, "showUniqueLabels": false, "wrapLines": false, "prettifyLogMessage": false, "enableLogDetails": true, "sortOrder": "Descending"},
+      "targets": [{"refId": "A", "expr": "{app=\"clashcookies\"} (level:warn OR level:error OR level:fatal) | fields _time, level, component, event, job, status, failure_code, reason, duration_ms, queue_depth, penalty_ms, _msg | limit 100", "queryType": "instant", "maxLines": 100, "direction": "desc"}]
+    }
+  ],
+  "refresh": "5m",
+  "schemaVersion": 39,
+  "tags": ["clashcookies", "dusk", "operations", "victorialogs"],
+  "templating": {"list": []},
+  "time": {"from": "now-6h", "to": "now"},
+  "timepicker": {"refresh_intervals": ["5m", "15m", "30m", "1h"], "time_options": ["5m", "15m", "1h", "6h", "24h", "7d"]},
+  "timezone": "browser",
+  "title": "Dusk Operations",
+  "uid": "dusk-operations",
+  "version": 1
+}
