@@ -267,22 +267,72 @@ echo "acceptance: provisioned dashboard and datasource APIs verified"
 
 panel_results="$tmp_dir/panel-results.json"
 printf '{}\n' >"$panel_results"
+panel_failures="$tmp_dir/panel-failures.jsonl"
+: >"$panel_failures"
 panel_target() { jq -c --arg title "$1" '.dashboard.panels[] | select(.title == $title) | .targets[0]' "$dashboard"; }
+
+record_panel_failure() {
+  local title="$1"
+  local phase="$2"
+  local http_status="$3"
+  local result="$4"
+  local body_excerpt
+  body_excerpt=""
+  if [[ -s "$result" ]]; then
+    body_excerpt="$(python3 - "$result" <<'PY'
+import sys
+with open(sys.argv[1], encoding="utf-8", errors="replace") as handle:
+    sys.stdout.write(handle.read(4096))
+PY
+)" || body_excerpt="<unable to read response body>"
+  fi
+  jq -n --arg panel "$title" --arg phase "$phase" --arg http_status "$http_status" --arg body "$body_excerpt" \
+    '{panel:$panel,phase:$phase,http_status:$http_status,response_body:$body}' >>"$panel_failures"
+  if jq --arg title "$title" --arg phase "$phase" --arg http_status "$http_status" --arg body "$body_excerpt" \
+    '. + {($title): {ok: false, phase: $phase, http_status: $http_status, response_body: $body}}' "$panel_results" >"$tmp_dir/panel-results.next"; then
+    mv "$tmp_dir/panel-results.next" "$panel_results"
+  fi
+}
 
 query_panel() {
   local title="$1"
-  local target="$tmp_dir/target.json" request="$tmp_dir/request.json" rows
+  local target="$tmp_dir/target-${title// /_}.json"
+  local request="$tmp_dir/request-${title// /_}.json"
   local result="$tmp_dir/result-${title// /_}.json"
-  panel_target "$title" >"$target"
-  jq -e 'type == "object" and .expr and .queryType' "$target" >/dev/null
-  jq -n --slurpfile target "$target" '{queries:[{refId:"A",datasource:{type:"victoriametrics-logs-datasource",uid:"clashcookies-victorialogs"},model:($target[0] + {refId:"A",datasource:{type:"victoriametrics-logs-datasource",uid:"clashcookies-victorialogs"}})}],from:"now-15m",to:"now"}' >"$request"
-  curl -fsS -u "admin:$password" -H 'Content-Type: application/json' --data-binary @"$request" "$grafana_url/api/ds/query" >"$result"
-  if ! jq -e '.results.A != null and (.results.A.error // null) == null' "$result" >/dev/null; then
-    echo "Grafana panel query returned an error: $title" >&2
-    jq -c '{error:(.results.A.error // .error // null), status:(.results.A.status // .status // null), frame_count:([.results.A.frames // [] | .[]] | length)}' "$result" >&2
-    exit 1
+  local rows frames http_status
+  if ! panel_target "$title" >"$target"; then
+    record_panel_failure "$title" "target" "" "$result"
+    return 0
   fi
-  rows="$(python3 - "$result" <<'PY'
+  if ! jq -e 'type == "object" and .expr and .queryType' "$target" >/dev/null; then
+    record_panel_failure "$title" "target" "" "$result"
+    return 0
+  fi
+  if ! jq -n --slurpfile target "$target" \
+    '{queries:[($target[0] + {refId:"A",datasource:{type:"victoriametrics-logs-datasource",uid:"clashcookies-victorialogs"},intervalMs:(($target[0].intervalMs // 1000) | tostring | tonumber)})],from:"now-15m",to:"now"}' >"$request"; then
+    record_panel_failure "$title" "request" "" "$result"
+    return 0
+  fi
+  if ! jq -e '.queries | length == 1 and .[0].refId == "A" and .[0].datasource.uid == "clashcookies-victorialogs" and (.[0].expr | type == "string") and (.[0].queryType | type == "string") and (.[0].intervalMs | type == "number") and (.[0].model | not)' "$request" >/dev/null; then
+    record_panel_failure "$title" "request_schema" "" "$result"
+    return 0
+  fi
+  if http_status="$(curl --fail-with-body -sS -u "admin:$password" -H 'Content-Type: application/json' \
+    --data-binary @"$request" -o "$result" -w '%{http_code}' "$grafana_url/api/ds/query" 2>"$result.curl-error")"; then
+    :
+  else
+    if [[ "$http_status" =~ ^[0-9]{3}$ ]]; then
+      record_panel_failure "$title" "http" "$http_status" "$result"
+    else
+      record_panel_failure "$title" "transport" "" "$result"
+    fi
+    return 0
+  fi
+  if ! jq -e '.results.A != null and (.results.A.error // null) == null' "$result" >/dev/null; then
+    record_panel_failure "$title" "response" "$http_status" "$result"
+    return 0
+  fi
+  if ! rows="$(python3 - "$result" <<'PY'
 import json, sys
 payload = json.load(open(sys.argv[1], encoding="utf-8"))
 rows = []
@@ -301,8 +351,19 @@ for frame in payload.get("results", {}).get("A", {}).get("frames", []) or []:
         if row: rows.append(row)
 print(json.dumps(rows, separators=(",", ":")))
 PY
-)"
-  jq --arg title "$title" --argjson rows "$rows" --argjson frames "$(jq '[.results.A.frames // [] | .[]] | length' "$result")" '. + {($title): {frames: $frames, rows: $rows}}' "$panel_results" >"$tmp_dir/panel-results.next"
+)"; then
+    record_panel_failure "$title" "rows" "$http_status" "$result"
+    return 0
+  fi
+  if ! frames="$(jq '[.results.A.frames // [] | .[]] | length' "$result")"; then
+    record_panel_failure "$title" "frames" "$http_status" "$result"
+    return 0
+  fi
+  if ! jq --arg title "$title" --argjson rows "$rows" --argjson frames "$frames" --arg http_status "$http_status" \
+    '. + {($title): {ok: true, http_status: $http_status, frames: $frames, rows: $rows}}' "$panel_results" >"$tmp_dir/panel-results.next"; then
+    record_panel_failure "$title" "results" "$http_status" "$result"
+    return 0
+  fi
   mv "$tmp_dir/panel-results.next" "$panel_results"
   jq -c --arg title "$title" '.[$title]' "$panel_results"
 }
@@ -312,6 +373,14 @@ query_panel "Command latency" >"$tmp_dir/command-latency.result"
 query_panel "Command failures" >"$tmp_dir/command-failures.result"
 query_panel "Severity trend" >"$tmp_dir/severity.result"
 query_panel "Data freshness evidence" >"$tmp_dir/freshness.result"
+
+if [[ -s "$panel_failures" ]]; then
+  echo "Grafana panel outcomes (all panels):" >&2
+  jq '.' "$panel_results" >&2
+  echo "Grafana panel query failures (all panels):" >&2
+  jq -s '.' "$panel_failures" >&2
+  exit 1
+fi
 
 python3 - "$panel_results" "$fixture_user_id" "$fixture_second_user_id" <<'PY'
 import json, sys
@@ -331,8 +400,19 @@ last_target="$tmp_dir/last-target.json"
 last_request="$tmp_dir/last-request.json"
 last_result="$tmp_dir/last-result.json"
 panel_target "Last forwarded record" >"$last_target"
-jq -n --slurpfile target "$last_target" '{queries:[{refId:"A",datasource:{type:"victoriametrics-logs-datasource",uid:"clashcookies-victorialogs"},model:($target[0] + {refId:"A",datasource:{type:"victoriametrics-logs-datasource",uid:"clashcookies-victorialogs"}})}],from:"2020-01-01T00:00:00Z",to:"2020-01-02T00:00:00Z"}' >"$last_request"
-curl -fsS -u "admin:$password" -H 'Content-Type: application/json' --data-binary @"$last_request" "$grafana_url/api/ds/query" >"$last_result"
+jq -n --slurpfile target "$last_target" \
+  '{queries:[($target[0] + {refId:"A",datasource:{type:"victoriametrics-logs-datasource",uid:"clashcookies-victorialogs"},intervalMs:(($target[0].intervalMs // 1000) | tostring | tonumber)})],from:"2020-01-01T00:00:00Z",to:"2020-01-02T00:00:00Z"}' >"$last_request"
+if ! last_http_status="$(curl --fail-with-body -sS -u "admin:$password" -H 'Content-Type: application/json' \
+  --data-binary @"$last_request" -o "$last_result" -w '%{http_code}' "$grafana_url/api/ds/query" 2>"$last_result.curl-error")"; then
+  echo "Grafana no-data query returned an error" >&2
+  echo "HTTP status: ${last_http_status:-transport error}" >&2
+  python3 - "$last_result" <<'PY' >&2
+import sys
+with open(sys.argv[1], encoding="utf-8", errors="replace") as handle:
+    sys.stderr.write(handle.read(4096))
+PY
+  exit 1
+fi
 if ! jq -e '.results.A != null and (.results.A.error // null) == null' "$last_result" >/dev/null; then
   echo "Grafana no-data query returned an error" >&2
   jq -c '{error:(.results.A.error // .error // null), status:(.results.A.status // .status // null), frame_count:([.results.A.frames // [] | .[]] | length)}' "$last_result" >&2
@@ -341,12 +421,13 @@ fi
 python3 - "$last_result" <<'PY'
 import json, sys
 payload = json.load(open(sys.argv[1], encoding="utf-8"))
-saw_value = False
-for frame in payload.get("results", {}).get("A", {}).get("frames", []) or []:
-    for column in frame.get("data", {}).get("values", []) or []:
-        saw_value = saw_value or bool(column)
-        assert all(value is None for value in column), payload
-assert saw_value, payload
+frames = payload.get("results", {}).get("A", {}).get("frames", [])
+assert isinstance(frames, list), payload
+row_count = 0
+for frame in frames:
+    values = frame.get("data", {}).get("values", []) or []
+    row_count += max((len(column) for column in values), default=0)
+assert row_count == 0, payload
 PY
 
 "${compose[@]}" stop grafana >/dev/null
