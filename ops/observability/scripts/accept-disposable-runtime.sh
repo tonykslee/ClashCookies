@@ -158,6 +158,7 @@ wait_for_health() {
   exit 1
 }
 wait_for_health
+echo "acceptance: Grafana and VictoriaLogs healthy"
 
 if getent passwd "$service_user" >/dev/null 2>&1; then
   echo "refusing existing helper identity collision: $service_user" >&2
@@ -194,6 +195,7 @@ run_fixture() {
 }
 
 run_fixture first
+echo "acceptance: first mixed-stream fixture written"
 sudo -u "$service_user" "$node_path" "$forwarder_path" \
   --source=authorized-helper --helper="$helper_path" \
   --endpoint="$victoria_url/insert/jsonline?_msg_field=message&_time_field=timestamp&_stream_fields=app,level" \
@@ -206,6 +208,7 @@ if ! kill -0 "$forwarder_pid" 2>/dev/null; then
   exit 1
 fi
 grep -q 'event=source_connected' "$tmp_dir/forwarder.log"
+echo "acceptance: forwarder connected through restricted helper"
 
 if timeout 3s sudo -u "$service_user" sudo -n "$helper_path" --since=1s >/dev/null 2>&1; then
   helper_allowed=1
@@ -223,6 +226,7 @@ if sudo -u "$service_user" sudo -n /usr/bin/docker ps >/dev/null 2>&1; then
   exit 1
 fi
 helper_rejected=1
+echo "acceptance: helper allowlist and direct-Docker denial verified"
 
 docker rm -f clashcookies-app >/dev/null
 run_fixture second
@@ -234,6 +238,7 @@ if ! kill -0 "$forwarder_pid" 2>/dev/null; then
 fi
 grep -q 'event=source_gap' "$tmp_dir/forwarder.log"
 grep -q 'event=source_reconnect' "$tmp_dir/forwarder.log"
+echo "acceptance: source replacement, gap and reconnect verified"
 
 dashboard="$tmp_dir/dashboard.json"
 datasource="$tmp_dir/datasource.json"
@@ -244,6 +249,7 @@ curl -fsS -u "admin:$password" "$grafana_url/api/datasources" >"$datasources"
 jq -e '.dashboard.uid == "dusk-operations" and ([.dashboard.panels[]?.targets[]?] | length) >= 8' "$dashboard" >/dev/null
 jq -e '.status == "success" or .message == "Datasource is working"' "$datasource" >/dev/null
 jq -e 'length == 1 and .[0].uid == "clashcookies-victorialogs"' "$datasources" >/dev/null
+echo "acceptance: provisioned dashboard and datasource APIs verified"
 
 panel_results="$tmp_dir/panel-results.json"
 printf '{}\n' >"$panel_results"
