@@ -251,7 +251,7 @@ if ! jq -e '.dashboard.uid == "dusk-operations" and ([.dashboard.panels[]?.targe
   jq '{uid:.dashboard.uid, panel_target_count:([.dashboard.panels[]?.targets[]?] | length), panel_titles:[.dashboard.panels[]?.title]}' "$dashboard" >&2
   exit 1
 fi
-if ! jq -e '.status == "success" or .message == "Datasource is working"' "$datasource" >/dev/null; then
+if ! jq -e '.status == "OK" and (.message | startswith("Data source is working."))' "$datasource" >/dev/null; then
   echo "datasource health assertion failed" >&2
   jq '.' "$datasource" >&2
   exit 1
@@ -273,7 +273,11 @@ query_panel() {
   jq -e 'type == "object" and .expr and .queryType' "$target" >/dev/null
   jq -n --slurpfile target "$target" '{queries:[{refId:"A",datasource:{type:"victoriametrics-logs-datasource",uid:"clashcookies-victorialogs"},model:($target[0] + {refId:"A",datasource:{type:"victoriametrics-logs-datasource",uid:"clashcookies-victorialogs"}})}],from:"now-15m",to:"now"}' >"$request"
   curl -fsS -u "admin:$password" -H 'Content-Type: application/json' --data-binary @"$request" "$grafana_url/api/ds/query" >"$result"
-  jq -e '.results.A.error == null' "$result" >/dev/null
+  if ! jq -e '.results.A != null and (.results.A.error // null) == null' "$result" >/dev/null; then
+    echo "Grafana panel query returned an error: $title" >&2
+    jq -c '{error:(.results.A.error // .error // null), status:(.results.A.status // .status // null), frame_count:([.results.A.frames // [] | .[]] | length)}' "$result" >&2
+    exit 1
+  fi
   rows="$(python3 - "$result" <<'PY'
 import json, sys
 payload = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -286,7 +290,10 @@ for frame in payload.get("results", {}).get("A", {}).get("frames", []) or []:
         row = {}
         for field_index, field in enumerate(fields):
             column = values[field_index] if field_index < len(values) else []
-            if index < len(column): row[field.get("name", str(field_index))] = column[index]
+            if index < len(column):
+                row[field.get("name", str(field_index))] = column[index]
+                for label, value in (field.get("labels") or {}).items():
+                    row.setdefault(label, value)
         if row: rows.append(row)
 print(json.dumps(rows, separators=(",", ":")))
 PY
@@ -322,13 +329,20 @@ last_result="$tmp_dir/last-result.json"
 panel_target "Last forwarded record" >"$last_target"
 jq -n --slurpfile target "$last_target" '{queries:[{refId:"A",datasource:{type:"victoriametrics-logs-datasource",uid:"clashcookies-victorialogs"},model:($target[0] + {refId:"A",datasource:{type:"victoriametrics-logs-datasource",uid:"clashcookies-victorialogs"}})}],from:"2020-01-01T00:00:00Z",to:"2020-01-02T00:00:00Z"}' >"$last_request"
 curl -fsS -u "admin:$password" -H 'Content-Type: application/json' --data-binary @"$last_request" "$grafana_url/api/ds/query" >"$last_result"
-jq -e '.results.A.error == null' "$last_result" >/dev/null
+if ! jq -e '.results.A != null and (.results.A.error // null) == null' "$last_result" >/dev/null; then
+  echo "Grafana no-data query returned an error" >&2
+  jq -c '{error:(.results.A.error // .error // null), status:(.results.A.status // .status // null), frame_count:([.results.A.frames // [] | .[]] | length)}' "$last_result" >&2
+  exit 1
+fi
 python3 - "$last_result" <<'PY'
 import json, sys
 payload = json.load(open(sys.argv[1], encoding="utf-8"))
+saw_value = False
 for frame in payload.get("results", {}).get("A", {}).get("frames", []) or []:
     for column in frame.get("data", {}).get("values", []) or []:
+        saw_value = saw_value or bool(column)
         assert all(value is None for value in column), payload
+assert saw_value, payload
 PY
 
 "${compose[@]}" stop grafana >/dev/null
