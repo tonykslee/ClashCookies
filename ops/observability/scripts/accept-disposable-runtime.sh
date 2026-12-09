@@ -105,11 +105,11 @@ cat >"$tmp_dir/compose-override.yml" <<'EOF'
 services:
   victoria-logs:
     container_name: !reset null
-    ports: !reset
+    ports: !override
       - "127.0.0.1:${VICTORIA_PORT}:9428"
   grafana:
     container_name: !reset null
-    ports: !reset
+    ports: !override
       - "127.0.0.1:${GRAFANA_PORT}:3000"
 EOF
 
@@ -119,6 +119,8 @@ if grep -E 'clashcookies-(victoria-logs|grafana)|127\.0\.0\.1:(3000|9428):' "$tm
   echo "compose override did not remove fixed names or ports" >&2
   exit 1
 fi
+grep -Eq "published: ${victoria_port}" "$tmp_dir/compose.config.yml"
+grep -Eq "published: ${grafana_port}" "$tmp_dir/compose.config.yml"
 
 "${compose[@]}" --profile grafana build grafana
 "${compose[@]}" --profile grafana up -d victoria-logs grafana
