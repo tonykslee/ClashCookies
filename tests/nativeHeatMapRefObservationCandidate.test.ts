@@ -9,10 +9,8 @@ import {
   validateNativeReferenceCandidateArtifact,
 } from "../src/helper/nativeHeatMapRefCandidate";
 import { FWA_WAR_MEMBERS_SOURCE_CONTRACT_VERSION } from "../src/services/fwa-feeds/FwaWarMembersSourceEvidence";
-import {
-  NativeHeatMapRefObservationCandidateService,
-  NATIVE_OBSERVATION_READ_LIMIT,
-} from "../src/services/NativeHeatMapRefObservationCandidateService";
+import { NativeHeatMapRefObservationCandidateService } from "../src/services/NativeHeatMapRefObservationCandidateService";
+import { fakeRetainedObservationDb } from "./helpers/fakeRetainedObservationDb";
 
 const evaluationAt = new Date("2026-11-21T00:00:00.000Z");
 const eraPolicy = {
@@ -103,11 +101,11 @@ function makeObservation(clanTag: string, observedAt: string, rosterFingerprint 
 }
 
 function serviceWithRows(rows: unknown[], readDeferredWeights = vi.fn().mockResolvedValue(new Map())) {
-  const findMany = vi.fn().mockResolvedValue(rows);
+  const { db, findMany } = fakeRetainedObservationDb(rows);
   return {
     findMany,
     readDeferredWeights,
-    service: new NativeHeatMapRefObservationCandidateService({ fwaWarMembersObservation: { findMany } } as never, readDeferredWeights),
+    service: new NativeHeatMapRefObservationCandidateService(db, readDeferredWeights),
   };
 }
 
@@ -147,7 +145,7 @@ describe("NativeHeatMapRefObservationCandidateService", () => {
     expect(artifact.observationAggregation?.selectedObservations[0]?.reasonCode).toBe("member_count_mismatch");
   });
 
-  it("selects one semantic observation per clan and preserves superseded lineage", async () => {
+  it("selects the newest usable roster per clan without listing older rosters as lineage", async () => {
     const first = makeObservation("#CLAN", "2026-11-19T01:00:00.000Z");
     const secondEvidence = { ...makeEvidence("#CLAN", "2026-11-20T01:00:00.000Z", "#CLAN-quality-2"), id: "#CLAN-evidence-2", observationId: "#CLAN-observation-2" };
     const second = { ...makeObservation("#CLAN", "2026-11-20T01:00:00.000Z", "#CLAN-new-roster", [secondEvidence]), id: "#CLAN-observation-2" };
@@ -157,11 +155,12 @@ describe("NativeHeatMapRefObservationCandidateService", () => {
     expect(artifact.observationAggregation).toMatchObject({
       coverageStatus: "VERIFIED",
       selectedObservationCount: 1,
-      supersededObservationCount: 1,
+      observationCount: 2,
+      skippedObservationCount: 0,
       excludedObservationCount: 0,
     });
     expect(artifact.observationAggregation?.selectedObservations[0]?.observationId).toBe(second.id);
-    expect(artifact.observationAggregation?.lineage.map((row) => row.selectionStatus)).toEqual(["SUPERSEDED", "SELECTED"]);
+    expect(artifact.observationAggregation?.lineage.map((row) => row.selectionStatus)).toEqual(["SELECTED"]);
     expect(validateNativeReferenceCandidateArtifact(artifact)).toBe(true);
   });
 
@@ -329,28 +328,23 @@ describe("NativeHeatMapRefObservationCandidateService", () => {
     expect(supported?.resolvedWeightCounts).toEqual({ RAW: 49, DEFERRED: 0, ESTIMATED: 1, UNRESOLVED: 0 });
   });
 
-  it("fails closed on equal-time semantic ambiguity and bounded read truncation", async () => {
+  it("fails closed on equal-time semantic ambiguity", async () => {
     const equalA = makeObservation("#AMBIGUOUS", "2026-11-19T01:00:00.000Z", "a");
     const equalB = { ...makeObservation("#AMBIGUOUS", "2026-11-19T01:00:00.000Z", "b"), id: "#AMBIGUOUS-observation-b" };
     const ambiguous = await serviceWithRows([equalA, equalB]).service.generate({ evaluationAt, eraPolicy, sampleThreshold: 1 });
     expect(ambiguous.observationAggregation?.coverageStatus).toBe("AMBIGUOUS");
     expect(ambiguous.diagnostics.every((diagnostic) => diagnostic.observedCandidateCount === 0)).toBe(true);
-
-    const repeated = Array.from({ length: NATIVE_OBSERVATION_READ_LIMIT + 1 }, (_, index) => ({
-      ...makeObservation(`#TRUNCATED${index}`, "2026-11-19T01:00:00.000Z"),
-      id: `truncated-${index}`,
-    }));
-    const truncated = await serviceWithRows(repeated).service.generate({ evaluationAt, eraPolicy, sampleThreshold: 1 });
-    expect(truncated.observationAggregation?.coverageStatus).toBe("TRUNCATED");
-    expect(truncated.diagnostics.every((diagnostic) => diagnostic.observedCandidateCount === 0)).toBe(true);
   });
 
-  it("is read-only and issues one bounded observation query", async () => {
-    const { service, findMany } = serviceWithRows([]);
+  it("is read-only and bounds every query instead of the window", async () => {
+    const { service, findMany } = serviceWithRows([makeObservation("#READ", "2026-11-19T01:00:00.000Z")]);
     const artifact = await service.generate({ evaluationAt, eraPolicy });
-    expect(findMany).toHaveBeenCalledWith(expect.objectContaining({
-      take: NATIVE_OBSERVATION_READ_LIMIT + 1,
+    expect(findMany).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      take: expect.any(Number),
       where: expect.objectContaining({ sourceWarNo: 1 }),
+    }));
+    expect(findMany).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      where: { id: { in: ["#READ-observation"] } },
     }));
     expect(artifact.sourceCategory).toBe("retained_fwa_observations");
   });

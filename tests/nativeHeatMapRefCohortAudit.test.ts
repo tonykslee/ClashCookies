@@ -11,7 +11,8 @@ import {
   NATIVE_COHORT_AUDIT_OWNER_POLICY_STATUS,
 } from "../src/services/NativeHeatMapRefCohortAuditService";
 import { validateNativeReferenceCandidateArtifact } from "../src/helper/nativeHeatMapRefCandidate";
-import { NativeHeatMapRefObservationCandidateService, NATIVE_OBSERVATION_READ_LIMIT } from "../src/services/NativeHeatMapRefObservationCandidateService";
+import { NativeHeatMapRefObservationCandidateService } from "../src/services/NativeHeatMapRefObservationCandidateService";
+import { fakeRetainedObservationDb } from "./helpers/fakeRetainedObservationDb";
 
 const evaluationAt = new Date("2026-11-21T00:00:00.000Z");
 const eraPolicy = {
@@ -88,9 +89,10 @@ function makeObservation(
 }
 
 function makeAudit(rows: unknown[], readDeferredWeights = vi.fn().mockResolvedValue(new Map())) {
-  const findMany = vi.fn().mockResolvedValue(rows);
-  const observationService = new NativeHeatMapRefObservationCandidateService({ fwaWarMembersObservation: { findMany } } as never, readDeferredWeights);
+  const { db, findMany } = fakeRetainedObservationDb(rows);
+  const observationService = new NativeHeatMapRefObservationCandidateService(db, readDeferredWeights);
   return {
+    db,
     findMany,
     readDeferredWeights,
     service: new NativeHeatMapRefCohortAuditService(observationService),
@@ -98,7 +100,7 @@ function makeAudit(rows: unknown[], readDeferredWeights = vi.fn().mockResolvedVa
 }
 
 describe("NativeHeatMapRefCohortAuditService", () => {
-  it("reports independent clans, superseded samples, quality exclusions, and mixed resolution without member output", async () => {
+  it("reports independent clans, older samples, quality exclusions, and mixed resolution without member output", async () => {
     const qualityExcluded = makeObservation("#QUALITY", "2026-11-19T01:00:00.000Z", 140_000, {
       evidence: [makeEvidence("#QUALITY", "2026-11-19T01:00:00.000Z", "conflict", { structuralStatus: "CONFLICTING" })],
     });
@@ -115,10 +117,10 @@ describe("NativeHeatMapRefCohortAuditService", () => {
 
     expect(audit.ownerPolicyStatus).toBe(NATIVE_COHORT_AUDIT_OWNER_POLICY_STATUS);
     expect(audit.policyVersion).toBe(NATIVE_COHORT_AUDIT_POLICY_VERSION);
-    expect(audit.aggregate.observedSemanticSampleCount).toBe(6);
+    expect(audit.aggregate.eligibleSemanticLineageCount).toBe(6);
     expect(audit.aggregate.selectedIndependentClanCount).toBe(5);
-    expect(audit.aggregate.supersededSemanticSampleCount).toBe(1);
-    expect(audit.aggregate.qualityRevisionCount).toBe(6);
+    expect(audit.aggregate.skippedSizeObservationCount).toBe(0);
+    expect(audit.aggregate.qualityRevisionCount).toBe(5);
     expect(audit.aggregate.structurallyOrQualityExcludedSelectionCount).toBe(1);
     expect(audit.aggregate.fullyResolvedRosterCount).toBe(2);
     expect(audit.aggregate.inferenceDependentRosterCount).toBe(2);
@@ -159,7 +161,7 @@ describe("NativeHeatMapRefCohortAuditService", () => {
 
   it("keeps one-anchor sensitivity diagnostic while ordinary artifacts retain two-anchor validation", async () => {
     const oneAnchor = makeObservation("#ONEANCHOR", "2026-11-19T01:00:00.000Z", 181_000, { missingCount: 49 });
-    const { service, findMany } = makeAudit([oneAnchor]);
+    const { service, db } = makeAudit([oneAnchor]);
     const audit = await service.generate({ evaluationAt, eraPolicy, bandDefinitions: bands });
     const relaxed = audit.sensitivity.find((scenario) => scenario.minimumDirectWeightAnchors === 1 && scenario.minimumDistinctClansPerBand === 1);
     const twoAnchor = audit.sensitivity.find((scenario) => scenario.minimumDirectWeightAnchors === 2 && scenario.minimumDistinctClansPerBand === 1);
@@ -171,7 +173,7 @@ describe("NativeHeatMapRefCohortAuditService", () => {
     expect(threeAnchor?.bands[supportedBandIndex]?.status).toBe("UNKNOWN");
     expect(relaxedClanCount?.bands[supportedBandIndex]?.status).toBe("UNKNOWN");
 
-    const ordinaryArtifact = await new NativeHeatMapRefObservationCandidateService({ fwaWarMembersObservation: { findMany } } as never).generate({
+    const ordinaryArtifact = await new NativeHeatMapRefObservationCandidateService(db).generate({
       evaluationAt,
       eraPolicy,
       bandDefinitions: bands,
@@ -191,27 +193,20 @@ describe("NativeHeatMapRefCohortAuditService", () => {
     const late = await service.generate({ evaluationAt, eraPolicy, bandDefinitions: bands });
     const lateAgain = await service.generate({ evaluationAt, eraPolicy, bandDefinitions: bands });
     expect(early.selectionStageExclusions.reasonCounts).toEqual({ quality_conflict: 1 });
-    expect(late.aggregate.qualityRevisionCount).toBe(4);
-    expect(late.aggregate.supersededSemanticSampleCount).toBe(1);
+    expect(late.aggregate.qualityRevisionCount).toBe(3);
+    expect(late.aggregate.eligibleSemanticLineageCount).toBe(3);
     expect(late).toEqual(lateAgain);
-    expect(findMany).toHaveBeenCalledTimes(3);
+    expect(findMany).toHaveBeenCalledTimes(6);
     expect(readDeferredWeights).toHaveBeenCalledTimes(0);
   });
 
-  it("fails closed for global ambiguity and bounded truncation", async () => {
+  it("fails closed for global ambiguity", async () => {
     const equalA = makeObservation("#AMBIGUOUS", "2026-11-19T01:00:00.000Z", 181_000, { id: "ambiguous-a" });
     const equalB = makeObservation("#AMBIGUOUS", "2026-11-19T01:00:00.000Z", 181_000, { id: "ambiguous-b" });
     const ambiguous = await makeAudit([equalA, equalB]).service.generate({ evaluationAt, eraPolicy, bandDefinitions: bands });
     expect(ambiguous.coverageStatus).toBe("AMBIGUOUS");
     expect(ambiguous.globalAmbiguityStatus).toBe("AMBIGUOUS");
     expect(ambiguous.bands.every((band) => band.status === "UNKNOWN")).toBe(true);
-
-    const rows = Array.from({ length: NATIVE_OBSERVATION_READ_LIMIT + 1 }, (_, index) => makeObservation(`#TRUNCATED${index}`, "2026-11-19T01:00:00.000Z", 181_000));
-    const truncated = await makeAudit(rows).service.generate({ evaluationAt, eraPolicy, bandDefinitions: bands });
-    expect(truncated.coverageStatus).toBe("TRUNCATED");
-    expect(truncated.bands.every((band) => band.status === "UNKNOWN")).toBe(true);
-    expect(truncated.aggregate.boundedReadRowCount).toBe(NATIVE_OBSERVATION_READ_LIMIT + 1);
-    expect(truncated.aggregate.readLimited).toBe(true);
   });
 
   it("separates malformed available observations from eligible semantic lineage", async () => {
@@ -223,8 +218,7 @@ describe("NativeHeatMapRefCohortAuditService", () => {
       },
     });
     const audit = await makeAudit([valid, malformed]).service.generate({ evaluationAt, eraPolicy, bandDefinitions: bands });
-    expect(audit.aggregate.boundedReadRowCount).toBe(2);
-    expect(audit.aggregate.readLimited).toBe(false);
+    expect(audit.aggregate.observationReadRowCount).toBe(2);
     expect(audit.aggregate.eligibleSemanticLineageCount).toBe(1);
     expect(audit.aggregate.malformedAvailableObservationCount).toBe(1);
     expect(audit.coverageStatus).toBe("AMBIGUOUS");
@@ -240,7 +234,7 @@ describe("NativeHeatMapRefCohortAuditService", () => {
     });
     const left = await makeAudit([first]).service.generate({ evaluationAt, eraPolicy, bandDefinitions: bands });
     const right = await makeAudit([second]).service.generate({ evaluationAt, eraPolicy, bandDefinitions: bands });
-    expect(left.aggregate.observedSemanticSampleCount).toBe(right.aggregate.observedSemanticSampleCount);
+    expect(left.aggregate.eligibleSemanticLineageCount).toBe(right.aggregate.eligibleSemanticLineageCount);
     expect(left.aggregate.selectedIndependentClanCount).toBe(right.aggregate.selectedIndependentClanCount);
     expect(left.candidateContentFingerprint).not.toBe(right.candidateContentFingerprint);
     expect(left.contentFingerprint).not.toBe(right.contentFingerprint);

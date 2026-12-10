@@ -12,14 +12,22 @@ import {
   type NativeReferenceCohortEvaluation,
   type NativeReferenceEraPolicy,
 } from "../helper/nativeHeatMapRefCandidate";
+import {
+  buildNativeReferenceCoverageReport,
+  countMovedAccounts,
+  type NativeReferenceCoverageReport,
+} from "../helper/nativeReferenceCoverage";
+import {
+  buildNativeReferenceAccuracyReport,
+  type NativeReferenceAccuracyReport,
+} from "../helper/nativeReferenceAccuracy";
 import { HEAT_MAP_REF_SEED_ROWS } from "./HeatMapRefSeedData";
 import {
   NativeHeatMapRefObservationCandidateService,
-  NATIVE_OBSERVATION_READ_LIMIT,
   type NativeHeatMapRefObservationCandidateContext,
 } from "./NativeHeatMapRefObservationCandidateService";
 
-export const NATIVE_COHORT_AUDIT_SCHEMA_VERSION = "native-cohort-qualification-audit-v1";
+export const NATIVE_COHORT_AUDIT_SCHEMA_VERSION = "native-cohort-qualification-audit-v2";
 export const NATIVE_COHORT_AUDIT_POLICY_VERSION = "native-provisional-v1";
 export const NATIVE_COHORT_AUDIT_OWNER_POLICY_STATUS = "OWNER_APPROVED" as const;
 
@@ -29,6 +37,31 @@ type CandidateInput = {
   sampleThreshold?: number;
   bandDefinitions?: readonly NativeReferenceBandDefinition[];
   defermentScope?: { guildId: string; clanTag: string };
+  replay?: boolean;
+};
+
+/** Actual Town Hall 19 accounts and TH19 weight-bucket accounts are different measures. */
+export type NativeCohortAuditTh19Report = {
+  qualifiedClanCount: number;
+  meanActualTh19CountPerQualifiedClan: number | null;
+  meanTh19WeightBucketCountPerQualifiedClan: number | null;
+  catalogRepresentativeness: {
+    status: "UNAVAILABLE";
+    reasonCode: "catalog_actual_th19_count_not_stored";
+  };
+};
+
+export type NativeCohortAuditAgeUnknownImpact = {
+  ageUnknownClanCount: number;
+  qualifiedClanCountWithout: number;
+  coverageRatioWithout: number | null;
+  supportedBandCountWithout: number;
+  bands: readonly {
+    band: NativeReferenceBandDefinition;
+    status: "SUPPORTED" | "UNKNOWN";
+    statusWithout: "SUPPORTED" | "UNKNOWN";
+    movedAccounts: number | null;
+  }[];
 };
 
 export type NativeCohortAuditBand = {
@@ -36,6 +69,8 @@ export type NativeCohortAuditBand = {
   status: "SUPPORTED" | "UNKNOWN";
   reasonCode: "supported" | "no_source" | "insufficient_source" | "invalid_evidence";
   qualifyingDistinctClanCount: number;
+  /** Normalized weight-bucket targets for a supported band, otherwise null. */
+  weightBucketTargets: Readonly<Record<string, number>> | null;
   excludedCount: number;
   excludedReasonCounts: Readonly<Record<string, number>>;
   resolvedWeightCounts: Readonly<{
@@ -70,21 +105,18 @@ export type NativeCohortQualificationAudit = {
   evidenceTrust: typeof NATIVE_REFERENCE_RETAINED_OBSERVATION_EVIDENCE_TRUST;
   eraPolicy: NativeReferenceEraPolicy;
   evaluationAtIso: string;
-  readLimit: number;
-  boundedReadRowCount: number;
-  readLimited: boolean;
+  mode: "PUBLICATION" | "REPLAY";
+  observationReadRowCount: number;
   eligibleSemanticLineageCount: number;
   malformedAvailableObservationCount: number;
-  coverageStatus: "VERIFIED" | "TRUNCATED" | "AMBIGUOUS";
+  coverageStatus: "VERIFIED" | "AMBIGUOUS";
   globalAmbiguityStatus: "NONE" | "AMBIGUOUS";
   aggregate: {
-    boundedReadRowCount: number;
-    readLimited: boolean;
+    observationReadRowCount: number;
     eligibleSemanticLineageCount: number;
     malformedAvailableObservationCount: number;
-    observedSemanticSampleCount: number;
     selectedIndependentClanCount: number;
-    supersededSemanticSampleCount: number;
+    skippedSizeObservationCount: number;
     qualityRevisionCount: number;
     structurallyOrQualityExcludedSelectionCount: number;
     fullyResolvedRosterCount: number;
@@ -98,6 +130,10 @@ export type NativeCohortQualificationAudit = {
     total: number;
     reasonCounts: Readonly<Record<string, number>>;
   };
+  catalogCoverage: NativeReferenceCoverageReport;
+  th19: NativeCohortAuditTh19Report;
+  ageUnknownExclusionImpact: NativeCohortAuditAgeUnknownImpact;
+  accuracy: NativeReferenceAccuracyReport;
   bands: readonly NativeCohortAuditBand[];
   sensitivity: readonly NativeCohortAuditSensitivityScenario[];
   policyProposals: {
@@ -149,6 +185,76 @@ function isInferenceDependent(roster: NativeHeatMapRefObservationCandidateContex
 
 function isUnresolved(roster: NativeHeatMapRefObservationCandidateContext["sourceRosters"][number]): boolean {
   return roster.members.some((member) => member.effectiveWeightStatus === "UNRESOLVED" || member.effectiveWeight === null);
+}
+
+/** Purpose: read a band's normalized targets, or null when the band is unsupported. */
+function targetCounts(diagnostic: NativeReferenceCandidateArtifact["diagnostics"][number]): Record<string, number> | null {
+  if (diagnostic.status !== "SUPPORTED") return null;
+  return Object.fromEntries(diagnostic.normalizedTargets.map((target) => [target.bucketId, target.targetCount ?? 0]));
+}
+
+/** Purpose: report actual TH19 accounts separately from TH19 weight-bucket accounts. */
+function buildTh19Report(
+  rosters: NativeHeatMapRefObservationCandidateContext["sourceRosters"],
+  cohort: NativeReferenceCohortEvaluation,
+): NativeCohortAuditTh19Report {
+  const qualifiedTags = new Set(cohort.qualified.map((roster) => roster.clanTag));
+  const actual = rosters
+    .filter((roster) => qualifiedTags.has(roster.clanTag))
+    .reduce((sum, roster) => sum + roster.members.filter((member) => member.townHall === 19).length, 0);
+  const bucket = cohort.qualified.reduce((sum, roster) => sum + roster.th19Count, 0);
+  const count = cohort.qualified.length;
+  return {
+    qualifiedClanCount: count,
+    meanActualTh19CountPerQualifiedClan: count > 0 ? actual / count : null,
+    meanTh19WeightBucketCountPerQualifiedClan: count > 0 ? bucket / count : null,
+    catalogRepresentativeness: { status: "UNAVAILABLE", reasonCode: "catalog_actual_th19_count_not_stored" },
+  };
+}
+
+/** Purpose: show what coverage and targets would be if every age-unknown clan were excluded. */
+function buildAgeUnknownImpact(input: {
+  context: NativeHeatMapRefObservationCandidateContext;
+  bandDefinitions: readonly NativeReferenceBandDefinition[];
+  eraPolicy: NativeReferenceEraPolicy;
+  evaluationAt: Date | string;
+  sampleThreshold: number;
+  catalogDenominator: number;
+  activeClanTags: ReadonlySet<string>;
+}): NativeCohortAuditAgeUnknownImpact {
+  const unknown = new Set(
+    input.context.clanSelections
+      .filter((clan) => clan.weightAgeClass === "AGE_UNKNOWN" || clan.weightAgeClass === "AGE_CONFLICTING")
+      .map((clan) => clan.clanTag),
+  );
+  const without = evaluateNativeReferenceCohortDiagnostic({
+    sourceRosters: input.context.sourceRosters.filter((roster) => !unknown.has(roster.clanTag)),
+    bandDefinitions: input.bandDefinitions,
+    eraPolicy: input.eraPolicy,
+    evaluationAt: input.evaluationAt,
+    minimumDirectWeightAnchors: NATIVE_REFERENCE_MIN_DIRECT_WEIGHT_ANCHORS,
+    sampleThreshold: input.sampleThreshold,
+  });
+  const qualifiedWithout = without.qualified.filter((roster) => input.activeClanTags.has(roster.clanTag)).length;
+  const verified = input.context.artifact.observationAggregation?.coverageStatus === "VERIFIED";
+  return {
+    ageUnknownClanCount: unknown.size,
+    qualifiedClanCountWithout: qualifiedWithout,
+    coverageRatioWithout: input.catalogDenominator > 0 ? qualifiedWithout / input.catalogDenominator : null,
+    supportedBandCountWithout: verified ? without.diagnostics.filter((band) => band.status === "SUPPORTED").length : 0,
+    bands: without.diagnostics.map((diagnostic) => {
+      const current = input.context.artifact.diagnostics.find((value) => bandKey(value.band) === bandKey(diagnostic.band))!;
+      const statusWithout = verified ? diagnostic.status : "UNKNOWN" as const;
+      const before = targetCounts(current);
+      const after = statusWithout === "SUPPORTED" ? targetCounts(diagnostic) : null;
+      return {
+        band: diagnostic.band,
+        status: current.status,
+        statusWithout,
+        movedAccounts: before && after ? countMovedAccounts(before, after) : null,
+      };
+    }),
+  };
 }
 
 function evaluateScenario(input: {
@@ -234,6 +340,7 @@ function buildBandAudit(input: {
       status: diagnostic.status,
       reasonCode: diagnostic.reasonCode,
       qualifyingDistinctClanCount: diagnostic.distinctQualifyingClanCount,
+      weightBucketTargets: targetCounts(diagnostic),
       excludedCount: diagnostic.excludedRosterCount,
       excludedReasonCounts: diagnostic.exclusionCounts,
       resolvedWeightCounts: diagnostic.resolvedWeightCounts,
@@ -244,7 +351,7 @@ function buildBandAudit(input: {
   });
 }
 
-/** Purpose: produce a bounded, aggregate-only cohort readiness audit over retained observations. */
+/** Purpose: produce a read-only, aggregate cohort readiness audit over the complete retained window. */
 export class NativeHeatMapRefCohortAuditService {
   private readonly observationService: NativeHeatMapRefObservationCandidateService;
 
@@ -282,6 +389,35 @@ export class NativeHeatMapRefCohortAuditService {
       ...context.artifact.sourceAuthority.reasonCodes,
       ...aggregation.authorityLimitations,
     ];
+    const cohortExclusions = new Map(cohort.exclusions.map((value) => [value.clanTag, value.reasonCode]));
+    const supportedBandKeys = new Set(context.artifact.diagnostics.filter((band) => band.status === "SUPPORTED").map((band) => bandKey(band.band)));
+    const supportedClanTags = new Set(cohort.qualified.filter((roster) => supportedBandKeys.has(bandKey(roster.band))).map((roster) => roster.clanTag));
+    const ambiguousClanTags = new Set(aggregation.lineage.filter((row) => row.selectionStatus === "AMBIGUOUS").map((row) => row.clanTag));
+    const catalogCoverage = buildNativeReferenceCoverageReport({
+      population: context.activePopulation,
+      clans: [
+        ...context.clanSelections.map((clan) => ({
+          clanTag: clan.clanTag,
+          ambiguous: ambiguousClanTags.has(clan.clanTag) || clan.reasonCode === "quality_evidence_ambiguous",
+          selectionReasonCode: clan.reasonCode,
+          onlyEmptyRosters: clan.onlyEmptyRosters,
+          skippedNewer: clan.skippedNewer,
+          weightAgeClass: clan.weightAgeClass,
+          cohortReasonCode: cohortExclusions.get(clan.clanTag) ?? null,
+          inSupportedBand: supportedClanTags.has(clan.clanTag),
+        })),
+        ...context.malformedClanTags.map((clanTag) => ({
+          clanTag,
+          ambiguous: true,
+          selectionReasonCode: null,
+          onlyEmptyRosters: false,
+          skippedNewer: "NONE" as const,
+          weightAgeClass: null,
+          cohortReasonCode: null,
+          inSupportedBand: false,
+        })),
+      ],
+    });
     const bands = buildBandAudit({
       artifact: context.artifact,
       cohort,
@@ -308,21 +444,18 @@ export class NativeHeatMapRefCohortAuditService {
       evidenceTrust: NATIVE_REFERENCE_RETAINED_OBSERVATION_EVIDENCE_TRUST,
       eraPolicy: input.eraPolicy,
       evaluationAtIso: new Date(input.evaluationAt).toISOString(),
-      readLimit: NATIVE_OBSERVATION_READ_LIMIT,
-      boundedReadRowCount: context.readRowCount,
-      readLimited: context.readLimited,
+      mode: aggregation.mode,
+      observationReadRowCount: context.readRowCount,
       eligibleSemanticLineageCount: context.eligibleSemanticLineageCount,
       malformedAvailableObservationCount: context.malformedAvailableObservationCount,
       coverageStatus: aggregation.coverageStatus,
       globalAmbiguityStatus: aggregation.coverageStatus === "AMBIGUOUS" ? "AMBIGUOUS" as const : "NONE" as const,
       aggregate: {
-        boundedReadRowCount: context.readRowCount,
-        readLimited: context.readLimited,
+        observationReadRowCount: context.readRowCount,
         eligibleSemanticLineageCount: context.eligibleSemanticLineageCount,
         malformedAvailableObservationCount: context.malformedAvailableObservationCount,
-        observedSemanticSampleCount: aggregation.lineage.length,
         selectedIndependentClanCount: selectedRows.length,
-        supersededSemanticSampleCount: aggregation.supersededObservationCount,
+        skippedSizeObservationCount: aggregation.skippedObservationCount,
         qualityRevisionCount: aggregation.qualityEvidenceRevisionCount,
         structurallyOrQualityExcludedSelectionCount: selectionExclusions.length,
         fullyResolvedRosterCount,
@@ -336,6 +469,18 @@ export class NativeHeatMapRefCohortAuditService {
         total: selectionExclusions.length,
         reasonCounts: countReasons(selectionExclusions),
       },
+      catalogCoverage,
+      th19: buildTh19Report(context.sourceRosters, cohort),
+      ageUnknownExclusionImpact: buildAgeUnknownImpact({
+        context,
+        bandDefinitions,
+        eraPolicy: input.eraPolicy,
+        evaluationAt: input.evaluationAt,
+        sampleThreshold: input.sampleThreshold ?? NATIVE_REFERENCE_DEFAULT_SAMPLE_THRESHOLD,
+        catalogDenominator: catalogCoverage.denominator,
+        activeClanTags: context.activePopulation.clanTags,
+      }),
+      accuracy: buildNativeReferenceAccuracyReport(context.artifact, context.sourceRosters),
       bands,
       sensitivity,
       policyProposals: {
@@ -353,6 +498,46 @@ export class NativeHeatMapRefCohortAuditService {
       contentFingerprint: computeNativeHeatMapRefCohortQualificationAuditFingerprint(withoutFingerprint),
     };
   }
+}
+
+/** Purpose: compare two replay audits so coverage loss and composition movement between cutoffs are visible. */
+export function compareNativeCohortAudits(
+  baseline: NativeCohortQualificationAudit,
+  comparison: NativeCohortQualificationAudit,
+  maxMovedAccounts: number,
+): {
+  baselineEvaluationAtIso: string;
+  comparisonEvaluationAtIso: string;
+  baselineCoverageRatio: number | null;
+  comparisonCoverageRatio: number | null;
+  coverageChangePoints: number | null;
+  maxMovedAccounts: number;
+  bands: readonly { band: NativeReferenceBandDefinition; movedAccounts: number }[];
+  warnings: readonly string[];
+} {
+  if (baseline.mode !== "REPLAY" || comparison.mode !== "REPLAY") {
+    throw new Error("audit comparison requires replay mode for both cutoffs");
+  }
+  const bands = baseline.bands.flatMap((before) => {
+    const after = comparison.bands.find((value) => bandKey(value.band) === bandKey(before.band));
+    return before.weightBucketTargets && after?.weightBucketTargets
+      ? [{ band: before.band, movedAccounts: countMovedAccounts(before.weightBucketTargets, after.weightBucketTargets) }]
+      : [];
+  });
+  const left = baseline.catalogCoverage.coverageRatio;
+  const right = comparison.catalogCoverage.coverageRatio;
+  return {
+    baselineEvaluationAtIso: baseline.evaluationAtIso,
+    comparisonEvaluationAtIso: comparison.evaluationAtIso,
+    baselineCoverageRatio: left,
+    comparisonCoverageRatio: right,
+    coverageChangePoints: left === null || right === null ? null : (right - left) * 100,
+    maxMovedAccounts,
+    bands,
+    warnings: bands
+      .filter((value) => value.movedAccounts > maxMovedAccounts)
+      .map((value) => `composition_movement:${bandKey(value.band)}:${value.movedAccounts}`),
+  };
 }
 
 export function computeNativeHeatMapRefCohortQualificationAuditFingerprint(
