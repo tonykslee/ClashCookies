@@ -105,7 +105,7 @@ npx() {{ record generate; }}
 npm() {{
   if [[ "$*" == "run lint" ]]; then record lint; else echo "EXCLUDE=$CI_VITEST_EXCLUDE"; record vitest; fi
 }}
-node() {{ record build; }}
+node() {{ echo "HEAP=${{CI_TSC_MAX_OLD_SPACE_MB:-}}"; record build; }}
 python() {{ record "${{!#}}"; }}
 '''
         result = subprocess.run(["bash", "-c", stubs + script], cwd=directory, text=True, capture_output=True)
@@ -394,6 +394,44 @@ test "$(cat "$root/bad.log")" = bad
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+@unittest.skipUnless(shutil.which("node"), "node is required")
+class CompilerHeapTests(unittest.TestCase):
+    def compiler_options(self, requested=None, node_options=""):
+        """NODE_OPTIONS the real build script would hand to tsc."""
+        script = (
+            "const build = require('./scripts/compile-typescript.js');"
+            "process.stdout.write(build.normalizeNodeOptions(process.env.TEST_NODE_OPTIONS,"
+            " build.resolveHeapMb(process.env.CI_TSC_MAX_OLD_SPACE_MB)));"
+        )
+        environment = {key: value for key, value in os.environ.items() if key != "CI_TSC_MAX_OLD_SPACE_MB"}
+        environment["TEST_NODE_OPTIONS"] = node_options
+        if requested is not None:
+            environment["CI_TSC_MAX_OLD_SPACE_MB"] = requested
+        return subprocess.run(["node", "-e", script], cwd=ROOT, env=environment, text=True, capture_output=True)
+
+    def test_default_build_heap_is_unchanged(self):
+        for requested in (None, ""):
+            result = self.compiler_options(requested)
+            self.assertEqual(result.stdout, "--max-old-space-size=1024", result.stderr)
+
+    def test_ci_allowance_applies_within_its_bounds(self):
+        for requested in ("1024", "1536", "2048"):
+            result = self.compiler_options(requested)
+            self.assertEqual(result.stdout, f"--max-old-space-size={requested}", result.stderr)
+
+    def test_external_node_options_cannot_set_the_heap(self):
+        for requested, expected in ((None, "1024"), ("2048", "2048")):
+            result = self.compiler_options(requested, "--trace-warnings --max-old-space-size=8192")
+            self.assertEqual(result.stdout, f"--trace-warnings --max-old-space-size={expected}", result.stderr)
+
+    def test_invalid_or_out_of_bounds_allowance_fails(self):
+        for requested in ("512", "2049", "8192", "2048MB", "1.5e3", "-1", " ", "max"):
+            with self.subTest(requested=requested):
+                result = self.compiler_options(requested)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("CI_TSC_MAX_OLD_SPACE_MB must be", result.stderr)
+
+
 class StandardCiWorkflowTests(unittest.TestCase):
     def test_job_and_step_identities_match_release_admission(self):
         jobs = ci_jobs()
@@ -424,6 +462,14 @@ class StandardCiWorkflowTests(unittest.TestCase):
         step = ci_jobs()["checks"][1][PARALLEL_STEP]
         self.assertLess(step.index("npx prisma generate"), step.index("node scripts/compile-typescript.js"))
 
+    def test_only_application_ci_builds_raise_the_compiler_heap(self):
+        steps = ci_jobs()["checks"][1]
+        self.assertIn('        env:\n          CI_TSC_MAX_OLD_SPACE_MB: "2048"\n        run: npm run build\n', steps["Build"])
+        self.assertIn("CI_TSC_MAX_OLD_SPACE_MB=2048 node scripts/compile-typescript.js", steps[PARALLEL_STEP])
+        # The shipped runtime artifact keeps the default.
+        for path in ("package.json", "scripts/build-runtime-artifact.sh", ".github/workflows/runtime-artifact.yml"):
+            self.assertNotIn("CI_TSC_MAX_OLD_SPACE_MB", (ROOT / path).read_text(encoding="utf-8"), path)
+
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
     def test_parallel_step_runs_everything_and_selects_exclusions(self):
         for profile, excluded in (
@@ -434,6 +480,7 @@ class StandardCiWorkflowTests(unittest.TestCase):
             code, output = run_parallel_step(profile)
             self.assertEqual(code, 0, output)
             self.assertIn(f"EXCLUDE={excluded}\n", output)
+            self.assertIn("HEAP=2048\n", output)
             for ran in ("generate", "lint", "vitest", "build", "tests.test_ci_validation", "tests.test_deploy_prod"):
                 self.assertEqual(output.count(f"RAN {ran}\n"), 1, f"{profile}: {ran}\n{output}")
 

@@ -88,6 +88,8 @@ jobs:
 
       - name: Build
         if: steps.changes.outputs.run_full == 'true' && !(github.event_name == 'pull_request' && github.base_ref == 'dev')
+        env:
+          CI_TSC_MAX_OLD_SPACE_MB: "2048"
         run: npm run build
 
       - name: Lint, test and build in parallel
@@ -106,7 +108,8 @@ jobs:
           npx prisma generate
           npm run lint >"$RUNNER_TEMP/lint.log" 2>&1 &
           lint_pid=$!
-          node scripts/compile-typescript.js >"$RUNNER_TEMP/build.log" 2>&1 &
+          # The compiler needs about 1 GB, so its 1024 MB default can run out of heap.
+          CI_TSC_MAX_OLD_SPACE_MB=2048 node scripts/compile-typescript.js >"$RUNNER_TEMP/build.log" 2>&1 &
           build_pid=$!
           test_status=0
           {
