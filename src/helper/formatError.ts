@@ -1,3 +1,5 @@
+import { redactLogText } from "./logRedaction";
+
 type ErrorLike = {
   message?: string;
   code?: string | number;
@@ -10,7 +12,8 @@ function compactResponseData(data: unknown): string | null {
   if (typeof data === "string") {
     const trimmed = data.trim();
     if (!trimmed) return null;
-    return trimmed.length > 300 ? `${trimmed.slice(0, 300)}...` : trimmed;
+    const safe = redactLogText(trimmed);
+    return safe.length > 300 ? `${safe.slice(0, 300)}...` : safe;
   }
   if (typeof data === "object") {
     const obj = data as Record<string, unknown>;
@@ -19,14 +22,14 @@ function compactResponseData(data: unknown): string | null {
     for (const key of direct) {
       const value = obj[key];
       if (typeof value === "string" && value.trim()) {
-        candidates.push(`${key}=${value.trim()}`);
+        candidates.push(`${key}=${redactLogText(value.trim())}`);
       }
     }
     const nestedError = obj.error as Record<string, unknown> | undefined;
     if (nestedError && typeof nestedError === "object") {
       const nestedMessage = nestedError.message;
       if (typeof nestedMessage === "string" && nestedMessage.trim()) {
-        candidates.push(`error.message=${nestedMessage.trim()}`);
+        candidates.push(`error.message=${redactLogText(nestedMessage.trim())}`);
       }
       const nestedStatus = nestedError.status;
       if (typeof nestedStatus === "string" && nestedStatus.trim()) {
@@ -34,24 +37,19 @@ function compactResponseData(data: unknown): string | null {
       }
     }
     if (candidates.length > 0) return candidates.join(" | ");
-    try {
-      const raw = JSON.stringify(data);
-      return raw.length > 300 ? `${raw.slice(0, 300)}...` : raw;
-    } catch {
-      return null;
-    }
+    return "unstructured_response";
   }
   return null;
 }
 
 export function formatError(err: unknown): string {
   if (!err) return "Unknown error";
-  if (typeof err === "string") return err;
+  if (typeof err === "string") return redactLogText(err);
 
   const e = err as ErrorLike;
   const parts: string[] = [];
 
-  if (e.message) parts.push(e.message);
+  if (e.message) parts.push(redactLogText(e.message));
   if (e.code) parts.push(`code=${String(e.code)}`);
   if (e.status) parts.push(`status=${e.status}`);
   if (e.response?.status) parts.push(`http=${e.response.status}`);

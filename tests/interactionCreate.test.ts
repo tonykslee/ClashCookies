@@ -48,6 +48,42 @@ function makeCompoSlashInteraction() {
   return interaction;
 }
 
+function makeNamedSlashInteraction(commandName: string, subcommand: string | null = null) {
+  const interaction: any = {
+    id: `${commandName}-interaction-1`,
+    commandName,
+    guildId: "987654321098765432",
+    guild: { id: "987654321098765432", name: "Private Guild Name" },
+    user: { id: "123456789012345678", tag: "private-user#0001" },
+    deferred: false,
+    replied: false,
+    inGuild: () => true,
+    memberPermissions: { has: () => false },
+    member: { roles: ["123"] },
+    isAutocomplete: () => false,
+    isButton: () => false,
+    isUserSelectMenu: () => false,
+    isStringSelectMenu: () => false,
+    isModalSubmit: () => false,
+    isChatInputCommand: () => true,
+    options: {
+      data: [{ name: "private-free-text", value: "must-not-be-logged" }],
+      getSubcommand: vi.fn(() => subcommand),
+      getSubcommandGroup: vi.fn(() => null),
+      getString: vi.fn(() => null),
+    },
+    deferReply: vi.fn(async () => {
+      interaction.deferred = true;
+    }),
+    reply: vi.fn(async () => {
+      interaction.replied = true;
+    }),
+    editReply: vi.fn().mockResolvedValue(undefined),
+    followUp: vi.fn().mockResolvedValue(undefined),
+  };
+  return interaction;
+}
+
 function makeSyncRetrospectiveClanSelectInteraction() {
   const interaction: any = {
     id: "retrospective-interaction-1",
@@ -196,6 +232,28 @@ async function loadLinkInteractionHandler(runMock: ReturnType<typeof vi.fn>): Pr
   };
 }
 
+async function loadNamedInteractionHandler(
+  commandName: string,
+  runMock: ReturnType<typeof vi.fn>,
+): Promise<{ handler: ListenerHandler; restoreCommand: () => void }> {
+  const { Commands } = await import("../src/Commands");
+  const command = Commands.find((candidate) => candidate.name === commandName);
+  if (!command) throw new Error(`Could not find /${commandName} command`);
+  const runSpy = vi.spyOn(command, "run").mockImplementation(runMock as never);
+
+  const { default: registerInteractionCreate } = await import("../src/listeners/interactionCreate");
+  const handlers = new Map<string, ListenerHandler>();
+  const client = {
+    on: vi.fn((event: string, callback: ListenerHandler) => {
+      handlers.set(event, callback);
+    }),
+  } as unknown as Client;
+  registerInteractionCreate(client, {} as any);
+  const handler = handlers.get("interactionCreate");
+  if (!handler) throw new Error("Interaction listener was not registered");
+  return { handler, restoreCommand: () => runSpy.mockRestore() };
+}
+
 describe("interactionCreate /compo dispatcher diagnostics", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -330,6 +388,62 @@ describe("interactionCreate /compo dispatcher diagnostics", () => {
     } finally {
       vi.useRealTimers();
     }
+  }, 30000);
+});
+
+describe("general slash command lifecycle diagnostics", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.resetModules();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("emits one structured all-command outcome for /accounts without arguments or display names", async () => {
+    const infoSpy = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const { CommandPermissionService } = await import("../src/services/CommandPermissionService");
+    vi.spyOn(CommandPermissionService.prototype, "canUseAnyTarget").mockResolvedValue(true);
+    const runMock = vi.fn().mockResolvedValue(undefined);
+    const { handler, restoreCommand } = await loadNamedInteractionHandler("accounts", runMock);
+    await handler(makeNamedSlashInteraction("accounts"));
+    restoreCommand();
+
+    const outcomes = infoSpy.mock.calls
+      .map((call) => String(call[0] ?? ""))
+      .filter((line) => line.includes("stage=command_outcome"));
+    expect(outcomes).toHaveLength(1);
+    expect(outcomes[0]).toContain("command=accounts");
+    expect(outcomes[0]).toContain("subcommand=root");
+    expect(outcomes[0]).toContain("user=123456789012345678");
+    expect(outcomes[0]).toContain("guild=987654321098765432");
+    expect(outcomes[0]).toContain("status=completed");
+    expect(outcomes[0]).toContain("outcome=handler_completed");
+    expect(outcomes[0]).toContain("durationMs=");
+    expect(outcomes[0]).not.toContain("must-not-be-logged");
+    expect(outcomes[0]).not.toContain("private-user");
+    expect(outcomes[0]).not.toContain("Private Guild Name");
+  }, 30000);
+
+  it("emits one structured failed outcome for /todo while retaining safe failure classification", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const { CommandPermissionService } = await import("../src/services/CommandPermissionService");
+    vi.spyOn(CommandPermissionService.prototype, "canUseAnyTarget").mockResolvedValue(true);
+    const runMock = vi.fn().mockRejectedValue(new Error("todo handler failed"));
+    const { handler, restoreCommand } = await loadNamedInteractionHandler("todo", runMock);
+    await handler(makeNamedSlashInteraction("todo"));
+    restoreCommand();
+
+    const outcomes = errorSpy.mock.calls
+      .map((call) => String(call[0] ?? ""))
+      .filter((line) => line.includes("stage=command_outcome"));
+    expect(outcomes).toHaveLength(1);
+    expect(outcomes[0]).toContain("command=todo");
+    expect(outcomes[0]).toContain("status=failed");
+    expect(outcomes[0]).toContain("outcome=handler_failed");
+    expect(outcomes[0]).toContain("errorCategory=");
+    expect(outcomes[0]).toContain("durationMs=");
   }, 30000);
 });
 

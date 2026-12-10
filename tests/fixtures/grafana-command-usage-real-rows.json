@@ -1,0 +1,18 @@
+[
+  {
+    "Time": 1796851800000,
+    "Value": 1,
+    "__name__": "invocations",
+    "command": "accounts",
+    "subcommand": "root",
+    "user": "123456789012345678"
+  },
+  {
+    "Time": 1796851800000,
+    "Value": 1,
+    "__name__": "invocations",
+    "command": "todo",
+    "subcommand": "root",
+    "user": "222222222222222222"
+  }
+]
