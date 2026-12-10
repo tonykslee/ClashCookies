@@ -13,13 +13,14 @@ import {
 } from "discord.js";
 import { dozzleLog } from "../../helper/dozzleLogger";
 import { prisma } from "../../prisma";
-import { resolveRuntimeEnvironment } from "../PollingModeService";
 import { TicketConfigService, ticketConfigService } from "./TicketConfigService";
+import { isTicketOpeningEnabled } from "./ticketAvailability";
 import { requirePanelChannel, requireRestrictedTranscriptChannel } from "./ticketDiscordChecks";
 import { TICKET_LIMITS, TicketConfigError } from "./ticketValidation";
 
 export const TICKET_PANEL_SELECT_PREFIX = "ticket:open:";
 export const TICKET_OPENING_UNAVAILABLE_TEXT = "Ticket opening is not available yet.";
+export const TICKET_OPENING_DEV_NOTICE_TEXT = "Development testing: tickets cannot be closed yet.";
 
 const PUBLISH_CLAIM_TTL_MS = 2 * 60 * 1000;
 /** How long an unconfirmed send may still arrive before its absence from history is trusted. */
@@ -37,7 +38,7 @@ export type TicketPanelPublishResult = {
   outcome: "created" | "updated" | "recovered";
   channelId: string;
   messageId: string;
-  /** False while the menu is disabled because ticket creation is not implemented. */
+  /** False while ticket opening is gated off in this environment. */
   menuEnabled: boolean;
 };
 
@@ -48,23 +49,24 @@ function discordErrorCode(error: unknown): number | null {
 }
 
 /**
- * Purpose: render the public panel. Ticket creation is not implemented, so the menu is disabled
- * everywhere except local development, and the panel says so in every environment.
+ * Purpose: render the public panel. Opening is gated to local development until tickets can be
+ * closed, so elsewhere the menu is disabled and the panel says so.
  */
 export function buildTicketPanelPayload(
   panel: Pick<TicketPanel, "id" | "title" | "description" | "imageUrl">,
   types: Array<Pick<TicketType, "id" | "label" | "description" | "emoji">>,
   env: NodeJS.ProcessEnv = process.env,
 ) {
+  const enabled = isTicketOpeningEnabled(env);
   const embed = new EmbedBuilder()
     .setTitle(panel.title)
     .setDescription(panel.description)
-    .setFooter({ text: TICKET_OPENING_UNAVAILABLE_TEXT });
+    .setFooter({ text: enabled ? TICKET_OPENING_DEV_NOTICE_TEXT : TICKET_OPENING_UNAVAILABLE_TEXT });
   if (panel.imageUrl) embed.setImage(panel.imageUrl);
   const menu = new StringSelectMenuBuilder()
     .setCustomId(`${TICKET_PANEL_SELECT_PREFIX}${panel.id}`)
-    .setPlaceholder(TICKET_OPENING_UNAVAILABLE_TEXT)
-    .setDisabled(resolveRuntimeEnvironment(env) !== "dev")
+    .setPlaceholder(enabled ? "Choose a ticket type" : TICKET_OPENING_UNAVAILABLE_TEXT)
+    .setDisabled(!enabled)
     .addOptions(
       types.map((type) => {
         const option = new StringSelectMenuOptionBuilder().setLabel(type.label).setValue(type.id);
@@ -186,7 +188,7 @@ export class TicketPanelService {
       outcome: !existing ? "created" : recovered ? "recovered" : "updated",
       channelId: channel.id,
       messageId: message.id,
-      menuEnabled: resolveRuntimeEnvironment(this.env) === "dev",
+      menuEnabled: isTicketOpeningEnabled(this.env),
     };
   }
 

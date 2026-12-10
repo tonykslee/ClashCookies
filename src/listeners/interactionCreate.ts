@@ -230,8 +230,10 @@ import {
 } from "../commands/Raids";
 import { handleSayModalSubmit, isSayModalCustomId } from "../commands/Say";
 import {
+  handleTicketClaimButton,
   handleTicketModalSubmit,
   handleTicketPanelSelect,
+  isTicketClaimButtonCustomId,
   isTicketModalCustomId,
   isTicketPanelSelectCustomId,
 } from "../commands/Ticket";
@@ -719,7 +721,7 @@ const handleSelectMenuInteraction = async (
       await handleBestEffortSelectMenuFailure(
         interaction,
         "Ticket panel select menu",
-        "Ticket opening is not available yet.",
+        "Your ticket could not be opened. Try again shortly.",
         err,
       );
     }
@@ -1031,6 +1033,11 @@ const handleButtonInteraction = async (
   cocService: CoCService
 ): Promise<void> => {
   if (!interaction.isButton()) return;
+
+  if (isTicketClaimButtonCustomId(interaction.customId)) {
+    await handleTicketClaimButton(interaction);
+    return;
+  }
 
   if (isLayoutPostCustomId(interaction.customId)) {
     await handleLayoutButtonInteraction(interaction);

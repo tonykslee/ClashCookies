@@ -2,8 +2,10 @@ import { ApplicationCommandOptionType, PermissionsBitField } from "discord.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   Ticket,
+  handleTicketClaimButton,
   handleTicketModalSubmit,
   handleTicketPanelSelect,
+  isTicketClaimButtonCustomId,
   isTicketModalCustomId,
   isTicketPanelSelectCustomId,
 } from "../src/commands/Ticket";
@@ -14,6 +16,8 @@ import {
 } from "../src/services/CommandPermissionService";
 import { SettingsService } from "../src/services/SettingsService";
 import { ticketConfigService } from "../src/services/tickets/TicketConfigService";
+import { ticketLifecycleService } from "../src/services/tickets/TicketLifecycleService";
+import { TicketConfigError } from "../src/services/tickets/ticketValidation";
 import { GUILD_ID } from "./helpers/ticketFakes";
 
 /** Purpose: list every `/ticket` subcommand as [group, subcommand]. */
@@ -48,7 +52,29 @@ function modal(customId: string, isAdmin: boolean) {
   return interaction;
 }
 
-afterEach(() => vi.restoreAllMocks());
+/** Purpose: build a panel selection or claim click made by a member. */
+function component(customId: string) {
+  return {
+    customId,
+    values: ["type-1"],
+    guildId: GUILD_ID,
+    guild: { id: GUILD_ID },
+    channelId: "channel-1",
+    channel: { send: vi.fn(async () => undefined) },
+    message: { id: "message-1", edit: vi.fn(async () => undefined) },
+    user: { id: "user-1", username: "alice", globalName: "Alice", bot: false },
+    member: { displayName: "Ally" },
+    inGuild: () => true,
+    reply: vi.fn(),
+    deferReply: vi.fn(),
+    editReply: vi.fn(),
+  } as any;
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
 
 describe("/ticket permissions", () => {
   it("registers an administrator-default target for every subcommand", async () => {
@@ -110,15 +136,74 @@ describe("/ticket modal submissions", () => {
 });
 
 describe("/ticket interactions", () => {
-  it("routes its own custom ids and replies privately that opening is unavailable", async () => {
+  it("routes its own custom ids", () => {
     expect(isTicketModalCustomId("ticket:modal:message:abc")).toBe(true);
     expect(isTicketPanelSelectCustomId("ticket:open:abc")).toBe(true);
     expect(isTicketPanelSelectCustomId("ticket:modal:message:abc")).toBe(false);
-    const reply = vi.fn();
-    await handleTicketPanelSelect({ reply } as any);
-    expect(reply).toHaveBeenCalledWith(
+    expect(isTicketClaimButtonCustomId("ticket:claim:abc")).toBe(true);
+    expect(isTicketClaimButtonCustomId("ticket:open:abc")).toBe(false);
+  });
+
+  it("replies privately that opening is unavailable outside development", async () => {
+    vi.stubEnv("POLLING_ENV", "prod");
+    const open = vi.spyOn(ticketLifecycleService, "open");
+    const interaction = component("ticket:open:panel-1");
+
+    await handleTicketPanelSelect(interaction);
+
+    expect(open).not.toHaveBeenCalled();
+    expect(interaction.reply).toHaveBeenCalledWith(
       expect.objectContaining({ ephemeral: true, content: expect.stringContaining("No ticket was created") }),
     );
+  });
+
+  it("passes the clicked panel message to the lifecycle service and links the ticket privately", async () => {
+    vi.stubEnv("POLLING_ENV", "dev");
+    const open = vi
+      .spyOn(ticketLifecycleService, "open")
+      .mockResolvedValue({ outcome: "existing", number: 4, channelId: "channel-9" });
+    const interaction = component("ticket:open:panel-1");
+
+    await handleTicketPanelSelect(interaction);
+
+    expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+    expect(open.mock.calls[0]![0]).toMatchObject({
+      panelId: "panel-1",
+      typeId: "type-1",
+      messageId: "message-1",
+      channelId: "channel-1",
+      opener: { id: "user-1", username: "alice", displayName: "Ally", bot: false },
+    });
+    expect(interaction.editReply.mock.calls[0][0].content).toContain("already have an open ticket");
+    expect(interaction.editReply.mock.calls[0][0].content).toContain("<#channel-9>");
+  });
+
+  it("disables the button and announces a successful claim without pinging", async () => {
+    vi.spyOn(ticketLifecycleService, "claim").mockResolvedValue({
+      outcome: "claimed",
+      ticket: { id: "ticket-1", number: 4, claimedByUserId: "user-1" } as any,
+    });
+    const interaction = component("ticket:claim:ticket-1");
+
+    await handleTicketClaimButton(interaction);
+
+    const button = interaction.message.edit.mock.calls[0][0].components[0].toJSON().components[0];
+    expect(button).toMatchObject({ disabled: true, label: "Claimed" });
+    expect(interaction.channel.send).toHaveBeenCalledWith(expect.objectContaining({ allowedMentions: { parse: [] } }));
+    expect(interaction.editReply.mock.calls[0][0].content).toContain("You claimed ticket #4");
+  });
+
+  it("changes nothing visible when a claim is rejected", async () => {
+    vi.spyOn(ticketLifecycleService, "claim").mockRejectedValue(
+      new TicketConfigError("Only this ticket's staff can claim it."),
+    );
+    const interaction = component("ticket:claim:ticket-1");
+
+    await handleTicketClaimButton(interaction);
+
+    expect(interaction.message.edit).not.toHaveBeenCalled();
+    expect(interaction.channel.send).not.toHaveBeenCalled();
+    expect(interaction.editReply.mock.calls[0][0].content).toContain("Only this ticket's staff");
   });
 
   it("declares options within Discord's limits with required options first", () => {

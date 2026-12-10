@@ -110,6 +110,8 @@ import {
   resolveRuntimeEnvironment,
   resolvePollingMode,
 } from "../services/PollingModeService";
+import { ticketLifecycleService } from "../services/tickets/TicketLifecycleService";
+import { isTicketOpeningEnabled } from "../services/tickets/ticketAvailability";
 import {
   resolveWarEventPollIntervalMsFromEnv,
 } from "../services/WarEventPollScheduleService";
@@ -2136,6 +2138,11 @@ export default (client: Client, cocService: CoCService): void => {
       console.log(
         "[polling-mode] event=poller_skipped job=fwa_bases_checklist_reminder_scheduler mode=mirror",
       );
+    }
+
+    // Gated to local development until tickets can be closed; only the active runtime writes.
+    if (activePollingEnabled && isTicketOpeningEnabled(process.env)) {
+      ticketLifecycleService.startRecovery(client);
     }
 
     await markStartupComplete({ pollingMode });
