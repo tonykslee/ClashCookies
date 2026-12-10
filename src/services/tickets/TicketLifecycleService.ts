@@ -21,6 +21,7 @@ import { isTicketOpeningEnabled } from "./ticketAvailability";
 import {
   buildOpeningPayload,
   buildTicketOverwrites,
+  findTicketChannelProblems,
   isOpeningMessage,
   renderTicketChannelName,
   ticketChannelTopic,
@@ -262,7 +263,11 @@ export class TicketLifecycleService {
   }
 
   /** Purpose: verify current setup and bot permissions, without showing members the admin detail. */
-  private async requireReadyToOpen(guild: Guild, type: TicketType): Promise<void> {
+  private async requireReadyToOpen(
+    guild: Guild,
+    type: TicketType,
+    consequence = "No ticket was created.",
+  ): Promise<void> {
     try {
       const config = await this.db.ticketGuildConfig.findUnique({ where: { guildId: guild.id } });
       if (!config) throw new TicketConfigError("Ticket setup is missing.");
@@ -274,7 +279,7 @@ export class TicketLifecycleService {
     } catch (error) {
       if (!(error instanceof TicketConfigError)) throw error;
       dozzleLog.warn(`[ticket] event=open_blocked guild=${guild.id} type=${type.key} reason=${error.message}`);
-      throw new TicketConfigError(`${MISCONFIGURED_TEXT} No ticket was created.`);
+      throw new TicketConfigError(`${MISCONFIGURED_TEXT} ${consequence}`);
     }
   }
 
@@ -359,10 +364,14 @@ export class TicketLifecycleService {
       const current = await this.requireTicket(ticket.id);
       const type = await this.db.ticketType.findFirst({ where: { id: current.typeId, guildId: guild.id } });
       if (!type) throw new TicketConfigError(MISCONFIGURED_TEXT);
-      const channel = current.channelId
-        ? await this.requireChannel(guild, current)
-        : await this.ensureChannel(guild, current, type, hold);
-      if (channel) await this.ensureOpeningMessage(guild, await this.requireTicket(ticket.id), type, channel, hold);
+      if (!current.channelId) await this.ensureChannel(guild, current, type, hold);
+      const reserved = await this.requireTicket(ticket.id);
+      if (reserved.channelId) {
+        // New, recovered and previously recorded channels are all checked against Discord's current state.
+        const channel = await this.requireChannel(guild, reserved);
+        await this.requireSafeChannel(guild, reserved, channel);
+        await this.ensureOpeningMessage(guild, reserved, type, channel, hold);
+      }
       const after = await this.requireTicket(ticket.id);
       return { state: after.status === "OPEN" ? "open" : "pending", ticket: after };
     } catch (error) {
@@ -387,18 +396,33 @@ export class TicketLifecycleService {
   }
 
   /**
-   * Purpose: find or create the private channel. Returns null while an earlier unconfirmed create may
-   * still appear, so a second channel is never requested blindly.
+   * Purpose: record the ticket's channel, adopting or creating it. Records nothing while an earlier
+   * unconfirmed create may still appear, so a second channel is never requested blindly.
    */
-  private async ensureChannel(guild: Guild, ticket: Ticket, type: TicketType, hold: Hold): Promise<TextChannel | null> {
+  private async ensureChannel(guild: Guild, ticket: Ticket, type: TicketType, hold: Hold): Promise<void> {
     if (ticket.channelRequestedAt) {
-      const found = await this.findChannelByTopic(guild, ticket.id);
-      if (found) {
-        await hold({ channelId: found.id, channelRequestedAt: null });
-        dozzleLog.info(`[ticket] event=channel_recovered ticket=${ticket.id} channel=${found.id}`);
-        return found;
+      const found = await this.findChannelsByTopic(guild, ticket.id);
+      if (found.length > 1) {
+        dozzleLog.warn(
+          `[ticket] event=channel_ambiguous ticket=${ticket.id} channels=${found.map((channel) => channel.id).join(",")}`,
+        );
+        throw new TicketConfigError(
+          `Ticket #${ticket.number} is on hold because more than one channel was created for it. Please ask a server admin to delete the extra channel.`,
+        );
       }
-      if (this.now().getTime() - ticket.channelRequestedAt.getTime() < CREATE_SETTLE_MS) return null;
+      if (found[0]) {
+        await hold({ channelId: found[0].id, channelRequestedAt: null });
+        dozzleLog.info(`[ticket] event=channel_recovered ticket=${ticket.id} channel=${found[0].id}`);
+        return;
+      }
+      if (this.now().getTime() - ticket.channelRequestedAt.getTime() < CREATE_SETTLE_MS) return;
+    }
+
+    // Setup may have changed since the ticket was reserved, so check it all again before creating.
+    if (!type.enabled || !type.openingBody) {
+      throw new TicketConfigError(
+        `Ticket #${ticket.number} is on hold because its ticket type is currently disabled. No channel was created.`,
+      );
     }
 
     try {
@@ -418,13 +442,11 @@ export class TicketLifecycleService {
     }
     const mentionRoleIds = type.mentionRoleIds.filter((roleId) => roles.has(roleId));
     const mentionsEveryone = needsMentionEveryone(type, roles);
-    await requireTicketBotPermissions(guild, { mentionsEveryone });
-    await requireTicketTypeTargets(guild, {
-      categoryId: type.categoryId,
-      staffRoleIds,
-      mentionRoleIds,
-      mentionHere: type.mentionHere,
-    });
+    await this.requireReadyToOpen(
+      guild,
+      { ...type, staffRoleIds, mentionRoleIds },
+      "Your ticket is on hold and no channel was created.",
+    );
     const botUserId = guild.client.user?.id;
     if (!botUserId) throw new TicketConfigError(MISCONFIGURED_TEXT);
 
@@ -452,7 +474,7 @@ export class TicketLifecycleService {
     } catch (error) {
       if (!wasRefused(error)) {
         dozzleLog.warn(`[ticket] event=channel_unconfirmed ticket=${ticket.id} error=${formatError(error)}`);
-        return null;
+        return;
       }
       dozzleLog.warn(
         `[ticket] event=channel_refused ticket=${ticket.id} code=${discordErrorCode(error) ?? "unknown"}`,
@@ -463,7 +485,24 @@ export class TicketLifecycleService {
       );
     }
     await hold({ channelId: channel.id, channelRequestedAt: null });
-    return channel;
+  }
+
+  /** Purpose: refuse to use a channel that is not provably this ticket's private channel. */
+  private async requireSafeChannel(guild: Guild, ticket: Ticket, channel: TextChannel): Promise<void> {
+    const problems = findTicketChannelProblems({
+      guildId: guild.id,
+      channel,
+      ticket,
+      roles: await guild.roles.fetch(),
+      botMember: await guild.members.fetchMe({ force: true }),
+    });
+    if (problems.length === 0) return;
+    dozzleLog.warn(
+      `[ticket] event=channel_unsafe ticket=${ticket.id} channel=${channel.id} problems=${problems.join("; ")}`,
+    );
+    throw new TicketConfigError(
+      `Ticket #${ticket.number} is on hold because <#${channel.id}> failed its privacy check. Please ask a server admin to limit it to you, the ticket staff and the bot, or to delete it so you can open a new ticket.`,
+    );
   }
 
   /** Purpose: post the opening message once and mark the ticket open. */
@@ -532,13 +571,12 @@ export class TicketLifecycleService {
   }
 
   /** Purpose: look through the server's full channel list for this ticket's topic tag. */
-  private async findChannelByTopic(guild: Guild, ticketId: string): Promise<TextChannel | null> {
+  private async findChannelsByTopic(guild: Guild, ticketId: string): Promise<TextChannel[]> {
     const topic = ticketChannelTopic(ticketId);
     const channels = await guild.channels.fetch();
-    const matches = [...channels.values()]
-      .filter((channel): channel is TextChannel => channel?.type === ChannelType.GuildText && channel.topic === topic)
-      .sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
-    return matches[0] ?? null;
+    return [...channels.values()].filter(
+      (channel): channel is TextChannel => channel?.type === ChannelType.GuildText && channel.topic === topic,
+    );
   }
 
   /**

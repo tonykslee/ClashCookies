@@ -8,7 +8,10 @@ import {
   OverwriteType,
   PermissionFlagsBits,
   escapeMarkdown,
+  type GuildMember,
   type Message,
+  type Role,
+  type TextChannel,
 } from "discord.js";
 import { TICKET_LIMITS } from "./ticketValidation";
 
@@ -61,6 +64,45 @@ export function buildTicketOverwrites(input: {
       ],
     },
   ];
+}
+
+/**
+ * Purpose: list why a channel's actual state is unsafe to use for this ticket; empty means safe.
+ * Only the opener, the saved staff roles, the bot and administrator roles may be granted access.
+ */
+export function findTicketChannelProblems(input: {
+  guildId: string;
+  channel: TextChannel;
+  ticket: Pick<Ticket, "id" | "openerUserId" | "staffRoleIds">;
+  roles: ReadonlyMap<string, Role>;
+  botMember: GuildMember;
+}): string[] {
+  const { guildId, channel, ticket, roles, botMember } = input;
+  if (channel.guildId !== guildId) return ["it belongs to another server"];
+  const problems: string[] = [];
+  if (channel.topic !== ticketChannelTopic(ticket.id)) problems.push("its topic does not identify this ticket");
+
+  const view = PermissionFlagsBits.ViewChannel;
+  const overwrites = channel.permissionOverwrites.cache;
+  if (!overwrites.get(guildId)?.deny.has(view)) problems.push("@everyone is not denied View Channel");
+  const staffRoleIds = ticket.staffRoleIds.filter((roleId) => roles.has(roleId));
+  if (staffRoleIds.length === 0) problems.push("none of the ticket's staff roles still exist");
+  const participants = [ticket.openerUserId, ...staffRoleIds];
+  for (const id of participants) {
+    if (!overwrites.get(id)?.allow.has(view)) problems.push(`${id} is not granted View Channel`);
+  }
+  const expected = new Set([...participants, botMember.id]);
+  for (const overwrite of overwrites.values()) {
+    if (!overwrite.allow.has(view) || expected.has(overwrite.id)) continue;
+    const role = overwrite.id !== guildId && overwrite.type === OverwriteType.Role ? roles.get(overwrite.id) : null;
+    if (role?.permissions.has(PermissionFlagsBits.Administrator) || role?.tags?.botId === botMember.id) continue;
+    problems.push(`${overwrite.id} has unexpected View Channel access`);
+  }
+
+  const botPermissions = channel.permissionsFor(botMember);
+  const needed = [view, PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks, PermissionFlagsBits.ReadMessageHistory];
+  if (!needed.every((flag) => botPermissions?.has(flag))) problems.push("the bot cannot read and post in it");
+  return problems;
 }
 
 /** Purpose: build the claim control, disabled once someone holds the ticket. */

@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { TicketConfigService } from "../src/services/tickets/TicketConfigService";
 import { TicketLifecycleService, type TicketOpenRequest } from "../src/services/tickets/TicketLifecycleService";
 import {
+  ADMIN_ROLE_ID,
   BOT_ID,
   CATEGORY_ID,
   GUILD_ID,
@@ -28,6 +29,13 @@ const MINUTE = 60_000;
 function refused(code: number, status = 400) {
   return Object.assign(new Error("Discord refused"), { code, status });
 }
+
+/** Purpose: shape one overwrite the way Discord's cache exposes it. */
+function overwrite(id: string, type: OverwriteType, allow: bigint[] = [], deny: bigint[] = []) {
+  return { id, type, allow: new PermissionsBitField(allow), deny: new PermissionsBitField(deny) };
+}
+
+const VIEW = [PermissionFlagsBits.ViewChannel];
 
 /** Purpose: prepare a configured guild with a published panel and one enabled ticket type. */
 async function arrange() {
@@ -82,6 +90,14 @@ async function arrange() {
       topic: options.topic,
       options,
       history: messages,
+      permissionOverwrites: {
+        cache: new Collection<string, any>(
+          options.permissionOverwrites.map((entry: any) => [
+            entry.id,
+            overwrite(entry.id, entry.type, entry.allow, entry.deny),
+          ]),
+        ),
+      },
       permissionsFor: () => new PermissionsBitField(PermissionsBitField.All),
       send: vi.fn(async (payload: any) => {
         const message = {
@@ -499,6 +515,198 @@ describe("ticket provisioning recovery", () => {
 
     await service(PROD).recoverPending(client);
 
+    expect(guild.channels.create).toHaveBeenCalledTimes(1);
+  });
+});
+
+/** Purpose: reserve a ticket whose channel was created but never confirmed, then alter that channel. */
+async function unconfirmedChannel(alter: (channel: any) => void = () => undefined) {
+  const setup = await arrange();
+  setup.guild.channels.create.mockImplementationOnce(async (options: any) => {
+    alter(setup.addChannel(options));
+    throw new Error("connection reset");
+  });
+  await setup.lifecycle.open(setup.request());
+  setup.advance(MINUTE);
+  return setup;
+}
+
+const UNSAFE_CHANGES: Array<[string, (channel: any) => void]> = [
+  ["is visible to everyone", (c) => c.permissionOverwrites.cache.delete(GUILD_ID)],
+  [
+    "explicitly allows everyone",
+    (c) => c.permissionOverwrites.cache.set(GUILD_ID, overwrite(GUILD_ID, OverwriteType.Role, VIEW)),
+  ],
+  [
+    "grants an unrelated role",
+    (c) => c.permissionOverwrites.cache.set(OTHER_ROLE_ID, overwrite(OTHER_ROLE_ID, OverwriteType.Role, VIEW)),
+  ],
+  ["grants an unrelated member", (c) => c.permissionOverwrites.cache.set(BOB, overwrite(BOB, OverwriteType.Member, VIEW))],
+  ["no longer admits the opener", (c) => c.permissionOverwrites.cache.delete(ALICE)],
+  ["no longer admits the ticket staff", (c) => c.permissionOverwrites.cache.delete(STAFF_ROLE_ID)],
+  ["denies the bot what it needs", (c) => (c.permissionsFor = () => new PermissionsBitField(VIEW))],
+  ["belongs to another server", (c) => (c.guildId = "100000000000000099")],
+];
+
+describe("ticket channel verification", () => {
+  it.each(UNSAFE_CHANGES)("does not use a recovered channel that %s", async (_name, alter) => {
+    const { lifecycle, request, guild, created, tickets } = await unconfirmedChannel(alter);
+
+    await expect(lifecycle.open(request())).rejects.toThrow("ask a server admin");
+
+    expect(created[0].send).not.toHaveBeenCalled();
+    expect(tickets[0].status).toBe("PROVISIONING");
+    expect(guild.channels.create).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ...UNSAFE_CHANGES,
+    ["has lost its ticket tag", (c: any) => (c.topic = "general chat")],
+  ] as Array<[string, (channel: any) => void]>)(
+    "does not post into a recorded channel that %s",
+    async (_name, alter) => {
+      const { lifecycle, request, guild, addChannel, created, tickets } = await arrange();
+      guild.channels.create.mockImplementationOnce(async (options: any) => {
+        const channel = addChannel(options);
+        channel.send.mockRejectedValueOnce(refused(50035));
+        return channel;
+      });
+      await expect(lifecycle.open(request())).rejects.toThrow("welcome message was refused");
+      alter(created[0]);
+
+      await expect(lifecycle.open(request())).rejects.toThrow("ask a server admin");
+
+      expect(created[0].send).toHaveBeenCalledTimes(1);
+      expect(tickets[0].status).toBe("PROVISIONING");
+      expect(guild.channels.create).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("accepts administrator overwrites on a recovered channel", async () => {
+    const { lifecycle, request, tickets } = await unconfirmedChannel((c) =>
+      c.permissionOverwrites.cache.set(ADMIN_ROLE_ID, overwrite(ADMIN_ROLE_ID, OverwriteType.Role, VIEW)),
+    );
+
+    await expect(lifecycle.open(request())).resolves.toMatchObject({ outcome: "existing" });
+    expect(tickets[0].status).toBe("OPEN");
+  });
+
+  it("finishes the same channel once an admin repairs it", async () => {
+    const { lifecycle, request, guild, created } = await unconfirmedChannel((c) =>
+      c.permissionOverwrites.cache.set(BOB, overwrite(BOB, OverwriteType.Member, VIEW)),
+    );
+    await expect(lifecycle.open(request())).rejects.toThrow("ask a server admin");
+
+    created[0].permissionOverwrites.cache.delete(BOB);
+
+    await expect(lifecycle.open(request())).resolves.toMatchObject({ outcome: "existing", channelId: created[0].id });
+    expect(guild.channels.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("chooses neither channel when two carry the ticket's tag", async () => {
+    const { lifecycle, request, guild, addChannel, created, tickets, advance } = await unconfirmedChannel();
+    const duplicate = addChannel(created[0].options);
+
+    await expect(lifecycle.open(request())).rejects.toThrow("more than one channel");
+    advance(10 * MINUTE);
+    await expect(lifecycle.open(request())).rejects.toThrow("more than one channel");
+
+    expect(tickets[0]).toMatchObject({ status: "PROVISIONING", channelId: null });
+    expect(created.every((channel) => channel.send.mock.calls.length === 0)).toBe(true);
+    expect(guild.channels.create).toHaveBeenCalledTimes(1);
+
+    delete guild.channelMap[duplicate.id];
+    await expect(lifecycle.open(request())).resolves.toMatchObject({ outcome: "existing", channelId: created[0].id });
+  });
+});
+
+describe("retrying channel creation", () => {
+  it.each([
+    [
+      "the type was disabled",
+      (s: Awaited<ReturnType<typeof arrange>>) => {
+        s.db.tables.type[0].enabled = false;
+      },
+    ],
+    [
+      "the transcript channel became visible to other roles",
+      (s: Awaited<ReturnType<typeof arrange>>) => {
+        s.guild.channelMap[TRANSCRIPT_ID].permissionsFor.mockReturnValue(
+          new PermissionsBitField(PermissionsBitField.All),
+        );
+      },
+    ],
+    [
+      "ticket setup is gone",
+      (s: Awaited<ReturnType<typeof arrange>>) => {
+        s.db.tables.config.splice(0);
+      },
+    ],
+    [
+      "the bot lost permissions",
+      (s: Awaited<ReturnType<typeof arrange>>) => {
+        s.guild.members.me.permissions = new PermissionsBitField(PermissionFlagsBits.ViewChannel);
+      },
+    ],
+  ])("creates nothing when %s after the ticket was reserved", async (_name, change) => {
+    const setup = await arrange();
+    setup.guild.channels.create.mockRejectedValueOnce(new Error("timeout"));
+    await setup.lifecycle.open(setup.request());
+    change(setup);
+
+    setup.advance(10 * MINUTE);
+    await setup.service().recoverPending(setup.client);
+
+    expect(setup.guild.channels.create).toHaveBeenCalledTimes(1);
+    expect(setup.tickets[0]).toMatchObject({ status: "PROVISIONING", channelId: null, attemptCount: 1 });
+    expect(setup.tickets[0].openKey).not.toBeNull();
+  });
+
+  it("still finishes a channel that already exists after the type is disabled", async () => {
+    const { service, client, db, guild, tickets } = await unconfirmedChannel();
+    db.tables.type[0].enabled = false;
+
+    await service().recoverPending(client);
+
+    expect(tickets[0].status).toBe("OPEN");
+    expect(guild.channels.create).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("mirror runtime", () => {
+  const MIRROR = { POLLING_ENV: "dev", POLLING_MODE: "mirror" } as NodeJS.ProcessEnv;
+
+  it("cannot open a ticket", async () => {
+    const { service, request, tickets, guild } = await arrange();
+
+    await expect(service(MIRROR).open(request())).rejects.toThrow("not available yet");
+
+    expect(tickets).toHaveLength(0);
+    expect(guild.channels.create).not.toHaveBeenCalled();
+  });
+
+  it("cannot claim a ticket", async () => {
+    const { service, guild, ticket } = await openTicket();
+
+    await expect(
+      service(MIRROR).claim({
+        guild,
+        ticketId: ticket.id,
+        userId: STAFF_ONE,
+        messageId: ticket.openingMessageId,
+        channelId: ticket.channelId,
+      }),
+    ).rejects.toThrow("not available yet");
+    expect(ticket.claimedByUserId).toBeNull();
+  });
+
+  it("does not recover tickets", async () => {
+    const { service, client, db, guild } = await unconfirmedChannel();
+    db.ticket.updateMany.mockClear();
+
+    await service(MIRROR).recoverPending(client);
+
+    expect(db.ticket.updateMany).not.toHaveBeenCalled();
     expect(guild.channels.create).toHaveBeenCalledTimes(1);
   });
 });
