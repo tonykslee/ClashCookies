@@ -21,6 +21,12 @@ export const COMMAND_PERMISSION_TARGETS = [
   "ticket:type:disable",
   "ticket:panel:create",
   "ticket:panel:publish",
+  "ticket:command:set",
+  "ticket:command:list",
+  "ticket:command:remove",
+  "ticket:search",
+  "ticket:player:add",
+  "ticket:player:remove",
   "dusk",
   "dusk-admin",
   "dusk-admin:audit",
@@ -223,6 +229,9 @@ const ADMIN_DEFAULT_TARGETS = new Set<string>([
   "ticket:type:disable",
   "ticket:panel:create",
   "ticket:panel:publish",
+  "ticket:command:set",
+  "ticket:command:list",
+  "ticket:command:remove",
   "dusk-admin:audit",
   "clan:configure",
   "clan:rep:add",
@@ -288,6 +297,12 @@ const ADMIN_DEFAULT_TARGETS = new Set<string>([
   `${MANAGE_COMMAND_ROLES_COMMAND}:add`,
   `${MANAGE_COMMAND_ROLES_COMMAND}:remove`,
 ]);
+
+/**
+ * Ticket staff are not administrators, so these do not inherit `/ticket`'s default. Each one checks
+ * the caller's ticket roles itself.
+ */
+const TICKET_STAFF_TARGETS = ["ticket:search", "ticket:player:add", "ticket:player:remove"];
 
 const FWA_LEADER_DEFAULT_TARGETS = new Set<string>([
   "clan:list",
@@ -505,6 +520,7 @@ function getEffectivePermissionTargets(targets: string[]): string[] {
 /** Purpose: resolve known parent targets for permission management summaries and mutations. */
 function getPermissionManagementTargets(commandName: string): string[] {
   const exactOnlyTargets = new Set([
+    ...TICKET_STAFF_TARGETS,
     "autorole:refresh:user",
     "autorole:refresh:role",
     "defer:config",
@@ -569,6 +585,10 @@ export function getCommandTargetsFromInteraction(
   const sub = interaction.options.getSubcommand(false);
 
   const raw: string[] = [];
+  if (command === "ticket") {
+    const target = group ? `ticket:${group}:${sub}` : `ticket:${sub}`;
+    if (TICKET_STAFF_TARGETS.includes(target)) return [target];
+  }
   if (command === "autorole" && sub === "refresh" && group === null) {
     const user = interaction.options.getUser("user", false);
     const role = interaction.options.getRole("role", false);

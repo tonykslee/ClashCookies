@@ -367,6 +367,8 @@ def actual_candidate_workflow_steps() -> dict[str, set[str]]:
         if step and current_display is not None:
             current_steps.add(step.group(1))
     flush()
+    # A main push expands the lifecycle matrix to one entry with an empty suffix.
+    definitions["Public lifecycle integration"] = definitions.pop("Public lifecycle integration${{ matrix.suffix }}")
     coordinator = definitions.pop("Coordinator integration group ${{ matrix.group }}")
     for group in ("A", "B", "C", "D"):
         definitions[f"Coordinator integration group {group}"] = set(coordinator)
@@ -1442,6 +1444,15 @@ class RuntimeArtifactProvenanceTests(unittest.TestCase):
         wrong_job_attempt[0]["run_attempt"] = RUN_ATTEMPT + 1
         with self.assertRaisesRegex(provenance.ProvenanceError, "exact run attempt"):
             provenance.validate_completed_candidate_run(request, candidate_run_metadata(request), wrong_job_attempt, standard_ci_metadata=standard_ci_run_metadata(request), standard_ci_jobs=standard_ci_jobs(request))
+
+    def test_completed_candidate_rejects_development_lifecycle_shard_jobs(self) -> None:
+        request = main_selection_request()
+        lifecycle = next(job for job in candidate_jobs() if job["name"] == "Public lifecycle integration")
+        renamed = [dict(job, name="Public lifecycle integration (raid-noop)") if job["name"] == lifecycle["name"] else job for job in candidate_jobs()]
+        added = candidate_jobs() + [dict(lifecycle, id=999, name="Public lifecycle integration (raid-noop)")]
+        for jobs in (renamed, added):
+            with self.assertRaisesRegex(provenance.ProvenanceError, "unexpected or ambiguous candidate job"):
+                provenance.validate_completed_candidate_run(request, candidate_run_metadata(request), jobs, standard_ci_metadata=standard_ci_run_metadata(request), standard_ci_jobs=standard_ci_jobs(request), now=datetime(2026, 11, 25, 20, 0, tzinfo=timezone.utc))
 
     def test_retained_verification_context_rejects_duplicate_chronology_boundary_and_workflow_drift(self) -> None:
         identity = trusted_identity()

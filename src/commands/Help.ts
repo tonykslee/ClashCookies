@@ -127,7 +127,7 @@ type HelpOption = {
 
 const COMMAND_DOCS: Record<string, CommandDoc> = {
   ticket: {
-    summary: "Configure ticket types and opening panels. Live ticket opening is not available yet.",
+    summary: "Configure tickets and ticket commands, and search ticket history. Live ticket opening is not available yet.",
     details: [
       "Tickets work only in local development until they pass real Discord testing. Elsewhere published panels say so and their menu is disabled.",
       "Where enabled, choosing a type on the panel creates a private channel for the member and the type's staff roles. Each member can have one open ticket per type; choosing it again links to that ticket. The first staff member or administrator to press Claim holds the ticket.",
@@ -139,7 +139,11 @@ const COMMAND_DOCS: Record<string, CommandDoc> = {
       "Channel name templates support `{number}`, `{type}` and `{username}` and must include `{number}`.",
       "`/ticket type enable|disable key:<name>` controls which types a panel offers; `/ticket type list` shows them all.",
       "`/ticket panel publish key:<name>` posts the panel, or edits the existing message. A deleted panel message is posted again. Republish after changing its types.",
-      "Every response is private. All subcommands are Administrator-only by default; `/permission add` can grant them to other roles.",
+      "`/ticket command set trigger:!name` creates the commands staff type in tickets: a reply (supporting `{user}`, `{username}`, `{clan_name}`, `{clan_link}`) opened in a form, or `action:delayed-close`, which closes the ticket after 3 hours unless `close-after-minutes` says otherwise. `roles` and `types` limit where it works.",
+      "Typing a delayed-close command again keeps the original time. Ticket staff can cancel it with the button on its notice.",
+      "`/ticket search query:<text>` finds tickets by number, Discord username, display name, user ID, or a linked player name or tag. Transcript staff and administrators only.",
+      "`/ticket player add|remove tag:<tag> [number:<ticket>]` links players to a ticket. The ticket's staff, transcript staff and administrators only.",
+      "Every response is private. Configuration subcommands are Administrator-only by default; `/permission add` can grant them to other roles.",
     ],
     examples: [
       "/ticket setup transcript-channel:#ticket-logs staff-roles:@Staff",
@@ -149,6 +153,10 @@ const COMMAND_DOCS: Record<string, CommandDoc> = {
       "/ticket type edit key:support emoji:🎫 order:10",
       "/ticket type enable key:support",
       "/ticket panel publish key:main",
+      "/ticket command set trigger:!welcome",
+      "/ticket command set trigger:!ct action:delayed-close",
+      "/ticket search query:#2QG2C08UP",
+      "/ticket player add tag:#2QG2C08UP",
     ],
   },
   "dusk-admin": {

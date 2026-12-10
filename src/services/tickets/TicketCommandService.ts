@@ -1,0 +1,226 @@
+/**
+ * Purpose: sole writer of guild-configured ticket shortcuts, and the handler that runs one when it is
+ * typed in a ticket. Scheduling a closure is delegated to the lifecycle service, which owns ticket state.
+ */
+import type { Ticket, TicketCommand } from "@prisma/client";
+import { PermissionFlagsBits, type Guild, type Message, type TextChannel } from "discord.js";
+import { dozzleLog } from "../../helper/dozzleLogger";
+import { prisma } from "../../prisma";
+import { ticketLifecycleService, type TicketLifecycleService } from "./TicketLifecycleService";
+import { isTicketOpeningEnabled } from "./ticketAvailability";
+import { buildCancelCloseRow } from "./ticketChannel";
+import { describeTicketError } from "./ticketErrorLog";
+import {
+  DEFAULT_CLOSE_RESPONSE,
+  TICKET_COMMAND_LIMITS,
+  normalizeTrigger,
+  parseTrigger,
+  renderCommandResponse,
+  validateCommandContent,
+} from "./ticketCommandTemplate";
+import { requireGuildRoles } from "./ticketDiscordChecks";
+import { TicketConfigError, normalizeTicketKey } from "./ticketValidation";
+
+export type TicketCommandDb = Pick<typeof prisma, "ticketCommand" | "ticket" | "ticketType">;
+
+/** Fields left `undefined` are unchanged; `null` clears. */
+export type TicketCommandPatch = {
+  action?: "reply" | "delayed-close";
+  closeAfterMinutes?: number;
+  response?: string;
+  clanName?: string | null;
+  clanLink?: string | null;
+  roleIds?: string[];
+  typeKeys?: string[];
+};
+
+export class TicketCommandService {
+  /** Purpose: initialize with injectable persistence, lifecycle owner and environment. */
+  constructor(
+    private readonly db: TicketCommandDb = prisma,
+    private readonly lifecycle: TicketLifecycleService = ticketLifecycleService,
+    private readonly env: NodeJS.ProcessEnv = process.env,
+  ) {}
+
+  /** Purpose: list a guild's shortcuts alphabetically. */
+  async list(guildId: string): Promise<TicketCommand[]> {
+    return this.db.ticketCommand.findMany({ where: { guildId }, orderBy: { trigger: "asc" } });
+  }
+
+  /** Purpose: look up one shortcut for editing. */
+  async find(guildId: string, trigger: string): Promise<TicketCommand | null> {
+    return this.db.ticketCommand.findUnique({
+      where: { guildId_trigger: { guildId, trigger: normalizeTrigger(trigger) } },
+    });
+  }
+
+  /** Purpose: create a shortcut or change only the supplied fields of an existing one. */
+  async save(guild: Guild, rawTrigger: string, patch: TicketCommandPatch): Promise<TicketCommand> {
+    const trigger = normalizeTrigger(rawTrigger);
+    const current = await this.find(guild.id, trigger);
+    if (!current && (await this.db.ticketCommand.count({ where: { guildId: guild.id } })) >= TICKET_COMMAND_LIMITS.perGuild) {
+      throw new TicketConfigError(`A server supports at most ${TICKET_COMMAND_LIMITS.perGuild} ticket commands.`);
+    }
+
+    let closeAfterMinutes = current?.closeAfterMinutes ?? null;
+    if (patch.action === "reply") {
+      if (patch.closeAfterMinutes !== undefined) {
+        throw new TicketConfigError("Only a delayed-close command has a closing delay.");
+      }
+      closeAfterMinutes = null;
+    } else if (patch.action === "delayed-close") {
+      closeAfterMinutes = patch.closeAfterMinutes ?? closeAfterMinutes ?? TICKET_COMMAND_LIMITS.defaultCloseMinutes;
+    } else if (patch.closeAfterMinutes !== undefined) {
+      closeAfterMinutes = patch.closeAfterMinutes;
+    }
+    if (
+      closeAfterMinutes !== null &&
+      (!Number.isInteger(closeAfterMinutes) ||
+        closeAfterMinutes < 1 ||
+        closeAfterMinutes > TICKET_COMMAND_LIMITS.maxCloseMinutes)
+    ) {
+      throw new TicketConfigError(`Closing delay must be from 1 to ${TICKET_COMMAND_LIMITS.maxCloseMinutes} minutes.`);
+    }
+
+    const response =
+      patch.response ?? current?.response ?? (closeAfterMinutes !== null ? DEFAULT_CLOSE_RESPONSE : null);
+    if (response === null) {
+      throw new TicketConfigError(
+        `Write the response first: run \`/ticket command set trigger:${trigger}\` with no other options.`,
+      );
+    }
+    const content = validateCommandContent({
+      response,
+      clanName: patch.clanName !== undefined ? patch.clanName : (current?.clanName ?? null),
+      clanLink: patch.clanLink !== undefined ? patch.clanLink : (current?.clanLink ?? null),
+      closes: closeAfterMinutes !== null,
+    });
+
+    if (patch.roleIds?.length) await requireGuildRoles(guild, patch.roleIds, "Command roles");
+    const data = {
+      ...content,
+      closeAfterMinutes,
+      roleIds: patch.roleIds ?? current?.roleIds ?? [],
+      typeIds: patch.typeKeys ? await this.resolveTypeIds(guild.id, patch.typeKeys) : (current?.typeIds ?? []),
+    };
+    return this.db.ticketCommand.upsert({
+      where: { guildId_trigger: { guildId: guild.id, trigger } },
+      create: { guildId: guild.id, trigger, ...data },
+      update: data,
+    });
+  }
+
+  /** Purpose: delete a shortcut. Closures it already scheduled are unaffected. */
+  async remove(guildId: string, rawTrigger: string): Promise<string> {
+    const trigger = normalizeTrigger(rawTrigger);
+    const removed = await this.db.ticketCommand.deleteMany({ where: { guildId, trigger } });
+    if (removed.count === 0) throw new TicketConfigError(`No ticket command \`${trigger}\` exists in this server.`);
+    return trigger;
+  }
+
+  /**
+   * Purpose: run a shortcut typed in an open ticket. Anything else, including an unauthorized use, is
+   * ignored without a reply.
+   */
+  async handleMessage(message: Message): Promise<void> {
+    if (!isTicketOpeningEnabled(this.env)) return;
+    const guild = message.guild;
+    if (!guild || message.author.bot || message.webhookId) return;
+    const trigger = parseTrigger(message.content);
+    if (!trigger) return;
+    const ticket = await this.db.ticket.findUnique({ where: { channelId: message.channelId } });
+    if (!ticket || ticket.guildId !== guild.id || ticket.status !== "OPEN") return;
+    const command = await this.db.ticketCommand.findUnique({
+      where: { guildId_trigger: { guildId: guild.id, trigger } },
+    });
+    if (!command || (command.typeIds.length > 0 && !command.typeIds.includes(ticket.typeId))) return;
+
+    const channel = message.channel as TextChannel;
+    try {
+      if (!(await this.mayUse(guild, message.author.id, ticket, command))) {
+        dozzleLog.info(
+          `[ticket] event=command_denied ticket=${ticket.id} trigger=${trigger} actor=${message.author.id}`,
+        );
+        return;
+      }
+      await this.run(guild, channel, message.author.id, ticket, command);
+    } catch (error) {
+      if (!(error instanceof TicketConfigError)) throw error;
+      await channel.send({ content: error.message, allowedMentions: { parse: [] } });
+    }
+  }
+
+  /**
+   * Purpose: apply the command's role restriction against the member's current roles. A command that
+   * closes tickets additionally requires the ticket's staff, whatever roles it lists.
+   */
+  private async mayUse(guild: Guild, userId: string, ticket: Ticket, command: TicketCommand): Promise<boolean> {
+    const member = await guild.members.fetch({ user: userId, force: true }).catch(() => null);
+    if (!member) return false;
+    if (member.permissions.has(PermissionFlagsBits.Administrator)) return true;
+    const holds = (roleIds: string[]) => roleIds.some((roleId) => member.roles.cache.has(roleId));
+    if (command.closeAfterMinutes !== null && !holds(ticket.staffRoleIds)) return false;
+    return holds(command.roleIds.length > 0 ? command.roleIds : ticket.staffRoleIds);
+  }
+
+  /** Purpose: post the response, scheduling closure first when the command closes. */
+  private async run(
+    guild: Guild,
+    channel: TextChannel,
+    userId: string,
+    ticket: Ticket,
+    command: TicketCommand,
+  ): Promise<void> {
+    // Only the opener can be pinged, whatever the template contains.
+    const allowedMentions = { parse: [], users: [ticket.openerUserId] };
+    if (command.closeAfterMinutes === null) {
+      await channel.send({ content: renderCommandResponse(command, ticket, null), allowedMentions });
+      return;
+    }
+    const { closeAt, alreadyScheduled } = await this.lifecycle.scheduleClose({
+      guild,
+      ticketId: ticket.id,
+      userId,
+      channelId: channel.id,
+      delayMinutes: command.closeAfterMinutes,
+    });
+    const components = [buildCancelCloseRow(ticket.id, closeAt)];
+    const when = Math.floor(closeAt.getTime() / 1000);
+    let notice: Message;
+    try {
+      notice = await channel.send(
+        alreadyScheduled
+          ? {
+              content: `This ticket is already scheduled to close <t:${when}:R>. The time has not changed.`,
+              components,
+              allowedMentions: { parse: [] },
+            }
+          : { content: renderCommandResponse(command, ticket, closeAt), components, allowedMentions },
+      );
+    } catch (error) {
+      // A closure nobody was told about, with no way to cancel it, is worse than none.
+      dozzleLog.warn(`[ticket] event=close_notice_failed ticket=${ticket.id} ${describeTicketError(error)}`);
+      const dropped = !alreadyScheduled && (await this.lifecycle.discardUnannouncedClose(ticket.id, closeAt));
+      throw new TicketConfigError(
+        dropped
+          ? "The closing notice could not be posted, so nothing was scheduled."
+          : "The closing notice could not be posted.",
+      );
+    }
+    // Only now may the sweep act on the deadline. A crash before this drops the schedule instead.
+    await this.lifecycle.confirmCloseNotice(ticket.id, closeAt, notice.id);
+  }
+
+  /** Purpose: turn type keys into stable type ids, rejecting unknown ones. */
+  private async resolveTypeIds(guildId: string, keys: string[]): Promise<string[]> {
+    const types = await this.db.ticketType.findMany({ where: { guildId } });
+    return keys.map((key) => {
+      const normalized = normalizeTicketKey(key, "Type key");
+      const type = types.find((candidate) => candidate.key === normalized);
+      if (!type) throw new TicketConfigError(`No ticket type \`${normalized}\` exists in this server.`);
+      return type.id;
+    });
+  }
+}
+
+export const ticketCommandService = new TicketCommandService();

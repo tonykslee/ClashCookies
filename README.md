@@ -143,7 +143,7 @@ The repository also contains a non-production FB-028A/FB-028B off-host runtime a
 
 ## Native Tickets (in progress)
 
-`/ticket` configures guild-specific ticket types, opening panels, staff roles and a restricted transcript channel ([#2202](https://github.com/tonykslee/ClashCookies/issues/2202)). Opening private ticket channels, staff claiming and closing with text-only transcripts are implemented but enabled only in local development until they pass real Discord acceptance; elsewhere published panels are marked unavailable. See [docs/commands.md](docs/commands.md) and [ticket closing, privacy and test setup](docs/ticket-closure.md).
+`/ticket` configures guild-specific ticket types, opening panels, staff roles and a restricted transcript channel ([#2202](https://github.com/tonykslee/ClashCookies/issues/2202)). Opening private ticket channels, staff claiming, closing with text-only transcripts, configurable `!` commands with delayed closing, and ticket search are implemented but enabled only in local development until they pass real Discord acceptance; elsewhere published panels are marked unavailable. See [docs/commands.md](docs/commands.md), [ticket closing, privacy and test setup](docs/ticket-closure.md) and [ticket commands and search](docs/ticket-shortcuts-and-search.md).
 
 ## Autorole Nickname Templates
 Autorole nickname sync can render Discord nicknames from linked Clash accounts during `/autorole refresh`. The recommended ClashPerk-style template is:

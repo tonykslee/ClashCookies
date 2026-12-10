@@ -130,26 +130,43 @@ export function fakeGuild(overrides: Record<string, ReturnType<typeof fakeChanne
 }
 
 /** Purpose: match the subset of Prisma filters the ticket services use. */
-function matches(row: any, where: any): boolean {
+function matches(row: any, where: any, related: (row: any) => any[] = () => []): boolean {
   return Object.entries(where ?? {}).every(([key, expected]: [string, any]) => {
-    if (key === "OR") return (expected as any[]).some((branch) => matches(row, branch));
-    if (key === "guildId_key") return matches(row, expected);
-    if (expected && typeof expected === "object" && !(expected instanceof Date)) {
+    if (key === "OR") return (expected as any[]).some((branch) => matches(row, branch, related));
+    if (["guildId_key", "guildId_trigger", "ticketId_playerTag"].includes(key)) return matches(row, expected);
+    if (key === "players") return related(row).some((player) => matches(player, expected.some));
+    // Compared by value, as the database does.
+    if (expected instanceof Date) return row[key] instanceof Date && row[key].getTime() === expected.getTime();
+    if (expected && typeof expected === "object") {
       if ("not" in expected) return row[key] !== expected.not;
       if ("lt" in expected) return row[key] !== null && row[key] < expected.lt;
+      if ("lte" in expected) return row[key] !== null && row[key] <= expected.lte;
+      if ("contains" in expected) {
+        // As in PostgreSQL, unescaped `%` and `_` are wildcards.
+        const pattern = expected.contains.replace(/\\(.)|(%)|(_)|([.*+?^${}()|[\]\\])/g, (_m: string, escaped: string, any: string, one: string, special: string) =>
+          escaped ? escaped.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : any ? ".*" : one ? "." : `\\${special}`,
+        );
+        return new RegExp(pattern, "i").test(String(row[key] ?? ""));
+      }
     }
     return row[key] === expected;
   });
 }
 
-/** Purpose: provide an in-memory stand-in for the four ticket tables, with serialized transactions. */
+/** Purpose: provide an in-memory stand-in for the ticket tables, with serialized transactions. */
 export function fakeTicketDb() {
   const tables = {
     config: [] as any[],
     panel: [] as any[],
     type: [] as any[],
     ticket: [] as any[],
+    command: [] as any[],
+    player: [] as any[],
+    playerCurrent: [] as any[],
+    playerLink: [] as any[],
+    catalog: [] as any[],
   };
+  const playersOf = (ticket: any) => tables.player.filter((player) => player.ticketId === ticket.id);
   let sequence = 0;
   const model = (rows: any[], defaults: () => any, ...constraints: string[][]) => {
     const insert = (data: any) => {
@@ -161,10 +178,13 @@ export function fakeTicketDb() {
       rows.push(row);
       return { ...row };
     };
-    const withIncludes = (row: any, include: any) =>
-      include?.panel ? { ...row, panel: tables.panel.find((p) => p.id === row.panelId) ?? null } : { ...row };
+    const withIncludes = (row: any, include: any) => ({
+      ...row,
+      ...(include?.panel ? { panel: tables.panel.find((p) => p.id === row.panelId) ?? null } : {}),
+      ...(include?.players ? { players: playersOf(row) } : {}),
+    });
     const find = async ({ where, include }: any) => {
-      const row = rows.find((candidate) => matches(candidate, where));
+      const row = rows.find((candidate) => matches(candidate, where, playersOf));
       return row ? withIncludes(row, include) : null;
     };
     return {
@@ -174,10 +194,15 @@ export function fakeTicketDb() {
         if (orderBy?.number === "desc") found.sort((a, b) => b.number - a.number);
         return found[0] ? { ...found[0] } : null;
       }),
-      findMany: vi.fn(async ({ where, include }: any) =>
+      findMany: vi.fn(async ({ where, include, orderBy, take }: any) =>
         rows
-          .filter((row) => matches(row, where))
-          .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || a.createdAt - b.createdAt)
+          .filter((row) => matches(row, where, playersOf))
+          .sort((a, b) =>
+            orderBy?.number === "desc"
+              ? b.number - a.number
+              : (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || a.createdAt - b.createdAt,
+          )
+          .slice(0, take)
           .map((row) => withIncludes(row, include)),
       ),
       count: vi.fn(async ({ where }: any) => rows.filter((row) => matches(row, where)).length),
@@ -193,6 +218,12 @@ export function fakeTicketDb() {
         found.forEach((row) => assign(row, data));
         return { count: found.length };
       }),
+      deleteMany: vi.fn(async ({ where }: any) => {
+        const kept = rows.filter((row) => !matches(row, where));
+        const count = rows.length - kept.length;
+        rows.splice(0, rows.length, ...kept);
+        return { count };
+      }),
       upsert: vi.fn(async ({ where, create, update }: any) => {
         const row = rows.find((candidate) => matches(candidate, where));
         if (!row) return insert(create);
@@ -205,6 +236,11 @@ export function fakeTicketDb() {
   const db: any = {
     tables,
     ticketGuildConfig: model(tables.config, () => ({ nextNumber: 1 })),
+    ticketCommand: model(tables.command, () => ({}), ["guildId", "trigger"]),
+    ticketPlayer: model(tables.player, () => ({})),
+    playerCurrent: model(tables.playerCurrent, () => ({})),
+    playerLink: model(tables.playerLink, () => ({})),
+    fwaPlayerCatalog: model(tables.catalog, () => ({})),
     ticketPanel: model(
       tables.panel,
       () => ({
@@ -254,6 +290,8 @@ export function fakeTicketDb() {
         attemptCount: 0,
         lastErrorCode: null,
         closeAt: null,
+        closeNoticeMessageId: null,
+        closeBlockedNoticeAt: null,
         closeRequestedByUserId: null,
         closedByUserId: null,
         closedAt: null,
