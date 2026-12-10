@@ -62,13 +62,27 @@ export function classifyNativeReferenceCoverage(
   return evidence.inSupportedBand ? "CONTRIBUTES_TO_SUPPORTED_BAND" : "QUALIFIED_THIN_BAND";
 }
 
-/** Purpose: measure candidate coverage against every clan present at the latest catalog sync. */
+/** The clans present at the latest catalog sync: the one population used for targets and coverage. */
+export type NativeReferenceActivePopulation = {
+  syncedAtIso: string | null;
+  clanTags: ReadonlySet<string>;
+};
+
+/** Purpose: keep only catalog clans seen by the latest sync, dropping clans that have since left. */
+export function selectActiveNativeReferencePopulation(
+  catalog: readonly { clanTag: string; lastSeenAt: Date }[],
+): NativeReferenceActivePopulation {
+  const latestSyncMs = catalog.reduce((latest, row) => Math.max(latest, row.lastSeenAt.getTime()), 0);
+  const clanTags = new Set(catalog.filter((row) => row.lastSeenAt.getTime() === latestSyncMs).map((row) => row.clanTag));
+  return { syncedAtIso: clanTags.size > 0 ? new Date(latestSyncMs).toISOString() : null, clanTags };
+}
+
+/** Purpose: measure candidate coverage against the same active population the targets were built from. */
 export function buildNativeReferenceCoverageReport(input: {
-  catalog: readonly { clanTag: string; lastSeenAt: Date }[];
+  population: NativeReferenceActivePopulation;
   clans: readonly NativeReferenceCoverageClanEvidence[];
 }): NativeReferenceCoverageReport {
-  const latestSyncMs = input.catalog.reduce((latest, row) => Math.max(latest, row.lastSeenAt.getTime()), 0);
-  const active = new Set(input.catalog.filter((row) => row.lastSeenAt.getTime() === latestSyncMs).map((row) => row.clanTag));
+  const active = input.population.clanTags;
   const byClan = new Map(input.clans.map((clan) => [clan.clanTag, clan]));
   const categories = Object.fromEntries(
     NATIVE_REFERENCE_COVERAGE_CATEGORIES.map((category) => [category, 0]),
@@ -89,7 +103,7 @@ export function buildNativeReferenceCoverageReport(input: {
   return {
     denominatorSource: "active_fwa_catalog",
     denominatorIsRunTimeCatalog: true,
-    catalogSyncedAtIso: active.size > 0 ? new Date(latestSyncMs).toISOString() : null,
+    catalogSyncedAtIso: input.population.syncedAtIso,
     denominator: active.size,
     categories,
     qualifiedClanCount,

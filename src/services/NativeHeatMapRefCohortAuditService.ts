@@ -17,6 +17,10 @@ import {
   countMovedAccounts,
   type NativeReferenceCoverageReport,
 } from "../helper/nativeReferenceCoverage";
+import {
+  buildNativeReferenceAccuracyReport,
+  type NativeReferenceAccuracyReport,
+} from "../helper/nativeReferenceAccuracy";
 import { HEAT_MAP_REF_SEED_ROWS } from "./HeatMapRefSeedData";
 import {
   NativeHeatMapRefObservationCandidateService,
@@ -129,6 +133,7 @@ export type NativeCohortQualificationAudit = {
   catalogCoverage: NativeReferenceCoverageReport;
   th19: NativeCohortAuditTh19Report;
   ageUnknownExclusionImpact: NativeCohortAuditAgeUnknownImpact;
+  accuracy: NativeReferenceAccuracyReport;
   bands: readonly NativeCohortAuditBand[];
   sensitivity: readonly NativeCohortAuditSensitivityScenario[];
   policyProposals: {
@@ -384,13 +389,12 @@ export class NativeHeatMapRefCohortAuditService {
       ...context.artifact.sourceAuthority.reasonCodes,
       ...aggregation.authorityLimitations,
     ];
-    const catalog = await this.observationService.readCatalog();
     const cohortExclusions = new Map(cohort.exclusions.map((value) => [value.clanTag, value.reasonCode]));
     const supportedBandKeys = new Set(context.artifact.diagnostics.filter((band) => band.status === "SUPPORTED").map((band) => bandKey(band.band)));
     const supportedClanTags = new Set(cohort.qualified.filter((roster) => supportedBandKeys.has(bandKey(roster.band))).map((roster) => roster.clanTag));
     const ambiguousClanTags = new Set(aggregation.lineage.filter((row) => row.selectionStatus === "AMBIGUOUS").map((row) => row.clanTag));
     const catalogCoverage = buildNativeReferenceCoverageReport({
-      catalog,
+      population: context.activePopulation,
       clans: [
         ...context.clanSelections.map((clan) => ({
           clanTag: clan.clanTag,
@@ -414,8 +418,6 @@ export class NativeHeatMapRefCohortAuditService {
         })),
       ],
     });
-    const latestSyncIso = catalogCoverage.catalogSyncedAtIso;
-    const activeClanTags = new Set(catalog.filter((row) => row.lastSeenAt.toISOString() === latestSyncIso).map((row) => row.clanTag));
     const bands = buildBandAudit({
       artifact: context.artifact,
       cohort,
@@ -476,8 +478,9 @@ export class NativeHeatMapRefCohortAuditService {
         evaluationAt: input.evaluationAt,
         sampleThreshold: input.sampleThreshold ?? NATIVE_REFERENCE_DEFAULT_SAMPLE_THRESHOLD,
         catalogDenominator: catalogCoverage.denominator,
-        activeClanTags,
+        activeClanTags: context.activePopulation.clanTags,
       }),
+      accuracy: buildNativeReferenceAccuracyReport(context.artifact, context.sourceRosters),
       bands,
       sensitivity,
       policyProposals: {

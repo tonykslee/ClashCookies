@@ -12,14 +12,18 @@ import {
   compareNativeCohortAudits,
   NativeHeatMapRefCohortAuditService,
 } from "../src/services/NativeHeatMapRefCohortAuditService";
-import { validatePublishableCandidate } from "../src/services/NativeHeatMapReferencePublicationService";
+import {
+  buildNativeHeatMapReferencePreview,
+  validatePublishableCandidate,
+} from "../src/services/NativeHeatMapReferencePublicationService";
+import { buildNativeReferenceAccuracyReport } from "../src/helper/nativeReferenceAccuracy";
 import { fakeRetainedObservationDb } from "./helpers/fakeRetainedObservationDb";
 
 const evaluationAt = new Date("2026-11-21T00:00:00.000Z");
 const eraPolicy = {
   policyId: "fwa-native-current-era",
   policyVersion: "explicit-window-v1",
-  eraStartIso: "2026-11-01T00:00:00.000Z",
+  eraStartIso: "2026-10-22T00:00:00.000Z",
   eraEndIso: "2026-11-22T00:00:00.000Z",
 };
 
@@ -75,7 +79,7 @@ function catalogRow(clanTag: string, weightSubmitDate: string | null = null, las
 }
 
 /** Purpose: create a service whose run time equals the cutoff, so it is not treated as a replay. */
-function setup(rows: unknown[], catalog: unknown[] = [], options: { headerPageSize?: number; detailBatchSize?: number } = {}) {
+function setup(rows: unknown[], catalog?: unknown[], options: { headerPageSize?: number; detailBatchSize?: number } = {}) {
   const fake = fakeRetainedObservationDb(rows, catalog);
   const service = new NativeHeatMapRefObservationCandidateService(fake.db, vi.fn().mockResolvedValue(new Map()), {
     ...options,
@@ -119,8 +123,8 @@ describe("complete-window processing", () => {
       observation("#C", 25, { size: 45 }),
     ];
     const whole = await setup(rows).service.generate(input);
-    const tiny = await setup(rows, [], { headerPageSize: 1, detailBatchSize: 1 }).service.generate(input);
-    const odd = await setup(rows, [], { headerPageSize: 2, detailBatchSize: 3 }).service.generate(input);
+    const tiny = await setup(rows, undefined, { headerPageSize: 1, detailBatchSize: 1 }).service.generate(input);
+    const odd = await setup(rows, undefined, { headerPageSize: 2, detailBatchSize: 3 }).service.generate(input);
     expect(tiny).toEqual(whole);
     expect(odd).toEqual(whole);
   });
@@ -256,9 +260,10 @@ describe("replay and publication", () => {
     const replay = { ...publicationInput, replay: true };
     const withDates = setup(rows, stale);
     const first = await withDates.service.generate(replay);
-    const second = await setup(rows).service.generate(replay);
+    const second = await setup(rows, rows.map((row) => catalogRow(row.clanTag))).service.generate(replay);
     expect(first).toEqual(second);
-    expect(withDates.catalogFindMany).not.toHaveBeenCalled();
+    expect(withDates.catalogFindMany.mock.calls).toEqual([[{ select: { clanTag: true, lastSeenAt: true } }]]);
+    expect(first.observationAggregation?.authorityLimitations).toContain("replay_population_from_run_time_catalog");
     expect(first.observationAggregation?.mode).toBe("REPLAY");
     expect(validateNativeReferenceCandidateArtifact(first)).toBe(true);
     expect(validatePublishableCandidate(first)).toBe("publication_requires_non_replay_candidate");
@@ -271,7 +276,7 @@ describe("replay and publication", () => {
     });
     const artifact = await service.generate(publicationInput);
     expect(artifact.observationAggregation?.mode).toBe("REPLAY");
-    expect(fake.catalogFindMany).not.toHaveBeenCalled();
+    expect(fake.catalogFindMany).toHaveBeenCalledWith({ select: { clanTag: true, lastSeenAt: true } });
   });
 });
 
@@ -315,7 +320,7 @@ describe("catalog coverage report", () => {
     });
     const total = Object.values(audit.catalogCoverage.categories).reduce((sum, count) => sum + count, 0);
     expect(total).toBe(audit.catalogCoverage.denominator);
-    expect(audit.ageUnknownExclusionImpact).toMatchObject({ ageUnknownClanCount: 3, qualifiedClanCountWithout: 0 });
+    expect(audit.ageUnknownExclusionImpact).toMatchObject({ ageUnknownClanCount: 2, qualifiedClanCountWithout: 0 });
   });
 
   it("reports actual TH19 accounts separately from TH19 weight-bucket accounts", async () => {
@@ -344,5 +349,208 @@ describe("catalog coverage report", () => {
     expect(comparison.warnings).toHaveLength(1);
     expect(comparison.coverageChangePoints).toBe(0);
     expect(compareNativeCohortAudits(before, after, 4).warnings).toEqual([]);
+  });
+});
+
+describe("one active population", () => {
+  const clans = (count: number) => Array.from({ length: count }, (_, index) => observation(`#CLAN${index}`, 10));
+  const departed = catalogRow("#CLAN4", null, "2026-10-30T00:00:00.000Z");
+
+  it("keeps a recently removed clan out of targets, band thresholds and TH19 summaries", async () => {
+    const rows = clans(5);
+    const catalog = [...[0, 1, 2, 3].map((index) => catalogRow(`#CLAN${index}`)), departed];
+    const audit = await new NativeHeatMapRefCohortAuditService(setup(rows, catalog).service).generate({ evaluationAt, eraPolicy });
+    const artifact = await setup(rows, catalog).service.generate({ evaluationAt, eraPolicy });
+
+    // Four active clans cannot meet the five-clan threshold, even though five were observed.
+    expect(artifact.diagnostics.every((band) => band.status === "UNKNOWN")).toBe(true);
+    expect(artifact.observationAggregation?.selectedObservations.find((row) => row.clanTag === "#CLAN4")?.reasonCode).toBe(
+      "clan_not_in_active_catalog",
+    );
+    expect(artifact.observationAggregation?.population.activeClanCount).toBe(4);
+    expect(audit.th19.qualifiedClanCount).toBe(4);
+    expect(audit.catalogCoverage).toMatchObject({ denominator: 4, qualifiedClanCount: 4, observedClansMissingFromCatalog: ["#CLAN4"] });
+    expect(validatePublishableCandidate(artifact)).toBe("publication_requires_supported_band");
+    expect(validateNativeReferenceCandidateArtifact(artifact)).toBe(true);
+  });
+
+  it("changes the fingerprint when active membership changes", async () => {
+    const rows = clans(6);
+    const all = rows.map((row) => catalogRow(row.clanTag));
+    const before = await setup(rows, all).service.generate({ evaluationAt, eraPolicy });
+    const after = await setup(rows, [...all.slice(0, 5), catalogRow("#CLAN5", null, "2026-10-30T00:00:00.000Z")]).service.generate({
+      evaluationAt,
+      eraPolicy,
+    });
+    expect(after.contentFingerprint).not.toBe(before.contentFingerprint);
+  });
+
+  it("revalidates after a later sync that changed nothing relevant, keeping the recorded sync time", async () => {
+    const rows = clans(5);
+    const synced = (at: string) => rows.map((row) => catalogRow(row.clanTag, null, at));
+    const generated = await setup(rows, synced("2026-11-20T00:00:00.000Z")).service.generate({ evaluationAt, eraPolicy });
+    const revalidated = await setup(rows, synced("2026-11-20T06:00:00.000Z")).service.generate({
+      evaluationAt,
+      eraPolicy,
+      recordedCatalogSyncedAtIso: generated.observationAggregation!.population.catalogSyncedAtIso!,
+    });
+    expect(revalidated.contentFingerprint).toBe(generated.contentFingerprint);
+  });
+});
+
+describe("30-day publication window", () => {
+  const rows = Array.from({ length: 5 }, (_, index) => observation(`#CLAN${index}`, 10));
+
+  it.each(["2026-10-21T00:00:00.000Z", "2026-10-23T00:00:00.000Z", "2026-11-01T00:00:00.000Z"])(
+    "refuses to publish a window starting %s",
+    async (eraStartIso) => {
+      const artifact = await setup(rows).service.generate({ evaluationAt, eraPolicy: { ...eraPolicy, eraStartIso } });
+      expect(validatePublishableCandidate(artifact)).toBe("publication_requires_thirty_day_window");
+    },
+  );
+});
+
+describe("weight-age evidence", () => {
+  it("keeps the older observations that proved a change, and persists why weights were accepted", async () => {
+    const rows = Array.from({ length: 5 }, (_, index) => [
+      observation(`#CLAN${index}`, 10),
+      observation(`#CLAN${index}`, 2_000, { member: (position) => (position === 0 ? { rawWeight: 165_000 } : {}) }),
+      // Repeats the same difference, so it adds no new evidence.
+      observation(`#CLAN${index}`, 3_000, { member: (position) => (position === 0 ? { rawWeight: 166_000 } : {}) }),
+    ]).flat();
+    const catalog = Array.from({ length: 5 }, (_, index) => catalogRow(`#CLAN${index}`, "2026-09-01T00:00:00.000Z"));
+    const artifact = await setup(rows, catalog).service.generate({ evaluationAt, eraPolicy });
+
+    expect(artifact.observationAggregation?.selectedObservations[0]?.weightAge).toMatchObject({
+      class: "AGE_CONFLICTING",
+      clanSubmittedAtIso: "2026-09-01T00:00:00.000Z",
+      changeEvidenceObservationIds: ["#CLAN0-002000"],
+    });
+    expect(validateNativeReferenceCandidateArtifact(artifact)).toBe(true);
+    expect(validatePublishableCandidate(artifact)).toBeNull();
+
+    const preview = buildNativeHeatMapReferencePreview(artifact);
+    expect(preview.lineage.filter((row) => row.role === "WEIGHT_CHANGE_EVIDENCE")).toHaveLength(5);
+    expect(preview.lineage.find((row) => row.observationId === "#CLAN0-000010")?.weightProvenance.weightAge).toEqual({
+      class: "AGE_CONFLICTING",
+      clanSubmittedAtIso: "2026-09-01T00:00:00.000Z",
+      catalogSyncedAtIso: "2026-11-20T00:00:00.000Z",
+      rosterFirstObservedAtIso: "2026-11-20T23:50:00.000Z",
+      rosterLastConfirmedAtIso: "2026-11-20T23:50:00.000Z",
+      changeEvidenceObservationIds: ["#CLAN0-002000"],
+    });
+  });
+});
+
+describe("ambiguous clan with older changed weights", () => {
+  it("still produces a valid fail-closed artifact", async () => {
+    const tied = { ...observation("#A", 10), id: "#A-tied" };
+    tied.members = tied.members.map((member) => ({ ...member, observationId: tied.id }));
+    tied.qualityEvidence = tied.qualityEvidence.map((row) => ({ ...row, id: "#A-tied-evidence", observationId: tied.id }));
+    const older = observation("#A", 2_000, { member: () => ({ rawWeight: 165_000 }) });
+    const artifact = await setup([observation("#A", 10), tied, older]).service.generate(input);
+    expect(artifact.observationAggregation?.coverageStatus).toBe("AMBIGUOUS");
+    expect(validateNativeReferenceCandidateArtifact(artifact)).toBe(true);
+  });
+});
+
+describe("unchanged roster first seen more than 30 days ago", () => {
+  const fortyDays = 40 * 24 * 60;
+  const firstSeen = new Date(evaluationAt.getTime() - fortyDays * 60_000).toISOString();
+  const confirmedAt = new Date("2026-11-19T00:00:00.000Z");
+
+  /** Purpose: an identical recapture writes nothing, except a new quality revision when source context differs. */
+  function oldRoster(confirmed: boolean) {
+    const row = observation("#OLD", fortyDays);
+    if (confirmed) {
+      row.qualityEvidence.push({
+        ...row.qualityEvidence[0]!,
+        id: `${row.id}-reconfirmed`,
+        firstObservedAt: confirmedAt,
+        observedAt: confirmedAt,
+        ingestedAt: confirmedAt,
+        sourceQualityFingerprint: `${row.id}-quality-2`,
+      });
+    }
+    return row;
+  }
+
+  it("is out of scope when nothing inside the window confirms it", async () => {
+    const context = await setup([oldRoster(false)]).service.generateWithContext(input);
+    expect(context.artifact.observationAggregation?.selectedObservationCount).toBe(0);
+    expect(context.artifact.observationAggregation?.coverageStatus).toBe("VERIFIED");
+  });
+
+  it("is usable when recently confirmed, keeping its original first-seen date", async () => {
+    const artifact = await setup([oldRoster(true)]).service.generate(input);
+    expect(artifact.observationAggregation?.selectedObservations[0]).toMatchObject({
+      status: "QUALIFYING",
+      firstObservedAtIso: firstSeen,
+      lastConfirmedAtIso: confirmedAt.toISOString(),
+      weightAge: { class: "AGE_UNKNOWN", clanSubmittedAtIso: null, changedWeightCount: 0 },
+    });
+    expect(artifact.diagnostics.some((band) => band.status === "SUPPORTED")).toBe(true);
+    expect(validateNativeReferenceCandidateArtifact(artifact)).toBe(true);
+  });
+
+  it("stays stale when its clan submission is old, however recently it was confirmed", async () => {
+    const artifact = await setup([oldRoster(true)], [catalogRow("#OLD", "2026-10-01T00:00:00.000Z")]).service.generate(input);
+    expect(artifact.observationAggregation?.selectedObservations[0]).toMatchObject({
+      reasonCode: "weights_stale",
+      weightAge: { class: "STALE", clanSubmittedAtIso: "2026-10-01T00:00:00.000Z" },
+    });
+  });
+
+  it("does not borrow the confirmation date for a submission made after the roster was first seen", async () => {
+    const artifact = await setup([oldRoster(true)], [catalogRow("#OLD", "2026-11-15T00:00:00.000Z")]).service.generate(input);
+    expect(artifact.observationAggregation?.selectedObservations[0]?.weightAge?.class).toBe("AGE_UNKNOWN");
+  });
+
+  it("is reached by stepping past newer empty rosters", async () => {
+    const artifact = await setup([observation("#OLD", 10, { size: 0 }), oldRoster(true)]).service.generate(input);
+    expect(artifact.observationAggregation?.selectedObservations[0]).toMatchObject({ status: "QUALIFYING", firstObservedAtIso: firstSeen });
+  });
+});
+
+describe("reference accuracy checks", () => {
+  const rows = Array.from({ length: 12 }, (_, clan) =>
+    observation(`#CLAN${String(clan).padStart(2, "0")}`, 10, {
+      member: (index) => (index < 10 + clan ? { rawWeight: 181_000 } : {}),
+    }),
+  );
+
+  it("reproduces every target and reports stability and the estimation baseline deterministically", async () => {
+    const generate = () => new NativeHeatMapRefCohortAuditService(setup(rows).service).generate({ evaluationAt, eraPolicy });
+    const audit = await generate();
+    const { accuracy } = audit;
+
+    expect(accuracy.independentRecalculation).toMatchObject({ status: "MATCH", mismatchedBands: [] });
+    expect(accuracy.independentRecalculation.comparedBandCount).toBeGreaterThan(0);
+    expect(accuracy.halfSampleStability.bands.length).toBeGreaterThan(0);
+    for (const band of accuracy.halfSampleStability.bands) {
+      expect(band.thin).toBe(band.clanCount < 10);
+      expect(band.maxMovedAccounts).toBeGreaterThanOrEqual(band.meanMovedAccounts);
+    }
+    expect(accuracy.estimationBaseline.completeRosterCount).toBe(12);
+    expect(accuracy.estimationBaseline.scenarios.map((scenario) => scenario.hiddenWeightCount)).toEqual([5, 15, 30]);
+    for (const scenario of accuracy.estimationBaseline.scenarios) {
+      expect(scenario.trialCount).toBe(60);
+      expect(scenario.correctBandRate).toBeGreaterThanOrEqual(0);
+      expect(scenario.correctBandRate).toBeLessThanOrEqual(1);
+    }
+    expect((await generate()).contentFingerprint).toBe(audit.contentFingerprint);
+  });
+
+  it("flags a target that does not follow from the selected rosters", async () => {
+    const context = await setup(rows).service.generateWithContext({ evaluationAt, eraPolicy });
+    const tampered = {
+      ...context.artifact,
+      diagnostics: context.artifact.diagnostics.map((band) =>
+        band.status !== "SUPPORTED"
+          ? band
+          : { ...band, normalizedTargets: band.normalizedTargets.map((target) => ({ ...target, targetCount: (target.targetCount ?? 0) + 1 })) },
+      ),
+    };
+    expect(buildNativeReferenceAccuracyReport(tampered, context.sourceRosters).independentRecalculation.status).toBe("MISMATCH");
   });
 });

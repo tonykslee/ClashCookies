@@ -229,6 +229,12 @@ export type NativeReferenceObservationAggregationMetadata = {
   coverageStatus: "VERIFIED" | "AMBIGUOUS";
   /** Every well-formed observation processed from the window. */
   observationCount: number;
+  /** The active catalog population that targets and coverage are both measured against. */
+  population: {
+    catalogSyncedAtIso: string | null;
+    activeClanCount: number;
+    activeClanFingerprint: string;
+  };
   selectedObservationCount: number;
   excludedObservationCount: number;
   /** Newer wrong-size rosters stepped over to reach a selected roster. */
@@ -241,6 +247,8 @@ export type NativeReferenceObservationAggregationMetadata = {
     firstObservedAtIso: string;
     observedAtIso: string;
     ingestedAtIso: string;
+    /** Latest time the source was seen serving this roster; never evidence that its weights are new. */
+    lastConfirmedAtIso: string;
     qualityEvidenceId: string | null;
     qualityFingerprint: string | null;
     qualityFirstObservedAtIso: string | null;
@@ -252,6 +260,8 @@ export type NativeReferenceObservationAggregationMetadata = {
     weightAge: {
       class: NativeReferenceWeightAgeClass;
       clanSubmittedAtIso: string | null;
+      /** Older observations in lineage that showed different values. */
+      changeEvidenceObservationIds: readonly string[];
       changedWeightCount: number;
       unchangedWeightCount: number;
       deferredWeightCount: number;
@@ -265,7 +275,8 @@ export type NativeReferenceObservationAggregationMetadata = {
     firstObservedAtIso: string;
     observedAtIso: string;
     ingestedAtIso: string;
-    selectionStatus: "SELECTED" | "SKIPPED_SIZE" | "AMBIGUOUS";
+    lastConfirmedAtIso: string;
+    selectionStatus: "SELECTED" | "SKIPPED_SIZE" | "AMBIGUOUS" | "WEIGHT_CHANGE_EVIDENCE";
     qualityEvidenceIds: readonly string[];
     weightProvenance?: Readonly<{ RAW: number; DEFERRED: number; ESTIMATED: number; UNRESOLVED: number }>;
   }[];
@@ -1160,16 +1171,24 @@ export function computeNativeReferenceCandidateContentFingerprint(
   return sha256(artifact);
 }
 
+/** Purpose: require a roster to have been seen inside the window, even if it was first seen earlier. */
+function isConfirmedInWindow(row: Record<string, unknown>, eraStartMs: number, evaluationMs: number): boolean {
+  const confirmedMs = new Date(String(row.lastConfirmedAtIso)).getTime();
+  return confirmedMs >= eraStartMs && confirmedMs <= evaluationMs && confirmedMs >= new Date(String(row.observedAtIso)).getTime();
+}
+
 /** Purpose: keep weight-age claims consistent with selection status and replay restrictions. */
 function isValidWeightAge(selected: Record<string, unknown>, replay: boolean): boolean {
   const weightAge = selected.weightAge;
   if (weightAge === null) return selected.status === "EXCLUDED" && selected.reasonCode !== "weights_stale";
   if (!isRecordValue(weightAge)) return false;
   const countKeys = ["changedWeightCount", "unchangedWeightCount", "deferredWeightCount", "estimatedWeightCount"];
-  const keys = ["class", "clanSubmittedAtIso", ...countKeys];
+  const keys = ["class", "clanSubmittedAtIso", "changeEvidenceObservationIds", ...countKeys];
   if (Object.keys(weightAge).length !== keys.length || !keys.every((key) => key in weightAge)) return false;
   if (!countKeys.every((key) => Number.isInteger(weightAge[key]) && (weightAge[key] as number) >= 0)) return false;
   if (!(NATIVE_REFERENCE_WEIGHT_AGE_CLASSES as readonly string[]).includes(String(weightAge.class))) return false;
+  const changeIds = weightAge.changeEvidenceObservationIds;
+  if (!Array.isArray(changeIds) || changeIds.some((id) => typeof id !== "string" || !id.trim())) return false;
   const submittedAt = weightAge.clanSubmittedAtIso;
   if (submittedAt !== null && (typeof submittedAt !== "string" || !Number.isFinite(new Date(submittedAt).getTime()))) return false;
   if (replay && (submittedAt !== null || !["RECENTLY_CHANGED", "AGE_UNKNOWN"].includes(String(weightAge.class)))) return false;
@@ -1439,7 +1458,7 @@ function validateNativeReferenceCandidateArtifactInternal(
     const aggregation = candidate.observationAggregation;
     if (!isRecordValue(aggregation)) return false;
     if (!hasExactKeys(aggregation, [
-      "contractVersion", "mode", "selectionPolicyVersion", "qualityPolicyVersion", "coverageStatus", "observationCount",
+      "contractVersion", "mode", "selectionPolicyVersion", "qualityPolicyVersion", "coverageStatus", "observationCount", "population",
       "selectedObservationCount", "excludedObservationCount", "skippedObservationCount", "qualityEvidenceRevisionCount",
       "selectedObservations", "lineage", "defermentScope", "authorityLimitations",
     ])) return false;
@@ -1449,6 +1468,11 @@ function validateNativeReferenceCandidateArtifactInternal(
       aggregation.qualityPolicyVersion !== NATIVE_REFERENCE_OBSERVATION_QUALITY_POLICY_VERSION ||
       !["PUBLICATION", "REPLAY"].includes(String(aggregation.mode)) ||
       !["VERIFIED", "AMBIGUOUS"].includes(String(aggregation.coverageStatus)) ||
+      !isRecordValue(aggregation.population) ||
+      !hasExactKeys(aggregation.population, ["catalogSyncedAtIso", "activeClanCount", "activeClanFingerprint"]) ||
+      !(aggregation.population.catalogSyncedAtIso === null || isIso(aggregation.population.catalogSyncedAtIso)) ||
+      !isNonnegativeInteger(aggregation.population.activeClanCount) ||
+      !/^[a-f0-9]{64}$/.test(String(aggregation.population.activeClanFingerprint)) ||
       ![aggregation.observationCount, aggregation.selectedObservationCount, aggregation.excludedObservationCount, aggregation.skippedObservationCount, aggregation.qualityEvidenceRevisionCount].every(isNonnegativeInteger) ||
       !Array.isArray(aggregation.selectedObservations) ||
       !Array.isArray(aggregation.lineage) ||
@@ -1462,7 +1486,7 @@ function validateNativeReferenceCandidateArtifactInternal(
     const selectedById = new Map<string, Record<string, unknown>>();
     for (const value of selectedObservations) {
       if (!isRecordValue(value) || !hasExactKeys(value, [
-        "clanTag", "observationId", "rosterFingerprint", "firstObservedAtIso", "observedAtIso", "ingestedAtIso",
+        "clanTag", "observationId", "rosterFingerprint", "firstObservedAtIso", "observedAtIso", "ingestedAtIso", "lastConfirmedAtIso",
         "qualityEvidenceId", "qualityFingerprint", "qualityFirstObservedAtIso", "qualityObservedAtIso", "qualityIngestedAtIso",
         "status", "reasonCode", "weightAge",
       ])) return false;
@@ -1474,7 +1498,7 @@ function validateNativeReferenceCandidateArtifactInternal(
         !isIso(value.firstObservedAtIso) || !isIso(value.observedAtIso) || !isIso(value.ingestedAtIso) ||
         new Date(value.firstObservedAtIso).getTime() > new Date(value.observedAtIso).getTime() ||
         new Date(value.observedAtIso).getTime() > new Date(value.ingestedAtIso).getTime() ||
-        new Date(value.firstObservedAtIso).getTime() < eraStartMs ||
+        !isConfirmedInWindow(value, eraStartMs, evaluationMs) ||
         new Date(value.observedAtIso).getTime() > evaluationMs ||
         new Date(value.ingestedAtIso).getTime() > evaluationMs ||
         !["QUALIFYING", "EXCLUDED"].includes(String(value.status)) ||
@@ -1501,13 +1525,14 @@ function validateNativeReferenceCandidateArtifactInternal(
       selectedClans.add(clanTag);
       selectedById.set(value.observationId, value);
     }
+    if (selectedObservations.filter((value) => isRecordValue(value) && value.status === "QUALIFYING").length > (aggregation.population.activeClanCount as number)) return false;
     if (aggregation.selectedObservationCount !== selectedObservations.length || aggregation.excludedObservationCount !== selectedObservations.filter((value) => isRecordValue(value) && value.status === "EXCLUDED").length) return false;
     const lineageIds = new Set<string>();
     const lineageQualityIds = new Set<string>();
     let skippedCount = 0;
     let ambiguousLineageCount = 0;
     for (const value of lineage) {
-      const lineageKeys = ["clanTag", "observationId", "rosterFingerprint", "firstObservedAtIso", "observedAtIso", "ingestedAtIso", "selectionStatus", "qualityEvidenceIds"];
+      const lineageKeys = ["clanTag", "observationId", "rosterFingerprint", "firstObservedAtIso", "observedAtIso", "ingestedAtIso", "lastConfirmedAtIso", "selectionStatus", "qualityEvidenceIds"];
       if (!isRecordValue(value) || (!hasExactKeys(value, lineageKeys) && !hasExactKeys(value, [...lineageKeys, "weightProvenance"]))) return false;
       const clanTag = normalizeIdentity(value.clanTag);
       if (
@@ -1516,10 +1541,10 @@ function validateNativeReferenceCandidateArtifactInternal(
         !isIso(value.observedAtIso) || !isIso(value.ingestedAtIso) ||
         new Date(value.firstObservedAtIso).getTime() > new Date(value.observedAtIso).getTime() ||
         new Date(value.observedAtIso).getTime() > new Date(value.ingestedAtIso).getTime() ||
-        new Date(value.firstObservedAtIso).getTime() < eraStartMs ||
+        !isConfirmedInWindow(value, eraStartMs, evaluationMs) ||
         new Date(value.observedAtIso).getTime() > evaluationMs ||
         new Date(value.ingestedAtIso).getTime() > evaluationMs ||
-        !["SELECTED", "SKIPPED_SIZE", "AMBIGUOUS"].includes(String(value.selectionStatus)) ||
+        !["SELECTED", "SKIPPED_SIZE", "AMBIGUOUS", "WEIGHT_CHANGE_EVIDENCE"].includes(String(value.selectionStatus)) ||
         !Array.isArray(value.qualityEvidenceIds) || value.qualityEvidenceIds.some((id) => typeof id !== "string" || !id.trim() || lineageQualityIds.has(id)) ||
         (value.weightProvenance !== undefined && (!isRecordValue(value.weightProvenance) || !hasExactKeys(value.weightProvenance, ["RAW", "DEFERRED", "ESTIMATED", "UNRESOLVED"]) || ![value.weightProvenance.RAW, value.weightProvenance.DEFERRED, value.weightProvenance.ESTIMATED, value.weightProvenance.UNRESOLVED].every(isNonnegativeInteger))) ||
         lineageIds.has(value.observationId)
@@ -1533,7 +1558,7 @@ function validateNativeReferenceCandidateArtifactInternal(
         const matchingClan = selectedObservations.some((selected) => isRecordValue(selected) && selected.clanTag === clanTag);
         if (!matchingClan) return false;
       }
-      if (value.selectionStatus === "SKIPPED_SIZE" && (selectedIds.has(value.observationId) || !selectedClans.has(clanTag))) return false;
+      if (["SKIPPED_SIZE", "WEIGHT_CHANGE_EVIDENCE"].includes(String(value.selectionStatus)) && (selectedIds.has(value.observationId) || !selectedClans.has(clanTag))) return false;
     }
     if (
       aggregation.skippedObservationCount !== skippedCount ||
@@ -1547,7 +1572,9 @@ function validateNativeReferenceCandidateArtifactInternal(
     if (aggregation.authorityLimitations.includes("malformed_observation_available_as_of_cutoff") && aggregation.coverageStatus !== "AMBIGUOUS") return false;
     for (const [observationId, selected] of selectedById) {
       const entry = lineage.find((value) => isRecordValue(value) && value.observationId === observationId) as Record<string, unknown> | undefined;
-      if (!entry || entry.selectionStatus === "SKIPPED_SIZE" || aggregation.coverageStatus === "VERIFIED" && entry.selectionStatus !== "SELECTED") return false;
+      const weightAge = selected.weightAge as { changeEvidenceObservationIds: string[] } | null;
+      if (weightAge?.changeEvidenceObservationIds.some((id) => !lineage.some((value) => isRecordValue(value) && value.observationId === id && value.clanTag === selected.clanTag && value.selectionStatus === "WEIGHT_CHANGE_EVIDENCE"))) return false;
+      if (!entry || ["SKIPPED_SIZE", "WEIGHT_CHANGE_EVIDENCE"].includes(String(entry.selectionStatus)) || aggregation.coverageStatus === "VERIFIED" && entry.selectionStatus !== "SELECTED") return false;
       if (entry.clanTag !== selected.clanTag || entry.rosterFingerprint !== selected.rosterFingerprint) return false;
     }
     if (aggregation.defermentScope !== null) {

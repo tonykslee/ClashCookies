@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import { prisma } from "../prisma";
 import {
@@ -23,6 +24,10 @@ import {
   usableClanSubmissionDate,
   type NativeReferenceWeightAgeClass,
 } from "../helper/nativeReferenceWeightAge";
+import {
+  selectActiveNativeReferencePopulation,
+  type NativeReferenceActivePopulation,
+} from "../helper/nativeReferenceCoverage";
 import { HEAT_MAP_REF_SEED_ROWS } from "./HeatMapRefSeedData";
 import {
   listOpenDeferredWeightRowsByClanAndPlayerTags,
@@ -53,6 +58,14 @@ type ObservationHeader = {
   firstObservedAt: Date;
   observedAt: Date;
   ingestedAt: Date;
+  qualityEvidence?: Pick<RetainedEvidence, "firstObservedAt" | "observedAt" | "ingestedAt">[];
+};
+
+/** A header accepted into the window, with the latest time the source was seen serving this roster. */
+type WindowHeader = ObservationHeader & {
+  lastConfirmedAt: Date;
+  /** True when the roster was first seen before the window and only a later revision confirms it. */
+  carriedIntoWindow: boolean;
 };
 
 type RetainedObservationQuery = Prisma.FwaWarMembersObservationGetPayload<{
@@ -124,11 +137,8 @@ type CandidateInput = {
   defermentScope?: { guildId: string; clanTag: string };
   /** Evaluate an earlier cutoff without catalog submission dates; the result cannot be published. */
   replay?: boolean;
-};
-
-export type NativeReferenceCatalogClan = {
-  clanTag: string;
-  lastSeenAt: Date;
+  /** Publish revalidation only: keep the catalog sync time recorded when the candidate was generated. */
+  recordedCatalogSyncedAtIso?: string;
 };
 
 export type NativeReferenceClanSelectionSummary = {
@@ -150,6 +160,7 @@ export type NativeHeatMapRefObservationCandidateContext = {
   malformedAvailableObservationCount: number;
   malformedClanTags: readonly string[];
   clanSelections: readonly NativeReferenceClanSelectionSummary[];
+  activePopulation: NativeReferenceActivePopulation;
 };
 
 type Selection = {
@@ -164,6 +175,8 @@ type Selection = {
   changedPlayerTags: ReadonlySet<string>;
   weightAgeClass: NativeReferenceWeightAgeClass | null;
   clanSubmittedAt: Date | null;
+  lastConfirmedAt: Date;
+  changeEvidenceObservationIds: readonly string[];
 };
 
 type LineageEntry = NativeReferenceObservationAggregationMetadata["lineage"][number];
@@ -179,7 +192,7 @@ type ObservationEvaluation = {
 /** Accumulates one clan's newest-first walk while its observations arrive in batches. */
 type ClanWalk = {
   clanTag: string;
-  headers: ObservationHeader[];
+  headers: WindowHeader[];
   processed: number;
   decided: ObservationEvaluation | null;
   newest: ObservationEvaluation | null;
@@ -188,6 +201,8 @@ type ClanWalk = {
   skippedNewer: NativeReferenceClanSelectionSummary["skippedNewer"];
   onlyEmptyRosters: boolean;
   changedPlayerTags: Set<string>;
+  /** Older observations that first showed a different value; at most one per roster member. */
+  changeEvidence: LineageEntry[];
 };
 
 function parseDate(value: Date | string): Date | null {
@@ -203,7 +218,11 @@ function compareDesc(left: Date, right: Date): number {
   return right.getTime() - left.getTime();
 }
 
-function evidenceAvailableAsOf(evidence: RetainedEvidence, eraStart: Date, evaluationAt: Date): boolean {
+function evidenceAvailableAsOf(
+  evidence: Pick<RetainedEvidence, "firstObservedAt" | "observedAt" | "ingestedAt">,
+  eraStart: Date,
+  evaluationAt: Date,
+): boolean {
   const firstObservedAt = parseDate(evidence.firstObservedAt);
   const observedAt = parseDate(evidence.observedAt);
   const ingestedAt = parseDate(evidence.ingestedAt);
@@ -312,10 +331,12 @@ function lineageEntry(
   clanTag: string,
   row: RetainedObservation,
   selectionStatus: LineageEntry["selectionStatus"],
+  header: WindowHeader,
   eraStart: Date,
   evaluationAt: Date,
 ): LineageEntry {
   return {
+    lastConfirmedAtIso: iso(header.lastConfirmedAt),
     clanTag,
     observationId: row.id,
     rosterFingerprint: row.rosterFingerprint,
@@ -336,17 +357,28 @@ function lineageEntry(
 }
 
 /** Purpose: record players whose selected weight differs from an older, quality-eligible sighting. */
-function collectWeightChanges(walk: ClanWalk, older: ObservationEvaluation, recencyFloor: Date): void {
+function collectWeightChanges(
+  walk: ClanWalk,
+  older: ObservationEvaluation,
+  header: WindowHeader,
+  eraStart: Date,
+  evaluationAt: Date,
+): void {
+  const recencyFloor = nativeReferenceWeightRecencyFloor(evaluationAt);
   if (!walk.decided || walk.decided.reasonCode !== null) return;
   if (older.reasonCode !== null && older.reasonCode !== "member_count_mismatch") return;
   if (parseDate(older.observation.firstObservedAt)!.getTime() < recencyFloor.getTime()) return;
   const selected = new Map(walk.decided.members.map((member) => [member.playerTag, member.rawWeight]));
+  const before = walk.changedPlayerTags.size;
   for (const member of older.observation.members) {
     const playerTag = normalizeFwaTag(member.playerTag);
     const current = selected.get(playerTag);
     if (current && current > 0 && member.rawWeight && member.rawWeight > 0 && member.rawWeight !== current) {
       walk.changedPlayerTags.add(playerTag);
     }
+  }
+  if (walk.changedPlayerTags.size > before) {
+    walk.changeEvidence.push(lineageEntry(walk.clanTag, older.observation, "WEIGHT_CHANGE_EVIDENCE", header, eraStart, evaluationAt));
   }
 }
 
@@ -360,25 +392,26 @@ function advanceClanWalk(walk: ClanWalk, row: RetainedObservation, eraStart: Dat
   if (row.members.length > 0) walk.onlyEmptyRosters = false;
   const evaluation = evaluateObservation(row, eraStart, evaluationAt);
   if (index === 0) walk.newest = evaluation;
-  const time = parseDate(row.firstObservedAt)!.getTime();
-  const sharesTime = (header: ObservationHeader | undefined) => header?.firstObservedAt.getTime() === time;
+  const header = walk.headers[index]!;
+  const time = header.firstObservedAt.getTime();
+  const sharesTime = (other: WindowHeader | undefined) => other?.firstObservedAt.getTime() === time;
 
   if (walk.decided) {
     if (walk.tied.length > 0 && parseDate(walk.decided.observation.firstObservedAt)!.getTime() === time) {
-      walk.tied.push(lineageEntry(walk.clanTag, row, "AMBIGUOUS", eraStart, evaluationAt));
+      walk.tied.push(lineageEntry(walk.clanTag, row, "AMBIGUOUS", header, eraStart, evaluationAt));
       return;
     }
-    collectWeightChanges(walk, evaluation, nativeReferenceWeightRecencyFloor(evaluationAt));
+    collectWeightChanges(walk, evaluation, header, eraStart, evaluationAt);
     return;
   }
   if (sharesTime(walk.headers[index + 1])) {
     walk.decided = evaluation;
-    walk.tied.push(lineageEntry(walk.clanTag, row, "AMBIGUOUS", eraStart, evaluationAt));
+    walk.tied.push(lineageEntry(walk.clanTag, row, "AMBIGUOUS", header, eraStart, evaluationAt));
     return;
   }
   if (evaluation.reasonCode === "member_count_mismatch") {
     if (walk.skipped.length === 0) walk.skippedNewer = row.members.length === 0 ? "EMPTY_ROSTER" : "OTHER_SIZE";
-    walk.skipped.push(lineageEntry(walk.clanTag, row, "SKIPPED_SIZE", eraStart, evaluationAt));
+    walk.skipped.push(lineageEntry(walk.clanTag, row, "SKIPPED_SIZE", header, eraStart, evaluationAt));
     return;
   }
   walk.decided = evaluation;
@@ -388,12 +421,14 @@ function advanceClanWalk(walk: ClanWalk, row: RetainedObservation, eraStart: Dat
 function finishClanWalk(walk: ClanWalk, eraStart: Date, evaluationAt: Date): { selection: Selection; lineage: LineageEntry[] } {
   const evaluation = walk.decided ?? walk.newest!;
   const { observation, evidence, members, reasonCode } = evaluation;
+  const header = walk.headers.find((entry) => entry.id === observation.id)!;
   const lineage = walk.tied.length > 0
-    ? [...walk.skipped, ...walk.tied]
+    ? [...walk.skipped, ...walk.tied, ...walk.changeEvidence]
     : [
         // With no 50-player roster the newest observation is reported and nothing counts as skipped.
         ...(walk.decided ? walk.skipped : []),
-        lineageEntry(walk.clanTag, observation, "SELECTED", eraStart, evaluationAt),
+        lineageEntry(walk.clanTag, observation, "SELECTED", header, eraStart, evaluationAt),
+        ...walk.changeEvidence,
       ];
   return {
     lineage,
@@ -408,20 +443,24 @@ function finishClanWalk(walk: ClanWalk, eraStart: Date, evaluationAt: Date): { s
       changedPlayerTags: walk.changedPlayerTags,
       weightAgeClass: null,
       clanSubmittedAt: null,
-      roster: reasonCode ? null : buildSourceRoster(walk.clanTag, observation, members),
+      lastConfirmedAt: header.lastConfirmedAt,
+      changeEvidenceObservationIds: walk.changeEvidence.map((entry) => entry.observationId).sort(),
+      roster: reasonCode
+        ? null
+        : buildSourceRoster(walk.clanTag, header.carriedIntoWindow ? header.lastConfirmedAt : parseDate(observation.observedAt)!, members),
     },
   };
 }
 
 /** Purpose: convert a qualifying observation into the shared native roster shape. */
-function buildSourceRoster(clanTag: string, observation: RetainedObservation, members: RetainedMember[]): NativeReferenceSourceRoster {
+function buildSourceRoster(clanTag: string, sourceSeenAt: Date, members: RetainedMember[]): NativeReferenceSourceRoster {
   return {
     clanTag,
     rosterSize: members.length,
     totalRawWeight: members.reduce((sum, member) => sum + (member.rawWeight && member.rawWeight > 0 ? member.rawWeight : 0), 0),
     totalEffectiveWeight: null,
-    observedAt: parseDate(observation.observedAt)!,
-    sourceUpdatedAt: parseDate(observation.observedAt)!,
+    observedAt: sourceSeenAt,
+    sourceUpdatedAt: sourceSeenAt,
     sourceWarId: null,
     sourceWarStartTime: null,
     sourceWarEndTime: null,
@@ -498,12 +537,24 @@ export class NativeHeatMapRefObservationCandidateService {
           OR: [
             { observedAt: { gte: input.eraStart } },
             { firstObservedAt: { gte: input.eraStart } },
+            // An unchanged roster first seen earlier stays in scope when the source confirmed it again.
+            { qualityEvidence: { some: { firstObservedAt: { gte: input.eraStart }, ingestedAt: { lte: input.evaluationAt } } } },
           ],
           ...(afterId === null ? {} : { id: { gt: afterId } }),
         },
         orderBy: { id: "asc" },
         take: this.headerPageSize,
-        select: { id: true, clanTag: true, firstObservedAt: true, observedAt: true, ingestedAt: true },
+        select: {
+          id: true,
+          clanTag: true,
+          firstObservedAt: true,
+          observedAt: true,
+          ingestedAt: true,
+          qualityEvidence: {
+            where: { firstObservedAt: { gte: input.eraStart }, ingestedAt: { lte: input.evaluationAt } },
+            select: { firstObservedAt: true, observedAt: true, ingestedAt: true },
+          },
+        },
       });
       headers.push(...page);
       if (page.length < this.headerPageSize) return headers;
@@ -532,19 +583,36 @@ export class NativeHeatMapRefObservationCandidateService {
     }
   }
 
-  /** Purpose: read every catalog clan so coverage can be measured against the active population. */
-  async readCatalog(): Promise<NativeReferenceCatalogClan[]> {
-    const rows = await this.db.fwaClanCatalog.findMany({ select: { clanTag: true, lastSeenAt: true } });
-    return rows.map((row) => ({ clanTag: normalizeFwaTag(row.clanTag), lastSeenAt: row.lastSeenAt }));
+  /** Purpose: read the active population once; submission dates are only selected outside replay. */
+  private async readCatalog(mode: NativeReferenceObservationMode): Promise<{
+    population: NativeReferenceActivePopulation;
+    submissionDates: ReadonlyMap<string, Date | null>;
+  }> {
+    const rows: { clanTag: string; lastSeenAt: Date; weightSubmitDate?: Date | null }[] =
+      await this.db.fwaClanCatalog.findMany({
+        select: { clanTag: true, lastSeenAt: true, ...(mode === "PUBLICATION" ? { weightSubmitDate: true } : {}) },
+      });
+    const catalog = rows.map((row) => ({ ...row, clanTag: normalizeFwaTag(row.clanTag) }));
+    return {
+      population: selectActiveNativeReferencePopulation(catalog),
+      submissionDates: new Map(
+        mode === "PUBLICATION" ? catalog.map((row) => [row.clanTag, row.weightSubmitDate ?? null]) : [],
+      ),
+    };
   }
 
-  /** Purpose: apply the weight-age rule to qualifying selections, using catalog dates only outside replay. */
-  private async applyWeightAge(selections: Selection[], mode: NativeReferenceObservationMode, evaluationAt: Date): Promise<void> {
-    const catalogDates = new Map<string, Date | null>();
-    if (mode === "PUBLICATION") {
-      const rows = await this.db.fwaClanCatalog.findMany({ select: { clanTag: true, weightSubmitDate: true } });
-      for (const row of rows) catalogDates.set(normalizeFwaTag(row.clanTag), row.weightSubmitDate);
+  /** Purpose: keep clans that left the catalog out of targets and band sample counts. */
+  private excludeInactiveClans(selections: Selection[], population: NativeReferenceActivePopulation): void {
+    for (const selection of selections) {
+      if (selection.status !== "QUALIFYING" || population.clanTags.has(selection.clanTag)) continue;
+      selection.status = "EXCLUDED";
+      selection.reasonCode = "clan_not_in_active_catalog";
+      selection.roster = null;
     }
+  }
+
+  /** Purpose: apply the weight-age rule to qualifying selections. */
+  private applyWeightAge(selections: Selection[], catalogDates: ReadonlyMap<string, Date | null>, evaluationAt: Date): void {
     for (const selection of selections) {
       if (selection.status !== "QUALIFYING") continue;
       const clanSubmittedAt = usableClanSubmissionDate(catalogDates.get(selection.clanTag), evaluationAt);
@@ -609,7 +677,7 @@ export class NativeHeatMapRefObservationCandidateService {
         ? "REPLAY"
         : "PUBLICATION";
     const headers = await this.readHeaders({ evaluationAt, eraStart });
-    const byClan = new Map<string, ObservationHeader[]>();
+    const byClan = new Map<string, WindowHeader[]>();
     const malformedAvailableClans = new Set<string>();
     let malformedAvailableObservationCount = 0;
     let eligibleObservationCount = 0;
@@ -620,7 +688,18 @@ export class NativeHeatMapRefObservationCandidateService {
       const observedAt = parseDate(header.observedAt);
       const ingestedAt = parseDate(header.ingestedAt);
       const availableAsOf = !ingestedAt || ingestedAt <= evaluationAt;
-      const malformed = (
+      const confirmedAtMs = (header.qualityEvidence ?? []).reduce((latest, evidence) => {
+        return evidenceAvailableAsOf(evidence, eraStart, evaluationAt)
+          ? Math.max(latest, parseDate(evidence.observedAt)!.getTime())
+          : latest;
+      }, 0);
+      const firstSeenBeforeWindow = Boolean(
+        firstObservedAt && observedAt && ingestedAt &&
+        firstObservedAt <= observedAt && observedAt <= ingestedAt && observedAt < eraStart,
+      );
+      // Without a confirmation inside the window, an older roster is simply out of scope.
+      if (firstSeenBeforeWindow && confirmedAtMs === 0) continue;
+      const malformed = !firstSeenBeforeWindow && (
         !firstObservedAt ||
         !observedAt ||
         !ingestedAt ||
@@ -636,7 +715,15 @@ export class NativeHeatMapRefObservationCandidateService {
       }
       if (!firstObservedAt || !observedAt || !ingestedAt || ingestedAt > evaluationAt) continue;
       const entries = byClan.get(clanTag) ?? [];
-      entries.push({ id: header.id, clanTag, firstObservedAt, observedAt, ingestedAt });
+      entries.push({
+        id: header.id,
+        clanTag,
+        firstObservedAt,
+        observedAt,
+        ingestedAt,
+        lastConfirmedAt: new Date(Math.max(observedAt.getTime(), confirmedAtMs)),
+        carriedIntoWindow: firstSeenBeforeWindow,
+      });
       byClan.set(clanTag, entries);
     }
     for (const clanTag of malformedAvailableClans) byClan.delete(clanTag);
@@ -656,6 +743,7 @@ export class NativeHeatMapRefObservationCandidateService {
           skippedNewer: "NONE" as const,
           onlyEmptyRosters: true,
           changedPlayerTags: new Set<string>(),
+          changeEvidence: [],
         };
       });
     await this.walkClans(walks, eraStart, evaluationAt);
@@ -669,7 +757,15 @@ export class NativeHeatMapRefObservationCandidateService {
       selections.push(finished.selection);
       lineage.push(...finished.lineage);
     }
-    await this.applyWeightAge(selections, mode, evaluationAt);
+    const { population, submissionDates } = await this.readCatalog(mode);
+    this.excludeInactiveClans(selections, population);
+    this.applyWeightAge(selections, submissionDates, evaluationAt);
+    // A recorded time is only honoured if the catalog could have shown it, so it cannot be invented forward.
+    const recordedSyncedAt = input.recordedCatalogSyncedAtIso;
+    const catalogSyncedAtIso =
+      recordedSyncedAt && population.syncedAtIso && recordedSyncedAt <= population.syncedAtIso
+        ? recordedSyncedAt
+        : population.syncedAtIso;
 
     const deferred = await this.resolveDeferredWeights(selections, input, evaluationAt, eraStart, eraEnd);
     const sourceRosters: NativeReferenceSourceRoster[] = [];
@@ -716,6 +812,11 @@ export class NativeHeatMapRefObservationCandidateService {
       qualityPolicyVersion: NATIVE_OBSERVATION_QUALITY_POLICY_VERSION,
       coverageStatus: ambiguous ? "AMBIGUOUS" : "VERIFIED",
       observationCount: eligibleObservationCount,
+      population: {
+        catalogSyncedAtIso,
+        activeClanCount: population.clanTags.size,
+        activeClanFingerprint: createHash("sha256").update(JSON.stringify([...population.clanTags].sort())).digest("hex"),
+      },
       selectedObservationCount: selections.length,
       excludedObservationCount: selections.filter((selection) => selection.status === "EXCLUDED").length,
       skippedObservationCount: lineage.filter((entry) => entry.selectionStatus === "SKIPPED_SIZE").length,
@@ -727,6 +828,7 @@ export class NativeHeatMapRefObservationCandidateService {
         firstObservedAtIso: iso(parseDate(selection.observation.firstObservedAt)!),
         observedAtIso: iso(parseDate(selection.observation.observedAt)!),
         ingestedAtIso: iso(parseDate(selection.observation.ingestedAt)!),
+        lastConfirmedAtIso: iso(selection.lastConfirmedAt),
         qualityEvidenceId: selection.evidence?.id ?? null,
         qualityFingerprint: selection.evidence?.sourceQualityFingerprint ?? null,
         qualityFirstObservedAtIso: selection.evidence ? iso(parseDate(selection.evidence.firstObservedAt)!) : null,
@@ -738,6 +840,7 @@ export class NativeHeatMapRefObservationCandidateService {
           ? {
               class: selection.weightAgeClass,
               clanSubmittedAtIso: selection.clanSubmittedAt ? iso(selection.clanSubmittedAt) : null,
+              changeEvidenceObservationIds: selection.changeEvidenceObservationIds,
               ...(weightFreshnessByObservation.get(selection.observation.id) ?? emptyWeightFreshness(selection)),
             }
           : null,
@@ -749,6 +852,7 @@ export class NativeHeatMapRefObservationCandidateService {
         "source_generation_unbound",
         "quality_evidence_is_diagnostic_only",
         "authority_remains_unknown_unverified",
+        ...(mode === "REPLAY" ? ["replay_population_from_run_time_catalog"] : []),
         ...(malformedAvailableClans.size > 0 ? ["malformed_observation_available_as_of_cutoff"] : []),
       ],
     });
@@ -786,6 +890,7 @@ export class NativeHeatMapRefObservationCandidateService {
         skippedNewer: selection.skippedNewer,
         weightAgeClass: selection.weightAgeClass,
       })),
+      activePopulation: population,
     };
   }
 }
