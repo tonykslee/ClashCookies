@@ -188,6 +188,8 @@ export function fakeTicketDb() {
         publishedAt: null,
         publishClaimToken: null,
         publishClaimedAt: null,
+        pendingSendAt: null,
+        pendingSendChannelId: null,
       }),
       ["guildId", "key"],
     ),

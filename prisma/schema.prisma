@@ -3136,6 +3136,9 @@ model TicketPanel {
   publishedAt       DateTime?
   publishClaimToken String?
   publishClaimedAt  DateTime?
+  /// Set before posting a new message and cleared once its id is saved.
+  pendingSendAt        DateTime?
+  pendingSendChannelId String?
   createdAt         DateTime     @default(now())
   updatedAt         DateTime     @updatedAt
   types             TicketType[]

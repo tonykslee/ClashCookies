@@ -27,6 +27,8 @@ CREATE TABLE "TicketPanel" (
     "publishedAt" TIMESTAMP(3),
     "publishClaimToken" TEXT,
     "publishClaimedAt" TIMESTAMP(3),
+    "pendingSendAt" TIMESTAMP(3),
+    "pendingSendChannelId" TEXT,
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" TIMESTAMP(3) NOT NULL,
 
