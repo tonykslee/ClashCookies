@@ -1065,7 +1065,7 @@ describe("/accounts command", () => {
     expect(homeAnalyticsMock.getAnalyticsForPlayers).toHaveBeenCalledTimes(2);
     expect(prismaMock.playerCurrent.upsert).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { playerTag: "#PYLQ0289" },
+        where: expect.objectContaining({ playerTag: "#PYLQ0289" }),
         update: expect.objectContaining({
           currentClanTag: "#GRJ0289",
           currentClanName: "New Clan",
@@ -1116,7 +1116,7 @@ describe("/accounts command", () => {
     expect(cocService.getPlayerRaw).toHaveBeenCalledTimes(1);
     expect(prismaMock.playerCurrent.upsert).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { playerTag: "#PYLQ0289" },
+        where: expect.objectContaining({ playerTag: "#PYLQ0289" }),
         update: expect.objectContaining({
           currentClanTag: "#GRJ0289",
           currentClanName: "New Clan",
@@ -1167,7 +1167,7 @@ describe("/accounts command", () => {
     );
     expect(prismaMock.playerCurrent.upsert).not.toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { playerTag: "#PYLQ0289" },
+        where: expect.objectContaining({ playerTag: "#PYLQ0289" }),
         update: expect.objectContaining({
           currentClanTag: "#GRJ0289",
         }),

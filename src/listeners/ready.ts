@@ -34,6 +34,10 @@ import { HeatMapRefRebuildService } from "../services/HeatMapRefRebuildService";
 import { AutoRoleSchedulerService } from "../services/AutoRoleSchedulerService";
 import { startActivityObserveLoop } from "../services/ActivityObserveStartupService";
 import {
+  CollectionCycleReport,
+  overlappedCollectionCycle,
+} from "../services/CollectionCycleOutcome";
+import {
   buildCommandRegistrationDebugSummary,
   formatStartupLogFields,
   getCommandRegistrationConfigFromEnv,
@@ -83,7 +87,10 @@ import {
   SCHEDULED_SYNC_POST_SCHEDULER_JOB_KEY,
   ScheduledSyncPostSchedulerService,
 } from "../services/ScheduledSyncPostSchedulerService";
-import { todoSnapshotService } from "../services/TodoSnapshotService";
+import {
+  todoSnapshotService,
+  type TodoLiveFetchStats,
+} from "../services/TodoSnapshotService";
 import { cwlStateService } from "../services/CwlStateService";
 import { ReminderSchedulerService } from "../services/reminders/ReminderSchedulerService";
 import { UserActivityReminderSchedulerService } from "../services/remindme/UserActivityReminderSchedulerService";
@@ -704,7 +711,21 @@ export default (client: Client, cocService: CoCService): void => {
       cwlOnlyFetches: number;
       failedCwlOnlyClanTags: string[];
       fwaRostersReused: number;
+      playerFetches: {
+        attempted: number;
+        succeeded: number;
+        failed: number;
+        deferred: number;
+        persistFailed: number;
+      };
     }> => {
+      const playerFetches = {
+        attempted: 0,
+        succeeded: 0,
+        failed: 0,
+        deferred: 0,
+        persistFailed: 0,
+      };
       const dbTracked = await prisma.trackedClan.findMany({
         orderBy: { createdAt: "asc" },
         select: {
@@ -757,6 +778,7 @@ export default (client: Client, cocService: CoCService): void => {
           cwlOnlyFetches: 0,
           failedCwlOnlyClanTags: [],
           fwaRostersReused: 0,
+          playerFetches,
         };
       }
 
@@ -788,6 +810,11 @@ export default (client: Client, cocService: CoCService): void => {
           for (const memberTag of observedClan.memberTags) {
             observedMemberTags.add(memberTag);
           }
+          playerFetches.attempted += observedClan.playerFetches?.attempted ?? 0;
+          playerFetches.succeeded += observedClan.playerFetches?.succeeded ?? 0;
+          playerFetches.failed += observedClan.playerFetches?.failed ?? 0;
+          playerFetches.deferred += observedClan.playerFetches?.deferred ?? 0;
+          playerFetches.persistFailed += observedClan.playerFetches?.persistFailed ?? 0;
           successfullyObservedTrackedClanTags.push(trackedClan.tag);
           observedTrackedClans.push({
             clanTag: trackedClan.tag,
@@ -851,6 +878,7 @@ export default (client: Client, cocService: CoCService): void => {
         cwlOnlyFetches: cwlOnlyObservation.attemptedFetches,
         failedCwlOnlyClanTags: cwlOnlyObservation.failedClanTags,
         fwaRostersReused: successfullyObservedTrackedClanTags.length,
+        playerFetches,
       };
     };
 
@@ -886,10 +914,14 @@ export default (client: Client, cocService: CoCService): void => {
         refreshAttempted: 0,
         refreshSucceeded: 0,
         refreshFailed: 0,
+        refreshDeferred: 0,
         deferredByBatchBound: 0,
+        deferredByRetryBackoff: 0,
         unknownMembershipCandidates: 0,
         failedTrackedClanTags: [],
       };
+      const report = new CollectionCycleReport();
+      let guardRan = false;
       await runWithCoCQueueContext(
         {
           priority: "background",
@@ -898,7 +930,7 @@ export default (client: Client, cocService: CoCService): void => {
           nextScheduledAtMs: scheduledAtMs + intervalMs,
         },
         async () => {
-          await runWithAcceptedMemoryWorkload(
+          const guardResult = await runWithAcceptedMemoryWorkload(
             (execute) => pollCycleGuard.run("activity_observe_cycle", execute),
             "activity_observe_cycle",
             memoryAttributionService,
@@ -913,6 +945,15 @@ export default (client: Client, cocService: CoCService): void => {
               const observed = await observeTrackedClans(activityObserveCycleId, scheduledAtMs);
               observedClanCount = observed.trackedClanCount;
               liveClanFetchCount = observed.observedFwaClans.length;
+              report.addRequests(observed.playerFetches);
+              if (observed.playerFetches.persistFailed > 0) {
+                report.addFailure(`player_writes_failed=${observed.playerFetches.persistFailed}`);
+              }
+              const failedClanCount =
+                observed.failedTrackedClanTags.length + observed.failedCwlOnlyClanTags.length;
+              if (failedClanCount > 0) {
+                report.addFailure(`clans_failed=${failedClanCount}`);
+              }
               if (observed.membershipRegistryAvailable) {
                 await allianceClanMembershipIntervalService.reconcileCycle({
                   guildId,
@@ -927,6 +968,7 @@ export default (client: Client, cocService: CoCService): void => {
                   },
                 });
               } else {
+                report.addFailure("membership_registry_unavailable");
                 dozzleLog.info(
                   `[alliance-membership-history] event=reconcile_cycle_skipped reason=membership_registry_unavailable`,
                 );
@@ -940,7 +982,15 @@ export default (client: Client, cocService: CoCService): void => {
                   cocService,
                   now: new Date(scheduledAtMs),
                 });
+                const deferred = linkedPlayerCurrentReconcile.refreshDeferred ?? 0;
+                report.addRequests({
+                  attempted: linkedPlayerCurrentReconcile.refreshAttempted - deferred,
+                  succeeded: linkedPlayerCurrentReconcile.refreshSucceeded,
+                  failed: linkedPlayerCurrentReconcile.refreshFailed,
+                  deferred,
+                });
               } catch (err) {
+                report.addFailure("linked_player_reconcile");
                 console.error(
                   `[activity-observe] event=linked_player_current_reconcile_failed error=${formatError(err)}`,
                 );
@@ -956,6 +1006,7 @@ export default (client: Client, cocService: CoCService): void => {
                   );
                 }
               } catch (err) {
+                report.addFailure("discord_username_backfill");
                 console.error(
                   `[activity-observe] playerlink_discord_username_backfill failed: ${formatError(err)}`,
                 );
@@ -966,16 +1017,17 @@ export default (client: Client, cocService: CoCService): void => {
                     cadence: "observe",
                     cocService,
                     nowMs: scheduledAtMs,
-                    producerPacingMs: intervalMs,
                     observedLivePlayerCurrent: observed.observedPlayerCurrent,
                   },
                 );
+                report.addRequests(todoRefresh.liveFetch);
                 if (todoRefresh.selectedPlayerCount > 0) {
                   console.log(
                     `[todo-snapshot] event=observe_cycle_refresh activated_users=${todoRefresh.activatedUserCount} selected_players=${todoRefresh.selectedPlayerCount} tracked_players=${todoRefresh.trackedPlayerCount} non_tracked_players=${todoRefresh.nonTrackedPlayerCount} skipped_never_used_users=${todoRefresh.skippedNeverUsedUserCount}`,
                   );
                 }
               } catch (err) {
+                report.addFailure("todo_snapshot_refresh");
                 console.error(
                   `[todo-snapshot] event=observe_cycle_refresh_failed error=${formatError(err)}`,
                 );
@@ -994,9 +1046,11 @@ export default (client: Client, cocService: CoCService): void => {
                 }
               } catch (err) {
                 if (isCoCQueueSkippedError(err)) {
+                  report.addDeferral("unlinked_reconcile");
                   console.warn(`[unlinked] reconcile_skipped guild=${guildId} reason=${err.message}`);
                   return;
                 }
+                report.addFailure("unlinked_reconcile");
                 console.error(
                   `[unlinked] reconcile_failed guild=${guildId} error=${formatError(err)}`,
                 );
@@ -1004,16 +1058,20 @@ export default (client: Client, cocService: CoCService): void => {
               try {
                 await markObserveRun();
               } catch (err) {
+                report.addFailure("observe_run_timestamp");
                 console.error(`observe run timestamp write failed: ${formatError(err)}`);
               }
             });
             },
           );
+          guardRan = guardResult.ran;
         },
       );
+      const cycle = guardRan ? report.build() : overlappedCollectionCycle();
       dozzleLog.info(
-        `[activity-observe] event=activity_observe_cycle_summary source=activity_observe_cycle activity_observe_cycle_id=${activityObserveCycleId} scheduled_at_ms=${scheduledAtMs} observed_clan_count=${observedClanCount} live_clan_fetch_count=${liveClanFetchCount} linked_players_considered=${linkedPlayerCurrentReconcile.linkedPlayersConsidered} linked_players_already_observed_skipped=${linkedPlayerCurrentReconcile.alreadyObservedTrackedPlayersSkipped} linked_player_departure_candidates=${linkedPlayerCurrentReconcile.departureCandidates} linked_player_unknown_membership_candidates=${linkedPlayerCurrentReconcile.unknownMembershipCandidates} linked_player_stale_outside_or_clanless_candidates=${linkedPlayerCurrentReconcile.staleOutsideOrClanlessCandidates} linked_player_refresh_attempted=${linkedPlayerCurrentReconcile.refreshAttempted} linked_player_refresh_succeeded=${linkedPlayerCurrentReconcile.refreshSucceeded} linked_player_refresh_failed=${linkedPlayerCurrentReconcile.refreshFailed} linked_player_refresh_deferred=${linkedPlayerCurrentReconcile.deferredByBatchBound} linked_player_failed_clan_count=${linkedPlayerCurrentReconcile.failedTrackedClanTags.length} duration_ms=${Date.now() - observedCycleStartedAtMs}`,
+        `[activity-observe] event=activity_observe_cycle_summary source=activity_observe_cycle activity_observe_cycle_id=${activityObserveCycleId} scheduled_at_ms=${scheduledAtMs} observed_clan_count=${observedClanCount} live_clan_fetch_count=${liveClanFetchCount} linked_players_considered=${linkedPlayerCurrentReconcile.linkedPlayersConsidered} linked_players_already_observed_skipped=${linkedPlayerCurrentReconcile.alreadyObservedTrackedPlayersSkipped} linked_player_departure_candidates=${linkedPlayerCurrentReconcile.departureCandidates} linked_player_unknown_membership_candidates=${linkedPlayerCurrentReconcile.unknownMembershipCandidates} linked_player_stale_outside_or_clanless_candidates=${linkedPlayerCurrentReconcile.staleOutsideOrClanlessCandidates} linked_player_refresh_attempted=${linkedPlayerCurrentReconcile.refreshAttempted} linked_player_refresh_succeeded=${linkedPlayerCurrentReconcile.refreshSucceeded} linked_player_refresh_failed=${linkedPlayerCurrentReconcile.refreshFailed} linked_player_refresh_deferred=${linkedPlayerCurrentReconcile.deferredByBatchBound} linked_player_refresh_queue_deferred=${linkedPlayerCurrentReconcile.refreshDeferred ?? 0} linked_player_refresh_backoff_deferred=${linkedPlayerCurrentReconcile.deferredByRetryBackoff ?? 0} linked_player_failed_clan_count=${linkedPlayerCurrentReconcile.failedTrackedClanTags.length} duration_ms=${Date.now() - observedCycleStartedAtMs} outcome=${cycle.outcome} player_requests_attempted=${cycle.requests.attempted} player_requests_succeeded=${cycle.requests.succeeded} player_requests_failed=${cycle.requests.failed} player_requests_deferred=${cycle.requests.deferred} reason=${cycle.reason ?? "none"}`,
       );
+      return cycle;
     };
 
     const getInitialObserveDelayMs = async (): Promise<number> => {
@@ -1441,6 +1499,7 @@ export default (client: Client, cocService: CoCService): void => {
       let pollError: unknown = null;
       let skippedReason: string | null = null;
       let guardRan = false;
+      let playerRequests: TodoLiveFetchStats | null = null;
       await runWithCoCQueueContext(
         {
           priority: "background",
@@ -1540,15 +1599,28 @@ export default (client: Client, cocService: CoCService): void => {
               }
 
               try {
-                await todoSnapshotService.refreshActivatedTodoLinkedPlayerSnapshots({
-                  cadence: "tracked",
-                  cocService,
-                  nowMs: scheduledAtMs,
-                  producerPacingMs: warEventPollMs,
-                  cwlFetchCycleCache,
-                  preloadedCurrentWarSnapshotsByClanTag:
-                    currentWarSnapshotCycleContext.currentWarSnapshotByClanTag,
-                });
+                const todoRefresh =
+                  await todoSnapshotService.refreshActivatedTodoLinkedPlayerSnapshots({
+                    cadence: "tracked",
+                    cocService,
+                    nowMs: scheduledAtMs,
+                    cwlFetchCycleCache,
+                    preloadedCurrentWarSnapshotsByClanTag:
+                      currentWarSnapshotCycleContext.currentWarSnapshotByClanTag,
+                  });
+                playerRequests = todoRefresh.liveFetch ?? null;
+                if (playerRequests && playerRequests.failed > 0) {
+                  recordCycleFailure(
+                    "todo_snapshot_refresh",
+                    new Error(
+                      `partial: player_requests_failed=${playerRequests.failed} attempted=${playerRequests.attempted}`,
+                    ),
+                  );
+                }
+                if (playerRequests && playerRequests.deferred > 0) {
+                  skippedReason =
+                    skippedReason ?? `player_requests_deferred=${playerRequests.deferred}`;
+                }
               } catch (err) {
                 recordCycleFailure("todo_snapshot_refresh", err);
               }
@@ -1587,6 +1659,7 @@ export default (client: Client, cocService: CoCService): void => {
           nextDueAt,
           metadata: {
             mode: activePollingEnabled ? "active" : "mirror",
+            playerRequests,
           },
         });
         return;
@@ -1601,6 +1674,7 @@ export default (client: Client, cocService: CoCService): void => {
           metadata: {
             mode: activePollingEnabled ? "active" : "mirror",
             skippedReason,
+            playerRequests,
           },
         });
         return;
@@ -1622,17 +1696,22 @@ export default (client: Client, cocService: CoCService): void => {
       await markStartupPhase(startupPhase, { pollingMode });
       setNextNotifyRefreshAtMs(Date.now() + warEventPollMs);
       setNextWarMailRefreshAtMs(Date.now() + warEventPollMs);
-      await runWarEventPoll(Date.now());
-      setInterval(() => {
-        setNextNotifyRefreshAtMs(Date.now() + warEventPollMs);
-        setNextWarMailRefreshAtMs(Date.now() + warEventPollMs);
+      const startWarEventPoll = (trigger: "startup" | "interval") => {
         runWarEventPoll(Date.now()).catch((err) => {
           if (isCoCQueueSkippedError(err)) {
             console.warn(`[war-events] poll_skipped reason=${err.message}`);
             return;
           }
-          console.error(`[war-events] poll interval failed: ${formatError(err)}`);
+          console.error(`[war-events] poll ${trigger} failed: ${formatError(err)}`);
         });
+      };
+      // Not awaited: later schedulers read persisted state and must not wait on collection.
+      // pollCycleGuard keeps the first interval tick from overlapping a still-running first poll.
+      startWarEventPoll("startup");
+      setInterval(() => {
+        setNextNotifyRefreshAtMs(Date.now() + warEventPollMs);
+        setNextWarMailRefreshAtMs(Date.now() + warEventPollMs);
+        startWarEventPoll("interval");
       }, warEventPollMs);
       console.log(
         `War event poll + refresh loop enabled (every ${warEventPollMinutes} minute(s)).`

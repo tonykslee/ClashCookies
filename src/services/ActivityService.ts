@@ -6,6 +6,7 @@ import { CoCService } from "./CoCService";
 import { ActivitySignalService } from "./ActivitySignalService";
 import { normalizeClanTag, normalizePlayerTag } from "./PlayerLinkService";
 import { playerCurrentService } from "./PlayerCurrentService";
+import { isCoCQueueSkippedError } from "./CoCRequestQueueService";
 
 type ObservedPlayerCurrent = {
   playerTag: string;
@@ -45,6 +46,14 @@ export class ActivityService {
     memberTags: string[];
     members: Array<{ playerTag: string; playerName: string }>;
     observedPlayerCurrent: ObservedPlayerCurrent[];
+    playerFetches: {
+      attempted: number;
+      succeeded: number;
+      failed: number;
+      /** Skipped by the CoC queue before any request was sent. */
+      deferred: number;
+      persistFailed: number;
+    };
   }> {
     const clanFetchStartedAtMs = Date.now();
     let clan: any;
@@ -66,6 +75,8 @@ export class ActivityService {
     const now = new Date();
     let playerApiCalls = 0;
     let playersMissing = 0;
+    let playerFetchFailedCount = 0;
+    let playerFetchDeferredCount = 0;
     let playerCurrentUpsertSuccessCount = 0;
     let playerCurrentUpsertFailedCount = 0;
     const observedTags: string[] = [];
@@ -98,8 +109,24 @@ export class ActivityService {
         continue;
       }
 
+      // One unavailable player must not discard the roster or the remaining members.
+      let player: any;
+      try {
+        player = await this.coc.getPlayerRaw(playerTag, { suppressTelemetry: true });
+      } catch (error) {
+        if (isCoCQueueSkippedError(error)) {
+          playerFetchDeferredCount += 1;
+        } else {
+          playerApiCalls += 1;
+          playerFetchFailedCount += 1;
+          console.warn(
+            `[activity-observe] player_fetch_failed guild=${inputGuildId} clan=${clan.tag} player=${playerTag} error=${formatError(error)}`,
+          );
+        }
+        continue;
+      }
       playerApiCalls += 1;
-      const player = await this.coc.getPlayerRaw(playerTag, { suppressTelemetry: true });
+      const observedAt = new Date();
       if (!player) {
         playersMissing += 1;
         continue;
@@ -149,7 +176,7 @@ export class ActivityService {
           livePlayer: player,
           existing: existingPlayerCurrentByTag.get(playerTag) ?? null,
           source: "activity_observe",
-          now,
+          now: observedAt,
         });
         playerCurrentUpsertSuccessCount += 1;
       } catch (error) {
@@ -166,7 +193,7 @@ export class ActivityService {
         operation: "getPlayerRaw",
         source: "api",
         incrementBy: playerApiCalls,
-        detail: `mode=observeClan clan=${clan.tag} calls=${playerApiCalls} missing=${playersMissing} playerCurrentUpsertSuccessCount=${playerCurrentUpsertSuccessCount} playerCurrentUpsertFailedCount=${playerCurrentUpsertFailedCount}`,
+        detail: `mode=observeClan clan=${clan.tag} calls=${playerApiCalls} missing=${playersMissing} failed=${playerFetchFailedCount} deferred=${playerFetchDeferredCount} playerCurrentUpsertSuccessCount=${playerCurrentUpsertSuccessCount} playerCurrentUpsertFailedCount=${playerCurrentUpsertFailedCount}`,
       });
     }
 
@@ -176,6 +203,13 @@ export class ActivityService {
       memberTags: observedTags,
       members: observedMembers,
       observedPlayerCurrent,
+      playerFetches: {
+        attempted: playerApiCalls,
+        succeeded: playerApiCalls - playersMissing - playerFetchFailedCount,
+        failed: playersMissing + playerFetchFailedCount,
+        deferred: playerFetchDeferredCount,
+        persistFailed: playerCurrentUpsertFailedCount,
+      },
     };
   }
 

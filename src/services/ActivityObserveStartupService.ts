@@ -1,16 +1,19 @@
 import { formatError } from "../helper/formatError";
 import { isCoCQueueSkippedError } from "./CoCRequestQueueService";
+import type { CollectionCycleOutcome } from "./CollectionCycleOutcome";
 import {
   botPollJobStatusService,
   type BotPollJobStatusService,
 } from "./BotPollJobStatusService";
+
+type RunObservedCycle = (scheduledAtMs?: number) => Promise<CollectionCycleOutcome | void>;
 
 export type ActivityObserveLoopStartArgs = {
   activePollingEnabled: boolean;
   intervalMinutes: number;
   intervalMs: number;
   initialObserveDelayMs: number;
-  runObservedCycle: (scheduledAtMs?: number) => Promise<void>;
+  runObservedCycle: RunObservedCycle;
   statusService?: BotPollJobStatusService;
 };
 
@@ -22,7 +25,7 @@ const ACTIVITY_OBSERVE_JOB_KEY = "activity_observe_cycle";
 const ACTIVITY_OBSERVE_DISPLAY_NAME = "Activity observe";
 
 function scheduleObservedCycle(
-  runObservedCycle: (scheduledAtMs?: number) => Promise<void>,
+  runObservedCycle: RunObservedCycle,
   statusService: BotPollJobStatusService,
   intervalMs: number,
   trigger: "startup" | "scheduled" | "delayed",
@@ -44,17 +47,36 @@ function scheduleObservedCycle(
     });
 
     try {
-      await runObservedCycle(startedAtMs);
-      await statusService.markSucceeded(ACTIVITY_OBSERVE_JOB_KEY, {
+      const result = await runObservedCycle(startedAtMs);
+      const status = {
         displayName: ACTIVITY_OBSERVE_DISPLAY_NAME,
         intervalMs,
         nextDueAt,
         metadata: {
           trigger,
+          ...(result
+            ? { outcome: result.outcome, reason: result.reason, requests: result.requests }
+            : {}),
         },
-      }).catch((err) => {
+      };
+      const stage = !result || result.outcome === "succeeded"
+        ? "succeeded"
+        : result.hasFailures
+          ? "failed"
+          : "skipped";
+      const write =
+        stage === "succeeded"
+          ? statusService.markSucceeded(ACTIVITY_OBSERVE_JOB_KEY, status)
+          : stage === "failed"
+            ? statusService.markFailed(
+                ACTIVITY_OBSERVE_JOB_KEY,
+                new Error(`${result!.outcome}: ${result!.reason}`),
+                status,
+              )
+            : statusService.markSkipped(ACTIVITY_OBSERVE_JOB_KEY, status);
+      await write.catch((err) => {
         console.warn(
-          `[activity-observe] status_update_failed job_key=${ACTIVITY_OBSERVE_JOB_KEY} stage=succeeded error=${formatError(err)}`,
+          `[activity-observe] status_update_failed job_key=${ACTIVITY_OBSERVE_JOB_KEY} stage=${stage} error=${formatError(err)}`,
         );
       });
     } catch (err) {

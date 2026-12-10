@@ -181,7 +181,7 @@ describe("/defer add", () => {
     );
     expect(prismaMock.playerCurrent.upsert).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { playerTag: "#PYLQ0289" },
+        where: expect.objectContaining({ playerTag: "#PYLQ0289" }),
         create: expect.objectContaining({
           playerTag: "#PYLQ0289",
           playerName: "Live Player",

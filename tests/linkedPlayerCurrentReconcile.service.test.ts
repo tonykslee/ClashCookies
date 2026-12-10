@@ -85,6 +85,7 @@ function configureLinkedRows(rows: any[]): void {
       playerCount: input.playerTags.length,
       successCount: input.playerTags.length,
       failedPlayerTags: [],
+      deferredPlayerTags: [],
     }),
   );
 }
@@ -110,6 +111,7 @@ describe("LinkedPlayerCurrentReconcileService", () => {
       playerCount: 0,
       successCount: 0,
       failedPlayerTags: [],
+      deferredPlayerTags: [],
     });
   });
 
@@ -131,7 +133,6 @@ describe("LinkedPlayerCurrentReconcileService", () => {
       expect.objectContaining({
         playerTags: [playerTag],
         source: "live_refresh",
-        now: NOW,
       }),
     );
   });
@@ -315,6 +316,101 @@ describe("LinkedPlayerCurrentReconcileService", () => {
     expect(playerCurrentServiceMock.refreshCurrentPlayersFromLiveTags).toHaveBeenCalledWith(
       expect.objectContaining({ playerTags: departureTags }),
     );
+  });
+
+  function configureFailingTags(failing: Set<string>): void {
+    playerCurrentServiceMock.refreshCurrentPlayersFromLiveTags.mockImplementation(
+      async (input: { playerTags: string[] }) => {
+        const failedPlayerTags = input.playerTags.filter((tag) => failing.has(tag));
+        return {
+          playerCount: input.playerTags.length,
+          successCount: input.playerTags.length - failedPlayerTags.length,
+          failedPlayerTags,
+          deferredPlayerTags: [],
+        };
+      },
+    );
+  }
+
+  const requestedTags = (call: number): string[] =>
+    playerCurrentServiceMock.refreshCurrentPlayersFromLiveTags.mock.calls[call][0].playerTags;
+  const minutesLater = (minutes: number) => new Date(NOW.getTime() + minutes * 60 * 1000);
+
+  it("does not let permanently failing tags monopolize the batch", async () => {
+    // Failing tags have no PlayerCurrent row, so they outrank the routine rows by priority.
+    const failingTags = Array.from({ length: 20 }, (_, i) => `#DEAD${String(i).padStart(2, "0")}`);
+    const routineTags = Array.from({ length: 10 }, (_, i) => `#LIVE${String(i).padStart(2, "0")}`);
+    const routineRows = routineTags.map((playerTag) => ({
+      playerTag,
+      current: makeCurrent({ playerTag, currentClanTag: "#CLANX" }),
+    }));
+    configureLinkedRows([
+      ...failingTags.map((playerTag) => ({ playerTag, current: null })),
+      ...routineRows,
+    ]);
+    playerCurrentServiceMock.refreshCurrentPlayersFromLiveTags.mockImplementation(
+      async (input: { playerTags: string[] }) => {
+        // A successful refresh makes the row fresh; a failed one leaves no trace.
+        for (const row of routineRows) {
+          if (input.playerTags.includes(row.playerTag)) {
+            row.current.lastFetchedAt = minutesLater(24 * 60);
+          }
+        }
+        const failedPlayerTags = input.playerTags.filter((tag) => failingTags.includes(tag));
+        return {
+          playerCount: input.playerTags.length,
+          successCount: input.playerTags.length - failedPlayerTags.length,
+          failedPlayerTags,
+          deferredPlayerTags: [],
+        };
+      },
+    );
+    const service = new LinkedPlayerCurrentReconcileService();
+
+    for (let cycle = 0; cycle < 4; cycle += 1) {
+      await service.reconcile(baseInput({ batchSize: 10, now: minutesLater(cycle * 30) }));
+    }
+
+    const requested = [0, 1, 2, 3].flatMap(requestedTags);
+    expect(routineTags.every((tag) => requested.includes(tag))).toBe(true);
+    for (let call = 0; call < 4; call += 1) {
+      expect(requestedTags(call).length).toBeLessThanOrEqual(10);
+    }
+    // 20 retries are due by the third cycle, yet never-failed tags still get the other slots.
+    expect(requestedTags(2).filter((tag) => tag.startsWith("#LIVE"))).toHaveLength(6);
+  });
+
+  it("backs off a failing tag and retries it once the delay elapses", async () => {
+    const playerTag = "#DEAD00";
+    configureLinkedRows([{ playerTag, current: null }]);
+    configureFailingTags(new Set([playerTag]));
+    const service = new LinkedPlayerCurrentReconcileService();
+    const run = (minutes: number) => service.reconcile(baseInput({ now: minutesLater(minutes) }));
+
+    expect((await run(0)).refreshFailed).toBe(1);
+    expect(await run(29)).toMatchObject({ refreshAttempted: 0, deferredByRetryBackoff: 1 });
+    expect((await run(30)).refreshAttempted).toBe(1);
+    // The second consecutive failure doubles the delay.
+    expect((await run(89)).refreshAttempted).toBe(0);
+    expect((await run(90)).refreshAttempted).toBe(1);
+  });
+
+  it("does not back off tags the queue deferred", async () => {
+    const playerTag = "#DEAD00";
+    configureLinkedRows([{ playerTag, current: null }]);
+    playerCurrentServiceMock.refreshCurrentPlayersFromLiveTags.mockResolvedValue({
+      playerCount: 1,
+      successCount: 0,
+      failedPlayerTags: [playerTag],
+      deferredPlayerTags: [playerTag],
+    });
+    const service = new LinkedPlayerCurrentReconcileService();
+
+    expect(await service.reconcile(baseInput())).toMatchObject({
+      refreshFailed: 0,
+      refreshDeferred: 1,
+    });
+    expect((await service.reconcile(baseInput())).refreshAttempted).toBe(1);
   });
 
   it("uses the default bounded maintenance batch", async () => {

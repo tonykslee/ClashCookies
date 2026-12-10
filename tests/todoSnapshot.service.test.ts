@@ -114,6 +114,8 @@ vi.mock("../src/prisma", () => ({
 
 vi.mock("../src/services/CoCRequestQueueService", () => ({
   cocRequestQueueService: cocRequestQueueMock,
+  isCoCQueueSkippedError: (error: unknown) =>
+    (error as { name?: string } | null)?.name === "CoCQueueSkippedError",
 }));
 
 import {
@@ -521,19 +523,17 @@ describe("TodoSnapshotService", () => {
     });
   });
 
-  it("spreads large player refresh sets into bounded chunks over the poll window", () => {
+  it("splits large player refresh sets into bounded chunks without a stagger delay", () => {
     expect(
       resolveWarEventLinkedPlayerRefreshPlanForTest({
         candidateCount: 60,
         dedupedCount: 60,
-        pacingMs: 15 * 60 * 1000,
       }),
     ).toEqual({
       candidateCount: 60,
       dedupedCount: 60,
       chunkSize: 25,
       chunkCount: 3,
-      chunkDelayMs: 300_000,
     });
   });
 
@@ -2506,6 +2506,96 @@ describe("TodoSnapshotService", () => {
     expect(currentUpdate.clanTag).toBe("#PQL0289J");
     expect(currentUpdate.clanMembershipObservedAt).toEqual(new Date("2026-03-26T00:00:00.000Z"));
   });
+
+  it("completes a scheduled 60-player refresh without sleeping between chunks and counts outcomes", async () => {
+    vi.useFakeTimers();
+    try {
+      const playerTags = Array.from({ length: 60 }, (_, index) => buildValidPlayerTag(index));
+      prismaMock.playerLink.findMany.mockResolvedValue(
+        playerTags.map((playerTag) => ({ playerTag, discordUserId: "111111111111111111" })),
+      );
+      prismaMock.todoUserUsage.findMany.mockResolvedValue([
+        { discordUserId: "111111111111111111" },
+      ]);
+      const getPlayerRaw = vi.fn(async (playerTag: string) => {
+        if (playerTag === playerTags[0]) throw new Error("CoC API error 503");
+        if (playerTag === playerTags[1]) return null;
+        return { tag: playerTag, clan: null, townHallLevel: 15 };
+      });
+
+      // Fake timers are never advanced, so any inter-chunk sleep would time the test out.
+      const result = await todoSnapshotService.refreshActivatedTodoLinkedPlayerSnapshots({
+        cadence: "observe",
+        cocService: { getPlayerRaw } as any,
+        nowMs: Date.UTC(2026, 2, 26, 0, 0, 0, 0),
+      });
+
+      expect(getPlayerRaw).toHaveBeenCalledTimes(60);
+      expect(result.liveFetch).toEqual({
+        attempted: 60,
+        succeeded: 58,
+        failed: 2,
+        deferred: 0,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports players left unrequested by queue backlog as deferred", async () => {
+    prismaMock.playerLink.findMany.mockResolvedValue([
+      { playerTag: buildValidPlayerTag(0), discordUserId: "111111111111111111" },
+    ]);
+    prismaMock.todoUserUsage.findMany.mockResolvedValue([
+      { discordUserId: "111111111111111111" },
+    ]);
+    cocRequestQueueMock.getStatus.mockReturnValue({ backgroundQueueDepth: 250 } as any);
+    const getPlayerRaw = vi.fn();
+
+    const result = await todoSnapshotService.refreshActivatedTodoLinkedPlayerSnapshots({
+      cadence: "observe",
+      cocService: { getPlayerRaw } as any,
+      nowMs: Date.UTC(2026, 2, 26, 0, 0, 0, 0),
+    });
+
+    expect(getPlayerRaw).not.toHaveBeenCalled();
+    expect(result.liveFetch).toEqual({ attempted: 0, succeeded: 0, failed: 0, deferred: 1 });
+  });
+
+  it.each([
+    ["clanless", null, "2026-03-20T00:00:00.000Z", null],
+    ["moved", "#2QG2C08UP", "2026-03-20T00:00:00.000Z", "#2QG2C08UP"],
+    ["superseded by newer evidence", null, "2026-03-10T00:00:00.000Z", "#2QVGPQP0U"],
+  ])(
+    "weighs a stale live observation against older fallbacks (%s)",
+    async (_label, currentClanTag, lastFetchedAt, expectedClanTag) => {
+      prismaMock.todoPlayerSnapshot.findMany.mockResolvedValue([
+        buildSnapshotRow({
+          clanTag: "#2QVGPQP0U",
+          clanName: "Previous Clan",
+          clanMembershipObservedAt: new Date("2026-03-15T00:00:00.000Z"),
+        }),
+      ]);
+      prismaMock.playerCurrent.findMany.mockResolvedValue([
+        {
+          playerTag: "#PYLQ0289",
+          playerName: "Alpha",
+          currentClanTag,
+          currentClanName: currentClanTag ? "New Clan" : null,
+          lastFetchedAt: new Date(lastFetchedAt),
+          lastSource: "activity_observe",
+        },
+      ]);
+      prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([]);
+
+      await todoSnapshotService.refreshSnapshotsForPlayerTags({
+        playerTags: ["#PYLQ0289"],
+        nowMs: Date.UTC(2026, 2, 26, 0, 0, 0, 0),
+      });
+
+      expect(getTodoSnapshotUpsertUpdateForPlayer("#PYLQ0289").clanTag).toBe(expectedClanTag);
+    },
+  );
 
   it("preserves degraded existing membership timestamps and keeps unrelated snapshot rebuilds from inventing membership", async () => {
     const observedAt = new Date("2026-03-20T08:30:00.000Z");
