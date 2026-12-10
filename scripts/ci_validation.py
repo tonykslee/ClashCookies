@@ -30,6 +30,17 @@ _ORDINARY = re.compile(
     r"|src/Commands?\.ts"
     r"|tests/.+\.(?:test|spec)\.[cm]?[jt]sx?)$"
 )
+# Individually verified files outside the ordinary shapes: no runtime, startup,
+# deployment or migration code imports them, and the lifecycle rehearsals never
+# run them. List exact paths only, never a directory.
+_ISOLATED_FILES = {
+    "ops/backup/README.md",
+    "scripts/backup-freshness-monitor.js",
+    "src/scripts/diagnoseNativeHeatMapRef.ts",
+    "src/scripts/importHistoricalWars.ts",
+    "src/scripts/recoverUnarchivedWars.ts",
+    "tests/helpers/fakeRetainedObservationDb.ts",
+}
 # Startup/shutdown, database initialization, migration and deployment inputs
 # that live inside otherwise ordinary directories.
 _HIGH_RISK_FILES = {"src/listeners/ready.ts"}
@@ -50,6 +61,8 @@ def _git(root: Path, *arguments: str) -> str:
 
 
 def _is_ordinary_path(path: str) -> bool:
+    if path in _ISOLATED_FILES:
+        return True
     if path in _HIGH_RISK_FILES or not _ORDINARY.fullmatch(path):
         return False
     lowered = path.lower()

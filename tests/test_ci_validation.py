@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -8,10 +9,23 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from scripts import ci_validation
+from scripts import ci_validation, runtime_artifact_provenance
 
 
 ROOT = Path(__file__).resolve().parents[1]
+PR_2301_PATHS = ("ops/backup/README.md", "scripts/backup-freshness-monitor.js", "tests/backup-freshness-monitor.test.ts")
+ISOLATED_PATHS = (
+    "ops/backup/README.md",
+    "scripts/backup-freshness-monitor.js",
+    "src/scripts/diagnoseNativeHeatMapRef.ts",
+    "src/scripts/importHistoricalWars.ts",
+    "src/scripts/recoverUnarchivedWars.ts",
+    "tests/helpers/fakeRetainedObservationDb.ts",
+)
+DEV_PR_CONDITION = "github.event_name == 'pull_request' && github.base_ref == 'dev'"
+PARALLEL_STEP = "Lint, test and build in parallel"
+DOCKER_TEST = "tests/deploy-prod-docker.integration.test.ts"
+READINESS_TEST = "tests/deploy-prod-readiness.test.ts"
 
 
 def workflow_aggregate_script():
@@ -56,6 +70,45 @@ def aggregate_process(**overrides):
         text=True,
         capture_output=True,
     )
+    return result.returncode, result.stdout + result.stderr
+
+
+def ci_jobs():
+    """Job id -> (display name, {step name: step text}) parsed from ci.yml."""
+    text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    body = text[text.index("\njobs:\n") + len("\njobs:\n"):]
+    parts = re.split(r"(?m)^  ([\w-]+):\n", body)
+    jobs = {}
+    for job_id, block in zip(parts[1::2], parts[2::2]):
+        name = re.search(r"(?m)^    name: (.+)$", block)
+        steps = {}
+        for step in re.split(r"(?m)^      - ", block)[1:]:
+            match = re.match(r"name: (.+)", step)
+            if match:
+                steps[match.group(1).strip()] = step
+        jobs[job_id] = (name.group(1).strip() if name else job_id, steps)
+    return jobs
+
+
+def run_parallel_step(integration_profile, failing=""):
+    """Execute the real workflow script with stand-ins for the slow tools."""
+    step = ci_jobs()["checks"][1][PARALLEL_STEP]
+    lines = step[step.index("        run: |\n") + len("        run: |\n"):].splitlines()
+    script = "\n".join(line[10:] for line in lines if line.startswith("          ") or not line.strip())
+    with tempfile.TemporaryDirectory() as directory:
+        stubs = f'''
+export INTEGRATION_PROFILE="{integration_profile}"
+export RUNNER_TEMP="$(mktemp -d)"
+trap 'rm -rf "$RUNNER_TEMP"' EXIT
+record() {{ echo "RAN $1"; if [[ "{failing}" == "$1" ]]; then return 7; fi; }}
+npx() {{ record generate; }}
+npm() {{
+  if [[ "$*" == "run lint" ]]; then record lint; else echo "EXCLUDE=$CI_VITEST_EXCLUDE"; record vitest; fi
+}}
+node() {{ record build; }}
+python() {{ record "${{!#}}"; }}
+'''
+        result = subprocess.run(["bash", "-c", stubs + script], cwd=directory, text=True, capture_output=True)
     return result.returncode, result.stdout + result.stderr
 
 
@@ -175,6 +228,72 @@ class ClassificationTests(unittest.TestCase):
             self.assertEqual(value["integrationProfile"], ci_validation.FULL_INTEGRATION_PROFILE, path)
             self.assertTrue(value["runFull"], path)
 
+    def test_pr_2301_backup_monitor_change_is_ordinary(self):
+        entries = [("M", [path]) for path in PR_2301_PATHS]
+        value = classify_entries(entries)
+        self.assertEqual(value["classification"], "ordinary")
+        self.assertEqual(value["integrationProfile"], ci_validation.ORDINARY_INTEGRATION_PROFILE)
+        self.assertTrue(value["runFull"])
+        main_push = classify_entries(entries, event="push", ref_name="main")
+        self.assertEqual(main_push["profile"], ci_validation.FULL_PUSH_PROFILE)
+        self.assertEqual(main_push["integrationProfile"], ci_validation.FULL_INTEGRATION_PROFILE)
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_pr_2301_change_keeps_smoke_integration_on_dev_push(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, run, commit = git_repository(directory)
+            main = commit("README.md", "base\n")
+            run("update-ref", "refs/remotes/origin/main", main)
+            for path in PR_2301_PATHS:
+                head = commit(path, "changed\n")
+            value = ci_validation.classify_changes(root=root, base=main, head=head, event="push", ref_name="dev")
+            self.assertEqual(sorted(value["changedFiles"]), sorted(PR_2301_PATHS))
+            self.assertEqual(value["integrationProfile"], ci_validation.ORDINARY_INTEGRATION_PROFILE)
+
+    def test_each_isolated_path_is_ordinary_only_by_exact_name(self):
+        for path in ISOLATED_PATHS:
+            self.assertTrue((ROOT / path).is_file(), path)
+            value = classify_entries([("M", [path])])
+            self.assertEqual(value["classification"], "ordinary", path)
+
+    def test_isolated_paths_mixed_with_high_risk_or_unknown_are_full(self):
+        for path in (
+            "scripts/deploy_prod.py",
+            ".github/workflows/backup-freshness.yml",
+            "prisma/schema.prisma",
+            "ops/backup/backup.env.example",
+            "ops/backup/systemd/clashcookies-backup.service",
+            "ops/observability/docker-compose.yml",
+            "scripts/backup-freshness-monitor.js.bak",
+            "scripts/new-monitor.js",
+            "src/backup/BackupService.ts",
+            "src/scripts/unlisted.ts",
+            "tests/helpers/unlisted.ts",
+        ):
+            entries = [("M", [isolated]) for isolated in PR_2301_PATHS] + [("M", [path])]
+            value = classify_entries(entries)
+            self.assertEqual(value["classification"], "high-risk", path)
+            self.assertEqual(value["integrationProfile"], ci_validation.FULL_INTEGRATION_PROFILE, path)
+
+    def test_isolated_path_deletion_and_rename_are_full(self):
+        for path in ISOLATED_PATHS:
+            for entries in ([("D", [path])], [("R090", [path, path + ".moved"])]):
+                value = classify_entries(entries)
+                self.assertEqual(value["integrationProfile"], ci_validation.FULL_INTEGRATION_PROFILE, entries)
+
+    def test_deployment_readiness_inputs_are_all_high_risk(self):
+        """Ordinary PRs skip the readiness suite, so none of its inputs may be ordinary."""
+        source = (ROOT / READINESS_TEST).read_text(encoding="utf-8")
+        inputs = {
+            "/".join(re.findall(r'"([^"]+)"', arguments))
+            for arguments in re.findall(r'join\(process\.cwd\(\), ((?:"[^"]+"(?:, )?)+)\)', source)
+        }
+        self.assertIn("ops/deploy/deploy-prod.sh", inputs)
+        self.assertIn("tests/fixtures/deploy-prod-readiness-harness.sh", inputs)
+        for path in sorted(inputs | {READINESS_TEST}):
+            value = classify_entries([("M", [path])])
+            self.assertEqual(value["integrationProfile"], ci_validation.FULL_INTEGRATION_PROFILE, path)
+
     def test_deletion_rename_and_type_change_are_full(self):
         for entries in (
             [("D", ["src/helper/old.ts"])],
@@ -273,6 +392,56 @@ test "$(cat "$root/bad.log")" = bad
 '''
         result = subprocess.run(["bash", "-lc", script], text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class StandardCiWorkflowTests(unittest.TestCase):
+    def test_job_and_step_identities_match_release_admission(self):
+        jobs = ci_jobs()
+        by_name = {name: steps for name, steps in jobs.values()}
+        self.assertEqual(set(by_name), set(runtime_artifact_provenance.STANDARD_CI_REQUIRED_JOBS))
+        for name, required in runtime_artifact_provenance.STANDARD_CI_REQUIRED_JOBS.items():
+            self.assertLessEqual(required, set(by_name[name]), name)
+
+    def test_only_dev_pull_requests_leave_the_separate_steps(self):
+        steps = ci_jobs()["checks"][1]
+        for name in ("Lint", "Test", "Build"):
+            self.assertIn(f"if: steps.changes.outputs.run_full == 'true' && !({DEV_PR_CONDITION})\n", steps[name], name)
+        self.assertIn(f"if: steps.changes.outputs.run_full == 'true' && {DEV_PR_CONDITION}\n", steps[PARALLEL_STEP])
+        self.assertIn("npm run test\n", steps["Test"])
+        self.assertNotIn("CI_VITEST_EXCLUDE", steps["Test"])
+
+    def test_docker_lifecycle_job_still_runs_the_excluded_docker_test(self):
+        step = ci_jobs()["docker-lifecycle"][1]["Run production wrapper lifecycle tests"]
+        self.assertIn(f"npx vitest run {DOCKER_TEST}", step)
+        self.assertIn('REQUIRE_DOCKER_LIFECYCLE: "1"', step)
+        self.assertIn("if: steps.changes.outputs.run_full == 'true'\n", step)
+        self.assertNotIn("CI_VITEST_EXCLUDE", step)
+        self.assertIn("process.env.CI_VITEST_EXCLUDE", (ROOT / "vitest.config.ts").read_text(encoding="utf-8"))
+
+    def test_parallel_build_matches_the_package_build_script(self):
+        scripts = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["scripts"]
+        self.assertEqual(scripts["build"], "prisma generate && node scripts/compile-typescript.js")
+        step = ci_jobs()["checks"][1][PARALLEL_STEP]
+        self.assertLess(step.index("npx prisma generate"), step.index("node scripts/compile-typescript.js"))
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_parallel_step_runs_everything_and_selects_exclusions(self):
+        for profile, excluded in (
+            ("ordinary-smoke", f"{DOCKER_TEST},{READINESS_TEST}"),
+            ("full", DOCKER_TEST),
+            ("", DOCKER_TEST),
+        ):
+            code, output = run_parallel_step(profile)
+            self.assertEqual(code, 0, output)
+            self.assertIn(f"EXCLUDE={excluded}\n", output)
+            for ran in ("generate", "lint", "vitest", "build", "tests.test_ci_validation", "tests.test_deploy_prod"):
+                self.assertEqual(output.count(f"RAN {ran}\n"), 1, f"{profile}: {ran}\n{output}")
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_parallel_step_fails_when_any_part_fails(self):
+        for failing in ("generate", "lint", "vitest", "build", "tests.test_ci_validation", "tests.test_deploy_prod"):
+            code, output = run_parallel_step("ordinary-smoke", failing)
+            self.assertNotEqual(code, 0, f"{failing}\n{output}")
 
 
 class AggregateWorkflowDecisionTests(unittest.TestCase):
