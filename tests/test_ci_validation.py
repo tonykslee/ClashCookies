@@ -105,7 +105,7 @@ npx() {{ record generate; }}
 npm() {{
   if [[ "$*" == "run lint" ]]; then record lint; else echo "EXCLUDE=$CI_VITEST_EXCLUDE"; record vitest; fi
 }}
-node() {{ record build; }}
+node() {{ echo "HEAP=${{CI_TSC_MAX_OLD_SPACE_MB:-}}"; record build; }}
 python() {{ record "${{!#}}"; }}
 '''
         result = subprocess.run(["bash", "-c", stubs + script], cwd=directory, text=True, capture_output=True)
@@ -394,6 +394,44 @@ test "$(cat "$root/bad.log")" = bad
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+@unittest.skipUnless(shutil.which("node"), "node is required")
+class CompilerHeapTests(unittest.TestCase):
+    def compiler_options(self, requested=None, node_options=""):
+        """NODE_OPTIONS the real build script would hand to tsc."""
+        script = (
+            "const build = require('./scripts/compile-typescript.js');"
+            "process.stdout.write(build.normalizeNodeOptions(process.env.TEST_NODE_OPTIONS,"
+            " build.resolveHeapMb(process.env.CI_TSC_MAX_OLD_SPACE_MB)));"
+        )
+        environment = {key: value for key, value in os.environ.items() if key != "CI_TSC_MAX_OLD_SPACE_MB"}
+        environment["TEST_NODE_OPTIONS"] = node_options
+        if requested is not None:
+            environment["CI_TSC_MAX_OLD_SPACE_MB"] = requested
+        return subprocess.run(["node", "-e", script], cwd=ROOT, env=environment, text=True, capture_output=True)
+
+    def test_default_build_heap_is_unchanged(self):
+        for requested in (None, ""):
+            result = self.compiler_options(requested)
+            self.assertEqual(result.stdout, "--max-old-space-size=1024", result.stderr)
+
+    def test_ci_allowance_applies_within_its_bounds(self):
+        for requested in ("1024", "1536", "2048"):
+            result = self.compiler_options(requested)
+            self.assertEqual(result.stdout, f"--max-old-space-size={requested}", result.stderr)
+
+    def test_external_node_options_cannot_set_the_heap(self):
+        for requested, expected in ((None, "1024"), ("2048", "2048")):
+            result = self.compiler_options(requested, "--trace-warnings --max-old-space-size=8192")
+            self.assertEqual(result.stdout, f"--trace-warnings --max-old-space-size={expected}", result.stderr)
+
+    def test_invalid_or_out_of_bounds_allowance_fails(self):
+        for requested in ("512", "2049", "8192", "2048MB", "1.5e3", "-1", " ", "max"):
+            with self.subTest(requested=requested):
+                result = self.compiler_options(requested)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("CI_TSC_MAX_OLD_SPACE_MB must be", result.stderr)
+
+
 class StandardCiWorkflowTests(unittest.TestCase):
     def test_job_and_step_identities_match_release_admission(self):
         jobs = ci_jobs()
@@ -424,6 +462,14 @@ class StandardCiWorkflowTests(unittest.TestCase):
         step = ci_jobs()["checks"][1][PARALLEL_STEP]
         self.assertLess(step.index("npx prisma generate"), step.index("node scripts/compile-typescript.js"))
 
+    def test_only_application_ci_builds_raise_the_compiler_heap(self):
+        steps = ci_jobs()["checks"][1]
+        self.assertIn('        env:\n          CI_TSC_MAX_OLD_SPACE_MB: "2048"\n        run: npm run build\n', steps["Build"])
+        self.assertIn("CI_TSC_MAX_OLD_SPACE_MB=2048 node scripts/compile-typescript.js", steps[PARALLEL_STEP])
+        # The shipped runtime artifact keeps the default.
+        for path in ("package.json", "scripts/build-runtime-artifact.sh", ".github/workflows/runtime-artifact.yml"):
+            self.assertNotIn("CI_TSC_MAX_OLD_SPACE_MB", (ROOT / path).read_text(encoding="utf-8"), path)
+
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
     def test_parallel_step_runs_everything_and_selects_exclusions(self):
         for profile, excluded in (
@@ -434,6 +480,7 @@ class StandardCiWorkflowTests(unittest.TestCase):
             code, output = run_parallel_step(profile)
             self.assertEqual(code, 0, output)
             self.assertIn(f"EXCLUDE={excluded}\n", output)
+            self.assertIn("HEAP=2048\n", output)
             for ran in ("generate", "lint", "vitest", "build", "tests.test_ci_validation", "tests.test_deploy_prod"):
                 self.assertEqual(output.count(f"RAN {ran}\n"), 1, f"{profile}: {ran}\n{output}")
 
@@ -532,6 +579,192 @@ class AggregateWorkflowDecisionTests(unittest.TestCase):
         self.assertLess(runtime.index("CC_PUBLIC_LIFECYCLE_DATABASE_URL"), runtime.index("CC_RAID_NOOP_DATABASE_URL"))
         self.assertIn("CC_PUBLIC_LIFECYCLE_DATABASE_URL", runtime)
         self.assertIn("CC_RAID_NOOP_DATABASE_URL", runtime)
+
+
+LIFECYCLE_PREFIX = "tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests."
+BASELINE_PREFIX = "tests.test_migration_compatibility.MigrationCompatibilityContractTests."
+# Scenario -> {unittest target: database it runs against}.
+LIFECYCLE_SCENARIOS = {
+    "migration-activation": {LIFECYCLE_PREFIX + "test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback": "artifact_migration_incumbent"},
+    "migration-interruption": {
+        BASELINE_PREFIX + "test_real_existing_schema_baseline_and_repeated_deployment": "artifact_migration_incumbent",
+        BASELINE_PREFIX + "test_partial_interruption_is_classified_uncertain": "artifact_migration_incumbent",
+        LIFECYCLE_PREFIX + "test_real_public_lifecycle_migration_interruption_reconciles": "artifact_migration_interruption",
+    },
+    "signed-activation": {LIFECYCLE_PREFIX + "test_real_public_lifecycle_activate_and_restart_with_signed_fixture": "artifact_code_only"},
+    "raid-noop": {LIFECYCLE_PREFIX + "test_real_public_lifecycle_historical_raid_noop_restart_and_legacy_rollback": "artifact_raid_noop"},
+    "host-transition": {"tests.test_host_transition_integration": "artifact_code_only"},
+}
+LIFECYCLE_DATABASES = {
+    "migration-activation": {"artifact_migration_incumbent"},
+    # The baseline rehearsal reads its own database through CC_MIGRATION_ENV_FILE.
+    "migration-interruption": {"artifact_migration_baseline", "artifact_migration_interruption"},
+    "signed-activation": {"artifact_code_only"},
+    "raid-noop": {"artifact_raid_noop"},
+    "host-transition": {"artifact_code_only"},
+}
+LIFECYCLE_STEPS = (
+    "Initialize verified existing-schema migration baselines",
+    "Run mandatory existing-schema baseline migration rehearsal",
+    "Run mandatory migration-bearing wrapper lifecycle rehearsal",
+    "Run mandatory public lifecycle integration",
+)
+DEVELOPMENT_CLASS = "development-runtime-evidence"
+CANDIDATE_CLASS = "production-candidate-runtime-evidence-v1"
+
+
+def runtime_job(job_id):
+    text = (ROOT / ".github/workflows/runtime-artifact.yml").read_text(encoding="utf-8")
+    block = text[text.index(f"\n  {job_id}:\n") + 1:]
+    following = re.search(r"(?m)^  [\w-]+:\n", block[block.index("\n") + 1:])
+    return block[:block.index("\n") + 1 + following.start()] if following else block
+
+
+def lifecycle_matrix():
+    """The (main, development) matrix entries of the public lifecycle job."""
+    match = re.search(r"include: \$\{\{ fromJSON\(github\.ref == 'refs/heads/main' && '(\[.*?\])' \|\| '(\[.*?\])'\) \}\}", runtime_job("public-lifecycle-integration"))
+    return json.loads(match.group(1)), json.loads(match.group(2))
+
+
+def run_lifecycle_leg(scenario, artifact_class=DEVELOPMENT_CLASS):
+    """Run one leg's real step scripts, honoring step conditions, with Docker and Python stubbed."""
+    steps = {}
+    for step in re.split(r"(?m)^      - ", runtime_job("public-lifecycle-integration"))[1:]:
+        steps[re.match(r"name: (.+)", step).group(1).strip()] = step
+    stubs = r"""
+export RUNNER_TEMP="$(mktemp -d)"
+trap 'rm -rf "$RUNNER_TEMP"' EXIT
+export CC_MIGRATION_ENV_FILE="$RUNNER_TEMP/migration.env"
+: > "$CC_MIGRATION_ENV_FILE"
+git() { echo schema; }
+docker() { echo "DOCKER ${*//$'\n'/ }"; }
+python() {
+  if [ "$1" = - ]; then cat >/dev/null; : > "$3"; return 0; fi
+  echo "UNITTEST $CC_PREPARED_CANDIDATE_DATABASE_URL $*"
+}
+"""
+    environment = {
+        **os.environ,
+        "LIFECYCLE_SCENARIO": scenario,
+        "RUNTIME_ARTIFACT_ARTIFACT_CLASS": artifact_class,
+        "RUNTIME_ARTIFACT_PLATFORM": "linux/amd64",
+        "RUNTIME_ARTIFACT_IMAGE": "image",
+        "CC_REAL_RECEIVER": "1",
+        "CC_RECEIVER_NETWORK_DISABLED": "1",
+        "CC_RUNTIME_ARTIFACT_POSTGRES": "postgres",
+        "CC_RUNTIME_ARTIFACT_DOCKER_NETWORK": "network",
+        "CC_MIGRATION_RUNTIME_ROOT": "runtime",
+        "CC_PREPARED_CANDIDATE_DATABASE_URL": "artifact_migration_incumbent",
+        "CC_INTERRUPTION_DATABASE_URL": "artifact_migration_interruption",
+        "CC_PUBLIC_LIFECYCLE_DATABASE_URL": "artifact_code_only",
+        "CC_RAID_NOOP_DATABASE_URL": "artifact_raid_noop",
+    }
+    output, executed = "", []
+    for name in LIFECYCLE_STEPS:
+        step = steps[name]
+        condition = re.search(r"(?m)^        if: (.+)$", step)
+        if condition:
+            expression = condition.group(1).replace("env.RUNTIME_ARTIFACT_ARTIFACT_CLASS", repr(artifact_class)).replace("matrix.scenario", repr(scenario))
+            if not eval(expression.replace("&&", " and ").replace("||", " or "), {"__builtins__": {}}):
+                continue
+        lines = step[step.index("        run: |\n") + len("        run: |\n"):].splitlines()
+        script = "\n".join(line[10:] for line in lines if line.startswith("          ") or not line.strip())
+        # A script file, because these exceed the Windows command-line limit.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "step.sh"
+            path.write_text("set -e\n" + stubs + script + "\n", encoding="utf-8", newline="\n")
+            result = subprocess.run(["bash", path.as_posix()], cwd=ROOT, env=environment, text=True, capture_output=True)
+        executed.append(name)
+        output += result.stdout + result.stderr
+        if result.returncode:
+            return result.returncode, executed, output
+    return 0, executed, output
+
+
+def unittest_runs(output):
+    """[(target, database)] for every unittest invocation a leg made."""
+    runs = []
+    for line in output.splitlines():
+        if line.startswith("UNITTEST "):
+            _, database, *arguments = line.split()
+            runs.extend((argument, database) for argument in arguments if argument.startswith("tests."))
+    return runs
+
+
+class RuntimeIntegrationShardingTests(unittest.TestCase):
+    def test_development_matrix_covers_every_scenario_and_main_keeps_one_unsuffixed_job(self):
+        main, development = lifecycle_matrix()
+        self.assertEqual([entry["scenario"] for entry in development], list(LIFECYCLE_SCENARIOS))
+        self.assertEqual([entry["suffix"] for entry in development], [""] + [f" ({name})" for name in list(LIFECYCLE_SCENARIOS)[1:]])
+        self.assertEqual(main, [development[0]])
+        self.assertEqual(main[0]["suffix"], "")
+        job = runtime_job("public-lifecycle-integration")
+        self.assertIn("\n    name: Public lifecycle integration${{ matrix.suffix }}\n", job)
+        self.assertIn("\n      fail-fast: false\n", job)
+        self.assertIn("\n      LIFECYCLE_SCENARIO: ${{ matrix.scenario }}\n", job)
+        self.assertNotIn("continue-on-error", job)
+        # The namespace names the PostgreSQL host, so it must fit a DNS label.
+        namespace = re.search(r"RUNTIME_ARTIFACT_CI_NAMESPACE: (.+)", job).group(1)
+        host = namespace.replace("${{ github.run_id }}", "9" * 14).replace("${{ github.run_attempt }}", "99") + "-postgres"
+        self.assertNotIn("${{", host)
+        self.assertLessEqual(len(host), 63)
+
+    def test_each_leg_runs_exactly_its_scenario_against_an_initialized_database(self):
+        every_run = []
+        for scenario, expected in LIFECYCLE_SCENARIOS.items():
+            with self.subTest(scenario=scenario):
+                code, _, output = run_lifecycle_leg(scenario)
+                self.assertEqual(code, 0, output)
+                runs = unittest_runs(output)
+                self.assertEqual(dict(runs), expected, output)
+                every_run.extend(target for target, _ in runs)
+                initialized = set(re.findall(r"(?m)^DOCKER exec .* -d (artifact_\w+) ", output))
+                self.assertEqual(initialized, LIFECYCLE_DATABASES[scenario], output)
+        self.assertCountEqual(every_run, [target for expected in LIFECYCLE_SCENARIOS.values() for target in expected])
+
+    def test_unknown_scenario_fails_closed(self):
+        for scenario in ("", "unknown", "signed-activation-typo"):
+            with self.subTest(scenario=scenario):
+                code, _, output = run_lifecycle_leg(scenario)
+                self.assertNotEqual(code, 0, output)
+                self.assertEqual(unittest_runs(output), [])
+
+    def test_main_candidate_leg_stays_a_no_op(self):
+        main, _ = lifecycle_matrix()
+        code, executed, output = run_lifecycle_leg(main[0]["scenario"], CANDIDATE_CLASS)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(executed, ["Run mandatory public lifecycle integration"])
+        self.assertEqual(unittest_runs(output), [])
+
+    def test_every_public_lifecycle_test_is_assigned_to_a_scenario(self):
+        source = (ROOT / "tests/test_durable_activation_transaction_integration.py").read_text(encoding="utf-8")
+        defined = set(re.findall(r"def (test_real_public_lifecycle_\w+)\(", source))
+        assigned = {target.rsplit(".", 1)[1] for expected in LIFECYCLE_SCENARIOS.values() for target in expected if target.startswith(LIFECYCLE_PREFIX)}
+        # Not part of required CI before the scenarios were split.
+        never_required = {"test_real_public_lifecycle_incompatible_rollback_reaches_migration_boundary"}
+        self.assertEqual(defined, assigned | never_required)
+
+    def test_every_coordinator_test_runs_in_exactly_one_group(self):
+        job = runtime_job("coordinator-integration")
+        self.assertEqual(re.findall(r"(?m)^          - group: (\w+)$", job), ["A", "B", "C", "D"])
+        assigned = re.findall(r"DurableActivationIntegrationTests\.(test_real_coordinator_\w+)", job)
+        source = (ROOT / "tests/test_durable_activation_transaction_integration.py").read_text(encoding="utf-8")
+        self.assertCountEqual(assigned, re.findall(r"def (test_real_coordinator_\w+)\(", source))
+
+    def test_aggregate_rejects_any_unsuccessful_integration_group(self):
+        events = (
+            {},
+            {"EVENT_NAME": "push", "REF_NAME": "dev", "PROFILE": "full-push"},
+            {"EVENT_NAME": "push", "REF_NAME": "main", "PROFILE": "full-push"},
+        )
+        for event in events:
+            code, output = aggregate_process(**event)
+            self.assertEqual(code, 0, output)
+            for group in ("PUBLIC_LIFECYCLE_RESULT", "SSH_DELIVERY_RESULT", "COORDINATOR_RESULT"):
+                for result in ("failure", "cancelled", "skipped", ""):
+                    with self.subTest(event=event, group=group, result=result):
+                        code, output = aggregate_process(**event, **{group: result})
+                        self.assertNotEqual(code, 0, output)
 
 
 if __name__ == "__main__":
