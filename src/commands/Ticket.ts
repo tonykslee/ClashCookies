@@ -1,4 +1,4 @@
-/** Purpose: ticket configuration commands, plus the panel and claim interactions members use. */
+/** Purpose: ticket configuration and staff commands, plus the interactions used on tickets. */
 import {
   ActionRowBuilder,
   ApplicationCommandOptionType,
@@ -13,12 +13,15 @@ import {
   TextChannel,
   TextInputBuilder,
   TextInputStyle,
+  escapeMarkdown,
 } from "discord.js";
+import type { TicketCommand } from "@prisma/client";
 import { Command } from "../Command";
 import { dozzleLog } from "../helper/dozzleLogger";
 import { formatError } from "../helper/formatError";
 import { CommandPermissionService } from "../services/CommandPermissionService";
 import { CoCService } from "../services/CoCService";
+import { ticketCommandService, type TicketCommandPatch } from "../services/tickets/TicketCommandService";
 import { ticketConfigService, type TicketTypePatch, type TicketTypeWithPanel } from "../services/tickets/TicketConfigService";
 import { ticketLifecycleService, type TicketOpenResult } from "../services/tickets/TicketLifecycleService";
 import {
@@ -26,15 +29,18 @@ import {
   TICKET_PANEL_SELECT_PREFIX,
   ticketPanelService,
 } from "../services/tickets/TicketPanelService";
+import { ticketSearchService, type TicketSearchHit } from "../services/tickets/TicketSearchService";
 import { isTicketOpeningEnabled } from "../services/tickets/ticketAvailability";
 import {
   TICKET_CLAIM_BUTTON_PREFIX,
   TICKET_CLOSE_BUTTON_PREFIX,
   TICKET_CLOSE_CANCEL_PREFIX,
   TICKET_CLOSE_CONFIRM_PREFIX,
+  TICKET_UNSCHEDULE_PREFIX,
   buildCloseConfirmRow,
   buildTicketControls,
 } from "../services/tickets/ticketChannel";
+import { TICKET_COMMAND_LIMITS, normalizeTrigger } from "../services/tickets/ticketCommandTemplate";
 import {
   TICKET_LIMITS,
   TicketConfigError,
@@ -46,6 +52,7 @@ import {
 const MODAL_PREFIX = "ticket:modal:";
 const MESSAGE_MODAL_PREFIX = `${MODAL_PREFIX}message:`;
 const PANEL_MODAL_PREFIX = `${MODAL_PREFIX}panel:`;
+const COMMAND_MODAL_PREFIX = `${MODAL_PREFIX}command:`;
 const CLEAR_VALUE = "none";
 const LIST_CHARACTER_BUDGET = 1900;
 
@@ -71,6 +78,11 @@ export function isTicketCloseCustomId(customId: string): boolean {
   return [TICKET_CLOSE_BUTTON_PREFIX, TICKET_CLOSE_CONFIRM_PREFIX, TICKET_CLOSE_CANCEL_PREFIX].some((prefix) =>
     customId.startsWith(prefix),
   );
+}
+
+/** Purpose: recognize the button that cancels a scheduled closure. */
+export function isTicketUnscheduleCustomId(customId: string): boolean {
+  return customId.startsWith(TICKET_UNSCHEDULE_PREFIX);
 }
 
 /** Purpose: turn a failure into a private message without leaking internal detail. */
@@ -171,6 +183,116 @@ function formatTypeList(types: TicketTypeWithPanel[]): string {
   return lines.join("\n");
 }
 
+/** Purpose: collect only the shortcut fields the admin actually supplied. */
+function readCommandPatch(interaction: ChatInputCommandInteraction): TicketCommandPatch {
+  const roles = clearableOption(interaction, "roles");
+  const types = clearableOption(interaction, "types");
+  const patch: TicketCommandPatch = {
+    action: (interaction.options.getString("action", false) as TicketCommandPatch["action"] | null) ?? undefined,
+    closeAfterMinutes: interaction.options.getInteger("close-after-minutes", false) ?? undefined,
+    roleIds:
+      roles === undefined
+        ? undefined
+        : roles === null
+          ? []
+          : parseRoleList(roles, "Command roles", TICKET_COMMAND_LIMITS.roles),
+    typeKeys:
+      types === undefined
+        ? undefined
+        : types === null
+          ? []
+          : [...new Set(types.split(/[\s,]+/).filter(Boolean))].slice(0, TICKET_COMMAND_LIMITS.types),
+    clanName: clearableOption(interaction, "clan-name"),
+    clanLink: clearableOption(interaction, "clan-link"),
+  };
+  return Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined)) as TicketCommandPatch;
+}
+
+/** Purpose: join list lines within Discord's message limit. */
+function withinMessageLimit(lines: string[], hiddenNote: (hidden: number) => string): string {
+  const shown: string[] = [];
+  let used = 0;
+  for (const line of lines) {
+    if (used + line.length + 1 > LIST_CHARACTER_BUDGET) break;
+    shown.push(line);
+    used += line.length + 1;
+  }
+  if (shown.length < lines.length) shown.push(hiddenNote(lines.length - shown.length));
+  return shown.join("\n");
+}
+
+/** Purpose: render the shortcut list for admins. */
+function formatCommandList(commands: TicketCommand[], types: TicketTypeWithPanel[]): string {
+  if (commands.length === 0) return "No ticket commands yet. Create one with `/ticket command set`.";
+  const lines = commands.map((command) => {
+    const action = command.closeAfterMinutes === null ? "reply" : `closes after ${command.closeAfterMinutes} min`;
+    const roles = command.roleIds.map((id) => `<@&${id}>`).join(" ") || "ticket staff";
+    const scope = command.typeIds
+      .map((id) => `\`${types.find((type) => type.id === id)?.key ?? "removed"}\``)
+      .join(" ");
+    const clan = command.clanName ? ` · ${escapeMarkdown(command.clanName)}` : "";
+    return `\`${command.trigger}\` ${action} · ${roles} · ${scope || "all types"}${clan}`;
+  });
+  return withinMessageLimit(lines, (hidden) => `…and ${hidden} more.`);
+}
+
+/** Purpose: render search results with a link to each saved transcript. */
+function formatSearchResults(guildId: string, hits: TicketSearchHit[], more: boolean): string {
+  if (hits.length === 0) return "No tickets matched.";
+  const lines = hits.map((ticket) => {
+    const opened = `<t:${Math.floor(ticket.createdAt.getTime() / 1000)}:d>`;
+    const names = `${escapeMarkdown(ticket.openerUsername)} / ${escapeMarkdown(ticket.openerDisplayName)}`;
+    const players = ticket.players
+      .slice(0, 3)
+      .map((player) => `${escapeMarkdown(player.playerName ?? "")} \`${player.playerTag}\``.trim())
+      .join(", ");
+    const extra = ticket.players.length > 3 ? ` +${ticket.players.length - 3}` : "";
+    const where =
+      ticket.status === "CLOSED" && ticket.transcriptChannelId && ticket.transcriptMessageId
+        ? ` · [transcript](https://discord.com/channels/${guildId}/${ticket.transcriptChannelId}/${ticket.transcriptMessageId})`
+        : ticket.status === "OPEN" && ticket.channelId
+          ? ` · <#${ticket.channelId}>`
+          : "";
+    return `**#${ticket.number}** ${escapeMarkdown(ticket.typeLabel)} · ${ticket.status.toLowerCase()} · ${opened} · <@${ticket.openerUserId}> (${names})${players ? ` · ${players}${extra}` : ""}${where}`;
+  });
+  let hidden = 0;
+  const list = withinMessageLimit(lines, (count) => {
+    hidden = count;
+    return `…${count} more not shown. Narrow your search.`;
+  });
+  return more && hidden === 0 ? `${list}\nOnly the newest results are shown. Narrow your search.` : list;
+}
+
+/** Purpose: search ticket history or manage a ticket's players; the services authorize each caller. */
+async function runTicketStaffCommand(interaction: ChatInputCommandInteraction, sub: string): Promise<void> {
+  const guild = interaction.guild!;
+  if (sub === "search") {
+    const { hits, more } = await ticketSearchService.search(
+      guild,
+      interaction.user.id,
+      interaction.options.getString("query", true),
+    );
+    await respond(interaction, formatSearchResults(guild.id, hits, more));
+    return;
+  }
+  const target = { number: interaction.options.getInteger("number", false), channelId: interaction.channelId };
+  const tag = interaction.options.getString("tag", true);
+  if (sub === "add") {
+    const added = await ticketSearchService.addPlayer(
+      guild,
+      interaction.user.id,
+      target,
+      tag,
+      interaction.options.getString("name", false),
+    );
+    const name = added.playerName ? `${escapeMarkdown(added.playerName)} ` : "";
+    await respond(interaction, `Linked ${name}\`${added.playerTag}\` to ticket #${added.number}.`);
+    return;
+  }
+  const removed = await ticketSearchService.removePlayer(guild, interaction.user.id, target, tag);
+  await respond(interaction, `Removed \`${removed.playerTag}\` from ticket #${removed.number}.`);
+}
+
 /** Purpose: execute one configuration subcommand. */
 async function runTicketCommand(interaction: ChatInputCommandInteraction): Promise<void> {
   const guild = interaction.guild;
@@ -185,7 +307,43 @@ async function runTicketCommand(interaction: ChatInputCommandInteraction): Promi
       `[ticket-config] event=changed action=${action} target=${target} guild=${guild.id} actor=${interaction.user.id}`,
     );
 
-  // Modals must be the first response, so these two paths do not defer.
+  // Modals must be the first response, so these paths do not defer.
+  if (group === "command" && sub === "set" && Object.keys(readCommandPatch(interaction)).length === 0) {
+    const trigger = normalizeTrigger(interaction.options.getString("trigger", true));
+    const command = await ticketCommandService.find(guild.id, trigger);
+    await interaction.showModal(
+      new ModalBuilder()
+        .setCustomId(`${COMMAND_MODAL_PREFIX}${trigger}`)
+        .setTitle("Ticket command")
+        .addComponents(
+          textInputRow({
+            id: "response",
+            label: "Response: {user} {username} {clan_name}",
+            style: TextInputStyle.Paragraph,
+            required: true,
+            maxLength: TICKET_COMMAND_LIMITS.response,
+            value: command?.response,
+          }),
+          textInputRow({
+            id: "clan-name",
+            label: "Clan name for {clan_name} (optional)",
+            style: TextInputStyle.Short,
+            required: false,
+            maxLength: TICKET_COMMAND_LIMITS.clanName,
+            value: command?.clanName,
+          }),
+          textInputRow({
+            id: "clan-link",
+            label: "Clan link for {clan_link} (optional)",
+            style: TextInputStyle.Short,
+            required: false,
+            maxLength: TICKET_COMMAND_LIMITS.clanLink,
+            value: command?.clanLink,
+          }),
+        ),
+    );
+    return;
+  }
   if (group === "type" && sub === "edit") {
     const key = interaction.options.getString("key", true);
     if (Object.keys(readTypePatch(interaction)).length === 0) {
@@ -255,6 +413,35 @@ async function runTicketCommand(interaction: ChatInputCommandInteraction): Promi
   }
 
   await interaction.deferReply({ ephemeral: true });
+
+  if (group === "player" || (!group && sub === "search")) {
+    await runTicketStaffCommand(interaction, sub);
+    return;
+  }
+
+  if (group === "command") {
+    if (sub === "list") {
+      const [commands, types] = await Promise.all([
+        ticketCommandService.list(guild.id),
+        ticketConfigService.listTypes(guild.id),
+      ]);
+      await respond(interaction, formatCommandList(commands, types));
+      return;
+    }
+    const trigger = interaction.options.getString("trigger", true);
+    if (sub === "set") {
+      const command = await ticketCommandService.save(guild, trigger, readCommandPatch(interaction));
+      audit("command_set", command.trigger);
+      await respond(interaction, `Saved ticket command \`${command.trigger}\`.`);
+      return;
+    }
+    if (sub === "remove") {
+      const removed = await ticketCommandService.remove(guild.id, trigger);
+      audit("command_remove", removed);
+      await respond(interaction, `Removed ticket command \`${removed}\`.`);
+      return;
+    }
+  }
 
   if (!group && sub === "setup") {
     const channelId = interaction.options.getChannel("transcript-channel", true).id;
@@ -350,13 +537,27 @@ export async function handleTicketModalSubmit(interaction: ModalSubmitInteractio
     await interaction.deferReply({ ephemeral: true });
     const isMessageModal = interaction.customId.startsWith(MESSAGE_MODAL_PREFIX);
     const isPanelModal = interaction.customId.startsWith(PANEL_MODAL_PREFIX);
-    if (!isMessageModal && !isPanelModal) {
+    const isCommandModal = interaction.customId.startsWith(COMMAND_MODAL_PREFIX);
+    if (!isMessageModal && !isPanelModal && !isCommandModal) {
       await respond(interaction, "This form is no longer supported. Run the command again.");
       return;
     }
-    const target = isMessageModal ? "ticket:type:edit" : "ticket:panel:create";
+    const target = isMessageModal ? "ticket:type:edit" : isPanelModal ? "ticket:panel:create" : "ticket:command:set";
     if (!(await commandPermissionService.canUseAnyTarget([target, "ticket"], interaction))) {
       await respond(interaction, "You do not have permission to change ticket configuration.");
+      return;
+    }
+
+    if (isCommandModal) {
+      const command = await ticketCommandService.save(guild, interaction.customId.slice(COMMAND_MODAL_PREFIX.length), {
+        response: interaction.fields.getTextInputValue("response"),
+        clanName: interaction.fields.getTextInputValue("clan-name") || null,
+        clanLink: interaction.fields.getTextInputValue("clan-link") || null,
+      });
+      dozzleLog.info(
+        `[ticket-config] event=changed action=command_set target=${command.trigger} guild=${guild.id} actor=${interaction.user.id}`,
+      );
+      await respond(interaction, `Saved ticket command \`${command.trigger}\`.`);
       return;
     }
 
@@ -523,6 +724,37 @@ export async function handleTicketCloseInteraction(interaction: ButtonInteractio
   });
 }
 
+/** Purpose: cancel a scheduled closure for staff and say so in the ticket. */
+export async function handleTicketUnscheduleButton(interaction: ButtonInteraction): Promise<void> {
+  await interaction.deferReply({ ephemeral: true });
+  let content: string;
+  try {
+    const guild = interaction.guild;
+    if (!interaction.inGuild() || !guild) throw new TicketConfigError("Tickets can only be managed in a server.");
+    const cancelled = await ticketLifecycleService.cancelScheduledClose({
+      guild,
+      ticketId: interaction.customId.slice(TICKET_UNSCHEDULE_PREFIX.length),
+      userId: interaction.user.id,
+      channelId: interaction.channelId,
+    });
+    content = cancelled ? "The scheduled closure was cancelled." : "No closure is scheduled for this ticket.";
+    const ignore = (error: unknown) =>
+      dozzleLog.warn(`[ticket] event=cancel_notice_failed error=${formatError(error)}`);
+    await interaction.message.edit({ components: [] }).catch(ignore);
+    if (cancelled) {
+      await (interaction.channel as TextChannel | null)
+        ?.send({
+          content: `<@${interaction.user.id}> cancelled the scheduled closure.`,
+          allowedMentions: { parse: [] },
+        })
+        .catch(ignore);
+    }
+  } catch (error) {
+    content = describeMemberFailure(error);
+  }
+  await interaction.editReply({ content, allowedMentions: { parse: [] } });
+}
+
 /** Purpose: suggest existing type and panel keys to authorized admins only. */
 async function autocompleteTicket(interaction: AutocompleteInteraction): Promise<void> {
   const guildId = interaction.guildId;
@@ -537,6 +769,16 @@ async function autocompleteTicket(interaction: AutocompleteInteraction): Promise
     ));
   if (!guildId || !allowed) {
     await interaction.respond([]);
+    return;
+  }
+  if (group === "command") {
+    const typed = String(focused.value ?? "").toLowerCase();
+    await interaction.respond(
+      (await ticketCommandService.list(guildId))
+        .filter((command) => command.trigger.includes(typed))
+        .slice(0, 25)
+        .map((command) => ({ name: command.trigger, value: command.trigger })),
+    );
     return;
   }
   const wantsPanel = focused.name === "panel" || group === "panel";
@@ -558,10 +800,21 @@ function stringOption(name: string, description: string, extra: Record<string, u
 }
 
 const typeKeyOption = stringOption("key", "Ticket type key", { required: true, autocomplete: true });
+const triggerOption = stringOption("trigger", "What staff type, such as !welcome", {
+  required: true,
+  autocomplete: true,
+});
+const ticketNumberOption = {
+  name: "number",
+  description: "Ticket number; defaults to the ticket you are in",
+  type: ApplicationCommandOptionType.Integer,
+  min_value: 1,
+};
+const playerTagOption = stringOption("tag", "Player tag", { required: true, max_length: 15 });
 
 export const Ticket: Command = {
   name: "ticket",
-  description: "Configure ticket types and opening panels.",
+  description: "Configure tickets, and search ticket history.",
   suppressVisibilityOption: true,
   options: [
     {
@@ -699,6 +952,74 @@ export const Ticket: Command = {
           description: "Post or refresh a panel.",
           type: ApplicationCommandOptionType.Subcommand,
           options: [stringOption("key", "Panel key", { required: true, autocomplete: true })],
+        },
+      ],
+    },
+    {
+      name: "command",
+      description: "Manage the ! commands staff type in tickets.",
+      type: ApplicationCommandOptionType.SubcommandGroup,
+      options: [
+        {
+          name: "set",
+          description: "Create or change a command. With only a trigger, opens the response editor.",
+          type: ApplicationCommandOptionType.Subcommand,
+          options: [
+            triggerOption,
+            stringOption("action", "Reply only, or reply and close the ticket later", {
+              choices: [
+                { name: "reply", value: "reply" },
+                { name: "delayed-close", value: "delayed-close" },
+              ],
+            }),
+            {
+              name: "close-after-minutes",
+              description: "Closing delay; 180 (3 hours) if not given",
+              type: ApplicationCommandOptionType.Integer,
+              min_value: 1,
+              max_value: TICKET_COMMAND_LIMITS.maxCloseMinutes,
+            },
+            stringOption("roles", "Roles that may use it, as mentions, or none for ticket staff"),
+            stringOption("types", "Ticket type keys it works in, or none for all"),
+            stringOption("clan-name", "Value for {clan_name}, or none"),
+            stringOption("clan-link", "Value for {clan_link}, or none"),
+          ],
+        },
+        {
+          name: "list",
+          description: "List ticket commands.",
+          type: ApplicationCommandOptionType.Subcommand,
+        },
+        {
+          name: "remove",
+          description: "Delete a ticket command.",
+          type: ApplicationCommandOptionType.Subcommand,
+          options: [triggerOption],
+        },
+      ],
+    },
+    {
+      name: "search",
+      description: "Find tickets by number, Discord user or player.",
+      type: ApplicationCommandOptionType.Subcommand,
+      options: [stringOption("query", "Ticket number, user, user ID, player name or tag", { required: true })],
+    },
+    {
+      name: "player",
+      description: "Link players to a ticket so it can be searched.",
+      type: ApplicationCommandOptionType.SubcommandGroup,
+      options: [
+        {
+          name: "add",
+          description: "Link a player to a ticket.",
+          type: ApplicationCommandOptionType.Subcommand,
+          options: [playerTagOption, ticketNumberOption, stringOption("name", "Player name, if Dusk does not know it")],
+        },
+        {
+          name: "remove",
+          description: "Unlink a player from a ticket.",
+          type: ApplicationCommandOptionType.Subcommand,
+          options: [playerTagOption, ticketNumberOption],
         },
       ],
     },

@@ -3194,7 +3194,8 @@ model Ticket {
   openingRequestedAt     DateTime?
   claimedByUserId        String?
   claimedAt              DateTime?
-  /// While CLOSING, when the latest transcript upload to `transcriptChannelId` was started.
+  /// While OPEN, the scheduled closing deadline. While CLOSING, when the latest transcript upload to
+  /// `transcriptChannelId` was started.
   closeAt                DateTime?
   closeRequestedByUserId String?
   closedByUserId         String?
@@ -3208,8 +3209,42 @@ model Ticket {
   createdAt              DateTime     @default(now())
   updatedAt              DateTime     @updatedAt
   type                   TicketType   @relation(fields: [typeId], references: [id], onDelete: Restrict)
+  players                TicketPlayer[]
 
   @@unique([guildId, number])
   @@index([status, closeAt])
   @@index([guildId, openerUserId])
+}
+
+/// A guild-configured `!` shortcut usable inside ticket channels.
+model TicketCommand {
+  id                String   @id @default(cuid())
+  guildId           String
+  trigger           String
+  response          String
+  /// Set when the command schedules the ticket to close; null when it only replies.
+  closeAfterMinutes Int?
+  /// Empty means the ticket's own staff roles.
+  roleIds           String[]
+  /// Empty means every ticket type.
+  typeIds           String[]
+  clanName          String?
+  clanLink          String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@unique([guildId, trigger])
+}
+
+/// A player staff have associated with a ticket, so it can be found by player.
+model TicketPlayer {
+  ticketId      String
+  playerTag     String
+  playerName    String?
+  addedByUserId String
+  createdAt     DateTime @default(now())
+  ticket        Ticket   @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  @@id([ticketId, playerTag])
+  @@index([playerTag])
 }

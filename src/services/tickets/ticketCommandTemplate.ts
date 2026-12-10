@@ -1,0 +1,129 @@
+/** Purpose: pure rules and rendering for configurable ticket shortcuts. Templates are text, never code. */
+import { escapeMarkdown } from "discord.js";
+import { TICKET_LIMITS, TicketConfigError, optionalText, requireText } from "./ticketValidation";
+
+export const TICKET_COMMAND_LIMITS = {
+  trigger: 32,
+  response: 2000,
+  clanName: 100,
+  clanLink: 300,
+  roles: 10,
+  types: 25,
+  perGuild: 100,
+  defaultCloseMinutes: 3 * 60,
+  maxCloseMinutes: 7 * 24 * 60,
+} as const;
+
+export const DEFAULT_CLOSE_RESPONSE = "This ticket is scheduled to close {close_time}.";
+
+const TRIGGER_PATTERN = new RegExp(`^![a-z0-9][a-z0-9_-]{0,${TICKET_COMMAND_LIMITS.trigger - 2}}$`);
+
+/** Spellings carried over from existing Ticket Tool text, mapped to the supported names. */
+const ALIASES: Record<string, string> = {
+  "ticket.user": "user",
+  "ticket.user.name": "username",
+  "clan name": "clan_name",
+  "clan link": "clan_link",
+};
+
+/** Worst-case rendered width of each placeholder. */
+const WIDTHS: Record<string, number> = {
+  user: 23,
+  username: TICKET_LIMITS.username * 2,
+  number: TICKET_LIMITS.number,
+  type: TICKET_LIMITS.label,
+  clan_name: TICKET_COMMAND_LIMITS.clanName * 2,
+  clan_link: TICKET_COMMAND_LIMITS.clanLink,
+  close_time: 20,
+};
+
+const PLACEHOLDER_PATTERN = /\{([A-Za-z][A-Za-z0-9_. ]{0,30})\}/g;
+
+/** Purpose: read a typed message as a trigger, or null when it cannot be one. */
+export function parseTrigger(content: string): string | null {
+  const text = content.trim().toLowerCase();
+  return TRIGGER_PATTERN.test(text) ? text : null;
+}
+
+/** Purpose: normalize an admin-supplied trigger, adding the `!` if it was left off. */
+export function normalizeTrigger(value: string): string {
+  const text = String(value ?? "").trim().toLowerCase();
+  const trigger = parseTrigger(text.startsWith("!") ? text : `!${text}`);
+  if (!trigger) {
+    throw new TicketConfigError(
+      `A trigger is \`!\` followed by up to ${TICKET_COMMAND_LIMITS.trigger - 1} letters, numbers, hyphens or underscores, with no spaces.`,
+    );
+  }
+  return trigger;
+}
+
+/** Purpose: name the supported placeholder a written one refers to. */
+function canonical(name: string): string {
+  return ALIASES[name.toLowerCase()] ?? name;
+}
+
+/** Purpose: require the clan values a template refers to, known placeholders and a sendable length. */
+export function validateCommandContent(input: {
+  response: string;
+  clanName: string | null;
+  clanLink: string | null;
+  closes: boolean;
+}): { response: string; clanName: string | null; clanLink: string | null } {
+  const response = requireText(input.response, "Response", TICKET_COMMAND_LIMITS.response);
+  const clanName = optionalText(input.clanName, "Clan name", TICKET_COMMAND_LIMITS.clanName);
+  const clanLink = validateClanLink(input.clanLink);
+  const used = [...response.matchAll(PLACEHOLDER_PATTERN)].map((match) => canonical(match[1]!));
+  const unknown = used.filter((name) => !Object.hasOwn(WIDTHS, name));
+  if (unknown.length > 0) {
+    throw new TicketConfigError(
+      `Response uses unknown placeholder(s) ${[...new Set(unknown)].map((name) => `{${name}}`).join(", ")}. Supported: ${Object.keys(
+        WIDTHS,
+      )
+        .map((name) => `{${name}}`)
+        .join(", ")}.`,
+    );
+  }
+  if (used.includes("close_time") && !input.closes) {
+    throw new TicketConfigError("{close_time} only works in a delayed-close command.");
+  }
+  if (used.includes("clan_name") && !clanName) throw new TicketConfigError("This response needs a clan name.");
+  if (used.includes("clan_link") && !clanLink) throw new TicketConfigError("This response needs a clan link.");
+  const longest = response.replace(PLACEHOLDER_PATTERN, (_match, name: string) => "x".repeat(WIDTHS[canonical(name)]!));
+  if (longest.length > TICKET_COMMAND_LIMITS.response) {
+    throw new TicketConfigError(
+      `Response can exceed Discord's ${TICKET_COMMAND_LIMITS.response}-character limit once placeholders are filled in. Shorten it.`,
+    );
+  }
+  return { response, clanName, clanLink };
+}
+
+/** Purpose: accept only an absolute https link that cannot break out of a Markdown link. */
+function validateClanLink(value: string | null): string | null {
+  const text = optionalText(value, "Clan link", TICKET_COMMAND_LIMITS.clanLink);
+  if (!text) return null;
+  if (!/^https:\/\/[^\s()<>[\]]+$/i.test(text)) {
+    throw new TicketConfigError("Clan link must be a complete https:// link without spaces or brackets.");
+  }
+  return text;
+}
+
+/** Purpose: fill a validated template for one ticket. */
+export function renderCommandResponse(
+  command: { response: string; clanName: string | null; clanLink: string | null },
+  ticket: { openerUserId: string; openerUsername: string; number: number; typeLabel: string },
+  closeAt: Date | null,
+): string {
+  const values: Record<string, string> = {
+    user: `<@${ticket.openerUserId}>`,
+    username: escapeMarkdown(ticket.openerUsername),
+    number: String(ticket.number),
+    type: ticket.typeLabel,
+    clan_name: escapeMarkdown(command.clanName ?? ""),
+    clan_link: command.clanLink ?? "",
+    close_time: closeAt ? `<t:${Math.floor(closeAt.getTime() / 1000)}:R>` : "",
+  };
+  // One pass, so a value containing braces is never expanded again.
+  return command.response
+    .replace(PLACEHOLDER_PATTERN, (match, name: string) => values[canonical(name)] ?? match)
+    .slice(0, TICKET_COMMAND_LIMITS.response);
+}
