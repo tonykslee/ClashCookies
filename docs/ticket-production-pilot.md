@@ -1,0 +1,100 @@
+# Native ticketing production pilot
+
+The owner approved accepting native tickets ([#2202](https://github.com/tonykslee/ClashCookies/issues/2202)) in production with a restricted test panel, instead of on a separate test bot. Ticket Tool stays in service throughout.
+
+Tickets run in production only when the bot is in active mode with `POLLING_ENV=prod` **and** `NATIVE_TICKETS_PRODUCTION_ENABLED=true`. Unset, they are off. Staging and mirror runtimes stay off regardless.
+
+The flag is bot-wide, not per server: any server that publishes a ticket panel can use it. Who can open a ticket is controlled by who can see the panel channel.
+
+## 1. Before activation
+
+Do these in order.
+
+1. **Enable Message Content Intent.** [Discord Developer Portal](https://discord.com/developers/applications) > the production application > **Bot** > **Privileged Gateway Intents** > turn on **Message Content Intent** > save. Reload the page and confirm it stayed on. A bot in 100 or more servers also needs Discord's approval.
+   If the bot requests the intent while this is off, Discord rejects the login: the new release fails its health check and the bot can be left offline until manual recovery.
+2. **Check bot permissions** listed in [ticket closing](ticket-closure.md#bot-permissions).
+3. **Edit the production runtime environment file** (the private file the deployment receiver passes to the container). Confirm it already has `POLLING_ENV=prod`, then add, without quotes:
+
+   ```
+   DISCORD_MESSAGE_CONTENT_INTENT=true
+   NATIVE_TICKETS_PRODUCTION_ENABLED=true
+   ```
+
+   Edit it just before deploying. A changed file takes effect only when a new release is activated, and until then the running release's restart procedure refuses it. If you need to restart the current release first, undo the edit.
+4. **Deploy** a release containing this change through the [normal procedure](deployment.md). The first release with ticketing also applies its database migrations, so the usual backup confirmation matters.
+5. **Check the startup log** for:
+
+   ```
+   [ticket] event=availability enabled=true message_content_intent=true
+   ```
+
+## 2. Restricted setup
+
+Create these new in Discord. Do not reuse or change any Ticket Tool panel, category, role, channel or command.
+
+| Item | Who can see it |
+| --- | --- |
+| Roles `Ticket Pilot` (testers) and `Ticket Pilot Staff` | Give them to test accounts only |
+| Channel `#pilot-panel` | The two pilot roles and the bot |
+| Category `Ticket Pilot` | The bot |
+| Channel `#pilot-transcripts` | `Ticket Pilot Staff`, administrators and the bot. Not testers |
+
+Then run:
+
+1. `/ticket setup transcript-channel:#pilot-transcripts staff-roles:@Ticket Pilot Staff`
+2. `/ticket panel create key:pilot channel:#pilot-panel`
+3. `/ticket type create key:pilot label:Pilot category:Ticket Pilot staff-roles:@Ticket Pilot Staff panel:pilot`
+4. `/ticket type edit key:pilot` and fill in the opening message
+5. `/ticket type enable key:pilot`
+6. `/ticket panel publish key:pilot`
+7. `/ticket command set trigger:!pilothello` with no other options, and enter any reply containing `{user}` in the form
+8. `/ticket command set trigger:!pilothello types:pilot`
+9. `/ticket command set trigger:!pilotclose action:delayed-close close-after-minutes:10 types:pilot`
+
+Use these `!pilot…` names so no command is shared with Ticket Tool.
+
+## 3. Acceptance
+
+Three accounts: a tester (`Ticket Pilot`), pilot staff, and an outsider with neither role. Use only made-up content.
+
+| # | Step | Expected |
+| --- | --- | --- |
+| 1 | Outsider looks for `#pilot-panel` and `#pilot-transcripts` | Neither is visible |
+| 2 | Tester chooses **Pilot** on the panel | Private channel with the opening message, **Claim** and **Close**; outsider cannot see it |
+| 3 | Tester chooses it again | Pointed to the existing ticket |
+| 4 | Staff presses **Claim** | Claimed |
+| 5 | Post text, upload an image and paste an image link | All visible in the ticket |
+| 6 | Staff types `!pilothello`, then the tester does | One reply for staff, mentioning only the tester; nothing for the tester |
+| 7 | Staff types `!pilotclose` twice; tester presses **Cancel scheduled close**; staff presses it | Same time both times; tester refused; staff cancels |
+| 8 | Staff runs `/ticket player add tag:<a real player tag>` in the ticket | Linked |
+| 9 | Give an outsider role access to `#pilot-transcripts`, press **Close** and confirm, then remove the access | Refused; ticket still usable |
+| 10 | Press **Close** and confirm | One transcript uploaded, then the channel is deleted |
+| 11 | Open the transcript | Text and authors present; no images, file names or links |
+| 12 | Staff runs `/ticket search` by ticket number and by player tag; outsider tries it | Found, with a working transcript link; outsider refused |
+| 13 | Open another ticket, type `!pilotclose` and wait 15 minutes | Closes by itself with one transcript |
+| 14 | Open and close a Ticket Tool ticket as usual | Unchanged; Dusk posts nothing in it |
+
+Record results on [#2202](https://github.com/tonykslee/ClashCookies/issues/2202). Do not open the panel to real members until every step passes and the owner approves.
+
+Restart recovery is covered by automated tests and is not forced in production. The longer lists in [ticket closing](ticket-closure.md#test-guild-acceptance) and [ticket commands](ticket-shortcuts-and-search.md#test-guild-acceptance) are optional extra checks.
+
+## 4. If something goes wrong
+
+### Immediately, from Discord
+
+No deployment needed.
+
+1. **Stop new tickets:** `/ticket type disable key:pilot`.
+2. **Stop automatic closing:** press **Cancel scheduled close** in any ticket that has one, and run `/ticket command remove trigger:!pilotclose`.
+3. **If closing or deletion itself looks wrong, freeze it:** in `#pilot-transcripts`, add a permission override for the bot **denying Attach Files**. Every closure, including retries, is then refused and ticket channels are kept. This has no effect if the bot has Administrator. Remove the override to resume.
+4. Keep using Ticket Tool. It is unaffected.
+
+### Turning ticketing off
+
+1. Close the open pilot tickets first. With ticketing off, **Close** is refused and unfinished closures stop being retried. If closing is the problem, leave the channels in place.
+2. In the runtime environment file, set `NATIVE_TICKETS_PRODUCTION_ENABLED=false`. It takes effect when the next release is activated.
+3. Delete the pilot panel message.
+
+Leave `DISCORD_MESSAGE_CONTENT_INTENT` and the Developer Portal setting as they are. If you do remove them, remove the variable first and turn off the portal setting only after that release is running.
+
+Do not roll back the release or its migrations to turn tickets off. Ticket records are kept, and turning the flag on again resumes them, including any scheduled close that has since come due.

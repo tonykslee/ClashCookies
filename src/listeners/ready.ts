@@ -119,7 +119,7 @@ import {
   resolvePollingMode,
 } from "../services/PollingModeService";
 import { ticketLifecycleService } from "../services/tickets/TicketLifecycleService";
-import { isTicketOpeningEnabled } from "../services/tickets/ticketAvailability";
+import { isMessageContentIntentRequested, isTicketOpeningEnabled } from "../services/tickets/ticketAvailability";
 import {
   resolveWarEventPollIntervalMsFromEnv,
 } from "../services/WarEventPollScheduleService";
@@ -2230,8 +2230,14 @@ export default (client: Client, cocService: CoCService): void => {
       );
     }
 
-    // Gated to local development until tickets can be closed; only the active runtime writes.
-    if (activePollingEnabled && isTicketOpeningEnabled(process.env)) {
+    // Off in production unless explicitly enabled; only the active runtime writes.
+    const ticketsEnabled = activePollingEnabled && isTicketOpeningEnabled(process.env);
+    const messageContentIntent = isMessageContentIntentRequested(process.env);
+    console.log(`[ticket] event=availability enabled=${ticketsEnabled} message_content_intent=${messageContentIntent}`);
+    if (ticketsEnabled && !messageContentIntent) {
+      console.warn("[ticket] event=intent_missing Tickets cannot open or close until DISCORD_MESSAGE_CONTENT_INTENT=true.");
+    }
+    if (ticketsEnabled) {
       ticketLifecycleService.startRecovery(client);
     }
 
