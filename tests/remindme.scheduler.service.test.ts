@@ -41,6 +41,8 @@ import {
   shouldReminderOffsetFireForTest,
 } from "../src/services/remindme/UserActivityReminderSchedulerService";
 
+import { warStartupReconciliationGate } from "../src/services/WarStartupReconciliationGate";
+
 function snapshotRow(input: {
   playerTag: string;
   clanTag?: string | null;
@@ -134,6 +136,103 @@ describe("UserActivityReminderSchedulerService", () => {
       markSkipped: vi.fn().mockResolvedValue({}),
     };
   }
+
+  it("holds WAR reminders until reconciled war state and a rebuilt snapshot exist", async () => {
+    const nowMs = new Date("2026-03-27T12:00:00.000Z").getTime();
+    prismaMock.userActivityReminderRule.findMany.mockResolvedValue([
+      {
+        id: "rule-war",
+        discordUserId: "111",
+        type: UserActivityReminderType.WAR,
+        playerTag: "#P1",
+        method: UserActivityReminderMethod.DM,
+        offsetMinutes: 60,
+        surfaceChannelId: null,
+        isActive: true,
+      },
+    ]);
+    const staleSnapshot = snapshotRow({
+      playerTag: "#P1",
+      warActive: true,
+      warEndsAt: new Date(nowMs + 30 * 60 * 1000),
+    });
+    todoSnapshotServiceMock.listSnapshotsByPlayerTags.mockResolvedValue([staleSnapshot]);
+    const dispatch = {
+      dispatchReminder: vi.fn().mockResolvedValue({ status: "sent", deliverySurface: "DM" }),
+    };
+    const run = () =>
+      runUserActivityReminderSchedulerCycle({
+        client: {} as any,
+        cocService: {} as any,
+        dispatch: dispatch as any,
+        nowMs,
+      });
+    warStartupReconciliationGate.arm(nowMs - 60_000);
+
+    try {
+      // Nothing reconciled yet.
+      await run();
+      expect(prismaMock.userActivityReminderDelivery.create).not.toHaveBeenCalled();
+
+      // War reconciled, but the snapshot refresh failed and the pre-restart row remains.
+      warStartupReconciliationGate.markWarReconciled("guild-1", "#PYLQ0289", nowMs - 30_000);
+      todoSnapshotServiceMock.refreshSnapshotsForPlayerTags.mockRejectedValueOnce(
+        new Error("refresh failed"),
+      );
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+      await run();
+      expect(prismaMock.userActivityReminderDelivery.create).not.toHaveBeenCalled();
+      expect(dispatch.dispatchReminder).not.toHaveBeenCalled();
+
+      // A later refresh rebuilds the snapshot, so the held reminder fires.
+      todoSnapshotServiceMock.listSnapshotsByPlayerTags.mockResolvedValue([
+        { ...staleSnapshot, lastUpdatedAt: new Date(nowMs) },
+      ]);
+      await expect(run()).resolves.toMatchObject({ fired: 1 });
+    } finally {
+      warStartupReconciliationGate.reset();
+    }
+  });
+
+  it("does not hold RAIDS reminders behind war reconciliation", async () => {
+    const nowMs = new Date("2026-03-27T12:00:00.000Z").getTime();
+    prismaMock.userActivityReminderRule.findMany.mockResolvedValue([
+      {
+        id: "rule-raid",
+        discordUserId: "111",
+        type: UserActivityReminderType.RAIDS,
+        playerTag: "#P1",
+        method: UserActivityReminderMethod.DM,
+        offsetMinutes: 60,
+        surfaceChannelId: null,
+        isActive: true,
+      },
+    ]);
+    todoSnapshotServiceMock.listSnapshotsByPlayerTags.mockResolvedValue([
+      snapshotRow({
+        playerTag: "#P1",
+        raidActive: true,
+        raidEndsAt: new Date(nowMs + 30 * 60 * 1000),
+      }),
+    ]);
+    const dispatch = {
+      dispatchReminder: vi.fn().mockResolvedValue({ status: "sent", deliverySurface: "DM" }),
+    };
+    warStartupReconciliationGate.arm(nowMs);
+
+    try {
+      await expect(
+        runUserActivityReminderSchedulerCycle({
+          client: {} as any,
+          cocService: {} as any,
+          dispatch: dispatch as any,
+          nowMs,
+        }),
+      ).resolves.toMatchObject({ fired: 1 });
+    } finally {
+      warStartupReconciliationGate.reset();
+    }
+  });
 
   it("contains startup and interval failures while allowing later cycles to recover", async () => {
     vi.useFakeTimers();

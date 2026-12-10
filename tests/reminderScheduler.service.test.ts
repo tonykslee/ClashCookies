@@ -50,6 +50,7 @@ import {
   shouldLogReminderRetryWindowExpiredForTest,
 } from "../src/services/reminders/ReminderSchedulerService";
 import { dozzleConsoleSink } from "../src/helper/dozzleLogger";
+import { warStartupReconciliationGate } from "../src/services/WarStartupReconciliationGate";
 
 function setTodoSnapshotRows(input: {
   cwlRows?: Array<{
@@ -57,6 +58,7 @@ function setTodoSnapshotRows(input: {
     cwlClanName: string | null;
     cwlPhase: string | null;
     cwlEndsAt: Date | null;
+    lastUpdatedAt?: Date;
     updatedAt: Date;
   }>;
   timedRows?: Array<{
@@ -2672,5 +2674,126 @@ describe("ReminderSchedulerService battle-day transition trigger", () => {
         String(message).includes("event=skipped_no_reminder"),
       ),
     ).toBe(true);
+  });
+});
+
+describe("ReminderSchedulerService startup fence", () => {
+  const nowMs = Date.parse("2026-06-05T22:37:13.120Z");
+  const restartedAtMs = nowMs - 60_000;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prismaMock.reminderFireLog.findUnique.mockResolvedValue(null);
+    prismaMock.reminderFireLog.updateMany.mockResolvedValue({ count: 0 });
+    prismaMock.reminderFireLog.update.mockResolvedValue({});
+    prismaMock.maintenanceWindowRuntimeState.findUnique.mockResolvedValue(null);
+    prismaMock.maintenanceWindowRuntimeState.upsert.mockResolvedValue({});
+    prismaMock.currentWar.findMany.mockResolvedValue([]);
+    prismaMock.trackedClan.findMany.mockResolvedValue([]);
+    prismaMock.raidTrackedClan.findMany.mockResolvedValue([]);
+    prismaMock.cwlTrackedClan.findMany.mockResolvedValue([]);
+    setTodoSnapshotRows({});
+    warStartupReconciliationGate.arm(restartedAtMs);
+  });
+
+  afterEach(() => {
+    warStartupReconciliationGate.reset();
+  });
+
+  function setReminder(clanTag: string, clanType: ReminderTargetClanType, offsetSeconds: number) {
+    prismaMock.reminder.findMany.mockResolvedValue([
+      {
+        id: "rem-fence",
+        guildId: "guild-1",
+        channelId: "channel-1",
+        type: ReminderType.WAR_CWL,
+        isEnabled: true,
+        createdAt: new Date("2026-06-05T00:00:00.000Z"),
+        times: [{ offsetSeconds }],
+        targetClans: [{ clanTag, clanType }],
+      },
+    ]);
+  }
+
+  function runCycle(dispatch: unknown) {
+    return runReminderSchedulerCycle({
+      client: {} as any,
+      dispatch: dispatch as any,
+      nowMs,
+      intervalMs: 60_000,
+    });
+  }
+
+  it("does not send a war row read while held, even if reconciliation completes mid-read", async () => {
+    setReminder("#PYLQ0289", ReminderTargetClanType.FWA, 15 * 60);
+    warStartupReconciliationGate.setWarPollTargets(
+      [{ guildId: "guild-1", clanTag: "#PYLQ0289" }],
+      restartedAtMs,
+    );
+    const war = {
+      clanTag: "#PYLQ0289",
+      clanName: "War Clan",
+      warId: 901,
+      state: "inWar",
+      startTime: new Date(nowMs - 23 * 60 * 60 * 1000),
+      endTime: new Date(nowMs + 15 * 60 * 1000),
+      updatedAt: new Date(nowMs),
+    };
+    prismaMock.currentWar.findMany.mockImplementationOnce(async () => {
+      // The war poll commits fresh rows and opens the fence after this query read the old ones.
+      warStartupReconciliationGate.markWarReconciled("guild-1", "#PYLQ0289", nowMs);
+      return [war];
+    });
+    prismaMock.currentWar.findMany.mockResolvedValue([war]);
+    const fireLogs = installReminderFireLogStore();
+    const dispatch = {
+      dispatchReminder: vi.fn().mockResolvedValue({ status: "sent", messageId: "msg-1" }),
+    };
+
+    await runCycle(dispatch);
+    expect(dispatch.dispatchReminder).not.toHaveBeenCalled();
+    expect(fireLogs.byId.size).toBe(0);
+
+    await runCycle(dispatch);
+    expect(dispatch.dispatchReminder).toHaveBeenCalledTimes(1);
+    expect(fireLogs.byId.size).toBe(1);
+  });
+
+  it("holds a CWL reminder until its Todo snapshot is rebuilt after reconciliation", async () => {
+    setReminder("#2C80JCVJQ", ReminderTargetClanType.CWL, 24 * 60 * 60);
+    prismaMock.cwlTrackedClan.findMany.mockResolvedValue([
+      { tag: "#2C80JCVJQ", name: "Rising Dynasty" },
+    ]);
+    const setProjection = (lastUpdatedAt: Date) =>
+      setTodoSnapshotRows({
+        cwlRows: [
+          {
+            cwlClanTag: "#2C80JCVJQ",
+            cwlClanName: "Rising Dynasty",
+            cwlPhase: "preparation",
+            cwlEndsAt: new Date(nowMs),
+            lastUpdatedAt,
+            updatedAt: lastUpdatedAt,
+          },
+        ],
+      });
+    const fireLogs = installReminderFireLogStore();
+    const dispatch = {
+      dispatchReminder: vi.fn().mockResolvedValue({ status: "sent", messageId: "msg-cwl" }),
+    };
+
+    // Not yet reconciled.
+    setProjection(new Date(restartedAtMs - 60_000));
+    await runCycle(dispatch);
+    // Reconciled, but the projection still predates it.
+    warStartupReconciliationGate.markCwlReconciled("#2C80JCVJQ", nowMs - 10_000);
+    await runCycle(dispatch);
+    expect(dispatch.dispatchReminder).not.toHaveBeenCalled();
+    expect(fireLogs.byId.size).toBe(0);
+
+    setProjection(new Date(nowMs - 5_000));
+    await runCycle(dispatch);
+    expect(dispatch.dispatchReminder).toHaveBeenCalledTimes(1);
+    expect(fireLogs.byId.size).toBe(1);
   });
 });

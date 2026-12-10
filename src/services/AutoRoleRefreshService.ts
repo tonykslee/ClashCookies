@@ -1321,7 +1321,8 @@ async function loadPlayerCurrentByLinkedAccountsForUserRefresh(input: {
           playerTags,
           cocService,
           source: "live_refresh",
-          now: input.now ?? new Date(),
+          // Left undefined in production so each response is dated on arrival.
+          now: input.now,
         }),
     );
     const successfulTags = playerTags.filter((playerTag) => !refreshResult.failedPlayerTags.includes(playerTag));

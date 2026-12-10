@@ -5,9 +5,12 @@ import { normalizeClanTag, normalizePlayerTag } from "./PlayerLinkService";
 import { dozzleLog } from "../helper/dozzleLogger";
 import { todoSnapshotService } from "./TodoSnapshotService";
 import {
+  AUTHORITATIVE_LIVE_PLAYER_CURRENT_SOURCES,
   PLAYER_CURRENT_SIGNUP_MAX_AGE_MS,
+  isAuthoritativeLivePlayerCurrentSource,
   isPlayerCurrentStaleForSignup,
 } from "./PlayerCurrentFreshness";
+import { isCoCQueueSkippedError } from "./CoCRequestQueueService";
 import { mapWithConcurrency } from "./fwa-feeds/concurrency";
 import {
   isKnownHomeVillageLeagueName,
@@ -15,7 +18,10 @@ import {
   type HomeVillageLeagueSource,
 } from "./HomeVillageLeagueTaxonomy";
 
-export { PLAYER_CURRENT_SIGNUP_MAX_AGE_MS } from "./PlayerCurrentFreshness";
+export {
+  PLAYER_CURRENT_SIGNUP_MAX_AGE_MS,
+  isAuthoritativeLivePlayerCurrentSource,
+} from "./PlayerCurrentFreshness";
 
 export type PlayerCurrentResolutionField =
   | "playerName"
@@ -38,12 +44,6 @@ export type PlayerCurrentResolutionSource =
   | "activity_observe"
   | "accounts-refresh"
   | "missing";
-
-/** Purpose: identify PlayerCurrent sources that represent a full live player API observation. */
-export function isAuthoritativeLivePlayerCurrentSource(source: unknown): boolean {
-  const normalized = String(source ?? "").trim().toLowerCase();
-  return normalized === "live_refresh" || normalized === "accounts-refresh" || normalized === "activity_observe";
-}
 
 export type PlayerCurrentRefreshPolicy = "missing_only" | "missing_or_stale";
 
@@ -257,13 +257,17 @@ function applyLivePlayer(target: PlayerCurrentLike, livePlayer: any, now: Date):
   }
 
   const clanTag = normalizeClanTag(String(livePlayer?.clan?.tag ?? ""));
+  const sameClan = Boolean(clanTag) && clanTag === normalizeClanTag(target.currentClanTag ?? "");
   target.currentClanTag = clanTag || null;
-  target.currentClanName = normalizeText(livePlayer?.clan?.name ?? null);
+  target.currentClanName = clanTag ? normalizeText(livePlayer?.clan?.name ?? null) : null;
   target.trophies = normalizeNumber(livePlayer?.trophies ?? null) ?? target.trophies;
   target.builderTrophies = normalizeNumber(livePlayer?.builderBaseTrophies ?? livePlayer?.versusTrophies ?? null) ?? target.builderTrophies;
   target.warStars = normalizeNumber(livePlayer?.warStars ?? null) ?? target.warStars;
   target.expLevel = normalizeNumber(livePlayer?.expLevel ?? null) ?? target.expLevel;
-  target.role = normalizeText(livePlayer?.role ?? null) ?? target.role;
+  // A role belongs to one clan: it cannot survive a departure or a move.
+  target.role = clanTag
+    ? normalizeText(livePlayer?.role ?? null) ?? (sameClan ? target.role : null)
+    : null;
   const leagueObservation = resolveHomeVillageLeagueObservation(livePlayer);
   // A successful live response with no recognized league is an UNKNOWN
   // observation; retaining an older league would authorize stale role removal.
@@ -368,6 +372,45 @@ function buildPersistData(record: PlayerCurrentLike): {
     lastFetchedAt: record.lastFetchedAt,
     lastSource: record.lastSource,
   };
+}
+
+/**
+ * Purpose: persist one PlayerCurrent record without letting it replace a newer live observation.
+ * Live records replace non-live rows and live rows that are not newer; fallback-derived records
+ * never replace a live row they did not read. Returns false when a protected row was kept.
+ *
+ * The comparison and the write are one UPDATE statement, so PostgreSQL re-checks it against the
+ * latest committed row. A missing row is inserted without erroring on conflict; losing that insert
+ * means another writer created the row, so the comparison runs once more against their row.
+ */
+async function writePlayerCurrentUnlessSuperseded(
+  data: ReturnType<typeof buildPersistData>,
+): Promise<boolean> {
+  const { playerTag, ...updateData } = data;
+  const replaceable: Prisma.PlayerCurrentWhereInput[] = [
+    { lastSource: null },
+    { lastSource: { notIn: AUTHORITATIVE_LIVE_PLAYER_CURRENT_SOURCES } },
+  ];
+  if (isAuthoritativeLivePlayerCurrentSource(data.lastSource) && data.lastFetchedAt) {
+    replaceable.push({ lastFetchedAt: null }, { lastFetchedAt: { lte: data.lastFetchedAt } });
+  }
+  const updateIfReplaceable = async (): Promise<boolean> =>
+    (
+      await prisma.playerCurrent.updateMany({
+        where: { playerTag, OR: replaceable },
+        data: updateData,
+      })
+    ).count > 0;
+
+  if (await updateIfReplaceable()) return true;
+  const inserted = await prisma.playerCurrent.createMany({
+    data: [data],
+    skipDuplicates: true,
+  });
+  if (inserted.count > 0) return true;
+  if (await updateIfReplaceable()) return true;
+  dozzleLog.debug(`[player-current] event=superseded_write_skipped player=${playerTag}`);
+  return false;
 }
 
 function normalizeFields(input: string[]): string[] {
@@ -514,6 +557,14 @@ export class PlayerCurrentService {
     for (const playerTag of normalizedTags) {
       const current = playerCurrentRows.get(playerTag) ?? null;
       const state = current ? { ...current } : createMissingPlayerCurrent({ playerTag });
+      // A live observation owns membership: a null clan means "clanless", not "missing".
+      const hasLiveMembership = Boolean(
+        current?.lastFetchedAt && isAuthoritativeLivePlayerCurrentSource(current.lastSource),
+      );
+      if (hasLiveMembership && !state.currentClanTag) {
+        state.currentClanName = null;
+        state.role = null;
+      }
       const fwa = fwaByTag.get(playerTag) ?? null;
       if (fwa) {
         applyMissingFields(
@@ -538,8 +589,8 @@ export class PlayerCurrentService {
           {
             playerName: snapshot.playerName,
             townHall: snapshot.townHall,
-            currentClanTag: snapshot.clanTag,
-            currentClanName: snapshot.clanName,
+            currentClanTag: hasLiveMembership ? null : snapshot.clanTag,
+            currentClanName: hasLiveMembership ? null : snapshot.clanName,
             lastSeenAt: snapshot.updatedAt,
             lastFetchedAt: snapshot.lastUpdatedAt ?? snapshot.updatedAt,
             lastSource: "todo_snapshot",
@@ -566,13 +617,14 @@ export class PlayerCurrentService {
       const liveRows = await Promise.all(
         liveCandidates.map(async (playerTag) => {
           const livePlayer = await cocService.getPlayerRaw(playerTag).catch(() => null);
-          return [playerTag, livePlayer] as const;
+          // Each response is dated on arrival, not when the slowest one in the batch finishes.
+          return [playerTag, livePlayer, new Date()] as const;
         }),
       );
-      for (const [playerTag, livePlayer] of liveRows) {
+      for (const [playerTag, livePlayer, receivedAt] of liveRows) {
         if (!livePlayer) continue;
         const state = resolved.get(playerTag) ?? createMissingPlayerCurrent({ playerTag });
-        applyLivePlayer(state, livePlayer, now);
+        applyLivePlayer(state, livePlayer, receivedAt);
         resolved.set(playerTag, state);
       }
     }
@@ -588,18 +640,20 @@ export class PlayerCurrentService {
     }
 
     if (persistableRows.length > 0) {
+      const supersededTags: string[] = [];
       await Promise.all(
-        persistableRows.map((data) =>
-          prisma.playerCurrent.upsert({
-            where: { playerTag: data.playerTag },
-            create: data,
-            update: (() => {
-              const { playerTag: _playerTag, ...updateData } = data;
-              return updateData;
-            })(),
-          }),
-        ),
+        persistableRows.map(async (data) => {
+          if (!(await writePlayerCurrentUnlessSuperseded(data))) {
+            supersededTags.push(data.playerTag);
+          }
+        }),
       );
+      if (supersededTags.length > 0) {
+        const newerRows = await this.listPlayerCurrentByTags(supersededTags);
+        for (const [playerTag, row] of newerRows) {
+          resolved.set(playerTag, row);
+        }
+      }
     }
 
     return resolved;
@@ -625,15 +679,16 @@ export class PlayerCurrentService {
     }
     const source = input.source ?? "live_refresh";
     state.lastSource = source;
-    const data = buildPersistData(state);
-    await prisma.playerCurrent.upsert({
-      where: { playerTag },
-      create: data,
-      update: (() => {
-        const { playerTag: _playerTag, ...updateData } = data;
-        return updateData;
-      })(),
-    });
+    if (!(await writePlayerCurrentUnlessSuperseded(buildPersistData(state)))) {
+      // An explicit weight entry is not an observation, so a newer observation must not drop it.
+      if (input.currentWeight !== undefined) {
+        await prisma.playerCurrent.update({
+          where: { playerTag },
+          data: { currentWeight: input.currentWeight },
+        });
+      }
+      return (await this.listPlayerCurrentByTags([playerTag])).get(playerTag) ?? null;
+    }
     return {
       ...state,
       source,
@@ -650,7 +705,10 @@ export class PlayerCurrentService {
   }): Promise<{
     playerCount: number;
     successCount: number;
+    /** Every tag without a successful refresh, including deferred ones. */
     failedPlayerTags: string[];
+    /** Subset of failedPlayerTags the CoC queue skipped before any request was sent. */
+    deferredPlayerTags: string[];
   }> {
     const normalizedTags = normalizeFields(input.playerTags);
     if (normalizedTags.length === 0) {
@@ -658,6 +716,7 @@ export class PlayerCurrentService {
         playerCount: 0,
         successCount: 0,
         failedPlayerTags: [],
+        deferredPlayerTags: [],
       };
     }
 
@@ -671,12 +730,13 @@ export class PlayerCurrentService {
         playerCount: normalizedTags.length,
         successCount: 0,
         failedPlayerTags: normalizedTags,
+        deferredPlayerTags: [],
       };
     }
 
     const concurrency = Math.max(1, Math.trunc(input.concurrency ?? 4));
     const existingByTag = await this.listPlayerCurrentByTags(normalizedTags);
-    const now = input.now ?? new Date();
+    const deferredPlayerTags: string[] = [];
     const leagueSourceCounts: Record<HomeVillageLeagueSource, number> = {
       leagueTier: 0,
       league: 0,
@@ -696,10 +756,15 @@ export class PlayerCurrentService {
           livePlayer,
           existing: existingByTag.get(playerTag) ?? null,
           source: input.source ?? "live_refresh",
-          now,
+          // Without a caller-supplied time, date each observation by its own response.
+          now: input.now ?? new Date(),
         });
         return { playerTag, success: true } as const;
       } catch (error) {
+        if (isCoCQueueSkippedError(error)) {
+          deferredPlayerTags.push(playerTag);
+          return { playerTag, success: false } as const;
+        }
         console.warn(
           `[player-current] refresh_current_players_from_live_tags tag=${playerTag} error=${String(
             (error as { message?: unknown })?.message ?? error,
@@ -713,12 +778,13 @@ export class PlayerCurrentService {
       .filter((row) => !row.success)
       .map((row) => row.playerTag);
     dozzleLog.debug(
-      `[player-current] event=live_refresh_summary source=${input.source ?? "live_refresh"} requested_count=${normalizedTags.length} success_count=${normalizedTags.length - failedPlayerTags.length} failed_count=${failedPlayerTags.length} league_source_leagueTier=${leagueSourceCounts.leagueTier} league_source_legacyLeague=${leagueSourceCounts.league} league_source_missing=${leagueSourceCounts.missing}`,
+      `[player-current] event=live_refresh_summary source=${input.source ?? "live_refresh"} requested_count=${normalizedTags.length} success_count=${normalizedTags.length - failedPlayerTags.length} failed_count=${failedPlayerTags.length - deferredPlayerTags.length} deferred_count=${deferredPlayerTags.length} league_source_leagueTier=${leagueSourceCounts.leagueTier} league_source_legacyLeague=${leagueSourceCounts.league} league_source_missing=${leagueSourceCounts.missing}`,
     );
     return {
       playerCount: normalizedTags.length,
       successCount: normalizedTags.length - failedPlayerTags.length,
       failedPlayerTags,
+      deferredPlayerTags,
     };
   }
 

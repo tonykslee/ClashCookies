@@ -1,3 +1,4 @@
+import { warStartupReconciliationGate } from "../WarStartupReconciliationGate";
 import { type Client } from "discord.js";
 import { dozzleLog } from "../../helper/dozzleLogger";
 import { formatError } from "../../helper/formatError";
@@ -241,6 +242,7 @@ export class FwaBasesChecklistReminderSchedulerService {
 
     this.inFlight = true;
     try {
+      const startupFence = warStartupReconciliationGate.capture();
       const candidates = await findPendingFwaBasesChecklistReminderCandidates({
         now: new Date(nowMs),
       });
@@ -254,6 +256,14 @@ export class FwaBasesChecklistReminderSchedulerService {
         dozzleLog.debug(
           `[fwa bases-check reminder] candidate_evaluated guild=${candidate.guildId} clan=${candidate.clanTag} bucketHours=${candidate.dueBucketHours} destinationChannelId=${candidate.destinationChannelId ?? "missing"} destinationChannelKind=${candidate.destinationChannelKind ?? "missing"}`,
         );
+
+        if (!startupFence.isWarReconciled(candidate.clanTag, candidate.guildId)) {
+          skipped += 1;
+          dozzleLog.debug(
+            `[fwa bases-check reminder] reminder_skipped guild=${candidate.guildId} clan=${candidate.clanTag} bucketHours=${candidate.dueBucketHours} reason=war_not_reconciled`,
+          );
+          continue;
+        }
 
         if (isMatchTypeMm(candidate.matchType)) {
           skipped += 1;
