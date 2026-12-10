@@ -69,6 +69,19 @@ export function fakeChannel(input: {
   };
 }
 
+/** Purpose: build the bot's own member with every server permission. */
+function botMembers() {
+  const me = { id: BOT_ID, permissions: new PermissionsBitField(PermissionsBitField.All) };
+  return { me, fetchMe: vi.fn(async () => me) } as any;
+}
+
+/** Purpose: apply Prisma-style updates, including numeric increments. */
+function assign(row: any, data: any): void {
+  for (const [key, value] of Object.entries<any>(data)) {
+    row[key] = value && typeof value === "object" && "increment" in value ? row[key] + value.increment : value;
+  }
+}
+
 /** Purpose: build a fake guild with a restricted transcript channel, a category and a panel channel. */
 export function fakeGuild(overrides: Record<string, ReturnType<typeof fakeChannel>> = {}) {
   const roles = new Collection<string, Role>(
@@ -96,7 +109,7 @@ export function fakeGuild(overrides: Record<string, ReturnType<typeof fakeChanne
   return {
     id: GUILD_ID,
     client: { user: { id: BOT_ID } },
-    members: { me: { id: BOT_ID }, fetchMe: vi.fn() },
+    members: botMembers(),
     roles: { fetch: vi.fn(async () => roles), cache: roles },
     channels: {
       fetch: vi.fn(async (id: string) => channels[id] ?? null),
@@ -118,7 +131,7 @@ function matches(row: any, where: any): boolean {
   });
 }
 
-/** Purpose: provide an in-memory stand-in for the four ticket tables. */
+/** Purpose: provide an in-memory stand-in for the four ticket tables, with serialized transactions. */
 export function fakeTicketDb() {
   const tables = {
     config: [] as any[],
@@ -127,11 +140,12 @@ export function fakeTicketDb() {
     ticket: [] as any[],
   };
   let sequence = 0;
-  const model = (rows: any[], defaults: () => any, unique: string[] = []) => {
+  const model = (rows: any[], defaults: () => any, ...constraints: string[][]) => {
     const insert = (data: any) => {
-      if (unique.length > 0 && rows.some((row) => unique.every((key) => row[key] === data[key]))) {
-        throw Object.assign(new Error("Unique constraint failed"), { code: "P2002" });
-      }
+      const violated = constraints.some((keys) =>
+        rows.some((row) => keys.every((key) => data[key] != null && row[key] === data[key])),
+      );
+      if (violated) throw Object.assign(new Error("Unique constraint failed"), { code: "P2002" });
       const row = { id: `row${++sequence}`, createdAt: new Date(sequence), ...defaults(), ...data };
       rows.push(row);
       return { ...row };
@@ -160,12 +174,12 @@ export function fakeTicketDb() {
       update: vi.fn(async ({ where, data }: any) => {
         const row = rows.find((candidate) => matches(candidate, where));
         if (!row) throw new Error("Record not found");
-        Object.assign(row, data);
+        assign(row, data);
         return { ...row };
       }),
       updateMany: vi.fn(async ({ where, data }: any) => {
         const found = rows.filter((row) => matches(row, where));
-        found.forEach((row) => Object.assign(row, data));
+        found.forEach((row) => assign(row, data));
         return { count: found.length };
       }),
       upsert: vi.fn(async ({ where, create, update }: any) => {
@@ -176,7 +190,8 @@ export function fakeTicketDb() {
       }),
     };
   };
-  return {
+  let queue: Promise<unknown> = Promise.resolve();
+  const db: any = {
     tables,
     ticketGuildConfig: model(tables.config, () => ({ nextNumber: 1 })),
     ticketPanel: model(
@@ -212,6 +227,38 @@ export function fakeTicketDb() {
       }),
       ["guildId", "key"],
     ),
-    ticket: model(tables.ticket, () => ({})),
-  } as any;
+    ticket: model(
+      tables.ticket,
+      () => ({
+        status: "PROVISIONING",
+        openKey: null,
+        channelId: null,
+        openingMessageId: null,
+        channelRequestedAt: null,
+        openingRequestedAt: null,
+        claimedByUserId: null,
+        claimedAt: null,
+        workClaimToken: null,
+        workClaimedAt: null,
+        attemptCount: 0,
+        lastErrorCode: null,
+      }),
+      ["openKey"],
+      ["guildId", "number"],
+    ),
+    $transaction: vi.fn((work: (tx: any) => Promise<unknown>) => {
+      const run = queue.then(async () => {
+        const saved = Object.values(tables).map((rows) => rows.map((row) => ({ ...row })));
+        try {
+          return await work(db);
+        } catch (error) {
+          Object.values(tables).forEach((rows, index) => rows.splice(0, rows.length, ...saved[index]!));
+          throw error;
+        }
+      });
+      queue = run.catch(() => undefined);
+      return run;
+    }),
+  };
+  return db;
 }

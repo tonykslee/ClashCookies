@@ -3189,6 +3189,9 @@ model Ticket {
   openKey                String?      @unique
   channelId              String?      @unique
   openingMessageId       String?
+  /// Set before asking Discord to create the channel or opening message, cleared once its id is saved.
+  channelRequestedAt     DateTime?
+  openingRequestedAt     DateTime?
   claimedByUserId        String?
   claimedAt              DateTime?
   closeAt                DateTime?

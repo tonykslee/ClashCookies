@@ -31,6 +31,9 @@ const CATEGORY_PERMISSIONS: readonly NamedPermission[] = [
   [PermissionFlagsBits.ManageRoles, "Manage Roles"],
 ];
 
+/** Server-wide permissions needed to create a channel whose overwrites grant them. */
+const PROVISIONING_PERMISSIONS: readonly NamedPermission[] = CATEGORY_PERMISSIONS;
+
 /** Purpose: resolve the bot's own guild member for permission checks. */
 async function fetchBotMember(guild: Guild): Promise<GuildMember> {
   const me = guild.members.me ?? (await guild.members.fetchMe().catch(() => null));
@@ -148,5 +151,24 @@ export async function requireTicketTypeTargets(
     throw new TicketConfigError(
       "The bot needs Mention @everyone, @here, and All Roles in the ticket category for these mention settings.",
     );
+  }
+}
+
+/**
+ * Purpose: re-read the bot's server-wide permissions before creating a ticket channel. Discord only
+ * lets a bot grant permissions in channel overwrites that it holds itself.
+ */
+export async function requireTicketBotPermissions(
+  guild: Guild,
+  input: { mentionsEveryone: boolean },
+): Promise<void> {
+  const me = await guild.members.fetchMe({ force: true }).catch(() => null);
+  if (!me) throw new TicketConfigError("Could not verify the bot's permissions. Try again.");
+  const required: readonly NamedPermission[] = input.mentionsEveryone
+    ? [...PROVISIONING_PERMISSIONS, [PermissionFlagsBits.MentionEveryone, "Mention @everyone, @here, and All Roles"]]
+    : PROVISIONING_PERMISSIONS;
+  const missing = required.filter(([flag]) => !me.permissions.has(flag)).map(([, name]) => name);
+  if (missing.length > 0) {
+    throw new TicketConfigError(`The bot is missing ${missing.join(", ")} in this server.`);
   }
 }

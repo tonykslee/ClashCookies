@@ -127,9 +127,10 @@ type HelpOption = {
 
 const COMMAND_DOCS: Record<string, CommandDoc> = {
   ticket: {
-    summary: "Configure ticket types and opening panels. Members cannot open tickets yet.",
+    summary: "Configure ticket types and opening panels. Live ticket opening is not available yet.",
     details: [
-      "Opening, claiming, closing and transcripts are not available yet. Published panels say so, and their menu is disabled outside local development.",
+      "Opening and claiming work only in local development, because closing and transcripts are not available yet. Elsewhere published panels say so and their menu is disabled.",
+      "Where enabled, choosing a type on the panel creates a private channel for the member and the type's staff roles. Each member can have one open ticket per type; choosing it again links to that ticket. The first staff member or administrator to press Claim holds the ticket.",
       "Start with `/ticket setup transcript-channel:<channel> staff-roles:<mentions>`. The channel is rejected if anyone besides those roles, administrators and the bot can view it. `starting-number` sets the next ticket number.",
       "`/ticket panel create key:<name> channel:<channel>` opens a form for the panel title, instructions and optional https artwork. Running it again with the same key edits the panel.",
       "`/ticket type create key:<name> label:<text> category:<category> staff-roles:<mentions> [panel:<key>]` creates a disabled type. The key is permanent.",

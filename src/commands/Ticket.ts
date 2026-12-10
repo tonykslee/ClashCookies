@@ -1,14 +1,16 @@
-/** Purpose: administrator interface for ticket configuration and panel publishing. */
+/** Purpose: ticket configuration commands, plus the panel and claim interactions members use. */
 import {
   ActionRowBuilder,
   ApplicationCommandOptionType,
   AutocompleteInteraction,
+  ButtonInteraction,
   ChannelType,
   ChatInputCommandInteraction,
   Client,
   ModalBuilder,
   ModalSubmitInteraction,
   StringSelectMenuInteraction,
+  TextChannel,
   TextInputBuilder,
   TextInputStyle,
 } from "discord.js";
@@ -18,11 +20,14 @@ import { formatError } from "../helper/formatError";
 import { CommandPermissionService } from "../services/CommandPermissionService";
 import { CoCService } from "../services/CoCService";
 import { ticketConfigService, type TicketTypePatch, type TicketTypeWithPanel } from "../services/tickets/TicketConfigService";
+import { ticketLifecycleService, type TicketOpenResult } from "../services/tickets/TicketLifecycleService";
 import {
   TICKET_OPENING_UNAVAILABLE_TEXT,
   TICKET_PANEL_SELECT_PREFIX,
   ticketPanelService,
 } from "../services/tickets/TicketPanelService";
+import { isTicketOpeningEnabled } from "../services/tickets/ticketAvailability";
+import { TICKET_CLAIM_BUTTON_PREFIX, buildClaimRow } from "../services/tickets/ticketChannel";
 import {
   TICKET_LIMITS,
   TicketConfigError,
@@ -47,6 +52,11 @@ export function isTicketModalCustomId(customId: string): boolean {
 /** Purpose: recognize selections made on a published ticket panel. */
 export function isTicketPanelSelectCustomId(customId: string): boolean {
   return customId.startsWith(TICKET_PANEL_SELECT_PREFIX);
+}
+
+/** Purpose: recognize the claim button on a ticket's opening message. */
+export function isTicketClaimButtonCustomId(customId: string): boolean {
+  return customId.startsWith(TICKET_CLAIM_BUTTON_PREFIX);
 }
 
 /** Purpose: turn a failure into a private message without leaking internal detail. */
@@ -306,12 +316,9 @@ async function runTicketCommand(interaction: ChatInputCommandInteraction): Promi
     audit("panel_publish", normalizeTicketKey(key));
     const link = `https://discord.com/channels/${guild.id}/${result.channelId}/${result.messageId}`;
     const state = result.menuEnabled
-      ? "The menu is clickable for development testing only"
-      : "Its menu is disabled";
-    await respond(
-      interaction,
-      `Panel ${result.outcome}: ${link}\n${state}, because opening tickets is not available yet.`,
-    );
+      ? "Members can open tickets because this is a development environment. Closing is not available yet."
+      : "Its menu is disabled, because opening tickets is not available yet.";
+    await respond(interaction, `Panel ${result.outcome}: ${link}\n${state}`);
     return;
   }
 
@@ -378,9 +385,87 @@ export async function handleTicketModalSubmit(interaction: ModalSubmitInteractio
   }
 }
 
-/** Purpose: answer panel selections honestly while ticket creation is not implemented. */
+/** Purpose: turn a member-facing ticket failure into a safe private message. */
+function describeMemberFailure(error: unknown): string {
+  if (error instanceof TicketConfigError) return error.message;
+  dozzleLog.error(`[ticket] event=interaction_failed error=${formatError(error)}`);
+  return "Something went wrong with that ticket action. Try again shortly.";
+}
+
+/** Purpose: tell the member where their ticket is. */
+function describeOpenResult(result: TicketOpenResult): string {
+  const link = result.channelId ? `<#${result.channelId}>` : null;
+  if (result.outcome === "opened") return `Your ticket is ready: ${link}`;
+  if (result.outcome === "existing") return `You already have an open ticket of this type: ${link}`;
+  return `Ticket #${result.number} is still being set up${link ? `: ${link}` : ""}. Select the type again in a few minutes to check on it.`;
+}
+
+/** Purpose: open a ticket from a panel selection, replying only to the member who chose it. */
 export async function handleTicketPanelSelect(interaction: StringSelectMenuInteraction): Promise<void> {
-  await interaction.reply({ content: `${TICKET_OPENING_UNAVAILABLE_TEXT} No ticket was created.`, ephemeral: true });
+  if (!isTicketOpeningEnabled()) {
+    await interaction.reply({ content: `${TICKET_OPENING_UNAVAILABLE_TEXT} No ticket was created.`, ephemeral: true });
+    return;
+  }
+  await interaction.deferReply({ ephemeral: true });
+  let content: string;
+  try {
+    const guild = interaction.guild;
+    if (!interaction.inGuild() || !guild) throw new TicketConfigError("Tickets can only be opened in a server.");
+    const member = interaction.member as { displayName?: string } | null;
+    content = describeOpenResult(
+      await ticketLifecycleService.open({
+        guild,
+        panelId: interaction.customId.slice(TICKET_PANEL_SELECT_PREFIX.length),
+        typeId: interaction.values[0] ?? "",
+        messageId: interaction.message.id,
+        channelId: interaction.channelId,
+        opener: {
+          id: interaction.user.id,
+          username: interaction.user.username,
+          displayName: member?.displayName ?? interaction.user.globalName ?? interaction.user.username,
+          bot: interaction.user.bot,
+        },
+      }),
+    );
+  } catch (error) {
+    content = describeMemberFailure(error);
+  }
+  await interaction.editReply({ content, allowedMentions: { parse: [] } });
+}
+
+/** Purpose: claim a ticket for staff, then show on the ticket who holds it. */
+export async function handleTicketClaimButton(interaction: ButtonInteraction): Promise<void> {
+  await interaction.deferReply({ ephemeral: true });
+  let content: string;
+  try {
+    const guild = interaction.guild;
+    if (!interaction.inGuild() || !guild) throw new TicketConfigError("Tickets can only be claimed in a server.");
+    const ticketId = interaction.customId.slice(TICKET_CLAIM_BUTTON_PREFIX.length);
+    const { outcome, ticket } = await ticketLifecycleService.claim({
+      guild,
+      ticketId,
+      userId: interaction.user.id,
+      messageId: interaction.message.id,
+      channelId: interaction.channelId,
+    });
+    // The claim is already saved; these only reflect it, so a failure here is not a failed claim.
+    const ignore = (error: unknown) =>
+      dozzleLog.warn(`[ticket] event=claim_notice_failed ticket=${ticket.id} error=${formatError(error)}`);
+    await interaction.message.edit({ components: [buildClaimRow(ticket.id, true)] }).catch(ignore);
+    if (outcome === "claimed") {
+      await (interaction.channel as TextChannel | null)
+        ?.send({ content: `<@${interaction.user.id}> claimed this ticket.`, allowedMentions: { parse: [] } })
+        .catch(ignore);
+      content = `You claimed ticket #${ticket.number}.`;
+    } else if (outcome === "already_yours") {
+      content = "You already claimed this ticket.";
+    } else {
+      content = `<@${ticket.claimedByUserId}> already claimed this ticket.`;
+    }
+  } catch (error) {
+    content = describeMemberFailure(error);
+  }
+  await interaction.editReply({ content, allowedMentions: { parse: [] } });
 }
 
 /** Purpose: suggest existing type and panel keys to authorized admins only. */
