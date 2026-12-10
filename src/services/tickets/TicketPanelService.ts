@@ -20,7 +20,7 @@ import { TICKET_LIMITS, TicketConfigError } from "./ticketValidation";
 
 export const TICKET_PANEL_SELECT_PREFIX = "ticket:open:";
 export const TICKET_OPENING_UNAVAILABLE_TEXT = "Ticket opening is not available yet.";
-export const TICKET_OPENING_DEV_NOTICE_TEXT = "Development testing only.";
+export const TICKET_OPENING_PILOT_NOTICE_TEXT = "Pilot testing only.";
 
 const PUBLISH_CLAIM_TTL_MS = 2 * 60 * 1000;
 /** How long an unconfirmed send may still arrive before its absence from history is trusted. */
@@ -61,7 +61,7 @@ export function buildTicketPanelPayload(
   const embed = new EmbedBuilder()
     .setTitle(panel.title)
     .setDescription(panel.description)
-    .setFooter({ text: enabled ? TICKET_OPENING_DEV_NOTICE_TEXT : TICKET_OPENING_UNAVAILABLE_TEXT });
+    .setFooter({ text: enabled ? TICKET_OPENING_PILOT_NOTICE_TEXT : TICKET_OPENING_UNAVAILABLE_TEXT });
   if (panel.imageUrl) embed.setImage(panel.imageUrl);
   const menu = new StringSelectMenuBuilder()
     .setCustomId(`${TICKET_PANEL_SELECT_PREFIX}${panel.id}`)

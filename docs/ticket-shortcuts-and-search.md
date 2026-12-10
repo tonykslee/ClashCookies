@@ -1,6 +1,6 @@
 # Ticket commands, delayed closing and search
 
-Part of native tickets ([#2202](https://github.com/tonykslee/ClashCookies/issues/2202)). Like the rest of ticketing, using these works only in an active-mode local development runtime. Commands can be configured anywhere.
+Part of native tickets ([#2202](https://github.com/tonykslee/ClashCookies/issues/2202)). Like the rest of ticketing, using these works only [where tickets are enabled](ticket-production-pilot.md). Commands can be configured anywhere.
 
 ## Custom commands
 
@@ -53,7 +53,7 @@ Only the transcript staff roles from `/ticket setup`, and administrators, can se
 
 ## Test guild acceptance
 
-Not yet performed. Do the [closure setup](ticket-closure.md#test-guild-acceptance) first.
+Not yet performed. The [production pilot](ticket-production-pilot.md#3-acceptance) covers the essentials. For this fuller list, do the [closure setup](ticket-closure.md#test-guild-acceptance) on a test bot first.
 
 | # | Step | Expected |
 | --- | --- | --- |

@@ -2,7 +2,7 @@
 
 Applies to native tickets ([#2202](https://github.com/tonykslee/ClashCookies/issues/2202)) and the retention requirement in [#2203](https://github.com/tonykslee/ClashCookies/issues/2203).
 
-Tickets (opening, claiming and closing) run only in an active-mode local development runtime. Enabling them anywhere else needs the acceptance procedure below to pass and separate owner approval of a code change.
+Tickets run in an active-mode local development runtime, and in active-mode production only when `NATIVE_TICKETS_PRODUCTION_ENABLED=true`. For production setup, acceptance and switching off, follow the [production pilot](ticket-production-pilot.md).
 
 ## What closing does
 
@@ -74,7 +74,7 @@ Deleting a ticket channel by hand before its transcript is saved marks the ticke
 
 ## Test guild acceptance
 
-Not yet performed. Use a **separate test bot application** and a disposable database, never the production token or database.
+Not yet performed. The owner approved accepting in production through the [pilot](ticket-production-pilot.md#3-acceptance) instead of a separate test bot. The list below is the fuller set, for a **separate test bot application** and a disposable database; do not run its restart or permission-removal steps against production.
 
 Setup: enable the intent for the test application as above; run with `POLLING_ENV=dev`, `POLLING_MODE=active` and `DISCORD_MESSAGE_CONTENT_INTENT=true`. In the test guild create a transcript channel visible only to a staff role, a ticket category and a panel channel. Run `/ticket setup`, create and enable a type, and publish a panel. Use three test members: opener, staff and unrelated.
 
