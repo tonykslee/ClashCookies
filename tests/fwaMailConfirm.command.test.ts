@@ -5,6 +5,8 @@ import {
   buildFwaMailConfirmNoPingCustomId,
   buildFwaMailOutcomeSelectionCustomId,
   buildFwaMatchSendMailCustomId,
+  buildMatchSyncActionCustomId,
+  buildMatchTypeActionCustomId,
   buildOutcomeActionCustomId,
   parseOutcomeActionCustomId,
 } from "../src/commands/fwa/customIds";
@@ -14,6 +16,8 @@ import {
   handleFwaMailOutcomeSelectionButton,
   handleFwaMatchSendMailButton,
   handleFwaOutcomeActionButton,
+  handleFwaMatchSyncActionButton,
+  handleFwaMatchTypeActionButton,
   buildDraftFromOutcomeToggleForTest,
   buildFwaMatchCopyComponentsForTest,
   buildFwaMailSendClaimKeyForTest,
@@ -26,8 +30,13 @@ import {
   setFwaMailPreviewPayloadForTest,
 } from "../src/commands/Fwa";
 import { prisma } from "../src/prisma";
+import { CoCService } from "../src/services/CoCService";
 import { CommandPermissionService } from "../src/services/CommandPermissionService";
 import { WarEventLogService } from "../src/services/WarEventLogService";
+import {
+  encodeCurrentWarToken,
+  toCurrentWarIdentity,
+} from "../src/services/ActiveWarIdentityReconciliationService";
 
 const prismaMock = vi.hoisted(() => ({
   currentWar: {
@@ -35,6 +44,7 @@ const prismaMock = vi.hoisted(() => ({
     findMany: vi.fn(),
     update: vi.fn(),
     updateMany: vi.fn(),
+    createMany: vi.fn(),
     upsert: vi.fn(),
   },
   trackedClan: {
@@ -1827,7 +1837,7 @@ describe("fwa mail confirm button", () => {
     );
   });
 
-  it("persists canonical opponent tags in both match-confirmation upsert paths", () => {
+  it("seeds identity on create only for match confirmation", () => {
     const identityPatch = {
       sameWar: true,
       patch: {
@@ -1876,21 +1886,12 @@ describe("fwa mail confirm button", () => {
         warId: 1000110,
       }),
     );
-    expect(upsertInput.update).toEqual(
-      expect.objectContaining({
-        matchType: "MM",
-        inferredMatchType: false,
-        outcome: null,
-        state: "preparation",
-        prepStartTime: new Date("2026-07-11T15:22:26.000Z"),
-        startTime: new Date("2026-07-12T15:22:26.000Z"),
-        endTime: new Date("2026-07-13T15:22:26.000Z"),
-        opponentTag: "#2LYPLQQUC",
-        opponentName: "Opponent",
-        clanName: "Rocky Road",
-        warId: 1000110,
-      }),
-    );
+    expect(upsertInput.update).toEqual({
+      matchType: "MM",
+      inferredMatchType: false,
+      outcome: null,
+      updatedAt: expect.any(Date),
+    });
   });
 
   it("derives a deterministic send key from the canonical active-war revision", () => {
@@ -2340,5 +2341,243 @@ describe("fwa mail confirm button", () => {
         data: expect.objectContaining({ outcome: "WIN" }),
       }),
     );
+  });
+});
+
+describe("match-state buttons are bound to the displayed war", () => {
+  const TAG = "R80L8VYG";
+  const liveWar = {
+    state: "preparation",
+    preparationStartTime: "20260711T152226.000Z",
+    startTime: "20260712T152226.000Z",
+    endTime: "20260713T152226.000Z",
+    clan: { name: "Rocky Road" },
+    opponent: { tag: "#2LYPLQQUC", name: "Opponent" },
+  };
+  const displayedWar = toCurrentWarIdentity(liveWar.startTime, liveWar.opponent.tag)!;
+  const displayedToken = encodeCurrentWarToken(displayedWar)!;
+  const displayedRow = () =>
+    buildCurrentWarRow({ matchType: null, inferredMatchType: true, outcome: null });
+  const otherWarRow = () =>
+    buildCurrentWarRow({
+      warId: 1000100,
+      state: "inWar",
+      startTime: new Date("2026-07-10T15:22:26.000Z"),
+      opponentTag: "#OLDOPP",
+      matchType: null,
+      outcome: null,
+    });
+
+  let storedRow: any;
+  let pollClanSpy: any;
+  let liveSpy: any;
+
+  const buttons = [
+    [
+      "match type confirmation",
+      handleFwaMatchTypeActionButton,
+      (warToken: string | null) =>
+        buildMatchTypeActionCustomId({ userId: "owner-1", tag: TAG, targetType: "BL", warToken }),
+      "BL",
+    ],
+    [
+      "sync data",
+      handleFwaMatchSyncActionButton,
+      (warToken: string | null) =>
+        buildMatchSyncActionCustomId({ userId: "owner-1", key: "bound-key", tag: TAG, warToken }),
+      "FWA",
+    ],
+  ] as const;
+
+  function setView(warToken: string | null) {
+    setFwaMatchCopyPayloadForTest("bound-key", {
+      userId: "owner-1",
+      guildId: "guild-1",
+      includePostButton: false,
+      currentScope: "single",
+      currentTag: TAG,
+      allianceView: { embed: new EmbedBuilder(), copyText: "" },
+      allianceViewIsScoped: true,
+      revisionDraftByTag: {},
+      singleViews: {
+        [TAG]: {
+          embed: new EmbedBuilder(),
+          copyText: "",
+          warToken,
+          matchTypeCurrent: "FWA",
+          inferredMatchType: true,
+          syncAction: {
+            tag: TAG,
+            siteMatchType: "FWA",
+            siteOutcome: "WIN",
+            siteFwaPoints: 5,
+            siteOpponentFwaPoints: 4,
+            siteSyncNumber: 100,
+          },
+        },
+      },
+    });
+  }
+
+  async function click(handler: any, customId: string) {
+    const interaction = createInteraction({ customId, send: vi.fn() });
+    // The view rebuild after a successful save needs services not provided here.
+    await handler(interaction).catch(() => undefined);
+    return interaction;
+  }
+
+  function expectDeclined(interaction: any, text: string) {
+    const messages = [
+      ...interaction.followUp.mock.calls,
+      ...interaction.reply.mock.calls,
+    ].map(([message]: any) => message.content);
+    expect(messages.join(" | ")).toContain(text);
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.stubEnv("COC_API_TOKEN", "test-token");
+    clearFwaMatchCopyPayloadsForTest();
+    setView(displayedToken);
+    storedRow = displayedRow();
+    prismaMock.currentWar.findUnique.mockImplementation(async () =>
+      storedRow ? { ...storedRow } : null,
+    );
+    prismaMock.currentWar.createMany.mockImplementation(async ({ data }: any) => {
+      if (storedRow) return { count: 0 };
+      storedRow = { ...data[0] };
+      return { count: 1 };
+    });
+    // Applies the identity condition the way the database would.
+    prismaMock.currentWar.updateMany.mockImplementation(async ({ where, data }: any) => {
+      const matches =
+        storedRow?.startTime?.getTime() === where.startTime.getTime() &&
+        where.opponentTag.in.includes(storedRow.opponentTag);
+      if (matches) storedRow = { ...storedRow, ...data };
+      return { count: matches ? 1 : 0 };
+    });
+    (prismaMock as any).$transaction = vi.fn(async (work: any) => work(prismaMock));
+    liveSpy = vi.spyOn(CoCService.prototype, "getCurrentWar").mockResolvedValue(liveWar as any);
+    pollClanSpy = vi
+      .spyOn(WarEventLogService.prototype, "pollClan")
+      .mockResolvedValue({ processed: true, warEnded: false } as any);
+  });
+
+  afterEach(() => {
+    clearFwaMatchCopyPayloadsForTest();
+    delete (prismaMock as any).$transaction;
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it.each(buttons)("saves %s for the displayed war without touching its identity", async (_n, handler, id, matchType) => {
+    await click(handler, id(displayedToken));
+
+    expect(storedRow.matchType).toBe(matchType);
+    expect(pollClanSpy).not.toHaveBeenCalled();
+    const [{ data }] = prismaMock.currentWar.updateMany.mock.calls[0] as any;
+    for (const field of ["opponentTag", "startTime", "state", "warId"]) {
+      expect(data).not.toHaveProperty(field);
+    }
+  });
+
+  it.each(buttons)("creates a missing row for %s with the displayed identity", async (_n, handler, id, matchType) => {
+    storedRow = null;
+
+    await click(handler, id(displayedToken));
+
+    expect(storedRow.matchType).toBe(matchType);
+    expect(storedRow.startTime).toEqual(displayedWar.startTime);
+  });
+
+  it.each(buttons)("rejects a stale %s button after a war rollover", async (_n, handler, id) => {
+    const staleToken = encodeCurrentWarToken(
+      toCurrentWarIdentity(otherWarRow().startTime, "#OLDOPP"),
+    )!;
+    setView(staleToken);
+
+    const interaction = await click(handler, id(staleToken));
+
+    expectDeclined(interaction, "not for the current war");
+    expect(prismaMock.currentWar.updateMany).not.toHaveBeenCalled();
+    expect(prismaMock.currentWar.createMany).not.toHaveBeenCalled();
+  });
+
+  it.each(buttons)("rejects a %s button older than the cached view", async (_n, handler, id) => {
+    const interaction = await click(handler, id("abc-OLDOPP"));
+
+    expectDeclined(interaction, "not for the current war");
+    expect(prismaMock.currentWar.updateMany).not.toHaveBeenCalled();
+  });
+
+  it.each(buttons)("rejects a %s button that carries no war", async (_n, handler, id) => {
+    const interaction = await click(handler, id(null));
+
+    expectDeclined(interaction, "not for the current war");
+    expect(prismaMock.currentWar.updateMany).not.toHaveBeenCalled();
+  });
+
+  it.each(buttons)("declines %s when the live lookup fails and the row is another war", async (_n, handler, id) => {
+    liveSpy.mockRejectedValue(new Error("unavailable"));
+    storedRow = otherWarRow();
+
+    const interaction = await click(handler, id(displayedToken));
+
+    expectDeclined(interaction, "could not confirm");
+    expect(prismaMock.currentWar.updateMany).not.toHaveBeenCalled();
+  });
+
+  it.each(buttons)("declines %s when the live lookup fails and there is no row", async (_n, handler, id) => {
+    liveSpy.mockRejectedValue(new Error("unavailable"));
+    storedRow = null;
+
+    const interaction = await click(handler, id(displayedToken));
+
+    expectDeclined(interaction, "could not confirm");
+    expect(prismaMock.currentWar.createMany).not.toHaveBeenCalled();
+  });
+
+  it.each(buttons)("saves %s without a live lookup when the row is the displayed war", async (_n, handler, id, matchType) => {
+    liveSpy.mockRejectedValue(new Error("unavailable"));
+
+    await click(handler, id(displayedToken));
+
+    expect(storedRow.matchType).toBe(matchType);
+  });
+
+  it.each(buttons)("saves nothing for %s when the poller rolls over before the write", async (_n, handler, id) => {
+    prismaMock.currentWar.createMany.mockImplementation(async () => {
+      storedRow = otherWarRow();
+      return { count: 0 };
+    });
+
+    const interaction = await click(handler, id(displayedToken));
+
+    expectDeclined(interaction, "not for the current war");
+    expect(storedRow).toEqual(otherWarRow());
+  });
+
+  it.each(buttons)("saves %s once the poller has advanced a lagging row", async (_n, handler, id, matchType) => {
+    storedRow = otherWarRow();
+    pollClanSpy.mockImplementation(async () => {
+      storedRow = displayedRow();
+      return { processed: true, warEnded: false };
+    });
+
+    await click(handler, id(displayedToken));
+
+    expect(pollClanSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ guildId: "guild-1", clanTag: TAG }),
+    );
+    expect(storedRow.matchType).toBe(matchType);
+  });
+
+  it.each(buttons)("declines %s when the poller cannot advance the row", async (_n, handler, id) => {
+    storedRow = otherWarRow();
+
+    const interaction = await click(handler, id(displayedToken));
+
+    expectDeclined(interaction, "has not finished switching");
+    expect(prismaMock.currentWar.updateMany).not.toHaveBeenCalled();
   });
 });

@@ -1060,4 +1060,119 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
     expect(prismaMock.warAttacks.updateMany).not.toHaveBeenCalled();
     expect(prismaMock.currentWar.updateMany).not.toHaveBeenCalled();
   });
+
+  describe("historical recovery mode (#2279)", () => {
+    const sqlText = (call: any[]) => (call[0]?.strings ?? []).join(" ") +
+      (call[0]?.values ?? []).map((value: any) => value?.strings?.join(" ") ?? "").join(" ");
+
+    function runRecovery(
+      boundary = vi.fn(async () => {}),
+      beforeCommit = vi.fn(async () => {}),
+    ) {
+      const order: string[] = [];
+      const built = buildService(order);
+      prismaMock.currentWar.updateMany.mockClear();
+      prismaMock.currentWar.deleteMany.mockClear();
+      prismaMock.currentWar.findFirst.mockClear();
+      const tx = configureArchiveTransaction({
+        stagedRows: [makeWarAttackRow("#P1")],
+        durablePayload: makeArchivePayload({ tags: ["#P1"], teamSize: 1 }),
+      });
+      tx.$executeRaw.mockResolvedValue(1);
+      prismaMock.$transaction.mockClear();
+      const run = () =>
+        built.service.persistWarEndHistory(
+          makeArchiveInput({
+            preserveCurrentWar: false,
+            recovery: {
+              actualOutcome: "LOSE",
+              assertWriteBoundary: boundary,
+              assertBeforeCommit: beforeCommit,
+            },
+          }),
+        );
+      return { ...built, tx, run, boundary, beforeCommit };
+    }
+
+    it("never reads or writes CurrentWar and never writes points records", async () => {
+      const { run, pointsSync } = runRecovery();
+      await expect(run()).resolves.toBe(99);
+      expect(prismaMock.currentWar.findFirst).not.toHaveBeenCalled();
+      expect(prismaMock.currentWar.updateMany).not.toHaveBeenCalled();
+      expect(prismaMock.currentWar.deleteMany).not.toHaveBeenCalled();
+      expect(pointsSync.attachWarId).not.toHaveBeenCalled();
+    });
+
+    it("inserts without overwriting, in a serializable transaction, with the official result", async () => {
+      const { run, tx, boundary } = runRecovery();
+      await run();
+      expect(boundary).toHaveBeenCalledWith(tx);
+      expect(sqlText(tx.$queryRaw.mock.calls[0])).toContain("ON CONFLICT DO NOTHING");
+      expect(sqlText(tx.$queryRaw.mock.calls[0])).not.toContain("DO UPDATE");
+      expect(sqlText(tx.$executeRaw.mock.calls[0])).not.toContain("DO UPDATE");
+      expect(tx.$queryRaw.mock.calls[0][0].values).toContain("LOSE");
+      expect(prismaMock.$transaction.mock.calls[0][1]).toMatchObject({
+        isolationLevel: "Serializable",
+      });
+    });
+
+    it("writes nothing when the transaction-boundary check fails", async () => {
+      const { run, tx } = runRecovery(vi.fn(async () => {
+        throw new Error("write_boundary:changed");
+      }));
+      await expect(run()).rejects.toThrow("write_boundary:changed");
+      expect(tx.$queryRaw).not.toHaveBeenCalled();
+      expect(tx.warAttacks.deleteMany).not.toHaveBeenCalled();
+    });
+
+    it("verifies the written archive before staged evidence is deleted", async () => {
+      const { run, tx, beforeCommit } = runRecovery();
+      await run();
+      expect(beforeCommit).toHaveBeenCalledWith(tx, 99);
+      expect(beforeCommit.mock.invocationCallOrder[0]).toBeLessThan(
+        tx.warAttacks.deleteMany.mock.invocationCallOrder[0],
+      );
+    });
+
+    it("rolls back without deleting staged evidence when that verification fails", async () => {
+      const { run, tx } = runRecovery(
+        vi.fn(async () => {}),
+        vi.fn(async () => {
+          throw new Error("precommit_differs:clanDestruction");
+        }),
+      );
+      await expect(run()).rejects.toThrow("precommit_differs");
+      expect(tx.warAttacks.deleteMany).not.toHaveBeenCalled();
+    });
+
+    it("aborts when history appeared before the insert", async () => {
+      const { run, tx } = runRecovery();
+      tx.$queryRaw.mockReset().mockResolvedValueOnce([]);
+      await expect(run()).rejects.toThrow("recovery_history_conflict");
+      expect(tx.warAttacks.deleteMany).not.toHaveBeenCalled();
+    });
+
+    it("aborts when a lookup row already exists", async () => {
+      const { run, tx } = runRecovery();
+      tx.$executeRaw.mockResolvedValue(0);
+      await expect(run()).rejects.toThrow("recovery_lookup_conflict");
+      expect(tx.warAttacks.deleteMany).not.toHaveBeenCalled();
+    });
+
+    it("leaves live archival as an upsert that updates CurrentWar and points records", async () => {
+      const { service, pointsSync } = buildService([]);
+      prismaMock.currentWar.updateMany.mockClear();
+      const tx = configureArchiveTransaction({
+        stagedRows: [makeWarAttackRow("#P1")],
+        durablePayload: makeArchivePayload({ tags: ["#P1"], teamSize: 1 }),
+      });
+      prismaMock.$transaction.mockClear();
+      await service.persistWarEndHistory(makeArchiveInput({ preserveCurrentWar: true }));
+      expect(sqlText(tx.$queryRaw.mock.calls[0])).toContain("DO UPDATE");
+      expect(sqlText(tx.$executeRaw.mock.calls[0])).toContain("DO UPDATE");
+      expect(prismaMock.currentWar.updateMany).toHaveBeenCalledTimes(1);
+      expect(pointsSync.attachWarId).toHaveBeenCalledTimes(1);
+      expect(prismaMock.$transaction.mock.calls[0][1]).toBeUndefined();
+    });
+  });
 });

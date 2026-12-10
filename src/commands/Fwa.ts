@@ -29,6 +29,14 @@ import {
   SteadyStateLogGate,
 } from "../helper/steadyStateLogGate";
 import { prisma } from "../prisma";
+import {
+  describeSkipSyncDecline,
+  encodeSkipSyncToken,
+  findSkippedClans,
+  recordSkipSync,
+  resolveSkipSyncTarget,
+  undoSkipSync,
+} from "../services/SkipSyncService";
 import { CoCService } from "../services/CoCService";
 import { listPlayerLinksForClanMembers } from "../services/PlayerLinkService";
 import {
@@ -148,8 +156,12 @@ import {
 } from "../services/ActiveWarSyncResolutionService";
 import type { ActiveWarCycleContext } from "../services/SyncCycleService";
 import {
+  encodeCurrentWarToken,
   reconcileActiveWarIdentity,
   resolveActiveWarIdentityPatch,
+  saveCurrentWarMatchState,
+  toCurrentWarIdentity,
+  type CurrentWarIdentity,
 } from "../services/ActiveWarIdentityReconciliationService";
 import { isActivePollingMode } from "../services/PollingModeService";
 import {
@@ -3523,7 +3535,7 @@ type MatchView = {
   mailStatusEmoji?: string;
   mailAction?: { tag: string; enabled: boolean; reason: string | null };
   skipSyncAction?: { tag: string } | null;
-  undoSkipSyncAction?: { tag: string } | null;
+  undoSkipSyncAction?: { tag: string; syncToken: string } | null;
   lifecycleStatus?: WarMailLifecycleNormalizedStatus;
   hasMailChannel?: boolean;
   liveRevisionFields?: MatchRevisionFields | null;
@@ -3532,6 +3544,8 @@ type MatchView = {
   appliedDraftRevision?: MatchRevisionFields | null;
   draftDiffersFromBaseline?: boolean;
   projectedFwaOutcome?: "WIN" | "LOSE" | null;
+  /** War this view was rendered for; match-state buttons act only on that war. */
+  warToken?: string | null;
 };
 
 type MatchRevisionFields = {
@@ -9108,6 +9122,7 @@ function buildFwaMatchCopyComponents(
             userId,
             tag: matchTypeAction.tag,
             targetType: "FWA",
+            warToken: view.warToken,
           }),
         )
         .setLabel("FWA")
@@ -9118,6 +9133,7 @@ function buildFwaMatchCopyComponents(
             userId,
             tag: matchTypeAction.tag,
             targetType: "BL",
+            warToken: view.warToken,
           }),
         )
         .setLabel("BL")
@@ -9128,6 +9144,7 @@ function buildFwaMatchCopyComponents(
             userId,
             tag: matchTypeAction.tag,
             targetType: "MM",
+            warToken: view.warToken,
           }),
         )
         .setLabel("MM")
@@ -9202,6 +9219,7 @@ function buildFwaMatchCopyComponents(
               userId,
               key,
               tag: syncAction.tag,
+              warToken: view.warToken,
             }),
           )
           .setLabel("Sync Data")
@@ -9234,6 +9252,7 @@ function buildFwaMatchCopyComponents(
               userId,
               key,
               tag: undoSkipSyncAction.tag,
+              syncToken: undoSkipSyncAction.syncToken,
             }),
           )
           .setLabel("UNDO")
@@ -9600,6 +9619,104 @@ async function showProcessingNotice(
   };
 }
 
+const CURRENT_WAR_NOT_ADVANCED_MESSAGE =
+  "Dusk has not finished switching to the new war, so nothing was saved. Please try again shortly.";
+const CURRENT_WAR_UNVERIFIED_MESSAGE =
+  "Dusk could not confirm which war this view is for, so nothing was saved. Please try again shortly.";
+const STALE_WAR_VIEW_MESSAGE =
+  "This view is not for the current war, so nothing was saved. Please run /fwa match again.";
+
+/** Purpose: run the war poller for one clan, waiting once for an in-flight global poll. */
+async function pollClanBeforeCurrentWarSave(params: {
+  client: Client;
+  cocService: CoCService;
+  guildId: string;
+  clanTag: string;
+}): Promise<void> {
+  if (!isActivePollingMode()) return;
+  const warEvents = new WarEventLogService(params.client, params.cocService);
+  const poll = () =>
+    warEvents.pollClan({
+      guildId: params.guildId,
+      clanTag: params.clanTag,
+      sendBattleDaySwapReminders: false,
+    });
+  try {
+    const first = await poll();
+    const observation = first.coordinatorObservation;
+    if (first.processed || !observation?.observedRun) return;
+    const waited = await waitForObservedWarReconciliation(
+      observation,
+      TARGETED_WAR_RECONCILIATION_WAIT_MS,
+    );
+    if (waited.kind !== "timeout") await poll();
+  } catch (error) {
+    console.warn(
+      `[fwa-match-identity] action=targeted_poll_failed guild=${params.guildId} clan=#${params.clanTag} error=${formatError(error)}`,
+    );
+  }
+}
+
+/**
+ * Purpose: decide whether a button may save onto CurrentWar. The live war and the
+ * stored row must both be the war the view was rendered for; a lagging row is
+ * first moved by the poller. Without a live lookup only a matching row will do.
+ */
+async function resolveWarActionTarget(params: {
+  client: Client;
+  cocService: CoCService;
+  guildId: string;
+  tag: string;
+  warToken: string;
+}): Promise<
+  | {
+      ok: true;
+      war: CurrentWarIdentity;
+      liveWar: Awaited<ReturnType<CoCService["getCurrentWar"]>> | null;
+    }
+  | { ok: false; message: string }
+> {
+  const liveWar = await params.cocService
+    .getCurrentWar(`#${params.tag}`)
+    .catch(() => null);
+  const live = toCurrentWarIdentity(liveWar?.startTime, liveWar?.opponent?.tag);
+  if (live && encodeCurrentWarToken(live) !== params.warToken) {
+    return { ok: false, message: STALE_WAR_VIEW_MESSAGE };
+  }
+  const readRow = () =>
+    prisma.currentWar.findUnique({
+      where: {
+        clanTag_guildId: {
+          guildId: params.guildId,
+          clanTag: `#${params.tag}`,
+        },
+      },
+      select: { startTime: true, opponentTag: true },
+    });
+  const rowIdentity = (row: Awaited<ReturnType<typeof readRow>>) =>
+    toCurrentWarIdentity(row?.startTime, row?.opponentTag);
+  let row = await readRow();
+  if (row && live && encodeCurrentWarToken(rowIdentity(row)) !== params.warToken) {
+    await pollClanBeforeCurrentWarSave({
+      client: params.client,
+      cocService: params.cocService,
+      guildId: params.guildId,
+      clanTag: params.tag,
+    });
+    row = await readRow();
+  }
+  const war = row ? rowIdentity(row) : live;
+  if (war && encodeCurrentWarToken(war) === params.warToken) {
+    return { ok: true, war, liveWar };
+  }
+  return {
+    ok: false,
+    message: live
+      ? CURRENT_WAR_NOT_ADVANCED_MESSAGE
+      : CURRENT_WAR_UNVERIFIED_MESSAGE,
+  };
+}
+
 function buildFwaMatchTypeConfirmationUpsertInput(params: {
   guildId: string;
   channelId: string;
@@ -9653,19 +9770,6 @@ function buildFwaMatchTypeConfirmationUpsertInput(params: {
         (params.expectedOutcome === "WIN" || params.expectedOutcome === "LOSE")
           ? params.expectedOutcome
           : null,
-      ...(params.identityPatch
-        ? {
-            state: params.identityPatch.patch.state,
-            prepStartTime: params.identityPatch.patch.prepStartTime,
-            startTime: params.identityPatch.patch.startTime,
-            endTime: params.identityPatch.patch.endTime,
-            opponentTag:
-              canonicalOpponentTag || params.identityPatch.patch.opponentTag,
-            opponentName: params.identityPatch.patch.opponentName,
-            clanName: params.identityPatch.patch.clanName,
-            warId: params.identityPatch.patch.warId,
-          }
-        : {}),
       updatedAt: new Date(),
     },
   };
@@ -9705,6 +9809,7 @@ export async function handleFwaMatchTypeActionButton(
     "Updating match type...",
   );
   try {
+    let sawOtherWarView = false;
     for (const [key, payload] of fwaMatchCopyPayloads.entries()) {
       if (payload.userId !== parsed.userId) continue;
       if (
@@ -9714,6 +9819,10 @@ export async function handleFwaMatchTypeActionButton(
         continue;
       const currentView = payload.singleViews[parsed.tag];
       if (!currentView) continue;
+      if (!parsed.warToken || currentView.warToken !== parsed.warToken) {
+        sawOtherWarView = true;
+        continue;
+      }
 
       const selection = resolveMatchTypeSelection({
         view: currentView,
@@ -9726,6 +9835,21 @@ export async function handleFwaMatchTypeActionButton(
         delete nextDraftByTag[parsed.tag];
       }
       if (selection.explicitConfirmation) {
+        const actionTarget = await resolveWarActionTarget({
+          client: interaction.client,
+          cocService: new CoCService(),
+          guildId: interaction.guildId,
+          tag: parsed.tag,
+          warToken: parsed.warToken,
+        });
+        if (!actionTarget.ok) {
+          await interaction.followUp({
+            ephemeral: true,
+            content: actionTarget.message,
+          });
+          return;
+        }
+        const liveCurrentWar = actionTarget.liveWar;
         const confirmationWar = await prisma.currentWar
           .findUnique({
             where: {
@@ -9753,9 +9877,6 @@ export async function handleFwaMatchTypeActionButton(
             },
           })
           .catch(() => null);
-        const liveCurrentWar = await new CoCService()
-          .getCurrentWar(`#${parsed.tag}`)
-          .catch(() => null);
         const identityPatch = resolveActiveWarIdentityPatch({
           guildId: interaction.guildId,
           clanTag: parsed.tag,
@@ -9767,16 +9888,26 @@ export async function handleFwaMatchTypeActionButton(
             `[fwa-match-identity] action=confirmed guild=${interaction.guildId} clan=#${parsed.tag} warStart=${identityPatch.patch.startTime.toISOString()} opponent=#${identityPatch.patch.opponentTag} matchType=${selection.explicitConfirmation.matchType}`,
           );
         }
-        await prisma.currentWar.upsert(
-          buildFwaMatchTypeConfirmationUpsertInput({
-            guildId: interaction.guildId,
-            channelId: interaction.channelId,
-            tag: parsed.tag,
-            matchType: selection.explicitConfirmation.matchType,
-            expectedOutcome: selection.explicitConfirmation.expectedOutcome,
-            identityPatch,
-          }),
-        );
+        const confirmation = buildFwaMatchTypeConfirmationUpsertInput({
+          guildId: interaction.guildId,
+          channelId: interaction.channelId,
+          tag: parsed.tag,
+          matchType: selection.explicitConfirmation.matchType,
+          expectedOutcome: selection.explicitConfirmation.expectedOutcome,
+          identityPatch,
+        });
+        const saved = await saveCurrentWarMatchState({
+          war: actionTarget.war,
+          create: confirmation.create as Prisma.CurrentWarCreateManyInput,
+          update: confirmation.update as Prisma.CurrentWarUpdateManyMutationInput,
+        });
+        if (!saved) {
+          await interaction.followUp({
+            ephemeral: true,
+            content: STALE_WAR_VIEW_MESSAGE,
+          });
+          return;
+        }
         await markMatchLiveDataChanged({
           guildId: interaction.guildId,
           tag: parsed.tag,
@@ -9836,7 +9967,9 @@ export async function handleFwaMatchTypeActionButton(
 
     await interaction.followUp({
       ephemeral: true,
-      content: "This match view expired. Please run /fwa match again.",
+      content: sawOtherWarView
+        ? STALE_WAR_VIEW_MESSAGE
+        : "This match view expired. Please run /fwa match again.",
     });
   } finally {
     await clearProcessing();
@@ -10117,6 +10250,14 @@ export async function handleFwaMatchSyncActionButton(
     });
     return;
   }
+  const warToken = parsed.warToken;
+  if (!warToken || view.warToken !== warToken) {
+    await interaction.reply({
+      ephemeral: true,
+      content: STALE_WAR_VIEW_MESSAGE,
+    });
+    return;
+  }
 
   await interaction.deferUpdate();
   const clearProcessing = await showProcessingNotice(
@@ -10124,14 +10265,24 @@ export async function handleFwaMatchSyncActionButton(
     "⏳ Syncing data...",
   );
   try {
+    const actionTarget = await resolveWarActionTarget({
+      client: interaction.client,
+      cocService: new CoCService(),
+      guildId: interaction.guildId,
+      tag: parsed.tag,
+      warToken,
+    });
+    if (!actionTarget.ok) {
+      await interaction.followUp({
+        ephemeral: true,
+        content: actionTarget.message,
+      });
+      return;
+    }
     const persistedAfterApply = await prisma.$transaction(async (tx) => {
-      await tx.currentWar.upsert({
-        where: {
-          clanTag_guildId: {
-            guildId: interaction.guildId!,
-            clanTag: `#${parsed.tag}`,
-          },
-        },
+      const saved = await saveCurrentWarMatchState({
+        db: tx,
+        war: actionTarget.war,
         create: {
           guildId: interaction.guildId!,
           clanTag: `#${parsed.tag}`,
@@ -10152,6 +10303,7 @@ export async function handleFwaMatchSyncActionButton(
           updatedAt: new Date(),
         },
       });
+      if (!saved) return null;
       return tx.currentWar.findUnique({
         where: {
           clanTag_guildId: {
@@ -10167,6 +10319,13 @@ export async function handleFwaMatchSyncActionButton(
         },
       });
     });
+    if (!persistedAfterApply) {
+      await interaction.followUp({
+        ephemeral: true,
+        content: STALE_WAR_VIEW_MESSAGE,
+      });
+      return;
+    }
     logFwaMatchTelemetry(
       "sync_action_applied",
       `user=${interaction.user.id} tag=${parsed.tag} site_sync=${syncAction.siteSyncNumber ?? "unknown"} site_match_type=${syncAction.siteMatchType ?? "unknown"} site_outcome=${syncAction.siteOutcome ?? "UNKNOWN"} site_points=${syncAction.siteFwaPoints ?? "unknown"} opponent_points=${syncAction.siteOpponentFwaPoints ?? "unknown"}`,
@@ -10246,6 +10405,9 @@ export async function handleFwaMatchSyncActionButton(
   }
 }
 
+const STALE_SKIP_BUTTON_MESSAGE =
+  "This SKIP button is out of date. Run /fwa match again.";
+
 export async function handleFwaMatchSkipSyncActionButton(
   interaction: ButtonInteraction,
 ): Promise<void> {
@@ -10282,14 +10444,27 @@ export async function handleFwaMatchSkipSyncActionButton(
     });
     return;
   }
+  const resolution = await resolveSkipSyncTarget(interaction.guildId);
+  if (!resolution.ok) {
+    await interaction.reply({
+      ephemeral: true,
+      content: describeSkipSyncDecline(resolution.reason),
+    });
+    return;
+  }
+  const { syncNumber, syncTime } = resolution.target;
   await interaction.reply({
     ephemeral: true,
-    content:
-      "Confirm SKIP? This action writes a SKIP row to ClanWarHistory and can affect clan logs.",
+    content: `Record SKIP for sync #${syncNumber} (<t:${Math.floor(syncTime.getTime() / 1000)}:f>)? This writes a SKIP row to ClanWarHistory and can affect clan logs.`,
     components: [
       new ActionRowBuilder<ButtonBuilder>().addComponents(
         new ButtonBuilder()
-          .setCustomId(buildMatchSkipSyncConfirmCustomId(parsed))
+          .setCustomId(
+            buildMatchSkipSyncConfirmCustomId({
+              ...parsed,
+              syncToken: encodeSkipSyncToken(resolution.target),
+            }),
+          )
           .setLabel("Confirm SKIP")
           .setStyle(ButtonStyle.Danger),
       ),
@@ -10333,169 +10508,39 @@ export async function handleFwaMatchSkipSyncConfirmButton(
     return;
   }
 
+  if (!parsed.syncToken) {
+    await interaction.reply({ ephemeral: true, content: STALE_SKIP_BUTTON_MESSAGE });
+    return;
+  }
+
   await interaction.deferUpdate();
   const clearProcessing = await showProcessingNotice(
     interaction,
     "⏳ Applying SKIP sync...",
   );
   try {
+    const liveWar = await new CoCService()
+      .getCurrentWar(`#${parsed.tag}`)
+      .catch(() => null);
     const tracked = await prisma.trackedClan.findFirst({
       where: { tag: { equals: `#${parsed.tag}`, mode: "insensitive" } },
       select: { name: true },
     });
-    let resolvedSyncNum: number | null = null;
-    const latestSync = await pointsSyncService.findLatestSyncNum({
+    const result = await recordSkipSync({
+      guildId: interaction.guildId,
       clanTag: parsed.tag,
+      clanName: tracked?.name ?? view.clanName ?? `#${parsed.tag}`,
+      syncToken: parsed.syncToken,
+      liveWar,
     });
-    if (latestSync !== null) {
-      resolvedSyncNum = latestSync;
-    } else {
-      const lastHistory = await prisma.clanWarHistory.findFirst({
-        where: {
-          clanTag: parsed.tag,
-          syncNumber: { not: null },
-          matchType: { in: ["MM", "BL", "SKIP"] },
-        },
-        orderBy: { warStartTime: "desc" },
-        select: { syncNumber: true },
+    if (result.status === "declined") {
+      await interaction.followUp({
+        ephemeral: true,
+        content: `SKIP not recorded. ${describeSkipSyncDecline(result.reason)}`,
       });
-      const previousSync = Number(lastHistory?.syncNumber ?? NaN);
-      if (Number.isFinite(previousSync)) {
-        resolvedSyncNum = Math.max(0, Math.trunc(previousSync) + 1);
-      }
+      return;
     }
 
-    const existingCurrent = await prisma.currentWar.findUnique({
-      where: {
-        clanTag_guildId: {
-          guildId: interaction.guildId,
-          clanTag: `#${parsed.tag}`,
-        },
-      },
-      select: {
-        warId: true,
-        startTime: true,
-      },
-    });
-    const existingMailConfig = await getCurrentWarMailConfig(
-      interaction.guildId,
-      parsed.tag,
-    );
-    const existingSkipHistory = existingMailConfig.skipSyncHistory;
-    const skipWarStart =
-      existingSkipHistory?.warStartUnix !== undefined &&
-      existingSkipHistory?.warStartUnix !== null
-        ? new Date(existingSkipHistory.warStartUnix * 1000)
-        : (existingCurrent?.startTime ??
-          new Date(Math.floor(Date.now() / (60 * 60 * 1000)) * 60 * 60 * 1000));
-    const skipOpponentTag = normalizeTag(
-      existingSkipHistory?.opponentTag ?? "SKIP",
-    );
-    const skipOpponentTagWithHash = `#${skipOpponentTag}`;
-    const clanTagWithHash = `#${parsed.tag}`;
-    const clanName = tracked?.name ?? view.clanName ?? clanTagWithHash;
-
-    let skipWarId: number | null =
-      existingSkipHistory?.warId !== null &&
-      existingSkipHistory?.warId !== undefined &&
-      Number.isFinite(existingSkipHistory?.warId)
-        ? Math.trunc(existingSkipHistory.warId)
-        : null;
-    if (skipWarId !== null) {
-      const rows = await prisma.$queryRaw<Array<{ warId: number }>>(
-        Prisma.sql`
-        INSERT INTO "ClanWarHistory"
-          ("warId","syncNumber","matchType","warStartTime","warEndTime","clanName","clanTag","opponentName","opponentTag","updatedAt")
-        VALUES
-          (${skipWarId}, ${resolvedSyncNum}, CAST(${"SKIP"} AS "WarMatchType"), ${skipWarStart}, NULL, ${clanName}, ${clanTagWithHash}, ${"SKIP"}, ${skipOpponentTagWithHash}, NOW())
-        ON CONFLICT ("warId")
-        DO UPDATE SET
-          "syncNumber" = EXCLUDED."syncNumber",
-          "matchType" = EXCLUDED."matchType",
-          "warStartTime" = EXCLUDED."warStartTime",
-          "warEndTime" = EXCLUDED."warEndTime",
-          "clanName" = EXCLUDED."clanName",
-          "clanTag" = EXCLUDED."clanTag",
-          "opponentName" = EXCLUDED."opponentName",
-          "opponentTag" = EXCLUDED."opponentTag",
-          "updatedAt" = NOW()
-        RETURNING "warId"
-      `,
-      );
-      const returned = Number(rows[0]?.warId ?? NaN);
-      if (Number.isFinite(returned)) skipWarId = Math.trunc(returned);
-    } else {
-      const rows = await prisma.$queryRaw<Array<{ warId: number }>>(
-        Prisma.sql`
-        INSERT INTO "ClanWarHistory"
-          ("syncNumber","matchType","warStartTime","warEndTime","clanName","clanTag","opponentName","opponentTag","updatedAt")
-        VALUES
-          (${resolvedSyncNum}, CAST(${"SKIP"} AS "WarMatchType"), ${skipWarStart}, NULL, ${clanName}, ${clanTagWithHash}, ${"SKIP"}, ${skipOpponentTagWithHash}, NOW())
-        ON CONFLICT ("warStartTime","clanTag","opponentTag")
-        DO UPDATE SET
-          "syncNumber" = EXCLUDED."syncNumber",
-          "matchType" = EXCLUDED."matchType",
-          "warEndTime" = EXCLUDED."warEndTime",
-          "clanName" = EXCLUDED."clanName",
-          "opponentName" = EXCLUDED."opponentName",
-          "updatedAt" = NOW()
-        RETURNING "warId"
-      `,
-      );
-      const returned = Number(rows[0]?.warId ?? NaN);
-      skipWarId = Number.isFinite(returned) ? Math.trunc(returned) : null;
-    }
-
-    await prisma.currentWar.upsert({
-      where: {
-        clanTag_guildId: {
-          guildId: interaction.guildId,
-          clanTag: `#${parsed.tag}`,
-        },
-      },
-      create: {
-        guildId: interaction.guildId,
-        clanTag: `#${parsed.tag}`,
-        channelId: interaction.channelId,
-        notify: false,
-        matchType: "SKIP",
-        inferredMatchType: false,
-        warId: skipWarId,
-        state: "notInWar",
-        clanName: tracked?.name ?? view.clanName ?? `#${parsed.tag}`,
-      },
-      update: {
-        channelId: interaction.channelId,
-        matchType: "SKIP",
-        inferredMatchType: false,
-        warId: skipWarId,
-        state: "notInWar",
-        updatedAt: new Date(),
-      },
-    });
-    const nextMailConfig: MatchMailConfig = {
-      ...existingMailConfig,
-      skipSyncHistory:
-        skipWarId !== null
-          ? {
-              warId: skipWarId,
-              warStartUnix: Math.floor(skipWarStart.getTime() / 1000),
-              opponentTag: skipOpponentTag,
-            }
-          : existingMailConfig.skipSyncHistory,
-    };
-    await saveCurrentWarMailConfig({
-      guildId: interaction.guildId,
-      tag: parsed.tag,
-      channelId: interaction.channelId,
-      mailConfig: nextMailConfig,
-    });
-
-    await markMatchLiveDataChanged({
-      guildId: interaction.guildId,
-      tag: parsed.tag,
-      channelId: interaction.channelId,
-    });
     const refreshed = await rebuildTrackedPayloadForTag(
       payload,
       interaction.guildId,
@@ -10510,7 +10555,6 @@ export async function handleFwaMatchSkipSyncConfirmButton(
       return;
     }
     fwaMatchCopyPayloads.set(parsed.key, refreshed);
-    const showMode = interaction.message.embeds.length > 0 ? "embed" : "copy";
     const nextView = refreshed.singleViews[parsed.tag];
     if (!nextView) {
       await interaction.followUp({
@@ -10519,22 +10563,21 @@ export async function handleFwaMatchSkipSyncConfirmButton(
       });
       return;
     }
-    await interaction.message.edit({
-      content:
-        showMode === "copy"
-          ? limitDiscordContent(nextView.copyText)
-          : undefined,
-      embeds: showMode === "embed" ? [nextView.embed] : [],
+    // The private prompt becomes the updated clan view. Only the interaction can
+    // edit an ephemeral message.
+    await interaction.editReply({
+      content: null,
+      embeds: [nextView.embed],
       components: buildFwaMatchCopyComponents(
         refreshed,
         refreshed.userId,
         parsed.key,
-        showMode,
+        "embed",
       ),
     });
     await interaction.followUp({
       ephemeral: true,
-      content: "SKIP confirmed. Clan logs updated.",
+      content: `SKIP confirmed for sync #${result.target.syncNumber}. Clan logs updated.`,
     });
   } finally {
     await clearProcessing();
@@ -10576,55 +10619,28 @@ export async function handleFwaMatchSkipSyncUndoButton(
     });
     return;
   }
+  if (!parsed.syncToken) {
+    await interaction.reply({ ephemeral: true, content: STALE_SKIP_BUTTON_MESSAGE });
+    return;
+  }
   await interaction.deferUpdate();
   const clearProcessing = await showProcessingNotice(
     interaction,
     "⏳ Undoing SKIP sync...",
   );
   try {
-    const current = await prisma.currentWar.findUnique({
-      where: {
-        clanTag_guildId: {
-          guildId: interaction.guildId,
-          clanTag: `#${parsed.tag}`,
-        },
-      },
-      select: { warId: true, channelId: true },
+    const result = await undoSkipSync({
+      guildId: interaction.guildId,
+      clanTag: parsed.tag,
+      syncToken: parsed.syncToken,
     });
-    const existingMailConfig = await getCurrentWarMailConfig(
-      interaction.guildId,
-      parsed.tag,
-    );
-    const skipWarId =
-      existingMailConfig.skipSyncHistory?.warId ?? current?.warId ?? null;
-    if (skipWarId !== null && Number.isFinite(skipWarId)) {
-      await prisma.clanWarHistory.deleteMany({
-        where: { warId: Math.trunc(skipWarId) },
+    if (result.status === "declined") {
+      await interaction.followUp({
+        ephemeral: true,
+        content: `Undo not applied. ${describeSkipSyncDecline(result.reason)}`,
       });
+      return;
     }
-    await prisma.currentWar.updateMany({
-      where: {
-        guildId: interaction.guildId,
-        clanTag: `#${parsed.tag}`,
-      },
-      data: {
-        warId: null,
-        matchType: null,
-        inferredMatchType: true,
-        updatedAt: new Date(),
-      },
-    });
-    await saveCurrentWarMailConfig({
-      guildId: interaction.guildId,
-      tag: parsed.tag,
-      channelId: current?.channelId ?? interaction.channelId,
-      mailConfig: existingMailConfig,
-    });
-    await markMatchLiveDataChanged({
-      guildId: interaction.guildId,
-      tag: parsed.tag,
-      channelId: interaction.channelId,
-    });
     const refreshed = await rebuildTrackedPayloadForTag(
       payload,
       interaction.guildId,
@@ -10648,11 +10664,10 @@ export async function handleFwaMatchSkipSyncUndoButton(
       });
       return;
     }
-    await interaction.message.edit({
+    // The view may be ephemeral, which only the interaction can edit.
+    await interaction.editReply({
       content:
-        showMode === "copy"
-          ? limitDiscordContent(nextView.copyText)
-          : undefined,
+        showMode === "copy" ? limitDiscordContent(nextView.copyText) : null,
       embeds: showMode === "embed" ? [nextView.embed] : [],
       components: buildFwaMatchCopyComponents(
         refreshed,
@@ -15760,6 +15775,51 @@ async function _buildLastWarMatchOverview(
   );
 }
 
+type SkippedClans = Awaited<ReturnType<typeof findSkippedClans>>;
+
+/** Purpose: read SKIP status for non-active views; a failed read only hides Undo. */
+async function loadSkippedClans(
+  guildId: string | null | undefined,
+  clanTags: string[],
+): Promise<SkippedClans> {
+  if (!guildId) return null;
+  return findSkippedClans(guildId, clanTags).catch((error) => {
+    console.warn(
+      `[fwa-match] event=skip_status_read outcome=failure guild_id=${guildId} error=${formatError(error)}`,
+    );
+    return null;
+  });
+}
+
+/**
+ * Purpose: take SKIP only from the sync's history record, ignoring a SKIP left on
+ * CurrentWar, which describes the previous war.
+ */
+function resolveNonActiveMatchType(
+  skipped: SkippedClans,
+  tag: string,
+  storedMatchType: string | null | undefined,
+): "FWA" | "BL" | "MM" | "SKIP" | null {
+  if (skipped?.clanTags.has(tag)) return "SKIP";
+  return storedMatchType === "FWA" ||
+    storedMatchType === "BL" ||
+    storedMatchType === "MM"
+    ? storedMatchType
+    : null;
+}
+
+function buildSkipSyncViewActions(
+  skipped: SkippedClans,
+  tag: string,
+): Pick<MatchView, "skipSyncAction" | "undoSkipSyncAction"> {
+  return skipped?.clanTags.has(tag)
+    ? {
+        skipSyncAction: null,
+        undoSkipSyncAction: { tag, syncToken: skipped.syncToken },
+      }
+    : { skipSyncAction: { tag }, undoSkipSyncAction: null };
+}
+
 async function buildTrackedMatchOverview(
   cocService: CoCService,
   sourceSync: number | null,
@@ -15854,6 +15914,11 @@ async function buildTrackedMatchOverview(
   );
   const scopedTrackedTags = scopedTracked.map(
     (clan) => `#${normalizeTag(clan.tag)}`,
+  );
+
+  const skipped = await loadSkippedClans(
+    guildId,
+    scopedTracked.map((clan) => clan.tag),
   );
 
   const warByClanTag = new Map<string, CurrentWarResult | null>();
@@ -16210,6 +16275,11 @@ async function buildTrackedMatchOverview(
         nonActiveMailProjection.mailStatusLine,
         ...preWarMailDebugLines,
       ];
+      const nonActiveMatchType = resolveNonActiveMatchType(
+        skipped,
+        clanTag,
+        sub?.matchType,
+      );
       const preWarCopyLine = buildFwaMatchCompactCopyLine({
         mailStatusEmoji,
         checklist: compactChecklist,
@@ -16217,9 +16287,7 @@ async function buildTrackedMatchOverview(
         clanName,
         opponentName: "unknown",
         opponentTag: null,
-        matchType:
-          (sub?.matchType as "FWA" | "BL" | "MM" | "SKIP" | null | undefined) ??
-          "UNKNOWN",
+        matchType: nonActiveMatchType ?? "UNKNOWN",
         outcome: null,
       });
       if (includeInOverview) {
@@ -16236,31 +16304,23 @@ async function buildTrackedMatchOverview(
           .setDescription(preWarLines.join("\n"))
           .setColor(
             resolveSingleClanMatchEmbedColor({
-              effectiveMatchType:
-                (sub?.matchType as
-                  | "FWA"
-                  | "BL"
-                  | "MM"
-                  | "SKIP"
-                  | "UNKNOWN"
-                  | null
-                  | undefined) ?? "UNKNOWN",
+              effectiveMatchType: nonActiveMatchType ?? "UNKNOWN",
               effectiveExpectedOutcome: null,
             }),
           ),
         copyText: limitDiscordContent(preWarCopyLine),
         matchTypeAction: null,
-        matchTypeCurrent:
-          (sub?.matchType as "FWA" | "BL" | "MM" | "SKIP" | null | undefined) ??
-          null,
+        matchTypeCurrent: nonActiveMatchType,
         inferredMatchType: false,
         outcomeAction: null,
         syncAction: null,
+        warToken: encodeCurrentWarToken(
+          toCurrentWarIdentity(sub?.startTime, sub?.opponentTag),
+        ),
         clanName,
         clanTag,
         mailStatusEmoji,
-        skipSyncAction: sub?.matchType === "SKIP" ? null : { tag: clanTag },
-        undoSkipSyncAction: sub?.matchType === "SKIP" ? { tag: clanTag } : null,
+        ...buildSkipSyncViewActions(skipped, clanTag),
       };
       continue;
     }
@@ -16395,6 +16455,11 @@ async function buildTrackedMatchOverview(
         nonActiveMailProjection.mailStatusLine,
         ...noOpponentMailDebugLines,
       ];
+      const nonActiveMatchType = resolveNonActiveMatchType(
+        skipped,
+        clanTag,
+        sub?.matchType,
+      );
       const noOpponentCopyLine = buildFwaMatchCompactCopyLine({
         mailStatusEmoji,
         checklist: compactChecklist,
@@ -16402,9 +16467,7 @@ async function buildTrackedMatchOverview(
         clanName,
         opponentName: "unknown",
         opponentTag: null,
-        matchType:
-          (sub?.matchType as "FWA" | "BL" | "MM" | "SKIP" | null | undefined) ??
-          "UNKNOWN",
+        matchType: nonActiveMatchType ?? "UNKNOWN",
         outcome: null,
       });
       if (includeInOverview) {
@@ -16421,32 +16484,24 @@ async function buildTrackedMatchOverview(
           .setDescription(noOpponentLines.join("\n"))
           .setColor(
             resolveSingleClanMatchEmbedColor({
-              effectiveMatchType:
-                (sub?.matchType as
-                  | "FWA"
-                  | "BL"
-                  | "MM"
-                  | "SKIP"
-                  | "UNKNOWN"
-                  | null
-                  | undefined) ?? "UNKNOWN",
+              effectiveMatchType: nonActiveMatchType ?? "UNKNOWN",
               effectiveExpectedOutcome: null,
             }),
           ),
         copyText: limitDiscordContent(noOpponentCopyLine),
         matchTypeAction: null,
-        matchTypeCurrent:
-          (sub?.matchType as "FWA" | "BL" | "MM" | "SKIP" | null | undefined) ??
-          null,
+        matchTypeCurrent: nonActiveMatchType,
         inferredMatchType: false,
         outcomeAction: null,
         syncAction: null,
+        warToken: encodeCurrentWarToken(
+          toCurrentWarIdentity(sub?.startTime, sub?.opponentTag),
+        ),
         clanName,
         clanTag,
         mailStatusEmoji,
         mailAction: nonActiveMailProjection.mailAction,
-        skipSyncAction: sub?.matchType === "SKIP" ? null : { tag: clanTag },
-        undoSkipSyncAction: sub?.matchType === "SKIP" ? { tag: clanTag } : null,
+        ...buildSkipSyncViewActions(skipped, clanTag),
       };
       continue;
     }
@@ -16815,14 +16870,13 @@ async function buildTrackedMatchOverview(
         `[fwa-points-materialization] action=preserve_same_war_points clan=#${clanTag} opponent=#${opponentTag} reason=no_current_evidence`,
       );
     }
-    if (guildId) {
-      await prisma.currentWar.upsert({
-        where: {
-          clanTag_guildId: {
-            guildId,
-            clanTag: `#${clanTag}`,
-          },
-        },
+    const renderedWar = toCurrentWarIdentity(
+      war?.startTime,
+      war?.opponent?.tag,
+    );
+    if (guildId && renderedWar) {
+      await saveCurrentWarMatchState({
+        war: renderedWar,
         create: {
           guildId,
           clanTag: `#${clanTag}`,
@@ -17262,6 +17316,7 @@ async function buildTrackedMatchOverview(
           ? { tag: clanTag, currentOutcome: effectiveExpectedOutcome }
           : null,
       syncAction,
+      warToken: encodeCurrentWarToken(renderedWar),
       clanName,
       clanTag,
       mailStatusEmoji,
@@ -20938,6 +20993,13 @@ export const Fwa: Command = {
           const clanName =
             sanitizeClanName(trackedClanMeta?.name ?? "") ?? `#${tag}`;
 
+          const skipped = await loadSkippedClans(interaction.guildId, [tag]);
+          const nonActiveMatchType = resolveNonActiveMatchType(
+            skipped,
+            tag,
+            subscription?.matchType,
+          );
+
           let singleView: MatchView;
           if (nonActiveMode === "no_opponent") {
             singleView = {
@@ -20957,15 +21019,7 @@ export const Fwa: Command = {
                 )
                 .setColor(
                   resolveSingleClanMatchEmbedColor({
-                    effectiveMatchType:
-                      (subscription?.matchType as
-                        | "FWA"
-                        | "BL"
-                        | "MM"
-                        | "SKIP"
-                        | "UNKNOWN"
-                        | null
-                        | undefined) ?? "UNKNOWN",
+                    effectiveMatchType: nonActiveMatchType ?? "UNKNOWN",
                     effectiveExpectedOutcome: null,
                   }),
                 ),
@@ -20981,20 +21035,21 @@ export const Fwa: Command = {
                 ].join("\n"),
               ),
               matchTypeAction: null,
-              matchTypeCurrent:
-                (subscription?.matchType as
-                  "FWA" | "BL" | "MM" | "SKIP" | null | undefined) ?? null,
+              matchTypeCurrent: nonActiveMatchType,
               inferredMatchType: false,
               outcomeAction: null,
               syncAction: null,
+              warToken: encodeCurrentWarToken(
+                toCurrentWarIdentity(
+                  subscription?.startTime,
+                  subscription?.opponentTag,
+                ),
+              ),
               clanName,
               clanTag: tag,
               mailStatusEmoji,
               mailAction: nonActiveMailProjection.mailAction,
-              skipSyncAction:
-                subscription?.matchType === "SKIP" ? null : { tag },
-              undoSkipSyncAction:
-                subscription?.matchType === "SKIP" ? { tag } : null,
+              ...buildSkipSyncViewActions(skipped, tag),
             };
           } else {
             const clanProfile = await cocService
@@ -21047,15 +21102,7 @@ export const Fwa: Command = {
                 .setDescription(preWarLines.join("\n"))
                 .setColor(
                   resolveSingleClanMatchEmbedColor({
-                    effectiveMatchType:
-                      (subscription?.matchType as
-                        | "FWA"
-                        | "BL"
-                        | "MM"
-                        | "SKIP"
-                        | "UNKNOWN"
-                        | null
-                        | undefined) ?? "UNKNOWN",
+                    effectiveMatchType: nonActiveMatchType ?? "UNKNOWN",
                     effectiveExpectedOutcome: null,
                   }),
                 ),
@@ -21063,19 +21110,20 @@ export const Fwa: Command = {
                 [`# ${preWarHeader}`, ...preWarLines].join("\n"),
               ),
               matchTypeAction: null,
-              matchTypeCurrent:
-                (subscription?.matchType as
-                  "FWA" | "BL" | "MM" | "SKIP" | null | undefined) ?? null,
+              matchTypeCurrent: nonActiveMatchType,
               inferredMatchType: false,
               outcomeAction: null,
               syncAction: null,
+              warToken: encodeCurrentWarToken(
+                toCurrentWarIdentity(
+                  subscription?.startTime,
+                  subscription?.opponentTag,
+                ),
+              ),
               clanName,
               clanTag: tag,
               mailStatusEmoji,
-              skipSyncAction:
-                subscription?.matchType === "SKIP" ? null : { tag },
-              undoSkipSyncAction:
-                subscription?.matchType === "SKIP" ? { tag } : null,
+              ...buildSkipSyncViewActions(skipped, tag),
             };
           }
           const payload = {
@@ -21366,14 +21414,13 @@ export const Fwa: Command = {
           explicitOutcome: effectiveOutcome,
           projectedOutcome: derivedOutcome,
         });
-        if (interaction.guildId) {
-          await prisma.currentWar.upsert({
-            where: {
-              clanTag_guildId: {
-                guildId: interaction.guildId,
-                clanTag: `#${tag}`,
-              },
-            },
+        const renderedWar = toCurrentWarIdentity(
+          war?.startTime,
+          war?.opponent?.tag,
+        );
+        if (interaction.guildId && renderedWar) {
+          await saveCurrentWarMatchState({
+            war: renderedWar,
             create: {
               guildId: interaction.guildId,
               clanTag: `#${tag}`,
@@ -21682,6 +21729,7 @@ export const Fwa: Command = {
         const singleView: MatchView = {
           embed,
           copyText,
+          warToken: encodeCurrentWarToken(renderedWar),
           matchTypeAction:
             inferredMatchType &&
             (matchType === "FWA" || matchType === "BL" || matchType === "MM")

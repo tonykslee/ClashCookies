@@ -12,6 +12,7 @@ import {
 import { Commands } from "../Commands";
 import { truncateDiscordContent } from "../helper/discordContent";
 import { formatError } from "../helper/formatError";
+import { redactLogText } from "../helper/logRedaction";
 import { buildNonNotifyingPostToChannelPayload } from "../helper/nonNotifyingPostToChannel";
 import { dozzleLog } from "../helper/dozzleLogger";
 import { CoCService } from "../services/CoCService";
@@ -335,9 +336,10 @@ function safeDiagnosticJson(
       2,
     );
     if (!text) return "null";
-    return text.length <= maxLength
-      ? text
-      : `${text.slice(0, maxLength)}...[len=${text.length}]`;
+    const safeText = redactLogText(text);
+    return safeText.length <= maxLength
+      ? safeText
+      : `${safeText.slice(0, maxLength)}...[len=${safeText.length}]`;
   } catch (error) {
     return truncateDiagnosticText(`"<unstringifiable:${formatError(error)}>"`, maxLength);
   }
@@ -357,6 +359,34 @@ function getDiscordRestErrorStatus(err: unknown): number | null {
   if (typeof status === "number" && Number.isFinite(status)) return status;
   if (typeof status === "string" && /^[0-9]+$/.test(status)) return Number(status);
   return null;
+}
+
+function summarizeDiscordPayload(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string") return redactLogText(truncateDiagnosticText(value, 500));
+  if (typeof value === "number" || typeof value === "boolean") return value;
+  if (Array.isArray(value)) {
+    return {
+      kind: "array",
+      length: value.length,
+      samples: value.slice(0, 3).map((item) => summarizeDiscordPayload(item)),
+    };
+  }
+  if (typeof value !== "object") return typeof value;
+
+  const object = value as Record<string, unknown>;
+  const summary: Record<string, unknown> = {
+    keys: Object.keys(object).slice(0, 32),
+  };
+  for (const key of ["code", "status", "name", "message", "error_description", "title", "detail"]) {
+    const item = object[key];
+    if (typeof item === "string" || typeof item === "number" || typeof item === "boolean") {
+      summary[key] = typeof item === "string" ? redactLogText(truncateDiagnosticText(item, 500)) : item;
+    } else if (key === "error" && item && typeof item === "object") {
+      summary[key] = summarizeDiscordPayload(item);
+    }
+  }
+  return summary;
 }
 
 function summarizeDiscordRestError(err: unknown): Record<string, unknown> {
@@ -388,44 +418,31 @@ function summarizeDiscordRestError(err: unknown): Record<string, unknown> {
     name: typeof error.name === "string" ? error.name : typeof err,
     message:
       typeof error.message === "string"
-        ? truncateDiagnosticText(error.message, 500)
-        : String(err ?? ""),
-    stack: typeof error.stack === "string" ? truncateDiagnosticText(error.stack, 2000) : null,
+        ? redactLogText(truncateDiagnosticText(error.message, 500))
+        : redactLogText(String(err ?? "")),
+    stack: typeof error.stack === "string" ? redactLogText(truncateDiagnosticText(error.stack, 2000)) : null,
     code: getDiscordRestErrorCode(err),
     status: getDiscordRestErrorStatus(err),
     method: typeof error.method === "string" ? error.method : null,
-    url: typeof error.url === "string" ? error.url : null,
-    rawError: error.rawError ?? null,
-    errors: error.errors ?? null,
-    requestBody: requestBody ?? null,
+    url: typeof error.url === "string" ? redactLogText(error.url) : null,
+    rawError: summarizeDiscordPayload(error.rawError),
+    errors: summarizeDiscordPayload(error.errors),
+    requestBody: requestBodyJsonKeys.length > 0 ? { json_keys: requestBodyJsonKeys } : null,
     requestBodyJsonKeys,
-    responseData: error.response?.data ?? null,
-    cause: error.cause ?? null,
+    responseData: summarizeDiscordPayload(error.response?.data),
+    cause: summarizeDiscordPayload(error.cause),
   };
-}
-
-function logHandlerRunCheckpoint(input: {
-  interaction: ChatInputCommandInteraction;
-  runId: string;
-  stage: "before_handler_run" | "after_handler_run";
-  handlerName: string;
-  runFnType?: string;
-  runFnName?: string;
-  handlerKeys?: string[];
-}): void {
-  console.log(
-    `[interaction] stage=${input.stage} command=${input.interaction.commandName} subcommand=${getInteractionSubcommandPath(input.interaction)} handler=${input.handlerName} guild=${input.interaction.guildId ?? "DM"} user=${input.interaction.user.id} interaction=${input.interaction.id} runId=${input.runId}${input.runFnType ? ` runFnType=${input.runFnType}` : ""}${input.runFnName ? ` runFnName=${input.runFnName}` : ""}${input.handlerKeys ? ` handlerKeys=${input.handlerKeys.join(",")}` : ""}`,
-  );
 }
 
 function logHandlerRunFailure(input: {
   interaction: ChatInputCommandInteraction;
   runId: string;
   handlerName: string;
+  durationMs: number;
   error: unknown;
 }): void {
   console.error(
-    `[interaction-error] stage=handler_run_failed command=${input.interaction.commandName} subcommand=${getInteractionSubcommandPath(input.interaction)} handler=${input.handlerName} guild=${input.interaction.guildId ?? "DM"} user=${input.interaction.user.id} interaction=${input.interaction.id} runId=${input.runId} deferred=${Boolean(input.interaction.deferred)} replied=${Boolean(input.interaction.replied)} error=${safeDiagnosticJson(summarizeDiscordRestError(input.error), 6000, 800)}`,
+    `[interaction-error] stage=handler_run_failed command=${input.interaction.commandName} subcommand=${getInteractionSubcommandPath(input.interaction)} handler=${input.handlerName} guild=${input.interaction.guildId ?? "DM"} user=${input.interaction.user.id} interaction=${input.interaction.id} runId=${input.runId} durationMs=${input.durationMs} deferred=${Boolean(input.interaction.deferred)} replied=${Boolean(input.interaction.replied)} error=${safeDiagnosticJson(summarizeDiscordRestError(input.error), 6000, 800)}`,
   );
 }
 
@@ -670,18 +687,6 @@ export default (client: Client, cocService: CoCService): void => {
 
     if (!interaction.isChatInputCommand()) return;
 
-    const user = `${interaction.user.tag} (${interaction.user.id})`;
-    const guild = interaction.guild
-      ? `${interaction.guild.name} (${interaction.guild.id})`
-      : "DM";
-    const options = interaction.options.data
-      .map((opt) => `${opt.name}=${String(opt.value ?? "")}`)
-      .join(", ");
-
-    dozzleLog.info(
-      `[cmd] user=${user} guild=${guild} command=/${interaction.commandName}` +
-        (options ? ` options={${options}}` : "")
-    );
     if (interaction.commandName === "compo") {
       const sub = interaction.options.getSubcommand(false) ?? "unknown";
       dozzleLog.debug(
@@ -2081,9 +2086,46 @@ const handleSlashCommand = async (
   const startedAtMs = Date.now();
   let lifecycleFinalized = false;
 
+  const logCommandOutcome = (input: {
+    status: "completed" | "failed";
+    outcome: "handler_completed" | "handler_failed";
+    durationMs: number;
+    errorCategory?: string;
+    errorCode?: string;
+    timeout?: boolean;
+  }) => {
+    const subcommandField = subcommand || "root";
+    const fields = [
+      "[interaction]",
+      "stage=command_outcome",
+      `command=${commandName}`,
+      `subcommand=${subcommandField}`,
+      `guild=${interaction.guildId ?? "DM"}`,
+      `user=${interaction.user.id}`,
+      `interaction=${interaction.id}`,
+      `runId=${runId}`,
+      `durationMs=${input.durationMs}`,
+      `status=${input.status}`,
+      `outcome=${input.outcome}`,
+    ];
+    if (input.errorCategory) fields.push(`errorCategory=${input.errorCategory}`);
+    if (input.errorCode) fields.push(`errorCode=${input.errorCode}`);
+    if (typeof input.timeout === "boolean") fields.push(`timeout=${input.timeout}`);
+    if (input.status === "failed") {
+      dozzleLog.error(fields.join(" "));
+      return;
+    }
+    dozzleLog.info(fields.join(" "));
+  };
+
   const recordSuccess = () => {
     if (lifecycleFinalized) return;
     lifecycleFinalized = true;
+    logCommandOutcome({
+      status: "completed",
+      outcome: "handler_completed",
+      durationMs: Date.now() - startedAtMs,
+    });
     telemetryIngest.recordCommandLifecycle({
       status: "success",
       guildId: interaction.guildId ?? "global",
@@ -2103,6 +2145,14 @@ const handleSlashCommand = async (
   }) => {
     if (lifecycleFinalized) return;
     lifecycleFinalized = true;
+    logCommandOutcome({
+      status: "failed",
+      outcome: "handler_failed",
+      durationMs: Date.now() - startedAtMs,
+      errorCategory: input.errorCategory,
+      errorCode: input.errorCode,
+      timeout: input.timeout,
+    });
     telemetryIngest.recordCommandLifecycle({
       status: "failure",
       guildId: interaction.guildId ?? "global",
@@ -2310,6 +2360,7 @@ const handleSlashCommand = async (
               interaction,
               runId,
               handlerName,
+              durationMs: Date.now() - executionStartedAtMs,
               error: err,
             });
           }

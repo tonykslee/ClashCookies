@@ -50,6 +50,8 @@ const prismaMock = vi.hoisted(() => ({
     findMany: vi.fn(),
     findFirst: vi.fn(),
     findUnique: vi.fn(),
+    createMany: vi.fn(),
+    updateMany: vi.fn(),
     upsert: vi.fn(),
   },
   warMailLifecycle: {
@@ -99,6 +101,7 @@ import {
   setPointsSnapshotCacheForTest,
 } from "../src/commands/Fwa";
 import { trackedMessageService } from "../src/services/TrackedMessageService";
+import * as skipSyncService from "../src/services/SkipSyncService";
 
 function mockBasesCompletionTransition(params: { checked?: boolean; completionActorUserId?: string | null }) {
   return {
@@ -537,6 +540,8 @@ describe("/fwa match response normalization", () => {
     prismaMock.currentWar.findFirst.mockResolvedValue(null);
     prismaMock.currentWar.findUnique.mockResolvedValue(null);
     prismaMock.currentWar.upsert.mockResolvedValue({});
+    prismaMock.currentWar.createMany.mockResolvedValue({ count: 0 });
+    prismaMock.currentWar.updateMany.mockResolvedValue({ count: 1 });
     prismaMock.warMailLifecycle.findFirst.mockResolvedValue(null);
     prismaMock.clanWarPlan.findFirst.mockResolvedValue(null);
     prismaMock.trackedMessage.findMany.mockResolvedValue([]);
@@ -1206,7 +1211,10 @@ describe("/fwa match response normalization", () => {
     );
     expect(view.effectiveRevisionFields?.expectedOutcome).toBe("WIN");
     expect(view.mailAction?.enabled).toBe(true);
-    const overviewUpsert = prismaMock.currentWar.upsert.mock.calls.at(-1)?.[0];
+    const overviewUpsert = {
+      create: prismaMock.currentWar.createMany.mock.calls.at(-1)?.[0].data[0],
+      update: prismaMock.currentWar.updateMany.mock.calls.at(-1)?.[0].data,
+    };
     expect(overviewUpsert).toEqual(
       expect.objectContaining({
         create: expect.objectContaining({
@@ -1350,12 +1358,89 @@ describe("/fwa match response normalization", () => {
     expect(view.mailAction?.enabled).toBe(false);
     expect(view.projectedFwaOutcome).toBeNull();
     expect(resolver.resolveMatchup).toHaveBeenCalledTimes(1);
-    for (const [payload] of prismaMock.currentWar.upsert.mock.calls) {
-      expect(payload.create?.fwaPoints).not.toBe(101);
-      expect(payload.create?.opponentFwaPoints).not.toBe(99);
-      expect(payload.update?.fwaPoints).not.toBe(101);
-      expect(payload.update?.opponentFwaPoints).not.toBe(99);
+    const savedStates = [
+      ...prismaMock.currentWar.createMany.mock.calls.map(([call]) => call.data[0]),
+      ...prismaMock.currentWar.updateMany.mock.calls.map(([call]) => call.data),
+    ];
+    for (const state of savedStates) {
+      expect(state.fwaPoints).not.toBe(101);
+      expect(state.opponentFwaPoints).not.toBe(99);
     }
+  });
+
+  /**
+   * Reads still show the displayed war; `heldWar` is what the row holds when the
+   * write arrives, applying the identity condition like the database would.
+   */
+  function useCurrentWarAtWriteTime(heldWar: { startTime: string; opponentTag: string }) {
+    const row = { saves: 0 };
+    prismaMock.currentWar.updateMany.mockImplementation(async ({ where }: any) => {
+      const matches =
+        where.startTime?.getTime() === new Date(heldWar.startTime).getTime() &&
+        where.opponentTag.in.includes(heldWar.opponentTag);
+      if (matches) row.saves += 1;
+      return { count: matches ? 1 : 0 };
+    });
+    return row;
+  }
+
+  const writeTimeRows = [
+    { name: "a different war", heldWar: { startTime: "2026-05-15T18:00:00.000Z", opponentTag: "#NEXTOPP" }, saves: 0 },
+    { name: "the displayed war", heldWar: { startTime: "2026-05-13T18:00:00.000Z", opponentTag: "#OPP" }, saves: 1 },
+  ];
+
+  it.each(writeTimeRows)("saves overview match state only when CurrentWar holds $name", async ({ heldWar, saves }) => {
+    const { resolver, cocService } = configurePartialOverviewFixture({
+      clanBalance: 101,
+      opponentBalance: 99,
+    });
+    const row = useCurrentWarAtWriteTime(heldWar);
+
+    const result = await buildTrackedMatchOverviewForTest(
+      cocService as any,
+      102,
+      "guild-1",
+      undefined,
+      null,
+      {
+        includeActualSheet: false,
+        pointsEstimateResolver: resolver as any,
+        pointsSnapshotProvider: vi.fn(async () => null as any),
+      },
+    );
+
+    expect(prismaMock.currentWar.updateMany).toHaveBeenCalledTimes(1);
+    expect(row.saves).toBe(saves);
+    expect(prismaMock.currentWar.upsert).not.toHaveBeenCalled();
+    expect(result.singleViews.HOME.warToken).toMatch(/^[0-9a-z]+-OPP$/);
+  });
+
+  it.each(writeTimeRows)("saves single-clan view match state only when CurrentWar holds $name", async ({ heldWar, saves }) => {
+    const { cocService } = configureRoutineMailRenderFixture();
+    const row = useCurrentWarAtWriteTime(heldWar);
+    // Tracked, but absent from the overview, so the single-clan path renders it.
+    prismaMock.trackedClan.findFirst.mockResolvedValue({ tag: "#HOME", name: "Home" });
+    prismaMock.trackedClan.findMany.mockResolvedValue([]);
+    prismaMock.currentWar.findMany.mockResolvedValue([]);
+    // The single-clan path refetches points; keep it off the network.
+    vi.spyOn(axios, "get").mockResolvedValue({
+      status: 200,
+      data: "<html><body><p>Point Balance: 100</p></body></html>",
+    } as any);
+    const run = makeMatchInteraction({ tag: "HOME" });
+
+    await Fwa.run({} as any, run.interaction as any, cocService as any);
+
+    expect(prismaMock.currentWar.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          startTime: new Date("2026-05-13T18:00:00.000Z"),
+          opponentTag: { in: ["OPP", "#OPP"] },
+        }),
+      }),
+    );
+    expect(row.saves).toBe(saves);
+    expect(prismaMock.currentWar.upsert).not.toHaveBeenCalled();
   });
 
   it("shows exact-war stored balances diagnostically after a resolver failure in both views", async () => {
@@ -1397,11 +1482,13 @@ describe("/fwa match response normalization", () => {
     expect(singleView.mailAction?.enabled).toBe(false);
     expect(resolver.resolveMatchup).toHaveBeenCalledTimes(1);
     expect(prismaMock.clanPointsSync.upsert).not.toHaveBeenCalled();
-    for (const [payload] of prismaMock.currentWar.upsert.mock.calls) {
-      expect(payload.create?.fwaPoints).not.toBe(100);
-      expect(payload.create?.opponentFwaPoints).not.toBe(98);
-      expect(payload.update?.fwaPoints).not.toBe(100);
-      expect(payload.update?.opponentFwaPoints).not.toBe(98);
+    const savedStates = [
+      ...prismaMock.currentWar.createMany.mock.calls.map(([call]) => call.data[0]),
+      ...prismaMock.currentWar.updateMany.mock.calls.map(([call]) => call.data),
+    ];
+    for (const state of savedStates) {
+      expect(state.fwaPoints).not.toBe(100);
+      expect(state.opponentFwaPoints).not.toBe(98);
     }
   });
 
@@ -2451,5 +2538,60 @@ describe("/fwa match response normalization", () => {
         content: "Only administrators can use this command.",
       }),
     );
+  });
+});
+
+describe("/fwa match SKIP status", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    clearPointsSnapshotCachesForTest();
+    prismaMock.$queryRaw.mockResolvedValue([]);
+    prismaMock.clanPointsSync.findFirst.mockResolvedValue(null);
+    prismaMock.clanPointsSync.findMany.mockResolvedValue([]);
+    prismaMock.trackedClan.findMany.mockResolvedValue([
+      { tag: "#HOME", name: "Home", shortName: "H", mailChannelId: null },
+    ]);
+    prismaMock.trackedClan.findUnique.mockResolvedValue(null);
+    prismaMock.currentWar.findFirst.mockResolvedValue(null);
+    prismaMock.currentWar.findUnique.mockResolvedValue(null);
+    prismaMock.warMailLifecycle.findFirst.mockResolvedValue(null);
+    prismaMock.trackedMessage.findMany.mockResolvedValue([]);
+    prismaMock.trackedMessage.findFirst.mockResolvedValue(null);
+  });
+
+  async function renderNotInWar(skippedTags: string[], storedMatchType: string) {
+    prismaMock.currentWar.findMany.mockResolvedValue([
+      { clanTag: "#HOME", state: "notInWar", matchType: storedMatchType, inferredMatchType: false },
+    ]);
+    const skipSpy = vi.spyOn(skipSyncService, "findSkippedClans").mockResolvedValue({
+      syncToken: "abc-598",
+      clanTags: new Set(skippedTags),
+    });
+    const result = await buildTrackedMatchOverviewForTest(
+      { getCurrentWar: vi.fn().mockResolvedValue({ state: "notInWar" }) } as any,
+      102,
+      "guild-1",
+      undefined,
+      null,
+      { includeActualSheet: false, pointsSnapshotProvider: vi.fn(async () => null as any) },
+    );
+    expect(skipSpy).toHaveBeenCalledWith("guild-1", ["#HOME"]);
+    return result.singleViews.HOME;
+  }
+
+  it("takes SKIP and its Undo binding from the sync's history record", async () => {
+    const view = await renderNotInWar(["HOME"], "FWA");
+
+    expect(view.matchTypeCurrent).toBe("SKIP");
+    expect(view.skipSyncAction).toBeNull();
+    expect(view.undoSkipSyncAction).toEqual({ tag: "HOME", syncToken: "abc-598" });
+  });
+
+  it("ignores a SKIP left on CurrentWar when the sync has no record", async () => {
+    const view = await renderNotInWar([], "SKIP");
+
+    expect(view.matchTypeCurrent).toBeNull();
+    expect(view.skipSyncAction).toEqual({ tag: "HOME" });
+    expect(view.undoSkipSyncAction).toBeNull();
   });
 });

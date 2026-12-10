@@ -6,6 +6,8 @@ const prismaMock = vi.hoisted(() => ({
   },
   currentWar: {
     findMany: vi.fn(),
+    findUnique: vi.fn(),
+    createMany: vi.fn(),
     upsert: vi.fn(),
   },
   clanPointsSync: {
@@ -750,7 +752,8 @@ describe("FwaMatchChecklistStateService checklist expiry", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-05-13T16:00:00.000Z"));
     vi.clearAllMocks();
-    prismaMock.currentWar.upsert.mockResolvedValue(null);
+    prismaMock.currentWar.createMany.mockResolvedValue({ count: 1 });
+    prismaMock.currentWar.findUnique.mockResolvedValue(null);
     prismaMock.trackedClan.findMany.mockResolvedValue([
       { tag: "#PYPY", clanBadge: "<:rr:111>", name: "Alpha", shortName: "A" },
       { tag: "#PYPL", clanBadge: "<:twc:222>", name: "Bravo", shortName: "B" },
@@ -3343,20 +3346,7 @@ describe("FwaMatchChecklistStateService checklist expiry", () => {
       "A | 🟢 | ❌ Bases not checked ⚠️",
     );
     expect(projectionResolver.resolveMatchup).toHaveBeenCalledTimes(2);
-    expect(prismaMock.currentWar.upsert.mock.calls).toEqual(
-      expect.arrayContaining([
-        [
-          expect.objectContaining({
-            update: expect.objectContaining({
-              startTime: new Date(liveStartTime),
-              opponentTag: "NEWOPP",
-              fwaPoints: null,
-              opponentFwaPoints: null,
-            }),
-          }),
-        ],
-      ]),
-    );
+    expect(prismaMock.currentWar.upsert).not.toHaveBeenCalled();
   });
 
   it("projects a newly created reconciled CurrentWar without a prior row", async () => {
@@ -3412,7 +3402,7 @@ describe("FwaMatchChecklistStateService checklist expiry", () => {
       "A | 🟢 | ❌ Bases not checked ⚠️",
     );
     expect(projectionResolver.resolveMatchup).toHaveBeenCalledTimes(2);
-    expect(prismaMock.currentWar.upsert).toHaveBeenCalled();
+    expect(prismaMock.currentWar.createMany).toHaveBeenCalled();
   });
 
   it("does not project Bases when reconciliation is unavailable for a different live war", async () => {
@@ -3821,7 +3811,7 @@ describe("FwaMatchChecklistStateService checklist expiry", () => {
     expect(basesState.rows[0].basesStatus).toBe("not_checked");
   });
 
-  it("loads sync evidence only after reconciling the live identity for both checklist views", async () => {
+  it("loads sync evidence for the projected live identity in both checklist views", async () => {
     const oldStartTime = new Date("2026-09-08T18:00:00.000Z");
     const newStartTime = "2026-09-09T18:00:00.000Z";
     const staleCurrentWar = {
@@ -3842,14 +3832,6 @@ describe("FwaMatchChecklistStateService checklist expiry", () => {
       { tag: "#PYPY", clanBadge: "<:rr:111>", name: "Alpha", shortName: "A" },
     ]);
     prismaMock.currentWar.findMany.mockResolvedValue([staleCurrentWar]);
-    prismaMock.currentWar.upsert.mockImplementation(async ({ update }: any) => ({
-      ...staleCurrentWar,
-      ...update,
-      warId: null,
-      opponentTag: "NEWOPP",
-      opponentName: "New Opponent",
-      clanName: "Alpha",
-    }));
     prismaMock.clanPointsSync.findMany.mockResolvedValue([
       makePersistedSyncRow({
         startTimeIso: newStartTime,
@@ -3887,11 +3869,8 @@ describe("FwaMatchChecklistStateService checklist expiry", () => {
     expect(mailState.rows[0].compactCopyLine).toContain("#NEWOPP");
     expect(mailState.rows[0].compactCopyLine).toContain("⚠️");
     expect(basesState.rows[0].matchType).toBe("FWA");
-    expect(prismaMock.currentWar.upsert).toHaveBeenCalledTimes(2);
+    expect(prismaMock.currentWar.upsert).not.toHaveBeenCalled();
     expect(prismaMock.clanPointsSync.findMany).toHaveBeenCalledTimes(2);
-    expect(
-      prismaMock.currentWar.upsert.mock.invocationCallOrder[0],
-    ).toBeLessThan(prismaMock.clanPointsSync.findMany.mock.invocationCallOrder[0]);
   });
 
   it("does not upsert CurrentWar when persisted and live identity metadata are identical", async () => {

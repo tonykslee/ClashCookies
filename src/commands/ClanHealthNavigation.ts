@@ -7,6 +7,7 @@ import {
 } from "discord.js";
 import { normalizeClashTagBareInput } from "../helper/clashTag";
 import { splitDiscordLineMessages } from "../helper/discordLineMessageSplit";
+import { formatError } from "../helper/formatError";
 import {
   buildClanHealthHistoricalCutoff,
   CLAN_HEALTH_MAX_WINDOW_DAYS,
@@ -944,7 +945,7 @@ export async function handleClanHealthNavigationButtonInteraction(
   } catch (error) {
     outcome("failed");
     console.error(
-      `[clan-health-drilldown] action=${action} guild=${interaction.guildId ?? "DM"} clan=${clanTag} user=${interaction.user.id} error=${String(error)}`,
+      `[clan-health-drilldown] action=${action} guild=${interaction.guildId ?? "DM"} clan=${clanTag} user=${interaction.user.id} error=${formatError(error)}`,
     );
     await interaction
       .editReply("Failed to open this Clan Health detail. Please try again.")

@@ -26,6 +26,7 @@ export type MatchTypeActionParams = {
   userId: string;
   tag: string;
   targetType: "FWA" | "BL" | "MM";
+  warToken?: string | null;
 };
 
 export type MatchTypeEditParams = {
@@ -51,12 +52,15 @@ export type MatchSyncActionParams = {
   userId: string;
   key: string;
   tag: string;
+  warToken?: string | null;
 };
 
 export type MatchSkipSyncActionParams = {
   userId: string;
   key: string;
   tag: string;
+  /** Sync that Confirm and Undo are bound to; absent on buttons rendered before binding. */
+  syncToken?: string | null;
 };
 
 export type FwaMatchTieBreakerParams = {
@@ -221,19 +225,27 @@ export function isFwaMatchAllianceButtonCustomId(customId: string): boolean {
 
 /** Purpose: build custom-id for match-type override action button. */
 export function buildMatchTypeActionCustomId(params: MatchTypeActionParams): string {
-  return `${FWA_MATCH_TYPE_ACTION_PREFIX}:${params.userId}:${normalizeTag(params.tag)}:${params.targetType}`;
+  const id = `${FWA_MATCH_TYPE_ACTION_PREFIX}:${params.userId}:${normalizeTag(params.tag)}:${params.targetType}`;
+  return params.warToken ? `${id}:${params.warToken}` : id;
 }
 
 /** Purpose: parse match-type override action custom-id payload. */
 export function parseMatchTypeActionCustomId(customId: string): MatchTypeActionParams | null {
-  const values = parseCustomIdParts(customId, FWA_MATCH_TYPE_ACTION_PREFIX, 4);
+  const values =
+    parseCustomIdParts(customId, FWA_MATCH_TYPE_ACTION_PREFIX, 5) ??
+    parseCustomIdParts(customId, FWA_MATCH_TYPE_ACTION_PREFIX, 4);
   if (!values) return null;
-  const [userId, rawTag, rawTargetType] = values;
+  const [userId, rawTag, rawTargetType, warToken] = values;
   const targetType = rawTargetType === "FWA" || rawTargetType === "BL" || rawTargetType === "MM"
     ? rawTargetType
     : null;
   if (!targetType) return null;
-  return { userId, tag: normalizeTag(rawTag), targetType };
+  return {
+    userId,
+    tag: normalizeTag(rawTag),
+    targetType,
+    ...(warToken ? { warToken } : {}),
+  };
 }
 
 /** Purpose: detect match-type override action button prefix. */
@@ -317,14 +329,22 @@ export function isFwaMailOutcomeSelectionButtonCustomId(customId: string): boole
 
 /** Purpose: build custom-id for sync data action button. */
 export function buildMatchSyncActionCustomId(params: MatchSyncActionParams): string {
-  return `${FWA_MATCH_SYNC_ACTION_PREFIX}:${params.userId}:${params.key}:${normalizeTag(params.tag)}`;
+  const id = `${FWA_MATCH_SYNC_ACTION_PREFIX}:${params.userId}:${params.key}:${normalizeTag(params.tag)}`;
+  return params.warToken ? `${id}:${params.warToken}` : id;
 }
 
 /** Purpose: parse sync data action custom-id payload. */
 export function parseMatchSyncActionCustomId(customId: string): MatchSyncActionParams | null {
-  const values = parseCustomIdParts(customId, FWA_MATCH_SYNC_ACTION_PREFIX, 4);
+  const values =
+    parseCustomIdParts(customId, FWA_MATCH_SYNC_ACTION_PREFIX, 5) ??
+    parseCustomIdParts(customId, FWA_MATCH_SYNC_ACTION_PREFIX, 4);
   if (!values) return null;
-  return { userId: values[0], key: values[1], tag: normalizeTag(values[2]) };
+  return {
+    userId: values[0],
+    key: values[1],
+    tag: normalizeTag(values[2]),
+    ...(values[3] ? { warToken: values[3] } : {}),
+  };
 }
 
 /** Purpose: detect sync data action button prefix. */
@@ -351,14 +371,22 @@ export function isFwaMatchSkipSyncActionButtonCustomId(customId: string): boolea
 
 /** Purpose: build custom-id for skip-sync confirmation button. */
 export function buildMatchSkipSyncConfirmCustomId(params: MatchSkipSyncActionParams): string {
-  return `${FWA_MATCH_SKIP_SYNC_CONFIRM_PREFIX}:${params.userId}:${params.key}:${normalizeTag(params.tag)}`;
+  const id = `${FWA_MATCH_SKIP_SYNC_CONFIRM_PREFIX}:${params.userId}:${params.key}:${normalizeTag(params.tag)}`;
+  return params.syncToken ? `${id}:${params.syncToken}` : id;
 }
 
 /** Purpose: parse skip-sync confirmation custom-id payload. */
 export function parseMatchSkipSyncConfirmCustomId(customId: string): MatchSkipSyncActionParams | null {
-  const values = parseCustomIdParts(customId, FWA_MATCH_SKIP_SYNC_CONFIRM_PREFIX, 4);
+  const values =
+    parseCustomIdParts(customId, FWA_MATCH_SKIP_SYNC_CONFIRM_PREFIX, 5) ??
+    parseCustomIdParts(customId, FWA_MATCH_SKIP_SYNC_CONFIRM_PREFIX, 4);
   if (!values) return null;
-  return { userId: values[0], key: values[1], tag: normalizeTag(values[2]) };
+  return {
+    userId: values[0],
+    key: values[1],
+    tag: normalizeTag(values[2]),
+    ...(values[3] ? { syncToken: values[3] } : {}),
+  };
 }
 
 /** Purpose: detect skip-sync confirmation button prefix. */
@@ -368,14 +396,22 @@ export function isFwaMatchSkipSyncConfirmButtonCustomId(customId: string): boole
 
 /** Purpose: build custom-id for skip-sync undo button. */
 export function buildMatchSkipSyncUndoCustomId(params: MatchSkipSyncActionParams): string {
-  return `${FWA_MATCH_SKIP_SYNC_UNDO_PREFIX}:${params.userId}:${params.key}:${normalizeTag(params.tag)}`;
+  const id = `${FWA_MATCH_SKIP_SYNC_UNDO_PREFIX}:${params.userId}:${params.key}:${normalizeTag(params.tag)}`;
+  return params.syncToken ? `${id}:${params.syncToken}` : id;
 }
 
 /** Purpose: parse skip-sync undo custom-id payload. */
 export function parseMatchSkipSyncUndoCustomId(customId: string): MatchSkipSyncActionParams | null {
-  const values = parseCustomIdParts(customId, FWA_MATCH_SKIP_SYNC_UNDO_PREFIX, 4);
+  const values =
+    parseCustomIdParts(customId, FWA_MATCH_SKIP_SYNC_UNDO_PREFIX, 5) ??
+    parseCustomIdParts(customId, FWA_MATCH_SKIP_SYNC_UNDO_PREFIX, 4);
   if (!values) return null;
-  return { userId: values[0], key: values[1], tag: normalizeTag(values[2]) };
+  return {
+    userId: values[0],
+    key: values[1],
+    tag: normalizeTag(values[2]),
+    ...(values[3] ? { syncToken: values[3] } : {}),
+  };
 }
 
 /** Purpose: detect skip-sync undo button prefix. */

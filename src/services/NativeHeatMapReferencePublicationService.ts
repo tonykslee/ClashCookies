@@ -65,8 +65,18 @@ export type NativeHeatMapReferenceGenerationPreview = {
     role: string;
     inputDigest: string;
     qualityEvidenceIds: readonly string[];
-    weightProvenance: Readonly<{ RAW: number; DEFERRED: number; ESTIMATED: number; UNRESOLVED: number }>;
+    weightProvenance: Readonly<{ RAW: number; DEFERRED: number; ESTIMATED: number; UNRESOLVED: number; weightAge?: PersistedWeightAgeEvidence }>;
   }[];
+};
+
+/** Why a selected roster's weights were accepted, persisted with its lineage row. */
+type PersistedWeightAgeEvidence = {
+  class: string;
+  clanSubmittedAtIso: string | null;
+  catalogSyncedAtIso: string | null;
+  rosterFirstObservedAtIso: string;
+  rosterLastConfirmedAtIso: string;
+  changeEvidenceObservationIds: readonly string[];
 };
 
 export type NativeHeatMapReferenceRead = {
@@ -223,6 +233,18 @@ export function buildNativeHeatMapReferencePreview(
   const selectionStatusByObservationId = new Map(
     (aggregation?.selectedObservations ?? []).map((row) => [row.observationId, row.status]),
   );
+  const weightAgeByObservationId = new Map<string, PersistedWeightAgeEvidence>(
+    (aggregation?.selectedObservations ?? []).flatMap((row) => row.weightAge
+      ? [[row.observationId, {
+          class: row.weightAge.class,
+          clanSubmittedAtIso: row.weightAge.clanSubmittedAtIso,
+          catalogSyncedAtIso: aggregation!.population.catalogSyncedAtIso,
+          rosterFirstObservedAtIso: row.firstObservedAtIso,
+          rosterLastConfirmedAtIso: row.lastConfirmedAtIso,
+          changeEvidenceObservationIds: [...row.weightAge.changeEvidenceObservationIds],
+        }] as const]
+      : []),
+  );
   const lineage = selected.map((row, ordinal) => ({
     ordinal,
     observationId: row.observationId,
@@ -243,6 +265,7 @@ export function buildNativeHeatMapReferencePreview(
       DEFERRED: row.weightProvenance?.DEFERRED ?? 0,
       ESTIMATED: row.weightProvenance?.ESTIMATED ?? 0,
       UNRESOLVED: row.weightProvenance?.UNRESOLVED ?? 0,
+      ...(weightAgeByObservationId.has(row.observationId) ? { weightAge: weightAgeByObservationId.get(row.observationId)! } : {}),
     },
   }));
   const bands = candidate.bandDefinitions.map((band) => ({ ...band }));
@@ -393,6 +416,9 @@ function persistedContentFingerprint(generation: {
   });
 }
 
+/** Publication always covers exactly the 30 days before the cutoff, whatever the caller passed. */
+export const NATIVE_REFERENCE_PUBLICATION_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+
 export function validatePublishableCandidate(candidate: NativeReferenceCandidateArtifact): string | null {
   const canonicalReason = canonicalPolicyReason(candidate);
   if (canonicalReason) return canonicalReason;
@@ -400,6 +426,8 @@ export function validatePublishableCandidate(candidate: NativeReferenceCandidate
   if (candidate.evidenceTrust !== NATIVE_REFERENCE_RETAINED_OBSERVATION_EVIDENCE_TRUST) return "publication_requires_retained_observation_trust";
   const aggregation = candidate.observationAggregation;
   if (!aggregation || aggregation.coverageStatus !== "VERIFIED") return "publication_requires_verified_local_coverage";
+  if (aggregation.mode !== "PUBLICATION") return "publication_requires_non_replay_candidate";
+  if (Date.parse(candidate.evaluationAtIso) - Date.parse(candidate.eraPolicy.eraStartIso) !== NATIVE_REFERENCE_PUBLICATION_WINDOW_MS) return "publication_requires_thirty_day_window";
   if (aggregation.lineage.length === 0 || aggregation.selectedObservations.length === 0) return "publication_requires_nonempty_lineage";
   if (aggregation.lineage.some((row) => !row.observationId.trim() || !row.rosterFingerprint.trim() || row.qualityEvidenceIds.length === 0)) return "publication_requires_quality_evidence_lineage";
   if (candidate.overallStatus === "UNKNOWN" || !candidate.diagnostics.some((diagnostic) => diagnostic.status === "SUPPORTED" && diagnostic.distinctQualifyingClanCount >= candidate.sampleThreshold)) return "publication_requires_supported_band";
@@ -416,6 +444,7 @@ export class NativeHeatMapReferencePublicationService {
       sampleThreshold: candidate.sampleThreshold,
       bandDefinitions: candidate.bandDefinitions,
       defermentScope: candidate.observationAggregation?.defermentScope ?? undefined,
+      recordedCatalogSyncedAtIso: candidate.observationAggregation?.population.catalogSyncedAtIso ?? undefined,
     }),
   ) {}
 

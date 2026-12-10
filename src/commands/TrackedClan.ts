@@ -89,6 +89,7 @@ import {
   replaceTrackedClanRepsForClan,
 } from "../services/TrackedClanRepService";
 import { toFailureTelemetry } from "../services/telemetry/ingest";
+import { createCurrentWarRowIfMissing } from "../services/ActiveWarIdentityReconciliationService";
 
 const CUSTOM_EMOJI_PATTERN = /^<(a?):([A-Za-z0-9_]+):(\d+)>$/;
 const SHORTCODE_EMOJI_PATTERN = /^:([A-Za-z0-9_]+):$/;
@@ -3721,36 +3722,19 @@ export const TrackedClan: Command = {
                 )
               )
             : null;
-          await prisma.currentWar.upsert({
-            where: {
-              clanTag_guildId: {
-                guildId: interaction.guildId,
-                clanTag: tag,
-              },
-            },
-            create: {
-              guildId: interaction.guildId,
-              clanTag: tag,
-              channelId: interaction.channelId,
-              notify: false,
-              state,
-              prepStartTime,
-              startTime: warStartTime,
-              endTime: warEndTime,
-              opponentTag: opponentTag || null,
-              opponentName: opponentName,
-              clanName: saved.name ?? null,
-            },
-            update: {
-              clanName: saved.name ?? null,
-              state,
-              prepStartTime,
-              startTime: warStartTime,
-              endTime: warEndTime,
-              opponentTag: opponentTag || null,
-              opponentName: opponentName,
-              updatedAt: new Date(),
-            },
+          // The war poller owns existing war state; configure only seeds a new row.
+          await createCurrentWarRowIfMissing({
+            guildId: interaction.guildId,
+            clanTag: tag,
+            channelId: interaction.channelId,
+            notify: false,
+            state,
+            prepStartTime,
+            startTime: warStartTime,
+            endTime: warEndTime,
+            opponentTag: opponentTag || null,
+            opponentName: opponentName,
+            clanName: saved.name ?? null,
           });
         }
 

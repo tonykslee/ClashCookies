@@ -1,4 +1,5 @@
 import { format } from "node:util";
+import { redactLogText } from "./logRedaction";
 
 export type DozzleLogLevel = "trace" | "debug" | "info" | "warn" | "error" | "fatal";
 
@@ -23,7 +24,7 @@ let dozzleConsoleInstalled = false;
 
 /** Purpose: prefix an app-owned log line with a Dozzle-recognizable level token. */
 export function formatDozzleLogLine(level: DozzleLogLevel, message: string): string {
-  const normalized = String(message ?? "").trim();
+  const normalized = redactLogText(message).trim();
   return normalized ? `[${level}] ${normalized}` : `[${level}]`;
 }
 

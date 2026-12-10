@@ -43,6 +43,14 @@ jobs:
           [[ "$IMMUTABLE_WORKFLOW_REVISION" =~ ^[0-9a-f]{40}$ ]]
           test "$IMMUTABLE_WORKFLOW_REVISION" = "$IMMUTABLE_APPROVED_MAIN_SHA"
 
+      - name: Require a valid SSH host fingerprint
+        env:
+          SSH_HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          test -n "$SSH_HOST_FINGERPRINT"
+          [[ "$SSH_HOST_FINGERPRINT" =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]]
+
       - name: Deploy to droplet over SSH
         uses: appleboy/ssh-action@v1.0.3
         env:
@@ -54,6 +62,7 @@ jobs:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
+          fingerprint: ${{ secrets.SSH_HOST_FINGERPRINT }}
           port: ${{ secrets.SSH_PORT || 22 }}
           # 180 minutes exceeds the version-controlled procedure's default
           # 165-minute worst-case budget, including recovery and cleanup.

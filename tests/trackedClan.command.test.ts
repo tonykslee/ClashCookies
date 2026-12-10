@@ -50,6 +50,7 @@ const prismaMock = vi.hoisted(() => {
       findMany: vi.fn(),
     },
     currentWar: {
+      createMany: vi.fn(),
       deleteMany: vi.fn(),
       upsert: vi.fn(),
     },
@@ -3112,6 +3113,32 @@ describe("/clan command behavior", () => {
       }),
     );
     expect(getReplyContent(interaction)).toContain("chatChannel: <#chat-channel-1>");
+  });
+
+  it("never overwrites existing war state from /clan configure when the war lookup fails", async () => {
+    prismaMock.trackedClan.findUnique.mockResolvedValueOnce({ tag: "#2QG2C08UP" });
+    prismaMock.trackedClan.upsert.mockResolvedValueOnce({
+      tag: "#2QG2C08UP",
+      name: "Alpha Clan",
+      loseStyle: "TRIPLE_TOP_30",
+    });
+    prismaMock.currentWar.createMany.mockResolvedValue({ count: 0 });
+    const interaction = createInteraction({
+      subcommand: "configure",
+      strings: { tag: "#2QG2C08UP" },
+    });
+    const cocService = {
+      getClan: vi.fn().mockResolvedValue({ name: "Alpha Clan" }),
+      getCurrentWar: vi.fn().mockRejectedValue(new Error("unavailable")),
+    };
+
+    await TrackedClan.run({} as any, interaction as any, cocService as any);
+
+    expect(prismaMock.currentWar.createMany).toHaveBeenCalledTimes(1);
+    expect(prismaMock.currentWar.createMany).toHaveBeenCalledWith(
+      expect.objectContaining({ skipDuplicates: true }),
+    );
+    expect(prismaMock.currentWar.upsert).not.toHaveBeenCalled();
   });
 
   it("preserves an existing chatChannelId when /clan configure omits chat-channel", async () => {
