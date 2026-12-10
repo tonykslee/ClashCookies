@@ -188,7 +188,11 @@ describe("ticket opening", () => {
     expect(overwrites[0]).toEqual({
       id: GUILD_ID,
       type: OverwriteType.Role,
-      deny: [PermissionFlagsBits.ViewChannel],
+      deny: [
+        PermissionFlagsBits.ViewChannel,
+        PermissionFlagsBits.CreatePublicThreads,
+        PermissionFlagsBits.CreatePrivateThreads,
+      ],
     });
     expect(tickets[0]).toMatchObject({
       status: "OPEN",
@@ -224,6 +228,10 @@ describe("ticket opening", () => {
     expect(payload.components[0].toJSON().components[0]).toMatchObject({
       custom_id: `ticket:claim:${tickets[0].id}`,
       label: "Claim",
+    });
+    expect(payload.components[0].toJSON().components[1]).toMatchObject({
+      custom_id: `ticket:close:${tickets[0].id}`,
+      label: "Close",
     });
   });
 

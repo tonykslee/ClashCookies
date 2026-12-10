@@ -31,8 +31,12 @@ const CATEGORY_PERMISSIONS: readonly NamedPermission[] = [
   [PermissionFlagsBits.ManageRoles, "Manage Roles"],
 ];
 
-/** Server-wide permissions needed to create a channel whose overwrites grant them. */
-const PROVISIONING_PERMISSIONS: readonly NamedPermission[] = CATEGORY_PERMISSIONS;
+/** Server-wide permissions needed to create a channel whose overwrites grant or deny them. */
+const PROVISIONING_PERMISSIONS: readonly NamedPermission[] = [
+  ...CATEGORY_PERMISSIONS,
+  [PermissionFlagsBits.CreatePublicThreads, "Create Public Threads"],
+  [PermissionFlagsBits.CreatePrivateThreads, "Create Private Threads"],
+];
 
 /** Purpose: resolve the bot's own guild member for permission checks. */
 async function fetchBotMember(guild: Guild): Promise<GuildMember> {

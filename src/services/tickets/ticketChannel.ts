@@ -16,6 +16,9 @@ import {
 import { TICKET_LIMITS } from "./ticketValidation";
 
 export const TICKET_CLAIM_BUTTON_PREFIX = "ticket:claim:";
+export const TICKET_CLOSE_BUTTON_PREFIX = "ticket:close:";
+export const TICKET_CLOSE_CONFIRM_PREFIX = "ticket:close-confirm:";
+export const TICKET_CLOSE_CANCEL_PREFIX = "ticket:close-cancel:";
 
 const PARTICIPANT_PERMISSIONS = [
   PermissionFlagsBits.ViewChannel,
@@ -51,7 +54,16 @@ export function buildTicketOverwrites(input: {
   botMentionsEveryone: boolean;
 }) {
   return [
-    { id: input.guildId, type: OverwriteType.Role, deny: [PermissionFlagsBits.ViewChannel] },
+    {
+      id: input.guildId,
+      type: OverwriteType.Role,
+      // Thread messages would not be in the transcript, so tickets do not allow threads.
+      deny: [
+        PermissionFlagsBits.ViewChannel,
+        PermissionFlagsBits.CreatePublicThreads,
+        PermissionFlagsBits.CreatePrivateThreads,
+      ],
+    },
     { id: input.openerUserId, type: OverwriteType.Member, allow: PARTICIPANT_PERMISSIONS },
     ...input.staffRoleIds.map((id) => ({ id, type: OverwriteType.Role, allow: PARTICIPANT_PERMISSIONS })),
     {
@@ -105,14 +117,40 @@ export function findTicketChannelProblems(input: {
   return problems;
 }
 
-/** Purpose: build the claim control, disabled once someone holds the ticket. */
-export function buildClaimRow(ticketId: string, claimed: boolean) {
+/**
+ * Purpose: build the opening message's controls. Close is always offered; Claim only where the type
+ * uses it, and is disabled once someone holds the ticket.
+ */
+export function buildTicketControls(ticketId: string, claim: "available" | "claimed" | "none") {
+  const row = new ActionRowBuilder<ButtonBuilder>();
+  if (claim !== "none") {
+    row.addComponents(
+      new ButtonBuilder()
+        .setCustomId(`${TICKET_CLAIM_BUTTON_PREFIX}${ticketId}`)
+        .setLabel(claim === "claimed" ? "Claimed" : "Claim")
+        .setStyle(ButtonStyle.Primary)
+        .setDisabled(claim === "claimed"),
+    );
+  }
+  return row.addComponents(
+    new ButtonBuilder()
+      .setCustomId(`${TICKET_CLOSE_BUTTON_PREFIX}${ticketId}`)
+      .setLabel("Close")
+      .setStyle(ButtonStyle.Danger),
+  );
+}
+
+/** Purpose: ask the member to confirm before a ticket is closed. */
+export function buildCloseConfirmRow(ticketId: string) {
   return new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
-      .setCustomId(`${TICKET_CLAIM_BUTTON_PREFIX}${ticketId}`)
-      .setLabel(claimed ? "Claimed" : "Claim")
-      .setStyle(ButtonStyle.Primary)
-      .setDisabled(claimed),
+      .setCustomId(`${TICKET_CLOSE_CONFIRM_PREFIX}${ticketId}`)
+      .setLabel("Close ticket")
+      .setStyle(ButtonStyle.Danger),
+    new ButtonBuilder()
+      .setCustomId(`${TICKET_CLOSE_CANCEL_PREFIX}${ticketId}`)
+      .setLabel("Cancel")
+      .setStyle(ButtonStyle.Secondary),
   );
 }
 
@@ -151,7 +189,7 @@ export function buildOpeningPayload(
   return {
     content: mentions || undefined,
     embeds: [embed],
-    components: type.claimEnabled ? [buildClaimRow(ticket.id, false)] : [],
+    components: [buildTicketControls(ticket.id, type.claimEnabled ? "available" : "none")],
     allowedMentions: {
       parse: type.mentionHere ? (["everyone"] as const).slice() : [],
       users: type.mentionOpener ? [ticket.openerUserId] : [],

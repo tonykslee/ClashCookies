@@ -3194,6 +3194,7 @@ model Ticket {
   openingRequestedAt     DateTime?
   claimedByUserId        String?
   claimedAt              DateTime?
+  /// While CLOSING, when the latest transcript upload to `transcriptChannelId` was started.
   closeAt                DateTime?
   closeRequestedByUserId String?
   closedByUserId         String?
