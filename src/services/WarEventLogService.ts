@@ -1,4 +1,5 @@
 import { warStartupReconciliationGate } from "./WarStartupReconciliationGate";
+import { isCoCQueueSkippedError } from "./CoCRequestQueueService";
 import {
   ActionRowBuilder,
   ButtonBuilder,
@@ -101,9 +102,14 @@ export {
 
 type CurrentWarSnapshot = Awaited<ReturnType<CoCService["getCurrentWar"]>>;
 export type CurrentWarSnapshotCycleContext = {
+  /** A null entry means no war was read. A real "not in war" is a payload with that state. */
   currentWarSnapshotByClanTag: Map<string, CurrentWarSnapshot | null>;
-  /** Clans whose cached entry came from a successful fetch; a cached null alone proves nothing. */
+  /** Clans whose cached entry came from a successful fetch in this cycle. */
   liveFetchedClanTags?: Set<string>;
+  /** Why a clan has no war this cycle; shared by every guild that tracks it. */
+  unsuccessfulFetchByClanTag?: Map<string, UnsuccessfulWarFetch>;
+  /** Clans whose outage state already advanced, so one shared fetch counts once. */
+  outageStateByClanTag?: Map<string, CocWarOutageState>;
 };
 
 const NOTIFY_WAR_REFRESH_PREFIX = "notify-war-refresh";
@@ -1154,7 +1160,12 @@ export type WarEventPollClanResult = {
   processed: boolean;
   warEnded: boolean;
   skippedReason?: "reconciliation_in_flight";
-  reason?: "coordinator_busy" | "invalid_input" | "subscription_missing";
+  reason?:
+    | "coordinator_busy"
+    | "invalid_input"
+    | "subscription_missing"
+    | "war_fetch_failed"
+    | "war_fetch_deferred";
   coordinatorObservation?: ReconciliationCoordinatorSnapshot;
 };
 
@@ -1173,7 +1184,16 @@ type CocWarFetchObservation =
   | {
       kind: "failure";
       statusCode: number | null;
+    }
+  | {
+      /** The request queue skipped the fetch; it says nothing about the war or the API. */
+      kind: "deferred";
     };
+
+type UnsuccessfulWarFetch = {
+  observation: Exclude<CocWarFetchObservation, { kind: "success" }>;
+  error: unknown | null;
+};
 
 type EmbedWarStats = {
   clanStars: number | null;
@@ -1991,6 +2011,8 @@ function advanceCocWarOutageState(
     updatedAt: now,
   };
 
+  if (observation.kind === "deferred") return base;
+
   if (observation.kind === "failure") {
     const failureStreak = base.failureStreak + 1;
     return {
@@ -2302,7 +2324,15 @@ export class WarEventLogService {
       );
       const maintenanceOverGuildIds = new Set<string>();
       for (const target of targets) {
-        await this.ensureCurrentWarBaseline(target);
+        // A baseline write would create a "not in war" row, or re-date the stored
+        // one, without having observed the war.
+        if (
+          !currentWarSnapshotCycleContext.unsuccessfulFetchByClanTag?.has(
+            normalizeTag(target.clanTag),
+          )
+        ) {
+          await this.ensureCurrentWarBaseline(target);
+        }
         await this.processSubscription(
           target.guildId,
           target.clanTag,
@@ -2369,8 +2399,7 @@ export class WarEventLogService {
         if (typeof (this.coc as { getCurrentWar?: unknown }).getCurrentWar !== "function") {
           return;
         }
-        const snapshot = await this.getCurrentWarSnapshot(clanTag, snapshotContext);
-        snapshotContext.currentWarSnapshotByClanTag.set(clanTag, snapshot.war);
+        await this.getCurrentWarSnapshot(clanTag, snapshotContext);
       }),
     );
 
@@ -2644,6 +2673,19 @@ export class WarEventLogService {
         syncContext,
         processOptions,
       );
+
+      const unsuccessful =
+        snapshotContext.unsuccessfulFetchByClanTag?.get(clanTag);
+      if (unsuccessful) {
+        return {
+          processed: false,
+          warEnded: false,
+          reason:
+            unsuccessful.observation.kind === "deferred"
+              ? "war_fetch_deferred"
+              : "war_fetch_failed",
+        };
+      }
 
       return { processed: true, warEnded };
       },
@@ -4179,48 +4221,70 @@ export class WarEventLogService {
     /** True only when this result comes from a successful fetch in this cycle. */
     fetchedLive: boolean;
   }> {
+    const context = currentWarSnapshotCycleContext;
     const normalizedClanTag = normalizeTag(clanTag);
-    const cached = currentWarSnapshotCycleContext?.currentWarSnapshotByClanTag.get(
-      normalizedClanTag,
-    );
-    if (currentWarSnapshotCycleContext?.currentWarSnapshotByClanTag.has(normalizedClanTag)) {
+    const missed = (unsuccessful: UnsuccessfulWarFetch) => ({
+      war: null,
+      ...unsuccessful,
+      fetchedLive: false,
+    });
+    const earlierMiss = context?.unsuccessfulFetchByClanTag?.get(normalizedClanTag);
+    if (earlierMiss) return missed(earlierMiss);
+    if (context?.currentWarSnapshotByClanTag.has(normalizedClanTag)) {
+      const cached = context.currentWarSnapshotByClanTag.get(normalizedClanTag);
+      if (!cached) {
+        return missed({ observation: { kind: "failure", statusCode: null }, error: null });
+      }
       return {
-        war: cached ?? null,
+        war: cached,
         observation: { kind: "success" },
         error: null,
-        fetchedLive:
-          currentWarSnapshotCycleContext.liveFetchedClanTags?.has(normalizedClanTag) ?? false,
+        fetchedLive: context.liveFetchedClanTags?.has(normalizedClanTag) ?? false,
       };
     }
+
+    let unsuccessful: UnsuccessfulWarFetch;
     try {
       const war = await this.coc.getCurrentWar(normalizedClanTag || clanTag);
-      if (currentWarSnapshotCycleContext) {
-        (currentWarSnapshotCycleContext.liveFetchedClanTags ??= new Set()).add(normalizedClanTag);
-        currentWarSnapshotCycleContext.currentWarSnapshotByClanTag.set(normalizedClanTag, war);
+      if (war) {
+        if (context) {
+          (context.liveFetchedClanTags ??= new Set()).add(normalizedClanTag);
+          context.currentWarSnapshotByClanTag.set(normalizedClanTag, war);
+        }
+        return { war, observation: { kind: "success" }, error: null, fetchedLive: true };
       }
-      return { war, observation: { kind: "success" }, error: null, fetchedLive: true };
+      // CoCService returns null only for HTTP 404.
+      unsuccessful = { observation: { kind: "failure", statusCode: 404 }, error: null };
     } catch (error) {
-      return {
-        war: null,
+      unsuccessful = {
+        observation: isCoCQueueSkippedError(error)
+          ? { kind: "deferred" }
+          : { kind: "failure", statusCode: parseCocApiStatusCode(error) },
         error,
-        fetchedLive: false,
-        observation: {
-          kind: "failure",
-          statusCode: parseCocApiStatusCode(error),
-        },
       };
     }
+    if (context) {
+      (context.unsuccessfulFetchByClanTag ??= new Map()).set(normalizedClanTag, unsuccessful);
+      context.currentWarSnapshotByClanTag.set(normalizedClanTag, null);
+    }
+    return missed(unsuccessful);
   }
 
   /** Purpose: update per-clan outage suspicion state from latest CoC fetch observation. */
   private recordCocWarObservation(
     clanTagInput: string,
     observation: CocWarFetchObservation,
+    currentWarSnapshotCycleContext?: CurrentWarSnapshotCycleContext | null,
   ): CocWarOutageState {
     const key = normalizeTag(clanTagInput);
+    const recorded = currentWarSnapshotCycleContext?.outageStateByClanTag?.get(key);
+    if (recorded) return recorded;
     const previous = this.cocWarOutageByClanTag.get(key) ?? null;
     const next = advanceCocWarOutageState(previous, observation, new Date());
     this.cocWarOutageByClanTag.set(key, next);
+    if (currentWarSnapshotCycleContext) {
+      (currentWarSnapshotCycleContext.outageStateByClanTag ??= new Map()).set(key, next);
+    }
     return next;
   }
 
@@ -4716,13 +4780,28 @@ export class WarEventLogService {
     const outageState = this.recordCocWarObservation(
       sub.clanTag,
       warSnapshot.observation,
+      options?.currentWarSnapshotCycleContext ?? null,
     );
+    if (warSnapshot.observation.kind === "deferred") {
+      console.warn(
+        `[war-events] event=war_fetch_unsuccessful result=deferred guild=${sub.guildId} clan=${sub.clanTag}`,
+      );
+      return false;
+    }
     const maintenanceObservation = await this.maintenanceWindowService.observeWarFetch({
       guildId: sub.guildId,
       clanTag: sub.clanTag,
       observation: warSnapshot.observation,
       error: warSnapshot.error,
     });
+    if (warSnapshot.observation.kind === "failure") {
+      // Nothing was observed, so the stored war and its freshness stay as they
+      // are. The next successful fetch reconciles from there.
+      console.warn(
+        `[war-events] event=war_fetch_unsuccessful result=failed guild=${sub.guildId} clan=${sub.clanTag} prev=${sub.state ?? "unknown"} knownEnd=${sub.endTime?.toISOString() ?? "unknown"} status=${warSnapshot.observation.statusCode ?? "unknown"} failureStreak=${outageState.failureStreak}`,
+      );
+      return false;
+    }
     const resolvedState: WarState = war
       ? deriveState(String(war.state ?? ""))
       : "notInWar";
@@ -4772,22 +4851,6 @@ export class WarEventLogService {
       isNewWarCycle(sub.startTime, nextWarStartTime) ||
       warIdentityComparison.identityChanged;
     const pollNow = new Date();
-    const previousPhaseExpectedActive = isWarPhaseExpectedActive({
-      state: prevState,
-      knownWarStartTime: sub.startTime ?? null,
-      knownWarEndTime: sub.endTime ?? null,
-      now: pollNow,
-    });
-    if (
-      warSnapshot.observation.kind === "failure" &&
-      isActiveWarState(prevState) &&
-      previousPhaseExpectedActive
-    ) {
-      console.warn(
-        `[war-events] outage detected guild=${sub.guildId} clan=${sub.clanTag} prev=${prevState} knownStart=${sub.startTime?.toISOString() ?? "unknown"} knownEnd=${sub.endTime?.toISOString() ?? "unknown"} status=${outageState.lastFailureStatusCode ?? "unknown"} failureStreak=${outageState.failureStreak}`,
-      );
-    }
-
     const pendingEventResolution = this.resolveCurrentWarPendingEvent({
       sub,
       currentState: candidateState,
@@ -4828,7 +4891,7 @@ export class WarEventLogService {
       eventType,
       previousState: prevState,
       candidateState,
-      warFetchFailed: warSnapshot.observation.kind === "failure",
+      warFetchFailed: false,
       maintenanceSuspected: outageState.suspected,
       knownWarEndTime: nextWarEndTime,
       now: pollNow,
@@ -4861,7 +4924,7 @@ export class WarEventLogService {
         previousWarEndTime: sub.endTime ?? null,
         warIdentityChanged,
         eventDerivedFromIdentityShift,
-        warFetchFailed: warSnapshot.observation.kind === "failure",
+        warFetchFailed: false,
         maintenanceSuspected: outageState.suspected,
         now: pollNow,
       })
@@ -8619,7 +8682,9 @@ export class WarEventLogService {
           ? "This battle day embed can no longer be refreshed."
           : result === "frozen"
             ? "Battle day embed frozen for the ended phase."
-            : "Battle day embed refreshed.",
+            : result === "unavailable"
+              ? "Could not read the current war right now. Please try again shortly."
+              : "Battle day embed refreshed.",
     });
   }
 
@@ -8907,7 +8972,7 @@ export class WarEventLogService {
 
   private async refreshBattleDayPostByKey(
     key: string,
-  ): Promise<"refreshed" | "frozen" | "missing"> {
+  ): Promise<"refreshed" | "frozen" | "missing" | "unavailable"> {
     const tracked = battleDayPostByGuildTag.get(key);
     if (!tracked) return "missing";
     const [guildId, clanTag] = key.split(":");
@@ -8938,7 +9003,9 @@ export class WarEventLogService {
     }
 
     const war = await this.coc.getCurrentWar(sub.clanTag).catch(() => null);
-    if (!war || deriveState(String(war.state ?? "")) !== "inWar") {
+    // Only an observed war state may freeze the post.
+    if (!war) return "unavailable";
+    if (deriveState(String(war.state ?? "")) !== "inWar") {
       await message.edit({
         content: undefined,
         embeds: message.embeds.map((embed: any) => EmbedBuilder.from(embed)),

@@ -22,7 +22,10 @@ import { processRecruitmentCooldownReminders } from "../services/RecruitmentServ
 import { processDueRecruitmentReminders } from "../services/RecruitmentReminderService";
 import { processWeightInputDefermentStages } from "../services/WeightInputDefermentService";
 import { SettingsService } from "../services/SettingsService";
-import { WarEventLogService } from "../services/WarEventLogService";
+import {
+  WarEventLogService,
+  type CurrentWarSnapshotCycleContext,
+} from "../services/WarEventLogService";
 import { CwlFetchCycleCache } from "../services/CwlFetchCycleCache";
 import { TelemetryIngestService } from "../services/telemetry/ingest";
 import { startTelemetryScheduleLoop } from "../services/telemetry/schedule";
@@ -1491,11 +1494,8 @@ export default (client: Client, cocService: CoCService): void => {
 
     const runWarEventPoll = async (scheduledAtMs: number = Date.now()) => {
       const nextDueAt = new Date(scheduledAtMs + warEventPollMs);
-      const currentWarSnapshotCycleContext = {
-        currentWarSnapshotByClanTag: new Map<
-          string,
-          Awaited<ReturnType<CoCService["getCurrentWar"]>> | null
-        >(),
+      const currentWarSnapshotCycleContext: CurrentWarSnapshotCycleContext = {
+        currentWarSnapshotByClanTag: new Map(),
       };
       const cwlFetchCycleCache = new CwlFetchCycleCache(cocService);
       await markPollJobStarted({
@@ -1566,6 +1566,25 @@ export default (client: Client, cocService: CoCService): void => {
                 } else {
                   recordCycleFailure("war_event_poll", err);
                 }
+              }
+
+              const unsuccessfulWarFetches = [
+                ...(currentWarSnapshotCycleContext.unsuccessfulFetchByClanTag?.values() ?? []),
+              ];
+              const deferredWarFetches = unsuccessfulWarFetches.filter(
+                (fetch) => fetch.observation.kind === "deferred",
+              ).length;
+              const failedWarFetches = unsuccessfulWarFetches.length - deferredWarFetches;
+              if (failedWarFetches > 0) {
+                recordCycleFailure(
+                  "current_war_fetch",
+                  new Error(
+                    `partial: war_requests_failed=${failedWarFetches} attempted=${currentWarSnapshotCycleContext.currentWarSnapshotByClanTag.size}`,
+                  ),
+                );
+              }
+              if (deferredWarFetches > 0) {
+                skippedReason = skippedReason ?? `war_requests_deferred=${deferredWarFetches}`;
               }
 
               try {
