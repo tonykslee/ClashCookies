@@ -19,6 +19,7 @@ export const TICKET_CLAIM_BUTTON_PREFIX = "ticket:claim:";
 export const TICKET_CLOSE_BUTTON_PREFIX = "ticket:close:";
 export const TICKET_CLOSE_CONFIRM_PREFIX = "ticket:close-confirm:";
 export const TICKET_CLOSE_CANCEL_PREFIX = "ticket:close-cancel:";
+export const TICKET_UNSCHEDULE_PREFIX = "ticket:unschedule:";
 
 const PARTICIPANT_PERMISSIONS = [
   PermissionFlagsBits.ViewChannel,
@@ -150,6 +151,17 @@ export function buildCloseConfirmRow(ticketId: string) {
     new ButtonBuilder()
       .setCustomId(`${TICKET_CLOSE_CANCEL_PREFIX}${ticketId}`)
       .setLabel("Cancel")
+      .setStyle(ButtonStyle.Secondary),
+  );
+}
+
+/** Purpose: let staff cancel a scheduled closure from the notice announcing it. */
+export function buildCancelCloseRow(ticketId: string, closeAt: Date) {
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      // The deadline identifies the schedule, so an old button cannot cancel a newer one.
+      .setCustomId(`${TICKET_UNSCHEDULE_PREFIX}${ticketId}:${closeAt.getTime()}`)
+      .setLabel("Cancel scheduled close")
       .setStyle(ButtonStyle.Secondary),
   );
 }

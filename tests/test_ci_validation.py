@@ -409,10 +409,11 @@ class CompilerHeapTests(unittest.TestCase):
             environment["CI_TSC_MAX_OLD_SPACE_MB"] = requested
         return subprocess.run(["node", "-e", script], cwd=ROOT, env=environment, text=True, capture_output=True)
 
-    def test_default_build_heap_is_unchanged(self):
+    def test_default_build_heap_fits_the_compile(self):
+        # Docker and runtime artifact builds set no allowance, and the compile does not fit in 1024 MB.
         for requested in (None, ""):
             result = self.compiler_options(requested)
-            self.assertEqual(result.stdout, "--max-old-space-size=1024", result.stderr)
+            self.assertEqual(result.stdout, "--max-old-space-size=2048", result.stderr)
 
     def test_ci_allowance_applies_within_its_bounds(self):
         for requested in ("1024", "1536", "2048"):
@@ -420,7 +421,7 @@ class CompilerHeapTests(unittest.TestCase):
             self.assertEqual(result.stdout, f"--max-old-space-size={requested}", result.stderr)
 
     def test_external_node_options_cannot_set_the_heap(self):
-        for requested, expected in ((None, "1024"), ("2048", "2048")):
+        for requested, expected in ((None, "2048"), ("1536", "1536")):
             result = self.compiler_options(requested, "--trace-warnings --max-old-space-size=8192")
             self.assertEqual(result.stdout, f"--trace-warnings --max-old-space-size={expected}", result.stderr)
 
@@ -462,11 +463,11 @@ class StandardCiWorkflowTests(unittest.TestCase):
         step = ci_jobs()["checks"][1][PARALLEL_STEP]
         self.assertLess(step.index("npx prisma generate"), step.index("node scripts/compile-typescript.js"))
 
-    def test_only_application_ci_builds_raise_the_compiler_heap(self):
+    def test_only_application_ci_builds_set_the_compiler_heap(self):
         steps = ci_jobs()["checks"][1]
         self.assertIn('        env:\n          CI_TSC_MAX_OLD_SPACE_MB: "2048"\n        run: npm run build\n', steps["Build"])
         self.assertIn("CI_TSC_MAX_OLD_SPACE_MB=2048 node scripts/compile-typescript.js", steps[PARALLEL_STEP])
-        # The shipped runtime artifact keeps the default.
+        # The shipped runtime artifact uses the default.
         for path in ("package.json", "scripts/build-runtime-artifact.sh", ".github/workflows/runtime-artifact.yml"):
             self.assertNotIn("CI_TSC_MAX_OLD_SPACE_MB", (ROOT / path).read_text(encoding="utf-8"), path)
 

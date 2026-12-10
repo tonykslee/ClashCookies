@@ -1,6 +1,6 @@
 /**
- * Purpose: sole owner of ticket state: numbering, opening, provisioning, claiming, closing and
- * recovery. PostgreSQL records intent before each Discord create or upload, so an interrupted step is
+ * Purpose: sole owner of ticket state: numbering, opening, provisioning, claiming, closing, scheduled
+ * closing and recovery. PostgreSQL records intent before each Discord create or upload, so an interrupted step is
  * resumed or reconciled rather than repeated. A channel is deleted only while its recorded transcript
  * is verifiably intact, restricted and complete.
  */
@@ -16,7 +16,6 @@ import {
   type TextChannel,
 } from "discord.js";
 import { dozzleLog } from "../../helper/dozzleLogger";
-import { formatError } from "../../helper/formatError";
 import { prisma } from "../../prisma";
 import {
   captureTranscript,
@@ -30,6 +29,7 @@ import {
 } from "./ticketArchive";
 import { isTicketOpeningEnabled } from "./ticketAvailability";
 import {
+  buildCancelCloseRow,
   buildOpeningPayload,
   buildTicketOverwrites,
   findTicketChannelProblems,
@@ -42,6 +42,7 @@ import {
   requireTicketBotPermissions,
   requireTicketTypeTargets,
 } from "./ticketDiscordChecks";
+import { describeTicketError } from "./ticketErrorLog";
 import { TicketConfigError } from "./ticketValidation";
 
 const WORK_CLAIM_TTL_MS = 2 * 60 * 1000;
@@ -112,7 +113,23 @@ export type TicketCloseResult = {
   number: number;
 };
 
+export type TicketScheduleResult = {
+  closeAt: Date;
+  /** True when a closure was already scheduled, so its deadline was kept. */
+  alreadyScheduled: boolean;
+};
+
 type ProvisionResult = { state: "open" | "pending"; ticket: Ticket };
+
+/** The fields of a ticket with no closure scheduled. */
+const NO_SCHEDULE = {
+  closeAt: null,
+  closeRequestedByUserId: null,
+  closeNoticeMessageId: null,
+  closeBlockedNoticeAt: null,
+  attemptCount: 0,
+  lastErrorCode: null,
+};
 
 /** Purpose: keep a claimed worker's writes conditional on still holding the claim. */
 type Hold = (data: Prisma.TicketUncheckedUpdateManyInput) => Promise<void>;
@@ -268,14 +285,19 @@ export class TicketLifecycleService {
     const ticket = await this.authorizeClose(input);
     if (ticket.status === "OPEN") {
       // Checked before the state changes, so a ticket that cannot be archived stays usable.
-      await this.requireArchiveDestination(guild);
-      const channel = await this.requireChannel(guild, ticket);
-      this.requireTicketIdentity(guild, ticket, channel);
-      await requireClosingPermissions(guild, channel);
-      await requireNoThreads(channel);
+      await this.requireClosable(guild, ticket);
       const started = await this.db.ticket.updateMany({
         where: { id: ticket.id, status: "OPEN" },
-        data: { status: "CLOSING", closeRequestedByUserId: userId, attemptCount: 0, lastErrorCode: null },
+        // Closing now replaces any scheduled deadline.
+        data: {
+          status: "CLOSING",
+          closeRequestedByUserId: userId,
+          closeAt: null,
+          closeNoticeMessageId: null,
+          closeBlockedNoticeAt: null,
+          attemptCount: 0,
+          lastErrorCode: null,
+        },
       });
       if (started.count > 0) {
         dozzleLog.info(`[ticket] event=close_requested ticket=${ticket.id} guild=${guild.id} actor=${userId}`);
@@ -284,7 +306,82 @@ export class TicketLifecycleService {
     return this.finishClosure(guild, ticket.id);
   }
 
-  /** Purpose: resume a bounded batch of interrupted tickets, for startup and the periodic sweep. */
+  /**
+   * Purpose: schedule an open ticket to close later, for its staff. A ticket already scheduled keeps
+   * its original deadline. Nothing closes until the caller has posted a notice and recorded it with
+   * `confirmCloseNotice`.
+   */
+  async scheduleClose(input: TicketCloseRequest & { delayMinutes: number }): Promise<TicketScheduleResult> {
+    const { guild, userId } = input;
+    const ticket = await this.requireStaffTicket(input, "Only this ticket's staff can schedule it to close.");
+    requireMessageContentIntent(guild);
+    await this.requireClosable(guild, ticket);
+    const closeAt = new Date(this.now().getTime() + input.delayMinutes * 60 * 1000);
+    const scheduled = await this.db.ticket.updateMany({
+      where: { id: ticket.id, status: "OPEN", closeAt: null },
+      data: {
+        closeAt,
+        closeRequestedByUserId: userId,
+        closeNoticeMessageId: null,
+        closeBlockedNoticeAt: null,
+        attemptCount: 0,
+        lastErrorCode: null,
+      },
+    });
+    if (scheduled.count > 0) {
+      dozzleLog.info(
+        `[ticket] event=close_scheduled ticket=${ticket.id} guild=${guild.id} actor=${userId} at=${closeAt.toISOString()}`,
+      );
+      return { closeAt, alreadyScheduled: false };
+    }
+    const current = await this.requireTicket(ticket.id);
+    if (current.status !== "OPEN") throw new TicketConfigError(NOT_OPEN_TEXT);
+    // Cancelled between the two reads.
+    if (!current.closeAt) throw new TicketConfigError("The schedule just changed. Run the command again.");
+    // Asking again also revives a closure that background retries had given up on.
+    await this.db.ticket.updateMany({
+      where: { id: ticket.id, status: "OPEN", closeAt: current.closeAt },
+      data: { attemptCount: 0 },
+    });
+    return { closeAt: current.closeAt, alreadyScheduled: true };
+  }
+
+  /** Purpose: record that the ticket was told about the schedule ending at `closeAt`. */
+  async confirmCloseNotice(ticketId: string, closeAt: Date, messageId: string): Promise<void> {
+    await this.db.ticket.updateMany({
+      where: { id: ticketId, status: "OPEN", closeAt, closeNoticeMessageId: null },
+      data: { closeNoticeMessageId: messageId },
+    });
+  }
+
+  /**
+   * Purpose: drop the schedule ending at `closeAt` if nothing has announced it. Returns false when it
+   * was announced, cancelled or replaced in the meantime.
+   */
+  async discardUnannouncedClose(ticketId: string, closeAt: Date): Promise<boolean> {
+    const discarded = await this.db.ticket.updateMany({
+      where: { id: ticketId, status: "OPEN", closeAt, closeNoticeMessageId: null },
+      data: NO_SCHEDULE,
+    });
+    return discarded.count > 0;
+  }
+
+  /**
+   * Purpose: cancel the scheduled closure ending at `closeAt`, if it has not started. Returns false
+   * when that schedule no longer exists; one that replaced it is left alone.
+   */
+  async cancelScheduledClose(input: TicketCloseRequest & { closeAt: Date }): Promise<boolean> {
+    const ticket = await this.requireStaffTicket(input, "Only this ticket's staff can cancel its closure.");
+    const cancelled = await this.db.ticket.updateMany({
+      where: { id: ticket.id, status: "OPEN", closeAt: input.closeAt },
+      data: NO_SCHEDULE,
+    });
+    if (cancelled.count === 0) return false;
+    dozzleLog.info(`[ticket] event=close_cancelled ticket=${ticket.id} guild=${input.guild.id} actor=${input.userId}`);
+    return true;
+  }
+
+  /** Purpose: resume a bounded batch of interrupted or due tickets, for startup and the periodic sweep. */
   async recoverPending(client: Client): Promise<void> {
     if (!isTicketOpeningEnabled(this.env) || this.recovering) return;
     this.recovering = true;
@@ -308,17 +405,26 @@ export class TicketLifecycleService {
         orderBy: { updatedAt: "asc" },
         take: RECOVERY_BATCH_SIZE,
       });
-      for (const ticket of [...pending, ...closing]) {
+      const due = await this.db.ticket.findMany({
+        where: { status: "OPEN", closeAt: { lte: this.now() }, attemptCount: { lt: CLOSE_MAX_ATTEMPTS } },
+        // Least recently tried first, so one that keeps failing does not hold back the rest.
+        orderBy: { updatedAt: "asc" },
+        take: RECOVERY_BATCH_SIZE,
+      });
+      for (const ticket of [...pending, ...closing, ...due]) {
         const guild = client.guilds.cache.get(ticket.guildId);
         if (!guild) continue;
         try {
           const state =
             ticket.status === "CLOSING"
               ? (await this.finishClosure(guild, ticket.id)).outcome
-              : (await this.provision(guild, ticket)).state;
+              : ticket.status === "OPEN"
+                ? (await this.closeDue(guild, ticket)).outcome
+                : (await this.provision(guild, ticket)).state;
           dozzleLog.info(`[ticket] event=recovery ticket=${ticket.id} state=${state}`);
         } catch (error) {
-          dozzleLog.warn(`[ticket] event=recovery_failed ticket=${ticket.id} error=${formatError(error)}`);
+          dozzleLog.warn(`[ticket] event=recovery_failed ticket=${ticket.id} ${describeTicketError(error)}`);
+          if (ticket.status !== "PROVISIONING") await this.reportBlockedClose(guild, ticket, error);
         }
       }
     } finally {
@@ -331,10 +437,129 @@ export class TicketLifecycleService {
     if (this.recoveryTimer) return;
     const run = () =>
       this.recoverPending(client).catch((error) =>
-        dozzleLog.error(`[ticket] event=recovery_cycle_failed error=${formatError(error)}`),
+        dozzleLog.error(`[ticket] event=recovery_cycle_failed ${describeTicketError(error)}`),
       );
     this.recoveryTimer = setInterval(run, RECOVERY_INTERVAL_MS);
     void run();
+  }
+
+  /**
+   * Purpose: start a closure whose deadline has passed, under the same checks as the Close button.
+   * A cancellation or replacement that lands first wins, because every write requires the same deadline.
+   * A schedule nothing announced, for example after a crash, is dropped instead.
+   */
+  private async closeDue(guild: Guild, ticket: Ticket): Promise<TicketCloseResult> {
+    const closeAt = ticket.closeAt!;
+    if (!ticket.closeNoticeMessageId) {
+      if (await this.discardUnannouncedClose(ticket.id, closeAt)) {
+        dozzleLog.warn(`[ticket] event=close_unannounced_dropped ticket=${ticket.id} guild=${guild.id}`);
+        await this.postToTicket(guild, ticket, {
+          content:
+            "A scheduled close was dropped because its notice was never confirmed. This ticket stays open; run the close command again if it should close.",
+        }).catch((error) =>
+          dozzleLog.warn(`[ticket] event=dropped_notice_failed ticket=${ticket.id} ${describeTicketError(error)}`),
+        );
+      }
+      return this.closeResult(ticket.id);
+    }
+    try {
+      requireMessageContentIntent(guild);
+      await this.requireClosable(guild, ticket);
+    } catch (error) {
+      await this.db.ticket.updateMany({
+        where: { id: ticket.id, status: "OPEN", closeAt },
+        data: {
+          attemptCount: { increment: 1 },
+          lastErrorCode: String(discordErrorCode(error) ?? "close_blocked"),
+        },
+      });
+      throw error;
+    }
+    const started = await this.db.ticket.updateMany({
+      where: { id: ticket.id, status: "OPEN", closeAt },
+      // The notice id stays, marking this closure as a scheduled one.
+      data: { status: "CLOSING", closeAt: null, attemptCount: 0, lastErrorCode: null },
+    });
+    if (started.count === 0) return this.closeResult(ticket.id);
+    dozzleLog.info(`[ticket] event=close_due ticket=${ticket.id} guild=${guild.id}`);
+    return this.finishClosure(guild, ticket.id);
+  }
+
+  /**
+   * Purpose: tell the ticket, once, that its scheduled close is blocked. Manual closes are not
+   * reported here because whoever pressed Close already saw the reason.
+   */
+  private async reportBlockedClose(guild: Guild, attempted: Ticket, cause: unknown): Promise<void> {
+    try {
+      const ticket = await this.requireTicket(attempted.id);
+      if (!ticket.closeNoticeMessageId || ticket.closeBlockedNoticeAt) return;
+      if (ticket.status !== "OPEN" && ticket.status !== "CLOSING") return;
+      // A schedule that replaced the attempted one has not been tried yet.
+      if (ticket.status === "OPEN" && ticket.closeAt?.getTime() !== attempted.closeAt?.getTime()) return;
+      // Claimed before sending, so overlapping workers post one notice between them.
+      const claimedAt = this.now();
+      const claimed = await this.db.ticket.updateMany({
+        where: {
+          id: ticket.id,
+          status: ticket.status,
+          closeBlockedNoticeAt: null,
+          ...(ticket.status === "OPEN" ? { closeAt: ticket.closeAt } : {}),
+        },
+        data: { closeBlockedNoticeAt: claimedAt },
+      });
+      if (claimed.count === 0) return;
+      const reason =
+        cause instanceof TicketConfigError ? cause.message : "Please check the ticket and the bot's permissions.";
+      try {
+        await this.postToTicket(guild, ticket, {
+          content: `Dusk could not close this ticket as scheduled. ${reason}\nOnce that is fixed, press **Close** if it has not closed on its own.`,
+          components: ticket.status === "OPEN" && ticket.closeAt ? [buildCancelCloseRow(ticket.id, ticket.closeAt)] : [],
+        });
+      } catch (error) {
+        await this.db.ticket.updateMany({
+          where: { id: ticket.id, closeBlockedNoticeAt: claimedAt },
+          data: { closeBlockedNoticeAt: null },
+        });
+        throw error;
+      }
+    } catch (error) {
+      dozzleLog.warn(`[ticket] event=blocked_notice_failed ticket=${attempted.id} ${describeTicketError(error)}`);
+    }
+  }
+
+  /** Purpose: post a notice that pings nobody in a ticket's channel. */
+  private async postToTicket(
+    guild: Guild,
+    ticket: Ticket,
+    payload: { content: string; components?: ReturnType<typeof buildCancelCloseRow>[] },
+  ): Promise<void> {
+    const channel = await this.requireChannel(guild, ticket);
+    await channel.send({ ...payload, allowedMentions: { parse: [] } });
+  }
+
+  /** Purpose: load an open ticket on behalf of its staff or an administrator, checking current roles. */
+  private async requireStaffTicket(input: TicketCloseRequest, refusal: string): Promise<Ticket> {
+    const { guild, userId } = input;
+    if (!isTicketOpeningEnabled(this.env)) throw new TicketConfigError("Ticket closing is not available yet.");
+    const ticket = await this.db.ticket.findFirst({ where: { id: input.ticketId, guildId: guild.id } });
+    if (!ticket || ticket.channelId !== input.channelId) throw new TicketConfigError(STALE_CLAIM_TEXT);
+    if (ticket.status !== "OPEN") throw new TicketConfigError(NOT_OPEN_TEXT);
+    const member = await guild.members.fetch({ user: userId, force: true }).catch(() => null);
+    if (!member) throw new TicketConfigError("Could not verify your roles. Try again.");
+    const authorized =
+      member.permissions.has(PermissionFlagsBits.Administrator) ||
+      ticket.staffRoleIds.some((roleId) => member.roles.cache.has(roleId));
+    if (!authorized) throw new TicketConfigError(refusal);
+    return ticket;
+  }
+
+  /** Purpose: confirm a ticket could be archived and deleted as things stand. */
+  private async requireClosable(guild: Guild, ticket: Ticket): Promise<void> {
+    await this.requireArchiveDestination(guild);
+    const channel = await this.requireChannel(guild, ticket);
+    this.requireTicketIdentity(guild, ticket, channel);
+    await requireClosingPermissions(guild, channel);
+    await requireNoThreads(channel);
   }
 
   /**
@@ -500,7 +725,7 @@ export class TicketLifecycleService {
         data: { attemptCount: { increment: 1 }, lastErrorCode: String(discordErrorCode(error) ?? "check_failed") },
       });
       dozzleLog.warn(
-        `[ticket] event=provision_failed ticket=${ticket.id} guild=${guild.id} error=${formatError(error)}`,
+        `[ticket] event=provision_failed ticket=${ticket.id} guild=${guild.id} ${describeTicketError(error)}`,
       );
       if (error instanceof TicketConfigError) throw error;
       throw new TicketConfigError("Your ticket could not be set up right now. Select the ticket type again shortly.");
@@ -801,7 +1026,7 @@ export class TicketLifecycleService {
       });
     } catch (error) {
       if (!wasRefused(error)) {
-        dozzleLog.warn(`[ticket] event=channel_unconfirmed ticket=${ticket.id} error=${formatError(error)}`);
+        dozzleLog.warn(`[ticket] event=channel_unconfirmed ticket=${ticket.id} ${describeTicketError(error)}`);
         return;
       }
       dozzleLog.warn(
@@ -864,7 +1089,7 @@ export class TicketLifecycleService {
       message = await channel.send(payload);
     } catch (error) {
       if (!wasRefused(error)) {
-        dozzleLog.warn(`[ticket] event=opening_unconfirmed ticket=${ticket.id} error=${formatError(error)}`);
+        dozzleLog.warn(`[ticket] event=opening_unconfirmed ticket=${ticket.id} ${describeTicketError(error)}`);
         return;
       }
       await hold({ openingRequestedAt: null });

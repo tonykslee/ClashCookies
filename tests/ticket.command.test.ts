@@ -6,10 +6,12 @@ import {
   handleTicketCloseInteraction,
   handleTicketModalSubmit,
   handleTicketPanelSelect,
+  handleTicketUnscheduleButton,
   isTicketClaimButtonCustomId,
   isTicketCloseCustomId,
   isTicketModalCustomId,
   isTicketPanelSelectCustomId,
+  isTicketUnscheduleCustomId,
 } from "../src/commands/Ticket";
 import {
   COMMAND_PERMISSION_TARGETS,
@@ -17,6 +19,8 @@ import {
   getCommandTargetsFromInteraction,
 } from "../src/services/CommandPermissionService";
 import { SettingsService } from "../src/services/SettingsService";
+import { ticketCommandService } from "../src/services/tickets/TicketCommandService";
+import { ticketSearchService } from "../src/services/tickets/TicketSearchService";
 import { ticketConfigService } from "../src/services/tickets/TicketConfigService";
 import { ticketLifecycleService } from "../src/services/tickets/TicketLifecycleService";
 import { TicketConfigError } from "../src/services/tickets/ticketValidation";
@@ -80,10 +84,16 @@ afterEach(() => {
 });
 
 describe("/ticket permissions", () => {
-  it("registers an administrator-default target for every subcommand", async () => {
+  const staffSubcommands = ["ticket:search", "ticket:player:add", "ticket:player:remove"];
+
+  it("registers an administrator-default target for every configuration subcommand", async () => {
     const service = new CommandPermissionService({ get: vi.fn(async () => null) } as any);
     const member = modal("x", false);
-    for (const [group, sub] of leafCommands()) {
+    const configuration = leafCommands().filter(
+      ([group, sub]) => !staffSubcommands.includes(group ? `ticket:${group}:${sub}` : `ticket:${sub}`),
+    );
+    expect(configuration).toHaveLength(leafCommands().length - staffSubcommands.length);
+    for (const [group, sub] of configuration) {
       const targets = getCommandTargetsFromInteraction({
         commandName: "ticket",
         options: { getSubcommandGroup: () => group, getSubcommand: () => sub },
@@ -94,6 +104,123 @@ describe("/ticket permissions", () => {
       await expect(service.canUseAnyTarget(targets, member)).resolves.toBe(false);
       await expect(service.canUseAnyTarget(targets, modal("x", true))).resolves.toBe(true);
     }
+  });
+
+  it.each(staffSubcommands)("lets non-administrators reach %s, which checks ticket roles itself", async (target) => {
+    const [, first, second] = target.split(":");
+    const targets = getCommandTargetsFromInteraction({
+      commandName: "ticket",
+      options: {
+        getSubcommandGroup: () => (second ? first : null),
+        getSubcommand: () => second ?? first,
+      },
+    } as any);
+    const service = new CommandPermissionService({ get: vi.fn(async () => null) } as any);
+
+    // The administrator-only `/ticket` target must not be inherited.
+    expect(targets).toEqual([target]);
+    await expect(service.canUseAnyTarget(targets, modal("x", false))).resolves.toBe(true);
+  });
+});
+
+describe("/ticket staff commands", () => {
+  /** Purpose: build a slash command invocation with the given options. */
+  function slash(group: string | null, sub: string, options: Record<string, unknown>) {
+    const read = (name: string) => options[name] ?? null;
+    // Assigned onto the same object, so deferring it is visible to the code under test.
+    const interaction: any = Object.assign(modal("x", false), {
+      channelId: "channel-1",
+      showModal: vi.fn(),
+      options: {
+        getSubcommandGroup: () => group,
+        getSubcommand: () => sub,
+        getString: read,
+        getInteger: read,
+        getBoolean: read,
+        getChannel: read,
+      },
+    });
+    return interaction;
+  }
+
+  it("answers a search privately, linking saved transcripts without pinging anyone", async () => {
+    vi.spyOn(ticketSearchService, "search").mockResolvedValue({
+      more: false,
+      hits: [
+        {
+          number: 12,
+          typeLabel: "FWA Clan",
+          status: "CLOSED",
+          createdAt: new Date(0),
+          openerUserId: "500000000000000001",
+          openerUsername: "al_ice",
+          openerDisplayName: "**Alice**",
+          transcriptChannelId: "300000000000000001",
+          transcriptMessageId: "900000000000000001",
+          players: [{ playerTag: "#2QG2C08UP", playerName: "Chief" }],
+        } as any,
+      ],
+    });
+    const interaction = slash(null, "search", { query: "alice" });
+
+    await Ticket.run({} as any, interaction, {} as any);
+
+    expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+    const reply = interaction.editReply.mock.calls[0][0];
+    expect(reply.allowedMentions).toEqual({ parse: [] });
+    expect(reply.content).toContain("#12");
+    expect(reply.content).toContain("#2QG2C08UP");
+    expect(reply.content).toContain(`/channels/${GUILD_ID}/300000000000000001/900000000000000001`);
+    expect(reply.content).not.toContain("**Alice**");
+  });
+
+  it("opens the response editor when only a trigger is given", async () => {
+    vi.spyOn(ticketCommandService, "find").mockResolvedValue(null);
+    const interaction = slash("command", "set", { trigger: "WelcomeAK" });
+
+    await Ticket.run({} as any, interaction, {} as any);
+
+    expect(interaction.showModal.mock.calls[0][0].toJSON().custom_id).toBe("ticket:modal:command:!welcomeak");
+    expect(interaction.deferReply).not.toHaveBeenCalled();
+  });
+
+  it("rechecks permission before saving a submitted command", async () => {
+    vi.spyOn(SettingsService.prototype, "get").mockResolvedValue(null);
+    const save = vi.spyOn(ticketCommandService, "save");
+    const interaction = modal("ticket:modal:command:!welcome", false);
+
+    await handleTicketModalSubmit(interaction);
+
+    expect(save).not.toHaveBeenCalled();
+    expect(interaction.editReply.mock.calls[0][0].content).toContain("do not have permission");
+  });
+
+  it("cancels a scheduled closure and removes the button", async () => {
+    const cancel = vi.spyOn(ticketLifecycleService, "cancelScheduledClose").mockResolvedValue(true);
+    const interaction = component("ticket:unschedule:ticket-1:1800000000000");
+
+    expect(isTicketUnscheduleCustomId(interaction.customId)).toBe(true);
+    expect(isTicketCloseCustomId(interaction.customId)).toBe(false);
+    await handleTicketUnscheduleButton(interaction);
+
+    expect(cancel.mock.calls[0]![0]).toMatchObject({
+      ticketId: "ticket-1",
+      userId: "user-1",
+      channelId: "channel-1",
+      closeAt: new Date(1800000000000),
+    });
+    expect(interaction.message.edit).toHaveBeenCalledWith({ components: [] });
+    expect(interaction.channel.send).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves the button for others when someone may not cancel", async () => {
+    vi.spyOn(ticketLifecycleService, "cancelScheduledClose").mockRejectedValue(new TicketConfigError("Only staff."));
+    const interaction = component("ticket:unschedule:ticket-1:1800000000000");
+
+    await handleTicketUnscheduleButton(interaction);
+
+    expect(interaction.message.edit).not.toHaveBeenCalled();
+    expect(interaction.editReply.mock.calls[0][0].content).toBe("Only staff.");
   });
 });
 

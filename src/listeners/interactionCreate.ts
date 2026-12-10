@@ -234,10 +234,12 @@ import {
   handleTicketCloseInteraction,
   handleTicketModalSubmit,
   handleTicketPanelSelect,
+  handleTicketUnscheduleButton,
   isTicketClaimButtonCustomId,
   isTicketCloseCustomId,
   isTicketModalCustomId,
   isTicketPanelSelectCustomId,
+  isTicketUnscheduleCustomId,
 } from "../commands/Ticket";
 import {
   handleClanHealthNavigationButtonInteraction,
@@ -1038,6 +1040,11 @@ const handleButtonInteraction = async (
 
   if (isTicketClaimButtonCustomId(interaction.customId)) {
     await handleTicketClaimButton(interaction);
+    return;
+  }
+
+  if (isTicketUnscheduleCustomId(interaction.customId)) {
+    await handleTicketUnscheduleButton(interaction);
     return;
   }
 

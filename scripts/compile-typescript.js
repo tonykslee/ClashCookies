@@ -2,20 +2,21 @@ const { spawnSync } = require("node:child_process");
 const { rmSync } = require("node:fs");
 const { resolve } = require("node:path");
 
-// Every build, including the shipped runtime artifact, uses the default. CI's
-// application checks may raise it, up to a fixed ceiling, because type-checking
-// already needs about 1 GB.
-const DEFAULT_HEAP_MB = 1024;
-const MAX_CI_HEAP_MB = 2048;
+// Type-checking needs more than 1 GB, so every build, including the Docker
+// integration build and the shipped runtime artifact, defaults to the ceiling.
+// This applies to the compiler only; runtime and container memory limits are separate.
+const MIN_HEAP_MB = 1024;
+const MAX_HEAP_MB = 2048;
+const DEFAULT_HEAP_MB = MAX_HEAP_MB;
 
 function resolveHeapMb(requested) {
   if (requested === undefined || requested === "") {
     return DEFAULT_HEAP_MB;
   }
   const heap = Number(requested);
-  if (!/^\d+$/.test(requested) || heap < DEFAULT_HEAP_MB || heap > MAX_CI_HEAP_MB) {
+  if (!/^\d+$/.test(requested) || heap < MIN_HEAP_MB || heap > MAX_HEAP_MB) {
     throw new Error(
-      `CI_TSC_MAX_OLD_SPACE_MB must be a whole number from ${DEFAULT_HEAP_MB} to ${MAX_CI_HEAP_MB}, got "${requested}"`,
+      `CI_TSC_MAX_OLD_SPACE_MB must be a whole number from ${MIN_HEAP_MB} to ${MAX_HEAP_MB}, got "${requested}"`,
     );
   }
   return heap;
