@@ -400,6 +400,7 @@ export function validatePublishableCandidate(candidate: NativeReferenceCandidate
   if (candidate.evidenceTrust !== NATIVE_REFERENCE_RETAINED_OBSERVATION_EVIDENCE_TRUST) return "publication_requires_retained_observation_trust";
   const aggregation = candidate.observationAggregation;
   if (!aggregation || aggregation.coverageStatus !== "VERIFIED") return "publication_requires_verified_local_coverage";
+  if (aggregation.mode !== "PUBLICATION") return "publication_requires_non_replay_candidate";
   if (aggregation.lineage.length === 0 || aggregation.selectedObservations.length === 0) return "publication_requires_nonempty_lineage";
   if (aggregation.lineage.some((row) => !row.observationId.trim() || !row.rosterFingerprint.trim() || row.qualityEvidenceIds.length === 0)) return "publication_requires_quality_evidence_lineage";
   if (candidate.overallStatus === "UNKNOWN" || !candidate.diagnostics.some((diagnostic) => diagnostic.status === "SUPPORTED" && diagnostic.distinctQualifyingClanCount >= candidate.sampleThreshold)) return "publication_requires_supported_band";

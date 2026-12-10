@@ -13,9 +13,16 @@ import {
   type NativeReferenceCandidateArtifact,
   type NativeReferenceEraPolicy,
   type NativeReferenceObservationAggregationMetadata,
+  type NativeReferenceObservationMode,
   type NativeReferenceSourceRoster,
 } from "../helper/nativeHeatMapRefCandidate";
 import { resolveFwaWeightRows } from "../helper/fwaWeightResolution";
+import {
+  classifyNativeReferenceWeightAge,
+  nativeReferenceWeightRecencyFloor,
+  usableClanSubmissionDate,
+  type NativeReferenceWeightAgeClass,
+} from "../helper/nativeReferenceWeightAge";
 import { HEAT_MAP_REF_SEED_ROWS } from "./HeatMapRefSeedData";
 import {
   listOpenDeferredWeightRowsByClanAndPlayerTags,
@@ -32,9 +39,21 @@ import { normalizeFwaTag } from "./fwa-feeds/normalize";
 export const NATIVE_OBSERVATION_AGGREGATION_CONTRACT_VERSION = NATIVE_REFERENCE_OBSERVATION_AGGREGATION_CONTRACT_VERSION;
 export const NATIVE_OBSERVATION_SELECTION_POLICY_VERSION = NATIVE_REFERENCE_OBSERVATION_SELECTION_POLICY_VERSION;
 export const NATIVE_OBSERVATION_QUALITY_POLICY_VERSION = NATIVE_REFERENCE_OBSERVATION_QUALITY_POLICY_VERSION;
-export const NATIVE_OBSERVATION_READ_LIMIT = 1_000;
+/** Query-size bounds only: every observation in the window is processed regardless of these values. */
+export const NATIVE_OBSERVATION_HEADER_PAGE_SIZE = 2_000;
+export const NATIVE_OBSERVATION_DETAIL_BATCH_SIZE = 200;
+/** A cutoff older than this is a replay: today's catalog cannot describe it. */
+export const NATIVE_REFERENCE_REPLAY_CUTOFF_AGE_MS = 24 * 60 * 60 * 1000;
 
-type ObservationDb = Pick<PrismaClient, "fwaWarMembersObservation">;
+type ObservationDb = Pick<PrismaClient, "fwaWarMembersObservation" | "fwaClanCatalog">;
+
+type ObservationHeader = {
+  id: string;
+  clanTag: string;
+  firstObservedAt: Date;
+  observedAt: Date;
+  ingestedAt: Date;
+};
 
 type RetainedObservationQuery = Prisma.FwaWarMembersObservationGetPayload<{
   include: { members: true; qualityEvidence: true };
@@ -97,28 +116,40 @@ function mapRetainedObservation(row: RetainedObservationQuery): RetainedObservat
   };
 }
 
-type RetainedReadResult = {
-  rows: RetainedObservation[];
-  coverageStatus: "VERIFIED" | "TRUNCATED";
-  readRowCount: number;
-  readLimited: boolean;
-};
-
 type CandidateInput = {
   evaluationAt: Date | string;
   eraPolicy: NativeReferenceEraPolicy;
   sampleThreshold?: number;
   bandDefinitions?: readonly NativeReferenceBandDefinition[];
   defermentScope?: { guildId: string; clanTag: string };
+  /** Evaluate an earlier cutoff without catalog submission dates; the result cannot be published. */
+  replay?: boolean;
+};
+
+export type NativeReferenceCatalogClan = {
+  clanTag: string;
+  lastSeenAt: Date;
+};
+
+export type NativeReferenceClanSelectionSummary = {
+  clanTag: string;
+  status: "QUALIFYING" | "EXCLUDED";
+  reasonCode: string | null;
+  /** True when every observation of this clan in the window has no members. */
+  onlyEmptyRosters: boolean;
+  /** Why newer observations were skipped to reach the selected roster. */
+  skippedNewer: "NONE" | "EMPTY_ROSTER" | "OTHER_SIZE";
+  weightAgeClass: NativeReferenceWeightAgeClass | null;
 };
 
 export type NativeHeatMapRefObservationCandidateContext = {
   artifact: NativeReferenceCandidateArtifact;
   sourceRosters: readonly NativeReferenceSourceRoster[];
   readRowCount: number;
-  readLimited: boolean;
   eligibleSemanticLineageCount: number;
   malformedAvailableObservationCount: number;
+  malformedClanTags: readonly string[];
+  clanSelections: readonly NativeReferenceClanSelectionSummary[];
 };
 
 type Selection = {
@@ -128,6 +159,35 @@ type Selection = {
   status: "QUALIFYING" | "EXCLUDED";
   reasonCode: string | null;
   roster: NativeReferenceSourceRoster | null;
+  onlyEmptyRosters: boolean;
+  skippedNewer: NativeReferenceClanSelectionSummary["skippedNewer"];
+  changedPlayerTags: ReadonlySet<string>;
+  weightAgeClass: NativeReferenceWeightAgeClass | null;
+  clanSubmittedAt: Date | null;
+};
+
+type LineageEntry = NativeReferenceObservationAggregationMetadata["lineage"][number];
+
+type ObservationEvaluation = {
+  observation: RetainedObservation;
+  evidence: RetainedEvidence | null;
+  members: RetainedMember[];
+  reasonCode: string | null;
+  evidenceAmbiguous: boolean;
+};
+
+/** Accumulates one clan's newest-first walk while its observations arrive in batches. */
+type ClanWalk = {
+  clanTag: string;
+  headers: ObservationHeader[];
+  processed: number;
+  decided: ObservationEvaluation | null;
+  newest: ObservationEvaluation | null;
+  skipped: LineageEntry[];
+  tied: LineageEntry[];
+  skippedNewer: NativeReferenceClanSelectionSummary["skippedNewer"];
+  onlyEmptyRosters: boolean;
+  changedPlayerTags: Set<string>;
 };
 
 function parseDate(value: Date | string): Date | null {
@@ -192,10 +252,10 @@ function sourceQualityIsEligible(evidence: RetainedEvidence): string | null {
   return disqualifyingReasons.find((reason) => reasons.has(reason)) ?? null;
 }
 
+/** Purpose: check stored member structure before size, so a wrong size is only reported when nothing else is wrong. */
 function validateMembers(observation: RetainedObservation): { members: RetainedMember[]; reasonCode: string | null } {
   const clanTag = normalizeFwaTag(observation.clanTag);
   if (!clanTag) return { members: [], reasonCode: "member_roster_mismatch" };
-  if (observation.members.length !== 50) return { members: [], reasonCode: "member_count_mismatch" };
   const members = [...observation.members].sort((left, right) =>
     (left.position ?? Number.MAX_SAFE_INTEGER) - (right.position ?? Number.MAX_SAFE_INTEGER) ||
     left.playerTag.localeCompare(right.playerTag),
@@ -214,10 +274,171 @@ function validateMembers(observation: RetainedObservation): { members: RetainedM
     positions.add(position);
     players.add(playerTag);
   }
-  if (positions.size !== 50) return { members: [], reasonCode: "member_structure" };
+  if (members.length !== 50) return { members: [], reasonCode: "member_count_mismatch" };
   return {
     members: members.map((member) => ({ ...member, clanTag, playerTag: normalizeFwaTag(member.playerTag) })),
     reasonCode: null,
+  };
+}
+
+/** Purpose: judge one observation against the as-of quality revision and structural rules. */
+function evaluateObservation(observation: RetainedObservation, eraStart: Date, evaluationAt: Date): ObservationEvaluation {
+  const evidenceCandidates = observation.qualityEvidence
+    .filter((evidence) => evidenceAvailableAsOf(evidence, eraStart, evaluationAt))
+    .sort((left, right) => compareDesc(parseDate(left.observedAt)!, parseDate(right.observedAt)!) || left.id.localeCompare(right.id));
+  const newestEvidence = evidenceCandidates[0] ?? null;
+  const evidenceAmbiguous = newestEvidence
+    ? evidenceCandidates.filter((evidence) => parseDate(evidence.observedAt)!.getTime() === parseDate(newestEvidence.observedAt)!.getTime()).length > 1
+    : false;
+  const evidence = evidenceAmbiguous ? null : newestEvidence;
+  const memberValidation = validateMembers(observation);
+  const qualityReason = evidence ? sourceQualityIsEligible(evidence) : "quality_evidence_unavailable";
+  const versionReason = observation.observationSchemaVersion !== FWA_WAR_MEMBERS_OBSERVATION_SCHEMA_VERSION
+    ? "observation_schema_version"
+    : observation.sourceContractVersion !== FWA_WAR_MEMBERS_SOURCE_CONTRACT_VERSION
+      ? "source_contract_version"
+      : observation.sourceWarNo !== 1
+        ? "source_war_number"
+        : null;
+  const structureReason = memberValidation.reasonCode === "member_count_mismatch" ? null : memberValidation.reasonCode;
+  const reasonCode = evidenceAmbiguous
+    ? "quality_evidence_ambiguous"
+    : versionReason ?? structureReason ?? qualityReason ?? memberValidation.reasonCode;
+  return { observation, evidence, members: memberValidation.members, reasonCode, evidenceAmbiguous };
+}
+
+/** Purpose: describe one observation for lineage without copying member data. */
+function lineageEntry(
+  clanTag: string,
+  row: RetainedObservation,
+  selectionStatus: LineageEntry["selectionStatus"],
+  eraStart: Date,
+  evaluationAt: Date,
+): LineageEntry {
+  return {
+    clanTag,
+    observationId: row.id,
+    rosterFingerprint: row.rosterFingerprint,
+    firstObservedAtIso: iso(parseDate(row.firstObservedAt)!),
+    observedAtIso: iso(parseDate(row.observedAt)!),
+    ingestedAtIso: iso(parseDate(row.ingestedAt)!),
+    selectionStatus,
+    qualityEvidenceIds: row.qualityEvidence
+      .filter((evidence) => evidenceAvailableAsOf(evidence, eraStart, evaluationAt))
+      .sort((left, right) => left.id.localeCompare(right.id))
+      .map((evidence) => evidence.id),
+    weightProvenance: row.members.reduce((counts, member) => {
+      if (member.rawWeight !== null && member.rawWeight > 0) counts.RAW += 1;
+      else counts.UNRESOLVED += 1;
+      return counts;
+    }, emptyWeightProvenance()),
+  };
+}
+
+/** Purpose: record players whose selected weight differs from an older, quality-eligible sighting. */
+function collectWeightChanges(walk: ClanWalk, older: ObservationEvaluation, recencyFloor: Date): void {
+  if (!walk.decided || walk.decided.reasonCode !== null) return;
+  if (older.reasonCode !== null && older.reasonCode !== "member_count_mismatch") return;
+  if (parseDate(older.observation.firstObservedAt)!.getTime() < recencyFloor.getTime()) return;
+  const selected = new Map(walk.decided.members.map((member) => [member.playerTag, member.rawWeight]));
+  for (const member of older.observation.members) {
+    const playerTag = normalizeFwaTag(member.playerTag);
+    const current = selected.get(playerTag);
+    if (current && current > 0 && member.rawWeight && member.rawWeight > 0 && member.rawWeight !== current) {
+      walk.changedPlayerTags.add(playerTag);
+    }
+  }
+}
+
+/**
+ * Purpose: advance a clan's newest-first walk by one observation. Only a clean roster of the
+ * wrong size is stepped over; any other problem ends the walk and excludes the clan.
+ */
+function advanceClanWalk(walk: ClanWalk, row: RetainedObservation, eraStart: Date, evaluationAt: Date): void {
+  const index = walk.processed;
+  walk.processed += 1;
+  if (row.members.length > 0) walk.onlyEmptyRosters = false;
+  const evaluation = evaluateObservation(row, eraStart, evaluationAt);
+  if (index === 0) walk.newest = evaluation;
+  const time = parseDate(row.firstObservedAt)!.getTime();
+  const sharesTime = (header: ObservationHeader | undefined) => header?.firstObservedAt.getTime() === time;
+
+  if (walk.decided) {
+    if (walk.tied.length > 0 && parseDate(walk.decided.observation.firstObservedAt)!.getTime() === time) {
+      walk.tied.push(lineageEntry(walk.clanTag, row, "AMBIGUOUS", eraStart, evaluationAt));
+      return;
+    }
+    collectWeightChanges(walk, evaluation, nativeReferenceWeightRecencyFloor(evaluationAt));
+    return;
+  }
+  if (sharesTime(walk.headers[index + 1])) {
+    walk.decided = evaluation;
+    walk.tied.push(lineageEntry(walk.clanTag, row, "AMBIGUOUS", eraStart, evaluationAt));
+    return;
+  }
+  if (evaluation.reasonCode === "member_count_mismatch") {
+    if (walk.skipped.length === 0) walk.skippedNewer = row.members.length === 0 ? "EMPTY_ROSTER" : "OTHER_SIZE";
+    walk.skipped.push(lineageEntry(walk.clanTag, row, "SKIPPED_SIZE", eraStart, evaluationAt));
+    return;
+  }
+  walk.decided = evaluation;
+}
+
+/** Purpose: turn a finished walk into one clan selection and its lineage. */
+function finishClanWalk(walk: ClanWalk, eraStart: Date, evaluationAt: Date): { selection: Selection; lineage: LineageEntry[] } {
+  const evaluation = walk.decided ?? walk.newest!;
+  const { observation, evidence, members, reasonCode } = evaluation;
+  const lineage = walk.tied.length > 0
+    ? [...walk.skipped, ...walk.tied]
+    : [
+        // With no 50-player roster the newest observation is reported and nothing counts as skipped.
+        ...(walk.decided ? walk.skipped : []),
+        lineageEntry(walk.clanTag, observation, "SELECTED", eraStart, evaluationAt),
+      ];
+  return {
+    lineage,
+    selection: {
+      clanTag: walk.clanTag,
+      observation,
+      evidence,
+      status: reasonCode ? "EXCLUDED" : "QUALIFYING",
+      reasonCode,
+      onlyEmptyRosters: walk.onlyEmptyRosters,
+      skippedNewer: walk.decided ? walk.skippedNewer : "NONE",
+      changedPlayerTags: walk.changedPlayerTags,
+      weightAgeClass: null,
+      clanSubmittedAt: null,
+      roster: reasonCode ? null : buildSourceRoster(walk.clanTag, observation, members),
+    },
+  };
+}
+
+/** Purpose: convert a qualifying observation into the shared native roster shape. */
+function buildSourceRoster(clanTag: string, observation: RetainedObservation, members: RetainedMember[]): NativeReferenceSourceRoster {
+  return {
+    clanTag,
+    rosterSize: members.length,
+    totalRawWeight: members.reduce((sum, member) => sum + (member.rawWeight && member.rawWeight > 0 ? member.rawWeight : 0), 0),
+    totalEffectiveWeight: null,
+    observedAt: parseDate(observation.observedAt)!,
+    sourceUpdatedAt: parseDate(observation.observedAt)!,
+    sourceWarId: null,
+    sourceWarStartTime: null,
+    sourceWarEndTime: null,
+    sourceWarState: null,
+    sourceCurrentWarUpdatedAt: null,
+    sourceIdentityStatus: "UNAVAILABLE",
+    sourceMatchType: null,
+    sourceMemberCompletenessStatus: "VERIFIED",
+    members: members.map((member) => ({
+      clanTag,
+      playerTag: member.playerTag,
+      position: member.position,
+      townHall: member.townHall,
+      rawWeight: member.rawWeight,
+      effectiveWeight: null,
+      effectiveWeightStatus: "UNRESOLVED" as const,
+    })),
   };
 }
 
@@ -229,6 +450,18 @@ function stableMetadata(metadata: NativeReferenceObservationAggregationMetadata)
   };
 }
 
+type WeightFreshnessCounts = {
+  changedWeightCount: number;
+  unchangedWeightCount: number;
+  deferredWeightCount: number;
+  estimatedWeightCount: number;
+};
+
+/** Purpose: describe individual weight evidence for a stale roster that is never resolved further. */
+function emptyWeightFreshness(selection: Selection): WeightFreshnessCounts {
+  return { changedWeightCount: selection.changedPlayerTags.size, unchangedWeightCount: 0, deferredWeightCount: 0, estimatedWeightCount: 0 };
+}
+
 function emptyWeightProvenance(): { RAW: number; DEFERRED: number; ESTIMATED: number; UNRESOLVED: number } {
   return { RAW: 0, DEFERRED: 0, ESTIMATED: 0, UNRESOLVED: 0 };
 }
@@ -237,38 +470,97 @@ function emptyWeightProvenance(): { RAW: number; DEFERRED: number; ESTIMATED: nu
 export class NativeHeatMapRefObservationCandidateService {
   private readonly db: ObservationDb;
   private readonly readDeferredWeights: typeof listOpenDeferredWeightRowsByClanAndPlayerTags;
+  private readonly headerPageSize: number;
+  private readonly detailBatchSize: number;
+  private readonly now: () => Date;
 
   constructor(
     db: ObservationDb = prisma,
     readDeferredWeights: typeof listOpenDeferredWeightRowsByClanAndPlayerTags = listOpenDeferredWeightRowsByClanAndPlayerTags,
+    options: { headerPageSize?: number; detailBatchSize?: number; now?: () => Date } = {},
   ) {
     this.db = db;
     this.readDeferredWeights = readDeferredWeights;
+    this.headerPageSize = Math.max(1, Math.trunc(options.headerPageSize ?? NATIVE_OBSERVATION_HEADER_PAGE_SIZE));
+    this.detailBatchSize = Math.max(1, Math.trunc(options.detailBatchSize ?? NATIVE_OBSERVATION_DETAIL_BATCH_SIZE));
+    this.now = options.now ?? (() => new Date());
   }
 
-  private async readRetainedObservations(input: { evaluationAt: Date; eraStart: Date; eraEnd: Date }): Promise<RetainedReadResult> {
+  /** Purpose: page through identifiers and timestamps of every observation in the window. */
+  private async readHeaders(input: { evaluationAt: Date; eraStart: Date }): Promise<ObservationHeader[]> {
+    const headers: ObservationHeader[] = [];
+    let afterId: string | null = null;
+    for (;;) {
+      const page: ObservationHeader[] = await this.db.fwaWarMembersObservation.findMany({
+        where: {
+          sourceWarNo: 1,
+          ingestedAt: { lte: input.evaluationAt },
+          OR: [
+            { observedAt: { gte: input.eraStart } },
+            { firstObservedAt: { gte: input.eraStart } },
+          ],
+          ...(afterId === null ? {} : { id: { gt: afterId } }),
+        },
+        orderBy: { id: "asc" },
+        take: this.headerPageSize,
+        select: { id: true, clanTag: true, firstObservedAt: true, observedAt: true, ingestedAt: true },
+      });
+      headers.push(...page);
+      if (page.length < this.headerPageSize) return headers;
+      afterId = page[page.length - 1]!.id;
+    }
+  }
+
+  /** Purpose: load members and quality revisions for one bounded batch, failing if any row is missing. */
+  private async readDetails(ids: readonly string[]): Promise<Map<string, RetainedObservation>> {
     const rows = await this.db.fwaWarMembersObservation.findMany({
-      where: {
-        sourceWarNo: 1,
-        ingestedAt: { lte: input.evaluationAt },
-        OR: [
-          { observedAt: { gte: input.eraStart } },
-          { firstObservedAt: { gte: input.eraStart } },
-        ],
-      },
-      orderBy: [{ firstObservedAt: "asc" }, { id: "asc" }],
-      take: NATIVE_OBSERVATION_READ_LIMIT + 1,
-      include: {
-        members: true,
-        qualityEvidence: true,
-      },
+      where: { id: { in: [...ids] } },
+      include: { members: true, qualityEvidence: true },
     });
-    return {
-      rows: rows.map(mapRetainedObservation),
-      coverageStatus: rows.length > NATIVE_OBSERVATION_READ_LIMIT ? "TRUNCATED" : "VERIFIED",
-      readRowCount: rows.length,
-      readLimited: rows.length > NATIVE_OBSERVATION_READ_LIMIT,
-    };
+    const byId = new Map(rows.map((row) => [row.id, mapRetainedObservation(row)]));
+    if (ids.some((id) => !byId.has(id))) throw new Error("retained observation read was incomplete");
+    return byId;
+  }
+
+  /** Purpose: walk every clan newest-first while holding at most one detail batch in memory. */
+  private async walkClans(walks: ClanWalk[], eraStart: Date, evaluationAt: Date): Promise<void> {
+    const queue = walks.flatMap((walk) => walk.headers.map((header) => ({ walk, id: header.id })));
+    for (let start = 0; start < queue.length; start += this.detailBatchSize) {
+      const batch = queue.slice(start, start + this.detailBatchSize);
+      const details = await this.readDetails(batch.map((entry) => entry.id));
+      for (const entry of batch) advanceClanWalk(entry.walk, details.get(entry.id)!, eraStart, evaluationAt);
+    }
+  }
+
+  /** Purpose: read every catalog clan so coverage can be measured against the active population. */
+  async readCatalog(): Promise<NativeReferenceCatalogClan[]> {
+    const rows = await this.db.fwaClanCatalog.findMany({ select: { clanTag: true, lastSeenAt: true } });
+    return rows.map((row) => ({ clanTag: normalizeFwaTag(row.clanTag), lastSeenAt: row.lastSeenAt }));
+  }
+
+  /** Purpose: apply the weight-age rule to qualifying selections, using catalog dates only outside replay. */
+  private async applyWeightAge(selections: Selection[], mode: NativeReferenceObservationMode, evaluationAt: Date): Promise<void> {
+    const catalogDates = new Map<string, Date | null>();
+    if (mode === "PUBLICATION") {
+      const rows = await this.db.fwaClanCatalog.findMany({ select: { clanTag: true, weightSubmitDate: true } });
+      for (const row of rows) catalogDates.set(normalizeFwaTag(row.clanTag), row.weightSubmitDate);
+    }
+    for (const selection of selections) {
+      if (selection.status !== "QUALIFYING") continue;
+      const clanSubmittedAt = usableClanSubmissionDate(catalogDates.get(selection.clanTag), evaluationAt);
+      selection.clanSubmittedAt = clanSubmittedAt;
+      selection.weightAgeClass = classifyNativeReferenceWeightAge({
+        clanSubmittedAt,
+        rosterFirstObservedAt: parseDate(selection.observation.firstObservedAt)!,
+        evaluationAt,
+        weightChangeObserved: selection.changedPlayerTags.size > 0,
+      });
+      if (selection.weightAgeClass === "STALE") {
+        selection.status = "EXCLUDED";
+        selection.reasonCode = "weights_stale";
+        selection.roster = null;
+      }
+    }
   }
 
   private async resolveDeferredWeights(
@@ -312,16 +604,21 @@ export class NativeHeatMapRefObservationCandidateService {
       throw new Error("invalid retained-observation evaluation policy");
     }
 
-    const read = await this.readRetainedObservations({ evaluationAt, eraStart, eraEnd });
-    const byClan = new Map<string, RetainedObservation[]>();
+    const mode: NativeReferenceObservationMode =
+      input.replay || this.now().getTime() - evaluationAt.getTime() > NATIVE_REFERENCE_REPLAY_CUTOFF_AGE_MS
+        ? "REPLAY"
+        : "PUBLICATION";
+    const headers = await this.readHeaders({ evaluationAt, eraStart });
+    const byClan = new Map<string, ObservationHeader[]>();
     const malformedAvailableClans = new Set<string>();
     let malformedAvailableObservationCount = 0;
-    for (const row of read.rows) {
-      const clanTag = normalizeFwaTag(row.clanTag);
-      const firstObservedAt = parseDate(row.firstObservedAt);
-      const observedAt = parseDate(row.observedAt);
-      const ingestedAt = parseDate(row.ingestedAt);
+    let eligibleObservationCount = 0;
+    for (const header of headers) {
+      const clanTag = normalizeFwaTag(header.clanTag);
       if (!clanTag) continue;
+      const firstObservedAt = parseDate(header.firstObservedAt);
+      const observedAt = parseDate(header.observedAt);
+      const ingestedAt = parseDate(header.ingestedAt);
       const availableAsOf = !ingestedAt || ingestedAt <= evaluationAt;
       const malformed = (
         !firstObservedAt ||
@@ -337,107 +634,46 @@ export class NativeHeatMapRefObservationCandidateService {
         malformedAvailableClans.add(clanTag);
         continue;
       }
-      if (ingestedAt > evaluationAt) continue;
-      if (
-        !firstObservedAt || !observedAt
-      ) continue;
+      if (!firstObservedAt || !observedAt || !ingestedAt || ingestedAt > evaluationAt) continue;
       const entries = byClan.get(clanTag) ?? [];
-      entries.push(row);
+      entries.push({ id: header.id, clanTag, firstObservedAt, observedAt, ingestedAt });
       byClan.set(clanTag, entries);
     }
     for (const clanTag of malformedAvailableClans) byClan.delete(clanTag);
 
-    const selections: Selection[] = [];
-    const lineage: Array<NativeReferenceObservationAggregationMetadata["lineage"][number]> = [];
-    let ambiguous = malformedAvailableClans.size > 0;
-    for (const [clanTag, rows] of [...byClan.entries()].sort(([left], [right]) => left.localeCompare(right))) {
-      const ordered = [...rows].sort((left, right) => compareDesc(parseDate(left.firstObservedAt)!, parseDate(right.firstObservedAt)!) || left.id.localeCompare(right.id));
-      const newest = ordered[0];
-      if (!newest) continue;
-      const newestTime = parseDate(newest.firstObservedAt)!.getTime();
-      const sameTime = ordered.filter((row) => parseDate(row.firstObservedAt)!.getTime() === newestTime);
-      if (sameTime.length > 1) ambiguous = true;
-      for (const row of ordered) {
-        lineage.push({
+    const walks: ClanWalk[] = [...byClan.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([clanTag, rows]) => {
+        eligibleObservationCount += rows.length;
+        return {
           clanTag,
-          observationId: row.id,
-          rosterFingerprint: row.rosterFingerprint,
-          firstObservedAtIso: iso(parseDate(row.firstObservedAt)!),
-          observedAtIso: iso(parseDate(row.observedAt)!),
-          ingestedAtIso: iso(parseDate(row.ingestedAt)!),
-          selectionStatus: row === newest && sameTime.length === 1 ? "SELECTED" : sameTime.includes(row) ? "AMBIGUOUS" : "SUPERSEDED",
-          qualityEvidenceIds: row.qualityEvidence
-            .filter((evidence) => evidenceAvailableAsOf(evidence, eraStart, evaluationAt))
-            .sort((left, right) => left.id.localeCompare(right.id))
-            .map((evidence) => evidence.id),
-          weightProvenance: row.members.reduce((counts, member) => {
-            if (member.rawWeight !== null && member.rawWeight > 0) counts.RAW += 1;
-            else counts.UNRESOLVED += 1;
-            return counts;
-          }, emptyWeightProvenance()),
-        });
-      }
-      const evidenceCandidates = newest.qualityEvidence
-        .filter((evidence) => {
-          return evidenceAvailableAsOf(evidence, eraStart, evaluationAt);
-        })
-        .sort((left, right) => compareDesc(parseDate(left.observedAt)!, parseDate(right.observedAt)!) || left.id.localeCompare(right.id));
-      const newestEvidence = evidenceCandidates[0] ?? null;
-      const sameEvidenceTime = newestEvidence
-        ? evidenceCandidates.filter((evidence) => parseDate(evidence.observedAt)!.getTime() === parseDate(newestEvidence.observedAt)!.getTime())
-        : [];
-      if (sameEvidenceTime.length > 1) ambiguous = true;
-      const evidence = sameEvidenceTime.length === 1 ? newestEvidence : null;
-      const memberValidation = validateMembers(newest);
-      const qualityReason = evidence ? sourceQualityIsEligible(evidence) : "quality_evidence_unavailable";
-      const observationVersionReason = newest.observationSchemaVersion !== FWA_WAR_MEMBERS_OBSERVATION_SCHEMA_VERSION
-        ? "observation_schema_version"
-        : newest.sourceContractVersion !== FWA_WAR_MEMBERS_SOURCE_CONTRACT_VERSION
-          ? "source_contract_version"
-          : newest.sourceWarNo !== 1
-            ? "source_war_number"
-          : null;
-      const reasonCode = sameEvidenceTime.length > 1
-        ? "quality_evidence_ambiguous"
-        : observationVersionReason ?? memberValidation.reasonCode ?? qualityReason;
-      selections.push({
-        clanTag,
-        observation: newest,
-        evidence,
-        status: reasonCode ? "EXCLUDED" : "QUALIFYING",
-        reasonCode,
-        roster: reasonCode
-          ? null
-          : {
-              clanTag,
-              rosterSize: memberValidation.members.length,
-              totalRawWeight: memberValidation.members.reduce((sum, member) => sum + (member.rawWeight && member.rawWeight > 0 ? member.rawWeight : 0), 0),
-              totalEffectiveWeight: null,
-              observedAt: parseDate(newest.observedAt)!,
-              sourceUpdatedAt: parseDate(newest.observedAt)!,
-              sourceWarId: null,
-              sourceWarStartTime: null,
-              sourceWarEndTime: null,
-              sourceWarState: null,
-              sourceCurrentWarUpdatedAt: null,
-              sourceIdentityStatus: "UNAVAILABLE",
-              sourceMatchType: null,
-              sourceMemberCompletenessStatus: "VERIFIED",
-              members: memberValidation.members.map((member) => ({
-                clanTag,
-                playerTag: member.playerTag,
-                position: member.position,
-                townHall: member.townHall,
-                rawWeight: member.rawWeight,
-                effectiveWeight: null,
-                effectiveWeightStatus: "UNRESOLVED" as const,
-              })),
-            },
+          headers: rows.sort((left, right) => compareDesc(left.firstObservedAt, right.firstObservedAt) || left.id.localeCompare(right.id)),
+          processed: 0,
+          decided: null,
+          newest: null,
+          skipped: [],
+          tied: [],
+          skippedNewer: "NONE" as const,
+          onlyEmptyRosters: true,
+          changedPlayerTags: new Set<string>(),
+        };
       });
+    await this.walkClans(walks, eraStart, evaluationAt);
+
+    const selections: Selection[] = [];
+    const lineage: LineageEntry[] = [];
+    let ambiguous = malformedAvailableClans.size > 0;
+    for (const walk of walks) {
+      const finished = finishClanWalk(walk, eraStart, evaluationAt);
+      if (walk.tied.length > 0 || (walk.decided ?? walk.newest)!.evidenceAmbiguous) ambiguous = true;
+      selections.push(finished.selection);
+      lineage.push(...finished.lineage);
     }
+    await this.applyWeightAge(selections, mode, evaluationAt);
 
     const deferred = await this.resolveDeferredWeights(selections, input, evaluationAt, eraStart, eraEnd);
     const sourceRosters: NativeReferenceSourceRoster[] = [];
+    const weightFreshnessByObservation = new Map<string, WeightFreshnessCounts>();
     const weightProvenanceByObservation = new Map<string, { RAW: number; DEFERRED: number; ESTIMATED: number; UNRESOLVED: number }>();
     for (const selection of selections) {
       if (selection.status !== "QUALIFYING" || !selection.roster) continue;
@@ -454,6 +690,13 @@ export class NativeHeatMapRefObservationCandidateService {
       const totalEffectiveWeight = resolved.every((member) => member.effectiveWeight !== null)
         ? resolved.reduce((sum, member) => sum + (member.effectiveWeight ?? 0), 0)
         : null;
+      weightFreshnessByObservation.set(selection.observation.id, resolved.reduce((counts, member) => {
+        if (member.effectiveWeightStatus === "DEFERRED") counts.deferredWeightCount += 1;
+        else if (member.effectiveWeightStatus !== "RAW") counts.estimatedWeightCount += 1;
+        else if (selection.changedPlayerTags.has(normalizeFwaTag(member.playerTag))) counts.changedWeightCount += 1;
+        else counts.unchangedWeightCount += 1;
+        return counts;
+      }, { changedWeightCount: 0, unchangedWeightCount: 0, deferredWeightCount: 0, estimatedWeightCount: 0 }));
       weightProvenanceByObservation.set(selection.observation.id, resolved.reduce((counts, member) => {
         counts[member.effectiveWeightStatus] += 1;
         return counts;
@@ -468,13 +711,14 @@ export class NativeHeatMapRefObservationCandidateService {
 
     const metadata: NativeReferenceObservationAggregationMetadata = stableMetadata({
       contractVersion: NATIVE_OBSERVATION_AGGREGATION_CONTRACT_VERSION,
+      mode,
       selectionPolicyVersion: NATIVE_OBSERVATION_SELECTION_POLICY_VERSION,
       qualityPolicyVersion: NATIVE_OBSERVATION_QUALITY_POLICY_VERSION,
-      coverageStatus: ambiguous ? "AMBIGUOUS" : read.coverageStatus,
-      readLimit: NATIVE_OBSERVATION_READ_LIMIT,
+      coverageStatus: ambiguous ? "AMBIGUOUS" : "VERIFIED",
+      observationCount: eligibleObservationCount,
       selectedObservationCount: selections.length,
       excludedObservationCount: selections.filter((selection) => selection.status === "EXCLUDED").length,
-      supersededObservationCount: lineage.filter((entry) => entry.selectionStatus === "SUPERSEDED").length,
+      skippedObservationCount: lineage.filter((entry) => entry.selectionStatus === "SKIPPED_SIZE").length,
       qualityEvidenceRevisionCount: lineage.reduce((sum, entry) => sum + entry.qualityEvidenceIds.length, 0),
       selectedObservations: selections.map((selection) => ({
         clanTag: selection.clanTag,
@@ -490,6 +734,13 @@ export class NativeHeatMapRefObservationCandidateService {
         qualityIngestedAtIso: selection.evidence ? iso(parseDate(selection.evidence.ingestedAt)!) : null,
         status: selection.status,
         reasonCode: selection.reasonCode,
+        weightAge: selection.weightAgeClass
+          ? {
+              class: selection.weightAgeClass,
+              clanSubmittedAtIso: selection.clanSubmittedAt ? iso(selection.clanSubmittedAt) : null,
+              ...(weightFreshnessByObservation.get(selection.observation.id) ?? emptyWeightFreshness(selection)),
+            }
+          : null,
       })),
       lineage: lineageWithProvenance,
       defermentScope: input.defermentScope ?? null,
@@ -503,7 +754,7 @@ export class NativeHeatMapRefObservationCandidateService {
     });
 
     const base = generateNativeHeatMapRefCandidate({
-      sourceRosters: read.coverageStatus === "VERIFIED" && !ambiguous ? sourceRosters : [],
+      sourceRosters: ambiguous ? [] : sourceRosters,
       bandDefinitions: input.bandDefinitions ?? HEAT_MAP_REF_SEED_ROWS.map((row) => ({
         weightMinInclusive: row.weightMinInclusive,
         weightMaxInclusive: row.weightMaxInclusive,
@@ -523,10 +774,18 @@ export class NativeHeatMapRefObservationCandidateService {
     return {
       artifact,
       sourceRosters,
-      readRowCount: read.readRowCount,
-      readLimited: read.readLimited,
-      eligibleSemanticLineageCount: lineage.length,
+      readRowCount: headers.length,
+      eligibleSemanticLineageCount: eligibleObservationCount,
       malformedAvailableObservationCount,
+      malformedClanTags: [...malformedAvailableClans].sort(),
+      clanSelections: selections.map((selection) => ({
+        clanTag: selection.clanTag,
+        status: selection.status,
+        reasonCode: selection.reasonCode,
+        onlyEmptyRosters: selection.onlyEmptyRosters,
+        skippedNewer: selection.skippedNewer,
+        weightAgeClass: selection.weightAgeClass,
+      })),
     };
   }
 }
