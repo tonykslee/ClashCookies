@@ -1,3 +1,4 @@
+import { warStartupReconciliationGate } from "../WarStartupReconciliationGate";
 import { type Client } from "discord.js";
 import { prisma } from "../../prisma";
 import { dozzleLog } from "../../helper/dozzleLogger";
@@ -226,6 +227,13 @@ export class FwaMatchChecklistAutoPostSchedulerService {
           continue;
         }
         evaluated += 1;
+        if (!warStartupReconciliationGate.isGuildWarReconciled(tracked.guildId)) {
+          skipped += 1;
+          dozzleLog.debug(
+            `[fwa match checklist auto-post] event=skipped_war_not_reconciled guild=${tracked.guildId} sync_message=${tracked.messageId}`,
+          );
+          continue;
+        }
 
         for (const viewType of ["Mail", "Bases"] as const) {
           const dueAt = resolveChecklistDueAt(metadata.syncEpochSeconds, viewType);
@@ -312,6 +320,7 @@ export class FwaMatchChecklistAutoPostSchedulerService {
         !isValidFutureExpiry(target.expiresAt, params.nowMs)
       ) continue;
       const viewType = targetMetadata.kind === "bases_checklist" ? "Bases" : "Mail";
+      if (!warStartupReconciliationGate.isGuildWarReconciled(guildId)) continue;
 
         const claim = await trackedMessageService
           .claimFwaMatchChecklistAutoRefresh({

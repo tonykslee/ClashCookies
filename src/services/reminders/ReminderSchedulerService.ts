@@ -1,3 +1,4 @@
+import { warStartupReconciliationGate } from "../WarStartupReconciliationGate";
 import { ReminderDispatchStatus, ReminderTargetClanType, ReminderType } from "@prisma/client";
 import { Client } from "discord.js";
 import { randomUUID } from "node:crypto";
@@ -803,6 +804,9 @@ export async function fireBattleDayTransitionWar24hRemindersForGuild(input: {
     if (deriveState(String(war.state ?? "")) !== "inWar" || !war.endTime) {
       continue;
     }
+    if (!warStartupReconciliationGate.isWarReconciled(war.clanTag, input.guildId)) {
+      continue;
+    }
     const counts = await fireBattleDayTransitionWar24hRemindersForClan({
       client: input.client,
       dispatch: input.dispatch,
@@ -1281,7 +1285,7 @@ async function resolveReminderContextBundle(input: {
     );
     const war = latestWarByTag.get(clanTag) ?? null;
     const cwl = latestCwlByTag.get(clanTag) ?? null;
-    if (war) {
+    if (war && warStartupReconciliationGate.isWarReconciled(clanTag)) {
       warByClanTag.set(clanTag, {
         clanTag,
         clanType: ReminderTargetClanType.FWA,
@@ -1291,7 +1295,7 @@ async function resolveReminderContextBundle(input: {
         eventLabel: "war end",
       });
     }
-    if (cwl) {
+    if (cwl && warStartupReconciliationGate.isCwlReconciled(clanTag)) {
       cwlWarByClanTag.set(clanTag, {
         clanTag,
         clanType: ReminderTargetClanType.CWL,

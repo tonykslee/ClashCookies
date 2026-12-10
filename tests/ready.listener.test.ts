@@ -418,6 +418,7 @@ import { botStartupStatusService } from "../src/services/BotStartupStatusService
 import { cwlStateService } from "../src/services/CwlStateService";
 import { unlinkedMemberAlertService } from "../src/services/UnlinkedMemberAlertService";
 import { todoSnapshotService } from "../src/services/TodoSnapshotService";
+import { warStartupReconciliationGate } from "../src/services/WarStartupReconciliationGate";
 import ready from "../src/listeners/ready";
 
 describe("ready listener startup", () => {
@@ -916,6 +917,9 @@ describe("ready listener startup", () => {
 
     expect(warEventPollMock).toHaveBeenCalledTimes(1);
     expect(botStartupStatusService.getSnapshot().status).toBe("online");
+    // Schedulers are running, but war-dependent notifications are still held.
+    expect(warStartupReconciliationGate.isWarReconciled("#CLAN", "guild-1")).toBe(false);
+    expect(warStartupReconciliationGate.isCwlReconciled("#CLAN")).toBe(false);
     for (const start of [
       autoRoleStart,
       fwaFeedStart,
@@ -945,6 +949,30 @@ describe("ready listener startup", () => {
       outcome: "partial",
       hasFailures: true,
       requests: { attempted: 3, succeeded: 2, failed: 1, deferred: 0 },
+    });
+  });
+
+  it("reports a batch-capped linked refresh as succeeded without full coverage", async () => {
+    linkedPlayerCurrentReconcileMock.reconcile.mockResolvedValueOnce({
+      linkedPlayersConsidered: 80,
+      alreadyObservedTrackedPlayersSkipped: 0,
+      departureCandidates: 0,
+      staleOutsideOrClanlessCandidates: 80,
+      refreshAttempted: 50,
+      refreshSucceeded: 50,
+      refreshFailed: 0,
+      refreshDeferred: 0,
+      deferredByBatchBound: 27,
+      deferredByRetryBackoff: 3,
+      unknownMembershipCandidates: 0,
+      failedTrackedClanTags: [],
+    });
+    prismaMock.trackedClan.findMany.mockResolvedValue([{ tag: "#CLAN", name: "Clan" }]);
+    await runStartup();
+
+    await expect(observeLoopArgs.current.runObservedCycle(Date.now())).resolves.toMatchObject({
+      outcome: "succeeded",
+      coverage: { complete: false, deferredByBatchLimit: 27, deferredByRetryBackoff: 3 },
     });
   });
 

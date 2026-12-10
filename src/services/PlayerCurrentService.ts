@@ -378,6 +378,10 @@ function buildPersistData(record: PlayerCurrentLike): {
  * Purpose: persist one PlayerCurrent record without letting it replace a newer live observation.
  * Live records replace non-live rows and live rows that are not newer; fallback-derived records
  * never replace a live row they did not read. Returns false when a protected row was kept.
+ *
+ * The comparison and the write are one UPDATE statement, so PostgreSQL re-checks it against the
+ * latest committed row. A missing row is inserted without erroring on conflict; losing that insert
+ * means another writer created the row, so the comparison runs once more against their row.
  */
 async function writePlayerCurrentUnlessSuperseded(
   data: ReturnType<typeof buildPersistData>,
@@ -390,19 +394,23 @@ async function writePlayerCurrentUnlessSuperseded(
   if (isAuthoritativeLivePlayerCurrentSource(data.lastSource) && data.lastFetchedAt) {
     replaceable.push({ lastFetchedAt: null }, { lastFetchedAt: { lte: data.lastFetchedAt } });
   }
-  try {
-    await prisma.playerCurrent.upsert({
-      where: { playerTag, OR: replaceable },
-      create: data,
-      update: updateData,
-    });
-    return true;
-  } catch (error) {
-    // The row exists but did not match the filter, so the create branch hit the primary key.
-    if ((error as { code?: unknown } | null)?.code !== "P2002") throw error;
-    dozzleLog.debug(`[player-current] event=superseded_write_skipped player=${playerTag}`);
-    return false;
-  }
+  const updateIfReplaceable = async (): Promise<boolean> =>
+    (
+      await prisma.playerCurrent.updateMany({
+        where: { playerTag, OR: replaceable },
+        data: updateData,
+      })
+    ).count > 0;
+
+  if (await updateIfReplaceable()) return true;
+  const inserted = await prisma.playerCurrent.createMany({
+    data: [data],
+    skipDuplicates: true,
+  });
+  if (inserted.count > 0) return true;
+  if (await updateIfReplaceable()) return true;
+  dozzleLog.debug(`[player-current] event=superseded_write_skipped player=${playerTag}`);
+  return false;
 }
 
 function normalizeFields(input: string[]): string[] {
@@ -609,13 +617,14 @@ export class PlayerCurrentService {
       const liveRows = await Promise.all(
         liveCandidates.map(async (playerTag) => {
           const livePlayer = await cocService.getPlayerRaw(playerTag).catch(() => null);
-          return [playerTag, livePlayer] as const;
+          // Each response is dated on arrival, not when the slowest one in the batch finishes.
+          return [playerTag, livePlayer, new Date()] as const;
         }),
       );
-      for (const [playerTag, livePlayer] of liveRows) {
+      for (const [playerTag, livePlayer, receivedAt] of liveRows) {
         if (!livePlayer) continue;
         const state = resolved.get(playerTag) ?? createMissingPlayerCurrent({ playerTag });
-        applyLivePlayer(state, livePlayer, new Date());
+        applyLivePlayer(state, livePlayer, receivedAt);
         resolved.set(playerTag, state);
       }
     }

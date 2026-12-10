@@ -29,7 +29,8 @@ const prismaMock = vi.hoisted(() => ({
     updateMany: vi.fn(),
   },
   playerCurrent: {
-    upsert: vi.fn(),
+    updateMany: vi.fn(),
+    createMany: vi.fn(),
   },
 }));
 
@@ -143,7 +144,7 @@ describe("/defer add", () => {
       createdAt: new Date("2026-04-01T00:00:00.000Z"),
       status: "open",
     });
-    prismaMock.playerCurrent.upsert.mockResolvedValue({});
+    prismaMock.playerCurrent.updateMany.mockResolvedValue({ count: 1 });
   });
 
   it("writes the deferment and upserts the fetched player profile weight", async () => {
@@ -166,10 +167,10 @@ describe("/defer add", () => {
     await Defer.run({} as any, interaction as any, cocService as any);
 
     expect(cocService.getPlayerRaw).toHaveBeenCalledWith("#PYLQ0289");
-    expect(prismaMock.playerCurrent.upsert).toHaveBeenCalledTimes(1);
+    expect(prismaMock.playerCurrent.updateMany).toHaveBeenCalledTimes(1);
     expect(prismaMock.weightInputDeferment.upsert).toHaveBeenCalledTimes(1);
     expect(
-      prismaMock.playerCurrent.upsert.mock.invocationCallOrder[0],
+      prismaMock.playerCurrent.updateMany.mock.invocationCallOrder[0],
     ).toBeLessThan(prismaMock.weightInputDeferment.upsert.mock.invocationCallOrder[0]);
     expect(prismaMock.weightInputDeferment.upsert).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -179,11 +180,10 @@ describe("/defer add", () => {
         }),
       }),
     );
-    expect(prismaMock.playerCurrent.upsert).toHaveBeenCalledWith(
+    expect(prismaMock.playerCurrent.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({ playerTag: "#PYLQ0289" }),
-        create: expect.objectContaining({
-          playerTag: "#PYLQ0289",
+        data: expect.objectContaining({
           playerName: "Live Player",
           townHall: 16,
           currentClanTag: "#PQL0289",
@@ -278,7 +278,7 @@ describe("/defer add", () => {
 
     expect(cocService.getPlayerRaw).toHaveBeenCalledWith("#220PUR9JG");
     expect(prismaMock.weightInputDeferment.upsert).not.toHaveBeenCalled();
-    expect(prismaMock.playerCurrent.upsert).not.toHaveBeenCalled();
+    expect(prismaMock.playerCurrent.updateMany).not.toHaveBeenCalled();
     expect(interaction.editReply).toHaveBeenCalledWith(
       "not_found: player profile for #220PUR9JG could not be resolved.",
     );
@@ -297,7 +297,7 @@ describe("/defer add", () => {
 
     expect(cocService.getPlayerRaw).toHaveBeenCalledWith("#220PUR9JG");
     expect(prismaMock.weightInputDeferment.upsert).not.toHaveBeenCalled();
-    expect(prismaMock.playerCurrent.upsert).not.toHaveBeenCalled();
+    expect(prismaMock.playerCurrent.updateMany).not.toHaveBeenCalled();
     expect(interaction.editReply).toHaveBeenCalledWith(
       "failed: player profile lookup failed for #220PUR9JG. Check bot logs.",
     );
@@ -319,14 +319,14 @@ describe("/defer add", () => {
         },
       }),
     };
-    prismaMock.playerCurrent.upsert.mockRejectedValueOnce(
+    prismaMock.playerCurrent.updateMany.mockRejectedValueOnce(
       new Error("player_current_failed"),
     );
 
     await Defer.run({} as any, interaction as any, cocService as any);
 
     expect(cocService.getPlayerRaw).toHaveBeenCalledWith("#220PUR9JG");
-    expect(prismaMock.playerCurrent.upsert).toHaveBeenCalledTimes(1);
+    expect(prismaMock.playerCurrent.updateMany).toHaveBeenCalledTimes(1);
     expect(prismaMock.weightInputDeferment.upsert).not.toHaveBeenCalled();
     expect(interaction.editReply).toHaveBeenCalledWith(
       "failed: unable to save deferment for #220PUR9JG. Check bot logs.",
@@ -356,7 +356,7 @@ describe("/defer add", () => {
     await Defer.run({} as any, interaction as any, cocService as any);
 
     expect(cocService.getPlayerRaw).toHaveBeenCalledWith("#220PUR9JG");
-    expect(prismaMock.playerCurrent.upsert).toHaveBeenCalledTimes(1);
+    expect(prismaMock.playerCurrent.updateMany).toHaveBeenCalledTimes(1);
     expect(prismaMock.weightInputDeferment.upsert).toHaveBeenCalledTimes(1);
     expect(interaction.editReply).toHaveBeenCalledWith(
       "failed: unable to save deferment for #220PUR9JG. Check bot logs.",

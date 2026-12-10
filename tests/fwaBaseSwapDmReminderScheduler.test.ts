@@ -301,6 +301,28 @@ describe("FwaBaseSwapDmReminderSchedulerService", () => {
     };
   }
 
+  it("holds reminders without claiming them until the clan's war is reconciled", async () => {
+    plannerMocks.findPending.mockResolvedValue([makeCandidate({ discordUserId: "111" })]);
+    setPendingUserIds(["111"]);
+    const { client, resolveLeaderChannel } = makeClient();
+    const scheduler = await createScheduler(client, resolveLeaderChannel);
+    // Imported after createScheduler resets modules, so this is the scheduler's own instance.
+    const { warStartupReconciliationGate } = await import(
+      "../src/services/WarStartupReconciliationGate"
+    );
+    warStartupReconciliationGate.arm();
+    warStartupReconciliationGate.setWarPollTargets([{ guildId: "guild-1", clanTag: "#ABC" }]);
+    const nowMs = new Date("2026-06-27T17:00:58.000Z").getTime();
+
+    await expect(scheduler.runCycle(nowMs)).resolves.toMatchObject({ evaluated: 0, sent: 0 });
+    expect(plannerMocks.claim).not.toHaveBeenCalled();
+
+    warStartupReconciliationGate.markWarReconciled("guild-1", "#ABC");
+
+    await expect(scheduler.runCycle(nowMs)).resolves.toMatchObject({ sent: 1 });
+    warStartupReconciliationGate.reset();
+  });
+
   it("sends the incident-shaped FWA reminder when swapReminder is false", async () => {
     const candidate = makeCandidate({
       discordUserId: "143827744717799425",

@@ -139,11 +139,13 @@ Bounded `[layout-alert]` events include `cycle_complete` aggregate counters (`co
 
 Scheduled Todo player refreshes run in chunks of 25 with no delay between chunks. The shared CoC queue still provides request spacing, interactive priority, stale-task skipping and 429 backoff. The first war poll after startup does not block other schedulers.
 
+**Startup notification fence.** After a restart, war-dependent notifications are held until this process has reconciled the relevant war: a successful live war fetch that was persisted (WAR), or a persisted CWL refresh (CWL). It covers clan reminders, `/remindme` WAR and CWL rules (which also need a Todo snapshot rebuilt since reconciliation), base-swap DM reminders, bases checklist reminders, and the match checklist auto-post (every polled clan in the guild). Nothing is claimed while held, so a later cycle sends it if it is still due; a clan reminder whose catch-up window closes first is not sent late. RAIDS and GAMES reminders are unaffected. A clan whose fetch keeps failing stays held, as does that guild's checklist auto-post. The fence is process-local.
+
 **Cycle status.** `activity_observe_cycle` and `war_event_poll_cycle` record `idle` (succeeded) only when nothing failed or was left out. Any failed player request or substage records `failed`; a cycle that only skipped or deferred work (overlap, queue backlog, stale background task) records `skipped`. One permanently missing linked tag therefore marks the cycle that retries it as `failed`; retries back off from 30 minutes to 24 hours.
 
-**Request counts.** `attempted` reached the CoC API and ends as `succeeded` or `failed` (including not found). `deferred` was never sent. Reconcile batch-limit and retry-backoff deferrals are expected and do not change cycle status.
+**Request counts.** `attempted` reached the CoC API and ends as `succeeded` or `failed` (including not found). `deferred` was never sent. Reconcile batch-limit and retry-backoff deferrals are expected and do not change cycle status: a capped cycle is `succeeded` with `coverage.complete=false` in poll metadata (`coverage_complete=false` in the summary log), with `deferredByBatchLimit` and `deferredByRetryBackoff` counts.
 
-**Membership.** A live clanless observation is not refilled from older Todo or roster data, and an older observation cannot replace a newer live `PlayerCurrent` row (`event=superseded_write_skipped`). Retry backoff is process-local and resets on restart. `/accounts` tracked-roster precedence is unchanged.
+**Membership.** A live clanless observation is not refilled from older Todo or roster data, and an older observation cannot replace a newer live `PlayerCurrent` row, including under concurrent writes and first inserts (`event=superseded_write_skipped`). Each observation is dated when its API response arrives. Retry backoff is process-local and resets on restart. `/accounts` tracked-roster precedence is unchanged.
 
 **Production verification** (after an approved release, compare with the same window before it):
 

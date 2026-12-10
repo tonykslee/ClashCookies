@@ -6,7 +6,8 @@ import * as WeightInputDefermentService from "../src/services/WeightInputDeferme
 const prismaMock = vi.hoisted(() => ({
   playerCurrent: {
     findMany: vi.fn(),
-    upsert: vi.fn(),
+    updateMany: vi.fn(),
+    createMany: vi.fn(),
   },
   trackedClanRep: {
     findMany: vi.fn(),
@@ -259,7 +260,7 @@ describe("/accounts command", () => {
     cocQueueMock.runWithCoCQueueContext.mockImplementation(cocQueueMock.defaultImpl);
 
     prismaMock.playerCurrent.findMany.mockResolvedValue([]);
-    prismaMock.playerCurrent.upsert.mockResolvedValue({} as never);
+    prismaMock.playerCurrent.updateMany.mockResolvedValue({ count: 1 });
     prismaMock.playerLink.findUnique.mockResolvedValue(null);
     prismaMock.playerLink.findMany.mockResolvedValue([]);
     prismaMock.playerLink.updateMany.mockResolvedValue({ count: 0 });
@@ -1063,10 +1064,10 @@ describe("/accounts command", () => {
     );
     expect(prismaMock.trackedClanRep.findMany).toHaveBeenCalledTimes(2);
     expect(homeAnalyticsMock.getAnalyticsForPlayers).toHaveBeenCalledTimes(2);
-    expect(prismaMock.playerCurrent.upsert).toHaveBeenCalledWith(
+    expect(prismaMock.playerCurrent.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({ playerTag: "#PYLQ0289" }),
-        update: expect.objectContaining({
+        data: expect.objectContaining({
           currentClanTag: "#GRJ0289",
           currentClanName: "New Clan",
           lastSource: "accounts-refresh",
@@ -1114,10 +1115,10 @@ describe("/accounts command", () => {
     await refreshHandler(refreshButton);
 
     expect(cocService.getPlayerRaw).toHaveBeenCalledTimes(1);
-    expect(prismaMock.playerCurrent.upsert).toHaveBeenCalledWith(
+    expect(prismaMock.playerCurrent.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({ playerTag: "#PYLQ0289" }),
-        update: expect.objectContaining({
+        data: expect.objectContaining({
           currentClanTag: "#GRJ0289",
           currentClanName: "New Clan",
           lastSource: "accounts-refresh",
@@ -1165,10 +1166,10 @@ describe("/accounts command", () => {
     expect(consoleErrorSpy).toHaveBeenCalledWith(
       expect.stringContaining("tag=#PYLQ0289"),
     );
-    expect(prismaMock.playerCurrent.upsert).not.toHaveBeenCalledWith(
+    expect(prismaMock.playerCurrent.updateMany).not.toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({ playerTag: "#PYLQ0289" }),
-        update: expect.objectContaining({
+        data: expect.objectContaining({
           currentClanTag: "#GRJ0289",
         }),
       }),

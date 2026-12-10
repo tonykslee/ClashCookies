@@ -1,3 +1,4 @@
+import { warStartupReconciliationGate } from "./WarStartupReconciliationGate";
 import {
   ActionRowBuilder,
   ButtonBuilder,
@@ -2243,6 +2244,7 @@ export class WarEventLogService {
   private readonly postedMessages: PostedMessageService;
   private readonly botLogChannels = new BotLogChannelService();
   private readonly maintenanceWindowService: MaintenanceWindowService;
+  private readonly liveWarFetchedClanTags = new Set<string>();
   private readonly cocWarOutageByClanTag = new Map<string, CocWarOutageState>();
   private readonly liveClanGoalDiagnosticByIdentity = new Map<string, string>();
 
@@ -2285,6 +2287,7 @@ export class WarEventLogService {
       const sendBattleDaySwapReminders =
         input?.sendBattleDaySwapReminders === true;
       const targets = await this.listPollTargets();
+      warStartupReconciliationGate.setWarPollTargets(targets);
       const currentWarSnapshotCycleContext =
         input?.currentWarSnapshotCycleContext ?? {
           currentWarSnapshotByClanTag: new Map<
@@ -4186,11 +4189,14 @@ export class WarEventLogService {
     }
     try {
       const war = await this.coc.getCurrentWar(normalizedClanTag || clanTag);
+      this.liveWarFetchedClanTags.add(normalizedClanTag);
       if (currentWarSnapshotCycleContext) {
         currentWarSnapshotCycleContext.currentWarSnapshotByClanTag.set(normalizedClanTag, war);
       }
       return { war, observation: { kind: "success" }, error: null };
     } catch (error) {
+      // The cycle cache can hold null for a failed fetch, so success is tracked separately.
+      this.liveWarFetchedClanTags.delete(normalizedClanTag);
       return {
         war: null,
         error,
@@ -5885,6 +5891,9 @@ export class WarEventLogService {
       resolvedWarId,
       fallbackWarStartTime: nextWarStartTime,
     });
+    if (this.liveWarFetchedClanTags.has(normalizeTag(sub.clanTag))) {
+      warStartupReconciliationGate.markWarReconciled(sub.guildId, sub.clanTag);
+    }
     await this.evaluateAndDeliverLiveWarClanGoals({
       sub,
       currentState,

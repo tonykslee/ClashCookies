@@ -111,6 +111,7 @@ describe("ActivityObserveStartupService", () => {
         hasFailures,
         reason: outcome === "succeeded" ? null : "reason",
         requests: { attempted: 1, succeeded: 0, failed: 0, deferred: 0 },
+        coverage: { complete: false, deferredByBatchLimit: 1, deferredByRetryBackoff: 0 },
       }),
     });
     await vi.advanceTimersByTimeAsync(0);
@@ -118,6 +119,9 @@ describe("ActivityObserveStartupService", () => {
     for (const name of ["markSucceeded", "markFailed", "markSkipped"] as const) {
       expect(statusServiceMock[name]).toHaveBeenCalledTimes(name === method ? 1 : 0);
     }
+    expect(JSON.stringify(statusServiceMock[method].mock.calls[0])).toContain(
+      '"coverage":{"complete":false',
+    );
   });
 
   it("skips mirror mode without registering timers", () => {

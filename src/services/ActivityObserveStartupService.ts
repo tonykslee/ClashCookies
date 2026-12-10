@@ -55,7 +55,12 @@ function scheduleObservedCycle(
         metadata: {
           trigger,
           ...(result
-            ? { outcome: result.outcome, reason: result.reason, requests: result.requests }
+            ? {
+                outcome: result.outcome,
+                reason: result.reason,
+                requests: result.requests,
+                coverage: result.coverage,
+              }
             : {}),
         },
       };

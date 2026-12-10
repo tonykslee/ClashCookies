@@ -1,3 +1,4 @@
+import { warStartupReconciliationGate } from "../WarStartupReconciliationGate";
 import { type Client } from "discord.js";
 import { prisma } from "../../prisma";
 import { dozzleLog } from "../../helper/dozzleLogger";
@@ -647,7 +648,12 @@ export class FwaBaseSwapDmReminderSchedulerService {
     this.inFlight = true;
     try {
       const candidatesByGuild = await this.findCandidatesByGuild(nowMs);
-      const candidates = candidatesByGuild.flatMap((rows) => rows);
+      // Unreconciled candidates are dropped before any claim, so a later cycle can still send them.
+      const candidates = candidatesByGuild
+        .flatMap((rows) => rows)
+        .filter((candidate) =>
+          warStartupReconciliationGate.isWarReconciled(candidate.clanTag, candidate.guildId),
+        );
       let evaluated = candidates.length;
       let sent = 0;
       let deduped = 0;

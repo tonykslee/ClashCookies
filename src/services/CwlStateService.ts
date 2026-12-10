@@ -1,3 +1,4 @@
+import { warStartupReconciliationGate } from "./WarStartupReconciliationGate";
 import {
   type ClanWar,
   type ClanWarLeagueClanMember,
@@ -2341,6 +2342,7 @@ export class CwlStateService {
       historyRoundCount += historyRoundCountForClan;
       historyMemberCount += historyMemberCountForClan;
       persistedClanCount += 1;
+      warStartupReconciliationGate.markCwlReconciled(observed.clanTag);
       } catch (error) {
         failedClanCount += 1;
         if (failedClanTagSample.length < 5) {

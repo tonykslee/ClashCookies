@@ -1,3 +1,4 @@
+import { warStartupReconciliationGate } from "../WarStartupReconciliationGate";
 import {
   UserActivityReminderDeliveryStatus,
   UserActivityReminderType,
@@ -283,6 +284,8 @@ export async function runUserActivityReminderSchedulerCycle(input: {
       nowMs,
     });
     if (!context) continue;
+    // Checked before the delivery row is created, so a suppressed reminder can still fire later.
+    if (!hasReconciledEvidence(rule.type, snapshot)) continue;
 
     evaluated += 1;
     if (
@@ -363,6 +366,28 @@ export async function runUserActivityReminderSchedulerCycle(input: {
   }
 
   return { evaluated, fired, deduped, failed };
+}
+
+/**
+ * Purpose: after a restart, require WAR/CWL snapshots rebuilt since their clan was reconciled.
+ * A failed snapshot refresh leaves the pre-restart row, which stays suppressed. RAIDS and GAMES
+ * do not depend on the war poll.
+ */
+function hasReconciledEvidence(
+  ruleType: UserActivityReminderType,
+  snapshot: TodoSnapshotRecord,
+): boolean {
+  let trustedSinceMs: number | null = 0;
+  if (ruleType === UserActivityReminderType.WAR) {
+    trustedSinceMs = warStartupReconciliationGate.warTrustedSinceMs(
+      normalizeClanTag(snapshot.warClanTag ?? "") || normalizeClanTag(snapshot.clanTag ?? "") || "",
+    );
+  } else if (ruleType === UserActivityReminderType.CWL) {
+    trustedSinceMs = warStartupReconciliationGate.cwlTrustedSinceMs(snapshot.cwlClanTag ?? "");
+  }
+  if (trustedSinceMs === null) return false;
+  if (trustedSinceMs === 0) return true;
+  return (snapshot.lastUpdatedAt?.getTime() ?? 0) >= trustedSinceMs;
 }
 
 /** Purpose: expose trigger-window logic for deterministic unit tests. */

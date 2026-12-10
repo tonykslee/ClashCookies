@@ -1,3 +1,4 @@
+import { warStartupReconciliationGate } from "../services/WarStartupReconciliationGate";
 import {
   ApplicationCommandOptionType,
   Client,
@@ -650,6 +651,12 @@ export default (client: Client, cocService: CoCService): void => {
       );
     }
 
+    // Armed before any war-dependent scheduler starts: their notifications stay suppressed
+    // until this process has reconciled the relevant war.
+    if (isActivePollingMode(process.env)) {
+      warStartupReconciliationGate.arm();
+    }
+
     dozzleLog.debug("[reminders] ready_start begin");
     const reminderScheduler = new ReminderSchedulerService(client);
     const reminderSchedulerStart = reminderScheduler.start();
@@ -989,6 +996,10 @@ export default (client: Client, cocService: CoCService): void => {
                   failed: linkedPlayerCurrentReconcile.refreshFailed,
                   deferred,
                 });
+                report.addBoundedDeferrals({
+                  batchLimit: linkedPlayerCurrentReconcile.deferredByBatchBound,
+                  retryBackoff: linkedPlayerCurrentReconcile.deferredByRetryBackoff,
+                });
               } catch (err) {
                 report.addFailure("linked_player_reconcile");
                 console.error(
@@ -1069,7 +1080,7 @@ export default (client: Client, cocService: CoCService): void => {
       );
       const cycle = guardRan ? report.build() : overlappedCollectionCycle();
       dozzleLog.info(
-        `[activity-observe] event=activity_observe_cycle_summary source=activity_observe_cycle activity_observe_cycle_id=${activityObserveCycleId} scheduled_at_ms=${scheduledAtMs} observed_clan_count=${observedClanCount} live_clan_fetch_count=${liveClanFetchCount} linked_players_considered=${linkedPlayerCurrentReconcile.linkedPlayersConsidered} linked_players_already_observed_skipped=${linkedPlayerCurrentReconcile.alreadyObservedTrackedPlayersSkipped} linked_player_departure_candidates=${linkedPlayerCurrentReconcile.departureCandidates} linked_player_unknown_membership_candidates=${linkedPlayerCurrentReconcile.unknownMembershipCandidates} linked_player_stale_outside_or_clanless_candidates=${linkedPlayerCurrentReconcile.staleOutsideOrClanlessCandidates} linked_player_refresh_attempted=${linkedPlayerCurrentReconcile.refreshAttempted} linked_player_refresh_succeeded=${linkedPlayerCurrentReconcile.refreshSucceeded} linked_player_refresh_failed=${linkedPlayerCurrentReconcile.refreshFailed} linked_player_refresh_deferred=${linkedPlayerCurrentReconcile.deferredByBatchBound} linked_player_refresh_queue_deferred=${linkedPlayerCurrentReconcile.refreshDeferred ?? 0} linked_player_refresh_backoff_deferred=${linkedPlayerCurrentReconcile.deferredByRetryBackoff ?? 0} linked_player_failed_clan_count=${linkedPlayerCurrentReconcile.failedTrackedClanTags.length} duration_ms=${Date.now() - observedCycleStartedAtMs} outcome=${cycle.outcome} player_requests_attempted=${cycle.requests.attempted} player_requests_succeeded=${cycle.requests.succeeded} player_requests_failed=${cycle.requests.failed} player_requests_deferred=${cycle.requests.deferred} reason=${cycle.reason ?? "none"}`,
+        `[activity-observe] event=activity_observe_cycle_summary source=activity_observe_cycle activity_observe_cycle_id=${activityObserveCycleId} scheduled_at_ms=${scheduledAtMs} observed_clan_count=${observedClanCount} live_clan_fetch_count=${liveClanFetchCount} linked_players_considered=${linkedPlayerCurrentReconcile.linkedPlayersConsidered} linked_players_already_observed_skipped=${linkedPlayerCurrentReconcile.alreadyObservedTrackedPlayersSkipped} linked_player_departure_candidates=${linkedPlayerCurrentReconcile.departureCandidates} linked_player_unknown_membership_candidates=${linkedPlayerCurrentReconcile.unknownMembershipCandidates} linked_player_stale_outside_or_clanless_candidates=${linkedPlayerCurrentReconcile.staleOutsideOrClanlessCandidates} linked_player_refresh_attempted=${linkedPlayerCurrentReconcile.refreshAttempted} linked_player_refresh_succeeded=${linkedPlayerCurrentReconcile.refreshSucceeded} linked_player_refresh_failed=${linkedPlayerCurrentReconcile.refreshFailed} linked_player_refresh_deferred=${linkedPlayerCurrentReconcile.deferredByBatchBound} linked_player_refresh_queue_deferred=${linkedPlayerCurrentReconcile.refreshDeferred ?? 0} linked_player_refresh_backoff_deferred=${linkedPlayerCurrentReconcile.deferredByRetryBackoff ?? 0} linked_player_failed_clan_count=${linkedPlayerCurrentReconcile.failedTrackedClanTags.length} duration_ms=${Date.now() - observedCycleStartedAtMs} outcome=${cycle.outcome} player_requests_attempted=${cycle.requests.attempted} player_requests_succeeded=${cycle.requests.succeeded} player_requests_failed=${cycle.requests.failed} player_requests_deferred=${cycle.requests.deferred} coverage_complete=${cycle.coverage.complete} reason=${cycle.reason ?? "none"}`,
       );
       return cycle;
     };
