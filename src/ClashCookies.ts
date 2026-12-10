@@ -21,6 +21,7 @@ import { startHealthcheckServer } from "./services/HealthcheckServer";
 import { prisma } from "./prisma";
 import "dotenv/config";
 import { dozzleLog } from "./helper/dozzleLogger";
+import { isMessageContentIntentRequested } from "./services/tickets/ticketAvailability";
 
 function resolveRuntimeBuildSha(): string {
   const envSha = String(
@@ -50,6 +51,8 @@ const client = new Client({
     GatewayIntentBits.GuildMembers,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.GuildMessageReactions,
+    // Needed for ticket transcripts; see docs/ticket-closure.md before setting the variable.
+    ...(isMessageContentIntentRequested(process.env) ? [GatewayIntentBits.MessageContent] : []),
   ],
   partials: [Partials.Message, Partials.Channel, Partials.Reaction, Partials.User],
   rest: {

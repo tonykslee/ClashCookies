@@ -1,4 +1,12 @@
-import { ChannelType, Collection, OverwriteType, PermissionFlagsBits, PermissionsBitField } from "discord.js";
+import {
+  ChannelType,
+  Collection,
+  GatewayIntentBits,
+  IntentsBitField,
+  OverwriteType,
+  PermissionFlagsBits,
+  PermissionsBitField,
+} from "discord.js";
 import { vi } from "vitest";
 
 export const GUILD_ID = "100000000000000001";
@@ -108,7 +116,10 @@ export function fakeGuild(overrides: Record<string, ReturnType<typeof fakeChanne
   };
   return {
     id: GUILD_ID,
-    client: { user: { id: BOT_ID } },
+    client: {
+      user: { id: BOT_ID },
+      options: { intents: new IntentsBitField([GatewayIntentBits.MessageContent]) },
+    },
     members: botMembers(),
     roles: { fetch: vi.fn(async () => roles), cache: roles },
     channels: {
@@ -242,6 +253,12 @@ export function fakeTicketDb() {
         workClaimedAt: null,
         attemptCount: 0,
         lastErrorCode: null,
+        closeAt: null,
+        closeRequestedByUserId: null,
+        closedByUserId: null,
+        closedAt: null,
+        transcriptChannelId: null,
+        transcriptMessageId: null,
       }),
       ["openKey"],
       ["guildId", "number"],

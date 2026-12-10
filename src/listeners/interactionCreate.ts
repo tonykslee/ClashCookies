@@ -231,9 +231,11 @@ import {
 import { handleSayModalSubmit, isSayModalCustomId } from "../commands/Say";
 import {
   handleTicketClaimButton,
+  handleTicketCloseInteraction,
   handleTicketModalSubmit,
   handleTicketPanelSelect,
   isTicketClaimButtonCustomId,
+  isTicketCloseCustomId,
   isTicketModalCustomId,
   isTicketPanelSelectCustomId,
 } from "../commands/Ticket";
@@ -1036,6 +1038,11 @@ const handleButtonInteraction = async (
 
   if (isTicketClaimButtonCustomId(interaction.customId)) {
     await handleTicketClaimButton(interaction);
+    return;
+  }
+
+  if (isTicketCloseCustomId(interaction.customId)) {
+    await handleTicketCloseInteraction(interaction);
     return;
   }
 

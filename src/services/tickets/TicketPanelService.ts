@@ -20,7 +20,7 @@ import { TICKET_LIMITS, TicketConfigError } from "./ticketValidation";
 
 export const TICKET_PANEL_SELECT_PREFIX = "ticket:open:";
 export const TICKET_OPENING_UNAVAILABLE_TEXT = "Ticket opening is not available yet.";
-export const TICKET_OPENING_DEV_NOTICE_TEXT = "Development testing: tickets cannot be closed yet.";
+export const TICKET_OPENING_DEV_NOTICE_TEXT = "Development testing only.";
 
 const PUBLISH_CLAIM_TTL_MS = 2 * 60 * 1000;
 /** How long an unconfirmed send may still arrive before its absence from history is trusted. */
@@ -49,8 +49,8 @@ function discordErrorCode(error: unknown): number | null {
 }
 
 /**
- * Purpose: render the public panel. Opening is gated to local development until tickets can be
- * closed, so elsewhere the menu is disabled and the panel says so.
+ * Purpose: render the public panel. Opening is gated to local development until real Discord
+ * acceptance and rollout approval, so elsewhere the menu is disabled and the panel says so.
  */
 export function buildTicketPanelPayload(
   panel: Pick<TicketPanel, "id" | "title" | "description" | "imageUrl">,

@@ -1,7 +1,8 @@
 /**
- * Purpose: sole owner of ticket state: numbering, opening, provisioning, claiming and recovery.
- * PostgreSQL records intent before each Discord create, so an interrupted ticket is resumed or
- * reconciled rather than created twice.
+ * Purpose: sole owner of ticket state: numbering, opening, provisioning, claiming, closing and
+ * recovery. PostgreSQL records intent before each Discord create or upload, so an interrupted step is
+ * resumed or reconciled rather than repeated. A channel is deleted only while its recorded transcript
+ * is verifiably intact, restricted and complete.
  */
 import { randomUUID } from "node:crypto";
 import type { Prisma, Ticket, TicketType } from "@prisma/client";
@@ -17,6 +18,16 @@ import {
 import { dozzleLog } from "../../helper/dozzleLogger";
 import { formatError } from "../../helper/formatError";
 import { prisma } from "../../prisma";
+import {
+  captureTranscript,
+  findArchiveMessage,
+  lockTicketChannel,
+  readArchiveDigest,
+  readTicketHistory,
+  requireClosingPermissions,
+  requireMessageContentIntent,
+  requireNoThreads,
+} from "./ticketArchive";
 import { isTicketOpeningEnabled } from "./ticketAvailability";
 import {
   buildOpeningPayload,
@@ -43,7 +54,12 @@ const RECOVERY_MAX_ATTEMPTS = 5;
 const HISTORY_PAGE_SIZE = 100;
 const HISTORY_MAX_PAGES = 20;
 const NUMBER_ATTEMPTS = 5;
+/** Closing retries longer than opening, so an outage does not strand a locked ticket. */
+const CLOSE_MAX_ATTEMPTS = 20;
+/** One extra capture per attempt if the history moved while the first was being saved. */
+const CAPTURE_ROUNDS = 2;
 const DISCORD_UNKNOWN_CHANNEL = 10003;
+const DISCORD_UNKNOWN_MESSAGE = 10008;
 const DISCORD_UNKNOWN_MEMBER = 10007;
 
 const OPENING_DISABLED_TEXT = "Ticket opening is not available yet. No ticket was created.";
@@ -51,6 +67,9 @@ const STALE_PANEL_TEXT = "This ticket panel is out of date. Use the current pane
 const UNAVAILABLE_TYPE_TEXT = "That ticket type is not available. No ticket was created.";
 const MISCONFIGURED_TEXT = "This ticket type is not set up correctly right now. Please ask a server admin to check it.";
 const STALE_CLAIM_TEXT = "This button is no longer valid for this ticket.";
+const NOT_OPEN_TEXT = "This ticket is not open.";
+const KEPT_TEXT = "The ticket has been kept.";
+const NO_ARCHIVE = { transcriptMessageId: null, transcriptChannelId: null, closeAt: null };
 
 export type TicketLifecycleDb = Pick<
   typeof prisma,
@@ -77,6 +96,20 @@ export type TicketOpenResult = {
 export type TicketClaimResult = {
   outcome: "claimed" | "already_yours" | "taken";
   ticket: Ticket;
+};
+
+export type TicketCloseRequest = {
+  guild: Guild;
+  ticketId: string;
+  userId: string;
+  /** The channel the control was used in. */
+  channelId: string;
+};
+
+export type TicketCloseResult = {
+  /** `pending` means closing has started and will be finished by this or a later attempt. */
+  outcome: "closed" | "pending";
+  number: number;
 };
 
 type ProvisionResult = { state: "open" | "pending"; ticket: Ticket };
@@ -201,6 +234,56 @@ export class TicketLifecycleService {
     return { outcome: current.claimedByUserId === userId ? "already_yours" : "taken", ticket: current };
   }
 
+  /**
+   * Purpose: confirm this member may close this ticket, checking identity and roles against current
+   * state. `messageId` is supplied for the button on the opening message.
+   */
+  async authorizeClose(input: TicketCloseRequest & { messageId?: string }): Promise<Ticket> {
+    const { guild, userId } = input;
+    if (!isTicketOpeningEnabled(this.env)) throw new TicketConfigError("Ticket closing is not available yet.");
+    requireMessageContentIntent(guild);
+    const ticket = await this.db.ticket.findFirst({ where: { id: input.ticketId, guildId: guild.id } });
+    if (
+      !ticket ||
+      ticket.channelId !== input.channelId ||
+      (input.messageId !== undefined && ticket.openingMessageId !== input.messageId)
+    ) {
+      throw new TicketConfigError(STALE_CLAIM_TEXT);
+    }
+    if (ticket.status !== "OPEN" && ticket.status !== "CLOSING") throw new TicketConfigError(NOT_OPEN_TEXT);
+
+    const member = await guild.members.fetch({ user: userId, force: true }).catch(() => null);
+    if (!member) throw new TicketConfigError("Could not verify your roles. Try again.");
+    const authorized =
+      userId === ticket.openerUserId ||
+      member.permissions.has(PermissionFlagsBits.Administrator) ||
+      ticket.staffRoleIds.some((roleId) => member.roles.cache.has(roleId));
+    if (!authorized) throw new TicketConfigError("Only the person who opened this ticket or its staff can close it.");
+    return ticket;
+  }
+
+  /** Purpose: start closing a ticket, or continue a closure already under way. */
+  async close(input: TicketCloseRequest): Promise<TicketCloseResult> {
+    const { guild, userId } = input;
+    const ticket = await this.authorizeClose(input);
+    if (ticket.status === "OPEN") {
+      // Checked before the state changes, so a ticket that cannot be archived stays usable.
+      await this.requireArchiveDestination(guild);
+      const channel = await this.requireChannel(guild, ticket);
+      this.requireTicketIdentity(guild, ticket, channel);
+      await requireClosingPermissions(guild, channel);
+      await requireNoThreads(channel);
+      const started = await this.db.ticket.updateMany({
+        where: { id: ticket.id, status: "OPEN" },
+        data: { status: "CLOSING", closeRequestedByUserId: userId, attemptCount: 0, lastErrorCode: null },
+      });
+      if (started.count > 0) {
+        dozzleLog.info(`[ticket] event=close_requested ticket=${ticket.id} guild=${guild.id} actor=${userId}`);
+      }
+    }
+    return this.finishClosure(guild, ticket.id);
+  }
+
   /** Purpose: resume a bounded batch of interrupted tickets, for startup and the periodic sweep. */
   async recoverPending(client: Client): Promise<void> {
     if (!isTicketOpeningEnabled(this.env) || this.recovering) return;
@@ -216,12 +299,24 @@ export class TicketLifecycleService {
         orderBy: { updatedAt: "asc" },
         take: RECOVERY_BATCH_SIZE,
       });
-      for (const ticket of pending) {
+      const closing = await this.db.ticket.findMany({
+        where: {
+          status: "CLOSING",
+          attemptCount: { lt: CLOSE_MAX_ATTEMPTS },
+          OR: [{ workClaimToken: null }, { workClaimedAt: { lt: stale } }],
+        },
+        orderBy: { updatedAt: "asc" },
+        take: RECOVERY_BATCH_SIZE,
+      });
+      for (const ticket of [...pending, ...closing]) {
         const guild = client.guilds.cache.get(ticket.guildId);
         if (!guild) continue;
         try {
-          const result = await this.provision(guild, ticket);
-          dozzleLog.info(`[ticket] event=recovery ticket=${ticket.id} state=${result.state}`);
+          const state =
+            ticket.status === "CLOSING"
+              ? (await this.finishClosure(guild, ticket.id)).outcome
+              : (await this.provision(guild, ticket)).state;
+          dozzleLog.info(`[ticket] event=recovery ticket=${ticket.id} state=${state}`);
         } catch (error) {
           dozzleLog.warn(`[ticket] event=recovery_failed ticket=${ticket.id} error=${formatError(error)}`);
         }
@@ -247,7 +342,8 @@ export class TicketLifecycleService {
    * releasing the member to open a new one.
    */
   private async resumeExisting(guild: Guild, ticket: Ticket): Promise<TicketOpenResult | null> {
-    if (ticket.channelId && (await this.isChannelDeleted(guild, ticket.channelId))) {
+    // A closing ticket is finished by closure, which knows whether its transcript was saved.
+    if (ticket.status !== "CLOSING" && ticket.channelId && (await this.isChannelDeleted(guild, ticket.channelId))) {
       await this.releaseDeleted(ticket);
       return null;
     }
@@ -269,6 +365,7 @@ export class TicketLifecycleService {
     consequence = "No ticket was created.",
   ): Promise<void> {
     try {
+      requireMessageContentIntent(guild);
       const config = await this.db.ticketGuildConfig.findUnique({ where: { guildId: guild.id } });
       if (!config) throw new TicketConfigError("Ticket setup is missing.");
       await requireRestrictedTranscriptChannel(guild, config.transcriptChannelId, config.transcriptViewerRoleIds);
@@ -332,14 +429,17 @@ export class TicketLifecycleService {
     throw new TicketConfigError("Could not reserve a ticket number. Try again.");
   }
 
-  /** Purpose: finish creating one ticket's channel and opening message under an exclusive work claim. */
-  private async provision(guild: Guild, ticket: Ticket): Promise<ProvisionResult> {
+  /** Purpose: take the exclusive work claim on a ticket in one state, or null if another worker has it. */
+  private async acquire(
+    ticketId: string,
+    status: "PROVISIONING" | "CLOSING",
+  ): Promise<{ token: string; hold: Hold; release: () => Promise<void> } | null> {
     const token = randomUUID();
     const startedAt = this.now();
     const claimed = await this.db.ticket.updateMany({
       where: {
-        id: ticket.id,
-        status: "PROVISIONING",
+        id: ticketId,
+        status,
         OR: [
           { workClaimToken: null },
           { workClaimedAt: { lt: new Date(startedAt.getTime() - WORK_CLAIM_TTL_MS) } },
@@ -347,20 +447,37 @@ export class TicketLifecycleService {
       },
       data: { workClaimToken: token, workClaimedAt: startedAt },
     });
-    if (claimed.count === 0) {
+    if (claimed.count === 0) return null;
+    return {
+      token,
+      hold: async (data) => {
+        const held = await this.db.ticket.updateMany({
+          where: { id: ticketId, status, workClaimToken: token },
+          data: { workClaimedAt: this.now(), ...data },
+        });
+        if (held.count === 0) throw new SupersededError();
+      },
+      release: async () => {
+        await this.db.ticket.updateMany({
+          where: { id: ticketId, workClaimToken: token },
+          data: { workClaimToken: null, workClaimedAt: null },
+        });
+      },
+    };
+  }
+
+  /** Purpose: finish creating one ticket's channel and opening message under an exclusive work claim. */
+  private async provision(guild: Guild, ticket: Ticket): Promise<ProvisionResult> {
+    const work = await this.acquire(ticket.id, "PROVISIONING");
+    if (!work) {
       const current = await this.requireTicket(ticket.id);
       return { state: current.status === "OPEN" ? "open" : "pending", ticket: current };
     }
-
-    const hold: Hold = async (data) => {
-      const held = await this.db.ticket.updateMany({
-        where: { id: ticket.id, status: "PROVISIONING", workClaimToken: token },
-        data: { workClaimedAt: this.now(), ...data },
-      });
-      if (held.count === 0) throw new SupersededError();
-    };
+    const { token, hold } = work;
 
     try {
+      // A ticket that could not be archived must not be opened, including by recovery.
+      requireMessageContentIntent(guild);
       const current = await this.requireTicket(ticket.id);
       const type = await this.db.ticketType.findFirst({ where: { id: current.typeId, guildId: guild.id } });
       if (!type) throw new TicketConfigError(MISCONFIGURED_TEXT);
@@ -388,11 +505,222 @@ export class TicketLifecycleService {
       if (error instanceof TicketConfigError) throw error;
       throw new TicketConfigError("Your ticket could not be set up right now. Select the ticket type again shortly.");
     } finally {
-      await this.db.ticket.updateMany({
-        where: { id: ticket.id, workClaimToken: token },
-        data: { workClaimToken: null, workClaimedAt: null },
-      });
+      await work.release();
     }
+  }
+
+  /** Purpose: save the transcript, then remove the channel, under an exclusive work claim. */
+  private async finishClosure(guild: Guild, ticketId: string): Promise<TicketCloseResult> {
+    const work = await this.acquire(ticketId, "CLOSING");
+    if (!work) return this.closeResult(ticketId);
+    try {
+      requireMessageContentIntent(guild);
+      const ticket = await this.requireTicket(ticketId);
+      let channel: TextChannel | null = null;
+      try {
+        const fetched = await guild.channels.fetch(ticket.channelId!, { force: true });
+        channel = fetched as TextChannel | null;
+      } catch (error) {
+        if (discordErrorCode(error) !== DISCORD_UNKNOWN_CHANNEL) throw error;
+        await this.finishWithoutChannel(guild, ticket, work.hold);
+        return await this.closeResult(ticketId);
+      }
+      if (!channel) throw new TicketConfigError(`Could not check the ticket channel. ${KEPT_TEXT}`);
+      this.requireTicketIdentity(guild, ticket, channel);
+      await requireClosingPermissions(guild, channel);
+
+      for (let round = 0; round < CAPTURE_ROUNDS; round += 1) {
+        await this.ensureArchive(guild, await this.requireTicket(ticketId), channel, work.hold);
+        const archived = await this.requireTicket(ticketId);
+        if (!archived.transcriptMessageId) return await this.closeResult(ticketId);
+        if (await this.deleteIfArchived(guild, archived, work.hold)) return await this.closeResult(ticketId);
+        await work.hold(NO_ARCHIVE);
+        dozzleLog.warn(`[ticket] event=transcript_outdated ticket=${ticketId}`);
+      }
+      throw new TicketConfigError(
+        `Messages in this ticket are still changing, so it could not be deleted. ${KEPT_TEXT} It will be retried.`,
+      );
+    } catch (error) {
+      if (error instanceof SupersededError) return this.closeResult(ticketId);
+      const code = discordErrorCode(error);
+      await this.db.ticket.updateMany({
+        where: { id: ticketId, status: "CLOSING", workClaimToken: work.token },
+        data: { attemptCount: { increment: 1 }, lastErrorCode: String(code ?? "close_failed") },
+      });
+      // Only the code is logged: Discord errors can echo the request, which holds ticket content.
+      const reason = error instanceof TicketConfigError ? error.message : `code=${code ?? "unknown"}`;
+      dozzleLog.warn(`[ticket] event=close_failed ticket=${ticketId} guild=${guild.id} reason=${reason}`);
+      if (error instanceof TicketConfigError) throw error;
+      throw new TicketConfigError(`Closing did not finish. ${KEPT_TEXT} It will be retried.`);
+    } finally {
+      await work.release();
+    }
+  }
+
+  /**
+   * Purpose: the only path that deletes a ticket channel. Immediately beforehand it re-reads from
+   * Discord the channel, the recorded archive, the threads and the whole history. Returns false when
+   * the archive is missing or no longer matches the history, so it must be captured again; throws
+   * when the channel must be kept as it is.
+   */
+  private async deleteIfArchived(guild: Guild, ticket: Ticket, hold: Hold): Promise<boolean> {
+    const channel = (await guild.channels.fetch(ticket.channelId!, { force: true })) as TextChannel | null;
+    if (!channel) throw new TicketConfigError(`Could not check the ticket channel. ${KEPT_TEXT}`);
+    this.requireTicketIdentity(guild, ticket, channel);
+    await requireClosingPermissions(guild, channel);
+    await lockTicketChannel(guild, channel);
+    const digest = await this.readRecordedArchive(guild, ticket);
+    if (!digest) return false;
+    await requireNoThreads(channel);
+    // Read last, to leave as little time as possible for anything to be posted unnoticed.
+    const history = await readTicketHistory(channel, () => hold({}));
+    if (history.digest !== digest) return false;
+
+    // Renewing the claim here stops a superseded worker before the irreversible step.
+    await hold({});
+    try {
+      await channel.delete(`Ticket #${ticket.number} closed`);
+    } catch (error) {
+      if (discordErrorCode(error) !== DISCORD_UNKNOWN_CHANNEL) {
+        dozzleLog.warn(
+          `[ticket] event=channel_delete_failed ticket=${ticket.id} code=${discordErrorCode(error) ?? "unknown"}`,
+        );
+        throw new TicketConfigError("The transcript is saved, but the channel could not be deleted. It will be retried.");
+      }
+    }
+    await this.markClosed(ticket, hold);
+    return true;
+  }
+
+  /** Purpose: describe where a closure stands now. */
+  private async closeResult(ticketId: string): Promise<TicketCloseResult> {
+    const ticket = await this.requireTicket(ticketId);
+    return { outcome: ticket.status === "CLOSED" ? "closed" : "pending", number: ticket.number };
+  }
+
+  /**
+   * Purpose: record exactly one transcript upload. An unconfirmed upload is looked for in the log
+   * channel and not repeated until it has had time to arrive.
+   */
+  private async ensureArchive(guild: Guild, ticket: Ticket, channel: TextChannel, hold: Hold): Promise<void> {
+    if (ticket.transcriptMessageId) return;
+    // While CLOSING, `closeAt` is when the latest upload to `transcriptChannelId` was started.
+    if (ticket.transcriptChannelId && ticket.closeAt) {
+      const found = await findArchiveMessage(guild, ticket.transcriptChannelId, ticket, ticket.closeAt);
+      if (found) {
+        await hold({ transcriptMessageId: found.id });
+        dozzleLog.info(`[ticket] event=transcript_recovered ticket=${ticket.id}`);
+        return;
+      }
+      if (this.now().getTime() - ticket.closeAt.getTime() < CREATE_SETTLE_MS) return;
+    }
+
+    await this.requireArchiveDestination(guild);
+    await requireNoThreads(channel);
+    await lockTicketChannel(guild, channel);
+    const file = await captureTranscript(channel, ticket, () => hold({}));
+    // Checked again immediately before uploading, since reading a long ticket takes a while.
+    const destination = await this.requireArchiveDestination(guild);
+    await hold({ transcriptChannelId: destination.id, closeAt: this.now() });
+    let message: Message;
+    try {
+      message = await destination.send({
+        content: `Ticket #${ticket.number} transcript · opened by <@${ticket.openerUserId}> · closed by <@${ticket.closeRequestedByUserId}>`,
+        files: [{ attachment: file.data, name: file.name }],
+        allowedMentions: { parse: [] },
+      });
+    } catch (error) {
+      if (!wasRefused(error)) {
+        dozzleLog.warn(`[ticket] event=transcript_unconfirmed ticket=${ticket.id}`);
+        return;
+      }
+      await hold({ transcriptChannelId: null, closeAt: null });
+      dozzleLog.warn(
+        `[ticket] event=transcript_refused ticket=${ticket.id} code=${discordErrorCode(error) ?? "unknown"}`,
+      );
+      throw new TicketConfigError(`Discord refused the transcript upload. ${KEPT_TEXT}`);
+    }
+    await hold({ transcriptMessageId: message.id });
+  }
+
+  /** Purpose: require the configured log channel to exist and still be restricted to transcript staff. */
+  private async requireArchiveDestination(guild: Guild): Promise<TextChannel> {
+    const config = await this.db.ticketGuildConfig.findUnique({ where: { guildId: guild.id } });
+    try {
+      if (!config) throw new TicketConfigError("Ticket setup is missing.");
+      return await requireRestrictedTranscriptChannel(
+        guild,
+        config.transcriptChannelId,
+        config.transcriptViewerRoleIds,
+      );
+    } catch (error) {
+      if (!(error instanceof TicketConfigError)) throw error;
+      dozzleLog.warn(`[ticket] event=archive_unsafe guild=${guild.id} reason=${error.message}`);
+      throw new TicketConfigError(
+        `The transcript channel is not set up safely, so the ticket cannot be closed. Please ask a server admin to check \`/ticket setup\`. ${KEPT_TEXT}`,
+      );
+    }
+  }
+
+  /** Purpose: never archive or delete a channel that is not tagged as this ticket's. */
+  private requireTicketIdentity(guild: Guild, ticket: Ticket, channel: TextChannel): void {
+    if (channel.guildId === guild.id && channel.topic === ticketChannelTopic(ticket.id)) return;
+    throw new TicketConfigError(
+      `This channel is no longer tagged as ticket #${ticket.number}, so it will not be archived or deleted. Please ask a server admin to restore its topic to \`${ticketChannelTopic(ticket.id)}\`.`,
+    );
+  }
+
+  /**
+   * Purpose: fetch the recorded transcript and return its history digest, or null when it no longer
+   * exists. Throws when it cannot be trusted or checked: the destination is not the configured one,
+   * is no longer restricted, or cannot be read.
+   */
+  private async readRecordedArchive(guild: Guild, ticket: Ticket): Promise<string | null> {
+    try {
+      await guild.channels.fetch(ticket.transcriptChannelId!, { force: true });
+    } catch (error) {
+      if (discordErrorCode(error) === DISCORD_UNKNOWN_CHANNEL) return null;
+      throw error;
+    }
+    const destination = await this.requireArchiveDestination(guild);
+    if (destination.id !== ticket.transcriptChannelId) {
+      throw new TicketConfigError(
+        `The transcript channel setting changed after this ticket's transcript was saved. Please ask a server admin to set it back to <#${ticket.transcriptChannelId}>. ${KEPT_TEXT}`,
+      );
+    }
+    let message: Message;
+    try {
+      message = await destination.messages.fetch({ message: ticket.transcriptMessageId!, force: true });
+    } catch (error) {
+      if (discordErrorCode(error) === DISCORD_UNKNOWN_MESSAGE) return null;
+      throw error;
+    }
+    return readArchiveDigest(message, guild.client.user?.id ?? "", ticket);
+  }
+
+  /** Purpose: settle a closing ticket whose channel is already gone. */
+  private async finishWithoutChannel(guild: Guild, ticket: Ticket, hold: Hold): Promise<void> {
+    if (!ticket.transcriptMessageId && ticket.transcriptChannelId && ticket.closeAt) {
+      const found = await findArchiveMessage(guild, ticket.transcriptChannelId, ticket, ticket.closeAt);
+      if (found) await hold({ transcriptMessageId: found.id });
+      else if (this.now().getTime() - ticket.closeAt.getTime() < CREATE_SETTLE_MS) return;
+    }
+    const current = await this.requireTicket(ticket.id);
+    if (!current.transcriptMessageId) await this.fail(ticket.id, "channel_deleted_before_archive", hold);
+    else if (await this.readRecordedArchive(guild, current)) await this.markClosed(current, hold);
+    else await this.fail(ticket.id, "archive_missing", hold);
+  }
+
+  /** Purpose: close an archived ticket and let the member open another of this type. */
+  private async markClosed(ticket: Ticket, hold: Hold): Promise<void> {
+    await hold({
+      status: "CLOSED",
+      openKey: null,
+      closedAt: this.now(),
+      closedByUserId: ticket.closeRequestedByUserId,
+      lastErrorCode: null,
+    });
+    dozzleLog.info(`[ticket] event=closed ticket=${ticket.id} guild=${ticket.guildId}`);
   }
 
   /**
@@ -610,7 +938,7 @@ export class TicketLifecycleService {
   /** Purpose: retire a ticket whose channel no longer exists. It has no transcript, so it is not CLOSED. */
   private async releaseDeleted(ticket: Ticket): Promise<void> {
     const released = await this.db.ticket.updateMany({
-      where: { id: ticket.id, openKey: { not: null } },
+      where: { id: ticket.id, status: ticket.status, openKey: { not: null } },
       data: { status: "FAILED", openKey: null, lastErrorCode: "channel_deleted" },
     });
     if (released.count > 0) dozzleLog.warn(`[ticket] event=failed ticket=${ticket.id} reason=channel_deleted`);

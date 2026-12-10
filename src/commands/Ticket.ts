@@ -27,7 +27,14 @@ import {
   ticketPanelService,
 } from "../services/tickets/TicketPanelService";
 import { isTicketOpeningEnabled } from "../services/tickets/ticketAvailability";
-import { TICKET_CLAIM_BUTTON_PREFIX, buildClaimRow } from "../services/tickets/ticketChannel";
+import {
+  TICKET_CLAIM_BUTTON_PREFIX,
+  TICKET_CLOSE_BUTTON_PREFIX,
+  TICKET_CLOSE_CANCEL_PREFIX,
+  TICKET_CLOSE_CONFIRM_PREFIX,
+  buildCloseConfirmRow,
+  buildTicketControls,
+} from "../services/tickets/ticketChannel";
 import {
   TICKET_LIMITS,
   TicketConfigError,
@@ -57,6 +64,13 @@ export function isTicketPanelSelectCustomId(customId: string): boolean {
 /** Purpose: recognize the claim button on a ticket's opening message. */
 export function isTicketClaimButtonCustomId(customId: string): boolean {
   return customId.startsWith(TICKET_CLAIM_BUTTON_PREFIX);
+}
+
+/** Purpose: recognize the Close button and its confirmation buttons. */
+export function isTicketCloseCustomId(customId: string): boolean {
+  return [TICKET_CLOSE_BUTTON_PREFIX, TICKET_CLOSE_CONFIRM_PREFIX, TICKET_CLOSE_CANCEL_PREFIX].some((prefix) =>
+    customId.startsWith(prefix),
+  );
 }
 
 /** Purpose: turn a failure into a private message without leaking internal detail. */
@@ -316,7 +330,7 @@ async function runTicketCommand(interaction: ChatInputCommandInteraction): Promi
     audit("panel_publish", normalizeTicketKey(key));
     const link = `https://discord.com/channels/${guild.id}/${result.channelId}/${result.messageId}`;
     const state = result.menuEnabled
-      ? "Members can open tickets because this is a development environment. Closing is not available yet."
+      ? "Members can open tickets because this is a development environment."
       : "Its menu is disabled, because opening tickets is not available yet.";
     await respond(interaction, `Panel ${result.outcome}: ${link}\n${state}`);
     return;
@@ -451,7 +465,7 @@ export async function handleTicketClaimButton(interaction: ButtonInteraction): P
     // The claim is already saved; these only reflect it, so a failure here is not a failed claim.
     const ignore = (error: unknown) =>
       dozzleLog.warn(`[ticket] event=claim_notice_failed ticket=${ticket.id} error=${formatError(error)}`);
-    await interaction.message.edit({ components: [buildClaimRow(ticket.id, true)] }).catch(ignore);
+    await interaction.message.edit({ components: [buildTicketControls(ticket.id, "claimed")] }).catch(ignore);
     if (outcome === "claimed") {
       await (interaction.channel as TextChannel | null)
         ?.send({ content: `<@${interaction.user.id}> claimed this ticket.`, allowedMentions: { parse: [] } })
@@ -466,6 +480,47 @@ export async function handleTicketClaimButton(interaction: ButtonInteraction): P
     content = describeMemberFailure(error);
   }
   await interaction.editReply({ content, allowedMentions: { parse: [] } });
+}
+
+/**
+ * Purpose: handle Close: ask for confirmation, then close. Permission is checked on the first click
+ * and again on confirmation.
+ */
+export async function handleTicketCloseInteraction(interaction: ButtonInteraction): Promise<void> {
+  const { customId } = interaction;
+  if (customId.startsWith(TICKET_CLOSE_CANCEL_PREFIX)) {
+    await interaction.update({ content: "The ticket was not closed.", components: [] });
+    return;
+  }
+  const confirmed = customId.startsWith(TICKET_CLOSE_CONFIRM_PREFIX);
+  const ticketId = customId.slice((confirmed ? TICKET_CLOSE_CONFIRM_PREFIX : TICKET_CLOSE_BUTTON_PREFIX).length);
+  if (confirmed) await interaction.update({ content: "Closing this ticket…", components: [] });
+  else await interaction.deferReply({ ephemeral: true });
+
+  let content: string;
+  let components: ReturnType<typeof buildCloseConfirmRow>[] = [];
+  try {
+    const guild = interaction.guild;
+    if (!interaction.inGuild() || !guild) throw new TicketConfigError("Tickets can only be closed in a server.");
+    const request = { guild, ticketId, userId: interaction.user.id, channelId: interaction.channelId };
+    if (confirmed) {
+      const result = await ticketLifecycleService.close(request);
+      content =
+        result.outcome === "closed"
+          ? `Ticket #${result.number} is closed.`
+          : `Ticket #${result.number} is still closing. The channel is removed once its transcript is saved.`;
+    } else {
+      const ticket = await ticketLifecycleService.authorizeClose({ ...request, messageId: interaction.message.id });
+      content = `Close ticket #${ticket.number}? A transcript is saved and this channel is then deleted. Attachments, images and links are not kept.`;
+      components = [buildCloseConfirmRow(ticket.id)];
+    }
+  } catch (error) {
+    content = describeMemberFailure(error);
+  }
+  // After a successful close the channel, and with it this reply, no longer exists.
+  await interaction.editReply({ content, components, allowedMentions: { parse: [] } }).catch((error) => {
+    if (!confirmed) throw error;
+  });
 }
 
 /** Purpose: suggest existing type and panel keys to authorized admins only. */
