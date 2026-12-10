@@ -126,6 +126,29 @@ type HelpOption = {
 };
 
 const COMMAND_DOCS: Record<string, CommandDoc> = {
+  ticket: {
+    summary: "Configure ticket types and opening panels. Members cannot open tickets yet.",
+    details: [
+      "Opening, claiming, closing and transcripts are not available yet. Published panels say so, and their menu is disabled outside local development.",
+      "Start with `/ticket setup transcript-channel:<channel> staff-roles:<mentions>`. The channel is rejected if anyone besides those roles, administrators and the bot can view it. `starting-number` sets the next ticket number.",
+      "`/ticket panel create key:<name> channel:<channel>` opens a form for the panel title, instructions and optional https artwork. Running it again with the same key edits the panel.",
+      "`/ticket type create key:<name> label:<text> category:<category> staff-roles:<mentions> [panel:<key>]` creates a disabled type. The key is permanent.",
+      "`/ticket type edit key:<name>` with no other options opens the opening-message form, which supports `{user}`, `{username}`, `{number}` and `{type}`. With options, it changes label, description, emoji, order, panel, category, channel name template, staff and mention roles, mentions, the Claim button or opening artwork. Enter `none` to clear an optional value.",
+      "Channel name templates support `{number}`, `{type}` and `{username}` and must include `{number}`.",
+      "`/ticket type enable|disable key:<name>` controls which types a panel offers; `/ticket type list` shows them all.",
+      "`/ticket panel publish key:<name>` posts the panel, or edits the existing message. A deleted panel message is posted again. Republish after changing its types.",
+      "Every response is private. All subcommands are Administrator-only by default; `/permission add` can grant them to other roles.",
+    ],
+    examples: [
+      "/ticket setup transcript-channel:#ticket-logs staff-roles:@Staff",
+      "/ticket panel create key:main channel:#tickets",
+      "/ticket type create key:support label:General Support category:Tickets staff-roles:@Staff panel:main",
+      "/ticket type edit key:support",
+      "/ticket type edit key:support emoji:🎫 order:10",
+      "/ticket type enable key:support",
+      "/ticket panel publish key:main",
+    ],
+  },
   "dusk-admin": {
     summary: "Administrator-only Duskits wallet audit and technical accounting controls.",
     details: [

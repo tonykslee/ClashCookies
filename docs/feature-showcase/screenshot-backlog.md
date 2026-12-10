@@ -52,6 +52,7 @@ All reference codes below are **proposed**, not verified available. No screensho
 | P1 | `/remaining` · leaders | `/example ref:remaining-01` | Remaining attacks summary for an active war | Planned | Awaiting ref | Synthetic war only |
 | P2 | `/cwl` · leaders | `/example ref:cwl-01` | One valuable CWL management/report view | Planned | Awaiting ref | Select exact subcommand after actual inventory |
 | P2 | `/help` · all eligible users | `/example ref:help-01` | Interactive help discoverability / command lookup | Planned | Awaiting ref | Show how to find commands |
+| P2 | `/ticket panel publish` · administrators | `/example ref:ticket-panel-01` | Published ticket panel with artwork, type menu and the "not available yet" notice | Planned | Awaiting ref | #2202 slice 1; synthetic guild and types. Recapture when ticket opening ships and the notice is removed. |
 | Future | Duskits · authorized members | `/example ref:duskits-01` | Private wallet/earned reward overview | Planned | Awaiting ref | **Do not publish until actual production launch and authorized audience; private example only** |
 
 These seed rows reflect requested areas and known command names; they are **not** an exhaustive implementation audit, confirmation that exact variants exist, or instructions to execute unavailable references. Before making a screenshot checklist actionable, replace the proposed reference with a verified code and link its fixture test/PR.
