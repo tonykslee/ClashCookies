@@ -3105,3 +3105,104 @@ model NativeHeatMapReferencePublicationEvent {
   @@index([profileId, policyVersion, createdAt])
   @@index([generationId])
 }
+
+enum TicketStatus {
+  PROVISIONING
+  OPEN
+  CLOSING
+  CLOSED
+  FAILED
+}
+
+model TicketGuildConfig {
+  guildId                 String   @id
+  transcriptChannelId     String
+  transcriptViewerRoleIds String[]
+  nextNumber              Int      @default(1)
+  createdAt               DateTime @default(now())
+  updatedAt               DateTime @updatedAt
+}
+
+model TicketPanel {
+  id                String       @id @default(cuid())
+  guildId           String
+  key               String
+  channelId         String
+  title             String
+  description       String
+  imageUrl          String?
+  messageChannelId  String?
+  messageId         String?
+  publishedAt       DateTime?
+  publishClaimToken String?
+  publishClaimedAt  DateTime?
+  createdAt         DateTime     @default(now())
+  updatedAt         DateTime     @updatedAt
+  types             TicketType[]
+
+  @@unique([guildId, key])
+}
+
+model TicketType {
+  id              String       @id @default(cuid())
+  guildId         String
+  key             String
+  panelId         String?
+  label           String
+  description     String?
+  emoji           String?
+  sortOrder       Int          @default(0)
+  enabled         Boolean      @default(false)
+  categoryId      String
+  nameTemplate    String       @default("{number}-{type}-{username}")
+  staffRoleIds    String[]
+  mentionRoleIds  String[]
+  mentionOpener   Boolean      @default(true)
+  mentionHere     Boolean      @default(false)
+  openingTitle    String?
+  openingBody     String?
+  openingImageUrl String?
+  claimEnabled    Boolean      @default(true)
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+  panel           TicketPanel? @relation(fields: [panelId], references: [id], onDelete: SetNull)
+  tickets         Ticket[]
+
+  @@unique([guildId, key])
+  @@index([panelId, sortOrder])
+}
+
+model Ticket {
+  id                     String       @id @default(cuid())
+  guildId                String
+  number                 Int
+  typeId                 String
+  typeLabel              String
+  staffRoleIds           String[]
+  openerUserId           String
+  openerUsername         String
+  openerDisplayName      String
+  status                 TicketStatus @default(PROVISIONING)
+  openKey                String?      @unique
+  channelId              String?      @unique
+  openingMessageId       String?
+  claimedByUserId        String?
+  claimedAt              DateTime?
+  closeAt                DateTime?
+  closeRequestedByUserId String?
+  closedByUserId         String?
+  closedAt               DateTime?
+  transcriptChannelId    String?
+  transcriptMessageId    String?
+  workClaimToken         String?
+  workClaimedAt          DateTime?
+  attemptCount           Int          @default(0)
+  lastErrorCode          String?
+  createdAt              DateTime     @default(now())
+  updatedAt              DateTime     @updatedAt
+  type                   TicketType   @relation(fields: [typeId], references: [id], onDelete: Restrict)
+
+  @@unique([guildId, number])
+  @@index([status, closeAt])
+  @@index([guildId, openerUserId])
+}

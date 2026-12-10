@@ -141,6 +141,10 @@ The repository also contains a non-production FB-028A/FB-028B off-host runtime a
 - [Observability](docs/observability.md)
 - [FB-028B-3d-2 immutable runtime lifecycle](docs/diagnostics/fb-028b-3d-2-immutable-runtime-lifecycle.md)
 
+## Native Tickets (in progress)
+
+`/ticket` configures guild-specific ticket types, opening panels, staff roles and a restricted transcript channel ([#2202](https://github.com/tonykslee/ClashCookies/issues/2202)). Only configuration is implemented: members cannot open tickets yet, and published panels are marked unavailable. See [docs/commands.md](docs/commands.md).
+
 ## Autorole Nickname Templates
 Autorole nickname sync can render Discord nicknames from linked Clash accounts during `/autorole refresh`. The recommended ClashPerk-style template is:
 

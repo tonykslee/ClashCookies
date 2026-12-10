@@ -230,6 +230,12 @@ import {
 } from "../commands/Raids";
 import { handleSayModalSubmit, isSayModalCustomId } from "../commands/Say";
 import {
+  handleTicketModalSubmit,
+  handleTicketPanelSelect,
+  isTicketModalCustomId,
+  isTicketPanelSelectCustomId,
+} from "../commands/Ticket";
+import {
   handleClanHealthNavigationButtonInteraction,
   isClanHealthNavigationButtonCustomId,
 } from "../commands/ClanHealthNavigation";
@@ -253,6 +259,7 @@ const COMMANDS_WITH_CUSTOM_VISIBILITY = new Set([
   "compo",
   "emoji",
   "say",
+  "ticket",
 ]);
 
 const registeredClients = new WeakSet<Client>();
@@ -705,6 +712,20 @@ const handleSelectMenuInteraction = async (
   interaction: StringSelectMenuInteraction,
   cocService: CoCService
 ): Promise<void> => {
+  if (isTicketPanelSelectCustomId(interaction.customId)) {
+    try {
+      await handleTicketPanelSelect(interaction);
+    } catch (err) {
+      await handleBestEffortSelectMenuFailure(
+        interaction,
+        "Ticket panel select menu",
+        "Ticket opening is not available yet.",
+        err,
+      );
+    }
+    return;
+  }
+
   if (isSyncRetrospectiveClanSelectCustomId(interaction.customId)) {
     try {
       await handleSyncRetrospectiveClanSelect(interaction);
@@ -1958,6 +1979,15 @@ const handleModalSubmit = async (
   interaction: ModalSubmitInteraction,
   _cocService: CoCService,
 ): Promise<void> => {
+  if (isTicketModalCustomId(interaction.customId)) {
+    try {
+      await handleTicketModalSubmit(interaction);
+    } catch (err) {
+      console.error(`Ticket modal submit failed: ${formatError(err)}`);
+    }
+    return;
+  }
+
   const isPostModal = isPostModalCustomId(interaction.customId);
   const isRecruitmentModal = isRecruitmentModalCustomId(interaction.customId);
   const isLinkEmbedModal = isLinkEmbedModalCustomId(interaction.customId);

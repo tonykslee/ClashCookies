@@ -89,6 +89,7 @@ On **every PR changing a user-visible rendering surface or command behavior**, t
 | Captured against SHA | <commit or —> |
 | Last checked against SHA | <commit or —> |
 | Privacy review | Pending / Passed |
+| P2 | `/ticket panel publish` · administrators | `/example ref:ticket-panel-01` | Published ticket panel with artwork, type menu and the "not available yet" notice | Planned | Awaiting ref | #2202 slice 1; synthetic guild and types. Recapture when ticket opening ships and the notice is removed. |
 | Changed-by PR / replacement | <link or —> |
 | Spotlight/publication | Unpublished / Ready / Published + URL + date |
 ```
