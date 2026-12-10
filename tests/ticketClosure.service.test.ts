@@ -2,7 +2,6 @@ import { gunzipSync } from "node:zlib";
 import {
   ChannelType,
   Collection,
-  GatewayIntentBits,
   IntentsBitField,
   PermissionFlagsBits,
   PermissionsBitField,
@@ -79,7 +78,6 @@ async function arrange() {
   const db = fakeTicketDb();
   const config = new TicketConfigService(db);
   const guild = fakeGuild();
-  guild.client.options = { intents: new IntentsBitField([GatewayIntentBits.MessageContent]) };
   await config.saveGuildSetup(guild, { transcriptChannelId: TRANSCRIPT_ID, viewerRoleIds: [STAFF_ROLE_ID] });
   const panel = await config.savePanel(guild, {
     key: "main",
@@ -574,6 +572,249 @@ describe("concurrent and interrupted closure", () => {
     await restart();
 
     expect(ticket).toMatchObject({ status: "FAILED", openKey: null, lastErrorCode: "channel_deleted_before_archive" });
+  });
+});
+
+/** Purpose: close a ticket whose channel refuses its first deletion, leaving an archive recorded. */
+async function archivedButNotDeleted() {
+  const setup = await arrange();
+  setup.say("before capture");
+  setup.channel.delete.mockRejectedValueOnce(refused(50013, 403));
+  await expect(setup.lifecycle.close(setup.request())).rejects.toThrow("could not be deleted");
+  expect(setup.ticket.transcriptMessageId).not.toBeNull();
+  return setup;
+}
+
+/** Purpose: assert the channel survived every attempt after the one that was refused. */
+function expectKept(setup: Awaited<ReturnType<typeof arrange>>, attempts = 1) {
+  expect(setup.channel.delete).toHaveBeenCalledTimes(attempts);
+  expect(setup.ticket.status).toBe("CLOSING");
+}
+
+const SOME_THREAD = { threads: new Collection([["1", {}]]) };
+const NO_THREADS = { threads: new Collection() };
+
+describe("history posted after the transcript was captured", () => {
+  it("is archived again before a retried deletion", async () => {
+    const setup = await archivedButNotDeleted();
+    setup.say("posted by an admin later");
+
+    await setup.restart();
+
+    expect(setup.transcripts).toHaveLength(2);
+    expect(uploadedHtml(setup.transcripts[1])).toContain("posted by an admin later");
+    expect(setup.ticket).toMatchObject({ status: "CLOSED", transcriptMessageId: setup.transcripts[1].id });
+  });
+
+  it("is noticed even when it arrives during the upload itself", async () => {
+    const setup = await arrange();
+    setup.log.send.mockImplementationOnce(async (payload: any) => {
+      setup.say("slipped in during upload");
+      return setup.upload(payload);
+    });
+    setup.channel.delete.mockImplementationOnce(async () => {
+      expect(uploadedHtml(setup.transcripts.at(-1))).toContain("slipped in during upload");
+    });
+
+    await expect(setup.lifecycle.close(setup.request())).resolves.toMatchObject({ outcome: "closed" });
+
+    expect(setup.transcripts).toHaveLength(2);
+  });
+
+  it("includes an edit to a message that was already captured", async () => {
+    const setup = await archivedButNotDeleted();
+    setup.messages.at(-1).content = "rewritten afterwards";
+
+    await setup.restart();
+
+    expect(uploadedHtml(setup.transcripts.at(-1))).toContain("rewritten afterwards");
+    expect(setup.ticket.status).toBe("CLOSED");
+  });
+
+  it("keeps the channel while messages keep arriving", async () => {
+    const setup = await arrange();
+    setup.log.send.mockImplementation(async (payload: any) => {
+      setup.say("still talking");
+      return setup.upload(payload);
+    });
+
+    await expect(setup.lifecycle.close(setup.request())).rejects.toThrow("still changing");
+
+    expect(setup.log.send).toHaveBeenCalledTimes(2);
+    expectKept(setup, 0);
+  });
+});
+
+describe("the archive at the moment of deletion", () => {
+  it("must still be restricted, even straight after the first upload", async () => {
+    const setup = await arrange();
+    setup.log.send.mockImplementationOnce(async (payload: any) => {
+      setup.log.permissionsFor.mockReturnValue(new PermissionsBitField(PermissionsBitField.All));
+      return setup.upload(payload);
+    });
+
+    await expect(setup.lifecycle.close(setup.request())).rejects.toThrow("not set up safely");
+
+    expectKept(setup, 0);
+  });
+
+  it("must still be restricted on a retry", async () => {
+    const setup = await archivedButNotDeleted();
+    setup.log.permissionsFor.mockReturnValue(new PermissionsBitField(PermissionsBitField.All));
+
+    await setup.restart();
+
+    expectKept(setup);
+    expect(setup.log.send).toHaveBeenCalledTimes(1);
+  });
+
+  it("must be restricted when an unconfirmed upload is recovered", async () => {
+    const setup = await arrange();
+    setup.log.send.mockImplementationOnce(async (payload: any) => {
+      await setup.upload(payload);
+      throw new Error("connection reset");
+    });
+    await setup.lifecycle.close(setup.request());
+    setup.log.permissionsFor.mockReturnValue(new PermissionsBitField(PermissionsBitField.All));
+
+    await setup.restart();
+
+    expectKept(setup, 0);
+  });
+
+  it("must be in the transcript channel that is configured now", async () => {
+    const setup = await archivedButNotDeleted();
+    const other = "300000000000000099";
+    setup.guild.channelMap[other] = { ...setup.log, id: other };
+    setup.db.tables.config[0].transcriptChannelId = other;
+
+    await setup.restart();
+
+    expectKept(setup);
+    expect(setup.log.send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["lost its attachment", (message: any) => (message.attachments = new Collection())],
+    ["carries a different file", (message: any) => (message.attachments = new Collection([["x", { name: "x.png" }]]))],
+    ["was not posted by the bot", (message: any) => (message.author = { id: STRANGER })],
+  ])("is uploaded again if its message %s", async (_name, damage) => {
+    const setup = await archivedButNotDeleted();
+    damage(setup.transcripts[0]);
+
+    await setup.restart();
+
+    expect(setup.log.send).toHaveBeenCalledTimes(2);
+    expect(setup.ticket).toMatchObject({ status: "CLOSED", transcriptMessageId: setup.transcripts[1].id });
+  });
+
+  it("keeps the channel when the archive cannot be checked", async () => {
+    const setup = await archivedButNotDeleted();
+    setup.log.messages.fetch.mockRejectedValue(refused(50013, 403));
+
+    await setup.restart();
+
+    expectKept(setup);
+  });
+
+  it("is not reported closed if the channel and the archive are both gone", async () => {
+    const setup = await archivedButNotDeleted();
+    delete setup.guild.channelMap[setup.channel.id];
+    setup.transcripts.splice(0);
+
+    await setup.restart();
+
+    expect(setup.ticket).toMatchObject({ status: "FAILED", lastErrorCode: "archive_missing" });
+  });
+});
+
+describe("threads at the moment of deletion", () => {
+  it.each([
+    ["an active thread", "active"],
+    ["an archived public thread", "public"],
+    ["an archived private thread", "private"],
+  ])("keeps the channel when %s appears before a retry", async (_name, kind) => {
+    const setup = await archivedButNotDeleted();
+    if (kind === "active") setup.channel.threads.fetchActive.mockResolvedValue(SOME_THREAD);
+    else {
+      setup.channel.threads.fetchArchived.mockImplementation(async (options: any) =>
+        options.type === kind ? SOME_THREAD : NO_THREADS,
+      );
+    }
+
+    await setup.restart();
+
+    expectKept(setup);
+  });
+
+  it("asks for every private thread, not only joined ones", async () => {
+    const setup = await arrange();
+
+    await setup.lifecycle.close(setup.request());
+
+    expect(setup.channel.threads.fetchArchived).toHaveBeenCalledWith({ type: "private", fetchAll: true }, false);
+  });
+
+  it("refuses without Manage Threads, since private threads would be hidden", async () => {
+    const setup = await arrange();
+    setup.channel.permissionsFor.mockReturnValue(
+      new PermissionsBitField(PermissionsBitField.All).remove(
+        PermissionFlagsBits.ManageThreads,
+        PermissionFlagsBits.Administrator,
+      ),
+    );
+
+    await expect(setup.lifecycle.close(setup.request())).rejects.toThrow("Manage Threads");
+    expect(setup.ticket.status).toBe("OPEN");
+    expect(setup.channel.delete).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["listing fails", async () => Promise.reject(refused(50013, 403))],
+    ["the list is incomplete", async () => ({ threads: new Collection(), hasMore: true })],
+  ])("keeps the channel when %s", async (_name, answer) => {
+    const setup = await archivedButNotDeleted();
+    setup.channel.threads.fetchArchived.mockImplementation(answer);
+
+    await setup.restart();
+
+    expectKept(setup);
+  });
+
+  it("never tells staff to delete or export anything", async () => {
+    const setup = await arrange();
+    setup.channel.threads.fetchActive.mockResolvedValue(SOME_THREAD);
+
+    const error = await setup.lifecycle.close(setup.request()).catch((caught) => caught);
+
+    expect(error.message).toContain("has threads");
+    expect(error.message).not.toMatch(/delete|export|save/i);
+  });
+});
+
+describe("opening without the Message Content intent", () => {
+  it("creates no ticket or channel", async () => {
+    const setup = await arrange();
+    await setup.lifecycle.close(setup.request());
+    setup.guild.client.options = { intents: new IntentsBitField() };
+
+    await expect(setup.lifecycle.open(setup.openRequest)).rejects.toThrow("No ticket was created");
+
+    expect(setup.db.tables.ticket).toHaveLength(1);
+    expect(setup.guild.channels.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not let recovery finish an interrupted opening", async () => {
+    const setup = await arrange();
+    await setup.lifecycle.close(setup.request());
+    setup.guild.channels.create.mockRejectedValueOnce(new Error("timeout"));
+    await setup.lifecycle.open(setup.openRequest);
+    setup.guild.client.options = { intents: new IntentsBitField() };
+
+    await setup.restart(10 * MINUTE);
+
+    expect(setup.guild.channels.create).toHaveBeenCalledTimes(2);
+    expect(setup.db.tables.ticket[1]).toMatchObject({ status: "PROVISIONING", channelId: null });
   });
 });
 

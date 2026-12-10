@@ -10,7 +10,17 @@ Tickets (opening, claiming and closing) run only in an active-mode local develop
 2. The bot checks that the transcript channel is still visible only to transcript staff, that the channel is tagged as this ticket's, that it has no threads, and that the bot can read, lock and delete it. If any check fails, the ticket stays open.
 3. Everyone except the bot loses permission to post. Administrators bypass channel permissions, so Discord cannot stop them.
 4. The bot reads the history, builds the transcript and uploads it to the transcript channel.
-5. Only after the upload is saved in the database does the bot delete the ticket channel.
+5. The upload is saved in the database, and the bot then deletes the ticket channel only if every check below passes.
+
+Immediately before **every** deletion, including retries and recovered uploads, the bot re-reads from Discord and requires:
+
+- the ticket channel still tagged as this ticket's, locked and readable;
+- the saved transcript in the currently configured transcript channel, which is still restricted;
+- that message still posted by the bot with this ticket's transcript file;
+- no active, archived public or archived private threads;
+- a channel history that still matches the transcript. The file name carries a digest of the archived text, so a message added, edited or removed since capture is detected.
+
+If the transcript is gone or the history changed, the bot saves a new transcript and checks again. An older transcript may remain in the transcript channel. In every other case the ticket channel is kept.
 
 An interrupted closure is resumed at startup and every 5 minutes. An upload that Discord did not confirm is looked for in the transcript channel and is not repeated for 5 minutes. Background retries stop after 20 failed attempts; pressing **Close** again still retries.
 
@@ -24,11 +34,13 @@ Limits: up to 5,000 messages. A file over 8 MiB is uploaded gzip-compressed. A t
 
 ### What Dusk cannot control
 
+Discord has no way to delete a channel only if it is unchanged. Something posted or edited, or a thread created, in the moment between the last check and the deletion is lost. Locking stops ordinary members from posting, but not administrators or webhooks, and members can still edit their own messages.
+
 Deleting the channel removes its messages and attachments from Discord's interface. Discord may keep copies on its own servers or caches for a period, and anyone who could see the ticket may have saved a screenshot or export beforehand.
 
 ## Message Content intent
 
-Without this privileged intent Discord returns other people's messages with no text, so Dusk refuses to close tickets until it is requested.
+Without this privileged intent Discord returns other people's messages with no text, so Dusk refuses to open or close tickets until it is requested.
 
 **Do these in order.** Requesting the intent before enabling it in the portal makes Discord reject the login, which takes the whole bot offline.
 
@@ -40,7 +52,7 @@ To undo, remove the variable and restart. Unset, the bot requests the same inten
 
 ## Bot permissions
 
-Server-wide: View Channel, Send Messages, Embed Links, Read Message History, Attach Files, Manage Channels, Manage Roles, Create Public Threads and Create Private Threads (the last two so tickets can deny them). Mention @everyone is also needed for types that ping `@here` or a non-mentionable role.
+Server-wide: View Channel, Send Messages, Embed Links, Read Message History, Attach Files, Manage Channels, Manage Roles, Create Public Threads, Create Private Threads (these two so tickets can deny them) and Manage Threads (so private threads cannot be missed before deletion). Mention @everyone is also needed for types that ping `@here` or a non-mentionable role.
 
 ## When a closure is stuck
 
@@ -49,10 +61,14 @@ The ticket stays in `CLOSING` and its channel is kept. Search logs for `[ticket]
 | Cause | Fix |
 | --- | --- |
 | Transcript channel visible to other roles, or missing | Correct its permissions or run `/ticket setup`, then press **Close** again |
+| Transcript channel setting changed after the transcript was saved | Set it back with `/ticket setup`, then press **Close** again |
+| Messages still changing | Wait for the posting to stop, then press **Close** again |
 | Bot lost a permission in the ticket | Restore it, then press **Close** again |
 | Channel topic edited | Restore the topic shown in the error |
-| Threads in the ticket | Delete them |
-| Ticket too large | Save what you need by hand, then delete the channel |
+| Threads in the ticket | Leave the ticket and its threads in place and raise it with the owner |
+| Ticket too large | Leave the channel in place and raise it with the owner |
+
+Do not delete unarchived threads or messages to get a ticket closed, and do not export or copy a ticket by hand: an export can keep the screenshots that must not be retained. A ticket kept this way still holds its attachments until the owner decides how to handle it.
 
 Deleting a ticket channel by hand before its transcript is saved marks the ticket `FAILED`, not `CLOSED`; no transcript exists.
 
@@ -79,5 +95,8 @@ Setup: enable the intent for the test application as above; run with `POLLING_EN
 | 13 | Close a ticket with more than 100 messages and stop the bot mid-close; restart | Closes by itself with exactly one transcript |
 | 14 | Remove the bot's Manage Channels in a ticket's category and channel, close, then restore | Channel kept until restored, then removed; no second transcript |
 | 15 | Try to create a thread in a ticket as the opener | Not allowed |
+| 16 | As an administrator, create a private thread in a ticket, then close it | Refused; channel and thread kept |
+| 17 | Repeat step 14, and post as an administrator before restoring the permission | A second transcript includes the new message; then the channel is removed |
+| 18 | Restart without `DISCORD_MESSAGE_CONTENT_INTENT` and select a ticket type | Refused; no channel created |
 
 Record results on [#2202](https://github.com/tonykslee/ClashCookies/issues/2202).

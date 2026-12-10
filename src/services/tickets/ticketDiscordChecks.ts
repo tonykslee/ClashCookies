@@ -36,6 +36,8 @@ const PROVISIONING_PERMISSIONS: readonly NamedPermission[] = [
   ...CATEGORY_PERMISSIONS,
   [PermissionFlagsBits.CreatePublicThreads, "Create Public Threads"],
   [PermissionFlagsBits.CreatePrivateThreads, "Create Private Threads"],
+  // Closing must be able to see private threads before it deletes a channel.
+  [PermissionFlagsBits.ManageThreads, "Manage Threads"],
 ];
 
 /** Purpose: resolve the bot's own guild member for permission checks. */

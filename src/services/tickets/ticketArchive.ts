@@ -1,4 +1,5 @@
 /** Purpose: the Discord operations closing a ticket needs. Ticket state is written only by the lifecycle service. */
+import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import type { Ticket } from "@prisma/client";
 import {
@@ -30,11 +31,14 @@ const SPEAK_PERMISSIONS = [
   PermissionFlagsBits.AddReactions,
 ];
 
-/** Purpose: without this intent Discord returns other people's messages with no text. */
+/**
+ * Purpose: without this intent Discord returns other people's messages with no text, so a ticket
+ * could not be archived. Required to open one as well as to close it.
+ */
 export function requireMessageContentIntent(guild: Guild): void {
   if (guild.client.options.intents.has(GatewayIntentBits.MessageContent)) return;
   throw new TicketConfigError(
-    "Tickets cannot be closed yet because the bot cannot read message text. Ask a server admin to enable the Message Content intent.",
+    "Tickets are not available because the bot cannot read message text. Ask a server admin to enable the Message Content intent.",
   );
 }
 
@@ -47,24 +51,36 @@ export async function requireClosingPermissions(guild: Guild, channel: TextChann
     PermissionFlagsBits.ReadMessageHistory,
     PermissionFlagsBits.ManageChannels,
     PermissionFlagsBits.ManageRoles,
+    // Without it private threads are hidden, so their absence could not be confirmed.
+    PermissionFlagsBits.ManageThreads,
   ];
   if (!needed.every((flag) => permissions?.has(flag))) {
     throw new TicketConfigError(
-      "The bot is missing View Channel, Read Message History, Manage Channels or Manage Permissions in this ticket.",
+      "The bot is missing View Channel, Read Message History, Manage Channels, Manage Permissions or Manage Threads in this ticket.",
     );
   }
 }
 
-/** Purpose: refuse to close over threads, whose messages the transcript would not contain. */
+/**
+ * Purpose: refuse to close over threads, whose messages the transcript would not contain. Covers
+ * active, archived public and all archived private threads; an incomplete answer counts as unknown.
+ * Callers must already hold Manage Threads, checked by `requireClosingPermissions`.
+ */
 export async function requireNoThreads(channel: TextChannel): Promise<void> {
-  const [active, archived] = await Promise.all([
+  const lists = await Promise.all([
     channel.threads.fetchActive(false),
     channel.threads.fetchArchived({ type: "public" }, false),
-  ]);
-  if (active.threads.size > 0 || archived.threads.size > 0) {
+    channel.threads.fetchArchived({ type: "private", fetchAll: true }, false),
+  ]).catch(() => {
+    throw new TicketConfigError("Could not check this ticket for threads. The ticket has been kept.");
+  });
+  if (lists.some((list) => list.threads.size > 0)) {
     throw new TicketConfigError(
-      "This ticket has threads, which cannot be archived. Ask staff to delete them, then close the ticket again.",
+      "This ticket has threads, which cannot be archived, so it has been kept as it is. Please ask a server admin to review it.",
     );
+  }
+  if (lists.some((list) => "hasMore" in list && list.hasMore)) {
+    throw new TicketConfigError("Could not check this ticket for threads. The ticket has been kept.");
   }
 }
 
@@ -92,25 +108,21 @@ export async function lockTicketChannel(guild: Guild, channel: TextChannel): Pro
   await channel.permissionOverwrites.set(overwrites, "Closing ticket");
 }
 
-/** Purpose: name the archive file so an unrecorded upload can be recognized later. */
-function archiveBaseName(ticket: Pick<Ticket, "id" | "number">): string {
-  return `ticket-${ticket.number}-${ticket.id}.html`;
+/** Purpose: the part of the archive file name that identifies the ticket. */
+function archivePrefix(ticket: Pick<Ticket, "id" | "number">): string {
+  return `ticket-${ticket.number}-${ticket.id}-`;
 }
 
 /**
- * Purpose: read the whole channel history and return the upload. Fails rather than truncating when
- * the ticket is too large, so nothing is deleted unarchived.
+ * Purpose: read the whole channel history as transcript entries, with a digest that changes if any
+ * archived text is added, edited or removed. Fails rather than truncating when the ticket is too large.
  */
-export async function captureTranscript(
+export async function readTicketHistory(
   channel: TextChannel,
-  ticket: Ticket,
   onPage: () => Promise<void>,
-): Promise<{ name: string; data: Buffer }> {
-  const tooLarge = () =>
-    new TicketConfigError(
-      "This ticket is too large to archive automatically. It has been kept; ask a server admin to handle it.",
-    );
+): Promise<{ rendered: string[]; digest: string }> {
   const rendered: string[] = [];
+  const hash = createHash("sha256");
   let bytes = 0;
   let after = channel.id;
   for (let page = 0; ; page += 1) {
@@ -121,32 +133,60 @@ export async function captureTranscript(
       const html = renderTranscriptMessage(message);
       bytes += Buffer.byteLength(html);
       rendered.push(html);
+      hash.update(`${message.id}\n${html}\n`);
     }
     if (bytes > TRANSCRIPT_MAX_BYTES) throw tooLarge();
     await onPage();
     if (batch.length < PAGE_SIZE) break;
     after = batch[batch.length - 1]!.id;
   }
-  const html = buildTranscriptDocument(ticket, rendered);
-  const document = Buffer.from(html, "utf8");
-  if (document.length <= UPLOAD_MAX_BYTES) return { name: archiveBaseName(ticket), data: document };
-  const compressed = gzipSync(html);
-  if (compressed.length > UPLOAD_MAX_BYTES) throw tooLarge();
-  return { name: `${archiveBaseName(ticket)}.gz`, data: compressed };
+  return { rendered, digest: hash.digest("hex").slice(0, 32) };
 }
 
-/** Purpose: recognize the bot's archive message for one ticket. */
-function isArchiveMessage(message: Message, botUserId: string, ticket: Ticket): boolean {
-  const base = archiveBaseName(ticket);
-  return (
-    message.author?.id === botUserId &&
-    [...message.attachments.values()].some((file) => file.name === base || file.name === `${base}.gz`)
+/** Purpose: explain that nothing was deleted because the ticket cannot be archived whole. */
+function tooLarge(): TicketConfigError {
+  return new TicketConfigError(
+    "This ticket is too large to archive automatically. It has been kept; ask a server admin to review it.",
   );
 }
 
 /**
- * Purpose: search the log channel for an upload that was never recorded. Returns null only when all
- * history since the attempt was read, or the channel no longer exists; otherwise throws.
+ * Purpose: build the upload. The file name carries the history digest, so the saved archive itself
+ * records what it contains and can be compared with the channel before deletion.
+ */
+export async function captureTranscript(
+  channel: TextChannel,
+  ticket: Ticket,
+  onPage: () => Promise<void>,
+): Promise<{ name: string; data: Buffer }> {
+  const { rendered, digest } = await readTicketHistory(channel, onPage);
+  const name = `${archivePrefix(ticket)}${digest}.html`;
+  const html = buildTranscriptDocument(ticket, rendered);
+  const document = Buffer.from(html, "utf8");
+  if (document.length <= UPLOAD_MAX_BYTES) return { name, data: document };
+  const compressed = gzipSync(html);
+  if (compressed.length > UPLOAD_MAX_BYTES) throw tooLarge();
+  return { name: `${name}.gz`, data: compressed };
+}
+
+/**
+ * Purpose: read the history digest from the bot's archive message for one ticket. Null means the
+ * message does not hold this ticket's transcript.
+ */
+export function readArchiveDigest(message: Message, botUserId: string, ticket: Ticket): string | null {
+  if (message.author?.id !== botUserId) return null;
+  const prefix = archivePrefix(ticket);
+  for (const file of message.attachments.values()) {
+    if (!file.name?.startsWith(prefix)) continue;
+    const match = /^([0-9a-f]{32})\.html(\.gz)?$/.exec(file.name.slice(prefix.length));
+    if (match) return match[1]!;
+  }
+  return null;
+}
+
+/**
+ * Purpose: search the log channel for the newest upload that was never recorded. Returns null only
+ * when all history since the attempt was read, or the channel no longer exists; otherwise throws.
  */
 export async function findArchiveMessage(
   guild: Guild,
@@ -170,12 +210,16 @@ export async function findArchiveMessage(
   if (!(channel as TextChannel).permissionsFor(me)?.has(PermissionFlagsBits.ReadMessageHistory)) throw unchecked;
 
   let after = SnowflakeUtil.generate({ timestamp: since.getTime() - SEARCH_CLOCK_SKEW_MS }).toString();
+  let found: Message | null = null;
   for (let page = 0; page < SEARCH_MAX_PAGES; page += 1) {
     const batch = [...(await (channel as TextChannel).messages.fetch({ after, limit: PAGE_SIZE, cache: false })).values()];
-    const match = batch.find((message) => isArchiveMessage(message, botUserId, ticket));
-    if (match) return match;
-    if (batch.length < PAGE_SIZE) return null;
+    for (const message of batch) {
+      if (!readArchiveDigest(message, botUserId, ticket)) continue;
+      if (!found || BigInt(message.id) > BigInt(found.id)) found = message;
+    }
+    if (batch.length < PAGE_SIZE) return found;
     after = batch.reduce((newest, message) => (BigInt(message.id) > BigInt(newest) ? message.id : newest), after);
   }
+  if (found) return found;
   throw unchecked;
 }

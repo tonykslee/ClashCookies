@@ -1,7 +1,8 @@
 /**
  * Purpose: sole owner of ticket state: numbering, opening, provisioning, claiming, closing and
  * recovery. PostgreSQL records intent before each Discord create or upload, so an interrupted step is
- * resumed or reconciled rather than repeated. A channel is deleted only after its transcript is recorded.
+ * resumed or reconciled rather than repeated. A channel is deleted only while its recorded transcript
+ * is verifiably intact, restricted and complete.
  */
 import { randomUUID } from "node:crypto";
 import type { Prisma, Ticket, TicketType } from "@prisma/client";
@@ -21,6 +22,8 @@ import {
   captureTranscript,
   findArchiveMessage,
   lockTicketChannel,
+  readArchiveDigest,
+  readTicketHistory,
   requireClosingPermissions,
   requireMessageContentIntent,
   requireNoThreads,
@@ -53,6 +56,8 @@ const HISTORY_MAX_PAGES = 20;
 const NUMBER_ATTEMPTS = 5;
 /** Closing retries longer than opening, so an outage does not strand a locked ticket. */
 const CLOSE_MAX_ATTEMPTS = 20;
+/** One extra capture per attempt if the history moved while the first was being saved. */
+const CAPTURE_ROUNDS = 2;
 const DISCORD_UNKNOWN_CHANNEL = 10003;
 const DISCORD_UNKNOWN_MESSAGE = 10008;
 const DISCORD_UNKNOWN_MEMBER = 10007;
@@ -64,6 +69,7 @@ const MISCONFIGURED_TEXT = "This ticket type is not set up correctly right now. 
 const STALE_CLAIM_TEXT = "This button is no longer valid for this ticket.";
 const NOT_OPEN_TEXT = "This ticket is not open.";
 const KEPT_TEXT = "The ticket has been kept.";
+const NO_ARCHIVE = { transcriptMessageId: null, transcriptChannelId: null, closeAt: null };
 
 export type TicketLifecycleDb = Pick<
   typeof prisma,
@@ -359,6 +365,7 @@ export class TicketLifecycleService {
     consequence = "No ticket was created.",
   ): Promise<void> {
     try {
+      requireMessageContentIntent(guild);
       const config = await this.db.ticketGuildConfig.findUnique({ where: { guildId: guild.id } });
       if (!config) throw new TicketConfigError("Ticket setup is missing.");
       await requireRestrictedTranscriptChannel(guild, config.transcriptChannelId, config.transcriptViewerRoleIds);
@@ -469,6 +476,8 @@ export class TicketLifecycleService {
     const { token, hold } = work;
 
     try {
+      // A ticket that could not be archived must not be opened, including by recovery.
+      requireMessageContentIntent(guild);
       const current = await this.requireTicket(ticket.id);
       const type = await this.db.ticketType.findFirst({ where: { id: current.typeId, guildId: guild.id } });
       if (!type) throw new TicketConfigError(MISCONFIGURED_TEXT);
@@ -520,29 +529,17 @@ export class TicketLifecycleService {
       this.requireTicketIdentity(guild, ticket, channel);
       await requireClosingPermissions(guild, channel);
 
-      if (ticket.transcriptMessageId && !(await this.isArchivePresent(guild, ticket))) {
-        await work.hold({ transcriptMessageId: null, transcriptChannelId: null, closeAt: null });
+      for (let round = 0; round < CAPTURE_ROUNDS; round += 1) {
+        await this.ensureArchive(guild, await this.requireTicket(ticketId), channel, work.hold);
+        const archived = await this.requireTicket(ticketId);
+        if (!archived.transcriptMessageId) return await this.closeResult(ticketId);
+        if (await this.deleteIfArchived(guild, archived, work.hold)) return await this.closeResult(ticketId);
+        await work.hold(NO_ARCHIVE);
+        dozzleLog.warn(`[ticket] event=transcript_outdated ticket=${ticketId}`);
       }
-      await this.ensureArchive(guild, await this.requireTicket(ticketId), channel, work.hold);
-      const archived = await this.requireTicket(ticketId);
-      if (!archived.transcriptMessageId) return await this.closeResult(ticketId);
-
-      // Renewing the claim here stops a superseded worker before the irreversible step.
-      await work.hold({});
-      try {
-        await channel.delete(`Ticket #${ticket.number} closed`);
-      } catch (error) {
-        if (discordErrorCode(error) !== DISCORD_UNKNOWN_CHANNEL) {
-          dozzleLog.warn(
-            `[ticket] event=channel_delete_failed ticket=${ticketId} code=${discordErrorCode(error) ?? "unknown"}`,
-          );
-          throw new TicketConfigError(
-            "The transcript is saved, but the channel could not be deleted. It will be retried.",
-          );
-        }
-      }
-      await this.markClosed(archived, work.hold);
-      return await this.closeResult(ticketId);
+      throw new TicketConfigError(
+        `Messages in this ticket are still changing, so it could not be deleted. ${KEPT_TEXT} It will be retried.`,
+      );
     } catch (error) {
       if (error instanceof SupersededError) return this.closeResult(ticketId);
       const code = discordErrorCode(error);
@@ -558,6 +555,41 @@ export class TicketLifecycleService {
     } finally {
       await work.release();
     }
+  }
+
+  /**
+   * Purpose: the only path that deletes a ticket channel. Immediately beforehand it re-reads from
+   * Discord the channel, the recorded archive, the threads and the whole history. Returns false when
+   * the archive is missing or no longer matches the history, so it must be captured again; throws
+   * when the channel must be kept as it is.
+   */
+  private async deleteIfArchived(guild: Guild, ticket: Ticket, hold: Hold): Promise<boolean> {
+    const channel = (await guild.channels.fetch(ticket.channelId!, { force: true })) as TextChannel | null;
+    if (!channel) throw new TicketConfigError(`Could not check the ticket channel. ${KEPT_TEXT}`);
+    this.requireTicketIdentity(guild, ticket, channel);
+    await requireClosingPermissions(guild, channel);
+    await lockTicketChannel(guild, channel);
+    const digest = await this.readRecordedArchive(guild, ticket);
+    if (!digest) return false;
+    await requireNoThreads(channel);
+    // Read last, to leave as little time as possible for anything to be posted unnoticed.
+    const history = await readTicketHistory(channel, () => hold({}));
+    if (history.digest !== digest) return false;
+
+    // Renewing the claim here stops a superseded worker before the irreversible step.
+    await hold({});
+    try {
+      await channel.delete(`Ticket #${ticket.number} closed`);
+    } catch (error) {
+      if (discordErrorCode(error) !== DISCORD_UNKNOWN_CHANNEL) {
+        dozzleLog.warn(
+          `[ticket] event=channel_delete_failed ticket=${ticket.id} code=${discordErrorCode(error) ?? "unknown"}`,
+        );
+        throw new TicketConfigError("The transcript is saved, but the channel could not be deleted. It will be retried.");
+      }
+    }
+    await this.markClosed(ticket, hold);
+    return true;
   }
 
   /** Purpose: describe where a closure stands now. */
@@ -638,17 +670,32 @@ export class TicketLifecycleService {
     );
   }
 
-  /** Purpose: confirm the recorded transcript still exists before anything is deleted. */
-  private async isArchivePresent(guild: Guild, ticket: Ticket): Promise<boolean> {
+  /**
+   * Purpose: fetch the recorded transcript and return its history digest, or null when it no longer
+   * exists. Throws when it cannot be trusted or checked: the destination is not the configured one,
+   * is no longer restricted, or cannot be read.
+   */
+  private async readRecordedArchive(guild: Guild, ticket: Ticket): Promise<string | null> {
     try {
-      const channel = (await guild.channels.fetch(ticket.transcriptChannelId!, { force: true })) as TextChannel;
-      await channel.messages.fetch({ message: ticket.transcriptMessageId!, force: true });
-      return true;
+      await guild.channels.fetch(ticket.transcriptChannelId!, { force: true });
     } catch (error) {
-      const code = discordErrorCode(error);
-      if (code === DISCORD_UNKNOWN_CHANNEL || code === DISCORD_UNKNOWN_MESSAGE) return false;
+      if (discordErrorCode(error) === DISCORD_UNKNOWN_CHANNEL) return null;
       throw error;
     }
+    const destination = await this.requireArchiveDestination(guild);
+    if (destination.id !== ticket.transcriptChannelId) {
+      throw new TicketConfigError(
+        `The transcript channel setting changed after this ticket's transcript was saved. Please ask a server admin to set it back to <#${ticket.transcriptChannelId}>. ${KEPT_TEXT}`,
+      );
+    }
+    let message: Message;
+    try {
+      message = await destination.messages.fetch({ message: ticket.transcriptMessageId!, force: true });
+    } catch (error) {
+      if (discordErrorCode(error) === DISCORD_UNKNOWN_MESSAGE) return null;
+      throw error;
+    }
+    return readArchiveDigest(message, guild.client.user?.id ?? "", ticket);
   }
 
   /** Purpose: settle a closing ticket whose channel is already gone. */
@@ -659,8 +706,9 @@ export class TicketLifecycleService {
       else if (this.now().getTime() - ticket.closeAt.getTime() < CREATE_SETTLE_MS) return;
     }
     const current = await this.requireTicket(ticket.id);
-    if (current.transcriptMessageId) await this.markClosed(current, hold);
-    else await this.fail(ticket.id, "channel_deleted_before_archive", hold);
+    if (!current.transcriptMessageId) await this.fail(ticket.id, "channel_deleted_before_archive", hold);
+    else if (await this.readRecordedArchive(guild, current)) await this.markClosed(current, hold);
+    else await this.fail(ticket.id, "archive_missing", hold);
   }
 
   /** Purpose: close an archived ticket and let the member open another of this type. */
