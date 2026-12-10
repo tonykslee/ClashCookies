@@ -102,6 +102,8 @@ export {
 type CurrentWarSnapshot = Awaited<ReturnType<CoCService["getCurrentWar"]>>;
 export type CurrentWarSnapshotCycleContext = {
   currentWarSnapshotByClanTag: Map<string, CurrentWarSnapshot | null>;
+  /** Clans whose cached entry came from a successful fetch; a cached null alone proves nothing. */
+  liveFetchedClanTags?: Set<string>;
 };
 
 const NOTIFY_WAR_REFRESH_PREFIX = "notify-war-refresh";
@@ -2244,7 +2246,6 @@ export class WarEventLogService {
   private readonly postedMessages: PostedMessageService;
   private readonly botLogChannels = new BotLogChannelService();
   private readonly maintenanceWindowService: MaintenanceWindowService;
-  private readonly liveWarFetchedClanTags = new Set<string>();
   private readonly cocWarOutageByClanTag = new Map<string, CocWarOutageState>();
   private readonly liveClanGoalDiagnosticByIdentity = new Map<string, string>();
 
@@ -4175,6 +4176,8 @@ export class WarEventLogService {
     war: CurrentWarSnapshot | null;
     observation: CocWarFetchObservation;
     error: unknown | null;
+    /** True only when this result comes from a successful fetch in this cycle. */
+    fetchedLive: boolean;
   }> {
     const normalizedClanTag = normalizeTag(clanTag);
     const cached = currentWarSnapshotCycleContext?.currentWarSnapshotByClanTag.get(
@@ -4185,21 +4188,22 @@ export class WarEventLogService {
         war: cached ?? null,
         observation: { kind: "success" },
         error: null,
+        fetchedLive:
+          currentWarSnapshotCycleContext.liveFetchedClanTags?.has(normalizedClanTag) ?? false,
       };
     }
     try {
       const war = await this.coc.getCurrentWar(normalizedClanTag || clanTag);
-      this.liveWarFetchedClanTags.add(normalizedClanTag);
       if (currentWarSnapshotCycleContext) {
+        (currentWarSnapshotCycleContext.liveFetchedClanTags ??= new Set()).add(normalizedClanTag);
         currentWarSnapshotCycleContext.currentWarSnapshotByClanTag.set(normalizedClanTag, war);
       }
-      return { war, observation: { kind: "success" }, error: null };
+      return { war, observation: { kind: "success" }, error: null, fetchedLive: true };
     } catch (error) {
-      // The cycle cache can hold null for a failed fetch, so success is tracked separately.
-      this.liveWarFetchedClanTags.delete(normalizedClanTag);
       return {
         war: null,
         error,
+        fetchedLive: false,
         observation: {
           kind: "failure",
           statusCode: parseCocApiStatusCode(error),
@@ -5891,7 +5895,7 @@ export class WarEventLogService {
       resolvedWarId,
       fallbackWarStartTime: nextWarStartTime,
     });
-    if (this.liveWarFetchedClanTags.has(normalizeTag(sub.clanTag))) {
+    if (warSnapshot.fetchedLive) {
       warStartupReconciliationGate.markWarReconciled(sub.guildId, sub.clanTag);
     }
     await this.evaluateAndDeliverLiveWarClanGoals({

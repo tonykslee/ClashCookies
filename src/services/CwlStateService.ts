@@ -207,6 +207,8 @@ type ObservedSeasonRosterReconciliation = {
 };
 
 type ObservedTrackedClanState = {
+  /** Set on fetched states; false when any round could not be read. */
+  roundEvidenceComplete?: boolean;
   season: string;
   clanTag: string;
   fetched: boolean;
@@ -1196,6 +1198,9 @@ async function loadObservedTrackedClanState(input: {
   const observedWarTags = new Set<string>();
   const rounds = Array.isArray(group?.rounds) ? group.rounds : [];
 
+  // A round with war tags but no war for this clan, because a fetch came back empty, is a gap.
+  let roundEvidenceComplete = true;
+
   for (const [index, round] of rounds.entries()) {
     const warTags = [
       ...new Set(
@@ -1209,12 +1214,15 @@ async function loadObservedTrackedClanState(input: {
       observedWarTags.add(warTag);
     }
 
+    let roundResolved = false;
+    let warMissing = false;
     for (const warTag of warTags) {
       let war = input.warByWarTag.get(warTag) ?? null;
       if (war === undefined || !input.warByWarTag.has(warTag)) {
         war = await input.cwlFetchSource.getClanWarLeagueWar(warTag).catch(() => null);
         input.warByWarTag.set(warTag, war);
       }
+      if (!war) warMissing = true;
       const observedRound = buildObservedRound({
         trackedClanTag: input.trackedClanTag,
         season,
@@ -1226,9 +1234,11 @@ async function loadObservedTrackedClanState(input: {
       });
       if (observedRound) {
         observedRounds.push(observedRound);
+        roundResolved = true;
         break;
       }
     }
+    if (!roundResolved && warMissing) roundEvidenceComplete = false;
   }
 
   const currentRound = [...observedRounds]
@@ -1288,6 +1298,7 @@ async function loadObservedTrackedClanState(input: {
     season,
     clanTag: normalizedTrackedClanTag,
     fetched: true,
+    roundEvidenceComplete,
     eventInstanceId: resolution.eventInstanceId,
     eventCreated: resolution.created,
     eventCurrentChanged: resolution.previousCurrentEventInstanceId !== resolution.eventInstanceId,
@@ -2342,7 +2353,9 @@ export class CwlStateService {
       historyRoundCount += historyRoundCountForClan;
       historyMemberCount += historyMemberCountForClan;
       persistedClanCount += 1;
-      warStartupReconciliationGate.markCwlReconciled(observed.clanTag);
+      if (observed.roundEvidenceComplete) {
+        warStartupReconciliationGate.markCwlReconciled(observed.clanTag);
+      }
       } catch (error) {
         failedClanCount += 1;
         if (failedClanTagSample.length < 5) {

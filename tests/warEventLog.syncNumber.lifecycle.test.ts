@@ -2367,4 +2367,37 @@ describe("WarEventLogService startup reconciliation", () => {
     await pollOnce(liveWar);
     expect(warStartupReconciliationGate.isWarReconciled(testClanTag, testGuildId)).toBe(true);
   });
+
+  it("does not borrow another cycle's successful fetch for a cached failure", async () => {
+    warStartupReconciliationGate.arm();
+    const currentWarStore = createCurrentWarStore();
+    storedWar = currentWarStore.state;
+    prismaMock.$queryRaw.mockResolvedValueOnce([
+      makeSubscriptionRow({ ...currentWarStore.state }),
+    ]);
+    const service = makeService(null, currentWarStore);
+    prismaMock.currentWar.findUnique.mockImplementation(async () => currentWarStore.snapshot());
+    (service as any).currentSyncs.getCurrentSyncForClan = vi.fn().mockResolvedValue(null);
+    (service as any).coc.getCurrentWar = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("api down"))
+      .mockImplementation(liveWar);
+
+    const failedCycle = { currentWarSnapshotByClanTag: new Map<string, unknown>() };
+    const failed = await (service as any).getCurrentWarSnapshot(testClanTag, failedCycle);
+    failedCycle.currentWarSnapshotByClanTag.set(testClanTag, failed.war);
+    // A separate refresh of the same clan succeeds before the failed cycle is processed.
+    await (service as any).getCurrentWarSnapshot(testClanTag, {
+      currentWarSnapshotByClanTag: new Map<string, unknown>(),
+    });
+
+    await (service as any).processSubscription(
+      testGuildId,
+      testClanTag,
+      { previousSync: 534, activeSync: 534 },
+      { currentWarSnapshotCycleContext: failedCycle },
+    );
+
+    expect(warStartupReconciliationGate.isWarReconciled(testClanTag, testGuildId)).toBe(false);
+  });
 });

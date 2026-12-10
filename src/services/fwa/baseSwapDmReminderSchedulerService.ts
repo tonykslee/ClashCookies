@@ -647,12 +647,13 @@ export class FwaBaseSwapDmReminderSchedulerService {
 
     this.inFlight = true;
     try {
+      const startupFence = warStartupReconciliationGate.capture();
       const candidatesByGuild = await this.findCandidatesByGuild(nowMs);
       // Unreconciled candidates are dropped before any claim, so a later cycle can still send them.
       const candidates = candidatesByGuild
         .flatMap((rows) => rows)
         .filter((candidate) =>
-          warStartupReconciliationGate.isWarReconciled(candidate.clanTag, candidate.guildId),
+          startupFence.isWarReconciled(candidate.clanTag, candidate.guildId),
         );
       let evaluated = candidates.length;
       let sent = 0;

@@ -1,3 +1,13 @@
+/** Read-only readiness answers, as of the moment the view was captured. */
+export type WarStartupReconciliationView = Pick<
+  WarStartupReconciliationGate,
+  | "warTrustedSinceMs"
+  | "isWarReconciled"
+  | "isGuildWarReconciled"
+  | "cwlTrustedSinceMs"
+  | "isCwlReconciled"
+>;
+
 /**
  * Process-local fence for war-dependent notifications after a restart.
  *
@@ -25,6 +35,22 @@ export class WarStartupReconciliationGate {
     this.targetKeys = new Set();
     this.warReconciledAtByKey.clear();
     this.cwlReconciledAtByClanTag.clear();
+  }
+
+  /**
+   * Purpose: freeze readiness before a scheduler reads its candidates. Checking the live gate
+   * after the read would release rows loaded while the clan was still unreconciled.
+   */
+  capture(): WarStartupReconciliationView {
+    const view = new WarStartupReconciliationGate();
+    view.armedAtMs = this.armedAtMs;
+    view.targetsKnownAtMs = this.targetsKnownAtMs;
+    view.targetKeys = new Set(this.targetKeys);
+    for (const [key, atMs] of this.warReconciledAtByKey) view.warReconciledAtByKey.set(key, atMs);
+    for (const [key, atMs] of this.cwlReconciledAtByClanTag) {
+      view.cwlReconciledAtByClanTag.set(key, atMs);
+    }
+    return view;
   }
 
   /** Purpose: record which guild/clan pairs the war poll owns. */
@@ -90,6 +116,19 @@ export class WarStartupReconciliationGate {
   isCwlReconciled(clanTag: string): boolean {
     return this.cwlTrustedSinceMs(clanTag) !== null;
   }
+}
+
+/**
+ * Purpose: decide whether a derived row (such as a Todo snapshot) can be used, given when its
+ * source became trustworthy. A row last rebuilt before then still holds pre-restart data.
+ */
+export function isRebuiltSinceReconciliation(
+  trustedSinceMs: number | null,
+  rebuiltAt: Date | null | undefined,
+): boolean {
+  if (trustedSinceMs === null) return false;
+  if (trustedSinceMs === 0) return true;
+  return (rebuiltAt?.getTime() ?? 0) >= trustedSinceMs;
 }
 
 function normalizeTag(clanTag: string): string {

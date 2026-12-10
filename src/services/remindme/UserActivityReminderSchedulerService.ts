@@ -1,4 +1,8 @@
-import { warStartupReconciliationGate } from "../WarStartupReconciliationGate";
+import {
+  isRebuiltSinceReconciliation,
+  warStartupReconciliationGate,
+  type WarStartupReconciliationView,
+} from "../WarStartupReconciliationGate";
 import {
   UserActivityReminderDeliveryStatus,
   UserActivityReminderType,
@@ -210,6 +214,7 @@ export async function runUserActivityReminderSchedulerCycle(input: {
     ? Math.max(1, Math.trunc(Number(input.intervalMs)))
     : DEFAULT_USER_ACTIVITY_REMINDER_INTERVAL_MS;
 
+  const startupFence = warStartupReconciliationGate.capture();
   const rules = await prisma.userActivityReminderRule.findMany({
     where: { isActive: true },
     orderBy: [
@@ -285,7 +290,7 @@ export async function runUserActivityReminderSchedulerCycle(input: {
     });
     if (!context) continue;
     // Checked before the delivery row is created, so a suppressed reminder can still fire later.
-    if (!hasReconciledEvidence(rule.type, snapshot)) continue;
+    if (!hasReconciledEvidence(startupFence, rule.type, snapshot)) continue;
 
     evaluated += 1;
     if (
@@ -374,20 +379,19 @@ export async function runUserActivityReminderSchedulerCycle(input: {
  * do not depend on the war poll.
  */
 function hasReconciledEvidence(
+  startupFence: WarStartupReconciliationView,
   ruleType: UserActivityReminderType,
   snapshot: TodoSnapshotRecord,
 ): boolean {
   let trustedSinceMs: number | null = 0;
   if (ruleType === UserActivityReminderType.WAR) {
-    trustedSinceMs = warStartupReconciliationGate.warTrustedSinceMs(
+    trustedSinceMs = startupFence.warTrustedSinceMs(
       normalizeClanTag(snapshot.warClanTag ?? "") || normalizeClanTag(snapshot.clanTag ?? "") || "",
     );
   } else if (ruleType === UserActivityReminderType.CWL) {
-    trustedSinceMs = warStartupReconciliationGate.cwlTrustedSinceMs(snapshot.cwlClanTag ?? "");
+    trustedSinceMs = startupFence.cwlTrustedSinceMs(snapshot.cwlClanTag ?? "");
   }
-  if (trustedSinceMs === null) return false;
-  if (trustedSinceMs === 0) return true;
-  return (snapshot.lastUpdatedAt?.getTime() ?? 0) >= trustedSinceMs;
+  return isRebuiltSinceReconciliation(trustedSinceMs, snapshot.lastUpdatedAt);
 }
 
 /** Purpose: expose trigger-window logic for deterministic unit tests. */

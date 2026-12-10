@@ -1,4 +1,7 @@
-import { warStartupReconciliationGate } from "../WarStartupReconciliationGate";
+import {
+  warStartupReconciliationGate,
+  type WarStartupReconciliationView,
+} from "../WarStartupReconciliationGate";
 import { type Client } from "discord.js";
 import { prisma } from "../../prisma";
 import { dozzleLog } from "../../helper/dozzleLogger";
@@ -176,6 +179,7 @@ export class FwaMatchChecklistAutoPostSchedulerService {
 
     this.inFlight = true;
     try {
+      const startupFence = warStartupReconciliationGate.capture();
       const syncPosts = await prisma.trackedMessage.findMany({
         where: {
           featureType: TRACKED_MESSAGE_FEATURE_TYPE.SYNC_TIME_POST as any,
@@ -227,7 +231,7 @@ export class FwaMatchChecklistAutoPostSchedulerService {
           continue;
         }
         evaluated += 1;
-        if (!warStartupReconciliationGate.isGuildWarReconciled(tracked.guildId)) {
+        if (!startupFence.isGuildWarReconciled(tracked.guildId)) {
           skipped += 1;
           dozzleLog.debug(
             `[fwa match checklist auto-post] event=skipped_war_not_reconciled guild=${tracked.guildId} sync_message=${tracked.messageId}`,
@@ -284,6 +288,7 @@ export class FwaMatchChecklistAutoPostSchedulerService {
           return [] as FwaMatchChecklistAutoRefreshTarget[];
         });
       await this.refreshCurrentSyncChecklists({
+        startupFence,
         refreshTargets,
         nowMs,
         context: refreshContext,
@@ -305,6 +310,7 @@ export class FwaMatchChecklistAutoPostSchedulerService {
 
   /** Purpose: refresh only due, current-sync checklist posts and isolate each view's failures. */
   private async refreshCurrentSyncChecklists(params: {
+    startupFence: WarStartupReconciliationView;
     refreshTargets: FwaMatchChecklistAutoRefreshTarget[];
     nowMs: number;
     context: FwaMatchChecklistAutoPostContext;
@@ -320,7 +326,7 @@ export class FwaMatchChecklistAutoPostSchedulerService {
         !isValidFutureExpiry(target.expiresAt, params.nowMs)
       ) continue;
       const viewType = targetMetadata.kind === "bases_checklist" ? "Bases" : "Mail";
-      if (!warStartupReconciliationGate.isGuildWarReconciled(guildId)) continue;
+      if (!params.startupFence.isGuildWarReconciled(guildId)) continue;
 
         const claim = await trackedMessageService
           .claimFwaMatchChecklistAutoRefresh({
