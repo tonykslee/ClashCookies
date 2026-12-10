@@ -1,4 +1,9 @@
 import {
+  isRebuiltSinceReconciliation,
+  warStartupReconciliationGate,
+  type WarStartupReconciliationView,
+} from "../WarStartupReconciliationGate";
+import {
   UserActivityReminderDeliveryStatus,
   UserActivityReminderType,
 } from "@prisma/client";
@@ -209,6 +214,7 @@ export async function runUserActivityReminderSchedulerCycle(input: {
     ? Math.max(1, Math.trunc(Number(input.intervalMs)))
     : DEFAULT_USER_ACTIVITY_REMINDER_INTERVAL_MS;
 
+  const startupFence = warStartupReconciliationGate.capture();
   const rules = await prisma.userActivityReminderRule.findMany({
     where: { isActive: true },
     orderBy: [
@@ -283,6 +289,8 @@ export async function runUserActivityReminderSchedulerCycle(input: {
       nowMs,
     });
     if (!context) continue;
+    // Checked before the delivery row is created, so a suppressed reminder can still fire later.
+    if (!hasReconciledEvidence(startupFence, rule.type, snapshot)) continue;
 
     evaluated += 1;
     if (
@@ -363,6 +371,27 @@ export async function runUserActivityReminderSchedulerCycle(input: {
   }
 
   return { evaluated, fired, deduped, failed };
+}
+
+/**
+ * Purpose: after a restart, require WAR/CWL snapshots rebuilt since their clan was reconciled.
+ * A failed snapshot refresh leaves the pre-restart row, which stays suppressed. RAIDS and GAMES
+ * do not depend on the war poll.
+ */
+function hasReconciledEvidence(
+  startupFence: WarStartupReconciliationView,
+  ruleType: UserActivityReminderType,
+  snapshot: TodoSnapshotRecord,
+): boolean {
+  let trustedSinceMs: number | null = 0;
+  if (ruleType === UserActivityReminderType.WAR) {
+    trustedSinceMs = startupFence.warTrustedSinceMs(
+      normalizeClanTag(snapshot.warClanTag ?? "") || normalizeClanTag(snapshot.clanTag ?? "") || "",
+    );
+  } else if (ruleType === UserActivityReminderType.CWL) {
+    trustedSinceMs = startupFence.cwlTrustedSinceMs(snapshot.cwlClanTag ?? "");
+  }
+  return isRebuiltSinceReconciliation(trustedSinceMs, snapshot.lastUpdatedAt);
 }
 
 /** Purpose: expose trigger-window logic for deterministic unit tests. */

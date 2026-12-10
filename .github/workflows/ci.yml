@@ -56,6 +56,7 @@ jobs:
           printf '%s\n' "$classification" | jq -r '"Classification: \(.classification) / \(.profile)\nChanged paths: \(.changedFiles | join(", "))\nReason: \(.reasons | join("; "))"' >> "$GITHUB_STEP_SUMMARY"
           run_full="$(printf '%s' "$classification" | jq -r '.runFull')"
           echo "run_full=$run_full" >> "$GITHUB_OUTPUT"
+          echo "integration_profile=$(printf '%s' "$classification" | jq -r '.integrationProfile')" >> "$GITHUB_OUTPUT"
           if [[ "$run_full" == "true" ]]; then echo "Full Standard CI required"; else echo "Lightweight PR: application Standard CI is not required"; fi
 
       - name: Setup Node.js
@@ -69,12 +70,16 @@ jobs:
         if: steps.changes.outputs.run_full == 'true'
         run: npm ci
 
+      # Pushes and pull requests into main keep the separate Lint, Test and Build
+      # steps; release admission verifies them by name. Dev pull requests run
+      # the same work concurrently in the following step. This stays one job
+      # because admission also requires the exact job set.
       - name: Lint
-        if: steps.changes.outputs.run_full == 'true'
+        if: steps.changes.outputs.run_full == 'true' && !(github.event_name == 'pull_request' && github.base_ref == 'dev')
         run: npm run lint
 
       - name: Test
-        if: steps.changes.outputs.run_full == 'true'
+        if: steps.changes.outputs.run_full == 'true' && !(github.event_name == 'pull_request' && github.base_ref == 'dev')
         run: |
           set -euo pipefail
           npm run test
@@ -82,8 +87,48 @@ jobs:
           python -m unittest tests.test_deploy_prod
 
       - name: Build
-        if: steps.changes.outputs.run_full == 'true'
+        if: steps.changes.outputs.run_full == 'true' && !(github.event_name == 'pull_request' && github.base_ref == 'dev')
+        env:
+          CI_TSC_MAX_OLD_SPACE_MB: "2048"
         run: npm run build
+
+      - name: Lint, test and build in parallel
+        if: steps.changes.outputs.run_full == 'true' && github.event_name == 'pull_request' && github.base_ref == 'dev'
+        env:
+          INTEGRATION_PROFILE: ${{ steps.changes.outputs.integration_profile }}
+        run: |
+          set -euo pipefail
+          # The Real Docker lifecycle job runs the Docker test.
+          excluded="tests/deploy-prod-docker.integration.test.ts"
+          if [[ "$INTEGRATION_PROFILE" == "ordinary-smoke" ]]; then
+            # Every input of the readiness suite is a high-risk path.
+            excluded="$excluded,tests/deploy-prod-readiness.test.ts"
+          fi
+          # Generate first so the build does not rewrite the client under running tests.
+          npx prisma generate
+          npm run lint >"$RUNNER_TEMP/lint.log" 2>&1 &
+          lint_pid=$!
+          # The compiler needs about 1 GB, so its 1024 MB default can run out of heap.
+          CI_TSC_MAX_OLD_SPACE_MB=2048 node scripts/compile-typescript.js >"$RUNNER_TEMP/build.log" 2>&1 &
+          build_pid=$!
+          test_status=0
+          {
+            CI_VITEST_EXCLUDE="$excluded" npm run test &&
+              python -m unittest tests.test_ci_validation &&
+              python -m unittest tests.test_deploy_prod
+          } || test_status=$?
+          lint_status=0
+          wait "$lint_pid" || lint_status=$?
+          build_status=0
+          wait "$build_pid" || build_status=$?
+          echo "::group::Lint output"
+          cat "$RUNNER_TEMP/lint.log"
+          echo "::endgroup::"
+          echo "::group::Build output"
+          cat "$RUNNER_TEMP/build.log"
+          echo "::endgroup::"
+          echo "Exit status: test=$test_status lint=$lint_status build=$build_status"
+          [[ "$test_status $lint_status $build_status" == "0 0 0" ]]
 
   docker-lifecycle:
     name: Real Docker lifecycle

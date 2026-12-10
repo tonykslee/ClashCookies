@@ -92,6 +92,38 @@ describe("ActivityObserveStartupService", () => {
     expect(errorSpy).toHaveBeenCalledWith("observeTrackedClans startup run failed: boom");
   });
 
+  it.each([
+    ["succeeded", false, "markSucceeded"],
+    ["partial", true, "markFailed"],
+    ["failed", true, "markFailed"],
+    ["partial", false, "markSkipped"],
+    ["skipped", false, "markSkipped"],
+  ] as const)("records a %s cycle (hasFailures=%s) with %s", async (outcome, hasFailures, method) => {
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+
+    startActivityObserveLoop({
+      activePollingEnabled: true,
+      intervalMinutes: 30,
+      intervalMs: 30 * 60 * 1000,
+      initialObserveDelayMs: 0,
+      runObservedCycle: vi.fn().mockResolvedValue({
+        outcome,
+        hasFailures,
+        reason: outcome === "succeeded" ? null : "reason",
+        requests: { attempted: 1, succeeded: 0, failed: 0, deferred: 0 },
+        coverage: { complete: false, deferredByBatchLimit: 1, deferredByRetryBackoff: 0 },
+      }),
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    for (const name of ["markSucceeded", "markFailed", "markSkipped"] as const) {
+      expect(statusServiceMock[name]).toHaveBeenCalledTimes(name === method ? 1 : 0);
+    }
+    expect(JSON.stringify(statusServiceMock[method].mock.calls[0])).toContain(
+      '"coverage":{"complete":false',
+    );
+  });
+
   it("skips mirror mode without registering timers", () => {
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
     const runObservedCycle = vi.fn();

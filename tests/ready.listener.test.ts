@@ -418,6 +418,7 @@ import { botStartupStatusService } from "../src/services/BotStartupStatusService
 import { cwlStateService } from "../src/services/CwlStateService";
 import { unlinkedMemberAlertService } from "../src/services/UnlinkedMemberAlertService";
 import { todoSnapshotService } from "../src/services/TodoSnapshotService";
+import { warStartupReconciliationGate } from "../src/services/WarStartupReconciliationGate";
 import ready from "../src/listeners/ready";
 
 describe("ready listener startup", () => {
@@ -908,32 +909,88 @@ describe("ready listener startup", () => {
     expect(autoRoleStart).toHaveBeenCalledTimes(1);
   });
 
-  it("starts autorole before a hung war poll can block startup", async () => {
+  it("initializes independent schedulers while the first war poll is still pending", async () => {
     warEventPollMock.mockImplementationOnce(() => new Promise<void>(() => undefined));
+    resolveRuntimeEnvironmentMock.mockReturnValue("production");
 
-    const { startupPromise } = await startStartup();
-    let settled = false;
-    startupPromise.then(
-      () => {
-        settled = true;
-      },
-      () => {
-        settled = true;
-      },
-    );
+    await runStartup();
 
-    for (let index = 0; index < 10 && observeLoopStart.mock.calls.length === 0; index += 1) {
-      await new Promise((resolve) => setImmediate(resolve));
-    }
-    for (let index = 0; index < 10 && autoRoleStart.mock.calls.length === 0; index += 1) {
-      await new Promise((resolve) => setImmediate(resolve));
-    }
-
-    expect(observeLoopStart).toHaveBeenCalledTimes(1);
-    expect(autoRoleStart).toHaveBeenCalledTimes(1);
-    expect(botStartupStatusService.getSnapshot().phase).toBe("war_event_poll");
     expect(warEventPollMock).toHaveBeenCalledTimes(1);
-    expect(settled).toBe(false);
+    expect(botStartupStatusService.getSnapshot().status).toBe("online");
+    // Schedulers are running, but war-dependent notifications are still held.
+    expect(warStartupReconciliationGate.isWarReconciled("#CLAN", "guild-1")).toBe(false);
+    expect(warStartupReconciliationGate.isCwlReconciled("#CLAN")).toBe(false);
+    for (const start of [
+      autoRoleStart,
+      fwaFeedStart,
+      fwaMatchChecklistAutoPostSchedulerStart,
+      layoutAlertSchedulerStart,
+      rosterLifecycleSchedulerStart,
+      fwaBaseSwapDmReminderSchedulerStart,
+      userActivityReminderStart,
+      fwaBasesChecklistReminderSchedulerStart,
+    ]) {
+      expect(start).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("does not report an observe cycle with failed player requests as succeeded", async () => {
+    prismaMock.trackedClan.findMany.mockResolvedValue([{ tag: "#CLAN", name: "Clan" }]);
+    activityObserveClanDetailedMock.mockResolvedValue({
+      clanTag: "#CLAN",
+      clanName: "Clan",
+      memberTags: [],
+      members: [],
+      playerFetches: { attempted: 3, succeeded: 2, failed: 1, deferred: 0, persistFailed: 0 },
+    });
+    await runStartup();
+
+    await expect(observeLoopArgs.current.runObservedCycle(Date.now())).resolves.toMatchObject({
+      outcome: "partial",
+      hasFailures: true,
+      requests: { attempted: 3, succeeded: 2, failed: 1, deferred: 0 },
+    });
+  });
+
+  it("reports a batch-capped linked refresh as succeeded without full coverage", async () => {
+    linkedPlayerCurrentReconcileMock.reconcile.mockResolvedValueOnce({
+      linkedPlayersConsidered: 80,
+      alreadyObservedTrackedPlayersSkipped: 0,
+      departureCandidates: 0,
+      staleOutsideOrClanlessCandidates: 80,
+      refreshAttempted: 50,
+      refreshSucceeded: 50,
+      refreshFailed: 0,
+      refreshDeferred: 0,
+      deferredByBatchBound: 27,
+      deferredByRetryBackoff: 3,
+      unknownMembershipCandidates: 0,
+      failedTrackedClanTags: [],
+    });
+    prismaMock.trackedClan.findMany.mockResolvedValue([{ tag: "#CLAN", name: "Clan" }]);
+    await runStartup();
+
+    await expect(observeLoopArgs.current.runObservedCycle(Date.now())).resolves.toMatchObject({
+      outcome: "succeeded",
+      coverage: { complete: false, deferredByBatchLimit: 27, deferredByRetryBackoff: 3 },
+    });
+  });
+
+  it("marks a war poll with failed player requests as failed", async () => {
+    vi.mocked(todoSnapshotService.refreshActivatedTodoLinkedPlayerSnapshots).mockResolvedValueOnce({
+      liveFetch: { attempted: 3, succeeded: 2, failed: 1, deferred: 0 },
+    } as any);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    await runStartup();
+
+    await vi.waitFor(() =>
+      expect(statusServiceMock.markFailed).toHaveBeenCalledWith(
+        "war_event_poll_cycle",
+        expect.objectContaining({ message: expect.stringContaining("player_requests_failed=1") }),
+        expect.anything(),
+      ),
+    );
   });
 
   it("marks startup failed when client.application is missing", async () => {

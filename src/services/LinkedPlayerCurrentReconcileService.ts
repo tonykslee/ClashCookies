@@ -10,6 +10,11 @@ import {
 /** Routine outside/clanless maintenance runs at roughly twice the default 30-minute observe cadence. */
 export const DEFAULT_LINKED_PLAYER_RECONCILE_FRESHNESS_MS = 60 * 60 * 1000;
 export const DEFAULT_LINKED_PLAYER_RECONCILE_BATCH_SIZE = 100;
+/** Delay before a failed tag is retried; doubles per consecutive failure up to the maximum. */
+export const LINKED_PLAYER_RETRY_BASE_DELAY_MS = 30 * 60 * 1000;
+export const LINKED_PLAYER_RETRY_MAX_DELAY_MS = 24 * 60 * 60 * 1000;
+/** Batch share reserved for due retries while never-failed candidates are also waiting. */
+export const LINKED_PLAYER_RETRY_BATCH_SHARE = 0.2;
 
 export type LinkedPlayerObservedTrackedClan = {
   clanTag: string;
@@ -35,7 +40,10 @@ export type LinkedPlayerCurrentReconcileResult = {
   refreshAttempted: number;
   refreshSucceeded: number;
   refreshFailed: number;
+  /** Selected tags the CoC queue skipped before any request was sent. */
+  refreshDeferred: number;
   deferredByBatchBound: number;
+  deferredByRetryBackoff: number;
   unknownMembershipCandidates: number;
   failedTrackedClanTags: string[];
 };
@@ -45,6 +53,36 @@ type Candidate = {
   priority: 0 | 1 | 2;
   lastFetchedAtMs: number;
 };
+
+type RetryState = {
+  consecutiveFailures: number;
+  nextEligibleAtMs: number;
+};
+
+/**
+ * Purpose: keep repeatedly failing tags from monopolizing the batch. Due retries get a bounded
+ * share; either group may use capacity the other leaves idle.
+ */
+function selectBatch(
+  candidates: Candidate[],
+  retryStateByTag: ReadonlyMap<string, RetryState>,
+  batchSize: number,
+): Candidate[] {
+  const fresh = candidates
+    .filter((candidate) => !retryStateByTag.has(candidate.playerTag))
+    .sort(compareCandidates);
+  const retryDueAt = (candidate: Candidate) =>
+    retryStateByTag.get(candidate.playerTag)?.nextEligibleAtMs ?? 0;
+  const retries = candidates
+    .filter((candidate) => retryStateByTag.has(candidate.playerTag))
+    .sort((left, right) => retryDueAt(left) - retryDueAt(right) || compareCandidates(left, right));
+  const reservedRetries = Math.min(
+    retries.length,
+    Math.floor(batchSize * LINKED_PLAYER_RETRY_BATCH_SHARE),
+  );
+  const selectedFresh = fresh.slice(0, batchSize - reservedRetries);
+  return [...selectedFresh, ...retries.slice(0, batchSize - selectedFresh.length)];
+}
 
 function normalizePositiveDuration(input: unknown, fallback: number): number {
   const parsed = Math.trunc(Number(input));
@@ -73,7 +111,9 @@ function emptyResult(failedTrackedClanTags: string[] = []): LinkedPlayerCurrentR
     refreshAttempted: 0,
     refreshSucceeded: 0,
     refreshFailed: 0,
+    refreshDeferred: 0,
     deferredByBatchBound: 0,
+    deferredByRetryBackoff: 0,
     unknownMembershipCandidates: 0,
     failedTrackedClanTags,
   };
@@ -81,12 +121,15 @@ function emptyResult(failedTrackedClanTags: string[] = []): LinkedPlayerCurrentR
 
 function logResult(result: LinkedPlayerCurrentReconcileResult): void {
   dozzleLog.info(
-    `[activity-observe] event=linked_player_current_reconcile linked_players_considered=${result.linkedPlayersConsidered} already_observed_tracked_players_skipped=${result.alreadyObservedTrackedPlayersSkipped} departure_candidates=${result.departureCandidates} unknown_membership_candidates=${result.unknownMembershipCandidates} stale_outside_or_clanless_candidates=${result.staleOutsideOrClanlessCandidates} refresh_attempted=${result.refreshAttempted} refresh_succeeded=${result.refreshSucceeded} refresh_failed=${result.refreshFailed} deferred_by_batch_bound=${result.deferredByBatchBound} failed_tracked_clan_tags=${result.failedTrackedClanTags.join(",") || "none"}`,
+    `[activity-observe] event=linked_player_current_reconcile linked_players_considered=${result.linkedPlayersConsidered} already_observed_tracked_players_skipped=${result.alreadyObservedTrackedPlayersSkipped} departure_candidates=${result.departureCandidates} unknown_membership_candidates=${result.unknownMembershipCandidates} stale_outside_or_clanless_candidates=${result.staleOutsideOrClanlessCandidates} refresh_attempted=${result.refreshAttempted} refresh_succeeded=${result.refreshSucceeded} refresh_failed=${result.refreshFailed} refresh_deferred=${result.refreshDeferred} deferred_by_batch_bound=${result.deferredByBatchBound} deferred_by_retry_backoff=${result.deferredByRetryBackoff} failed_tracked_clan_tags=${result.failedTrackedClanTags.join(",") || "none"}`,
   );
 }
 
 /** Purpose: reconcile linked PlayerCurrent rows after the activity cycle has observed tracked rosters. */
 export class LinkedPlayerCurrentReconcileService {
+  /** Process-local pacing only: it records no observation and resets on restart. */
+  private readonly retryStateByTag = new Map<string, RetryState>();
+
   async reconcile(
     input: LinkedPlayerCurrentReconcileInput,
   ): Promise<LinkedPlayerCurrentReconcileResult> {
@@ -203,21 +246,52 @@ export class LinkedPlayerCurrentReconcileService {
       }
     }
 
-    candidates.sort(compareCandidates);
-    const selectedCandidates = candidates.slice(0, batchSize);
-    const deferredByBatchBound = Math.max(0, candidates.length - selectedCandidates.length);
+    const linkedTagSet = new Set(linkedTags);
+    for (const playerTag of this.retryStateByTag.keys()) {
+      // Drop unlinked tags, and tags the roster observation has since seen.
+      if (!linkedTagSet.has(playerTag) || observedMemberTags.has(playerTag)) {
+        this.retryStateByTag.delete(playerTag);
+      }
+    }
+    const eligibleCandidates = candidates.filter(
+      (candidate) =>
+        (this.retryStateByTag.get(candidate.playerTag)?.nextEligibleAtMs ?? 0) <= now.getTime(),
+    );
+    const deferredByRetryBackoff = candidates.length - eligibleCandidates.length;
+    const selectedCandidates = selectBatch(eligibleCandidates, this.retryStateByTag, batchSize);
+    const deferredByBatchBound = eligibleCandidates.length - selectedCandidates.length;
     let refreshSucceeded = 0;
     let refreshFailed = 0;
+    let refreshDeferred = 0;
     if (selectedCandidates.length > 0) {
       const refresh = await playerCurrentService.refreshCurrentPlayersFromLiveTags({
         playerTags: selectedCandidates.map((candidate) => candidate.playerTag),
         cocService: input.cocService,
         concurrency: 4,
         source: "live_refresh",
-        now,
       });
+      const deferredTags = new Set(refresh.deferredPlayerTags);
+      const failedTags = new Set(refresh.failedPlayerTags.filter((tag) => !deferredTags.has(tag)));
       refreshSucceeded = refresh.successCount;
-      refreshFailed = refresh.failedPlayerTags.length;
+      refreshFailed = failedTags.size;
+      refreshDeferred = deferredTags.size;
+      for (const { playerTag } of selectedCandidates) {
+        if (deferredTags.has(playerTag)) continue;
+        if (!failedTags.has(playerTag)) {
+          this.retryStateByTag.delete(playerTag);
+          continue;
+        }
+        const consecutiveFailures =
+          (this.retryStateByTag.get(playerTag)?.consecutiveFailures ?? 0) + 1;
+        const delayMs = Math.min(
+          LINKED_PLAYER_RETRY_MAX_DELAY_MS,
+          LINKED_PLAYER_RETRY_BASE_DELAY_MS * 2 ** (consecutiveFailures - 1),
+        );
+        this.retryStateByTag.set(playerTag, {
+          consecutiveFailures,
+          nextEligibleAtMs: now.getTime() + delayMs,
+        });
+      }
     }
 
     const result: LinkedPlayerCurrentReconcileResult = {
@@ -228,7 +302,9 @@ export class LinkedPlayerCurrentReconcileService {
       refreshAttempted: selectedCandidates.length,
       refreshSucceeded,
       refreshFailed,
+      refreshDeferred,
       deferredByBatchBound,
+      deferredByRetryBackoff,
       unknownMembershipCandidates,
       failedTrackedClanTags,
     };

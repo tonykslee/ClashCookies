@@ -80,6 +80,36 @@ describe("M7c backup freshness verifier", () => {
     });
   });
 
+  it.each(["unverified:" + "aB".repeat(20), "aB".repeat(20), "none"])(
+    "accepts the B2 daily listing with contentSha1 %s",
+    async (contentSha1) => {
+      const prefix = "clashcookies-prod/daily/2026/12/09/";
+      const id = "20261209T073933257Z-3fa3de834377";
+      const listed = file("daily", id, {
+        fileName: `${prefix}clashcookies-prod-${id}.dump.age`,
+        contentLength: 45_390_448,
+        contentSha1,
+      });
+      await expect(verify({ [prefix]: [listed] }, new Date("2026-12-09T19:23:54Z")))
+        .resolves.toEqual({ date: "2026-12-09", classes: 1, objectCount: 1 });
+    }
+  );
+
+  it.each([
+    undefined,
+    "unverified:",
+    "unverified:none",
+    "UNVERIFIED:" + "a".repeat(40),
+    "unverified:" + "a".repeat(39),
+    "unverified:" + "a".repeat(41),
+    "unverified:" + "g".repeat(40),
+    "unverified:" + "a".repeat(40) + "\n",
+  ])("rejects malformed contentSha1 %j", async (contentSha1) => {
+    await expect(verify({
+      "clashcookies-prod/daily/2026/11/01/": [file("daily", undefined, { contentSha1 })],
+    })).rejects.toMatchObject({ code: "malformed_metadata" });
+  });
+
   it("rejects mismatched retention copies, malformed metadata, and weak retention", async () => {
     await expect(
       verify({

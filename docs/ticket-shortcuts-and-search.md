@@ -1,0 +1,70 @@
+# Ticket commands, delayed closing and search
+
+Part of native tickets ([#2202](https://github.com/tonykslee/ClashCookies/issues/2202)). Like the rest of ticketing, using these works only [where tickets are enabled](ticket-production-pilot.md). Commands can be configured anywhere.
+
+## Custom commands
+
+Staff type a command, such as `!welcome`, as a whole message in an open ticket. It needs the [Message Content intent](ticket-closure.md#message-content-intent).
+
+| To | Run |
+| --- | --- |
+| Write or edit a reply, with its clan name and link | `/ticket command set trigger:!welcomeak` (opens a form) |
+| Create a delayed-close command | `/ticket command set trigger:!ct action:delayed-close` |
+| Change the delay | `/ticket command set trigger:!ct close-after-minutes:180` |
+| Limit who can use it | add `roles:@Reps` (`none` returns it to ticket staff) |
+| Limit it to some ticket types | add `types:fwa,support` (`none` allows all) |
+| List or delete | `/ticket command list`, `/ticket command remove trigger:!ct` |
+
+**Who can use a command:** with no roles listed, the ticket's saved staff roles; with roles listed, those roles instead. Administrators always can. A delayed-close command additionally requires ticket staff, whatever roles it lists. Anyone else is ignored without a reply.
+
+**Placeholders:** `{user}` (mentions the opener), `{username}`, `{number}`, `{type}`, `{clan_name}`, `{clan_link}`, and `{close_time}` in delayed-close commands. The Ticket Tool spellings `{ticket.user}`, `{ticket.user.name}`, `{clan name}` and `{clan link}` also work. Only the opener is ever pinged. Templates are plain text, up to 2,000 characters once filled in.
+
+Each welcome variant is its own command with its own clan name and link, for example:
+
+```
+{ticket.user}
+# Welcome to [{clan name}]({clan link}) {ticket.user.name}!
+```
+
+## Delayed closing
+
+A delayed-close command schedules the ticket to close (default 3 hours) and posts its response with a **Cancel scheduled close** button for ticket staff and administrators.
+
+- Typing it again keeps the original time. To change the time, cancel first. A button only cancels the schedule it was posted for.
+- Nothing closes unless the notice was posted and recorded. If the bot stops in between, or the notice's delivery cannot be recorded, the schedule is dropped when it falls due and the ticket is told so.
+- **Close** still closes immediately.
+- The deadline is saved, so it survives restarts. A sweep runs every 5 minutes, so closing starts up to 5 minutes after the deadline; one that passed while the bot was down starts at startup.
+- Closing then follows [the same checks as the Close button](ticket-closure.md). Permission is checked when it is scheduled, not again at the deadline.
+- If a scheduled close is blocked (for example the ticket has threads, or the transcript channel is exposed), the bot posts **one** notice in the ticket saying why, with the Cancel button if closing has not started. It keeps retrying up to 20 times without posting again. Once the cause is fixed, press **Close** if it has not closed on its own. If the bot cannot post in the ticket, only the logs show it: `[ticket] event=recovery_failed ticket=<id>`.
+
+## Search
+
+`/ticket search query:<text>` finds tickets by ticket number, opener's Discord username, display name or user ID, or a linked player's name or tag. Results are private, newest first, at most 10, with a link to the saved transcript.
+
+Only the transcript staff roles from `/ticket setup`, and administrators, can search. Names are as they were when the ticket was opened; search by user ID if someone has renamed. Transcript contents are not searched, and tickets from Ticket Tool are not included.
+
+## Linking players
+
+`/ticket player add tag:<tag> [number:<ticket>] [name:<name>]` and `/ticket player remove tag:<tag> [number:<ticket>]`. Without `number`, they apply to the ticket you are in. The ticket's staff, transcript staff and administrators can use them. If no name is given, Dusk uses one it already has for that tag.
+
+## Permissions
+
+`/ticket command …` is administrator-only by default. `/ticket search` and `/ticket player …` are open to run but check the ticket roles above; `/permission` can restrict them further.
+
+## Test guild acceptance
+
+Not yet performed. The [production pilot](ticket-production-pilot.md#3-acceptance) covers the essentials. For this fuller list, do the [closure setup](ticket-closure.md#test-guild-acceptance) on a test bot first.
+
+| # | Step | Expected |
+| --- | --- | --- |
+| 1 | Create two welcome commands with different clans; staff types each in a ticket | Correct opener mention, name, clan and link; only the opener is pinged |
+| 2 | The opener types a welcome command | Nothing happens |
+| 3 | Create `!ct` with `close-after-minutes:10`; staff types it twice | One notice with a Cancel button, then "already scheduled" with the same time |
+| 4 | The opener presses **Cancel scheduled close** | Refused |
+| 5 | Staff presses it, then waits past the time | Ticket stays open |
+| 6 | Type `!ct`, restart the bot, wait | Ticket closes with one transcript |
+| 7 | Type `!ct`, stop the bot until the time passes, start it | Closes shortly after startup |
+| 8 | Link a player, close the ticket, search by number, username, user ID, player name and tag | Found each time; the transcript link opens |
+| 9 | A member without transcript staff roles runs `/ticket search` | Refused |
+| 10 | Type `!ct`, cancel, type it again, then press the first notice's button | The new schedule stays |
+| 11 | Add a thread to a scheduled ticket and wait past the time | One notice saying why; no repeats on later sweeps |

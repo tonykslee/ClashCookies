@@ -176,6 +176,29 @@ describe("FwaBasesChecklistReminderSchedulerService", () => {
     );
   });
 
+  it("holds the reminder without claiming it until the clan's war is reconciled", async () => {
+    plannerMocks.findPending.mockResolvedValue([makeCandidate()]);
+    const { client, send } = makeClient();
+    const scheduler = await createScheduler(client);
+    const { warStartupReconciliationGate } = await import(
+      "../src/services/WarStartupReconciliationGate"
+    );
+    warStartupReconciliationGate.arm();
+    const nowMs = new Date("2026-05-26T15:00:00.000Z").getTime();
+
+    try {
+      await expect(scheduler.runCycle(nowMs)).resolves.toMatchObject({ sent: 0, skipped: 1 });
+      expect(trackedMessageService.claimFwaBasesChecklistReminderMarker).not.toHaveBeenCalled();
+
+      warStartupReconciliationGate.markWarReconciled("guild-1", "#ABC");
+
+      await expect(scheduler.runCycle(nowMs)).resolves.toMatchObject({ sent: 1 });
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally {
+      warStartupReconciliationGate.reset();
+    }
+  });
+
   it("skips sending when the final recheck shows the clan is no longer unchecked", async () => {
     plannerMocks.findPending.mockResolvedValue([makeCandidate()]);
     vi.mocked(trackedMessageService.findLatestActiveFwaMatchChecklistBasesCompletionForClan).mockResolvedValueOnce(

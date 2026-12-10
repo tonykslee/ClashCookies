@@ -161,6 +161,13 @@ describe("ActivityService observeClanDetailed", () => {
           townHall: 16,
         },
       ],
+      playerFetches: {
+        attempted: 1,
+        succeeded: 1,
+        failed: 0,
+        deferred: 0,
+        persistFailed: 0,
+      },
     });
     expect(getClan).toHaveBeenCalledTimes(1);
     expect(getPlayerRaw).toHaveBeenCalledTimes(1);
@@ -313,6 +320,43 @@ describe("ActivityService observeClanDetailed", () => {
     );
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("player current preload failed"));
     warnSpy.mockRestore();
+  });
+
+  it("keeps the roster and later members when player fetches fail", async () => {
+    const members = ["#PYLQ0289", "#QGRJ2222", "#LQ9P8R2", "#G99CVLG9Y"].map((tag) => ({
+      tag,
+      name: tag,
+    }));
+    const getClan = vi.fn().mockResolvedValue({ tag: "#CLAN1", name: "Clan One", members });
+    const getPlayerRaw = vi.fn(async (tag: string) => {
+      if (tag === "#PYLQ0289") throw new Error("CoC API error 503");
+      if (tag === "#QGRJ2222") return null;
+      return makeLivePlayer({ tag });
+    });
+    vi.spyOn(playerCurrentService, "listPlayerCurrentByTags").mockResolvedValue(new Map());
+    const upsertPlayerCurrentSpy = vi
+      .spyOn(playerCurrentService, "upsertPlayerCurrentFromLivePlayer")
+      .mockResolvedValue(null);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    const result = await new ActivityService({ getClan, getPlayerRaw } as any).observeClanDetailed(
+      "guild-1",
+      "#CLAN1",
+    );
+
+    expect(getPlayerRaw).toHaveBeenCalledTimes(4);
+    expect(result.memberTags).toEqual(members.map((member) => member.tag));
+    expect(upsertPlayerCurrentSpy.mock.calls.map(([input]) => input.playerTag)).toEqual([
+      "#LQ9P8R2",
+      "#G99CVLG9Y",
+    ]);
+    expect(result.playerFetches).toEqual({
+      attempted: 4,
+      succeeded: 2,
+      failed: 2,
+      deferred: 0,
+      persistFailed: 0,
+    });
   });
 
   it("lets PlayerActivity failures abort the observe cycle", async () => {

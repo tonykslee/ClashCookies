@@ -1,3 +1,7 @@
+import {
+  isRebuiltSinceReconciliation,
+  warStartupReconciliationGate,
+} from "../WarStartupReconciliationGate";
 import { ReminderDispatchStatus, ReminderTargetClanType, ReminderType } from "@prisma/client";
 import { Client } from "discord.js";
 import { randomUUID } from "node:crypto";
@@ -779,6 +783,7 @@ export async function fireBattleDayTransitionWar24hRemindersForGuild(input: {
   triggerSource?: "maintenance_over";
 }): Promise<ReminderSchedulerCounts> {
   const nowMs = Number.isFinite(input.nowMs) ? Number(input.nowMs) : Date.now();
+  const startupFence = warStartupReconciliationGate.capture();
   const activeWars = await prisma.currentWar.findMany({
     where: {
       guildId: input.guildId,
@@ -801,6 +806,9 @@ export async function fireBattleDayTransitionWar24hRemindersForGuild(input: {
 
   for (const war of activeWars) {
     if (deriveState(String(war.state ?? "")) !== "inWar" || !war.endTime) {
+      continue;
+    }
+    if (!startupFence.isWarReconciled(war.clanTag, input.guildId)) {
       continue;
     }
     const counts = await fireBattleDayTransitionWar24hRemindersForClan({
@@ -1176,6 +1184,7 @@ async function resolveReminderContextBundle(input: {
   }
 
   const season = resolveCurrentCwlSeasonKey(input.nowMs);
+  const startupFence = warStartupReconciliationGate.capture();
   const [
     warRowsRaw,
     cwlRowsRaw,
@@ -1208,6 +1217,7 @@ async function resolveReminderContextBundle(input: {
         cwlClanName: true,
         cwlPhase: true,
         cwlEndsAt: true,
+        lastUpdatedAt: true,
         updatedAt: true,
       },
     }),
@@ -1250,7 +1260,13 @@ async function resolveReminderContextBundle(input: {
     }),
   ]);
   const warRows = warRowsRaw ?? [];
-  const cwlRows = cwlRowsRaw ?? [];
+  // CWL contexts come from Todo snapshots, so the row itself must postdate reconciliation.
+  const cwlRows = (cwlRowsRaw ?? []).filter((row) =>
+    isRebuiltSinceReconciliation(
+      startupFence.cwlTrustedSinceMs(row.cwlClanTag ?? ""),
+      row.lastUpdatedAt,
+    ),
+  );
   const timedRows = timedRowsRaw ?? [];
   const trackedClanRows = trackedClanRowsRaw ?? [];
   const raidTrackedClanRows = raidTrackedClanRowsRaw ?? [];
@@ -1281,7 +1297,7 @@ async function resolveReminderContextBundle(input: {
     );
     const war = latestWarByTag.get(clanTag) ?? null;
     const cwl = latestCwlByTag.get(clanTag) ?? null;
-    if (war) {
+    if (war && startupFence.isWarReconciled(clanTag)) {
       warByClanTag.set(clanTag, {
         clanTag,
         clanType: ReminderTargetClanType.FWA,

@@ -5,6 +5,7 @@ import ready from "./listeners/ready";
 import interactionCreate from "./listeners/interactionCreate";
 import messageReactionAdd from "./listeners/messageReactionAdd";
 import messageReactionRemove from "./listeners/messageReactionRemove";
+import messageCreate from "./listeners/messageCreate";
 import messageDelete from "./listeners/messageDelete";
 import { CoCService } from "./services/CoCService";
 import {
@@ -21,6 +22,7 @@ import { startHealthcheckServer } from "./services/HealthcheckServer";
 import { prisma } from "./prisma";
 import "dotenv/config";
 import { dozzleLog } from "./helper/dozzleLogger";
+import { isMessageContentIntentRequested } from "./services/tickets/ticketAvailability";
 
 function resolveRuntimeBuildSha(): string {
   const envSha = String(
@@ -50,6 +52,8 @@ const client = new Client({
     GatewayIntentBits.GuildMembers,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.GuildMessageReactions,
+    // Needed for ticket transcripts; see docs/ticket-closure.md before setting the variable.
+    ...(isMessageContentIntentRequested(process.env) ? [GatewayIntentBits.MessageContent] : []),
   ],
   partials: [Partials.Message, Partials.Channel, Partials.Reaction, Partials.User],
   rest: {
@@ -70,6 +74,7 @@ startHealthcheckServer({
 interactionCreate(client, cocService);
 messageReactionAdd(client);
 messageReactionRemove(client);
+messageCreate(client);
 messageDelete(client);
 ready(client, cocService);
 

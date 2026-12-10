@@ -3,7 +3,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const prismaMock = vi.hoisted(() => ({
   playerCurrent: {
     findMany: vi.fn(),
-    upsert: vi.fn(),
+    updateMany: vi.fn(),
+    createMany: vi.fn(),
+    update: vi.fn(),
   },
   fwaPlayerCatalog: {
     findMany: vi.fn(),
@@ -19,6 +21,7 @@ import {
   playerCurrentService,
 } from "../src/services/PlayerCurrentService";
 import { todoSnapshotService } from "../src/services/TodoSnapshotService";
+import { CoCQueueSkippedError } from "../src/services/CoCRequestQueueService";
 
 function makeCurrentRow(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -82,12 +85,18 @@ function makeLivePlayer(overrides: Record<string, unknown> = {}): Record<string,
   };
 }
 
+/** Both guarded updates match nothing and the insert conflicts: the stored row is newer. */
+function keepStoredRow(): void {
+  prismaMock.playerCurrent.updateMany.mockResolvedValue({ count: 0 });
+  prismaMock.playerCurrent.createMany.mockResolvedValue({ count: 0 });
+}
+
 describe("PlayerCurrentService", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.clearAllMocks();
     prismaMock.playerCurrent.findMany.mockResolvedValue([]);
-    prismaMock.playerCurrent.upsert.mockResolvedValue({} as never);
+    prismaMock.playerCurrent.updateMany.mockResolvedValue({ count: 1 });
     prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([]);
     vi.spyOn(todoSnapshotService, "listSnapshotsByPlayerTags").mockResolvedValue([] as never);
   });
@@ -194,16 +203,15 @@ describe("PlayerCurrentService", () => {
       builderTrophies: 4200,
       warStars: 101,
       expLevel: 201,
-      role: "member",
+      role: null,
       leagueName: "Legend III",
       source: "live_refresh",
       liveRefreshInvoked: true,
     });
-    expect(prismaMock.playerCurrent.upsert).toHaveBeenCalledWith(
+    expect(prismaMock.playerCurrent.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { playerTag: "#G99CVLG9Y" },
-        create: expect.objectContaining({
-          playerTag: "#G99CVLG9Y",
+        where: expect.objectContaining({ playerTag: "#G99CVLG9Y" }),
+        data: expect.objectContaining({
           townHall: 16,
           currentClanTag: null,
           currentClanName: null,
@@ -249,21 +257,22 @@ describe("PlayerCurrentService", () => {
       playerCount: 2,
       successCount: 2,
       failedPlayerTags: [],
+      deferredPlayerTags: [],
     });
-    expect(prismaMock.playerCurrent.upsert).toHaveBeenCalledWith(
+    expect(prismaMock.playerCurrent.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { playerTag: "#PYLQ0289" },
-        create: expect.objectContaining({
+        where: expect.objectContaining({ playerTag: "#PYLQ0289" }),
+        data: expect.objectContaining({
           currentClanTag: "#2QG2C08UP",
           currentClanName: "External X",
           lastSource: "live_refresh",
         }),
       }),
     );
-    expect(prismaMock.playerCurrent.upsert).toHaveBeenCalledWith(
+    expect(prismaMock.playerCurrent.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { playerTag: "#QGRJ2222" },
-        create: expect.objectContaining({
+        where: expect.objectContaining({ playerTag: "#QGRJ2222" }),
+        data: expect.objectContaining({
           currentClanTag: null,
           currentClanName: null,
           lastSource: "live_refresh",
@@ -297,11 +306,10 @@ describe("PlayerCurrentService", () => {
       source: "live_refresh",
       liveRefreshInvoked: true,
     });
-    expect(prismaMock.playerCurrent.upsert).toHaveBeenCalledWith(
+    expect(prismaMock.playerCurrent.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { playerTag: "#QGRJ2222" },
-        create: expect.objectContaining({
-          playerTag: "#QGRJ2222",
+        where: expect.objectContaining({ playerTag: "#QGRJ2222" }),
+        data: expect.objectContaining({
           leagueName: "Legend League",
         }),
       }),
@@ -327,10 +335,10 @@ describe("PlayerCurrentService", () => {
       now: new Date("2026-08-11T12:00:00.000Z"),
     });
 
-    expect(prismaMock.playerCurrent.upsert).toHaveBeenCalledWith(
+    expect(prismaMock.playerCurrent.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { playerTag: "#QGRJ2222" },
-        create: expect.objectContaining({ leagueName: null, lastSource: "live_refresh" }),
+        where: expect.objectContaining({ playerTag: "#QGRJ2222" }),
+        data: expect.objectContaining({ leagueName: null, lastSource: "live_refresh" }),
       }),
     );
   });
@@ -357,10 +365,10 @@ describe("PlayerCurrentService", () => {
       now: new Date("2026-08-11T12:00:00.000Z"),
     });
 
-    expect(prismaMock.playerCurrent.upsert).toHaveBeenCalledWith(
+    expect(prismaMock.playerCurrent.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { playerTag: "#QGRJ2222" },
-        create: expect.objectContaining({ leagueName: null, lastSource: "live_refresh" }),
+        where: expect.objectContaining({ playerTag: "#QGRJ2222" }),
+        data: expect.objectContaining({ leagueName: null, lastSource: "live_refresh" }),
       }),
     );
   });
@@ -380,11 +388,10 @@ describe("PlayerCurrentService", () => {
       source: "accounts-refresh",
     });
 
-    expect(prismaMock.playerCurrent.upsert).toHaveBeenCalledWith(
+    expect(prismaMock.playerCurrent.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { playerTag: "#PYLQ0289" },
-        create: expect.objectContaining({
-          playerTag: "#PYLQ0289",
+        where: expect.objectContaining({ playerTag: "#PYLQ0289" }),
+        data: expect.objectContaining({
           playerName: "Live Player",
           townHall: 16,
           currentClanTag: "#PQL0289",
@@ -426,11 +433,10 @@ describe("PlayerCurrentService", () => {
       source: "live_refresh",
       liveRefreshInvoked: true,
     });
-    expect(prismaMock.playerCurrent.upsert).toHaveBeenCalledWith(
+    expect(prismaMock.playerCurrent.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { playerTag: "#PQL0289" },
-        create: expect.objectContaining({
-          playerTag: "#PQL0289",
+        where: expect.objectContaining({ playerTag: "#PQL0289" }),
+        data: expect.objectContaining({
           townHall: 15,
           lastSource: "live_refresh",
         }),
@@ -502,5 +508,193 @@ describe("PlayerCurrentService", () => {
       source: "live_refresh",
       liveRefreshInvoked: true,
     });
+  });
+
+  it("clears the clan name and role when a live response confirms a departure", async () => {
+    prismaMock.playerCurrent.findMany.mockResolvedValue([makeCurrentRow()]);
+
+    await playerCurrentService.refreshCurrentPlayersFromLiveTags({
+      playerTags: ["#PQL0289"],
+      cocService: {
+        getPlayerRaw: vi.fn().mockResolvedValue(
+          // CoCService substitutes this placeholder tag for clanless players.
+          makeLivePlayer({ clan: { tag: "UNKNOWN" }, role: undefined }),
+        ),
+      },
+    });
+
+    expect(prismaMock.playerCurrent.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          currentClanTag: null,
+          currentClanName: null,
+          role: null,
+        }),
+      }),
+    );
+  });
+
+  it("does not carry a role into a different clan", async () => {
+    prismaMock.playerCurrent.findMany.mockResolvedValue([makeCurrentRow()]);
+
+    await playerCurrentService.refreshCurrentPlayersFromLiveTags({
+      playerTags: ["#PQL0289"],
+      cocService: {
+        getPlayerRaw: vi.fn().mockResolvedValue(makeLivePlayer({ role: undefined })),
+      },
+    });
+
+    expect(prismaMock.playerCurrent.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ currentClanTag: "#2QG2C08UP", role: null }),
+      }),
+    );
+  });
+
+  it.each(["live_refresh", "accounts-refresh", "activity_observe"])(
+    "keeps a %s clanless observation over an older Todo snapshot and persists it",
+    async (lastSource) => {
+      prismaMock.playerCurrent.findMany.mockResolvedValue([
+        makeCurrentRow({
+          currentClanTag: null,
+          currentClanName: null,
+          role: "leader",
+          lastSource,
+        }),
+      ]);
+      prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([]);
+      vi.spyOn(todoSnapshotService, "listSnapshotsByPlayerTags").mockResolvedValue([
+        {
+          playerTag: "#PQL0289",
+          playerName: "Primary",
+          townHall: 15,
+          clanTag: "#2QG2C08UP",
+          clanName: "Previous Clan",
+          updatedAt: new Date("2026-04-19T00:00:00.000Z"),
+        },
+      ] as any);
+
+      const resolved = await playerCurrentService.resolveCurrentPlayersForTags({
+        playerTags: ["#PQL0289"],
+      });
+
+      expect(resolved.get("#PQL0289")).toMatchObject({
+        currentClanTag: null,
+        currentClanName: null,
+        role: null,
+      });
+      expect(prismaMock.playerCurrent.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ currentClanTag: null, currentClanName: null }),
+        }),
+      );
+    },
+  );
+
+  it("only replaces a stored live observation that is not newer", async () => {
+    const observedAt = new Date("2026-08-11T12:00:00.000Z");
+
+    await playerCurrentService.upsertPlayerCurrentFromLivePlayer({
+      playerTag: "#PQL0289",
+      livePlayer: makeLivePlayer(),
+      source: "activity_observe",
+      now: observedAt,
+    });
+
+    expect(prismaMock.playerCurrent.updateMany.mock.calls[0][0].where).toEqual({
+      playerTag: "#PQL0289",
+      OR: [
+        { lastSource: null },
+        { lastSource: { notIn: ["live_refresh", "accounts-refresh", "activity_observe"] } },
+        { lastFetchedAt: null },
+        { lastFetchedAt: { lte: observedAt } },
+      ],
+    });
+  });
+
+  it("inserts a missing row without erroring on a concurrent insert", async () => {
+    prismaMock.playerCurrent.updateMany.mockResolvedValue({ count: 0 });
+    prismaMock.playerCurrent.createMany.mockResolvedValue({ count: 1 });
+
+    await playerCurrentService.upsertPlayerCurrentFromLivePlayer({
+      playerTag: "#PQL0289",
+      livePlayer: makeLivePlayer(),
+    });
+
+    expect(prismaMock.playerCurrent.createMany).toHaveBeenCalledWith({
+      data: [expect.objectContaining({ playerTag: "#PQL0289" })],
+      skipDuplicates: true,
+    });
+    expect(prismaMock.playerCurrent.updateMany).toHaveBeenCalledTimes(1);
+  });
+
+  it("compares again after losing a first insert, so a newer observation still lands", async () => {
+    prismaMock.playerCurrent.updateMany
+      .mockResolvedValueOnce({ count: 0 })
+      .mockResolvedValueOnce({ count: 1 });
+    prismaMock.playerCurrent.createMany.mockResolvedValue({ count: 0 });
+
+    const result = await playerCurrentService.upsertPlayerCurrentFromLivePlayer({
+      playerTag: "#PQL0289",
+      livePlayer: makeLivePlayer(),
+    });
+
+    expect(prismaMock.playerCurrent.updateMany).toHaveBeenCalledTimes(2);
+    expect(result?.currentClanTag).toBe("#2QG2C08UP");
+  });
+
+  it("returns the newer stored row when an older observation is rejected", async () => {
+    keepStoredRow();
+    prismaMock.playerCurrent.findMany.mockResolvedValue([
+      makeCurrentRow({ currentClanTag: null, currentClanName: null, lastSource: "accounts-refresh" }),
+    ]);
+
+    const result = await playerCurrentService.upsertPlayerCurrentFromLivePlayer({
+      playerTag: "#PQL0289",
+      livePlayer: makeLivePlayer(),
+      source: "activity_observe",
+      now: new Date("2026-01-01T00:00:00.000Z"),
+    });
+
+    expect(result?.currentClanTag).toBeNull();
+    expect(prismaMock.playerCurrent.update).not.toHaveBeenCalled();
+  });
+
+  it("still saves an explicit weight when the observation is superseded", async () => {
+    keepStoredRow();
+
+    await playerCurrentService.upsertPlayerCurrentFromLivePlayer({
+      playerTag: "#PQL0289",
+      livePlayer: makeLivePlayer(),
+      currentWeight: 145000,
+    });
+
+    expect(prismaMock.playerCurrent.update).toHaveBeenCalledWith({
+      where: { playerTag: "#PQL0289" },
+      data: { currentWeight: 145000 },
+    });
+  });
+
+  it("reports queue-skipped refreshes as deferred", async () => {
+    const result = await playerCurrentService.refreshCurrentPlayersFromLiveTags({
+      playerTags: ["#PQL0289", "#QGRJ2222"],
+      cocService: {
+        getPlayerRaw: vi.fn(async (tag: string) => {
+          if (tag === "#QGRJ2222") throw new Error("CoC API error 503");
+          throw new CoCQueueSkippedError({
+            priority: "background",
+            source: "test",
+            operation: "getPlayerRaw",
+            waitMs: 1,
+            reason: "next_scheduled_run_due",
+          });
+        }),
+      },
+    });
+
+    expect(result.successCount).toBe(0);
+    expect(result.failedPlayerTags).toEqual(["#PQL0289", "#QGRJ2222"]);
+    expect(result.deferredPlayerTags).toEqual(["#PQL0289"]);
+    expect(prismaMock.playerCurrent.updateMany).not.toHaveBeenCalled();
   });
 });

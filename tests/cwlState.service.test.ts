@@ -1,3 +1,4 @@
+import { warStartupReconciliationGate } from "../src/services/WarStartupReconciliationGate";
 import { Prisma } from "@prisma/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -913,6 +914,38 @@ describe("CwlStateService", () => {
     });
 
     expect(txMock.currentCwlPrepSnapshot.upsert).not.toHaveBeenCalled();
+  });
+
+  it("does not count a refresh with a failed round fetch as startup reconciliation", async () => {
+    const getClanWarLeagueWar = vi.fn().mockRejectedValue(new Error("api down"));
+    const cocService = {
+      getClanWarLeagueGroup: vi.fn().mockResolvedValue({
+        season: "2026-04",
+        state: "preparation",
+        clans: [{ tag: "#2QG2C08UP", members: [{ tag: "#PYLQ0289", name: "Alpha" }] }],
+        rounds: [{ warTags: [DEFAULT_WAR_TAG_1] }],
+      }),
+      getClanWarLeagueWar,
+    };
+    const refresh = () =>
+      cwlStateService.refreshTrackedCwlStateForClan({
+        cocService: cocService as any,
+        clanTag: "#2QG2C08UP",
+        season: "2026-04",
+      });
+    warStartupReconciliationGate.arm();
+
+    try {
+      // The clan state is still persisted, but with a round missing.
+      await expect(refresh()).resolves.toMatchObject({ refreshedClanCount: 1 });
+      expect(warStartupReconciliationGate.isCwlReconciled("#2QG2C08UP")).toBe(false);
+
+      getClanWarLeagueWar.mockResolvedValue(buildNeutralLeagueWar("#2QG2C08UP"));
+      await refresh();
+      expect(warStartupReconciliationGate.isCwlReconciled("#2QG2C08UP")).toBe(true);
+    } finally {
+      warStartupReconciliationGate.reset();
+    }
   });
 
   it("refreshes one clan only when asked for a targeted CWL clan refresh", async () => {

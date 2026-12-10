@@ -9,10 +9,16 @@ import { resolveCurrentCwlSeasonKey } from "./CwlRegistryService";
 import { cwlEventResolutionService } from "./CwlEventResolutionService";
 import { CoCService, type ClanCapitalRaidSeason } from "./CoCService";
 import { CwlFetchCycleCache, type CwlLeagueFetchSource } from "./CwlFetchCycleCache";
-import { cocRequestQueueService } from "./CoCRequestQueueService";
+import {
+  cocRequestQueueService,
+  isCoCQueueSkippedError,
+} from "./CoCRequestQueueService";
 import { cwlStateService } from "./CwlStateService";
 import type { PlayerCurrentLike } from "./PlayerCurrentService";
-import { isPlayerCurrentStaleForSignup } from "./PlayerCurrentFreshness";
+import {
+  isAuthoritativeLivePlayerCurrentSource,
+  isPlayerCurrentStaleForSignup,
+} from "./PlayerCurrentFreshness";
 import {
   normalizeClanTag,
   normalizeDiscordUserId,
@@ -85,9 +91,20 @@ type TodoSnapshotVersion = {
   maxUpdatedAtMs: number;
 };
 
+export type TodoLiveFetchStats = {
+  /** Requests actually sent to the CoC API. */
+  attempted: number;
+  succeeded: number;
+  failed: number;
+  /** Players not requested: queue backlog or a stale background task. */
+  deferred: number;
+};
+
 type TodoSnapshotRefreshResult = {
   playerCount: number;
   updatedCount: number;
+  /** Present for scheduled producer runs. */
+  liveFetch?: TodoLiveFetchStats;
 };
 
 type TodoRefreshCadence = "tracked" | "observe";
@@ -159,7 +176,6 @@ type TodoWindow = {
 
 type WarEventLinkedPlayerRefreshProducer = {
   source: string;
-  pacingMs: number | null;
   backlogThreshold: number;
 };
 
@@ -484,7 +500,6 @@ export class TodoSnapshotService {
     cocService?: CoCService;
     cwlFetchCycleCache?: CwlLeagueFetchSource | null;
     nowMs?: number;
-    producerPacingMs?: number | null;
     observedLivePlayerCurrent?: ObservedLivePlayerCurrent[];
     preloadedCurrentWarSnapshotsByClanTag?: Map<string, CurrentWarSnapshot | null>;
   }): Promise<TodoSnapshotRefreshResult> {
@@ -493,7 +508,6 @@ export class TodoSnapshotService {
       cocService: input.cocService,
       cwlFetchCycleCache: input.cwlFetchCycleCache ?? null,
       nowMs: input.nowMs,
-      producerPacingMs: input.producerPacingMs,
       observedLivePlayerCurrent: input.observedLivePlayerCurrent,
       preloadedCurrentWarSnapshotsByClanTag: input.preloadedCurrentWarSnapshotsByClanTag,
     });
@@ -505,7 +519,6 @@ export class TodoSnapshotService {
     cocService?: CoCService;
     cwlFetchCycleCache?: CwlLeagueFetchSource | null;
     nowMs?: number;
-    producerPacingMs?: number | null;
     observedLivePlayerCurrent?: ObservedLivePlayerCurrent[];
     preloadedCurrentWarSnapshotsByClanTag?: Map<string, CurrentWarSnapshot | null>;
   }): Promise<TodoSnapshotRefreshResult & TodoActivatedRefreshStats> {
@@ -791,11 +804,6 @@ export class TodoSnapshotService {
             raidTrackedClanRows,
             producer: {
               source: producerSource,
-              pacingMs:
-                Number.isFinite(input.producerPacingMs ?? NaN) &&
-                Number(input.producerPacingMs) > 0
-                  ? Math.trunc(Number(input.producerPacingMs))
-                  : null,
               backlogThreshold: 250,
             },
           })
@@ -876,7 +884,6 @@ export class TodoSnapshotService {
     cocService?: CoCService;
     cwlFetchCycleCache?: CwlLeagueFetchSource | null;
     nowMs?: number;
-    producerPacingMs?: number | null;
     observedLivePlayerCurrent?: ObservedLivePlayerCurrent[];
     preloadedCurrentWarSnapshotsByClanTag?: Map<string, CurrentWarSnapshot | null>;
   }): Promise<TodoSnapshotRefreshResult> {
@@ -903,11 +910,6 @@ export class TodoSnapshotService {
         input.preloadedCurrentWarSnapshotsByClanTag ?? null,
       producer: {
         source: "war_event_poll_cycle",
-        pacingMs:
-          Number.isFinite(input.producerPacingMs ?? NaN) &&
-          Number(input.producerPacingMs) > 0
-            ? Math.trunc(Number(input.producerPacingMs))
-            : null,
         backlogThreshold: 250,
       },
     });
@@ -959,7 +961,10 @@ export class TodoSnapshotService {
         : raidWindow.active
           ? await listRaidTrackedClanRows()
           : [];
-    const liveClanTagByPlayerTag = await loadLiveClanTagsByPlayerTag({
+    const {
+      clanTagByPlayerTag: liveClanTagByPlayerTag,
+      stats: liveFetchStats,
+    } = await loadLiveClanTagsByPlayerTag({
       cocService: input.cocService,
       playerTags: normalizedTags,
       observedLivePlayerCurrentByTag,
@@ -2983,6 +2988,7 @@ export class TodoSnapshotService {
     return {
       playerCount: normalizedTags.length,
       updatedCount: snapshotUpserts.length,
+      ...(input.producer ? { liveFetch: liveFetchStats } : {}),
     };
   }
 }
@@ -3159,11 +3165,6 @@ function resolveGamesCyclePoints(input: {
   return 0;
 }
 
-function sleepMs(ms: number): Promise<void> {
-  if (!Number.isFinite(ms) || ms <= 0) return Promise.resolve();
-  return new Promise((resolve) => setTimeout(resolve, Math.trunc(ms)));
-}
-
 /** Purpose: execute write operations in bounded chunks with parallel writes per chunk. */
 async function runChunkedWrites<T>(
   items: T[],
@@ -3204,27 +3205,17 @@ function chunkArray<T>(input: T[], chunkSize: number): T[][] {
 export function resolveWarEventLinkedPlayerRefreshPlanForTest(input: {
   candidateCount: number;
   dedupedCount: number;
-  pacingMs?: number | null;
 }): {
   candidateCount: number;
   dedupedCount: number;
   chunkSize: number;
   chunkCount: number;
-  chunkDelayMs: number;
 } {
   const candidateCount = Math.max(0, Math.trunc(Number(input.candidateCount) || 0));
   const dedupedCount = Math.max(0, Math.trunc(Number(input.dedupedCount) || 0));
   const chunkSize = dedupedCount > 0 ? 25 : 1;
   const chunkCount = dedupedCount > 0 ? Math.ceil(dedupedCount / chunkSize) : 0;
-  const pacingMs =
-    Number.isFinite(input.pacingMs ?? NaN) && Number(input.pacingMs) > 0
-      ? Math.trunc(Number(input.pacingMs))
-      : 0;
-  const chunkDelayMs =
-    pacingMs > 0 && chunkCount > 1
-      ? Math.max(250, Math.floor(pacingMs / chunkCount))
-      : 0;
-  return { candidateCount, dedupedCount, chunkSize, chunkCount, chunkDelayMs };
+  return { candidateCount, dedupedCount, chunkSize, chunkCount };
 }
 
 /** Purpose: keep only the most recent clan-member row per player tag by source sync time. */
@@ -5313,9 +5304,18 @@ async function loadLiveClanTagsByPlayerTag(input: {
   playerTags: string[];
   observedLivePlayerCurrentByTag?: ObservedLivePlayerCurrentByTag;
   producer?: WarEventLinkedPlayerRefreshProducer | null;
-}): Promise<Map<string, LiveClanTagEntry>> {
+}): Promise<{
+  clanTagByPlayerTag: Map<string, LiveClanTagEntry>;
+  stats: TodoLiveFetchStats;
+}> {
   if (!input.cocService || typeof input.cocService.getPlayerRaw !== "function") {
-    return buildObservedLivePlayerCurrentMap(input.playerTags, input.observedLivePlayerCurrentByTag);
+    return {
+      clanTagByPlayerTag: buildObservedLivePlayerCurrentMap(
+        input.playerTags,
+        input.observedLivePlayerCurrentByTag,
+      ),
+      stats: { attempted: 0, succeeded: 0, failed: 0, deferred: 0 },
+    };
   }
 
   const normalizedTags = normalizePlayerTags(input.playerTags);
@@ -5323,19 +5323,17 @@ async function loadLiveClanTagsByPlayerTag(input: {
   const plan = resolveWarEventLinkedPlayerRefreshPlanForTest({
     candidateCount: input.playerTags.length,
     dedupedCount: normalizedTags.length,
-    pacingMs: input.producer?.pacingMs ?? null,
   });
   const chunkedTags = chunkArray(normalizedTags, plan.chunkSize);
   if (input.producer) {
     console.info(
-      `[todo-snapshot] event=war_event_player_refresh_plan source=${input.producer.source} candidate_count=${plan.candidateCount} deduped_count=${plan.dedupedCount} chunk_size=${plan.chunkSize} chunk_count=${plan.chunkCount} stagger_ms=${plan.chunkDelayMs} backlog_threshold=${input.producer.backlogThreshold}`,
+      `[todo-snapshot] event=war_event_player_refresh_plan source=${input.producer.source} candidate_count=${plan.candidateCount} deduped_count=${plan.dedupedCount} chunk_size=${plan.chunkSize} chunk_count=${plan.chunkCount} backlog_threshold=${input.producer.backlogThreshold}`,
     );
   }
 
   const entries: Array<readonly [string, LiveClanTagEntry]> = [];
   const observedHitTags = new Set<string>();
-  let enqueuedCount = 0;
-  let deferredCount = 0;
+  const stats: TodoLiveFetchStats = { attempted: 0, succeeded: 0, failed: 0, deferred: 0 };
   for (const playerTag of normalizedTags) {
     const observed = observedLivePlayerCurrentByTag.get(playerTag);
     if (!observed) continue;
@@ -5359,19 +5357,14 @@ async function loadLiveClanTagsByPlayerTag(input: {
     if (input.producer) {
       const queueStatus = cocRequestQueueService.getStatus();
       if (queueStatus.backgroundQueueDepth >= input.producer.backlogThreshold) {
-        deferredCount = fetchTags
+        const deferredCount = fetchTags
           .slice(chunkIndex)
           .reduce((sum, chunk) => sum + chunk.length, 0);
+        stats.deferred += deferredCount;
         console.warn(
           `[todo-snapshot] event=war_event_player_refresh_deferred source=${input.producer.source} reason=background_backlog backlog_depth=${queueStatus.backgroundQueueDepth} threshold=${input.producer.backlogThreshold} deferred_count=${deferredCount}`,
         );
         break;
-      }
-      if (chunkIndex > 0 && plan.chunkDelayMs > 0) {
-        console.info(
-          `[todo-snapshot] event=war_event_player_refresh_stagger source=${input.producer.source} chunk_index=${chunkIndex + 1} chunk_count=${fetchTags.length} delay_ms=${plan.chunkDelayMs}`,
-        );
-        await sleepMs(plan.chunkDelayMs);
       }
     }
 
@@ -5384,12 +5377,26 @@ async function loadLiveClanTagsByPlayerTag(input: {
     }
     const chunkEntries: Array<readonly [string, LiveClanTagEntry] | null> = await Promise.all(
       chunk.map(async (playerTag) => {
-        const player = await input.cocService!
-          .getPlayerRaw(playerTag, { suppressTelemetry: true })
-          .catch(() => null);
-        if (!player) {
+        let player: any = null;
+        try {
+          player = await input.cocService!.getPlayerRaw(playerTag, {
+            suppressTelemetry: true,
+          });
+        } catch (error) {
+          if (isCoCQueueSkippedError(error)) {
+            stats.deferred += 1;
+          } else {
+            stats.attempted += 1;
+            stats.failed += 1;
+          }
           return null;
         }
+        stats.attempted += 1;
+        if (!player) {
+          stats.failed += 1;
+          return null;
+        }
+        stats.succeeded += 1;
         const clanTag = normalizeClanTag(String(player?.clan?.tag ?? ""));
         const clanName = sanitizeDisplayText(String(player?.clan?.name ?? "")) || null;
         const townHall = normalizeRosterInt(player?.townHallLevel ?? player?.townHall ?? null);
@@ -5401,16 +5408,20 @@ async function loadLiveClanTagsByPlayerTag(input: {
         entries.push(entry);
       }
     }
-    enqueuedCount += chunk.length;
   }
 
   if (input.producer) {
     console.info(
-      `[todo-snapshot] event=war_event_player_refresh_complete source=${input.producer.source} candidate_count=${plan.candidateCount} deduped_count=${plan.dedupedCount} observed_live_player_hit_count=${observedHitTags.size} live_player_fetch_miss_count=${fetchTags.reduce((sum, chunk) => sum + chunk.length, 0)} fetched_count=${enqueuedCount} deferred_count=${deferredCount}`,
+      `[todo-snapshot] event=war_event_player_refresh_complete source=${input.producer.source} candidate_count=${plan.candidateCount} deduped_count=${plan.dedupedCount} observed_live_player_hit_count=${observedHitTags.size} live_player_fetch_miss_count=${fetchTags.reduce((sum, chunk) => sum + chunk.length, 0)} attempted_count=${stats.attempted} succeeded_count=${stats.succeeded} failed_count=${stats.failed} deferred_count=${stats.deferred}`,
     );
   }
 
-  return new Map(entries.filter((entry): entry is [string, LiveClanTagEntry] => Boolean(entry[0])));
+  return {
+    clanTagByPlayerTag: new Map(
+      entries.filter((entry): entry is [string, LiveClanTagEntry] => Boolean(entry[0])),
+    ),
+    stats,
+  };
 }
 
 function buildObservedLivePlayerCurrentMap(
@@ -5537,6 +5548,13 @@ function resolveTodoCurrentMembershipContext(input: {
   }
 
   const playerCurrentClanTag = normalizeClanTag(input.playerCurrent?.currentClanTag ?? "");
+  const liveObservedAt =
+    input.playerCurrent && isAuthoritativeLivePlayerCurrentSource(input.playerCurrent.lastSource)
+      ? input.playerCurrent.lastFetchedAt
+      : null;
+  // Fallback evidence may only replace a live observation when it is newer than it.
+  const isNewerThanLiveObservation = (observedAt: Date | null | undefined): boolean =>
+    !liveObservedAt || Boolean(observedAt && observedAt.getTime() > liveObservedAt.getTime());
   const playerCurrentFresh =
     input.playerCurrent !== null &&
     !isPlayerCurrentStaleForSignup(
@@ -5566,7 +5584,11 @@ function resolveTodoCurrentMembershipContext(input: {
       input.now,
       TODO_CURRENT_MEMBERSHIP_MAX_AGE_MS,
     );
-  if (latestClanMemberClanTag && latestClanMemberFresh) {
+  if (
+    latestClanMemberClanTag &&
+    latestClanMemberFresh &&
+    isNewerThanLiveObservation(input.latestClanMember?.sourceSyncedAt)
+  ) {
     return {
       clanTag: latestClanMemberClanTag,
       clanName: null,
@@ -5577,13 +5599,28 @@ function resolveTodoCurrentMembershipContext(input: {
   }
 
   const existingClanTag = normalizeClanTag(input.existingSnapshot?.clanTag ?? "");
-  if (existingClanTag) {
+  if (
+    existingClanTag &&
+    isNewerThanLiveObservation(input.existingSnapshot?.clanMembershipObservedAt)
+  ) {
     return {
       clanTag: existingClanTag,
       clanName: sanitizeDisplayText(input.existingSnapshot?.clanName ?? "") || null,
       observedAt: input.existingSnapshot?.clanMembershipObservedAt ?? null,
       fresh: false,
       source: "existing",
+    };
+  }
+
+  if (liveObservedAt) {
+    return {
+      clanTag: playerCurrentClanTag || null,
+      clanName: playerCurrentClanTag
+        ? sanitizeDisplayText(input.playerCurrent?.currentClanName ?? "") || null
+        : null,
+      observedAt: liveObservedAt,
+      fresh: false,
+      source: playerCurrentClanTag ? "player_current" : "no_clan",
     };
   }
 

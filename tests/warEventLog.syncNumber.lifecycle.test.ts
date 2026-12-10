@@ -7,6 +7,7 @@ import {
   resolveExactSameWarPointsSyncNumberForTest,
   WarEventLogService,
 } from "../src/services/WarEventLogService";
+import { warStartupReconciliationGate } from "../src/services/WarStartupReconciliationGate";
 
 const prismaMock = vi.hoisted(() => ({
   $queryRaw: vi.fn(),
@@ -2317,5 +2318,86 @@ describe("WarEventLogService sync-number lifecycle", () => {
       opponentTag: beforeSnapshot.opponentTag,
     });
     expect(currentWarStore.state.updatedAt.getTime()).toBe(beforeUpdatedAt);
+  });
+});
+
+describe("WarEventLogService startup reconciliation", () => {
+  afterEach(() => warStartupReconciliationGate.reset());
+
+  async function pollOnce(getCurrentWar: () => Promise<unknown>) {
+    const currentWarStore = createCurrentWarStore();
+    // The subscription row mirrors the stored CurrentWar row so finalization is not rejected.
+    prismaMock.$queryRaw.mockResolvedValueOnce([
+      makeSubscriptionRow({ ...currentWarStore.state }),
+    ]);
+    storedWar = currentWarStore.state;
+    const service = makeService(null, currentWarStore);
+    prismaMock.currentWar.findUnique.mockImplementation(async () => currentWarStore.snapshot());
+    (service as any).coc.getCurrentWar = vi.fn(getCurrentWar);
+    (service as any).currentSyncs.getCurrentSyncForClan = vi.fn().mockResolvedValue(null);
+    // Mirrors the poll's pre-fetch, which caches null when the live fetch fails.
+    const snapshotContext = { currentWarSnapshotByClanTag: new Map<string, unknown>() };
+    const prefetch = await (service as any).getCurrentWarSnapshot(testClanTag, snapshotContext);
+    snapshotContext.currentWarSnapshotByClanTag.set(testClanTag, prefetch.war);
+
+    await (service as any).processSubscription(
+      testGuildId,
+      testClanTag,
+      { previousSync: 534, activeSync: 534 },
+      { currentWarSnapshotCycleContext: snapshotContext },
+    );
+  }
+
+  let storedWar: ReturnType<typeof createCurrentWarStore>["state"];
+  const liveWar = () =>
+    Promise.resolve(
+      makeWarSnapshot({
+        state: storedWar.state as any,
+        startTime: storedWar.startTime!,
+        opponentTag: storedWar.opponentTag!,
+      }),
+    );
+
+  it("stays unreconciled while the live war fetch fails, then recovers on a later poll", async () => {
+    warStartupReconciliationGate.arm();
+
+    await pollOnce(() => Promise.reject(new Error("CoC unavailable")));
+    expect(warStartupReconciliationGate.isWarReconciled(testClanTag, testGuildId)).toBe(false);
+
+    await pollOnce(liveWar);
+    expect(warStartupReconciliationGate.isWarReconciled(testClanTag, testGuildId)).toBe(true);
+  });
+
+  it("does not borrow another cycle's successful fetch for a cached failure", async () => {
+    warStartupReconciliationGate.arm();
+    const currentWarStore = createCurrentWarStore();
+    storedWar = currentWarStore.state;
+    prismaMock.$queryRaw.mockResolvedValueOnce([
+      makeSubscriptionRow({ ...currentWarStore.state }),
+    ]);
+    const service = makeService(null, currentWarStore);
+    prismaMock.currentWar.findUnique.mockImplementation(async () => currentWarStore.snapshot());
+    (service as any).currentSyncs.getCurrentSyncForClan = vi.fn().mockResolvedValue(null);
+    (service as any).coc.getCurrentWar = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("api down"))
+      .mockImplementation(liveWar);
+
+    const failedCycle = { currentWarSnapshotByClanTag: new Map<string, unknown>() };
+    const failed = await (service as any).getCurrentWarSnapshot(testClanTag, failedCycle);
+    failedCycle.currentWarSnapshotByClanTag.set(testClanTag, failed.war);
+    // A separate refresh of the same clan succeeds before the failed cycle is processed.
+    await (service as any).getCurrentWarSnapshot(testClanTag, {
+      currentWarSnapshotByClanTag: new Map<string, unknown>(),
+    });
+
+    await (service as any).processSubscription(
+      testGuildId,
+      testClanTag,
+      { previousSync: 534, activeSync: 534 },
+      { currentWarSnapshotCycleContext: failedCycle },
+    );
+
+    expect(warStartupReconciliationGate.isWarReconciled(testClanTag, testGuildId)).toBe(false);
   });
 });

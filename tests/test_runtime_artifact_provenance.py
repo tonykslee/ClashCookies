@@ -367,6 +367,8 @@ def actual_candidate_workflow_steps() -> dict[str, set[str]]:
         if step and current_display is not None:
             current_steps.add(step.group(1))
     flush()
+    # A main push expands the lifecycle matrix to one entry with an empty suffix.
+    definitions["Public lifecycle integration"] = definitions.pop("Public lifecycle integration${{ matrix.suffix }}")
     coordinator = definitions.pop("Coordinator integration group ${{ matrix.group }}")
     for group in ("A", "B", "C", "D"):
         definitions[f"Coordinator integration group {group}"] = set(coordinator)
@@ -1008,6 +1010,83 @@ class RuntimeArtifactProvenanceTests(unittest.TestCase):
             with self.subTest(event=request.event), self.assertRaisesRegex(provenance.ProvenanceError, reason):
                 provenance.validate_exact_run_attempt_request_metadata(candidate, request, now=datetime(2026, 11, 25, 20, tzinfo=timezone.utc))
 
+    def test_dev_push_accepts_incidental_promotion_pr_association(self) -> None:
+        """Run 48664218207: GitHub listed open dev-to-main PR 2312 on a dev push."""
+        source_sha = "75a8a4a68e0e7a5252883bf13c82648131fd562f"
+        run_id = 48664218207
+        request = replace(
+            selection_request(),
+            source_ref=PUSH_SOURCE_REF,
+            source_sha=source_sha,
+            event="push",
+            run_id=run_id,
+            run_attempt=1,
+            artifact_name=provenance.expected_artifact_name(run_id, 1),
+            archive_name=f"clashcookies-runtime-{source_sha}.tar.gz",
+            run_head_ref=PUSH_SOURCE_REF,
+            run_head_sha=source_sha,
+            pull_request_number=None,
+            pull_request_head_sha=None,
+            pull_request_head_ref=None,
+            pull_request_base_sha=None,
+            pull_request_base_ref=None,
+        )
+        metadata = selection_run_metadata(request)
+        metadata.update({
+            "created_at": "2026-12-10T22:37:20Z",
+            "run_started_at": "2026-12-10T22:37:20Z",
+            "updated_at": "2026-12-10T22:41:05Z",
+            "pull_requests": [{
+                "number": 2312,
+                "head": {"ref": "dev", "sha": source_sha, "repo": {"id": request.repository_id}},
+                "base": {"ref": "main", "sha": "647295f98c94bab590deabbc83501e7994e53c93", "repo": {"id": request.repository_id}},
+            }],
+        })
+        now = datetime(2026, 12, 10, 23, tzinfo=timezone.utc)
+        provenance.validate_exact_run_attempt_request_metadata(metadata, request, now=now)
+
+        mutations = (
+            ("id", run_id + 1),
+            ("run_attempt", 2),
+            ("event", "pull_request"),
+            ("path", ".github/workflows/other.yml"),
+            ("head_sha", "0" * 40),
+            ("head_branch", "main"),
+            ("repository", {"full_name": "evil/repo", "id": request.repository_id, "owner": {"id": request.repository_owner_id}}),
+            ("head_repository", {"full_name": "evil/repo", "id": 1, "owner": {"id": 1}}),
+        )
+        for field, value in mutations:
+            candidate = copy.deepcopy(metadata)
+            candidate[field] = value
+            with self.subTest(field=field), self.assertRaises(provenance.ProvenanceError):
+                provenance.validate_exact_run_attempt_request_metadata(candidate, request, now=now)
+
+        with self.assertRaisesRegex(provenance.ProvenanceError, "push selection must not carry PR correlation"):
+            provenance.validate_exact_run_attempt_request_metadata(metadata, replace(request, pull_request_number=2312), now=now)
+
+    def test_main_push_candidate_and_standard_ci_accept_incidental_pr_association(self) -> None:
+        request = main_selection_request()
+        association = [{
+            "number": 2312,
+            "head": {"ref": "main", "sha": request.source_sha, "repo": {"id": request.repository_id}},
+            "base": {"ref": "dev", "sha": PR_BASE_SHA, "repo": {"id": request.repository_id}},
+        }]
+        candidate_metadata = {**candidate_run_metadata(request), "pull_requests": association}
+        standard_metadata = {**standard_ci_run_metadata(request), "pull_requests": association}
+        context = provenance.validate_completed_candidate_run(
+            request,
+            candidate_metadata,
+            candidate_jobs(),
+            standard_ci_metadata=standard_metadata,
+            standard_ci_jobs=standard_ci_jobs(request),
+            now=datetime(2026, 11, 25, 20, tzinfo=timezone.utc),
+        )
+        self.assertEqual(context["standardCi"]["sourceSha"], request.source_sha)
+
+        for field, value in (("event", "pull_request"), ("head_sha", "0" * 40), ("head_branch", "dev")):
+            with self.subTest(field=field), self.assertRaises(provenance.ProvenanceError):
+                provenance.validate_standard_ci_run(request.source_sha, STANDARD_CI_RUN_ID, STANDARD_CI_RUN_ATTEMPT, {**standard_metadata, field: value}, standard_ci_jobs(request))
+
     def test_authorization_lifecycle_is_deterministic_and_recovery_is_not_forward_authority(self) -> None:
         identity = trusted_identity()
         authorization = authorization_for(identity)
@@ -1442,6 +1521,15 @@ class RuntimeArtifactProvenanceTests(unittest.TestCase):
         wrong_job_attempt[0]["run_attempt"] = RUN_ATTEMPT + 1
         with self.assertRaisesRegex(provenance.ProvenanceError, "exact run attempt"):
             provenance.validate_completed_candidate_run(request, candidate_run_metadata(request), wrong_job_attempt, standard_ci_metadata=standard_ci_run_metadata(request), standard_ci_jobs=standard_ci_jobs(request))
+
+    def test_completed_candidate_rejects_development_lifecycle_shard_jobs(self) -> None:
+        request = main_selection_request()
+        lifecycle = next(job for job in candidate_jobs() if job["name"] == "Public lifecycle integration")
+        renamed = [dict(job, name="Public lifecycle integration (raid-noop)") if job["name"] == lifecycle["name"] else job for job in candidate_jobs()]
+        added = candidate_jobs() + [dict(lifecycle, id=999, name="Public lifecycle integration (raid-noop)")]
+        for jobs in (renamed, added):
+            with self.assertRaisesRegex(provenance.ProvenanceError, "unexpected or ambiguous candidate job"):
+                provenance.validate_completed_candidate_run(request, candidate_run_metadata(request), jobs, standard_ci_metadata=standard_ci_run_metadata(request), standard_ci_jobs=standard_ci_jobs(request), now=datetime(2026, 11, 25, 20, 0, tzinfo=timezone.utc))
 
     def test_retained_verification_context_rejects_duplicate_chronology_boundary_and_workflow_drift(self) -> None:
         identity = trusted_identity()

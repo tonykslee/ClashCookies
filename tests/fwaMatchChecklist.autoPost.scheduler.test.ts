@@ -49,6 +49,7 @@ vi.mock("../src/services/fwa/matchChecklistAutoPostService", () => ({
 
 import { FwaMatchChecklistAutoPostSchedulerService } from "../src/services/fwa/matchChecklistAutoPostSchedulerService";
 import { trackedMessageService } from "../src/services/TrackedMessageService";
+import { warStartupReconciliationGate } from "../src/services/WarStartupReconciliationGate";
 
 const findRefreshTargetsSpy = vi.spyOn(
   trackedMessageService,
@@ -169,6 +170,30 @@ describe("FwaMatchChecklistAutoPostSchedulerService", () => {
     const duplicateCounts = await scheduler.runCycle(new Date("2026-05-13T00:02:00.000Z").getTime());
 
     expect(duplicateCounts).toEqual({ evaluated: 1, due: 2, posted: 0, skipped: 2, failed: 0 });
+  });
+
+  it("holds posts whose sync row was read before reconciliation, then posts on a later cycle", async () => {
+    warStartupReconciliationGate.arm();
+    warStartupReconciliationGate.setWarPollTargets([{ guildId: "guild-1", clanTag: "#PYPY" }]);
+    prismaMock.trackedMessage.findMany.mockImplementationOnce(async () => {
+      // The war poll opens the fence while this cycle's read is in flight.
+      warStartupReconciliationGate.markWarReconciled("guild-1", "#PYPY");
+      return [makeTrackedSyncMessage(SYNC_EPOCH_SECONDS)];
+    });
+    prismaMock.trackedMessage.findMany.mockResolvedValue([makeTrackedSyncMessage(SYNC_EPOCH_SECONDS)]);
+    const scheduler = new FwaMatchChecklistAutoPostSchedulerService(makeClient());
+    const nowMs = new Date("2026-05-13T00:01:00.000Z").getTime();
+
+    try {
+      const held = await scheduler.runCycle(nowMs);
+      expect(held).toMatchObject({ posted: 0, skipped: 1 });
+      expect(autoPostMock.postForSyncTrackedMessage).not.toHaveBeenCalled();
+
+      const released = await scheduler.runCycle(nowMs);
+      expect(released).toMatchObject({ posted: 1 });
+    } finally {
+      warStartupReconciliationGate.reset();
+    }
   });
 
   it("does not start in mirror or staging mode", () => {

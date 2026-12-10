@@ -222,6 +222,8 @@ automation remains the separate #2151 workstream.
 Runtime expectations:
 
 - Production runs with `POLLING_MODE=active`.
+- `DISCORD_MESSAGE_CONTENT_INTENT` is unset by default. Set it to `true` only **after** enabling Message Content Intent in the Developer Portal, or Discord rejects the login. See [ticket closing](ticket-closure.md#message-content-intent).
+- `NATIVE_TICKETS_PRODUCTION_ENABLED` is unset by default, which keeps native tickets off in production. See the [ticket pilot](ticket-production-pilot.md) before setting it.
 - Staging runs with `POLLING_MODE=mirror`, `POLLING_ENV=staging`, and a production mirror source URL.
 - The app exposes `/livez` and `/healthz`.
 - `/healthz` is the readiness gate for deploy promotion.

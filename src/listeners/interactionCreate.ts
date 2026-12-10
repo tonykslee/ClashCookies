@@ -230,6 +230,18 @@ import {
 } from "../commands/Raids";
 import { handleSayModalSubmit, isSayModalCustomId } from "../commands/Say";
 import {
+  handleTicketClaimButton,
+  handleTicketCloseInteraction,
+  handleTicketModalSubmit,
+  handleTicketPanelSelect,
+  handleTicketUnscheduleButton,
+  isTicketClaimButtonCustomId,
+  isTicketCloseCustomId,
+  isTicketModalCustomId,
+  isTicketPanelSelectCustomId,
+  isTicketUnscheduleCustomId,
+} from "../commands/Ticket";
+import {
   handleClanHealthNavigationButtonInteraction,
   isClanHealthNavigationButtonCustomId,
 } from "../commands/ClanHealthNavigation";
@@ -253,6 +265,7 @@ const COMMANDS_WITH_CUSTOM_VISIBILITY = new Set([
   "compo",
   "emoji",
   "say",
+  "ticket",
 ]);
 
 const registeredClients = new WeakSet<Client>();
@@ -705,6 +718,20 @@ const handleSelectMenuInteraction = async (
   interaction: StringSelectMenuInteraction,
   cocService: CoCService
 ): Promise<void> => {
+  if (isTicketPanelSelectCustomId(interaction.customId)) {
+    try {
+      await handleTicketPanelSelect(interaction);
+    } catch (err) {
+      await handleBestEffortSelectMenuFailure(
+        interaction,
+        "Ticket panel select menu",
+        "Your ticket could not be opened. Try again shortly.",
+        err,
+      );
+    }
+    return;
+  }
+
   if (isSyncRetrospectiveClanSelectCustomId(interaction.customId)) {
     try {
       await handleSyncRetrospectiveClanSelect(interaction);
@@ -1010,6 +1037,21 @@ const handleButtonInteraction = async (
   cocService: CoCService
 ): Promise<void> => {
   if (!interaction.isButton()) return;
+
+  if (isTicketClaimButtonCustomId(interaction.customId)) {
+    await handleTicketClaimButton(interaction);
+    return;
+  }
+
+  if (isTicketUnscheduleCustomId(interaction.customId)) {
+    await handleTicketUnscheduleButton(interaction);
+    return;
+  }
+
+  if (isTicketCloseCustomId(interaction.customId)) {
+    await handleTicketCloseInteraction(interaction);
+    return;
+  }
 
   if (isLayoutPostCustomId(interaction.customId)) {
     await handleLayoutButtonInteraction(interaction);
@@ -1958,6 +2000,15 @@ const handleModalSubmit = async (
   interaction: ModalSubmitInteraction,
   _cocService: CoCService,
 ): Promise<void> => {
+  if (isTicketModalCustomId(interaction.customId)) {
+    try {
+      await handleTicketModalSubmit(interaction);
+    } catch (err) {
+      console.error(`Ticket modal submit failed: ${formatError(err)}`);
+    }
+    return;
+  }
+
   const isPostModal = isPostModalCustomId(interaction.customId);
   const isRecruitmentModal = isRecruitmentModalCustomId(interaction.customId);
   const isLinkEmbedModal = isLinkEmbedModalCustomId(interaction.customId);

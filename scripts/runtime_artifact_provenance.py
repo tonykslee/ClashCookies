@@ -786,7 +786,9 @@ def validate_exact_run_attempt_request_metadata(metadata: dict[str, Any], reques
     if request.event == "push":
         require(head_sha == request.source_sha, "main/development push source SHA mismatch")
         require(request.source_ref == f"refs/heads/{head_branch}", "main/development push source ref mismatch")
-        require(metadata.get("pull_requests") in (None, []), "push attempt unexpectedly carries PR correlation")
+        # ``pull_requests`` is ignored for pushes: GitHub lists any open PR
+        # whose head is the pushed branch (e.g. a dev-to-main promotion).
+        # Push identity comes from the event, ref, SHA, repository and attempt.
         return
     pull_requests = metadata.get("pull_requests")
     require(isinstance(pull_requests, list) and len(pull_requests) == 1, "exact PR association is missing or ambiguous")
@@ -2103,7 +2105,6 @@ def validate_standard_ci_run(source_sha: str, run_id: int, run_attempt: int, run
     require(run_metadata.get("path") == STANDARD_CI_WORKFLOW and run_metadata.get("event") == RELEASE_EVENT, "standard CI workflow is not the exact main-push workflow")
     require(run_metadata.get("status") == "completed" and run_metadata.get("conclusion") == "success", "exact main Standard CI did not succeed")
     require(run_metadata.get("head_sha") == source_sha and run_metadata.get("head_branch") == "main", "standard CI source is not the approved main SHA")
-    require(run_metadata.get("pull_requests") in (None, []), "main Standard CI unexpectedly carries PR correlation")
     _parse_timestamp(run_metadata.get("created_at"), "standard CI run.created_at")
     _parse_timestamp(run_metadata.get("run_started_at"), "standard CI run.run_started_at")
     _parse_timestamp(run_metadata.get("updated_at"), "standard CI run.updated_at")

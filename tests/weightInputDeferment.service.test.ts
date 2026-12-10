@@ -16,7 +16,8 @@ const prismaMock = vi.hoisted(() => ({
     findMany: vi.fn(),
   },
   playerCurrent: {
-    upsert: vi.fn(),
+    updateMany: vi.fn(),
+    createMany: vi.fn(),
   },
   weightInputDeferment: {
     findUnique: vi.fn(),
@@ -621,7 +622,7 @@ describe("WeightInputDefermentService lifecycle processing", () => {
     prismaMock.trackedClan.findMany.mockResolvedValue([]);
     prismaMock.currentWar.findMany.mockResolvedValue([]);
     prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([]);
-    prismaMock.playerCurrent.upsert.mockResolvedValue({});
+    prismaMock.playerCurrent.updateMany.mockResolvedValue({ count: 1 });
     prismaMock.clanNotifyConfig.findFirst.mockResolvedValue({
       guildId: "guild-1",
       clanTag: "#AAA111",
@@ -662,7 +663,7 @@ describe("WeightInputDefermentService lifecycle processing", () => {
     });
 
     expect(result.outcome).toBe("created");
-    expect(prismaMock.playerCurrent.upsert).toHaveBeenCalledTimes(1);
+    expect(prismaMock.playerCurrent.updateMany).toHaveBeenCalledTimes(1);
     expect(prismaMock.weightInputDeferment.upsert).toHaveBeenCalledTimes(1);
     expect(
       infoSpy.mock.calls.some((call) =>
@@ -695,7 +696,7 @@ describe("WeightInputDefermentService lifecycle processing", () => {
     });
 
     expect(result.outcome).toBe("player_profile_not_found");
-    expect(prismaMock.playerCurrent.upsert).not.toHaveBeenCalled();
+    expect(prismaMock.playerCurrent.updateMany).not.toHaveBeenCalled();
     expect(prismaMock.weightInputDeferment.upsert).not.toHaveBeenCalled();
     expect(
       infoSpy.mock.calls.some((call) =>
@@ -720,7 +721,7 @@ describe("WeightInputDefermentService lifecycle processing", () => {
     });
 
     expect(result.outcome).toBe("player_profile_lookup_failed");
-    expect(prismaMock.playerCurrent.upsert).not.toHaveBeenCalled();
+    expect(prismaMock.playerCurrent.updateMany).not.toHaveBeenCalled();
     expect(prismaMock.weightInputDeferment.upsert).not.toHaveBeenCalled();
     expect(
       errorSpy.mock.calls.some((call) =>
@@ -733,7 +734,7 @@ describe("WeightInputDefermentService lifecycle processing", () => {
 
   it("returns player_current_upsert_failed when playerCurrent upsert throws", async () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    prismaMock.playerCurrent.upsert.mockRejectedValueOnce(new Error("player_current_failed"));
+    prismaMock.playerCurrent.updateMany.mockRejectedValueOnce(new Error("player_current_failed"));
     const result = await addWeightInputDefermentWithPlayerProfile({
       guildId: "guild-1",
       channelId: "channel-1",
@@ -753,7 +754,7 @@ describe("WeightInputDefermentService lifecycle processing", () => {
     });
 
     expect(result.outcome).toBe("player_current_upsert_failed");
-    expect(prismaMock.playerCurrent.upsert).toHaveBeenCalledTimes(1);
+    expect(prismaMock.playerCurrent.updateMany).toHaveBeenCalledTimes(1);
     expect(prismaMock.weightInputDeferment.upsert).not.toHaveBeenCalled();
     expect(
       errorSpy.mock.calls.some((call) =>
@@ -786,7 +787,7 @@ describe("WeightInputDefermentService lifecycle processing", () => {
     });
 
     expect(result.outcome).toBe("deferment_write_failed");
-    expect(prismaMock.playerCurrent.upsert).toHaveBeenCalledTimes(1);
+    expect(prismaMock.playerCurrent.updateMany).toHaveBeenCalledTimes(1);
     expect(prismaMock.weightInputDeferment.upsert).toHaveBeenCalledTimes(1);
     expect(
       errorSpy.mock.calls.some((call) =>

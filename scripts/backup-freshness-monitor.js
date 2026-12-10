@@ -336,7 +336,10 @@ function validateCandidate(file, retentionClass, expectedPrefix, expectedDate, n
   if (!/^[a-f0-9]{64}$/.test(sha256) || metadata.backupid !== backupId || metadata.retention !== retentionClass) throw fail("malformed_metadata");
   if (typeof file.fileId !== "string" || !file.fileId || !Number.isSafeInteger(file.contentLength) || file.contentLength <= 0) throw fail("malformed_metadata");
   const contentSha1 = file.contentSha1;
-  if (contentSha1 !== "none" && !/^[a-f0-9]{40}$/i.test(String(contentSha1 ?? ""))) throw fail("malformed_metadata");
+  // B2 can label its SHA-1 unverified. Check the metadata format without treating it as an integrity proof.
+  if (typeof contentSha1 !== "string" || (contentSha1 !== "none" && !/^(?:unverified:)?[a-fA-F0-9]{40}$/.test(contentSha1))) {
+    throw fail("malformed_metadata");
+  }
   const uploadedAt = parseProviderTimestamp(file.uploadTimestamp);
   if (captureTimestamp > uploadedAt || uploadedAt > now.getTime()) throw fail("invalid_capture_timing");
   const encryption = file.serverSideEncryption;
