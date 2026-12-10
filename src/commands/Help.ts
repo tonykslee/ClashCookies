@@ -127,9 +127,9 @@ type HelpOption = {
 
 const COMMAND_DOCS: Record<string, CommandDoc> = {
   ticket: {
-    summary: "Configure tickets and ticket commands, and search ticket history. Live ticket opening is not available yet.",
+    summary: "Configure tickets and ticket commands, and search ticket history. Live tickets are in pilot testing.",
     details: [
-      "Tickets work only in local development until they pass real Discord testing. Elsewhere published panels say so and their menu is disabled.",
+      "Tickets are in pilot testing and are off unless the bot operator enables them. While off, published panels say so and their menu is disabled.",
       "Where enabled, choosing a type on the panel creates a private channel for the member and the type's staff roles. Each member can have one open ticket per type; choosing it again links to that ticket. The first staff member or administrator to press Claim holds the ticket.",
       "The opener, ticket staff or an administrator can press Close and confirm. A text-only transcript, without attachments, images or links, is saved to the transcript channel before the ticket channel is deleted.",
       "Start with `/ticket setup transcript-channel:<channel> staff-roles:<mentions>`. The channel is rejected if anyone besides those roles, administrators and the bot can view it. `starting-number` sets the next ticket number.",

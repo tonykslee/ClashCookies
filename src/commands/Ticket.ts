@@ -517,7 +517,7 @@ async function runTicketCommand(interaction: ChatInputCommandInteraction): Promi
     audit("panel_publish", normalizeTicketKey(key));
     const link = `https://discord.com/channels/${guild.id}/${result.channelId}/${result.messageId}`;
     const state = result.menuEnabled
-      ? "Members can open tickets because this is a development environment."
+      ? "Anyone who can see that channel can now open tickets."
       : "Its menu is disabled, because opening tickets is not available yet.";
     await respond(interaction, `Panel ${result.outcome}: ${link}\n${state}`);
     return;
