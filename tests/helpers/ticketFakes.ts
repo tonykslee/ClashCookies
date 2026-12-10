@@ -135,7 +135,9 @@ function matches(row: any, where: any, related: (row: any) => any[] = () => []):
     if (key === "OR") return (expected as any[]).some((branch) => matches(row, branch, related));
     if (["guildId_key", "guildId_trigger", "ticketId_playerTag"].includes(key)) return matches(row, expected);
     if (key === "players") return related(row).some((player) => matches(player, expected.some));
-    if (expected && typeof expected === "object" && !(expected instanceof Date)) {
+    // Compared by value, as the database does.
+    if (expected instanceof Date) return row[key] instanceof Date && row[key].getTime() === expected.getTime();
+    if (expected && typeof expected === "object") {
       if ("not" in expected) return row[key] !== expected.not;
       if ("lt" in expected) return row[key] !== null && row[key] < expected.lt;
       if ("lte" in expected) return row[key] !== null && row[key] <= expected.lte;
@@ -288,6 +290,8 @@ export function fakeTicketDb() {
         attemptCount: 0,
         lastErrorCode: null,
         closeAt: null,
+        closeNoticeMessageId: null,
+        closeBlockedNoticeAt: null,
         closeRequestedByUserId: null,
         closedByUserId: null,
         closedAt: null,

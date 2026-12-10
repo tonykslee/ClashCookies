@@ -1,3 +1,4 @@
+import { dozzleConsoleSink } from "../src/helper/dozzleLogger";
 import { Collection, IntentsBitField, PermissionsBitField } from "discord.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TicketCommandService } from "../src/services/tickets/TicketCommandService";
@@ -33,7 +34,13 @@ async function setup() {
   /** Purpose: everything the bot posted in the ticket since setup. */
   const posted = () => channel.send.mock.calls.map(([payload]: any[]) => payload);
   channel.send.mockImplementation(async () => ({ id: "1" }));
-  return { ...ticketSetup, commands, type, posted };
+  const { request, ticket } = ticketSetup;
+  /** Purpose: a cancel request aimed at the schedule currently saved, as its button would be. */
+  const scheduled = (userId = STAFF, closeAt: Date = ticket.closeAt ?? new Date(0)) => ({
+    ...request(userId),
+    closeAt,
+  });
+  return { ...ticketSetup, commands, type, posted, scheduled };
 }
 
 /** Purpose: a setup with the delayed-close shortcut configured. */
@@ -247,7 +254,9 @@ describe("delayed closure", () => {
     expect(ticket.status).toBe("OPEN");
     expect(ticket.closeAt.getTime() - start).toBeGreaterThan(3 * HOUR - MINUTE);
     expect(posted()[0].content).toContain("scheduled to close <t:");
-    expect(posted()[0].components[0].toJSON().components[0].custom_id).toBe(`ticket:unschedule:${ticket.id}`);
+    expect(posted()[0].components[0].toJSON().components[0].custom_id).toBe(
+      `ticket:unschedule:${ticket.id}:${ticket.closeAt.getTime()}`,
+    );
 
     await restart(3 * HOUR - 2 * MINUTE);
     expect(channel.delete).not.toHaveBeenCalled();
@@ -281,19 +290,20 @@ describe("delayed closure", () => {
   });
 
   it("can still be cancelled if the Message Content intent is later removed", async () => {
-    const { type, lifecycle, request, guild } = await withCloseCommand();
+    const { type, lifecycle, scheduled, guild } = await withCloseCommand();
     await type("!ct");
     guild.client.options = { intents: new IntentsBitField() };
 
-    await expect(lifecycle.cancelScheduledClose(request(STAFF))).resolves.toBe(true);
+    await expect(lifecycle.cancelScheduledClose(scheduled(STAFF))).resolves.toBe(true);
   });
 
   it("can be cancelled by staff, after which nothing closes", async () => {
-    const { type, lifecycle, request, ticket, restart, channel } = await withCloseCommand();
+    const { type, lifecycle, scheduled, ticket, restart, channel } = await withCloseCommand();
     await type("!ct");
+    const cancel = scheduled(STAFF);
 
-    await expect(lifecycle.cancelScheduledClose(request(STAFF))).resolves.toBe(true);
-    await expect(lifecycle.cancelScheduledClose(request(STAFF))).resolves.toBe(false);
+    await expect(lifecycle.cancelScheduledClose(cancel)).resolves.toBe(true);
+    await expect(lifecycle.cancelScheduledClose(cancel)).resolves.toBe(false);
     await restart(4 * HOUR);
 
     expect(ticket).toMatchObject({ status: "OPEN", closeAt: null, closeRequestedByUserId: null });
@@ -304,20 +314,20 @@ describe("delayed closure", () => {
     ["the opener", OPENER],
     ["an unrelated member", STRANGER],
   ])("cannot be scheduled or cancelled by %s", async (_name, userId) => {
-    const { type, lifecycle, request, ticket } = await withCloseCommand();
+    const { type, lifecycle, request, scheduled, ticket } = await withCloseCommand();
     await expect(lifecycle.scheduleClose({ ...request(userId), delayMinutes: 5 })).rejects.toThrow("staff");
     await type("!ct");
 
-    await expect(lifecycle.cancelScheduledClose(request(userId))).rejects.toThrow("staff");
+    await expect(lifecycle.cancelScheduledClose(scheduled(userId))).rejects.toThrow("staff");
     expect(ticket.closeAt).not.toBeNull();
   });
 
   it("does not close if cancelled while the due closure is being checked", async () => {
-    const { type, lifecycle, request, ticket, channel, restart } = await withCloseCommand();
+    const { type, lifecycle, scheduled, ticket, channel, restart } = await withCloseCommand();
     await type("!ct");
     const none = { threads: new Collection() };
     channel.threads.fetchActive.mockImplementationOnce(async () => {
-      await lifecycle.cancelScheduledClose(request(STAFF));
+      await lifecycle.cancelScheduledClose(scheduled(STAFF));
       return none;
     });
 
@@ -423,14 +433,14 @@ describe("delayed closure", () => {
   });
 
   it("ignores a ticket that is already closing", async () => {
-    const { type, lifecycle, request, log, posted, ticket } = await withCloseCommand();
+    const { type, lifecycle, request, scheduled, log, posted, ticket } = await withCloseCommand();
     log.send.mockRejectedValueOnce(new Error("timeout"));
     await lifecycle.close(request(STAFF));
 
     await type("!ct");
 
     expect(posted()).toEqual([]);
-    await expect(lifecycle.cancelScheduledClose(request(STAFF))).rejects.toThrow("not open");
+    await expect(lifecycle.cancelScheduledClose(scheduled(STAFF))).rejects.toThrow("not open");
     expect(ticket.status).toBe("CLOSING");
   });
 
@@ -442,5 +452,251 @@ describe("delayed closure", () => {
     await type("!ct", STAFF);
 
     expect(ticket.closeAt).toBeNull();
+  });
+});
+
+/** Purpose: the custom id of the cancel button on a posted notice. */
+function buttonOf(payload: any): string {
+  return payload.components[0].toJSON().components[0].custom_id;
+}
+
+describe("a closure nobody was told about", () => {
+  /** Purpose: assert the schedule was dropped, nothing closed and the ticket was told why. */
+  function expectDropped(base: Awaited<ReturnType<typeof withCloseCommand>>) {
+    expect(base.ticket).toMatchObject({ status: "OPEN", closeAt: null, closeRequestedByUserId: null });
+    expect(base.channel.delete).not.toHaveBeenCalled();
+    expect(base.log.send).not.toHaveBeenCalled();
+    expect(base.posted().at(-1).content).toContain("was never confirmed");
+  }
+
+  it("never runs after a crash between saving the deadline and posting the notice", async () => {
+    const base = await withCloseCommand();
+    // What the database holds if the process dies right after scheduling.
+    await base.lifecycle.scheduleClose({ ...base.request(STAFF), delayMinutes: 180 });
+
+    await base.restart(4 * HOUR);
+    await base.restart();
+
+    expectDropped(base);
+    expect(base.posted()).toHaveLength(1);
+  });
+
+  it("never runs if the posted notice could not be recorded", async () => {
+    const base = await withCloseCommand();
+    const write = base.db.ticket.updateMany.getMockImplementation();
+    base.db.ticket.updateMany.mockImplementation(async (args: any) => {
+      if (args.data.closeNoticeMessageId) throw new Error("database went away");
+      return write(args);
+    });
+    await base.type("!ct").catch(() => undefined);
+    base.db.ticket.updateMany.mockImplementation(write);
+
+    await base.restart(4 * HOUR);
+
+    expectDropped(base);
+  });
+
+  it("is confirmed by asking again, keeping the original deadline", async () => {
+    const base = await withCloseCommand();
+    await base.lifecycle.scheduleClose({ ...base.request(STAFF), delayMinutes: 180 });
+    const deadline = base.ticket.closeAt.getTime();
+    base.advance(HOUR);
+
+    await base.type("!ct");
+
+    expect(base.ticket.closeAt.getTime()).toBe(deadline);
+    expect(base.ticket.closeNoticeMessageId).toBe("1");
+    await base.restart(3 * HOUR);
+    expect(base.ticket.status).toBe("CLOSED");
+  });
+});
+
+describe("cancelling one particular schedule", () => {
+  it("ignores the button of a schedule that has been replaced", async () => {
+    const { type, lifecycle, scheduled, ticket, advance, posted } = await withCloseCommand();
+    await type("!ct");
+    const old = scheduled(STAFF);
+    await lifecycle.cancelScheduledClose(old);
+    advance(MINUTE);
+    await type("!ct");
+    const replacement = ticket.closeAt.getTime();
+
+    await expect(lifecycle.cancelScheduledClose(old)).resolves.toBe(false);
+
+    expect(ticket.closeAt.getTime()).toBe(replacement);
+    expect(buttonOf(posted()[0])).not.toBe(buttonOf(posted()[1]));
+  });
+
+  it("does not let an older failed notice cancel the replacement", async () => {
+    const { type, lifecycle, scheduled, ticket, channel, advance } = await withCloseCommand();
+    let replacement = 0;
+    channel.send.mockImplementationOnce(async () => {
+      // While the first notice is still in flight, staff cancel and schedule again.
+      await lifecycle.cancelScheduledClose(scheduled(ADMIN));
+      advance(MINUTE);
+      await type("!ct", ADMIN);
+      replacement = ticket.closeAt.getTime();
+      throw refused(50013, 403);
+    });
+
+    await type("!ct");
+
+    expect(ticket.closeAt?.getTime()).toBe(replacement);
+    expect(ticket.closeNoticeMessageId).not.toBeNull();
+  });
+
+  it("keeps a schedule that a second notice has already announced", async () => {
+    const { type, ticket, channel } = await withCloseCommand();
+    channel.send.mockImplementationOnce(async () => {
+      await type("!ct", ADMIN);
+      throw refused(50013, 403);
+    });
+
+    await type("!ct");
+
+    expect(ticket.closeAt).not.toBeNull();
+  });
+
+  it("does not close on an old deadline replaced while the sweep was checking it", async () => {
+    const { type, lifecycle, scheduled, ticket, channel, restart } = await withCloseCommand();
+    await type("!ct");
+    channel.threads.fetchActive.mockImplementationOnce(async () => {
+      await lifecycle.cancelScheduledClose(scheduled(STAFF));
+      await type("!ct");
+      return { threads: new Collection() };
+    });
+
+    await restart(4 * HOUR);
+
+    expect(ticket.status).toBe("OPEN");
+    expect(ticket.closeAt).not.toBeNull();
+    expect(channel.delete).not.toHaveBeenCalled();
+  });
+});
+
+describe("a blocked scheduled closure", () => {
+  const THREADS = { threads: new Collection([["1", {}]]) };
+  const NONE = { threads: new Collection() };
+  const notices = (payloads: any[]) => payloads.filter((payload) => payload.content.includes("could not close"));
+
+  /** Purpose: a scheduled ticket that cannot be closed because it has a thread. */
+  async function blocked() {
+    const base = await withCloseCommand();
+    await base.type("!ct");
+    base.channel.threads.fetchActive.mockResolvedValue(THREADS);
+    return base;
+  }
+
+  it("says so in the ticket once, however often it is retried", async () => {
+    const { restart, posted, ticket } = await blocked();
+
+    for (let sweep = 0; sweep < 25; sweep += 1) await restart(4 * HOUR);
+
+    expect(notices(posted())).toHaveLength(1);
+    const [notice] = notices(posted());
+    expect(notice.content).toContain("has threads");
+    expect(notice.allowedMentions).toEqual({ parse: [] });
+    expect(buttonOf(notice)).toBe(`ticket:unschedule:${ticket.id}:${ticket.closeAt.getTime()}`);
+  });
+
+  it("does not blame a replacement schedule for the old one's failure", async () => {
+    const { type, lifecycle, scheduled, restart, posted, channel, ticket } = await withCloseCommand();
+    await type("!ct");
+    channel.threads.fetchActive.mockImplementationOnce(async () => {
+      await lifecycle.cancelScheduledClose(scheduled(STAFF));
+      await type("!ct");
+      return THREADS;
+    });
+
+    await restart(4 * HOUR);
+
+    expect(notices(posted())).toHaveLength(0);
+    expect(ticket.closeAt).not.toBeNull();
+    expect(ticket.closeBlockedNoticeAt).toBeNull();
+  });
+
+  it("does not repeat the notice when asked again", async () => {
+    const { restart, type, posted, channel } = await blocked();
+    await restart(4 * HOUR);
+    channel.threads.fetchActive.mockResolvedValue(NONE);
+    await type("!ct");
+    channel.threads.fetchActive.mockResolvedValue(THREADS);
+
+    await restart();
+
+    expect(notices(posted())).toHaveLength(1);
+  });
+
+  it("tries the notice again if it could not be posted", async () => {
+    const { restart, posted, channel } = await blocked();
+    channel.send.mockRejectedValueOnce(refused(50013, 403));
+
+    await restart(4 * HOUR);
+    await restart();
+    await restart();
+
+    expect(notices(posted())).toHaveLength(2);
+  });
+
+  it("says so when the block is only found while archiving", async () => {
+    const { type, restart, posted, say, ticket } = await withCloseCommand();
+    await type("!ct");
+    for (let index = 0; index < 5000; index += 1) say("x");
+
+    await restart(4 * HOUR);
+    await restart();
+
+    expect(ticket.status).toBe("CLOSING");
+    expect(notices(posted())).toHaveLength(1);
+    expect(notices(posted())[0].content).toContain("too large");
+  });
+});
+
+describe("ticket error logs", () => {
+  const SECRET = "my private war base notes";
+
+  /** Purpose: capture everything the logger writes. */
+  function captureLogs(): string[] {
+    const output: string[] = [];
+    for (const method of ["log", "info", "warn", "error", "debug"] as const) {
+      vi.spyOn(dozzleConsoleSink, method).mockImplementation((...args) => void output.push(args.map(String).join(" ")));
+    }
+    return output;
+  }
+
+  /** Purpose: a Discord-style failure that echoes message text in every field it has. */
+  const leaky = () =>
+    Object.assign(new Error(`Invalid Form Body: ${SECRET}`), {
+      code: 50035,
+      status: 400,
+      requestBody: { json: { content: SECRET } },
+      response: { status: 400, data: { message: SECRET } },
+    });
+
+  it("records a code, not the content, when a notice fails", async () => {
+    const output = captureLogs();
+    const { type, channel } = await withCloseCommand();
+    channel.send.mockRejectedValueOnce(leaky());
+
+    await type("!ct");
+
+    expect(output.join("\n")).toContain("code=50035");
+    expect(output.join("\n")).not.toContain(SECRET);
+  });
+
+  it("records a code, not the content, when the sweep fails", async () => {
+    const output = captureLogs();
+    const { type, channel, restart } = await withCloseCommand();
+    await type("!ct");
+    channel.threads.fetchActive.mockResolvedValue({ threads: new Collection([["1", {}]]) });
+    channel.send.mockRejectedValue(leaky());
+    channel.permissionsFor.mockImplementationOnce(() => {
+      throw leaky();
+    });
+
+    await restart(4 * HOUR);
+
+    expect(output.join("\n")).toContain("code=50035");
+    expect(output.join("\n")).not.toContain(SECRET);
   });
 });

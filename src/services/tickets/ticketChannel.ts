@@ -156,10 +156,11 @@ export function buildCloseConfirmRow(ticketId: string) {
 }
 
 /** Purpose: let staff cancel a scheduled closure from the notice announcing it. */
-export function buildCancelCloseRow(ticketId: string) {
+export function buildCancelCloseRow(ticketId: string, closeAt: Date) {
   return new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
-      .setCustomId(`${TICKET_UNSCHEDULE_PREFIX}${ticketId}`)
+      // The deadline identifies the schedule, so an old button cannot cancel a newer one.
+      .setCustomId(`${TICKET_UNSCHEDULE_PREFIX}${ticketId}:${closeAt.getTime()}`)
       .setLabel("Cancel scheduled close")
       .setStyle(ButtonStyle.Secondary),
   );

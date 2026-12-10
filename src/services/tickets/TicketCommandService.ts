@@ -5,11 +5,11 @@
 import type { Ticket, TicketCommand } from "@prisma/client";
 import { PermissionFlagsBits, type Guild, type Message, type TextChannel } from "discord.js";
 import { dozzleLog } from "../../helper/dozzleLogger";
-import { formatError } from "../../helper/formatError";
 import { prisma } from "../../prisma";
 import { ticketLifecycleService, type TicketLifecycleService } from "./TicketLifecycleService";
 import { isTicketOpeningEnabled } from "./ticketAvailability";
 import { buildCancelCloseRow } from "./ticketChannel";
+import { describeTicketError } from "./ticketErrorLog";
 import {
   DEFAULT_CLOSE_RESPONSE,
   TICKET_COMMAND_LIMITS,
@@ -177,29 +177,38 @@ export class TicketCommandService {
       await channel.send({ content: renderCommandResponse(command, ticket, null), allowedMentions });
       return;
     }
-    const request = { guild, ticketId: ticket.id, userId, channelId: channel.id };
     const { closeAt, alreadyScheduled } = await this.lifecycle.scheduleClose({
-      ...request,
+      guild,
+      ticketId: ticket.id,
+      userId,
+      channelId: channel.id,
       delayMinutes: command.closeAfterMinutes,
     });
-    const components = [buildCancelCloseRow(ticket.id)];
-    if (alreadyScheduled) {
-      const when = Math.floor(closeAt.getTime() / 1000);
-      await channel.send({
-        content: `This ticket is already scheduled to close <t:${when}:R>. The time has not changed.`,
-        components,
-        allowedMentions: { parse: [] },
-      });
-      return;
-    }
+    const components = [buildCancelCloseRow(ticket.id, closeAt)];
+    const when = Math.floor(closeAt.getTime() / 1000);
+    let notice: Message;
     try {
-      await channel.send({ content: renderCommandResponse(command, ticket, closeAt), components, allowedMentions });
+      notice = await channel.send(
+        alreadyScheduled
+          ? {
+              content: `This ticket is already scheduled to close <t:${when}:R>. The time has not changed.`,
+              components,
+              allowedMentions: { parse: [] },
+            }
+          : { content: renderCommandResponse(command, ticket, closeAt), components, allowedMentions },
+      );
     } catch (error) {
       // A closure nobody was told about, with no way to cancel it, is worse than none.
-      dozzleLog.warn(`[ticket] event=close_notice_failed ticket=${ticket.id} error=${formatError(error)}`);
-      await this.lifecycle.cancelScheduledClose(request);
-      throw new TicketConfigError("The closing notice could not be posted, so nothing was scheduled.");
+      dozzleLog.warn(`[ticket] event=close_notice_failed ticket=${ticket.id} ${describeTicketError(error)}`);
+      const dropped = !alreadyScheduled && (await this.lifecycle.discardUnannouncedClose(ticket.id, closeAt));
+      throw new TicketConfigError(
+        dropped
+          ? "The closing notice could not be posted, so nothing was scheduled."
+          : "The closing notice could not be posted.",
+      );
     }
+    // Only now may the sweep act on the deadline. A crash before this drops the schedule instead.
+    await this.lifecycle.confirmCloseNotice(ticket.id, closeAt, notice.id);
   }
 
   /** Purpose: turn type keys into stable type ids, rejecting unknown ones. */

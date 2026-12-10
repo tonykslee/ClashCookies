@@ -3197,6 +3197,10 @@ model Ticket {
   /// While OPEN, the scheduled closing deadline. While CLOSING, when the latest transcript upload to
   /// `transcriptChannelId` was started.
   closeAt                DateTime?
+  /// The message that announced the scheduled close. A deadline without one is never acted on.
+  closeNoticeMessageId   String?
+  /// When the ticket was told that its scheduled close is blocked, so it is told only once.
+  closeBlockedNoticeAt   DateTime?
   closeRequestedByUserId String?
   closedByUserId         String?
   closedAt               DateTime?

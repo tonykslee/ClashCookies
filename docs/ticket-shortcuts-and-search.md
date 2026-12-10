@@ -30,11 +30,12 @@ Each welcome variant is its own command with its own clan name and link, for exa
 
 A delayed-close command schedules the ticket to close (default 3 hours) and posts its response with a **Cancel scheduled close** button for ticket staff and administrators.
 
-- Typing it again keeps the original time. To change the time, cancel first.
+- Typing it again keeps the original time. To change the time, cancel first. A button only cancels the schedule it was posted for.
+- Nothing closes unless the notice was posted and recorded. If the bot stops in between, or the notice's delivery cannot be recorded, the schedule is dropped when it falls due and the ticket is told so.
 - **Close** still closes immediately.
 - The deadline is saved, so it survives restarts. A sweep runs every 5 minutes, so closing starts up to 5 minutes after the deadline; one that passed while the bot was down starts at startup.
 - Closing then follows [the same checks as the Close button](ticket-closure.md). Permission is checked when it is scheduled, not again at the deadline.
-- If the ticket cannot be closed at the deadline (for example it has threads, or the transcript channel is exposed), it stays open. After 20 attempts the bot stops trying; type the command again once the cause is fixed. Search logs for `[ticket] event=recovery_failed ticket=<id>`.
+- If a scheduled close is blocked (for example the ticket has threads, or the transcript channel is exposed), the bot posts **one** notice in the ticket saying why, with the Cancel button if closing has not started. It keeps retrying up to 20 times without posting again. Once the cause is fixed, press **Close** if it has not closed on its own. If the bot cannot post in the ticket, only the logs show it: `[ticket] event=recovery_failed ticket=<id>`.
 
 ## Search
 
@@ -65,3 +66,5 @@ Not yet performed. Do the [closure setup](ticket-closure.md#test-guild-acceptanc
 | 7 | Type `!ct`, stop the bot until the time passes, start it | Closes shortly after startup |
 | 8 | Link a player, close the ticket, search by number, username, user ID, player name and tag | Found each time; the transcript link opens |
 | 9 | A member without transcript staff roles runs `/ticket search` | Refused |
+| 10 | Type `!ct`, cancel, type it again, then press the first notice's button | The new schedule stays |
+| 11 | Add a thread to a scheduled ticket and wait past the time | One notice saying why; no repeats on later sweeps |

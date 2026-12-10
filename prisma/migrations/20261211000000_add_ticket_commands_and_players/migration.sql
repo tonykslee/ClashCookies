@@ -1,4 +1,7 @@
 -- Guild-configured ticket shortcuts, and staff-managed player associations for ticket search.
+ALTER TABLE "Ticket" ADD COLUMN "closeNoticeMessageId" TEXT,
+ADD COLUMN "closeBlockedNoticeAt" TIMESTAMP(3);
+
 CREATE TABLE "TicketCommand" (
     "id" TEXT NOT NULL,
     "guildId" TEXT NOT NULL,

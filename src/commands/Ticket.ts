@@ -18,7 +18,6 @@ import {
 import type { TicketCommand } from "@prisma/client";
 import { Command } from "../Command";
 import { dozzleLog } from "../helper/dozzleLogger";
-import { formatError } from "../helper/formatError";
 import { CommandPermissionService } from "../services/CommandPermissionService";
 import { CoCService } from "../services/CoCService";
 import { ticketCommandService, type TicketCommandPatch } from "../services/tickets/TicketCommandService";
@@ -41,6 +40,7 @@ import {
   buildTicketControls,
 } from "../services/tickets/ticketChannel";
 import { TICKET_COMMAND_LIMITS, normalizeTrigger } from "../services/tickets/ticketCommandTemplate";
+import { describeTicketError } from "../services/tickets/ticketErrorLog";
 import {
   TICKET_LIMITS,
   TicketConfigError,
@@ -88,7 +88,7 @@ export function isTicketUnscheduleCustomId(customId: string): boolean {
 /** Purpose: turn a failure into a private message without leaking internal detail. */
 function describeFailure(error: unknown): string {
   if (error instanceof TicketConfigError) return error.message;
-  dozzleLog.error(`[ticket-config] event=failed error=${formatError(error)}`);
+  dozzleLog.error(`[ticket-config] event=failed ${describeTicketError(error)}`);
   return "Something went wrong and the change may not have been saved. Check with `/ticket type list`, then try again.";
 }
 
@@ -603,7 +603,7 @@ export async function handleTicketModalSubmit(interaction: ModalSubmitInteractio
 /** Purpose: turn a member-facing ticket failure into a safe private message. */
 function describeMemberFailure(error: unknown): string {
   if (error instanceof TicketConfigError) return error.message;
-  dozzleLog.error(`[ticket] event=interaction_failed error=${formatError(error)}`);
+  dozzleLog.error(`[ticket] event=interaction_failed ${describeTicketError(error)}`);
   return "Something went wrong with that ticket action. Try again shortly.";
 }
 
@@ -665,7 +665,7 @@ export async function handleTicketClaimButton(interaction: ButtonInteraction): P
     });
     // The claim is already saved; these only reflect it, so a failure here is not a failed claim.
     const ignore = (error: unknown) =>
-      dozzleLog.warn(`[ticket] event=claim_notice_failed ticket=${ticket.id} error=${formatError(error)}`);
+      dozzleLog.warn(`[ticket] event=claim_notice_failed ticket=${ticket.id} ${describeTicketError(error)}`);
     await interaction.message.edit({ components: [buildTicketControls(ticket.id, "claimed")] }).catch(ignore);
     if (outcome === "claimed") {
       await (interaction.channel as TextChannel | null)
@@ -731,15 +731,17 @@ export async function handleTicketUnscheduleButton(interaction: ButtonInteractio
   try {
     const guild = interaction.guild;
     if (!interaction.inGuild() || !guild) throw new TicketConfigError("Tickets can only be managed in a server.");
+    const [ticketId = "", deadline] = interaction.customId.slice(TICKET_UNSCHEDULE_PREFIX.length).split(":");
     const cancelled = await ticketLifecycleService.cancelScheduledClose({
       guild,
-      ticketId: interaction.customId.slice(TICKET_UNSCHEDULE_PREFIX.length),
+      ticketId,
+      closeAt: new Date(Number(deadline) || 0),
       userId: interaction.user.id,
       channelId: interaction.channelId,
     });
-    content = cancelled ? "The scheduled closure was cancelled." : "No closure is scheduled for this ticket.";
+    content = cancelled ? "The scheduled closure was cancelled." : "That scheduled closure is no longer active.";
     const ignore = (error: unknown) =>
-      dozzleLog.warn(`[ticket] event=cancel_notice_failed error=${formatError(error)}`);
+      dozzleLog.warn(`[ticket] event=cancel_notice_failed ${describeTicketError(error)}`);
     await interaction.message.edit({ components: [] }).catch(ignore);
     if (cancelled) {
       await (interaction.channel as TextChannel | null)

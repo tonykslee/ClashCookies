@@ -197,20 +197,25 @@ describe("/ticket staff commands", () => {
 
   it("cancels a scheduled closure and removes the button", async () => {
     const cancel = vi.spyOn(ticketLifecycleService, "cancelScheduledClose").mockResolvedValue(true);
-    const interaction = component("ticket:unschedule:ticket-1");
+    const interaction = component("ticket:unschedule:ticket-1:1800000000000");
 
     expect(isTicketUnscheduleCustomId(interaction.customId)).toBe(true);
     expect(isTicketCloseCustomId(interaction.customId)).toBe(false);
     await handleTicketUnscheduleButton(interaction);
 
-    expect(cancel.mock.calls[0]![0]).toMatchObject({ ticketId: "ticket-1", userId: "user-1", channelId: "channel-1" });
+    expect(cancel.mock.calls[0]![0]).toMatchObject({
+      ticketId: "ticket-1",
+      userId: "user-1",
+      channelId: "channel-1",
+      closeAt: new Date(1800000000000),
+    });
     expect(interaction.message.edit).toHaveBeenCalledWith({ components: [] });
     expect(interaction.channel.send).toHaveBeenCalledTimes(1);
   });
 
   it("leaves the button for others when someone may not cancel", async () => {
     vi.spyOn(ticketLifecycleService, "cancelScheduledClose").mockRejectedValue(new TicketConfigError("Only staff."));
-    const interaction = component("ticket:unschedule:ticket-1");
+    const interaction = component("ticket:unschedule:ticket-1:1800000000000");
 
     await handleTicketUnscheduleButton(interaction);
 
