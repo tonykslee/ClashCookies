@@ -10,7 +10,6 @@ import {
 import {
   type CompoActualStateView,
 } from "../helper/compoActualStateView";
-import { HeatMapRefDisplayService } from "./HeatMapRefDisplayService";
 import { normalizeTag } from "./war-events/core";
 import {
   CompoActualStateService,
@@ -193,7 +192,6 @@ function buildEmptyResult(input: {
 export class CompoAdviceService {
   private readonly actualStateService = new CompoActualStateService();
   private readonly warStateService = new CompoWarStateService();
-  private readonly heatMapRefDisplayService = new HeatMapRefDisplayService();
 
   async readAdvice(input: {
     guildId?: string | null;

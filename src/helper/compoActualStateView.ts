@@ -812,26 +812,6 @@ function selectBestFitHeatMapRefForResolvedCounts(input: {
   )[0] ?? null;
 }
 
-function compareProjectionByBandFit(
-  left: CompoActualStateProjection,
-  right: CompoActualStateProjection,
-): CompoActualStateProjection {
-  const leftBandMidpoint = left.selectedHeatMapRef
-    ? getHeatMapRefBandMidpoint(left.selectedHeatMapRef)
-    : Number.POSITIVE_INFINITY;
-  const rightBandMidpoint = right.selectedHeatMapRef
-    ? getHeatMapRefBandMidpoint(right.selectedHeatMapRef)
-    : Number.POSITIVE_INFINITY;
-  const leftDistance = Math.abs(left.totalWeight - leftBandMidpoint);
-  const rightDistance = Math.abs(right.totalWeight - rightBandMidpoint);
-  if (leftDistance !== rightDistance) {
-    return leftDistance < rightDistance ? left : right;
-  }
-  const leftBandMax = left.selectedHeatMapRef?.weightMaxInclusive ?? -1;
-  const rightBandMax = right.selectedHeatMapRef?.weightMaxInclusive ?? -1;
-  return rightBandMax > leftBandMax ? right : left;
-}
-
 function buildRawProjection(input: {
   base: CompoActualStateBaseMetrics;
   displayCounts: CompoWarDisplayBucketCounts;

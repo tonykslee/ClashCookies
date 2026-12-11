@@ -328,6 +328,63 @@ describe("CompoWarStateService", () => {
     expect(getCompoWarWeightBucketForTest(1000)).toBe("TH8_OR_LOWER");
   });
 
+  it("accounts for every tracked clan in the WAR overview with mixed and missing snapshot coverage", async () => {
+    prismaMock.trackedClan.findMany.mockResolvedValue([
+      { tag: "#AAA111", name: "Alpha Clan-war" },
+      { tag: "#BBB222", name: "Bravo Clan-war" },
+      { tag: "#CCC333", name: "Charlie Clan-war" },
+      { tag: "#DDD444", name: "Delta Clan-war" },
+    ]);
+    prismaMock.fwaTrackedClanWarRosterCurrent.findMany.mockResolvedValue([
+      makeParent({ clanTag: "#AAA111", clanName: "Alpha Clan-war", totalEffectiveWeight: 8_100_000 }),
+      makeParent({ clanTag: "#BBB222", clanName: "Bravo Clan-war", rosterSize: 30, totalEffectiveWeight: 4_000_000 }),
+      makeParent({ clanTag: "#CCC333", clanName: "Charlie Clan-war", totalEffectiveWeight: null, hasUnresolvedWeights: true }),
+    ]);
+    const alpha = makeWeightedMembers({
+      clanTag: "#AAA111",
+      counts: { th18: 19, th17: 11, th16: 7, th15: 6, th14: 4, th13: 2, th12: 1 },
+    });
+    // Three of Alpha's weights are estimates filled from a lower block.
+    const alphaWithEstimates = alpha.map((member, index) =>
+      index < 3 ? { ...member, rawWeight: 0, effectiveWeightStatus: "FILLED_FROM_LOWER_BLOCK" } : member,
+    );
+    const bravo = Array.from({ length: 30 }, (_, index) =>
+      makeMember({ clanTag: "#BBB222", position: index + 1, townHall: 15, rawWeight: 140000 }),
+    );
+    const charlie = Array.from({ length: 50 }, (_, index) => ({
+      ...makeMember({ clanTag: "#CCC333", position: index + 1, townHall: 15, rawWeight: index < 2 ? 0 : 140000, effectiveWeight: index < 2 ? null : 140000 }),
+      effectiveWeightStatus: index < 2 ? "UNRESOLVED_TRAILING_ZERO" : "RAW",
+    }));
+    prismaMock.fwaTrackedClanWarRosterMemberCurrent.findMany.mockResolvedValue([
+      ...alphaWithEstimates,
+      ...bravo,
+      ...charlie,
+    ]);
+    prismaMock.heatMapRef.findMany.mockResolvedValue([makeHeatMapRef()]);
+
+    const result = await new CompoWarStateService({ runTracked: vi.fn() } as any).readState();
+    const text = result.contentLines.join("\n");
+
+    // Every tracked clan appears, including the one with no snapshot.
+    for (const name of ["Alpha Clan", "Bravo Clan", "Charlie Clan", "Delta Clan"]) {
+      expect(text).toContain(`**${name}**`);
+    }
+    expect(text).toContain("3 of 4 tracked clans have a snapshot");
+    expect(text).toContain("1 clan without a war roster snapshot: Delta Clan");
+    expect(text).toContain("**Delta Clan** no war roster snapshot");
+    // Snapshot coverage is reported separately from table eligibility.
+    expect(text).toContain("**Bravo Clan** war roster 30 players");
+    expect(text).toContain("not in table: roster size 30/50");
+    expect(text).toContain("**Charlie Clan** war roster 50 players · effective weight ? · 2 unresolved weights");
+    expect(text).toContain("3 estimated (filled from lower block)");
+    // Raw-missing is estimated evidence, not unresolved; war positions are never vacancies.
+    expect(text).not.toMatch(/open slot(s)? in|\d+ members|vacanc/i);
+    expect(text).toContain("not physical clan members or open slots");
+    // The detailed table and its eligibility are unchanged.
+    expect(result.renderableClanTags).toEqual(["#AAA111"]);
+    expect(result.stateRows?.length).toBe(2);
+  });
+
   it("builds DB-backed mode:war rows from effective-weight buckets with corrected HeatMapRef band targets", async () => {
     prismaMock.trackedClan.findMany.mockResolvedValue([{ tag: "#AAA111", name: "Alpha Clan-war" }]);
     prismaMock.fwaTrackedClanWarRosterCurrent.findMany.mockResolvedValue([
@@ -354,7 +411,7 @@ describe("CompoWarStateService", () => {
       ["Alpha Clan", "8,100,000", "0", "50", "0", "0", "0", "0", "0", "0"],
     ]);
     expect(result.contentLines[0]).toContain("WAR · refreshed");
-    expect(result.contentLines[1]).toContain("Columns: Total=effective weight");
+    expect(result.contentLines.some((line) => line.includes("Columns: Total=effective weight"))).toBe(true);
   });
 
   it("keeps a TH18-only WAR roster factual while marking retained blocked targets unknown", async () => {

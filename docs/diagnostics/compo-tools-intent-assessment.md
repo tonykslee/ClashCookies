@@ -253,6 +253,8 @@ For P, the legacy-style score would suggest replacing a 179k account with 122k, 
 
 ### 6.2 `/compo state`
 
+> **Status (milestone 3, implemented in this PR):** a factual overview now leads the response and accounts for every tracked clan. ACTUAL totals members, vacancies and weight over proven rosters only and separates unresolved, fallback and unclassified weights; time is roster observation, not weight age. WAR reports war roster players (never vacancies), estimated versus unresolved weights and clans without a snapshot, apart from table eligibility. Unproven evidence shows `?`, never zero. The detailed table and Raw/Auto views are unchanged. **Not done, still blocked:** ordering by "fewest potential matches", similar-clan counts and top-10 warnings need the matchmaking score (§9.2); ACTUAL still reads the membership table with two writers (#2287 A4) — this change consumes the existing coverage evidence and adds no new owner; WAR rows carry one alliance-level data time.
+
 **Meets intent:** partly. **Weaknesses:** dense delta grid, no status or ranking; several reference modes in one long header; ACTUAL and WAR include clans differently; vacancies are filled with ideal accounts before scoring; ACTUAL depends on a membership table with two writers (#2287 A4).
 
 **Recommend:** one line per clan, fewest potential matches first, with total weight, similar-clan count, vacancies, unknown weights and any top-10 warning. Bucket grid behind a button. A WAR clan that can't be evaluated still appears, with the reason.
@@ -272,6 +274,8 @@ For P, the legacy-style score would suggest replacing a 179k account with 122k, 
 **Recommend:** simulate joining each clan (full clans with their best replacement) and rank by proportional gain. "No clan benefits" is a valid answer.
 
 ### 6.5 Replacements
+
+> **Status (milestone 3, implemented in this PR):** leadership signals (filler, unlinked, last seen days, missed wars, 30d violations) are shown apart from the composition effect (surplus). Candidate ranking and eligibility are unchanged. Simulating the swap itself still needs the score (§9.2).
 
 **Meets intent:** no. **Weaknesses:** never calculates the swap; changes that do nothing are mixed with ones that help.
 
@@ -335,8 +339,8 @@ Milestone 2 (this PR, awaiting review/merge; nothing deployed): `fill` defects, 
 | Fix the three `fill` allocation defects; fill open slots first, then minimise transfers; search pairs of moves | Direct reduction in manual work | Planner changes now; live use needs `fill` unblocked (#2164) |
 | Remove the unsupported "Matchrate" from `advice` | Stops a misleading number | Nothing |
 | `heatmapref`: data date and plain confidence labels; say what the blacklist view excludes | Honest references | Nothing |
-| `state`: members, open slots, total weight, unknown weights and data age, clans needing attention first | Clear overview without a score | Membership authority for ACTUAL (#2287) |
-| Replacement candidates by leadership signals (inactivity, missed wars, unlinked) | Most replacement decisions rest on these | Existing data |
+| `state`: members, open slots, total weight, unknown weights and data age, clans needing attention first | Clear overview without a score | Implemented in milestone 3 on existing roster evidence; final authority still #2287 |
+| Replacement candidates by leadership signals (inactivity, missed wars, unlinked) | Most replacement decisions rest on these | Implemented in milestone 3 (display separation) |
 | Register leader-confirmed blacklist opponents automatically | Less manual upkeep, better later evidence | Owner approval |
 
 ### 9.2 Needs a score
