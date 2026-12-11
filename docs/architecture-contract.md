@@ -211,6 +211,7 @@ Each domain concept must have exactly one authoritative owner.
 | FWA compo normalized target projection (P2 transitional) | HeatMapRefBucketTarget, derived from and foreign-keyed to HeatMapRef |
 | FWA compo reference integrity/provenance | BotSetting key `heatmapref_reference_integrity` (global table-level fact; no new table) |
 | FWA feed scheduler metadata | FwaFeedSyncState, FwaClanWarsWatchState, FwaFeedCursor |
+| FWA matchup evidence (per-clan opponent and roster runs as seen by the sweep; append-mostly, retained indefinitely, written only by the active runtime when `FWA_MATCHUP_CAPTURE_ENABLED=true`) | FwaMatchupSighting, referencing FwaWarMembersObservation |
 | Unlinked alert routing and unresolved members | UnlinkedAlertConfig, UnlinkedPlayer |
 | Telemetry rollups and scheduled reports | TelemetryCommandAggregate, TelemetryUserCommandAggregate, TelemetryApiAggregate, TelemetryStageAggregate, TelemetryReportSchedule, TelemetryReportRun |
 | Police-handled dedupe | FwaPoliceHandledViolation |
@@ -282,6 +283,7 @@ Rules:
 - Do not treat `CurrentWar.syncNum` as the authoritative sync source.
 - Do not turn `CurrentWar` into a historical archive.
 - The war event poller alone changes the war identity or lifecycle state of an existing `CurrentWar` row, because it archives the previous war first. Commands and checklists may create a missing row and may project live war data for display, but must not move an existing row.
+- Only a fetched war payload is evidence about a war, including `state=notInWar`. A failed request, a queue deferral or an empty (404) response leaves the stored row and its freshness untouched, ends or freezes nothing, and counts the poll cycle as failed or skipped. The poll cycle context carries this per clan for every consumer; a `null` cache entry never means "not in war".
 - A command that saves match type, outcome or points must make the war identity (start time and opponent) part of the update itself, and must not change that identity. Buttons act only on the war their view was rendered for: they decline when the live war differs, run the poller for a lagging row, and without a live lookup require the stored row to match.
 
 ## 3) War history ownership
@@ -318,6 +320,7 @@ Rules:
 - `FwaFeedSyncState`, `FwaClanWarsWatchState`, and `FwaFeedCursor` own feed scheduler metadata.
 - `FwaClanMatchStatsCurrent` is a recreatable derived snapshot owned by the clan-wars feed domain and rebuilt from `FwaClanWarLogCurrent`; it is not a source of raw truth.
 - Commands should prefer persisted feed rows over live feed calls on hot paths.
+- `FwaMatchupSighting` (#2297) is evidence, not a matchup table: a row is one unbroken run of successful WarMembers fetches showing one opponent and one roster. It is written after, and independently of, the roster sync, so capture failure never fails ingestion; it never changes after insert except `lastSeenAt`, `fetchCount`, `maxGapSeconds`, `sealedAt` and `sealReason`; it is never pruned or dropped by rollback; and episodes, pairing certainty and opponent classes are derived read-only (`FwaMatchupEvidenceAnalysis`). It adds no upstream request and has no consumer in commands or recommendations. See `docs/diagnostics/compo-matchup-capture-operations.md`.
 
 ## 6) Snapshot and reminder ownership
 

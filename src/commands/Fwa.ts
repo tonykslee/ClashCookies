@@ -5847,6 +5847,8 @@ async function buildWarMailEmbedForTag(
   opponentTag: string | null;
   warStartMs: number | null;
   freezeRefresh: boolean;
+  /** The live war could not be read, so "no live war" in this render is not evidence. */
+  liveWarUnavailable: boolean;
   unavailableReasons: string[];
   matchType: "FWA" | "BL" | "MM" | "UNKNOWN";
   expectedOutcome: "WIN" | "LOSE" | "UNKNOWN" | null;
@@ -6647,6 +6649,7 @@ async function buildWarMailEmbedForTag(
     opponentTag: effectiveOpponentTagForRender || null,
     warStartMs: effectiveWarStartMs,
     freezeRefresh,
+    liveWarUnavailable: war === null,
     unavailableReasons,
     matchType: mailMatchType,
     expectedOutcome: mailExpectedOutcome,
@@ -8481,7 +8484,8 @@ export async function refreshWarMailPostByResolvedTargetForTest(params: {
       | "opponent_missing"
       | "match_type_unknown"
       | "expected_outcome_unknown"
-      | "render_unavailable",
+      | "render_unavailable"
+      | "live_war_unavailable",
   ) => {
     const confirmedBaselineAvailable = Boolean(
       rendered.mailRevisionDecision.confirmedRevisionBaseline,
@@ -8618,6 +8622,10 @@ export async function refreshWarMailPostByResolvedTargetForTest(params: {
       routine: params.routine,
     },
   );
+  if (rendered.liveWarUnavailable) {
+    logSkippedRefresh("live_war_unavailable");
+    return "skipped";
+  }
   const refreshAuthority = resolvePostedMailRefreshAuthority({
     postedWarId,
     postedOpponentTag,

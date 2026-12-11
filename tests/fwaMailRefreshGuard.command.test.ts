@@ -311,6 +311,30 @@ describe("routine war-mail refresh guard", () => {
     },
   );
 
+  it("does not freeze a posted mail when the live war could not be read", async () => {
+    const message = buildPostedMessage({ warId: "1001", opponentTag: "2NEW" });
+    // A failed fetch renders like "no live war": freeze requested from the stored identity alone.
+    setFwaMailRefreshRendererForTest(async () =>
+      buildRenderedMail({ liveWarUnavailable: true, freezeRefresh: true }),
+    );
+
+    const result = await refreshWarMailPostByResolvedTargetForTest({
+      client: buildRefreshClient(message),
+      guildId: "guild-1",
+      tag: "#AAA111",
+      channelId: "channel-1",
+      messageId: message.id,
+      expectedWarId: "1001",
+      expectedWarStartMs: new Date("2026-03-12T00:00:00.000Z").getTime(),
+      fetchReason: "mail_refresh",
+      routine: true,
+      lifecycleStatus: "POSTED",
+    });
+
+    expect(result).toBe("skipped");
+    expect(message.edit).not.toHaveBeenCalled();
+  });
+
   it("skips editing a posted mail when the render is generically unavailable", async () => {
     const message = buildPostedMessage({
       warId: "1001",
