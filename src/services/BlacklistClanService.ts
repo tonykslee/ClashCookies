@@ -83,7 +83,50 @@ export function parseBlacklistClanTagsInput(rawInput: string): ParsedBlacklistCl
   };
 }
 
+export type RegisterConfirmedBlacklistOpponentResult =
+  | { outcome: "added"; clanTag: string; sourceLabel: string }
+  | { outcome: "exists"; clanTag: string }
+  | { outcome: "invalid_tag" };
+
+/** Purpose: build the audit label that ties a registry entry to the confirmed war that created it. */
+export function buildConfirmedWarSourceLabel(warId: number): string {
+  return `confirmed-war:${Math.trunc(warId)}`;
+}
+
 export class BlacklistClanService {
+  /**
+   * Purpose: add a leader-confirmed blacklist opponent to the registry, add-only.
+   * Never updates, re-sources or reactivates an existing row (including a deactivated one):
+   * the single insert skips on conflict, so concurrent callers and administrators win.
+   */
+  async registerConfirmedBlacklistOpponent(input: {
+    opponentTag: string;
+    opponentName?: string | null;
+    warId: number;
+    warStartTime: Date;
+  }): Promise<RegisterConfirmedBlacklistOpponentResult> {
+    const clanTag = normalizeClanTag(input.opponentTag);
+    if (!clanTag) return { outcome: "invalid_tag" };
+    const sourceLabel = buildConfirmedWarSourceLabel(input.warId);
+    const clanName = String(input.opponentName ?? "").replace(/\s+/g, " ").trim() || null;
+    const result = await prisma.blacklistClan.createMany({
+      data: [
+        {
+          clanTag,
+          clanName,
+          sourceLabel,
+          active: true,
+          firstSeenAt: input.warStartTime,
+          lastSeenAt: input.warStartTime,
+        },
+      ],
+      skipDuplicates: true,
+    });
+    return result.count > 0
+      ? { outcome: "added", clanTag, sourceLabel }
+      : { outcome: "exists", clanTag };
+  }
+
   async listBlacklistClans(input?: { active?: boolean }): Promise<BlacklistClanRow[]> {
     return prisma.blacklistClan.findMany({
       where: typeof input?.active === "boolean" ? { active: input.active } : undefined,

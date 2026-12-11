@@ -245,6 +245,8 @@ For P, the legacy-style score would suggest replacing a 179k account with 122k, 
 
 ### 6.1 `/compo heatmapref`
 
+> **Status (milestone 2, implemented in this PR):** data date shown on both modes; `Match%` is labelled as observed history, not a prediction; blacklist mode states its limits (181k+ rosters excluded, current weights, own wars only, data date is rebuild time) and shows plain confidence labels. **Normal ranges are not shown:** neither persisted reference stores a per-band spread, and none was invented. This needs captured/lineage data (#2297 follow-up).
+
 **Meets intent:** mostly. **Weaknesses:** averages only; no data date or age; thin bands move by up to 5–8 slots when half the sample is removed (#2294); exposes generation ids and policy versions; manual refresh (#2296).
 
 **Recommend:** keep the familiar bucket table as description, with normal ranges, "data as of <date>" and plain confidence labels. Add the typical core by total weight. Say clearly that it describes the population and is not the scoring rule.
@@ -256,6 +258,8 @@ For P, the legacy-style score would suggest replacing a 179k account with 122k, 
 **Recommend:** one line per clan, fewest potential matches first, with total weight, similar-clan count, vacancies, unknown weights and any top-10 warning. Bucket grid behind a button. A WAR clan that can't be evaluated still appears, with the reason.
 
 ### 6.3 `/compo advice`
+
+> **Status (milestone 2, implemented in this PR):** the "Matchrate" lines and their score × 0.0018 constant are removed from the advice embed and engine. No replacement metric was introduced.
 
 **Meets intent:** no. **Weaknesses:** abstract "TH14 → TH17" actions; additions only under 50 members; compares scores across bands; recommends even when nothing improves; shows a "Matchrate" from an unexplained constant (score × 0.0018); four views of internal metrics.
 
@@ -275,7 +279,9 @@ For P, the legacy-style score would suggest replacing a 179k account with 122k, 
 
 ### 6.6 `/compo fill`
 
-**Meets intent:** no. Three defects reproduced with the real planner code:
+> **Status (milestone 2, implemented in this PR, not yet merged/deployed):** all three defects below are fixed in the planner and covered by regression tests that failed on the previous planner. The planner now accounts per calculation bucket, optimises the whole alliance (open slots, then unmet bucket demand, then transfers), supports transfer-with-backfill pairs, and uses each filler at most once. `fill` gating is unchanged (still withheld where TH19/unsupported evidence applies), and the pair search has not yet been re-run against the full bucket score — see #2164.
+
+**Meets intent:** no (before this change). Three defects reproduced with the real planner code:
 
 | Scenario | Result |
 | --- | --- |
@@ -321,6 +327,8 @@ Removable once consumers move: the legacy rebuild and its modes, both bucket cal
 ## 9. Roadmap
 
 ### 9.1 Useful without a matchmaking model
+
+Milestone 2 (this PR, awaiting review/merge; nothing deployed): `fill` defects, Matchrate removal, `heatmapref` honesty labels (without normal ranges, see §6.1) and leader-confirmed blacklist registration are implemented. `state` and replacement-by-leadership work remain open.
 
 | Improvement | Value | Depends on |
 | --- | --- | --- |

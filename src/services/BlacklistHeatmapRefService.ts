@@ -1,6 +1,7 @@
 import { prisma } from "../prisma";
 import {
   buildBlacklistHeatMapRefCopyText,
+  buildBlacklistHeatMapRefDataDateLine,
   buildBlacklistHeatMapRefDisplayRows,
 } from "../helper/heatMapRefDisplay";
 import {
@@ -256,6 +257,7 @@ export class BlacklistHeatmapRefService {
   async readBlacklistHeatMapRefDisplayTable(): Promise<{
     rows: string[][];
     copyText: string;
+    dataDateLine?: string;
   }> {
     const heatMapRefs = await prisma.blacklistHeatMapRef.findMany({
       orderBy: [{ weightMinInclusive: "asc" }, { weightMaxInclusive: "asc" }],
@@ -263,6 +265,7 @@ export class BlacklistHeatmapRefService {
     return {
       rows: buildBlacklistHeatMapRefDisplayRows({ heatMapRefs }),
       copyText: buildBlacklistHeatMapRefCopyText({ heatMapRefs }),
+      dataDateLine: buildBlacklistHeatMapRefDataDateLine(heatMapRefs),
     };
   }
 

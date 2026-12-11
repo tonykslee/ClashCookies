@@ -64,7 +64,6 @@ describe("handleCompoAdviceClanSelectMenuInteraction", () => {
           heatMapRefs: [
             { weightMinInclusive: 0, weightMaxInclusive: 9_999_999 },
           ],
-          bandMatchRatesByBandKey: new Map([["0-9999999", 0.5]]),
           currentProjection: {
             memberCount: 50,
             selectedHeatMapRef: {

@@ -265,22 +265,16 @@ export class CompoAdviceService {
           refreshLine: buildPersistedRefreshLine(context.latestSourceSyncedAt),
         });
       }
-
-      const bandMatchRatesByBandKey = await this.heatMapRefDisplayService.readHeatMapRefBandMatchRates({
-        heatMapRefs: context.heatMapRefs,
-      });
       const summary =
         view === "custom"
           ? buildCustomAdviceSummary({
               base: clan.base,
               heatMapRefs: context.heatMapRefs,
-              bandMatchRatesByBandKey,
               customBandIndex: input.customBandIndex,
             })
           : buildActualAdviceSummary({
               base: clan.base,
               heatMapRefs: context.heatMapRefs,
-              bandMatchRatesByBandKey,
               view,
             });
       maybeLogCompoActualDiagnostics({
@@ -299,10 +293,7 @@ export class CompoAdviceService {
         trackedClanChoices,
         clanTag: clan.clanTag,
         clanName: clan.clanName,
-        summary: {
-          ...summary,
-          bandMatchRatesByBandKey,
-        },
+        summary,
         members: clan.members,
         refreshLine: buildPersistedRefreshLine(context.latestSourceSyncedAt),
       });
@@ -346,10 +337,6 @@ export class CompoAdviceService {
         refreshLine: buildPersistedRefreshLine(context.latestRefreshAt),
       });
     }
-
-    const bandMatchRatesByBandKey = await this.heatMapRefDisplayService.readHeatMapRefBandMatchRates({
-      heatMapRefs: context.heatMapRefs,
-    });
     const summary = buildWarAdviceSummary({
       base: {
         resolvedTotalWeight: clan.totalEffectiveWeight,
@@ -358,7 +345,6 @@ export class CompoAdviceService {
         bucketCounts: clan.bucketCounts,
       },
       heatMapRefs: context.heatMapRefs,
-      bandMatchRatesByBandKey,
     });
     return buildReadyResult({
       mode: input.mode,
@@ -367,10 +353,7 @@ export class CompoAdviceService {
       trackedClanChoices,
       clanTag: clan.clanTag,
       clanName: clan.clanName,
-      summary: {
-        ...summary,
-        bandMatchRatesByBandKey,
-      },
+      summary,
       members: [],
       refreshLine: buildPersistedRefreshLine(context.latestRefreshAt),
     });

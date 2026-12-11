@@ -100,8 +100,16 @@ export type CompoFillExcludedFiller = {
   reasonCodes: CompoFillReasonCode[];
 };
 
+/** Links a transfer out of a tracked clan to the backfill that covers the slot it opens. */
+export type CompoFillMoveCoordination = {
+  role: "transfer" | "backfill";
+  partnerSequence: number;
+};
+
 export type CompoFillPlannedMove = {
   sequence: number;
+  /** Present only when this move is half of a coordinated transfer and backfill. */
+  coordination?: CompoFillMoveCoordination | null;
   matchedBucket: CompoWarWeightBucket | null;
   filler: CompoFillAvailableFiller;
   destinationClanTag: string;
@@ -159,6 +167,9 @@ type MutableClanState = {
   currentEvidence: "validated" | "unavailable";
   memberEvidenceByTag: Map<string, CompoFillMemberEvidence> | null;
   targetMemberCount: number;
+  /** Counts by calculation bucket. The profile combines several factual buckets into one, so fit is judged here, not per factual bucket. */
+  calcCurrent: Record<string, number>;
+  calcTarget: Record<string, number>;
 };
 
 type NormalizedCandidate = {
@@ -170,10 +181,6 @@ type NormalizedCandidate = {
   currentClanName: string | null;
   clanState: "known" | "no_clan" | "unknown";
 };
-
-function getCompoFillBucketOrder(profile: CompoCalculationProfile): CompoWarWeightBucket[] {
-  return getCompoProfileSourceBucketIds(profile) as CompoWarWeightBucket[];
-}
 
 function normalizeInteger(value: number | null | undefined): number {
   if (value === null || value === undefined || !Number.isFinite(value)) {
@@ -206,10 +213,6 @@ function cloneBucketCounts(
   const th19 = normalizeInteger(counts?.TH19);
   if (th19 > 0) result.TH19 = th19;
   return result;
-}
-
-function sumBucketCounts(counts: CompoWarBucketCounts, bucketOrder: readonly CompoWarWeightBucket[]): number {
-  return bucketOrder.reduce((sum, bucket) => sum + (counts[bucket] ?? 0), 0);
 }
 
 function compareBucketsByPriority(
@@ -318,6 +321,7 @@ function isCandidateAvailableNow(
   profile: CompoCalculationProfile = LEGACY_COMPO_CALCULATION_PROFILE,
 ): {
   available: boolean;
+  needsBackfill?: boolean;
   sourceClanTag: string | null;
   sourceClanName: string | null;
   sourceKind: CompoFillSourceKind;
@@ -399,138 +403,21 @@ function isCandidateAvailableNow(
     reasonCodes.push("source_member_count_below_target");
   }
 
-  const bucketCountAfter = (sourceClan.currentBucketCounts[candidate.resolvedWeightBucket] ?? 0) - 1;
-  const targetBucketCount = sourceClan.targetBucketCounts[candidate.resolvedWeightBucket] ?? 0;
-  if (bucketCountAfter < targetBucketCount) {
+  const calcBucket = getCompoCalculationBucket(profile, candidate.resolvedWeightBucket);
+  // Surplus is judged on the calculation bucket: a TH12 in a clan whose low-end target is the combined <=TH13 bucket is not short of TH13.
+  if (calcBucket === null || (sourceClan.calcCurrent[calcBucket] ?? 0) - 1 < (sourceClan.calcTarget[calcBucket] ?? 0)) {
     reasonCodes.push("source_bucket_deficit");
   }
 
   return {
     available: reasonCodes.length === 0,
+    /** True when the only obstacle is that the source would drop below its target size, which a backfill resolves. */
+    needsBackfill: reasonCodes.length === 1 && reasonCodes[0] === "source_member_count_below_target",
     sourceClanTag: sourceClan.clanTag,
     sourceClanName: sourceClan.clanName,
     sourceKind: "tracked_surplus",
     reasonCodes,
   };
-}
-
-function selectBestCandidateForDestination(input: {
-  destination: MutableClanState;
-  candidates: readonly NormalizedCandidate[];
-  sourceStateByTag: Map<string, MutableClanState>;
-  knownTrackedClanTags: ReadonlySet<string>;
-  usedPlayerTags: Set<string>;
-  profile: CompoCalculationProfile;
-}): {
-  candidate: NormalizedCandidate;
-  sourceClanTag: string | null;
-  sourceClanName: string | null;
-  sourceKind: CompoFillSourceKind;
-  matchedBucket: CompoWarWeightBucket | null;
-} | null {
-  const bucketOrder = getCompoFillBucketOrder(input.profile);
-  const availableCandidates = input.candidates.filter((candidate) => {
-    if (input.usedPlayerTags.has(normalizeIdentity(candidate.playerTag))) {
-      return false;
-    }
-    if (!getCompoCalculationBucket(input.profile, candidate.resolvedWeightBucket)) {
-      return false;
-    }
-    return isCandidateAvailableNow(
-      candidate,
-      input.sourceStateByTag,
-      input.knownTrackedClanTags,
-      input.destination.clanTag,
-      input.profile,
-    ).available;
-  });
-
-  if (availableCandidates.length === 0) {
-    return null;
-  }
-
-  const bucketDeficits = bucketOrder
-    .map((bucket) => ({
-      bucket,
-      deficit:
-        (input.destination.targetBucketCounts[bucket] ?? 0) -
-        (input.destination.currentBucketCounts[bucket] ?? 0),
-    }))
-    .filter((entry) => entry.deficit > 0)
-    .sort((left, right) => {
-      if (left.deficit !== right.deficit) {
-        return right.deficit - left.deficit;
-      }
-      return compareBucketsByPriority(left.bucket, right.bucket, bucketOrder);
-    });
-
-  const evaluatePool = (
-    pool: readonly NormalizedCandidate[],
-    matchedBucket: CompoWarWeightBucket | null,
-  ) => {
-    const sorted = [...pool].sort((left, right) => {
-      const leftSource = isCandidateAvailableNow(
-        left,
-        input.sourceStateByTag,
-        input.knownTrackedClanTags,
-        input.destination.clanTag,
-        input.profile,
-      );
-      const rightSource = isCandidateAvailableNow(
-        right,
-        input.sourceStateByTag,
-        input.knownTrackedClanTags,
-        input.destination.clanTag,
-        input.profile,
-      );
-      if (leftSource.sourceKind !== rightSource.sourceKind) {
-        return leftSource.sourceKind === "untracked" ? -1 : 1;
-      }
-      if (left.resolvedWeight !== right.resolvedWeight) {
-        return right.resolvedWeight - left.resolvedWeight;
-      }
-      const leftClanName = leftSource.sourceClanName ?? left.currentClanName ?? "";
-      const rightClanName = rightSource.sourceClanName ?? right.currentClanName ?? "";
-      if (leftClanName !== rightClanName) {
-        return compareStrings(leftClanName, rightClanName);
-      }
-      if (left.playerName !== right.playerName) {
-        return compareStrings(left.playerName, right.playerName);
-      }
-      return compareStrings(left.playerTag, right.playerTag);
-    });
-
-    const selected = sorted[0];
-    if (!selected) {
-      return null;
-    }
-    const source = isCandidateAvailableNow(
-      selected,
-      input.sourceStateByTag,
-      input.knownTrackedClanTags,
-      input.destination.clanTag,
-      input.profile,
-    );
-    return {
-      candidate: selected,
-      sourceClanTag: source.sourceClanTag,
-      sourceClanName: source.sourceClanName,
-      sourceKind: source.sourceKind,
-      matchedBucket,
-    };
-  };
-
-  for (const deficit of bucketDeficits) {
-    const pool = availableCandidates.filter(
-      (candidate) => candidate.resolvedWeightBucket === deficit.bucket,
-    );
-    const selection = evaluatePool(pool, deficit.bucket);
-    if (selection) {
-      return selection;
-    }
-  }
-
-  return evaluatePool(availableCandidates, null);
 }
 
 function buildAvailableFiller(
@@ -611,6 +498,93 @@ function buildMoveForSelection(input: {
   };
 }
 
+type PlannerSearchMove = {
+  candidate: NormalizedCandidate;
+  destination: MutableClanState;
+  availability: ReturnType<typeof isCandidateAvailableNow>;
+};
+
+type PlannerSearchAction = {
+  moves: PlannerSearchMove[];
+  /** Change in open slots, in unmatched bucket demand and in transfers, all lower-is-better. */
+  openSlotDelta: number;
+  fitDelta: number;
+  transfers: number;
+  /** Unmet demand in the bucket the first filler supplies; among equal actions the scarcest need is served first. */
+  matchedDemand: number;
+  tieKey: string;
+};
+
+function bucketDemand(clan: MutableClanState): number {
+  let demand = 0;
+  for (const bucketId of Object.keys(clan.calcTarget)) {
+    demand += Math.max(0, (clan.calcTarget[bucketId] ?? 0) - (clan.calcCurrent[bucketId] ?? 0));
+  }
+  return demand;
+}
+
+function openSlots(clan: MutableClanState): number {
+  return getMemberDeficit({ memberCount: clan.memberCount, targetMemberCount: clan.targetMemberCount });
+}
+
+function adjustClan(clan: MutableClanState, calcBucket: string, delta: 1 | -1): void {
+  clan.memberCount += delta;
+  clan.calcCurrent[calcBucket] = (clan.calcCurrent[calcBucket] ?? 0) + delta;
+}
+
+/** Purpose: measure what a set of moves does to open slots and bucket demand by applying and reverting them. */
+function evaluateMoves(
+  moves: readonly PlannerSearchMove[],
+  profile: CompoCalculationProfile,
+  sourceStateByTag: Map<string, MutableClanState>,
+): { openSlotDelta: number; fitDelta: number; transfers: number } {
+  const touched = new Set<MutableClanState>();
+  const applied: { clan: MutableClanState; bucket: string; delta: 1 | -1 }[] = [];
+  for (const move of moves) {
+    touched.add(move.destination);
+    const source = move.availability.sourceClanTag
+      ? sourceStateByTag.get(normalizeIdentity(move.availability.sourceClanTag)) ?? null
+      : null;
+    if (source) touched.add(source);
+  }
+  const before = [...touched].map((clan) => [clan, openSlots(clan), bucketDemand(clan)] as const);
+  for (const move of moves) {
+    const bucket = getCompoCalculationBucket(profile, move.candidate.resolvedWeightBucket) as string;
+    const source = move.availability.sourceClanTag
+      ? sourceStateByTag.get(normalizeIdentity(move.availability.sourceClanTag)) ?? null
+      : null;
+    if (source) {
+      adjustClan(source, bucket, -1);
+      applied.push({ clan: source, bucket, delta: -1 });
+    }
+    adjustClan(move.destination, bucket, 1);
+    applied.push({ clan: move.destination, bucket, delta: 1 });
+  }
+  let openSlotDelta = 0;
+  let fitDelta = 0;
+  for (const [clan, slotsBefore, demandBefore] of before) {
+    openSlotDelta += openSlots(clan) - slotsBefore;
+    fitDelta += bucketDemand(clan) - demandBefore;
+  }
+  for (const entry of applied.reverse()) adjustClan(entry.clan, entry.bucket, entry.delta === 1 ? -1 : 1);
+  return {
+    openSlotDelta,
+    fitDelta,
+    transfers: moves.filter((move) => move.availability.sourceKind === "tracked_surplus").length,
+  };
+}
+
+function compareActions(left: PlannerSearchAction, right: PlannerSearchAction): number {
+  return (
+    left.openSlotDelta - right.openSlotDelta ||
+    left.fitDelta - right.fitDelta ||
+    left.transfers - right.transfers ||
+    left.moves.length - right.moves.length ||
+    right.matchedDemand - left.matchedDemand ||
+    compareStrings(left.tieKey, right.tieKey)
+  );
+}
+
 /** Purpose: plan compo fillers using only plain tracked-clan and filler data. */
 export function buildCompoFillPlan(input: {
   trackedClans: readonly CompoFillTrackedClanState[];
@@ -621,7 +595,6 @@ export function buildCompoFillPlan(input: {
   const profile = input.profile ?? LEGACY_COMPO_CALCULATION_PROFILE;
   const profileError = validateCompoCalculationProfile(profile);
   if (profileError) throw new Error(`Invalid composition calculation profile: ${profileError}`);
-  const bucketOrder = getCompoFillBucketOrder(profile);
   const trackedStates: MutableClanState[] = input.trackedClans.map((clan) => {
     const currentCountsValidation = validateCurrentClanEvidence(profile, clan);
     const currentBucketCounts = cloneBucketCounts(clan.currentBucketCounts);
@@ -637,6 +610,16 @@ export function buildCompoFillPlan(input: {
             .filter(([tag]) => Boolean(tag)),
         )
       : null;
+    const calcCurrent: Record<string, number> = {};
+    const calcTarget: Record<string, number> = {};
+    for (const bucket of profile.buckets) {
+      calcCurrent[bucket.id] = bucket.sourceBucketIds.reduce(
+        (sum, sourceId) => sum + (currentBucketCounts[sourceId as CompoWarWeightBucket] ?? 0),
+        0,
+      );
+      const plannerId = profile.compatibility.plannerBucketByCalculationBucket[bucket.id] as CompoWarWeightBucket;
+      calcTarget[bucket.id] = targetEvidence === "validated" ? (targetBucketCounts[plannerId] ?? 0) : 0;
+    }
     return {
       clanTag: String(clan.clanTag ?? "").trim(),
       clanName: String(clan.clanName ?? "").trim(),
@@ -647,74 +630,87 @@ export function buildCompoFillPlan(input: {
       targetBucketCounts,
       targetEvidence,
       memberEvidenceByTag,
+      calcCurrent,
+      calcTarget,
       targetMemberCount:
-        targetEvidence === "validated" ? sumBucketCounts(targetBucketCounts, bucketOrder) : 0,
+        targetEvidence === "validated"
+          ? Object.values(calcTarget).reduce((sum, count) => sum + count, 0)
+          : 0,
     };
   });
   const knownTrackedClanTags = new Set(
     (input.trackedClanTags ?? trackedStates.map((clan) => clan.clanTag)).map(normalizeIdentity),
   );
 
-  const destinationPlanOrder: CompoFillDestinationPlan[] = [];
-
-  for (const clan of trackedStates) {
-    const remainingSlots = getMemberDeficit({
-      memberCount: clan.memberCount,
-      targetMemberCount: clan.targetMemberCount,
-    });
-    if (
-      clan.targetEvidence !== "validated" ||
-      clan.currentEvidence !== "validated" ||
-      remainingSlots <= 0
-    ) {
-      continue;
+  const largestCalcDeficit = (clan: MutableClanState) => {
+    let best: { bucket: string; deficit: number } | null = null;
+    for (const bucket of profile.buckets) {
+      const deficit = (clan.calcTarget[bucket.id] ?? 0) - (clan.calcCurrent[bucket.id] ?? 0);
+      if (deficit > 0 && (!best || deficit > best.deficit)) best = { bucket: bucket.id, deficit };
     }
+    return best;
+  };
+  const planEligible = (clan: MutableClanState) =>
+    clan.targetEvidence === "validated" && clan.currentEvidence === "validated";
+
+  const originals = new Map(
+    trackedStates.map((clan) => [
+      normalizeIdentity(clan.clanTag),
+      {
+        memberCount: clan.memberCount,
+        currentBucketCounts: cloneBucketCounts(clan.currentBucketCounts),
+        targetBucketCounts: cloneBucketCounts(clan.targetBucketCounts),
+        largestDeficit: largestCalcDeficit(clan),
+      },
+    ]),
+  );
+
+  const destinationPlanOrder: CompoFillDestinationPlan[] = [];
+  const planByTag = new Map<string, CompoFillDestinationPlan>();
+  const ensurePlan = (clan: MutableClanState): CompoFillDestinationPlan => {
+    const key = normalizeIdentity(clan.clanTag);
+    const existing = planByTag.get(key);
+    if (existing) return existing;
+    const original = originals.get(key)!;
     const plan: CompoFillDestinationPlan = {
       clanTag: clan.clanTag,
       clanName: clan.clanName,
       shortName: clan.shortName,
-      initialMemberCount: clan.memberCount,
+      initialMemberCount: original.memberCount,
       targetMemberCount: clan.targetMemberCount,
-      remainingSlots,
-      initialBucketCounts: cloneBucketCounts(clan.currentBucketCounts),
-      targetBucketCounts: cloneBucketCounts(clan.targetBucketCounts),
+      remainingSlots: getMemberDeficit({ memberCount: original.memberCount, targetMemberCount: clan.targetMemberCount }),
+      initialBucketCounts: cloneBucketCounts(original.currentBucketCounts),
+      targetBucketCounts: cloneBucketCounts(original.targetBucketCounts),
       plannedMoves: [],
     };
+    planByTag.set(key, plan);
     destinationPlanOrder.push(plan);
-  }
+    return plan;
+  };
 
-  destinationPlanOrder.sort((left, right) => {
-    const leftDeficit = left.remainingSlots;
-    const rightDeficit = right.remainingSlots;
-    if (leftDeficit !== rightDeficit) {
-      return rightDeficit - leftDeficit;
-    }
-
-    const leftBucket = getLargestBucketDeficit(
-      cloneBucketCounts(left.initialBucketCounts),
-      cloneBucketCounts(left.targetBucketCounts),
-      bucketOrder,
-    );
-    const rightBucket = getLargestBucketDeficit(
-      cloneBucketCounts(right.initialBucketCounts),
-      cloneBucketCounts(right.targetBucketCounts),
-      bucketOrder,
-    );
+  const initialPlans = trackedStates
+    .filter((clan) => planEligible(clan) && openSlots(clan) > 0)
+    .map((clan) => ensurePlan(clan));
+  destinationPlanOrder.splice(0, destinationPlanOrder.length);
+  planByTag.clear();
+  initialPlans.sort((left, right) => {
+    if (left.remainingSlots !== right.remainingSlots) return right.remainingSlots - left.remainingSlots;
+    const leftBucket = originals.get(normalizeIdentity(left.clanTag))?.largestDeficit ?? null;
+    const rightBucket = originals.get(normalizeIdentity(right.clanTag))?.largestDeficit ?? null;
     const leftBucketDeficit = leftBucket?.deficit ?? 0;
     const rightBucketDeficit = rightBucket?.deficit ?? 0;
-    if (leftBucketDeficit !== rightBucketDeficit) {
-      return rightBucketDeficit - leftBucketDeficit;
-    }
+    if (leftBucketDeficit !== rightBucketDeficit) return rightBucketDeficit - leftBucketDeficit;
     const leftBucketName = leftBucket?.bucket ?? "";
     const rightBucketName = rightBucket?.bucket ?? "";
-    if (leftBucketName !== rightBucketName) {
-      return compareStrings(leftBucketName, rightBucketName);
-    }
-    if (left.clanName !== right.clanName) {
-      return compareStrings(left.clanName, right.clanName);
-    }
+    if (leftBucketName !== rightBucketName) return compareStrings(leftBucketName, rightBucketName);
+    if (left.clanName !== right.clanName) return compareStrings(left.clanName, right.clanName);
     return compareStrings(left.clanTag, right.clanTag);
   });
+  for (const plan of initialPlans) {
+    destinationPlanOrder.push(plan);
+    planByTag.set(normalizeIdentity(plan.clanTag), plan);
+  }
+  const planRank = new Map(destinationPlanOrder.map((plan, index) => [normalizeIdentity(plan.clanTag), index] as const));
 
   const normalizedCandidates: NormalizedCandidate[] = [];
   const excludedFillers: CompoFillExcludedFiller[] = [];
@@ -770,109 +766,156 @@ export function buildCompoFillPlan(input: {
   const usedPlayerTags = new Set<string>();
   let sequence = 1;
 
-  while (
-    usedPlayerTags.size < normalizedCandidates.length &&
-    destinationPlanOrder.some((plan) => plan.remainingSlots > 0)
-  ) {
-    let selectedPlan: CompoFillDestinationPlan | null = null;
-    let selectedCandidate: NormalizedCandidate | null = null;
-    let selectedSourceTag: string | null = null;
-    let selectedSourceName: string | null = null;
-    let selectedMatchedBucket: CompoWarWeightBucket | null = null;
-    let selectedSourceKind: CompoFillSourceKind = "untracked";
+  const moveKey = (move: PlannerSearchMove): string =>
+    [
+      String(planRank.get(normalizeIdentity(move.destination.clanTag)) ?? 9999).padStart(4, "0"),
+      move.availability.sourceKind === "untracked" ? "0" : "1",
+      String(1_000_000_000 - move.candidate.resolvedWeight).padStart(10, "0"),
+      move.availability.sourceClanName ?? move.candidate.currentClanName ?? "",
+      move.candidate.playerName,
+      move.candidate.playerTag,
+    ].join("|");
 
-    for (const plan of destinationPlanOrder) {
-      if (plan.remainingSlots <= 0) {
-        continue;
-      }
-
-      const destinationState = trackedStates.find((clan) => clan.clanTag === plan.clanTag);
-      if (!destinationState) {
-        continue;
-      }
-
-      const selection = selectBestCandidateForDestination({
-        destination: destinationState,
-        candidates: normalizedCandidates,
-        sourceStateByTag,
-        knownTrackedClanTags,
-        usedPlayerTags,
-        profile,
-      });
-      if (!selection) {
-        continue;
-      }
-
-      selectedPlan = plan;
-      selectedCandidate = selection.candidate;
-      selectedSourceTag = selection.sourceClanTag;
-      selectedSourceName = selection.sourceClanName;
-      selectedMatchedBucket = selection.matchedBucket;
-      selectedSourceKind = selection.sourceKind;
-      break;
-    }
-
-    if (!selectedPlan || !selectedCandidate) {
-      break;
-    }
-
-    const destinationState = trackedStates.find((clan) => clan.clanTag === selectedPlan.clanTag);
-    if (!destinationState) {
-      break;
-    }
-
-    const sourceState =
-      selectedSourceTag && sourceStateByTag.has(normalizeIdentity(selectedSourceTag))
-        ? sourceStateByTag.get(normalizeIdentity(selectedSourceTag)) ?? null
-        : null;
-
-    const move = buildMoveForSelection({
-      sequence,
-      destination: destinationState,
-      sourceClanTag: selectedSourceTag,
-      sourceClanName: selectedSourceName,
-      sourceMemberCountBefore: sourceState ? sourceState.memberCount : null,
-      sourceBucketCountsBefore: sourceState
-        ? cloneBucketCounts(sourceState.currentBucketCounts)
-        : null,
-      candidate: selectedCandidate,
-      matchedBucket: selectedMatchedBucket,
-    });
-    move.filler.sourceKind = selectedSourceKind;
-    selectedPlan.plannedMoves.push(move);
-    usedPlayerTags.add(normalizeIdentity(selectedCandidate.playerTag));
-
-    destinationState.memberCount = safeCount(destinationState.memberCount + 1);
-    setBucketCount(
-      destinationState.currentBucketCounts,
-      selectedCandidate.resolvedWeightBucket,
-      safeCount(destinationState.currentBucketCounts[selectedCandidate.resolvedWeightBucket]) + 1,
-    );
-    selectedPlan.remainingSlots = getMemberDeficit({
-      memberCount: destinationState.memberCount,
-      targetMemberCount: destinationState.targetMemberCount,
-    });
-
-    if (sourceState) {
-      sourceState.memberCount = Math.max(0, safeCount(sourceState.memberCount) - 1);
-      setBucketCount(
-        sourceState.currentBucketCounts,
-        selectedCandidate.resolvedWeightBucket,
-        Math.max(
-          0,
-          safeCount(sourceState.currentBucketCounts[selectedCandidate.resolvedWeightBucket]) - 1,
-        ),
+  // Alliance-wide search. Each round takes the single best action: fill one open slot with one filler, or move
+  // a tracked clan's surplus filler and backfill the slot it opens. Actions rank by open slots first, then by bucket demand
+  // still unmet, then by transfers, so an unnecessary transfer never beats a plain fill. A transfer that fills nothing
+  // is only taken when it strictly improves fit.
+  for (;;) {
+    const open = trackedStates.filter((clan) => planEligible(clan) && openSlots(clan) > 0);
+    if (open.length === 0) break;
+    const assessed = normalizedCandidates
+      .filter((candidate) => !usedPlayerTags.has(normalizeIdentity(candidate.playerTag)))
+      .map((candidate) => ({
+        candidate,
+        availability: isCandidateAvailableNow(candidate, sourceStateByTag, knownTrackedClanTags, undefined, profile),
+      }))
+      .filter((entry) => getCompoCalculationBucket(profile, entry.candidate.resolvedWeightBucket));
+    // Fillers with the same factual bucket and source are interchangeable for evaluation, so only the first in
+    // preference order (higher weight, then name) is evaluated; the rest follow in later rounds.
+    const representatives = (entries: typeof assessed) => {
+      const seen = new Set<string>();
+      return [...entries]
+        .sort((left, right) => compareStrings(
+          [left.availability.sourceKind === "untracked" ? "0" : "1", String(1_000_000_000 - left.candidate.resolvedWeight).padStart(10, "0"), left.candidate.playerName, left.candidate.playerTag].join("|"),
+          [right.availability.sourceKind === "untracked" ? "0" : "1", String(1_000_000_000 - right.candidate.resolvedWeight).padStart(10, "0"), right.candidate.playerName, right.candidate.playerTag].join("|"),
+        ))
+        .filter((entry) => {
+          const key = `${entry.candidate.resolvedWeightBucket}|${normalizeIdentity(entry.availability.sourceClanTag)}`;
+          if (seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        });
+    };
+    const standalone = representatives(assessed.filter((entry) => entry.availability.available));
+    const transferable = representatives(assessed.filter((entry) => entry.availability.needsBackfill));
+    const actions: PlannerSearchAction[] = [];
+    const consider = (moves: PlannerSearchMove[]) => {
+      const measured = evaluateMoves(moves, profile, sourceStateByTag);
+      if (measured.openSlotDelta > 0 || (measured.openSlotDelta === 0 && measured.fitDelta >= 0)) return;
+      const first = moves[0];
+      const firstBucket = getCompoCalculationBucket(profile, first.candidate.resolvedWeightBucket) as string;
+      const matchedDemand = Math.max(
+        0,
+        (first.destination.calcTarget[firstBucket] ?? 0) - (first.destination.calcCurrent[firstBucket] ?? 0),
       );
-    }
+      actions.push({ moves, ...measured, matchedDemand, tieKey: moves.map(moveKey).join("/") });
+    };
+    const sourceOf = (entry: { availability: ReturnType<typeof isCandidateAvailableNow> }) =>
+      entry.availability.sourceClanTag ? normalizeIdentity(entry.availability.sourceClanTag) : null;
 
-    move.destinationMemberCountAfter = destinationState.memberCount;
-    move.destinationBucketCountsAfter = cloneBucketCounts(destinationState.currentBucketCounts);
-    if (sourceState) {
-      move.sourceMemberCountAfter = sourceState.memberCount;
-      move.sourceBucketCountsAfter = cloneBucketCounts(sourceState.currentBucketCounts);
+    for (const entry of standalone) {
+      for (const destination of open) {
+        if (sourceOf(entry) === normalizeIdentity(destination.clanTag)) continue;
+        consider([{ candidate: entry.candidate, destination, availability: entry.availability }]);
+      }
     }
+    for (const entry of transferable) {
+      const sourceTag = sourceOf(entry);
+      const source = sourceTag ? sourceStateByTag.get(sourceTag) ?? null : null;
+      if (!source) continue;
+      const transferBucket = getCompoCalculationBucket(profile, entry.candidate.resolvedWeightBucket) as string;
+      for (const destination of open) {
+        if (normalizeIdentity(destination.clanTag) === sourceTag) continue;
+        // A transfer is only worth its disruption when it meets a real need at the destination.
+        if ((destination.calcTarget[transferBucket] ?? 0) <= (destination.calcCurrent[transferBucket] ?? 0)) continue;
+        const transfer: PlannerSearchMove = { candidate: entry.candidate, destination, availability: entry.availability };
+        // Alone: moves an open slot from the destination to the source, so it must improve fit to be worth doing.
+        consider([transfer]);
+        for (const backfill of standalone) {
+          if (sourceOf(backfill) === sourceTag) continue;
+          consider([
+            transfer,
+            {
+              candidate: backfill.candidate,
+              destination: source,
+              availability: backfill.availability,
+            },
+          ]);
+        }
+      }
+    }
+    if (actions.length === 0) break;
+    actions.sort(compareActions);
+    const best = actions[0];
 
-    sequence += 1;
+    const firstSequence = sequence;
+    for (const [index, selected] of best.moves.entries()) {
+      const destinationState = selected.destination;
+      const sourceTag = selected.availability.sourceClanTag;
+      const sourceState = sourceTag ? sourceStateByTag.get(normalizeIdentity(sourceTag)) ?? null : null;
+      const calcBucket = getCompoCalculationBucket(profile, selected.candidate.resolvedWeightBucket) as string;
+      const matched =
+        (destinationState.calcTarget[calcBucket] ?? 0) > (destinationState.calcCurrent[calcBucket] ?? 0)
+          ? selected.candidate.resolvedWeightBucket
+          : null;
+      const move = buildMoveForSelection({
+        sequence,
+        destination: destinationState,
+        sourceClanTag: selected.availability.sourceClanTag,
+        sourceClanName: selected.availability.sourceClanName,
+        sourceMemberCountBefore: sourceState ? sourceState.memberCount : null,
+        sourceBucketCountsBefore: sourceState ? cloneBucketCounts(sourceState.currentBucketCounts) : null,
+        candidate: selected.candidate,
+        matchedBucket: matched,
+      });
+      move.filler.sourceKind = selected.availability.sourceKind;
+      if (best.moves.length === 2) {
+        move.coordination = {
+          role: index === 0 ? "transfer" : "backfill",
+          partnerSequence: index === 0 ? firstSequence + 1 : firstSequence,
+        };
+      }
+      ensurePlan(destinationState).plannedMoves.push(move);
+      usedPlayerTags.add(normalizeIdentity(selected.candidate.playerTag));
+
+      destinationState.memberCount = safeCount(destinationState.memberCount + 1);
+      destinationState.calcCurrent[calcBucket] = (destinationState.calcCurrent[calcBucket] ?? 0) + 1;
+      setBucketCount(
+        destinationState.currentBucketCounts,
+        selected.candidate.resolvedWeightBucket,
+        safeCount(destinationState.currentBucketCounts[selected.candidate.resolvedWeightBucket]) + 1,
+      );
+      if (sourceState) {
+        ensurePlan(sourceState);
+        sourceState.memberCount = Math.max(0, safeCount(sourceState.memberCount) - 1);
+        sourceState.calcCurrent[calcBucket] = Math.max(0, (sourceState.calcCurrent[calcBucket] ?? 0) - 1);
+        setBucketCount(
+          sourceState.currentBucketCounts,
+          selected.candidate.resolvedWeightBucket,
+          Math.max(0, safeCount(sourceState.currentBucketCounts[selected.candidate.resolvedWeightBucket]) - 1),
+        );
+        move.sourceMemberCountAfter = sourceState.memberCount;
+        move.sourceBucketCountsAfter = cloneBucketCounts(sourceState.currentBucketCounts);
+      }
+      move.destinationMemberCountAfter = destinationState.memberCount;
+      move.destinationBucketCountsAfter = cloneBucketCounts(destinationState.currentBucketCounts);
+      sequence += 1;
+    }
+    // A backfill is applied after its transfer, so the source's later counts are only final once both are applied.
+    for (const plan of destinationPlanOrder) {
+      const state = sourceStateByTag.get(normalizeIdentity(plan.clanTag));
+      if (state) plan.remainingSlots = openSlots(state);
+    }
   }
 
   const unusedAvailableFillers: CompoFillAvailableFiller[] = [];
@@ -911,7 +954,7 @@ export function buildCompoFillPlan(input: {
         clanName: plan.clanName,
         shortName: plan.shortName,
         remainingSlots: plan.remainingSlots,
-        currentMemberCount: plan.initialMemberCount + plan.plannedMoves.length,
+        currentMemberCount: sourceStateByTag.get(normalizeIdentity(plan.clanTag))?.memberCount ?? plan.initialMemberCount,
         targetMemberCount: plan.targetMemberCount,
       })),
     ...trackedStates

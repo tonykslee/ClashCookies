@@ -52,7 +52,6 @@ export const COMPO_ADVICE_VIEW_LABELS: Record<CompoAdviceView, string> = {
   custom: "Custom",
 };
 
-export const COMPO_ADVICE_DEVIATION_PENALTY_CONSTANT = 0.0018;
 
 export type CompoAdviceAction =
   | {
@@ -92,13 +91,9 @@ export type CompoAdviceSummary = {
   projectedProjection: CompoActualStateProjection | null;
   targetDeltaByBucket: Record<CompoWarDisplayBucket, number | null>;
   heatMapRefs: readonly HeatMapRef[];
-  bandMatchRatesByBandKey?: ReadonlyMap<string, number | null>;
   resolvedRosterWeight: number;
   currentWeight: number | null;
   targetBandMidpoint: number | null;
-  currentMatchrate: number | null;
-  targetBandMatchrate: number | null;
-  resultingMatchrate: number | null;
   currentScore: number | null;
   currentBandLabel: string;
   targetBandLabel: string;
@@ -124,43 +119,6 @@ function formatFullWeight(value: number | null | undefined): string {
     return "unknown";
   }
   return Math.trunc(value).toLocaleString("en-US");
-}
-
-function normalizeMatchrate(value: number | null | undefined): number | null {
-  if (value === null || value === undefined || !Number.isFinite(value)) {
-    return null;
-  }
-
-  const normalized = Math.abs(value) > 1 ? value / 100 : value;
-  return Math.max(0, Math.min(1, normalized));
-}
-
-export function formatMatchratePercent(value: number | null | undefined): string {
-  const normalized = normalizeMatchrate(value);
-  return normalized === null ? "Unknown" : `${(normalized * 100).toFixed(2)}%`;
-}
-
-export function estimateMatchrateFromDeviation(input: {
-  bandMatchrate: number | null | undefined;
-  deviationScore: number | null | undefined;
-  penaltyConstant?: number;
-}): number | null {
-  if (
-    input.deviationScore === null ||
-    input.deviationScore === undefined ||
-    !Number.isFinite(input.deviationScore)
-  ) {
-    return null;
-  }
-
-  const bandMatchrate = normalizeMatchrate(input.bandMatchrate);
-  if (bandMatchrate === null) {
-    return null;
-  }
-
-  const penaltyConstant = input.penaltyConstant ?? COMPO_ADVICE_DEVIATION_PENALTY_CONSTANT;
-  const estimated = bandMatchrate - input.deviationScore * penaltyConstant;
-  return Math.max(0, Math.min(1, estimated));
 }
 
 function formatCompactWeight(value: number | null | undefined): string {
@@ -288,17 +246,6 @@ export function getAdjacentHeatMapRefs(input: {
     lower: index > 0 ? input.heatMapRefs[index - 1] ?? null : null,
     higher: index < input.heatMapRefs.length - 1 ? input.heatMapRefs[index + 1] ?? null : null,
   };
-}
-
-function getBandMatchrate(input: {
-  summary: Pick<CompoAdviceSummary, "currentProjection" | "bandMatchRatesByBandKey">;
-  heatMapRef: HeatMapRef | null;
-}): number | null {
-  if (!input.heatMapRef) {
-    return null;
-  }
-  const bandKey = getHeatMapRefBandKey(input.heatMapRef);
-  return input.summary.bandMatchRatesByBandKey?.get(bandKey) ?? null;
 }
 
 function getProfileDisplayBucket(profile: CompoCalculationProfile, calculationBucketId: string): CompoWarDisplayBucket | null {
@@ -829,7 +776,6 @@ export function evaluateCompoAdvice(input: {
   view: CompoAdviceView;
   base: CompoActualStateBaseMetrics;
   heatMapRefs: readonly HeatMapRef[];
-  bandMatchRatesByBandKey?: ReadonlyMap<string, number | null>;
   customBandIndex?: number | null;
   profile?: CompoCalculationProfile;
 }): CompoAdviceSummary {
@@ -861,24 +807,6 @@ export function evaluateCompoAdvice(input: {
           profile,
         })
       : null;
-  const currentBandMatchrate = getBandMatchrate({
-    summary: {
-      currentProjection,
-      bandMatchRatesByBandKey: input.bandMatchRatesByBandKey,
-    },
-    heatMapRef: currentProjection.selectedHeatMapRef,
-  });
-  const targetBandMatchrate = getBandMatchrate({
-    summary: {
-      currentProjection: targetProjection,
-      bandMatchRatesByBandKey: input.bandMatchRatesByBandKey,
-    },
-    heatMapRef: targetProjection.selectedHeatMapRef,
-  });
-  const currentMatchrate = estimateMatchrateFromDeviation({
-    bandMatchrate: currentBandMatchrate,
-    deviationScore: currentScore,
-  });
   const targetBandMidpoint = resolveAdviceTargetBandMidpoint({
     heatMapRefs: projectionState.heatMapRefs,
     selectedHeatMapRef: targetProjection.selectedHeatMapRef,
@@ -933,16 +861,9 @@ export function evaluateCompoAdvice(input: {
     projectedProjection,
     targetDeltaByBucket: targetProjection.deltaByBucket,
     heatMapRefs: projectionState.heatMapRefs,
-    bandMatchRatesByBandKey: input.bandMatchRatesByBandKey,
     resolvedRosterWeight: input.base.resolvedTotalWeight,
     currentWeight,
     targetBandMidpoint,
-    currentMatchrate,
-    targetBandMatchrate,
-    resultingMatchrate: estimateMatchrateFromDeviation({
-      bandMatchrate: targetBandMatchrate,
-      deviationScore: resultingScore,
-    }),
     currentScore,
     currentBandLabel,
     targetBandLabel,
@@ -1013,8 +934,6 @@ export function buildCompoAdviceContentLines(input: {
         : ""
     }`,
   );
-  lines.push(`Matchrate: ${formatMatchratePercent(input.summary.currentMatchrate)}`);
-  lines.push(`Band matchrate: ${formatMatchratePercent(input.summary.targetBandMatchrate)}`);
   lines.push(
     `Band midpoint: ${formatBandMidpointLine({
       currentWeight: input.summary.currentWeight,
@@ -1049,7 +968,6 @@ export function buildCompoAdviceContentLines(input: {
     }`,
   );
   lines.push(`Deviation Score: **${formatScore(input.summary.resultingScore)}**`);
-  lines.push(`Matchrate: ${formatMatchratePercent(input.summary.resultingMatchrate)}`);
   const adjacent = getAdjacentHeatMapRefs({
     heatMapRefs: input.summary.heatMapRefs,
     selectedHeatMapRef: input.summary.targetHeatMapRef,
@@ -1060,19 +978,9 @@ export function buildCompoAdviceContentLines(input: {
     }`,
   );
   lines.push(
-    `Matchrate: ${formatMatchratePercent(
-      getBandMatchrate({ summary: input.summary, heatMapRef: adjacent.lower }),
-    )}`,
-  );
-  lines.push(
     `Higher band: ${
       adjacent.higher ? `**${formatHeatMapRefBandLabel(adjacent.higher)}**` : "N/A"
     }`,
-  );
-  lines.push(
-    `Matchrate: ${formatMatchratePercent(
-      getBandMatchrate({ summary: input.summary, heatMapRef: adjacent.higher }),
-    )}`,
   );
   if (
     input.summary.statusText &&
@@ -1090,14 +998,12 @@ export function buildCompoAdviceContentLines(input: {
 export function buildWarAdviceSummary(input: {
   base: CompoActualStateBaseMetrics;
   heatMapRefs: readonly HeatMapRef[];
-  bandMatchRatesByBandKey?: ReadonlyMap<string, number | null>;
 }): CompoAdviceSummary {
   return evaluateCompoAdvice({
     mode: "war",
     view: "raw",
     base: input.base,
     heatMapRefs: input.heatMapRefs,
-    bandMatchRatesByBandKey: input.bandMatchRatesByBandKey,
   });
 }
 
@@ -1105,21 +1011,18 @@ export function buildActualAdviceSummary(input: {
   base: CompoActualStateBaseMetrics;
   heatMapRefs: readonly HeatMapRef[];
   view: Exclude<CompoAdviceView, "custom">;
-  bandMatchRatesByBandKey?: ReadonlyMap<string, number | null>;
 }): CompoAdviceSummary {
   return evaluateCompoAdvice({
     mode: "actual",
     view: input.view,
     base: input.base,
     heatMapRefs: input.heatMapRefs,
-    bandMatchRatesByBandKey: input.bandMatchRatesByBandKey,
   });
 }
 
 export function buildCustomAdviceSummary(input: {
   base: CompoActualStateBaseMetrics;
   heatMapRefs: readonly HeatMapRef[];
-  bandMatchRatesByBandKey?: ReadonlyMap<string, number | null>;
   customBandIndex?: number | null;
 }): CompoAdviceSummary {
   return evaluateCompoAdvice({
@@ -1127,7 +1030,6 @@ export function buildCustomAdviceSummary(input: {
     view: "custom",
     base: input.base,
     heatMapRefs: input.heatMapRefs,
-    bandMatchRatesByBandKey: input.bandMatchRatesByBandKey,
     customBandIndex: input.customBandIndex,
   });
 }
@@ -1141,7 +1043,5 @@ export const resolveCustomHeatMapRefForTest = resolveCustomHeatMapRef;
 export const buildCompoAdviceContentLinesForTest = buildCompoAdviceContentLines;
 export const formatFullWeightForTest = formatFullWeight;
 export const formatSignedCompoAdviceDeltaForTest = formatSignedCompoAdviceDelta;
-export const formatMatchratePercentForTest = formatMatchratePercent;
-export const estimateMatchrateFromDeviationForTest = estimateMatchrateFromDeviation;
 export const getAdjacentHeatMapRefsForTest = getAdjacentHeatMapRefs;
 export const resolveAdviceTargetBandMidpointForTest = resolveAdviceTargetBandMidpoint;

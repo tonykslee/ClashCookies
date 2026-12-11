@@ -6,6 +6,7 @@ import { PointsSyncService } from "../PointsSyncService";
 import { WarComplianceService } from "../WarComplianceService";
 import { WarPlanViolationService } from "../WarPlanViolationService";
 import { SyncCycleService } from "../SyncCycleService";
+import { BlacklistClanService } from "../BlacklistClanService";
 import {
   type EventType,
   type FwaLoseStyle,
@@ -1393,6 +1394,32 @@ export class WarEventHistoryService {
       return null;
     }
     const persistedWarId = Math.trunc(Number(warIdResult.persistedWarId));
+
+    // Registry auto-registration: only a live, exact CurrentWar row that a leader explicitly
+    // confirmed as BL qualifies. Recovery has no snapshot, and inferred/unknown types never register.
+    if (
+      !payload.recovery &&
+      currentWarExact &&
+      payload.matchType === "BL" &&
+      currentSnapshot?.matchType === "BL" &&
+      currentSnapshot.inferredMatchType === false
+    ) {
+      try {
+        const registration = await new BlacklistClanService().registerConfirmedBlacklistOpponent({
+          opponentTag,
+          opponentName: payload.opponentName ?? currentSnapshot.opponentName ?? null,
+          warId: persistedWarId,
+          warStartTime,
+        });
+        console.info(
+          `[blacklist-registry] event=confirmed_war_registration outcome=${registration.outcome} war_id=${persistedWarId} opponent=${opponentTag}`,
+        );
+      } catch (error) {
+        console.warn(
+          `[blacklist-registry] event=confirmed_war_registration outcome=failure war_id=${persistedWarId} error=${formatError(error)}`,
+        );
+      }
+    }
 
     try {
       const historyReader = (prisma as unknown as {

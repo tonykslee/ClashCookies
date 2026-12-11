@@ -251,6 +251,13 @@ function formatMoveLine(input: {
     }),
     formatShortWeight(input.move.filler.resolvedWeight),
     `⚜️ ${sourceLabel}`,
+    ...(input.move.coordination
+      ? [
+          input.move.coordination.role === "transfer"
+            ? "↔ opens a slot: backfill planned"
+            : "↔ backfills a transfer",
+        ]
+      : []),
   ].join(" | ");
 }
 
@@ -1130,3 +1137,4 @@ export const buildInGameClanProfileUrlForTest = buildInGameClanProfileUrl;
 export const formatDiscordMarkdownLinkForTest = formatDiscordMarkdownLink;
 export const formatShortWeightForTest = formatShortWeight;
 export const normalizeLinkTagForTest = normalizeLinkTag;
+export const formatMoveLineForTest = formatMoveLine;

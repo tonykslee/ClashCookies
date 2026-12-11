@@ -34,6 +34,7 @@ vi.mock("../src/prisma", () => ({
 }));
 
 import { WarEventHistoryService } from "../src/services/war-events/history";
+import { BlacklistClanService } from "../src/services/BlacklistClanService";
 
 describe("WarEventHistoryService.persistWarEndHistory", () => {
   afterEach(() => {
@@ -585,6 +586,84 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
         opponentClanTag: "#0PP",
         warStartTime: archiveStart,
       },
+    });
+  });
+
+  describe("confirmed blacklist registry registration", () => {
+    function setup(currentWarOverride: Record<string, unknown>) {
+      const { service } = buildService([]);
+      const stagedRows = [makeWarAttackRow("#P1")];
+      configureArchiveTransaction({
+        stagedRows,
+        durablePayload: makeArchivePayload({ tags: ["#P1"], teamSize: 1 }),
+      });
+      prismaMock.currentWar.findFirst.mockResolvedValue({
+        guildId: "g1",
+        inferredMatchType: false,
+        matchType: "BL",
+        state: "inWar",
+        outcome: null,
+        clanName: "Alpha",
+        opponentTag: "#OPP",
+        opponentName: "Beta",
+        startTime: archiveStart,
+        endTime: archiveEnd,
+        updatedAt: new Date("2026-03-30T00:45:00.000Z"),
+        ...currentWarOverride,
+      });
+      const register = vi
+        .spyOn(BlacklistClanService.prototype, "registerConfirmedBlacklistOpponent")
+        .mockResolvedValue({ outcome: "added", clanTag: "#0PP", sourceLabel: "confirmed-war:99" });
+      return { service, register };
+    }
+
+    it("registers the opponent of a leader-confirmed BL war with the archived war id", async () => {
+      const { service, register } = setup({});
+      await expect(
+        service.persistWarEndHistory(makeArchiveInput({ matchType: "BL" })),
+      ).resolves.toBe(99);
+      expect(register).toHaveBeenCalledTimes(1);
+      expect(register).toHaveBeenCalledWith(
+        expect.objectContaining({ warId: 99, warStartTime: archiveStart, opponentName: "Beta" }),
+      );
+    });
+
+    it("never registers an inferred BL war", async () => {
+      const { service, register } = setup({ inferredMatchType: true });
+      await service.persistWarEndHistory(makeArchiveInput({ matchType: "BL" }));
+      expect(register).not.toHaveBeenCalled();
+    });
+
+    it("never registers when the unconfirmed flag is unknown", async () => {
+      const { service, register } = setup({ inferredMatchType: null });
+      await service.persistWarEndHistory(makeArchiveInput({ matchType: "BL" }));
+      expect(register).not.toHaveBeenCalled();
+    });
+
+    it("never registers a confirmed non-BL war", async () => {
+      const { service, register } = setup({ matchType: "FWA" });
+      await service.persistWarEndHistory(makeArchiveInput({ matchType: "FWA" }));
+      expect(register).not.toHaveBeenCalled();
+    });
+
+    it("never registers when the ended war type is BL but the confirmed row says otherwise", async () => {
+      const { service, register } = setup({ matchType: "FWA" });
+      await service.persistWarEndHistory(makeArchiveInput({ matchType: "BL" }));
+      expect(register).not.toHaveBeenCalled();
+    });
+
+    it("never registers from a CurrentWar row that is a different war", async () => {
+      const { service, register } = setup({ opponentTag: "#OTHER" });
+      await service.persistWarEndHistory(makeArchiveInput({ matchType: "BL" })).catch(() => null);
+      expect(register).not.toHaveBeenCalled();
+    });
+
+    it("does not fail the archive when registration fails", async () => {
+      const { service, register } = setup({});
+      register.mockRejectedValue(new Error("db down"));
+      await expect(
+        service.persistWarEndHistory(makeArchiveInput({ matchType: "BL" })),
+      ).resolves.toBe(99);
     });
   });
 

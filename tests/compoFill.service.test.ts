@@ -2108,3 +2108,22 @@ describe("/compo fill service", () => {
     );
   });
 });
+
+describe("fill move line coordination", () => {
+  const baseMove = (coordination: any) =>
+    ({
+      sequence: 1,
+      coordination,
+      filler: { playerTag: "#P1", playerName: "Alice", resolvedWeight: 165000, sourceClanTag: "#SRC", sourceClanName: "Source" },
+    }) as any;
+
+  it("marks a transfer and its backfill, and leaves a plain move unchanged", async () => {
+    const { formatMoveLineForTest } = await import("../src/services/CompoFillService");
+    const plain = formatMoveLineForTest({ move: baseMove(null), linkedDiscordUserId: null });
+    const transfer = formatMoveLineForTest({ move: baseMove({ role: "transfer", partnerSequence: 2 }), linkedDiscordUserId: null });
+    const backfill = formatMoveLineForTest({ move: baseMove({ role: "backfill", partnerSequence: 1 }), linkedDiscordUserId: null });
+    expect(plain).not.toContain("↔");
+    expect(transfer).toBe(`${plain} | ↔ opens a slot: backfill planned`);
+    expect(backfill).toBe(`${plain} | ↔ backfills a transfer`);
+  });
+});
