@@ -1333,19 +1333,32 @@ export async function handleFwaBaseSwapCwlPreviewInteraction(
     if (published) {
       // Publication may be partial: never offer a second send from the same preview.
       deleteCwlPreviewSession(session.key);
-    } else {
-      bumpCwlPreviewRevision(session);
-      session.status = "editing";
+      await interaction
+        .editReply({
+          content:
+            "Publishing the base-swap hit an error and may be partial. Check the channel before running the command again.",
+          components: [],
+          allowedMentions: noMentions,
+        })
+        .catch(() => undefined);
+      return;
     }
-    await interaction
+    // Nothing was posted. Session state (lineup/link refresh) may have changed since the requester last saw it,
+    // so retry controls are only offered together with the complete current preview; otherwise invalidate.
+    bumpCwlPreviewRevision(session);
+    session.status = "editing";
+    session.notice = session.notice
+      ? `${session.notice} Could not finish confirming; nothing was posted.`
+      : "Could not confirm the base-swap; nothing was posted. Review and confirm again.";
+    const rendered = await interaction
       .editReply({
-        content: published
-          ? "Publishing the base-swap hit an error and may be partial. Check the channel before running the command again."
-          : "Could not confirm the base-swap. Nothing was posted; try Confirm again.",
-        components: published ? [] : buildCwlPreviewComponents(session),
+        content: renderCwlPreviewContent(session),
+        components: buildCwlPreviewComponents(session),
         allowedMentions: noMentions,
       })
-      .catch(() => undefined);
+      .then(() => true)
+      .catch(() => false);
+    if (!rendered) deleteCwlPreviewSession(session.key);
   }
 }
 

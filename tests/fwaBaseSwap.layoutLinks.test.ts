@@ -5500,6 +5500,35 @@ describe("CWL base-swap preview workflow", () => {
     expect(queued.reply).toHaveBeenCalled();
   });
 
+  it("never offers confirm for unseen changed state when the stale-context preview edit fails", async () => {
+    const { run, session } = await startPreview();
+    const changed = buildCwlRosterResolution();
+    changed.roster.rosterMembers[4]!.discordUserId = "9999";
+    baseSwapRosterMock.resolveBaseSwapRosterForClan.mockResolvedValue(changed);
+
+    // The refresh edit fails once; the recovery edit must show the complete updated preview.
+    const failing = makeCwlPreviewComponent({ session, action: "confirm", run });
+    failing.editReply.mockRejectedValueOnce(new Error("discord edit failed"));
+    await handleFwaBaseSwapCwlPreviewInteraction(failing.interaction as any);
+
+    expect(run.interactionChannelSend).not.toHaveBeenCalled();
+    const recovered = failing.editReply.mock.calls.at(-1)?.[0];
+    expect(String(recovered.content)).toContain("<@9999>");
+    expect(String(recovered.content)).toContain("Player5");
+    expect(recovered.components.length).toBeGreaterThan(0);
+    expect(session.entries[1]!.discordUserId).toBe("9999");
+
+    // If the recovery render fails too, the session is invalidated instead of leaving unseen state confirmable.
+    baseSwapRosterMock.resolveBaseSwapRosterForClan.mockResolvedValue(
+      buildCwlRosterResolution({ roundDay: 8 }),
+    );
+    const doubleFail = makeCwlPreviewComponent({ session, action: "confirm", run });
+    doubleFail.editReply.mockRejectedValue(new Error("discord down"));
+    await handleFwaBaseSwapCwlPreviewInteraction(doubleFail.interaction as any);
+    expect(listCwlPreviewSessionsForTest()).toHaveLength(0);
+    expect(run.interactionChannelSend).not.toHaveBeenCalled();
+  });
+
   describe("split delivery under the same confirmation", () => {
     const bigRoster = () =>
       buildCwlRosterResolution({
