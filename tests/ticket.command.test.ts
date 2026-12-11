@@ -66,6 +66,13 @@ function modal(customId: string, isAdmin: boolean) {
   return interaction;
 }
 
+/** Purpose: a panel message whose fresh copy carries one dropdown row, as Discord returns it. */
+function componentMessage() {
+  const row = { toJSON: () => ({ type: 1, components: [{ type: 3, custom_id: "ticket:open:panel-1", placeholder: "Pick one" }] }) };
+  const fresh: any = { id: "message-1", components: [row], edit: vi.fn(async () => undefined) };
+  return { id: "message-1", edit: vi.fn(async () => undefined), fetch: vi.fn(async () => fresh), fresh };
+}
+
 /** Purpose: build a panel selection or claim click made by a member. */
 function component(customId: string) {
   return {
@@ -75,7 +82,7 @@ function component(customId: string) {
     guild: { id: GUILD_ID },
     channelId: "channel-1",
     channel: { send: vi.fn(async () => undefined) },
-    message: { id: "message-1", edit: vi.fn(async () => undefined) },
+    message: componentMessage(),
     user: { id: "user-1", username: "alice", globalName: "Alice", bot: false },
     member: { displayName: "Ally" },
     inGuild: () => true,
@@ -134,7 +141,12 @@ describe("/ticket permissions", () => {
 describe("/ticket staff commands", () => {
   /** Purpose: build a slash command invocation with the given options. */
   function slash(group: string | null, sub: string, options: Record<string, unknown>) {
-    const read = (name: string) => options[name] ?? null;
+    // Like discord.js, a required option that was not supplied is an error, not null.
+    const read = (name: string, required?: boolean) => {
+      const value = options[name] ?? null;
+      if (required && value === null) throw new Error(`Required option "${name}" not found.`);
+      return value;
+    };
     // Assigned onto the same object, so deferring it is visible to the code under test.
     const interaction: any = Object.assign(modal("x", false), {
       channelId: "channel-1",
@@ -205,7 +217,7 @@ describe("/ticket staff commands", () => {
     expect(json[1]).toMatchObject({ title: "Hi user-1", color: 0x112233, footer: { text: "Ticket #1" } });
   });
 
-  it("sets and clears the guild default embed color", async () => {
+  it("sets and clears the guild default embed color without any type key", async () => {
     const set = vi.spyOn(ticketConfigService, "setDefaultEmbedColor").mockResolvedValue({ defaultEmbedColor: "#FF8800" } as any);
     const interaction = slash("embed", "default", { color: "#ff8800" });
     interaction.memberPermissions = new PermissionsBitField(PermissionsBitField.Flags.Administrator);
@@ -450,6 +462,91 @@ describe("/ticket interactions", () => {
     });
     expect(interaction.editReply.mock.calls[0][0].content).toContain("already have an open ticket");
     expect(interaction.editReply.mock.calls[0][0].content).toContain("<#channel-9>");
+  });
+
+  describe("dropdown reset", () => {
+    const resets = (interaction: any) => interaction.message.fresh.edit.mock.calls;
+
+    it.each([
+      ["a created ticket", { outcome: "opened", number: 5, channelId: "channel-9" }, "Your ticket is ready"],
+      ["an existing ticket", { outcome: "existing", number: 4, channelId: "channel-9" }, "already have an open ticket"],
+      ["a ticket still provisioning", { outcome: "pending", number: 6, channelId: null }, "still being set up"],
+    ])("resets the dropdown after %s", async (_name, result, text) => {
+      vi.stubEnv("POLLING_ENV", "dev");
+      vi.spyOn(ticketLifecycleService, "open").mockResolvedValue(result as any);
+      const interaction = component("ticket:open:panel-1");
+      await handleTicketPanelSelect(interaction);
+      expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+      expect(interaction.editReply.mock.calls[0][0].content).toContain(text);
+      // The same panel message, its own components only: nothing is recreated or republished.
+      expect(interaction.message.fetch).toHaveBeenCalledTimes(1);
+      expect(resets(interaction)).toHaveLength(1);
+      expect(Object.keys(resets(interaction)[0][0])).toEqual(["components"]);
+      expect(resets(interaction)[0][0].components[0].components[0]).toMatchObject({ custom_id: "ticket:open:panel-1" });
+      expect(interaction.message.edit).not.toHaveBeenCalled();
+      expect(interaction.channel.send).not.toHaveBeenCalled();
+    });
+
+    it("resets after a handled failure and still answers privately", async () => {
+      vi.stubEnv("POLLING_ENV", "dev");
+      vi.spyOn(ticketLifecycleService, "open").mockRejectedValue(new TicketConfigError("This ticket type is not available."));
+      const interaction = component("ticket:open:panel-1");
+      await handleTicketPanelSelect(interaction);
+      expect(interaction.editReply.mock.calls[0][0].content).toContain("not available");
+      expect(resets(interaction)).toHaveLength(1);
+    });
+
+    it("resets after an unexpected failure without leaking details", async () => {
+      vi.stubEnv("POLLING_ENV", "dev");
+      vi.spyOn(ticketLifecycleService, "open").mockRejectedValue(new Error("db password leaked"));
+      const interaction = component("ticket:open:panel-1");
+      await handleTicketPanelSelect(interaction);
+      expect(interaction.editReply.mock.calls[0][0].content).not.toContain("leaked");
+      expect(resets(interaction)).toHaveLength(1);
+    });
+
+    it("resets when opening is unavailable", async () => {
+      vi.stubEnv("POLLING_ENV", "prod");
+      const interaction = component("ticket:open:panel-1");
+      await handleTicketPanelSelect(interaction);
+      expect(interaction.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+      expect(resets(interaction)).toHaveLength(1);
+    });
+
+    it("lets the same type be chosen again, once per selection, with duplicate protection left to the service", async () => {
+      vi.stubEnv("POLLING_ENV", "dev");
+      const open = vi
+        .spyOn(ticketLifecycleService, "open")
+        .mockResolvedValueOnce({ outcome: "opened", number: 5, channelId: "channel-9" })
+        .mockResolvedValueOnce({ outcome: "existing", number: 5, channelId: "channel-9" });
+      const first = component("ticket:open:panel-1");
+      const second = component("ticket:open:panel-1");
+      await handleTicketPanelSelect(first);
+      await handleTicketPanelSelect(second);
+      expect(open).toHaveBeenCalledTimes(2);
+      expect(second.editReply.mock.calls[0][0].content).toContain("already have an open ticket");
+      expect(resets(first)).toHaveLength(1);
+      expect(resets(second)).toHaveLength(1);
+    });
+
+    it("does not let a failed reset change the member's reply", async () => {
+      vi.stubEnv("POLLING_ENV", "dev");
+      vi.spyOn(ticketLifecycleService, "open").mockResolvedValue({ outcome: "opened", number: 5, channelId: "channel-9" });
+      const interaction = component("ticket:open:panel-1");
+      interaction.message.fetch.mockRejectedValue(new Error("Missing Access"));
+      await expect(handleTicketPanelSelect(interaction)).resolves.toBeUndefined();
+      expect(interaction.editReply.mock.calls[0][0].content).toContain("Your ticket is ready");
+    });
+
+    it("re-reads the message so a concurrently republished panel is not overwritten with a stale copy", async () => {
+      vi.stubEnv("POLLING_ENV", "dev");
+      vi.spyOn(ticketLifecycleService, "open").mockResolvedValue({ outcome: "opened", number: 5, channelId: "channel-9" });
+      const interaction = component("ticket:open:panel-1");
+      const republished = { toJSON: () => ({ type: 1, components: [{ type: 3, custom_id: "ticket:open:panel-1", placeholder: "New menu" }] }) };
+      interaction.message.fresh.components = [republished];
+      await handleTicketPanelSelect(interaction);
+      expect(resets(interaction)[0][0].components[0].components[0].placeholder).toBe("New menu");
+    });
   });
 
   it("disables the button and announces a successful claim without pinging", async () => {
