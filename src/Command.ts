@@ -11,6 +11,12 @@ export interface Command {
   options?: any[];
   /** Purpose: opt a command out of framework-added visibility controls when its response policy is fixed. */
   suppressVisibilityOption?: boolean;
+  /**
+   * Purpose: document that `run` itself requires this audience, whatever the listener allows, for the
+   * whole command or one subcommand group. Descriptive only (published by the REST API); it does not
+   * authorize or deny anything.
+   */
+  enforcedAudience?: { audience: "administrator"; subcommandGroup?: string };
   run: (
     client: Client,
     interaction: ChatInputCommandInteraction,

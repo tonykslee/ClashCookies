@@ -19,6 +19,7 @@ import {
   shouldEmitStartupRetrySummary,
 } from "./services/StartupCommandRegistrationService";
 import { startHealthcheckServer } from "./services/HealthcheckServer";
+import { startDuskApiServer } from "./services/api/DuskApiServer";
 import { prisma } from "./prisma";
 import "dotenv/config";
 import { dozzleLog } from "./helper/dozzleLogger";
@@ -69,6 +70,9 @@ startHealthcheckServer({
   },
   isDiscordReady: () => client.isReady(),
 });
+
+// Read-only REST API on its own listener. Does nothing unless DUSK_API_ENABLED is set.
+startDuskApiServer(process.env);
 
 // Register listeners once before login attempts.
 interactionCreate(client, cocService);

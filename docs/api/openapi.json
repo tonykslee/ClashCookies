@@ -1,0 +1,1242 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Dusk REST API",
+    "version": "1.0.0",
+    "description": "Read-only, server-to-server API for Dusk. Never call it from a browser: the credential must stay on your server. No CORS headers are sent."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8081",
+      "description": "Local. No public deployment exists yet."
+    }
+  ],
+  "security": [
+    {
+      "serviceKey": []
+    }
+  ],
+  "paths": {
+    "/api/v1/commands": {
+      "get": {
+        "operationId": "listCommands",
+        "summary": "Command directory",
+        "description": "Every registered slash command path, grouped into categories. Takes no query parameters.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommandsResponse"
+                },
+                "example": {
+                  "apiVersion": "v1",
+                  "categories": [
+                    {
+                      "name": "General",
+                      "description": "",
+                      "commands": [
+                        {
+                          "name": "help",
+                          "command": "help",
+                          "subcommandGroup": null,
+                          "subcommand": null,
+                          "description": "Browse commands, examples, and usage details",
+                          "usage": "/help [command:text] [visibility:text]",
+                          "examples": [
+                            "/help",
+                            "/help command:sheet",
+                            "/help visibility:public"
+                          ],
+                          "options": [
+                            {
+                              "name": "command",
+                              "description": "Jump directly to one command",
+                              "type": "text",
+                              "required": false,
+                              "autocomplete": true
+                            },
+                            {
+                              "name": "visibility",
+                              "description": "Response visibility",
+                              "type": "text",
+                              "required": false,
+                              "autocomplete": false,
+                              "choices": [
+                                "private",
+                                "public"
+                              ]
+                            }
+                          ],
+                          "defaultAudience": "everyone",
+                          "permission": ""
+                        }
+                      ]
+                    },
+                    {
+                      "name": "Layout",
+                      "description": "Create or update a tracked Clash layout post.",
+                      "commands": [
+                        {
+                          "name": "layout post",
+                          "command": "layout",
+                          "subcommandGroup": null,
+                          "subcommand": "post",
+                          "description": "Create or reuse a tracked Clash layout post",
+                          "usage": "/layout post <link:text> [title:text] [description:text] [image:file] [img-url:text] [alert-type:text] [alert-channel:#channel]",
+                          "examples": [
+                            "/layout post link:https://link.clashofclans.com/en?action=OpenLayout&id=TH18... image:base.png",
+                            "/layout post link:https://link.clashofclans.com/en?action=OpenLayout&id=TH18... title:\"TH18 War Base\""
+                          ],
+                          "options": [
+                            {
+                              "name": "link",
+                              "description": "Clash layout link",
+                              "type": "text",
+                              "required": true,
+                              "autocomplete": false
+                            },
+                            {
+                              "name": "title",
+                              "description": "Optional public layout title",
+                              "type": "text",
+                              "required": false,
+                              "autocomplete": false
+                            },
+                            {
+                              "name": "description",
+                              "description": "Optional description shown through Info",
+                              "type": "text",
+                              "required": false,
+                              "autocomplete": false
+                            },
+                            {
+                              "name": "image",
+                              "description": "Optional image attachment",
+                              "type": "file",
+                              "required": false,
+                              "autocomplete": false
+                            },
+                            {
+                              "name": "img-url",
+                              "description": "Optional public image URL",
+                              "type": "text",
+                              "required": false,
+                              "autocomplete": false
+                            },
+                            {
+                              "name": "alert-type",
+                              "description": "Expiration alert policy",
+                              "type": "text",
+                              "required": false,
+                              "autocomplete": false,
+                              "choices": [
+                                "None",
+                                "DM",
+                                "Default channel",
+                                "DM + default channel",
+                                "Custom channel"
+                              ]
+                            },
+                            {
+                              "name": "alert-channel",
+                              "description": "Custom expiration alert channel",
+                              "type": "channel",
+                              "required": false,
+                              "autocomplete": false
+                            }
+                          ],
+                          "defaultAudience": "administrator",
+                          "permission": "Admin"
+                        },
+                        {
+                          "name": "layout update",
+                          "command": "layout",
+                          "subcommandGroup": null,
+                          "subcommand": "update",
+                          "description": "Replace the link in an existing tracked layout post",
+                          "usage": "/layout update <message-id:text> <link:text>",
+                          "examples": [
+                            "/layout update message-id:123456789012345678 link:https://link.clashofclans.com/en?action=OpenLayout&id=TH18..."
+                          ],
+                          "options": [
+                            {
+                              "name": "message-id",
+                              "description": "Original Discord message ID or full message URL",
+                              "type": "text",
+                              "required": true,
+                              "autocomplete": false
+                            },
+                            {
+                              "name": "link",
+                              "description": "Replacement Clash layout link",
+                              "type": "text",
+                              "required": true,
+                              "autocomplete": false
+                            }
+                          ],
+                          "defaultAudience": "administrator",
+                          "permission": "Admin"
+                        }
+                      ]
+                    },
+                    {
+                      "name": "Potion",
+                      "description": "Calculate upgrade finish time with potion boosts.",
+                      "commands": [
+                        {
+                          "name": "potion calc",
+                          "command": "potion",
+                          "subcommandGroup": null,
+                          "subcommand": "calc",
+                          "description": "Calculate when an upgrade finishes with immediate potion boosts",
+                          "usage": "/potion calc <type:text> <time-left:text> [num-pots:number] [boost-remaining:text] [helper-level:number] [helper-next-in:text]",
+                          "examples": [
+                            "/potion calc type:builder time-left:2d6h num-pots:2",
+                            "/potion calc type:builder time-left:2d6h num-pots:2 boost-remaining:37m",
+                            "/potion calc type:builder time-left:17h",
+                            "/potion calc type:builder time-left:17h helper-level:5 helper-next-in:2h",
+                            "/potion calc type:research time-left:5d12h num-pots:3",
+                            "/potion calc type:clocktower time-left:7h num-pots:1"
+                          ],
+                          "options": [
+                            {
+                              "name": "type",
+                              "description": "Potion type",
+                              "type": "text",
+                              "required": true,
+                              "autocomplete": false,
+                              "choices": [
+                                "Builder Potion",
+                                "Research Potion",
+                                "Pet Potion",
+                                "Clock Tower Potion"
+                              ]
+                            },
+                            {
+                              "name": "time-left",
+                              "description": "Upgrade time left, like 3d12h45m or 12h30m",
+                              "type": "text",
+                              "required": true,
+                              "autocomplete": false
+                            },
+                            {
+                              "name": "num-pots",
+                              "description": "Number of potions to activate",
+                              "type": "number",
+                              "required": false,
+                              "autocomplete": false
+                            },
+                            {
+                              "name": "boost-remaining",
+                              "description": "Real-world time remaining on an active boost",
+                              "type": "text",
+                              "required": false,
+                              "autocomplete": false
+                            },
+                            {
+                              "name": "helper-level",
+                              "description": "Builder's Apprentice (1-8) or Lab Assistant (1-12)",
+                              "type": "number",
+                              "required": false,
+                              "autocomplete": false
+                            },
+                            {
+                              "name": "helper-next-in",
+                              "description": "Time until the next helper work session, like 0m or 2h30m",
+                              "type": "text",
+                              "required": false,
+                              "autocomplete": false
+                            }
+                          ],
+                          "defaultAudience": "everyone",
+                          "permission": ""
+                        }
+                      ]
+                    },
+                    {
+                      "name": "Remindme",
+                      "description": "Configure recurring personal activity reminders and manage recruitment reminders.",
+                      "commands": [
+                        {
+                          "name": "remindme list",
+                          "command": "remindme",
+                          "subcommandGroup": null,
+                          "subcommand": "list",
+                          "description": "List your active reminders",
+                          "usage": "/remindme list",
+                          "examples": [
+                            "/remindme list"
+                          ],
+                          "options": [],
+                          "defaultAudience": "everyone",
+                          "permission": ""
+                        },
+                        {
+                          "name": "remindme remove",
+                          "command": "remindme",
+                          "subcommandGroup": null,
+                          "subcommand": "remove",
+                          "description": "Remove one or more of your active reminders",
+                          "usage": "/remindme remove",
+                          "examples": [
+                            "/remindme remove"
+                          ],
+                          "options": [],
+                          "defaultAudience": "everyone",
+                          "permission": ""
+                        },
+                        {
+                          "name": "remindme set",
+                          "command": "remindme",
+                          "subcommandGroup": null,
+                          "subcommand": "set",
+                          "description": "Create one or more reminders for your linked player tags",
+                          "usage": "/remindme set <type:text> <player_tags:text> <time_left:text> [method:text]",
+                          "examples": [
+                            "/remindme set type:WAR player_tags:#PYLQ0289 time_left:12h,2h",
+                            "/remindme set type:RAIDS player_tags:#PYLQ0289,#QGRJ2222 time_left:30m method:ping-me-here"
+                          ],
+                          "options": [
+                            {
+                              "name": "type",
+                              "description": "Reminder category",
+                              "type": "text",
+                              "required": true,
+                              "autocomplete": false,
+                              "choices": [
+                                "WAR",
+                                "CWL",
+                                "RAIDS",
+                                "GAMES"
+                              ]
+                            },
+                            {
+                              "name": "player_tags",
+                              "description": "One or more linked player tags (comma-separated)",
+                              "type": "text",
+                              "required": true,
+                              "autocomplete": true
+                            },
+                            {
+                              "name": "time_left",
+                              "description": "Reminder offsets in HhMm format (comma-separated), e.g. 12h,2h,30m",
+                              "type": "text",
+                              "required": true,
+                              "autocomplete": false
+                            },
+                            {
+                              "name": "method",
+                              "description": "Reminder delivery method",
+                              "type": "text",
+                              "required": false,
+                              "autocomplete": false,
+                              "choices": [
+                                "DM",
+                                "ping-me-here"
+                              ]
+                            }
+                          ],
+                          "defaultAudience": "everyone",
+                          "permission": ""
+                        }
+                      ]
+                    }
+                  ],
+                  "meta": {
+                    "categoryCount": 4,
+                    "commandCount": 7,
+                    "audienceBasis": "documented_defaults"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "414": {
+            "$ref": "#/components/responses/UriTooLong"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "431": {
+            "$ref": "#/components/responses/HeadersTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          }
+        }
+      }
+    },
+    "/api/v1/fwa/layouts": {
+      "get": {
+        "operationId": "listFwaLayouts",
+        "summary": "Canonical FWA layouts",
+        "description": "One entry per designated (Town Hall, type), ordered by type (RISINGDAWN, BASIC, ICE) then Town Hall. An empty list means nothing matched.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FwaLayoutsResponse"
+                },
+                "example": {
+                  "apiVersion": "v1",
+                  "layouts": [
+                    {
+                      "townhall": 17,
+                      "type": "RISINGDAWN",
+                      "title": "TH17 - R",
+                      "description": "Synthetic example war base.",
+                      "link": "https://link.clashofclans.com/en?action=OpenLayout&id=TH17%3AWB%3ASYNTHETIC_EXAMPLE_17",
+                      "imageUrl": "https://example.com/layouts/th17.png",
+                      "freshness": {
+                        "status": "known",
+                        "timestamp": "2026-12-05T18:30:00.000Z",
+                        "basis": "confirmed"
+                      }
+                    },
+                    {
+                      "townhall": 18,
+                      "type": "RISINGDAWN",
+                      "title": "TH18 - R",
+                      "description": null,
+                      "link": "https://link.clashofclans.com/en?action=OpenLayout&id=TH18%3AWB%3ASYNTHETIC_EXAMPLE_18",
+                      "imageUrl": null,
+                      "freshness": {
+                        "status": "known",
+                        "timestamp": "2026-12-01T09:00:00.000Z",
+                        "basis": "submitted"
+                      }
+                    },
+                    {
+                      "townhall": 18,
+                      "type": "ICE",
+                      "title": "TH18 - ICE",
+                      "description": null,
+                      "link": "https://link.clashofclans.com/en?action=OpenLayout&id=TH18%3AWB%3ASYNTHETIC_EXAMPLE_ICE",
+                      "imageUrl": null,
+                      "freshness": {
+                        "status": "unknown",
+                        "timestamp": null,
+                        "basis": null
+                      }
+                    }
+                  ],
+                  "meta": {
+                    "count": 3,
+                    "total": 3,
+                    "truncated": false,
+                    "filters": {
+                      "townhall": null,
+                      "type": null,
+                      "limit": 100
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "414": {
+            "$ref": "#/components/responses/UriTooLong"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "431": {
+            "$ref": "#/components/responses/HeadersTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          }
+        },
+        "parameters": [
+          {
+            "name": "townhall",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 8,
+              "maximum": 99
+            },
+            "description": "Exact Town Hall."
+          },
+          {
+            "name": "type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "RISINGDAWN",
+                "BASIC",
+                "ICE"
+              ]
+            },
+            "description": "Layout type, uppercase."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 100
+            },
+            "description": "Maximum entries."
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "serviceKey": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Server-side service key issued by the Dusk operator."
+      }
+    },
+    "headers": {
+      "RequestId": {
+        "schema": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "description": "Quote this when reporting a problem."
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Unknown, repeated or invalid query parameter, or malformed HTTP.",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/RequestId"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": {
+                "code": "invalid_request",
+                "message": "`type` must be one of RISINGDAWN, BASIC, ICE.",
+                "requestId": "00000000-0000-4000-8000-000000000000"
+              }
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "Missing or unrecognized credential. Returned for every path.",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/RequestId"
+          },
+          "WWW-Authenticate": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": {
+                "code": "unauthorized",
+                "message": "A valid service credential is required.",
+                "requestId": "00000000-0000-4000-8000-000000000000"
+              }
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "Unknown route (authenticated callers).",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/RequestId"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": {
+                "code": "not_found",
+                "message": "Unknown API route.",
+                "requestId": "00000000-0000-4000-8000-000000000000"
+              }
+            }
+          }
+        }
+      },
+      "MethodNotAllowed": {
+        "description": "Only GET is supported.",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/RequestId"
+          },
+          "Allow": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": {
+                "code": "method_not_allowed",
+                "message": "Only GET is supported.",
+                "requestId": "00000000-0000-4000-8000-000000000000"
+              }
+            }
+          }
+        }
+      },
+      "PayloadTooLarge": {
+        "description": "A request body was sent. None is accepted.",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/RequestId"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": {
+                "code": "payload_too_large",
+                "message": "Request bodies are not accepted.",
+                "requestId": "00000000-0000-4000-8000-000000000000"
+              }
+            }
+          }
+        }
+      },
+      "UriTooLong": {
+        "description": "URL longer than 1024 characters.",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/RequestId"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": {
+                "code": "uri_too_long",
+                "message": "The request URL is too long.",
+                "requestId": "00000000-0000-4000-8000-000000000000"
+              }
+            }
+          }
+        }
+      },
+      "HeadersTooLarge": {
+        "description": "Request headers exceed 8 KiB.",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/RequestId"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": {
+                "code": "headers_too_large",
+                "message": "Request headers are too large.",
+                "requestId": "00000000-0000-4000-8000-000000000000"
+              }
+            }
+          }
+        }
+      },
+      "RateLimited": {
+        "description": "More than 120 requests per minute for one credential, or more than 30 failed authentications per minute.",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/RequestId"
+          },
+          "Retry-After": {
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Seconds to wait."
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": {
+                "code": "rate_limited",
+                "message": "Too many requests.",
+                "requestId": "00000000-0000-4000-8000-000000000000"
+              }
+            }
+          }
+        }
+      },
+      "InternalError": {
+        "description": "Unexpected failure.",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/RequestId"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": {
+                "code": "internal_error",
+                "message": "The request could not be completed.",
+                "requestId": "00000000-0000-4000-8000-000000000000"
+              }
+            }
+          }
+        }
+      },
+      "Unavailable": {
+        "description": "`data_unavailable` (database read failed) or `overloaded` (8 requests already in progress). Retry later; do not treat as an empty result.",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/RequestId"
+          },
+          "Retry-After": {
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Seconds to wait."
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": {
+                "code": "data_unavailable",
+                "message": "Layout data is temporarily unavailable.",
+                "requestId": "00000000-0000-4000-8000-000000000000"
+              }
+            }
+          }
+        }
+      },
+      "Timeout": {
+        "description": "The read exceeded 5 seconds.",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/RequestId"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": {
+                "code": "timeout",
+                "message": "The request took too long.",
+                "requestId": "00000000-0000-4000-8000-000000000000"
+              }
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "CommandOption": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "description",
+          "type",
+          "required",
+          "autocomplete"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "text",
+              "number",
+              "true/false",
+              "user",
+              "channel",
+              "role",
+              "user or role",
+              "file"
+            ]
+          },
+          "required": {
+            "type": "boolean"
+          },
+          "autocomplete": {
+            "type": "boolean",
+            "description": "Discord suggests values while typing. Suggestions are not published."
+          },
+          "choices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Present only for fixed choices; display names as shown in Discord."
+          }
+        }
+      },
+      "Command": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "command",
+          "subcommandGroup",
+          "subcommand",
+          "description",
+          "usage",
+          "examples",
+          "options",
+          "defaultAudience",
+          "permission"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Full command path without the leading slash, e.g. `remindme set`."
+          },
+          "command": {
+            "type": "string",
+            "description": "Root command name."
+          },
+          "subcommandGroup": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subcommand": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": "string"
+          },
+          "usage": {
+            "type": "string",
+            "description": "Generated syntax. `<x>` is required, `[x]` optional."
+          },
+          "examples": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Examples from /help that start with this path. May be empty."
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CommandOption"
+            }
+          },
+          "defaultAudience": {
+            "type": "string",
+            "enum": [
+              "everyone",
+              "fwa_leader",
+              "administrator",
+              "ticket_staff",
+              "unknown"
+            ],
+            "description": "Built-in default for an invocation without options. NOT live authorization: server-specific role grants and exclusions, option-dependent checks and in-command checks can differ. `unknown` means there is no single documented default."
+          },
+          "permission": {
+            "type": "string",
+            "enum": [
+              "",
+              "Leader",
+              "Admin",
+              "Ticket staff",
+              "Unverified"
+            ],
+            "description": "Badge text for `defaultAudience`; empty for everyone."
+          }
+        }
+      },
+      "CommandCategory": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "description",
+          "commands"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "commands": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Command"
+            }
+          }
+        }
+      },
+      "CommandsResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "apiVersion",
+          "categories",
+          "meta"
+        ],
+        "properties": {
+          "apiVersion": {
+            "const": "v1"
+          },
+          "categories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CommandCategory"
+            }
+          },
+          "meta": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "categoryCount",
+              "commandCount",
+              "audienceBasis"
+            ],
+            "properties": {
+              "categoryCount": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "commandCount": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "audienceBasis": {
+                "const": "documented_defaults"
+              }
+            }
+          }
+        }
+      },
+      "Freshness": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "timestamp",
+          "basis"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "known",
+              "unknown"
+            ]
+          },
+          "timestamp": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Last confirmed opening, otherwise submission time."
+          },
+          "basis": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "confirmed",
+              "submitted",
+              null
+            ]
+          }
+        },
+        "description": "When the link was last known good. It is not an expiry guarantee. `unknown` has null timestamp and basis; do not infer a date."
+      },
+      "FwaLayout": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "townhall",
+          "type",
+          "title",
+          "description",
+          "link",
+          "imageUrl",
+          "freshness"
+        ],
+        "properties": {
+          "townhall": {
+            "type": "integer",
+            "minimum": 8
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "RISINGDAWN",
+              "BASIC",
+              "ICE"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Plain text with Discord mentions, IDs and Discord links removed."
+          },
+          "link": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uri",
+            "description": "Clash `OpenLayout` link; null if the stored value is not a valid layout link."
+          },
+          "imageUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uri",
+            "description": "Externally hosted https image. Null when there is none or it is hosted on Discord."
+          },
+          "freshness": {
+            "$ref": "#/components/schemas/Freshness"
+          }
+        }
+      },
+      "FwaLayoutsResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "apiVersion",
+          "layouts",
+          "meta"
+        ],
+        "properties": {
+          "apiVersion": {
+            "const": "v1"
+          },
+          "layouts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FwaLayout"
+            }
+          },
+          "meta": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "count",
+              "total",
+              "truncated",
+              "filters"
+            ],
+            "properties": {
+              "count": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "total": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Matches before `limit`."
+              },
+              "truncated": {
+                "type": "boolean"
+              },
+              "filters": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "townhall",
+                  "type",
+                  "limit"
+                ],
+                "properties": {
+                  "townhall": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "type": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "enum": [
+                      "RISINGDAWN",
+                      "BASIC",
+                      "ICE",
+                      null
+                    ]
+                  },
+                  "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "code",
+              "message",
+              "requestId"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "invalid_request",
+                  "unauthorized",
+                  "not_found",
+                  "method_not_allowed",
+                  "payload_too_large",
+                  "uri_too_long",
+                  "headers_too_large",
+                  "rate_limited",
+                  "internal_error",
+                  "overloaded",
+                  "data_unavailable",
+                  "timeout"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "description": "Human-readable; do not match on it."
+              },
+              "requestId": {
+                "type": "string",
+                "description": "Same value as the X-Request-Id header."
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

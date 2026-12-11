@@ -1,0 +1,364 @@
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import http, { IncomingMessage, ServerResponse } from "node:http";
+import { AddressInfo } from "node:net";
+import type { Duplex } from "node:stream";
+import { dozzleLog } from "../../helper/dozzleLogger";
+import { TelemetryIngestService } from "../telemetry/ingest";
+import { ApiError, ApiErrorCode } from "./apiError";
+import { buildCommandsResponse, CommandsResponse } from "./commandsResource";
+import {
+  buildFwaLayoutsResponse,
+  FwaLayoutsReader,
+  parseFwaLayoutsQuery,
+} from "./fwaLayoutsResource";
+
+const MIN_KEY_LENGTH = 32;
+const MAX_KEYS = 4;
+const MAX_HEADER_BYTES = 8 * 1024;
+const MAX_CONNECTIONS = 64;
+const RATE_WINDOW_MS = 60_000;
+
+export type DuskApiConfig = {
+  enabled: boolean;
+  host: string;
+  port: number;
+  keys: string[];
+  /** Set when the API is enabled but cannot start safely. */
+  problem: "missing_key" | "weak_key" | "too_many_keys" | "invalid_port" | null;
+};
+
+export type DuskApiLimits = {
+  maxUrlLength: number;
+  maxConcurrent: number;
+  requestsPerMinute: number;
+  failedAuthPerMinute: number;
+  handlerTimeoutMs: number;
+};
+
+export const DUSK_API_DEFAULT_LIMITS: DuskApiLimits = {
+  maxUrlLength: 1024,
+  maxConcurrent: 8,
+  requestsPerMinute: 120,
+  failedAuthPerMinute: 30,
+  handlerTimeoutMs: 5_000,
+};
+
+export type DuskApiRequestLog = {
+  requestId: string;
+  route: "commands" | "fwa_layouts" | "unmatched";
+  status: number;
+  code: ApiErrorCode | "ok";
+  durationMs: number;
+};
+
+export type DuskApiDependencies = {
+  keys: string[];
+  limits?: Partial<DuskApiLimits>;
+  layoutsReader?: FwaLayoutsReader;
+  loadCommands?: () => Promise<CommandsResponse>;
+  now?: () => Date;
+  recordRequest?: (entry: DuskApiRequestLog) => void;
+};
+
+/**
+ * Purpose: read the API's own settings. It is off unless explicitly enabled, binds to loopback by
+ * default, and is independent of the healthcheck listener and POLLING_MODE.
+ */
+export function resolveDuskApiConfigFromEnv(env: NodeJS.ProcessEnv): DuskApiConfig {
+  const enabled = ["1", "true", "yes", "on", "enabled"].includes(
+    String(env.DUSK_API_ENABLED ?? "").trim().toLowerCase(),
+  );
+  const rawPort = String(env.DUSK_API_PORT ?? "").trim();
+  const port = rawPort ? Number(rawPort) : 8081;
+  const keys = String(env.DUSK_API_KEYS ?? "")
+    .split(",")
+    .map((key) => key.trim())
+    .filter(Boolean);
+
+  let problem: DuskApiConfig["problem"] = null;
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) problem = "invalid_port";
+  else if (keys.length === 0) problem = "missing_key";
+  else if (keys.length > MAX_KEYS) problem = "too_many_keys";
+  else if (keys.some((key) => key.length < MIN_KEY_LENGTH || !/^[\x21-\x7e]+$/.test(key))) {
+    problem = "weak_key";
+  }
+
+  return {
+    enabled,
+    host: String(env.DUSK_API_HOST ?? "").trim() || "127.0.0.1",
+    port,
+    keys,
+    problem,
+  };
+}
+
+/** Purpose: compare credentials as fixed-length digests so timing does not reveal key content. */
+function digest(value: string): Uint8Array {
+  return new Uint8Array(createHash("sha256").update(value, "utf8").digest());
+}
+
+/** Purpose: bound events per fixed window with constant memory. */
+function createWindowCounter(limit: number, now: () => Date) {
+  let windowStart = 0;
+  let used = 0;
+  /** Purpose: consume one slot, or return the seconds to wait when the window is full. */
+  return (): number | null => {
+    const nowMs = now().getTime();
+    if (nowMs - windowStart >= RATE_WINDOW_MS) {
+      windowStart = nowMs;
+      used = 0;
+    }
+    if (used >= limit) return Math.max(1, Math.ceil((windowStart + RATE_WINDOW_MS - nowMs) / 1000));
+    used += 1;
+    return null;
+  };
+}
+
+/** Purpose: emit one privacy-safe record per request: no credential, query, address or payload. */
+function recordRequestTelemetry(entry: DuskApiRequestLog): void {
+  const line = `[dusk-api] event=request request_id=${entry.requestId} route=${entry.route} status=${entry.status} code=${entry.code} duration_ms=${entry.durationMs}`;
+  if (entry.status >= 500) dozzleLog.warn(line);
+  else dozzleLog.debug(line);
+  TelemetryIngestService.getInstance().recordApiTiming({
+    namespace: "dusk_api",
+    operation: entry.route,
+    source: "api",
+    status: entry.status < 400 ? "success" : "failure",
+    errorCode: entry.code === "ok" ? null : entry.code,
+    timeout: entry.code === "timeout",
+    durationMs: entry.durationMs,
+  });
+}
+
+/** Purpose: write the stable error envelope shared by every failure path. */
+function errorBody(code: ApiErrorCode, message: string, requestId: string): string {
+  return `${JSON.stringify({ error: { code, message, requestId } })}\n`;
+}
+
+/** Purpose: build the authenticated, bounded, read-only request handler for `/api/v1/`. */
+export function createDuskApiHandler(dependencies: DuskApiDependencies) {
+  const limits = { ...DUSK_API_DEFAULT_LIMITS, ...dependencies.limits };
+  const now = dependencies.now ?? (() => new Date());
+  const record = dependencies.recordRequest ?? recordRequestTelemetry;
+  const keyDigests = dependencies.keys.map(digest);
+  const keyCounters = keyDigests.map(() => createWindowCounter(limits.requestsPerMinute, now));
+  const failedAuthCounter = createWindowCounter(limits.failedAuthPerMinute, now);
+  let inFlight = 0;
+
+  // The registry is fixed for the life of the process, so the directory is built once.
+  let commandsCache: Promise<CommandsResponse> | null = null;
+  /** Purpose: reuse the built command directory, retrying only after a failed build. */
+  const loadCommands = (): Promise<CommandsResponse> => {
+    commandsCache ??= (dependencies.loadCommands ?? buildCommandsResponse)().catch((error) => {
+      commandsCache = null;
+      throw error;
+    });
+    return commandsCache;
+  };
+
+  const routes = {
+    "/api/v1/commands": {
+      name: "commands" as const,
+      /** Purpose: validate the request and return the deferred command directory read. */
+      prepare(params: URLSearchParams): () => Promise<unknown> {
+        if ([...params.keys()].length > 0) {
+          throw new ApiError(400, "invalid_request", "This endpoint takes no query parameters.");
+        }
+        return loadCommands;
+      },
+    },
+    "/api/v1/fwa/layouts": {
+      name: "fwa_layouts" as const,
+      /** Purpose: validate filters before any database work is scheduled. */
+      prepare(params: URLSearchParams): () => Promise<unknown> {
+        const query = parseFwaLayoutsQuery(params);
+        return async () => {
+          try {
+            return await buildFwaLayoutsResponse(query, dependencies.layoutsReader, now());
+          } catch (error) {
+            // Log the error class only: database messages can include connection details.
+            const kind = (error as { code?: string })?.code ?? (error as Error)?.name ?? "unknown";
+            dozzleLog.error(`[dusk-api] event=layouts_read_failed error=${kind}`);
+            throw new ApiError(503, "data_unavailable", "Layout data is temporarily unavailable.");
+          }
+        };
+      },
+    },
+  };
+
+  /** Purpose: reject a missing or unrecognized bearer credential and apply per-credential limits. */
+  function authorize(request: IncomingMessage): void {
+    const match = /^Bearer ([\x21-\x7e]+)$/i.exec(request.headers.authorization ?? "");
+    const presented = match ? digest(match[1]) : null;
+    const keyIndex = presented
+      ? keyDigests.findIndex((expected) => timingSafeEqual(expected, presented))
+      : -1;
+    if (keyIndex < 0) {
+      // A separate bucket, so bad credentials cannot exhaust a valid caller's allowance.
+      const retryAfter = failedAuthCounter();
+      if (retryAfter !== null) {
+        throw new ApiError(429, "rate_limited", "Too many requests.", {
+          "Retry-After": String(retryAfter),
+        });
+      }
+      throw new ApiError(401, "unauthorized", "A valid service credential is required.", {
+        "WWW-Authenticate": "Bearer",
+      });
+    }
+    const retryAfter = keyCounters[keyIndex]();
+    if (retryAfter !== null) {
+      throw new ApiError(429, "rate_limited", "Too many requests.", {
+        "Retry-After": String(retryAfter),
+      });
+    }
+  }
+
+  /** Purpose: run one read under the concurrency cap and response deadline. */
+  async function runBounded(work: () => Promise<unknown>): Promise<unknown> {
+    if (inFlight >= limits.maxConcurrent) {
+      throw new ApiError(503, "overloaded", "The API is busy. Retry shortly.", {
+        "Retry-After": "1",
+      });
+    }
+    inFlight += 1;
+    // The slot is held until the work settles, even after a timeout, so slow reads cannot pile up.
+    const running = work().finally(() => {
+      inFlight -= 1;
+    });
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        running,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(
+            () => reject(new ApiError(504, "timeout", "The request took too long.")),
+            limits.handlerTimeoutMs,
+          );
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
+    const startedAt = Date.now();
+    const requestId = randomUUID();
+    let route: DuskApiRequestLog["route"] = "unmatched";
+    let status = 200;
+    let code: DuskApiRequestLog["code"] = "ok";
+    let body: string;
+    response.setHeader("Content-Type", "application/json; charset=utf-8");
+    response.setHeader("Cache-Control", "no-store");
+    response.setHeader("X-Content-Type-Options", "nosniff");
+    response.setHeader("X-Request-Id", requestId);
+
+    try {
+      const target = request.url ?? "";
+      if (target.length > limits.maxUrlLength) {
+        throw new ApiError(414, "uri_too_long", "The request URL is too long.");
+      }
+      const hasBody =
+        request.headers["transfer-encoding"] !== undefined ||
+        Number(request.headers["content-length"] ?? 0) > 0;
+      if (hasBody) {
+        response.setHeader("Connection", "close");
+        throw new ApiError(413, "payload_too_large", "Request bodies are not accepted.");
+      }
+      authorize(request);
+      if (!target.startsWith("/")) {
+        throw new ApiError(400, "invalid_request", "The request target must be a path.");
+      }
+      const url = new URL(`http://localhost${target}`);
+      const matched = Object.prototype.hasOwnProperty.call(routes, url.pathname)
+        ? routes[url.pathname as keyof typeof routes]
+        : null;
+      if (!matched) throw new ApiError(404, "not_found", "Unknown API route.");
+      route = matched.name;
+      if (request.method !== "GET") {
+        throw new ApiError(405, "method_not_allowed", "Only GET is supported.", { Allow: "GET" });
+      }
+      body = `${JSON.stringify(await runBounded(matched.prepare(url.searchParams)))}\n`;
+    } catch (error) {
+      const failure =
+        error instanceof ApiError
+          ? error
+          : new ApiError(500, "internal_error", "The request could not be completed.");
+      if (!(error instanceof ApiError)) {
+        dozzleLog.error(
+          `[dusk-api] event=request_failed request_id=${requestId} error=${(error as Error)?.name ?? "unknown"}`,
+        );
+      }
+      status = failure.status;
+      code = failure.code;
+      for (const [name, value] of Object.entries(failure.headers)) response.setHeader(name, value);
+      body = errorBody(failure.code, failure.message, requestId);
+    }
+
+    response.statusCode = status;
+    response.end(body);
+    try {
+      record({ requestId, route, status, code, durationMs: Date.now() - startedAt });
+    } catch {
+      // Telemetry must never affect a response.
+    }
+  };
+}
+
+/** Purpose: answer requests Node rejects before routing with the same JSON error envelope. */
+function handleClientError(error: NodeJS.ErrnoException, socket: Duplex): void {
+  if (error.code === "ECONNRESET" || !socket.writable) {
+    socket.destroy();
+    return;
+  }
+  const [statusLine, code, message]: [string, ApiErrorCode, string] =
+    error.code === "HPE_HEADER_OVERFLOW"
+      ? ["431 Request Header Fields Too Large", "headers_too_large", "Request headers are too large."]
+      : error.code === "ERR_HTTP_REQUEST_TIMEOUT"
+        ? ["408 Request Timeout", "timeout", "The request took too long."]
+        : ["400 Bad Request", "invalid_request", "Malformed HTTP request."];
+  const requestId = randomUUID();
+  const body = errorBody(code, message, requestId);
+  socket.end(
+    `HTTP/1.1 ${statusLine}\r\nContent-Type: application/json; charset=utf-8\r\nX-Request-Id: ${requestId}\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+  );
+}
+
+/** Purpose: create the API's own HTTP server with socket-level size, time and connection bounds. */
+export function createDuskApiServer(dependencies: DuskApiDependencies): http.Server {
+  const handler = createDuskApiHandler(dependencies);
+  const server = http.createServer({ maxHeaderSize: MAX_HEADER_BYTES }, (request, response) => {
+    void handler(request, response).catch(() => response.destroy());
+  });
+  server.headersTimeout = 5_000;
+  server.requestTimeout = 10_000;
+  server.keepAliveTimeout = 5_000;
+  server.maxConnections = MAX_CONNECTIONS;
+  server.on("clientError", handleClientError);
+  return server;
+}
+
+/**
+ * Purpose: start the API listener when configured. A disabled, misconfigured or unbindable API is
+ * logged and skipped; it never stops the bot or touches the healthcheck listener.
+ */
+export function startDuskApiServer(env: NodeJS.ProcessEnv): http.Server | null {
+  const config = resolveDuskApiConfigFromEnv(env);
+  if (!config.enabled) return null;
+  if (config.problem) {
+    dozzleLog.error(`[dusk-api] event=not_started reason=${config.problem}`);
+    return null;
+  }
+
+  const server = createDuskApiServer({ keys: config.keys });
+  server.on("error", (error: NodeJS.ErrnoException) => {
+    dozzleLog.error(`[dusk-api] event=listener_error code=${error.code ?? "unknown"}`);
+  });
+  server.listen(config.port, config.host, () => {
+    const address = server.address() as AddressInfo;
+    dozzleLog.info(
+      `[dusk-api] event=listening host=${address.address} port=${address.port} key_count=${config.keys.length}`,
+    );
+  });
+  return server;
+}

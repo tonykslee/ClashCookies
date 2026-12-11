@@ -1,0 +1,528 @@
+import { readFileSync } from "node:fs";
+import http from "node:http";
+import { AddressInfo, connect } from "node:net";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { Commands } from "../src/Commands";
+import {
+  getAdminDefaultTargetsForCommand,
+  getFwaLeaderDefaultTargetsForCommand,
+} from "../src/commands/Help";
+import { buildCommandsResponse } from "../src/services/api/commandsResource";
+import {
+  createDuskApiServer,
+  DuskApiDependencies,
+  DuskApiRequestLog,
+  resolveDuskApiConfigFromEnv,
+  startDuskApiServer,
+} from "../src/services/api/DuskApiServer";
+
+const KEY = "synthetic-test-key-0123456789abcdef";
+const SECOND_KEY = "synthetic-test-key-fedcba9876543210";
+const NOW = new Date("2026-12-11T00:00:00.000Z");
+const PRIVATE_ID = "123456789012345678";
+const spec = JSON.parse(readFileSync(join(process.cwd(), "docs", "api", "openapi.json"), "utf8"));
+
+/** Purpose: build a synthetic Clash layout link. */
+function layoutLink(townhall: number, tail = "SYNTHETIC"): string {
+  return `https://link.clashofclans.com/en?action=OpenLayout&id=TH${townhall}%3AWB%3A${tail}`;
+}
+
+/** Purpose: build one stored designation carrying every private column a real row has. */
+function layoutRow(townhall: number, type: string, record: Record<string, unknown> | null = {}) {
+  return {
+    Townhall: townhall,
+    Type: type,
+    LayoutLink: layoutLink(townhall, "LEGACY"),
+    ImageUrl: null,
+    LastUpdated: NOW,
+    layoutId: "private-layout-row-id",
+    layoutRecord: record && {
+      id: "private-layout-record-id",
+      layoutLink: layoutLink(townhall),
+      title: null,
+      description: null,
+      imageUrl: null,
+      postedByDiscordUserId: PRIVATE_ID,
+      discordGuildId: PRIVATE_ID,
+      discordChannelId: PRIVATE_ID,
+      discordMessageId: PRIVATE_ID,
+      submittedAt: new Date("2026-12-01T00:00:00.000Z"),
+      lastConfirmedAt: null,
+      lastConfirmedByDiscordUserId: PRIVATE_ID,
+      createdAt: NOW,
+      updatedAt: NOW,
+      ...record,
+    },
+  };
+}
+
+/** Purpose: wrap synthetic rows in the one service method the API reads. */
+function reader(rows: unknown[]) {
+  return { listCanonical: vi.fn(async () => rows as never) };
+}
+
+const servers: http.Server[] = [];
+afterEach(async () => {
+  await Promise.all(
+    servers.splice(0).map(
+      (server) =>
+        new Promise<void>((resolve) => {
+          server.closeAllConnections();
+          server.close(() => resolve());
+        }),
+    ),
+  );
+});
+
+/** Purpose: serve the real API on an ephemeral loopback port. */
+async function serve(overrides: Partial<DuskApiDependencies> = {}) {
+  const logs: DuskApiRequestLog[] = [];
+  const server = createDuskApiServer({
+    keys: [KEY],
+    layoutsReader: reader([]),
+    now: () => NOW,
+    recordRequest: (entry) => logs.push(entry),
+    ...overrides,
+  });
+  servers.push(server);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  return { logs, port };
+}
+
+type Reply = { status: number; headers: http.IncomingHttpHeaders; body: any; text: string };
+
+/** Purpose: perform one real HTTP request and parse its JSON reply. */
+function call(
+  port: number,
+  path: string,
+  options: { method?: string; key?: string | null; headers?: Record<string, string>; body?: string } = {},
+): Promise<Reply> {
+  const key = options.key === undefined ? KEY : options.key;
+  return new Promise((resolve, reject) => {
+    const request = http.request(
+      {
+        host: "127.0.0.1",
+        port,
+        path,
+        method: options.method ?? "GET",
+        agent: false,
+        headers: {
+          ...(key === null ? {} : { Authorization: `Bearer ${key}` }),
+          ...(options.body ? { "Content-Length": String(Buffer.byteLength(options.body)) } : {}),
+          ...options.headers,
+        },
+      },
+      (response) => {
+        let text = "";
+        response.setEncoding("utf8");
+        response.on("data", (chunk) => (text += chunk));
+        response.on("end", () =>
+          resolve({
+            status: response.statusCode ?? 0,
+            headers: response.headers,
+            body: JSON.parse(text),
+            text,
+          }),
+        );
+      },
+    );
+    request.on("error", reject);
+    request.end(options.body);
+  });
+}
+
+/** Purpose: check a payload against the subset of JSON Schema used by openapi.json. */
+function schemaErrors(value: unknown, schema: any, path = "$"): string[] {
+  if (schema.$ref) {
+    return schemaErrors(value, spec.components.schemas[schema.$ref.split("/").pop()], path);
+  }
+  if ("const" in schema) return value === schema.const ? [] : [`${path}: not ${schema.const}`];
+  const actual = value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+  const allowed: string[] = [schema.type].flat();
+  const matches = allowed.some((type) =>
+    type === "integer" ? Number.isInteger(value) : type === actual,
+  );
+  if (!matches) return [`${path}: ${actual} is not ${allowed.join("|")}`];
+  if (schema.enum && !schema.enum.includes(value)) return [`${path}: ${String(value)} not in enum`];
+  if (actual === "array") {
+    return (value as unknown[]).flatMap((item, i) => schemaErrors(item, schema.items, `${path}[${i}]`));
+  }
+  if (actual !== "object") return [];
+  const record = value as Record<string, unknown>;
+  return [
+    ...(schema.required ?? [])
+      .filter((name: string) => !(name in record))
+      .map((name: string) => `${path}.${name}: missing`),
+    ...Object.entries(record).flatMap(([name, child]) =>
+      schema.properties?.[name]
+        ? schemaErrors(child, schema.properties[name], `${path}.${name}`)
+        : [`${path}.${name}: undocumented`],
+    ),
+  ];
+}
+
+/** Purpose: assert one reply is the documented error envelope with matching request ID. */
+function expectError(reply: Reply, status: number, code: string): void {
+  expect(reply.status).toBe(status);
+  expect(schemaErrors(reply.body, spec.components.schemas.Error)).toEqual([]);
+  expect(reply.body.error.code).toBe(code);
+  expect(reply.body.error.requestId).toBe(reply.headers["x-request-id"]);
+}
+
+describe("Dusk API configuration and runtime gates", () => {
+  it("is disabled unless explicitly enabled", () => {
+    expect(resolveDuskApiConfigFromEnv({}).enabled).toBe(false);
+    expect(resolveDuskApiConfigFromEnv({ DUSK_API_ENABLED: "maybe" }).enabled).toBe(false);
+    expect(startDuskApiServer({ DUSK_API_KEYS: KEY })).toBeNull();
+  });
+
+  it("binds to loopback on its own port and ignores healthcheck and polling settings", () => {
+    expect(
+      resolveDuskApiConfigFromEnv({
+        DUSK_API_ENABLED: "true",
+        DUSK_API_KEYS: KEY,
+        HEALTHCHECK_HOST: "0.0.0.0",
+        HEALTHCHECK_PORT: "9999",
+        POLLING_MODE: "mirror",
+      }),
+    ).toEqual({ enabled: true, host: "127.0.0.1", port: 8081, keys: [KEY], problem: null });
+  });
+
+  it.each([
+    [{}, "missing_key"],
+    [{ DUSK_API_KEYS: "short" }, "weak_key"],
+    [{ DUSK_API_KEYS: `${KEY},short` }, "weak_key"],
+    [{ DUSK_API_KEYS: [KEY, KEY, KEY, KEY, KEY].join(",") }, "too_many_keys"],
+    [{ DUSK_API_KEYS: KEY, DUSK_API_PORT: "nope" }, "invalid_port"],
+  ])("refuses to start when misconfigured: %o", (env, problem) => {
+    const full = { DUSK_API_ENABLED: "true", ...env };
+    expect(resolveDuskApiConfigFromEnv(full).problem).toBe(problem);
+    expect(startDuskApiServer(full)).toBeNull();
+  });
+
+  it("survives a port that is already taken", async () => {
+    const { port } = await serve();
+    const server = startDuskApiServer({
+      DUSK_API_ENABLED: "true",
+      DUSK_API_KEYS: KEY,
+      DUSK_API_PORT: String(port),
+    });
+    expect(server).not.toBeNull();
+    await new Promise((resolve) => server!.once("error", resolve));
+    expect(server!.listening).toBe(false);
+  });
+});
+
+describe("Dusk API authentication", () => {
+  it.each([
+    ["no header", { key: null }],
+    ["wrong key", { key: SECOND_KEY }],
+    ["key prefix", { key: KEY.slice(0, -1) }],
+    ["basic scheme", { key: null, headers: { Authorization: `Basic ${KEY}` } }],
+  ])("rejects %s on known and unknown routes", async (_label, options) => {
+    const layoutsReader = reader([]);
+    const { port } = await serve({ layoutsReader });
+    for (const path of ["/api/v1/commands", "/api/v1/fwa/layouts", "/nope"]) {
+      const reply = await call(port, path, options);
+      expectError(reply, 401, "unauthorized");
+      expect(reply.headers["www-authenticate"]).toBe("Bearer");
+    }
+    expect(layoutsReader.listCanonical).not.toHaveBeenCalled();
+  });
+
+  it("does not accept a key passed in the query string", async () => {
+    const { port } = await serve();
+    expectError(await call(port, `/api/v1/commands?key=${KEY}`, { key: null }), 401, "unauthorized");
+  });
+
+  it("accepts every configured key and stops accepting a removed one", async () => {
+    const both = await serve({ keys: [KEY, SECOND_KEY] });
+    expect((await call(both.port, "/api/v1/fwa/layouts", { key: SECOND_KEY })).status).toBe(200);
+    const revoked = await serve({ keys: [KEY] });
+    expect((await call(revoked.port, "/api/v1/fwa/layouts", { key: SECOND_KEY })).status).toBe(401);
+  });
+});
+
+describe("Dusk API request bounds", () => {
+  it("returns stable errors for unknown routes, methods, bodies and long URLs", async () => {
+    const { port } = await serve();
+    expectError(await call(port, "/api/v2/commands"), 404, "not_found");
+    expectError(await call(port, "/api/v1/commands/"), 404, "not_found");
+    expectError(await call(port, "/constructor"), 404, "not_found");
+    const post = await call(port, "/api/v1/commands", { method: "POST" });
+    expectError(post, 405, "method_not_allowed");
+    expect(post.headers.allow).toBe("GET");
+    expectError(await call(port, "/api/v1/commands", { body: "{}" }), 413, "payload_too_large");
+    expectError(await call(port, `/api/v1/commands?x=${"a".repeat(1100)}`), 414, "uri_too_long");
+  });
+
+  it("returns JSON errors for oversized headers and malformed HTTP", async () => {
+    const { port } = await serve();
+    expectError(
+      await call(port, "/api/v1/commands", { headers: { "X-Padding": "a".repeat(9000) } }),
+      431,
+      "headers_too_large",
+    );
+    const raw = await new Promise<string>((resolve) => {
+      let text = "";
+      const socket = connect(port, "127.0.0.1", () => socket.write("NOT HTTP\r\n\r\n"));
+      socket.on("data", (chunk) => (text += chunk));
+      socket.on("close", () => resolve(text));
+    });
+    expect(raw).toMatch(/^HTTP\/1\.1 400 /);
+    expect(JSON.parse(raw.split("\r\n\r\n")[1]).error.code).toBe("invalid_request");
+  });
+
+  it.each([
+    "/api/v1/commands?category=fwa",
+    "/api/v1/fwa/layouts?townhall=7",
+    "/api/v1/fwa/layouts?townhall=18abc",
+    "/api/v1/fwa/layouts?townhall=",
+    "/api/v1/fwa/layouts?type=ice",
+    "/api/v1/fwa/layouts?limit=0",
+    "/api/v1/fwa/layouts?limit=101",
+    "/api/v1/fwa/layouts?townhall=18&townhall=17",
+    "/api/v1/fwa/layouts?guildId=1",
+  ])("rejects %s before reading data", async (path) => {
+    const layoutsReader = reader([]);
+    const { port } = await serve({ layoutsReader });
+    expectError(await call(port, path), 400, "invalid_request");
+    expect(layoutsReader.listCanonical).not.toHaveBeenCalled();
+  });
+
+  it("rate limits each key and resets after the window", async () => {
+    let time = NOW.getTime();
+    const { port } = await serve({
+      keys: [KEY, SECOND_KEY],
+      limits: { requestsPerMinute: 2 },
+      now: () => new Date(time),
+    });
+    expect((await call(port, "/api/v1/fwa/layouts")).status).toBe(200);
+    expect((await call(port, "/api/v1/fwa/layouts")).status).toBe(200);
+    const limited = await call(port, "/api/v1/fwa/layouts");
+    expectError(limited, 429, "rate_limited");
+    expect(limited.headers["retry-after"]).toBe("60");
+    expect((await call(port, "/api/v1/fwa/layouts", { key: SECOND_KEY })).status).toBe(200);
+    time += 60_000;
+    expect((await call(port, "/api/v1/fwa/layouts")).status).toBe(200);
+  });
+
+  it("limits failed authentication without locking out a valid key", async () => {
+    const { port } = await serve({ limits: { failedAuthPerMinute: 1 } });
+    expect((await call(port, "/api/v1/commands", { key: null })).status).toBe(401);
+    expectError(await call(port, "/api/v1/commands", { key: null }), 429, "rate_limited");
+    expect((await call(port, "/api/v1/fwa/layouts")).status).toBe(200);
+  });
+
+  it("times out a slow read and holds its concurrency slot until the read settles", async () => {
+    let release: () => void = () => undefined;
+    const slow = new Promise<never[]>((resolve) => (release = () => resolve([])));
+    const { port } = await serve({
+      layoutsReader: { listCanonical: vi.fn(() => slow) },
+      limits: { maxConcurrent: 1, handlerTimeoutMs: 20 },
+    });
+    expectError(await call(port, "/api/v1/fwa/layouts"), 504, "timeout");
+    const busy = await call(port, "/api/v1/fwa/layouts");
+    expectError(busy, 503, "overloaded");
+    expect(busy.headers["retry-after"]).toBe("1");
+    release();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect((await call(port, "/api/v1/fwa/layouts")).status).toBe(200);
+  });
+
+  it("reports a failed database read as unavailable without leaking its message", async () => {
+    const { port, logs } = await serve({
+      layoutsReader: {
+        listCanonical: async () => {
+          throw new Error("postgresql://user:password@private-host/db unreachable");
+        },
+      },
+    });
+    const reply = await call(port, "/api/v1/fwa/layouts");
+    expectError(reply, 503, "data_unavailable");
+    expect(reply.text).not.toContain("private-host");
+    expect(logs).toEqual([
+      expect.objectContaining({ route: "fwa_layouts", status: 503, code: "data_unavailable" }),
+    ]);
+  });
+
+  it("keeps request telemetry free of credentials and query values", async () => {
+    const { port, logs } = await serve();
+    await call(port, "/api/v1/fwa/layouts?townhall=18");
+    expect(Object.keys(logs[0]).sort()).toEqual(["code", "durationMs", "requestId", "route", "status"]);
+    expect(JSON.stringify(logs)).not.toContain(KEY);
+  });
+});
+
+describe("GET /api/v1/fwa/layouts", () => {
+  const rows = [
+    layoutRow(17, "RISINGDAWN", {
+      lastConfirmedAt: new Date("2026-12-05T00:00:00.000Z"),
+      description: `Ask <@${PRIVATE_ID}> in <#${PRIVATE_ID}> https://discord.com/channels/1/2/3 or ${PRIVATE_ID}`,
+      imageUrl: "https://i.imgur.com/example.png",
+    }),
+    layoutRow(18, "RISINGDAWN", {
+      imageUrl: `https://cdn.discordapp.com/attachments/${PRIVATE_ID}/${PRIVATE_ID}/base.png`,
+    }),
+    layoutRow(18, "ICE", null),
+    layoutRow(16, "ICE", { submittedAt: null }),
+    layoutRow(15, "ICE", { submittedAt: new Date("2027-01-01T00:00:00.000Z"), layoutLink: "broken" }),
+  ];
+
+  it("returns the documented payload with canonical values and semantic freshness", async () => {
+    const { port } = await serve({ layoutsReader: reader(rows) });
+    const reply = await call(port, "/api/v1/fwa/layouts");
+
+    expect(reply.status).toBe(200);
+    expect(reply.headers["content-type"]).toContain("application/json");
+    expect(reply.headers["cache-control"]).toBe("no-store");
+    expect(reply.headers["access-control-allow-origin"]).toBeUndefined();
+    expect(schemaErrors(reply.body, spec.components.schemas.FwaLayoutsResponse)).toEqual([]);
+
+    const [confirmed, submitted, unassociated, undated, future] = reply.body.layouts;
+    expect(confirmed).toMatchObject({
+      title: "TH17 - R",
+      link: layoutLink(17),
+      imageUrl: "https://i.imgur.com/example.png",
+      freshness: { status: "known", timestamp: "2026-12-05T00:00:00.000Z", basis: "confirmed" },
+    });
+    expect(submitted.freshness.basis).toBe("submitted");
+    expect(submitted.imageUrl).toBeNull();
+    const unknown = { status: "unknown", timestamp: null, basis: null };
+    expect(unassociated).toMatchObject({ link: layoutLink(18, "LEGACY"), freshness: unknown });
+    expect(undated.freshness).toEqual(unknown);
+    expect(future).toMatchObject({ link: null, freshness: unknown });
+  });
+
+  it("never exposes Discord identifiers or internal row fields", async () => {
+    const { port } = await serve({ layoutsReader: reader(rows) });
+    const { text } = await call(port, "/api/v1/fwa/layouts");
+    expect(text).not.toContain(PRIVATE_ID);
+    expect(text).not.toContain("private-layout");
+    expect(text).not.toContain("discord");
+    expect(text).not.toContain("updatedAt");
+  });
+
+  it("applies type, Town Hall and limit filters", async () => {
+    const layoutsReader = reader(rows);
+    const { port } = await serve({ layoutsReader });
+
+    const byTownhall = await call(port, "/api/v1/fwa/layouts?townhall=18");
+    expect(byTownhall.body.layouts.map((l: any) => l.townhall)).toEqual([18, 18]);
+
+    await call(port, "/api/v1/fwa/layouts?type=ICE");
+    expect(layoutsReader.listCanonical).toHaveBeenLastCalledWith({ type: "ICE" });
+
+    const limited = await call(port, "/api/v1/fwa/layouts?limit=2");
+    expect(limited.body.meta).toMatchObject({ count: 2, total: 5, truncated: true });
+  });
+
+  it("returns an empty list when nothing is designated", async () => {
+    const { port } = await serve();
+    const reply = await call(port, "/api/v1/fwa/layouts");
+    expect(reply.body).toMatchObject({ layouts: [], meta: { count: 0, total: 0, truncated: false } });
+  });
+});
+
+describe("GET /api/v1/commands", () => {
+  it("returns every registered command path in the documented shape", async () => {
+    const { port } = await serve();
+    const reply = await call(port, "/api/v1/commands");
+    expect(reply.status).toBe(200);
+    expect(schemaErrors(reply.body, spec.components.schemas.CommandsResponse)).toEqual([]);
+
+    const commands = reply.body.categories.flatMap((category: any) => category.commands);
+    expect(new Set(commands.map((c: any) => c.command))).toEqual(
+      new Set(Commands.map((c) => c.name)),
+    );
+    expect(new Set(commands.map((c: any) => c.name)).size).toBe(commands.length);
+    expect(reply.body.meta.commandCount).toBe(commands.length);
+  });
+
+  it("stays within the website proxy's limits so nothing is silently dropped", async () => {
+    const { categories } = await buildCommandsResponse();
+    const commands = categories.flatMap((category) => category.commands);
+    expect(commands.length).toBeLessThanOrEqual(500);
+    for (const category of categories) expect(category.name.length).toBeLessThanOrEqual(40);
+    for (const command of commands) {
+      expect(command.name.length).toBeLessThanOrEqual(80);
+      expect(command.options.length).toBeLessThanOrEqual(25);
+    }
+  });
+
+  it("includes subcommands, parameters, usage and /help examples", async () => {
+    const { categories } = await buildCommandsResponse();
+    const potion = categories
+      .find((category) => category.name === "Potion")
+      ?.commands.find((command) => command.name === "potion calc");
+    expect(potion).toMatchObject({ command: "potion", subcommand: "calc" });
+    expect(potion?.usage.startsWith("/potion calc <type:text>")).toBe(true);
+    expect(potion?.examples.length).toBeGreaterThan(0);
+    expect(potion?.options.find((o) => o.name === "type")?.choices).toContain("Builder Potion");
+  });
+
+  it.each([
+    ["help", "everyone", ""],
+    ["repwork", "fwa_leader", "Leader"],
+    ["ban add", "administrator", "Admin"],
+    // Enforced inside the command, beyond what the listener checks.
+    ["layout post", "administrator", "Admin"],
+    ["dusk-admin adjust", "administrator", "Admin"],
+    ["roster delayed-signup-role add", "administrator", "Admin"],
+    ["roster delayed-signup-role list", "administrator", "Admin"],
+    ["roster list", "everyone", ""],
+    ["ticket search", "ticket_staff", "Ticket staff"],
+  ])("classifies the documented default for /%s", async (name, defaultAudience, permission) => {
+    const { categories } = await buildCommandsResponse();
+    const command = categories.flatMap((c) => c.commands).find((c) => c.name === name);
+    expect(command).toMatchObject({ defaultAudience, permission });
+  });
+
+  it("reports unknown, never everyone, when there is no documented default", async () => {
+    const { categories } = await buildCommandsResponse([
+      {
+        name: "synthetic-untargeted",
+        description: "Synthetic command without a permission target",
+        run: async () => undefined,
+      },
+    ]);
+    expect(categories[0].commands[0]).toMatchObject({
+      defaultAudience: "unknown",
+      permission: "Unverified",
+    });
+  });
+
+  it("never reports everyone for a path /help documents as restricted", async () => {
+    const { categories } = await buildCommandsResponse();
+    const open = categories.flatMap((c) => c.commands).filter((c) => c.defaultAudience === "everyone");
+    const contradicted = open.filter((command) =>
+      [
+        ...getAdminDefaultTargetsForCommand(command.command),
+        ...getFwaLeaderDefaultTargetsForCommand(command.command),
+      ].some((target) => `/${command.name} `.startsWith(`${target} `)),
+    );
+    expect(contradicted).toEqual([]);
+  });
+
+  it("publishes only allowlisted fields, not /help operational detail", async () => {
+    const { port } = await serve();
+    const { text } = await call(port, "/api/v1/commands");
+    expect(text).not.toContain("mutation gate");
+    expect(text).not.toContain('"details"');
+    expect(text).not.toContain('"run"');
+  });
+});
+
+describe("published examples", () => {
+  it.each([
+    ["commands.json", "CommandsResponse"],
+    ["fwa-layouts.json", "FwaLayoutsResponse"],
+  ])("%s matches the OpenAPI schema", (file, schema) => {
+    const example = JSON.parse(
+      readFileSync(join(process.cwd(), "docs", "api", "examples", file), "utf8"),
+    );
+    expect(schemaErrors(example, spec.components.schemas[schema])).toEqual([]);
+  });
+});

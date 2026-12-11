@@ -1,0 +1,54 @@
+{
+  "apiVersion": "v1",
+  "layouts": [
+    {
+      "townhall": 17,
+      "type": "RISINGDAWN",
+      "title": "TH17 - R",
+      "description": "Synthetic example war base.",
+      "link": "https://link.clashofclans.com/en?action=OpenLayout&id=TH17%3AWB%3ASYNTHETIC_EXAMPLE_17",
+      "imageUrl": "https://example.com/layouts/th17.png",
+      "freshness": {
+        "status": "known",
+        "timestamp": "2026-12-05T18:30:00.000Z",
+        "basis": "confirmed"
+      }
+    },
+    {
+      "townhall": 18,
+      "type": "RISINGDAWN",
+      "title": "TH18 - R",
+      "description": null,
+      "link": "https://link.clashofclans.com/en?action=OpenLayout&id=TH18%3AWB%3ASYNTHETIC_EXAMPLE_18",
+      "imageUrl": null,
+      "freshness": {
+        "status": "known",
+        "timestamp": "2026-12-01T09:00:00.000Z",
+        "basis": "submitted"
+      }
+    },
+    {
+      "townhall": 18,
+      "type": "ICE",
+      "title": "TH18 - ICE",
+      "description": null,
+      "link": "https://link.clashofclans.com/en?action=OpenLayout&id=TH18%3AWB%3ASYNTHETIC_EXAMPLE_ICE",
+      "imageUrl": null,
+      "freshness": {
+        "status": "unknown",
+        "timestamp": null,
+        "basis": null
+      }
+    }
+  ],
+  "meta": {
+    "count": 3,
+    "total": 3,
+    "truncated": false,
+    "filters": {
+      "townhall": null,
+      "type": null,
+      "limit": 100
+    }
+  }
+}

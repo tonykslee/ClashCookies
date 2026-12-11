@@ -1194,6 +1194,14 @@ const COMMAND_DOCS: Record<string, CommandDoc> = {
   },
 };
 
+/** Purpose: share one root command's /help summary and examples with other read-only surfaces. */
+export function getHelpCommandDoc(
+  commandName: string,
+): { summary: string; examples: string[] } | null {
+  const doc = COMMAND_DOCS[commandName];
+  return doc ? { summary: doc.summary, examples: [...doc.examples] } : null;
+}
+
 export function getHelpDocumentedCommandNames(): string[] {
   return Object.keys(COMMAND_DOCS).sort((a, b) => a.localeCompare(b));
 }
@@ -1553,7 +1561,7 @@ function formatOptionToken(option: HelpOption): string {
   return option.required ? `<${token}>` : `[${token}]`;
 }
 
-function buildUsageLines(command: Command): string[] {
+export function buildUsageLines(command: Pick<Command, "name" | "options">): string[] {
   const options = (command.options ?? []) as HelpOption[];
   if (options.length === 0) return [`/${command.name}`];
 
