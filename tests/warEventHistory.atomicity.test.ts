@@ -658,36 +658,25 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
       expect(register).not.toHaveBeenCalled();
     });
 
-    describe.each([
-      ["a leader corrected BL to FWA", { matchType: "FWA" }],
-      ["the confirmation was reset to inferred", { inferredMatchType: true }],
-      ["the row now belongs to another war", { opponentTag: "#OTHER" }],
-      ["the row is gone", null],
-    ])("when %s between the archive snapshot and registration", (_label, change) => {
-      it("does not register the stale BL classification", async () => {
-        const { service, register } = setup({});
-        const confirmed = await prismaMock.currentWar.findFirst();
-        let reads = 0;
-        prismaMock.currentWar.findFirst.mockImplementation(async () => {
-          reads += 1;
-          // First read is the pre-archive snapshot; the registration fence is the last read.
-          return reads === 1 ? confirmed : change === null ? null : { ...confirmed, ...change };
-        });
-        const outcome = await service
-          .persistWarEndHistory(makeArchiveInput({ matchType: "BL" }))
-          .catch(() => "archive-rejected");
-        // The archive itself still succeeds; only the registration is fenced off.
-        expect(outcome).toBe(99);
-        expect(reads).toBeGreaterThanOrEqual(2);
-        expect(register).not.toHaveBeenCalled();
-      });
-    });
-
-    it("registers when the fence re-read still shows the same confirmed BL war", async () => {
+    it("hands the exact CurrentWar identity to the registry so it can fence atomically", async () => {
       const { service, register } = setup({});
       await service.persistWarEndHistory(makeArchiveInput({ matchType: "BL" }));
-      expect(prismaMock.currentWar.findFirst.mock.calls.length).toBeGreaterThanOrEqual(2);
       expect(register).toHaveBeenCalledTimes(1);
+      expect(register).toHaveBeenCalledWith(
+        expect.objectContaining({
+          warId: 99,
+          warStartTime: archiveStart,
+          fence: { clanTag: "#AAA111", guildId: "g1" },
+        }),
+      );
+    });
+
+    it("tolerates a registry that reports the confirmation is no longer valid", async () => {
+      const { service, register } = setup({});
+      register.mockResolvedValue({ outcome: "not_confirmed", clanTag: "#0PP" });
+      await expect(
+        service.persistWarEndHistory(makeArchiveInput({ matchType: "BL" })),
+      ).resolves.toBe(99);
     });
 
     it("does not fail the archive when registration fails", async () => {
