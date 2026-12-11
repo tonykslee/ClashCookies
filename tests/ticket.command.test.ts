@@ -232,7 +232,7 @@ describe("/ticket staff commands", () => {
     edit.memberPermissions = new PermissionsBitField(PermissionsBitField.Flags.Administrator);
     await Ticket.run({} as any, edit, {} as any);
     const form = edit.showModal.mock.calls[0][0].toJSON();
-    expect(form.custom_id).toBe("ticket:modal:panel:300000000000000003:main");
+    expect(form.custom_id).toBe("ticket:modal:panel:edit:300000000000000003:main");
     expect(form.components[0].components[0].value).toBe("Apply here");
 
     vi.spyOn(ticketConfigService, "findPanel").mockResolvedValue(null);
@@ -355,6 +355,41 @@ describe("/ticket modal submissions", () => {
     await handleTicketModalSubmit(interaction);
 
     expect(interaction.editReply.mock.calls[0][0].content).toBe("An embed needs a title.");
+  });
+
+  describe("panel forms are bound to the action that opened them", () => {
+    const saved = { key: "main", channelId: "300000000000000003", imageUrl: null } as any;
+
+    it.each([
+      ["ticket:modal:panel:edit:300000000000000003:main", "ticket:panel:edit"],
+      ["ticket:modal:panel:create:300000000000000003:main", "ticket:panel:create"],
+      ["ticket:modal:panel:300000000000000003:main", "ticket:panel:create"],
+    ])("checks %s against %s", async (customId, expected) => {
+      const check = vi.spyOn(CommandPermissionService.prototype, "canUseAnyTarget").mockResolvedValue(false);
+      const save = vi.spyOn(ticketConfigService, "savePanel").mockResolvedValue(saved);
+
+      const interaction = modal(customId, true);
+      await handleTicketModalSubmit(interaction);
+
+      expect(check).toHaveBeenCalledWith([expected, "ticket"], interaction);
+      expect(save).not.toHaveBeenCalled();
+      expect(interaction.editReply.mock.calls[0][0].content).toContain("do not have permission");
+    });
+
+    it("saves an edit form only for a panel that exists", async () => {
+      vi.spyOn(CommandPermissionService.prototype, "canUseAnyTarget").mockResolvedValue(true);
+      const save = vi.spyOn(ticketConfigService, "savePanel").mockResolvedValue(saved);
+      vi.spyOn(ticketConfigService, "findPanel").mockResolvedValue(null);
+
+      const missing = modal("ticket:modal:panel:edit:300000000000000003:main", true);
+      await handleTicketModalSubmit(missing);
+      expect(save).not.toHaveBeenCalled();
+      expect(missing.editReply.mock.calls[0][0].content).toContain("No ticket panel");
+
+      vi.spyOn(ticketConfigService, "findPanel").mockResolvedValue({ key: "main" } as any);
+      await handleTicketModalSubmit(modal("ticket:modal:panel:edit:300000000000000003:main", true));
+      expect(save).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("hides internal failure details", async () => {

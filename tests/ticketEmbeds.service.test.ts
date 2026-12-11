@@ -199,6 +199,86 @@ describe("TicketEmbedService", () => {
   });
 });
 
+describe("configuration row lock", () => {
+  /** Purpose: an enabled type whose only intro is one embed. */
+  async function arrangeEnabled() {
+    const db = fakeTicketDb();
+    const config = new TicketConfigService(db);
+    const guild = fakeGuild();
+    await config.saveGuildSetup(guild, { transcriptChannelId: TRANSCRIPT_ID, viewerRoleIds: [STAFF_ROLE_ID] });
+    await config.createType(guild, { key: "apply", label: "Apply", categoryId: CATEGORY_ID, staffRoleIds: [STAFF_ROLE_ID] });
+    const embeds = new TicketEmbedService(db);
+    await embeds.add(GUILD_ID, "apply", { imageUrl: "https://example.com/apply.png" });
+    return { db, config, guild, embeds };
+  }
+
+  it("decides from the type as it is after the lock, not as it was read before waiting", async () => {
+    const { db, config, guild, embeds } = await arrangeEnabled();
+    await config.setTypeEnabled(guild, "apply", true);
+    // The read made before the lock is stale: it still shows the type as disabled.
+    const read = db.ticketType.findUnique.getMockImplementation();
+    db.ticketType.findUnique.mockImplementationOnce(async (args: any) => ({ ...(await read(args)), enabled: false }));
+
+    await expect(embeds.remove(GUILD_ID, "apply", 1)).rejects.toThrow("only intro");
+    expect((await embeds.list(GUILD_ID, "apply")).embeds).toHaveLength(1);
+  });
+
+  it("makes enabling a type and removing its last intro mutually safe, in either order", async () => {
+    for (const removeFirst of [true, false]) {
+      const { db, config, guild, embeds } = await arrangeEnabled();
+      const enable = () => config.setTypeEnabled(guild, "apply", true);
+      const remove = () => embeds.remove(GUILD_ID, "apply", 1);
+      const results = await Promise.allSettled(removeFirst ? [remove(), enable()] : [enable(), remove()]);
+
+      expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+      const type = db.tables.type[0];
+      const intros = db.tables.embed.length;
+      expect(type.enabled && !type.openingBody && intros === 0).toBe(false);
+      expect(String((results.find((result) => result.status === "rejected") as any).reason.message)).toMatch(
+        /only intro|no longer has an intro/,
+      );
+    }
+  });
+
+  it("rechecks the intro inside the enable transaction", async () => {
+    const { db, config, guild } = await arrangeEnabled();
+    // The embed disappears after the first readiness check but before the transaction.
+    db.ticketEmbed.count.mockImplementationOnce(async () => 1);
+    db.tables.embed.length = 0;
+
+    await expect(config.setTypeEnabled(guild, "apply", true)).rejects.toThrow("no longer has an intro");
+    expect(db.tables.type[0].enabled).toBe(false);
+  });
+});
+
+describe("opening-message form version", () => {
+  it("is part of the write, so a change landing between check and save is not overwritten", async () => {
+    const { db, config, type } = await arrange();
+    const opened = (await db.ticketType.findFirst({ where: { id: type.id } })).updatedAt.getTime();
+    const write = db.ticketType.updateMany.getMockImplementation();
+    // Someone saves a newer opening message just before this form's write runs.
+    db.ticketType.updateMany.mockImplementationOnce(async (args: any) => {
+      await config.setOpeningMessage(GUILD_ID, type.id, { title: null, body: "Newer" });
+      return write(args);
+    });
+
+    await expect(
+      config.setOpeningMessage(GUILD_ID, type.id, { title: null, body: "Older" }, opened),
+    ).rejects.toThrow("changed after you opened the editor");
+    expect(db.tables.type[0].openingBody).toBe("Newer");
+  });
+
+  it("saves when the version is current and reports a deleted type", async () => {
+    const { db, config, type } = await arrange();
+    const opened = (await db.ticketType.findFirst({ where: { id: type.id } })).updatedAt.getTime();
+    const saved = await config.setOpeningMessage(GUILD_ID, type.id, { title: null, body: "Fresh" }, opened);
+    expect(saved.openingBody).toBe("Fresh");
+    await expect(
+      config.setOpeningMessage(GUILD_ID, "gone", { title: null, body: "x" }, opened),
+    ).rejects.toThrow("no longer exists");
+  });
+});
+
 describe("guild default embed color", () => {
   it("is validated, persisted, replaced and cleared, and needs setup first", async () => {
     const db = fakeTicketDb();

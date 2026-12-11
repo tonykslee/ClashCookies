@@ -193,9 +193,10 @@ export class TicketEmbedService {
    * budget are therefore checked against current state.
    */
   private async lockType(guildId: string, key: string, tx: EmbedTables): Promise<TicketType> {
-    const type = await this.requireType(guildId, key, tx);
-    await tx.ticketType.update({ where: { id: type.id }, data: { updatedAt: new Date() } });
-    return type;
+    const found = await this.requireType(guildId, key, tx);
+    // The row returned by this write is read after the lock is held, so it is current state,
+    // not what was read before waiting behind another transaction.
+    return tx.ticketType.update({ where: { id: found.id }, data: { updatedAt: new Date() } });
   }
 
   /** Purpose: load a type by key within the guild. */

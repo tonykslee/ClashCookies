@@ -61,6 +61,14 @@ const LIST_CHARACTER_BUDGET = 1900;
 
 const commandPermissionService = new CommandPermissionService();
 
+/** Purpose: read a panel form's action, destination and key from its id. */
+export function parsePanelModalId(customId: string): { action: "create" | "edit"; channelId: string; key: string } {
+  const [first = "", second = "", third = ""] = customId.slice(PANEL_MODAL_PREFIX.length).split(":");
+  return first === "create" || first === "edit"
+    ? { action: first, channelId: second, key: third }
+    : { action: "create", channelId: first, key: second };
+}
+
 /** Purpose: recognize ticket configuration modals. */
 export function isTicketModalCustomId(customId: string): boolean {
   return customId.startsWith(MODAL_PREFIX);
@@ -472,7 +480,7 @@ async function runTicketCommand(interaction: ChatInputCommandInteraction): Promi
     const channelId = interaction.options.getChannel("channel", sub === "create")?.id ?? panel?.channelId ?? "";
     await interaction.showModal(
       new ModalBuilder()
-        .setCustomId(`${PANEL_MODAL_PREFIX}${channelId}:${key}`)
+        .setCustomId(`${PANEL_MODAL_PREFIX}${sub}:${channelId}:${key}`)
         .setTitle(panel ? "Edit ticket panel" : "New ticket panel")
         .addComponents(
           textInputRow({
@@ -723,8 +731,11 @@ export async function handleTicketModalSubmit(interaction: ModalSubmitInteractio
         : isPanelModal
           ? "ticket:panel:create"
           : "ticket:command:set";
-    const targets = isPanelModal ? [target, "ticket:panel:edit", "ticket"] : [target, "ticket"];
-    if (!(await commandPermissionService.canUseAnyTarget(targets, interaction))) {
+    // A panel form is bound to the action that opened it. Forms opened before actions were encoded
+    // had no way to say, and were always create forms.
+    const panelAction = isPanelModal ? parsePanelModalId(interaction.customId).action : null;
+    const permissionTarget = panelAction === "edit" ? "ticket:panel:edit" : target;
+    if (!(await commandPermissionService.canUseAnyTarget([permissionTarget, "ticket"], interaction))) {
       await respond(interaction, "You do not have permission to change ticket configuration.");
       return;
     }
@@ -784,7 +795,10 @@ export async function handleTicketModalSubmit(interaction: ModalSubmitInteractio
       return;
     }
 
-    const [channelId = "", key = ""] = interaction.customId.slice(PANEL_MODAL_PREFIX.length).split(":");
+    const { action, channelId, key } = parsePanelModalId(interaction.customId);
+    if (action === "edit" && !(await ticketConfigService.findPanel(guild.id, key))) {
+      throw new TicketConfigError(`No ticket panel \`${key}\` exists in this server. Create it with \`/ticket panel create\`.`);
+    }
     const panel = await ticketConfigService.savePanel(guild, {
       key,
       channelId,

@@ -22,7 +22,7 @@ import {
   validateSortOrder,
 } from "./ticketValidation";
 
-export type TicketConfigDb = Pick<typeof prisma, "ticketGuildConfig" | "ticketPanel" | "ticketType" | "ticketEmbed" | "ticket">;
+export type TicketConfigDb = Pick<typeof prisma, "ticketGuildConfig" | "ticketPanel" | "ticketType" | "ticketEmbed" | "ticket" | "$transaction">;
 
 export type TicketTypeWithPanel = TicketType & { panel: TicketPanel | null };
 
@@ -215,17 +215,28 @@ export class TicketConfigService {
     input: { title: string | null; body: string },
     version?: number,
   ): Promise<TicketType> {
+    const openingTitle = validateOpeningTitle(input.title);
+    const openingBody = validateOpeningBody(input.body);
+    const missing = "That ticket type no longer exists in this server.";
+    if (version === undefined) {
+      const type = await this.db.ticketType.findFirst({ where: { id: typeId, guildId } });
+      if (!type) throw new TicketConfigError(missing);
+      return this.db.ticketType.update({ where: { id: type.id }, data: { openingTitle, openingBody } });
+    }
+    // The version is part of the write's condition, so a form opened before a later change cannot
+    // overwrite it, even when that change lands between a check and the save.
+    const saved = await this.db.ticketType.updateMany({
+      where: { id: typeId, guildId, updatedAt: new Date(version) },
+      data: { openingTitle, openingBody },
+    });
     const type = await this.db.ticketType.findFirst({ where: { id: typeId, guildId } });
-    if (!type) throw new TicketConfigError("That ticket type no longer exists in this server.");
-    // A form opened before a later change must not overwrite it.
-    if (version !== undefined && type.updatedAt.getTime() !== version) {
+    if (!type) throw new TicketConfigError(missing);
+    if (saved.count === 0) {
       throw new TicketConfigError(
         "This ticket type changed after you opened the editor, so nothing was saved. Run `/ticket type edit` again.",
       );
     }
-    const openingTitle = validateOpeningTitle(input.title);
-    const openingBody = validateOpeningBody(input.body);
-    return this.db.ticketType.update({ where: { id: type.id }, data: { openingTitle, openingBody } });
+    return type;
   }
 
   /** Purpose: enable a type only once it is complete and safe, or disable it without deleting it. */
@@ -243,7 +254,18 @@ export class TicketConfigService {
       await requireTicketTypeTargets(guild, type);
       if (type.panelId) await this.assertPanelHasRoom(type.panelId, type.id);
     }
-    return this.db.ticketType.update({ where: { id: type.id }, data: { enabled } });
+    if (!enabled) return this.db.ticketType.update({ where: { id: type.id }, data: { enabled } });
+    // Enabling and removing a type's last intro serialize on the type's row. The intro is checked
+    // again here, against state read after the lock is held.
+    return this.db.$transaction(async (tx) => {
+      const locked = await tx.ticketType.update({ where: { id: type.id }, data: { updatedAt: new Date() } });
+      if (!locked.openingBody && (await tx.ticketEmbed.count({ where: { typeId: type.id } })) === 0) {
+        throw new TicketConfigError(
+          `\`${type.key}\` no longer has an intro. Add an embed or an opening message, then enable it.`,
+        );
+      }
+      return tx.ticketType.update({ where: { id: type.id }, data: { enabled: true } });
+    });
   }
 
   /** Purpose: create or update a panel's content and destination. */

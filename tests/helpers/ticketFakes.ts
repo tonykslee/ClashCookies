@@ -220,7 +220,10 @@ export function fakeTicketDb() {
       }),
       updateMany: vi.fn(async ({ where, data }: any) => {
         const found = rows.filter((row) => matches(row, where));
-        found.forEach((row) => assign(row, data));
+        found.forEach((row) => {
+          assign(row, data);
+          row.updatedAt = new Date(1e12 + ++sequence);
+        });
         return { count: found.length };
       }),
       deleteMany: vi.fn(async ({ where }: any) => {
