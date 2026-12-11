@@ -21,6 +21,7 @@ import {
 import { SettingsService } from "../src/services/SettingsService";
 import { ticketCommandService } from "../src/services/tickets/TicketCommandService";
 import { ticketSearchService } from "../src/services/tickets/TicketSearchService";
+import { ticketEmbedService } from "../src/services/tickets/TicketEmbedService";
 import { ticketConfigService } from "../src/services/tickets/TicketConfigService";
 import { ticketLifecycleService } from "../src/services/tickets/TicketLifecycleService";
 import { TicketConfigError } from "../src/services/tickets/ticketValidation";
@@ -225,10 +226,11 @@ describe("/ticket staff commands", () => {
 });
 
 describe("/ticket modal submissions", () => {
-  it.each(["ticket:modal:message:type-1", "ticket:modal:panel:300000000000000003:main"])(
+  it.each(["ticket:modal:message:type-1", "ticket:modal:panel:300000000000000003:main", "ticket:modal:embed:embed-1"])(
     "rechecks permission before saving %s",
     async (customId) => {
       vi.spyOn(SettingsService.prototype, "get").mockResolvedValue(null);
+      const setEmbedText = vi.spyOn(ticketEmbedService, "setText");
       const setMessage = vi.spyOn(ticketConfigService, "setOpeningMessage");
       const savePanel = vi.spyOn(ticketConfigService, "savePanel");
       const interaction = modal(customId, false);
@@ -237,6 +239,7 @@ describe("/ticket modal submissions", () => {
 
       expect(setMessage).not.toHaveBeenCalled();
       expect(savePanel).not.toHaveBeenCalled();
+      expect(setEmbedText).not.toHaveBeenCalled();
       expect(interaction.editReply.mock.calls[0][0].content).toContain("do not have permission");
     },
   );
@@ -251,6 +254,27 @@ describe("/ticket modal submissions", () => {
 
     expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
     expect(savePanel.mock.calls[0][1]).toMatchObject({ key: "main", channelId: "300000000000000003" });
+  });
+
+  it("saves an administrator's intro embed text using the embed id in the form id", async () => {
+    const setText = vi
+      .spyOn(ticketEmbedService, "setText")
+      .mockResolvedValue({ type: { key: "support" }, embed: { position: 2 } } as any);
+    const interaction = modal("ticket:modal:embed:embed-1", true);
+
+    await handleTicketModalSubmit(interaction);
+
+    expect(setText).toHaveBeenCalledWith(GUILD_ID, "embed-1", { title: "T", description: "D" });
+    expect(interaction.editReply.mock.calls[0][0].content).toContain("Saved intro embed 2");
+  });
+
+  it("shows an admin why an intro embed was rejected", async () => {
+    vi.spyOn(ticketEmbedService, "setText").mockRejectedValue(new TicketConfigError("An embed needs a title."));
+    const interaction = modal("ticket:modal:embed:embed-1", true);
+
+    await handleTicketModalSubmit(interaction);
+
+    expect(interaction.editReply.mock.calls[0][0].content).toBe("An embed needs a title.");
   });
 
   it("hides internal failure details", async () => {

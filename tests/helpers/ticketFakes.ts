@@ -159,6 +159,7 @@ export function fakeTicketDb() {
     config: [] as any[],
     panel: [] as any[],
     type: [] as any[],
+    embed: [] as any[],
     ticket: [] as any[],
     command: [] as any[],
     player: [] as any[],
@@ -200,7 +201,9 @@ export function fakeTicketDb() {
           .sort((a, b) =>
             orderBy?.number === "desc"
               ? b.number - a.number
-              : (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || a.createdAt - b.createdAt,
+              : (a.sortOrder ?? 0) - (b.sortOrder ?? 0) ||
+                (a.position ?? 0) - (b.position ?? 0) ||
+                a.createdAt - b.createdAt,
           )
           .slice(0, take)
           .map((row) => withIncludes(row, include)),
@@ -237,6 +240,7 @@ export function fakeTicketDb() {
     tables,
     ticketGuildConfig: model(tables.config, () => ({ nextNumber: 1 })),
     ticketCommand: model(tables.command, () => ({}), ["guildId", "trigger"]),
+    ticketEmbed: model(tables.embed, () => ({ colorHex: null, title: null, description: null, imageUrl: null, thumbnailUrl: null })),
     ticketPlayer: model(tables.player, () => ({})),
     playerCurrent: model(tables.playerCurrent, () => ({})),
     playerLink: model(tables.playerLink, () => ({})),

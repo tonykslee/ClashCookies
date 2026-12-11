@@ -28,6 +28,7 @@ import {
   requireNoThreads,
 } from "./ticketArchive";
 import { isTicketOpeningEnabled } from "./ticketAvailability";
+import { TICKET_EMBED_ORDER } from "./TicketEmbedService";
 import {
   buildCancelCloseRow,
   buildOpeningPayload,
@@ -74,7 +75,7 @@ const NO_ARCHIVE = { transcriptMessageId: null, transcriptChannelId: null, close
 
 export type TicketLifecycleDb = Pick<
   typeof prisma,
-  "ticket" | "ticketPanel" | "ticketType" | "ticketGuildConfig" | "$transaction"
+  "ticket" | "ticketPanel" | "ticketType" | "ticketEmbed" | "ticketGuildConfig" | "$transaction"
 >;
 
 export type TicketOpenRequest = {
@@ -1078,10 +1079,15 @@ export class TicketLifecycleService {
     }
 
     const roles = await guild.roles.fetch();
+    const introEmbeds = await this.db.ticketEmbed.findMany({
+      where: { typeId: type.id },
+      orderBy: [...TICKET_EMBED_ORDER],
+    });
     const payload = buildOpeningPayload(
       ticket,
       type,
       type.mentionRoleIds.filter((roleId) => roles.has(roleId)),
+      introEmbeds,
     );
     await hold({ openingRequestedAt: this.now() });
     let message: Message;

@@ -3170,9 +3170,28 @@ model TicketType {
   updatedAt       DateTime     @updatedAt
   panel           TicketPanel? @relation(fields: [panelId], references: [id], onDelete: SetNull)
   tickets         Ticket[]
+  embeds          TicketEmbed[]
 
   @@unique([guildId, key])
   @@index([panelId, sortOrder])
+}
+
+/// One extra intro embed posted after a ticket type's opening embed. Order is `position`, 1-based.
+model TicketEmbed {
+  id           String     @id @default(cuid())
+  typeId       String
+  position     Int
+  /// Sidebar color as `#RRGGBB`; null uses Discord's default.
+  colorHex     String?
+  title        String?
+  description  String?
+  imageUrl     String?
+  thumbnailUrl String?
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+  type         TicketType @relation(fields: [typeId], references: [id], onDelete: Cascade)
+
+  @@index([typeId, position])
 }
 
 model Ticket {

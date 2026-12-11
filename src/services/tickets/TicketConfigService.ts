@@ -10,6 +10,7 @@ import {
 import {
   TICKET_LIMITS,
   TicketConfigError,
+  assertEmbedTextBudget,
   normalizeTicketKey,
   optionalText,
   requireText,
@@ -21,7 +22,7 @@ import {
   validateSortOrder,
 } from "./ticketValidation";
 
-export type TicketConfigDb = Pick<typeof prisma, "ticketGuildConfig" | "ticketPanel" | "ticketType" | "ticket">;
+export type TicketConfigDb = Pick<typeof prisma, "ticketGuildConfig" | "ticketPanel" | "ticketType" | "ticketEmbed" | "ticket">;
 
 export type TicketTypeWithPanel = TicketType & { panel: TicketPanel | null };
 
@@ -207,13 +208,14 @@ export class TicketConfigService {
   ): Promise<TicketType> {
     const type = await this.db.ticketType.findFirst({ where: { id: typeId, guildId } });
     if (!type) throw new TicketConfigError("That ticket type no longer exists in this server.");
-    return this.db.ticketType.update({
-      where: { id: type.id },
-      data: {
-        openingTitle: validateOpeningTitle(input.title),
-        openingBody: validateOpeningBody(input.body),
-      },
-    });
+    const openingTitle = validateOpeningTitle(input.title);
+    const openingBody = validateOpeningBody(input.body);
+    // The intro embeds share the message, so a longer opening text must still leave them room.
+    assertEmbedTextBudget(
+      { openingTitle, openingBody },
+      await this.db.ticketEmbed.findMany({ where: { typeId: type.id } }),
+    );
+    return this.db.ticketType.update({ where: { id: type.id }, data: { openingTitle, openingBody } });
   }
 
   /** Purpose: enable a type only once it is complete and safe, or disable it without deleting it. */

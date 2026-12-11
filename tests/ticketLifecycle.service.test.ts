@@ -1,6 +1,7 @@
 import { ChannelType, Collection, OverwriteType, PermissionFlagsBits, PermissionsBitField } from "discord.js";
 import { describe, expect, it, vi } from "vitest";
 import { TicketConfigService } from "../src/services/tickets/TicketConfigService";
+import { TicketEmbedService } from "../src/services/tickets/TicketEmbedService";
 import { TicketLifecycleService, type TicketOpenRequest } from "../src/services/tickets/TicketLifecycleService";
 import {
   ADMIN_ROLE_ID,
@@ -233,6 +234,41 @@ describe("ticket opening", () => {
       custom_id: `ticket:close:${tickets[0].id}`,
       label: "Close",
     });
+  });
+
+  it("posts the intro embeds in order after the opening embed, in the same message", async () => {
+    const { db, lifecycle, request, created, tickets } = await arrange();
+    const embeds = new TicketEmbedService(db);
+    await embeds.add(GUILD_ID, "support", { title: "Rules", description: "Be kind, {username}", colorHex: "#5865f2" });
+    await embeds.add(GUILD_ID, "support", { imageUrl: "https://example.com/banner.png" });
+    await embeds.add(GUILD_ID, "support", { title: "Hi", thumbnailUrl: "https://example.com/logo.png", colorHex: "00ff00" });
+    await embeds.move(GUILD_ID, "support", 3, 1);
+
+    await lifecycle.open(request());
+
+    const posted = created[0].history;
+    expect(posted).toHaveLength(1);
+    const json = posted[0].payload.embeds.map((embed: any) => embed.toJSON());
+    expect(json).toHaveLength(4);
+    expect(json[0]).toMatchObject({ footer: { text: "Ticket #1" } });
+    expect(json[1]).toMatchObject({ title: "Hi", thumbnail: { url: "https://example.com/logo.png" }, color: 0x00ff00 });
+    expect(json[2]).toMatchObject({ title: "Rules", description: "Be kind, alice", color: 0x5865f2 });
+    expect(json[3]).toEqual({ image: { url: "https://example.com/banner.png" } });
+    expect(tickets[0].status).toBe("OPEN");
+  });
+
+  it("keeps the same opening message when a send is unconfirmed and retried after a restart", async () => {
+    const { db, service, advance, request, client, created, tickets } = await arrange();
+    await new TicketEmbedService(db).add(GUILD_ID, "support", { imageUrl: "https://example.com/banner.png" });
+    await service().open(request());
+    // Forget the recorded message, as if the process died after sending but before saving.
+    Object.assign(tickets[0], { status: "PROVISIONING", openingMessageId: null, openingRequestedAt: new Date() });
+    advance(10 * MINUTE);
+
+    await service().recoverPending(client);
+
+    expect(created[0].history).toHaveLength(1);
+    expect(tickets[0]).toMatchObject({ status: "OPEN", openingMessageId: created[0].history[0].id });
   });
 
   it("grants itself Mention Everyone only when the configured pings need it", async () => {

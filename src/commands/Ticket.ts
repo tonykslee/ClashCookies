@@ -15,12 +15,13 @@ import {
   TextInputStyle,
   escapeMarkdown,
 } from "discord.js";
-import type { TicketCommand } from "@prisma/client";
+import type { TicketCommand, TicketEmbed } from "@prisma/client";
 import { Command } from "../Command";
 import { dozzleLog } from "../helper/dozzleLogger";
 import { CommandPermissionService } from "../services/CommandPermissionService";
 import { CoCService } from "../services/CoCService";
 import { ticketCommandService, type TicketCommandPatch } from "../services/tickets/TicketCommandService";
+import { ticketEmbedService, type TicketEmbedPatch } from "../services/tickets/TicketEmbedService";
 import { ticketConfigService, type TicketTypePatch, type TicketTypeWithPanel } from "../services/tickets/TicketConfigService";
 import { ticketLifecycleService, type TicketOpenResult } from "../services/tickets/TicketLifecycleService";
 import {
@@ -53,6 +54,7 @@ const MODAL_PREFIX = "ticket:modal:";
 const MESSAGE_MODAL_PREFIX = `${MODAL_PREFIX}message:`;
 const PANEL_MODAL_PREFIX = `${MODAL_PREFIX}panel:`;
 const COMMAND_MODAL_PREFIX = `${MODAL_PREFIX}command:`;
+const EMBED_MODAL_PREFIX = `${MODAL_PREFIX}embed:`;
 const CLEAR_VALUE = "none";
 const LIST_CHARACTER_BUDGET = 1900;
 
@@ -138,6 +140,38 @@ function readTypePatch(interaction: ChatInputCommandInteraction): TicketTypePatc
     openingImageUrl: clearableOption(interaction, "image-url"),
   };
   return Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined)) as TicketTypePatch;
+}
+
+/** Purpose: collect only the embed fields the admin actually supplied. */
+function readEmbedPatch(interaction: ChatInputCommandInteraction): TicketEmbedPatch {
+  const patch: TicketEmbedPatch = {
+    colorHex: clearableOption(interaction, "color"),
+    title: clearableOption(interaction, "title"),
+    description: clearableOption(interaction, "description"),
+    imageUrl: clearableOption(interaction, "image-url"),
+    thumbnailUrl: clearableOption(interaction, "thumbnail-url"),
+  };
+  return Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined)) as TicketEmbedPatch;
+}
+
+/** Purpose: summarize one intro embed for the admin list. */
+function formatEmbedLine(embed: TicketEmbed, position: number): string {
+  const clip = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
+  const parts = [
+    embed.colorHex ? `color ${embed.colorHex}` : null,
+    embed.title ? `title "${clip(embed.title.replace(/\s+/g, " "), 40)}"` : null,
+    embed.description ? `text "${clip(embed.description.replace(/\s+/g, " "), 60)}"` : null,
+    embed.imageUrl ? "image" : null,
+    embed.thumbnailUrl ? "thumbnail" : null,
+  ].filter(Boolean);
+  return `${position}. ${parts.join(" · ")}`;
+}
+
+/** Purpose: remind admins that Discord upload links expire. */
+function expiringImageWarning(...urls: Array<string | null | undefined>): string {
+  return urls.some((url) => isExpiringDiscordAttachmentUrl(url ?? null))
+    ? " Note: Discord upload links can expire; a permanently hosted image is safer."
+    : "";
 }
 
 /** Purpose: build a prefilled text input row for a configuration modal. */
@@ -374,6 +408,36 @@ async function runTicketCommand(interaction: ChatInputCommandInteraction): Promi
       return;
     }
   }
+  if (group === "embed" && sub === "edit" && Object.keys(readEmbedPatch(interaction)).length === 0) {
+    const { embeds } = await ticketEmbedService.list(guild.id, interaction.options.getString("key", true));
+    const position = interaction.options.getInteger("position", true);
+    const embed = embeds[position - 1];
+    if (!embed) throw new TicketConfigError(`That ticket type has ${embeds.length} intro embed(s); there is none at ${position}.`);
+    await interaction.showModal(
+      new ModalBuilder()
+        .setCustomId(`${EMBED_MODAL_PREFIX}${embed.id}`)
+        .setTitle(`Intro embed ${position}`)
+        .addComponents(
+          textInputRow({
+            id: "title",
+            label: "Title (optional)",
+            style: TextInputStyle.Short,
+            required: false,
+            maxLength: TICKET_LIMITS.title,
+            value: embed.title,
+          }),
+          textInputRow({
+            id: "description",
+            label: "Text: {user} {username} {number} {type}",
+            style: TextInputStyle.Paragraph,
+            required: false,
+            maxLength: TICKET_LIMITS.modalBody,
+            value: embed.description,
+          }),
+        ),
+    );
+    return;
+  }
   if (group === "panel" && sub === "create") {
     const key = normalizeTicketKey(interaction.options.getString("key", true), "Panel key");
     const channelId = interaction.options.getChannel("channel", true).id;
@@ -511,6 +575,53 @@ async function runTicketCommand(interaction: ChatInputCommandInteraction): Promi
     }
   }
 
+  if (group === "embed") {
+    const key = interaction.options.getString("key", true);
+    if (sub === "list") {
+      const { type, embeds } = await ticketEmbedService.list(guild.id, key);
+      await respond(
+        interaction,
+        embeds.length === 0
+          ? `Ticket type \`${type.key}\` has no intro embeds. Add one with \`/ticket embed add\`.`
+          : [`Intro embeds for \`${type.key}\`, posted in this order after the opening message:`, ...embeds.map((embed, index) => formatEmbedLine(embed, index + 1))].join("\n").slice(0, LIST_CHARACTER_BUDGET),
+      );
+      return;
+    }
+    if (sub === "add") {
+      const patch = readEmbedPatch(interaction);
+      const embed = await ticketEmbedService.add(guild.id, key, patch);
+      audit("embed_add", `${normalizeTicketKey(key)}#${embed.position}`);
+      await respond(
+        interaction,
+        `Added intro embed ${embed.position} to \`${normalizeTicketKey(key)}\`. It appears on tickets opened from now on.${expiringImageWarning(embed.imageUrl, embed.thumbnailUrl)}`,
+      );
+      return;
+    }
+    const position = interaction.options.getInteger("position", true);
+    if (sub === "edit") {
+      const embed = await ticketEmbedService.edit(guild.id, key, position, readEmbedPatch(interaction));
+      audit("embed_edit", `${normalizeTicketKey(key)}#${embed.position}`);
+      await respond(
+        interaction,
+        `Updated intro embed ${embed.position} of \`${normalizeTicketKey(key)}\`.${expiringImageWarning(embed.imageUrl, embed.thumbnailUrl)}`,
+      );
+      return;
+    }
+    if (sub === "remove") {
+      const remaining = await ticketEmbedService.remove(guild.id, key, position);
+      audit("embed_remove", `${normalizeTicketKey(key)}#${position}`);
+      await respond(interaction, `Removed intro embed ${position}. \`${normalizeTicketKey(key)}\` now has ${remaining.length}.`);
+      return;
+    }
+    if (sub === "move") {
+      const to = interaction.options.getInteger("to", true);
+      await ticketEmbedService.move(guild.id, key, position, to);
+      audit("embed_move", `${normalizeTicketKey(key)}#${position}->${to}`);
+      await respond(interaction, `Moved intro embed ${position} to position ${to}.`);
+      return;
+    }
+  }
+
   if (group === "panel" && sub === "publish") {
     const key = interaction.options.getString("key", true);
     const result = await ticketPanelService.publish(guild, key);
@@ -538,13 +649,32 @@ export async function handleTicketModalSubmit(interaction: ModalSubmitInteractio
     const isMessageModal = interaction.customId.startsWith(MESSAGE_MODAL_PREFIX);
     const isPanelModal = interaction.customId.startsWith(PANEL_MODAL_PREFIX);
     const isCommandModal = interaction.customId.startsWith(COMMAND_MODAL_PREFIX);
-    if (!isMessageModal && !isPanelModal && !isCommandModal) {
+    const isEmbedModal = interaction.customId.startsWith(EMBED_MODAL_PREFIX);
+    if (!isMessageModal && !isPanelModal && !isCommandModal && !isEmbedModal) {
       await respond(interaction, "This form is no longer supported. Run the command again.");
       return;
     }
-    const target = isMessageModal ? "ticket:type:edit" : isPanelModal ? "ticket:panel:create" : "ticket:command:set";
+    const target = isEmbedModal
+      ? "ticket:embed:edit"
+      : isMessageModal
+        ? "ticket:type:edit"
+        : isPanelModal
+          ? "ticket:panel:create"
+          : "ticket:command:set";
     if (!(await commandPermissionService.canUseAnyTarget([target, "ticket"], interaction))) {
       await respond(interaction, "You do not have permission to change ticket configuration.");
+      return;
+    }
+
+    if (isEmbedModal) {
+      const { type, embed } = await ticketEmbedService.setText(guild.id, interaction.customId.slice(EMBED_MODAL_PREFIX.length), {
+        title: interaction.fields.getTextInputValue("title"),
+        description: interaction.fields.getTextInputValue("description"),
+      });
+      dozzleLog.info(
+        `[ticket-config] event=changed action=embed_text target=${type.key}#${embed.position} guild=${guild.id} actor=${interaction.user.id}`,
+      );
+      await respond(interaction, `Saved intro embed ${embed.position} for \`${type.key}\`.`);
       return;
     }
 
@@ -802,6 +932,23 @@ function stringOption(name: string, description: string, extra: Record<string, u
 }
 
 const typeKeyOption = stringOption("key", "Ticket type key", { required: true, autocomplete: true });
+const embedPositionOption = {
+  name: "position",
+  description: "Which intro embed, counting from 1",
+  type: ApplicationCommandOptionType.Integer,
+  required: true,
+  min_value: 1,
+  max_value: TICKET_LIMITS.introEmbedsPerType,
+};
+const embedContentOptions = [
+  stringOption("color", "Sidebar color as hex, such as #5865F2, or none"),
+  stringOption("title", "Embed title, or none", { max_length: TICKET_LIMITS.title }),
+  stringOption("description", "Embed text, or none. Use the editor for line breaks", {
+    max_length: TICKET_LIMITS.modalBody,
+  }),
+  stringOption("image-url", "Large image https URL, or none"),
+  stringOption("thumbnail-url", "Small thumbnail https URL, or none"),
+];
 const triggerOption = stringOption("trigger", "What staff type, such as !welcome", {
   required: true,
   autocomplete: true,
@@ -924,6 +1071,54 @@ export const Ticket: Command = {
         {
           name: "disable",
           description: "Disable a ticket type without deleting it.",
+          type: ApplicationCommandOptionType.Subcommand,
+          options: [typeKeyOption],
+        },
+      ],
+    },
+    {
+      name: "embed",
+      description: "Manage the intro embeds posted after a ticket type's opening message.",
+      type: ApplicationCommandOptionType.SubcommandGroup,
+      options: [
+        {
+          name: "add",
+          description: "Add an intro embed after the type's existing ones.",
+          type: ApplicationCommandOptionType.Subcommand,
+          options: [typeKeyOption, ...embedContentOptions],
+        },
+        {
+          name: "edit",
+          description: "Edit an intro embed. With only key and position, opens the text editor.",
+          type: ApplicationCommandOptionType.Subcommand,
+          options: [typeKeyOption, embedPositionOption, ...embedContentOptions],
+        },
+        {
+          name: "remove",
+          description: "Remove an intro embed; later ones move up.",
+          type: ApplicationCommandOptionType.Subcommand,
+          options: [typeKeyOption, embedPositionOption],
+        },
+        {
+          name: "move",
+          description: "Move an intro embed to another position.",
+          type: ApplicationCommandOptionType.Subcommand,
+          options: [
+            typeKeyOption,
+            embedPositionOption,
+            {
+              name: "to",
+              description: "New position",
+              type: ApplicationCommandOptionType.Integer,
+              required: true,
+              min_value: 1,
+              max_value: TICKET_LIMITS.introEmbedsPerType,
+            },
+          ],
+        },
+        {
+          name: "list",
+          description: "List a type's intro embeds in posting order.",
           type: ApplicationCommandOptionType.Subcommand,
           options: [typeKeyOption],
         },

@@ -44,7 +44,7 @@ Then run:
 1. `/ticket setup transcript-channel:#pilot-transcripts staff-roles:@Ticket Pilot Staff`
 2. `/ticket panel create key:pilot channel:#pilot-panel`
 3. `/ticket type create key:pilot label:Pilot category:Ticket Pilot staff-roles:@Ticket Pilot Staff panel:pilot`
-4. `/ticket type edit key:pilot` and fill in the opening message
+4. `/ticket type edit key:pilot` and fill in the opening message. Optionally add intro embeds with `/ticket embed add key:pilot` (color, title, description, image, thumbnail); they post after the opening embed in the same message, and `/ticket embed list key:pilot` shows their order. Check them in step 2 of the acceptance table
 5. `/ticket type enable key:pilot`
 6. `/ticket panel publish key:pilot`
 7. `/ticket command set trigger:!pilothello` with no other options, and enter any reply containing `{user}` in the form
@@ -60,7 +60,7 @@ Three accounts: a tester (`Ticket Pilot`), pilot staff, and an outsider with nei
 | # | Step | Expected |
 | --- | --- | --- |
 | 1 | Outsider looks for `#pilot-panel` and `#pilot-transcripts` | Neither is visible |
-| 2 | Tester chooses **Pilot** on the panel | Private channel with the opening message, **Claim** and **Close**; outsider cannot see it |
+| 2 | Tester chooses **Pilot** on the panel | Private channel with the opening message, any intro embeds in order, **Claim** and **Close**; outsider cannot see it |
 | 3 | Tester chooses it again | Pointed to the existing ticket |
 | 4 | Staff presses **Claim** | Claimed |
 | 5 | Post text, upload an image and paste an image link | All visible in the ticket |

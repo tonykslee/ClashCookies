@@ -1,5 +1,5 @@
 /** Purpose: pure rendering of a ticket's private channel, access list and opening message. */
-import type { Ticket, TicketType } from "@prisma/client";
+import type { Ticket, TicketEmbed, TicketType } from "@prisma/client";
 import {
   ActionRowBuilder,
   ButtonBuilder,
@@ -179,6 +179,9 @@ export function buildOpeningPayload(
     "openingTitle" | "openingBody" | "openingImageUrl" | "claimEnabled" | "mentionOpener" | "mentionHere"
   >,
   mentionRoleIds: string[],
+  introEmbeds: Array<
+    Pick<TicketEmbed, "colorHex" | "title" | "description" | "imageUrl" | "thumbnailUrl">
+  > = [],
 ) {
   const values: Record<string, string> = {
     user: `<@${ticket.openerUserId}>`,
@@ -193,6 +196,15 @@ export function buildOpeningPayload(
     .setDescription(fill(type.openingBody ?? ""))
     .setFooter({ text: openingFooter(ticket.number) });
   if (type.openingImageUrl) embed.setImage(type.openingImageUrl);
+  const extras = introEmbeds.map((intro) => {
+    const extra = new EmbedBuilder();
+    if (intro.title) extra.setTitle(fill(intro.title));
+    if (intro.description) extra.setDescription(fill(intro.description));
+    if (intro.imageUrl) extra.setImage(intro.imageUrl);
+    if (intro.thumbnailUrl) extra.setThumbnail(intro.thumbnailUrl);
+    if (intro.colorHex) extra.setColor(parseInt(intro.colorHex.slice(1), 16));
+    return extra;
+  });
   const mentions = [
     ...(type.mentionOpener ? [`<@${ticket.openerUserId}>`] : []),
     ...(type.mentionHere ? ["@here"] : []),
@@ -200,7 +212,7 @@ export function buildOpeningPayload(
   ].join(" ");
   return {
     content: mentions || undefined,
-    embeds: [embed],
+    embeds: [embed, ...extras],
     components: [buildTicketControls(ticket.id, type.claimEnabled ? "available" : "none")],
     allowedMentions: {
       parse: type.mentionHere ? (["everyone"] as const).slice() : [],
