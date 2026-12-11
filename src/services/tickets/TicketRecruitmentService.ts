@@ -60,7 +60,12 @@ export type RecruitmentDeps = {
   now: () => Date;
 };
 
-/** How long an upload may hold the in-flight fence; downloads and sends are bounded well below it. */
+/**
+ * How long an upload may hold the in-flight fence. The download has a 15 s timeout and the Discord
+ * send uses the client's REST timeout (`DISCORD_REST_TIMEOUT_MS`, per attempt, with discord.js
+ * retrying up to 3 times and queueing behind rate limits), so the lease is a bound on normal
+ * operation, not a guarantee: recording is refused once it has elapsed (see recordBase).
+ */
 export const UPLOAD_LEASE_MS = 2 * 60 * 1000;
 
 /** Purpose: closing must wait because a screenshot upload may still be posting its copy; not a failure. */
@@ -406,7 +411,12 @@ export class TicketRecruitmentService {
         // Only the upload that still holds the fence may record; one that outlived its lease may
         // already have been swept, so its copy is removed by the caller instead.
         const released = await tx.ticketRecruitment.updateMany({
-          where: { ticketId: ctx.ticket.id, uploadToken },
+          where: {
+            ticketId: ctx.ticket.id,
+            uploadToken,
+            // Ownership alone is not enough: an upload past its lease may already have been swept past.
+            uploadStartedAt: { gt: new Date(this.deps.now().getTime() - UPLOAD_LEASE_MS) },
+          },
           data: { uploadToken: null, uploadStartedAt: null },
         });
         if (released.count === 0) throw new TicketConfigError("That upload took too long and was dropped. Upload it again.");

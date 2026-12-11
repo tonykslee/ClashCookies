@@ -137,6 +137,29 @@ export function describeWeightConflict(input: {
   };
 }
 
+/**
+ * Purpose: the conflict a claim has with the entries it would replace or sit beneath. Recording
+ * replaces an existing open deferment, so one that differs from the claim is a conflict even when
+ * the claim matches the winning FWA weight and the deferment is hidden beneath it.
+ */
+export function conflictAgainstEntries(
+  claimedWeight: number,
+  effective: { effectiveWeight: number | null; effectiveSource: string | null },
+  version: WeightEntryVersion,
+): WeightConflict {
+  const conflict = describeWeightConflict({ claimedWeight, ...effective });
+  const entry = version.deferment;
+  if (!conflict.conflicts && entry && entry.status === "open" && entry.deferredWeight !== claimedWeight) {
+    return {
+      effectiveWeight: entry.deferredWeight,
+      effectiveSource: "WeightInputDeferment",
+      conflicts: true,
+      outcome: claimedWeight > entry.deferredWeight ? "claim_higher_applies" : "claim_not_higher_ignored",
+    };
+  }
+  return conflict;
+}
+
 /** Purpose: render a conflict for the reviewing rep. */
 export function formatWeightConflict(conflict: WeightConflict, claimedWeight: number): string | null {
   if (!conflict.conflicts) return null;
@@ -226,7 +249,7 @@ export async function snapshotAndRequireConfirmation(input: {
 }): Promise<WeightStateSnapshot> {
   const version = await readWeightEntryVersion(input);
   const effective = await loadEffectiveWeight(input);
-  const conflict = describeWeightConflict({ claimedWeight: input.claimedWeight, ...effective });
+  const conflict = conflictAgainstEntries(input.claimedWeight, effective, version);
   if (conflict.conflicts) {
     const token = weightConfirmationToken(version, conflict);
     if (input.acknowledgedToken !== token) {

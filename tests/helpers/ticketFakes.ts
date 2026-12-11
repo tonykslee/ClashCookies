@@ -146,6 +146,7 @@ function matches(row: any, where: any, related: (row: any) => any[] = () => []):
     if (expected && typeof expected === "object") {
       if ("in" in expected) return (expected.in as any[]).includes(row[key]);
       if ("not" in expected) return row[key] !== expected.not;
+      if ("gt" in expected) return row[key] != null && row[key] > expected.gt;
       if ("lt" in expected) return row[key] !== null && row[key] < expected.lt;
       if ("lte" in expected) return row[key] !== null && row[key] <= expected.lte;
       if ("contains" in expected) {

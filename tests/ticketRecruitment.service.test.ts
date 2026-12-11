@@ -426,6 +426,18 @@ describe("weight conflicts", () => {
     expect(h.weights.committed).toEqual([]);
   });
 
+  it("confirms a differing open deferment even when the claim matches the winning FWA weight", async () => {
+    const { h, approve } = await ready();
+    h.weights.effective = { effectiveWeight: 135000, effectiveSource: "FwaClanMemberCurrent" };
+    h.weights.version.deferment = { deferredWeight: 120000, status: "open" };
+    const shown = (await approve().catch((error: unknown) => error)) as WeightConflictUnconfirmedError;
+    expect(shown).toBeInstanceOf(WeightConflictUnconfirmedError);
+    expect(shown.conflict).toMatchObject({ effectiveSource: "WeightInputDeferment", effectiveWeight: 120000 });
+    expect(h.weights.committed).toEqual([]);
+    await approve({ acknowledgedToken: shown.token });
+    expect(h.weights.committed).toEqual([135000]);
+  });
+
   it("treats an earlier deferred weight as an entry to confirm too", async () => {
     const { h, approve } = await ready();
     h.weights.effective = { effectiveWeight: 120000, effectiveSource: "WeightInputDeferment" };
@@ -882,6 +894,23 @@ describe("screenshot upload versus closure", () => {
       h.recruitment.recordBase(applicant, h.guild, ACCOUNT_A, { channelId: h.channel.id, messageId: copy.id }, token),
     ).rejects.toThrow("took too long");
     expect(account(h).baseEvidenceMessageId).toBeNull();
+  });
+
+  it("refuses to record once the lease elapsed even though the token is still held", async () => {
+    const { h, applicant, clock } = await withClock();
+    const token = await h.recruitment.beginUpload(applicant);
+    const copy = await upload(h, token);
+    // No sweep has cleared the token; only time has passed (a slow send or retried request).
+    clock.ms += UPLOAD_LEASE_MS + 1;
+    expect(h.db.tables.recruitment[0].uploadToken).toBe(token);
+    await expect(
+      h.recruitment.recordBase(applicant, h.guild, ACCOUNT_A, { channelId: h.channel.id, messageId: copy.id }, token),
+    ).rejects.toThrow("took too long");
+    expect(account(h).baseEvidenceMessageId).toBeNull();
+    // Just inside the lease it is accepted.
+    clock.ms -= 2000;
+    await h.recruitment.recordBase(applicant, h.guild, ACCOUNT_A, { channelId: h.channel.id, messageId: copy.id }, token);
+    expect(account(h).baseEvidenceMessageId).toBe(copy.id);
   });
 
   it("a normal upload records, releases the fence and lets a later one start", async () => {

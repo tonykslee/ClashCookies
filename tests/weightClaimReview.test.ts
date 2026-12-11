@@ -125,6 +125,22 @@ describe("confirming a conflict before writing", () => {
     await expect(snapshotAndRequireConfirmation({ ...input, acknowledgedToken: shown.token })).resolves.toBeTruthy();
   });
 
+  it("requires confirmation of a differing open deferment even when the claim matches the winning FWA weight", async () => {
+    owner.read.mockResolvedValue({ ...version, deferment: { deferredWeight: 120000, status: "open" } });
+    rows.build.mockResolvedValue([{ tag: "#PYLQGRJC", weight: 135000, weightSource: "FwaClanMemberCurrent" }]);
+    const shown = (await snapshotAndRequireConfirmation(input).catch((error) => error)) as WeightConflictUnconfirmedError;
+    expect(shown).toBeInstanceOf(WeightConflictUnconfirmedError);
+    expect(shown.conflict).toMatchObject({ effectiveSource: "WeightInputDeferment", effectiveWeight: 120000 });
+    await expect(snapshotAndRequireConfirmation({ ...input, acknowledgedToken: shown.token })).resolves.toMatchObject({
+      conflict: { conflicts: true },
+    });
+    // An equal deferment, or one that is no longer open, needs no confirmation.
+    owner.read.mockResolvedValue({ ...version, deferment: { deferredWeight: 135000, status: "open" } });
+    await expect(snapshotAndRequireConfirmation(input)).resolves.toMatchObject({ conflict: null });
+    owner.read.mockResolvedValue({ ...version, deferment: { deferredWeight: 120000, status: "resolved" } });
+    await expect(snapshotAndRequireConfirmation(input)).resolves.toMatchObject({ conflict: null });
+  });
+
   it("reads the version before the effective weight, so a confirmation covers what is committed", async () => {
     const order: string[] = [];
     owner.read.mockImplementation(async () => (order.push("version"), version));
