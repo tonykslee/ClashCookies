@@ -246,6 +246,11 @@ Docker stream, and numeric timing/count fields are made searchable. It has no
 event allowlist and does not discard unknown operational fields, identifiers,
 exception text, or command names. Discord IDs, player/clan tags, war/sync IDs,
 and correlation IDs remain fields rather than VictoriaLogs stream labels.
+The first application value for a repeated key stays searchable under that key.
+Later values and application keys reserved by the collector are recorded in the
+JSON string `structured_conflicts`. `source:docker-jsonfile` still selects
+Docker input, and the original application `source` is searchable as
+`app_source`. The complete application message remains available in `_msg`.
 
 The source lifecycle is bounded and observable: partial lines are capped at
 64 KiB, each batch is capped at 100 records/256 KiB, one request may be in
@@ -278,7 +283,10 @@ The `After` message remains searchable by command, Discord user, clan/player,
 war, timing, and actual exception detail. The forwarder keeps the Docker
 `json-file` source as the recovery record and only bounds in-memory batch size;
 it does not create a second raw-log queue. A failed VictoriaLogs batch is
-dropped and reported to systemd, while Docker logging is unchanged.
+reported to systemd with its total and application record counts. The forwarder
+does not replay uncertain writes. `unconfirmed_source_records` counts records
+in batches without a complete successful response, so it can include records
+already stored by VictoriaLogs. Compare against Docker logs to measure loss.
 
 Example evaluation procedure, using the existing authorized Docker access. The
 continuous unit is optional and is not enabled by this change:

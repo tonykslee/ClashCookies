@@ -152,6 +152,28 @@ describe("VictoriaLogs private operational observability", () => {
     });
   });
 
+  it("keeps the first structured value and separates application provenance from transport metadata", () => {
+    const raw = "[warn] [autorole] app_source=literal source=autorole_scheduler event=live_clan_fetch status=failure duration_ms=23 error=upstream status=503 status=504 source=retry component=unexpected";
+    const record = toVictoriaLogRecord({ raw, timestamp: "2026-12-11T07:02:38.953166619Z", stream: "stderr" });
+
+    expect(record).toMatchObject({
+      app: "clashcookies",
+      app_source: "autorole_scheduler",
+      component: "autorole",
+      docker_stream: "stderr",
+      source: "docker-jsonfile",
+      status: "failure",
+      duration_ms: 23,
+      message: raw,
+    });
+    expect(JSON.parse(String(record?.structured_conflicts))).toEqual({
+      app_source: ["literal"],
+      status: [503, 504],
+      source: ["retry"],
+      component: ["unexpected"],
+    });
+  });
+
   it("regresses the captured Grafana metric-name and Value response shape", () => {
     const rows = JSON.parse(readFileSync(GRAFANA_COMMAND_USAGE_FIXTURE, "utf8")) as Array<Record<string, unknown>>;
     const metricValue = (row: Record<string, unknown>, name: string) => row.__name__ === name && row.Value === 1;
@@ -276,6 +298,60 @@ describe("VictoriaLogs private operational observability", () => {
     expect(forwarder.state.reconnects).toBe(1);
     expect(invocations[1].since).toBe("2026-12-09T12:00:00.223456789Z");
     expect(records.filter((record) => record.stage === "handler_run_done").length).toBe(101);
+  });
+
+  it.each(["http_503", "response_incomplete"])("accounts for %s and forwards the next batch without replay", async (failure) => {
+    const batches: Array<Array<Record<string, unknown>>> = [];
+    const journal = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const server = createServer((request, response) => {
+      let body = "";
+      request.setEncoding("utf8");
+      request.on("data", (chunk) => { body += chunk; });
+      request.on("end", () => {
+        batches.push(body.trim().split("\n").map((line) => JSON.parse(line)));
+        if (batches.length > 1) {
+          response.writeHead(204).end();
+        } else if (failure === "http_503") {
+          response.writeHead(503).end("synthetic upstream failure");
+        } else {
+          response.writeHead(200, { "content-length": 32 });
+          response.write("partial");
+          setImmediate(() => response.socket?.destroy());
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Mock receiver did not bind.");
+    const child = mockDockerChild();
+    const forwarder = createForwarder({
+      endpoint: `http://127.0.0.1:${address.port}/insert/jsonline`,
+      sourceFactory: () => child,
+    });
+    const running = forwarder.start();
+    try {
+      for (let index = 1; index < MAX_BATCH_RECORDS; index += 1) {
+        child.stdout.write(`2026-12-11T07:02:38Z [info] [test] event=first_batch record=${index}\n`);
+      }
+      await waitFor(() => forwarder.state.failedBatches === 1);
+      child.stdout.write("2026-12-11T07:02:39Z [info] [test] event=next_batch\n");
+      await forwarder.stop();
+      await running;
+
+      expect(forwarder.state.unconfirmedSourceRecords).toBe(MAX_BATCH_RECORDS - 1);
+      expect(batches.flat().filter((record) => record.event === "first_batch")).toHaveLength(MAX_BATCH_RECORDS - 1);
+      expect(batches.slice(1).flat()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ event: "next_batch" }),
+        expect.objectContaining({ event: "ingest_loss", failed_batches: 1, unconfirmed_source_records: MAX_BATCH_RECORDS - 1 }),
+      ]));
+      expect(journal).toHaveBeenCalledWith(expect.stringContaining(`records=${MAX_BATCH_RECORDS} source_records=${MAX_BATCH_RECORDS - 1} reason=${failure}`));
+    } finally {
+      child.kill();
+      void forwarder.stop();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      journal.mockRestore();
+    }
   });
 
   it("keeps the optional service private and uses the fixed host helper", () => {

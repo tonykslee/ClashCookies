@@ -12,6 +12,7 @@ const DEFAULT_HELPER = "/usr/local/libexec/clashcookies-docker-logs";
 const MAX_BATCH_RECORDS = 100;
 const MAX_BATCH_BYTES = 256 * 1024;
 const MAX_PARTIAL_LINE_BYTES = 64 * 1024;
+const POST_TIMEOUT_MS = 10_000;
 const FLUSH_INTERVAL_MS = 5000;
 const INITIAL_RECONNECT_DELAY_MS = 1000;
 const MAX_RECONNECT_DELAY_MS = 30_000;
@@ -21,6 +22,9 @@ const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
 const SAFE_SINCE = /^(?:\d+(?:\.\d+)?[smhdw]|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z)$/;
 const IDENTIFIER_FIELD = /(?:^|[_:.])(?:id|tag|user|guild|channel|message|interaction|player|clan|war|sync|cycle|run|request|correlation)(?:$|[_:.])/i;
 const CAMEL_IDENTIFIER_FIELD = /(?:Id|Tag|User|Guild|Channel|Message|Interaction|Player|Clan|War|Sync|Cycle|Run|Request|Correlation)$/i;
+const RESERVED_FIELDS = new Set([
+  "app", "app_source", "component", "docker_stream", "level", "message", "source", "structured_conflicts", "timestamp",
+]);
 
 function option(name, fallback) {
   const prefix = `--${name}=`;
@@ -71,10 +75,20 @@ function parseScalar(key, value) {
 }
 
 function parseStructuredFields(raw) {
-  const fields = {};
-  let match;
-  while ((match = STRUCTURED_FIELD.exec(raw))) fields[match[1]] = parseScalar(match[1], match[2]);
-  STRUCTURED_FIELD.lastIndex = 0;
+  const fields = Object.create(null);
+  const conflicts = Object.create(null);
+  for (const [, key, rawValue] of raw.matchAll(STRUCTURED_FIELD)) {
+    const value = parseScalar(key, rawValue);
+    if (key === "source" && !Object.hasOwn(fields, "app_source")) {
+      fields.app_source = value;
+    } else if (RESERVED_FIELDS.has(key) || Object.hasOwn(fields, key)) {
+      (conflicts[key] ??= []).push(value);
+    } else {
+      fields[key] = value;
+    }
+  }
+  // Use one scalar field so arbitrary keys cannot become VictoriaLogs metadata or labels.
+  if (Object.keys(conflicts).length > 0) fields.structured_conflicts = JSON.stringify(conflicts);
   return fields;
 }
 
@@ -142,25 +156,43 @@ function defaultPostBatch(endpointUrl, records) {
   const body = `${records.map((record) => JSON.stringify(record)).join("\n")}\n`;
   const transport = endpointUrl.protocol === "https:" ? https : http;
   return new Promise((resolve, reject) => {
+    function finish(error) {
+      clearTimeout(deadline);
+      if (error) reject(error);
+      else resolve();
+    }
     const request = transport.request(
       endpointUrl,
       {
         method: "POST",
         headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) },
-        timeout: 10_000,
       },
       (response) => {
-        response.resume();
-        response.once("end", () => {
-          if (response.statusCode && response.statusCode >= 200 && response.statusCode < 300) resolve();
-          else reject(new Error(`http_${response.statusCode ?? "unknown"}`));
+        response.once("close", () => {
+          if (!response.complete) finish(new Error("response_incomplete"));
         });
+        response.once("error", () => finish(new Error("response_incomplete")));
+        response.once("end", () => {
+          if (response.statusCode && response.statusCode >= 200 && response.statusCode < 300) finish();
+          else finish(new Error(`http_${response.statusCode ?? "unknown"}`));
+        });
+        response.resume();
       },
     );
-    request.once("timeout", () => request.destroy(new Error("timeout")));
-    request.once("error", reject);
+    const deadline = setTimeout(() => {
+      finish(new Error("timeout"));
+      request.destroy();
+    }, POST_TIMEOUT_MS);
+    request.once("error", finish);
     request.end(body);
   });
+}
+
+function postFailureReason(error) {
+  const reason = error?.code ?? error?.message;
+  return /^(?:timeout|response_incomplete|http_(?:[1-5]\d{2}|unknown)|E[A-Z0-9_]+|HPE_[A-Z0-9_]+)$/.test(reason)
+    ? reason
+    : "unknown";
 }
 
 function sourceInvocation(sourceMode, since, container, helperPath) {
@@ -199,6 +231,7 @@ function createForwarder(options = {}) {
     reconnects: 0,
     sourceStderrRecords: 0,
     sourceStdoutRecords: 0,
+    unconfirmedSourceRecords: 0,
   };
   let batch = [];
   let batchBytes = 0;
@@ -253,7 +286,9 @@ function createForwarder(options = {}) {
       })
       .catch((error) => {
         state.failedBatches += 1;
-        logSafe(`event=ingest_failed records=${records.length} reason=${error instanceof Error ? error.message : "unknown"}`);
+        const sourceRecords = records.filter((record) => record.source === "docker-jsonfile").length;
+        state.unconfirmedSourceRecords += sourceRecords;
+        logSafe(`event=ingest_failed records=${records.length} source_records=${sourceRecords} reason=${postFailureReason(error)}`);
       })
       .finally(() => {
         activeFlush = null;
@@ -289,25 +324,21 @@ function createForwarder(options = {}) {
   }
 
   function reportLossEvidence(force = false) {
-    const snapshot = [
-      state.cliDiagnostics,
-      state.discardedLines,
-      state.droppedWhileBusy,
-      state.failedBatches,
-      state.oversizedLines,
-      state.oversizedRecords,
-    ].join(",");
-    if (!force && snapshot === lastReportedLoss) return;
-    lastReportedLoss = snapshot;
-    if (snapshot === "0,0,0,0,0,0") return;
-    emitEvent("ingest_loss", {
+    const counters = {
       cli_diagnostics: state.cliDiagnostics,
       discarded_lines: state.discardedLines,
       dropped_busy: state.droppedWhileBusy,
       failed_batches: state.failedBatches,
       oversized_lines: state.oversizedLines,
       oversized_records: state.oversizedRecords,
-    });
+      unconfirmed_source_records: state.unconfirmedSourceRecords,
+    };
+    const values = Object.values(counters);
+    if (!values.some(Boolean)) return;
+    const snapshot = values.join(",");
+    if (!force && snapshot === lastReportedLoss) return;
+    lastReportedLoss = snapshot;
+    emitEvent("ingest_loss", counters);
   }
 
   function handleLine(line, streamName) {
