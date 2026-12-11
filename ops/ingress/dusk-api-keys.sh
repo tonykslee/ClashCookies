@@ -12,7 +12,8 @@
 # from the file as it is at that moment. The lifecycle's committed-runtime restart compares the running
 # container with the current file and REFUSES an edited one. So edit the file only inside an approved
 # activation window, before dispatching it (docs/runbooks/dusk-api-https-ingress.md). Needs only bash,
-# openssl, awk and sha256sum.
+# openssl and sha256sum. Key values are handled by shell builtins and pipes only, never as arguments of
+# another process (arguments are visible in the process list); the tests enforce this.
 set -euo pipefail
 umask 077
 
@@ -42,9 +43,21 @@ keys=()
 if [ -n "$current" ]; then
   IFS=',' read -r -a keys <<<"$current"
 fi
+# The API refuses a key under 32 characters or with anything but printable non-space characters.
+problems=()
 for key in "${keys[@]+"${keys[@]}"}"; do
-  [ -n "$key" ] || die "DUSK_API_KEYS contains an empty entry"
+  if [ -z "$key" ]; then problems+=("an empty entry")
+  elif [ "${#key}" -lt "$MIN_KEY_LENGTH" ] || [[ ! "$key" =~ ^[\!-\~]+$ ]]; then problems+=("a malformed key (fingerprint $(fingerprint "$key"))")
+  fi
 done
+for ((i = 0; i < ${#keys[@]}; i++)); do
+  for ((j = i + 1; j < ${#keys[@]}; j++)); do
+    [ "${keys[i]}" != "${keys[j]}" ] || problems+=("a duplicate key (fingerprint $(fingerprint "${keys[i]}"))")
+  done
+done
+if [ "${#problems[@]}" -gt 0 ] && [ "$command" != status ]; then
+  die "DUSK_API_KEYS has ${problems[*]}; fix the file by hand before changing keys"
+fi
 
 # Atomic write: same directory, private temporary file, other lines kept byte for byte.
 write_keys() {
@@ -53,9 +66,12 @@ write_keys() {
   tmp=$(mktemp -- "${env_file}.XXXXXX")
   trap 'rm -f -- "$tmp"' EXIT
   if [ "$count" -eq 1 ]; then
-    awk -v value="DUSK_API_KEYS=$joined" 'index($0, "DUSK_API_KEYS=") == 1 { print value; next } { print }' "$env_file" >"$tmp"
+    # Builtins only: the key list must never appear in another process's arguments.
+    while IFS= read -r line || [ -n "$line" ]; do
+      if [[ "$line" == DUSK_API_KEYS=* ]]; then printf 'DUSK_API_KEYS=%s\n' "$joined"; else printf '%s\n' "$line"; fi
+    done <"$env_file" >"$tmp"
   else
-    { cat -- "$env_file"; [ -z "$(tail -c1 "$env_file")" ] || echo; echo "DUSK_API_KEYS=$joined"; } >"$tmp"
+    { cat -- "$env_file"; [ -z "$(tail -c1 "$env_file")" ] || echo; printf 'DUSK_API_KEYS=%s\n' "$joined"; } >"$tmp"
   fi
   chmod 600 -- "$tmp"
   mv -f -- "$tmp" "$env_file"
@@ -65,6 +81,7 @@ write_keys() {
 case "$command" in
   status)
     echo "keys: ${#keys[@]} of $MAX_KEYS allowed"
+    for problem in "${problems[@]+"${problems[@]}"}"; do echo "  WARNING: $problem"; done
     for key in "${keys[@]+"${keys[@]}"}"; do
       echo "  fingerprint=$(fingerprint "$key") length=${#key}"
     done

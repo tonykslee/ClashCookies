@@ -23,6 +23,9 @@ const DEFAULT_BASE_URL = "https://api.duskhq.xyz/api/v1";
 const DEFAULT_PORTS = [8080, 8081, 8085, 5432, 2019, 3000, 9428];
 const MIN_CERT_DAYS = 14;
 const REQUEST_TIMEOUT_MS = 10_000;
+const MIN_TOWNHALL = 8;
+// Town halls beyond this do not exist; the total-count check below fails closed if one ever appears.
+const MAX_TOWNHALL = 40;
 
 const LAYOUT_FIELDS = ["townhall", "type", "title", "description", "link", "imageUrl", "freshness"];
 const CANONICAL_LINK = /^https:\/\/link\.clashofclans\.com\/[a-z]{2}\?action=OpenLayout&id=TH\d{1,3}%3A[A-Za-z0-9_-]{1,32}%3A[A-Za-z0-9_-]{1,256}$/;
@@ -172,6 +175,44 @@ function inspectCertificate(host) {
 }
 
 /**
+ * Purpose: read EVERY published layout. One request returns at most 100 rows; when the answer is
+ * truncated this partitions by town hall (the API's own filter) and fails closed unless the pieces add
+ * up to the reported total, so a privacy scan or owner review can never silently cover a subset.
+ */
+async function fetchAllLayouts(api, key, { allowInsecure = false } = {}) {
+  const get = async (query) => {
+    let response = await request(`${api}/fwa/layouts${query}`, { key, allowInsecure });
+    for (let attempt = 0; attempt < 2 && response.status === 429; attempt += 1) {
+      const wait = Math.min(Number(response.headers["retry-after"]) || 5, 65);
+      await new Promise((resolve) => setTimeout(resolve, wait * 1000));
+      response = await request(`${api}/fwa/layouts${query}`, { key, allowInsecure });
+    }
+    const body = parseJson(response.text);
+    if (response.status !== 200 || !body || !Array.isArray(body.layouts) || typeof body.meta?.total !== "number") {
+      return { error: response.error || `status ${response.status}` };
+    }
+    return { body };
+  };
+  const first = await get("");
+  if (first.error) return { error: first.error };
+  if (!first.body.meta.truncated) return { layouts: first.body.layouts, total: first.body.meta.total, first: first.body };
+
+  const layouts = [];
+  for (let townhall = MIN_TOWNHALL; townhall <= MAX_TOWNHALL; townhall += 1) {
+    const part = await get(`?townhall=${townhall}`);
+    if (part.error) return { error: `partition townhall=${townhall}: ${part.error}` };
+    if (part.body.meta.truncated) {
+      return { error: `townhall ${townhall} alone has more than ${part.body.meta.count} layouts; the review cannot be complete. Split by type or raise the API page size in a reviewed change` };
+    }
+    layouts.push(...part.body.layouts);
+  }
+  if (layouts.length !== first.body.meta.total) {
+    return { error: `partitions returned ${layouts.length} layouts but the API reports ${first.body.meta.total}; data changed or a town hall above ${MAX_TOWNHALL} exists; rerun, and raise MAX_TOWNHALL if needed` };
+  }
+  return { layouts, total: first.body.meta.total, first: first.body };
+}
+
+/**
  * Purpose: run every acceptance check and return the results. `allowInsecure` exists only so the
  * repository's tests can exercise the same checks against a local server; it skips the checks
  * that need real DNS, TLS, port 80 and the VPS address.
@@ -224,8 +265,9 @@ async function runChecks({ baseUrl = DEFAULT_BASE_URL, key, ip = null, ports = D
     const layouts = await request(`${api}/fwa/layouts`, { key, allowInsecure });
     const layoutsBody = parseJson(layouts.text);
     check("GET /fwa/layouts returns 200 with the documented shape", layouts.status === 200 && layoutsBody?.apiVersion === "v1" && Array.isArray(layoutsBody.layouts) && typeof layoutsBody.meta?.total === "number", layouts.error || `status ${layouts.status}`);
-    const layoutProblems = layoutsBody ? scanForLeaks("layouts", layoutsBody) : ["no JSON body"];
-    check(`layouts presentation privacy (${layoutsBody?.layouts?.length ?? 0} layouts scanned)`, layoutProblems.length === 0, layoutProblems.slice(0, 5).join("; "));
+    const everything = await fetchAllLayouts(api, key, { allowInsecure });
+    const layoutProblems = everything.error ? [everything.error] : scanForLeaks("layouts", { layouts: everything.layouts });
+    check(`layouts presentation privacy (${everything.layouts?.length ?? 0} of ${everything.total ?? "?"} layouts scanned)`, layoutProblems.length === 0, layoutProblems.slice(0, 5).join("; "));
     check("responses are not cacheable by shared caches", /no-store/.test(String(commands.headers?.["cache-control"] || "")) && /no-store/.test(String(layouts.headers?.["cache-control"] || "")), "missing Cache-Control: no-store");
     if (!allowInsecure) {
       check("HSTS is sent", Boolean(commands.headers?.["strict-transport-security"]), "missing Strict-Transport-Security");
@@ -260,21 +302,20 @@ async function runChecks({ baseUrl = DEFAULT_BASE_URL, key, ip = null, ports = D
  * shared. A pattern scan cannot judge free text or who owns an image host; this report is for that.
  */
 async function reviewReport(baseUrl, key, { allowInsecure = false } = {}) {
-  const response = await request(`${baseUrl.replace(/\/+$/, "")}/fwa/layouts?limit=100`, { key, allowInsecure });
-  const body = parseJson(response.text);
-  if (response.status !== 200 || !body || !Array.isArray(body.layouts)) {
-    console.log(`review unavailable: status ${response.status ?? response.error}`);
+  const all = await fetchAllLayouts(baseUrl.replace(/\/+$/, ""), key, { allowInsecure });
+  if (all.error) {
+    console.log(`review incomplete, do not share the key: ${all.error}`);
     return 1;
   }
   const hosts = new Map();
-  for (const [index, layout] of body.layouts.entries()) {
+  for (const [index, layout] of all.layouts.entries()) {
     console.log(`#${index + 1} TH${layout.townhall} ${layout.type}\n  title: ${JSON.stringify(layout.title)}\n  description: ${JSON.stringify(layout.description)}\n  link: ${layout.link}\n  image: ${layout.imageUrl}`);
     if (layout.imageUrl) {
       const host = new URL(layout.imageUrl).hostname;
       hosts.set(host, (hosts.get(host) || 0) + 1);
     }
   }
-  console.log(`\n${body.layouts.length} of ${body.meta?.total} layouts shown. Image hosts (consumers' visitors will load images from these; confirm each is intended):`);
+  console.log(`\nALL ${all.layouts.length} of ${all.total} published layouts shown. Image hosts (consumers' visitors will load images from these; confirm each is intended):`);
   for (const [host, count] of [...hosts].sort()) console.log(`  ${host}  x${count}`);
   console.log("\nRead every title and description above. Share the key only after the owner confirms.");
   return 0;
@@ -323,4 +364,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { runChecks, scanForLeaks, reviewReport };
+module.exports = { runChecks, scanForLeaks, reviewReport, fetchAllLayouts };

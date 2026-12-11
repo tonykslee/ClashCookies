@@ -10,7 +10,7 @@ import { createDuskApiServer } from "../src/services/api/DuskApiServer";
 import { FwaLayoutService } from "../src/services/FwaLayoutService";
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
-const { runChecks, scanForLeaks, reviewReport } = require("../scripts/dusk-api-external-check.js");
+const { runChecks, scanForLeaks, reviewReport, fetchAllLayouts } = require("../scripts/dusk-api-external-check.js");
 
 const ROOT = process.cwd();
 const read = (path: string) => readFileSync(join(ROOT, path), "utf8");
@@ -152,6 +152,49 @@ describe("dusk-api-keys.sh", () => {
     expect(readFileSync(file, "utf8")).toContain("DUSK_API_KEYS=\n");
   });
 
+  it("never places a key in the arguments of any process it starts", () => {
+    const shims = mkdtempSync(join(tmpdir(), "dusk-shims-"));
+    const argvLog = join(shims, "argv.log");
+    const tools = ["awk", "sed", "grep", "cat", "tail", "tr", "cut", "openssl", "sha256sum", "mktemp", "chmod", "mv", "rm", "stat", "env"];
+    for (const tool of tools) {
+      const real = execFileSync("bash", ["-c", `command -v ${tool}`], { encoding: "utf8" }).trim();
+      const shim = join(shims, tool);
+      writeFileSync(shim, `#!/bin/bash\nprintf '%s\\n' "${tool} $*" >> '${argvLog}'\nexec ${real} "$@"\n`);
+      chmodSync(shim, 0o755);
+    }
+    const file = envFile("A=1\n");
+    const runShimmed = (args: string[]) => execFileSync("bash", [script, ...args], { encoding: "utf8", env: { PATH: `${shims}:${process.env.PATH}`, HOME: tmpdir() }, stdio: ["ignore", "pipe", "pipe"] });
+    const first = runShimmed([file, "generate"]).trim();
+    const second = runShimmed([file, "generate"]).trim();
+    const fingerprint = /fingerprint=([0-9a-f]{8})/.exec(run([file, "status"]).stdout)?.[1] as string;
+    runShimmed([file, "revoke", fingerprint]);
+    runShimmed([file, "status"]);
+    const logged = readFileSync(argvLog, "utf8");
+    expect(logged.length).toBeGreaterThan(0);
+    for (const key of [first, second]) expect(logged).not.toContain(key);
+    expect(logged).not.toContain("DUSK_API_KEYS=" + first.slice(0, 10));
+    expect(readFileSync(file, "utf8")).toContain(second);
+  });
+
+  it("refuses to modify a file holding duplicate or malformed keys, and says so in status", () => {
+    const good = "g".repeat(43);
+    const duplicate = envFile(`A=1\nDUSK_API_KEYS=${good},${good}\n`);
+    const short = envFile("A=1\nDUSK_API_KEYS=tooshort\n");
+    const empty = envFile(`A=1\nDUSK_API_KEYS=${good},,${good}x\n`);
+    for (const file of [duplicate, short, empty]) {
+      const before = readFileSync(file, "utf8");
+      expect(run([file, "generate"]).status).not.toBe(0);
+      expect(readFileSync(file, "utf8")).toBe(before);
+      expect(run([file, "status"]).stdout).toContain("WARNING");
+    }
+  });
+
+  it("keeps unrelated lines and a missing final newline intact when replacing the key line", () => {
+    const file = envFile("A=1\nDUSK_API_KEYS=\nB=two words # keep\nC=");
+    const key = run([file, "generate"]).stdout.trim();
+    expect(readFileSync(file, "utf8")).toBe(`A=1\nDUSK_API_KEYS=${key}\nB=two words # keep\nC=\n`);
+  });
+
   it("stops at four keys", () => {
     const file = envFile("");
     for (let i = 0; i < 4; i += 1) expect(run([file, "generate"]).status).toBe(0);
@@ -250,12 +293,14 @@ describe("real API with hostile stored data, checked through the external script
   });
 
   /** Purpose: serve the real API handler over the same stored-row shapes the database returns. */
-  async function serveApi(options: { persistent?: boolean } = {}) {
-    const rows = hostileRows();
+  async function serveApi(options: { persistent?: boolean; rows?: ReturnType<typeof hostileRows> } = {}) {
+    const rows = options.rows ?? hostileRows();
+    type Where = { Townhall?: number; Type?: string };
+    const matching = (where: Where = {}) => rows.filter((row) => (where.Townhall === undefined || row.Townhall === where.Townhall) && (where.Type === undefined || row.Type === where.Type));
     const db = {
       fwaLayouts: {
-        findMany: vi.fn(async (args: { take: number }) => rows.slice(0, args.take)),
-        count: vi.fn(async () => rows.length),
+        findMany: vi.fn(async (args: { take: number; where?: Where }) => matching(args.where).slice(0, args.take)),
+        count: vi.fn(async (args: { where?: Where }) => matching(args.where).length),
       },
     };
     const service = new FwaLayoutService({ db: db as never });
@@ -299,6 +344,85 @@ describe("real API with hostile stored data, checked through the external script
     const port = await serveApi();
     const results = await runChecks({ baseUrl: `http://127.0.0.1:${port}/api/v1`, key: null, allowInsecure: true });
     expect(results.some((r: { ok: boolean; name: string }) => !r.ok && r.name.includes("DUSK_API_KEY"))).toBe(true);
+  });
+
+  /** Purpose: plain, safe rows spread over town halls, to exercise the 100-row page limit. */
+  function manyRows(perTownhall: Record<number, number>, leakyDescription?: string) {
+    const template = hostileRows()[2];
+    const rows: ReturnType<typeof hostileRows> = [];
+    for (const [townhall, count] of Object.entries(perTownhall)) {
+      for (let n = 0; n < count; n += 1) {
+        rows.push({ ...template, Townhall: Number(townhall), Type: "ICE", layoutRecord: { ...template.layoutRecord, layoutLink: `https://link.clashofclans.com/en?action=OpenLayout&id=TH${townhall}%3AWB%3AS${townhall}N${n}`, title: `Base ${townhall}-${n}`, description: "Plain note", imageUrl: null } });
+      }
+    }
+    if (leakyDescription) rows[rows.length - 1] = { ...rows[rows.length - 1], layoutRecord: { ...rows[rows.length - 1].layoutRecord, description: leakyDescription } };
+    return rows;
+  }
+
+  it("scans and reviews every layout when the endpoint truncates, by partitioning on town hall", async () => {
+    const port = await serveApi({ rows: manyRows({ 17: 70, 18: 70 }) });
+    const base = `http://127.0.0.1:${port}/api/v1`;
+    const all = await fetchAllLayouts(base, KEY, { allowInsecure: true });
+    expect(all.error).toBeUndefined();
+    expect(all.layouts).toHaveLength(140);
+    expect(all.first.meta.truncated).toBe(true);
+    const results = await runChecks({ baseUrl: base, key: KEY, allowInsecure: true });
+    const privacy = results.find((r: { name: string }) => r.name.startsWith("layouts presentation privacy"));
+    expect(privacy.name).toContain("140 of 140");
+    expect(privacy.ok).toBe(true);
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((line: string) => void lines.push(String(line)));
+    try {
+      expect(await reviewReport(base, KEY, { allowInsecure: true })).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(lines.join("\n")).toContain("ALL 140 of 140 published layouts shown");
+  });
+
+  it("finds a leak in a record the first 100-row page does not contain", async () => {
+    const clean = (townhall: number, n: number) => ({ townhall, type: "ICE", title: `Base ${n}`, description: null, link: null, imageUrl: null, freshness: { status: "unknown", timestamp: null, basis: null } });
+    const stub = http.createServer((req, res) => {
+      const url = new URL(req.url as string, "http://x");
+      const townhall = url.searchParams.get("townhall");
+      const rows = townhall === null ? Array.from({ length: 100 }, (_v, n) => clean(17, n)) : townhall === "17" ? Array.from({ length: 100 }, (_v, n) => clean(17, n)) : townhall === "18" ? [{ ...clean(18, 0), description: "ping me@example.com" }] : [];
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ apiVersion: "v1", layouts: rows, meta: { count: rows.length, total: townhall === null ? 101 : rows.length, truncated: townhall === null } }));
+    });
+    servers.push(stub);
+    await new Promise<void>((resolve) => stub.listen(0, "127.0.0.1", resolve));
+    const base = `http://127.0.0.1:${(stub.address() as AddressInfo).port}/api/v1`;
+    const all = await fetchAllLayouts(base, KEY, { allowInsecure: true });
+    expect(all.layouts).toHaveLength(101);
+    expect(scanForLeaks("layouts", { layouts: all.layouts }).join()).toContain("email");
+    // A partition that does not add up to the reported total is refused rather than trusted.
+    const lying = http.createServer((req, res) => {
+      const townhall = new URL(req.url as string, "http://x").searchParams.get("townhall");
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ apiVersion: "v1", layouts: townhall ? [] : Array.from({ length: 100 }, (_v, n) => clean(17, n)), meta: { count: townhall ? 0 : 100, total: 250, truncated: townhall === null } }));
+    });
+    servers.push(lying);
+    await new Promise<void>((resolve) => lying.listen(0, "127.0.0.1", resolve));
+    const mismatch = await fetchAllLayouts(`http://127.0.0.1:${(lying.address() as AddressInfo).port}/api/v1`, KEY, { allowInsecure: true });
+    expect(mismatch.error).toContain("partitions returned 0 layouts but the API reports 250");
+  });
+
+  it("fails closed, with instructions, when one town hall alone exceeds a page", async () => {
+    const port = await serveApi({ rows: manyRows({ 18: 130 }) });
+    const base = `http://127.0.0.1:${port}/api/v1`;
+    const all = await fetchAllLayouts(base, KEY, { allowInsecure: true });
+    expect(all.layouts).toBeUndefined();
+    expect(all.error).toContain("townhall 18 alone has more than");
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((line: string) => void lines.push(String(line)));
+    try {
+      expect(await reviewReport(base, KEY, { allowInsecure: true })).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(lines.join("\n")).toContain("review incomplete, do not share the key");
+    const results = await runChecks({ baseUrl: base, key: KEY, allowInsecure: true });
+    expect(results.find((r: { name: string }) => r.name.startsWith("layouts presentation privacy")).ok).toBe(false);
   });
 
   it("refuses a plain-http base URL unless the test-only switch is set", async () => {
