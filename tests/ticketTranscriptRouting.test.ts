@@ -14,7 +14,9 @@ import {
   TRANSCRIPT_ID,
   fakeChannel,
 } from "./helpers/ticketFakes";
-import { ADMIN, DEV, OPENER, STAFF, STRANGER, arrange, chatMessage, refused } from "./helpers/ticketHarness";
+import { ADMIN, DEV, OPENER, STAFF, STRANGER, arrange, chatMessage, refused, uploadedHtml } from "./helpers/ticketHarness";
+import { ACCOUNT_A, arrangeRecruitment } from "./helpers/recruitmentHarness";
+import { TicketPanelService } from "../src/services/tickets/TicketPanelService";
 
 /** Mods read the guild default archive; Operations have their own channel and role. */
 const MODS_ROLE = STAFF_ROLE_ID;
@@ -22,19 +24,10 @@ const OPS_ROLE = OTHER_ROLE_ID;
 const OPS_CHANNEL = "300000000000000077";
 const OPS_USER = "500000000000000020";
 
-/** Purpose: a guild with Mods (default) and Operations (override) types and one open ticket of each. */
-async function setup() {
-  const base = await arrange();
-  const { db, guild, lifecycle, members } = base;
-  const config = new TicketConfigService(db);
-
-  // The Operations archive: visible only to Operations (and administrators and the bot).
-  const ops = fakeChannel({
-    id: OPS_CHANNEL,
-    type: ChannelType.GuildText,
-    viewerRoleIds: [OPS_ROLE, ADMIN_ROLE_ID, BOT_ROLE_ID],
-    memberViewerIds: [BOT_ID],
-  });
+/** Purpose: the Operations archive channel, visible only to Operations (and administrators and the bot). */
+function addOpsChannel(guild: any) {
+  const viewers = [OPS_ROLE, ADMIN_ROLE_ID, BOT_ROLE_ID];
+  const ops = fakeChannel({ id: OPS_CHANNEL, type: ChannelType.GuildText, viewerRoleIds: viewers, memberViewerIds: [BOT_ID] });
   const archive: any[] = [];
   ops.isTextBased = () => true;
   (ops as any).messages.fetch = vi.fn(async (options: any) => {
@@ -55,6 +48,16 @@ async function setup() {
     return message;
   });
   guild.channelMap[OPS_CHANNEL] = ops;
+  return { ops, archive, viewers };
+}
+
+/** Purpose: a guild with Mods (default) and Operations (override) types and one open ticket of each. */
+async function setup() {
+  const base = await arrange();
+  const { db, guild, lifecycle, members } = base;
+  const config = new TicketConfigService(db);
+
+  const { ops, archive, viewers } = addOpsChannel(guild);
 
   const opsType = await config.createType(guild, {
     key: "ops",
@@ -83,7 +86,7 @@ async function setup() {
   const search = new TicketSearchService(db, DEV);
   const numbers = async (user: string, query = "alice") =>
     (await search.search(guild, user, query)).hits.map((hit) => hit.number).sort();
-  return { ...base, config, ops, archive, opsType, modsTicket, opsTicket, closeRequest, search, numbers };
+  return { ...base, config, ops, archive, viewers, opsType, modsTicket, opsTicket, closeRequest, search, numbers };
 }
 
 /** Purpose: the Operations channel stops being private while the ticket's history is being read. */
@@ -285,5 +288,107 @@ describe("configuration changes during closure", () => {
     await h.lifecycle.close(h.closeRequest(h.modsTicket));
     expect(h.modsTicket.transcriptChannelId).toBe(TRANSCRIPT_ID);
     expect(h.modsTicket.status).toBe("CLOSED");
+  });
+});
+
+describe("historical archives keep their audience", () => {
+  it("does not expose an already archived ticket to roles added to the type later", async () => {
+    const h = await setup();
+    await h.lifecycle.close(h.closeRequest(h.opsTicket));
+    expect(h.opsTicket.transcriptViewerRoleIds).toEqual([OPS_ROLE]);
+    expect(await h.numbers(OPS_USER)).toEqual([h.opsTicket.number]);
+    // Mods are added to Operations' readers (and to the channel) after the archive was written.
+    h.viewers.push(MODS_ROLE);
+    await h.config.updateType(h.guild, "ops", { transcriptViewerRoleIds: [OPS_ROLE, MODS_ROLE] });
+    expect(await h.numbers(STAFF)).toEqual([h.modsTicket.number]);
+    expect(await h.numbers(OPS_USER)).toEqual([h.opsTicket.number]);
+    const denied = await h.search.addPlayer(h.guild, STAFF, { number: h.opsTicket.number, channelId: "x" }, "#PYLQGRJC", null).catch((e) => e);
+    expect(denied.message).toContain("Only ticket staff");
+    // The roles recorded for a closed ticket never change with later configuration.
+    expect(h.opsTicket.transcriptViewerRoleIds).toEqual([OPS_ROLE]);
+  });
+
+  it("lets newly authorized roles read tickets archived after the change", async () => {
+    const h = await setup();
+    h.viewers.push(MODS_ROLE);
+    await h.config.updateType(h.guild, "ops", { transcriptViewerRoleIds: [OPS_ROLE, MODS_ROLE] });
+    await h.lifecycle.close(h.closeRequest(h.opsTicket));
+    expect(h.opsTicket.transcriptViewerRoleIds).toEqual([OPS_ROLE, MODS_ROLE]);
+    expect(await h.numbers(STAFF)).toEqual([h.modsTicket.number, h.opsTicket.number]);
+  });
+
+  it("judges a ticket archived before roles were recorded by the guild default and the channel", async () => {
+    const h = await setup();
+    Object.assign(h.modsTicket, { status: "CLOSED", transcriptChannelId: TRANSCRIPT_ID, transcriptMessageId: "1", transcriptViewerRoleIds: [] });
+    Object.assign(h.opsTicket, { status: "CLOSED", transcriptChannelId: TRANSCRIPT_ID, transcriptMessageId: "2", transcriptViewerRoleIds: [] });
+    expect(await h.numbers(STAFF)).toEqual([h.modsTicket.number, h.opsTicket.number]);
+    // The Operations role is not in the default audience, and cannot view that channel.
+    await expect(h.search.search(h.guild, OPS_USER, "alice")).resolves.toMatchObject({ hits: [] });
+  });
+});
+
+describe("actual channel access is required for archives", () => {
+  it("hides an archived ticket from a role holder who cannot view its channel, but not active ones", async () => {
+    const h = await setup();
+    await h.lifecycle.close(h.closeRequest(h.opsTicket));
+    expect(await h.numbers(OPS_USER)).toEqual([h.opsTicket.number]);
+    // Operations lose View Channel on the archive channel; the role list is unchanged.
+    h.viewers.splice(h.viewers.indexOf(OPS_ROLE), 1);
+    expect(await h.numbers(OPS_USER)).toEqual([]);
+    const denied = await h.search.addPlayer(h.guild, OPS_USER, { number: h.opsTicket.number, channelId: "x" }, "#PYLQGRJC", null).catch((e) => e);
+    expect(denied.message).toContain("Only ticket staff");
+    expect(await h.numbers(ADMIN)).toContain(h.opsTicket.number);
+  });
+
+  it("keeps staff handling of active tickets, by role", async () => {
+    const h = await setup();
+    h.viewers.splice(h.viewers.indexOf(OPS_ROLE), 1);
+    expect(await h.numbers(OPS_USER)).toEqual([h.opsTicket.number]);
+    await expect(
+      h.search.addPlayer(h.guild, OPS_USER, { number: h.opsTicket.number, channelId: "x" }, "#PYLQGRJC", "Player"),
+    ).resolves.toMatchObject({ number: h.opsTicket.number });
+  });
+
+  it("treats a missing channel as no access", async () => {
+    const h = await setup();
+    await h.lifecycle.close(h.closeRequest(h.opsTicket));
+    delete h.guild.channelMap[OPS_CHANNEL];
+    expect(await h.numbers(OPS_USER)).toEqual([]);
+  });
+});
+
+describe("panel publishing validates each type's effective destination", () => {
+  it("refuses while an enabled type's override is exposed, and posts nothing", async () => {
+    const h = await setup();
+    const panels = new TicketPanelService(h.db, new TicketConfigService(h.db), DEV);
+    const panelChannel = h.guild.channelMap["300000000000000003"];
+    panelChannel.send = vi.fn(async () => ({ id: "9" }));
+    panelChannel.messages.fetch = vi.fn(async () => new Collection());
+    h.ops.permissionsFor.mockReturnValue(new PermissionsBitField(PermissionsBitField.All));
+    await expect(panels.publish(h.guild, "main")).rejects.toThrow("visible beyond");
+    expect(panelChannel.send).not.toHaveBeenCalled();
+  });
+});
+
+describe("recruitment screenshots with an overridden destination", () => {
+  it("deletes copies before archiving to the override and keeps no image in its transcript", async () => {
+    const h = await arrangeRecruitment();
+    const { ops, archive } = addOpsChannel(h.guild);
+    await new TicketConfigService(h.db).updateType(h.guild, "support", {
+      transcriptChannelId: OPS_CHANNEL,
+      transcriptViewerRoleIds: [OPS_ROLE],
+    });
+    await h.prepare();
+    expect((h.db.tables.recruitmentAccount as any[])[0].baseEvidenceMessageId).toBeTruthy();
+    await h.lifecycle.close(h.request());
+    expect(h.ticket.status).toBe("CLOSED");
+    expect(h.ticket.transcriptChannelId).toBe(OPS_CHANNEL);
+    expect(h.log.send).not.toHaveBeenCalled();
+    expect(ops.send).toHaveBeenCalledTimes(1);
+    expect(h.messages.filter((m: any) => String(m.content).startsWith("Dusk evidence"))).toHaveLength(0);
+    expect(uploadedHtml(archive[0])).not.toMatch(/Dusk evidence|base-1|discordapp/);
+    expect((h.db.tables.recruitmentAccount as any[])[0]).toMatchObject({ baseEvidenceChannelId: null, baseEvidenceMessageId: null });
+    expect((h.db.tables.recruitment as any[])[0].settledAt).toBeTruthy();
+    expect(ACCOUNT_A).toBeTruthy();
   });
 });

@@ -3275,6 +3275,8 @@ model Ticket {
   closedByUserId         String?
   closedAt               DateTime?
   transcriptChannelId    String?
+  /// The roles that could read the archive when its upload started; later config changes never widen it.
+  transcriptViewerRoleIds String[]
   transcriptMessageId    String?
   workClaimToken         String?
   workClaimedAt          DateTime?

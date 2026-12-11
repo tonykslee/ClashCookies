@@ -12,6 +12,10 @@ import { redactLinks } from "./ticketTranscript";
 import { effectiveTranscriptRouting } from "./ticketTranscriptRouting";
 import { TicketConfigError } from "./ticketValidation";
 
+const SEARCH_BATCH_SIZE = 100;
+/** Bounds how much history one search reads while skipping tickets the member may not see. */
+const SEARCH_MAX_BATCHES = 10;
+
 export const TICKET_SEARCH_LIMITS = { results: 10, query: 100, playersPerTicket: 50, playerName: 50 } as const;
 
 /** The only characters Clash of Clans uses in tags. */
@@ -74,13 +78,11 @@ export class TicketSearchService {
   ): Promise<{ hits: TicketSearchHit[]; more: boolean }> {
     if (!isTicketOpeningEnabled(this.env)) throw new TicketConfigError(DISABLED_TEXT);
     const member = await this.requireMember(guild, userId);
-    // Access is per ticket: a ticket is visible only when the member may read the archive of its
-    // type. Filtering happens in the query, so other types' tickets are neither returned, counted
-    // nor paged over.
-    const readable = await this.readableTypeIds(guild.id, member);
-    if (readable !== "all" && readable.length === 0) {
-      throw new TicketConfigError("Only transcript staff can search tickets.");
-    }
+    // Access is per ticket, from the audience that ticket's archive was written for: the roles
+    // recorded when its upload started (never today's routing), plus real access to that channel.
+    // Tickets the member may not read are skipped while paging, so they are never listed or counted.
+    const access = await this.accessFor(guild, member);
+    if (!access.any) throw new TicketConfigError("Only transcript staff can search tickets.");
     const query = rawQuery.trim().slice(0, TICKET_SEARCH_LIMITS.query);
     const clauses = searchClauses(query);
     if (clauses.length === 0) {
@@ -88,15 +90,25 @@ export class TicketSearchService {
         "Search by ticket number, Discord username, display name or user ID, or an associated player name or tag.",
       );
     }
-    const found = await this.db.ticket.findMany({
-      where: { guildId: guild.id, OR: clauses, ...(readable === "all" ? {} : { typeId: { in: readable } }) },
-      include: { players: { orderBy: { createdAt: "asc" } } },
-      orderBy: { number: "desc" },
-      take: TICKET_SEARCH_LIMITS.results + 1,
-    });
+    const readable: TicketSearchHit[] = [];
+    let before: number | undefined;
+    for (let batch = 0; batch < SEARCH_MAX_BATCHES; batch += 1) {
+      const rows = await this.db.ticket.findMany({
+        where: { guildId: guild.id, OR: clauses, ...(before === undefined ? {} : { number: { lt: before } }) },
+        include: { players: { orderBy: { createdAt: "asc" } } },
+        orderBy: { number: "desc" },
+        take: SEARCH_BATCH_SIZE,
+      });
+      for (const row of rows) {
+        if (await access.canRead(row)) readable.push(row);
+        if (readable.length > TICKET_SEARCH_LIMITS.results) break;
+      }
+      if (readable.length > TICKET_SEARCH_LIMITS.results || rows.length < SEARCH_BATCH_SIZE) break;
+      before = rows[rows.length - 1]!.number;
+    }
     return {
-      hits: found.slice(0, TICKET_SEARCH_LIMITS.results),
-      more: found.length > TICKET_SEARCH_LIMITS.results,
+      hits: readable.slice(0, TICKET_SEARCH_LIMITS.results),
+      more: readable.length > TICKET_SEARCH_LIMITS.results,
     };
   }
 
@@ -159,13 +171,16 @@ export class TicketSearchService {
           ? { guildId: guild.id, number: target.number }
           : { guildId: guild.id, channelId: target.channelId },
     });
-    const readable = await this.readableTypeIds(guild.id, member);
-    const allowed =
-      (ticket ? readable === "all" || readable.includes(ticket.typeId) : readable === "all" || readable.length > 0) ||
-      Boolean(ticket?.staffRoleIds.some((roleId) => member.roles.cache.has(roleId)));
+    const access = await this.accessFor(guild, member);
+    // Active tickets stay open to their own staff. Once an archive exists, managing the ticket needs
+    // the archive's audience and real access to its channel, like search.
+    const staff = Boolean(ticket?.staffRoleIds.some((roleId) => member.roles.cache.has(roleId)));
+    const allowed = ticket
+      ? (await access.canRead(ticket)) || (staff && !ticket.transcriptChannelId)
+      : access.any;
     // Whether a ticket exists is only revealed to someone who may manage it (or administrators):
     // everyone else gets one answer for "not yours" and "not found".
-    if (!allowed || (!ticket && readable !== "all")) {
+    if (!allowed || (!ticket && !access.admin)) {
       throw new TicketConfigError(
         "Only ticket staff can manage a ticket's players. Check the ticket number, or run this in the ticket's channel.",
       );
@@ -188,19 +203,44 @@ export class TicketSearchService {
   }
 
   /**
-   * Purpose: the ticket types whose transcripts this member may read, from each type's effective
-   * transcript roles (its own, else the guild default). Administrators read every type.
+   * Purpose: decide, per ticket, whether this member may read its archive. An archived ticket (an
+   * upload was started) is judged against the roles recorded then, or the guild default for tickets
+   * archived before roles were recorded, and the member must really be able to view that channel.
+   * A ticket without an archive yet is judged against its type's effective roles, so staff keep
+   * handling active tickets. Administrators may read everything.
    */
-  private async readableTypeIds(guildId: string, member: GuildMember): Promise<string[] | "all"> {
-    if (member.permissions.has(PermissionFlagsBits.Administrator)) return "all";
-    const config = await this.db.ticketGuildConfig.findUnique({ where: { guildId } });
-    if (!config) return [];
-    const types = await this.db.ticketType.findMany({ where: { guildId } });
-    return types
-      .filter((type) =>
-        effectiveTranscriptRouting(config, type).viewerRoleIds.some((roleId) => member.roles.cache.has(roleId)),
-      )
-      .map((type) => type.id);
+  private async accessFor(guild: Guild, member: GuildMember) {
+    const admin = member.permissions.has(PermissionFlagsBits.Administrator);
+    const config = await this.db.ticketGuildConfig.findUnique({ where: { guildId: guild.id } });
+    const types = config ? await this.db.ticketType.findMany({ where: { guildId: guild.id } }) : [];
+    const holds = (roleIds: string[]) => roleIds.some((roleId) => member.roles.cache.has(roleId));
+    const effective = (typeId: string) => {
+      const type = types.find((entry) => entry.id === typeId);
+      return config && type ? effectiveTranscriptRouting(config, type).viewerRoleIds : [];
+    };
+    const channelAccess = new Map<string, boolean>();
+    const canViewChannel = async (channelId: string): Promise<boolean> => {
+      const known = channelAccess.get(channelId);
+      if (known !== undefined) return known;
+      const channel = await guild.channels.fetch(channelId).catch(() => null);
+      const allowed = Boolean(channel?.permissionsFor(member)?.has(PermissionFlagsBits.ViewChannel));
+      channelAccess.set(channelId, allowed);
+      return allowed;
+    };
+    return {
+      admin,
+      any: admin || (Boolean(config) && (holds(config!.transcriptViewerRoleIds) || types.some((type) => holds(effective(type.id))))),
+      canRead: async (ticket: Ticket): Promise<boolean> => {
+        if (admin) return true;
+        if (!config) return false;
+        if (ticket.transcriptChannelId) {
+          const recorded = ticket.transcriptViewerRoleIds ?? [];
+          const audience = recorded.length > 0 ? recorded : config.transcriptViewerRoleIds;
+          return holds(audience) && (await canViewChannel(ticket.transcriptChannelId));
+        }
+        return holds(effective(ticket.typeId));
+      },
+    };
   }
 
   /** Purpose: find a player's name in data Dusk already holds, without calling the game API. */

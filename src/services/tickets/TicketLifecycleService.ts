@@ -73,7 +73,7 @@ const MISCONFIGURED_TEXT = "This ticket type is not set up correctly right now. 
 const STALE_CLAIM_TEXT = "This button is no longer valid for this ticket.";
 const NOT_OPEN_TEXT = "This ticket is not open.";
 const KEPT_TEXT = "The ticket has been kept.";
-const NO_ARCHIVE = { transcriptMessageId: null, transcriptChannelId: null, closeAt: null };
+const NO_ARCHIVE = { transcriptMessageId: null, transcriptChannelId: null, transcriptViewerRoleIds: [], closeAt: null };
 
 export type TicketLifecycleDb = Pick<
   typeof prisma,
@@ -870,8 +870,9 @@ export class TicketLifecycleService {
     await lockTicketChannel(guild, channel);
     const file = await captureTranscript(channel, ticket, () => hold({}));
     // Checked again immediately before uploading, since reading a long ticket takes a while.
-    const destination = await this.requireArchiveDestination(guild, ticket);
-    await hold({ transcriptChannelId: destination.id, closeAt: this.now() });
+    const { channel: destination, viewerRoleIds } = await this.requireArchiveDestination(guild, ticket);
+    // The audience is fixed with the destination, so later routing changes never widen who may read it.
+    await hold({ transcriptChannelId: destination.id, transcriptViewerRoleIds: viewerRoleIds, closeAt: this.now() });
     let message: Message;
     try {
       message = await destination.send({
@@ -884,7 +885,7 @@ export class TicketLifecycleService {
         dozzleLog.warn(`[ticket] event=transcript_unconfirmed ticket=${ticket.id}`);
         return;
       }
-      await hold({ transcriptChannelId: null, closeAt: null });
+      await hold({ transcriptChannelId: null, transcriptViewerRoleIds: [], closeAt: null });
       dozzleLog.warn(
         `[ticket] event=transcript_refused ticket=${ticket.id} code=${discordErrorCode(error) ?? "unknown"}`,
       );
@@ -898,13 +899,17 @@ export class TicketLifecycleService {
    * guild default) to exist and still be restricted to that type's transcript staff. An unusable
    * override fails the close; it never falls back to the default channel.
    */
-  private async requireArchiveDestination(guild: Guild, ticket: Ticket): Promise<TextChannel> {
+  private async requireArchiveDestination(
+    guild: Guild,
+    ticket: Ticket,
+  ): Promise<{ channel: TextChannel; viewerRoleIds: string[] }> {
     const config = await this.db.ticketGuildConfig.findUnique({ where: { guildId: guild.id } });
     const type = await this.db.ticketType.findUnique({ where: { id: ticket.typeId } });
     try {
       if (!config || !type) throw new TicketConfigError("Ticket setup is missing.");
       const routing = effectiveTranscriptRouting(config, type);
-      return await requireRestrictedTranscriptChannel(guild, routing.channelId, routing.viewerRoleIds);
+      const channel = await requireRestrictedTranscriptChannel(guild, routing.channelId, routing.viewerRoleIds);
+      return { channel, viewerRoleIds: routing.viewerRoleIds };
     } catch (error) {
       if (!(error instanceof TicketConfigError)) throw error;
       dozzleLog.warn(`[ticket] event=archive_unsafe guild=${guild.id} type=${ticket.typeId} reason=${error.message}`);
@@ -934,7 +939,7 @@ export class TicketLifecycleService {
       if (discordErrorCode(error) === DISCORD_UNKNOWN_CHANNEL) return null;
       throw error;
     }
-    const destination = await this.requireArchiveDestination(guild, ticket);
+    const { channel: destination } = await this.requireArchiveDestination(guild, ticket);
     if (destination.id !== ticket.transcriptChannelId) {
       throw new TicketConfigError(
         `The transcript channel setting changed after this ticket's transcript was saved. Please ask a server admin to set it back to <#${ticket.transcriptChannelId}>. ${KEPT_TEXT}`,

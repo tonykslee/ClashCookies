@@ -64,6 +64,14 @@ export function fakeChannel(input: {
     permissionOverwrites: { cache: overwrites },
     permissionsFor: vi.fn((target: { id: string }) => {
       if (target.id === BOT_ID) return botPermissions;
+      // A member can view the channel through any role it holds, or a member overwrite.
+      const roles = (target as any).roles?.cache;
+      if (roles) {
+        const sees =
+          (input.memberViewerIds ?? []).includes(target.id) ||
+          (input.viewerRoleIds ?? []).some((roleId) => roles.has(roleId));
+        return new PermissionsBitField(sees ? PermissionFlagsBits.ViewChannel : 0n);
+      }
       return new PermissionsBitField(
         input.viewerRoleIds?.includes(target.id) ? PermissionFlagsBits.ViewChannel : 0n,
       );
