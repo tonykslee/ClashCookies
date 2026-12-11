@@ -384,6 +384,182 @@ class ImmutableRuntimeLifecycleTests(unittest.TestCase):
             with self.assertRaisesRegex(lifecycle_module.LifecycleError, "singleton"):
                 lifecycle._assert_singleton()
 
+    # Container shapes observed on the production receiver (issue #2235).  Only
+    # the fields the lifecycle inspects are reproduced; the secrets are sentinel
+    # values used to prove that diagnostics never echo environment or labels.
+    SECRET = "sentinel-secret-value"
+    GRAFANA_COMPOSE_FILE = "/opt/clashcookies-observability-52dc2f08/ops/observability/docker-compose.yml"
+
+    def _production_inventory(self, root: Path):
+        observation = {
+            "image_id": "sha256:" + "e3" * 32,
+            "protected_image_ref": "clashcookies/legacy-custody:sha256-" + "e3" * 16,
+            "protected_container_id": "4c027241168a" + "0" * 52,
+            "protected_container_name": "clashcookies-legacy-custody-" + "e3" * 16,
+        }
+        baseline = {"status": "preserved-verified", "identity": {"image_observation": observation}}
+        store = SimpleNamespace(root=root / "retention", repository_root=root / "checkout", legacy_baseline_status=lambda: baseline)
+        tx = SimpleNamespace(prepared_root=root / "prepared", store=store, trusted_root=root / "trusted")
+        lifecycle = lifecycle_module.ImmutableRuntimeLifecycle(tx, lifecycle_module.LifecycleConfig(container_name="clashcookies-app", network="clashcookies-prod_default", host_port=8085))
+        containers = {
+            "app": {
+                "Id": "05ea54ff0b02" + "1" * 52, "Name": "/clashcookies-app", "Image": "sha256:8f693eaa7e0a" + "2" * 45,
+                "Config": {"Image": "node:20-bookworm@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5", "Cmd": ["node", "/app/dist/ClashCookies.js"], "Entrypoint": None, "Env": ["DISCORD_TOKEN=" + self.SECRET],
+                           "Labels": {"com.clashcookies.activation-operation": "activate-20261211T011701Z-cc3a3ebf", "com.clashcookies.preparation": "24c38d72" + "0" * 56, "com.clashcookies.release": "7e56c690" + "0" * 56, "com.clashcookies.runtime": "immutable", "com.clashcookies.source-sha": "5b55ea14925bfeb6b84651a0adbede395bb0c3de"}},
+                "State": {"Status": "running", "Running": True, "Restarting": False},
+                "HostConfig": {"RestartPolicy": {"Name": "no"}, "PortBindings": {"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8085"}]}},
+                "NetworkSettings": {"Ports": {"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8085"}]}},
+            },
+            "grafana": {
+                "Id": "8fd789e32457" + "3" * 52, "Name": "/clashcookies-grafana", "Image": "sha256:fb416befe6af" + "4" * 45,
+                "Config": {"Image": "clashcookies-grafana:13.4.0-victorialogs-0.35.0", "Cmd": None, "Entrypoint": ["/run.sh"], "Env": ["GF_SECURITY_ADMIN_PASSWORD=" + self.SECRET],
+                           "Labels": {"com.docker.compose.config-hash": "9617" + "0" * 60, "com.docker.compose.container-number": "1", "com.docker.compose.depends_on": "", "com.docker.compose.image": "sha256:8bac8ef4" + "0" * 56, "com.docker.compose.oneoff": "False",
+                                      "com.docker.compose.project": "observability", "com.docker.compose.project.config_files": self.GRAFANA_COMPOSE_FILE, "com.docker.compose.project.working_dir": "/opt/clashcookies-observability-52dc2f08/ops/observability",
+                                      "com.docker.compose.replace": "clashcookies-grafana", "com.docker.compose.service": "grafana", "com.docker.compose.version": "5.8.1", "maintainer": "Grafana Labs <hello@grafana.com>"}},
+                "State": {"Status": "running", "Running": True, "Restarting": False},
+                "HostConfig": {"RestartPolicy": {"Name": "unless-stopped"}, "PortBindings": {"3000/tcp": [{"HostIp": "127.0.0.1", "HostPort": "3000"}]}},
+                "NetworkSettings": {"Ports": {"3000/tcp": [{"HostIp": "127.0.0.1", "HostPort": "3000"}]}},
+            },
+            "victoria": {
+                "Id": "edd8f57d14d1" + "5" * 52, "Name": "/clashcookies-victoria-logs", "Image": "sha256:9f324be6e7f8" + "6" * 45,
+                "Config": {"Image": "docker.io/victoriametrics/victoria-logs:v1.55.0@sha256:9f324be6e7f817e672b92a02cbd8accaf60c1caa58a73661af0b02a8d793b4af", "Cmd": ["-storageDataPath=/victoria-logs-data"], "Entrypoint": ["/victoria-logs-prod"],
+                           "Labels": {"com.docker.compose.project": "observability", "com.docker.compose.service": "victoria-logs"}},
+                "State": {"Status": "running", "Running": True, "Restarting": False},
+                "HostConfig": {"RestartPolicy": {"Name": "unless-stopped"}, "PortBindings": {"9428/tcp": [{"HostIp": "127.0.0.1", "HostPort": "9428"}]}},
+                "NetworkSettings": {"Ports": {"9428/tcp": [{"HostIp": "127.0.0.1", "HostPort": "9428"}]}},
+            },
+            "database": {
+                "Id": "69600f0741ae" + "7" * 52, "Name": "/clashcookies-db", "Image": "sha256:1eff563f6c86" + "8" * 45,
+                "Config": {"Image": "postgres:17.12-bookworm", "Cmd": ["postgres"], "Entrypoint": ["docker-entrypoint.sh"], "Labels": {}},
+                "State": {"Status": "running", "Running": True, "Restarting": False},
+                "HostConfig": {"RestartPolicy": {"Name": "unless-stopped"}, "PortBindings": {}},
+                "NetworkSettings": {"Ports": {}},
+            },
+            "anchor": {
+                "Id": observation["protected_container_id"], "Name": "/" + observation["protected_container_name"], "Image": observation["image_id"],
+                "Config": {"Image": observation["protected_image_ref"], "Labels": {}, "Entrypoint": ["docker-entrypoint.sh"], "Cmd": ["true"]},
+                "State": {"Status": "created", "Running": False, "Restarting": False},
+                "HostConfig": {"PortBindings": {}, "RestartPolicy": {"Name": "no"}},
+                "NetworkSettings": {"Ports": {}},
+            },
+        }
+        return lifecycle, containers, observation
+
+    def _install_docker(self, lifecycle, containers, observation, extra=()):
+        inventory = [*containers.values(), *extra]
+
+        class Docker:
+            def container_ids(self, **_kwargs):
+                return [item["Id"] for item in inventory]
+
+            def inspect_container(self, container_id, **_kwargs):
+                return next(item for item in inventory if item["Id"] == container_id)
+
+            def inspect_image(self, _image, **_kwargs):
+                return {"Id": observation["image_id"], "Config": {"Entrypoint": ["docker-entrypoint.sh"]}}
+
+        lifecycle.docker = Docker()
+
+    def _inventory_singleton(self, lifecycle, containers, observation, extra=()):
+        self._install_docker(lifecycle, containers, observation, extra)
+        lifecycle._assert_singleton(exact_id=containers["app"]["Id"])
+
+    def test_production_inventory_with_verified_observability_service_has_one_application_runtime(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            lifecycle, containers, observation = self._production_inventory(Path(directory))
+            self._install_docker(lifecycle, containers, observation)
+            self.assertEqual(lifecycle._application_signals(containers["grafana"]), ())
+            self.assertEqual(lifecycle._application_signals(containers["victoria"]), ())
+            self.assertEqual(lifecycle._application_signals(containers["database"]), ())
+            self.assertEqual(lifecycle._application_signals(containers["anchor"]), ())
+            self.assertIn("same-name", lifecycle._application_signals(containers["app"]))
+            self._inventory_singleton(lifecycle, containers, observation)
+
+    def test_observability_identity_requires_every_field_and_is_not_a_name_exclusion(self) -> None:
+        def labels(container, **changes):
+            container["Config"]["Labels"].update(changes)
+
+        mutations = {
+            "unlabeled": lambda c: c["Config"].update(Labels={}),
+            "wrong-project": lambda c: labels(c, **{"com.docker.compose.project": "clashcookies-prod"}),
+            "wrong-service": lambda c: labels(c, **{"com.docker.compose.service": "app"}),
+            "wrong-config-file": lambda c: labels(c, **{"com.docker.compose.project.config_files": "/home/tilo/apps/clashcookies-prod/docker-compose.yml"}),
+            "multiple-config-files": lambda c: labels(c, **{"com.docker.compose.project.config_files": self.GRAFANA_COMPOSE_FILE + ",/tmp/override.yml"}),
+            "oneoff": lambda c: labels(c, **{"com.docker.compose.oneoff": "True"}),
+            "runtime-label": lambda c: labels(c, **{"com.clashcookies.runtime": "immutable"}),
+            "renamed": lambda c: c.update(Name="/clashcookies-grafana-copy"),
+            "other-image-repository": lambda c: c["Config"].update(Image="clashcookies-grafana-patched:13.4.0"),
+            "registry-image": lambda c: c["Config"].update(Image="registry.example/clashcookies-grafana:13.4.0"),
+            "different-entrypoint": lambda c: c["Config"].update(Entrypoint=["/bin/sh"]),
+            "application-command": lambda c: c["Config"].update(Cmd=["node", "/app/dist/ClashCookies.js"]),
+            "no-restart-policy": lambda c: c["HostConfig"]["RestartPolicy"].update(Name="no"),
+            "publishes-application-port": lambda c: (c["HostConfig"].update(PortBindings={"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8085"}]}), c["NetworkSettings"].update(Ports={"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8085"}]})),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(mutation=name), tempfile.TemporaryDirectory() as directory:
+                lifecycle, containers, observation = self._production_inventory(Path(directory))
+                mutate(containers["grafana"])
+                self.assertNotEqual(lifecycle._application_signals(containers["grafana"]), ())
+                with self.assertRaisesRegex(lifecycle_module.LifecycleError, "singleton"):
+                    self._inventory_singleton(lifecycle, containers, observation)
+
+    def test_application_occupants_still_fail_closed_beside_observability_services(self) -> None:
+        def application(**changes):
+            def build(containers):
+                value = json.loads(json.dumps(containers["app"]))
+                value.update(changes.pop("top", {}))
+                for section, update in changes.items():
+                    value[section].update(update)
+                return value
+            return build
+
+        variants = {
+            "duplicate-runtime": lambda c: {**json.loads(json.dumps(c["app"])), "Id": "aa" * 32, "Name": "/clashcookies-app-candidate", "HostConfig": {"RestartPolicy": {"Name": "no"}, "PortBindings": {}}, "NetworkSettings": {"Ports": {}}},
+            "stopped-runtime": lambda c: {**json.loads(json.dumps(c["app"])), "Id": "bb" * 32, "Name": "/old-runtime", "State": {"Status": "exited", "Running": False, "Restarting": False}, "HostConfig": {"RestartPolicy": {"Name": "no"}, "PortBindings": {}}, "NetworkSettings": {"Ports": {}}},
+            "restarting-runtime": lambda c: {**json.loads(json.dumps(c["app"])), "Id": "cc" * 32, "Name": "/crash-looping", "State": {"Status": "restarting", "Running": True, "Restarting": True}, "HostConfig": {"RestartPolicy": {"Name": "always"}, "PortBindings": {}}, "NetworkSettings": {"Ports": {}}},
+            "unlabeled-legacy-application": lambda c: {"Id": "dd" * 32, "Name": "/prod-bot", "Image": "sha256:" + "9" * 64, "Config": {"Image": "clashcookies-app:legacy", "Labels": {}, "Cmd": ["sleep", "infinity"], "Entrypoint": None}, "State": {"Status": "exited", "Running": False, "Restarting": False}, "HostConfig": {"RestartPolicy": {"Name": "no"}, "PortBindings": {}}, "NetworkSettings": {"Ports": {}}},
+            "legacy-labeled-application": lambda c: {"Id": "ee" * 32, "Name": "/legacy", "Image": "sha256:" + "8" * 64, "Config": {"Image": "node:20", "Labels": {"com.clashcookies.runtime": "legacy"}, "Cmd": ["node", "x.js"]}, "State": {"Status": "exited", "Running": False, "Restarting": False}, "HostConfig": {"RestartPolicy": {"Name": "no"}, "PortBindings": {}}, "NetworkSettings": {"Ports": {}}},
+            "legacy-startup-command": lambda c: {"Id": "ff" * 32, "Name": "/wrapper-started", "Image": "sha256:" + "7" * 64, "Config": {"Image": "node:20", "Labels": {}, "Cmd": ["bash", "./ops/deploy/container-start.sh"]}, "State": {"Status": "created", "Running": False, "Restarting": False}, "HostConfig": {"RestartPolicy": {"Name": "no"}, "PortBindings": {}}, "NetworkSettings": {"Ports": {}}},
+            "same-name": lambda c: {"Id": "11" * 32, "Name": "/clashcookies-app", "Image": "sha256:" + "6" * 64, "Config": {"Image": "alpine:3.20", "Labels": {}, "Cmd": ["sleep", "1"]}, "State": {"Status": "created", "Running": False, "Restarting": False}, "HostConfig": {"RestartPolicy": {"Name": "no"}, "PortBindings": {}}, "NetworkSettings": {"Ports": {}}},
+            "same-port": lambda c: {"Id": "22" * 32, "Name": "/proxy", "Image": "sha256:" + "5" * 64, "Config": {"Image": "nginx:stable", "Labels": {}, "Cmd": ["nginx"]}, "State": {"Status": "running", "Running": True, "Restarting": False}, "HostConfig": {"RestartPolicy": {"Name": "no"}, "PortBindings": {"80/tcp": [{"HostPort": "8085"}]}}, "NetworkSettings": {"Ports": {}}},
+        }
+        for name, build in variants.items():
+            with self.subTest(conflict=name), tempfile.TemporaryDirectory() as directory:
+                lifecycle, containers, observation = self._production_inventory(Path(directory))
+                extra = build(containers)
+                with self.assertRaisesRegex(lifecycle_module.LifecycleError, "singleton") as caught:
+                    self._inventory_singleton(lifecycle, containers, observation, extra=[extra])
+                self.assertIn(extra["Name"].lstrip("/"), str(caught.exception))
+                self.assertIn(extra["Id"][:12], str(caught.exception))
+                self.assertNotIn("clashcookies-grafana(", str(caught.exception))
+
+    def test_singleton_failure_names_conflicts_without_exposing_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            lifecycle, containers, observation = self._production_inventory(Path(directory))
+            containers["grafana"]["Config"]["Labels"] = {"password": self.SECRET}
+            containers["grafana"]["Config"]["Cmd"] = ["--token", self.SECRET]
+            with self.assertRaisesRegex(lifecycle_module.LifecycleError, "singleton") as caught:
+                self._inventory_singleton(lifecycle, containers, observation)
+            message = str(caught.exception)
+            self.assertIn("expected 05ea54ff0b02", message)
+            self.assertIn("clashcookies-grafana(8fd789e32457,running,restart=unless-stopped,evidence=image-name)", message)
+            self.assertIn("clashcookies-app(05ea54ff0b02,running,restart=no,evidence=same-name+target-port+runtime-label+identity-labels+startup-command)", message)
+            self.assertNotIn(self.SECRET, message)
+            self.assertNotIn("DISCORD_TOKEN", message)
+            self.assertNotIn("--token", message)
+
+            lifecycle.docker.container_ids = lambda **_kwargs: [containers["app"]["Id"]]
+            with self.assertRaisesRegex(lifecycle_module.LifecycleError, r"not empty before start: application occupants: clashcookies-app\(05ea54ff0b02,running"):
+                lifecycle._assert_singleton()
+
+    def test_singleton_failure_descriptions_are_bounded(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            lifecycle, containers, observation = self._production_inventory(Path(directory))
+            extras = [{**json.loads(json.dumps(containers["app"])), "Id": f"{index:02x}" * 32, "Name": f"/dup-{index}\nINJECT", "HostConfig": {"RestartPolicy": {"Name": "no"}, "PortBindings": {}}, "NetworkSettings": {"Ports": {}}} for index in range(12)]
+            with self.assertRaisesRegex(lifecycle_module.LifecycleError, r"\+5 more") as caught:
+                self._inventory_singleton(lifecycle, containers, observation, extra=extras)
+            self.assertNotIn("\n", str(caught.exception))
+
     def _legacy_custody_lifecycle(self, root: Path):
         observation = {
             "image_id": "sha256:" + "a" * 64,
