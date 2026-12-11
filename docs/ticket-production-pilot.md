@@ -44,7 +44,7 @@ Then run:
 1. `/ticket setup transcript-channel:#pilot-transcripts staff-roles:@Ticket Pilot Staff`
 2. `/ticket panel create key:pilot channel:#pilot-panel`
 3. `/ticket type create key:pilot label:Pilot category:Ticket Pilot staff-roles:@Ticket Pilot Staff panel:pilot`
-4. `/ticket type edit key:pilot` and fill in the opening message
+4. `/ticket type edit key:pilot` and fill in the opening message. Optionally configure the intro as embeds with `/ticket embed add key:pilot` (color, title, description, image, thumbnail), set a guild default with `/ticket embed default`, and check the result with `/ticket embed preview key:pilot`; the embeds replace the single opening message. Check them in step 2 of the acceptance table
 5. `/ticket type enable key:pilot`
 6. `/ticket panel publish key:pilot`
 7. `/ticket command set trigger:!pilothello` with no other options, and enter any reply containing `{user}` in the form
@@ -60,7 +60,7 @@ Three accounts: a tester (`Ticket Pilot`), pilot staff, and an outsider with nei
 | # | Step | Expected |
 | --- | --- | --- |
 | 1 | Outsider looks for `#pilot-panel` and `#pilot-transcripts` | Neither is visible |
-| 2 | Tester chooses **Pilot** on the panel | Private channel with the opening message, **Claim** and **Close**; outsider cannot see it |
+| 2 | Tester chooses **Pilot** on the panel | Private channel with the opening message, the configured intro embeds in order (or the legacy opening message), **Claim** and **Close**; outsider cannot see it |
 | 3 | Tester chooses it again | Pointed to the existing ticket |
 | 4 | Staff presses **Claim** | Claimed |
 | 5 | Post text, upload an image and paste an image link | All visible in the ticket |
@@ -98,3 +98,8 @@ No deployment needed.
 Leave `DISCORD_MESSAGE_CONTENT_INTENT` and the Developer Portal setting as they are. If you do remove them, remove the variable first and turn off the portal setting only after that release is running.
 
 Do not roll back the release or its migrations to turn tickets off. Ticket records are kept, and turning the flag on again resumes them, including any scheduled close that has since come due.
+
+
+## Recruitment onboarding gate
+
+`recruitment` is off for every type and is not part of the pilot. Enable it per type only after closure has been verified with a test screenshot (see [Recruitment onboarding and screenshots](ticket-closure.md#recruitment-onboarding-and-screenshots)). Deploying it needs the `20261212120000_add_ticket_recruitment` migration, which adds one boolean column (default false) and two new tables, and is not yet applied anywhere; disabling the type stops new intake and existing tickets still clean up on close.

@@ -1,6 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { GoogleSheetsService } from "../src/services/GoogleSheetsService";
-import { HeatMapRefDisplayService } from "../src/services/HeatMapRefDisplayService";
 import {
   CompoAdviceService,
   countRushedCompoMembers,
@@ -441,13 +440,6 @@ describe("CompoAdviceService", () => {
         th14Count: 47,
       }),
     ]);
-    const readHeatMapRefBandMatchRatesSpy = vi
-      .spyOn(
-        HeatMapRefDisplayService.prototype,
-        "readHeatMapRefBandMatchRates",
-      )
-      .mockResolvedValue(new Map());
-
     const result = await new CompoAdviceService().readAdvice({
       guildId: "guild-1",
       targetTag: "#AAA111",
@@ -459,7 +451,7 @@ describe("CompoAdviceService", () => {
     expect(result.summary.currentProjection.totalWeight).toBe(6870000);
     expect(result.summary.currentProjection.deltaByBucket.TH18).toBe(-3);
     expect(result.summary.currentProjection.deltaByBucket.TH14).toBe(0);
-    expect(readHeatMapRefBandMatchRatesSpy).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(result.summary)).not.toMatch(/matchrate/i);
   });
 
   it("logs a narrow Rocky Road ACTUAL diagnostics line for advice when the selected HeatMapRef band is missing", async () => {
@@ -564,7 +556,7 @@ describe("CompoAdviceService", () => {
     ]);
   });
 
-  it("keeps Custom current score and matchrate populated while shifting the target band", async () => {
+  it("keeps Custom current score populated while shifting the target band", async () => {
     prismaMock.trackedClan.findMany.mockResolvedValue([
       makeTrackedClan("#AAA111", "Alpha Clan-actual"),
     ]);
@@ -598,16 +590,6 @@ describe("CompoAdviceService", () => {
         th15Count: 50,
       }),
     ]);
-    vi.spyOn(
-      HeatMapRefDisplayService.prototype,
-      "readHeatMapRefBandMatchRates",
-    ).mockResolvedValue(
-      new Map([
-        ["0-299999", 0.7025],
-        ["300000-599999", 0.7412],
-      ]),
-    );
-
     const first = await new CompoAdviceService().readAdvice({
       guildId: "guild-1",
       targetTag: "#AAA111",
@@ -630,14 +612,8 @@ describe("CompoAdviceService", () => {
     expect(first.summary.currentBandLabel).not.toBe("(no band)");
     expect(first.summary.currentBandLabel).toBe(second.summary.currentBandLabel);
     expect(first.summary.currentScore).not.toBeNull();
-    expect(first.summary.currentMatchrate).not.toBeNull();
     expect(first.summary.currentScore).toBe(second.summary.currentScore);
-    expect(first.summary.currentMatchrate).toBeCloseTo(
-      second.summary.currentMatchrate ?? 0,
-      6,
-    );
     expect(first.summary.targetBandLabel).not.toBe(second.summary.targetBandLabel);
-    expect(first.summary.targetBandMatchrate).not.toBe(second.summary.targetBandMatchrate);
     expect(first.summary.targetDeltaByBucket).not.toEqual(second.summary.targetDeltaByBucket);
   });
 

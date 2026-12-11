@@ -22,7 +22,6 @@ import {
   COMPO_ADVICE_VIEW_LABELS,
   COMPO_ADVICE_VIEWS,
   buildCompoActualDeltaLines,
-  formatMatchratePercent,
   getAdjacentHeatMapRefs,
   stepCompoAdviceCustomBandIndexByCount,
   type CompoAdviceView,
@@ -32,9 +31,10 @@ import {
   type CompoActualStateView,
 } from "../helper/compoActualStateView";
 import {
+  BLACKLIST_HEAT_MAP_REF_LIMITATIONS_NOTE,
   buildHeatMapRefDisplayRows,
 } from "../helper/heatMapRefDisplay";
-import { formatHeatMapRefBandLabel, getHeatMapRefBandKey } from "../helper/compoHeatMap";
+import { formatHeatMapRefBandLabel } from "../helper/compoHeatMap";
 import { formatError } from "../helper/formatError";
 import { getCompoWarDisplayBucket } from "../helper/compoWarWeightBuckets";
 import type { CompoWarDisplayBucket } from "../helper/compoWarWeightBuckets";
@@ -369,25 +369,6 @@ function readMode(interaction: ChatInputCommandInteraction): GoogleSheetMode {
   return rawMode === "war" ? "war" : "actual";
 }
 
-const COL_CLAN_NAME = 0; // A
-const COL_TOTAL_WEIGHT = 3; // D
-const COL_MISSING_WEIGHT = 20; // U
-const COL_TOTAL_PLAYERS = 21; // V
-const COL_BUCKET_START = 22; // W (was 21 / V)
-const COL_BUCKET_END = 27; // AB (was 26 / AA)
-const FIXED_LAYOUT_RANGE_START_ROW = 6;
-const STATE_HEADERS = [
-  "Clan",
-  "Total",
-  "Missing",
-  "Players",
-  "TH18",
-  "TH17",
-  "TH16",
-  "TH15",
-  "TH14",
-  "<=TH13",
-];
 const COMPO_HEATMAPREF_COPY_PREFIX = "compo-heatmapref-copy";
 const COMPO_HEATMAPREF_MODE_CHOICES = [
   {
@@ -1469,15 +1450,6 @@ function abbreviateClan(value: string): string {
   return map[normalized] ?? value;
 }
 
-type SheetIndexedRow = {
-  row: string[];
-  sheetRowNumber: number;
-};
-
-function getAbsoluteSheetRowNumber(rangeRelativeIndex: number): number {
-  return FIXED_LAYOUT_RANGE_START_ROW + rangeRelativeIndex;
-}
-
 function mapCompoSheetErrorToMessage(err: unknown): string {
   if (err instanceof GoogleSheetReadError) {
     return (
@@ -1486,103 +1458,6 @@ function mapCompoSheetErrorToMessage(err: unknown): string {
     );
   }
   return COMPO_ERROR_MESSAGE_BY_CODE.SHEET_READ_FAILURE;
-}
-
-function isActualSheetRow(sheetRowNumber: number): boolean {
-  return sheetRowNumber >= 7 && sheetRowNumber % 3 === 1;
-}
-
-function isWarSheetRow(sheetRowNumber: number): boolean {
-  return sheetRowNumber >= 8 && sheetRowNumber % 3 === 2;
-}
-
-function getModeRows(
-  rows: string[][],
-  mode: GoogleSheetMode,
-): SheetIndexedRow[] {
-  return rows.flatMap((row, index) => {
-    const sheetRowNumber = getAbsoluteSheetRowNumber(index);
-    const include =
-      mode === "actual"
-        ? isActualSheetRow(sheetRowNumber)
-        : isWarSheetRow(sheetRowNumber);
-    return include ? [{ row, sheetRowNumber }] : [];
-  });
-}
-
-function _renderStateSvg(mode: GoogleSheetMode, rows: string[][]): Buffer {
-  const tableRows = rows.length > 0 ? rows : [["(NO DATA)"]];
-  const colCount = Math.max(...tableRows.map((row) => row.length), 1);
-  const widths = Array.from({ length: colCount }, (_, col) =>
-    Math.min(
-      40,
-      Math.max(6, ...tableRows.map((row) => String(row[col] ?? "").length)),
-    ),
-  );
-  const charPx = 8;
-  const paddingX = 12;
-  const rowHeight = 30;
-  const titleHeight = 46;
-  const margin = 16;
-  const colWidthsPx = widths.map((w) => w * charPx + paddingX * 2);
-  const tableWidth = colWidthsPx.reduce((sum, v) => sum + v, 0);
-  const width = margin * 2 + tableWidth;
-  const height = margin * 2 + titleHeight + tableRows.length * rowHeight;
-
-  const xStarts: number[] = [];
-  let runningX = margin;
-  for (const w of colWidthsPx) {
-    xStarts.push(runningX);
-    runningX += w;
-  }
-
-  const cells: string[] = [];
-  for (let r = 0; r < tableRows.length; r += 1) {
-    const y = margin + titleHeight + r * rowHeight;
-    const bg = r === 0 ? "#1f2d5a" : r % 2 === 0 ? "#171d34" : "#131a2f";
-    cells.push(
-      `<rect x="${margin}" y="${y}" width="${tableWidth}" height="${rowHeight}" fill="${bg}" />`,
-    );
-    for (let c = 0; c < colCount; c += 1) {
-      const raw = String(tableRows[r][c] ?? "");
-      const text = raw
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;");
-      const color = r === 0 ? "#9ec2ff" : "#f0f4ff";
-      cells.push(
-        `<text x="${xStarts[c] + paddingX}" y="${y + 20}" font-size="14" font-family="Consolas, Menlo, monospace" fill="${color}">${text}</text>`,
-      );
-    }
-  }
-
-  const verticalLines: string[] = [];
-  for (let c = 0; c <= colCount; c += 1) {
-    const x = c === colCount ? margin + tableWidth : xStarts[c];
-    verticalLines.push(
-      `<line x1="${x}" y1="${margin + titleHeight}" x2="${x}" y2="${margin + titleHeight + tableRows.length * rowHeight}" stroke="#2a3558" stroke-width="1" />`,
-    );
-  }
-  const horizontalLines: string[] = [];
-  for (let r = 0; r <= tableRows.length; r += 1) {
-    const y = margin + titleHeight + r * rowHeight;
-    horizontalLines.push(
-      `<line x1="${margin}" y1="${y}" x2="${margin + tableWidth}" y2="${y}" stroke="#2a3558" stroke-width="1" />`,
-    );
-  }
-
-  const title = `Alliance State (${mode.toUpperCase()})`;
-  const svg = [
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`,
-    `<rect x="0" y="0" width="${width}" height="${height}" fill="#101427" />`,
-    `<text x="${margin}" y="${margin + 24}" font-size="20" font-family="Consolas, Menlo, monospace" fill="#9ec2ff">${title}</text>`,
-    ...cells,
-    ...verticalLines,
-    ...horizontalLines,
-    "</svg>",
-  ].join("");
-
-  return Buffer.from(svg, "utf8");
 }
 
 function parseWeightInput(input: string): number | null {
@@ -1601,29 +1476,6 @@ function parseWeightInput(input: string): number | null {
   return Number.isFinite(numeric) && Number.isInteger(numeric) ? numeric : null;
 }
 
-function clampCell(value: string): string {
-  const sanitized = value
-    .normalize("NFKC")
-    .replace(/[\u2018\u2019]/g, "'")
-    .replace(/[\u201C\u201D]/g, '"')
-    .replace(/\s+/g, " ")
-    .trim();
-  const normalizedLabelMap: Record<string, string> = {
-    "missing weights": "Missing",
-    "th18-delta": "TH18",
-    "th17-delta": "TH17",
-    "th16-delta": "TH16",
-    "th15-delta": "TH15",
-    "th14-delta": "TH14",
-    "<=th13-delta": "<=TH13",
-  };
-  const normalizedLabel =
-    normalizedLabelMap[sanitized.toLowerCase()] ?? sanitized;
-  return normalizedLabel.length > 32
-    ? `${normalizedLabel.slice(0, 29)}...`
-    : normalizedLabel;
-}
-
 function toGlyphSafeText(input: string): string {
   const normalized = input
     .normalize("NFKC")
@@ -1637,68 +1489,6 @@ function toGlyphSafeText(input: string): string {
     out += GLYPHS[ch] ? ch : "?";
   }
   return out;
-}
-
-function _padRows(
-  rows: string[][],
-  rowCount: number,
-  colCount: number,
-): string[][] {
-  const padded: string[][] = [];
-  for (let r = 0; r < rowCount; r += 1) {
-    const source = rows[r] ?? [];
-    const normalized: string[] = [];
-    for (let c = 0; c < colCount; c += 1) {
-      normalized.push(clampCell(source[c] ?? ""));
-    }
-    padded.push(normalized);
-  }
-  return padded;
-}
-
-function _mergeStateRows(
-  left: string[][],
-  middle: string[][],
-  right: string[][],
-  targetBand: string[][],
-): string[][] {
-  const out: string[][] = [];
-  for (let i = 0; i < 9; i += 1) {
-    const rightRow = right[i] ?? ["", "", "", "", "", "", ""];
-    const targetBandValue = (targetBand[i] ?? [""])[0] ?? "";
-
-    out.push([
-      abbreviateClan(normalizeCompoClanDisplayName((left[i] ?? [""])[0] ?? "")),
-      (middle[i] ?? ["", ""])[0] ?? "",
-      targetBandValue,
-      ...rightRow,
-    ]);
-  }
-  return out;
-}
-
-function buildCompoStateRows(modeRows: SheetIndexedRow[]): string[][] {
-  const contentRows = modeRows.flatMap((modeRow) => {
-    const clanName = clampCell(
-      normalizeCompoClanDisplayName(String(modeRow.row[COL_CLAN_NAME] ?? "")),
-    );
-    if (!clanName) return [];
-    return [
-      [
-        clanName,
-        clampCell(String(modeRow.row[COL_TOTAL_WEIGHT] ?? "")),
-        clampCell(String(modeRow.row[COL_MISSING_WEIGHT] ?? "")),
-        clampCell(String(modeRow.row[COL_TOTAL_PLAYERS] ?? "")),
-        clampCell(String(modeRow.row[COL_BUCKET_START] ?? "")),
-        clampCell(String(modeRow.row[COL_BUCKET_START + 1] ?? "")),
-        clampCell(String(modeRow.row[COL_BUCKET_START + 2] ?? "")),
-        clampCell(String(modeRow.row[COL_BUCKET_START + 3] ?? "")),
-        clampCell(String(modeRow.row[COL_BUCKET_START + 4] ?? "")),
-        clampCell(String(modeRow.row[COL_BUCKET_END] ?? "")),
-      ],
-    ];
-  });
-  return [STATE_HEADERS, ...contentRows];
 }
 
 function buildCompoHeatMapRefRows(
@@ -1781,6 +1571,22 @@ type CompoRenderPayload = {
   >;
 };
 
+const COMPO_STATE_OVERFLOW_MARKER = "…remaining state notes are attached.";
+
+/** Keeps the leading whole lines (header and factual overview) in the message; the rest goes to the notes file. */
+function buildCompoStateOverflowContent(contentLines: readonly string[]): string {
+  const kept: string[] = [];
+  let length = COMPO_STATE_OVERFLOW_MARKER.length;
+  for (const line of contentLines) {
+    if (length + line.length + 1 > DISCORD_CONTENT_LIMIT) break;
+    kept.push(line);
+    length += line.length + 1;
+  }
+  return kept.length > 0
+    ? [...kept, COMPO_STATE_OVERFLOW_MARKER].join("\n")
+    : "Alliance state rendered in the table attachment; full state notes are attached.";
+}
+
 function buildCompoStatePayloadFromRows(input: {
   mode: GoogleSheetMode;
   stateRows: string[][];
@@ -1795,7 +1601,7 @@ function buildCompoStatePayloadFromRows(input: {
   return {
     content: content.length <= DISCORD_CONTENT_LIMIT
       ? content
-      : "Alliance state rendered in the table attachment; full state notes are attached.",
+      : buildCompoStateOverflowContent(input.contentLines),
     files: [
       {
         attachment: renderStatePng(title, input.stateRows, input.imageNotice),
@@ -1938,17 +1744,6 @@ async function renderCompoAdviceEmojiShortcodes(client: Client, text: string): P
   return emojiResolverService.replaceShortcodes(client, text).catch(() => text);
 }
 
-function getCompoAdviceBandMatchrate(input: {
-  summary: Extract<CompoAdviceReadResult, { kind: "ready" }>["summary"];
-  heatMapRef: HeatMapRef | null;
-}): number | null {
-  if (!input.heatMapRef) {
-    return null;
-  }
-  const bandKey = getHeatMapRefBandKey(input.heatMapRef);
-  return input.summary.bandMatchRatesByBandKey?.get(bandKey) ?? null;
-}
-
 async function buildCompoAdviceEmbed(input: {
   advice: CompoAdviceReadResult;
   client: Client;
@@ -2040,7 +1835,6 @@ async function buildCompoAdviceEmbed(input: {
         }`,
         `Deferred: ${summary.currentProjection.deferredWeightCount}`,
         `Current Deviation Score: **${formatAdviceScore(summary.currentScore)}**`,
-        `Matchrate: ${formatMatchratePercent(summary.currentMatchrate)}`,
       ].join("\n"),
     );
     const targetValue = await renderCompoAdviceEmojiShortcodes(
@@ -2054,7 +1848,6 @@ async function buildCompoAdviceEmbed(input: {
               ? "resolved roster total"
               : "projected total"
         }`,
-        `Band matchrate: ${formatMatchratePercent(summary.targetBandMatchrate)}`,
         `Band midpoint: ${formatCompoAdviceBandMidpointLine({
           currentWeight: summary.currentWeight,
           targetBandMidpoint: summary.targetBandMidpoint,
@@ -2100,7 +1893,6 @@ async function buildCompoAdviceEmbed(input: {
       input.client,
       [
         `Deviation Score: **${formatAdviceScore(summary.resultingScore)}**`,
-        `Matchrate: ${formatMatchratePercent(summary.resultingMatchrate)}`,
       ].join("\n"),
     );
     const adjacentBandsValue = await renderCompoAdviceEmojiShortcodes(
@@ -2109,21 +1901,9 @@ async function buildCompoAdviceEmbed(input: {
         `Lower band: ${
           adjacentBands.lower ? `**${formatHeatMapRefBandLabel(adjacentBands.lower)}**` : "N/A"
         }`,
-        `Matchrate: ${formatMatchratePercent(
-          getCompoAdviceBandMatchrate({
-            summary,
-            heatMapRef: adjacentBands.lower,
-          }),
-        )}`,
         `Higher band: ${
           adjacentBands.higher ? `**${formatHeatMapRefBandLabel(adjacentBands.higher)}**` : "N/A"
         }`,
-        `Matchrate: ${formatMatchratePercent(
-          getCompoAdviceBandMatchrate({
-            summary,
-            heatMapRef: adjacentBands.higher,
-          }),
-        )}`,
       ].join("\n"),
     );
 
@@ -2580,35 +2360,43 @@ function buildCompoRefreshComponents(input: {
   return components.slice(0, 5);
 }
 
-function buildCompoReplacementReasonLabel(candidate: CompoReplacementCandidate): string[] {
+/** Leadership signals only: who this account is, whether it is active and whether it follows war plans. */
+function buildCompoReplacementSignalLabels(candidate: CompoReplacementCandidate): string[] {
   const labels: string[] = [];
-  if (candidate.reasons.filler) {
-    labels.push("🧍 filler");
-  }
+  if (candidate.reasons.filler) labels.push("🧍 filler");
+  if (candidate.reasons.unlinked) labels.push("📵 unlinked");
   if (candidate.reasons.inactive) {
-    labels.push(
-      candidate.inactiveLabel ? `😴 inactive ${candidate.inactiveLabel}` : "😴 inactive",
-    );
-  }
-  if (candidate.reasons.unlinked) {
-    labels.push("📵 unlinked");
+    const parts: string[] = [];
+    if (candidate.lastSeenDays != null) parts.push(`not seen ${candidate.lastSeenDays}d`);
+    if (candidate.missedWars != null) {
+      parts.push(`${candidate.missedWars} missed war${candidate.missedWars === 1 ? "" : "s"}`);
+    }
+    labels.push(`😴 ${parts.length > 0 ? parts.join(", ") : candidate.inactiveLabel ? `inactive ${candidate.inactiveLabel}` : "inactive"}`);
   }
   if (candidate.violationCount30d > 0) {
     labels.push(
-      `⚠ ${candidate.violationCount30d} violation${candidate.violationCount30d === 1 ? "" : "s"}`,
+      `⚠ ${candidate.violationCount30d} violation${candidate.violationCount30d === 1 ? "" : "s"} (30d)`,
     );
-  }
-  if (candidate.reasons.surplus && candidate.surplusDelta !== null) {
-    labels.push(`📈 surplus ${candidate.resolvedBucket} (+${candidate.surplusDelta})`);
   }
   return labels;
 }
 
+/** Composition effect only; it never changes the leadership signals or their order. */
+function buildCompoReplacementCompositionLabel(candidate: CompoReplacementCandidate): string | null {
+  return candidate.reasons.surplus && candidate.surplusDelta !== null
+    ? `📈 surplus ${candidate.resolvedBucket} (+${candidate.surplusDelta})`
+    : null;
+}
+
 function formatCompoReplacementDetailRow(candidate: CompoReplacementCandidate): string {
-  const reasons = buildCompoReplacementReasonLabel(candidate).join(" · ");
+  const signals = buildCompoReplacementSignalLabels(candidate);
+  const composition = buildCompoReplacementCompositionLabel(candidate);
   const namePrefix = candidate.discordMention ? `${candidate.discordMention} ` : "";
-  const reasonSuffix = reasons ? ` — ${reasons}` : "";
-  return `- ${namePrefix}${candidate.playerName} — ${formatCompoAdviceCompactWeight(candidate.resolvedWeight)}${reasonSuffix}`;
+  const segments = [
+    ...(signals.length > 0 ? [`signals: ${signals.join(" · ")}`] : []),
+    ...(composition ? [`composition: ${composition}`] : []),
+  ];
+  return `- ${namePrefix}${candidate.playerName} — ${formatCompoAdviceCompactWeight(candidate.resolvedWeight)}${segments.length > 0 ? ` — ${segments.join(" | ")}` : ""}`;
 }
 
 function buildCompoReplacementClanLabel(
@@ -2634,7 +2422,7 @@ function buildCompoReplacementDetailPages(input: {
   showingSummary: string;
 }): string[] {
   const pages: string[] = [];
-  const legend = "Legend: 🧍 filler · 😴 inactive · 📵 unlinked · ⚠ 30d violations · 📈 surplus bucket";
+  const legend = "Legend: signals = 🧍 filler · 📵 unlinked · 😴 last seen / missed wars · ⚠ 30d violations. composition = 📈 surplus bucket. The two are independent.";
   const headerLines = [legend, input.filterSummary, input.showingSummary, ""];
   const filteredByClan = new Map<string, CompoReplacementCandidate[]>();
   for (const candidate of input.filteredCandidates) {
@@ -2720,7 +2508,7 @@ function buildCompoReplacementEmptyFilterPage(input: {
   showingSummary: string;
 }): string {
   return [
-    "Legend: 🧍 filler · 😴 inactive · 📵 unlinked · ⚠ 30d violations · 📈 surplus bucket",
+    "Legend: signals = 🧍 filler · 📵 unlinked · 😴 last seen / missed wars · ⚠ 30d violations. composition = 📈 surplus bucket. The two are independent.",
     input.filterSummary,
     input.showingSummary,
     "",
@@ -4019,6 +3807,9 @@ export const Compo: Command = {
           await interaction.editReply({
             ...buildCompoHeatMapRefPayloadFromRows({
               rows: display.rows,
+              content: [display.dataDateLine, BLACKLIST_HEAT_MAP_REF_LIMITATIONS_NOTE]
+                .filter(Boolean)
+                .join("\n"),
               title: "HEATMAP REF (BLACKLIST)",
               fileName: "compo-heatmapref-blacklist.png",
               components: [buildCompoHeatMapRefCopyButtonRow(interaction.user.id, heatMapRefMode)],
@@ -4358,7 +4149,6 @@ export const Compo: Command = {
   },
 };
 
-export const buildCompoStateRowsForTest = buildCompoStateRows;
 export const buildCompoHeatMapRefRowsForTest = buildCompoHeatMapRefRows;
 export const buildCompoHeatMapRefCopyTextForTest = buildCompoHeatMapRefCopyText;
 export const buildCompoHeatMapRefCopyPayloadForTest = buildCompoHeatMapRefCopyPayload;
@@ -4369,8 +4159,6 @@ export const buildCompoHeatMapRefCopyCustomIdForTest = buildCompoHeatMapRefCopyC
 export const isCompoHeatMapRefCopyButtonCustomIdForTest = isCompoHeatMapRefCopyButtonCustomId;
 export const toGlyphSafeTextForTest = toGlyphSafeText;
 export const renderStatePngForTest = renderStatePng;
-export const getModeRowsForTest = getModeRows;
-export const getAbsoluteSheetRowNumberForTest = getAbsoluteSheetRowNumber;
 export const mapCompoSheetErrorToMessageForTest = mapCompoSheetErrorToMessage;
 export const safeFormatUnknownErrorForTest = safeFormatUnknownError;
 export const buildCompoRefreshCustomIdForTest = buildCompoRefreshCustomId;

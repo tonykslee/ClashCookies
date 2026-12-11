@@ -2108,3 +2108,47 @@ describe("/compo fill service", () => {
     );
   });
 });
+
+describe("fill move line coordination", () => {
+  const mk = (sequence: number, dest: string, player: string, coordination: any) =>
+    ({
+      sequence,
+      coordination,
+      destinationClanTag: `#${dest}`,
+      destinationClanName: `Clan ${dest}`,
+      destinationShortName: dest,
+      filler: { playerTag: `#${player}`, playerName: player, resolvedWeight: 165000, sourceClanTag: "#SRC", sourceClanName: "Source" },
+    }) as any;
+
+  it("leaves a plain move unchanged", async () => {
+    const { formatMoveLineForTest } = await import("../src/services/CompoFillService");
+    const line = formatMoveLineForTest({ move: mk(1, "AAA", "Alice", null), linkedDiscordUserId: null });
+    expect(line).not.toContain("↔");
+  });
+
+  it("identifies each pair and its partner across groups", async () => {
+    const { buildFillSectionSourcesForTest } = await import("../src/services/CompoFillService");
+    // Pair 1: Alice→AAA (transfer) with Bob→SRC1 (backfill); pair 3: Cara→BBB with Dan→SRC2.
+    // Destination groups interleave the halves, as the real planner output does.
+    const plans = [
+      { clanTag: "#AAA", clanName: "Clan AAA", initialMemberCount: 40, plannedMoves: [mk(1, "AAA", "Alice", { role: "transfer", partnerSequence: 2 }), mk(4, "AAA", "Dan", { role: "backfill", partnerSequence: 3 })] },
+      { clanTag: "#SRC1", clanName: "Clan SRC1", initialMemberCount: 50, plannedMoves: [mk(2, "SRC1", "Bob", { role: "backfill", partnerSequence: 1 })] },
+      { clanTag: "#BBB", clanName: "Clan BBB", initialMemberCount: 40, plannedMoves: [mk(3, "BBB", "Cara", { role: "transfer", partnerSequence: 4 })] },
+    ];
+    const sources = buildFillSectionSourcesForTest({
+      result: { destinationPlans: plans, remainingUnfilledClanSlots: [], unusedAvailableFillers: [], unavailableFillers: [], excludedFillers: [] } as any,
+      fillerAccountsByTag: new Map(),
+      clanHeadersByTag: new Map(),
+    });
+    const lines = sources.flatMap((section) => section.lines).filter((line) => line.includes("↔"));
+    expect(lines).toHaveLength(4);
+    const byPlayer = (name: string) => lines.find((line) => line.includes(`[${name}]`))!;
+    expect(byPlayer("Alice")).toContain("Pair #1 opens a slot, backfill: Bob → SRC1");
+    expect(byPlayer("Bob")).toContain("Pair #1 backfills transfer: Alice → AAA");
+    expect(byPlayer("Cara")).toContain("Pair #3 opens a slot, backfill: Dan → AAA");
+    expect(byPlayer("Dan")).toContain("Pair #3 backfills transfer: Cara → BBB");
+    // Each pair id is shared by exactly two lines and every line stays within the field limit.
+    for (const id of ["#1", "#3"]) expect(lines.filter((line) => line.includes(`Pair ${id} `))).toHaveLength(2);
+    for (const line of lines) expect(line.length).toBeLessThanOrEqual(1024);
+  });
+});

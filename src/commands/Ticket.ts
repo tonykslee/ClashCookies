@@ -15,12 +15,14 @@ import {
   TextInputStyle,
   escapeMarkdown,
 } from "discord.js";
-import type { TicketCommand } from "@prisma/client";
+import type { TicketCommand, TicketEmbed } from "@prisma/client";
 import { Command } from "../Command";
 import { dozzleLog } from "../helper/dozzleLogger";
 import { CommandPermissionService } from "../services/CommandPermissionService";
 import { CoCService } from "../services/CoCService";
 import { ticketCommandService, type TicketCommandPatch } from "../services/tickets/TicketCommandService";
+import { buildIntroEmbeds } from "../services/tickets/ticketChannel";
+import { ticketEmbedService, type TicketEmbedPatch } from "../services/tickets/TicketEmbedService";
 import { ticketConfigService, type TicketTypePatch, type TicketTypeWithPanel } from "../services/tickets/TicketConfigService";
 import { ticketLifecycleService, type TicketOpenResult } from "../services/tickets/TicketLifecycleService";
 import {
@@ -53,10 +55,19 @@ const MODAL_PREFIX = "ticket:modal:";
 const MESSAGE_MODAL_PREFIX = `${MODAL_PREFIX}message:`;
 const PANEL_MODAL_PREFIX = `${MODAL_PREFIX}panel:`;
 const COMMAND_MODAL_PREFIX = `${MODAL_PREFIX}command:`;
+const EMBED_MODAL_PREFIX = `${MODAL_PREFIX}embed:`;
 const CLEAR_VALUE = "none";
 const LIST_CHARACTER_BUDGET = 1900;
 
 const commandPermissionService = new CommandPermissionService();
+
+/** Purpose: read a panel form's action, destination and key from its id. */
+export function parsePanelModalId(customId: string): { action: "create" | "edit"; channelId: string; key: string } {
+  const [first = "", second = "", third = ""] = customId.slice(PANEL_MODAL_PREFIX.length).split(":");
+  return first === "create" || first === "edit"
+    ? { action: first, channelId: second, key: third }
+    : { action: "create", channelId: first, key: second };
+}
 
 /** Purpose: recognize ticket configuration modals. */
 export function isTicketModalCustomId(customId: string): boolean {
@@ -135,9 +146,42 @@ function readTypePatch(interaction: ChatInputCommandInteraction): TicketTypePatc
     mentionOpener: interaction.options.getBoolean("mention-opener", false) ?? undefined,
     mentionHere: interaction.options.getBoolean("mention-here", false) ?? undefined,
     claimEnabled: interaction.options.getBoolean("claim", false) ?? undefined,
+    recruitmentEnabled: interaction.options.getBoolean("recruitment", false) ?? undefined,
     openingImageUrl: clearableOption(interaction, "image-url"),
   };
   return Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined)) as TicketTypePatch;
+}
+
+/** Purpose: collect only the embed fields the admin actually supplied. */
+function readEmbedPatch(interaction: ChatInputCommandInteraction): TicketEmbedPatch {
+  const patch: TicketEmbedPatch = {
+    colorHex: clearableOption(interaction, "color"),
+    title: clearableOption(interaction, "title"),
+    description: clearableOption(interaction, "description"),
+    imageUrl: clearableOption(interaction, "image-url"),
+    thumbnailUrl: clearableOption(interaction, "thumbnail-url"),
+  };
+  return Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined)) as TicketEmbedPatch;
+}
+
+/** Purpose: summarize one intro embed for the admin list. */
+function formatEmbedLine(embed: TicketEmbed, position: number): string {
+  const clip = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
+  const parts = [
+    embed.colorHex ? `color ${embed.colorHex}` : null,
+    embed.title ? `title "${clip(embed.title.replace(/\s+/g, " "), 40)}"` : null,
+    embed.description ? `text "${clip(embed.description.replace(/\s+/g, " "), 60)}"` : null,
+    embed.imageUrl ? "image" : null,
+    embed.thumbnailUrl ? "thumbnail" : null,
+  ].filter(Boolean);
+  return `${position}. ${parts.join(" · ")}`;
+}
+
+/** Purpose: remind admins that Discord upload links expire. */
+function expiringImageWarning(...urls: Array<string | null | undefined>): string {
+  return urls.some((url) => isExpiringDiscordAttachmentUrl(url ?? null))
+    ? " Note: Discord upload links can expire; a permanently hosted image is safer."
+    : "";
 }
 
 /** Purpose: build a prefilled text input row for a configuration modal. */
@@ -160,20 +204,20 @@ function textInputRow(input: {
 }
 
 /** Purpose: summarize one ticket type for the admin list. */
-function formatTypeLine(type: TicketTypeWithPanel): string {
+function formatTypeLine(type: TicketTypeWithPanel, introCount = 0): string {
   const state = type.enabled ? "enabled" : "disabled";
-  const incomplete = type.openingBody ? "" : " · needs opening message";
+  const incomplete = type.openingBody || introCount > 0 ? "" : " · needs an intro";
   const staff = type.staffRoleIds.map((id) => `<@&${id}>`).join(" ");
-  return `\`${type.key}\` **${type.label}** (${state}${incomplete}) · panel ${type.panel ? `\`${type.panel.key}\`` : "none"} · order ${type.sortOrder} · category <#${type.categoryId}> · staff ${staff}`;
+  return `\`${type.key}\` **${type.label}** (${state}${incomplete}) · panel ${type.panel ? `\`${type.panel.key}\`` : "none"} · order ${type.sortOrder} · category <#${type.categoryId}> · staff ${staff}${type.recruitmentEnabled ? " · recruitment" : ""}`;
 }
 
 /** Purpose: render the type list within Discord's message limit. */
-function formatTypeList(types: TicketTypeWithPanel[]): string {
+function formatTypeList(types: TicketTypeWithPanel[], introCounts: Map<string, number> = new Map()): string {
   if (types.length === 0) return "No ticket types yet. Create one with `/ticket type create`.";
   const lines: string[] = [];
   let used = 0;
   for (const type of types) {
-    const line = formatTypeLine(type);
+    const line = formatTypeLine(type, introCounts.get(type.id) ?? 0);
     if (used + line.length + 1 > LIST_CHARACTER_BUDGET) break;
     lines.push(line);
     used += line.length + 1;
@@ -350,7 +394,7 @@ async function runTicketCommand(interaction: ChatInputCommandInteraction): Promi
       const type = await ticketConfigService.requireType(guild.id, key);
       await interaction.showModal(
         new ModalBuilder()
-          .setCustomId(`${MESSAGE_MODAL_PREFIX}${type.id}`)
+          .setCustomId(`${MESSAGE_MODAL_PREFIX}${type.id}:${type.updatedAt.getTime()}`)
           .setTitle("Ticket opening message")
           .addComponents(
             textInputRow({
@@ -374,13 +418,70 @@ async function runTicketCommand(interaction: ChatInputCommandInteraction): Promi
       return;
     }
   }
-  if (group === "panel" && sub === "create") {
-    const key = normalizeTicketKey(interaction.options.getString("key", true), "Panel key");
-    const channelId = interaction.options.getChannel("channel", true).id;
-    const panel = await ticketConfigService.findPanel(guild.id, key);
+  if (group === "embed" && sub === "edit" && Object.keys(readEmbedPatch(interaction)).length === 0) {
+    const { embeds } = await ticketEmbedService.list(guild.id, interaction.options.getString("key", true));
+    const position = interaction.options.getInteger("position", true);
+    const embed = embeds[position - 1];
+    if (!embed) throw new TicketConfigError(`That ticket type has ${embeds.length} intro embed(s); there is none at ${position}.`);
     await interaction.showModal(
       new ModalBuilder()
-        .setCustomId(`${PANEL_MODAL_PREFIX}${channelId}:${key}`)
+        .setCustomId(`${EMBED_MODAL_PREFIX}${embed.id}:${embed.updatedAt.getTime()}`)
+        .setTitle(`Intro embed ${position}`)
+        .addComponents(
+          textInputRow({
+            id: "title",
+            label: "Title (blank for none)",
+            style: TextInputStyle.Short,
+            required: false,
+            maxLength: TICKET_LIMITS.title,
+            value: embed.title,
+          }),
+          textInputRow({
+            id: "description",
+            label: "Text: {user} {username} {number} {type}",
+            style: TextInputStyle.Paragraph,
+            required: false,
+            maxLength: TICKET_LIMITS.modalBody,
+            value: embed.description,
+          }),
+          textInputRow({
+            id: "color",
+            label: "Sidebar color #RRGGBB (blank: use default)",
+            style: TextInputStyle.Short,
+            required: false,
+            maxLength: 7,
+            value: embed.colorHex,
+          }),
+          textInputRow({
+            id: "image",
+            label: "Large image https URL (blank for none)",
+            style: TextInputStyle.Short,
+            required: false,
+            maxLength: TICKET_LIMITS.imageUrl,
+            value: embed.imageUrl,
+          }),
+          textInputRow({
+            id: "thumbnail",
+            label: "Thumbnail https URL (blank for none)",
+            style: TextInputStyle.Short,
+            required: false,
+            maxLength: TICKET_LIMITS.imageUrl,
+            value: embed.thumbnailUrl,
+          }),
+        ),
+    );
+    return;
+  }
+  if (group === "panel" && (sub === "create" || sub === "edit")) {
+    const key = normalizeTicketKey(interaction.options.getString("key", true), "Panel key");
+    const panel = await ticketConfigService.findPanel(guild.id, key);
+    if (sub === "edit" && !panel) {
+      throw new TicketConfigError(`No ticket panel \`${key}\` exists in this server. Create it with \`/ticket panel create\`.`);
+    }
+    const channelId = interaction.options.getChannel("channel", sub === "create")?.id ?? panel?.channelId ?? "";
+    await interaction.showModal(
+      new ModalBuilder()
+        .setCustomId(`${PANEL_MODAL_PREFIX}${sub}:${channelId}:${key}`)
         .setTitle(panel ? "Edit ticket panel" : "New ticket panel")
         .addComponents(
           textInputRow({
@@ -464,7 +565,9 @@ async function runTicketCommand(interaction: ChatInputCommandInteraction): Promi
 
   if (group === "type") {
     if (sub === "list") {
-      await respond(interaction, formatTypeList(await ticketConfigService.listTypes(guild.id)));
+      const types = await ticketConfigService.listTypes(guild.id);
+      const counts = await Promise.all(types.map(async (type) => [type.id, await ticketEmbedService.count(type.id)] as const));
+      await respond(interaction, formatTypeList(types, new Map(counts)));
       return;
     }
     const key = interaction.options.getString("key", true);
@@ -511,6 +614,85 @@ async function runTicketCommand(interaction: ChatInputCommandInteraction): Promi
     }
   }
 
+  if (group === "embed") {
+    const key = interaction.options.getString("key", true);
+    if (sub === "list") {
+      const { type, embeds } = await ticketEmbedService.list(guild.id, key);
+      await respond(
+        interaction,
+        embeds.length === 0
+          ? `Ticket type \`${type.key}\` has no intro embeds. Add one with \`/ticket embed add\`.`
+          : [`Intro embeds for \`${type.key}\`, posted in this order as the whole intro:`, ...embeds.map((embed, index) => formatEmbedLine(embed, index + 1))].join("\n").slice(0, LIST_CHARACTER_BUDGET),
+      );
+      return;
+    }
+    if (sub === "default") {
+      const raw = interaction.options.getString("color", true);
+      const cleared = raw.trim().toLowerCase() === CLEAR_VALUE;
+      const config = await ticketConfigService.setDefaultEmbedColor(guild.id, cleared ? null : raw);
+      audit("embed_default_color", config.defaultEmbedColor ?? "none");
+      await respond(
+        interaction,
+        config.defaultEmbedColor
+          ? `Default ticket embed color is now ${config.defaultEmbedColor}. It applies to ticket embeds and panels without their own color; republish panels to update them. Existing ticket messages are not edited.`
+          : "Default ticket embed color cleared. Embeds without their own color use Discord's default appearance. Existing ticket messages are not edited.",
+      );
+      return;
+    }
+    if (sub === "preview") {
+      const { type, embeds } = await ticketEmbedService.list(guild.id, key);
+      const config = await ticketConfigService.getGuildConfig(guild.id);
+      if (embeds.length === 0 && !type.openingBody) {
+        throw new TicketConfigError(`Ticket type \`${type.key}\` has no intro yet. Add one with \`/ticket embed add\`.`);
+      }
+      const rendered = buildIntroEmbeds(
+        { number: 1, typeLabel: type.label, openerUserId: interaction.user.id, openerUsername: interaction.user.username },
+        type,
+        embeds,
+        config?.defaultEmbedColor ?? null,
+      );
+      await interaction.editReply({
+        content: `Preview of \`${type.key}\`: ${embeds.length > 0 ? `${embeds.length} configured embed(s)` : "the legacy opening message"}, sample ticket #1, default color ${config?.defaultEmbedColor ?? "Discord's default"}. Only you can see this; no ticket was created.`,
+        embeds: rendered,
+        allowedMentions: { parse: [] },
+      });
+      return;
+    }
+    if (sub === "add") {
+      const patch = readEmbedPatch(interaction);
+      const embed = await ticketEmbedService.add(guild.id, key, patch);
+      audit("embed_add", `${normalizeTicketKey(key)}#${embed.position}`);
+      await respond(
+        interaction,
+        `Added intro embed ${embed.position} to \`${normalizeTicketKey(key)}\`. While a type has intro embeds they are its whole intro and replace the legacy opening message (kept, and used again if all embeds are removed). Applies to tickets opened from now on.${expiringImageWarning(embed.imageUrl, embed.thumbnailUrl)}`,
+      );
+      return;
+    }
+    const position = interaction.options.getInteger("position", true);
+    if (sub === "edit") {
+      const embed = await ticketEmbedService.edit(guild.id, key, position, readEmbedPatch(interaction));
+      audit("embed_edit", `${normalizeTicketKey(key)}#${embed.position}`);
+      await respond(
+        interaction,
+        `Updated intro embed ${embed.position} of \`${normalizeTicketKey(key)}\`.${expiringImageWarning(embed.imageUrl, embed.thumbnailUrl)}`,
+      );
+      return;
+    }
+    if (sub === "remove") {
+      const remaining = await ticketEmbedService.remove(guild.id, key, position);
+      audit("embed_remove", `${normalizeTicketKey(key)}#${position}`);
+      await respond(interaction, `Removed intro embed ${position}. \`${normalizeTicketKey(key)}\` now has ${remaining.length}.`);
+      return;
+    }
+    if (sub === "move") {
+      const to = interaction.options.getInteger("to", true);
+      await ticketEmbedService.move(guild.id, key, position, to);
+      audit("embed_move", `${normalizeTicketKey(key)}#${position}->${to}`);
+      await respond(interaction, `Moved intro embed ${position} to position ${to}.`);
+      return;
+    }
+  }
+
   if (group === "panel" && sub === "publish") {
     const key = interaction.options.getString("key", true);
     const result = await ticketPanelService.publish(guild, key);
@@ -538,13 +720,48 @@ export async function handleTicketModalSubmit(interaction: ModalSubmitInteractio
     const isMessageModal = interaction.customId.startsWith(MESSAGE_MODAL_PREFIX);
     const isPanelModal = interaction.customId.startsWith(PANEL_MODAL_PREFIX);
     const isCommandModal = interaction.customId.startsWith(COMMAND_MODAL_PREFIX);
-    if (!isMessageModal && !isPanelModal && !isCommandModal) {
+    const isEmbedModal = interaction.customId.startsWith(EMBED_MODAL_PREFIX);
+    if (!isMessageModal && !isPanelModal && !isCommandModal && !isEmbedModal) {
       await respond(interaction, "This form is no longer supported. Run the command again.");
       return;
     }
-    const target = isMessageModal ? "ticket:type:edit" : isPanelModal ? "ticket:panel:create" : "ticket:command:set";
-    if (!(await commandPermissionService.canUseAnyTarget([target, "ticket"], interaction))) {
+    const target = isEmbedModal
+      ? "ticket:embed:edit"
+      : isMessageModal
+        ? "ticket:type:edit"
+        : isPanelModal
+          ? "ticket:panel:create"
+          : "ticket:command:set";
+    // A panel form is bound to the action that opened it. Forms opened before actions were encoded
+    // had no way to say, and were always create forms.
+    const panelAction = isPanelModal ? parsePanelModalId(interaction.customId).action : null;
+    const permissionTarget = panelAction === "edit" ? "ticket:panel:edit" : target;
+    if (!(await commandPermissionService.canUseAnyTarget([permissionTarget, "ticket"], interaction))) {
       await respond(interaction, "You do not have permission to change ticket configuration.");
+      return;
+    }
+
+    if (isEmbedModal) {
+      const [embedId = "", version] = interaction.customId.slice(EMBED_MODAL_PREFIX.length).split(":");
+      const { type, embed } = await ticketEmbedService.saveForm(
+        guild.id,
+        embedId,
+        version === undefined ? null : Number(version),
+        {
+          title: interaction.fields.getTextInputValue("title"),
+          description: interaction.fields.getTextInputValue("description"),
+          colorHex: interaction.fields.getTextInputValue("color"),
+          imageUrl: interaction.fields.getTextInputValue("image"),
+          thumbnailUrl: interaction.fields.getTextInputValue("thumbnail"),
+        },
+      );
+      dozzleLog.info(
+        `[ticket-config] event=changed action=embed_form target=${type.key}#${embed.position} guild=${guild.id} actor=${interaction.user.id}`,
+      );
+      await respond(
+        interaction,
+        `Saved intro embed ${embed.position} for \`${type.key}\`.${expiringImageWarning(embed.imageUrl, embed.thumbnailUrl)} Preview it with \`/ticket embed preview key:${type.key}\`.`,
+      );
       return;
     }
 
@@ -562,13 +779,15 @@ export async function handleTicketModalSubmit(interaction: ModalSubmitInteractio
     }
 
     if (isMessageModal) {
+      const [typeId = "", version] = interaction.customId.slice(MESSAGE_MODAL_PREFIX.length).split(":");
       const type = await ticketConfigService.setOpeningMessage(
         guild.id,
-        interaction.customId.slice(MESSAGE_MODAL_PREFIX.length),
+        typeId,
         {
           title: interaction.fields.getTextInputValue("title"),
           body: interaction.fields.getTextInputValue("body"),
         },
+        version === undefined ? undefined : Number(version),
       );
       dozzleLog.info(
         `[ticket-config] event=changed action=type_message target=${type.key} guild=${guild.id} actor=${interaction.user.id}`,
@@ -577,7 +796,10 @@ export async function handleTicketModalSubmit(interaction: ModalSubmitInteractio
       return;
     }
 
-    const [channelId = "", key = ""] = interaction.customId.slice(PANEL_MODAL_PREFIX.length).split(":");
+    const { action, channelId, key } = parsePanelModalId(interaction.customId);
+    if (action === "edit" && !(await ticketConfigService.findPanel(guild.id, key))) {
+      throw new TicketConfigError(`No ticket panel \`${key}\` exists in this server. Create it with \`/ticket panel create\`.`);
+    }
     const panel = await ticketConfigService.savePanel(guild, {
       key,
       channelId,
@@ -666,7 +888,9 @@ export async function handleTicketClaimButton(interaction: ButtonInteraction): P
     // The claim is already saved; these only reflect it, so a failure here is not a failed claim.
     const ignore = (error: unknown) =>
       dozzleLog.warn(`[ticket] event=claim_notice_failed ticket=${ticket.id} ${describeTicketError(error)}`);
-    await interaction.message.edit({ components: [buildTicketControls(ticket.id, "claimed")] }).catch(ignore);
+    // Only the first row is the ticket's own controls; recruitment buttons beneath it are kept.
+    const kept = (interaction.message.components ?? []).slice(1).map((row) => row.toJSON());
+    await interaction.message.edit({ components: [buildTicketControls(ticket.id, "claimed"), ...kept] }).catch(ignore);
     if (outcome === "claimed") {
       await (interaction.channel as TextChannel | null)
         ?.send({ content: `<@${interaction.user.id}> claimed this ticket.`, allowedMentions: { parse: [] } })
@@ -802,6 +1026,23 @@ function stringOption(name: string, description: string, extra: Record<string, u
 }
 
 const typeKeyOption = stringOption("key", "Ticket type key", { required: true, autocomplete: true });
+const embedPositionOption = {
+  name: "position",
+  description: "Which intro embed, counting from 1",
+  type: ApplicationCommandOptionType.Integer,
+  required: true,
+  min_value: 1,
+  max_value: TICKET_LIMITS.introEmbedsPerType,
+};
+const embedContentOptions = [
+  stringOption("color", "Sidebar color as hex, such as #5865F2, or none"),
+  stringOption("title", "Embed title, or none", { max_length: TICKET_LIMITS.title }),
+  stringOption("description", "Embed text, or none. Use the editor for line breaks", {
+    max_length: TICKET_LIMITS.modalBody,
+  }),
+  stringOption("image-url", "Large image https URL, or none"),
+  stringOption("thumbnail-url", "Small thumbnail https URL, or none"),
+];
 const triggerOption = stringOption("trigger", "What staff type, such as !welcome", {
   required: true,
   autocomplete: true,
@@ -907,6 +1148,11 @@ export const Ticket: Command = {
               description: "Offer a Claim button",
               type: ApplicationCommandOptionType.Boolean,
             },
+            {
+              name: "recruitment",
+              description: "Offer FWA recruitment onboarding (accounts, weight, base screenshot)",
+              type: ApplicationCommandOptionType.Boolean,
+            },
             stringOption("image-url", "Opening artwork https URL, or none"),
           ],
         },
@@ -930,6 +1176,66 @@ export const Ticket: Command = {
       ],
     },
     {
+      name: "embed",
+      description: "Manage the ordered intro embeds a ticket type posts when a ticket opens.",
+      type: ApplicationCommandOptionType.SubcommandGroup,
+      options: [
+        {
+          name: "add",
+          description: "Add an intro embed after the type's existing ones.",
+          type: ApplicationCommandOptionType.Subcommand,
+          options: [typeKeyOption, ...embedContentOptions],
+        },
+        {
+          name: "edit",
+          description: "Edit an intro embed. With only key and position, opens the text editor.",
+          type: ApplicationCommandOptionType.Subcommand,
+          options: [typeKeyOption, embedPositionOption, ...embedContentOptions],
+        },
+        {
+          name: "remove",
+          description: "Remove an intro embed; later ones move up.",
+          type: ApplicationCommandOptionType.Subcommand,
+          options: [typeKeyOption, embedPositionOption],
+        },
+        {
+          name: "move",
+          description: "Move an intro embed to another position.",
+          type: ApplicationCommandOptionType.Subcommand,
+          options: [
+            typeKeyOption,
+            embedPositionOption,
+            {
+              name: "to",
+              description: "New position",
+              type: ApplicationCommandOptionType.Integer,
+              required: true,
+              min_value: 1,
+              max_value: TICKET_LIMITS.introEmbedsPerType,
+            },
+          ],
+        },
+        {
+          name: "preview",
+          description: "Privately preview a type's whole intro as it will be posted.",
+          type: ApplicationCommandOptionType.Subcommand,
+          options: [typeKeyOption],
+        },
+        {
+          name: "default",
+          description: "Set the guild-wide default embed color for tickets and panels.",
+          type: ApplicationCommandOptionType.Subcommand,
+          options: [stringOption("color", "Hex such as #5865F2, or none to clear", { required: true })],
+        },
+        {
+          name: "list",
+          description: "List a type's intro embeds in posting order.",
+          type: ApplicationCommandOptionType.Subcommand,
+          options: [typeKeyOption],
+        },
+      ],
+    },
+    {
       name: "panel",
       description: "Manage ticket opening panels.",
       type: ApplicationCommandOptionType.SubcommandGroup,
@@ -946,6 +1252,20 @@ export const Ticket: Command = {
               type: ApplicationCommandOptionType.Channel,
               channel_types: [ChannelType.GuildText],
               required: true,
+            },
+          ],
+        },
+        {
+          name: "edit",
+          description: "Edit an existing panel's title, instructions and artwork in a form.",
+          type: ApplicationCommandOptionType.Subcommand,
+          options: [
+            stringOption("key", "Panel key", { required: true, autocomplete: true }),
+            {
+              name: "channel",
+              description: "Move the panel to this channel (default: keep its channel)",
+              type: ApplicationCommandOptionType.Channel,
+              channel_types: [ChannelType.GuildText],
             },
           ],
         },

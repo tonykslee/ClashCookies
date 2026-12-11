@@ -184,7 +184,7 @@ Queue observability now includes:
 - configured CWL autorole live-membership logs such as `event=cwl_role_roster_loaded`, `event=cwl_role_roster_failure`, `event=live_clan_fetch`, and `event=refresh_start` include scope, live/persisted membership source, roster fetch count, failed clan tags, candidate/member counts, role mutation counts, and elapsed time; failed or inconsistent live rosters are fail-closed before mutations and do not emit per-member fetch noise
 - war-event producer logs such as `war_event_player_refresh_plan`, `war_event_player_refresh_chunk`, `war_event_player_refresh_stagger`, `war_event_player_refresh_deferred`, and `war_event_player_refresh_complete`
 - maintenance-window notices from active war polling, routed to the typed `/bot-logs type:maintenance` channel when configured and otherwise to the generic bot-log channel; dedupe state is persisted per guild by `MaintenanceWindowService`
-- automatic sync retrospective reconciliation emits compact `[retrospective-auto-post]` events: `event=delivered` is INFO with guild, sync, participant, channel, and message identifiers; completed-before-enable suppression is DEBUG; incomplete/terminal/disabled skips are DEBUG; unavailable destinations are WARN; and claim, render, send, or delivery-state failures are ERROR. It runs inside the existing scheduled sync reconciliation loop and does not emit one INFO line per polling cycle.
+- automatic sync retrospective reconciliation emits compact `[retrospective-auto-post]` events: `event=delivered` is INFO with guild, sync, participant, channel, and message identifiers; completed-before-enable suppression is DEBUG; incomplete/terminal/disabled skips are DEBUG; unavailable destinations are WARN; and claim, render, send, or delivery-state failures are ERROR. It runs inside the existing scheduled sync reconciliation loop and does not emit one INFO line per polling cycle. Candidate skip lines are emitted on first occurrence and when the reason changes, and the cycle summary (with `skip_<reason>` counts) is emitted when it changes or the cycle delivers, suppresses, or fails, so a missing summary means unchanged state rather than a stopped scheduler. That comparison state is in memory and resets on restart.
 - FB-020 accountability delivery emits bounded `[fwa-accountability]` diagnostics for claim, missing/inaccessible destination, delivered, failed, expired-claim, finalization-unknown, and ambiguous Discord delivery outcomes. Durable rows are keyed by guild, event type, normalized clan, and authoritative event identity: bases/manual checklist confirmations use complete current-war identity when provable and suppress notification for incomplete sync-only identity, while mail publication uses the successful Discord channel/message pair so legitimate resends remain independently loggable. Notification failures never roll back the source checklist or mail state; ambiguous and post-send-finalization uncertainty is fail-closed as `UNKNOWN`, and retry acquisition only considers `FAILED` rows.
 - automatic sync all-spun delivery emits bounded `[sync-all-spun]` events. `event=evaluation_incomplete` is DEBUG with the distinct claimed and participating clan counts plus `invalid_child_identity_count`; `event=delivery_revalidation_failed` is DEBUG with a bounded reason code when the canonical root, participant snapshot, or active claim coverage changes; `event=delivery_suppressed` is DEBUG for a concurrent or already-terminal `SyncEvent`; `event=delivered` is INFO with guild, root message, exact sync time, participating-clan count, destination channel, and announcement message identifiers; routing, root ownership, metadata, expiry, and non-production skips are WARN/DEBUG as appropriate; and evaluation, claim, Discord-send, or delivery-state failures are ERROR. The one-minute tracked-message recovery pass emits `event=recovery_summary` only when it delivered, suppressed, or failed work. The delivery payload is the plain text `all spun`; logs do not include claim users, message bodies beyond that fixed value, or reaction timestamps. Mirror and non-production runtimes do not send.
 - sync reaction history emits bounded `[sync-reaction-history] event=transition_recorded` DEBUG lines only after a current-state ADD/REMOVE transition and transaction commit, with guild, canonical root message, actual message, exact metadata sync time, observation phase, action, and clan tag. Failures emit a bounded `transition_failed` ERROR without Discord user identifiers or reaction payloads. `observedAt` is bot observation time; `eventOrder` is sequence allocation order only and must not be treated as commit order, verified Clash search timing, or a Discord event ID.
@@ -192,6 +192,7 @@ Queue observability now includes:
 - finalized war-plan history logs such as `event=evaluation_completed`, `event=evaluation_failed`, `event=evaluation_terminalized_non_fwa`, `event=evaluation_claim_unavailable`, `event=evaluation_canonical_reset`, `event=evaluation_reactivated`, `event=evaluation_claim_lost`, and `event=reconcile_complete`, which should include `guild`, `war_id`, `clan_tag`, `status`, `violation_count`, `attempt`, `duration_ms`, and `failure_code` when applicable
 - final war-end persistence should keep the canonical history/enrollment transaction boundary silent on success and only emit follow-up logs after `WarLookup`, participation, and finalization steps complete
 - FWA tracked-war roster summaries such as `event=tracked_war_roster_sync` and `event=war_members_tracked_roster_refresh`, which show the exact current-war identity that was stamped onto the derived tracked roster after each successful WarMembers fetch
+- Matchup evidence capture (#2297, only when `FWA_MATCHUP_CAPTURE_ENABLED=true`): `[fwa-feed] event=matchup_sighting` is logged only when a run starts (`INSERTED`) or ends (`SEALED`) with its seal reason, and `event=matchup_sighting_failed` (warning) when a capture failed without affecting the roster sync. Extensions are not logged.
 - active FWA sync resolution emits bounded `[sync-cycle] event=active_resolve` outcomes for exact, derived, ambiguous, terminal-schedule, and conflict decisions; these include guild, reason, and counts rather than points-site payloads, so local chronology failures remain visible while stale external data cannot silently rewrite `SyncCycle`
 - internal point estimates emit at most one bounded `[points-estimate] event=resolve` line per resolver call, identifying the selected provenance (`validated_same_war`, `history_reconstruction`, last-known, or unavailable) and reason. The typed result coverage is authoritative for projection safety; the reason is diagnostic only. Fetch time alone is not post-war balance evidence, and the history writer's website-derived `pointsAfterWar` is not a numeric proof. A successful fetch after canonical war end cannot establish whether the overwritten balance is pre-war or post-war; without a retained pre-war anchor or independently verified post-war balance, the resolver retains it only diagnostically. Baseline lifecycle ambiguity, unresolved-baseline termination, checkpoint/result disagreement, absent balance anchors, absent baseline history, unverified actual-outcome or checkpoint provenance, opponent-history absence, and sync conflicts remain diagnostic conditions rather than implicit current-balance claims. `/fwa match` may render a complete same-sync pair as explicitly labeled persisted/projected points/outcome while the website is stale; resolver `isEstimate` remains provenance metadata and does not authorize treating that fallback as current website evidence. A complete, exact-war, same-sync, projection-safe pair may additionally provide an inferred FWA outcome for mail eligibility, but it never authorizes estimated points, bypasses inferred-match-type/manual-confirmation/live-identity/final-send gates, or creates a write. The resolver performs scoped, baseline-bounded read-only database queries, no points-site work, and no database writes, and estimate logs do not present an estimate as confirmed current-matchup evidence.
 - bounded `[fwa-mail-outcome]` diagnostics identify whether a rendered WIN/LOSE came from confirmed current-war state, validated current website evidence, a safe persisted projection, or remained unresolved. They are emitted only when the source/signature changes for the same stage, guild, clan, and war, so routine refreshes do not produce per-poll info noise.
@@ -245,15 +246,24 @@ Docker stream, and numeric timing/count fields are made searchable. It has no
 event allowlist and does not discard unknown operational fields, identifiers,
 exception text, or command names. Discord IDs, player/clan tags, war/sync IDs,
 and correlation IDs remain fields rather than VictoriaLogs stream labels.
+The first application value for a repeated key stays searchable under that key.
+Later values and application keys reserved by the collector are recorded in the
+JSON string `structured_conflicts`. `source:docker-jsonfile` still selects
+Docker input, and the original application `source` is searchable as
+`app_source`. The complete application message remains available in `_msg`.
 
-The source lifecycle is bounded and observable: partial lines are capped at
-64 KiB, each batch is capped at 100 records/256 KiB, one request may be in
-flight while one bounded batch accumulates, and oversized/busy/malformed/CLI
-diagnostics are counted without forwarding raw Docker CLI text. A Docker CLI
-close/error reconnects with `--since` set to the latest observed source
-timestamp (duplicates at the boundary are acceptable); `source_gap` and
-`ingest_loss` records plus systemd stderr counters make outages and dropped
-records visible. There is no durable second raw-log queue.
+Partial lines are capped at 64 KiB. One batch of up to 100 records and 256 KiB
+can accumulate while one request is in flight. If the next line cannot fit,
+the forwarder pauses both Docker pipes and retains the unconsumed part of the
+current chunk. It retries that line first once the pending batch starts, then
+resumes the pipes. This preserves order within each pipe and leaves unread
+data with the Docker follower and its existing source. Oversized, malformed,
+and CLI diagnostic lines still produce counters without forwarding raw CLI
+text. A Docker CLI close or error reconnects with `--since` set to the latest
+consumed source timestamp. Docker may repeat records at that inclusive
+boundary. `source_gap` and `ingest_loss` events and systemd stderr expose
+failures. The legacy `dropped_busy` field remains available for comparison
+with older releases.
 
 Credential and private-payload protection belongs at the application source.
 `src/helper/logRedaction.ts` is used by `dozzleLogger` for every application
@@ -277,7 +287,10 @@ The `After` message remains searchable by command, Discord user, clan/player,
 war, timing, and actual exception detail. The forwarder keeps the Docker
 `json-file` source as the recovery record and only bounds in-memory batch size;
 it does not create a second raw-log queue. A failed VictoriaLogs batch is
-dropped and reported to systemd, while Docker logging is unchanged.
+reported to systemd with its total and application record counts. The forwarder
+does not replay uncertain writes. `unconfirmed_source_records` counts records
+in batches without a complete successful response, so it can include records
+already stored by VictoriaLogs. Compare against Docker logs to measure loss.
 
 Example evaluation procedure, using the existing authorized Docker access. The
 continuous unit is optional and is not enabled by this change:
@@ -429,6 +442,81 @@ Rollback stops only the newly added VictoriaLogs and, if enabled, Grafana
 containers. Do not use `docker compose down -v`, delete `grafana_data`, delete
 `victoria_logs_data`, delete the retained Kuma data volume, alter Dusk’s Docker
 logging, or restore a retired observability service.
+
+### Forwarder-only rollout
+
+The OVH observability activation updates the forwarder and the provisioned
+Dusk Operations dashboard in one operator session. It restarts only the
+forwarder. Obtain owner approval after review and exact-head CI. Stage the
+reviewed forwarder and dashboard from the approved commit with their expected
+SHA-256 digests. Use a root-owned, release-specific directory under `/opt`
+for the staged files and rollback copy.
+
+1. **Preflight on OVH.** Record UTC time and the Dusk, Grafana, and VictoriaLogs
+   container IDs and start times. Read the effective forwarder command with
+   `systemctl show victorialogs-ingest.service -p User -p MainPID -p WorkingDirectory -p ExecStart -p DropInPaths`.
+   The live Node executable is `/opt/clashcookies-node24/bin/node` (v24.22.3).
+   Run that executable with `--check` on the staged forwarder. Verify both file
+   checksums, parse the staged dashboard as JSON and check UID
+   `dusk-operations`. Use `docker inspect clashcookies-grafana` with a
+   mount-only format to confirm the host directory mounted read-only at
+   `/var/lib/grafana/dashboards`. The current host directory is
+   `/opt/clashcookies-observability-52dc2f08/ops/observability/grafana/dashboards`.
+   Save the read-only mounted dashboard's original host file outside the
+   watched directory and record its checksum. Retain the original
+   forwarder release and unit.
+2. **Apply as the authorized operator.** Add a new release-specific drop-in
+   under `/etc/systemd/system/victorialogs-ingest.service.d/`. Point
+   `WorkingDirectory` to the staged release, clear `ExecStart` with an empty
+   assignment, and copy the effective command with the staged script path.
+   Retain `/opt/clashcookies-node24/bin/node`, the service identity, the
+   authorized helper, the loopback endpoint and `--since=1s`. Run
+   `systemd-analyze verify victorialogs-ingest.service`, then
+   `systemctl daemon-reload` and read back the effective command.
+   Capture the UTC time immediately before and after
+   `systemctl restart victorialogs-ingest.service`. Atomically replace the
+   dashboard JSON in the confirmed host directory using a temporary file
+   beside the target and a same-directory rename. The mounted directory
+   exposes the new file to Grafana's 30-second file provider. Read back the
+   SHA-256 inside the running Grafana container with
+   `docker exec clashcookies-grafana sha256sum /var/lib/grafana/dashboards/dusk-operations.json`.
+3. **Verify the cutover.** Check the new forwarder PID, service health,
+   memory and restart counts. Read the precise UTC journal from immediately
+   before the restart through the new `source_connected`. Require the old
+   process's `event=stopped` followed by a single new connection. Investigate
+   `source_stop_timeout`, `source_gap`, `ingest_failed`, and `ingest_loss`.
+   Match Docker and VictoriaLogs by full message and nanosecond source
+   timestamp, including multiplicities. Compare a half-open window beginning
+   at least 10 seconds before shutdown and ending at least 10 seconds after
+   startup. Repeat after pending batches settle and emit aggregate counts
+   only. The one-second startup lookback can overlap already ingested rows
+   or leave a gap when the follower is offline longer than a second.
+   Restart duration and a clean journal alone cannot establish coverage.
+   Require zero missing and zero extra rows before marking cutover verified.
+4. **Verify the dashboard and sustained coverage.** Using the authorized
+   private Grafana session, read back the provisioned `dusk-operations`
+   dashboard after the provider refresh. Check that **Last forwarded
+   record** renders an actual latest timestamp in a populated window and
+   no data in an empty window. Recheck the Dusk, Grafana and VictoriaLogs
+   container identities and start times. Compare source coverage and loss
+   counters over at least 30 minutes of ordinary traffic and a burst
+   comparable to the 301-record incident. A window without such a burst
+   leaves the production burst check pending.
+5. **Rollback and evidence.** For an unhealthy forwarder, remove the specific
+   new drop-in and reload and restart only that unit. For a dashboard
+   regression, atomically restore the saved dashboard in the mounted
+   directory and verify it after provisioning. Verify the restored files,
+   service, dashboard and rollback boundary. For a coverage discrepancy,
+   retain the Docker logs and record the exact missing or extra counts.
+   A further restart opens another boundary, so reconcile a settled
+   discrepancy before attempting data recovery. Request authorization for
+   any missing-record replay and restrict it to confirmed missing records.
+
+Read-only preflight on Dec 11 verified the runtime path and Grafana mount.
+The last observed forwarder start was at 06:57:53 UTC. All 647 Docker records
+from 06:57:35 through 06:58:15 UTC matched VictoriaLogs with zero extras.
+This measures that restart of the deployed revision. The new revision's
+shutdown and boundary checks remain part of production activation.
 
 ### Historical migration and retirement evidence
 

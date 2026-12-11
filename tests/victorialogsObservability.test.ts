@@ -1,4 +1,4 @@
-import { createServer } from "node:http";
+import { createServer, type ClientRequest } from "node:http";
 import { PassThrough } from "node:stream";
 import { EventEmitter } from "node:events";
 import { spawnSync } from "node:child_process";
@@ -68,9 +68,11 @@ function mockDockerChild() {
   child.stdout = new PassThrough();
   child.stderr = new PassThrough();
   child.kill = vi.fn(() => {
-    child.stdout.end();
-    child.stderr.end();
-    queueMicrotask(() => child.emit("close", 0));
+    void Promise.all([child.stdout, child.stderr].map((stream) => new Promise<void>((resolve) => {
+      if (stream.readableEnded) resolve();
+      else stream.once("end", resolve);
+      stream.end();
+    }))).then(() => child.emit("close", 0));
     return true;
   });
   return child;
@@ -149,6 +151,28 @@ describe("VictoriaLogs private operational observability", () => {
       runId: "789123456789123456:abc",
       durationMs: 123,
       message: expect.stringContaining("durationMs=123"),
+    });
+  });
+
+  it("keeps the first structured value and separates application provenance from transport metadata", () => {
+    const raw = "[warn] [autorole] app_source=literal source=autorole_scheduler event=live_clan_fetch status=failure duration_ms=23 error=upstream status=503 status=504 source=retry component=unexpected";
+    const record = toVictoriaLogRecord({ raw, timestamp: "2026-12-11T07:02:38.953166619Z", stream: "stderr" });
+
+    expect(record).toMatchObject({
+      app: "clashcookies",
+      app_source: "autorole_scheduler",
+      component: "autorole",
+      docker_stream: "stderr",
+      source: "docker-jsonfile",
+      status: "failure",
+      duration_ms: 23,
+      message: raw,
+    });
+    expect(JSON.parse(String(record?.structured_conflicts))).toEqual({
+      app_source: ["literal"],
+      status: [503, 504],
+      source: ["retry"],
+      component: ["unexpected"],
     });
   });
 
@@ -276,6 +300,158 @@ describe("VictoriaLogs private operational observability", () => {
     expect(forwarder.state.reconnects).toBe(1);
     expect(invocations[1].since).toBe("2026-12-09T12:00:00.223456789Z");
     expect(records.filter((record) => record.stage === "handler_run_done").length).toBe(101);
+  });
+
+  it.each(["http_503", "response_incomplete"])("accounts for %s and forwards the next batch without replay", async (failure) => {
+    const batches: Array<Array<Record<string, unknown>>> = [];
+    const journal = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const server = createServer((request, response) => {
+      let body = "";
+      request.setEncoding("utf8");
+      request.on("data", (chunk) => { body += chunk; });
+      request.on("end", () => {
+        batches.push(body.trim().split("\n").map((line) => JSON.parse(line)));
+        if (batches.length > 1) {
+          response.writeHead(204).end();
+        } else if (failure === "http_503") {
+          response.writeHead(503).end("synthetic upstream failure");
+        } else {
+          response.writeHead(200, { "content-length": 32 });
+          response.write("partial");
+          setImmediate(() => response.socket?.destroy());
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Mock receiver did not bind.");
+    const child = mockDockerChild();
+    const forwarder = createForwarder({
+      endpoint: `http://127.0.0.1:${address.port}/insert/jsonline`,
+      sourceFactory: () => child,
+    });
+    const running = forwarder.start();
+    try {
+      for (let index = 1; index < MAX_BATCH_RECORDS; index += 1) {
+        child.stdout.write(`2026-12-11T07:02:38Z [info] [test] event=first_batch record=${index}\n`);
+      }
+      await waitFor(() => forwarder.state.failedBatches === 1);
+      child.stdout.write("2026-12-11T07:02:39Z [info] [test] event=next_batch\n");
+      await forwarder.stop();
+      await running;
+
+      expect(forwarder.state.unconfirmedSourceRecords).toBe(MAX_BATCH_RECORDS - 1);
+      expect(batches.flat().filter((record) => record.event === "first_batch")).toHaveLength(MAX_BATCH_RECORDS - 1);
+      expect(batches.slice(1).flat()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ event: "next_batch" }),
+        expect.objectContaining({ event: "ingest_loss", failed_batches: 1, unconfirmed_source_records: MAX_BATCH_RECORDS - 1 }),
+      ]));
+      expect(journal).toHaveBeenCalledWith(expect.stringContaining(`records=${MAX_BATCH_RECORDS} source_records=${MAX_BATCH_RECORDS - 1} reason=${failure}`));
+    } finally {
+      child.kill();
+      void forwarder.stop();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      journal.mockRestore();
+    }
+  });
+
+  it.each([
+    { count: 301, padding: 0, stopWhilePaused: false },
+    { count: 41, padding: 16000, stopWhilePaused: true },
+  ])("drains a burst of $count records in order within both batch limits", async ({ count, padding, stopWhilePaused }) => {
+    const child = mockDockerChild();
+    const batches: Array<Array<Record<string, unknown>>> = [];
+    let releaseFirst!: () => void;
+    const firstPost = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const forwarder = createForwarder({
+      sourceFactory: () => child,
+      postBatch: async (records: Array<Record<string, unknown>>) => {
+        batches.push(records);
+        if (batches.length === 1) await firstPost;
+      },
+    });
+    const running = forwarder.start();
+    const lines = Array.from({ length: count }, (_, seq) =>
+      `2026-12-11T07:16:34.${String(40000000 + seq).padStart(9, "0")}Z [info] [burst] seq=${seq} ${"λ".repeat(padding)}\n`);
+    try {
+      child.stdout.write(lines.join(""));
+      await waitFor(() => child.stdout.isPaused());
+      expect(child.stderr.isPaused()).toBe(true);
+      expect(forwarder.state.acceptedRecords).toBeLessThan(count);
+      child.stderr.write("2026-12-11T07:16:34.050000001Z [warn] [burst] event=stderr_tail\n");
+
+      const stopping = stopWhilePaused ? forwarder.stop() : undefined;
+      releaseFirst();
+      if (!stopWhilePaused) await waitFor(() => forwarder.state.sourceStderrRecords === 1);
+      await (stopping ?? forwarder.stop());
+      await running;
+
+      expect(batches.flat().filter((record) => "seq" in record).map((record) => record.seq))
+        .toEqual(Array.from({ length: count }, (_, seq) => seq));
+      expect(batches.flat().filter((record) => record.event === "stderr_tail")).toHaveLength(1);
+      for (const batch of batches) {
+        expect(batch.length).toBeLessThanOrEqual(MAX_BATCH_RECORDS);
+        expect(Buffer.byteLength(batch.map((record) => JSON.stringify(record) + "\n").join(""))).toBeLessThanOrEqual(MAX_BATCH_BYTES);
+      }
+      expect(forwarder.state).toMatchObject({ acceptedRecords: count + 1, droppedWhileBusy: 0, failedBatches: 0 });
+    } finally {
+      releaseFirst();
+      await forwarder.stop();
+    }
+  });
+
+  it("waits for the new POST acknowledgement after a reused socket emits its idle timeout", async () => {
+    const http = require("node:http") as typeof import("node:http");
+    const request = http.request;
+    let injected = false;
+    const spy = vi.spyOn(http, "request").mockImplementation((...args) => {
+      const pending = Reflect.apply(request, http, args) as ClientRequest;
+      pending.once("socket", (socket) => {
+        if (!pending.reusedSocket || injected) return;
+        pending.once("finish", () => {
+          injected = true;
+          socket.emit("timeout");
+        });
+      });
+      return pending;
+    });
+    const received: number[] = [];
+    const server = createServer((incoming, response) => {
+      let body = "";
+      incoming.setEncoding("utf8");
+      incoming.on("data", (chunk) => { body += chunk; });
+      incoming.on("end", () => {
+        for (const line of body.trim().split("\n")) {
+          const record = JSON.parse(line);
+          if (typeof record.seq === "number") received.push(record.seq);
+        }
+        response.writeHead(200, { "content-length": 0 }).end();
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Mock receiver did not bind.");
+    const child = mockDockerChild();
+    const forwarder = createForwarder({ endpoint: `http://127.0.0.1:${address.port}/insert/jsonline`, sourceFactory: () => child });
+    const running = forwarder.start();
+    try {
+      for (let seq = 0; seq < MAX_BATCH_RECORDS - 1; seq += 1) {
+        child.stdout.write(`2026-12-11T07:02:38Z [info] [test] seq=${seq}\n`);
+      }
+      await waitFor(() => forwarder.state.forwardedRecords === MAX_BATCH_RECORDS);
+      child.stdout.write(`2026-12-11T07:02:39Z [info] [test] seq=${MAX_BATCH_RECORDS - 1}\n`);
+      await forwarder.stop();
+      await running;
+      expect(injected).toBe(true);
+      expect(forwarder.state).toMatchObject({ failedBatches: 0, unconfirmedSourceRecords: 0 });
+      expect(received).toEqual(Array.from({ length: MAX_BATCH_RECORDS }, (_, seq) => seq));
+    } finally {
+      spy.mockRestore();
+      server.closeAllConnections();
+      await forwarder.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it("keeps the optional service private and uses the fixed host helper", () => {

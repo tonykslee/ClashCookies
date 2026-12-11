@@ -11,7 +11,11 @@ import type { FwaSyncResult, FwaWarMemberFeedRow } from "./types";
 import { normalizePersistedPlayerName } from "../PlayerLinkService";
 import { FwaTrackedClanWarRosterSyncService } from "./FwaTrackedClanWarRosterSyncService";
 import type { FwaWarMembersSourceEvidence } from "./FwaWarMembersSourceEvidence";
-import { captureFwaWarMembersObservation } from "./FwaWarMembersObservationService";
+import {
+  captureFwaWarMembersObservation,
+  type FwaWarMembersObservationCaptureResult,
+} from "./FwaWarMembersObservationService";
+import { captureFwaMatchupSighting } from "./FwaMatchupSightingService";
 
 type SyncOptions = {
   force?: boolean;
@@ -80,11 +84,12 @@ export class FwaWarMembersSyncService {
       });
 
       const contentUnchanged = previousState?.lastContentHash === contentHash;
+      let observationCapture: FwaWarMembersObservationCaptureResult | null = null;
       const changedRowCount = !sourceEvidence && contentUnchanged
         ? 0
         : await prisma.$transaction(async (tx) => {
         if (sourceEvidence) {
-          await captureFwaWarMembersObservation(tx, {
+          observationCapture = await captureFwaWarMembersObservation(tx, {
             clanTag: normalizedClanTag,
             rows,
             evidence: sourceEvidence,
@@ -204,6 +209,30 @@ export class FwaWarMembersSyncService {
         }
         return staleDelete.count + rows.length;
         });
+
+      // Matchup evidence is best effort and runs in its own transaction after the roster is safely stored,
+      // so a capture failure can never fail or roll back the roster sync (#2297).
+      const capturedObservation = observationCapture as FwaWarMembersObservationCaptureResult | null;
+      if (sourceEvidence && capturedObservation) {
+        try {
+          const outcome = await captureFwaMatchupSighting(prisma as any, {
+            clanTag: normalizedClanTag,
+            now,
+            previousFetchAt: previousState?.lastSuccessAt ?? null,
+            evidence: sourceEvidence,
+            observation: capturedObservation,
+          });
+          if (outcome.status === "INSERTED" || outcome.status === "SEALED") {
+            console.info(
+              `[fwa-feed] event=matchup_sighting clan=${normalizedClanTag} status=${outcome.status} detail=${outcome.status === "SEALED" ? outcome.sealReason : (outcome.sealedPrevious ?? "none")}`,
+            );
+          }
+        } catch (error) {
+          console.warn(
+            `[fwa-feed] event=matchup_sighting_failed clan=${normalizedClanTag} error=${String((error as { message?: string })?.message ?? "unknown").slice(0, 160)}`,
+          );
+        }
+      }
 
       let trackedRosterResult: Awaited<ReturnType<FwaTrackedClanWarRosterSyncService["syncClan"]>> | null =
         null;

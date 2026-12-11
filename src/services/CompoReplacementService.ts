@@ -44,6 +44,11 @@ export type CompoReplacementCandidate = {
   discordUserId: string | null;
   discordMention: string | null;
   inactiveLabel: string | null;
+  /** Leadership signal: whole days since last seen, only when past the inactivity threshold. */
+  lastSeenDays: number | null;
+  /** Leadership signal: missed wars in the recent inactive-war window. */
+  missedWars: number | null;
+  /** Composition effect only; never mixed into the leadership signals above. */
   surplusDelta: number | null;
   violationCount30d: number;
   reasons: CompoReplacementReasonFlags;
@@ -94,6 +99,8 @@ type ReplacementCandidateSeed = {
   resolvedBucket: CompoWarDisplayBucket;
   discordUserId: string | null;
   inactiveLabel: string | null;
+  lastSeenDays: number | null;
+  missedWars: number | null;
   surplusDelta: number | null;
   reasons: CompoReplacementReasonFlags;
 };
@@ -421,6 +428,8 @@ export class CompoReplacementService {
 
     const inactiveByDaysTagSet = new Set<string>();
     const inactiveLabelByPlayerTag = new Map<string, string>();
+    const lastSeenDaysByPlayerTag = new Map<string, number>();
+    const missedWarsByPlayerTag = new Map<string, number>();
     const inactiveCutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
     for (const row of playerActivityRows) {
       const playerTag = normalizeTagLike(row.tag);
@@ -434,6 +443,7 @@ export class CompoReplacementService {
         if (!inactiveLabelByPlayerTag.has(playerTag)) {
           inactiveLabelByPlayerTag.set(playerTag, `${daysInactive}d`);
         }
+        if (!lastSeenDaysByPlayerTag.has(playerTag)) lastSeenDaysByPlayerTag.set(playerTag, daysInactive);
       }
     }
 
@@ -443,6 +453,7 @@ export class CompoReplacementService {
       if (!playerTag) continue;
       if ((row.missedWars ?? 0) > 0) {
         inactiveByWarsTagSet.add(playerTag);
+        missedWarsByPlayerTag.set(playerTag, Math.max(1, Math.trunc(row.missedWars ?? 0)));
         if (!inactiveLabelByPlayerTag.has(playerTag)) {
           inactiveLabelByPlayerTag.set(playerTag, `${Math.max(1, Math.trunc(row.missedWars ?? 0))}WAR`);
         }
@@ -508,6 +519,8 @@ export class CompoReplacementService {
           resolvedBucket,
           discordUserId,
           inactiveLabel: inactiveLabelByPlayerTag.get(playerTag) ?? null,
+          lastSeenDays: lastSeenDaysByPlayerTag.get(playerTag) ?? null,
+          missedWars: missedWarsByPlayerTag.get(playerTag) ?? null,
           surplusDelta,
           reasons,
         });
@@ -561,6 +574,8 @@ export class CompoReplacementService {
         discordUserId: seed.discordUserId,
         discordMention: buildDiscordMention(seed.discordUserId),
         inactiveLabel: seed.inactiveLabel,
+        lastSeenDays: seed.lastSeenDays,
+        missedWars: seed.missedWars,
         surplusDelta: seed.surplusDelta,
         violationCount30d:
           violationCountByCandidateKey.get(`${seed.clanTag}|${seed.playerTag}`) ?? 0,

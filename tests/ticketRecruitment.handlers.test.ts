@@ -1,0 +1,137 @@
+import { Collection } from "discord.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  handleRecruitmentButton,
+  handleRecruitmentModal,
+  isTicketRecruitmentCustomId,
+} from "../src/commands/TicketRecruitment";
+import { ticketRecruitmentService as service } from "../src/services/tickets/TicketRecruitmentService";
+import { TicketConfigError } from "../src/services/tickets/ticketValidation";
+import { WeightConflictUnconfirmedError } from "../src/services/WeightClaimReview";
+
+afterEach(() => vi.restoreAllMocks());
+
+const ctx = { ticket: { id: "t1", number: 3, guildId: "g", openerUserId: "u" }, type: {} } as any;
+const base = (extra: Record<string, unknown> = {}) => ({
+  inGuild: () => true, guild: { id: "g" }, channelId: "c", user: { id: "u" },
+  deferred: false, replied: false,
+  deferReply: vi.fn(async function (this: any) { this.deferred = true; }),
+  deferUpdate: vi.fn(async function (this: any) { this.deferred = true; }),
+  editReply: vi.fn(), reply: vi.fn(), ...extra,
+}) as any;
+
+describe("routing", () => {
+  it("claims only its own prefix", () => {
+    expect(isTicketRecruitmentCustomId("ticket:rec:done:1")).toBe(true);
+    expect(isTicketRecruitmentCustomId("ticket:claim:1")).toBe(false);
+  });
+});
+
+describe("applicant submission", () => {
+  const modal = (file: unknown, weight = "135k") =>
+    base({
+      customId: "ticket:rec:subm:t1:#PYLQGRJC",
+      channel: { id: "c" },
+      fields: {
+        getTextInputValue: () => weight,
+        getUploadedFiles: () => new Collection(file ? [["1", file]] : []),
+      },
+    });
+  const file = { url: "https://cdn.discordapp.com/a.png", name: "a.png", contentType: "image/png", size: 10 };
+
+  it("requires a weight, a screenshot or both", async () => {
+    vi.spyOn(service, "requireApplicant").mockResolvedValue(ctx);
+    const interaction = modal(null, "");
+    await handleRecruitmentModal(interaction, {} as any);
+    expect(interaction.editReply.mock.calls[0][0].content).toContain("Enter a weight");
+  });
+
+  it("copies the screenshot, records it through the service and refreshes the panel", async () => {
+    vi.spyOn(service, "requireApplicant").mockResolvedValue(ctx);
+    vi.spyOn(service, "submitWeight").mockResolvedValue({} as any);
+    vi.spyOn(service, "nextBaseRevision").mockResolvedValue(2);
+    const copy = { id: "m2", delete: vi.fn() };
+    vi.spyOn(service, "beginUpload").mockResolvedValue("tok");
+    const end = vi.spyOn(service, "endUpload").mockResolvedValue();
+    const relay = vi.spyOn(service, "relayEvidence").mockResolvedValue(copy as any);
+    const record = vi.spyOn(service, "recordBase").mockResolvedValue({} as any);
+    const sync = vi.spyOn(service, "syncReviewPanelSafely").mockResolvedValue();
+    await handleRecruitmentModal(modal(file), {} as any);
+    expect(relay).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ url: file.url }),
+      { number: 3, playerTag: "#PYLQGRJC", revision: 2, ticketId: "t1", uploadToken: "tok" },
+    );
+    expect(record).toHaveBeenCalledWith(ctx, expect.anything(), "#PYLQGRJC", { channelId: "c", messageId: "m2" }, "tok");
+    expect(end).toHaveBeenCalledWith("t1", "tok");
+    expect(copy.delete).not.toHaveBeenCalled();
+    expect(sync).toHaveBeenCalled();
+  });
+
+  it("removes the copy again when recording it fails, leaving no image behind", async () => {
+    vi.spyOn(service, "requireApplicant").mockResolvedValue(ctx);
+    vi.spyOn(service, "nextBaseRevision").mockResolvedValue(1);
+    const copy = { id: "m2", delete: vi.fn(async () => undefined) };
+    vi.spyOn(service, "beginUpload").mockResolvedValue("tok");
+    vi.spyOn(service, "endUpload").mockResolvedValue();
+    vi.spyOn(service, "relayEvidence").mockResolvedValue(copy as any);
+    vi.spyOn(service, "recordBase").mockRejectedValue(new TicketConfigError("no longer linked"));
+    const interaction = modal(file, "");
+    await handleRecruitmentModal(interaction, {} as any);
+    expect(copy.delete).toHaveBeenCalled();
+    expect(interaction.editReply.mock.calls.at(-1)[0].content).toContain("no longer linked");
+  });
+
+  it("hides internal failure details", async () => {
+    vi.spyOn(service, "requireApplicant").mockRejectedValue(new Error("secret internals"));
+    const interaction = modal(file);
+    await handleRecruitmentModal(interaction, {} as any);
+    expect(JSON.stringify(interaction.editReply.mock.calls)).not.toContain("secret");
+  });
+});
+
+describe("rep approval", () => {
+  const button = (id: string) => base({ customId: id, channelId: "c", user: { id: "rep" } });
+  const account = { id: "a1", playerTag: "#PYLQGRJC", claimedWeight: 135000, weightRevision: 1 } as any;
+
+  it("asks for explicit acknowledgement of the entry shown before approving a conflicting weight", async () => {
+    vi.spyOn(service, "requireStaff").mockResolvedValue(ctx);
+    const conflict = {
+      effectiveWeight: 150000, effectiveSource: "FwaClanMemberCurrent", conflicts: true, outcome: "claim_not_higher_ignored",
+    } as const;
+    const decide = vi.spyOn(service, "decide").mockRejectedValue(new WeightConflictUnconfirmedError(conflict, 135000, "abcdef012345"));
+    const interaction = button("ticket:rec:ap:t1:a1:w:1");
+    await handleRecruitmentButton(interaction, {} as any);
+    expect(decide).toHaveBeenCalledWith(expect.objectContaining({ acknowledgedToken: null }));
+    const payload = interaction.editReply.mock.calls[0][0];
+    expect(payload.content).toContain("FwaClanMemberCurrent reports 150,000");
+    const approveAnyway = payload.components[0].toJSON().components[0];
+    expect(approveAnyway.label).toBe("Approve anyway");
+    expect(approveAnyway.custom_id).toBe("ticket:rec:ap:t1:a1:w:1:ackabcdef012345");
+  });
+
+  it("approves once acknowledged and refreshes the panel", async () => {
+    vi.spyOn(service, "requireStaff").mockResolvedValue(ctx);
+    const decide = vi.spyOn(service, "decide").mockResolvedValue(account);
+    const sync = vi.spyOn(service, "syncReviewPanelSafely").mockResolvedValue();
+    await handleRecruitmentButton(button("ticket:rec:ap:t1:a1:w:1:ackabcdef012345"), { id: "coc" } as any);
+    expect(decide).toHaveBeenCalledWith(
+      expect.objectContaining({ revision: 1, decision: "APPROVE", actorId: "rep", acknowledgedToken: "abcdef012345" }),
+    );
+    expect(sync).toHaveBeenCalled();
+  });
+
+  it("reports a stale click without deciding anything", async () => {
+    vi.spyOn(service, "requireStaff").mockResolvedValue(ctx);
+    vi.spyOn(service, "decide").mockRejectedValue(new TicketConfigError("That submission changed."));
+    const interaction = button("ticket:rec:ap:t1:a1:b:1");
+    await handleRecruitmentButton(interaction, {} as any);
+    expect(interaction.editReply.mock.calls.at(-1)[0].content).toContain("changed");
+  });
+
+  it("refuses a malformed control", async () => {
+    const interaction = button("ticket:rec:ap:garbage");
+    await handleRecruitmentButton(interaction, {} as any);
+    expect(JSON.stringify(interaction.reply.mock.calls)).toContain("no longer valid");
+  });
+});

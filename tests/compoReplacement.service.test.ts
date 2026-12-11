@@ -454,6 +454,9 @@ describe("CompoReplacementService", () => {
       { filler: false, inactive: false, unlinked: true, surplus: false },
     ]);
     expect(result.candidates[1]?.inactiveLabel).toBe("2WAR");
+    // Leadership signals stay separate from composition: missed wars here, no activity day count, no surplus.
+    expect(result.candidates[1]).toMatchObject({ missedWars: 2, lastSeenDays: null, surplusDelta: null });
+    expect(result.candidates[2]).toMatchObject({ missedWars: null, lastSeenDays: null, surplusDelta: 1 });
     expect(result.candidates[2]?.surplusDelta).toBe(1);
     expect(result.candidates.some((candidate) => candidate.playerTag === "#P000028")).toBe(false);
   });
@@ -690,6 +693,8 @@ function makeFilterCandidate(input: {
     discordUserId: reasons.unlinked ? null : "111111111111111111",
     discordMention: reasons.unlinked ? null : "<@111111111111111111>",
     inactiveLabel: reasons.inactive ? "4d" : null,
+    lastSeenDays: reasons.inactive ? 4 : null,
+    missedWars: null,
     surplusDelta: reasons.surplus ? 3 : null,
     violationCount30d: input.violationCount30d ?? 0,
     reasons,

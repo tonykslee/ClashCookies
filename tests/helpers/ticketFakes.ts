@@ -129,16 +129,24 @@ export function fakeGuild(overrides: Record<string, ReturnType<typeof fakeChanne
   } as any;
 }
 
+let tablesRef: { recruitment: any[] } | null = null;
+
 /** Purpose: match the subset of Prisma filters the ticket services use. */
 function matches(row: any, where: any, related: (row: any) => any[] = () => []): boolean {
   return Object.entries(where ?? {}).every(([key, expected]: [string, any]) => {
     if (key === "OR") return (expected as any[]).some((branch) => matches(row, branch, related));
     if (["guildId_key", "guildId_trigger", "ticketId_playerTag"].includes(key)) return matches(row, expected);
+    if (key === "recruitment") {
+      const found = tablesRef?.recruitment.find((entry: any) => entry.ticketId === row.id);
+      return Boolean(found) && matches(found, expected.is);
+    }
     if (key === "players") return related(row).some((player) => matches(player, expected.some));
     // Compared by value, as the database does.
     if (expected instanceof Date) return row[key] instanceof Date && row[key].getTime() === expected.getTime();
     if (expected && typeof expected === "object") {
+      if ("in" in expected) return (expected.in as any[]).includes(row[key]);
       if ("not" in expected) return row[key] !== expected.not;
+      if ("gt" in expected) return row[key] != null && row[key] > expected.gt;
       if ("lt" in expected) return row[key] !== null && row[key] < expected.lt;
       if ("lte" in expected) return row[key] !== null && row[key] <= expected.lte;
       if ("contains" in expected) {
@@ -159,13 +167,17 @@ export function fakeTicketDb() {
     config: [] as any[],
     panel: [] as any[],
     type: [] as any[],
+    embed: [] as any[],
     ticket: [] as any[],
     command: [] as any[],
     player: [] as any[],
     playerCurrent: [] as any[],
     playerLink: [] as any[],
     catalog: [] as any[],
+    recruitment: [] as any[],
+    recruitmentAccount: [] as any[],
   };
+  tablesRef = tables;
   const playersOf = (ticket: any) => tables.player.filter((player) => player.ticketId === ticket.id);
   let sequence = 0;
   const model = (rows: any[], defaults: () => any, ...constraints: string[][]) => {
@@ -174,7 +186,7 @@ export function fakeTicketDb() {
         rows.some((row) => keys.every((key) => data[key] != null && row[key] === data[key])),
       );
       if (violated) throw Object.assign(new Error("Unique constraint failed"), { code: "P2002" });
-      const row = { id: `row${++sequence}`, createdAt: new Date(sequence), ...defaults(), ...data };
+      const row = { id: `row${++sequence}`, createdAt: new Date(sequence), updatedAt: new Date(sequence), ...defaults(), ...data };
       rows.push(row);
       return { ...row };
     };
@@ -200,7 +212,9 @@ export function fakeTicketDb() {
           .sort((a, b) =>
             orderBy?.number === "desc"
               ? b.number - a.number
-              : (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || a.createdAt - b.createdAt,
+              : (a.sortOrder ?? 0) - (b.sortOrder ?? 0) ||
+                (a.position ?? 0) - (b.position ?? 0) ||
+                a.createdAt - b.createdAt,
           )
           .slice(0, take)
           .map((row) => withIncludes(row, include)),
@@ -211,11 +225,16 @@ export function fakeTicketDb() {
         const row = rows.find((candidate) => matches(candidate, where));
         if (!row) throw new Error("Record not found");
         assign(row, data);
+        // Every write moves the version, as the database's @updatedAt does.
+        row.updatedAt = new Date(1e12 + ++sequence);
         return { ...row };
       }),
       updateMany: vi.fn(async ({ where, data }: any) => {
         const found = rows.filter((row) => matches(row, where));
-        found.forEach((row) => assign(row, data));
+        found.forEach((row) => {
+          assign(row, data);
+          row.updatedAt = new Date(1e12 + ++sequence);
+        });
         return { count: found.length };
       }),
       deleteMany: vi.fn(async ({ where }: any) => {
@@ -235,12 +254,50 @@ export function fakeTicketDb() {
   let queue: Promise<unknown> = Promise.resolve();
   const db: any = {
     tables,
-    ticketGuildConfig: model(tables.config, () => ({ nextNumber: 1 })),
+    ticketGuildConfig: model(tables.config, () => ({ nextNumber: 1, defaultEmbedColor: null })),
     ticketCommand: model(tables.command, () => ({}), ["guildId", "trigger"]),
+    ticketEmbed: model(tables.embed, () => ({ colorHex: null, title: null, description: null, imageUrl: null, thumbnailUrl: null })),
     ticketPlayer: model(tables.player, () => ({})),
     playerCurrent: model(tables.playerCurrent, () => ({})),
     playerLink: model(tables.playerLink, () => ({})),
     fwaPlayerCatalog: model(tables.catalog, () => ({})),
+    ticketRecruitment: model(
+      tables.recruitment,
+      () => ({
+        readyAt: null,
+        reviewChannelId: null,
+        reviewMessageId: null,
+        reviewRequestedAt: null,
+        reviewNotifiedAt: null,
+        reviewDirtyAt: null,
+        settledAt: null,
+        uploadToken: null,
+        uploadStartedAt: null,
+      }),
+      ["ticketId"],
+    ),
+    ticketRecruitmentAccount: model(
+      tables.recruitmentAccount,
+      () => ({
+        playerName: null,
+        claimedWeight: null,
+        weightRevision: 0,
+        weightStatus: "NONE",
+        weightReasons: [],
+        weightNote: null,
+        weightDecidedByUserId: null,
+        weightDecidedAt: null,
+        baseRevision: 0,
+        baseStatus: "NONE",
+        baseReasons: [],
+        baseNote: null,
+        baseDecidedByUserId: null,
+        baseDecidedAt: null,
+        baseEvidenceChannelId: null,
+        baseEvidenceMessageId: null,
+      }),
+      ["ticketId", "playerTag"],
+    ),
     ticketPanel: model(
       tables.panel,
       () => ({
@@ -271,6 +328,7 @@ export function fakeTicketDb() {
         openingBody: null,
         openingImageUrl: null,
         claimEnabled: true,
+        recruitmentEnabled: false,
       }),
       ["guildId", "key"],
     ),
@@ -303,11 +361,21 @@ export function fakeTicketDb() {
     ),
     $transaction: vi.fn((work: (tx: any) => Promise<unknown>) => {
       const run = queue.then(async () => {
-        const saved = Object.values(tables).map((rows) => rows.map((row) => ({ ...row })));
+        const saved = Object.values(tables).map((rows) => rows.map((row) => ({ row, copy: { ...row } })));
         try {
           return await work(db);
         } catch (error) {
-          Object.values(tables).forEach((rows, index) => rows.splice(0, rows.length, ...saved[index]!));
+          // Restore each row in place, so references held by callers stay valid after a rollback.
+          Object.values(tables).forEach((rows, index) =>
+            rows.splice(
+              0,
+              rows.length,
+              ...saved[index]!.map(({ row, copy }) => {
+                Object.keys(row).forEach((key) => delete row[key]);
+                return Object.assign(row, copy);
+              }),
+            ),
+          );
           throw error;
         }
       });

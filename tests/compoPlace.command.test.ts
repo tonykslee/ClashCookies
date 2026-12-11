@@ -321,7 +321,9 @@ describe("/compo place command", () => {
             resolvedBucket: "TH15",
             discordUserId: "456",
             discordMention: "<@456>",
-            inactiveLabel: "2WAR",
+            inactiveLabel: "9d",
+            lastSeenDays: 9,
+            missedWars: 2,
             violationCount30d: 0,
             reasons: { filler: false, inactive: true, unlinked: false },
           },
@@ -399,12 +401,12 @@ describe("/compo place command", () => {
     expect(detailPayload?.content ?? "").toBe("");
     expect(Array.isArray(detailPayload?.embeds)).toBe(true);
     const embed = getEmbedJSON(detailPayload);
-    expect(String(embed?.description ?? "")).toContain("Legend: 🧍 filler · 😴 inactive · 📵 unlinked · ⚠ 30d violations · 📈 surplus bucket");
+    expect(String(embed?.description ?? "")).toContain("Legend: signals = 🧍 filler · 📵 unlinked · 😴 last seen / missed wars · ⚠ 30d violations. composition = 📈 surplus bucket. The two are independent.");
     expect(String(embed?.description ?? "")).toContain("Filters: All clans · Priority · Violations: Any");
     expect(String(embed?.description ?? "")).toContain("Showing 3 of 4 candidates");
     expect(String(embed?.description ?? "")).toContain("**RR**");
-    expect(String(embed?.description ?? "")).toContain("<@123> Alice — 145k — 🧍 filler · ⚠ 3 violations · 📈 surplus TH15 (+3)");
-    expect(String(embed?.description ?? "")).toContain("<@456> Bob — 145k — 😴 inactive 2WAR");
+    expect(String(embed?.description ?? "")).toContain("<@123> Alice — 145k — signals: 🧍 filler · ⚠ 3 violations (30d) | composition: 📈 surplus TH15 (+3)");
+    expect(String(embed?.description ?? "")).toContain("<@456> Bob — 145k — signals: 😴 not seen 9d, 2 missed wars");
     expect(String(embed?.description ?? "")).not.toContain("Drew");
     expect(String(embed?.description ?? "")).not.toContain("<@123> Alice — 145k — 📵 unlinked");
     expect(String(embed?.description ?? "")).not.toContain("<@456> Bob — 145k — 📵 unlinked");
@@ -875,7 +877,7 @@ describe("/compo place command", () => {
 
     const payload = interaction.editReply.mock.calls.at(-1)?.[0];
     const embed = getEmbedJSON(payload);
-    expect(String(embed?.description ?? "")).toContain("Una — 146k — 📵 unlinked");
+    expect(String(embed?.description ?? "")).toContain("Una — 146k — signals: 📵 unlinked");
     expect(String(embed?.description ?? "")).not.toContain("<@");
     expect(interaction.deferUpdate).toHaveBeenCalledTimes(1);
     expect(interaction.deferReply).not.toHaveBeenCalled();

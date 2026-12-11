@@ -218,11 +218,11 @@ describe("HeatMapRefDisplayService", () => {
 
     const result = await new HeatMapRefDisplayService().readHeatMapRefDisplayTable();
 
-    expect(result.referenceState).toEqual({
-      status: "validated",
-      sourceVersion: null,
-      notice: "Reference: validated current · version unavailable.",
-    });
+    expect(result.referenceState.status).toBe("validated");
+    expect(result.referenceState.sourceVersion).toBeNull();
+    expect(result.referenceState.notice).toContain("Reference: validated current · version unavailable.");
+    expect(result.referenceState.notice).toContain("not a prediction or a target");
+    expect(result.referenceState.notice).toMatch(/Data (as of \d{4}-\d{2}-\d{2} \(UTC\)|date unavailable)\./);
     expect(result.rows[1]?.slice(1, 10)).toEqual(["—", "0", "0", "0", "0", "0", "0", "0", "0"]);
     expect(result.copyText).toContain("TH19,TH18");
     expect(result.copyText).toContain("—,0,0,0,0,0,0,0,0");
@@ -234,11 +234,12 @@ describe("HeatMapRefDisplayService", () => {
 
     const result = await new HeatMapRefDisplayService().readHeatMapRefDisplayTable();
 
-    expect(result.referenceState).toEqual({
-      status: "historical",
-      sourceVersion: "bootstrap-2026-08-21",
-      notice: "Reference: verified historical legacy-v1 baseline · version bootstrap-2026-08-21 · informational only · current validation unavailable.",
-    });
+    expect(result.referenceState.status).toBe("historical");
+    expect(result.referenceState.sourceVersion).toBe("bootstrap-2026-08-21");
+    expect(result.referenceState.notice).toContain(
+      "Reference: verified historical legacy-v1 baseline · version bootstrap-2026-08-21 · informational only · current validation unavailable.",
+    );
+    expect(result.referenceState.notice).toContain("describes history");
     expect(result.rows[0]).toContain("TH19");
     expect(result.rows[1]?.[1]).toBe("—");
     expect(result.copyText.length).toBeLessThan(2000);

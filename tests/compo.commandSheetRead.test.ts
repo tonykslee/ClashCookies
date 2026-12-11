@@ -85,11 +85,6 @@ describe("/compo advice command", () => {
             { weightMinInclusive: 1_000_000, weightMaxInclusive: 2_000_000 },
             { weightMinInclusive: 2_000_001, weightMaxInclusive: 3_000_000 },
           ],
-          bandMatchRatesByBandKey: new Map([
-            ["0-999999", 0.7],
-            ["1000000-2000000", 0.7214],
-            ["2000001-3000000", 0.74],
-          ]),
           currentProjection: {
             view: "auto",
             totalWeight: 1_500_000,
@@ -110,9 +105,6 @@ describe("/compo advice command", () => {
               "<=TH13": 0,
             },
           } as any,
-          currentMatchrate: 0.7214,
-          targetBandMatchrate: 0.7214,
-          resultingMatchrate: 0.7214,
           currentWeight: 1_500_000,
           resolvedRosterWeight: 1_250_000,
           targetBandMidpoint: 1_500_000,
@@ -186,13 +178,11 @@ describe("/compo advice command", () => {
       "Scoring basis: projected 50-player roster",
     );
     expect(JSON.stringify(embed?.fields ?? [])).toContain("Current Deviation Score: **0**");
-    expect(JSON.stringify(embed?.fields ?? [])).toContain("Matchrate: 72.14%");
     expect(JSON.stringify(embed?.fields ?? [])).toContain(
       "Displayed missing weights: 2 [FWA Stats](https://fwastats.com/Clan/AAA111/Weight)",
     );
     expect(JSON.stringify(embed?.fields ?? [])).toContain("Unresolved weights: 1");
     expect(JSON.stringify(embed?.fields ?? [])).toContain("Missing-to-50 fills: 1");
-    expect(JSON.stringify(embed?.fields ?? [])).toContain("Band matchrate: 72.14%");
     expect(JSON.stringify(embed?.fields ?? [])).toContain("Band midpoint: +0");
     expect(JSON.stringify(embed?.fields ?? [])).toContain(
       "Target band source: projected total",
@@ -208,8 +198,6 @@ describe("/compo advice command", () => {
     expect(JSON.stringify(embed?.fields ?? [])).toContain(
       "Higher band: **2,000,001 - 3,000,000**",
     );
-    expect(JSON.stringify(embed?.fields ?? [])).toContain("Matchrate: 70.00%");
-    expect(JSON.stringify(embed?.fields ?? [])).toContain("Matchrate: 74.00%");
     expect(embed?.footer).toBeUndefined();
     expect(getComponentCustomIds(payload)).toEqual(
       expect.arrayContaining([
@@ -245,7 +233,6 @@ describe("/compo advice command", () => {
             weightMaxInclusive: 7_200_000,
           },
         ],
-        bandMatchRatesByBandKey: new Map([["0-7200000", 0.4]]),
         currentProjection: {
           view: "raw",
           totalWeight: 2_439_000,
@@ -286,9 +273,6 @@ describe("/compo advice command", () => {
             "<=TH13": 0,
           },
         } as any,
-        currentMatchrate: 0.35,
-        targetBandMatchrate: 0.4,
-        resultingMatchrate: 0.4,
         currentWeight: 2_439_000,
         resolvedRosterWeight: 2_439_000,
         targetBandMidpoint: 3_600_000,
@@ -357,7 +341,6 @@ describe("/compo advice command", () => {
         heatMapRefs: [
           { weightMinInclusive: 0, weightMaxInclusive: 9_999_999 },
         ],
-        bandMatchRatesByBandKey: new Map([["0-9999999", 0.5]]),
           currentProjection: {
             view: "raw",
             totalWeight: 1_500_000,
@@ -378,9 +361,6 @@ describe("/compo advice command", () => {
             "<=TH13": 0,
           },
         } as any,
-        currentMatchrate: 0.5,
-        targetBandMatchrate: 0.5,
-        resultingMatchrate: 0.5,
         currentWeight: 1_500_000,
         resolvedRosterWeight: 1_500_000,
         targetBandMidpoint: 1_500_000,

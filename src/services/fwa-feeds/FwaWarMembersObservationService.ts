@@ -27,6 +27,8 @@ type SemanticMember = {
 };
 
 export type FwaWarMembersObservationCaptureResult = {
+  /** Purpose: identify the immutable roster record so later evidence can reference it without copying weights. */
+  observationId: string;
   clanTag: string;
   rosterFingerprint: string;
   canonicalSourceFingerprint: string;
@@ -277,6 +279,7 @@ export async function captureFwaWarMembersObservation(
   }
 
   return {
+    observationId: observation.id,
     clanTag,
     rosterFingerprint,
     canonicalSourceFingerprint: input.evidence.rawPayloadFingerprint,

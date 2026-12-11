@@ -2357,11 +2357,54 @@ model FwaWarMembersObservation {
   qualityEvidence            FwaWarMembersObservationEvidence[]
   members                    FwaWarMembersObservationMember[]
   nativeReferenceLineage     NativeHeatMapReferenceLineage[]
+  matchupSightings           FwaMatchupSighting[]
 
   @@unique([clanTag, rosterFingerprint])
   @@index([clanTag, firstObservedAt])
   @@index([canonicalSourceFingerprint])
   @@index([rosterFingerprint])
+}
+
+/// Append-mostly evidence of one unbroken run of successful WarMembers fetches in which one clan showed the same opponent and the same roster.
+/// Facts captured at first sighting are never rewritten. Only lastSeenAt, fetchCount, maxGapSeconds, sealedAt and sealReason advance. Rows are never deleted by application code.
+/// Times are the sync clock of the fetch (the same value stored as FwaFeedSyncState.lastSuccessAt), not war start or search time.
+/// A run is NOT proof of one war: matchups, pairing certainty and war episodes are derived read-only from these rows.
+model FwaMatchupSighting {
+  id                              String                   @id @default(cuid())
+  clanTag                         String
+  opponentTag                     String
+  observationId                   String
+  captureSchemaVersion            String
+  sourceContractVersion           String
+  /// Evidence status for exact war binding at first sighting. The feed has no war identity, so this is normally UNAVAILABLE.
+  exactWarBindingStatus           String
+  /// Last successful fetch of this clan before the first sighting; the matchup appeared after this time and no later than firstSeenAt. Null when none is known.
+  previousFetchAt                 DateTime?
+  firstSeenAt                     DateTime
+  lastSeenAt                      DateTime
+  fetchCount                      Int                      @default(1)
+  /// Largest interval between consecutive captured fetches inside the run. Zero for a single fetch.
+  maxGapSeconds                   Int                      @default(0)
+  /// Set when a later fetch proved the run ended or could not be proven continuous: OPPONENT_CHANGED, ROSTER_CHANGED, NO_OPPONENT, OPPONENT_CONFLICT, UNSOUND_ROSTER, UNCAPTURED_FETCH.
+  sealedAt                        DateTime?
+  sealReason                      String?
+  clanInCatalog                   Boolean
+  clanCatalogWeightSubmitDate     DateTime?
+  clanCatalogEstimatedWeight      Int?
+  opponentInCatalog               Boolean
+  opponentCatalogWeightSubmitDate DateTime?
+  opponentCatalogEstimatedWeight  Int?
+  /// Registry state of the opponent at first sighting: ACTIVE, INACTIVE or NONE. Later registry changes never rewrite it.
+  opponentRegistryStatus          String
+  opponentRegistrySource          String?
+  opponentRegistryFirstSeenAt     DateTime?
+  createdAt                       DateTime                 @default(now())
+  observation                     FwaWarMembersObservation @relation(fields: [observationId], references: [id], onDelete: Restrict)
+
+  @@index([clanTag, firstSeenAt])
+  @@index([opponentTag, firstSeenAt])
+  @@index([firstSeenAt])
+  @@index([observationId])
 }
 
 /// Immutable source-quality revisions for one semantic roster observation. Later clean evidence supplements, but never erases, earlier contradictions.
@@ -3119,6 +3162,8 @@ model TicketGuildConfig {
   transcriptChannelId     String
   transcriptViewerRoleIds String[]
   nextNumber              Int      @default(1)
+  /// Guild-wide default sidebar color (`#RRGGBB`) for ticket embeds without their own; null is Discord's default.
+  defaultEmbedColor       String?
   createdAt               DateTime @default(now())
   updatedAt               DateTime @updatedAt
 }
@@ -3166,13 +3211,34 @@ model TicketType {
   openingBody     String?
   openingImageUrl String?
   claimEnabled    Boolean      @default(true)
+  /// Opt-in FWA recruitment onboarding (accounts, weight and base submissions) in this type's tickets.
+  recruitmentEnabled Boolean   @default(false)
   createdAt       DateTime     @default(now())
   updatedAt       DateTime     @updatedAt
   panel           TicketPanel? @relation(fields: [panelId], references: [id], onDelete: SetNull)
   tickets         Ticket[]
+  embeds          TicketEmbed[]
 
   @@unique([guildId, key])
   @@index([panelId, sortOrder])
+}
+
+/// One embed of a ticket type's intro. Order is `position`, 1-based. A type with none uses its legacy opening fields.
+model TicketEmbed {
+  id           String     @id @default(cuid())
+  typeId       String
+  position     Int
+  /// Sidebar color as `#RRGGBB`; null uses Discord's default.
+  colorHex     String?
+  title        String?
+  description  String?
+  imageUrl     String?
+  thumbnailUrl String?
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+  type         TicketType @relation(fields: [typeId], references: [id], onDelete: Cascade)
+
+  @@index([typeId, position])
 }
 
 model Ticket {
@@ -3214,6 +3280,7 @@ model Ticket {
   updatedAt              DateTime     @updatedAt
   type                   TicketType   @relation(fields: [typeId], references: [id], onDelete: Restrict)
   players                TicketPlayer[]
+  recruitment            TicketRecruitment?
 
   @@unique([guildId, number])
   @@index([status, closeAt])
@@ -3251,4 +3318,61 @@ model TicketPlayer {
 
   @@id([ticketId, playerTag])
   @@index([playerTag])
+}
+
+/// Recruitment onboarding state of one ticket. Sole writer: TicketRecruitmentService.
+model TicketRecruitment {
+  ticketId          String                     @id
+  guildId           String
+  /// Set when the applicant pressed Done; the review panel exists only from then on.
+  readyAt           DateTime?
+  reviewChannelId   String?
+  reviewMessageId   String?
+  /// Set before posting the review panel and cleared once its id is saved.
+  reviewRequestedAt DateTime?
+  /// Set (at most once) when the first post, which may mention staff roles, is attempted.
+  reviewNotifiedAt  DateTime?
+  /// Set by every change the panel should show and cleared once a render of it was delivered.
+  reviewDirtyAt     DateTime?
+  /// Set when the ticket reached a terminal state; recovery ignores it from then on.
+  settledAt         DateTime?
+  /// Durable in-flight fence for a screenshot upload: held from before the copy is downloaded and
+  /// posted until it is recorded or abandoned. Closing waits for it (or its short lease) to end.
+  uploadToken       String?
+  uploadStartedAt   DateTime?
+  createdAt         DateTime                   @default(now())
+  updatedAt         DateTime                   @updatedAt
+  ticket            Ticket                     @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  accounts          TicketRecruitmentAccount[]
+}
+
+/// One linked account the applicant intends to join with: a claimed weight and a base screenshot,
+/// each reviewed independently. Claims never reach effective weight until a rep approves them.
+model TicketRecruitmentAccount {
+  id                    String            @id @default(cuid())
+  ticketId              String
+  playerTag             String
+  playerName            String?
+  claimedWeight         Int?
+  weightRevision        Int               @default(0)
+  /// NONE, PENDING, APPROVED or REJECTED.
+  weightStatus          String            @default("NONE")
+  weightReasons         String[]
+  weightNote            String?
+  weightDecidedByUserId String?
+  weightDecidedAt       DateTime?
+  baseRevision          Int               @default(0)
+  baseStatus            String            @default("NONE")
+  baseReasons           String[]
+  baseNote              String?
+  baseDecidedByUserId   String?
+  baseDecidedAt         DateTime?
+  /// The bot's temporary copy of the screenshot in the ticket channel; cleared when the ticket closes.
+  baseEvidenceChannelId String?
+  baseEvidenceMessageId String?
+  createdAt             DateTime          @default(now())
+  updatedAt             DateTime          @updatedAt
+  recruitment           TicketRecruitment @relation(fields: [ticketId], references: [ticketId], onDelete: Cascade)
+
+  @@unique([ticketId, playerTag])
 }

@@ -147,6 +147,17 @@ describe("ticket panel publishing", () => {
     });
   });
 
+  it("colors the panel with the guild default, and drops the color when the default is cleared", async () => {
+    const { service, config, guild, channel, posted } = await arrange();
+    await config.setDefaultEmbedColor(guild.id, "#ff8800");
+    const first = await service.publish(guild, "main");
+    expect(channel.send.mock.calls[0][0].embeds[0].toJSON().color).toBe(0xff8800);
+
+    await config.setDefaultEmbedColor(guild.id, null);
+    await service.publish(guild, "main");
+    expect(posted.get(first.messageId).edit.mock.calls[0][0].embeds[0].toJSON()).not.toHaveProperty("color");
+  });
+
   it("reposts a deleted panel message", async () => {
     const { service, guild, posted, db } = await arrange();
     const first = await service.publish(guild, "main");

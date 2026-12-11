@@ -221,6 +221,30 @@ function buildReferenceState(input: {
   };
 }
 
+function formatDataDate(value: Date | null | undefined): string | null {
+  return value instanceof Date && !Number.isNaN(value.getTime()) ? value.toISOString().slice(0, 10) : null;
+}
+
+/** Purpose: state when the persisted reference data was produced, without implying freshness. */
+function buildDataDateSuffix(input: {
+  heatMapRefs: readonly HeatMapRef[];
+  nativeReference: NativeHeatMapReferenceRead;
+}): string {
+  if (input.nativeReference.status === "CURRENT") {
+    const date = formatDataDate(input.nativeReference.evaluationAt ?? input.nativeReference.createdAt);
+    return date ? ` Data as of ${date} (UTC).` : " Data date unavailable.";
+  }
+  const times = input.heatMapRefs
+    .map((row) => row.refreshedAt)
+    .filter((value): value is Date => value instanceof Date && !Number.isNaN(value.getTime()))
+    .map((value) => value.getTime());
+  const date = times.length > 0 ? formatDataDate(new Date(Math.max(...times))) : null;
+  return date ? ` Data as of ${date} (UTC).` : " Data date unavailable.";
+}
+
+export const HEATMAPREF_MATCH_PERCENT_NOTE =
+  "Match% is each band's observed past match rate, weighted by evaluated wars. It describes history; it is not a prediction or a target.";
+
 /** Purpose: build the copyable HeatMapRef table display from persisted current-state rows. */
 export class HeatMapRefDisplayService {
   /** Purpose: compute display rows and copy text without mutating HeatMapRef state. */
@@ -249,9 +273,12 @@ export class HeatMapRefDisplayService {
       copyText: nativeDisplay.rows.length > 0 ? nativeDisplay.copyText : display.copyText,
       availability,
       historicalAvailability: reference.historicalAvailability,
-      referenceState: nativeReference.status === "CURRENT"
-        ? { ...referenceState, notice: buildNativeReferenceNotice(nativeReference) }
-        : referenceState,
+      referenceState: {
+        ...referenceState,
+        notice: `${nativeReference.status === "CURRENT"
+          ? buildNativeReferenceNotice(nativeReference)
+          : `${referenceState.notice} ${HEATMAPREF_MATCH_PERCENT_NOTE}`}${buildDataDateSuffix({ heatMapRefs: reference.heatMapRefs, nativeReference })}`,
+      },
       nativeReference,
     };
   }
@@ -266,18 +293,6 @@ export class HeatMapRefDisplayService {
     } catch {
       return { status: "UNKNOWN", informationalOnly: true, reason: "native_reference_read_failed", generationId: null, fenceToken: null, profileVersion: "native-reference-v2", policyVersion: "native-provisional-v1", sampleThreshold: null, evaluationAt: null, createdAt: null, targets: [], bands: [] };
     }
-  }
-
-  async readHeatMapRefBandMatchRates(input?: {
-    heatMapRefs?: readonly HeatMapRef[];
-  }): Promise<ReadonlyMap<string, number | null>> {
-    const heatMapRefs =
-      input?.heatMapRefs ??
-      (await prisma.heatMapRef.findMany({
-        orderBy: [{ weightMinInclusive: "asc" }, { weightMaxInclusive: "asc" }],
-      }));
-    const statsByBandKey = await this.buildMatchRateStatsByBandKey(heatMapRefs);
-    return new Map([...statsByBandKey.entries()].map(([bandKey, stats]) => [bandKey, stats.matchRate]));
   }
 
   private async buildDisplayData(heatMapRefs: readonly HeatMapRef[]): Promise<{

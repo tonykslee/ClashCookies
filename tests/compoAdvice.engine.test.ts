@@ -4,8 +4,6 @@ import {
   buildCompoAdviceContentLinesForTest,
   evaluateCompoAdvice,
   formatFullWeightForTest,
-  formatMatchratePercentForTest,
-  estimateMatchrateFromDeviationForTest,
   formatSignedCompoAdviceDeltaForTest,
   resolveAdviceTargetBandMidpointForTest,
   stepCompoAdviceCustomBandIndexByCount,
@@ -86,7 +84,6 @@ describe("CompoAdviceEngine", () => {
 
     expect(summary.currentProjection.displayCounts.TH19).toBe(1);
     expect(summary.targetHeatMapRef).toBeNull();
-    expect(summary.currentMatchrate).toBeNull();
     expect(
       buildCompoAdviceContentLinesForTest({
         summary,
@@ -223,18 +220,12 @@ describe("CompoAdviceEngine", () => {
         th15Count: 50,
       }),
     ];
-    const bandMatchRatesByBandKey = new Map([
-      ["0-299999", 0.7025],
-      ["300000-599999", 0.7412],
-    ]);
-
     const first = evaluateCompoAdvice({
       mode: "actual",
       view: "custom",
       customBandIndex: 0,
       base,
       heatMapRefs,
-      bandMatchRatesByBandKey,
     });
     const second = evaluateCompoAdvice({
       mode: "actual",
@@ -242,7 +233,6 @@ describe("CompoAdviceEngine", () => {
       customBandIndex: 1,
       base,
       heatMapRefs,
-      bandMatchRatesByBandKey,
     });
 
     expect(first.viewLabel).toBe("Custom");
@@ -250,9 +240,6 @@ describe("CompoAdviceEngine", () => {
     expect(first.currentBandLabel).toBe(second.currentBandLabel);
     expect(first.currentBandLabel).not.toBe("(no band)");
     expect(first.targetBandLabel).not.toBe(second.targetBandLabel);
-    expect(first.currentMatchrate).toBeCloseTo(second.currentMatchrate ?? 0, 6);
-    expect(first.targetBandMatchrate).not.toBe(second.targetBandMatchrate);
-    expect(first.resultingMatchrate).not.toBe(second.resultingMatchrate);
     expect(first.recommendationText).not.toBe(second.recommendationText);
     expect(first.currentScore).toBe(second.currentScore);
     expect(first.currentScore).not.toBeNull();
@@ -361,42 +348,6 @@ describe("CompoAdviceEngine", () => {
     expect(formatSignedCompoAdviceDeltaForTest(null)).toBe("unknown");
   });
 
-  it("formats and estimates matchrates using the shared compo advice helper", () => {
-    expect(formatMatchratePercentForTest(0.7214)).toBe("72.14%");
-    expect(formatMatchratePercentForTest(72.14)).toBe("72.14%");
-    expect(formatMatchratePercentForTest(null)).toBe("Unknown");
-    const currentMatchrate = estimateMatchrateFromDeviationForTest({
-      bandMatchrate: 0.7214,
-      deviationScore: 23,
-    });
-    const resultingMatchrate = estimateMatchrateFromDeviationForTest({
-      bandMatchrate: 0.7214,
-      deviationScore: 15,
-    });
-    expect(currentMatchrate).toBeCloseTo(0.68, 4);
-    expect(resultingMatchrate).toBeCloseTo(0.6944, 4);
-    expect(resultingMatchrate).toBeGreaterThan(currentMatchrate ?? 0);
-    expect(resultingMatchrate).not.toBe(currentMatchrate);
-    expect(
-      estimateMatchrateFromDeviationForTest({
-        bandMatchrate: 0.7214,
-        deviationScore: 0,
-      }),
-    ).toBe(0.7214);
-    expect(
-      estimateMatchrateFromDeviationForTest({
-        bandMatchrate: 0.7214,
-        deviationScore: 32.5,
-      }),
-    ).toBeCloseTo(0.6629, 4);
-    expect(
-      estimateMatchrateFromDeviationForTest({
-        bandMatchrate: null,
-        deviationScore: 32.5,
-      }),
-    ).toBeNull();
-  });
-
   it("renders unknown fallback lines when current weight or midpoint is missing", () => {
     const lines = buildCompoAdviceContentLinesForTest({
       modeLabel: "ACTUAL",
@@ -417,10 +368,6 @@ describe("CompoAdviceEngine", () => {
           selectedHeatMapRef: null,
         } as any,
         heatMapRefs: [],
-        bandMatchRatesByBandKey: new Map(),
-        currentMatchrate: null,
-        targetBandMatchrate: null,
-        resultingMatchrate: null,
         currentWeight: null,
         resolvedRosterWeight: null,
         targetBandMidpoint: null,
@@ -441,7 +388,7 @@ describe("CompoAdviceEngine", () => {
     expect(lines).toContain("Displayed missing weights: 0");
     expect(lines).toContain("Band midpoint: unknown");
     expect(lines).toContain("Target band source: resolved roster total");
-    expect(lines).toContain("Matchrate: Unknown");
+    expect(lines.join("\n")).not.toMatch(/matchrate/i);
   });
 
   it("shows raw ACTUAL roster deficits before projected planning when the roster is underfilled", () => {
@@ -530,10 +477,6 @@ describe("CompoAdviceEngine", () => {
             th10OrLowerCount: 2,
           }),
         ],
-        bandMatchRatesByBandKey: new Map([["0-7200000", 0.4]]),
-        currentMatchrate: 0.35,
-        targetBandMatchrate: 0.4,
-        resultingMatchrate: 0.4,
         currentWeight: 2_439_000,
         resolvedRosterWeight: 2_439_000,
         targetBandMidpoint: 3_600_000,
@@ -570,7 +513,7 @@ describe("CompoAdviceEngine", () => {
     expect(lines).toContain("Projected planning is shown separately below.");
   });
 
-  it("renders current, target, and adjacent matchrate lines from band rates and deviation penalties", () => {
+  it("renders current, target, and adjacent band lines without any matchrate", () => {
     const refs = [
       makeHeatMapRef({ weightMinInclusive: 0, weightMaxInclusive: 999_999 }),
       makeHeatMapRef({ weightMinInclusive: 1_000_000, weightMaxInclusive: 2_000_000 }),
@@ -596,14 +539,6 @@ describe("CompoAdviceEngine", () => {
           selectedHeatMapRef: refs[1],
         } as any,
         heatMapRefs: refs,
-        bandMatchRatesByBandKey: new Map([
-          ["0-999999", 0.7],
-          ["1000000-2000000", 0.7214],
-          ["2000001-3000000", 0.74],
-        ]),
-        currentMatchrate: 0.6629,
-        targetBandMatchrate: 0.7214,
-        resultingMatchrate: 0.6989,
         currentWeight: 1_500_000,
         resolvedRosterWeight: 1_250_000,
         targetBandMidpoint: 1_500_000,
@@ -626,16 +561,12 @@ describe("CompoAdviceEngine", () => {
     expect(lines).toContain("Unresolved weights: 1");
     expect(lines).toContain("Deferred: 0");
     expect(lines).toContain("Missing-to-50 fills: 1");
-    expect(lines).toContain("Matchrate: 66.29%");
-    expect(lines).toContain("Band matchrate: 72.14%");
     expect(lines).toContain("Band midpoint: +0");
     expect(lines).toContain("Target band source: projected total");
     expect(lines).toContain("Deviation Score: **12.5**");
-    expect(lines).toContain("Matchrate: 69.89%");
     expect(lines).toContain("Lower band: **0 - 999,999**");
     expect(lines).toContain("Higher band: **2,000,001 - 3,000,000**");
-    expect(lines).toContain("Matchrate: 70.00%");
-    expect(lines).toContain("Matchrate: 74.00%");
+    expect(lines.join("\n")).not.toMatch(/matchrate/i);
   });
 
   it("prefixes the midpoint line with a warning when the current weight is outside the selected band", () => {
@@ -665,13 +596,6 @@ describe("CompoAdviceEngine", () => {
           makeHeatMapRef({ weightMinInclusive: 1_000_000, weightMaxInclusive: 1_499_999 }),
           makeHeatMapRef({ weightMinInclusive: 2_000_000, weightMaxInclusive: 2_500_000 }),
         ],
-        bandMatchRatesByBandKey: new Map([
-          ["1000000-1499999", 0.72],
-          ["2000000-2500000", 0.6],
-        ]),
-        currentMatchrate: 0.7,
-        targetBandMatchrate: 0.6,
-        resultingMatchrate: 0.59,
         currentWeight: 1_500_000,
         resolvedRosterWeight: 1_500_000,
         targetBandMidpoint: 1_420_000,

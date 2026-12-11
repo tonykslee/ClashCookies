@@ -1,3 +1,4 @@
+import { isCwlPreviewCustomId } from "../commands/fwa/baseSwapCwlPreview";
 import {
   ActionRowBuilder,
   AutocompleteInteraction,
@@ -52,6 +53,7 @@ import {
   handleFwaMatchSendMailButton,
   handleFwaMatchTieBreakerButton,
   handleFwaBaseSwapSplitPostButton,
+  handleFwaBaseSwapCwlPreviewInteraction,
   isFwaMatchAllianceButtonCustomId,
   isFwaMatchSyncActionButtonCustomId,
   isFwaMatchSkipSyncActionButtonCustomId,
@@ -241,6 +243,12 @@ import {
   isTicketPanelSelectCustomId,
   isTicketUnscheduleCustomId,
 } from "../commands/Ticket";
+import {
+  handleRecruitmentButton,
+  handleRecruitmentModal,
+  handleRecruitmentSelect,
+  isTicketRecruitmentCustomId,
+} from "../commands/TicketRecruitment";
 import {
   handleClanHealthNavigationButtonInteraction,
   isClanHealthNavigationButtonCustomId,
@@ -718,6 +726,11 @@ const handleSelectMenuInteraction = async (
   interaction: StringSelectMenuInteraction,
   cocService: CoCService
 ): Promise<void> => {
+  if (isTicketRecruitmentCustomId(interaction.customId)) {
+    await handleRecruitmentSelect(interaction);
+    return;
+  }
+
   if (isTicketPanelSelectCustomId(interaction.customId)) {
     try {
       await handleTicketPanelSelect(interaction);
@@ -989,6 +1002,21 @@ const handleSelectMenuInteraction = async (
     return;
   }
 
+  if (isCwlPreviewCustomId(interaction.customId)) {
+    try {
+      await handleFwaBaseSwapCwlPreviewInteraction(interaction);
+    } catch (err) {
+      console.error(`FWA base-swap CWL preview select failed: ${formatError(err)}`);
+      if (!interaction.replied && !interaction.deferred) {
+        await interaction.reply({
+          ephemeral: true,
+          content: "Failed to process base-swap preview action.",
+        });
+      }
+    }
+    return;
+  }
+
   if (isFwaMatchSelectCustomId(interaction.customId)) {
     try {
       await handleFwaMatchSelectMenu(interaction);
@@ -1037,6 +1065,11 @@ const handleButtonInteraction = async (
   cocService: CoCService
 ): Promise<void> => {
   if (!interaction.isButton()) return;
+
+  if (isTicketRecruitmentCustomId(interaction.customId)) {
+    await handleRecruitmentButton(interaction, cocService);
+    return;
+  }
 
   if (isTicketClaimButtonCustomId(interaction.customId)) {
     await handleTicketClaimButton(interaction);
@@ -1619,6 +1652,21 @@ const handleButtonInteraction = async (
     }
   }
 
+  if (isCwlPreviewCustomId(interaction.customId)) {
+    try {
+      await handleFwaBaseSwapCwlPreviewInteraction(interaction);
+    } catch (err) {
+      console.error(`FWA base-swap CWL preview button failed: ${formatError(err)}`);
+      if (!interaction.replied && !interaction.deferred) {
+        await interaction.reply({
+          ephemeral: true,
+          content: "Failed to process base-swap preview action.",
+        });
+      }
+    }
+    return;
+  }
+
   if (isFwaBaseSwapSplitPostButtonCustomId(interaction.customId)) {
     try {
       await handleFwaBaseSwapSplitPostButton(interaction);
@@ -2000,6 +2048,11 @@ const handleModalSubmit = async (
   interaction: ModalSubmitInteraction,
   _cocService: CoCService,
 ): Promise<void> => {
+  if (isTicketRecruitmentCustomId(interaction.customId)) {
+    await handleRecruitmentModal(interaction, _cocService);
+    return;
+  }
+
   if (isTicketModalCustomId(interaction.customId)) {
     try {
       await handleTicketModalSubmit(interaction);

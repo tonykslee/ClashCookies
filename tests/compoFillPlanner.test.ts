@@ -561,3 +561,198 @@ describe("buildCompoFillPlan", () => {
     expect(result.unavailableFillers[0]?.reasonCodes).toContain("source_current_evidence_unavailable");
   });
 });
+
+describe("buildCompoFillPlan: alliance-wide allocation (#2164 planner defects)", () => {
+  const moves = (result: ReturnType<typeof buildCompoFillPlanForTest>) =>
+    result.destinationPlans.flatMap((plan) => plan.plannedMoves);
+
+  it("defect 1: a full clan's surplus can fill another clan when the vacancy it leaves is backfilled", () => {
+    const result = buildCompoFillPlanForTest({
+      trackedClans: [
+        // Full, with 10 TH17s above target and 10 TH14s short.
+        makeClan({ clanTag: "#FULL", clanName: "Full", memberCount: 50, currentBucketCounts: { TH17: 20, TH14: 30 }, targetBucketCounts: { TH17: 10, TH14: 40 } }),
+        makeClan({ clanTag: "#SHORT", clanName: "Short", memberCount: 48, currentBucketCounts: { TH17: 10, TH14: 38 }, targetBucketCounts: { TH17: 12, TH14: 38 } }),
+      ],
+      fillers: [
+        makeFiller({ playerTag: "#T1", playerName: "Surplus One", resolvedWeight: 165000, currentClanTag: "#FULL", currentClanName: "Full", clanState: "known" }),
+        makeFiller({ playerTag: "#T2", playerName: "Surplus Two", resolvedWeight: 165000, currentClanTag: "#FULL", currentClanName: "Full", clanState: "known" }),
+        makeFiller({ playerTag: "#U1", playerName: "Outside One", resolvedWeight: 135000 }),
+        makeFiller({ playerTag: "#U2", playerName: "Outside Two", resolvedWeight: 135000 }),
+      ],
+    });
+    const planned = moves(result);
+    // Both TH17s reach the short clan; the full clan is backfilled with the two TH14s it lacks; nothing is left open.
+    expect(planned.filter((m) => m.destinationClanTag === "#SHORT").map((m) => m.filler.playerTag).sort()).toEqual(["#T1", "#T2"]);
+    expect(planned.filter((m) => m.destinationClanTag === "#FULL").map((m) => m.filler.playerTag).sort()).toEqual(["#U1", "#U2"]);
+    expect(result.remainingUnfilledClanSlots).toEqual([]);
+    expect(new Set(planned.map((m) => m.filler.playerTag)).size).toBe(planned.length);
+  });
+
+  it("defect 1: without any backfill, a surplus transfer that improves fit is planned and the new open slots are reported", () => {
+    const result = buildCompoFillPlanForTest({
+      trackedClans: [
+        makeClan({ clanTag: "#FULL", clanName: "Full", memberCount: 50, currentBucketCounts: { TH17: 20, TH14: 30 }, targetBucketCounts: { TH17: 10, TH14: 40 } }),
+        makeClan({ clanTag: "#SHORT", clanName: "Short", memberCount: 48, currentBucketCounts: { TH17: 10, TH14: 38 }, targetBucketCounts: { TH17: 12, TH14: 38 } }),
+      ],
+      fillers: [
+        makeFiller({ playerTag: "#T1", playerName: "Surplus One", resolvedWeight: 165000, currentClanTag: "#FULL", currentClanName: "Full", clanState: "known" }),
+        makeFiller({ playerTag: "#T2", playerName: "Surplus Two", resolvedWeight: 165000, currentClanTag: "#FULL", currentClanName: "Full", clanState: "known" }),
+      ],
+    });
+    expect(moves(result).map((m) => m.destinationClanTag)).toEqual(["#SHORT", "#SHORT"]);
+    const open = Object.fromEntries(result.remainingUnfilledClanSlots.map((slot) => [slot.clanTag, slot.remainingSlots]));
+    // The vacancies moved, not vanished: the full clan now has two open slots and says so.
+    expect(open).toEqual({ "#FULL": 2 });
+    expect(result.remainingUnfilledClanSlots[0]).toMatchObject({ currentMemberCount: 48, targetMemberCount: 50 });
+  });
+
+  it("does not move a surplus filler when nothing improves", () => {
+    const result = buildCompoFillPlanForTest({
+      trackedClans: [
+        makeClan({ clanTag: "#FULL", clanName: "Full", memberCount: 50, currentBucketCounts: { TH17: 20, TH14: 30 }, targetBucketCounts: { TH17: 10, TH14: 40 } }),
+        // Needs a TH14, which the surplus TH17 would not supply.
+        makeClan({ clanTag: "#SHORT", clanName: "Short", memberCount: 49, currentBucketCounts: { TH17: 10, TH14: 39 }, targetBucketCounts: { TH17: 10, TH14: 40 } }),
+      ],
+      fillers: [
+        makeFiller({ playerTag: "#T1", playerName: "Surplus", resolvedWeight: 165000, currentClanTag: "#FULL", currentClanName: "Full", clanState: "known" }),
+      ],
+    });
+    expect(moves(result)).toEqual([]);
+    expect(result.unavailableFillers[0]).toMatchObject({ playerTag: "#T1", reasonCodes: ["source_member_count_below_target"] });
+  });
+
+  it("defect 2: low-end TH12 holders are not a TH13 shortfall because the profile combines them", () => {
+    const result = buildCompoFillPlanForTest({
+      trackedClans: [
+        // Ten low-end slots held by TH12s against a combined <=TH13 target of 10; the only real need is one TH14.
+        makeClan({ clanTag: "#LOW", clanName: "Low", memberCount: 49, currentBucketCounts: { TH14: 39, TH12: 10 }, targetBucketCounts: { TH14: 40, TH13: 10 } }),
+      ],
+      fillers: [
+        makeFiller({ playerTag: "#LOWFILL", playerName: "Low Filler", resolvedWeight: 125000 }),
+        makeFiller({ playerTag: "#TH14FILL", playerName: "TH14 Filler", resolvedWeight: 135000 }),
+      ],
+    });
+    expect(moves(result).map((m) => m.filler.playerTag)).toEqual(["#TH14FILL"]);
+    expect(moves(result)[0].matchedBucket).toBe("TH14");
+  });
+
+  it("defect 3: a scarce filler goes to the clan it fits, not to the clan with more open slots", () => {
+    const result = buildCompoFillPlanForTest({
+      trackedClans: [
+        makeClan({ clanTag: "#THREE", clanName: "Three Open", memberCount: 47, currentBucketCounts: { TH15: 47 }, targetBucketCounts: { TH15: 50 } }),
+        makeClan({ clanTag: "#ONE", clanName: "One Open", memberCount: 49, currentBucketCounts: { TH15: 49 }, targetBucketCounts: { TH17: 1, TH15: 49 } }),
+      ],
+      fillers: [makeFiller({ playerTag: "#TH17", playerName: "Only Filler", resolvedWeight: 165000 })],
+    });
+    expect(moves(result).map((m) => [m.filler.playerTag, m.destinationClanTag])).toEqual([["#TH17", "#ONE"]]);
+    expect(result.remainingUnfilledClanSlots.find((slot) => slot.clanTag === "#THREE")?.remainingSlots).toBe(3);
+  });
+
+  it("fills vacancies across the alliance before improving fit, using each filler once", () => {
+    const result = buildCompoFillPlanForTest({
+      trackedClans: [
+        makeClan({ clanTag: "#A", clanName: "A", memberCount: 48, currentBucketCounts: { TH15: 48 }, targetBucketCounts: { TH17: 2, TH15: 48 } }),
+        makeClan({ clanTag: "#B", clanName: "B", memberCount: 48, currentBucketCounts: { TH15: 48 }, targetBucketCounts: { TH17: 1, TH15: 49 } }),
+      ],
+      fillers: [
+        makeFiller({ playerTag: "#F17", playerName: "Seventeen", resolvedWeight: 165000 }),
+        makeFiller({ playerTag: "#F15A", playerName: "Fifteen A", resolvedWeight: 145000 }),
+        makeFiller({ playerTag: "#F15B", playerName: "Fifteen B", resolvedWeight: 145000 }),
+        makeFiller({ playerTag: "#F15C", playerName: "Fifteen C", resolvedWeight: 145000 }),
+      ],
+    });
+    const planned = moves(result);
+    // Four vacancies, four fillers: all filled, no filler twice, and the TH17 goes where it is wanted.
+    expect(planned).toHaveLength(4);
+    expect(new Set(planned.map((m) => m.filler.playerTag)).size).toBe(4);
+    expect(result.remainingUnfilledClanSlots).toEqual([]);
+    expect(planned.find((m) => m.filler.playerTag === "#F17")?.matchedBucket).toBe("TH17");
+  });
+
+  it("links a transfer to the backfill that covers the slot it opens", () => {
+    const result = buildCompoFillPlanForTest({
+      trackedClans: [
+        makeClan({ clanTag: "#FULL", clanName: "Full", memberCount: 50, currentBucketCounts: { TH17: 20, TH14: 30 }, targetBucketCounts: { TH17: 10, TH14: 40 } }),
+        makeClan({ clanTag: "#SHORT", clanName: "Short", memberCount: 49, currentBucketCounts: { TH17: 11, TH14: 38 }, targetBucketCounts: { TH17: 12, TH14: 38 } }),
+      ],
+      fillers: [
+        makeFiller({ playerTag: "#T1", playerName: "Surplus", resolvedWeight: 165000, currentClanTag: "#FULL", currentClanName: "Full", clanState: "known" }),
+        makeFiller({ playerTag: "#U1", playerName: "Outside", resolvedWeight: 135000 }),
+      ],
+    });
+    const planned = moves(result).sort((a, b) => a.sequence - b.sequence);
+    expect(planned.map((m) => [m.filler.playerTag, m.destinationClanTag, m.coordination?.role])).toEqual([
+      ["#T1", "#SHORT", "transfer"],
+      ["#U1", "#FULL", "backfill"],
+    ]);
+    expect(planned[0].coordination?.partnerSequence).toBe(planned[1].sequence);
+    expect(planned[1].coordination?.partnerSequence).toBe(planned[0].sequence);
+  });
+});
+
+describe("buildCompoFillPlan: invariants over generated alliances", () => {
+  // Small deterministic generator so failures are reproducible.
+  function rng(seed: number) {
+    let state = seed >>> 0;
+    return () => {
+      state = (state * 1664525 + 1013904223) >>> 0;
+      return state / 2 ** 32;
+    };
+  }
+  const SOURCE_WEIGHTS = [165000, 155000, 145000, 135000, 125000, 115000];
+  const BUCKETS: Record<number, CompoWarWeightBucket> = { 165000: "TH17", 155000: "TH16", 145000: "TH15", 135000: "TH14", 125000: "TH13", 115000: "TH12" };
+
+  it("never reuses a filler, overfills a clan, or leaves a plan inconsistent, and finishes quickly", () => {
+    for (let seed = 1; seed <= 25; seed += 1) {
+      const next = rng(seed);
+      const clanCount = 8 + Math.floor(next() * 8);
+      const trackedClans = Array.from({ length: clanCount }, (_, index) => {
+        const members = 44 + Math.floor(next() * 7);
+        const current: Partial<Record<CompoWarWeightBucket, number>> = {};
+        for (let i = 0; i < members; i += 1) {
+          const bucket = BUCKETS[SOURCE_WEIGHTS[Math.floor(next() * SOURCE_WEIGHTS.length)]];
+          current[bucket] = (current[bucket] ?? 0) + 1;
+        }
+        const target: Partial<Record<CompoWarWeightBucket, number>> = {};
+        for (let i = 0; i < 50; i += 1) {
+          const bucket = BUCKETS[SOURCE_WEIGHTS[Math.floor(next() * 5)]];
+          const key = bucket === "TH13" || bucket === "TH12" ? "TH13" : bucket;
+          target[key] = (target[key] ?? 0) + 1;
+        }
+        return makeClan({ clanTag: `#C${index}`, clanName: `Clan ${index}`, memberCount: members, currentBucketCounts: current, targetBucketCounts: target });
+      });
+      const fillers = Array.from({ length: 60 + Math.floor(next() * 120) }, (_, index) => {
+        const inClan = next() < 0.35;
+        const clan = trackedClans[Math.floor(next() * trackedClans.length)];
+        return makeFiller({
+          playerTag: `#F${index}`,
+          playerName: `Filler ${index}`,
+          resolvedWeight: SOURCE_WEIGHTS[Math.floor(next() * SOURCE_WEIGHTS.length)],
+          currentClanTag: inClan ? clan.clanTag : null,
+          currentClanName: inClan ? clan.clanName : null,
+          clanState: inClan ? "known" : "no_clan",
+        });
+      });
+      const started = Date.now();
+      const result = buildCompoFillPlanForTest({ trackedClans, fillers });
+      expect(Date.now() - started).toBeLessThan(5000);
+
+      const planned = result.destinationPlans.flatMap((plan) => plan.plannedMoves);
+      const tags = planned.map((move) => move.filler.playerTag);
+      expect(new Set(tags).size).toBe(tags.length);
+      for (const plan of result.destinationPlans) {
+        const net = (tag: string) =>
+          planned.filter((m) => m.destinationClanTag === tag).length - planned.filter((m) => m.sourceClanTag === tag).length;
+        const startCount = trackedClans.find((clan) => clan.clanTag === plan.clanTag)!.memberCount;
+        expect(startCount + net(plan.clanTag)).toBeLessThanOrEqual(plan.targetMemberCount);
+        expect(plan.remainingSlots).toBe(Math.max(0, plan.targetMemberCount - (startCount + net(plan.clanTag))));
+      }
+      for (const move of planned.filter((m) => m.coordination)) {
+        const partner = planned.find((m) => m.sequence === move.coordination!.partnerSequence);
+        expect(partner?.coordination?.partnerSequence).toBe(move.sequence);
+      }
+      const used = new Set(tags);
+      expect(result.unusedAvailableFillers.some((f) => used.has(f.playerTag))).toBe(false);
+    }
+  });
+});

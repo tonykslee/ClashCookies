@@ -103,7 +103,7 @@ describe("TicketConfigService", () => {
     expect(created.enabled).toBe(false);
     await expect(service.setTypeEnabled(guild, "support", true)).rejects.toThrow("/ticket setup");
     await service.saveGuildSetup(guild, setup);
-    await expect(service.setTypeEnabled(guild, "support", true)).rejects.toThrow("opening message first");
+    await expect(service.setTypeEnabled(guild, "support", true)).rejects.toThrow("Set the intro first");
     await service.setOpeningMessage(GUILD_ID, created.id, { title: "", body: "Welcome {user}" });
     expect((await service.setTypeEnabled(guild, "support", true)).enabled).toBe(true);
 
