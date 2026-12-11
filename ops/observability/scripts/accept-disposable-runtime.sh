@@ -458,7 +458,13 @@ check("command usage todo", any(str(r.get("command")) == "todo" and str(r.get("u
 check("command latency accounts", any(str(r.get("command")) == "accounts" and metric(r, "avg_duration_ms", 42) for r in rows("Command latency")), "Command latency")
 check("command failures todo", any(str(r.get("command")) == "todo" and str(r.get("errorCategory")) == "upstream_api" and metric(r, "failures", 1) for r in rows("Command failures")), "Command failures")
 check("severity error", any(str(r.get("level")) == "error" and metric(r, "log_count", 1) for r in rows("Severity trend")), "Severity trend")
-check("freshness cycle complete", any(str(r.get("event")) == "cycle_complete" and metric(r, "completions", 2) for r in rows("Data freshness evidence")), "Data freshness evidence")
+# Grafana may put the fixture's two completion events in adjacent time buckets.
+completion_values = [
+    number(r.get("Value")) for r in rows("Data freshness evidence")
+    if r.get("event") == "cycle_complete" and r.get("__name__") == "completions"
+]
+check("freshness cycle complete", all(v is not None and v > 0 and v.is_integer() for v in completion_values)
+      and sum(completion_values) == 2, "Data freshness evidence")
 try:
     latest = json.load(open(latest_source, encoding="utf-8"))["_time"]
     elapsed = datetime.fromisoformat(latest.replace("Z", "+00:00")) - datetime(1970, 1, 1, tzinfo=timezone.utc)

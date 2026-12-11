@@ -445,66 +445,78 @@ logging, or restore a retired observability service.
 
 ### Forwarder-only rollout
 
-Use this procedure after owner authorization for the reviewed revision. Start
-with an exact, CI-verified commit and the corresponding
-`stream-docker-logs.js` file and SHA-256. Use separate operator authorization
-for production activation. The current unit, its effective command, and its
-working directory determine the rollback target.
+The OVH observability activation updates the forwarder and the provisioned
+Dusk Operations dashboard in one operator session. It restarts only the
+forwarder. Obtain owner approval after review and exact-head CI. Stage the
+reviewed forwarder and dashboard from the approved commit with their expected
+SHA-256 digests. Use a root-owned, release-specific directory under `/opt`
+for the staged files and rollback copy.
 
-**On the OVH host**, record UTC time, the running Dusk container ID, image and
-start time, and the current forwarder PID. Inspect the effective systemd unit
-before preparing its override.
+1. **Preflight on OVH.** Record UTC time and the Dusk, Grafana, and VictoriaLogs
+   container IDs and start times. Read the effective forwarder command with
+   `systemctl show victorialogs-ingest.service -p User -p MainPID -p WorkingDirectory -p ExecStart -p DropInPaths`.
+   The live Node executable is `/opt/clashcookies-node24/bin/node` (v24.22.3).
+   Run that executable with `--check` on the staged forwarder. Verify both file
+   checksums, parse the staged dashboard as JSON and check UID
+   `dusk-operations`. Use `docker inspect clashcookies-grafana` with a
+   mount-only format to confirm the host directory mounted read-only at
+   `/var/lib/grafana/dashboards`. The current host directory is
+   `/opt/clashcookies-observability-52dc2f08/ops/observability/grafana/dashboards`.
+   Save the read-only mounted dashboard's original host file outside the
+   watched directory and record its checksum. Retain the original
+   forwarder release and unit.
+2. **Apply as the authorized operator.** Add a new release-specific drop-in
+   under `/etc/systemd/system/victorialogs-ingest.service.d/`. Point
+   `WorkingDirectory` to the staged release, clear `ExecStart` with an empty
+   assignment, and copy the effective command with the staged script path.
+   Retain `/opt/clashcookies-node24/bin/node`, the service identity, the
+   authorized helper, the loopback endpoint and `--since=1s`. Run
+   `systemd-analyze verify victorialogs-ingest.service`, then
+   `systemctl daemon-reload` and read back the effective command.
+   Capture the UTC time immediately before and after
+   `systemctl restart victorialogs-ingest.service`. Atomically replace the
+   dashboard JSON in the confirmed host directory using a temporary file
+   beside the target and a same-directory rename. The mounted directory
+   exposes the new file to Grafana's 30-second file provider. Read back the
+   SHA-256 inside the running Grafana container with
+   `docker exec clashcookies-grafana sha256sum /var/lib/grafana/dashboards/dusk-operations.json`.
+3. **Verify the cutover.** Check the new forwarder PID, service health,
+   memory and restart counts. Read the precise UTC journal from immediately
+   before the restart through the new `source_connected`. Require the old
+   process's `event=stopped` followed by a single new connection. Investigate
+   `source_stop_timeout`, `source_gap`, `ingest_failed`, and `ingest_loss`.
+   Match Docker and VictoriaLogs by full message and nanosecond source
+   timestamp, including multiplicities. Compare a half-open window beginning
+   at least 10 seconds before shutdown and ending at least 10 seconds after
+   startup. Repeat after pending batches settle and emit aggregate counts
+   only. The one-second startup lookback can overlap already ingested rows
+   or leave a gap when the follower is offline longer than a second.
+   Restart duration and a clean journal alone cannot establish coverage.
+   Require zero missing and zero extra rows before marking cutover verified.
+4. **Verify the dashboard and sustained coverage.** Using the authorized
+   private Grafana session, read back the provisioned `dusk-operations`
+   dashboard after the provider refresh. Check that **Last forwarded
+   record** renders an actual latest timestamp in a populated window and
+   no data in an empty window. Recheck the Dusk, Grafana and VictoriaLogs
+   container identities and start times. Compare source coverage and loss
+   counters over at least 30 minutes of ordinary traffic and a burst
+   comparable to the 301-record incident. A window without such a burst
+   leaves the production burst check pending.
+5. **Rollback and evidence.** For an unhealthy forwarder, remove the specific
+   new drop-in and reload and restart only that unit. For a dashboard
+   regression, atomically restore the saved dashboard in the mounted
+   directory and verify it after provisioning. Verify the restored files,
+   service, dashboard and rollback boundary. For a coverage discrepancy,
+   retain the Docker logs and record the exact missing or extra counts.
+   A further restart opens another boundary, so reconcile a settled
+   discrepancy before attempting data recovery. Request authorization for
+   any missing-record replay and restrict it to confirmed missing records.
 
-```bash
-date -u
-docker inspect --format '{{.Id}} {{.Image}} {{.State.StartedAt}}' clashcookies-app
-systemctl cat victorialogs-ingest.service
-systemctl show victorialogs-ingest.service -p User -p MainPID -p WorkingDirectory -p ExecStart -p DropInPaths
-```
-
-Stage the verified JavaScript file in a root-owned, release-specific
-directory under `/opt`. Check its checksum and syntax with
-`sha256sum <staged-file>` and `/usr/bin/node --check <staged-file>`.
-Keep the current release and unit available. As the authorized operator,
-add a release-specific drop-in under
-`/etc/systemd/system/victorialogs-ingest.service.d/`. Set
-`WorkingDirectory` to the staged directory. Clear `ExecStart` with an
-empty assignment and copy the effective command with the script path as
-the only argument change. Retain the existing source selector, authorized
-helper, loopback endpoint, and startup lookback.
-
-```bash
-systemd-analyze verify victorialogs-ingest.service
-systemctl daemon-reload
-systemctl show victorialogs-ingest.service -p User -p WorkingDirectory -p ExecStart
-date -u
-systemctl restart victorialogs-ingest.service
-systemctl is-active victorialogs-ingest.service
-systemctl show victorialogs-ingest.service -p MainPID -p NRestarts -p MemoryCurrent -p MemoryMax
-date -u
-```
-
-Verify the effective script path and running identity. Recheck the Dusk
-container ID, image and start time. Read the forwarder journal for
-`ingest_failed`, `ingest_loss`, `source_gap`, and `source_stop_timeout`
-inside the recorded UTC windows. Compare Docker logs against VictoriaLogs
-using equal half-open source-timestamp windows and a multiset of full
-messages and nanosecond timestamps. Emit counts only and repeat the query
-after the final pending batch has had time to arrive. Cover the restart
-boundary, at least 30 minutes of ordinary traffic, and an observed burst
-comparable to the 301-record incident. Acceptance requires zero missing
-records, zero extras, no new unconfirmed batches or busy drops, and
-memory within the existing cgroup limit. A period without a representative
-burst leaves burst acceptance pending.
-
-If startup or acceptance fails, restore the previous effective unit by
-removing the specific release drop-in or restoring its retained prior
-contents. Reload systemd, restart only `victorialogs-ingest.service`, and
-recheck the original command, service health and source coverage. Use
-retained Docker logs to identify any restart-boundary gap. Confirm missing
-records with a settled multiset comparison before any separately authorized
-targeted recovery. Replaying an entire overlapping interval can create
-duplicates in VictoriaLogs.
+Read-only preflight on Dec 11 verified the runtime path and Grafana mount.
+The last observed forwarder start was at 06:57:53 UTC. All 647 Docker records
+from 06:57:35 through 06:58:15 UTC matched VictoriaLogs with zero extras.
+This measures that restart of the deployed revision. The new revision's
+shutdown and boundary checks remain part of production activation.
 
 ### Historical migration and retirement evidence
 
