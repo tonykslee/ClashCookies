@@ -27,6 +27,8 @@ export const REC_REJECT_MODAL = `${RECRUITMENT_PREFIX}rjm:`;
 export const REVIEW_FOOTER_PREFIX = "Recruitment review · Ticket #";
 export const EVIDENCE_PREFIX = "Dusk evidence";
 export const MAX_RECRUITMENT_ACCOUNTS = 10;
+/** How long an unconfirmed review-panel post is left alone before it is searched for again (as for ticket creation). */
+export const PANEL_SETTLE_MS = 5 * 60 * 1000;
 
 export type RecruitmentAccountRow = TicketRecruitmentAccount;
 export type ComponentKey = "weight" | "base";
@@ -172,11 +174,19 @@ export function buildReviewPanel(input: {
 }
 
 /** Purpose: the Approve / Reject buttons for one revision-bound item, shown only to the reviewing rep. */
-export function buildDecisionRow(ticketId: string, accountId: string, component: ComponentKey, revision: number, ack = false) {
+export function buildDecisionRow(
+  ticketId: string,
+  accountId: string,
+  component: ComponentKey,
+  revision: number,
+  /** The existing weight the rep was shown; present on the confirmation step. */
+  ackWeight: number | null = null,
+) {
+  const ack = ackWeight !== null;
   const key = `${ticketId}:${accountId}:${component === "weight" ? "w" : "b"}:${revision}`;
   return new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
-      .setCustomId(`${REC_APPROVE}${key}${ack ? ":ack" : ""}`)
+      .setCustomId(`${REC_APPROVE}${key}${ack ? `:ack${ackWeight}` : ""}`)
       .setLabel(ack ? "Approve anyway" : "Approve")
       .setStyle(ButtonStyle.Success),
     new ButtonBuilder().setCustomId(`${REC_REJECT}${key}`).setLabel("Reject…").setStyle(ButtonStyle.Danger),
@@ -189,10 +199,13 @@ export function parseDecisionKey(rest: string): {
   accountId: string;
   component: ComponentKey;
   revision: number;
-  ack: boolean;
+  /** The existing weight acknowledged on the confirmation step, if this is that step. */
+  ackWeight: number | null;
 } | null {
   const [ticketId, accountId, kind, revision, ack] = rest.split(":");
   const parsed = Number(revision);
   if (!ticketId || !accountId || (kind !== "w" && kind !== "b") || !Number.isInteger(parsed) || parsed < 0) return null;
-  return { ticketId, accountId, component: kind === "w" ? "weight" : "base", revision: parsed, ack: ack === "ack" };
+  const acknowledged = ack?.startsWith("ack") ? Number(ack.slice(3)) : null;
+  if (ack !== undefined && (acknowledged === null || !Number.isInteger(acknowledged))) return null;
+  return { ticketId, accountId, component: kind === "w" ? "weight" : "base", revision: parsed, ackWeight: acknowledged };
 }

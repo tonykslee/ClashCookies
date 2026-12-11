@@ -5,15 +5,17 @@ import {
   TicketRecruitmentService,
   type RecruitmentDeps,
 } from "../../src/services/tickets/TicketRecruitmentService";
+import { TicketLifecycleService } from "../../src/services/tickets/TicketLifecycleService";
+import { WeightConflictUnconfirmedError, describeWeightConflict } from "../../src/services/WeightClaimReview";
 import { BOT_ID } from "./ticketFakes";
-import { OPENER, arrange, chatMessage, refused, DEV } from "./ticketHarness";
+import { OPENER, STAFF, arrange, chatMessage, refused, DEV } from "./ticketHarness";
 
 export const ACCOUNT_A = "#PYLQGRJC";
 export const ACCOUNT_B = "#QGRJCUV0";
 export const PNG_URL = "https://cdn.discordapp.com/attachments/1/2/base.png";
 
 /** Purpose: build the harness, a recruitment service over the same fake database, and fakes for its collaborators. */
-export async function arrangeRecruitment(overrides: Partial<RecruitmentDeps> = {}) {
+export async function arrangeRecruitment(overrides: Partial<RecruitmentDeps> = {}, historyPages?: number) {
   const base = await arrange();
   const { db, channel, guild, messages } = base;
   db.tables.type[0].recruitmentEnabled = true;
@@ -58,15 +60,59 @@ export async function arrangeRecruitment(overrides: Partial<RecruitmentDeps> = {
     { playerTag: ACCOUNT_A, playerName: "Alpha", verified: true, revoked: false },
     { playerTag: ACCOUNT_B, playerName: "Beta", verified: false, revoked: false },
   ];
+  /** The weight entries the fake weight owner holds, and what it should do when written. */
+  const weights = {
+    effective: { effectiveWeight: null as number | null, effectiveSource: null as string | null },
+    version: { scopeKey: "guild", deferment: null as any, currentWeight: null as number | null },
+    committed: [] as number[],
+    failWrite: false,
+    beforeCommit: null as null | (() => Promise<void>),
+  };
+  class Declined extends Error {
+    constructor(readonly reason: string) {
+      super(reason);
+    }
+  }
   const deps: RecruitmentDeps = {
     listLinks: vi.fn(async () => links),
-    loadEffectiveWeight: vi.fn(async () => ({ effectiveWeight: null, effectiveSource: null })),
-    commitWeight: vi.fn(async () => ({ ok: true as const, outcome: "created" as const })),
+    isLinked: vi.fn(async (_tx: unknown, tag: string) => links.some((link) => link.playerTag === tag && !link.revoked)),
+    loadEffectiveWeight: vi.fn(async () => ({ ...weights.effective })),
+    snapshotWeight: vi.fn(async (input: any) => {
+      const version = JSON.parse(JSON.stringify(weights.version));
+      const conflict = describeWeightConflict({ claimedWeight: input.claimedWeight, ...weights.effective });
+      if (conflict.conflicts && input.acknowledgedWeight !== conflict.effectiveWeight) {
+        throw new WeightConflictUnconfirmedError(conflict, input.claimedWeight);
+      }
+      return { version, conflict: conflict.conflicts ? conflict : null };
+    }),
+    // Mirrors the real owner: guard first, conditional on the version, all-or-nothing.
+    commitWeight: vi.fn(async (input: any) => {
+      await weights.beforeCommit?.();
+      if (JSON.stringify(input.expected) !== JSON.stringify(weights.version)) {
+        return { ok: false as const, error: "entry_changed" as const };
+      }
+      try {
+        await db.$transaction(async (tx: any) => {
+          const reason = await input.guard?.(tx);
+          if (reason) throw new Declined(reason);
+          if (weights.failWrite) throw new Error("write failed");
+          weights.committed.push(input.weight);
+          weights.version = { ...weights.version, currentWeight: input.weight, deferment: { deferredWeight: input.weight, status: "open" } };
+          weights.effective = { effectiveWeight: input.weight, effectiveSource: "WeightInputDeferment" };
+        });
+      } catch (error) {
+        if (error instanceof Declined) return { ok: false as const, error: "declined" as const, reason: error.reason };
+        return { ok: false as const, error: "write_failed" as const };
+      }
+      return { ok: true as const, outcome: "created" as const };
+    }) as any,
     now: () => new Date(),
     ...overrides,
   };
   const fetchImage = vi.fn(async () => Buffer.from("png-bytes"));
-  const recruitment = new TicketRecruitmentService(db, DEV, deps, fetchImage);
+  const recruitment = new TicketRecruitmentService(db, DEV, deps, fetchImage, historyPages);
+  /** A lifecycle service that shares this recruitment service, as the running bot does. */
+  const lifecycleWith = () => new TicketLifecycleService(db, DEV, () => new Date(), recruitment);
   const ctx = async (userId = OPENER) =>
     recruitment.requireApplicant({ guild, ticketId: base.ticket.id, userId, channelId: channel.id });
   const staff = async (userId: string) =>
@@ -83,7 +129,19 @@ export async function arrangeRecruitment(overrides: Partial<RecruitmentDeps> = {
     setLinks: (next: typeof links) => {
       links = next;
     },
+    weights,
+    lifecycleWith,
     cocService: { getPlayerRaw: vi.fn() } as any,
+    /** Purpose: approve or reject as a rep, with the fresh authorization the service now performs. */
+    decide: (input: Record<string, unknown>) =>
+      recruitment.decide({
+        ctx: { ticket: base.ticket } as any,
+        guild,
+        actorId: STAFF,
+        channelId: channel.id,
+        cocService: { getPlayerRaw: vi.fn() } as any,
+        ...input,
+      } as any),
     /** Purpose: select both accounts and give each a weight and a base, ready for review. */
     async prepare() {
       const applicant = await ctx();
@@ -93,8 +151,9 @@ export async function arrangeRecruitment(overrides: Partial<RecruitmentDeps> = {
         number: base.ticket.number,
         playerTag: ACCOUNT_A,
         revision: 1,
+        ticketId: base.ticket.id,
       });
-      await recruitment.submitBase(applicant, ACCOUNT_A, { channelId: channel.id, messageId: copy.id });
+      await recruitment.recordBase(applicant, guild, ACCOUNT_A, { channelId: channel.id, messageId: copy.id });
       return applicant;
     },
   };

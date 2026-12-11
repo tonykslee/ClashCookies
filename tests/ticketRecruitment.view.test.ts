@@ -75,14 +75,17 @@ describe("review panel", () => {
 
 describe("decision keys", () => {
   it("round-trips and rejects malformed keys", () => {
-    const row = buildDecisionRow("t1", "a1", "weight", 4, true).toJSON();
+    const row = buildDecisionRow("t1", "a1", "weight", 4, 150000).toJSON();
     const id = (row.components[0] as any).custom_id as string;
     expect(parseDecisionKey(id.slice(`${RECRUITMENT_PREFIX}ap:`.length))).toEqual({
-      ticketId: "t1", accountId: "a1", component: "weight", revision: 4, ack: true,
+      ticketId: "t1", accountId: "a1", component: "weight", revision: 4, ackWeight: 150000,
     });
     expect(parseDecisionKey("t1:a1:x:1")).toBeNull();
     expect(parseDecisionKey("t1:a1:w:-1")).toBeNull();
     expect(parseDecisionKey("")).toBeNull();
+    expect(parseDecisionKey("t1:a1:w:1:ackx")).toBeNull();
+    expect(parseDecisionKey("t1:a1:w:1:other")).toBeNull();
+    expect(parseDecisionKey("t1:a1:w:1")).toMatchObject({ ackWeight: null });
     expect(buildRecruitmentRow("t1").components).toHaveLength(4);
   });
 });

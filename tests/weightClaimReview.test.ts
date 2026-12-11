@@ -1,17 +1,23 @@
 import { describe, expect, it, vi } from "vitest";
 
-const defer = vi.hoisted(() => ({ add: vi.fn() }));
+const owner = vi.hoisted(() => ({ commit: vi.fn(), read: vi.fn() }));
+const rows = vi.hoisted(() => ({ build: vi.fn() }));
 vi.mock("../src/services/WeightInputDefermentService", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/services/WeightInputDefermentService")>()),
-  addWeightInputDefermentWithPlayerProfile: defer.add,
+  commitWeightEntryAtomically: owner.commit,
+  readWeightEntryVersion: owner.read,
 }));
+vi.mock("../src/services/AccountRowsService", () => ({ buildAccountsRows: rows.build }));
 
 import {
+  WeightConflictUnconfirmedError,
   commitApprovedWeight,
+  describeCommitError,
   describeWeightConflict,
   evaluateDecision,
   formatWeightConflict,
   parseClaimedWeight,
+  snapshotAndRequireConfirmation,
 } from "../src/services/WeightClaimReview";
 
 describe("weight claim parsing", () => {
@@ -37,12 +43,8 @@ describe("decision evaluation", () => {
     expect(evaluateDecision({ status: "REJECTED", revision: 3 }, base)).toEqual({ ok: false, error: "not_pending" });
     expect(evaluateDecision({ status: "NONE", revision: 3 }, base)).toEqual({ ok: false, error: "not_pending" });
   });
-  it("allows only an approval to retry an interrupted one", () => {
-    const committing = { status: "COMMITTING", revision: 3 };
-    expect(evaluateDecision(committing, base)).toMatchObject({ ok: true });
-    expect(evaluateDecision(committing, { ...base, decision: "REJECT", reasons: ["incorrect_weight"] })).toEqual({
-      ok: false, error: "not_pending",
-    });
+  it("treats a weight approval in flight as not pending, since approvals are atomic", () => {
+    expect(evaluateDecision({ status: "COMMITTING", revision: 3 }, base)).toEqual({ ok: false, error: "not_pending" });
   });
   it("validates rejection reasons per component", () => {
     const reject = { ...base, decision: "REJECT" as const };
@@ -75,18 +77,69 @@ describe("conflict description", () => {
   });
 });
 
+describe("conflicts with existing entries", () => {
+  it("includes an earlier deferment, which a new entry would replace", () => {
+    const conflict = describeWeightConflict({ claimedWeight: 100000, effectiveWeight: 120000, effectiveSource: "WeightInputDeferment" });
+    expect(conflict.conflicts).toBe(true);
+    expect(formatWeightConflict(conflict, 100000)).toContain("replaces that entry");
+  });
+});
+
+describe("confirming a conflict before writing", () => {
+  const input = { guildId: "g", channelId: "c", playerTag: "#PYLQGRJC", claimedWeight: 135000 };
+  const version = { scopeKey: "guild:g", deferment: null, currentWeight: null };
+
+  it("returns the version to commit against when there is nothing to confirm", async () => {
+    owner.read.mockResolvedValue(version);
+    rows.build.mockResolvedValue([{ tag: "#PYLQGRJC", weight: 135000, weightSource: "FwaClanMemberCurrent" }]);
+    await expect(snapshotAndRequireConfirmation(input)).resolves.toEqual({ version, conflict: null });
+  });
+
+  it("refuses a conflicting entry until exactly that entry is confirmed", async () => {
+    owner.read.mockResolvedValue(version);
+    rows.build.mockResolvedValue([{ tag: "#PYLQGRJC", weight: 150000, weightSource: "FwaClanMemberCurrent" }]);
+    await expect(snapshotAndRequireConfirmation(input)).rejects.toBeInstanceOf(WeightConflictUnconfirmedError);
+    await expect(snapshotAndRequireConfirmation({ ...input, acknowledgedWeight: 140000 })).rejects.toBeInstanceOf(
+      WeightConflictUnconfirmedError,
+    );
+    await expect(snapshotAndRequireConfirmation({ ...input, acknowledgedWeight: 150000 })).resolves.toMatchObject({
+      conflict: { conflicts: true, effectiveWeight: 150000 },
+    });
+  });
+
+  it("reads the version before the effective weight, so a confirmation covers what is committed", async () => {
+    const order: string[] = [];
+    owner.read.mockImplementation(async () => (order.push("version"), version));
+    rows.build.mockImplementation(async () => (order.push("effective"), []));
+    await snapshotAndRequireConfirmation(input);
+    expect(order).toEqual(["version", "effective"]);
+  });
+});
+
 describe("committing an approved weight", () => {
-  const input = { guildId: "g", channelId: "c", playerTag: "#PYLQGRJC", weight: 135000, cocService: {} as any };
+  const input = {
+    guildId: "g", channelId: "c", playerTag: "#PYLQGRJC", weight: 135000, cocService: {} as any,
+    expected: { scopeKey: "guild:g", deferment: null, currentWeight: null },
+  };
   it.each([
-    ["created", { ok: true, outcome: "created" }],
-    ["updated", { ok: true, outcome: "updated" }],
-    ["player_profile_not_found", { ok: false, error: "profile_not_found" }],
-    ["player_profile_lookup_failed", { ok: false, error: "profile_lookup_failed" }],
-    ["deferment_write_failed", { ok: false, error: "write_failed" }],
-    ["player_current_upsert_failed", { ok: false, error: "write_failed" }],
-  ])("maps %s", async (outcome, expected) => {
-    defer.add.mockResolvedValueOnce({ outcome });
+    ["committed", { outcome: "committed", result: { outcome: "created" } }, { ok: true, outcome: "created" }],
+    ["committed", { outcome: "committed", result: { outcome: "updated" } }, { ok: true, outcome: "updated" }],
+    ["not found", { outcome: "player_profile_not_found" }, { ok: false, error: "profile_not_found" }],
+    ["lookup failed", { outcome: "player_profile_lookup_failed" }, { ok: false, error: "profile_lookup_failed" }],
+    ["write failed", { outcome: "write_failed" }, { ok: false, error: "write_failed" }],
+    ["entry changed", { outcome: "entry_changed" }, { ok: false, error: "entry_changed" }],
+    ["declined", { outcome: "declined", reason: "stale" }, { ok: false, error: "declined", reason: "stale" }],
+  ])("maps %s", async (_name, outcome, expected) => {
+    owner.commit.mockResolvedValueOnce({ playerTag: "#PYLQGRJC", ...outcome });
     await expect(commitApprovedWeight(input)).resolves.toEqual(expected);
-    expect(defer.add).toHaveBeenLastCalledWith(expect.objectContaining({ deferredWeight: 135000, playerTag: "#PYLQGRJC" }));
+    expect(owner.commit).toHaveBeenLastCalledWith(
+      expect.objectContaining({ deferredWeight: 135000, playerTag: "#PYLQGRJC", expected: input.expected }),
+    );
+  });
+
+  it("never describes a failure as saved", () => {
+    for (const error of ["profile_not_found", "profile_lookup_failed", "write_failed", "entry_changed", "declined"] as const) {
+      expect(describeCommitError(error)).toMatch(/nothing|could not|no longer valid/i);
+    }
   });
 });

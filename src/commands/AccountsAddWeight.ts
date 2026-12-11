@@ -6,7 +6,9 @@
  */
 import {
   ActionRowBuilder,
+  ButtonBuilder,
   ButtonInteraction,
+  ButtonStyle,
   ComponentType,
   LabelBuilder,
   ModalBuilder,
@@ -20,12 +22,13 @@ import type { CoCService } from "../services/CoCService";
 import { listPlayerLinksForDiscordUser, normalizePlayerTag } from "../services/PlayerLinkService";
 import { prisma } from "../prisma";
 import {
+  WeightConflictUnconfirmedError,
   commitApprovedWeight,
   describeCommitError,
-  describeWeightConflict,
   formatWeightConflict,
   loadEffectiveWeight,
   parseClaimedWeight,
+  snapshotAndRequireConfirmation,
 } from "../services/WeightClaimReview";
 
 /** Permission targets: the dedicated one, plus the existing /defer add policy, whose grants also apply. */
@@ -133,43 +136,89 @@ export async function runAddWeightFlow(input: {
   await submitted.deferReply({ ephemeral: true });
   await button.editReply({ content: "Weight form submitted.", components: [] }).catch(() => undefined);
 
-  if (submitted.guildId !== input.guildId || !(await canAddWeight(submitted))) {
-    await submitted.editReply(DENIED);
-    return;
-  }
+  // Re-checked before the first read and again after any confirmation step.
+  const recheck = async (actor: Parameters<typeof canAddWeight>[0] & { guildId: string | null }): Promise<string | null> => {
+    if (actor.guildId !== input.guildId || !(await canAddWeight(actor))) return DENIED;
+    // The account must still belong to the member being viewed.
+    const link = await prisma.playerLink.findUnique({ where: { playerTag: tag }, select: { discordUserId: true } });
+    if (link?.discordUserId !== input.targetDiscordUserId) {
+      return `${tag} is no longer linked to this member, so nothing was saved.`;
+    }
+    return null;
+  };
   const parsed = parseClaimedWeight(submitted.fields.getTextInputValue("weight"));
   if (!parsed.ok) {
     await submitted.editReply(parsed.error);
     return;
   }
-  // The account must still belong to the member being viewed.
-  const link = await prisma.playerLink.findUnique({ where: { playerTag: tag }, select: { discordUserId: true } });
-  if (link?.discordUserId !== input.targetDiscordUserId) {
-    await submitted.editReply(`${tag} is no longer linked to this member, so nothing was saved.`);
+  const denied = await recheck(submitted);
+  if (denied) {
+    await submitted.editReply(denied);
     return;
   }
 
-  const before = await loadEffectiveWeight({ guildId: input.guildId, playerTag: tag });
-  const conflict = describeWeightConflict({ claimedWeight: parsed.weight, ...before });
+  const target = { guildId: input.guildId, channelId: submitted.channelId, playerTag: tag, claimedWeight: parsed.weight };
+  let snapshot;
+  try {
+    snapshot = await snapshotAndRequireConfirmation(target);
+  } catch (error) {
+    if (!(error instanceof WeightConflictUnconfirmedError)) throw error;
+    // An existing entry differs: nothing is written until the rep confirms exactly that entry.
+    const confirmId = `${modalId}:confirm`;
+    const prompt = await submitted.editReply({
+      content: `${error.describe()}\nRecord ${parsed.weight.toLocaleString("en-US")} anyway?`,
+      components: [
+        new ActionRowBuilder<ButtonBuilder>().addComponents(
+          new ButtonBuilder().setCustomId(confirmId).setLabel("Record anyway").setStyle(ButtonStyle.Danger),
+        ),
+      ],
+    });
+    let clicked: ButtonInteraction;
+    try {
+      clicked = await prompt.awaitMessageComponent({
+        componentType: ComponentType.Button,
+        time: STEP_TIMEOUT_MS,
+        filter: (candidate) => candidate.user.id === button.user.id && candidate.customId === confirmId,
+      });
+    } catch {
+      await submitted.editReply({ content: "Timed out. Nothing was saved.", components: [] }).catch(() => undefined);
+      return;
+    }
+    await clicked.deferUpdate();
+    const stillDenied = await recheck(clicked);
+    if (stillDenied) {
+      await submitted.editReply({ content: stillDenied, components: [] });
+      return;
+    }
+    try {
+      snapshot = await snapshotAndRequireConfirmation({ ...target, acknowledgedWeight: error.conflict.effectiveWeight });
+    } catch (again) {
+      if (!(again instanceof WeightConflictUnconfirmedError)) throw again;
+      await submitted.editReply({ content: "The existing weight changed while you were confirming. Nothing was saved; start again.", components: [] });
+      return;
+    }
+  }
+
   const result = await commitApprovedWeight({
     guildId: input.guildId,
     channelId: submitted.channelId,
     playerTag: tag,
     weight: parsed.weight,
     cocService: input.cocService,
+    expected: snapshot.version,
   });
   if (!result.ok) {
-    await submitted.editReply(describeCommitError(result.error));
+    await submitted.editReply({ content: describeCommitError(result.error), components: [] });
     return;
   }
   const after = await loadEffectiveWeight({ guildId: input.guildId, playerTag: tag });
   const lines = [
     `Recorded ${parsed.weight.toLocaleString("en-US")} for ${tag}.`,
-    formatWeightConflict(conflict, parsed.weight),
+    snapshot.conflict ? formatWeightConflict(snapshot.conflict, parsed.weight) : null,
     after.effectiveWeight !== null
       ? `Effective weight is now ${after.effectiveWeight.toLocaleString("en-US")} (${after.effectiveSource}).`
       : null,
   ].filter(Boolean);
-  await submitted.editReply(lines.join("\n"));
+  await submitted.editReply({ content: lines.join("\n"), components: [] });
   await input.onCommitted().catch(() => undefined);
 }

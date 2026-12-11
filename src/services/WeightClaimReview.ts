@@ -6,14 +6,16 @@
  */
 import type { CoCService } from "./CoCService";
 import { buildAccountsRows } from "./AccountRowsService";
+import type { Prisma } from "@prisma/client";
 import {
-  addWeightInputDefermentWithPlayerProfile,
+  commitWeightEntryAtomically,
   normalizePlayerTag,
   parseDeferWeightInput,
+  readWeightEntryVersion,
+  type WeightEntryVersion,
 } from "./WeightInputDefermentService";
 
-/** COMMITTING is a weight approval whose deferment write is in flight; it is retried, never skipped. */
-export type ClaimStatus = "NONE" | "PENDING" | "COMMITTING" | "APPROVED" | "REJECTED";
+export type ClaimStatus = "NONE" | "PENDING" | "APPROVED" | "REJECTED";
 export type ClaimComponent = "weight" | "base";
 
 export type ClaimState = {
@@ -65,8 +67,7 @@ export function evaluateDecision(
   },
 ): ClaimDecision {
   if (current.revision !== input.expectedRevision) return { ok: false, error: "stale" };
-  const retryingApproval = current.status === "COMMITTING" && input.decision === "APPROVE";
-  if (current.status !== "PENDING" && !retryingApproval) return { ok: false, error: "not_pending" };
+  if (current.status !== "PENDING") return { ok: false, error: "not_pending" };
   if (input.decision === "APPROVE") return { ok: true, status: "APPROVED", reasons: [], note: null };
   const allowed = new Set<string>(rejectionReasonsFor(input.component).map((reason) => reason.value));
   const reasons = [...new Set(input.reasons ?? [])];
@@ -93,13 +94,14 @@ export function describeDecisionError(error: Exclude<ClaimDecision, { ok: true }
   }
 }
 
-const AUTHORITATIVE_SOURCES = new Set(["FwaClanMemberCurrent", "FwaPlayerCatalog", "ExternalPlayerWeightCurrent"]);
+/** The only source that is not itself a recorded weight entry; it is the lowest-precedence fallback. */
+const FALLBACK_SOURCE = "PlayerCurrent";
 
 export type WeightConflict = {
   /** The weight existing precedence currently resolves, and where it comes from. */
   effectiveWeight: number | null;
   effectiveSource: string | null;
-  /** True when an authoritative source already reports a different weight than the claim. */
+  /** True when an existing weight entry already reports a different weight than the claim. */
   conflicts: boolean;
   /** What existing precedence will do with an approved claim; it is not decided here. */
   outcome: "no_existing_weight" | "matches" | "claim_higher_applies" | "claim_not_higher_ignored" | "unknown";
@@ -108,7 +110,8 @@ export type WeightConflict = {
 /**
  * Purpose: describe, without deciding, how a claimed weight relates to what existing precedence
  * resolves today. The resolver keeps the higher of an authoritative weight and a deferred one, and
- * this restates that rule; it adds none.
+ * this restates that rule; it adds none. Any recorded entry (FWA data, an external weight or an
+ * earlier deferment) that differs from the claim is a conflict the rep must confirm.
  */
 export function describeWeightConflict(input: {
   claimedWeight: number;
@@ -116,11 +119,10 @@ export function describeWeightConflict(input: {
   effectiveSource: string | null;
 }): WeightConflict {
   const { effectiveWeight, effectiveSource, claimedWeight } = input;
-  const authoritative = effectiveSource !== null && AUTHORITATIVE_SOURCES.has(effectiveSource);
   if (effectiveWeight === null || effectiveSource === null) {
     return { effectiveWeight: null, effectiveSource: null, conflicts: false, outcome: "no_existing_weight" };
   }
-  if (!authoritative) {
+  if (effectiveSource === FALLBACK_SOURCE) {
     return { effectiveWeight, effectiveSource, conflicts: false, outcome: "unknown" };
   }
   if (effectiveWeight === claimedWeight) {
@@ -138,9 +140,28 @@ export function describeWeightConflict(input: {
 export function formatWeightConflict(conflict: WeightConflict, claimedWeight: number): string | null {
   if (!conflict.conflicts) return null;
   const known = `${conflict.effectiveSource} reports ${conflict.effectiveWeight?.toLocaleString("en-US")}`;
+  const claimed = claimedWeight.toLocaleString("en-US");
+  if (conflict.effectiveSource === "WeightInputDeferment") {
+    return `⚠️ ${known} for this account. Recording ${claimed} replaces that entry, and the higher of it and any FWA weight is used.`;
+  }
   return conflict.outcome === "claim_higher_applies"
-    ? `⚠️ ${known}. Existing precedence keeps the higher of the two, so approving ${claimedWeight.toLocaleString("en-US")} would take effect.`
-    : `⚠️ ${known}. Existing precedence keeps the higher of the two, so approving ${claimedWeight.toLocaleString("en-US")} would not change the effective weight.`;
+    ? `⚠️ ${known}. Existing precedence keeps the higher of the two, so approving ${claimed} would take effect.`
+    : `⚠️ ${known}. Existing precedence keeps the higher of the two, so approving ${claimed} would not change the effective weight.`;
+}
+
+/** Raised when a write would cross an existing entry and the caller has not confirmed that entry. */
+export class WeightConflictUnconfirmedError extends Error {
+  constructor(
+    readonly conflict: WeightConflict,
+    readonly claimedWeight: number,
+  ) {
+    super("weight conflict needs confirmation");
+  }
+
+  /** Purpose: the message shown to the rep, with the confirmation they must give. */
+  describe(): string {
+    return formatWeightConflict(this.conflict, this.claimedWeight) ?? "An existing weight needs confirmation.";
+  }
 }
 
 /** Purpose: read the weight existing precedence resolves for one account, for conflict display. */
@@ -157,11 +178,50 @@ export async function loadEffectiveWeight(input: {
 
 export type CommitApprovedWeightResult =
   | { ok: true; outcome: "created" | "updated" }
-  | { ok: false; error: "profile_not_found" | "profile_lookup_failed" | "write_failed" };
+  | {
+      ok: false;
+      error:
+        | "profile_not_found"
+        | "profile_lookup_failed"
+        | "write_failed"
+        | "entry_changed"
+        | "declined";
+      /** Why a guard declined, when it did. */
+      reason?: string;
+    };
+
+export type WeightStateSnapshot = {
+  version: WeightEntryVersion;
+  conflict: WeightConflict | null;
+};
 
 /**
- * Purpose: record a rep-approved weight through the existing deferment owner. Only an explicit rep
- * action reaches this; a failure is reported as a failure and nothing is claimed as saved.
+ * Purpose: read, in this order, the version of the weight entries a commit will replace and how the
+ * claim relates to what is effective, and refuse (throw) when that crosses an existing entry the
+ * caller has not confirmed. `acknowledgedWeight` is the effective weight the rep was shown; a
+ * confirmation of an older state does not count, because the entry may have changed since.
+ */
+export async function snapshotAndRequireConfirmation(input: {
+  guildId: string;
+  channelId: string | null;
+  playerTag: string;
+  claimedWeight: number;
+  acknowledgedWeight?: number | null;
+}): Promise<WeightStateSnapshot> {
+  const version = await readWeightEntryVersion(input);
+  const effective = await loadEffectiveWeight(input);
+  const conflict = describeWeightConflict({ claimedWeight: input.claimedWeight, ...effective });
+  if (conflict.conflicts && input.acknowledgedWeight !== conflict.effectiveWeight) {
+    throw new WeightConflictUnconfirmedError(conflict, input.claimedWeight);
+  }
+  return { version, conflict: conflict.conflicts ? conflict : null };
+}
+
+/**
+ * Purpose: record a rep-approved weight through the deferment owner as one atomic unit: the fallback
+ * weight and the deferment change together or not at all, and only while the entries are as read in
+ * `expected`. `guard` runs first inside the same transaction (the caller claims its own decision
+ * there) so a duplicate, stale or no-longer-permitted approval writes nothing.
  */
 export async function commitApprovedWeight(input: {
   guildId: string;
@@ -169,22 +229,29 @@ export async function commitApprovedWeight(input: {
   playerTag: string;
   weight: number;
   cocService: Pick<CoCService, "getPlayerRaw">;
+  expected: WeightEntryVersion;
+  guard?: (tx: Prisma.TransactionClient) => Promise<string | null>;
 }): Promise<CommitApprovedWeightResult> {
-  const result = await addWeightInputDefermentWithPlayerProfile({
+  const result = await commitWeightEntryAtomically({
     guildId: input.guildId,
     channelId: input.channelId,
     playerTag: input.playerTag,
     deferredWeight: input.weight,
     cocService: input.cocService,
+    expected: input.expected,
+    guard: input.guard,
   });
   switch (result.outcome) {
-    case "created":
-    case "updated":
-      return { ok: true, outcome: result.outcome };
+    case "committed":
+      return { ok: true, outcome: result.result.outcome };
     case "player_profile_not_found":
       return { ok: false, error: "profile_not_found" };
     case "player_profile_lookup_failed":
       return { ok: false, error: "profile_lookup_failed" };
+    case "entry_changed":
+      return { ok: false, error: "entry_changed" };
+    case "declined":
+      return { ok: false, error: "declined", reason: result.reason };
     default:
       return { ok: false, error: "write_failed" };
   }
@@ -197,7 +264,11 @@ export function describeCommitError(error: Exclude<CommitApprovedWeightResult, {
       return "That player profile could not be found, so nothing was saved.";
     case "profile_lookup_failed":
       return "The player profile lookup failed, so nothing was saved. Try again.";
+    case "entry_changed":
+      return "A newer weight entry was recorded for this account while you were reviewing, so nothing was saved. Review it again.";
+    case "declined":
+      return "This approval is no longer valid, so nothing was saved.";
     case "write_failed":
-      return "The weight could not be saved. Try again.";
+      return "The weight could not be saved, and nothing was changed. Try again.";
   }
 }

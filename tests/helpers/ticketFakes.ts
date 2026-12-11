@@ -255,7 +255,15 @@ export function fakeTicketDb() {
     fwaPlayerCatalog: model(tables.catalog, () => ({})),
     ticketRecruitment: model(
       tables.recruitment,
-      () => ({ readyAt: null, reviewChannelId: null, reviewMessageId: null, reviewRequestedAt: null }),
+      () => ({
+        readyAt: null,
+        reviewChannelId: null,
+        reviewMessageId: null,
+        reviewRequestedAt: null,
+        reviewNotifiedAt: null,
+        reviewDirtyAt: null,
+        settledAt: null,
+      }),
       ["ticketId"],
     ),
     ticketRecruitmentAccount: model(
@@ -343,11 +351,21 @@ export function fakeTicketDb() {
     ),
     $transaction: vi.fn((work: (tx: any) => Promise<unknown>) => {
       const run = queue.then(async () => {
-        const saved = Object.values(tables).map((rows) => rows.map((row) => ({ ...row })));
+        const saved = Object.values(tables).map((rows) => rows.map((row) => ({ row, copy: { ...row } })));
         try {
           return await work(db);
         } catch (error) {
-          Object.values(tables).forEach((rows, index) => rows.splice(0, rows.length, ...saved[index]!));
+          // Restore each row in place, so references held by callers stay valid after a rollback.
+          Object.values(tables).forEach((rows, index) =>
+            rows.splice(
+              0,
+              rows.length,
+              ...saved[index]!.map(({ row, copy }) => {
+                Object.keys(row).forEach((key) => delete row[key]);
+                return Object.assign(row, copy);
+              }),
+            ),
+          );
           throw error;
         }
       });

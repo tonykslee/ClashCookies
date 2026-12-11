@@ -2,10 +2,15 @@
  * Purpose: sole owner of recruitment onboarding state inside a ticket: which linked accounts the
  * applicant intends to join with, their claimed weights and base screenshots, rep decisions, the one
  * review panel, and cleanup of the temporary screenshot copies. Applicant claims never reach
- * effective weight; only a rep's approval, through `commitApprovedWeight`, does.
+ * effective weight; only a rep's approval does, as one atomic unit with the claim's own decision.
+ *
+ * Concurrency: every mutation runs in a transaction that first takes the ticket row's lock with a
+ * conditional write on `status = OPEN`. Closing writes the same row, so a mutation either commits
+ * before a close begins or sees the ticket as not open; decisions are further conditional on the
+ * submission revision and (for bases) the screenshot they were shown.
  */
 import axios from "axios";
-import type { Ticket, TicketRecruitment, TicketRecruitmentAccount, TicketType } from "@prisma/client";
+import type { Prisma, Ticket, TicketRecruitment, TicketRecruitmentAccount, TicketType } from "@prisma/client";
 import { PermissionFlagsBits, type Guild, type Message, type TextChannel } from "discord.js";
 import { dozzleLog } from "../../helper/dozzleLogger";
 import { prisma } from "../../prisma";
@@ -19,6 +24,7 @@ import {
   evaluateDecision,
   loadEffectiveWeight,
   parseClaimedWeight,
+  snapshotAndRequireConfirmation,
   type ClaimComponent,
   type WeightConflict,
 } from "../WeightClaimReview";
@@ -26,6 +32,7 @@ import { isTicketOpeningEnabled } from "./ticketAvailability";
 import { describeTicketError } from "./ticketErrorLog";
 import {
   MAX_RECRUITMENT_ACCOUNTS,
+  PANEL_SETTLE_MS,
   buildReviewPanel,
   evidenceLabel,
   isEvidenceLabel,
@@ -38,12 +45,17 @@ export type RecruitmentDb = Pick<
   typeof prisma,
   "ticket" | "ticketType" | "ticketRecruitment" | "ticketRecruitmentAccount" | "$transaction"
 >;
+type Tables = Pick<Prisma.TransactionClient, "ticket" | "ticketRecruitment" | "ticketRecruitmentAccount" | "playerLink">;
 
 type LinkLite = { playerTag: string; playerName: string | null; verified: boolean; revoked: boolean };
 
 export type RecruitmentDeps = {
   listLinks(discordUserId: string): Promise<LinkLite[]>;
+  /** Whether the account is linked to the user, read inside the caller's transaction. */
+  isLinked(tx: Tables, playerTag: string, discordUserId: string): Promise<boolean>;
   loadEffectiveWeight: typeof loadEffectiveWeight;
+  /** Reads the weight entries a commit will replace and refuses an unconfirmed conflict. */
+  snapshotWeight: typeof snapshotAndRequireConfirmation;
   commitWeight: typeof commitApprovedWeight;
   now: () => Date;
 };
@@ -56,18 +68,27 @@ const defaultDeps: RecruitmentDeps = {
       verified: isPlayerLinkVerifiedForAutorole(link),
       revoked: link.verificationStatus === "REVOKED",
     })),
+  isLinked: async (tx, playerTag, discordUserId) =>
+    Boolean(
+      await tx.playerLink.findFirst({
+        where: { playerTag, discordUserId, verificationStatus: { not: "REVOKED" } },
+        select: { playerTag: true },
+      }),
+    ),
   loadEffectiveWeight,
+  snapshotWeight: snapshotAndRequireConfirmation,
   commitWeight: commitApprovedWeight,
   now: () => new Date(),
 };
 
 const STALE_BUTTON_TEXT = "This control is no longer valid for this ticket.";
 const NOT_OPEN_TEXT = "This ticket is not open.";
-const POST_SETTLE_MS = 60_000;
 const HISTORY_PAGE = 100;
-const HISTORY_PAGES = 5;
+/** Pages of channel history one scan may read before it must report that it is incomplete. */
+const HISTORY_PAGES = 100;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const ALLOWED_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const DISCORD_UNKNOWN_CHANNEL = 10003;
 const DISCORD_UNKNOWN_MESSAGE = 10008;
 
 export type RecruitmentContext = { ticket: Ticket; type: TicketType };
@@ -79,10 +100,18 @@ export type EvidenceAttachment = {
   size: number;
 };
 
+type EvidenceRef = { channelId: string; messageId: string };
+
 /** Purpose: read a Discord REST error code from an unknown failure. */
 function discordErrorCode(error: unknown): number | null {
   const code = (error as { code?: unknown } | null)?.code;
   return typeof code === "number" ? code : null;
+}
+
+/** Purpose: whether Discord definitively refused a request, so nothing was created. */
+function wasRefused(error: unknown): boolean {
+  const status = (error as { status?: unknown } | null)?.status;
+  return discordErrorCode(error) !== null && typeof status === "number" && status >= 400 && status < 500;
 }
 
 /** Purpose: accept only Discord-hosted image attachments of a sane size. */
@@ -113,6 +142,7 @@ export class TicketRecruitmentService {
     private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly deps: RecruitmentDeps = defaultDeps,
     private readonly fetchImage: (url: string) => Promise<Buffer> = downloadImage,
+    private readonly historyPages: number = HISTORY_PAGES,
   ) {}
 
   // ---- identity and authorization -------------------------------------------------------------
@@ -163,6 +193,29 @@ export class TicketRecruitmentService {
     return { ticket, type };
   }
 
+  /**
+   * Purpose: run a mutation only while the ticket is open, serialized with closing. The conditional
+   * write takes the ticket row's lock and is re-evaluated after any competing close commits.
+   */
+  private async withOpenTicket<T>(ticketId: string, work: (tx: Tables) => Promise<T>): Promise<T> {
+    return this.db.$transaction(async (tx) => {
+      const locked = await tx.ticket.updateMany({
+        where: { id: ticketId, status: "OPEN" },
+        data: { updatedAt: this.deps.now() },
+      });
+      if (locked.count === 0) throw new TicketConfigError(NOT_OPEN_TEXT);
+      return work(tx);
+    });
+  }
+
+  /** Purpose: mark the review panel as needing a refresh, in the same transaction as the change. */
+  private async touchPanel(tx: Tables, ticketId: string): Promise<void> {
+    await tx.ticketRecruitment.updateMany({
+      where: { ticketId, readyAt: { not: null } },
+      data: { reviewDirtyAt: this.deps.now() },
+    });
+  }
+
   // ---- state ------------------------------------------------------------------------------------
 
   /** Purpose: the ticket's recruitment row and selected accounts, in a stable order. */
@@ -182,25 +235,18 @@ export class TicketRecruitmentService {
     return (await this.deps.listLinks(openerUserId)).filter((link) => !link.revoked);
   }
 
-  private async ensureRecruitment(ticket: Ticket): Promise<void> {
-    await this.db.ticketRecruitment.upsert({
-      where: { ticketId: ticket.id },
-      create: { ticketId: ticket.id, guildId: ticket.guildId },
-      update: {},
-    });
-  }
-
   // ---- applicant actions ------------------------------------------------------------------------
 
   /**
    * Purpose: record exactly which linked accounts the applicant intends to join with. Every tag must
-   * still be linked to the applicant. Accounts dropped from the selection are returned so their
-   * screenshot copies can be deleted.
+   * still be linked to the applicant. The screenshot copy of a dropped account is deleted first and
+   * the change is refused if it cannot be, so a reference is never discarded while its image exists.
    */
   async selectAccounts(
     ctx: RecruitmentContext,
     tags: string[],
-  ): Promise<{ removed: TicketRecruitmentAccount[]; selected: TicketRecruitmentAccount[] }> {
+    guild: Guild,
+  ): Promise<{ selected: TicketRecruitmentAccount[] }> {
     const wanted = [...new Set(tags)];
     if (wanted.length === 0) throw new TicketConfigError("Choose at least one account.");
     if (wanted.length > MAX_RECRUITMENT_ACCOUNTS) {
@@ -212,20 +258,51 @@ export class TicketRecruitmentService {
     if (missing.length > 0) {
       throw new TicketConfigError(`${missing.join(", ")} is not linked to you. Use Link Account first.`);
     }
-    await this.ensureRecruitment(ctx.ticket);
     const existing = await this.db.ticketRecruitmentAccount.findMany({ where: { ticketId: ctx.ticket.id } });
     const removed = existing.filter((account) => !wanted.includes(account.playerTag));
-    for (const tag of wanted) {
-      if (existing.some((account) => account.playerTag === tag)) continue;
-      await this.db.ticketRecruitmentAccount.create({
-        data: { ticketId: ctx.ticket.id, playerTag: tag, playerName: linkByTag.get(tag)?.playerName ?? null },
-      });
-    }
     for (const account of removed) {
-      await this.db.ticketRecruitmentAccount.deleteMany({ where: { id: account.id } });
+      if (account.baseEvidenceChannelId && account.baseEvidenceMessageId) {
+        await this.deleteEvidenceCopy(guild, {
+          channelId: account.baseEvidenceChannelId,
+          messageId: account.baseEvidenceMessageId,
+        });
+      }
     }
+    await this.withOpenTicket(ctx.ticket.id, async (tx) => {
+      await tx.ticketRecruitment.upsert({
+        where: { ticketId: ctx.ticket.id },
+        create: { ticketId: ctx.ticket.id, guildId: ctx.ticket.guildId },
+        update: {},
+      });
+      for (const tag of wanted) {
+        if (!(await this.deps.isLinked(tx, tag, ctx.ticket.openerUserId))) {
+          throw new TicketConfigError(`${tag} is no longer linked to you. Use Link Account first.`);
+        }
+      }
+      for (const account of removed) {
+        // Conditional on the evidence we just deleted, so a screenshot attached meanwhile is not lost.
+        const gone = await tx.ticketRecruitmentAccount.deleteMany({
+          where: { id: account.id, baseEvidenceMessageId: account.baseEvidenceMessageId },
+        });
+        if (gone.count === 0) {
+          throw new TicketConfigError("That application changed while you were editing it. Try again.");
+        }
+      }
+      for (const tag of wanted) {
+        if (existing.some((account) => account.playerTag === tag)) continue;
+        try {
+          await tx.ticketRecruitmentAccount.create({
+            data: { ticketId: ctx.ticket.id, playerTag: tag, playerName: linkByTag.get(tag)?.playerName ?? null },
+          });
+        } catch (error) {
+          // A concurrent identical selection already added it.
+          if ((error as { code?: unknown } | null)?.code !== "P2002") throw error;
+        }
+      }
+      await this.touchPanel(tx, ctx.ticket.id);
+    });
     const { accounts } = await this.getState(ctx.ticket.id);
-    return { removed, selected: accounts };
+    return { selected: accounts };
   }
 
   /** Purpose: require one of the applicant's selected accounts that is still linked to them. */
@@ -246,51 +323,66 @@ export class TicketRecruitmentService {
     const parsed = parseClaimedWeight(input);
     if (!parsed.ok) throw new TicketConfigError(parsed.error);
     const account = await this.requireSelected(ctx, playerTag);
-    const saved = await this.db.ticketRecruitmentAccount.updateMany({
-      // An approval being written is never replaced underneath itself.
-      where: { id: account.id, weightStatus: { not: "COMMITTING" } },
-      data: {
-        claimedWeight: parsed.weight,
-        weightRevision: { increment: 1 },
-        weightStatus: "PENDING",
-        weightReasons: [],
-        weightNote: null,
-        weightDecidedByUserId: null,
-        weightDecidedAt: null,
-      },
+    await this.withOpenTicket(ctx.ticket.id, async (tx) => {
+      if (!(await this.deps.isLinked(tx, playerTag, ctx.ticket.openerUserId))) {
+        throw new TicketConfigError(`${playerTag} is no longer linked to you.`);
+      }
+      const saved = await tx.ticketRecruitmentAccount.updateMany({
+        where: { id: account.id },
+        data: {
+          claimedWeight: parsed.weight,
+          weightRevision: { increment: 1 },
+          weightStatus: "PENDING",
+          weightReasons: [],
+          weightNote: null,
+          weightDecidedByUserId: null,
+          weightDecidedAt: null,
+        },
+      });
+      if (saved.count === 0) throw new TicketConfigError("That account was removed from your application.");
+      await this.touchPanel(tx, ctx.ticket.id);
     });
-    if (saved.count === 0) throw new TicketConfigError("That weight is being approved right now. Try again in a moment.");
     return this.requireAccount(account.id);
   }
 
   /**
    * Purpose: record a new base screenshot revision from an already relayed copy. The previous copy is
-   * returned so the caller can delete it; the weight claim is not touched.
+   * deleted first and the submission refused if that fails, so no reference is dropped while its image
+   * exists. The caller deletes the new copy when this throws.
    */
-  async submitBase(
+  async recordBase(
     ctx: RecruitmentContext,
+    guild: Guild,
     playerTag: string,
-    evidence: { channelId: string; messageId: string },
-  ): Promise<{ account: TicketRecruitmentAccount; previous: { channelId: string; messageId: string } | null }> {
+    evidence: EvidenceRef,
+  ): Promise<TicketRecruitmentAccount> {
     const account = await this.requireSelected(ctx, playerTag);
     const previous =
       account.baseEvidenceChannelId && account.baseEvidenceMessageId
         ? { channelId: account.baseEvidenceChannelId, messageId: account.baseEvidenceMessageId }
         : null;
-    await this.db.ticketRecruitmentAccount.updateMany({
-      where: { id: account.id },
-      data: {
-        baseRevision: { increment: 1 },
-        baseStatus: "PENDING",
-        baseReasons: [],
-        baseNote: null,
-        baseDecidedByUserId: null,
-        baseDecidedAt: null,
-        baseEvidenceChannelId: evidence.channelId,
-        baseEvidenceMessageId: evidence.messageId,
-      },
+    if (previous) await this.deleteEvidenceCopy(guild, previous);
+    await this.withOpenTicket(ctx.ticket.id, async (tx) => {
+      if (!(await this.deps.isLinked(tx, playerTag, ctx.ticket.openerUserId))) {
+        throw new TicketConfigError(`${playerTag} is no longer linked to you.`);
+      }
+      const saved = await tx.ticketRecruitmentAccount.updateMany({
+        where: { id: account.id, baseEvidenceMessageId: previous?.messageId ?? null },
+        data: {
+          baseRevision: { increment: 1 },
+          baseStatus: "PENDING",
+          baseReasons: [],
+          baseNote: null,
+          baseDecidedByUserId: null,
+          baseDecidedAt: null,
+          baseEvidenceChannelId: evidence.channelId,
+          baseEvidenceMessageId: evidence.messageId,
+        },
+      });
+      if (saved.count === 0) throw new TicketConfigError("That submission changed while it was uploading. Try again.");
+      await this.touchPanel(tx, ctx.ticket.id);
     });
-    return { account: await this.requireAccount(account.id), previous };
+    return this.requireAccount(account.id);
   }
 
   /** Purpose: the revision a base screenshot will have once recorded, used to label its copy. */
@@ -300,32 +392,34 @@ export class TicketRecruitmentService {
 
   /**
    * Purpose: the applicant says they are finished. Every selected account needs a weight and a base
-   * that are pending or approved. Returns whether this is the first time, which posts the panel.
+   * that are pending or approved. Returns whether this is the first time.
    */
   async markReady(ctx: RecruitmentContext): Promise<{ firstTime: boolean }> {
-    const { accounts } = await this.getState(ctx.ticket.id);
-    if (accounts.length === 0) throw new TicketConfigError("Choose the accounts you are joining with first.");
-    const links = await this.listApplicantLinks(ctx.ticket.openerUserId);
-    const incomplete: string[] = [];
-    for (const account of accounts) {
-      if (!links.some((link) => link.playerTag === account.playerTag)) {
-        incomplete.push(`${account.playerTag}: no longer linked to you`);
-        continue;
+    return this.withOpenTicket(ctx.ticket.id, async (tx) => {
+      const accounts = await tx.ticketRecruitmentAccount.findMany({ where: { ticketId: ctx.ticket.id } });
+      if (accounts.length === 0) throw new TicketConfigError("Choose the accounts you are joining with first.");
+      const incomplete: string[] = [];
+      for (const account of accounts) {
+        if (!(await this.deps.isLinked(tx, account.playerTag, ctx.ticket.openerUserId))) {
+          incomplete.push(`${account.playerTag}: no longer linked to you`);
+          continue;
+        }
+        const missing = [
+          ["NONE", "REJECTED"].includes(account.weightStatus) ? "weight" : null,
+          ["NONE", "REJECTED"].includes(account.baseStatus) ? "base screenshot" : null,
+        ].filter(Boolean);
+        if (missing.length > 0) incomplete.push(`${account.playerTag}: needs ${missing.join(" and ")}`);
       }
-      const missing = [
-        ["NONE", "REJECTED"].includes(account.weightStatus) ? "weight" : null,
-        ["NONE", "REJECTED"].includes(account.baseStatus) ? "base screenshot" : null,
-      ].filter(Boolean);
-      if (missing.length > 0) incomplete.push(`${account.playerTag}: needs ${missing.join(" and ")}`);
-    }
-    if (incomplete.length > 0) {
-      throw new TicketConfigError(`Not ready yet:\n${incomplete.map((line) => `• ${line}`).join("\n")}`);
-    }
-    const first = await this.db.ticketRecruitment.updateMany({
-      where: { ticketId: ctx.ticket.id, readyAt: null },
-      data: { readyAt: this.deps.now() },
+      if (incomplete.length > 0) {
+        throw new TicketConfigError(`Not ready yet:\n${incomplete.map((line) => `• ${line}`).join("\n")}`);
+      }
+      const first = await tx.ticketRecruitment.updateMany({
+        where: { ticketId: ctx.ticket.id, readyAt: null },
+        data: { readyAt: this.deps.now() },
+      });
+      await this.touchPanel(tx, ctx.ticket.id);
+      return { firstTime: first.count > 0 };
     });
-    return { firstTime: first.count > 0 };
   }
 
   // ---- rep decisions ----------------------------------------------------------------------------
@@ -347,12 +441,16 @@ export class TicketRecruitmentService {
   }
 
   /**
-   * Purpose: apply one rep decision to the exact revision they were shown. An approved weight is
-   * written through the deferment owner first and only then marked approved; a failed write leaves it
-   * pending and is reported as a failure.
+   * Purpose: apply one rep decision to the exact submission the rep was shown. Authorization, linkage
+   * and the screenshot are re-checked now, not trusted from the click. A weight approval is one atomic
+   * unit with the weight write: the claim is marked approved inside the same transaction as the
+   * deferment and fallback weight, so a failed write leaves the claim pending and the weight
+   * unchanged, and a duplicate or stale approval writes nothing. A weight that crosses an existing
+   * entry needs `acknowledgedWeight` equal to that entry's current weight.
    */
   async decide(input: {
     ctx: RecruitmentContext;
+    guild: Guild;
     actorId: string;
     accountId: string;
     component: ClaimComponent;
@@ -361,10 +459,18 @@ export class TicketRecruitmentService {
     reasons?: string[];
     note?: string | null;
     channelId: string | null;
-    /** Required to approve a weight; unused for rejections. */
+    /** Required to approve a weight. */
     cocService?: Pick<CoCService, "getPlayerRaw">;
+    acknowledgedWeight?: number | null;
   }): Promise<TicketRecruitmentAccount> {
-    const { ctx, component } = input;
+    const { component } = input;
+    // Fresh: the ticket must still be open and the actor still staff.
+    const ctx = await this.requireStaff({
+      guild: input.guild,
+      ticketId: input.ctx.ticket.id,
+      userId: input.actorId,
+      channelId: input.ctx.ticket.channelId ?? "",
+    });
     const account = await this.loadForDecision(ctx, input.accountId);
     const current =
       component === "weight"
@@ -380,58 +486,118 @@ export class TicketRecruitmentService {
     if (!verdict.ok) throw new TicketConfigError(describeDecisionError(verdict.error));
 
     const now = this.deps.now();
-    const keys = component === "weight" ? WEIGHT_KEYS : BASE_KEYS;
-    const where = { id: account.id, [keys.revision]: input.revision };
-    const decided = {
-      [keys.reasons]: verdict.reasons,
-      [keys.note]: verdict.note,
-      [keys.by]: input.actorId,
-      [keys.at]: now,
-    };
+    const decided = (kind: "weight" | "base") =>
+      kind === "weight"
+        ? { weightStatus: verdict.status, weightReasons: verdict.reasons, weightNote: verdict.note, weightDecidedByUserId: input.actorId, weightDecidedAt: now }
+        : { baseStatus: verdict.status, baseReasons: verdict.reasons, baseNote: verdict.note, baseDecidedByUserId: input.actorId, baseDecidedAt: now };
 
     if (component === "weight" && verdict.status === "APPROVED") {
-      // The applicant must still own the account at decision time.
-      const links = await this.listApplicantLinks(ctx.ticket.openerUserId);
-      if (!links.some((link) => link.playerTag === account.playerTag)) {
-        throw new TicketConfigError(`${account.playerTag} is no longer linked to the applicant, so nothing was approved.`);
-      }
-      if (!input.cocService) throw new TicketConfigError("Weights cannot be approved right now.");
-      const claimed = await this.db.ticketRecruitmentAccount.updateMany({
-        where: { ...where, weightStatus: { in: ["PENDING", "COMMITTING"] } },
-        data: { weightStatus: "COMMITTING", weightDecidedByUserId: input.actorId },
-      });
-      if (claimed.count === 0) throw new TicketConfigError(describeDecisionError("stale"));
-      const written = await this.deps.commitWeight({
-        guildId: ctx.ticket.guildId,
-        channelId: input.channelId,
-        playerTag: account.playerTag,
-        weight: account.claimedWeight ?? 0,
-        cocService: input.cocService,
-      });
-      if (!written.ok) {
-        await this.db.ticketRecruitmentAccount.updateMany({
-          where: { ...where, weightStatus: "COMMITTING" },
-          data: { weightStatus: "PENDING", weightDecidedByUserId: null },
-        });
-        throw new TicketConfigError(describeCommitError(written.error));
-      }
-      const final = await this.db.ticketRecruitmentAccount.updateMany({
-        where: { ...where, weightStatus: "COMMITTING" },
-        data: { weightStatus: "APPROVED", ...decided },
-      });
-      if (final.count === 0) throw new TicketConfigError(describeDecisionError("stale"));
-      dozzleLog.info(`[ticket-recruitment] event=weight_approved ticket=${ctx.ticket.id} actor=${input.actorId}`);
-      return this.requireAccount(account.id);
+      return this.approveWeight(input, ctx, account, decided("weight"));
     }
 
-    const changed = await this.db.ticketRecruitmentAccount.updateMany({
-      where: { ...where, [keys.status]: "PENDING" },
-      data: { [keys.status]: verdict.status, ...decided },
+    let evidence: { messageId: string } | null = null;
+    if (component === "base" && verdict.status === "APPROVED") {
+      if (!account.baseEvidenceChannelId || !account.baseEvidenceMessageId) {
+        throw new TicketConfigError("There is no screenshot to approve. Ask the applicant to upload it again.");
+      }
+      const message = await this.readEvidenceCopy(input.guild, {
+        channelId: account.baseEvidenceChannelId,
+        messageId: account.baseEvidenceMessageId,
+      });
+      if (!message) {
+        throw new TicketConfigError("The screenshot is no longer in the ticket. Ask the applicant to upload it again.");
+      }
+      evidence = { messageId: account.baseEvidenceMessageId };
+    }
+    await this.withOpenTicket(ctx.ticket.id, async (tx) => {
+      if (verdict.status === "APPROVED" && !(await this.deps.isLinked(tx, account.playerTag, ctx.ticket.openerUserId))) {
+        throw new TicketConfigError(`${account.playerTag} is no longer linked to the applicant, so nothing was approved.`);
+      }
+      const changed = await tx.ticketRecruitmentAccount.updateMany({
+        where:
+          component === "weight"
+            ? { id: account.id, weightRevision: input.revision, weightStatus: "PENDING" }
+            : {
+                id: account.id,
+                baseRevision: input.revision,
+                baseStatus: "PENDING",
+                ...(evidence ? { baseEvidenceMessageId: evidence.messageId } : {}),
+              },
+        data: decided(component),
+      });
+      if (changed.count === 0) throw new TicketConfigError(describeDecisionError("stale"));
+      await this.touchPanel(tx, ctx.ticket.id);
     });
-    if (changed.count === 0) throw new TicketConfigError(describeDecisionError("stale"));
     dozzleLog.info(
       `[ticket-recruitment] event=${component}_${verdict.status.toLowerCase()} ticket=${ctx.ticket.id} actor=${input.actorId}`,
     );
+    return this.requireAccount(account.id);
+  }
+
+  /** Purpose: approve a weight claim and write the weight as one unit (see `decide`). */
+  private async approveWeight(
+    input: Parameters<TicketRecruitmentService["decide"]>[0],
+    ctx: RecruitmentContext,
+    account: TicketRecruitmentAccount,
+    approved: Prisma.TicketRecruitmentAccountUpdateManyMutationInput,
+  ): Promise<TicketRecruitmentAccount> {
+    if (account.claimedWeight === null) throw new TicketConfigError("There is no claimed weight to approve.");
+    if (!input.cocService) throw new TicketConfigError("Weights cannot be approved right now.");
+    const links = await this.listApplicantLinks(ctx.ticket.openerUserId);
+    if (!links.some((link) => link.playerTag === account.playerTag)) {
+      throw new TicketConfigError(`${account.playerTag} is no longer linked to the applicant, so nothing was approved.`);
+    }
+    // Throws WeightConflictUnconfirmedError until the rep has confirmed the entry they were shown.
+    const snapshot = await this.deps.snapshotWeight({
+      guildId: ctx.ticket.guildId,
+      channelId: input.channelId,
+      playerTag: account.playerTag,
+      claimedWeight: account.claimedWeight,
+      acknowledgedWeight: input.acknowledgedWeight,
+    });
+    const result = await this.deps.commitWeight({
+      guildId: ctx.ticket.guildId,
+      channelId: input.channelId,
+      playerTag: account.playerTag,
+      weight: account.claimedWeight,
+      cocService: input.cocService,
+      expected: snapshot.version,
+      guard: async (tx) => {
+        const open = await tx.ticket.updateMany({
+          where: { id: ctx.ticket.id, status: "OPEN" },
+          data: { updatedAt: this.deps.now() },
+        });
+        if (open.count === 0) return "ticket_not_open";
+        if (!(await this.deps.isLinked(tx, account.playerTag, ctx.ticket.openerUserId))) return "not_linked";
+        const claimed = await tx.ticketRecruitmentAccount.updateMany({
+          where: {
+            id: account.id,
+            weightRevision: input.revision,
+            weightStatus: "PENDING",
+            claimedWeight: account.claimedWeight,
+          },
+          data: approved,
+        });
+        if (claimed.count === 0) return "stale";
+        await this.touchPanel(tx, ctx.ticket.id);
+        return null;
+      },
+    });
+    if (!result.ok) {
+      if (result.error === "declined") {
+        throw new TicketConfigError(
+          result.reason === "stale"
+            ? describeDecisionError("stale")
+            : result.reason === "not_linked"
+              ? `${account.playerTag} is no longer linked to the applicant, so nothing was approved.`
+              : result.reason === "ticket_not_open"
+                ? NOT_OPEN_TEXT
+                : describeCommitError("declined"),
+        );
+      }
+      throw new TicketConfigError(describeCommitError(result.error));
+    }
+    dozzleLog.info(`[ticket-recruitment] event=weight_approved ticket=${ctx.ticket.id} actor=${input.actorId}`);
     return this.requireAccount(account.id);
   }
 
@@ -445,8 +611,9 @@ export class TicketRecruitmentService {
 
   /**
    * Purpose: keep the single review panel current. It is posted once, when the applicant first
-   * finishes, and edited in place afterwards. Safe to call repeatedly and after a restart: an
-   * unrecorded post is found by its footer before another is made.
+   * finishes, and edited in place afterwards. Safe to call repeatedly, concurrently and after a
+   * restart: posting is claimed with a pending marker, an unrecorded send is found by its footer
+   * before another is made, and a change made while rendering triggers another render.
    */
   async syncReviewPanel(guild: Guild, ticketId: string): Promise<void> {
     for (let round = 0; round < 3; round += 1) {
@@ -454,23 +621,29 @@ export class TicketRecruitmentService {
       if (!rendered) return;
       const { channel, payload, ticket, recruitment, fingerprint } = rendered;
       if (recruitment.reviewMessageId) {
-        const existing = await channel.messages.fetch(recruitment.reviewMessageId).catch((error: unknown) => {
-          if (discordErrorCode(error) === DISCORD_UNKNOWN_MESSAGE) return null;
-          throw error;
-        });
-        if (existing) {
-          await existing.edit(payload);
-        } else {
+        let existing: Message | null = null;
+        try {
+          existing = await channel.messages.fetch(recruitment.reviewMessageId);
+        } catch (error) {
+          if (discordErrorCode(error) !== DISCORD_UNKNOWN_MESSAGE) throw error;
+        }
+        if (!existing) {
+          // Deleted: forget it and post a fresh one (without another ping) on the next round.
           await this.db.ticketRecruitment.updateMany({
             where: { ticketId, reviewMessageId: recruitment.reviewMessageId },
             data: { reviewMessageId: null, reviewChannelId: null },
           });
           continue;
         }
+        await existing.edit(payload);
       } else if (!(await this.postReviewPanel(guild, channel, ticket, recruitment, payload))) {
         return;
       }
-      // If anything changed while rendering and editing, render again so the panel is not stale.
+      // Delivered: clear the dirty mark unless something changed after it was read.
+      await this.db.ticketRecruitment.updateMany({
+        where: { ticketId, reviewDirtyAt: recruitment.reviewDirtyAt },
+        data: { reviewDirtyAt: null },
+      });
       const after = await this.renderReviewPanel(guild, ticketId);
       if (!after || after.fingerprint === fingerprint) return;
     }
@@ -514,7 +687,11 @@ export class TicketRecruitmentService {
     return { channel, payload, ticket, recruitment, fingerprint };
   }
 
-  /** Purpose: post the panel once, reconciling an unrecorded earlier attempt. Returns whether it exists now. */
+  /**
+   * Purpose: post the panel once. The attempt is claimed first (and the one allowed ping recorded
+   * with it), an unconfirmed earlier attempt is searched for before anything is sent, and nothing is
+   * posted while that search cannot cover the whole channel. Returns whether the panel now exists.
+   */
   private async postReviewPanel(
     guild: Guild,
     channel: TextChannel,
@@ -523,14 +700,14 @@ export class TicketRecruitmentService {
     payload: ReturnType<typeof buildReviewPanel>,
   ): Promise<boolean> {
     const now = this.deps.now();
-    const stale = new Date(now.getTime() - POST_SETTLE_MS);
+    const stale = new Date(now.getTime() - PANEL_SETTLE_MS);
     const claimed = await this.db.ticketRecruitment.updateMany({
       where: {
         ticketId: ticket.id,
         reviewMessageId: null,
         OR: [{ reviewRequestedAt: null }, { reviewRequestedAt: { lt: stale } }],
       },
-      data: { reviewRequestedAt: now },
+      data: { reviewRequestedAt: now, reviewNotifiedAt: recruitment.reviewNotifiedAt ?? now },
     });
     if (claimed.count === 0) return false;
 
@@ -545,15 +722,28 @@ export class TicketRecruitmentService {
         return true;
       }
     }
-    const roles = await guild.roles.fetch();
+    // Only the very first post may ping, and only the roles the type already configures.
+    const ping = recruitment.reviewNotifiedAt === null;
     const type = await this.db.ticketType.findFirst({ where: { id: ticket.typeId } });
-    const mentionRoleIds = (type?.mentionRoleIds ?? []).filter((roleId) => roles.has(roleId));
-    // Only this first post may ping, and only the roles the type already configures.
-    const message = await channel.send({
-      ...payload,
-      content: mentionRoleIds.length > 0 ? mentionRoleIds.map((id) => `<@&${id}>`).join(" ") : undefined,
-      allowedMentions: { parse: [], roles: mentionRoleIds },
-    });
+    const roles = ping ? await guild.roles.fetch() : null;
+    const mentionRoleIds = ping ? (type?.mentionRoleIds ?? []).filter((roleId) => roles?.has(roleId)) : [];
+    let message: Message;
+    try {
+      message = await channel.send({
+        ...payload,
+        content: mentionRoleIds.length > 0 ? mentionRoleIds.map((id) => `<@&${id}>`).join(" ") : undefined,
+        allowedMentions: { parse: [], roles: mentionRoleIds },
+      });
+    } catch (error) {
+      if (wasRefused(error)) {
+        // Nothing was posted, so the attempt (and its ping) did not happen.
+        await this.db.ticketRecruitment.updateMany({
+          where: { ticketId: ticket.id, reviewMessageId: null },
+          data: { reviewRequestedAt: null, reviewNotifiedAt: recruitment.reviewNotifiedAt },
+        });
+      }
+      throw error;
+    }
     await this.db.ticketRecruitment.updateMany({
       where: { ticketId: ticket.id },
       data: { reviewMessageId: message.id, reviewChannelId: channel.id, reviewRequestedAt: null },
@@ -561,15 +751,19 @@ export class TicketRecruitmentService {
     return true;
   }
 
+  /** Purpose: find the bot's panel for a ticket anywhere in the channel's history. */
   private async findReviewPanel(channel: TextChannel, number: number): Promise<Message | null> {
     const botId = channel.client?.user?.id;
-    const messages = await channel.messages.fetch({ limit: HISTORY_PAGE });
-    for (const message of messages.values()) {
-      if (message.author?.id === botId && message.embeds?.some((embed) => embed.footer?.text === reviewFooter(number))) {
-        return message;
+    let found: Message | null = null;
+    const scan = await this.scanHistory(channel, (message) => {
+      if (!found && message.author?.id === botId && message.embeds?.some((embed) => embed.footer?.text === reviewFooter(number))) {
+        found = message;
       }
+    });
+    if (!found && !scan.complete) {
+      throw new TicketConfigError("The review panel could not be searched for in this long ticket. It will be retried.");
     }
-    return null;
+    return found;
   }
 
   /** Purpose: refresh the panel without letting a Discord failure undo a saved change. */
@@ -581,18 +775,39 @@ export class TicketRecruitmentService {
     }
   }
 
+  /**
+   * Purpose: tickets whose panel was never delivered or is behind (for example after a restart
+   * mid-post or mid-edit). Recovery refreshes them.
+   */
+  async panelsNeedingSync(limit: number): Promise<Array<{ ticketId: string; guildId: string }>> {
+    const rows = await this.db.ticketRecruitment.findMany({
+      where: {
+        readyAt: { not: null },
+        settledAt: null,
+        OR: [{ reviewMessageId: null }, { reviewDirtyAt: { not: null } }],
+      },
+      take: limit,
+    });
+    return rows.map((row) => ({ ticketId: row.ticketId, guildId: row.guildId }));
+  }
+
   // ---- temporary screenshot copies ----------------------------------------------------------------
 
   /**
    * Purpose: copy an uploaded screenshot into the ticket channel as the bot's own message, so it can
    * be deleted when the ticket closes. The bytes pass through memory only; nothing is stored by Dusk.
+   * Refused once the ticket is no longer open, so nothing is posted during closure.
    */
   async relayEvidence(
     channel: TextChannel,
     attachment: EvidenceAttachment,
-    label: { number: number; playerTag: string; revision: number },
+    label: { number: number; playerTag: string; revision: number; ticketId?: string },
   ): Promise<Message> {
     validateEvidenceAttachment(attachment);
+    if (label.ticketId) {
+      const open = await this.db.ticket.findFirst({ where: { id: label.ticketId, status: "OPEN" } });
+      if (!open) throw new TicketConfigError(NOT_OPEN_TEXT);
+    }
     const data = await this.fetchImage(attachment.url);
     if (data.length === 0 || data.length > MAX_IMAGE_BYTES) {
       throw new TicketConfigError("The base screenshot must be smaller than 8 MB.");
@@ -605,85 +820,120 @@ export class TicketRecruitmentService {
     });
   }
 
-  /** Purpose: delete one recorded copy; a copy that is already gone counts as deleted. */
-  async deleteEvidenceCopy(guild: Guild, ref: { channelId: string; messageId: string }): Promise<void> {
-    const channel = (await guild.channels.fetch(ref.channelId).catch(() => null)) as TextChannel | null;
-    if (!channel) return;
-    const message = await channel.messages.fetch(ref.messageId).catch((error: unknown) => {
+  /**
+   * Purpose: read one recorded copy. Returns null only when Discord says the channel or message does
+   * not exist; any other failure is thrown, so an API error is never taken for a deletion.
+   */
+  async readEvidenceCopy(guild: Guild, ref: EvidenceRef): Promise<Message | null> {
+    let channel: TextChannel | null;
+    try {
+      channel = (await guild.channels.fetch(ref.channelId)) as TextChannel | null;
+    } catch (error) {
+      if (discordErrorCode(error) === DISCORD_UNKNOWN_CHANNEL) return null;
+      throw error;
+    }
+    if (!channel) return null;
+    if (!channel.messages?.fetch) throw new TicketConfigError("The screenshot's channel could not be checked.");
+    try {
+      return await channel.messages.fetch(ref.messageId);
+    } catch (error) {
       if (discordErrorCode(error) === DISCORD_UNKNOWN_MESSAGE) return null;
       throw error;
-    });
-    if (message) await message.delete().catch((error: unknown) => {
+    }
+  }
+
+  /** Purpose: delete one recorded copy; one that is genuinely gone counts as deleted, an API error does not. */
+  async deleteEvidenceCopy(guild: Guild, ref: EvidenceRef): Promise<void> {
+    const message = await this.readEvidenceCopy(guild, ref);
+    if (!message) return;
+    try {
+      await message.delete();
+    } catch (error) {
       if (discordErrorCode(error) !== DISCORD_UNKNOWN_MESSAGE) throw error;
-    });
+    }
+  }
+
+  /** Purpose: read a channel's history newest first, reporting whether it was read to the beginning. */
+  private async scanHistory(
+    channel: TextChannel,
+    visit: (message: Message) => Promise<void> | void,
+  ): Promise<{ complete: boolean }> {
+    let before: string | undefined;
+    for (let page = 0; page < this.historyPages; page += 1) {
+      const batch = await channel.messages.fetch({ limit: HISTORY_PAGE, ...(before ? { before } : {}) });
+      if (batch.size === 0) return { complete: true };
+      let oldest: bigint | null = null;
+      for (const message of [...batch.values()]) {
+        await visit(message);
+        const id = BigInt(message.id);
+        if (oldest === null || id < oldest) oldest = id;
+      }
+      if (batch.size < HISTORY_PAGE) return { complete: true };
+      before = String(oldest);
+    }
+    return { complete: false };
   }
 
   /**
    * Purpose: delete every temporary screenshot copy in a ticket before it is archived and deleted:
-   * the recorded ones, then any unrecorded one found by its label. Throws if any deletion fails so
-   * closing retries instead of proceeding.
+   * the recorded ones, then any unrecorded one found by its label. A reference is cleared only after
+   * its copy is confirmed gone. Throws, leaving the rest in place to retry, on any deletion error or
+   * if the history scan could not reach the start of the channel, so closing is never reported
+   * complete over a screenshot that may remain.
    */
   async cleanupEvidence(guild: Guild, ticket: Ticket, channel: TextChannel): Promise<number> {
-    let deleted = 0;
     const { recruitment, accounts } = await this.getState(ticket.id);
     if (!recruitment) return 0;
+    let deleted = 0;
     for (const account of accounts) {
-      if (account.baseEvidenceChannelId && account.baseEvidenceMessageId) {
-        await this.deleteEvidenceCopy(guild, {
-          channelId: account.baseEvidenceChannelId,
-          messageId: account.baseEvidenceMessageId,
-        });
-        deleted += 1;
-      }
+      if (!account.baseEvidenceChannelId || !account.baseEvidenceMessageId) continue;
+      await this.deleteEvidenceCopy(guild, {
+        channelId: account.baseEvidenceChannelId,
+        messageId: account.baseEvidenceMessageId,
+      });
+      await this.db.ticketRecruitmentAccount.updateMany({
+        where: { id: account.id, baseEvidenceMessageId: account.baseEvidenceMessageId },
+        data: { baseEvidenceChannelId: null, baseEvidenceMessageId: null },
+      });
+      deleted += 1;
     }
     // A copy posted but never recorded, for example across a crash, is found by its label.
     const botId = channel.client?.user?.id;
-    let before: string | undefined;
-    for (let page = 0; page < HISTORY_PAGES; page += 1) {
-      const messages = await channel.messages.fetch({ limit: HISTORY_PAGE, ...(before ? { before } : {}) });
-      if (messages.size === 0) break;
-      for (const message of messages.values()) {
-        if (message.author?.id === botId && isEvidenceLabel(message.content, ticket.number)) {
-          await message.delete().catch((error: unknown) => {
-            if (discordErrorCode(error) !== DISCORD_UNKNOWN_MESSAGE) throw error;
-          });
-          deleted += 1;
+    const scan = await this.scanHistory(channel, async (message) => {
+      if (message.author?.id === botId && isEvidenceLabel(message.content, ticket.number)) {
+        try {
+          await message.delete();
+        } catch (error) {
+          if (discordErrorCode(error) !== DISCORD_UNKNOWN_MESSAGE) throw error;
         }
-        before = message.id;
+        deleted += 1;
       }
-      if (messages.size < HISTORY_PAGE) break;
+    });
+    if (!scan.complete) {
+      dozzleLog.warn(`[ticket-recruitment] event=evidence_scan_incomplete ticket=${ticket.id}`);
+      throw new TicketConfigError(
+        "Screenshot cleanup could not check this ticket's whole history, so it was kept and will be retried.",
+      );
     }
-    await this.clearEvidenceReferences(ticket.id);
     dozzleLog.info(`[ticket-recruitment] event=evidence_cleanup ticket=${ticket.id} deleted=${deleted}`);
     return deleted;
   }
 
-  /** Purpose: forget every screenshot reference, once the copies are deleted or the channel is gone. */
-  async clearEvidenceReferences(ticketId: string): Promise<void> {
+  /**
+   * Purpose: the ticket reached a terminal state and its channel is gone. Forget screenshot references
+   * and stop recovery from touching its panel.
+   */
+  async settle(ticketId: string): Promise<void> {
     await this.db.ticketRecruitmentAccount.updateMany({
       where: { ticketId },
       data: { baseEvidenceChannelId: null, baseEvidenceMessageId: null },
     });
+    await this.db.ticketRecruitment.updateMany({
+      where: { ticketId },
+      data: { settledAt: this.deps.now(), reviewDirtyAt: null, reviewRequestedAt: null },
+    });
   }
 }
-
-const WEIGHT_KEYS = {
-  revision: "weightRevision",
-  status: "weightStatus",
-  reasons: "weightReasons",
-  note: "weightNote",
-  by: "weightDecidedByUserId",
-  at: "weightDecidedAt",
-} as const;
-
-const BASE_KEYS = {
-  revision: "baseRevision",
-  status: "baseStatus",
-  reasons: "baseReasons",
-  note: "baseNote",
-  by: "baseDecidedByUserId",
-  at: "baseDecidedAt",
-} as const;
 
 /** Purpose: read an image from Discord's CDN into memory, bounded in size and without redirects. */
 async function downloadImage(url: string): Promise<Buffer> {

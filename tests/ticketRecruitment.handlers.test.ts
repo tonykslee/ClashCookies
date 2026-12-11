@@ -7,6 +7,7 @@ import {
 } from "../src/commands/TicketRecruitment";
 import { ticketRecruitmentService as service } from "../src/services/tickets/TicketRecruitmentService";
 import { TicketConfigError } from "../src/services/tickets/ticketValidation";
+import { WeightConflictUnconfirmedError } from "../src/services/WeightClaimReview";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -45,19 +46,22 @@ describe("applicant submission", () => {
     expect(interaction.editReply.mock.calls[0][0].content).toContain("Enter a weight");
   });
 
-  it("copies the screenshot, records it, deletes the replaced copy and refreshes the panel", async () => {
+  it("copies the screenshot, records it through the service and refreshes the panel", async () => {
     vi.spyOn(service, "requireApplicant").mockResolvedValue(ctx);
     vi.spyOn(service, "submitWeight").mockResolvedValue({} as any);
     vi.spyOn(service, "nextBaseRevision").mockResolvedValue(2);
     const copy = { id: "m2", delete: vi.fn() };
     const relay = vi.spyOn(service, "relayEvidence").mockResolvedValue(copy as any);
-    const previous = { channelId: "c", messageId: "m1" };
-    vi.spyOn(service, "submitBase").mockResolvedValue({ account: {} as any, previous });
-    const del = vi.spyOn(service, "deleteEvidenceCopy").mockResolvedValue();
+    const record = vi.spyOn(service, "recordBase").mockResolvedValue({} as any);
     const sync = vi.spyOn(service, "syncReviewPanelSafely").mockResolvedValue();
     await handleRecruitmentModal(modal(file), {} as any);
-    expect(relay).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ url: file.url }), { number: 3, playerTag: "#PYLQGRJC", revision: 2 });
-    expect(del).toHaveBeenCalledWith(expect.anything(), previous);
+    expect(relay).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ url: file.url }),
+      { number: 3, playerTag: "#PYLQGRJC", revision: 2, ticketId: "t1" },
+    );
+    expect(record).toHaveBeenCalledWith(ctx, expect.anything(), "#PYLQGRJC", { channelId: "c", messageId: "m2" });
+    expect(copy.delete).not.toHaveBeenCalled();
     expect(sync).toHaveBeenCalled();
   });
 
@@ -66,7 +70,7 @@ describe("applicant submission", () => {
     vi.spyOn(service, "nextBaseRevision").mockResolvedValue(1);
     const copy = { id: "m2", delete: vi.fn(async () => undefined) };
     vi.spyOn(service, "relayEvidence").mockResolvedValue(copy as any);
-    vi.spyOn(service, "submitBase").mockRejectedValue(new TicketConfigError("no longer linked"));
+    vi.spyOn(service, "recordBase").mockRejectedValue(new TicketConfigError("no longer linked"));
     const interaction = modal(file, "");
     await handleRecruitmentModal(interaction, {} as any);
     expect(copy.delete).toHaveBeenCalled();
@@ -85,27 +89,30 @@ describe("rep approval", () => {
   const button = (id: string) => base({ customId: id, channelId: "c", user: { id: "rep" } });
   const account = { id: "a1", playerTag: "#PYLQGRJC", claimedWeight: 135000, weightRevision: 1 } as any;
 
-  it("asks for explicit acknowledgement before approving a weight that conflicts", async () => {
+  it("asks for explicit acknowledgement of the entry shown before approving a conflicting weight", async () => {
     vi.spyOn(service, "requireStaff").mockResolvedValue(ctx);
-    vi.spyOn(service, "loadForDecision").mockResolvedValue(account);
-    vi.spyOn(service, "conflictFor").mockResolvedValue({
+    const conflict = {
       effectiveWeight: 150000, effectiveSource: "FwaClanMemberCurrent", conflicts: true, outcome: "claim_not_higher_ignored",
-    });
-    const decide = vi.spyOn(service, "decide");
+    } as const;
+    const decide = vi.spyOn(service, "decide").mockRejectedValue(new WeightConflictUnconfirmedError(conflict, 135000));
     const interaction = button("ticket:rec:ap:t1:a1:w:1");
     await handleRecruitmentButton(interaction, {} as any);
-    expect(decide).not.toHaveBeenCalled();
+    expect(decide).toHaveBeenCalledWith(expect.objectContaining({ acknowledgedWeight: null }));
     const payload = interaction.editReply.mock.calls[0][0];
     expect(payload.content).toContain("FwaClanMemberCurrent reports 150,000");
-    expect(payload.components[0].toJSON().components[0].label).toBe("Approve anyway");
+    const approveAnyway = payload.components[0].toJSON().components[0];
+    expect(approveAnyway.label).toBe("Approve anyway");
+    expect(approveAnyway.custom_id).toBe("ticket:rec:ap:t1:a1:w:1:ack150000");
   });
 
   it("approves once acknowledged and refreshes the panel", async () => {
     vi.spyOn(service, "requireStaff").mockResolvedValue(ctx);
     const decide = vi.spyOn(service, "decide").mockResolvedValue(account);
     const sync = vi.spyOn(service, "syncReviewPanelSafely").mockResolvedValue();
-    await handleRecruitmentButton(button("ticket:rec:ap:t1:a1:w:1:ack"), { id: "coc" } as any);
-    expect(decide).toHaveBeenCalledWith(expect.objectContaining({ revision: 1, decision: "APPROVE", actorId: "rep" }));
+    await handleRecruitmentButton(button("ticket:rec:ap:t1:a1:w:1:ack150000"), { id: "coc" } as any);
+    expect(decide).toHaveBeenCalledWith(
+      expect.objectContaining({ revision: 1, decision: "APPROVE", actorId: "rep", acknowledgedWeight: 150000 }),
+    );
     expect(sync).toHaveBeenCalled();
   });
 

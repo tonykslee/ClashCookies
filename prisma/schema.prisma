@@ -3330,6 +3330,12 @@ model TicketRecruitment {
   reviewMessageId   String?
   /// Set before posting the review panel and cleared once its id is saved.
   reviewRequestedAt DateTime?
+  /// Set (at most once) when the first post, which may mention staff roles, is attempted.
+  reviewNotifiedAt  DateTime?
+  /// Set by every change the panel should show and cleared once a render of it was delivered.
+  reviewDirtyAt     DateTime?
+  /// Set when the ticket reached a terminal state; recovery ignores it from then on.
+  settledAt         DateTime?
   createdAt         DateTime                   @default(now())
   updatedAt         DateTime                   @updatedAt
   ticket            Ticket                     @relation(fields: [ticketId], references: [id], onDelete: Cascade)

@@ -102,4 +102,4 @@ Do not roll back the release or its migrations to turn tickets off. Ticket recor
 
 ## Recruitment onboarding gate
 
-`recruitment` is off for every type and is not part of the pilot. Enable it per type only after closure has been verified with a test screenshot (see [Recruitment onboarding and screenshots](ticket-closure.md#recruitment-onboarding-and-screenshots)). Deploying it needs the `20261212120000_add_ticket_recruitment` migration, which adds one boolean column (default false) and two new tables; disabling the type stops new intake and existing tickets still clean up on close.
+`recruitment` is off for every type and is not part of the pilot. Enable it per type only after closure has been verified with a test screenshot (see [Recruitment onboarding and screenshots](ticket-closure.md#recruitment-onboarding-and-screenshots)). Deploying it needs the `20261212120000_add_ticket_recruitment` migration, which adds one boolean column (default false) and two new tables, and is not yet applied anywhere; disabling the type stops new intake and existing tickets still clean up on close.

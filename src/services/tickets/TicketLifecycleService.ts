@@ -170,7 +170,7 @@ export class TicketLifecycleService {
     private readonly db: TicketLifecycleDb = prisma,
     private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly now: () => Date = () => new Date(),
-    private readonly recruitment: Pick<TicketRecruitmentService, "cleanupEvidence" | "clearEvidenceReferences"> = new TicketRecruitmentService(
+    private readonly recruitment: Pick<TicketRecruitmentService, "cleanupEvidence" | "settle" | "panelsNeedingSync" | "syncReviewPanelSafely"> = new TicketRecruitmentService(
       db,
       env,
     ),
@@ -432,6 +432,11 @@ export class TicketLifecycleService {
           dozzleLog.warn(`[ticket] event=recovery_failed ticket=${ticket.id} ${describeTicketError(error)}`);
           if (ticket.status !== "PROVISIONING") await this.reportBlockedClose(guild, ticket, error);
         }
+      }
+      // Review panels whose post or last edit did not finish before a restart.
+      for (const panel of await this.recruitment.panelsNeedingSync(RECOVERY_BATCH_SIZE)) {
+        const guild = client.guilds.cache.get(panel.guildId);
+        if (guild) await this.recruitment.syncReviewPanelSafely(guild, panel.ticketId);
       }
     } finally {
       this.recovering = false;
@@ -1185,7 +1190,7 @@ export class TicketLifecycleService {
 
   /** Purpose: drop screenshot references once a ticket can no longer hold their copies; best effort. */
   private async forgetEvidence(ticketId: string): Promise<void> {
-    await this.recruitment.clearEvidenceReferences(ticketId).catch((error: unknown) => {
+    await this.recruitment.settle(ticketId).catch((error: unknown) => {
       dozzleLog.warn(`[ticket] event=evidence_reference_clear_failed ticket=${ticketId} ${describeTicketError(error)}`);
     });
   }

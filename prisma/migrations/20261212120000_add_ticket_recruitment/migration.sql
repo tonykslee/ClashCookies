@@ -8,6 +8,9 @@ CREATE TABLE "TicketRecruitment" (
     "reviewChannelId" TEXT,
     "reviewMessageId" TEXT,
     "reviewRequestedAt" TIMESTAMP(3),
+    "reviewNotifiedAt" TIMESTAMP(3),
+    "reviewDirtyAt" TIMESTAMP(3),
+    "settledAt" TIMESTAMP(3),
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" TIMESTAMP(3) NOT NULL,
 

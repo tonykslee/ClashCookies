@@ -41,7 +41,7 @@ import {
   parseDecisionKey,
 } from "../services/tickets/ticketRecruitmentView";
 import { TicketConfigError } from "../services/tickets/ticketValidation";
-import { CLAIM_NOTE_LIMIT, formatWeightConflict, rejectionReasonsFor } from "../services/WeightClaimReview";
+import { CLAIM_NOTE_LIMIT, WeightConflictUnconfirmedError, rejectionReasonsFor } from "../services/WeightClaimReview";
 
 const service = ticketRecruitmentService;
 const GENERIC_FAILURE = "Something went wrong. Nothing was lost; try again shortly.";
@@ -159,16 +159,7 @@ async function showAccountPicker(interaction: ButtonInteraction, ticketId: strin
 async function saveAccounts(interaction: StringSelectMenuInteraction, ticketId: string): Promise<void> {
   await interaction.deferUpdate();
   const ctx = await applicant(interaction, ticketId);
-  const { removed, selected } = await service.selectAccounts(ctx, [...interaction.values]);
-  for (const account of removed) {
-    if (account.baseEvidenceChannelId && account.baseEvidenceMessageId) {
-      await service
-        .deleteEvidenceCopy(interaction.guild!, { channelId: account.baseEvidenceChannelId, messageId: account.baseEvidenceMessageId })
-        .catch((error: unknown) =>
-          dozzleLog.warn(`[ticket-recruitment] event=evidence_delete_failed ticket=${ticketId} ${describeTicketError(error)}`),
-        );
-    }
-  }
+  const { selected } = await service.selectAccounts(ctx, [...interaction.values], interaction.guild!);
   await interaction.editReply({
     content: `Selected: ${selected.map((account) => `\`${account.playerTag}\``).join(", ")}. Use **Add Weight** for each, then **Done**.`,
     components: [],
@@ -292,16 +283,16 @@ async function submitClaim(interaction: ModalSubmitInteraction, rest: string): P
     const copy = await service.relayEvidence(
       channel,
       { url: file.url, name: file.name, contentType: file.contentType, size: file.size },
-      { number: ctx.ticket.number, playerTag: tag, revision },
+      { number: ctx.ticket.number, playerTag: tag, revision, ticketId: ctx.ticket.id },
     );
     try {
-      const { previous } = await service.submitBase(ctx, tag, { channelId: channel.id, messageId: copy.id });
-      if (previous) {
-        await service.deleteEvidenceCopy(interaction.guild!, previous).catch(() => undefined);
-      }
+      await service.recordBase(ctx, interaction.guild!, tag, { channelId: channel.id, messageId: copy.id });
     } catch (error) {
-      // The copy is not recorded, so remove it now rather than leave an image behind.
-      await copy.delete().catch(() => undefined);
+      // The copy is not recorded, so remove it now. If that fails too it is still labelled, and
+      // closing the ticket deletes it before anything is archived.
+      await copy.delete().catch((deleteError: unknown) =>
+        dozzleLog.warn(`[ticket-recruitment] event=unrecorded_copy_delete_failed ticket=${ctx.ticket.id} ${describeTicketError(deleteError)}`),
+      );
       throw error;
     }
     done.push("base screenshot saved for review");
@@ -357,37 +348,39 @@ async function showDecision(interaction: StringSelectMenuInteraction, ticketId: 
   await say(interaction, summary, [buildDecisionRow(ticketId, accountId, component, revision)]);
 }
 
-/** Purpose: approve one revision. A weight that conflicts with an authoritative one needs a second, explicit press. */
+/**
+ * Purpose: approve one revision. A weight that crosses an existing entry is refused by the service
+ * until the rep confirms the entry they were shown, with a second, explicit press.
+ */
 async function approve(interaction: ButtonInteraction, cocService: CoCService, rest: string): Promise<void> {
   const key = parseDecisionKey(rest);
   if (!key) throw new TicketConfigError("That control is no longer valid.");
   await interaction.deferUpdate();
   const ctx = await staff(interaction, key.ticketId);
-  if (key.component === "weight" && !key.ack) {
-    const account = await service.loadForDecision(ctx, key.accountId);
-    if (account.weightRevision === key.revision && account.claimedWeight !== null) {
-      const conflict = await service.conflictFor(ctx.ticket.guildId, account);
-      const text = conflict ? formatWeightConflict(conflict, account.claimedWeight) : null;
-      if (text) {
-        await interaction.editReply({
-          content: `${text}\nThe higher weight wins under existing rules; press **Approve anyway** to record this claim.`,
-          components: [buildDecisionRow(key.ticketId, key.accountId, "weight", key.revision, true)],
-        });
-        return;
-      }
+  try {
+    const account = await service.decide({
+      ctx,
+      guild: interaction.guild!,
+      actorId: interaction.user.id,
+      accountId: key.accountId,
+      component: key.component,
+      revision: key.revision,
+      decision: "APPROVE",
+      channelId: interaction.channelId,
+      cocService,
+      acknowledgedWeight: key.ackWeight,
+    });
+    await interaction.editReply({ content: `Approved ${key.component} for ${account.playerTag}.`, components: [] });
+  } catch (error) {
+    if (error instanceof WeightConflictUnconfirmedError && error.conflict.effectiveWeight !== null) {
+      await interaction.editReply({
+        content: `${error.describe()}\nPress **Approve anyway** to record this claim over that entry.`,
+        components: [buildDecisionRow(key.ticketId, key.accountId, "weight", key.revision, error.conflict.effectiveWeight)],
+      });
+      return;
     }
+    throw error;
   }
-  const account = await service.decide({
-    ctx,
-    actorId: interaction.user.id,
-    accountId: key.accountId,
-    component: key.component,
-    revision: key.revision,
-    decision: "APPROVE",
-    channelId: interaction.channelId,
-    cocService,
-  });
-  await interaction.editReply({ content: `Approved ${key.component} for ${account.playerTag}.`, components: [] });
   await service.syncReviewPanelSafely(interaction.guild!, key.ticketId);
 }
 
@@ -430,6 +423,7 @@ async function submitReject(interaction: ModalSubmitInteraction, rest: string): 
   const ctx = await staff(interaction, key.ticketId);
   const account = await service.decide({
     ctx,
+    guild: interaction.guild!,
     actorId: interaction.user.id,
     accountId: key.accountId,
     component: key.component,
