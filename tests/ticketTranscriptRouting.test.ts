@@ -317,13 +317,26 @@ describe("historical archives keep their audience", () => {
     expect(await h.numbers(STAFF)).toEqual([h.modsTicket.number, h.opsTicket.number]);
   });
 
-  it("judges a ticket archived before roles were recorded by the guild default and the channel", async () => {
+  it("restricts an archive with an unknown historical audience to administrators", async () => {
     const h = await setup();
     Object.assign(h.modsTicket, { status: "CLOSED", transcriptChannelId: TRANSCRIPT_ID, transcriptMessageId: "1", transcriptViewerRoleIds: [] });
     Object.assign(h.opsTicket, { status: "CLOSED", transcriptChannelId: TRANSCRIPT_ID, transcriptMessageId: "2", transcriptViewerRoleIds: [] });
-    expect(await h.numbers(STAFF)).toEqual([h.modsTicket.number, h.opsTicket.number]);
-    // The Operations role is not in the default audience, and cannot view that channel.
-    await expect(h.search.search(h.guild, OPS_USER, "alice")).resolves.toMatchObject({ hits: [] });
+    // Neither today's default roles nor today's type roles are assumed to have been the audience.
+    await expect(h.numbers(STAFF)).resolves.toEqual([]);
+    await expect(h.numbers(OPS_USER)).resolves.toEqual([]);
+    expect(await h.numbers(ADMIN)).toEqual([h.modsTicket.number, h.opsTicket.number]);
+    const denied = await h.search.addPlayer(h.guild, STAFF, { number: h.modsTicket.number, channelId: "x" }, "#PYLQGRJC", null).catch((e) => e);
+    expect(denied.message).toContain("Only ticket staff");
+  });
+
+  it("lets a historical audience search its archives after its role left every current configuration", async () => {
+    const h = await setup();
+    await h.lifecycle.close(h.closeRequest(h.opsTicket));
+    // Operations is no longer configured anywhere; the member still holds the recorded role.
+    await h.config.updateType(h.guild, "ops", { transcriptChannelId: null, transcriptViewerRoleIds: null });
+    expect(await h.numbers(OPS_USER)).toEqual([h.opsTicket.number]);
+    // A member with no recorded or current role is still refused outright.
+    await expect(h.search.search(h.guild, STRANGER, "alice")).rejects.toThrow("Only transcript staff");
   });
 });
 
@@ -347,6 +360,39 @@ describe("actual channel access is required for archives", () => {
     await expect(
       h.search.addPlayer(h.guild, OPS_USER, { number: h.opsTicket.number, channelId: "x" }, "#PYLQGRJC", "Player"),
     ).resolves.toMatchObject({ number: h.opsTicket.number });
+  });
+
+  it("requires Read Message History as well as View Channel, read fresh each time", async () => {
+    const h = await setup();
+    await h.lifecycle.close(h.closeRequest(h.opsTicket));
+    const { PermissionFlagsBits } = await import("discord.js");
+    const original = h.ops.permissionsFor.getMockImplementation()!;
+    h.ops.permissionsFor.mockImplementation((target: any) =>
+      target.roles ? new PermissionsBitField(PermissionFlagsBits.ViewChannel) : original(target),
+    );
+    expect(await h.numbers(OPS_USER)).toEqual([]);
+    h.ops.permissionsFor.mockImplementation(original);
+    h.guild.channels.fetch.mockClear();
+    expect(await h.numbers(OPS_USER)).toEqual([h.opsTicket.number]);
+    expect(h.guild.channels.fetch).toHaveBeenCalledWith(OPS_CHANNEL, { force: true });
+  });
+
+  it("limits the ticket-staff exception to the actual ticket channel", async () => {
+    const h = await setup();
+    const staffOnly = "500000000000000031";
+    // A role that staffs Operations tickets but is not a transcript role anywhere.
+    h.members.set(staffOnly, { roleIds: ["200000000000000009"] });
+    h.opsTicket.staffRoleIds = ["200000000000000009"];
+    const target = (channelId: string) => ({ number: h.opsTicket.number, channelId });
+    const outside = await h.search.addPlayer(h.guild, staffOnly, target("elsewhere"), "#PYLQGRJC", null).catch((e) => e);
+    expect(outside.message).toContain("Only ticket staff");
+    await expect(h.search.addPlayer(h.guild, staffOnly, target(h.opsTicket.channelId), "#PYLQGRJC", null)).resolves.toMatchObject({
+      number: h.opsTicket.number,
+    });
+    // Once archived, the exception no longer applies even inside a channel id match.
+    Object.assign(h.opsTicket, { transcriptChannelId: OPS_CHANNEL, transcriptViewerRoleIds: [OPS_ROLE] });
+    const archived = await h.search.addPlayer(h.guild, staffOnly, target(h.opsTicket.channelId), "#PYLQGRJC", null).catch((e) => e);
+    expect(archived.message).toContain("Only ticket staff");
   });
 
   it("treats a missing channel as no access", async () => {

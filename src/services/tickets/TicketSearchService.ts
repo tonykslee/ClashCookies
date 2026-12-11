@@ -172,11 +172,11 @@ export class TicketSearchService {
           : { guildId: guild.id, channelId: target.channelId },
     });
     const access = await this.accessFor(guild, member);
-    // Active tickets stay open to their own staff. Once an archive exists, managing the ticket needs
+    // Active tickets stay open to their own staff when they act inside the ticket's own channel. Once an archive exists, managing the ticket needs
     // the archive's audience and real access to its channel, like search.
     const staff = Boolean(ticket?.staffRoleIds.some((roleId) => member.roles.cache.has(roleId)));
     const allowed = ticket
-      ? (await access.canRead(ticket)) || (staff && !ticket.transcriptChannelId)
+      ? (await access.canRead(ticket)) || (staff && !ticket.transcriptChannelId && ticket.channelId !== null && ticket.channelId === target.channelId)
       : access.any;
     // Whether a ticket exists is only revealed to someone who may manage it (or administrators):
     // everyone else gets one answer for "not yours" and "not found".
@@ -213,6 +213,7 @@ export class TicketSearchService {
     const admin = member.permissions.has(PermissionFlagsBits.Administrator);
     const config = await this.db.ticketGuildConfig.findUnique({ where: { guildId: guild.id } });
     const types = config ? await this.db.ticketType.findMany({ where: { guildId: guild.id } }) : [];
+    const memberRoleIds = [...member.roles.cache.keys()];
     const holds = (roleIds: string[]) => roleIds.some((roleId) => member.roles.cache.has(roleId));
     const effective = (typeId: string) => {
       const type = types.find((entry) => entry.id === typeId);
@@ -222,23 +223,33 @@ export class TicketSearchService {
     const canViewChannel = async (channelId: string): Promise<boolean> => {
       const known = channelAccess.get(channelId);
       if (known !== undefined) return known;
-      const channel = await guild.channels.fetch(channelId).catch(() => null);
-      const allowed = Boolean(channel?.permissionsFor(member)?.has(PermissionFlagsBits.ViewChannel));
+      // Fetched fresh (never from the cache): both permissions are required, as for reading a transcript.
+      const channel = await guild.channels.fetch(channelId, { force: true }).catch(() => null);
+      const granted = channel?.permissionsFor(member);
+      const allowed = Boolean(
+        granted?.has(PermissionFlagsBits.ViewChannel) && granted.has(PermissionFlagsBits.ReadMessageHistory),
+      );
       channelAccess.set(channelId, allowed);
       return allowed;
     };
     return {
       admin,
-      any: admin || (Boolean(config) && (holds(config!.transcriptViewerRoleIds) || types.some((type) => holds(effective(type.id))))),
+      // Current roles, or a role recorded on an archive: an audience that is no longer configured
+      // anywhere can still find the archives it was written for.
+      any:
+        admin ||
+        (Boolean(config) && (holds(config!.transcriptViewerRoleIds) || types.some((type) => holds(effective(type.id))))) ||
+        (memberRoleIds.length > 0 &&
+          Boolean(await this.db.ticket.findFirst({ where: { guildId: guild.id, transcriptViewerRoleIds: { hasSome: memberRoleIds } } }))),
       canRead: async (ticket: Ticket): Promise<boolean> => {
         if (admin) return true;
-        if (!config) return false;
         if (ticket.transcriptChannelId) {
+          // An archive with no recorded audience predates recording: its readers are unknown, so only
+          // administrators may use it rather than assuming today's roles.
           const recorded = ticket.transcriptViewerRoleIds ?? [];
-          const audience = recorded.length > 0 ? recorded : config.transcriptViewerRoleIds;
-          return holds(audience) && (await canViewChannel(ticket.transcriptChannelId));
+          return recorded.length > 0 && holds(recorded) && (await canViewChannel(ticket.transcriptChannelId));
         }
-        return holds(effective(ticket.typeId));
+        return Boolean(config) && holds(effective(ticket.typeId));
       },
     };
   }

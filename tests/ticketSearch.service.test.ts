@@ -182,10 +182,13 @@ describe("ticket players", () => {
   });
 
   it("lets a ticket's own staff manage it but not other tickets", async () => {
-    const { search, guild, members } = await setup();
+    const { search, guild, members, db } = await setup();
     members.set(STRANGER, { roleIds: [OTHER_ROLE_ID] });
+    Object.assign((db.tables.ticket as any[]).find((row) => row.number === 42), { status: "OPEN", channelId: "c42" });
 
-    await expect(search.addPlayer(guild, STRANGER, { number: 42, channelId: "x" }, TAG, null)).resolves.toBeTruthy();
+    // Staff handle an active ticket from within its own channel, not from elsewhere by number.
+    await expect(search.addPlayer(guild, STRANGER, { number: 42, channelId: "x" }, TAG, null)).rejects.toThrow("Only ticket staff");
+    await expect(search.addPlayer(guild, STRANGER, { number: 42, channelId: "c42" }, TAG, null)).resolves.toBeTruthy();
     await expect(search.addPlayer(guild, STRANGER, { number: 1, channelId: "x" }, TAG, null)).rejects.toThrow(
       "Only ticket staff",
     );
