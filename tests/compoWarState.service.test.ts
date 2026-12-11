@@ -354,7 +354,7 @@ describe("CompoWarStateService", () => {
       ["Alpha Clan", "8,100,000", "0", "50", "0", "0", "0", "0", "0", "0"],
     ]);
     expect(result.contentLines[0]).toContain("WAR · refreshed");
-    expect(result.contentLines[1]).toContain("Columns: Total=effective weight");
+    expect(result.contentLines.some((line) => line.includes("Columns: Total=effective weight"))).toBe(true);
   });
 
   it("keeps a TH18-only WAR roster factual while marking retained blocked targets unknown", async () => {

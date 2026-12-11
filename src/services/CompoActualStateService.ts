@@ -1,3 +1,5 @@
+import { buildCompoStateOverviewLines } from "../helper/compoStateOverview";
+import { hasCompoActualRosterCountEvidence } from "../helper/compoActualRosterEvidence";
 import type {
   HeatMapRef,
   FwaClanMemberCurrent,
@@ -1340,6 +1342,24 @@ export class CompoActualStateService {
       context.heatMapRefParents.length,
       displayNativeComparison ? [] : unsupportedTh19Comparisons,
       Boolean(displayNativeComparison),
+    );
+    // Factual overview follows the header line; it is independent of any reference or view.
+    contentLines.splice(
+      1,
+      0,
+      ...buildCompoStateOverviewLines(
+        context.clans.map((clan) => {
+          const proven = hasCompoActualRosterCountEvidence(clan);
+          return {
+            name: buildTrackedClanDisplayName({ tag: clan.clanTag, name: clan.clanName }),
+            memberCount: proven ? clan.base.memberCount : null,
+            totalWeight: clan.base.resolvedTotalWeight,
+            unknownWeights: clan.base.unresolvedWeightCount,
+            dataAsOf: clan.base.rosterObservedAt ?? clan.sourceSyncedAt ?? null,
+            evidenceNote: `roster ${clan.base.rosterCoverage ?? "unavailable"}`,
+          };
+        }),
+      ),
     );
     if (context.referenceAvailability.warning && !displayNativeComparison) {
       contentLines.push(

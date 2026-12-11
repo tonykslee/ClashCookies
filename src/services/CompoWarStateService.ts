@@ -4,6 +4,7 @@ import type {
   FwaTrackedClanWarRosterMemberCurrent,
 } from "@prisma/client";
 import { prisma } from "../prisma";
+import { buildCompoStateOverviewLines } from "../helper/compoStateOverview";
 import { findHeatMapRefForWeight } from "../helper/compoHeatMap";
 import { normalizeCompoClanDisplayName } from "../helper/compoDisplay";
 import {
@@ -386,6 +387,19 @@ export class CompoWarStateService {
       `Columns: Total=effective weight; Missing=unresolved weights; Players=roster size; ${includeTh19 ? nativeComparison ? "TH19=delta; " : "TH19=observed count; " : ""}TH columns=delta vs ${nativeComparison ? "provisional native targets (informational only)" : "HeatMapRef"}.`,
     ];
 
+    contentLines.splice(
+      1,
+      0,
+      ...buildCompoStateOverviewLines(
+        context.clans.map((clan) => ({
+          name: normalizeWarStateClanDisplayName(clan.clanName),
+          memberCount: clan.rosterSize,
+          totalWeight: clan.totalEffectiveWeight,
+          unknownWeights: clan.missingWeights,
+        })),
+        { allianceDataAsOf: context.latestRefreshAt },
+      ),
+    );
     if (context.skipped.length > 0) {
       contentLines.push(`Skipped ineligible clans: ${context.skipped.join("; ")}`);
     }

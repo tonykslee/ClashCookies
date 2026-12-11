@@ -210,6 +210,8 @@ function makeOpenDeferment(input: {
   };
 }
 
+const withoutOverview = (lines: string[]) => lines.filter((line, index) => index === 0 || !/^(\*\*Overview\*\*|⚠ \d+ clans? without proven roster|• \*\*)/.test(line));
+
 describe("CompoActualStateService", () => {
   it("generates valid unique Clash tags for the test index range", () => {
     const tags = Array.from({ length: 50 }, (_, index) => makeValidPlayerTag(index));
@@ -466,6 +468,14 @@ describe("CompoActualStateService", () => {
     const context = await loadCompoActualStateContext("guild-1");
     expect(context.clans[0]?.base.rosterCoverage).toBe(expectedCoverage);
     expect(context.clans[0]?.base.memberCountEvidence).toBe("unknown");
+
+    // The state overview must not turn that unproven roster into members or vacancies.
+    const actualState = await new CompoActualStateService().readState("guild-1", { view: "raw" });
+    const overview = actualState.contentLines.join("\n");
+    expect(overview).toContain("0 members · 0 open slots in 0 clans");
+    expect(overview).toContain("1 clan without proven roster evidence is left out of member and vacancy totals: Alpha Clan");
+    expect(overview).toContain(`?/50 (roster ${expectedCoverage})`);
+    expect(overview).not.toMatch(/\d+ open\)/);
   });
 
   it("accepts a fresh current-row-count NOOP as authoritative roster coverage", async () => {
@@ -895,13 +905,18 @@ describe("CompoActualStateService", () => {
       "1",
       "0",
     ]);
-    expect(result.contentLines).toHaveLength(2);
-    expect(result.contentLines[0]).toContain("ACTUAL · View: **Raw Data** · refreshed");
-    expect(result.contentLines[1]).toContain(
+    expect(withoutOverview(result.contentLines)).toHaveLength(2);
+    expect(withoutOverview(result.contentLines)[0]).toContain("ACTUAL · View: **Raw Data** · refreshed");
+    expect(withoutOverview(result.contentLines)[1]).toContain(
       "Columns: Total=resolved weight; Missing=unresolved/fallback",
     );
-    expect(result.contentLines[1]).toContain("DF=deferred-weight count");
-    expect(result.contentLines[1]).toContain("TH=resolved composition counts");
+    expect(withoutOverview(result.contentLines)[1]).toContain("DF=deferred-weight count");
+    expect(withoutOverview(result.contentLines)[1]).toContain("TH=resolved composition counts");
+    // The factual overview follows the header and never replaces the detailed table rows.
+    expect(result.contentLines[1]).toContain("**Overview** · 1 clan");
+    expect(result.contentLines[1]).toContain("2 unknown weights");
+    expect(result.contentLines.some((line) => line.startsWith("• **") && line.includes("unknown weights"))).toBe(true);
+    expect(result.stateRows?.length).toBe(2);
   });
 
   it("selects ACTUAL sources by explicit precedence and only counts war fallback rows as missing", async () => {
@@ -1146,7 +1161,7 @@ describe("CompoActualStateService", () => {
     expect(readCompoLinkedValuesSpy).not.toHaveBeenCalled();
     expect(result.trackedClanTags).toEqual(["#AAA111", "#BBB222"]);
     expect(result.renderableClanTags).toEqual(["#AAA111", "#BBB222"]);
-    expect(result.contentLines[0]).toContain("ACTUAL · View: **Raw Data** · refreshed");
+    expect(withoutOverview(result.contentLines)[0]).toContain("ACTUAL · View: **Raw Data** · refreshed");
     expect(result.stateRows?.[0]).toEqual([
       "Clan",
       "Resolved Total",
@@ -1186,11 +1201,11 @@ describe("CompoActualStateService", () => {
       "0",
       "0",
     ]);
-    expect(result.contentLines).toHaveLength(3);
-    expect(result.contentLines[1]).toContain("DF=deferred-weight count");
-    expect(result.contentLines[1]).toContain("TH=resolved composition counts");
-    expect(result.contentLines[2]).toContain("Reference warning:");
-    expect(result.contentLines[2]).toContain("target comparisons remain UNKNOWN");
+    expect(withoutOverview(result.contentLines)).toHaveLength(3);
+    expect(withoutOverview(result.contentLines)[1]).toContain("DF=deferred-weight count");
+    expect(withoutOverview(result.contentLines)[1]).toContain("TH=resolved composition counts");
+    expect(withoutOverview(result.contentLines)[2]).toContain("Reference warning:");
+    expect(withoutOverview(result.contentLines)[2]).toContain("target comparisons remain UNKNOWN");
   });
 
   it("shows planning totals separately in ACTUAL auto view while keeping displayed deltas on resolved counts", async () => {
@@ -1273,11 +1288,11 @@ describe("CompoActualStateService", () => {
     expect(result.stateRows?.[1]?.[9]).toEqual(expect.any(String));
     expect(result.stateRows?.[1]?.[10]).toEqual(expect.any(String));
     expect(result.stateRows?.[1]?.[11]).toEqual(expect.any(String));
-    expect(result.contentLines).toHaveLength(2);
-    expect(result.contentLines[0]).toContain("ACTUAL · View: **Auto-Detect Band** · refreshed");
-    expect(result.contentLines[1]).toContain("Plan=projected 50-player total");
-    expect(result.contentLines[1]).toContain("DF=deferred-weight count");
-    expect(result.contentLines[1]).toContain("TH=roster delta vs current validated HeatMapRef");
+    expect(withoutOverview(result.contentLines)).toHaveLength(2);
+    expect(withoutOverview(result.contentLines)[0]).toContain("ACTUAL · View: **Auto-Detect Band** · refreshed");
+    expect(withoutOverview(result.contentLines)[1]).toContain("Plan=projected 50-player total");
+    expect(withoutOverview(result.contentLines)[1]).toContain("DF=deferred-weight count");
+    expect(withoutOverview(result.contentLines)[1]).toContain("TH=roster delta vs current validated HeatMapRef");
   });
 
   it("keeps auto-detect projected band selection but shows resolved-count deltas against the selected band", async () => {
@@ -1324,8 +1339,8 @@ describe("CompoActualStateService", () => {
       "0",
       "0",
     ]);
-    expect(result.contentLines[1]).toContain("DF=deferred-weight count");
-    expect(result.contentLines[1]).toContain("TH=roster delta vs current validated HeatMapRef");
+    expect(withoutOverview(result.contentLines)[1]).toContain("DF=deferred-weight count");
+    expect(withoutOverview(result.contentLines)[1]).toContain("TH=roster delta vs current validated HeatMapRef");
   });
 
   it("uses total resolved ACTUAL weight for HeatMapRef matching and collapses TH13-and-below by resolved weight bucket", async () => {
