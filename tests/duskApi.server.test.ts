@@ -16,6 +16,8 @@ import {
   resolveDuskApiConfigFromEnv,
   startDuskApiServer,
 } from "../src/services/api/DuskApiServer";
+import { FwaLayoutService } from "../src/services/FwaLayoutService";
+import { TelemetryIngestService } from "../src/services/telemetry/ingest";
 
 const KEY = "synthetic-test-key-0123456789abcdef";
 const SECOND_KEY = "synthetic-test-key-fedcba9876543210";
@@ -57,9 +59,28 @@ function layoutRow(townhall: number, type: string, record: Record<string, unknow
   };
 }
 
-/** Purpose: wrap synthetic rows in the one service method the API reads. */
-function reader(rows: unknown[]) {
-  return { listCanonical: vi.fn(async () => rows as never) };
+/** Purpose: run the real service query against synthetic rows that honor `where` and `take`. */
+function reader(rows: { Townhall: number; Type: string }[]) {
+  /** Purpose: apply the two filters the service is allowed to send. */
+  const matching = (where: { Type?: string; Townhall?: number }) =>
+    rows.filter(
+      (row) =>
+        (where.Type === undefined || row.Type === where.Type) &&
+        (where.Townhall === undefined || row.Townhall === where.Townhall),
+    );
+  const db = {
+    fwaLayouts: {
+      findMany: vi.fn(async (args: any) => matching(args.where).slice(0, args.take)),
+      count: vi.fn(async (args: any) => matching(args.where).length),
+    },
+  };
+  const service = new FwaLayoutService({ db: db as never });
+  return {
+    db,
+    listCanonicalPage: vi.fn((input: Parameters<FwaLayoutService["listCanonicalPage"]>[0]) =>
+      service.listCanonicalPage(input),
+    ),
+  };
 }
 
 const servers: http.Server[] = [];
@@ -178,14 +199,13 @@ describe("Dusk API configuration and runtime gates", () => {
     expect(startDuskApiServer({ DUSK_API_KEYS: KEY })).toBeNull();
   });
 
-  it("binds to loopback on its own port and ignores healthcheck and polling settings", () => {
+  it("binds to loopback on its own port and ignores healthcheck settings", () => {
     expect(
       resolveDuskApiConfigFromEnv({
         DUSK_API_ENABLED: "true",
         DUSK_API_KEYS: KEY,
         HEALTHCHECK_HOST: "0.0.0.0",
         HEALTHCHECK_PORT: "9999",
-        POLLING_MODE: "mirror",
       }),
     ).toEqual({ enabled: true, host: "127.0.0.1", port: 8081, keys: [KEY], problem: null });
   });
@@ -200,6 +220,31 @@ describe("Dusk API configuration and runtime gates", () => {
     const full = { DUSK_API_ENABLED: "true", ...env };
     expect(resolveDuskApiConfigFromEnv(full).problem).toBe(problem);
     expect(startDuskApiServer(full)).toBeNull();
+  });
+
+  it.each(["mirror", " Mirror "])("does not listen in a mirror runtime (%j)", (mode) => {
+    expect(
+      startDuskApiServer({ DUSK_API_ENABLED: "true", DUSK_API_KEYS: KEY, POLLING_MODE: mode }),
+    ).toBeNull();
+  });
+
+  it.each([undefined, "active"])("listens in the active runtime (POLLING_MODE=%s)", async (mode) => {
+    // Reserve a free port, then release it for the API to bind.
+    const probe = http.createServer();
+    await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+    const port = (probe.address() as AddressInfo).port;
+    await new Promise((resolve) => probe.close(resolve));
+
+    const server = startDuskApiServer({
+      DUSK_API_ENABLED: "true",
+      DUSK_API_KEYS: KEY,
+      DUSK_API_PORT: String(port),
+      POLLING_MODE: mode,
+    });
+    expect(server).not.toBeNull();
+    servers.push(server!);
+    await new Promise((resolve) => server!.once("listening", resolve));
+    expect(server!.listening).toBe(true);
   });
 
   it("survives a port that is already taken", async () => {
@@ -229,7 +274,7 @@ describe("Dusk API authentication", () => {
       expectError(reply, 401, "unauthorized");
       expect(reply.headers["www-authenticate"]).toBe("Bearer");
     }
-    expect(layoutsReader.listCanonical).not.toHaveBeenCalled();
+    expect(layoutsReader.listCanonicalPage).not.toHaveBeenCalled();
   });
 
   it("does not accept a key passed in the query string", async () => {
@@ -289,7 +334,7 @@ describe("Dusk API request bounds", () => {
     const layoutsReader = reader([]);
     const { port } = await serve({ layoutsReader });
     expectError(await call(port, path), 400, "invalid_request");
-    expect(layoutsReader.listCanonical).not.toHaveBeenCalled();
+    expect(layoutsReader.listCanonicalPage).not.toHaveBeenCalled();
   });
 
   it("rate limits each key and resets after the window", async () => {
@@ -318,9 +363,11 @@ describe("Dusk API request bounds", () => {
 
   it("times out a slow read and holds its concurrency slot until the read settles", async () => {
     let release: () => void = () => undefined;
-    const slow = new Promise<never[]>((resolve) => (release = () => resolve([])));
+    const slow = new Promise<{ rows: never[]; total: number }>(
+      (resolve) => (release = () => resolve({ rows: [], total: 0 })),
+    );
     const { port } = await serve({
-      layoutsReader: { listCanonical: vi.fn(() => slow) },
+      layoutsReader: { listCanonicalPage: vi.fn(() => slow) },
       limits: { maxConcurrent: 1, handlerTimeoutMs: 20 },
     });
     expectError(await call(port, "/api/v1/fwa/layouts"), 504, "timeout");
@@ -335,7 +382,7 @@ describe("Dusk API request bounds", () => {
   it("reports a failed database read as unavailable without leaking its message", async () => {
     const { port, logs } = await serve({
       layoutsReader: {
-        listCanonical: async () => {
+        listCanonicalPage: async () => {
           throw new Error("postgresql://user:password@private-host/db unreachable");
         },
       },
@@ -346,6 +393,37 @@ describe("Dusk API request bounds", () => {
     expect(logs).toEqual([
       expect.objectContaining({ route: "fwa_layouts", status: 503, code: "data_unavailable" }),
     ]);
+  });
+
+  it("records requests only through the existing in-memory API rollups", async () => {
+    const ingest = TelemetryIngestService.getInstance();
+    const record = vi.spyOn(ingest, "recordApiTiming").mockImplementation(() => undefined);
+    const flush = vi.spyOn(ingest, "flush");
+    try {
+      const { port } = await serve({ recordRequest: undefined });
+      await call(port, "/api/v1/fwa/layouts?townhall=18");
+      await call(port, "/api/v1/fwa/layouts", { key: null });
+      await vi.waitFor(() => expect(record).toHaveBeenCalledTimes(2));
+      expect(record.mock.calls[0][0]).toEqual({
+        namespace: "dusk_api",
+        operation: "fwa_layouts",
+        source: "api",
+        status: "success",
+        errorCode: null,
+        timeout: false,
+        durationMs: expect.any(Number),
+      });
+      expect(record.mock.calls[1][0]).toMatchObject({
+        operation: "unmatched",
+        status: "failure",
+        errorCode: "unauthorized",
+      });
+      // Persisting stays with the runtime's own flush loop; a request never writes.
+      expect(flush).not.toHaveBeenCalled();
+    } finally {
+      record.mockRestore();
+      flush.mockRestore();
+    }
   });
 
   it("keeps request telemetry free of credentials and query values", async () => {
@@ -405,18 +483,24 @@ describe("GET /api/v1/fwa/layouts", () => {
     expect(text).not.toContain("updatedAt");
   });
 
-  it("applies type, Town Hall and limit filters", async () => {
+  it("applies type, Town Hall and limit filters in the database query", async () => {
     const layoutsReader = reader(rows);
     const { port } = await serve({ layoutsReader });
 
     const byTownhall = await call(port, "/api/v1/fwa/layouts?townhall=18");
     expect(byTownhall.body.layouts.map((l: any) => l.townhall)).toEqual([18, 18]);
 
-    await call(port, "/api/v1/fwa/layouts?type=ICE");
-    expect(layoutsReader.listCanonical).toHaveBeenLastCalledWith({ type: "ICE" });
+    const both = await call(port, "/api/v1/fwa/layouts?type=ICE&townhall=18&limit=7");
+    expect(both.body.meta).toMatchObject({ count: 1, total: 1, truncated: false });
+    expect(layoutsReader.db.fwaLayouts.findMany).toHaveBeenLastCalledWith(
+      expect.objectContaining({ where: { Type: "ICE", Townhall: 18 }, take: 7 }),
+    );
 
     const limited = await call(port, "/api/v1/fwa/layouts?limit=2");
     expect(limited.body.meta).toMatchObject({ count: 2, total: 5, truncated: true });
+
+    const exact = await call(port, "/api/v1/fwa/layouts?limit=5");
+    expect(exact.body.meta).toMatchObject({ count: 5, total: 5, truncated: false });
   });
 
   it("returns an empty list when nothing is designated", async () => {

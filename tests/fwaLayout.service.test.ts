@@ -348,3 +348,57 @@ describe("FwaLayoutService", () => {
     ]);
   });
 });
+
+describe("FwaLayoutService.listCanonicalPage", () => {
+  const pageDb = { fwaLayouts: { findMany: vi.fn(), count: vi.fn() }, layoutRecord: {} };
+  const service = new FwaLayoutService({ db: pageDb as never });
+  const ordering = {
+    orderBy: [{ Type: "asc" }, { Townhall: "asc" }],
+    include: { layoutRecord: true },
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    pageDb.fwaLayouts.findMany.mockResolvedValue([]);
+  });
+
+  it("filters and limits in the query, without counting a short page", async () => {
+    pageDb.fwaLayouts.findMany.mockResolvedValue([buildFwaRow()]);
+    await expect(
+      service.listCanonicalPage({ type: "ICE", townhall: 18, limit: 5 }),
+    ).resolves.toMatchObject({ total: 1 });
+    expect(pageDb.fwaLayouts.findMany).toHaveBeenCalledWith({
+      ...ordering,
+      where: { Type: "ICE", Townhall: 18 },
+      take: 5,
+    });
+    expect(pageDb.fwaLayouts.count).not.toHaveBeenCalled();
+  });
+
+  it("counts matches with the same filter when the page is full", async () => {
+    pageDb.fwaLayouts.findMany.mockResolvedValue([buildFwaRow()]);
+    pageDb.fwaLayouts.count.mockResolvedValue(3);
+    await expect(service.listCanonicalPage({ townhall: 18, limit: 1 })).resolves.toMatchObject({
+      total: 3,
+    });
+    expect(pageDb.fwaLayouts.count).toHaveBeenCalledWith({ where: { Townhall: 18 } });
+  });
+
+  it.each([
+    [100_000, 100],
+    [0, 1],
+    [-5, 1],
+    [Number.NaN, 1],
+  ])("clamps a limit of %s to %s rows", async (limit, take) => {
+    await service.listCanonicalPage({ limit });
+    expect(pageDb.fwaLayouts.findMany).toHaveBeenCalledWith({ ...ordering, where: {}, take });
+  });
+
+  it("leaves the unbounded read used by Discord commands unchanged", async () => {
+    await service.listCanonical({ type: "BASIC" });
+    expect(pageDb.fwaLayouts.findMany).toHaveBeenCalledWith({
+      ...ordering,
+      where: { Type: "BASIC" },
+    });
+  });
+});

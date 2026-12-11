@@ -3,6 +3,7 @@ import http, { IncomingMessage, ServerResponse } from "node:http";
 import { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 import { dozzleLog } from "../../helper/dozzleLogger";
+import { isMirrorPollingMode } from "../PollingModeService";
 import { TelemetryIngestService } from "../telemetry/ingest";
 import { ApiError, ApiErrorCode } from "./apiError";
 import { buildCommandsResponse, CommandsResponse } from "./commandsResource";
@@ -62,7 +63,7 @@ export type DuskApiDependencies = {
 
 /**
  * Purpose: read the API's own settings. It is off unless explicitly enabled, binds to loopback by
- * default, and is independent of the healthcheck listener and POLLING_MODE.
+ * default, and shares no settings with the healthcheck listener.
  */
 export function resolveDuskApiConfigFromEnv(env: NodeJS.ProcessEnv): DuskApiConfig {
   const enabled = ["1", "true", "yes", "on", "enabled"].includes(
@@ -339,12 +340,17 @@ export function createDuskApiServer(dependencies: DuskApiDependencies): http.Ser
 }
 
 /**
- * Purpose: start the API listener when configured. A disabled, misconfigured or unbindable API is
- * logged and skipped; it never stops the bot or touches the healthcheck listener.
+ * Purpose: start the API listener when configured, in the active runtime only. A mirror does not
+ * receive the layout tables, so it has no authoritative data to serve. A disabled, misconfigured or
+ * unbindable API is skipped; it never stops the bot or touches the healthcheck listener.
  */
 export function startDuskApiServer(env: NodeJS.ProcessEnv): http.Server | null {
   const config = resolveDuskApiConfigFromEnv(env);
   if (!config.enabled) return null;
+  if (isMirrorPollingMode(env)) {
+    dozzleLog.warn("[dusk-api] event=not_started reason=mirror_mode");
+    return null;
+  }
   if (config.problem) {
     dozzleLog.error(`[dusk-api] event=not_started reason=${config.problem}`);
     return null;

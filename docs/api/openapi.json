@@ -1084,14 +1084,17 @@
             ]
           },
           "title": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 100,
+            "description": "Plain text, filtered like `description`. Falls back to the standard title."
           },
           "description": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Plain text with Discord mentions, IDs and Discord links removed."
+            "maxLength": 1000,
+            "description": "Plain text with mentions, handles, IDs, links, email addresses and markup removed."
           },
           "link": {
             "type": [
@@ -1099,7 +1102,7 @@
               "null"
             ],
             "format": "uri",
-            "description": "Clash `OpenLayout` link; null if the stored value is not a valid layout link."
+            "description": "Clash `OpenLayout` link rebuilt from the validated layout ID; null if the stored value is not a valid layout link."
           },
           "imageUrl": {
             "type": [
@@ -1107,7 +1110,8 @@
               "null"
             ],
             "format": "uri",
-            "description": "Externally hosted https image. Null when there is none or it is hosted on Discord."
+            "maxLength": 512,
+            "description": "https image on a public host. Null when there is none, it is hosted on Discord, or its URL has a query string, credentials, a port or an embedded identifier."
           },
           "freshness": {
             "$ref": "#/components/schemas/Freshness"

@@ -1,7 +1,7 @@
 import type { FwaLayoutType } from "@prisma/client";
-import { parseClashLayoutLink } from "../ClashLayoutLinkService";
 import {
   FWA_LAYOUT_MIN_SUPPORTED_TOWNHALL,
+  FWA_LAYOUT_PAGE_MAX_ROWS,
   FWA_LAYOUT_TYPES,
   FwaCanonicalLayout,
   fwaLayoutService,
@@ -10,8 +10,15 @@ import {
 import { formatFwaLayoutTitle } from "../FwaLayoutTitle";
 import { deriveLayoutFreshnessTimestamp } from "../LayoutService";
 import { ApiError } from "./apiError";
+import {
+  PUBLIC_DESCRIPTION_MAX_LENGTH,
+  PUBLIC_TITLE_MAX_LENGTH,
+  toPublicImageUrl,
+  toPublicLayoutLink,
+  toPublicText,
+} from "./publicLayoutPresentation";
 
-export const FWA_LAYOUTS_MAX_LIMIT = 100;
+export const FWA_LAYOUTS_MAX_LIMIT = FWA_LAYOUT_PAGE_MAX_ROWS;
 const FWA_LAYOUTS_MAX_TOWNHALL = 99;
 const ALLOWED_PARAMS = new Set(["townhall", "type", "limit"]);
 
@@ -46,7 +53,7 @@ export type FwaLayoutsResponse = {
   };
 };
 
-export type FwaLayoutsReader = Pick<FwaLayoutService, "listCanonical">;
+export type FwaLayoutsReader = Pick<FwaLayoutService, "listCanonicalPage">;
 
 /** Purpose: parse a bounded whole-number query value without accepting loose numeric forms. */
 function parseIntegerParam(name: string, raw: string, min: number, max: number): number {
@@ -92,44 +99,6 @@ export function parseFwaLayoutsQuery(params: URLSearchParams): FwaLayoutsQuery {
   };
 }
 
-/** Purpose: strip Discord mentions, custom emoji, links and raw IDs from member-authored text. */
-export function sanitizeLayoutText(value: string | null | undefined): string | null {
-  const cleaned = String(value ?? "")
-    .replace(/<a?:(\w+):\d+>/g, ":$1:")
-    .replace(/<(?:@[!&]?|#)\d+>/g, "")
-    .replace(/<\/[^<>:]+:\d+>/g, "")
-    .replace(/(?:https?:\/\/)?(?:[\w-]+\.)*discord(?:app)?\.(?:com|net|gg)(?:\/[^\s<>)]*)?/gi, "")
-    .replace(/\d{15,}/g, "")
-    .replace(/[^\S\n]+/g, " ")
-    .trim();
-  return cleaned || null;
-}
-
-/**
- * Purpose: publish only externally hosted https images.
- * Discord attachment URLs embed private channel and message identifiers, so they are withheld.
- */
-function toPublicImageUrl(value: string | null | undefined): string | null {
-  if (!value) return null;
-  try {
-    const url = new URL(value.trim());
-    if (url.protocol !== "https:" || url.username || url.password) return null;
-    if (/(^|\.)discord(app)?\.(com|net|gg)\.?$/i.test(url.hostname)) return null;
-    return url.toString();
-  } catch {
-    return null;
-  }
-}
-
-/** Purpose: return a stored link only while it still parses as a Clash layout link. */
-function toPublicLayoutLink(value: string): string | null {
-  try {
-    return parseClashLayoutLink(value).layoutLink;
-  } catch {
-    return null;
-  }
-}
-
 /** Purpose: report semantic freshness only from LayoutRecord evidence; missing or future stays unknown. */
 function toFreshness(
   record: FwaCanonicalLayout["layoutRecord"],
@@ -152,32 +121,31 @@ function toApiLayout(row: FwaCanonicalLayout, now: Date): ApiFwaLayout {
   return {
     townhall: row.Townhall,
     type: row.Type,
-    title: sanitizeLayoutText(record?.title) ?? formatFwaLayoutTitle(row.Type, row.Townhall),
-    description: sanitizeLayoutText(record?.description),
+    title:
+      toPublicText(record?.title, PUBLIC_TITLE_MAX_LENGTH) ??
+      formatFwaLayoutTitle(row.Type, row.Townhall),
+    description: toPublicText(record?.description, PUBLIC_DESCRIPTION_MAX_LENGTH),
     link: toPublicLayoutLink(record ? record.layoutLink : row.LayoutLink),
     imageUrl: toPublicImageUrl(record ? record.imageUrl : row.ImageUrl),
     freshness: toFreshness(record, now),
   };
 }
 
-/** Purpose: serve canonical layouts from one database read, in the service's type-then-Town Hall order. */
+/** Purpose: serve one bounded page of canonical layouts, filtered and ordered by the owning service. */
 export async function buildFwaLayoutsResponse(
   query: FwaLayoutsQuery,
   reader: FwaLayoutsReader = fwaLayoutService,
   now: Date = new Date(),
 ): Promise<FwaLayoutsResponse> {
-  const rows = await reader.listCanonical({ type: query.type });
-  const matching = rows.filter(
-    (row) => query.townhall === null || row.Townhall === query.townhall,
-  );
-  const layouts = matching.slice(0, query.limit).map((row) => toApiLayout(row, now));
+  const { rows, total } = await reader.listCanonicalPage(query);
+  const layouts = rows.map((row) => toApiLayout(row, now));
   return {
     apiVersion: "v1",
     layouts,
     meta: {
       count: layouts.length,
-      total: matching.length,
-      truncated: matching.length > layouts.length,
+      total,
+      truncated: total > layouts.length,
       filters: { townhall: query.townhall, type: query.type, limit: query.limit },
     },
   };

@@ -60,7 +60,10 @@ module.exports = async (req, res) => {
 
 Handle these cases:
 
-- `link`, `imageUrl` and `description` can be `null`. Images hosted on Discord are always `null`.
+- `link`, `imageUrl` and `description` can be `null`.
+- `title` and `description` are plain text: mentions, handles, IDs, links, email addresses and markup are removed. Still escape them when rendering.
+- `link` is rebuilt from the layout ID; any other stored URL parts are dropped.
+- `imageUrl` is `null` unless it is an `https` image on a public host with no query string. Images hosted on Discord are always `null`.
 - `freshness.status: "unknown"` means there is no evidence either way. Show it as unknown, not as old or new.
 - `503` and `504` mean Dusk could not answer. Keep the last good copy; do not render "no layouts".
 
@@ -85,7 +88,9 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'
 
 **Rotate:** add the new key to `DUSK_API_KEYS`, restart, switch the website, remove the old key, restart. **Revoke:** remove the key and restart.
 
-If the API is enabled without a usable key, or the port is taken, it logs `[dusk-api] event=not_started` or `event=listener_error` and the bot keeps running. The listener is independent of the healthcheck and of `POLLING_MODE`; it only reads the local database and never polls upstream services.
+If the API is enabled without a usable key, or the port is taken, it logs `[dusk-api] event=not_started` or `event=listener_error` and the bot keeps running. The listener is separate from the healthcheck; it only reads the local database and never polls upstream services.
+
+It runs in the active runtime only. With `POLLING_MODE=mirror` it does not start (`event=not_started reason=mirror_mode`), because the layout tables are not mirrored.
 
 Inside a container, the loopback default is reachable only from within that container. Publishing it is part of the separate ingress step; keep TLS in front of it because the key is sent on every request.
 
