@@ -75,7 +75,8 @@ function formatUtcTimestamp(value: Date | null | undefined): string {
 }
 
 function formatConfidenceCell(label: string | null | undefined, score: number | null | undefined): string {
-  const normalizedLabel = clampCell(label?.trim() || "n/a");
+  const rawLabel = label?.trim() || "n/a";
+  const normalizedLabel = clampCell(rawLabel.charAt(0).toUpperCase() + rawLabel.slice(1).toLowerCase());
   const normalizedScore =
     typeof score === "number" && Number.isFinite(score) ? Math.trunc(score) : null;
   if (normalizedScore === null) {
@@ -263,4 +264,25 @@ export function buildBlacklistHeatMapRefCopyText(input: {
   heatMapRefs: readonly BlacklistHeatMapRefLike[];
 }): string {
   return buildHeatMapRefDisplayText(buildBlacklistHeatMapRefCopyRows(input));
+}
+
+/** Purpose: state, in plain words, what the blacklist reference is and is not. */
+export const BLACKLIST_HEAT_MAP_REF_LIMITATIONS_NOTE = [
+  "Blacklist reference · descriptive, not a target.",
+  "Shows the rosters of our tracked clans in past wars against registered blacklist opponents, grouped by total weight.",
+  "Limits: rosters with 181k+ accounts are excluded (most strong rosters); weights are current weights, not war-time weights; only our own wars are counted; the data date is when the table was last rebuilt, not when wars were fought.",
+  "Confidence reflects sample size only (Low = thin, treat as anecdotal). No per-band normal range is stored, so none is shown.",
+].join("\n");
+
+/** Purpose: format the latest rebuild date shown above the blacklist reference. */
+export function buildBlacklistHeatMapRefDataDateLine(
+  heatMapRefs: readonly { generatedAt: Date | null | undefined }[],
+): string {
+  const times = heatMapRefs
+    .map((row) => row.generatedAt)
+    .filter((value): value is Date => value instanceof Date && !Number.isNaN(value.getTime()))
+    .map((value) => value.getTime());
+  return times.length > 0
+    ? `Data as of ${new Date(Math.max(...times)).toISOString().slice(0, 10)} (UTC, last rebuild).`
+    : "Data date unavailable.";
 }

@@ -22,7 +22,6 @@ import {
   COMPO_ADVICE_VIEW_LABELS,
   COMPO_ADVICE_VIEWS,
   buildCompoActualDeltaLines,
-  formatMatchratePercent,
   getAdjacentHeatMapRefs,
   stepCompoAdviceCustomBandIndexByCount,
   type CompoAdviceView,
@@ -32,9 +31,10 @@ import {
   type CompoActualStateView,
 } from "../helper/compoActualStateView";
 import {
+  BLACKLIST_HEAT_MAP_REF_LIMITATIONS_NOTE,
   buildHeatMapRefDisplayRows,
 } from "../helper/heatMapRefDisplay";
-import { formatHeatMapRefBandLabel, getHeatMapRefBandKey } from "../helper/compoHeatMap";
+import { formatHeatMapRefBandLabel } from "../helper/compoHeatMap";
 import { formatError } from "../helper/formatError";
 import { getCompoWarDisplayBucket } from "../helper/compoWarWeightBuckets";
 import type { CompoWarDisplayBucket } from "../helper/compoWarWeightBuckets";
@@ -1938,17 +1938,6 @@ async function renderCompoAdviceEmojiShortcodes(client: Client, text: string): P
   return emojiResolverService.replaceShortcodes(client, text).catch(() => text);
 }
 
-function getCompoAdviceBandMatchrate(input: {
-  summary: Extract<CompoAdviceReadResult, { kind: "ready" }>["summary"];
-  heatMapRef: HeatMapRef | null;
-}): number | null {
-  if (!input.heatMapRef) {
-    return null;
-  }
-  const bandKey = getHeatMapRefBandKey(input.heatMapRef);
-  return input.summary.bandMatchRatesByBandKey?.get(bandKey) ?? null;
-}
-
 async function buildCompoAdviceEmbed(input: {
   advice: CompoAdviceReadResult;
   client: Client;
@@ -2040,7 +2029,6 @@ async function buildCompoAdviceEmbed(input: {
         }`,
         `Deferred: ${summary.currentProjection.deferredWeightCount}`,
         `Current Deviation Score: **${formatAdviceScore(summary.currentScore)}**`,
-        `Matchrate: ${formatMatchratePercent(summary.currentMatchrate)}`,
       ].join("\n"),
     );
     const targetValue = await renderCompoAdviceEmojiShortcodes(
@@ -2054,7 +2042,6 @@ async function buildCompoAdviceEmbed(input: {
               ? "resolved roster total"
               : "projected total"
         }`,
-        `Band matchrate: ${formatMatchratePercent(summary.targetBandMatchrate)}`,
         `Band midpoint: ${formatCompoAdviceBandMidpointLine({
           currentWeight: summary.currentWeight,
           targetBandMidpoint: summary.targetBandMidpoint,
@@ -2100,7 +2087,6 @@ async function buildCompoAdviceEmbed(input: {
       input.client,
       [
         `Deviation Score: **${formatAdviceScore(summary.resultingScore)}**`,
-        `Matchrate: ${formatMatchratePercent(summary.resultingMatchrate)}`,
       ].join("\n"),
     );
     const adjacentBandsValue = await renderCompoAdviceEmojiShortcodes(
@@ -2109,21 +2095,9 @@ async function buildCompoAdviceEmbed(input: {
         `Lower band: ${
           adjacentBands.lower ? `**${formatHeatMapRefBandLabel(adjacentBands.lower)}**` : "N/A"
         }`,
-        `Matchrate: ${formatMatchratePercent(
-          getCompoAdviceBandMatchrate({
-            summary,
-            heatMapRef: adjacentBands.lower,
-          }),
-        )}`,
         `Higher band: ${
           adjacentBands.higher ? `**${formatHeatMapRefBandLabel(adjacentBands.higher)}**` : "N/A"
         }`,
-        `Matchrate: ${formatMatchratePercent(
-          getCompoAdviceBandMatchrate({
-            summary,
-            heatMapRef: adjacentBands.higher,
-          }),
-        )}`,
       ].join("\n"),
     );
 
@@ -4019,6 +3993,9 @@ export const Compo: Command = {
           await interaction.editReply({
             ...buildCompoHeatMapRefPayloadFromRows({
               rows: display.rows,
+              content: [display.dataDateLine, BLACKLIST_HEAT_MAP_REF_LIMITATIONS_NOTE]
+                .filter(Boolean)
+                .join("\n"),
               title: "HEATMAP REF (BLACKLIST)",
               fileName: "compo-heatmapref-blacklist.png",
               components: [buildCompoHeatMapRefCopyButtonRow(interaction.user.id, heatMapRefMode)],

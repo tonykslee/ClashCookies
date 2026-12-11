@@ -127,6 +127,8 @@ Modernised, built from captured sightings:
 
 Until then, the current view should say that it excludes rosters with 181k+ accounts, uses current weights, and rests on only our own wars.
 
+> **Status (milestone 2, implemented in this PR):** the current view now states exactly these limits, its data date (last rebuild, not war dates), and plain confidence labels (Low = thin sample). The modernised sighting-based view above is still not built.
+
 ## 6. The other commands
 
 | Command | Default behaviour | Blacklist information |
@@ -148,6 +150,13 @@ Proposed, as a small behaviour change needing approval:
 - **Correction:** an administrator deactivates a wrong entry with the existing import command.
 
 No migration is needed. It reduces manual entry; it does not make the registry complete.
+
+> **Status (milestone 2, implemented in this PR; not merged, deployed or activated):** implemented as specified, after verifying provenance:
+>
+> - `CurrentWar.inferredMatchType = false` is written only by the `/fwa match` explicit match-type confirmation button (`buildFwaMatchTypeConfirmationUpsertInput`, usable only by the requesting user of a permission-gated command). Every other writer passes through the existing value or defaults to `true`; a changed war identity resets it to `true`. `ClanWarHistory`/`WarLookup` keep no confirmation (the archived `fwa.inferred` is `Boolean(snapshot?.inferredMatchType)`, which reads `false` when no snapshot exists), which is why nothing is backfilled and why the trigger reads the live `CurrentWar` row only.
+> - Trigger: `WarEventHistoryService.persistWarEndHistory`, after the archive transaction commits, only when the war-ended event is `BL`, the exact-identity `CurrentWar` row is `BL` with `inferredMatchType === false`, and the call is not a historical recovery. The insert runs in one short transaction that first locks the exact `CurrentWar` row (`SELECT ... FOR UPDATE`; clan, optional guild, start time, opponent; a null `warId` is accepted, a conflicting known one is rejected) and requires it to still be `BL` with `inferredMatchType === false`; a concurrent leader correction either commits first (registration is skipped) or waits until the insert commits. Real-PostgreSQL concurrency tests: `tests/blacklistClan.postgres.test.ts` (env-gated by `BLACKLIST_REGISTRY_PG_TEST_URL`). Failure is logged and never fails the archive.
+> - Write: one `createMany({ skipDuplicates: true })` — an existing row (active or deactivated, any source) is never touched. Provenance `sourceLabel = confirmed-war:<warId>`, `firstSeenAt`/`lastSeenAt` = war start.
+> - Residual risk: a leader can confirm the wrong type; the registry then gains a wrong entry that an administrator deactivates with `/fwa blacklist-import ... active:false`. The existing entry then stays deactivated.
 
 ## 8. Does capture support this?
 

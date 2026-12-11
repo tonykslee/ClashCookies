@@ -191,10 +191,11 @@ describe("/compo heatmapref command", () => {
           "3",
           "2",
           "4",
-          "high (92)",
+          "High (92)",
           "2026-05-20 12:34Z",
         ],
       ],
+      dataDateLine: "Data as of 2026-05-20 (UTC, last rebuild).",
       copyText:
         buildBlacklistHeatMapRefCopyText({
           heatMapRefs: [
@@ -226,6 +227,11 @@ describe("/compo heatmapref command", () => {
     expect(BlacklistHeatmapRefService.prototype.readBlacklistHeatMapRefDisplayTable).toHaveBeenCalledTimes(1);
     const payload = interaction.editReply.mock.calls.at(-1)?.[0];
     expect(payload?.files?.[0]?.name).toBe("compo-heatmapref-blacklist.png");
+    expect(payload?.content).toContain("Data as of 2026-05-20 (UTC, last rebuild).");
+    expect(payload?.content).toContain("descriptive, not a target");
+    expect(payload?.content).toContain("181k+");
+    expect(payload?.content).toContain("current weights");
+    expect(payload?.content).toContain("only our own wars");
     expect(payload?.components).toBeDefined();
     expect(collectButtonCustomIds(payload)).toEqual([
       buildCompoHeatMapRefCopyCustomIdForTest("user-1", "blacklist"),
@@ -286,7 +292,7 @@ describe("/compo heatmapref command", () => {
       "12",
       "4",
       "5",
-      "medium (68)",
+      "Medium (68)",
       "2026-05-20 12:34Z",
     ]);
   });

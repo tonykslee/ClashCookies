@@ -628,7 +628,6 @@ describe("compo refresh button behavior", () => {
         heatMapRefs: [
           { weightMinInclusive: 0, weightMaxInclusive: 9_999_999 },
         ],
-        bandMatchRatesByBandKey: new Map([["0-9999999", 0.5]]),
         currentProjection: {
           memberCount: 49,
           selectedHeatMapRef: {
@@ -734,10 +733,6 @@ describe("compo refresh button behavior", () => {
           { weightMinInclusive: 1_500_000, weightMaxInclusive: 1_999_999 },
           { weightMinInclusive: 2_000_000, weightMaxInclusive: 2_499_999 },
         ],
-        bandMatchRatesByBandKey: new Map([
-          ["1500000-1999999", 0.5],
-          ["2000000-2499999", 0.55],
-        ]),
         currentProjection: {
           memberCount: 50,
           selectedHeatMapRef: {
@@ -834,7 +829,6 @@ describe("compo refresh button behavior", () => {
           view: "custom",
           viewLabel: "Custom",
           heatMapRefs,
-          bandMatchRatesByBandKey: new Map(),
           currentProjection: {
             view: "raw",
             totalWeight: 8_150_000,
@@ -860,9 +854,6 @@ describe("compo refresh button behavior", () => {
             TH14: 0,
             "<=TH13": 0,
           },
-          currentMatchrate: 1,
-          targetBandMatchrate: 1,
-          resultingMatchrate: 1,
           currentWeight: 8_150_000,
           resolvedRosterWeight: 8_150_000,
           targetBandMidpoint: selectedHeatMapRef.weightMinInclusive + 50_000,
@@ -981,10 +972,6 @@ describe("compo refresh button behavior", () => {
               { weightMinInclusive: 1_000_000, weightMaxInclusive: 1_499_999 },
               { weightMinInclusive: 1_500_000, weightMaxInclusive: 1_999_999 },
             ],
-            bandMatchRatesByBandKey: new Map([
-              ["1000000-1499999", 0.7],
-              ["1500000-1999999", 0.8],
-            ]),
             currentProjection: {
               view: "raw",
               totalWeight: 1_650_000,
@@ -1006,9 +993,6 @@ describe("compo refresh button behavior", () => {
               },
             } as any,
             targetDeltaByBucket,
-            currentMatchrate: 0.66,
-            targetBandMatchrate: selectedBandIndex === 0 ? 0.7 : 0.8,
-            resultingMatchrate: selectedBandIndex === 0 ? 0.69 : 0.74,
             currentWeight: 1_650_000,
             resolvedRosterWeight: 1_650_000,
             targetBandMidpoint: selectedBandIndex === 0 ? 1_250_000 : 1_750_000,
