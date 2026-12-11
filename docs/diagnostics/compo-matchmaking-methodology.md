@@ -491,3 +491,190 @@ for k, label in enumerate(["most similar clans", "second quarter", "third quarte
     g = order[k * q:(k + 1) * q] if k < 3 else order[3 * q:]
     print(f"   {label:22s} {100 * sum(y[i] for i in g) / len(g):.0f}%")
 ```
+
+## Second analysis: non-FWA opponents
+
+Used by the [blacklist targeting assessment](compo-blacklist-targeting.md). Same snapshot and usable-roster rule. It also counts how many 50-player rosters the existing blacklist sample builder would reject for holding a 181-190k account.
+
+"Non-FWA" means the opponent is outside the catalog, which is **not** the same as blacklist. The p value quoted in the assessment (about 0.03) is a one-sided Fisher test on the two counts in part 5.
+
+### Output
+
+```text
+usable rosters 469, non-FWA opponent 69 (14.7%)
+  war set 1: 46/250
+  war set 2: 23/219
+
+1. 50-player rosters with at least one 181-190k account: 332/471 (70%)
+
+2. Non-FWA rate by total weight (fifths)
+   6.96-7.76M  16/93  17.2%  (95% 11-26%)
+   7.76-8.00M  13/93  14.0%  (95% 8-22%)
+   8.00-8.17M  17/93  18.3%  (95% 12-27%)
+   8.17-8.34M  13/93  14.0%  (95% 8-22%)
+   8.34-8.82M  10/97  10.3%  (95% 6-18%)
+
+3. Characteristics: FWA-opponent mean, non-FWA mean, and discrimination (0.50 = none; resampled by clan)
+                                              FWA  non-FWA   raw          same total weight
+   total weight (M)                          8.05     7.99   0.45 (95% 0.37-0.52)
+   strongest account (k)                   184.54   184.43   0.49         0.50 (95% 0.43-0.58)
+   mean of ranks 1-10 (k)                  181.93   181.65   0.48         0.52 (95% 0.45-0.59)
+   mean of ranks 11-40 (k)                 164.22   163.32   0.48         0.55 (95% 0.47-0.64)
+   mean of ranks 41-50 (k)                 130.41   127.02   0.40         0.46 (95% 0.36-0.54)
+   spread: rank 5 minus rank 45 (k)         47.15    49.79   0.58         0.56 (95% 0.48-0.65)
+   accounts 181k or more                     7.08     6.90   0.49         0.52 (95% 0.45-0.59)
+   accounts 130k or less                     4.62     5.54   0.57         0.55 (95% 0.47-0.63)
+   missing weights                           1.77     1.91   0.53         0.52 (95% 0.44-0.59)
+   share of FWA clans with similar core      0.14     0.13   0.44         0.47 (95% 0.38-0.55)
+
+4. Distinct non-FWA opponents: 63. Times each appeared: 1x: 57, 2x: 6
+   wars against an opponent seen more than once: 12/69
+
+5. Clans with both wars: 216
+   latest war non-FWA after a non-FWA previous war: 8/23
+   latest war non-FWA after an FWA previous war:    30/193
+```
+
+### Script (`nonfwa_analysis.py`)
+
+```python
+"""Non-FWA opponent analysis. Standard library only. Usage: python -I nonfwa_analysis.py snapshot.json
+
+"Non-FWA" means the opponent is not in the FWA catalog. It mixes blacklist clans, random mismatches and any
+FWA clan missing from the catalog. The snapshot cannot separate them.
+"""
+import collections, json, math, random, statistics as st, sys
+
+
+def interpolate(w):
+    known = [i for i, x in enumerate(w) if x > 0]
+    out = list(w)
+    for i, x in enumerate(w):
+        if x > 0:
+            continue
+        a = max((k for k in known if k < i), default=None)
+        b = min((k for k in known if k > i), default=None)
+        out[i] = w[b] if a is None else w[a] if b is None else w[a] + (w[b] - w[a]) * (i - a) / (b - a)
+    return out
+
+
+data = json.load(open(sys.argv[1]))
+catalog = {c["c"] for c in data["clans"]}
+R, all_wars = [], []
+for clan in data["clans"]:
+    for n, war in clan["wars"].items():
+        members = sorted(war["m"])
+        all_wars.append(members)
+        if len(members) != 50 or sum(m[3] > 0 for m in members) < 30:
+            continue
+        w = sorted(interpolate([m[3] for m in members]), reverse=True)
+        R.append({"c": clan["c"], "n": n, "opp": war["opp"], "w": w, "T": sum(w),
+                  "miss": sum(m[3] <= 0 for m in members), "y": 0 if war["opp"] in catalog else 1})
+events = sum(r["y"] for r in R)
+base = events / len(R)
+print(f"usable rosters {len(R)}, non-FWA opponent {events} ({100 * base:.1f}%)")
+for n in sorted({r["n"] for r in R}):
+    g = [r for r in R if r["n"] == n]
+    print(f"  war set {n}: {sum(r['y'] for r in g)}/{len(g)}")
+
+# 1. How many rosters would the existing blacklist sample builder reject for a single 181k-190k account?
+fifty = [m for m in all_wars if len(m) == 50]
+heavy = sum(any(181000 <= x[3] <= 190000 for x in m) for m in fifty)
+print(f"\n1. 50-player rosters with at least one 181-190k account: {heavy}/{len(fifty)} ({100 * heavy / len(fifty):.0f}%)")
+
+# 2. Rate by total weight
+print("\n2. Non-FWA rate by total weight (fifths)")
+ordered = sorted(R, key=lambda r: r["T"])
+k = len(ordered) // 5
+for i in range(5):
+    g = ordered[i * k:(i + 1) * k] if i < 4 else ordered[4 * k:]
+    e, m = sum(r["y"] for r in g), len(g)
+    p = e / m
+    z = 1.96
+    mid = (p + z * z / (2 * m)) / (1 + z * z / m)
+    half = z * math.sqrt(p * (1 - p) / m + z * z / (4 * m * m)) / (1 + z * z / m)
+    print(f"   {g[0]['T'] / 1e6:.2f}-{g[-1]['T'] / 1e6:.2f}M  {e:2d}/{m}  {100 * p:4.1f}%  (95% {100 * (mid - half):.0f}-{100 * (mid + half):.0f}%)")
+
+# 3. Which characteristics differ? Compare within similar total weight.
+pool = {n: [r for r in R if r["n"] == n] for n in ("1", "2")}
+
+
+def core_distance(a, b):
+    return sum(abs(p - q) for p, q in zip(a["w"][10:40], b["w"][10:40])) / 30
+
+
+for r in R:
+    others = [z for z in pool[r["n"]] if z["c"] not in (r["c"], r["opp"])]
+    r["similar"] = sum(math.exp(-core_distance(r, z) / 3000) for z in others) / len(others)
+
+FEATURES = [
+    ("total weight (M)", lambda r: r["T"] / 1e6),
+    ("strongest account (k)", lambda r: r["w"][0] / 1000),
+    ("mean of ranks 1-10 (k)", lambda r: st.mean(r["w"][:10]) / 1000),
+    ("mean of ranks 11-40 (k)", lambda r: st.mean(r["w"][10:40]) / 1000),
+    ("mean of ranks 41-50 (k)", lambda r: st.mean(r["w"][40:]) / 1000),
+    ("spread: rank 5 minus rank 45 (k)", lambda r: (r["w"][4] - r["w"][44]) / 1000),
+    ("accounts 181k or more", lambda r: sum(x >= 181000 for x in r["w"])),
+    ("accounts 130k or less", lambda r: sum(x <= 130000 for x in r["w"])),
+    ("missing weights", lambda r: r["miss"]),
+    ("share of FWA clans with similar core", lambda r: r["similar"]),
+]
+
+
+def auc(rows, f):
+    pos = [f(r) for r in rows if r["y"]]
+    neg = [f(r) for r in rows if not r["y"]]
+    return sum((p > q) + 0.5 * (p == q) for p in pos for q in neg) / (len(pos) * len(neg))
+
+
+def residual(f):
+    """Feature minus its straight-line fit on total weight."""
+    T = [r["T"] for r in R]
+    v = [f(r) for r in R]
+    mt, mv = st.mean(T), st.mean(v)
+    slope = sum((t - mt) * (x - mv) for t, x in zip(T, v)) / sum((t - mt) ** 2 for t in T)
+    return lambda r: f(r) - mv - slope * (r["T"] - mt)
+
+
+clans = sorted({r["c"] for r in R})
+rows_of = collections.defaultdict(list)
+for r in R:
+    rows_of[r["c"]].append(r)
+random.seed(5)
+resamples = [[r for c in random.choices(clans, k=len(clans)) for r in rows_of[c]] for _ in range(1000)]
+
+print("\n3. Characteristics: FWA-opponent mean, non-FWA mean, and discrimination (0.50 = none; resampled by clan)")
+print(f"   {'':38s}{'FWA':>8s}{'non-FWA':>9s}   raw          same total weight")
+for i, (name, f) in enumerate(FEATURES):
+    a = st.mean(f(r) for r in R if not r["y"])
+    b = st.mean(f(r) for r in R if r["y"])
+    line = f"   {name:38s}{a:8.2f}{b:9.2f}   {auc(R, f):.2f}"
+    if i:
+        g = residual(f)
+        v = sorted(auc(s, g) for s in resamples)
+        line += f"         {auc(R, g):.2f} (95% {v[25]:.2f}-{v[974]:.2f})"
+    else:
+        v = sorted(auc(s, f) for s in resamples)
+        line += f" (95% {v[25]:.2f}-{v[974]:.2f})"
+    print(line)
+
+# 4. Are non-FWA opponents recurring clans?
+seen = collections.defaultdict(set)
+for r in R:
+    if r["y"]:
+        seen[r["opp"]].add((r["c"], r["n"]))
+counts = collections.Counter(len(v) for v in seen.values())
+print(f"\n4. Distinct non-FWA opponents: {len(seen)}. Times each appeared: " +
+      ", ".join(f"{k}x: {v}" for k, v in sorted(counts.items())))
+recurring = sum(len(v) for v in seen.values() if len(v) > 1)
+print(f"   wars against an opponent seen more than once: {recurring}/{events}")
+
+# 5. Does the same clan draw non-FWA opponents repeatedly?
+both = [c for c in clans if {r["n"] for r in rows_of[c]} >= {"1", "2"}]
+flag = {c: {r["n"]: r["y"] for r in rows_of[c]} for c in both}
+prev_yes = [c for c in both if flag[c]["2"]]
+prev_no = [c for c in both if not flag[c]["2"]]
+print(f"\n5. Clans with both wars: {len(both)}")
+print(f"   latest war non-FWA after a non-FWA previous war: {sum(flag[c]['1'] for c in prev_yes)}/{len(prev_yes)}")
+print(f"   latest war non-FWA after an FWA previous war:    {sum(flag[c]['1'] for c in prev_no)}/{len(prev_no)}")
+```

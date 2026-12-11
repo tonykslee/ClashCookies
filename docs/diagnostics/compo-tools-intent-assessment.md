@@ -1,8 +1,8 @@
 # Composition tools: intent-first assessment
 
-Date: 2026-12-10 (revision 4). Status: **proposal**. Nothing described here is implemented or deployed. No production data or configuration was changed. Merging this document records the assessment; it does not approve the work in it.
+Date: 2026-12-10 (revision 5). Status: **proposal**. Nothing described here is implemented or deployed. No production data or configuration was changed. Merging this document records the assessment; it does not approve the work in it.
 
-Companion documents: [methodology](compo-matchmaking-methodology.md) (rerunnable analysis) and [matchup capture plan](compo-matchup-capture-plan.md) (#2297, competing hypotheses, data needed).
+Companion documents: [blacklist targeting](compo-blacklist-targeting.md), [methodology](compo-matchmaking-methodology.md) (rerunnable analysis) and [matchup capture plan](compo-matchup-capture-plan.md) (#2297, competing hypotheses, data needed).
 
 Related: #2113, #2162, #2163, #2164, #2294, #2295, #2296, #2297, #2287.
 
@@ -34,6 +34,8 @@ Recommended direction:
 | `/compo fill` | No | Blocked; allocation defects (reproduced) |
 
 "Blocked" is as recorded in #2162–#2164; production was not checked.
+
+**Not every clan wants an FWA match.** Some target blacklist wars. The [blacklist targeting assessment](compo-blacklist-targeting.md) proposes a saved per-clan target and one shared engine that estimates either outcome, with a strength guard for blacklist clans. Sections 3–6 below describe **FWA targeting**; where they say a change "helps", they mean toward an FWA match.
 
 ## 2. What is established, and what is not
 
@@ -341,7 +343,8 @@ If these are wanted before evidence arrives, one cautious option is to recommend
 
 | Step | Work | Issues | Depends on |
 | --- | --- | --- | --- |
-| 1 | Matchup capture | #2297 | Owner approval |
+| 1 | Matchup capture (serves FWA and blacklist targeting) | #2297 | Owner approval |
+| 2 | Per-clan target setting, results by match type, strength guard | New, under #2113 | Owner approval |
 | 1 (parallel) | `fill` planner fixes, `Matchrate` removal, `heatmapref` labels | #2164, #2162 | Nothing |
 | 1 (parallel) | Membership authority and weight resolver | #2287 | Thread 3 |
 | 2 | Engine with swappable score | New, under #2113 | Nothing |

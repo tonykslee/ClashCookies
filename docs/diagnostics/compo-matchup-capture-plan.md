@@ -1,12 +1,14 @@
 # Matchup evidence capture: implementation plan (#2297)
 
-Companion to the [composition tools assessment](compo-tools-intent-assessment.md). Date: 2026-12-10. Code read on `dev` at 06cba12f.
+Companion to the [composition tools assessment](compo-tools-intent-assessment.md) and [blacklist targeting assessment](compo-blacklist-targeting.md). Date: 2026-12-10, revised for blacklist targeting. Code read on `dev` at 06cba12f.
 
 Status: **proposed plan**. #2297 is not yet authorized for implementation, and nothing here is built.
 
 ## Goal
 
-Keep a permanent, war-time record of who matched whom, so that competing explanations of matchmaking can be tested, using only data the bot already fetches.
+Keep a permanent, war-time record of who matched whom, using only data the bot already fetches. It serves two objectives: testing what leads to FWA matches, and learning which rosters draw blacklist opponents.
+
+Because it records **every** outcome for **every** catalog clan, it provides both the blacklist wars and the total they are drawn from.
 
 ## What exists today
 
@@ -48,7 +50,9 @@ This differs from the issue's "one row per matchup". A row per side needs no lat
 
 1. Runs after a successful observation write in `FwaWarMembersSyncService.syncClan`, including when the roster is unchanged.
 2. Only on the active polling runtime, checked explicitly (manual feed runs can reach this code too).
-3. Only when the rows name exactly one opponent and the roster is structurally sound. Otherwise nothing is written.
+3. Only when the rows name exactly one opponent and the roster is structurally sound. Otherwise nothing is written. A roster with TH19-weight accounts, missing weights or a non-catalog opponent is **still captured**; nothing is filtered by composition.
+
+The opponent's class (FWA, blacklist, mismatch, unclassified) is not stored. It is derived at analysis time from the catalog flag, `BlacklistClan` and our confirmed war types, so later registry additions apply to earlier wars.
 4. Same clan and opponent seen within 72 hours of `lastSeenAt` is the same war: update `lastSeenAt` only. Otherwise insert. A per-clan transaction lock prevents duplicate inserts.
 5. `observationId` and the copied catalog values are never changed after insert.
 6. Best effort: a capture failure is logged and never fails the roster sync.
@@ -66,10 +70,10 @@ No new upstream requests. At roughly 200 rows a day, about 70–80k rows and a f
 | --- | --- | --- |
 | 1 | Additive migration for the table | Applies cleanly to an existing schema; rollback is dropping the table |
 | 2 | Capture service and the call site | Tests below pass |
-| 3 | Read-only report script: sightings, paired share, delay since first appearance, non-FWA opponents, repeat opponents | Runs against a database without writing |
+| 3 | Read-only report script: sightings, paired share, delay since first appearance, counts by outcome class, share of non-FWA opponents found in the blacklist registry, repeat opponents | Runs against a database without writing |
 | 4 | Docs: architecture ownership table, setup variable | Updated in the same PR |
 
-One PR. Tests: repeated sighting gives one row; later weight change does not alter the stored reference; a new opponent gives a new row; same opponent after the window gives a new row; conflicting or missing opponent writes nothing; mirror mode writes nothing; flag off writes nothing; capture error leaves the roster sync successful.
+One PR. Tests: a roster with TH19-weight or missing weights and a non-catalog opponent is captured; repeated sighting gives one row; later weight change does not alter the stored reference; a new opponent gives a new row; same opponent after the window gives a new row; conflicting or missing opponent writes nothing; mirror mode writes nothing; flag off writes nothing; capture error leaves the roster sync successful.
 
 Rollout (each step needs owner authorization): merge, deploy with the flag off, enable, check after 48 hours, report after two weeks. Disabling the flag is the rollback.
 
@@ -85,6 +89,7 @@ Hypotheses are defined in section 3.5 of the assessment: **A** middle-weighted, 
 | Non-FWA opponent (not in catalog) | D and A: which rosters fail to find an FWA match | None | One column | **Capture** |
 | Weight submission date | B: does the top matter more when weights are fresh? | None | One column | **Capture** |
 | Estimated and missing weight counts | B | None | Already on the observation | Use |
+| Blacklist registry and our confirmed war types | Which non-FWA wars were blacklist | None | Join at analysis | **Use** |
 | Search time and blacklist flags for tracked clans, from the war log | Cleans outcomes for our own wars | None | Join at analysis | Use where present |
 | War log for all catalog clans | Exact sync grouping | About 20 requests every 15 minutes, to a path `robots.txt` disallows | Moderate | **Not now**; revisit if first-seen grouping proves too coarse |
 | Attack results, player history, clan level, win streak | Not needed for these hypotheses | Varies | Larger | **Skip** |
@@ -109,9 +114,20 @@ Writing these down now limits choosing whichever result looks best later. "Stand
 
 Intervals resample by pair and note that clans recur. Fit on the earlier part of the data and judge on the later part.
 
+### Blacklist tests
+
+| Question | Test | Reading |
+| --- | --- | --- |
+| Is the registry good enough? | Share of non-FWA opponents that can be classified | If most are unclassified, improve the registry before drawing conclusions |
+| Does composition change the blacklist rate? | Predict blacklist outcome from similar rosters, fitted on earlier weeks and judged on later ones, against total weight alone and the overall rate | Show composition advice only if it beats both |
+| Does timing? | Blacklist rate by search time relative to the sync, our clans | A difference is an action leaders can take without changing rosters |
+| Is it just some clans? | Compare repeat outcomes within a clan before and after its roster changes | Separates composition from clan behaviour |
+
 ## When there is enough
 
 At the 40–100 pairs a day plausible for this population, about 1,000 pairs takes two to four weeks. Pairs from the same clans are not fully independent, so plan the first read at **4–6 weeks** and a second at about three months.
+
+Blacklist wars are a small share of all wars. A first blacklist read needs a few hundred classified ones, likely one to three months, depending mostly on registry coverage.
 
 ## Optional earlier check
 
