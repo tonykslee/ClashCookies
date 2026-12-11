@@ -5049,6 +5049,8 @@ async function autocompleteRosterManagePlayers(interaction: AutocompleteInteract
 
 export const Roster: Command = {
   name: "roster",
+  // The handler requires `roster:manage`, which is Administrator by default.
+  enforcedAudience: { audience: "administrator", subcommandGroup: "delayed-signup-role" },
   description: "Create, list, post, configure, and manage persisted rosters",
   options: [
     {

@@ -64,6 +64,14 @@ export function fakeChannel(input: {
     permissionOverwrites: { cache: overwrites },
     permissionsFor: vi.fn((target: { id: string }) => {
       if (target.id === BOT_ID) return botPermissions;
+      // A member can view the channel through any role it holds, or a member overwrite.
+      const roles = (target as any).roles?.cache;
+      if (roles) {
+        const sees =
+          (input.memberViewerIds ?? []).includes(target.id) ||
+          (input.viewerRoleIds ?? []).some((roleId) => roles.has(roleId));
+        return new PermissionsBitField(sees ? PermissionFlagsBits.ViewChannel | PermissionFlagsBits.ReadMessageHistory : 0n);
+      }
       return new PermissionsBitField(
         input.viewerRoleIds?.includes(target.id) ? PermissionFlagsBits.ViewChannel : 0n,
       );
@@ -146,6 +154,7 @@ function matches(row: any, where: any, related: (row: any) => any[] = () => []):
     if (expected && typeof expected === "object") {
       if ("in" in expected) return (expected.in as any[]).includes(row[key]);
       if ("not" in expected) return row[key] !== expected.not;
+      if ("hasSome" in expected) return (row[key] ?? []).some((value: string) => (expected.hasSome as string[]).includes(value));
       if ("gt" in expected) return row[key] != null && row[key] > expected.gt;
       if ("lt" in expected) return row[key] !== null && row[key] < expected.lt;
       if ("lte" in expected) return row[key] !== null && row[key] <= expected.lte;

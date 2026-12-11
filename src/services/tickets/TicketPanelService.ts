@@ -15,6 +15,7 @@ import { dozzleLog } from "../../helper/dozzleLogger";
 import { prisma } from "../../prisma";
 import { TicketConfigService, ticketConfigService } from "./TicketConfigService";
 import { isTicketOpeningEnabled } from "./ticketAvailability";
+import { effectiveTranscriptRouting } from "./ticketTranscriptRouting";
 import { requirePanelChannel, requireRestrictedTranscriptChannel } from "./ticketDiscordChecks";
 import { TICKET_LIMITS, TicketConfigError, resolveEmbedColor } from "./ticketValidation";
 
@@ -106,7 +107,6 @@ export class TicketPanelService {
   async publish(guild: Guild, panelKey: string, now: Date = new Date()): Promise<TicketPanelPublishResult> {
     const settings = await this.config.getGuildConfig(guild.id);
     if (!settings) throw new TicketConfigError("Run `/ticket setup` before publishing a panel.");
-    await requireRestrictedTranscriptChannel(guild, settings.transcriptChannelId, settings.transcriptViewerRoleIds);
     const panel = await this.config.requirePanel(guild.id, panelKey);
 
     const startedAtMs = Date.now();
@@ -158,6 +158,17 @@ export class TicketPanelService {
     }
     const channel = await requirePanelChannel(guild, panel.channelId);
     const config = await this.db.ticketGuildConfig.findUnique({ where: { guildId: guild.id } });
+    if (!config) throw new TicketConfigError("Run `/ticket setup` before publishing a panel.");
+    // Every enabled type is validated against its own effective transcript destination, not only the
+    // default, so a panel never offers a type whose archive could not be written safely.
+    const validated = new Set<string>();
+    for (const type of types) {
+      const routing = effectiveTranscriptRouting(config, type);
+      const key = `${routing.channelId}|${[...routing.viewerRoleIds].sort().join(",")}`;
+      if (validated.has(key)) continue;
+      validated.add(key);
+      await requireRestrictedTranscriptChannel(guild, routing.channelId, routing.viewerRoleIds);
+    }
     const payload = buildTicketPanelPayload(panel, types, this.env, config?.defaultEmbedColor ?? null);
     const { state, recovered } = await this.reconcilePendingSend(guild, panel, token, clock);
 

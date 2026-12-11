@@ -106,6 +106,7 @@ export async function arrange() {
     const member = members.get(user);
     if (!member) throw refused(10007, 404);
     return {
+      id: user,
       roles: { cache: new Collection(member.roleIds.map((id) => [id, { id }])) },
       permissions: new PermissionsBitField(member.admin ? PermissionFlagsBits.Administrator : 0n),
     };

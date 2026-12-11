@@ -1,4 +1,5 @@
 /** Purpose: sole writer of guild-scoped ticket configuration. */
+import { effectiveTranscriptRouting } from "./ticketTranscriptRouting";
 import { Prisma, type TicketGuildConfig, type TicketPanel, type TicketType } from "@prisma/client";
 import type { Guild } from "discord.js";
 import { prisma } from "../../prisma";
@@ -42,6 +43,10 @@ export type TicketTypePatch = {
   claimEnabled?: boolean;
   recruitmentEnabled?: boolean;
   openingImageUrl?: string | null;
+  /** Per-type transcript channel; null clears the override so the guild default applies. */
+  transcriptChannelId?: string | null;
+  /** Per-type transcript staff roles; null or empty clears the override. */
+  transcriptViewerRoleIds?: string[] | null;
 };
 
 /** Purpose: detect a unique-constraint violation without depending on error class identity. */
@@ -200,6 +205,20 @@ export class TicketConfigService {
       Object.assign(data, targets);
     }
 
+    if (patch.transcriptChannelId !== undefined || patch.transcriptViewerRoleIds !== undefined) {
+      const channelId = patch.transcriptChannelId === undefined ? current.transcriptChannelId : patch.transcriptChannelId;
+      const roleIds =
+        patch.transcriptViewerRoleIds === undefined ? current.transcriptViewerRoleIds ?? [] : patch.transcriptViewerRoleIds ?? [];
+      const defaults = await this.getGuildConfig(guild.id);
+      if (!defaults) throw new TicketConfigError("Run `/ticket setup` before setting a transcript override.");
+      // Validate exactly what will be in effect. An override that is unsafe is rejected here and is
+      // never replaced by the default channel.
+      const routing = effectiveTranscriptRouting(defaults, { transcriptChannelId: channelId, transcriptViewerRoleIds: roleIds });
+      await requireRestrictedTranscriptChannel(guild, routing.channelId, routing.viewerRoleIds);
+      data.transcriptChannelId = channelId;
+      data.transcriptViewerRoleIds = roleIds;
+    }
+
     if (patch.panelKey !== undefined) {
       const panel = patch.panelKey ? await this.requirePanel(guild.id, patch.panelKey) : null;
       if (panel && current.enabled && panel.id !== current.panelId) await this.assertPanelHasRoom(panel.id, current.id);
@@ -252,7 +271,8 @@ export class TicketConfigService {
           `Set the intro first: add an embed with \`/ticket embed add key:${type.key}\`, or run \`/ticket type edit key:${type.key}\` with no other options for a single opening message.`,
         );
       }
-      await requireRestrictedTranscriptChannel(guild, config.transcriptChannelId, config.transcriptViewerRoleIds);
+      const routing = effectiveTranscriptRouting(config, type);
+      await requireRestrictedTranscriptChannel(guild, routing.channelId, routing.viewerRoleIds);
       await requireTicketTypeTargets(guild, type);
       if (type.panelId) await this.assertPanelHasRoom(type.panelId, type.id);
     }

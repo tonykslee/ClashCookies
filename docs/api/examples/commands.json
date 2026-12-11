@@ -1,0 +1,320 @@
+{
+  "apiVersion": "v1",
+  "categories": [
+    {
+      "name": "General",
+      "description": "",
+      "commands": [
+        {
+          "name": "help",
+          "command": "help",
+          "subcommandGroup": null,
+          "subcommand": null,
+          "description": "Browse commands, examples, and usage details",
+          "usage": "/help [command:text] [visibility:text]",
+          "examples": [
+            "/help",
+            "/help command:sheet",
+            "/help visibility:public"
+          ],
+          "options": [
+            {
+              "name": "command",
+              "description": "Jump directly to one command",
+              "type": "text",
+              "required": false,
+              "autocomplete": true
+            },
+            {
+              "name": "visibility",
+              "description": "Response visibility",
+              "type": "text",
+              "required": false,
+              "autocomplete": false,
+              "choices": [
+                "private",
+                "public"
+              ]
+            }
+          ],
+          "defaultAudience": "everyone",
+          "permission": ""
+        }
+      ]
+    },
+    {
+      "name": "Layout",
+      "description": "Create or update a tracked Clash layout post.",
+      "commands": [
+        {
+          "name": "layout post",
+          "command": "layout",
+          "subcommandGroup": null,
+          "subcommand": "post",
+          "description": "Create or reuse a tracked Clash layout post",
+          "usage": "/layout post <link:text> [title:text] [description:text] [image:file] [img-url:text] [alert-type:text] [alert-channel:#channel]",
+          "examples": [
+            "/layout post link:https://link.clashofclans.com/en?action=OpenLayout&id=TH18... image:base.png",
+            "/layout post link:https://link.clashofclans.com/en?action=OpenLayout&id=TH18... title:\"TH18 War Base\""
+          ],
+          "options": [
+            {
+              "name": "link",
+              "description": "Clash layout link",
+              "type": "text",
+              "required": true,
+              "autocomplete": false
+            },
+            {
+              "name": "title",
+              "description": "Optional public layout title",
+              "type": "text",
+              "required": false,
+              "autocomplete": false
+            },
+            {
+              "name": "description",
+              "description": "Optional description shown through Info",
+              "type": "text",
+              "required": false,
+              "autocomplete": false
+            },
+            {
+              "name": "image",
+              "description": "Optional image attachment",
+              "type": "file",
+              "required": false,
+              "autocomplete": false
+            },
+            {
+              "name": "img-url",
+              "description": "Optional public image URL",
+              "type": "text",
+              "required": false,
+              "autocomplete": false
+            },
+            {
+              "name": "alert-type",
+              "description": "Expiration alert policy",
+              "type": "text",
+              "required": false,
+              "autocomplete": false,
+              "choices": [
+                "None",
+                "DM",
+                "Default channel",
+                "DM + default channel",
+                "Custom channel"
+              ]
+            },
+            {
+              "name": "alert-channel",
+              "description": "Custom expiration alert channel",
+              "type": "channel",
+              "required": false,
+              "autocomplete": false
+            }
+          ],
+          "defaultAudience": "administrator",
+          "permission": "Admin"
+        },
+        {
+          "name": "layout update",
+          "command": "layout",
+          "subcommandGroup": null,
+          "subcommand": "update",
+          "description": "Replace the link in an existing tracked layout post",
+          "usage": "/layout update <message-id:text> <link:text>",
+          "examples": [
+            "/layout update message-id:123456789012345678 link:https://link.clashofclans.com/en?action=OpenLayout&id=TH18..."
+          ],
+          "options": [
+            {
+              "name": "message-id",
+              "description": "Original Discord message ID or full message URL",
+              "type": "text",
+              "required": true,
+              "autocomplete": false
+            },
+            {
+              "name": "link",
+              "description": "Replacement Clash layout link",
+              "type": "text",
+              "required": true,
+              "autocomplete": false
+            }
+          ],
+          "defaultAudience": "administrator",
+          "permission": "Admin"
+        }
+      ]
+    },
+    {
+      "name": "Potion",
+      "description": "Calculate upgrade finish time with potion boosts.",
+      "commands": [
+        {
+          "name": "potion calc",
+          "command": "potion",
+          "subcommandGroup": null,
+          "subcommand": "calc",
+          "description": "Calculate when an upgrade finishes with immediate potion boosts",
+          "usage": "/potion calc <type:text> <time-left:text> [num-pots:number] [boost-remaining:text] [helper-level:number] [helper-next-in:text]",
+          "examples": [
+            "/potion calc type:builder time-left:2d6h num-pots:2",
+            "/potion calc type:builder time-left:2d6h num-pots:2 boost-remaining:37m",
+            "/potion calc type:builder time-left:17h",
+            "/potion calc type:builder time-left:17h helper-level:5 helper-next-in:2h",
+            "/potion calc type:research time-left:5d12h num-pots:3",
+            "/potion calc type:clocktower time-left:7h num-pots:1"
+          ],
+          "options": [
+            {
+              "name": "type",
+              "description": "Potion type",
+              "type": "text",
+              "required": true,
+              "autocomplete": false,
+              "choices": [
+                "Builder Potion",
+                "Research Potion",
+                "Pet Potion",
+                "Clock Tower Potion"
+              ]
+            },
+            {
+              "name": "time-left",
+              "description": "Upgrade time left, like 3d12h45m or 12h30m",
+              "type": "text",
+              "required": true,
+              "autocomplete": false
+            },
+            {
+              "name": "num-pots",
+              "description": "Number of potions to activate",
+              "type": "number",
+              "required": false,
+              "autocomplete": false
+            },
+            {
+              "name": "boost-remaining",
+              "description": "Real-world time remaining on an active boost",
+              "type": "text",
+              "required": false,
+              "autocomplete": false
+            },
+            {
+              "name": "helper-level",
+              "description": "Builder's Apprentice (1-8) or Lab Assistant (1-12)",
+              "type": "number",
+              "required": false,
+              "autocomplete": false
+            },
+            {
+              "name": "helper-next-in",
+              "description": "Time until the next helper work session, like 0m or 2h30m",
+              "type": "text",
+              "required": false,
+              "autocomplete": false
+            }
+          ],
+          "defaultAudience": "everyone",
+          "permission": ""
+        }
+      ]
+    },
+    {
+      "name": "Remindme",
+      "description": "Configure recurring personal activity reminders and manage recruitment reminders.",
+      "commands": [
+        {
+          "name": "remindme list",
+          "command": "remindme",
+          "subcommandGroup": null,
+          "subcommand": "list",
+          "description": "List your active reminders",
+          "usage": "/remindme list",
+          "examples": [
+            "/remindme list"
+          ],
+          "options": [],
+          "defaultAudience": "everyone",
+          "permission": ""
+        },
+        {
+          "name": "remindme remove",
+          "command": "remindme",
+          "subcommandGroup": null,
+          "subcommand": "remove",
+          "description": "Remove one or more of your active reminders",
+          "usage": "/remindme remove",
+          "examples": [
+            "/remindme remove"
+          ],
+          "options": [],
+          "defaultAudience": "everyone",
+          "permission": ""
+        },
+        {
+          "name": "remindme set",
+          "command": "remindme",
+          "subcommandGroup": null,
+          "subcommand": "set",
+          "description": "Create one or more reminders for your linked player tags",
+          "usage": "/remindme set <type:text> <player_tags:text> <time_left:text> [method:text]",
+          "examples": [
+            "/remindme set type:WAR player_tags:#PYLQ0289 time_left:12h,2h",
+            "/remindme set type:RAIDS player_tags:#PYLQ0289,#QGRJ2222 time_left:30m method:ping-me-here"
+          ],
+          "options": [
+            {
+              "name": "type",
+              "description": "Reminder category",
+              "type": "text",
+              "required": true,
+              "autocomplete": false,
+              "choices": [
+                "WAR",
+                "CWL",
+                "RAIDS",
+                "GAMES"
+              ]
+            },
+            {
+              "name": "player_tags",
+              "description": "One or more linked player tags (comma-separated)",
+              "type": "text",
+              "required": true,
+              "autocomplete": true
+            },
+            {
+              "name": "time_left",
+              "description": "Reminder offsets in HhMm format (comma-separated), e.g. 12h,2h,30m",
+              "type": "text",
+              "required": true,
+              "autocomplete": false
+            },
+            {
+              "name": "method",
+              "description": "Reminder delivery method",
+              "type": "text",
+              "required": false,
+              "autocomplete": false,
+              "choices": [
+                "DM",
+                "ping-me-here"
+              ]
+            }
+          ],
+          "defaultAudience": "everyone",
+          "permission": ""
+        }
+      ]
+    }
+  ],
+  "meta": {
+    "categoryCount": 4,
+    "commandCount": 7,
+    "audienceBasis": "documented_defaults"
+  }
+}

@@ -50,6 +50,7 @@ import {
   normalizeTicketKey,
   parseRoleList,
 } from "../services/tickets/ticketValidation";
+import { effectiveTranscriptRouting } from "../services/tickets/ticketTranscriptRouting";
 
 const MODAL_PREFIX = "ticket:modal:";
 const MESSAGE_MODAL_PREFIX = `${MODAL_PREFIX}message:`;
@@ -123,10 +124,31 @@ function clearableOption(interaction: ChatInputCommandInteraction, name: string)
   return value.trim().toLowerCase() === CLEAR_VALUE ? null : value;
 }
 
+/** Purpose: read the per-type transcript channel: a channel mention or ID, or `none` to inherit. */
+function readTranscriptChannel(interaction: ChatInputCommandInteraction): string | null | undefined {
+  const raw = clearableOption(interaction, "transcript-channel");
+  if (raw === undefined || raw === null) return raw;
+  const id = /^(?:<#(\d{15,22})>|(\d{15,22}))$/.exec(raw.trim());
+  if (!id) throw new TicketConfigError("Transcript channel must be a channel mention or ID, or `none`.");
+  return id[1] ?? id[2];
+}
+
+/** Purpose: describe a type's effective transcript destination and who may read it. */
+function formatTranscriptRouting(
+  type: TicketTypeWithPanel,
+  defaults: { transcriptChannelId: string; transcriptViewerRoleIds: string[] } | null,
+): string {
+  if (!defaults) return "transcripts not set up";
+  const routing = effectiveTranscriptRouting(defaults, type);
+  const roles = routing.viewerRoleIds.map((id) => `<@&${id}>`).join(" ");
+  return `transcripts <#${routing.channelId}> (${routing.channelSource === "type" ? "type" : "default"}) · readers ${roles} (${routing.rolesSource === "type" ? "type" : "default"})`;
+}
+
 /** Purpose: collect only the type fields the admin actually supplied. */
 function readTypePatch(interaction: ChatInputCommandInteraction): TicketTypePatch {
   const staffRoles = interaction.options.getString("staff-roles", false);
   const mentionRoles = clearableOption(interaction, "mention-roles");
+  const transcriptRoles = clearableOption(interaction, "transcript-roles");
   const patch: TicketTypePatch = {
     label: interaction.options.getString("label", false) ?? undefined,
     description: clearableOption(interaction, "description"),
@@ -148,6 +170,13 @@ function readTypePatch(interaction: ChatInputCommandInteraction): TicketTypePatc
     claimEnabled: interaction.options.getBoolean("claim", false) ?? undefined,
     recruitmentEnabled: interaction.options.getBoolean("recruitment", false) ?? undefined,
     openingImageUrl: clearableOption(interaction, "image-url"),
+    transcriptChannelId: readTranscriptChannel(interaction),
+    transcriptViewerRoleIds:
+      transcriptRoles === undefined
+        ? undefined
+        : transcriptRoles === null
+          ? null
+          : parseRoleList(transcriptRoles, "Transcript roles", TICKET_LIMITS.staffRoles),
   };
   return Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined)) as TicketTypePatch;
 }
@@ -204,20 +233,28 @@ function textInputRow(input: {
 }
 
 /** Purpose: summarize one ticket type for the admin list. */
-function formatTypeLine(type: TicketTypeWithPanel, introCount = 0): string {
+function formatTypeLine(
+  type: TicketTypeWithPanel,
+  introCount = 0,
+  defaults: { transcriptChannelId: string; transcriptViewerRoleIds: string[] } | null = null,
+): string {
   const state = type.enabled ? "enabled" : "disabled";
   const incomplete = type.openingBody || introCount > 0 ? "" : " · needs an intro";
   const staff = type.staffRoleIds.map((id) => `<@&${id}>`).join(" ");
-  return `\`${type.key}\` **${type.label}** (${state}${incomplete}) · panel ${type.panel ? `\`${type.panel.key}\`` : "none"} · order ${type.sortOrder} · category <#${type.categoryId}> · staff ${staff}${type.recruitmentEnabled ? " · recruitment" : ""}`;
+  return `\`${type.key}\` **${type.label}** (${state}${incomplete}) · panel ${type.panel ? `\`${type.panel.key}\`` : "none"} · order ${type.sortOrder} · category <#${type.categoryId}> · staff ${staff}${type.recruitmentEnabled ? " · recruitment" : ""} · ${formatTranscriptRouting(type, defaults)}`;
 }
 
 /** Purpose: render the type list within Discord's message limit. */
-function formatTypeList(types: TicketTypeWithPanel[], introCounts: Map<string, number> = new Map()): string {
+function formatTypeList(
+  types: TicketTypeWithPanel[],
+  introCounts: Map<string, number> = new Map(),
+  defaults: { transcriptChannelId: string; transcriptViewerRoleIds: string[] } | null = null,
+): string {
   if (types.length === 0) return "No ticket types yet. Create one with `/ticket type create`.";
   const lines: string[] = [];
   let used = 0;
   for (const type of types) {
-    const line = formatTypeLine(type, introCounts.get(type.id) ?? 0);
+    const line = formatTypeLine(type, introCounts.get(type.id) ?? 0, defaults);
     if (used + line.length + 1 > LIST_CHARACTER_BUDGET) break;
     lines.push(line);
     used += line.length + 1;
@@ -567,7 +604,7 @@ async function runTicketCommand(interaction: ChatInputCommandInteraction): Promi
     if (sub === "list") {
       const types = await ticketConfigService.listTypes(guild.id);
       const counts = await Promise.all(types.map(async (type) => [type.id, await ticketEmbedService.count(type.id)] as const));
-      await respond(interaction, formatTypeList(types, new Map(counts)));
+      await respond(interaction, formatTypeList(types, new Map(counts), await ticketConfigService.getGuildConfig(guild.id)));
       return;
     }
     const key = interaction.options.getString("key", true);
@@ -597,9 +634,13 @@ async function runTicketCommand(interaction: ChatInputCommandInteraction): Promi
       const warning = isExpiringDiscordAttachmentUrl(patch.openingImageUrl ?? null)
         ? " Note: Discord upload links can expire; a permanently hosted image is safer."
         : "";
+      const transcripts =
+        patch.transcriptChannelId !== undefined || patch.transcriptViewerRoleIds !== undefined
+          ? ` Now: ${formatTranscriptRouting(type as TicketTypeWithPanel, await ticketConfigService.getGuildConfig(guild.id))}. Tickets already being closed keep their current archive until that completes.`
+          : "";
       await respond(
         interaction,
-        `Updated ticket type \`${type.key}\`.${type.panelId ? " Republish its panel to show the change there." : ""}${warning}`,
+        `Updated ticket type \`${type.key}\`.${transcripts}${type.panelId ? " Republish its panel to show the change there." : ""}${warning}`,
       );
       return;
     }
@@ -1072,7 +1113,7 @@ export const Ticket: Command = {
           channel_types: [ChannelType.GuildText],
           required: true,
         },
-        stringOption("staff-roles", "Roles allowed to read transcripts, as mentions", { required: true }),
+        stringOption("staff-roles", "Default roles allowed to read transcripts, as mentions", { required: true }),
         {
           name: "starting-number",
           description: "Number for the next ticket",
@@ -1154,6 +1195,8 @@ export const Ticket: Command = {
               type: ApplicationCommandOptionType.Boolean,
             },
             stringOption("image-url", "Opening artwork https URL, or none"),
+            stringOption("transcript-channel", "Transcript channel for this type (mention or ID), or none to use the default"),
+            stringOption("transcript-roles", "Roles that can read this type's transcripts, as mentions, or none for the default"),
           ],
         },
         {

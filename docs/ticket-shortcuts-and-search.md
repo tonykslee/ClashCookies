@@ -41,7 +41,7 @@ A delayed-close command schedules the ticket to close (default 3 hours) and post
 
 `/ticket search query:<text>` finds tickets by ticket number, opener's Discord username, display name or user ID, or a linked player's name or tag. Results are private, newest first, at most 10, with a link to the saved transcript.
 
-Only the transcript staff roles from `/ticket setup`, and administrators, can search. Names are as they were when the ticket was opened; search by user ID if someone has renamed. Transcript contents are not searched, and tickets from Ticket Tool are not included.
+Search access is per ticket and follows the audience the archive was written for: the roles recorded when its transcript upload started (never today's routing, so changing a type's channel or roles does not expose earlier archives; tickets archived before roles were recorded have an unknown audience and are limited to administrators), and the member must really have View Channel and Read Message History on the transcript channel, checked fresh each time. A role that is no longer configured anywhere still finds the archives it was recorded on. A ticket with no archive yet follows its type's effective transcript roles, and its own staff keep handling it from within the ticket's own channel. Once archived, managing its players needs the same audience and channel access (administrators always may). Other tickets are skipped while paging, so they are never listed or counted (a search reads at most 1,000 matching tickets), and an unknown ticket number gets the same answer as one the member cannot manage.
 
 ## Linking players
 

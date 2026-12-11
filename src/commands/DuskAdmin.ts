@@ -1158,6 +1158,7 @@ async function runDuskAdminMutation(
 
 export const DuskAdmin: Command = {
   name: "dusk-admin",
+  enforcedAudience: { audience: "administrator" },
   description: "Administrator-only Duskits wallet audit and technical controls",
   suppressVisibilityOption: true,
   options: [

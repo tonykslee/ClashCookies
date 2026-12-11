@@ -319,7 +319,7 @@ const ADMIN_DEFAULT_TARGETS = new Set<string>([
  * Ticket staff are not administrators, so these do not inherit `/ticket`'s default. Each one checks
  * the caller's ticket roles itself.
  */
-const TICKET_STAFF_TARGETS = ["ticket:search", "ticket:player:add", "ticket:player:remove"];
+export const TICKET_STAFF_TARGETS = ["ticket:search", "ticket:player:add", "ticket:player:remove"];
 
 const FWA_LEADER_DEFAULT_TARGETS = new Set<string>([
   "clan:list",

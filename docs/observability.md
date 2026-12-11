@@ -44,6 +44,8 @@ Configured by environment:
 - `HEALTHCHECK_LIVE_PATH`
 - `HEALTHCHECK_READY_PATH`
 
+The optional [Dusk REST API](api/README.md#limits-and-telemetry) logs one `[dusk-api] event=request` line per request and records API timing under namespace `dusk_api`. It is not part of health or readiness.
+
 Internal telemetry surfaces:
 
 - `/telemetry report`
