@@ -912,6 +912,47 @@ class DeployProdTests(unittest.TestCase):
         with TemporaryDirectory() as case_directory, self.assertRaisesRegex(lifecycle.LifecycleError, "schema identity changed"):
             run_case(Path(case_directory), migration_required=True, database_drift=True)
 
+    def test_linux_final_verification_fixture_meets_the_production_request_contract(self) -> None:
+        """Gate the Docker lifecycle test's request fixture on every production request check, without Docker."""
+        import importlib.util
+        from types import SimpleNamespace
+
+        import durable_artifact_retention as retention
+        import production_wrapper_immutable_runtime as wrapper
+
+        spec = importlib.util.spec_from_file_location("deploy_prod_activation_integration", ROOT / "tests" / "test_durable_activation_transaction_integration.py")
+        integration = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = integration
+        spec.loader.exec_module(integration)
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            identity = self._identity("request-contract")
+            digest = retention.identity_digest(identity.__dict__)
+            archive_validation = {"status": "hardened-validated", "archiveName": identity.archive_name, "archiveSha256": identity.archive_sha256, "archiveBytes": identity.archive_bytes, "extracted": True}
+            context, context_digest = provenance.independent_candidate_verification_context(integration._retained_context_with_standard_ci(identity, archive_validation, datetime.now(timezone.utc).replace(microsecond=0)), identity)
+            publication = root / "publication"
+            release = publication / f"release-{digest}"
+            release.mkdir(parents=True)
+            context_path = release / "independent-verification-context.json"
+            context_path.write_bytes(provenance._canonical_json(context) + b"\n")
+            context_path.chmod(0o600)
+            # The same strict loader owner signing and delivery apply to this file.
+            self.assertEqual(provenance.load_owner_approval_context(context_path, identity)[1], context_digest)
+
+            receiver = {"activation_request_root": str(root / "requests"), "publication_root": str(publication), "prepared_root": str(root / "prepared"), "repository_root": str(root / "checkout"), "trusted_root": str(root / "trusted-root.jsonl"), "trusted_root_version": "a" * 16, "activation_journal": str(root / "journal"), "authorization_policy": str(root / "policy.json"), "container_name": "contract-app", "network": "contract-network", "host_port": 18081, "health_path": "/healthz"}
+            config = deploy_prod.DeployConfig({"contract": deploy_prod.CONFIG_CONTRACT, "version": 1, "receiver": receiver}, root / "unused.json", ROOT)
+            delivery_envelope = {"record": {"authorization": "delivery"}}
+            activation_envelope = {"record": {"authorization": "activation"}}
+            # Receiver paths must be POSIX; only a Windows test host needs that one check relaxed.
+            host_paths = contextlib.nullcontext() if os.name == "posix" else patch.object(deploy_prod, "_remote_path", side_effect=lambda value, _label: value)
+            receiver_environment = {"CC_IMMUTABLE_RUNTIME_REQUEST_ID": "contract-operation", "CC_IMMUTABLE_RUNTIME_REQUEST_ROOT": receiver["activation_request_root"], "CC_IMMUTABLE_RUNTIME_APPROVED_MAIN_SHA": identity.source_sha, "CC_RECEIVER_TRUSTED_ROOT": receiver["trusted_root"], "CC_RECEIVER_ACTIVATION_JOURNAL": receiver["activation_journal"], "CC_RECEIVER_AUTHORIZATION_POLICY": receiver["authorization_policy"]}
+            with host_paths, patch.dict(os.environ, receiver_environment):
+                integration._write_receiver_activation_request(config, identity=identity, identity_digest=digest, metadata_digest="d" * 64, operation_id="contract-operation", retry_key="contract-retry", binding={"expected_pointer_generation": 4}, delivery_envelope=delivery_envelope, activation_envelope=activation_envelope)
+                request = wrapper._load_receiver_request("activate")
+                transaction = SimpleNamespace(store=SimpleNamespace(root=publication), delivery_envelope=delivery_envelope)
+                wrapper._validate_receiver_request_binding(request, transaction, dict(identity.__dict__), activation_envelope, None, require_incumbent_pointer=False)
+
     def test_final_verification_failure_names_the_check_without_echoing_receiver_output(self) -> None:
         def describe(stderr: str) -> str:
             return deploy_prod._safe_verification_failure(deploy_prod.CommandResult(1, "", stderr))

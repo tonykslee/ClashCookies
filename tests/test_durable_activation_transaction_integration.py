@@ -60,6 +60,50 @@ def _stamp(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _retained_context_with_standard_ci(identity: provenance.TrustedReleaseIdentity, archive_validation: dict[str, object], completed_at: datetime) -> dict[str, object]:
+    """Retained evidence in the current profile, which a production activation request requires."""
+    context = DELIVERY_TESTS.retained_candidate_context(identity, archive_validation, completed_at)
+    run = context["run"]
+    started, finished = run["startedAt"], run["jobCompletionBoundary"]
+    result = lambda name, conclusion="success": {"name": name, "status": "completed", "conclusion": conclusion}
+    candidate_jobs = [
+        {"id": index, "runId": identity.run_id, "runAttempt": identity.run_attempt, "headSha": identity.source_sha, "name": name, "status": "completed", "conclusion": "success", "startedAt": started, "completedAt": finished,
+         "steps": [result(step) for step in sorted(steps)] + [result(step, "skipped") for step in sorted(provenance.CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS.get(name, set()))]}
+        for index, (name, steps) in enumerate(sorted(provenance.CANDIDATE_REQUIRED_JOBS.items()), 1)
+    ]
+    standard_run_id = identity.run_id + 1
+    metadata = {"id": standard_run_id, "run_attempt": 1, "path": provenance.STANDARD_CI_WORKFLOW, "event": provenance.RELEASE_EVENT, "status": "completed", "conclusion": "success", "head_sha": identity.source_sha, "head_branch": "main", "created_at": run["createdAt"], "run_started_at": started, "updated_at": run["updatedAt"]}
+    standard_jobs = [
+        {"id": index, "run_id": standard_run_id, "run_attempt": 1, "head_sha": identity.source_sha, "name": name, "status": "completed", "conclusion": "success", "started_at": started, "completed_at": finished, "steps": [result(step) for step in sorted(steps)]}
+        for index, (name, steps) in enumerate(sorted(provenance.STANDARD_CI_REQUIRED_JOBS.items()), 1)
+    ]
+    standard_ci = provenance.validate_standard_ci_run(identity.source_sha, standard_run_id, 1, metadata, standard_jobs)
+    context.update({"workflowProfile": provenance.PRODUCTION_CANDIDATE_PROFILE, "standardCi": standard_ci, "jobs": candidate_jobs})
+    return context
+
+
+def _write_receiver_activation_request(config: deploy_prod.DeployConfig, *, identity: provenance.TrustedReleaseIdentity, identity_digest: str, metadata_digest: str, operation_id: str, retry_key: str, binding: dict[str, object], delivery_envelope: dict[str, object], activation_envelope: dict[str, object]) -> None:
+    """Publish a receiver request built and checked by the production launcher, as a deploy does."""
+    context_bytes = (Path(config.receiver["publication_root"]) / f"release-{identity_digest}" / "independent-verification-context.json").read_bytes()
+    standard_ci = json.loads(context_bytes)["standardCi"]
+    candidate = {"identity": identity, "identityDigest": identity_digest, "contextDigest": hashlib.sha256(context_bytes).hexdigest(), "preparationMetadataSha256": metadata_digest, "standardCiRun": {"id": standard_ci["runId"], "attempt": standard_ci["runAttempt"]}, "candidateRun": {"id": identity.run_id, "attempt": identity.run_attempt}}
+    request_root = Path(config.receiver["activation_request_root"])
+    request_dir = request_root / operation_id
+    for path in (request_root, request_dir):
+        path.mkdir(mode=0o700)
+
+    def write_private(path: Path, value: dict[str, object]) -> Path:
+        path.write_bytes(provenance._canonical_json(value) + b"\n")
+        path.chmod(0o600)
+        return path
+
+    delivery_path = write_private(request_root.parent / f"{operation_id}-delivery-authorization.json", delivery_envelope)
+    activation_path = write_private(request_dir / "activation-authorization.json", activation_envelope)
+    request = deploy_prod._build_request(config, candidate, delivery_path, activation_path, operation_id, retry_key, binding)
+    deploy_prod._validate_activation_request_binding(request, candidate, operation_id, retry_key, binding, delivery_envelope=delivery_envelope, activation_envelope=activation_envelope, config=config)
+    write_private(request_dir / "request.json", request)
+
+
 def _sanitized_wrapper_diagnostic(stdout: str | None, stderr: str | None) -> str:
     """Keep interruption evidence bounded and free of credentials or raw paths."""
     messages: list[str] = []
@@ -376,7 +420,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         if shutil.which("openssl") is None:
             raise unittest.SkipTest("OpenSSL Ed25519 is required")
 
-    def _fixture(self, root: Path, *, candidate_nonce: str = "default", legacy_baseline: dict[str, object] | None = None, historical_legacy: bool = False, historical_raid_incumbent: bool = False) -> dict[str, object]:
+    def _fixture(self, root: Path, *, candidate_nonce: str = "default", legacy_baseline: dict[str, object] | None = None, historical_legacy: bool = False, historical_raid_incumbent: bool = False, standard_ci: bool = False) -> dict[str, object]:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         checkout = root / "checkout"
         publication = root / "publication"
@@ -400,7 +444,8 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         validation_workspace.mkdir(mode=0o700)
         archive_validation = provenance.validate_candidate_archive_contents(candidate["service_zip"], identity, candidate["context"], workspace=validation_workspace)
         now = datetime.now(timezone.utc).replace(microsecond=0)
-        context, context_digest = provenance.independent_candidate_verification_context(DELIVERY_TESTS.retained_candidate_context(identity, archive_validation, now - timedelta(minutes=5)), identity)
+        build_context = _retained_context_with_standard_ci if standard_ci else DELIVERY_TESTS.retained_candidate_context
+        context, context_digest = provenance.independent_candidate_verification_context(build_context(identity, archive_validation, now - timedelta(minutes=5)), identity)
         context_path = custody / "independent-verification-context.json"
         context_path.write_bytes(provenance._canonical_json(context) + b"\n")
         context_path.chmod(0o600)
@@ -589,26 +634,16 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             return subprocess.Popen(command, cwd=ROOT, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         return subprocess.run(command, cwd=ROOT, env=environment, capture_output=True, text=True, timeout=360, check=False)
 
-    def _run_launcher_final_verification(self, fixture: dict[str, object], *, operation_id: str, port: int, incumbent_generation: int, envelope: dict[str, object]) -> dict[str, object]:
+    def _run_launcher_final_verification(self, fixture: dict[str, object], *, operation_id: str, port: int, envelope: dict[str, object]) -> dict[str, object]:
         """Run the launcher's real final verifier, executing the receiver probe locally instead of over SSH."""
         identity = fixture["identity"]
         assert isinstance(identity, provenance.TrustedReleaseIdentity)
         tx = self._transaction(fixture)
         operation = tx.store.load()["activation_operations"][operation_id]
         binding = tx._operation_binding(operation)
-        context = json.loads((Path(fixture["publication"]) / f"release-{fixture['identity_digest']}" / "independent-verification-context.json").read_text(encoding="utf-8"))
-        trusted_root_version = hashlib.sha256(Path(fixture["trusted_root"]).read_bytes()).hexdigest()[:16]
         request_root = Path(fixture["root"]) / "receiver-requests"
-        request_dir = request_root / operation_id
-        for path in (request_root, request_dir):
-            path.mkdir(mode=0o700)
-        runtime = {"publicationRoot": str(fixture["publication"]), "preparedRoot": str(fixture["prepared"]), "repositoryRoot": str(fixture["checkout"]), "trustedRoot": str(fixture["trusted_root"]), "activationJournal": str(fixture["activation_journal"].root), "authorizationPolicy": str(fixture["policy_path"]), "trustedRootVersion": trusted_root_version, "containerName": str(fixture["lifecycle_container_name"]), "network": str(fixture["lifecycle_network"]), "hostPort": port, "healthPath": "/healthz"}
-        digests = {"artifactServiceZipSha256": identity.artifact_service_zip_sha256, "archiveSha256": identity.archive_sha256}
-        request = {"contract": "clashcookies.production-activation-request", "version": 1, "requestId": operation_id, "mode": "activate", "approvedMain": {"sourceSha": identity.source_sha, "sourceRef": identity.source_ref, "event": identity.event, "producerRunId": identity.run_id, "producerRunAttempt": identity.run_attempt, **digests, "standardCi": {key: context["standardCi"][key] for key in ("workflow", "runId", "runAttempt", "sourceSha", "status", "conclusion")}}, "candidate": {"identitySha256": fixture["identity_digest"], "verificationContextSha256": hashlib.sha256(provenance._canonical_json(context) + b"\n").hexdigest(), **digests}, "preparation": {"metadataSha256": fixture["metadata_digest"]}, "operation": {"id": operation_id, "retryKey": operation["retry_key"], "incumbentPointerGeneration": incumbent_generation, "deliveryAuthorizationRecordSha256": activation.authorization_record_digest(fixture["delivery_envelope"]), "activationAuthorizationRecordSha256": activation.authorization_record_digest(envelope)}, "activationAuthorizationFile": "activation-authorization.json", "runtime": runtime}
-        for name, value in (("request.json", request), ("activation-authorization.json", envelope)):
-            (request_dir / name).write_bytes(provenance._canonical_json(value) + b"\n")
-            (request_dir / name).chmod(0o600)
-        config = deploy_prod.DeployConfig({"contract": deploy_prod.CONFIG_CONTRACT, "version": 1, "receiver": {"adapter_script": str(ROOT / "scripts" / "production_wrapper_immutable_runtime.py"), "receiver_python_executable": sys.executable, "activation_request_root": str(request_root), "publication_root": runtime["publicationRoot"], "prepared_root": runtime["preparedRoot"], "repository_root": runtime["repositoryRoot"], "trusted_root": runtime["trustedRoot"], "trusted_root_version": trusted_root_version, "activation_journal": runtime["activationJournal"], "authorization_policy": runtime["authorizationPolicy"], "legacy_source": str(fixture["legacy_runtime"]), "deployment_lock_file": str(fixture["deployment_lock"]), "runtime_env_file": str(fixture["runtime_env"]), "container_name": runtime["containerName"], "network": runtime["network"], "host_port": port, "health_path": "/healthz"}}, request_dir / "unused-config.json", ROOT)
+        config = deploy_prod.DeployConfig({"contract": deploy_prod.CONFIG_CONTRACT, "version": 1, "receiver": {"adapter_script": str(ROOT / "scripts" / "production_wrapper_immutable_runtime.py"), "receiver_python_executable": sys.executable, "activation_request_root": str(request_root), "publication_root": str(fixture["publication"]), "prepared_root": str(fixture["prepared"]), "repository_root": str(fixture["checkout"]), "trusted_root": str(fixture["trusted_root"]), "trusted_root_version": hashlib.sha256(Path(fixture["trusted_root"]).read_bytes()).hexdigest()[:16], "activation_journal": str(fixture["activation_journal"].root), "authorization_policy": str(fixture["policy_path"]), "legacy_source": str(fixture["legacy_runtime"]), "deployment_lock_file": str(fixture["deployment_lock"]), "runtime_env_file": str(fixture["runtime_env"]), "container_name": str(fixture["lifecycle_container_name"]), "network": str(fixture["lifecycle_network"]), "host_port": port, "health_path": "/healthz"}}, Path(fixture["root"]) / "unused-config.json", ROOT)
+        _write_receiver_activation_request(config, identity=identity, identity_digest=str(fixture["identity_digest"]), metadata_digest=str(fixture["metadata_digest"]), operation_id=operation_id, retry_key=operation["retry_key"], binding=binding, delivery_envelope=fixture["delivery_envelope"], activation_envelope=envelope)
         candidate = {"targetSha": identity.source_sha, "identityDigest": fixture["identity_digest"], "preparationMetadataSha256": fixture["metadata_digest"], "binding": binding, "bindingDigest": activation.activation_binding_digest(binding)}
 
         def run_locally(_config, command, _runner, *, timeout, input_text, describe_failure):
@@ -985,7 +1020,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
     def test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback(self) -> None:
         """Exercise the wrapper across a real migrated database and recovery path."""
         with TemporaryDirectory() as directory_name:
-            fixture = self._fixture(Path(directory_name) / "migration-first", candidate_nonce="migration-first", historical_legacy=True)
+            fixture = self._fixture(Path(directory_name) / "migration-first", candidate_nonce="migration-first", historical_legacy=True, standard_ci=True)
             legacy_root = Path(fixture["legacy_runtime"])
             self.assertFalse((legacy_root / "prisma" / "migrations" / migrations.SUPPORTED_BASELINE_FIRST_DELTA).exists())
             self.assertNotEqual(migrations.schema_digest(legacy_root), migrations.schema_digest(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime"))
@@ -1009,7 +1044,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 committed = tx.store.load()
                 self.assertEqual(committed["activation_operations"][operation_id]["phase"], "successful-activation")
                 self.assertEqual(committed["activation_operations"][operation_id]["migration"]["outcome"], "applied")
-                verified = self._run_launcher_final_verification(fixture, operation_id=operation_id, port=port, incumbent_generation=state["pointer_generation"], envelope=forward)
+                verified = self._run_launcher_final_verification(fixture, operation_id=operation_id, port=port, envelope=forward)
                 self.assertEqual(verified["status"], "PASS")
                 self.assertEqual((verified["result"]["migration"]["phase"], verified["result"]["migration"]["outcome"]), ("observed", "applied"))
                 ids = docker.container_ids(name=str(fixture["lifecycle_container_name"]), timeout=30)
