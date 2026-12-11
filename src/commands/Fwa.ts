@@ -254,6 +254,9 @@ import {
 import {
   CWL_PREVIEW_TTL_MS,
   applyCwlPreviewCorrection,
+  bumpCwlPreviewRevision,
+  getSelectedCwlPreviewEntry,
+  hasUnresolvedCwlPreviewEntries,
   buildCwlPreviewCandidates,
   buildCwlPreviewComponents,
   buildCwlPreviewEntries,
@@ -828,6 +831,8 @@ async function publishFwaBaseSwapAnnouncement(input: {
   commandText: string;
   baseSwapPhaseTimingLine: string | null;
   currentWarIdentity: BaseSwapRosterResolution["currentWarIdentity"];
+  /** "publish" (CWL, already confirmed in the preview) posts both split parts directly instead of prompting again. */
+  splitMode?: "prompt" | "publish";
 }): Promise<boolean> {
   const {
     interaction,
@@ -842,6 +847,7 @@ async function publishFwaBaseSwapAnnouncement(input: {
     commandText,
     baseSwapPhaseTimingLine,
     currentWarIdentity,
+    splitMode,
   } = input;
   const resolvedPublishChannel = await resolveFwaBaseSwapPublishChannel({
     client: interaction.client,
@@ -944,6 +950,29 @@ async function publishFwaBaseSwapAnnouncement(input: {
         currentWarIdentity?.opponentTag ?? null,
       splitContents: renderPlan.splitContents,
     });
+
+    if (splitMode === "publish" && interaction.isButton()) {
+      try {
+        const result = await publishFwaBaseSwapSplitPayload({
+          interaction,
+          payload: fwaBaseSwapSplitPostPayloads.get(key)!,
+          key,
+        });
+        if (!result.ok) {
+          await reply(result.error);
+          return false;
+        }
+        await reply(
+          [
+            `Posted split base swap announcements for **${clanName}** (#${clanTag}).`,
+            ...result.urls,
+          ].join("\n"),
+        );
+        return true;
+      } finally {
+        fwaBaseSwapSplitPostPayloads.delete(key);
+      }
+    }
 
     await interaction.editReply({
       content: [
@@ -1130,8 +1159,17 @@ export async function handleFwaBaseSwapCwlPreviewInteraction(
     });
     return;
   }
+  // Controls are bound to the revision they were rendered for: an outdated click never acts on newer state.
+  if (parsed.revision !== session.revision) {
+    await interaction.reply({
+      ephemeral: true,
+      content: "This preview changed since that control was shown. Use the controls on the latest preview.",
+    });
+    return;
+  }
 
   const refresh = async (): Promise<void> => {
+    bumpCwlPreviewRevision(session);
     await interaction.update({
       content: renderCwlPreviewContent(session),
       components: buildCwlPreviewComponents(session),
@@ -1161,9 +1199,9 @@ export async function handleFwaBaseSwapCwlPreviewInteraction(
   }
 
   if (parsed.action === "entry" && interaction.isStringSelectMenu()) {
-    const index = Number(interaction.values[0]);
-    if (Number.isInteger(index) && index >= 0 && index < session.entries.length) {
-      session.selectedIndex = index;
+    const entryId = String(interaction.values[0] ?? "");
+    if (session.entries.some((entry) => entry.id === entryId)) {
+      session.selectedEntryId = entryId;
       session.playerPage = 0;
       session.notice = null;
     }
@@ -1172,26 +1210,28 @@ export async function handleFwaBaseSwapCwlPreviewInteraction(
   }
 
   if (parsed.action === "player" && interaction.isStringSelectMenu()) {
-    if (session.selectedIndex === null) {
+    const selected = getSelectedCwlPreviewEntry(session);
+    if (!selected) {
       session.notice = "Choose an entry first.";
     } else {
       const result = applyCwlPreviewCorrection(
         session,
-        session.selectedIndex,
+        selected.id,
         String(interaction.values[0] ?? ""),
       );
       session.notice = result.ok ? null : result.error;
-      if (result.ok) session.selectedIndex = null;
+      if (result.ok) session.selectedEntryId = null;
     }
     await refresh();
     return;
   }
 
   if (parsed.action === "remove") {
-    if (session.selectedIndex === null) {
+    const selected = getSelectedCwlPreviewEntry(session);
+    if (!selected) {
       session.notice = "Choose an entry to remove first.";
     } else {
-      removeCwlPreviewEntry(session, session.selectedIndex);
+      removeCwlPreviewEntry(session, selected.id);
       session.notice = null;
     }
     await refresh();
@@ -1206,15 +1246,21 @@ export async function handleFwaBaseSwapCwlPreviewInteraction(
   try {
     await interaction.deferUpdate();
     const reviewNeeded = async (notice: string): Promise<void> => {
-      session.status = "editing";
       session.notice = notice;
-      session.selectedIndex = null;
+      session.selectedEntryId = null;
+      // New revision before the session is editable again, so any queued older control is rejected.
+      bumpCwlPreviewRevision(session);
+      session.status = "editing";
       await interaction.editReply({
         content: renderCwlPreviewContent(session),
         components: buildCwlPreviewComponents(session),
         allowedMentions: noMentions,
       });
     };
+    if (hasUnresolvedCwlPreviewEntries(session)) {
+      await reviewNeeded("Every entry needs a player before sending. Nothing was posted.");
+      return;
+    }
     const permissionService = new CommandPermissionService();
     if (!(await permissionService.canUseCommand("fwa:base-swap", interaction))) {
       await reviewNeeded("You no longer have permission to use /fwa base-swap. Nothing was posted.");
@@ -1244,6 +1290,7 @@ export async function handleFwaBaseSwapCwlPreviewInteraction(
     const entries = toConfirmedAnnouncementEntries(session.entries);
     let lastReply = "";
     published = true;
+    // Single and split delivery both run here, under this one-shot confirmation (no second legacy prompt).
     const posted = await publishFwaBaseSwapAnnouncement({
       interaction,
       guildId: session.guildId,
@@ -1270,6 +1317,7 @@ export async function handleFwaBaseSwapCwlPreviewInteraction(
           })
         : null,
       currentWarIdentity: resolved.roster.currentWarIdentity,
+      splitMode: "publish",
     });
     if (posted) {
       deleteCwlPreviewSession(session.key);
@@ -1286,6 +1334,7 @@ export async function handleFwaBaseSwapCwlPreviewInteraction(
       // Publication may be partial: never offer a second send from the same preview.
       deleteCwlPreviewSession(session.key);
     } else {
+      bumpCwlPreviewRevision(session);
       session.status = "editing";
     }
     await interaction
@@ -1300,46 +1349,13 @@ export async function handleFwaBaseSwapCwlPreviewInteraction(
   }
 }
 
-export async function handleFwaBaseSwapSplitPostButton(
-  interaction: ButtonInteraction,
-): Promise<void> {
-  const parsed = parseFwaBaseSwapSplitPostCustomId(interaction.customId);
-  if (!parsed) return;
-  if (interaction.user.id !== parsed.userId) {
-    await interaction.reply({
-      ephemeral: true,
-      content: "Only the command requester can use this button.",
-    });
-    return;
-  }
-
-  const payload = fwaBaseSwapSplitPostPayloads.get(parsed.key);
-  if (!payload) {
-    await interaction.reply({
-      ephemeral: true,
-      content:
-        "This base-swap split prompt expired. Please run `/fwa base-swap` again.",
-    });
-    return;
-  }
-
-  if (parsed.action === "cancel") {
-    fwaBaseSwapSplitPostPayloads.delete(parsed.key);
-    await interaction.update({
-      content: "Cancelled. No split base-swap posts were published.",
-      components: [],
-    });
-    return;
-  }
-
-  if (interaction.guildId !== payload.guildId) {
-    await interaction.reply({
-      ephemeral: true,
-      content: "Could not post split base-swap messages in this channel.",
-    });
-    return;
-  }
-
+/** Purpose: publish both split posts from a stored payload (tracked messages, rep work, audit, DM copy lines). Throws on failure. */
+async function publishFwaBaseSwapSplitPayload(input: {
+  interaction: ButtonInteraction;
+  payload: FwaBaseSwapSplitPostPayload;
+  key: string;
+}): Promise<{ ok: true; urls: [string, string] } | { ok: false; error: string }> {
+  const { interaction, payload, key } = input;
   const resolvedPublishChannel = await resolveFwaBaseSwapPublishChannel({
     client: interaction.client,
     guildId: payload.guildId,
@@ -1349,17 +1365,13 @@ export async function handleFwaBaseSwapSplitPostButton(
     invocationChannel: interaction.channel,
   });
   if ("error" in resolvedPublishChannel) {
-    await interaction.reply({
-      ephemeral: true,
-      content: resolvedPublishChannel.error,
-    });
-    return;
+    return { ok: false, error: resolvedPublishChannel.error };
   }
   const { channel: publishChannel, channelId: publishChannelId } =
     resolvedPublishChannel;
   const syncMessageId = payload.syncMessageId ?? null;
 
-  try {
+  {
     const clanKind = payload.clanKind ?? "FWA";
     const postedA = await publishChannel.send({
       content: payload.splitContents[0],
@@ -1393,7 +1405,7 @@ export async function handleFwaBaseSwapSplitPostButton(
       guildId: payload.guildId,
       clanTag: payload.clanTag,
       expiresAt,
-      referenceId: `fwa-base-swap:${parsed.key}`,
+      referenceId: `fwa-base-swap:${key}`,
       syncMessageId,
       messages: [
         {
@@ -1497,16 +1509,56 @@ export async function handleFwaBaseSwapSplitPostButton(
         interaction.followUp({ content, ephemeral: true }),
     });
 
+    return { ok: true, urls: [postedA.url, postedB.url] };
+  }
+}
+
+export async function handleFwaBaseSwapSplitPostButton(
+  interaction: ButtonInteraction,
+): Promise<void> {
+  const parsed = parseFwaBaseSwapSplitPostCustomId(interaction.customId);
+  if (!parsed) return;
+  if (interaction.user.id !== parsed.userId) {
+    await interaction.reply({
+      ephemeral: true,
+      content: "Only the command requester can use this button.",
+    });
+    return;
+  }
+
+  const payload = fwaBaseSwapSplitPostPayloads.get(parsed.key);
+  if (!payload) {
+    await interaction.reply({
+      ephemeral: true,
+      content:
+        "This base-swap split prompt expired. Please run `/fwa base-swap` again.",
+    });
+    return;
+  }
+
+  if (parsed.action === "cancel") {
     fwaBaseSwapSplitPostPayloads.delete(parsed.key);
     await interaction.update({
-      content: [
-        `Posted split base swap announcements for **${payload.clanName}** (#${payload.clanTag}).`,
-        postedA.url,
-        postedB.url,
-      ]
-        .filter((line) => Boolean(String(line ?? "").trim()))
-        .join("\n"),
+      content: "Cancelled. No split base-swap posts were published.",
       components: [],
+    });
+    return;
+  }
+
+  if (interaction.guildId !== payload.guildId) {
+    await interaction.reply({
+      ephemeral: true,
+      content: "Could not post split base-swap messages in this channel.",
+    });
+    return;
+  }
+
+  let result: Awaited<ReturnType<typeof publishFwaBaseSwapSplitPayload>>;
+  try {
+    result = await publishFwaBaseSwapSplitPayload({
+      interaction,
+      payload,
+      key: parsed.key,
     });
   } catch (err) {
     console.error(
@@ -1519,7 +1571,22 @@ export async function handleFwaBaseSwapSplitPostButton(
       content:
         "Failed to publish split base-swap posts. Please try `/fwa base-swap` again.",
     });
+    return;
   }
+  if (!result.ok) {
+    await interaction.reply({ ephemeral: true, content: result.error });
+    return;
+  }
+  fwaBaseSwapSplitPostPayloads.delete(parsed.key);
+  await interaction.update({
+    content: [
+      `Posted split base swap announcements for **${payload.clanName}** (#${payload.clanTag}).`,
+      ...result.urls,
+    ]
+      .filter((line) => Boolean(String(line ?? "").trim()))
+      .join("\n"),
+    components: [],
+  });
 }
 
 function parseBaseSwapPositionList(input: string | null | undefined): {
@@ -1848,8 +1915,17 @@ function buildBaseSwapAnnouncementEntries(input: {
   clanTag: string;
   roster: readonly FwaBaseSwapRosterMember[];
   selections: readonly ParsedFwaBaseSwapPositionSelection[];
+  /**
+   * CWL preview only: keep requested positions the lineup cannot resolve (missing or conflicting map position)
+   * as unresolved entries for the leader to correct, as long as they are inside this legitimate lineup size.
+   */
+  cwlUnresolved?: { lineupSize: number };
 }):
-  | { ok: true; entries: FwaBaseSwapAnnouncementEntry[] }
+  | {
+      ok: true;
+      entries: FwaBaseSwapAnnouncementEntry[];
+      unresolvedIndices?: number[];
+    }
   | { ok: false; error: string } {
   const memberByPosition = new Map(
     input.roster.map((member) => [member.position, member]),
@@ -1858,9 +1934,9 @@ function buildBaseSwapAnnouncementEntries(input: {
     (selection) => selection.positions,
   );
   if (input.clanKind === "CWL") {
-    const highestPosition = input.roster.reduce(
-      (max, member) => Math.max(max, member.position),
-      0,
+    const highestPosition = Math.max(
+      input.roster.reduce((max, member) => Math.max(max, member.position), 0),
+      input.cwlUnresolved?.lineupSize ?? 0,
     );
     const outOfRangePositions = [
       ...new Set(
@@ -1882,7 +1958,8 @@ function buildBaseSwapAnnouncementEntries(input: {
   const missingPositions = requestedPositions.filter(
     (position) => !memberByPosition.has(position),
   );
-  if (missingPositions.length > 0) {
+  const allowUnresolved = input.clanKind === "CWL" && Boolean(input.cwlUnresolved);
+  if (missingPositions.length > 0 && !allowUnresolved) {
     return {
       ok: false,
       error:
@@ -1893,6 +1970,7 @@ function buildBaseSwapAnnouncementEntries(input: {
   }
 
   const entries: FwaBaseSwapAnnouncementEntry[] = [];
+  const unresolvedIndices: number[] = [];
   for (const selection of input.selections) {
     const baseErrorNoteByPosition = new Map(
       (selection.baseErrorNotes ?? []).map((entry) => [
@@ -1902,13 +1980,14 @@ function buildBaseSwapAnnouncementEntries(input: {
     );
     for (const position of selection.positions) {
       const member = memberByPosition.get(position);
-      if (!member) continue;
+      if (!member && !allowUnresolved) continue;
+      if (!member) unresolvedIndices.push(entries.length);
       entries.push({
         position,
-        playerTag: member.playerTag,
-        playerName: member.playerName,
-        discordUserId: member.discordUserId,
-        townhallLevel: member.townhallLevel,
+        playerTag: member?.playerTag ?? "",
+        playerName: member?.playerName ?? "Unresolved",
+        discordUserId: member?.discordUserId ?? null,
+        townhallLevel: member?.townhallLevel ?? null,
         section: selection.section,
         acknowledged: false,
         baseErrorNote:
@@ -1922,6 +2001,7 @@ function buildBaseSwapAnnouncementEntries(input: {
   return {
     ok: true,
     entries,
+    ...(allowUnresolved ? { unresolvedIndices } : {}),
   };
 }
 
@@ -19963,12 +20043,21 @@ export const Fwa: Command = {
         clanTag,
         roster: rosterMembers,
         selections: renderSelections,
+        cwlUnresolved:
+          clanKind === "CWL"
+            ? {
+                lineupSize:
+                  rosterMembers.length +
+                  (resolvedRosterResult.roster.unpositionedMembers?.length ?? 0),
+              }
+            : undefined,
       });
       if (!entriesResult.ok) {
         await editReplySafe(entriesResult.error);
         return;
       }
       const entries = entriesResult.entries;
+      const cwlEntriesResult = entriesResult;
 
       if (entries.length === 0) {
         await editReplySafe("No announcement entries were generated.");
@@ -20005,8 +20094,13 @@ export const Fwa: Command = {
           swapReminder: effectiveSwapReminder,
           lineupKey: buildCwlPreviewLineupKey(cwlLineup),
           candidates: buildCwlPreviewCandidates(resolvedRosterResult.roster),
-          entries: buildCwlPreviewEntries(entries),
-          selectedIndex: null,
+          entries: buildCwlPreviewEntries(
+            entries,
+            new Set(cwlEntriesResult.unresolvedIndices ?? []),
+          ),
+          revision: 1,
+          nextEntryId: entries.length + 1,
+          selectedEntryId: null,
           entryPage: 0,
           playerPage: 0,
           notice: null,

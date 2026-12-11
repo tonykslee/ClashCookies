@@ -269,6 +269,8 @@ function makeCwlPreviewComponent(input: {
   values?: string[];
   userId?: string;
   arg?: string;
+  /** Override to simulate a control rendered for an older preview revision. */
+  revision?: number;
 }) {
   const update = vi.fn().mockResolvedValue(undefined);
   const reply = vi.fn().mockResolvedValue(undefined);
@@ -279,6 +281,7 @@ function makeCwlPreviewComponent(input: {
     customId: buildCwlPreviewCustomId({
       userId: input.session.userId,
       key: input.session.key,
+      revision: input.revision ?? input.session.revision,
       action: input.action,
       arg: input.arg,
     }),
@@ -307,6 +310,7 @@ function makeCwlPreviewButton(input: {
   action: "confirm" | "cancel" | "remove" | "epage" | "ppage";
   run: ReturnType<typeof makeBaseSwapCommandInteraction>;
   userId?: string;
+  revision?: number;
 }) {
   return makeCwlPreviewComponent(input);
 }
@@ -5020,6 +5024,7 @@ describe("FWA base-swap DM delivery behavior", () => {
 describe("CWL base-swap preview workflow", () => {
   async function startPreview(input?: {
     warBases?: string;
+    baseErrors?: string;
     roster?: ReturnType<typeof buildCwlRosterResolution>;
   }) {
     vi.spyOn(BotLogChannelService.prototype, "getChannelId").mockResolvedValue(null);
@@ -5028,7 +5033,8 @@ describe("CWL base-swap preview workflow", () => {
     prismaMock.fwaLayouts.findMany.mockResolvedValue([]);
     const run = makeBaseSwapCommandInteraction({
       clanTag: "#2qg2c08up",
-      warBases: input?.warBases ?? "2 5 9",
+      warBases: input?.baseErrors ? null : (input?.warBases ?? "2 5 9"),
+      baseErrors: input?.baseErrors ?? null,
       guildId: "guild-1",
       invokeChannelId: "invoke-1",
       mailChannelId: null,
@@ -5085,7 +5091,7 @@ describe("CWL base-swap preview workflow", () => {
 
     // The leader says in-game position 5 is really Player7.
     await handleFwaBaseSwapCwlPreviewInteraction(
-      makeCwlPreviewComponent({ session, action: "entry", run, values: ["1"] }).interaction as any,
+      makeCwlPreviewComponent({ session, action: "entry", run, values: ["e2"] }).interaction as any,
     );
     const correction = makeCwlPreviewComponent({ session, action: "player", run, values: ["#P07"] });
     await handleFwaBaseSwapCwlPreviewInteraction(correction.interaction as any);
@@ -5116,7 +5122,7 @@ describe("CWL base-swap preview workflow", () => {
     const { run, session } = await startPreview();
 
     await handleFwaBaseSwapCwlPreviewInteraction(
-      makeCwlPreviewComponent({ session, action: "entry", run, values: ["0"] }).interaction as any,
+      makeCwlPreviewComponent({ session, action: "entry", run, values: ["e1"] }).interaction as any,
     );
     await handleFwaBaseSwapCwlPreviewInteraction(
       makeCwlPreviewComponent({ session, action: "remove", run }).interaction as any,
@@ -5136,7 +5142,7 @@ describe("CWL base-swap preview workflow", () => {
     const { run, session } = await startPreview();
 
     await handleFwaBaseSwapCwlPreviewInteraction(
-      makeCwlPreviewComponent({ session, action: "entry", run, values: ["0"] }).interaction as any,
+      makeCwlPreviewComponent({ session, action: "entry", run, values: ["e1"] }).interaction as any,
     );
     const duplicate = makeCwlPreviewComponent({ session, action: "player", run, values: ["#P05"] });
     await handleFwaBaseSwapCwlPreviewInteraction(duplicate.interaction as any);
@@ -5149,7 +5155,7 @@ describe("CWL base-swap preview workflow", () => {
     const { run, session } = await startPreview();
 
     await handleFwaBaseSwapCwlPreviewInteraction(
-      makeCwlPreviewComponent({ session, action: "entry", run, values: ["0"] }).interaction as any,
+      makeCwlPreviewComponent({ session, action: "entry", run, values: ["e1"] }).interaction as any,
     );
     await handleFwaBaseSwapCwlPreviewInteraction(
       makeCwlPreviewComponent({ session, action: "player", run, values: ["#STRANGER"] })
@@ -5324,10 +5330,258 @@ describe("CWL base-swap preview workflow", () => {
     session: CwlPreviewSession,
   ) {
     await handleFwaBaseSwapCwlPreviewInteraction(
-      makeCwlPreviewComponent({ session, action: "entry", run, values: ["1"] }).interaction as any,
+      makeCwlPreviewComponent({ session, action: "entry", run, values: ["e2"] }).interaction as any,
     );
     await handleFwaBaseSwapCwlPreviewInteraction(
       makeCwlPreviewComponent({ session, action: "player", run, values: ["#P07"] }).interaction as any,
     );
   }
+  function rosterWithUnpositionedPlayer5() {
+    const roster = buildCwlRosterResolution();
+    const [player5] = roster.roster.rosterMembers.splice(4, 1);
+    (roster.roster as any).unpositionedMembers = [
+      {
+        playerTag: player5!.playerTag,
+        playerName: player5!.playerName,
+        townhallLevel: player5!.townhallLevel,
+        discordUserId: player5!.discordUserId,
+      },
+    ];
+    return roster;
+  }
+
+  it("keeps an unresolved position reviewable, blocks confirmation, then lets the leader pick the player", async () => {
+    const { run, session } = await startPreview({ roster: rosterWithUnpositionedPlayer5() });
+
+    expect(session.entries.map((e) => [e.position, e.section, e.unresolved])).toEqual([
+      [2, "war_bases", false],
+      [5, "war_bases", true],
+      [9, "war_bases", false],
+    ]);
+    expect(String(run.editReply.mock.calls.at(-1)?.[0]?.content)).toContain("unresolved");
+
+    // A confirm click (even if forced) cannot post while an entry has no player.
+    const blocked = makeCwlPreviewComponent({ session, action: "confirm", run });
+    await handleFwaBaseSwapCwlPreviewInteraction(blocked.interaction as any);
+    expect(run.interactionChannelSend).not.toHaveBeenCalled();
+    expect(String(blocked.editReply.mock.calls.at(-1)?.[0]?.content)).toContain("needs a player");
+
+    await handleFwaBaseSwapCwlPreviewInteraction(
+      makeCwlPreviewComponent({ session, action: "entry", run, values: ["e2"] }).interaction as any,
+    );
+    await handleFwaBaseSwapCwlPreviewInteraction(
+      makeCwlPreviewComponent({ session, action: "player", run, values: ["#P05"] }).interaction as any,
+    );
+    expect(session.entries[1]).toMatchObject({
+      position: 5,
+      section: "war_bases",
+      playerTag: "#P05",
+      unresolved: false,
+    });
+
+    await handleFwaBaseSwapCwlPreviewInteraction(
+      makeCwlPreviewComponent({ session, action: "confirm", run }).interaction as any,
+    );
+    expect(publishedTags()).toEqual(["#P02", "#P05", "#P09"]);
+  });
+
+  it("preserves category and note on an unresolved entry and allows removing it", async () => {
+    const { run, session } = await startPreview({
+      baseErrors: "5 revenge tower not in corner",
+      roster: rosterWithUnpositionedPlayer5(),
+    });
+
+    expect(session.entries[0]).toMatchObject({
+      position: 5,
+      section: "base_errors",
+      baseErrorNote: "revenge tower not in corner",
+      unresolved: true,
+    });
+    const content = String(run.editReply.mock.calls.at(-1)?.[0]?.content);
+    expect(content).toContain("Base error #5");
+    expect(content).toContain("revenge tower not in corner");
+
+    await handleFwaBaseSwapCwlPreviewInteraction(
+      makeCwlPreviewComponent({ session, action: "entry", run, values: ["e1"] }).interaction as any,
+    );
+    await handleFwaBaseSwapCwlPreviewInteraction(
+      makeCwlPreviewComponent({ session, action: "remove", run }).interaction as any,
+    );
+    expect(session.entries).toHaveLength(0);
+  });
+
+  it("still rejects CWL positions outside the lineup size", async () => {
+    clearCwlPreviewSessionsForTest();
+    vi.spyOn(BotLogChannelService.prototype, "getChannelId").mockResolvedValue(null);
+    const run = makeBaseSwapCommandInteraction({
+      clanTag: "#2qg2c08up",
+      warBases: "12",
+      guildId: "guild-1",
+      invokeChannelId: "invoke-1",
+      mailChannelId: null,
+      botLogChannelId: null,
+    });
+    baseSwapRosterMock.resolveBaseSwapRosterForClan.mockResolvedValue(buildCwlRosterResolution());
+    prismaMock.$queryRaw.mockResolvedValue([
+      { tag: "#2QG2C08UP", name: "Test Clan", mailChannelId: null, clanRoleId: null, logChannelId: null, leaderChannelId: null },
+    ]);
+
+    await Fwa.run({} as any, run.interaction as any, {} as any);
+
+    expect(listCwlPreviewSessionsForTest()).toHaveLength(0);
+    expect(String(run.editReply.mock.calls.at(-1)?.[0]?.content)).toContain("Valid range is #1-#10");
+  });
+
+  it("rejects an older control after the preview changed, and never acts on a newer unreviewed state", async () => {
+    const { run, session } = await startPreview();
+    const originalRevision = session.revision;
+
+    await handleFwaBaseSwapCwlPreviewInteraction(
+      makeCwlPreviewComponent({ session, action: "entry", run, values: ["e2"] }).interaction as any,
+    );
+    expect(session.revision).toBeGreaterThan(originalRevision);
+
+    const staleConfirm = makeCwlPreviewComponent({
+      session,
+      action: "confirm",
+      run,
+      revision: originalRevision,
+    });
+    await handleFwaBaseSwapCwlPreviewInteraction(staleConfirm.interaction as any);
+    expect(staleConfirm.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(run.interactionChannelSend).not.toHaveBeenCalled();
+    expect(session.status).toBe("editing");
+  });
+
+  it("rejects a stale selection after the selected entry was removed", async () => {
+    const { run, session } = await startPreview();
+    await handleFwaBaseSwapCwlPreviewInteraction(
+      makeCwlPreviewComponent({ session, action: "entry", run, values: ["e1"] }).interaction as any,
+    );
+    const staleRevision = session.revision;
+    await handleFwaBaseSwapCwlPreviewInteraction(
+      makeCwlPreviewComponent({ session, action: "remove", run }).interaction as any,
+    );
+    expect(session.entries.map((e) => e.id)).toEqual(["e2", "e3"]);
+
+    const staleCorrection = makeCwlPreviewComponent({
+      session,
+      action: "player",
+      run,
+      values: ["#P07"],
+      revision: staleRevision,
+    });
+    await handleFwaBaseSwapCwlPreviewInteraction(staleCorrection.interaction as any);
+    expect(session.entries.map((e) => e.playerTag)).toEqual(["#P05", "#P09"]);
+    expect(staleCorrection.reply).toHaveBeenCalled();
+
+    // Selecting an entry id that no longer exists changes nothing.
+    await handleFwaBaseSwapCwlPreviewInteraction(
+      makeCwlPreviewComponent({ session, action: "entry", run, values: ["e1"] }).interaction as any,
+    );
+    expect(session.selectedEntryId).toBeNull();
+  });
+
+  it("rejects a queued older Confirm after a stale-context refresh produced a new preview", async () => {
+    const { run, session } = await startPreview();
+    const oldRevision = session.revision;
+    baseSwapRosterMock.resolveBaseSwapRosterForClan.mockResolvedValue(
+      buildCwlRosterResolution({ roundDay: 4 }),
+    );
+    await handleFwaBaseSwapCwlPreviewInteraction(
+      makeCwlPreviewComponent({ session, action: "confirm", run }).interaction as any,
+    );
+    expect(run.interactionChannelSend).not.toHaveBeenCalled();
+    expect(session.revision).toBeGreaterThan(oldRevision);
+
+    const queued = makeCwlPreviewComponent({ session, action: "confirm", run, revision: oldRevision });
+    await handleFwaBaseSwapCwlPreviewInteraction(queued.interaction as any);
+    expect(run.interactionChannelSend).not.toHaveBeenCalled();
+    expect(queued.reply).toHaveBeenCalled();
+  });
+
+  describe("split delivery under the same confirmation", () => {
+    const bigRoster = () =>
+      buildCwlRosterResolution({
+        members: Array.from({ length: 50 }, (_, index) => ({
+          position: index + 1,
+          playerTag: `#Q${String(index + 1).padStart(2, "0")}`,
+          playerName: `LongPlayerName${index + 1}`,
+          townhallLevel: 16,
+          discordUserId: String(2000 + index + 1),
+        })),
+      });
+    const allPositions = Array.from({ length: 50 }, (_, i) => i + 1).join(" ");
+
+    async function startSplitPreview() {
+      const started = await startPreview({ warBases: allPositions, roster: bigRoster() });
+      return started;
+    }
+
+    it("publishes both split posts directly from the confirmed preview without a second prompt", async () => {
+      const { run, session } = await startSplitPreview();
+      const confirm = makeCwlPreviewComponent({ session, action: "confirm", run });
+
+      await handleFwaBaseSwapCwlPreviewInteraction(confirm.interaction as any);
+
+      expect(run.interactionChannelSend).toHaveBeenCalledTimes(2);
+      for (const call of run.interactionChannelSend.mock.calls) {
+        expect(call[0].allowedMentions.users.length).toBe(50);
+      }
+      expect(String(confirm.editReply.mock.calls.at(-1)?.[0]?.content)).toContain("split");
+      expect(listCwlPreviewSessionsForTest()).toHaveLength(0);
+    });
+
+    it("does not post a split when the lineup round changed", async () => {
+      const { run, session } = await startSplitPreview();
+      baseSwapRosterMock.resolveBaseSwapRosterForClan.mockResolvedValue({
+        ...bigRoster(),
+        roster: { ...bigRoster().roster, cwlLineup: { ...bigRoster().roster.cwlLineup, roundDay: 9 } },
+      });
+      await handleFwaBaseSwapCwlPreviewInteraction(
+        makeCwlPreviewComponent({ session, action: "confirm", run }).interaction as any,
+      );
+      expect(run.interactionChannelSend).not.toHaveBeenCalled();
+    });
+
+    it("does not post a split when a recipient link changed", async () => {
+      const { run, session } = await startSplitPreview();
+      const changed = bigRoster();
+      changed.roster.rosterMembers[10]!.discordUserId = "7777";
+      baseSwapRosterMock.resolveBaseSwapRosterForClan.mockResolvedValue(changed);
+      await handleFwaBaseSwapCwlPreviewInteraction(
+        makeCwlPreviewComponent({ session, action: "confirm", run }).interaction as any,
+      );
+      expect(run.interactionChannelSend).not.toHaveBeenCalled();
+    });
+
+    it("does not post a split when permission was revoked or the preview expired", async () => {
+      const { run, session } = await startSplitPreview();
+      vi.spyOn(CommandPermissionService.prototype, "canUseCommand").mockResolvedValue(false);
+      await handleFwaBaseSwapCwlPreviewInteraction(
+        makeCwlPreviewComponent({ session, action: "confirm", run }).interaction as any,
+      );
+      expect(run.interactionChannelSend).not.toHaveBeenCalled();
+
+      session.expiresAtMs = Date.now() - 1;
+      await handleFwaBaseSwapCwlPreviewInteraction(
+        makeCwlPreviewComponent({ session, action: "confirm", run }).interaction as any,
+      );
+      expect(run.interactionChannelSend).not.toHaveBeenCalled();
+    });
+
+    it("publishes the split pair once when confirm is clicked concurrently", async () => {
+      const { run, session } = await startSplitPreview();
+      await Promise.all([
+        handleFwaBaseSwapCwlPreviewInteraction(
+          makeCwlPreviewComponent({ session, action: "confirm", run }).interaction as any,
+        ),
+        handleFwaBaseSwapCwlPreviewInteraction(
+          makeCwlPreviewComponent({ session, action: "confirm", run }).interaction as any,
+        ),
+      ]);
+      expect(run.interactionChannelSend).toHaveBeenCalledTimes(2);
+    });
+  });
+
 });

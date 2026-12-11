@@ -16,7 +16,6 @@ import type {
  */
 
 export const FWA_BASE_SWAP_CWL_PREVIEW_PREFIX = "fwa-base-swap-cwl";
-export const CWL_PREVIEW_ENTRIES_PER_PAGE = 10;
 export const CWL_PREVIEW_PLAYERS_PER_PAGE = 25;
 export const CWL_PREVIEW_TTL_MS = 15 * 60 * 1000;
 
@@ -33,6 +32,10 @@ export type CwlPreviewCandidate = {
 };
 
 export type CwlPreviewEntry = {
+  /** Stable id for this entry within the session; controls reference it, never an array index. */
+  id: string;
+  /** True until the leader picks a lineup player for a position the lineup could not resolve. */
+  unresolved: boolean;
   position: number;
   playerTag: string;
   playerName: string;
@@ -71,7 +74,10 @@ export type CwlPreviewSession = {
   lineupKey: CwlPreviewLineupKey;
   candidates: CwlPreviewCandidate[];
   entries: CwlPreviewEntry[];
-  selectedIndex: number | null;
+  /** Bumped on every state change; every control is bound to the revision it was rendered for. */
+  revision: number;
+  nextEntryId: number;
+  selectedEntryId: string | null;
   entryPage: number;
   playerPage: number;
   notice: string | null;
@@ -91,6 +97,7 @@ export type CwlPreviewAction =
 export type CwlPreviewCustomIdParams = {
   userId: string;
   key: string;
+  revision: number;
   action: CwlPreviewAction;
   /** Page direction for epage/ppage. */
   arg: string;
@@ -110,10 +117,11 @@ const ACTIONS: ReadonlySet<string> = new Set([
 export function buildCwlPreviewCustomId(params: {
   userId: string;
   key: string;
+  revision: number;
   action: CwlPreviewAction;
   arg?: string;
 }): string {
-  return `${FWA_BASE_SWAP_CWL_PREVIEW_PREFIX}:${params.userId}:${params.key}:${params.action}:${params.arg ?? "-"}`;
+  return `${FWA_BASE_SWAP_CWL_PREVIEW_PREFIX}:${params.userId}:${params.key}:${params.revision}:${params.action}:${params.arg ?? "-"}`;
 }
 
 /** Purpose: parse a CWL preview control custom id. */
@@ -121,12 +129,19 @@ export function parseCwlPreviewCustomId(
   customId: string,
 ): CwlPreviewCustomIdParams | null {
   const parts = String(customId ?? "").split(":");
-  if (parts.length !== 5 || parts[0] !== FWA_BASE_SWAP_CWL_PREVIEW_PREFIX) {
+  if (parts.length !== 6 || parts[0] !== FWA_BASE_SWAP_CWL_PREVIEW_PREFIX) {
     return null;
   }
-  const [, userId, key, action, arg] = parts;
+  const [, userId, key, rawRevision, action, arg] = parts;
   if (!userId || !key || !action || !arg || !ACTIONS.has(action)) return null;
-  return { userId, key, action: action as CwlPreviewAction, arg };
+  if (!/^\d+$/.test(rawRevision ?? "")) return null;
+  return {
+    userId,
+    key,
+    revision: Number(rawRevision),
+    action: action as CwlPreviewAction,
+    arg,
+  };
 }
 
 /** Purpose: detect CWL preview control custom ids (buttons and selects). */
@@ -239,14 +254,45 @@ export function buildCwlPreviewEntries(
     acknowledged: boolean;
     baseErrorNote?: string | null;
   }>,
+  unresolvedIndices: ReadonlySet<number> = new Set(),
 ): CwlPreviewEntry[] {
-  return entries.map((entry) => ({
-    ...entry,
-    originalPlayerTag: entry.playerTag,
-    originalPlayerName: entry.playerName,
-    reviewedLineupPosition: entry.position,
-    reviewedDiscordUserId: entry.discordUserId,
-  }));
+  return entries.map((entry, index) => {
+    const unresolved = unresolvedIndices.has(index);
+    return {
+      ...entry,
+      id: `e${index + 1}`,
+      unresolved,
+      originalPlayerTag: unresolved ? "" : entry.playerTag,
+      originalPlayerName: unresolved ? "" : entry.playerName,
+      reviewedLineupPosition: unresolved ? null : entry.position,
+      reviewedDiscordUserId: unresolved ? null : entry.discordUserId,
+    };
+  });
+}
+
+/** Purpose: true while any entry still lacks a stable lineup player identity. */
+export function hasUnresolvedCwlPreviewEntries(
+  session: Pick<CwlPreviewSession, "entries">,
+): boolean {
+  return session.entries.some((entry) => entry.unresolved || !entry.playerTag);
+}
+
+/** Purpose: invalidate every previously rendered control after any visible state change. */
+export function bumpCwlPreviewRevision(session: CwlPreviewSession): void {
+  session.revision += 1;
+}
+
+function findEntryIndex(session: CwlPreviewSession, entryId: string | null): number {
+  if (!entryId) return -1;
+  return session.entries.findIndex((entry) => entry.id === entryId);
+}
+
+/** Purpose: resolve the currently selected entry, if it still exists. */
+export function getSelectedCwlPreviewEntry(
+  session: CwlPreviewSession,
+): CwlPreviewEntry | null {
+  const index = findEntryIndex(session, session.selectedEntryId);
+  return index >= 0 ? session.entries[index]! : null;
 }
 
 /** Purpose: strip preview-only fields so persisted/tracked entries keep their existing shape. */
@@ -277,9 +323,10 @@ export function toConfirmedAnnouncementEntries(
 /** Purpose: replace one entry's player with another member of the same lineup, preserving its position and section. */
 export function applyCwlPreviewCorrection(
   session: CwlPreviewSession,
-  entryIndex: number,
+  entryId: string,
   playerTag: string,
 ): { ok: true } | { ok: false; error: string } {
+  const entryIndex = findEntryIndex(session, entryId);
   const entry = session.entries[entryIndex];
   if (!entry) return { ok: false, error: "That entry no longer exists." };
   const candidate = session.candidates.find((c) => c.playerTag === playerTag);
@@ -295,6 +342,7 @@ export function applyCwlPreviewCorrection(
       error: `${candidate.playerName} is already targeted by another entry.`,
     };
   }
+  entry.unresolved = false;
   entry.playerTag = candidate.playerTag;
   entry.playerName = candidate.playerName;
   entry.townhallLevel = candidate.townhallLevel;
@@ -307,16 +355,16 @@ export function applyCwlPreviewCorrection(
 /** Purpose: remove one entry; the remaining entries keep their positions and players. */
 export function removeCwlPreviewEntry(
   session: CwlPreviewSession,
-  entryIndex: number,
+  entryId: string,
 ): boolean {
-  if (entryIndex < 0 || entryIndex >= session.entries.length) return false;
+  const entryIndex = findEntryIndex(session, entryId);
+  if (entryIndex < 0) return false;
   session.entries.splice(entryIndex, 1);
-  session.selectedIndex = null;
-  const lastEntryPage = Math.max(
-    0,
-    Math.ceil(session.entries.length / CWL_PREVIEW_ENTRIES_PER_PAGE) - 1,
+  session.selectedEntryId = null;
+  session.entryPage = Math.min(
+    session.entryPage,
+    Math.max(0, paginateCwlPreviewEntries(session).length - 1),
   );
-  session.entryPage = Math.min(session.entryPage, lastEntryPage);
   return true;
 }
 
@@ -347,6 +395,7 @@ export function reconcileCwlPreviewWithRoster(
   const freshByTag = new Map(freshCandidates.map((c) => [c.playerTag, c]));
   let missingEntryCount = 0;
   for (const entry of session.entries) {
+    if (entry.unresolved || !entry.playerTag) continue;
     const candidate = freshByTag.get(entry.playerTag);
     if (!candidate) {
       missingEntryCount += 1;
@@ -390,11 +439,23 @@ function formatEntryLine(
   entry: CwlPreviewEntry,
   index: number,
 ): string {
+  const label = SECTION_LABEL[entry.section];
+  const note =
+    entry.section === "base_errors" && entry.baseErrorNote
+      ? ` - ${entry.baseErrorNote}`
+      : "";
+  if (entry.unresolved || !entry.playerTag) {
+    return `${index + 1}. ${label} #${entry.position} **unresolved - pick the right player**${note}`;
+  }
   const recipient = entry.discordUserId ? `<@${entry.discordUserId}>` : "**unlinked (no ping)**";
   const stillInLineup = session.candidates.find((c) => c.playerTag === entry.playerTag);
   const flags: string[] = [];
   if (entry.playerTag !== entry.originalPlayerTag) {
-    flags.push(`corrected (lineup said ${entry.originalPlayerName})`);
+    flags.push(
+      entry.originalPlayerName
+        ? `corrected (lineup said ${entry.originalPlayerName})`
+        : "chosen by you",
+    );
   } else if (
     stillInLineup &&
     stillInLineup.position !== null &&
@@ -403,15 +464,36 @@ function formatEntryLine(
     flags.push(`lineup now has them at #${stillInLineup.position}`);
   }
   if (!stillInLineup) flags.push("not in lineup");
-  const note =
-    entry.section === "base_errors" && entry.baseErrorNote
-      ? ` - ${truncate(entry.baseErrorNote, 60)}`
-      : "";
   return (
-    `${index + 1}. ${SECTION_LABEL[entry.section]} #${entry.position} ` +
-    `${truncate(entry.playerName, 24)} (${entry.playerTag}) -> ${recipient}${note}` +
+    `${index + 1}. ${label} #${entry.position} ` +
+    `${entry.playerName} (${entry.playerTag}) -> ${recipient}${note}` +
     (flags.length > 0 ? ` _(${flags.join("; ")})_` : "")
   );
+}
+
+/** Character budget for entry lines so the whole message stays under Discord's 2000 limit without cutting any entry. */
+const ENTRY_LINES_BUDGET = 1000;
+const MAX_ENTRIES_PER_PAGE = 20;
+const MAX_NOTICE_CHARS = 450;
+
+/** Purpose: split entries into pages that each fit the character budget; no entry text is ever truncated. */
+export function paginateCwlPreviewEntries(
+  session: CwlPreviewSession,
+): Array<{ start: number; end: number }> {
+  const pages: Array<{ start: number; end: number }> = [];
+  let start = 0;
+  let used = 0;
+  session.entries.forEach((entry, index) => {
+    const length = formatEntryLine(session, entry, index).length + 1;
+    if (index > start && (used + length > ENTRY_LINES_BUDGET || index - start >= MAX_ENTRIES_PER_PAGE)) {
+      pages.push({ start, end: index });
+      start = index;
+      used = 0;
+    }
+    used += length;
+  });
+  pages.push({ start, end: session.entries.length });
+  return pages;
 }
 
 /** Purpose: render the private preview message content for a session. */
@@ -419,81 +501,82 @@ export function renderCwlPreviewContent(session: CwlPreviewSession): string {
   const lineup = session.lineupKey;
   const source =
     lineup.source === "preparation_snapshot" ? "upcoming preparation lineup" : "current round lineup";
-  const total = session.entries.length;
-  const pageCount = Math.max(1, Math.ceil(total / CWL_PREVIEW_ENTRIES_PER_PAGE));
-  const page = Math.min(session.entryPage, pageCount - 1);
-  const slice = session.entries.slice(
-    page * CWL_PREVIEW_ENTRIES_PER_PAGE,
-    (page + 1) * CWL_PREVIEW_ENTRIES_PER_PAGE,
-  );
-  const unlinked = session.entries.filter((entry) => !entry.discordUserId).length;
+  const pages = paginateCwlPreviewEntries(session);
+  const page = Math.min(session.entryPage, pages.length - 1);
+  const { start, end } = pages[page]!;
+  const unlinked = session.entries.filter((entry) => !entry.discordUserId && !entry.unresolved).length;
+  const unresolved = session.entries.filter((entry) => entry.unresolved || !entry.playerTag).length;
   const lines = [
     `**CWL base-swap preview - ${truncate(session.clanName, 40)} (#${session.clanTag})**`,
     `Lineup: round ${lineup.roundDay} (${lineup.roundState}), ${source}. Destination: <#${session.channelId}>.`,
     "Nothing has been posted or pinged yet. Check each player, correct or remove entries, then confirm.",
   ];
-  if (session.notice) lines.push(`\n⚠️ ${session.notice}`);
+  if (session.notice) lines.push(`\n⚠️ ${truncate(session.notice, MAX_NOTICE_CHARS)}`);
   lines.push("");
-  if (total === 0) {
+  if (session.entries.length === 0) {
     lines.push("_No entries left. Cancel, or run the command again._");
   } else {
-    slice.forEach((entry, i) =>
-      lines.push(formatEntryLine(session, entry, page * CWL_PREVIEW_ENTRIES_PER_PAGE + i)),
+    for (let i = start; i < end; i += 1) {
+      lines.push(formatEntryLine(session, session.entries[i]!, i));
+    }
+    if (pages.length > 1) lines.push(`\nEntries page ${page + 1}/${pages.length}`);
+  }
+  if (unresolved > 0) {
+    lines.push(
+      `\n${unresolved} entr${unresolved === 1 ? "y is" : "ies are"} unresolved: pick a player or remove it before confirming.`,
     );
-    if (pageCount > 1) lines.push(`\nEntries page ${page + 1}/${pageCount}`);
   }
   if (unlinked > 0) {
     lines.push(`\n${unlinked} entr${unlinked === 1 ? "y is" : "ies are"} unlinked and will not be pinged.`);
   }
-  const selected =
-    session.selectedIndex !== null ? session.entries[session.selectedIndex] : null;
+  const selected = getSelectedCwlPreviewEntry(session);
   if (selected) {
     lines.push(
-      `\nEditing entry ${session.selectedIndex! + 1} (#${selected.position}). Pick the correct player below, or remove it.`,
+      `\nEditing #${selected.position}. Pick the correct player below, or remove the entry.`,
     );
   }
-  return truncate(lines.join("\n"), 1990);
+  return lines.join("\n");
 }
 
-/** Purpose: build the select menus and buttons for a preview session. */
+/** Purpose: build the select menus and buttons for a preview session; every control is bound to session.revision. */
 export function buildCwlPreviewComponents(
   session: CwlPreviewSession,
 ): Array<ActionRowBuilder<StringSelectMenuBuilder> | ActionRowBuilder<ButtonBuilder>> {
   const rows: Array<
     ActionRowBuilder<StringSelectMenuBuilder> | ActionRowBuilder<ButtonBuilder>
   > = [];
+  const id = (action: CwlPreviewAction, arg?: string) =>
+    buildCwlPreviewCustomId({
+      userId: session.userId,
+      key: session.key,
+      revision: session.revision,
+      action,
+      arg,
+    });
   const total = session.entries.length;
-  const entryPageCount = Math.max(1, Math.ceil(total / CWL_PREVIEW_ENTRIES_PER_PAGE));
-  const entryPage = Math.min(session.entryPage, entryPageCount - 1);
-  const pageStart = entryPage * CWL_PREVIEW_ENTRIES_PER_PAGE;
+  const pages = paginateCwlPreviewEntries(session);
+  const entryPage = Math.min(session.entryPage, pages.length - 1);
+  const { start: pageStart, end: pageEnd } = pages[entryPage]!;
+  const selected = getSelectedCwlPreviewEntry(session);
 
   if (total > 0) {
     const entrySelect = new StringSelectMenuBuilder()
-      .setCustomId(
-        buildCwlPreviewCustomId({
-          userId: session.userId,
-          key: session.key,
-          action: "entry",
-        }),
-      )
+      .setCustomId(id("entry"))
       .setPlaceholder("Choose an entry to correct or remove")
       .addOptions(
-        session.entries
-          .slice(pageStart, pageStart + CWL_PREVIEW_ENTRIES_PER_PAGE)
-          .map((entry, i) => ({
-            label: truncate(
-              `${pageStart + i + 1}. #${entry.position} ${entry.playerName}`,
-              100,
-            ),
-            value: String(pageStart + i),
-            default: session.selectedIndex === pageStart + i,
-          })),
+        session.entries.slice(pageStart, pageEnd).map((entry, i) => ({
+          label: truncate(
+            `${pageStart + i + 1}. #${entry.position} ${entry.unresolved ? "(unresolved)" : entry.playerName}`,
+            100,
+          ),
+          value: entry.id,
+          default: selected?.id === entry.id,
+        })),
       );
     rows.push(new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(entrySelect));
   }
 
-  const selected =
-    session.selectedIndex !== null ? session.entries[session.selectedIndex] : null;
+  let playerPageCount = 1;
   if (selected) {
     const usedElsewhere = new Set(
       session.entries
@@ -503,22 +586,16 @@ export function buildCwlPreviewComponents(
     const options = session.candidates.filter(
       (candidate) => !usedElsewhere.has(candidate.playerTag),
     );
-    const pageCount = Math.max(1, Math.ceil(options.length / CWL_PREVIEW_PLAYERS_PER_PAGE));
-    const playerPage = Math.min(session.playerPage, pageCount - 1);
+    playerPageCount = Math.max(1, Math.ceil(options.length / CWL_PREVIEW_PLAYERS_PER_PAGE));
+    const playerPage = Math.min(session.playerPage, playerPageCount - 1);
     const slice = options.slice(
       playerPage * CWL_PREVIEW_PLAYERS_PER_PAGE,
       (playerPage + 1) * CWL_PREVIEW_PLAYERS_PER_PAGE,
     );
     if (slice.length > 0) {
       const playerSelect = new StringSelectMenuBuilder()
-        .setCustomId(
-          buildCwlPreviewCustomId({
-            userId: session.userId,
-            key: session.key,
-            action: "player",
-          }),
-        )
-        .setPlaceholder(`Correct entry ${session.selectedIndex! + 1}: pick the right player`)
+        .setCustomId(id("player"))
+        .setPlaceholder(`Entry #${selected.position}: pick the right player`)
         .addOptions(
           slice.map((candidate) => ({
             label: truncate(
@@ -544,14 +621,7 @@ export function buildCwlPreviewComponents(
     options: { arg?: string; disabled?: boolean } = {},
   ) =>
     new ButtonBuilder()
-      .setCustomId(
-        buildCwlPreviewCustomId({
-          userId: session.userId,
-          key: session.key,
-          action,
-          arg: options.arg,
-        }),
-      )
+      .setCustomId(id(action, options.arg))
       .setLabel(label)
       .setStyle(style)
       .setDisabled(options.disabled ?? false);
@@ -559,7 +629,7 @@ export function buildCwlPreviewComponents(
   rows.push(
     new ActionRowBuilder<ButtonBuilder>().addComponents(
       button("confirm", "Confirm & Send", ButtonStyle.Success, {
-        disabled: total === 0,
+        disabled: total === 0 || hasUnresolvedCwlPreviewEntries(session),
       }),
       button("remove", "Remove entry", ButtonStyle.Danger, {
         disabled: selected === null,
@@ -568,22 +638,13 @@ export function buildCwlPreviewComponents(
     ),
   );
 
-  const playerOptionCount = selected
-    ? session.candidates.filter(
-        (candidate) =>
-          !session.entries.some(
-            (entry) => entry !== selected && entry.playerTag === candidate.playerTag,
-          ),
-      ).length
-    : 0;
-  const playerPageCount = Math.max(1, Math.ceil(playerOptionCount / CWL_PREVIEW_PLAYERS_PER_PAGE));
   const pagingButtons: ButtonBuilder[] = [];
-  if (entryPageCount > 1) {
+  if (pages.length > 1) {
     pagingButtons.push(
       button("epage", "◀ Entries", ButtonStyle.Secondary, { arg: "prev", disabled: entryPage <= 0 }),
       button("epage", "Entries ▶", ButtonStyle.Secondary, {
         arg: "next",
-        disabled: entryPage >= entryPageCount - 1,
+        disabled: entryPage >= pages.length - 1,
       }),
     );
   }
