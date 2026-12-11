@@ -20,9 +20,9 @@
       "title": "Last forwarded record",
       "description": "A recent log proves ingestion activity only; it is not a database freshness claim.",
       "gridPos": {"h": 5, "w": 6, "x": 0, "y": 4},
-      "fieldConfig": {"defaults": {"noValue": "No forwarded records"}, "overrides": []},
-      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "orientation": "auto", "colorMode": "value", "graphMode": "none", "justifyMode": "auto"},
-      "targets": [{"refId": "A", "expr": "{app=\"clashcookies\"} source:docker-jsonfile | stats max(_time) as last_seen", "queryType": "stats", "maxDataPoints": 100}]
+      "fieldConfig": {"defaults": {"noValue": "No forwarded records", "unit": "dateTimeAsIso"}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "Time", "values": false}, "orientation": "auto", "colorMode": "value", "graphMode": "none", "justifyMode": "auto"},
+      "targets": [{"refId": "A", "expr": "{app=\"clashcookies\"} source:docker-jsonfile | sort by (_time desc) | limit 1 | fields _time", "queryType": "instant", "direction": "desc", "maxLines": 1}]
     },
     {
       "type": "timeseries",
