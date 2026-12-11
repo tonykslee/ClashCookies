@@ -238,9 +238,18 @@ function formatFillerLabel(input: {
   return `${userMention} | ${playerLink} (\`${displayTag}\`)`;
 }
 
+/** Short, line-local label so a partner is identifiable even when its line is on another group or page. */
+function formatPairPartnerLabel(partner: CompoFillPlannedMove | null | undefined): string {
+  if (!partner) return "";
+  const player = String(partner.filler.playerName ?? "").trim() || String(partner.filler.playerTag ?? "").trim();
+  const clan = String(partner.destinationShortName ?? "").trim() || String(partner.destinationClanName ?? "").trim() || partner.destinationClanTag;
+  return ` ${truncateForDiscord(player, 24)} → ${truncateForDiscord(clan, 24)}`;
+}
+
 function formatMoveLine(input: {
   move: CompoFillPlannedMove;
   linkedDiscordUserId: string | null;
+  partner?: CompoFillPlannedMove | null;
 }): string {
   const sourceLabel = formatSourceLabel(input.move.sourceClanTag, input.move.sourceClanName);
   return [
@@ -253,9 +262,12 @@ function formatMoveLine(input: {
     `⚜️ ${sourceLabel}`,
     ...(input.move.coordination
       ? [
-          input.move.coordination.role === "transfer"
-            ? "↔ opens a slot: backfill planned"
-            : "↔ backfills a transfer",
+          // Pair id = the lower move sequence, shared by both halves; partner details repeat on each line.
+          `↔ Pair #${Math.min(input.move.sequence, input.move.coordination.partnerSequence)} ${
+            input.move.coordination.role === "transfer"
+              ? "opens a slot, backfill:"
+              : "backfills transfer:"
+          }${formatPairPartnerLabel(input.partner) || " partner unavailable"}`,
         ]
       : []),
   ].join(" | ");
@@ -328,6 +340,10 @@ function buildFillSectionSources(input: {
   clanHeadersByTag: Map<string, FillClanHeaderContext>;
 }): FillSectionSource[] {
   const sections: FillSectionSource[] = [];
+  const moveBySequence = new Map<number, CompoFillPlannedMove>();
+  for (const plan of input.result.destinationPlans) {
+    for (const move of plan.plannedMoves) moveBySequence.set(move.sequence, move);
+  }
 
   for (const plan of input.result.destinationPlans) {
     if (plan.plannedMoves.length === 0) {
@@ -345,6 +361,7 @@ function buildFillSectionSources(input: {
     const lines = plan.plannedMoves.map((move) =>
       formatMoveLine({
         move,
+        partner: move.coordination ? moveBySequence.get(move.coordination.partnerSequence) ?? null : null,
         linkedDiscordUserId:
           input.fillerAccountsByTag.get(
             normalizeLinkTag(String(move.filler.playerTag ?? "")),
@@ -1138,3 +1155,4 @@ export const formatDiscordMarkdownLinkForTest = formatDiscordMarkdownLink;
 export const formatShortWeightForTest = formatShortWeight;
 export const normalizeLinkTagForTest = normalizeLinkTag;
 export const formatMoveLineForTest = formatMoveLine;
+export const buildFillSectionSourcesForTest = buildFillSectionSources;

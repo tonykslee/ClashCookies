@@ -77,6 +77,9 @@ function sameDate(left: Date | null | undefined, right: Date | null | undefined)
   );
 }
 
+/** Control-flow marker: registration fence failed, not an error. */
+class SkipRegistration extends Error {}
+
 function sameIdentity(input: {
   clanTag: string;
   opponentTag: string;
@@ -1397,6 +1400,8 @@ export class WarEventHistoryService {
 
     // Registry auto-registration: only a live, exact CurrentWar row that a leader explicitly
     // confirmed as BL qualifies. Recovery has no snapshot, and inferred/unknown types never register.
+    // The pre-archive snapshot can be stale (a leader may have corrected the type meanwhile), so the
+    // same exact-identity row is read again immediately before the add-only insert.
     if (
       !payload.recovery &&
       currentWarExact &&
@@ -1405,6 +1410,34 @@ export class WarEventHistoryService {
       currentSnapshot.inferredMatchType === false
     ) {
       try {
+        const freshRows = typeof prisma.currentWar.findMany === "function"
+          ? await prisma.currentWar.findMany({ where: currentWhere, select: currentSelect })
+          : await prisma.currentWar
+              .findFirst({ where: currentWhere, select: currentSelect })
+              .then((row) => (row ? [row] : []));
+        const fresh = freshRows.length === 1 ? freshRows[0] : null;
+        const stillConfirmedBl =
+          fresh !== null &&
+          sameIdentity({
+            clanTag,
+            opponentTag,
+            warStartTime,
+            warId: persistedWarId,
+            row: {
+              clanTag: fresh.clanTag ?? clanTag,
+              opponentTag: fresh.opponentTag ?? opponentTag,
+              warStartTime: fresh.startTime,
+              warId: fresh.warId,
+            },
+          }) &&
+          fresh.matchType === "BL" &&
+          fresh.inferredMatchType === false;
+        if (!stillConfirmedBl) {
+          console.info(
+            `[blacklist-registry] event=confirmed_war_registration outcome=skipped_not_confirmed war_id=${persistedWarId} opponent=${opponentTag}`,
+          );
+          throw new SkipRegistration();
+        }
         const registration = await new BlacklistClanService().registerConfirmedBlacklistOpponent({
           opponentTag,
           opponentName: payload.opponentName ?? currentSnapshot.opponentName ?? null,
@@ -1415,7 +1448,9 @@ export class WarEventHistoryService {
           `[blacklist-registry] event=confirmed_war_registration outcome=${registration.outcome} war_id=${persistedWarId} opponent=${opponentTag}`,
         );
       } catch (error) {
-        console.warn(
+        if (error instanceof SkipRegistration) {
+          // Confirmation changed before registration; nothing to add.
+        } else console.warn(
           `[blacklist-registry] event=confirmed_war_registration outcome=failure war_id=${persistedWarId} error=${formatError(error)}`,
         );
       }
