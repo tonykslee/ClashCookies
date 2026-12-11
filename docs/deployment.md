@@ -157,6 +157,14 @@ standing staging decision from the owner.
   container identity, database, Discord, and freshness), with retained
   publication and runtime material for rollback. A legacy or unreadable
   incumbent is `UNKNOWN` or `BLOCKED` and follows the runbook instead.
+  A `clashcookies`-named image alone does not make a container an application
+  runtime: the repository-owned `ops/observability` Grafana service is excluded
+  only when its compose project, service and config-file labels, exact container
+  name, local image repository, entrypoint and restart policy all match and it
+  has no ClashCookies runtime labels, application command or application port.
+  Duplicate, stopped, restarting, unlabeled legacy, same-name, same-port and
+  image-name-only occupants still block, and the failure names each by sanitized
+  name, short ID, state and evidence kind, never environment, labels or commands.
 - Policy, selectors, allowlist, custody, and trust use the canonical downstream
   validators. `vm_readiness` remains unchanged; its untrusted evidence path
   cannot establish `PASS`.
