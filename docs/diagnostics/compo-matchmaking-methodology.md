@@ -75,6 +75,7 @@ Random seeds are fixed, so the same input gives the same output.
 - One snapshot, taken during Clan War League, covering fewer clans than the 394 in the published reference.
 - Weights are as of collection, not as of the war.
 - No war times, so "was this stand-in searching in the same sync?" cannot be answered.
+- Pairs are formed from clan names alone, without war identity, and counted once per unordered pair, so rematches or rosters from different wars could be joined. In this snapshot no pair appeared in both war sets and 1 of 194 pairs joined different sets. Analysis of captured data must pair on the rules in the [capture plan](compo-matchup-capture-plan.md).
 - The 50-roster, 30-weight, 25k and 10-rank-block choices were not tuned, but alternatives were not systematically tested.
 - The ranks 11–40 rule was picked after seeing results. It needs testing on new data before being relied on.
 - Correlation only. Nothing here shows that changing a roster changes who a clan is matched with.
@@ -494,7 +495,7 @@ for k, label in enumerate(["most similar clans", "second quarter", "third quarte
 
 ## Second analysis: non-FWA opponents
 
-Used by the [blacklist targeting assessment](compo-blacklist-targeting.md). Same snapshot and usable-roster rule. It also counts how many 50-player rosters the existing blacklist sample builder would reject for holding a 181-190k account.
+Used by the [blacklist intelligence assessment](compo-blacklist-targeting.md). Same snapshot and usable-roster rule. It also counts how many 50-player rosters the existing blacklist sample builder would reject for holding a 181-190k account.
 
 "Non-FWA" means the opponent is outside the catalog, which is **not** the same as blacklist. The p value quoted in the assessment (about 0.03) is a one-sided Fisher test on the two counts in part 5.
 

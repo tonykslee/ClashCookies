@@ -1,140 +1,150 @@
 # Matchup evidence capture: implementation plan (#2297)
 
-Companion to the [composition tools assessment](compo-tools-intent-assessment.md) and [blacklist targeting assessment](compo-blacklist-targeting.md). Date: 2026-12-10, revised for blacklist targeting. Code read on `dev` at 06cba12f.
+Companion to the [composition tools assessment](compo-tools-intent-assessment.md). Date: 2026-12-10. Code read on `dev` at 06cba12f.
 
-Status: **proposed plan**. #2297 is not yet authorized for implementation, and nothing here is built.
+Status: **proposed plan**. #2297 is not authorized for implementation, and nothing here is built.
 
 ## Goal
 
-Keep a permanent, war-time record of who matched whom, using only data the bot already fetches. It serves two objectives: testing what leads to FWA matches, and learning which rosters draw blacklist opponents.
+Keep a permanent record of which opponent each FWA clan was seen facing, and what its roster looked like when seen, using only requests the bot already makes.
 
-Because it records **every** outcome for **every** catalog clan, it provides both the blacklist wars and the total they are drawn from.
+It should support FWA compatibility analysis, descriptive blacklist profiles and possible later blacklist analysis. It records facts and commits to no scoring model.
 
 ## What exists today
 
-| Piece | Behavior | Consequence |
+| Piece | Behaviour | Consequence |
 | --- | --- | --- |
-| `FwaWarMembersSyncService` sweep | Walks the catalog, by default 6 clans every 15 minutes (about 18 hours per full pass at 421 clans) | Each war should be seen at least once, usually within a day of appearing. Production settings were not checked. |
-| WarMembers rows | Include `opponentTag`; no war id or war time | Pairing is available for free; war timing is not |
-| `FwaWarMembersObservation` | Immutable roster with weights as first seen, one per `(clanTag, rosterFingerprint)`; no pruning found | War-time weights are already kept, but the opponent is not part of the record |
-| `FwaWarMemberCurrent` | Holds `opponentTag`, overwritten by the next war | The pairing is lost |
-| `FwaClanWarLogCurrent` | War end time, search time, sync and match flags; rolling, and the all-clan sweep is off by default | Usable only where it already exists (tracked clans) |
-| `FwaClanCatalog.weightSubmitDate` | Current value only | Must be copied at capture |
+| War roster sweep (`FwaWarMembersSyncService`) | By default 6 clans every 15 minutes, about 18 hours per full pass at 421 clans | A war is usually seen within a day of appearing. Production settings were not checked. |
+| WarMembers rows | Include `opponentTag`; **no war id or war time** | The opponent is free; exact war identity is not available from this feed |
+| `FwaWarMembersObservation` | Immutable roster, one per `(clanTag, rosterFingerprint)`; no pruning found | Rosters are retained, but an identical roster reuses the old record and its old timestamps |
+| `FwaWarMemberCurrent` | Holds `opponentTag`, overwritten by the next war | The pairing is currently lost |
+| `ClanWarHistory` / `CurrentWar` | Exact war identity and times, for our own clans | Exact identity is available for a small subset |
+
+## Review points and how they are resolved
+
+From the review of the earlier plan on #2297:
+
+| Point | Resolution |
+| --- | --- |
+| One row per matchup vs one row per side | Store per-side **sightings** as evidence. Matchups are derived from them with a stated certainty. |
+| A rolling 72-hour rule can merge rematches or stretch a stale feed | Removed. No time-window judgement is made when writing. |
+| The feed has no war identity | Attach exact identity only where our war history supplies it; otherwise label the pairing provisional or ambiguous. |
+| First observed, first seen and weight submission times differ | All three are kept distinct. |
+| Weights from a reused roster record are not proven war-time weights | Described as "as displayed when seen". |
+| First-seen groups do not show clans were searching at the same time | Treated as approximate; no eligibility claim. |
+| A non-catalog opponent is not necessarily a mismatch | Four classes, with unclassified kept separate. |
+| The analysis script pairs by clan names without war identity | See "Pairing in analysis". |
+| No new upstream requests; confirm usage with the operator | Adopted. |
+| Rollback must not destroy captured evidence | Rollback is disabling the flag; the table stays. |
 
 ## Design
 
-One new table, **one row per clan per war**. Pairs are formed when analysing, by matching two rows that name each other.
+One new table. A row is **one unbroken run of fetches in which a clan showed the same opponent and the same roster**.
 
 ```prisma
 model FwaMatchupSighting {
   id                       String    @id @default(cuid())
   clanTag                  String
   opponentTag              String
-  firstSeenAt              DateTime
-  lastSeenAt               DateTime
-  observationId            String    // roster and weights at first sighting
-  opponentInCatalog        Boolean
-  catalogWeightSubmitDate  DateTime?
-  catalogEstimatedWeight   Int?
+  observationId            String    // the roster shown during this run
+  firstSeenAt              DateTime  // first fetch of this run
+  lastSeenAt               DateTime  // latest fetch of this run
+  fetchCount               Int       @default(1)
+  opponentInCatalog        Boolean   // at first sighting
+  catalogWeightSubmitDate  DateTime? // at first sighting
+  catalogEstimatedWeight   Int?      // at first sighting
   observation              FwaWarMembersObservation @relation(fields: [observationId], references: [id], onDelete: Restrict)
 
-  @@index([clanTag, opponentTag, lastSeenAt])
+  @@index([clanTag, lastSeenAt])
   @@index([opponentTag, firstSeenAt])
   @@index([firstSeenAt])
 }
 ```
 
-This differs from the issue's "one row per matchup". A row per side needs no later "complete the other half" update, makes side order irrelevant, and records non-FWA opponents naturally.
-
 ### Capture rules
 
-1. Runs after a successful observation write in `FwaWarMembersSyncService.syncClan`, including when the roster is unchanged.
-2. Only on the active polling runtime, checked explicitly (manual feed runs can reach this code too).
-3. Only when the rows name exactly one opponent and the roster is structurally sound. Otherwise nothing is written. A roster with TH19-weight accounts, missing weights or a non-catalog opponent is **still captured**; nothing is filtered by composition.
-
-The opponent's class (FWA, blacklist, mismatch, unclassified) is not stored. It is derived at analysis time from the catalog flag, `BlacklistClan` and our confirmed war types, so later registry additions apply to earlier wars.
-4. Same clan and opponent seen within 72 hours of `lastSeenAt` is the same war: update `lastSeenAt` only. Otherwise insert. A per-clan transaction lock prevents duplicate inserts.
-5. `observationId` and the copied catalog values are never changed after insert.
-6. Best effort: a capture failure is logged and never fails the roster sync.
+1. Runs after a successful observation write in the existing sweep, including when nothing changed.
+2. Compare with the clan's most recent row. Same opponent **and** same roster: update `lastSeenAt` and `fetchCount`. Anything else: insert a new row.
+3. Everything except those two fields is never changed after insert.
+4. Only when the rows name exactly one opponent and the roster is structurally sound. TH19-weight accounts, missing weights and non-catalog opponents are **all captured**.
+5. Only on the active polling runtime, checked explicitly.
+6. Best effort: a failure is logged and never fails the roster sync. A per-clan transaction lock prevents duplicate rows.
 7. Behind `FWA_MATCHUP_CAPTURE_ENABLED`, default off.
 
-The 72-hour window assumes a clan does not meet the same opponent twice within three days. Check this in the two-week report.
+A roster change during a war produces a second row for the same war. That is intended: analysis groups them and uses the earliest.
 
-### Cost
+### Timing and freshness
 
-No new upstream requests. At roughly 200 rows a day, about 70–80k rows and a few tens of MB a year including indexes. Rosters are referenced, not copied. These are estimates to confirm after two weeks.
+| Time | Meaning | Not to be read as |
+| --- | --- | --- |
+| `firstSeenAt` | When this opponent and roster were first fetched in this run | War start or search time |
+| `lastSeenAt` | Latest fetch still showing it | War end |
+| Observation `firstObservedAt` | When that exact roster was first ever seen, possibly in an earlier war | When this war was seen |
+| `catalogWeightSubmitDate` | When the clan last submitted weights, as known at first sighting | When each account was weighed |
+
+FWAStats shows current weights even for past wars, so recorded weights are those **displayed when seen**, not proven war-time weights. Analysis reports weight age (`firstSeenAt` minus submission date) and checks whether results differ for fresh and stale weights.
+
+### Pairing in analysis
+
+| Certainty | Rule | Use |
+| --- | --- | --- |
+| Exact | One of our wars in `ClanWarHistory` has this opponent and its times contain the sighting, with no other candidate | All tests |
+| Paired (provisional) | Each side's sighting names the other, first seen within 48 hours, one candidate each way | Pairing tests, labelled provisional |
+| One-sided | Opponent known, its roster not captured | Outcome shares only |
+| Ambiguous | Several candidates, or a run lasting more than four days (stale feed or an unseen rematch) | Excluded from pairing tests; counted in reports |
+
+The thresholds are applied at analysis time, so they can be changed without losing data. One case cannot be detected at all: the same opponent twice in a row with an identical roster and nothing seen between.
+
+The exploratory script in the methodology pairs rosters by clan names alone. In its snapshot no pair appeared twice and 1 of 194 pairs joined rosters from different war sets, so its results are not materially affected. The analysis built on captured data must use the rules above and test them.
+
+### Outcome classes
+
+FWA (opponent in catalog), blacklist (registry or a leader-confirmed war of ours), mismatch (leader-confirmed), unclassified (everything else). Derived at analysis time and not stored, so later registry additions apply, with a note of whether the opponent was registered before or after.
+
+### Cost and operations
+
+- No new upstream requests. Confirm with the FWAStats operator that current automated access is acceptable before any expansion; no research crawls.
+- One lookup and one write per clan fetch.
+- Roughly 200–300 new rows a day, under 100k a year, rosters referenced rather than copied. Estimates, to be measured.
+- Retention: indefinite (proposed).
+- Rollback: turn the flag off. The table is additive, older code ignores it, and captured rows are kept.
 
 ## Work breakdown
 
 | Step | Change | Done when |
 | --- | --- | --- |
-| 1 | Additive migration for the table | Applies cleanly to an existing schema; rollback is dropping the table |
-| 2 | Capture service and the call site | Tests below pass |
-| 3 | Read-only report script: sightings, paired share, delay since first appearance, counts by outcome class, share of non-FWA opponents found in the blacklist registry, repeat opponents | Runs against a database without writing |
-| 4 | Docs: architecture ownership table, setup variable | Updated in the same PR |
+| 1 | Additive migration | Applies to an existing schema |
+| 2 | Capture service and call site (the observation write must also return the record id) | Tests below pass |
+| 3 | Read-only coverage report | Runs without writing |
+| 4 | Architecture ownership table and setup variable | Same PR |
 
-One PR. Tests: a roster with TH19-weight or missing weights and a non-catalog opponent is captured; repeated sighting gives one row; later weight change does not alter the stored reference; a new opponent gives a new row; same opponent after the window gives a new row; conflicting or missing opponent writes nothing; mirror mode writes nothing; flag off writes nothing; capture error leaves the roster sync successful.
+One PR.
 
-Rollout (each step needs owner authorization): merge, deploy with the flag off, enable, check after 48 hours, report after two weeks. Disabling the flag is the rollback.
+**Tests:** repeated identical fetch extends one row; new opponent inserts; changed roster inserts; A, B, then A again gives three rows; TH19, missing-weight and non-catalog cases are captured; missing or conflicting opponent writes nothing; mirror mode and flag off write nothing; later weight changes leave earlier rows untouched; capture failure leaves the roster sync successful.
 
-## Which data would help tell the hypotheses apart
+**Coverage report** (two weeks after enabling): sightings; share in each pairing certainty; run lengths; delay from war start for our clans; opponents by outcome class; share of non-FWA opponents found in the registry; repeat opponents; row growth.
 
-Hypotheses are defined in section 3.5 of the assessment: **A** middle-weighted, **B** whole roster with the middle best measured, **C** top also weighted, **D** top as a gate, **E** mostly total weight.
+**Changes to the #2297 acceptance criteria** if this is accepted: "one row per matchup" becomes "one row per unbroken sighting, with matchups derived and their certainty reported"; "a missing opponent side can be completed later" is met by pairing at analysis time; war end time, war size and sync flags are joined from our war history where it exists instead of stored.
 
-| Data | Distinguishes | Extra requests | Extra storage | Verdict |
-| --- | --- | --- | --- | --- |
-| Opponent pairing | Everything depends on it | None | The new table | **Capture** |
-| War-time weights | A vs B vs C: removes drift since the war | None | None (referenced) | **Capture** |
-| First-seen time, used to group clans into sync cycles | Limits stand-ins to clans actually searching; removes the eligibility confound | None | One column | **Capture** |
-| Non-FWA opponent (not in catalog) | D and A: which rosters fail to find an FWA match | None | One column | **Capture** |
-| Weight submission date | B: does the top matter more when weights are fresh? | None | One column | **Capture** |
-| Estimated and missing weight counts | B | None | Already on the observation | Use |
-| Blacklist registry and our confirmed war types | Which non-FWA wars were blacklist | None | Join at analysis | **Use** |
-| Search time and blacklist flags for tracked clans, from the war log | Cleans outcomes for our own wars | None | Join at analysis | Use where present |
-| War log for all catalog clans | Exact sync grouping | About 20 requests every 15 minutes, to a path `robots.txt` disallows | Moderate | **Not now**; revisit if first-seen grouping proves too coarse |
-| Attack results, player history, clan level, win streak | Not needed for these hypotheses | Varies | Larger | **Skip** |
-
-### What will remain hard
-
-**D (a gate) needs rosters that approach the gate.** Ordinary FWA clans rarely do, so more data of the same kind helps slowly. Useful signals are the rare unusual rosters and whether they ended up with non-FWA opponents more often. Deliberately weakening a clan's top accounts to test it would cost real wars and is not proposed.
-
-First-seen grouping is approximate: a clan swept late could be assigned to the wrong cycle. The two-week report should measure how often both sides of a pair land in the same group.
-
-## Tests, fixed before the data arrives
-
-Writing these down now limits choosing whichever result looks best later. "Stand-ins" means clans seen in the same sync cycle.
+## Analysis, fixed before the data arrives
 
 | Question | Test | Reading |
 | --- | --- | --- |
-| Does shape matter beyond total? | Mean rank of real opponent: best shape rule vs total weight | If no better, E |
-| Middle or whole roster? | Rank of ranks 11–40 vs whole roster, on pairs with at most 2 estimates | A needs 11–40 ahead with an interval excluding zero; if the gap closes as data quality rises, B |
-| Does the top count? | Ranks 1–10 stand-in ratio on war-time weights, all pairs and well-recorded pairs | Interval below 0.95 supports C; interval above 0.95 argues against an effect of useful size |
-| Is there a gate? | Largest top-10 gap among real pairs vs among stand-ins; non-FWA rate for unusual tops | A sharp ceiling absent in stand-ins supports D |
-| Does the choice predict matches? | Non-FWA opponent rate by candidate score | Needed before any score is presented as improving matching |
+| Does roster shape matter beyond total weight? | Where the real opponent ranks under the best shape rule vs total weight | No better means total weight is enough |
+| Middle or whole roster? | Ranks 11–40 vs whole roster, on pairs with few estimated weights | A middle-weighted score needs a clear lead |
+| Do the top ten matter? | Stand-in ratio for ranks 1–10, all and well-recorded pairs | Clearly below 1.00 means they do |
+| Does the choice predict getting an FWA match? | Non-FWA share by candidate score | Needed before any score is presented as improving matching |
+| Is the registry good enough? | Share of non-FWA opponents that can be classified | If mostly unclassified, blacklist figures stay descriptive |
+| Does composition change the blacklist share without raising mismatch + unclassified? | Fit on earlier weeks, judge on later ones, against total weight alone | Offer the optional view only if it holds up |
 
-Intervals resample by pair and note that clans recur. Fit on the earlier part of the data and judge on the later part.
+Stand-ins are clans first seen around the same time, which is not proof they could have matched. Resample by clan. Fit on earlier data and judge on later data.
 
-### Blacklist tests
+Hypotheses are described in section 3.5 of the assessment. A rule that only rejects very unusual rosters will remain hard to test, because few FWA clans come near one.
 
-| Question | Test | Reading |
-| --- | --- | --- |
-| Is the registry good enough? | Share of non-FWA opponents that can be classified | If most are unclassified, improve the registry before drawing conclusions |
-| Does composition change the blacklist rate? | Predict blacklist outcome from similar rosters, fitted on earlier weeks and judged on later ones, against total weight alone and the overall rate | Show composition advice only if it beats both |
-| Does timing? | Blacklist rate by search time relative to the sync, our clans | A difference is an action leaders can take without changing rosters |
-| Is it just some clans? | Compare repeat outcomes within a clan before and after its roster changes | Separates composition from clan behaviour |
-
-## When there is enough
-
-At the 40–100 pairs a day plausible for this population, about 1,000 pairs takes two to four weeks. Pairs from the same clans are not fully independent, so plan the first read at **4–6 weeks** and a second at about three months.
-
-Blacklist wars are a small share of all wars. A first blacklist read needs a few hundred classified ones, likely one to three months, depending mostly on registry coverage.
-
-## Optional earlier check
-
-Production already retains observations. A read-only export could be converted to the methodology's input format, but past opponents were not stored with them, so only pairs recoverable from the current roster table and war log would be usable, likely a small and tracked-clan-biased set. It needs owner authorization and may not be worth the effort once capture is running.
+**When:** a first FWA read at 4–6 weeks and a second at about three months. Blacklist wars are a small share, so a first blacklist read is likely one to three months in, depending mostly on registry coverage.
 
 ## Needs owner approval
 
 1. Authorize #2297, including the additive migration.
-2. Keep the sightings indefinitely (proposed), or set a retention period.
+2. Indefinite retention, or a period.
 3. Enable the flag in production after deployment.

@@ -1,8 +1,8 @@
 # Composition tools: intent-first assessment
 
-Date: 2026-12-10 (revision 5). Status: **proposal**. Nothing described here is implemented or deployed. No production data or configuration was changed. Merging this document records the assessment; it does not approve the work in it.
+Date: 2026-12-10 (revision 6). Status: **proposal**. Nothing described here is implemented or deployed. No production data or configuration was changed. Merging this document records the assessment; it does not approve the work in it.
 
-Companion documents: [blacklist targeting](compo-blacklist-targeting.md), [methodology](compo-matchmaking-methodology.md) (rerunnable analysis) and [matchup capture plan](compo-matchup-capture-plan.md) (#2297, competing hypotheses, data needed).
+Companion documents: [blacklist intelligence](compo-blacklist-targeting.md), [blacklist diagnostic](compo-blacklist-diagnostic.md), [methodology](compo-matchmaking-methodology.md) (rerunnable analysis) and [matchup capture plan](compo-matchup-capture-plan.md) (#2297, competing hypotheses, data needed).
 
 Related: #2113, #2162, #2163, #2164, #2294, #2295, #2296, #2297, #2287.
 
@@ -18,11 +18,13 @@ For the part that does, the **leading hypothesis** from one public sample is tha
 
 It is **not** established as the matchmaking model. Other explanations remain open (section 3.5), it has not been confirmed on independent data, and it should be built as one replaceable scoring function.
 
-Recommended direction:
+**FWA compatibility is the default and primary objective for every clan.** Blacklist information is optional analysis that never changes recommendations on its own, and every clan gets the same analysis regardless of its Type A/B/C participation classification (#2204).
 
-1. Start capturing real matchups with war-time weights (#2297), using requests the bot already makes.
-2. Deliver the improvements that need no matchmaking model (section 9.1).
-3. Build the shared engine with a swappable score, and choose the score after testing on captured data.
+Recommended path:
+
+1. **Collect reliable evidence:** capture matchups (#2297), using requests the bot already makes.
+2. **Deliver useful tools now:** the improvements that need no matchmaking model (section 9.1).
+3. **Decide scoring later:** test the candidates on captured data, then build the score as one replaceable function.
 
 | Command | Meets its intent today? | Main reason |
 | --- | --- | --- |
@@ -34,8 +36,6 @@ Recommended direction:
 | `/compo fill` | No | Blocked; allocation defects (reproduced) |
 
 "Blocked" is as recorded in #2162–#2164; production was not checked.
-
-**Not every clan wants an FWA match.** Some target blacklist wars. The [blacklist targeting assessment](compo-blacklist-targeting.md) proposes a saved per-clan target and one shared engine that estimates either outcome, with a strength guard for blacklist clans. Sections 3–6 below describe **FWA targeting**; where they say a change "helps", they mean toward an FWA match.
 
 ## 2. What is established, and what is not
 
@@ -173,7 +173,7 @@ Changing the smoothing setting across a 2.5× range kept 92–97% agreement on t
 ### 4.4 Weaknesses
 
 - **Blind to the top 10 and bottom 10 by design.** Under hypothesis C or D (section 3.5) it under-rates that risk. Show a warning when a roster's top 10 falls outside what similar clans have.
-- It can suggest replacing a strong account with a weaker one to reach a more common shape. That is about matching, not war strength, and must be labelled.
+- It can suggest replacing a high-weight account with a lower-weight one to reach a more common shape. That is about matching only; defensive weight does not measure how well someone attacks, so show the weight change and leave the judgement to leadership.
 - It assumes the clans in the reference resemble the clans searching at the same time.
 - Less familiar than a Town Hall bucket table.
 
@@ -221,7 +221,7 @@ The second row is where the models disagree, and where the top-account hypothese
 > - Replace a 185k account with about 156k → 33 similar clans
 > - Replace a 185k account with about 166k → 29
 >
-> Four such changes would reach 64. *These reduce war strength.*
+> Four such changes would reach 64. *These lower total weight.*
 
 The legacy-style and bucket models would instead replace a 79k account (reaching 27 and 32). Under the evidence in section 3, changing a bottom account matters little unless it shifts the core.
 
@@ -289,7 +289,7 @@ A practical consequence of section 3: a filler that lands in a clan's weakest 10
 
 ## 7. Evolving with better evidence
 
-The [capture plan](compo-matchup-capture-plan.md) lists what to collect, which hypothesis each item tests, and the tests to be fixed before the data arrives.
+The [capture plan](compo-matchup-capture-plan.md) describes what is recorded, how certain each pairing is, and the tests to be fixed before the data arrives.
 
 An independent confirmation was proposed as a second public snapshot. **It should not be taken the same way:** fwastats.com's `robots.txt` disallows `/Clan/`, which the first snapshot used (see the methodology). Production already holds retained war-roster observations; a read-only export of those is a possible substitute, with its own limits, and needs owner authorization.
 
@@ -320,55 +320,57 @@ Removable once consumers move: the legacy rebuild and its modes, both bucket cal
 
 ## 9. Roadmap
 
-### 9.1 Can proceed without a matchmaking model
+### 9.1 Useful without a matchmaking model
 
 | Improvement | Value | Depends on |
 | --- | --- | --- |
-| Capture matchups | Starts the evidence clock; every week of delay is lost data | Owner approval (migration) |
-| Fix the three `fill` allocation defects; fill open slots first, then minimise transfers; search pairs of moves | Direct reduction in manual work | Pure planner changes now; live use needs `fill` unblocked (#2164) |
-| `state`: show facts leadership acts on (members, open slots, total weight, unknown weights, data age), clans needing attention first | Clear overview without a score | Membership authority for ACTUAL (#2287) |
-| "Weights to collect" list: unknown or old weights that affect a decision | Improves every later calculation | Weight resolver (#2287) |
-| Replacement candidates by leadership signals (filler, inactivity, missed wars, unlinked) | Most replacement decisions are made on these | Existing data |
+| Fix the three `fill` allocation defects; fill open slots first, then minimise transfers; search pairs of moves | Direct reduction in manual work | Planner changes now; live use needs `fill` unblocked (#2164) |
 | Remove the unsupported "Matchrate" from `advice` | Stops a misleading number | Nothing |
-| `heatmapref`: data date, normal ranges, plain confidence labels | Honest reference | Nothing |
-| Engine interface with a swappable score, with tests | Lets scores be compared and replaced | Nothing |
+| `heatmapref`: data date and plain confidence labels; say what the blacklist view excludes | Honest references | Nothing |
+| `state`: members, open slots, total weight, unknown weights and data age, clans needing attention first | Clear overview without a score | Membership authority for ACTUAL (#2287) |
+| Replacement candidates by leadership signals (inactivity, missed wars, unlinked) | Most replacement decisions rest on these | Existing data |
+| Register leader-confirmed blacklist opponents automatically | Less manual upkeep, better later evidence | Owner approval |
 
 ### 9.2 Needs a score
 
-Ranking advice and placement suggestions, and choosing between fill plans that fill the same slots.
-
-If these are wanted before evidence arrives, one cautious option is to recommend a change only when the candidate scores (ranks 11–40, whole roster) agree it helps, label it experimental, and otherwise say no clear improvement. This option has not been tested.
+Ranking advice and placement suggestions, and choosing between fill plans that fill the same slots. These wait for the first test on captured data.
 
 ### 9.3 Sequence
 
-| Step | Work | Issues | Depends on |
-| --- | --- | --- | --- |
-| 1 | Matchup capture (serves FWA and blacklist targeting) | #2297 | Owner approval |
-| 2 | Per-clan target setting, results by match type, strength guard | New, under #2113 | Owner approval |
-| 1 (parallel) | `fill` planner fixes, `Matchrate` removal, `heatmapref` labels | #2164, #2162 | Nothing |
-| 1 (parallel) | Membership authority and weight resolver | #2287 | Thread 3 |
-| 2 | Engine with swappable score | New, under #2113 | Nothing |
-| 3 | Facts-first `state` | #2162 | Membership authority |
-| 4 | First test of hypotheses on captured data | #2297 | About 4–6 weeks of capture |
-| 5 | Publish per-clan sorted weights; choose a score | New | 2, 4 |
-| 6 | Restore `advice`, `place`, replacements, `fill` ranking | #2162–#2164 | 5 |
-| 7 | Scheduled reference rebuild with gates | #2296 | 5 |
-| Later | Re-fit score; better missing-weight estimates | #2297, #2295 | Data |
+| When | Work | Issues |
+| --- | --- | --- |
+| **Now** | Matchup capture, one PR, off until enabled | #2297 |
+| **Now** | Run the blacklist diagnostic (read-only, owner's call) | #2113 |
+| **Alongside** | `Matchrate` removal, `heatmapref` labels, `fill` planner fixes | #2162, #2164 |
+| **Alongside** | Membership authority and weight resolver (Thread 3), then facts-first `state` | #2287, #2162 |
+| **2 weeks after enabling** | Coverage report: pairing certainty, registry coverage, growth | #2297 |
+| **4–6 weeks** | First FWA scoring test on captured data | #2297 |
+| **Then** | Shared engine with the chosen score; restore `advice`, `place`, replacements, `fill` ranking | #2162–#2164, #2296 |
+| **1–3 months** | Descriptive blacklist reference from captured data | #2113 |
+| **Only if evidence supports it** | Optional blacklist detail beside `advice` suggestions | New |
+
+Not planned: a per-clan blacklist target, any use of Type A/B/C in composition, or blacklist influence on ranking.
 
 #2162–#2164 currently read as "restore"; their acceptance criteria should become "rebuild on the shared engine".
 
 ## 10. Decisions that need the owner
 
+Needed now:
+
 | # | Decision | Recommendation |
 | --- | --- | --- |
-| 1 | Authorize #2297 capture, including an additive migration and keeping the data indefinitely? | Yes |
-| 2 | Start the model-independent improvements in 9.1? | Yes |
-| 3 | Authorize a read-only production export to test the hypotheses sooner? | Yes |
-| 4 | Show experimental recommendations before evidence arrives? | Decide after the first captured-data test |
-| 5 | May advice suggest replacing strong accounts with weaker ones? | Show it, clearly labelled |
-| 6 | May the provisional reference drive recommendations? | Yes, with confidence labels, a maximum age and rollback |
-| 7 | Should fill reach 50 even if matching gets worse, and may it move registered fillers between our clans? | Yes to both; show the cost |
-| 8 | Advise when some weights are unknown? | Yes, stating the uncertainty |
+| 1 | Authorize #2297: additive migration, indefinite retention, enabled separately after deployment? | Yes |
+| 2 | Run the read-only blacklist diagnostic? | Yes |
+| 3 | Register leader-confirmed blacklist opponents automatically? | Yes |
+
+Later, with evidence:
+
+| Decision | When |
+| --- | --- |
+| Which score ranks FWA recommendations | After the first captured-data test |
+| How much extra mismatch risk is acceptable in the optional blacklist view | If that view is justified |
+| Whether the provisional reference may drive recommendations, and its maximum age | Before restoring `advice` |
+| Whether `fill` should reach 50 even if matching gets worse | Before rebuilding `fill` |
 
 ## 11. Method and limitations
 

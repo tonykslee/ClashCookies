@@ -1,18 +1,20 @@
-# Blacklist targeting: assessment
+# Blacklist intelligence: assessment
 
 Companion to the [composition tools assessment](compo-tools-intent-assessment.md). Date: 2026-12-10. Code read on `dev` at 06cba12f.
 
 Status: **proposal**. Nothing here is implemented or authorized. Production data was not queried.
 
-## 1. Summary
+## 1. Direction
 
-Two objectives, set per clan: **FWA targeting** (match another FWA clan) and **blacklist targeting** (match a blacklist clan, while staying strong enough to compete).
+Set by the owner:
 
-- **Your proxy hypothesis is sound, with one correction.** The FWA rosters that matched blacklist clans do indicate where blacklist clans sit. But a profile of *only those rosters* mostly describes where FWA clans are. The useful number is a **rate**: of the wars played by rosters like this one, what share were blacklist?
-- **The existing implementation cannot provide that**, and has defects that limit even its own output (section 2).
-- **One engine serves both objectives.** The same record of who matched whom answers both; only the outcome being maximised differs.
-- **The #2297 table needs no new columns.** It already records every outcome for every catalog clan. That widens blacklist evidence from our own clans to the whole FWA population, with no new requests and no data entry.
-- **We cannot yet say which compositions attract blacklist matches.** No data available to this assessment separates blacklist wars from other non-FWA wars.
+- **FWA compatibility is the default and primary objective for every clan.** All our clans are FWA clans.
+- **Blacklist information is optional analysis.** It is not a clan setting and never changes recommendations on its own. Leadership decides what to do with it.
+- **Every clan gets the same composition analysis.** The alliance's Type A/B/C participation classifications (#2204) are independent of composition data, calculations, scoring and recommendations.
+- No restrictions on lower-weight accounts or fillers. Defensive weight is not the same as competitive strength.
+- No manual collection of opponents' weights.
+
+The useful question is therefore: **among FWA-compatible compositions, do some draw blacklist opponents more often without drawing noticeably more mismatches?** We cannot answer it yet.
 
 ## 2. The existing implementation
 
@@ -20,235 +22,135 @@ Two objectives, set per clan: **FWA targeting** (match another FWA clan) and **b
 
 | Finding | Consequence |
 | --- | --- |
-| Any roster with one account at 181–190k is rejected (`unsupported_th19`) | In the public snapshot, 332 of 471 50-player rosters (70%) have one. Strong clans, the ones that want blacklist wars, are the most likely to be dropped. |
+| Any roster with one account at 181–190k is rejected (`unsupported_th19`) | In the public snapshot, 332 of 471 50-player rosters (70%) have one |
 | Weights come from `FwaPlayerCatalog.latestKnownWeight` at rebuild time | A sample describes today's weights, not the war's, and changes on every rebuild |
-| Source wars come from `ClanWarHistory` | Evidence is limited to wars the bot records for its own clans, a handful per sync |
-| Only successful blacklist matches are used | No denominator, so it cannot say whether any composition makes a blacklist match *more likely* |
-| Selection uses registry membership only; `matchType` is ignored | Confirmed blacklist wars against unregistered clans are missed |
-| The registry is filled only by manual import | Opponents already confirmed as blacklist in our wars are not added |
+| Source wars come from `ClanWarHistory` | Evidence is limited to wars the bot records for its own clans |
+| Only successful blacklist matches are used | No denominator, so it cannot say whether any composition makes one more likely |
+| Selection uses registry membership only; recorded match type is ignored | Wars recorded as `BL` against unregistered clans are missed |
+| The registry is filled only by manual import | Opponents a leader has already confirmed are not added |
 | Confidence is mostly sample count × 25 | Three samples are labelled "high" |
-| Profiles are averaged bucket counts in 100k bands | Same edge and averaging problems as the FWA reference, with far fewer samples |
-| Rebuilds are manual | Goes stale silently |
+| Rebuilds are manual | Goes stale without notice |
 
-Worth keeping: the registry, the match type classification, and the `mode:blacklist` option.
+Worth keeping: the registry, the match type classification and the `mode:blacklist` view.
 
 ## 3. What existing data can tell us
 
-### 3.1 Stored blacklist samples: not yet examined
+### 3.1 Our historical blacklist evidence
 
-They are in the production database, which this assessment did not access. Two earlier read-only exports available locally cover 25 wars across four syncs and contain no blacklist wars.
+Not yet examined; it is in production. A [read-only diagnostic](compo-blacklist-diagnostic.md) is prepared and tested locally, awaiting the owner's decision to run it. It shows how much evidence exists, how well the registry covers it, and how many past wars still have a roster from the time.
 
-Appendix A is a read-only query that returns the counts needed to judge them. Expect a small set, restricted to our clans, biased against strong rosters by the rejection above.
+Two earlier read-only exports available locally cover 25 wars across four syncs and contain no blacklist wars.
 
-Something better may be recoverable: retained `FwaWarMembersObservation` rosters have war-time weights. Where one exists near the start of a recorded blacklist war, that war can be reconstructed without using current weights. Query 5 measures how many.
+One limit is already known from the code: war history keeps the match type but **not whether a leader confirmed it** or it was inferred. Past `BL` records must be treated as "recorded as blacklist", not "confirmed".
 
 ### 3.2 Public snapshot: non-FWA opponents
 
-Of 469 usable rosters, 69 (15%) faced an opponent outside the FWA catalog. That group **mixes blacklist clans, random mismatches and possibly uncatalogued FWA clans**, so it is a weak stand-in. Full output and script are in the [methodology](compo-matchmaking-methodology.md).
+Of 469 usable rosters, 69 (15%) faced an opponent outside the FWA catalog. That group **mixes blacklist clans, mismatches and possibly uncatalogued FWA clans**, so it is a weak stand-in. Output and script are in the [methodology](compo-matchmaking-methodology.md).
 
 | Question | Result |
 | --- | --- |
 | Does total weight matter? | Lighter fifths 14–18% non-FWA, heaviest fifth 10%. Intervals overlap heavily. |
-| Does composition matter, at the same total weight? | No clear difference. The strongest leads: a wider gap between 5th and 45th account (discrimination 0.56, interval 0.48–0.65) and more accounts at 130k or less (0.55, 0.47–0.63). 0.50 means no signal. Ten traits were tested, so treat these as leads only. |
+| Does composition matter, at the same total weight? | No clear difference. Strongest leads: a wider gap between 5th and 45th account (discrimination 0.56, interval 0.48–0.65) and more accounts at 130k or less (0.55, 0.47–0.63). 0.50 means no signal. Ten traits were tested, so these are leads only. |
 | Do top accounts matter? | No signal (0.50–0.52) |
 | Do the same opponents recur? | Mostly not: 63 distinct opponents in 69 wars |
-| Do the same clans recur? | **Yes.** After a non-FWA war, 8 of 23 clans (35%) drew another; after an FWA war, 30 of 193 (16%). One-sided p ≈ 0.03. |
+| Do the same clans recur? | Yes. After a non-FWA war, 8 of 23 clans (35%) drew another; after an FWA war, 30 of 193 (16%). One-sided p ≈ 0.03, small sample. |
 
-The last row is the most encouraging: outcomes are not purely random per war. The cause could be composition, when the clan searches, or deliberate behaviour. The data cannot say which.
+Something about a clan appears to matter. It could be composition, when it searches, or behaviour.
 
-## 4. How to model it
+## 4. How to measure it
 
-### 4.1 Rate, not profile
+### 4.1 Keep the full denominator
 
-Invented numbers to show the difference:
+For any group of similar rosters, every observed war falls in exactly one class, and the shares add to 100%:
 
-| Rosters like… | All wars seen | Blacklist wars | Blacklist rate |
-| --- | --- | --- | --- |
-| Shape A (common) | 600 | 42 | 7% |
-| Shape B (uncommon) | 100 | 15 | **15%** |
+| Class | Evidence |
+| --- | --- |
+| FWA | Opponent in the FWA catalog |
+| Blacklist | Opponent in the registry, or a leader-confirmed `BL` war of ours |
+| Mismatch | Leader-confirmed `MM` war of ours |
+| Unclassified | Anything else |
 
-A profile built only from blacklist wars points to A, because A has most of them. A blacklist-targeting clan should move toward B.
+Unclassified wars stay in the denominator and are never counted as blacklist or as mismatch. Show them as their own share. The true blacklist share lies between "blacklist" and "blacklist + unclassified"; the true mismatch share between "mismatch" and "mismatch + unclassified".
 
-### 4.2 Calculation
+Across the wider FWA population we will rarely be able to confirm a mismatch, so unclassified will carry most of that uncertainty. Registry coverage determines how useful any of this is.
 
-For a roster, take the observed wars of the most similar rosters in the same period and count each outcome:
+### 4.2 Rate, not profile
 
-`blacklist rate = (blacklist wars nearby + k × overall rate) / (all wars nearby + k)`
+A profile built only from blacklist wars mostly shows where FWA clans are numerous. What matters is the share of wars that were blacklist, among rosters like this one.
 
-The `k` term pulls thin evidence toward the overall rate. With an overall rate of 9% and k = 50, "3 of 12" reads as 12%, not 25%.
+### 4.3 The combined view
 
-FWA targeting is the same calculation counting FWA wars. "Similar" is the same replaceable similarity function proposed for FWA targeting; whether the same ranks matter for blacklist matching must be tested, not assumed.
+1. Start from compositions that are FWA-compatible under the normal analysis.
+2. For each, show blacklist, mismatch and unclassified shares.
+3. Point out those with a higher blacklist share **and** no substantial rise in mismatch + unclassified.
 
-### 4.3 Outcome classes
+Judge safety by mismatches, not by the FWA share: a blacklist match takes the place of an FWA match, so any rise in one lowers the other.
 
-| Class | Evidence | Counts as blacklist? |
-| --- | --- | --- |
-| FWA | Opponent in the FWA catalog | No |
-| Blacklist | Opponent in the active registry, or a **confirmed** `BL` war of ours | Yes |
-| Mismatch | Confirmed `MM` | No |
-| Unclassified | Not in catalog or registry, nothing confirmed | Left out of the blacklist rate, shown as its own share |
+Invented numbers:
 
-Inferred match types are not treated as confirmed. Unclassified is never silently counted either way. If the unclassified share is large, the blacklist rate is a lower bound and should say so.
+| Roster shape | Wars | FWA | Blacklist | Mismatch | Unclassified | Reading |
+| --- | --- | --- | --- | --- | --- | --- |
+| X (typical) | 200 | 80% | 10% | 3% | 7% | Baseline |
+| Y | 200 | 70% | 18% | 4% | 8% | More blacklist; mismatch + unclassified 10% → 12% |
+| Z | 200 | 55% | 20% | 15% | 10% | A little more blacklist than Y, but 25% mismatch + unclassified |
 
-Registry coverage therefore limits everything. Adding confirmed blacklist opponents to the registry automatically would grow it with no manual entry (a behaviour change needing approval).
+Y is worth showing to leadership. Z is not an improvement. How large a rise is "substantial" is a decision to take when there are real numbers.
 
-### 4.4 Population or individual clans?
-
-**Population first.** In the snapshot most non-FWA opponents appeared once. A per-clan profile needs many matches against that clan, and blacklist clans change rosters. Revisit for any opponent seen about ten times or more; until then show it only as history ("met 3 times").
-
-### 4.5 Pitfalls and handling
+### 4.4 Pitfalls
 
 | Issue | Handling |
 | --- | --- |
-| Timing | Compare only wars from the same sync cycles. Search time relative to the sync may itself matter; record it for our clans from war start times. |
-| Repeated opponents | Cap how much one opponent contributes per month |
-| Repeated source clans | Same cap; resample by clan when stating uncertainty |
-| Sample diversity | Require several distinct source clans and opponents before showing a difference |
-| Changing compositions and registry | Weight recent wars more; classify at analysis time so later registry additions apply |
-| Missing weights | Keep the roster, carry the count, check results with and without |
-| Classification uncertainty | Section 4.3 |
-| Proxy blur | Matching tolerance is wide (median total gap 135k in FWA pairs), so blacklist "locations" are broad. Expect modest differences between compositions. |
+| Timing | Compare wars from the same period; sync grouping is approximate (see the capture plan) |
+| Repeated opponents and clans | Limit how much any one contributes; resample by clan when stating uncertainty |
+| Sample diversity | Require several distinct clans and opponents before showing a difference |
+| Changing rosters and registry | Weight recent wars more; classify at analysis time and note whether an opponent was registered before or after the war |
+| Missing weights | Keep the roster and check results with and without |
+| Proxy blur | Matching tolerance is wide, so expect modest differences |
+| Small samples | Telling 20% from 10% needs on the order of 100 wars per group |
 
-### 4.6 How much data
+No particular similarity measure or scoring model is committed to.
 
-Telling a 20% rate from a 10% base needs on the order of 100 wars from similar rosters (about ±8 points). At roughly 200 observed wars a day across the catalog, with perhaps 10–30 non-FWA, a few hundred classified blacklist wars could accumulate in one to three months, **if the registry covers most blacklist opponents**. All of these rates are estimates to be replaced by the two-week capture report.
+## 5. `/compo heatmapref mode:blacklist`
 
-## 5. Competitive strength
+Keep it, as a **descriptive** reference: what FWA rosters that met blacklist clans looked like. It is useful before any recommendation is possible, provided it does not read as a target.
 
-A blacklist-targeting clan wants a war it can win, so strength is a **constraint**, not something traded away silently.
+Modernised, built from captured sightings:
 
-- Default for blacklist-targeting clans: never suggest replacing a stronger account with a weaker one. Leaders can lift this per request.
-- Every suggestion shows its strength effect next to its matching effect.
-- Do not place low fillers into these clans unless a leader asks; a filler is a weak base in a war that counts.
-- Show our own record by match type (wins, stars) from war history.
+- Typical composition by total weight, **including 181–190k accounts**, next to all FWA rosters in the same range.
+- For each range: blacklist wars, all wars, distinct clans, distinct opponents, unclassified share.
+- Period covered and data date. Thin ranges say so instead of showing a composition.
 
-Blacklist opponents' rosters are not available from the data used here, and we do not ask leaders to enter them. So the tools can say how strong our roster is and how our past blacklist wars went, but not predict a specific opponent.
+> **Blacklist reference** · 14 Dec – 25 Jan · descriptive, not a target
+> 8.2–8.4M: met blacklist in **34 of 310** wars (22 clans, 19 opponents) · 41 unclassified
 
-## 6. The commands
+(Invented figures.)
 
-**Preference:** store a target on each tracked clan (FWA by default, or blacklist), set by authorized leadership. Commands that suggest changes accept a one-off `target:` override that saves nothing. Alliance-wide commands use each clan's saved target. A persistent setting is better than asking every time because `fill` and `place` must reason about all clans at once.
+Until then, the current view should say that it excludes rosters with 181k+ accounts, uses current weights, and rests on only our own wars.
 
-| Command | FWA target | Blacklist target |
+## 6. The other commands
+
+| Command | Default behaviour | Blacklist information |
 | --- | --- | --- |
-| `heatmapref` | Typical composition | Blacklist rate by total weight, with war counts; composition differences only where supported |
-| `state` | Facts, then FWA outlook | Facts, strength, recent results by match type, then blacklist outlook |
-| `advice` | Changes that raise the FWA rate | Changes that raise the blacklist rate without losing strength |
-| `place` | Where the account helps most | Same, judged by each clan's own target; strong accounts are favoured for blacklist clans |
-| Replacements | Composition effect plus leadership signals | Same, with the strength guard |
-| `fill` | Fill open slots, then improve outlook | Fill open slots with real attackers; no low fillers by default |
+| `heatmapref` | FWA reference | `mode:blacklist` descriptive view |
+| `advice` | FWA compatibility | Possibly later: shown on request beside a suggestion. Never reorders suggestions. |
+| `state`, `place`, replacements, `fill` | FWA compatibility | None |
 
-### Examples
+The optional detail in `advice` is built only if captured evidence shows differences large enough to matter.
 
-All figures are invented to show the output; no model exists yet.
+## 7. Adding confirmed opponents to the registry
 
-Enough evidence:
+Proposed, as a small behaviour change needing approval:
 
-> **Clan K** · Target: blacklist · 8.36M
-> Blacklist outlook: **16%** (31 of 190 wars by similar rosters; alliance-wide 9%)
-> One option without losing strength: swap a 148k account for 172k → **19%**
-> The difference is small compared with the uncertainty.
+- **Trigger:** at war end, the war is `BL` and a leader confirmed it (`CurrentWar.inferredMatchType = false`). Inferred types never register. Implementation must verify no automatic path sets that flag.
+- **Add only.** Never overwrite an existing entry or its source, and never reactivate one that was deactivated.
+- **Provenance:** source label `confirmed-war:<warId>`; first-seen time from that war.
+- **No backfill** from history, because confirmation was not kept.
+- **Correction:** an administrator deactivates a wrong entry with the existing import command.
 
-Thin evidence:
+No migration is needed. It reduces manual entry; it does not make the registry complete.
 
-> **Clan M** · Target: blacklist · 8.71M
-> Too few similar wars to judge (3 blacklist of 12). Alliance-wide rate: 9%.
-> No change recommended.
+## 8. Does capture support this?
 
-Placement:
+Yes. The [capture plan](compo-matchup-capture-plan.md) records every observed opponent for every catalog clan with the FWA-side roster, which gives both blacklist wars and the total they come from. It stores facts only, so classification and scoring can change later. No blacklist-specific fields are needed.
 
-> **New 183k account**
-> 1. Clan K (blacklist): adds strength; outlook unchanged
-> 2. Clan T (FWA): small FWA gain
-
-### What works before any rate exists
-
-The saved target, strength display, results by match type, the strength guard and keeping low fillers out of blacklist clans need no model.
-
-## 7. Does the #2297 design support this?
-
-**Yes, with changes to rules and reporting, not to the table.**
-
-| Need | Covered by the plan? |
-| --- | --- |
-| FWA-side roster with war-time weights | Yes, the referenced observation |
-| Opponent identity, including non-FWA | Yes, every sighting stores `opponentTag` |
-| Denominator (all outcomes) | Yes, one row per clan per war |
-| Strong rosters | Yes, nothing is filtered by weight bucket |
-| Timing | Approximate, from first-seen time |
-| Blacklist classification | Not stored; join the registry and our confirmed war types at analysis time |
-| Blacklist opponent's roster | No, and not needed for the rate |
-
-Revisions made to the [capture plan](compo-matchup-capture-plan.md): the goal covers both objectives; a roster with TH19-weight or missing weights must still be captured; the two-week report adds counts by outcome class and registry coverage; blacklist tests are listed.
-
-## 8. Recommended sequence
-
-| Step | Work | Needs |
-| --- | --- | --- |
-| 1 | Run the Appendix A query | Owner, read-only |
-| 1 | #2297 capture | Owner approval |
-| 2 | Per-clan target setting, results by match type, strength guard | Approval; additive field |
-| 2 | Add confirmed blacklist opponents to the registry automatically | Approval |
-| 3 | First blacklist analysis: does any composition trait or timing change the rate? | A few hundred classified blacklist wars |
-| 4 | Show blacklist rates in commands, only if step 3 finds a usable difference | Step 3 |
-| Later | Retire `BlacklistMatchSample` and `BlacklistHeatMapRef` rebuilds | Step 4 in use; keep the old data until then |
-
-It is possible step 3 finds that composition barely affects blacklist matching. Then the honest product is the strength tools plus the observed rate, without composition advice for that target.
-
-## 9. Decisions for the owner
-
-1. Should the target be a saved per-clan setting with a one-off override? (Recommended.)
-2. Should blacklist-targeting clans be protected from weaker-account suggestions and low fillers by default? (Recommended.)
-3. May confirmed blacklist opponents be added to the registry automatically? (Recommended.)
-4. Who may change a clan's target?
-
-## Appendix A: read-only query for existing data
-
-Written against the current schema but **not executed**. It only reads. Output includes our clan tags and counts, no player data.
-
-```sql
-BEGIN TRANSACTION READ ONLY;
-
--- 1. Stored blacklist samples
-SELECT confidence, COUNT(*) AS samples,
-       COUNT(DISTINCT "sourceClanTag") AS our_clans,
-       COUNT(DISTINCT "opponentBlacklistTag") AS opponents,
-       MIN("warStartTime")::date AS first_war, MAX("warStartTime")::date AS last_war
-FROM "BlacklistMatchSample" GROUP BY 1 ORDER BY 1;
-
--- 2. How often each blacklist opponent repeats
-SELECT times_met, COUNT(*) AS opponents
-FROM (SELECT "opponentBlacklistTag", COUNT(*) AS times_met
-      FROM "BlacklistMatchSample" GROUP BY 1) t
-GROUP BY 1 ORDER BY 1;
-
--- 3. Outcomes by clan
-SELECT "clanTag", COALESCE("matchType"::text, 'UNKNOWN') AS match_type,
-       COALESCE("actualOutcome", 'UNKNOWN') AS outcome, COUNT(*) AS wars
-FROM "ClanWarHistory" GROUP BY 1, 2, 3 ORDER BY 1, 2, 3;
-
--- 4. Registry size and how many BL wars it covers
-SELECT active, COUNT(*) AS registered FROM "BlacklistClan" GROUP BY 1;
-
-SELECT COUNT(*) AS bl_wars,
-       COUNT(b."clanTag") AS opponent_registered,
-       COUNT(DISTINCT h."opponentTag") AS distinct_opponents
-FROM "ClanWarHistory" h
-LEFT JOIN "BlacklistClan" b
-  ON b.active AND upper(replace(b."clanTag", '#', '')) = upper(replace(h."opponentTag", '#', ''))
-WHERE h."matchType" = 'BL';
-
--- 5. BL wars with a retained war-time roster near the war start
-SELECT COUNT(*) AS bl_wars,
-       COUNT(*) FILTER (WHERE EXISTS (
-         SELECT 1 FROM "FwaWarMembersObservation" o
-         WHERE upper(replace(o."clanTag", '#', '')) = upper(replace(h."clanTag", '#', ''))
-           AND o."firstObservedAt" BETWEEN h."warStartTime" - interval '1 day'
-                                       AND h."warStartTime" + interval '1 day'
-       )) AS with_nearby_roster
-FROM "ClanWarHistory" h
-WHERE h."matchType" = 'BL';
-
-ROLLBACK;
-```
-
-Query 5 finds candidates only; each roster would still need to be checked against that war's participants.
+It is possible composition turns out to barely affect blacklist matching. Then the descriptive reference is the whole feature.
