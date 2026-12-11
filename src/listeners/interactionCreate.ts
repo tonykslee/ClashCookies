@@ -1,3 +1,4 @@
+import { isCwlPreviewCustomId } from "../commands/fwa/baseSwapCwlPreview";
 import {
   ActionRowBuilder,
   AutocompleteInteraction,
@@ -52,6 +53,7 @@ import {
   handleFwaMatchSendMailButton,
   handleFwaMatchTieBreakerButton,
   handleFwaBaseSwapSplitPostButton,
+  handleFwaBaseSwapCwlPreviewInteraction,
   isFwaMatchAllianceButtonCustomId,
   isFwaMatchSyncActionButtonCustomId,
   isFwaMatchSkipSyncActionButtonCustomId,
@@ -989,6 +991,21 @@ const handleSelectMenuInteraction = async (
     return;
   }
 
+  if (isCwlPreviewCustomId(interaction.customId)) {
+    try {
+      await handleFwaBaseSwapCwlPreviewInteraction(interaction);
+    } catch (err) {
+      console.error(`FWA base-swap CWL preview select failed: ${formatError(err)}`);
+      if (!interaction.replied && !interaction.deferred) {
+        await interaction.reply({
+          ephemeral: true,
+          content: "Failed to process base-swap preview action.",
+        });
+      }
+    }
+    return;
+  }
+
   if (isFwaMatchSelectCustomId(interaction.customId)) {
     try {
       await handleFwaMatchSelectMenu(interaction);
@@ -1617,6 +1634,21 @@ const handleButtonInteraction = async (
         });
       }
     }
+  }
+
+  if (isCwlPreviewCustomId(interaction.customId)) {
+    try {
+      await handleFwaBaseSwapCwlPreviewInteraction(interaction);
+    } catch (err) {
+      console.error(`FWA base-swap CWL preview button failed: ${formatError(err)}`);
+      if (!interaction.replied && !interaction.deferred) {
+        await interaction.reply({
+          ephemeral: true,
+          content: "Failed to process base-swap preview action.",
+        });
+      }
+    }
+    return;
   }
 
   if (isFwaBaseSwapSplitPostButtonCustomId(interaction.customId)) {

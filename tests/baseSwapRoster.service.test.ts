@@ -543,3 +543,114 @@ describe("BaseSwapRosterService", () => {
     expect(choices).toHaveLength(4);
   });
 });
+
+describe("BaseSwapRosterService CWL map-position integrity", () => {
+  function seedPrepLineup(
+    lineup: Array<{ tag: string; name: string; mapPosition: number | null }>,
+  ) {
+    prismaMock.cwlTrackedClan.findFirst.mockResolvedValue({
+      tag: fwaClanTag,
+      name: "Alpha CWL",
+    });
+    prismaMock.cwlEventClan.findMany.mockResolvedValue([
+      {
+        clanTag: fwaClanTag,
+        eventInstance: {
+          id: "cwl-event-2026-05-alpha",
+          season: "2026-05",
+          anchorWarTag: "#2PP0QJ2P",
+          firstObservedAt: new Date("2026-05-01T00:00:00.000Z"),
+          lastObservedAt: new Date("2026-05-02T12:15:00.000Z"),
+        },
+      },
+    ]);
+    prismaMock.currentCwlPrepSnapshot.findUnique.mockResolvedValue({
+      season: "2026-05",
+      clanTag: fwaClanTag,
+      clanName: "Alpha CWL",
+      roundDay: 4,
+      roundState: "preparation",
+      opponentTag,
+      opponentName: "Opponent",
+      preparationStartTime: new Date("2026-05-03T11:00:00.000Z"),
+      startTime: new Date("2026-05-03T12:00:00.000Z"),
+      endTime: new Date("2026-05-03T13:00:00.000Z"),
+      lineupJson: lineup.map((member) => ({
+        playerTag: member.tag,
+        playerName: member.name,
+        mapPosition: member.mapPosition,
+        townHall: 16,
+        subbedIn: true,
+        subbedOut: false,
+      })),
+      sourceUpdatedAt: new Date("2026-05-03T12:15:00.000Z"),
+    });
+    prismaMock.playerLink.findMany.mockResolvedValue([
+      { playerTag: playerAlphaTag, discordUserId: "100000000000000001" },
+      { playerTag: playerBravoTag, discordUserId: "200000000000000002" },
+      { playerTag: playerCharlieTag, discordUserId: "300000000000000003" },
+    ]);
+  }
+
+  async function resolveCwl() {
+    return resolveBaseSwapRosterForClan({
+      clanRef: `cwl:${fwaClanTag}`,
+      guildId: "guild-1",
+      season: "2026-05",
+    });
+  }
+
+  it("never fabricates a position for a member without a map position that collides with a real one", async () => {
+    seedPrepLineup([
+      { tag: playerAlphaTag, name: "Alpha", mapPosition: 1 },
+      { tag: playerBravoTag, name: "Bravo", mapPosition: 3 },
+      { tag: playerCharlieTag, name: "Charlie", mapPosition: null },
+    ]);
+
+    const result = await resolveCwl();
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    // Before the fix Charlie (index 2) was fabricated into position 3 and silently replaced Bravo.
+    expect(result.roster.rosterMembers.map((m) => [m.position, m.playerTag])).toEqual([
+      [1, playerAlphaTag],
+      [3, playerBravoTag],
+    ]);
+    expect(result.roster.unpositionedMembers).toMatchObject([
+      { playerTag: playerCharlieTag, playerName: "Charlie", discordUserId: "300000000000000003" },
+    ]);
+  });
+
+  it("treats a map position claimed by two players as unknown instead of picking one", async () => {
+    seedPrepLineup([
+      { tag: playerAlphaTag, name: "Alpha", mapPosition: 2 },
+      { tag: playerBravoTag, name: "Bravo", mapPosition: 2 },
+      { tag: playerCharlieTag, name: "Charlie", mapPosition: 1 },
+    ]);
+
+    const result = await resolveCwl();
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.roster.rosterMembers.map((m) => m.position)).toEqual([1]);
+    expect(
+      result.roster.unpositionedMembers?.map((m) => m.playerTag).sort(),
+    ).toEqual([playerAlphaTag, playerBravoTag].sort());
+  });
+
+  it("identifies the persisted lineup the positions came from", async () => {
+    seedPrepLineup([{ tag: playerAlphaTag, name: "Alpha", mapPosition: 1 }]);
+
+    const result = await resolveCwl();
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.roster.cwlLineup).toMatchObject({
+      season: "2026-05",
+      roundDay: 4,
+      roundState: "preparation",
+      source: "preparation_snapshot",
+      startTime: new Date("2026-05-03T12:00:00.000Z"),
+    });
+  });
+});

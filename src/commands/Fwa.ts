@@ -47,6 +47,7 @@ import {
   resolveBaseSwapRosterForClan,
   type BaseSwapClanKind,
   type BaseSwapRosterMember,
+  type BaseSwapRosterResolution,
 } from "../services/BaseSwapRosterService";
 import { GoogleSheetsService } from "../services/GoogleSheetsService";
 import { SettingsService } from "../services/SettingsService";
@@ -250,6 +251,23 @@ import {
   type OutcomeActionParams,
   type FwaWeightViewScope,
 } from "./fwa/customIds";
+import {
+  CWL_PREVIEW_TTL_MS,
+  applyCwlPreviewCorrection,
+  buildCwlPreviewCandidates,
+  buildCwlPreviewComponents,
+  buildCwlPreviewEntries,
+  buildCwlPreviewLineupKey,
+  deleteCwlPreviewSession,
+  getCwlPreviewSession,
+  parseCwlPreviewCustomId,
+  reconcileCwlPreviewWithRoster,
+  removeCwlPreviewEntry,
+  renderCwlPreviewContent,
+  storeCwlPreviewSession,
+  toConfirmedAnnouncementEntries,
+  type CwlPreviewSession,
+} from "./fwa/baseSwapCwlPreview";
 import {
   classifyPointsLookupState,
   extractActiveFwa,
@@ -793,6 +811,492 @@ async function recordFwaBaseSwapRepWorkActivity(params: {
         err,
       )}`,
     );
+  }
+}
+
+/** Purpose: publish confirmed base-swap entries (single or split) with tracked messages, pins, audit and DM copy lines. Returns false when nothing was posted. */
+async function publishFwaBaseSwapAnnouncement(input: {
+  interaction: ChatInputCommandInteraction | ButtonInteraction;
+  guildId: string;
+  reply: (content: string) => Promise<void>;
+  clanKind: FwaBaseSwapClanKind;
+  clanTag: string;
+  clanName: string;
+  entries: FwaBaseSwapAnnouncementEntry[];
+  trackedConfig: Awaited<ReturnType<typeof getTrackedClanBaseSwapRoutingConfig>>;
+  effectiveSwapReminder: boolean;
+  commandText: string;
+  baseSwapPhaseTimingLine: string | null;
+  currentWarIdentity: BaseSwapRosterResolution["currentWarIdentity"];
+}): Promise<boolean> {
+  const {
+    interaction,
+    guildId,
+    reply,
+    clanKind,
+    clanTag,
+    clanName,
+    entries,
+    trackedConfig,
+    effectiveSwapReminder,
+    commandText,
+    baseSwapPhaseTimingLine,
+    currentWarIdentity,
+  } = input;
+  const resolvedPublishChannel = await resolveFwaBaseSwapPublishChannel({
+    client: interaction.client,
+    guildId: guildId,
+    clanDisplay: clanName,
+    clanKind,
+    mailChannelId: trackedConfig?.mailChannelId ?? null,
+    invocationChannel: interaction.channel,
+  });
+  if ("error" in resolvedPublishChannel) {
+    await reply(resolvedPublishChannel.error);
+    return false;
+  }
+  const { channel: publishChannel, channelId: publishChannelId } =
+    resolvedPublishChannel;
+
+  const townhalls = collectBaseSwapTownhallLevels(entries);
+  const layoutRows =
+    townhalls.length > 0
+      ? await prisma.fwaLayouts.findMany({
+          where: {
+            Type: FWA_BASE_SWAP_LAYOUT_TYPE,
+            Townhall: { in: townhalls },
+          },
+          select: {
+            Townhall: true,
+            LayoutLink: true,
+          },
+        })
+      : [];
+  const layoutLinks = buildBaseSwapLayoutLinks(entries, layoutRows);
+  const inlineEmojis = await resolveFwaBaseSwapInlineEmojis(
+    interaction.client,
+  );
+
+  const createdAtIso = new Date().toISOString();
+  const renderPlan = buildFwaBaseSwapRenderPlan({
+    clanKind,
+    entries,
+    layoutLinks,
+    clanRoleId:
+      clanKind === "CWL" ? null : (trackedConfig?.clanRoleId ?? null),
+    swapReminder: effectiveSwapReminder,
+    phaseTimingLine: baseSwapPhaseTimingLine,
+    alertEmoji: inlineEmojis.alertEmoji,
+    fwaAlertEmoji: inlineEmojis.fwaAlertEmoji,
+    layoutBulletEmoji: inlineEmojis.layoutBulletEmoji,
+  });
+  const mentionUserIds = buildFwaBaseSwapMentionUserIds(entries);
+  const allowedMentions = { users: mentionUserIds };
+  const unlinked = entries.filter((entry) => !entry.discordUserId);
+
+  if (!renderPlan.fitsSingleMessage) {
+    if (!renderPlan.splitContents) {
+      await reply(
+        "This base-swap announcement exceeds Discord message limits and could not be safely split into 2 posts. Reduce the selected positions and try again.",
+      );
+      return false;
+    }
+
+    const key = createTransientFwaKey();
+    const syncIdentity = await trackedMessageService
+      .resolveFwaBaseSwapSyncIdentityForClanWar({
+        guildId: guildId,
+        clanTag,
+        battleDayStart:
+          currentWarIdentity?.startTime ?? null,
+        prepStartTime:
+          currentWarIdentity?.prepStartTime ??
+          null,
+      })
+      .catch(() => ({ syncMessageId: null, source: "none" as const }));
+    const syncMessageId = syncIdentity.syncMessageId ?? null;
+    fwaBaseSwapSplitPostPayloads.set(key, {
+      userId: interaction.user.id,
+      username: interaction.user.username,
+      displayName: resolveFwaBaseSwapDisplayName(interaction),
+      guildId: guildId,
+      channelId: interaction.channelId,
+      mailChannelId: publishChannelId,
+      clanRoleId: trackedConfig?.clanRoleId ?? null,
+      clanTag,
+      clanName,
+      clanKind,
+      commandText,
+      entries,
+      layoutLinks,
+      phaseTimingLine: baseSwapPhaseTimingLine,
+      alertEmoji: inlineEmojis.alertEmoji,
+      fwaAlertEmoji: inlineEmojis.fwaAlertEmoji,
+      layoutBulletEmoji: inlineEmojis.layoutBulletEmoji,
+      mentionUserIds,
+      swapReminder: effectiveSwapReminder,
+      createdAtIso,
+      syncMessageId,
+      warId: currentWarIdentity?.warId ?? null,
+      warStartTime:
+        currentWarIdentity?.startTime ?? null,
+      opponentTag:
+        currentWarIdentity?.opponentTag ?? null,
+      splitContents: renderPlan.splitContents,
+    });
+
+    await interaction.editReply({
+      content: [
+        FWA_BASE_SWAP_SPLIT_PROMPT,
+        "Click **Yes** to publish 2 linked posts, or **Cancel** to stop.",
+        unlinked.length > 0
+          ? `Unlinked positions: ${[
+              ...new Set(
+                unlinked.map(
+                  (entry) => `#${entry.position} ${entry.playerName}`,
+                ),
+              ),
+            ].join(", ")}`
+          : "All listed players have linked Discord users.",
+      ].join("\n"),
+      components: buildFwaBaseSwapSplitPromptComponents(
+        interaction.user.id,
+        key,
+      ),
+    });
+    return true;
+  }
+
+  const posted = await publishChannel.send({
+    content: renderPlan.singleContent,
+    allowedMentions,
+  });
+  await bestEffortPinFwaBaseSwapMessage({
+    guildId: guildId,
+    channelId: publishChannelId,
+    message: posted,
+    clanKind,
+    clanTag,
+    clanName,
+    context: "single",
+  });
+  const reminderMessages: string[] = [posted.url];
+  const expiresAt = new Date(Date.now() + FWA_BASE_SWAP_TTL_MS);
+  const syncIdentity = await trackedMessageService
+    .resolveFwaBaseSwapSyncIdentityForClanWar({
+      guildId: guildId,
+      clanTag,
+      battleDayStart:
+        currentWarIdentity?.startTime ?? null,
+      prepStartTime:
+        currentWarIdentity?.prepStartTime ??
+        null,
+    })
+    .catch(() => null);
+  const syncMessageId = syncIdentity?.syncMessageId ?? null;
+  await trackedMessageService.createFwaBaseSwapTrackedMessages({
+    guildId: guildId,
+    clanTag,
+    expiresAt,
+    syncMessageId,
+    messages: [
+      {
+        channelId: publishChannelId,
+        messageId: posted.id,
+        metadata: {
+          clanName,
+          createdByUserId: interaction.user.id,
+          createdAtIso,
+          syncMessageId,
+          warId:
+            currentWarIdentity?.warId ?? null,
+          warStartTimeIso:
+            currentWarIdentity?.startTime?.toISOString() ??
+            null,
+          opponentTag:
+            currentWarIdentity?.opponentTag ??
+            null,
+          entries,
+          layoutLinks,
+          phaseTimingLine: baseSwapPhaseTimingLine,
+          alertEmoji: inlineEmojis.alertEmoji,
+          fwaAlertEmoji: inlineEmojis.fwaAlertEmoji,
+          layoutBulletEmoji: inlineEmojis.layoutBulletEmoji,
+          clanKind,
+          clanRoleId:
+            clanKind === "CWL" ? null : (trackedConfig?.clanRoleId ?? null),
+          renderVariant: "single",
+          swapReminder: effectiveSwapReminder,
+        },
+      },
+    ],
+  });
+
+  await recordFwaBaseSwapRepWorkActivity({
+    guildId: guildId,
+    clanTag,
+    discordUserId: interaction.user.id,
+    sourceMessageId: posted.id,
+    syncMessageId,
+    warStartTime:
+      currentWarIdentity?.startTime ?? null,
+    opponentTag: null,
+    source: "single",
+    clanKind,
+  });
+
+  await posted.react(FWA_BASE_SWAP_ACK_EMOJI).catch((err: unknown) => {
+    console.error(
+      `[fwa base-swap] react failed guild=${guildId} channel=${publishChannelId} message=${posted.id} emoji=${FWA_BASE_SWAP_ACK_EMOJI} user=${interaction.user.id} error=${formatError(
+        err,
+      )}`,
+    );
+  });
+
+  await logFwaBaseSwapPublication({
+    client: interaction.client,
+    guildId: guildId,
+    sourceChannelId: publishChannelId,
+    userId: interaction.user.id,
+    username: interaction.user.username,
+    displayName: resolveFwaBaseSwapDisplayName(interaction),
+    clanKind,
+    clanTag,
+    clanName,
+    commandText,
+    messageUrls: reminderMessages,
+  });
+
+  await reply(
+    [
+      `Posted base swap announcement for **${clanName}** (#${clanTag}).`,
+      unlinked.length > 0
+        ? `Unlinked positions: ${[...new Set(unlinked.map((entry) => `#${entry.position} ${entry.playerName}`))].join(", ")}`
+        : "All listed players have linked Discord users.",
+      posted.url,
+    ].join("\n"),
+  );
+  await deliverFwaBaseSwapDmMessages({
+    clanKind,
+    entries,
+    guildId: guildId,
+    channelId: publishChannelId,
+    clanTag,
+    userId: interaction.user.id,
+    sendDm: async (content) => interaction.user.send({ content }),
+    sendFailureNotice: async (content) =>
+      interaction.followUp({ content, ephemeral: true }),
+  });
+  return true;
+}
+
+/** Purpose: handle CWL base-swap preview controls (select/remove/page/cancel/confirm) for the requester only. */
+export async function handleFwaBaseSwapCwlPreviewInteraction(
+  interaction: ButtonInteraction | StringSelectMenuInteraction,
+): Promise<void> {
+  const parsed = parseCwlPreviewCustomId(interaction.customId);
+  if (!parsed) return;
+  const noMentions = { parse: [] as never[] };
+  if (interaction.user.id !== parsed.userId) {
+    await interaction.reply({
+      ephemeral: true,
+      content: "Only the command requester can use this base-swap preview.",
+    });
+    return;
+  }
+  const session = getCwlPreviewSession(parsed.key);
+  if (!session || session.userId !== interaction.user.id) {
+    await interaction.update({
+      content: "This base-swap preview expired. Please run `/fwa base-swap` again. Nothing was posted.",
+      components: [],
+      allowedMentions: noMentions,
+    });
+    return;
+  }
+  if (
+    interaction.guildId !== session.guildId ||
+    interaction.channelId !== session.channelId
+  ) {
+    await interaction.reply({
+      ephemeral: true,
+      content: "This base-swap preview belongs to a different channel.",
+    });
+    return;
+  }
+  if (session.status === "publishing") {
+    await interaction.reply({
+      ephemeral: true,
+      content: "This base-swap is already being published.",
+    });
+    return;
+  }
+
+  const refresh = async (): Promise<void> => {
+    await interaction.update({
+      content: renderCwlPreviewContent(session),
+      components: buildCwlPreviewComponents(session),
+      allowedMentions: noMentions,
+    });
+  };
+
+  if (parsed.action === "cancel") {
+    deleteCwlPreviewSession(session.key);
+    await interaction.update({
+      content: "Cancelled. Nothing was posted and nobody was pinged.",
+      components: [],
+      allowedMentions: noMentions,
+    });
+    return;
+  }
+
+  if (parsed.action === "epage" || parsed.action === "ppage") {
+    const delta = parsed.arg === "next" ? 1 : -1;
+    if (parsed.action === "epage") {
+      session.entryPage = Math.max(0, session.entryPage + delta);
+    } else {
+      session.playerPage = Math.max(0, session.playerPage + delta);
+    }
+    await refresh();
+    return;
+  }
+
+  if (parsed.action === "entry" && interaction.isStringSelectMenu()) {
+    const index = Number(interaction.values[0]);
+    if (Number.isInteger(index) && index >= 0 && index < session.entries.length) {
+      session.selectedIndex = index;
+      session.playerPage = 0;
+      session.notice = null;
+    }
+    await refresh();
+    return;
+  }
+
+  if (parsed.action === "player" && interaction.isStringSelectMenu()) {
+    if (session.selectedIndex === null) {
+      session.notice = "Choose an entry first.";
+    } else {
+      const result = applyCwlPreviewCorrection(
+        session,
+        session.selectedIndex,
+        String(interaction.values[0] ?? ""),
+      );
+      session.notice = result.ok ? null : result.error;
+      if (result.ok) session.selectedIndex = null;
+    }
+    await refresh();
+    return;
+  }
+
+  if (parsed.action === "remove") {
+    if (session.selectedIndex === null) {
+      session.notice = "Choose an entry to remove first.";
+    } else {
+      removeCwlPreviewEntry(session, session.selectedIndex);
+      session.notice = null;
+    }
+    await refresh();
+    return;
+  }
+
+  if (parsed.action !== "confirm" || !interaction.isButton()) return;
+
+  // Claim the session synchronously so a repeated or concurrent confirmation cannot publish twice.
+  session.status = "publishing";
+  let published = false;
+  try {
+    await interaction.deferUpdate();
+    const reviewNeeded = async (notice: string): Promise<void> => {
+      session.status = "editing";
+      session.notice = notice;
+      session.selectedIndex = null;
+      await interaction.editReply({
+        content: renderCwlPreviewContent(session),
+        components: buildCwlPreviewComponents(session),
+        allowedMentions: noMentions,
+      });
+    };
+    const permissionService = new CommandPermissionService();
+    if (!(await permissionService.canUseCommand("fwa:base-swap", interaction))) {
+      await reviewNeeded("You no longer have permission to use /fwa base-swap. Nothing was posted.");
+      return;
+    }
+    const resolved = await resolveBaseSwapRosterForClan({
+      clanRef: `cwl:${session.clanTag}`,
+      guildId: session.guildId,
+    });
+    if (!resolved.ok) {
+      await reviewNeeded(`${resolved.error} Nothing was posted.`);
+      return;
+    }
+    const reconciled = reconcileCwlPreviewWithRoster(session, resolved.roster);
+    if (reconciled.changed) {
+      await reviewNeeded(
+        `${reconciled.reasons.slice(0, 4).join(" ")} Review the updated entries and confirm again. Nothing was posted.`,
+      );
+      return;
+    }
+    if (session.entries.length === 0) {
+      await reviewNeeded("No entries left to post.");
+      return;
+    }
+    const trackedConfig = await getTrackedClanBaseSwapRoutingConfig(session.clanTag);
+    const phaseTiming = resolved.roster.phaseTiming;
+    const entries = toConfirmedAnnouncementEntries(session.entries);
+    let lastReply = "";
+    published = true;
+    const posted = await publishFwaBaseSwapAnnouncement({
+      interaction,
+      guildId: session.guildId,
+      reply: async (content) => {
+        lastReply = content;
+        await interaction.editReply({
+          content: truncateDiscordContent(content),
+          components: [],
+          allowedMentions: noMentions,
+        });
+      },
+      clanKind: "CWL",
+      clanTag: session.clanTag,
+      clanName: session.clanName,
+      entries,
+      trackedConfig,
+      effectiveSwapReminder: session.swapReminder,
+      commandText: session.commandText,
+      baseSwapPhaseTimingLine: phaseTiming
+        ? buildFwaBaseSwapPhaseTimingLine({
+            warState: deriveWarState(phaseTiming.warState),
+            prepEndMs: phaseTiming.prepEndMs,
+            warEndMs: phaseTiming.warEndMs,
+          })
+        : null,
+      currentWarIdentity: resolved.roster.currentWarIdentity,
+    });
+    if (posted) {
+      deleteCwlPreviewSession(session.key);
+    } else {
+      // Nothing was posted (for example the destination is unavailable): keep the edits for another attempt.
+      published = false;
+      await reviewNeeded(`${lastReply || "Could not publish."} Nothing was posted.`);
+    }
+  } catch (err) {
+    console.error(
+      `[fwa base-swap] cwl confirm failed guild=${session.guildId} clan=#${session.clanTag} user=${session.userId} published=${published} error=${formatError(err)}`,
+    );
+    if (published) {
+      // Publication may be partial: never offer a second send from the same preview.
+      deleteCwlPreviewSession(session.key);
+    } else {
+      session.status = "editing";
+    }
+    await interaction
+      .editReply({
+        content: published
+          ? "Publishing the base-swap hit an error and may be partial. Check the channel before running the command again."
+          : "Could not confirm the base-swap. Nothing was posted; try Confirm again.",
+        components: published ? [] : buildCwlPreviewComponents(session),
+        allowedMentions: noMentions,
+      })
+      .catch(() => undefined);
   }
 }
 
@@ -1354,10 +1858,14 @@ function buildBaseSwapAnnouncementEntries(input: {
     (selection) => selection.positions,
   );
   if (input.clanKind === "CWL") {
+    const highestPosition = input.roster.reduce(
+      (max, member) => Math.max(max, member.position),
+      0,
+    );
     const outOfRangePositions = [
       ...new Set(
         requestedPositions.filter(
-          (position) => position < 1 || position > input.roster.length,
+          (position) => position < 1 || position > highestPosition,
         ),
       ),
     ];
@@ -1366,7 +1874,7 @@ function buildBaseSwapAnnouncementEntries(input: {
         ok: false,
         error: [
           `Invalid positions in the current active CWL lineup for #${input.clanTag}: ${formatBaseSwapPositionList(outOfRangePositions)}.`,
-          `Valid range is #1-#${input.roster.length}.`,
+          `Valid range is #1-#${highestPosition}.`,
         ].join(" "),
       };
     }
@@ -19467,249 +19975,65 @@ export const Fwa: Command = {
         return;
       }
 
-      const resolvedPublishChannel = await resolveFwaBaseSwapPublishChannel({
-        client: interaction.client,
-        guildId: interaction.guildId,
-        clanDisplay: clanName,
-        clanKind,
-        mailChannelId: trackedConfig?.mailChannelId ?? null,
-        invocationChannel: interaction.channel,
-      });
-      if ("error" in resolvedPublishChannel) {
-        await editReplySafe(resolvedPublishChannel.error);
-        return;
-      }
-      const { channel: publishChannel, channelId: publishChannelId } =
-        resolvedPublishChannel;
-
-      const townhalls = collectBaseSwapTownhallLevels(entries);
-      const layoutRows =
-        townhalls.length > 0
-          ? await prisma.fwaLayouts.findMany({
-              where: {
-                Type: FWA_BASE_SWAP_LAYOUT_TYPE,
-                Townhall: { in: townhalls },
-              },
-              select: {
-                Townhall: true,
-                LayoutLink: true,
-              },
-            })
-          : [];
-      const layoutLinks = buildBaseSwapLayoutLinks(entries, layoutRows);
-      const inlineEmojis = await resolveFwaBaseSwapInlineEmojis(
-        interaction.client,
-      );
-
-      const createdAtIso = new Date().toISOString();
-      const renderPlan = buildFwaBaseSwapRenderPlan({
-        clanKind,
-        entries,
-        layoutLinks,
-        clanRoleId:
-          clanKind === "CWL" ? null : (trackedConfig?.clanRoleId ?? null),
-        swapReminder: effectiveSwapReminder,
-        phaseTimingLine: baseSwapPhaseTimingLine,
-        alertEmoji: inlineEmojis.alertEmoji,
-        fwaAlertEmoji: inlineEmojis.fwaAlertEmoji,
-        layoutBulletEmoji: inlineEmojis.layoutBulletEmoji,
-      });
-      const mentionUserIds = buildFwaBaseSwapMentionUserIds(entries);
-      const allowedMentions = { users: mentionUserIds };
-      const unlinked = entries.filter((entry) => !entry.discordUserId);
-
-      if (!renderPlan.fitsSingleMessage) {
-        if (!renderPlan.splitContents) {
-          await editReplySafe(
-            "This base-swap announcement exceeds Discord message limits and could not be safely split into 2 posts. Reduce the selected positions and try again.",
-          );
+      if (clanKind === "CWL") {
+        // CWL positions can map to the wrong player, so the leader reviews and confirms stable player identities first.
+        const cwlLineup = resolvedRosterResult.roster.cwlLineup;
+        if (!cwlLineup) {
+          await editReplySafe("No active CWL lineup found for this tracked CWL clan.");
           return;
         }
-
-        const key = createTransientFwaKey();
-        const syncIdentity = await trackedMessageService
-          .resolveFwaBaseSwapSyncIdentityForClanWar({
-            guildId: interaction.guildId,
-            clanTag,
-            battleDayStart:
-              resolvedRosterResult.roster.currentWarIdentity?.startTime ?? null,
-            prepStartTime:
-              resolvedRosterResult.roster.currentWarIdentity?.prepStartTime ??
-              null,
-          })
-          .catch(() => ({ syncMessageId: null, source: "none" as const }));
-        const syncMessageId = syncIdentity.syncMessageId ?? null;
-        fwaBaseSwapSplitPostPayloads.set(key, {
-          userId: interaction.user.id,
-          username: interaction.user.username,
-          displayName: resolveFwaBaseSwapDisplayName(interaction),
+        const previewChannel = await resolveFwaBaseSwapPublishChannel({
+          client: interaction.client,
           guildId: interaction.guildId,
-          channelId: interaction.channelId,
-          mailChannelId: publishChannelId,
-          clanRoleId: trackedConfig?.clanRoleId ?? null,
+          clanDisplay: clanName,
+          clanKind,
+          mailChannelId: trackedConfig?.mailChannelId ?? null,
+          invocationChannel: interaction.channel,
+        });
+        if ("error" in previewChannel) {
+          await editReplySafe(previewChannel.error);
+          return;
+        }
+        const session: CwlPreviewSession = {
+          key: createTransientFwaKey(),
+          userId: interaction.user.id,
+          guildId: interaction.guildId,
+          channelId: previewChannel.channelId,
           clanTag,
           clanName,
-          clanKind,
           commandText,
-          entries,
-          layoutLinks,
-          phaseTimingLine: baseSwapPhaseTimingLine,
-          alertEmoji: inlineEmojis.alertEmoji,
-          fwaAlertEmoji: inlineEmojis.fwaAlertEmoji,
-          layoutBulletEmoji: inlineEmojis.layoutBulletEmoji,
-          mentionUserIds,
           swapReminder: effectiveSwapReminder,
-          createdAtIso,
-          syncMessageId,
-          warId: resolvedRosterResult.roster.currentWarIdentity?.warId ?? null,
-          warStartTime:
-            resolvedRosterResult.roster.currentWarIdentity?.startTime ?? null,
-          opponentTag:
-            resolvedRosterResult.roster.currentWarIdentity?.opponentTag ?? null,
-          splitContents: renderPlan.splitContents,
-        });
-
+          lineupKey: buildCwlPreviewLineupKey(cwlLineup),
+          candidates: buildCwlPreviewCandidates(resolvedRosterResult.roster),
+          entries: buildCwlPreviewEntries(entries),
+          selectedIndex: null,
+          entryPage: 0,
+          playerPage: 0,
+          notice: null,
+          status: "editing",
+          expiresAtMs: Date.now() + CWL_PREVIEW_TTL_MS,
+        };
+        storeCwlPreviewSession(session);
         await interaction.editReply({
-          content: [
-            FWA_BASE_SWAP_SPLIT_PROMPT,
-            "Click **Yes** to publish 2 linked posts, or **Cancel** to stop.",
-            unlinked.length > 0
-              ? `Unlinked positions: ${[
-                  ...new Set(
-                    unlinked.map(
-                      (entry) => `#${entry.position} ${entry.playerName}`,
-                    ),
-                  ),
-                ].join(", ")}`
-              : "All listed players have linked Discord users.",
-          ].join("\n"),
-          components: buildFwaBaseSwapSplitPromptComponents(
-            interaction.user.id,
-            key,
-          ),
+          content: renderCwlPreviewContent(session),
+          components: buildCwlPreviewComponents(session),
+          allowedMentions: { parse: [] },
         });
         return;
       }
-
-      const posted = await publishChannel.send({
-        content: renderPlan.singleContent,
-        allowedMentions,
-      });
-      await bestEffortPinFwaBaseSwapMessage({
+      await publishFwaBaseSwapAnnouncement({
+        interaction,
         guildId: interaction.guildId,
-        channelId: publishChannelId,
-        message: posted,
+        reply: editReplySafe,
         clanKind,
         clanTag,
         clanName,
-        context: "single",
-      });
-      const reminderMessages: string[] = [posted.url];
-      const expiresAt = new Date(Date.now() + FWA_BASE_SWAP_TTL_MS);
-      const syncIdentity = await trackedMessageService
-        .resolveFwaBaseSwapSyncIdentityForClanWar({
-          guildId: interaction.guildId,
-          clanTag,
-          battleDayStart:
-            resolvedRosterResult.roster.currentWarIdentity?.startTime ?? null,
-          prepStartTime:
-            resolvedRosterResult.roster.currentWarIdentity?.prepStartTime ??
-            null,
-        })
-        .catch(() => null);
-      const syncMessageId = syncIdentity?.syncMessageId ?? null;
-      await trackedMessageService.createFwaBaseSwapTrackedMessages({
-        guildId: interaction.guildId,
-        clanTag,
-        expiresAt,
-        syncMessageId,
-        messages: [
-          {
-            channelId: publishChannelId,
-            messageId: posted.id,
-            metadata: {
-              clanName,
-              createdByUserId: interaction.user.id,
-              createdAtIso,
-              syncMessageId,
-              warId:
-                resolvedRosterResult.roster.currentWarIdentity?.warId ?? null,
-              warStartTimeIso:
-                resolvedRosterResult.roster.currentWarIdentity?.startTime?.toISOString() ??
-                null,
-              opponentTag:
-                resolvedRosterResult.roster.currentWarIdentity?.opponentTag ??
-                null,
-              entries,
-              layoutLinks,
-              phaseTimingLine: baseSwapPhaseTimingLine,
-              alertEmoji: inlineEmojis.alertEmoji,
-              fwaAlertEmoji: inlineEmojis.fwaAlertEmoji,
-              layoutBulletEmoji: inlineEmojis.layoutBulletEmoji,
-              clanKind,
-              clanRoleId:
-                clanKind === "CWL" ? null : (trackedConfig?.clanRoleId ?? null),
-              renderVariant: "single",
-              swapReminder: effectiveSwapReminder,
-            },
-          },
-        ],
-      });
-
-      await recordFwaBaseSwapRepWorkActivity({
-        guildId: interaction.guildId,
-        clanTag,
-        discordUserId: interaction.user.id,
-        sourceMessageId: posted.id,
-        syncMessageId,
-        warStartTime:
-          resolvedRosterResult.roster.currentWarIdentity?.startTime ?? null,
-        opponentTag: null,
-        source: "single",
-        clanKind,
-      });
-
-      await posted.react(FWA_BASE_SWAP_ACK_EMOJI).catch((err: unknown) => {
-        console.error(
-          `[fwa base-swap] react failed guild=${interaction.guildId} channel=${publishChannelId} message=${posted.id} emoji=${FWA_BASE_SWAP_ACK_EMOJI} user=${interaction.user.id} error=${formatError(
-            err,
-          )}`,
-        );
-      });
-
-      await logFwaBaseSwapPublication({
-        client: interaction.client,
-        guildId: interaction.guildId,
-        sourceChannelId: publishChannelId,
-        userId: interaction.user.id,
-        username: interaction.user.username,
-        displayName: resolveFwaBaseSwapDisplayName(interaction),
-        clanKind,
-        clanTag,
-        clanName,
-        commandText,
-        messageUrls: reminderMessages,
-      });
-
-      await editReplySafe(
-        [
-          `Posted base swap announcement for **${clanName}** (#${clanTag}).`,
-          unlinked.length > 0
-            ? `Unlinked positions: ${[...new Set(unlinked.map((entry) => `#${entry.position} ${entry.playerName}`))].join(", ")}`
-            : "All listed players have linked Discord users.",
-          posted.url,
-        ].join("\n"),
-      );
-      await deliverFwaBaseSwapDmMessages({
-        clanKind,
         entries,
-        guildId: interaction.guildId,
-        channelId: publishChannelId,
-        clanTag,
-        userId: interaction.user.id,
-        sendDm: async (content) => interaction.user.send({ content }),
-        sendFailureNotice: async (content) =>
-          interaction.followUp({ content, ephemeral: true }),
+        trackedConfig,
+        effectiveSwapReminder,
+        commandText,
+        baseSwapPhaseTimingLine,
+        currentWarIdentity: resolvedRosterResult.roster.currentWarIdentity,
       });
       return;
     }
