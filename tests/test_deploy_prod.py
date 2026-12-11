@@ -1383,8 +1383,9 @@ class _Store:
     def legacy_baseline_status(self):
         return {}
 class _Docker:
-    def container_ids(self, **_kwargs):
-        return [item["Id"] for item in _world["containers"]]
+    def container_ids(self, **kwargs):
+        name = kwargs.get("name")
+        return [item["Id"] for item in _world["containers"] if name is None or item["Name"].lstrip("/") == name]
     def inspect_container(self, container, **_kwargs):
         return next(item for item in _world["containers"] if item["Id"] == container)
 def _hooked(name, *args, **kwargs):
@@ -1473,7 +1474,7 @@ builtins.__import__ = _hooked
                     inspect()
                 observation["evidence"]["container_id"] = container_id
                 containers.append({"Id": "second", "Name": "/clashcookies-old", "State": {"Running": False}, "Config": {"Image": "clashcookies:old"}})
-                with self.assertRaisesRegex(deploy_prod.DeployProdError, "single running application runtime"):
+                with self.assertRaisesRegex(deploy_prod.DeployProdError, r"single running application runtime could not be proven: .*application occupants: .*clashcookies-old\(second,unknown,restart=no,evidence=image-name\)"):
                     inspect()
                 containers.pop()
                 shutil.rmtree(runtime)

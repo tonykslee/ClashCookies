@@ -130,9 +130,12 @@ export function normalizeTagBare(input: string | null | undefined): string {
 
 /** Purpose: map CoC war state text to internal state enum. */
 export function deriveState(rawState: string | null | undefined): WarState {
-  const state = String(rawState ?? "").toLowerCase();
-  if (state.includes("preparation")) return "preparation";
-  if (state.includes("inwar")) return "inWar";
+  // Exact match only: "notInWar".includes("inwar") is true, so substring checks
+  // misread an ended war as active. Unknown/ended values (e.g. "warEnded") fall
+  // through to notInWar.
+  const state = String(rawState ?? "").trim().toLowerCase();
+  if (state === "preparation") return "preparation";
+  if (state === "inwar") return "inWar";
   return "notInWar";
 }
 

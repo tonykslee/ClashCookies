@@ -2165,7 +2165,13 @@ describe("War outage recovery reconciliation", () => {
     });
     expect(history.persistWarEndHistory).not.toHaveBeenCalled();
     expect((service as any).syncWarAttacksFromWarSnapshot).not.toHaveBeenCalled();
-    expect(updateSpy).not.toHaveBeenCalled();
+    // #2337: a persisted notInWar row is a finished war, so the new live
+    // preparation war rolls over exactly once via the conditional exact-row write.
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    expect(updateSpy.mock.calls[0]?.[0]).toMatchObject({
+      where: { state: "notInWar", warId: 1001 },
+      data: { state: "preparation", pendingEventType: "war_started" },
+    });
     expect(dispatchSpy).not.toHaveBeenCalled();
     expect(ensureSpy).toHaveBeenCalled();
     expect(allocateSpy).not.toHaveBeenCalled();
@@ -2841,7 +2847,13 @@ describe("War outage recovery reconciliation", () => {
     });
     expect(recoveryPersistSpy).not.toHaveBeenCalled();
     expect((service as any).syncWarAttacksFromWarSnapshot).not.toHaveBeenCalled();
-    expect(updateSpy).not.toHaveBeenCalled();
+    // #2337: a persisted notInWar row is a finished war, so the new live
+    // preparation war rolls over exactly once via the conditional exact-row write.
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    expect(updateSpy.mock.calls[0]?.[0]).toMatchObject({
+      where: { state: "notInWar", warId: 1001 },
+      data: { state: "preparation", pendingEventType: "war_started" },
+    });
     expect(dispatchSpy).not.toHaveBeenCalled();
     expect(ensureSpy).toHaveBeenCalled();
     expect(allocateSpy).not.toHaveBeenCalled();
