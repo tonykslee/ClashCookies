@@ -58,10 +58,11 @@ MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
 MAX_ARTIFACT_BYTES = 1024 * 1024 * 1024
 MAX_VERIFIER_OUTPUT_BYTES = 4 * 1024 * 1024
 SUPPORTED_GH_VERSION = "2.89.0"
-# GitHub's run-attempt API can report created_at one second after run_started_at.
-# This tolerance applies only to that field ordering; all other chronology and
-# exact-attempt window checks remain strict.
-MAX_RUN_CREATION_START_INVERSION_SECONDS = 1
+# GitHub's run-attempt API can report created_at shortly after run_started_at on
+# reruns (two seconds observed on run 48764922645 attempt 3). This tolerance
+# applies only to that field ordering; all other chronology and exact-attempt
+# window checks remain strict.
+MAX_RUN_CREATION_START_INVERSION_SECONDS = 5
 RELEASE_REPOSITORY = "tonykslee/ClashCookies"
 RELEASE_REPOSITORY_ID = 668452496
 RELEASE_REPOSITORY_OWNER_ID = 18295450
