@@ -5903,7 +5903,7 @@ describe("WarEventLogService notify config ownership", () => {
     });
   });
 
-  it("caches current-war snapshots in the cycle context and reuses successful nulls", async () => {
+  it("caches current-war snapshots in the cycle context without treating a bare null as success", async () => {
     const getCurrentWar = vi.fn().mockResolvedValue({
       state: "inWar",
       clan: {
@@ -5947,7 +5947,7 @@ describe("WarEventLogService notify config ownership", () => {
 
     expect(getCurrentWar).toHaveBeenCalledTimes(1);
     expect(nullSnapshot.war).toBeNull();
-    expect(nullSnapshot.observation).toEqual({ kind: "success" });
+    expect(nullSnapshot.observation).toEqual({ kind: "failure", statusCode: null });
   });
 });
 

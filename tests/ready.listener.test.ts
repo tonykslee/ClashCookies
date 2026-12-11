@@ -742,6 +742,25 @@ describe("ready listener startup", () => {
     expect(cwlRegistryMock.rolloverCwlTrackedClanRegistryForSeason).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ["failure", "markFailed"],
+    ["deferred", "markSkipped"],
+  ] as const)("does not report success when a war fetch ends in %s", async (kind, expected) => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    warEventPollMock.mockImplementationOnce(async (input: any) => {
+      input.currentWarSnapshotCycleContext.unsuccessfulFetchByClanTag = new Map([
+        ["#2QG2C08UP", { observation: { kind }, error: null }],
+      ]);
+    });
+
+    await runStartup();
+
+    const jobKeys = (mock: { mock: { calls: unknown[][] } }) => mock.mock.calls.map((call) => call[0]);
+    expect(jobKeys(statusServiceMock[expected])).toContain("war_event_poll_cycle");
+    expect(jobKeys(statusServiceMock.markSucceeded)).not.toContain("war_event_poll_cycle");
+    expect(todoSnapshotService.refreshActivatedTodoLinkedPlayerSnapshots).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps later war, CWL, and todo work attempted when rollover fails", async () => {
     cwlRegistryMock.rolloverCwlTrackedClanRegistryForSeason.mockRejectedValueOnce(new Error("rollover boom"));
 
