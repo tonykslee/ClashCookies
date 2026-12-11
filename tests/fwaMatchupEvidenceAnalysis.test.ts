@@ -121,6 +121,38 @@ describe("pairing certainty", () => {
     expect(pairEpisodes(episodesOf(competing), [war()]).every((entry) => entry.certainty !== "EXACT")).toBe(true);
   });
 
+  it("keeps a unique history candidate with a competing episode ambiguous and never falls through to another rule", () => {
+    const rows = [
+      // Two separate episodes against the same opponent both fall inside one recorded war's window.
+      sighting({ first: 0, last: 10, sealReason: "NO_OPPONENT", sealedAt: t(11) }),
+      sighting({ first: 20, last: 30 }),
+      // The opponent also captured a reciprocal roster, which would otherwise produce a provisional pair.
+      sighting({ clanTag: "#PPP1", opponentTag: "#CLAN1", first: 1, last: 12 }),
+    ];
+    const paired = pairEpisodes(buildEpisodes(rows), [war({ matchType: "BL" })]);
+    const ours = paired.filter((entry) => entry.episode.clanTag === "#CLAN1");
+    expect(ours).toHaveLength(2);
+    for (const entry of ours) {
+      expect(entry).toMatchObject({ certainty: "AMBIGUOUS", reason: "competing_episodes_for_war", exactWar: null });
+    }
+  });
+
+  it("binds repeated wars against the same opponent only when each episode has its own war", () => {
+    const rows = [
+      sighting({ first: 0, last: 20, sealReason: "NO_OPPONENT", sealedAt: t(21) }),
+      sighting({ first: 400, last: 420 }),
+    ];
+    const wars = [
+      war({ warStartTime: t(24), warEndTime: t(48), matchType: "FWA" }),
+      war({ warStartTime: t(424), warEndTime: t(448), matchType: "BL" }),
+    ];
+    const paired = pairEpisodes(buildEpisodes(rows), wars);
+    expect(paired.map((entry) => [entry.certainty, entry.exactWar?.matchType])).toEqual([
+      ["EXACT", "FWA"],
+      ["EXACT", "BL"],
+    ]);
+  });
+
   it("excludes interrupted, long and multi-candidate episodes from pairing tests", () => {
     const interrupted = pairEpisodes(episodesOf([sighting({ first: 0, last: 10, maxGapSeconds: 100 * 3600 })]), []);
     expect(interrupted[0]).toMatchObject({ certainty: "AMBIGUOUS", reason: "interrupted_collection" });
@@ -148,6 +180,45 @@ describe("opponent classification provenance", () => {
 });
 
 describe("coverage report", () => {
+  it("does not take a recorded war type from an ambiguous binding", () => {
+    const rows = [
+      sighting({ opponentInCatalog: false, first: 0, last: 10, sealReason: "NO_OPPONENT", sealedAt: t(11) }),
+      sighting({ opponentInCatalog: false, first: 20, last: 30 }),
+    ];
+    const report = buildCoverageReport({
+      generatedAt: t(48),
+      windowDays: 14,
+      sightings: rows,
+      wars: [{ clanTag: "#CLAN1", opponentTag: "#PPP1", matchType: "BL", warStartTime: t(24), warEndTime: t(48) }],
+      registryNow: new Map(),
+      catalogClanCount: 1,
+    });
+    expect(report.pairing.AMBIGUOUS).toBe(2);
+    expect(report.opponentClasses.RECORDED_BL_WAR).toBe(0);
+    expect(report.opponentClasses.UNCLASSIFIED).toBe(2);
+  });
+
+  it("uses lead-in before the window so a continuing roster change is not counted as a new war", () => {
+    const rows = [
+      sighting({ first: -10, last: -2, observationId: "a", sealReason: "ROSTER_CHANGED", sealedAt: t(1) }),
+      sighting({ first: 1, last: 8, observationId: "b" }),
+      sighting({ clanTag: "#CLAN2", first: 2, last: 6, opponentTag: "#PPP2" }),
+    ];
+    const report = buildCoverageReport({
+      generatedAt: t(48),
+      windowDays: 2,
+      sightings: rows,
+      wars: [],
+      registryNow: new Map(),
+      catalogClanCount: 2,
+    });
+    // The in-window sighting of CLAN1 continues the pre-window war, so only CLAN2's episode starts in the window.
+    expect(report.sightings).toBe(2);
+    expect(report.episodes).toBe(1);
+    expect(report.sightingsContinuingEarlierEpisodes).toBe(1);
+    expect(report.opponents).toBe(2);
+  });
+
   it("counts episodes rather than roster-change sightings, reports uncertainty and prints no tags", () => {
     const rows = [
       sighting({ first: 1, last: 10, observationId: "a", sealReason: "ROSTER_CHANGED", sealedAt: t(12), previousFetchAt: t(-17) }),
@@ -172,7 +243,7 @@ describe("coverage report", () => {
       nonCatalogOpponentEpisodes: 1,
       clanWeightAgeUnknown: 1,
     });
-    expect(report.appearanceWindowHours.n).toBe(1);
+    expect(report.observationIntervalHours.n).toBe(1);
     expect(report.firstSightingsWithoutPreviousFetch).toBe(2);
     const text = formatCoverageReport(report);
     expect(text).not.toMatch(/#CLAN|#PPP/);

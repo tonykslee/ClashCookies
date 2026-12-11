@@ -103,9 +103,11 @@ export function decideSightingAction(input: {
   previousFetchAt: Date | null;
 }): SightingDecision {
   const { latest, candidate, now, previousFetchAt } = input;
-  if (latest && now.getTime() <= latest.lastSeenAt.getTime()) {
-    // Replayed or out-of-order sync clock: never move a run backwards or count the same fetch twice.
-    return { action: "NOOP", reason: "NOT_NEWER" };
+  if (latest) {
+    // Replayed or out-of-order sync clock: never move a run backwards, count the same fetch twice, or act before a
+    // seal that already records a later fetch (a seal can be newer than lastSeenAt).
+    const newestKnownMs = Math.max(latest.lastSeenAt.getTime(), latest.sealedAt?.getTime() ?? 0);
+    if (now.getTime() <= newestKnownMs) return { action: "NOOP", reason: "NOT_NEWER" };
   }
   const openRun = latest && !latest.sealedAt ? latest : null;
   if (candidate.kind === "UNUSABLE") {

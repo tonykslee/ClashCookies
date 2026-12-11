@@ -208,6 +208,17 @@ describe("FWA matchup sighting capture", () => {
     }
   });
 
+  it("a replayed clock before a seal writes nothing", async () => {
+    const db = fakeDb();
+    await fetchOnce(db, 1);
+    expect(await fetchOnce(db, 3, { opponents: [], previous: 1 })).toEqual({ status: "SEALED", sealReason: "NO_OPPONENT" });
+    const snapshot = JSON.stringify(db.rows);
+    expect(await fetchOnce(db, 2, { previous: 1 })).toEqual({ status: "NOOP", reason: "NOT_NEWER" });
+    expect(await fetchOnce(db, 3, { previous: 1 })).toEqual({ status: "NOOP", reason: "NOT_NEWER" });
+    expect(db.rows).toHaveLength(1);
+    expect(JSON.stringify(db.rows)).toBe(snapshot);
+  });
+
   it("serializes per clan with an advisory lock", async () => {
     const db = fakeDb();
     await fetchOnce(db, 0);
@@ -230,6 +241,19 @@ describe("sighting decisions", () => {
   it("starts after a sealed run even when opponent and roster are identical", () => {
     expect(
       decideSightingAction({ latest: latest({ sealedAt: t(1), lastSeenAt: t(0) }), candidate: usable(), now: t(2), previousFetchAt: t(1) }),
+    ).toEqual({ action: "INSERT", sealPrevious: null });
+  });
+
+  it("rejects a stale clock against the seal as well as lastSeenAt", () => {
+    // Seen at hour 1, then sealed by a fetch at hour 3. A replay at hour 2 happened before the known seal.
+    const sealed = latest({ lastSeenAt: t(1), sealedAt: t(3), sealReason: "NO_OPPONENT" });
+    for (const replay of [2, 3]) {
+      expect(
+        decideSightingAction({ latest: sealed, candidate: usable(), now: t(replay), previousFetchAt: t(1) }),
+      ).toEqual({ action: "NOOP", reason: "NOT_NEWER" });
+    }
+    expect(
+      decideSightingAction({ latest: sealed, candidate: usable(), now: t(4), previousFetchAt: t(3) }),
     ).toEqual({ action: "INSERT", sealPrevious: null });
   });
 

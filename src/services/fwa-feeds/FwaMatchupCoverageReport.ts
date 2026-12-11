@@ -2,7 +2,6 @@ import {
   DEFAULT_ANALYSIS_OPTIONS,
   buildEpisodes,
   classifyOpponent,
-  exactWarFor,
   pairEpisodes,
   type AnalysisOptions,
   type ExactWarRecord,
@@ -43,12 +42,20 @@ export type CoverageReport = {
   fetchesPerRun: Distribution;
   /** Largest gap between captured fetches inside each run, in hours. */
   runMaxGapHours: Distribution;
-  /** Width of the uncertainty window for when a matchup first appeared (first seen minus previous successful fetch), in hours. */
-  appearanceWindowHours: Distribution;
+  /**
+   * Interval between a row's first sighting and the clan's previous successful fetch, in hours. This is an observation interval,
+   * not proof of when the matchup began: a clan's first capture, or one after a restart or disabled period, may already have
+   * been in that matchup at the previous fetch.
+   */
+  observationIntervalHours: Distribution;
+  /** Episodes that began at a capture boundary (the clan's first captured run), whose true start may predate capture. */
+  episodesAtCaptureBoundary: number;
   firstSightingsWithoutPreviousFetch: number;
   episodes: number;
   episodesWithRosterChanges: number;
   rosterChangeSightingsAbsorbed: number;
+  /** In-window sightings that continue an episode which began before the window; not counted as new wars. */
+  sightingsContinuingEarlierEpisodes: number;
   /** Episodes that follow an earlier episode against the same opponent that could not be proven a different war. */
   episodesPossiblyDuplicated: number;
   interruptedEpisodes: number;
@@ -77,10 +84,16 @@ const round1 = (value: number) => Math.round(value * 10) / 10;
 export function buildCoverageReport(input: CoverageReportInput): CoverageReport {
   const options = input.options ?? DEFAULT_ANALYSIS_OPTIONS;
   const windowStart = new Date(input.generatedAt.getTime() - input.windowDays * DAY_MS);
+  // Episodes and pairing are derived from every supplied sighting, including lead-in before the window, so a roster change
+  // inside the window that continues an earlier war is not mistaken for a new war. Episode scope is explicit: an episode is
+  // in the window when its first sighting is. Sighting-level collection figures use rows first seen in the window.
+  const allEpisodes = buildEpisodes(input.sightings, options);
+  const allPaired = pairEpisodes(allEpisodes, input.wars, options);
   const sightings = input.sightings.filter((row) => row.firstSeenAt >= windowStart);
-  const episodes = buildEpisodes(sightings, options);
-  const paired = pairEpisodes(episodes, input.wars, options);
-  const sightingById = new Map(sightings.map((row) => [row.id, row]));
+  const paired = allPaired.filter((entry) => entry.episode.firstSeenAt >= windowStart);
+  const episodes = paired.map((entry) => entry.episode);
+  const sightingById = new Map(input.sightings.map((row) => [row.id, row]));
+  const episodeSightingIds = new Set(episodes.flatMap((episode) => episode.sightingIds));
 
   const sealedBy: Record<string, number> = {};
   const rowsPerDay: Record<string, number> = {};
@@ -109,14 +122,15 @@ export function buildCoverageReport(input: CoverageReportInput): CoverageReport 
     UNCLASSIFIED: 0,
   };
   let nonCatalogOpponentEpisodes = 0;
-  for (const episode of episodes) {
+  for (const { episode, exactWar: boundWar } of paired) {
     const first = sightingById.get(episode.firstSightingId);
     if (!first) continue;
     if (!first.opponentInCatalog) nonCatalogOpponentEpisodes += 1;
     const klass = classifyOpponent({
       first,
       registryNow: input.registryNow.get(episode.opponentTag) ?? null,
-      exactWar: exactWarFor(episode, input.wars, options),
+      // Only a safely bound (EXACT) war may supply a recorded war type; ambiguous or competing bindings never do.
+      exactWar: boundWar,
     });
     opponentClasses[klass] += 1;
   }
@@ -154,11 +168,13 @@ export function buildCoverageReport(input: CoverageReportInput): CoverageReport 
     rowsPerDay,
     fetchesPerRun: distribution(sightings.map((row) => row.fetchCount)),
     runMaxGapHours: distribution(sightings.map((row) => round1(row.maxGapSeconds / 3600))),
-    appearanceWindowHours: distribution(appearance.map(round1)),
+    observationIntervalHours: distribution(appearance.map(round1)),
+    episodesAtCaptureBoundary: episodes.filter((episode) => episode.join === "FIRST_FOR_CLAN").length,
     firstSightingsWithoutPreviousFetch: sightings.filter((row) => !row.previousFetchAt).length,
     episodes: episodes.length,
     episodesWithRosterChanges: episodes.filter((episode) => episode.rosterVersions > 1).length,
-    rosterChangeSightingsAbsorbed: sightings.length - episodes.length,
+    rosterChangeSightingsAbsorbed: episodes.reduce((sum, episode) => sum + episode.sightingIds.length - 1, 0),
+    sightingsContinuingEarlierEpisodes: sightings.filter((row) => !episodeSightingIds.has(row.id)).length,
     episodesPossiblyDuplicated: episodes.filter((episode) => episode.join === "UNCERTAIN_SAME_OPPONENT").length,
     interruptedEpisodes: episodes.filter((episode) => episode.interrupted).length,
     longRunEpisodes: episodes.filter((episode) => episode.longRun).length,
@@ -169,7 +185,9 @@ export function buildCoverageReport(input: CoverageReportInput): CoverageReport 
     clanWeightAgeUnknown: ageUnknown,
     clanWeightOlderThan30Days: clanWeightAges.filter((age) => age > 30).length,
     notes: [
-      "Counts are war episodes, not roster-change sightings; sightings that continue the same war with a roster change are merged only when continuity is proven.",
+      "Counts are war episodes, not roster-change sightings; sightings that continue the same war with a roster change are merged only when continuity is proven. An episode is in the window when its first sighting is; roster changes that continue an earlier episode are reported separately.",
+      "The observation interval is first seen minus the previous successful fetch. It is not proof of when a matchup began, especially for a clan's first capture or after a restart or disabled period.",
+      "A recorded war type is used for classification only when the episode is bound to exactly one war with no competing episode; ambiguous bindings stay unclassified.",
       "episodesPossiblyDuplicated is an upper bound on double counting: same clan and opponent, but a gap or an uncaptured fetch prevents proving a new war.",
       "A rematch against the same opponent with identical rosters and no fetch showing anything else between is not detectable.",
       "Times are sync-clock fetch times, not war start or search eligibility. Weights are as displayed when seen, not proven war-time weights.",
@@ -191,12 +209,12 @@ export function formatCoverageReport(report: CoverageReport): string {
     `runs ended by: ${Object.entries(report.sealedBy).sort().map(([k, v]) => `${k}=${v}`).join(" ") || "none"}`,
     dist("fetches per run", report.fetchesPerRun, ""),
     dist("largest gap inside a run", report.runMaxGapHours, "h"),
-    dist("appearance window (first seen - previous fetch)", report.appearanceWindowHours, "h"),
+    dist("observation interval (first seen - previous fetch; not matchup start)", report.observationIntervalHours, "h"),
     `first sightings with no previous fetch known: ${report.firstSightingsWithoutPreviousFetch}`,
     `new rows per day: ${Object.entries(report.rowsPerDay).sort().map(([k, v]) => `${k}=${v}`).join(" ") || "none"}`,
     "",
     "== War episodes (deduplicated)",
-    `episodes=${report.episodes} with_roster_changes=${report.episodesWithRosterChanges} absorbed_sightings=${report.rosterChangeSightingsAbsorbed}`,
+    `episodes=${report.episodes} with_roster_changes=${report.episodesWithRosterChanges} absorbed_sightings=${report.rosterChangeSightingsAbsorbed} continuing_earlier_episodes=${report.sightingsContinuingEarlierEpisodes} at_capture_boundary=${report.episodesAtCaptureBoundary}`,
     `possibly_duplicated=${report.episodesPossiblyDuplicated} interrupted=${report.interruptedEpisodes} long_run=${report.longRunEpisodes}`,
     "",
     "== Pairing certainty (episodes)",

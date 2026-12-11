@@ -11,7 +11,7 @@ Status: **implemented in the PR that adds this page; not merged, deployed or ena
 | Field | Meaning | Not to be read as |
 | --- | --- | --- |
 | `firstSeenAt`, `lastSeenAt` | Sync-clock time of the first and latest fetch of the run (the same clock as `FwaFeedSyncState.lastSuccessAt`) | War start, war end, search time |
-| `previousFetchAt` | Last successful fetch of this clan before the first sighting | The matchup appeared in `(previousFetchAt, firstSeenAt]`, so the window width is the timing uncertainty |
+| `previousFetchAt` | Last successful fetch of this clan before the first sighting | Proof of when the matchup began. `firstSeenAt - previousFetchAt` is only an **observation interval**. A clan's first capture, or one after a restart or disabled period, may already have been in that matchup at the previous fetch |
 | `fetchCount`, `maxGapSeconds` | Fetches in the run and the largest interval between consecutive ones | Continuous watching: a large gap is a silence, not an observation |
 | `sealedAt`, `sealReason` | Why the run stopped or could not be proven continuous | Anything about who won or what the war was |
 | `clanCatalogWeightSubmitDate`, `opponentCatalogWeightSubmitDate`, estimated weights | FWAStats catalog facts as known at first sighting | Proven war-time account weights |
@@ -35,7 +35,7 @@ Status: **implemented in the PR that adds this page; not merged, deployed or ena
 2. Runs after the roster sync's own transaction, in its own transaction. A capture failure logs `event=matchup_sighting_failed` and never fails or rolls back the roster sync.
 3. A per-clan advisory lock serializes concurrent syncs of one clan (sweep plus tracked watch).
 4. After insert, only `lastSeenAt`, `fetchCount`, `maxGapSeconds`, `sealedAt` and `sealReason` change. First-sighting facts are never rewritten.
-5. A replayed or older sync clock changes nothing, so a retried fetch is never counted twice.
+5. A replayed or older sync clock changes nothing, whether it is older than the run's last fetch or than its seal, so a retried fetch is never counted twice and nothing is inserted before a known seal.
 6. No time-window judgement is made when writing. Silences are recorded as `maxGapSeconds`; thresholds are applied when reading.
 7. The observation foreign key is `RESTRICT`, so a referenced roster cannot be deleted by cleanup.
 
@@ -48,7 +48,9 @@ A roster change during one war produces two rows by design. Counts used as denom
 - `NO_OPPONENT` between two identical matchups proves two episodes.
 - One case is undetectable: the same opponent twice in a row, identical rosters, with no fetch showing anything else between.
 
-Pairing certainty is derived at read time: `EXACT` (exactly one war in our history contains the episode and nothing competes), `PAIRED_PROVISIONAL` (one reciprocal episode each way within 48 h), `ONE_SIDED` (opponent roster not captured) and `AMBIGUOUS` (interrupted, longer than 96 h, or several candidates). Ambiguous episodes are excluded from pairing tests and counted in the report.
+Episodes are built from all sightings including lead-in before the report window, then scoped explicitly: an episode is in the window when its first sighting is. In-window roster changes that continue an earlier episode are reported as `continuing_earlier_episodes`, not as new wars. Episodes that begin at a clan's first captured run are reported as `at_capture_boundary`, because their true start may predate capture.
+
+Pairing certainty is derived at read time: `EXACT` (exactly one war in our history contains the episode and nothing competes), `PAIRED_PROVISIONAL` (one reciprocal episode each way within 48 h), `ONE_SIDED` (opponent roster not captured) and `AMBIGUOUS` (interrupted, longer than 96 h, several candidates, or a war that other episodes of the same clan and opponent also claim; an ambiguous binding is never retried under another rule). Ambiguous episodes are excluded from pairing tests and counted in the report. A recorded war type is used for classification only for `EXACT` episodes.
 
 ## Coverage report (read-only)
 
@@ -58,9 +60,9 @@ npm run report:fwa-matchup-coverage -- [--days 14] [--max-gap-hours 48] [--long-
 
 On a built runtime use `node dist/scripts/reportFwaMatchupCoverage.js` with the same options. It only reads `FwaMatchupSighting`, `ClanWarHistory`, `BlacklistClan` and a `FwaClanCatalog` count, in bounded pages. Output is aggregate and contains no tags, names or Discord ids. It needs the application's database role: **do not grant the read-only diagnostic role access to this table just for the report**.
 
-It reports: sightings and clans covered against the catalog, how runs ended, fetches per run, the largest gap inside runs, the appearance window, new rows per day, deduplicated episodes with absorbed sightings, possible duplicates, interrupted and long episodes, pairing certainty, opponent classes with later registrations kept separate, and the age of the clan's catalog weight submission at first sighting.
+It reports: sightings and clans covered against the catalog, how runs ended, fetches per run, the largest gap inside runs, the observation interval, new rows per day, deduplicated episodes with absorbed sightings, possible duplicates, interrupted and long episodes, pairing certainty, opponent classes with later registrations kept separate, and the age of the clan's catalog weight submission at first sighting.
 
-The two-week acceptance report for #2297 is this command with `--days 14`: pairs captured, share paired from both sides, and the appearance window as the capture delay.
+The two-week acceptance report for #2297 is this command with `--days 14`: pairs captured, share paired from both sides, and the observation interval as the capture delay (an interval between fetches, not proof of when a matchup began).
 
 ## Activation, rollback, retention
 
