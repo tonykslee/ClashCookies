@@ -123,6 +123,7 @@ Feed toggles:
 - `FWA_WAR_MEMBERS_SWEEP_ENABLED` (default `true`)
 - `FWA_TRACKED_CLAN_WARS_WATCH_ENABLED` (default `true`)
 - `FWA_GLOBAL_CLAN_WARS_SWEEP_ENABLED` (default `false`)
+- `FWA_MATCHUP_CAPTURE_ENABLED` (default `false`; `true` or `1` records per-clan opponent and roster sightings for matchup evidence (#2297) on the active polling runtime only, using the existing WarMembers sweep with no extra requests; production activation needs separate owner approval; unset it to stop capturing, which keeps already-captured rows; see `docs/diagnostics/compo-matchup-capture-operations.md`)
 
 Cadence controls:
 - `FWA_CLANS_SYNC_CRON_OR_MINUTES` (default `360`; clamped to minimum 15 minutes)

@@ -2,7 +2,9 @@
 
 Companion to the [composition tools assessment](compo-tools-intent-assessment.md). Date: 2026-12-10. Code read on `dev` at 06cba12f.
 
-Status: **proposed plan**. #2297 is not authorized for implementation, and nothing here is built.
+Status: **implemented in the follow-up PR; not merged, deployed or enabled.** The owner authorized #2297, the additive migration and indefinite retention on 2026-12-11. Production activation needs a separate approval.
+
+**As built**, which refines the design below (see [operations](compo-matchup-capture-operations.md)): rows also record `previousFetchAt` (the matchup appeared after it), `maxGapSeconds` (collection silences), `sealedAt`/`sealReason` (a fetch showing no opponent, a different opponent, a changed roster or an uncaptured fetch ends the run, so an identical later matchup is a new row and an interruption is never read as continuous observation), both sides' catalog weight facts and the opponent's registry state at first sighting. Roster changes within a war are merged into one **episode** at report time, and only when continuity is proven; otherwise they stay separate and are reported as possible duplicates.
 
 ## Goal
 

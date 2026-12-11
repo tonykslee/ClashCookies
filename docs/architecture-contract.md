@@ -211,6 +211,7 @@ Each domain concept must have exactly one authoritative owner.
 | FWA compo normalized target projection (P2 transitional) | HeatMapRefBucketTarget, derived from and foreign-keyed to HeatMapRef |
 | FWA compo reference integrity/provenance | BotSetting key `heatmapref_reference_integrity` (global table-level fact; no new table) |
 | FWA feed scheduler metadata | FwaFeedSyncState, FwaClanWarsWatchState, FwaFeedCursor |
+| FWA matchup evidence (per-clan opponent and roster runs as seen by the sweep; append-mostly, retained indefinitely, written only by the active runtime when `FWA_MATCHUP_CAPTURE_ENABLED=true`) | FwaMatchupSighting, referencing FwaWarMembersObservation |
 | Unlinked alert routing and unresolved members | UnlinkedAlertConfig, UnlinkedPlayer |
 | Telemetry rollups and scheduled reports | TelemetryCommandAggregate, TelemetryUserCommandAggregate, TelemetryApiAggregate, TelemetryStageAggregate, TelemetryReportSchedule, TelemetryReportRun |
 | Police-handled dedupe | FwaPoliceHandledViolation |
@@ -318,6 +319,7 @@ Rules:
 - `FwaFeedSyncState`, `FwaClanWarsWatchState`, and `FwaFeedCursor` own feed scheduler metadata.
 - `FwaClanMatchStatsCurrent` is a recreatable derived snapshot owned by the clan-wars feed domain and rebuilt from `FwaClanWarLogCurrent`; it is not a source of raw truth.
 - Commands should prefer persisted feed rows over live feed calls on hot paths.
+- `FwaMatchupSighting` (#2297) is evidence, not a matchup table: a row is one unbroken run of successful WarMembers fetches showing one opponent and one roster. It is written after, and independently of, the roster sync, so capture failure never fails ingestion; it never changes after insert except `lastSeenAt`, `fetchCount`, `maxGapSeconds`, `sealedAt` and `sealReason`; it is never pruned or dropped by rollback; and episodes, pairing certainty and opponent classes are derived read-only (`FwaMatchupEvidenceAnalysis`). It adds no upstream request and has no consumer in commands or recommendations. See `docs/diagnostics/compo-matchup-capture-operations.md`.
 
 ## 6) Snapshot and reminder ownership
 

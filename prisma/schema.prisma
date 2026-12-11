@@ -2357,11 +2357,54 @@ model FwaWarMembersObservation {
   qualityEvidence            FwaWarMembersObservationEvidence[]
   members                    FwaWarMembersObservationMember[]
   nativeReferenceLineage     NativeHeatMapReferenceLineage[]
+  matchupSightings           FwaMatchupSighting[]
 
   @@unique([clanTag, rosterFingerprint])
   @@index([clanTag, firstObservedAt])
   @@index([canonicalSourceFingerprint])
   @@index([rosterFingerprint])
+}
+
+/// Append-mostly evidence of one unbroken run of successful WarMembers fetches in which one clan showed the same opponent and the same roster.
+/// Facts captured at first sighting are never rewritten. Only lastSeenAt, fetchCount, maxGapSeconds, sealedAt and sealReason advance. Rows are never deleted by application code.
+/// Times are the sync clock of the fetch (the same value stored as FwaFeedSyncState.lastSuccessAt), not war start or search time.
+/// A run is NOT proof of one war: matchups, pairing certainty and war episodes are derived read-only from these rows.
+model FwaMatchupSighting {
+  id                              String                   @id @default(cuid())
+  clanTag                         String
+  opponentTag                     String
+  observationId                   String
+  captureSchemaVersion            String
+  sourceContractVersion           String
+  /// Evidence status for exact war binding at first sighting. The feed has no war identity, so this is normally UNAVAILABLE.
+  exactWarBindingStatus           String
+  /// Last successful fetch of this clan before the first sighting; the matchup appeared after this time and no later than firstSeenAt. Null when none is known.
+  previousFetchAt                 DateTime?
+  firstSeenAt                     DateTime
+  lastSeenAt                      DateTime
+  fetchCount                      Int                      @default(1)
+  /// Largest interval between consecutive captured fetches inside the run. Zero for a single fetch.
+  maxGapSeconds                   Int                      @default(0)
+  /// Set when a later fetch proved the run ended or could not be proven continuous: OPPONENT_CHANGED, ROSTER_CHANGED, NO_OPPONENT, OPPONENT_CONFLICT, UNSOUND_ROSTER, UNCAPTURED_FETCH.
+  sealedAt                        DateTime?
+  sealReason                      String?
+  clanInCatalog                   Boolean
+  clanCatalogWeightSubmitDate     DateTime?
+  clanCatalogEstimatedWeight      Int?
+  opponentInCatalog               Boolean
+  opponentCatalogWeightSubmitDate DateTime?
+  opponentCatalogEstimatedWeight  Int?
+  /// Registry state of the opponent at first sighting: ACTIVE, INACTIVE or NONE. Later registry changes never rewrite it.
+  opponentRegistryStatus          String
+  opponentRegistrySource          String?
+  opponentRegistryFirstSeenAt     DateTime?
+  createdAt                       DateTime                 @default(now())
+  observation                     FwaWarMembersObservation @relation(fields: [observationId], references: [id], onDelete: Restrict)
+
+  @@index([clanTag, firstSeenAt])
+  @@index([opponentTag, firstSeenAt])
+  @@index([firstSeenAt])
+  @@index([observationId])
 }
 
 /// Immutable source-quality revisions for one semantic roster observation. Later clean evidence supplements, but never erases, earlier contradictions.
