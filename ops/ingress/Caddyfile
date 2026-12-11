@@ -1,0 +1,98 @@
+# Dusk API HTTPS ingress. Public routes: GET /api/v1/commands and GET /api/v1/fwa/layouts only.
+# Everything else is answered here and never reaches the bot. See docs/runbooks/dusk-api-https-ingress.md.
+#
+# DUSK_API_SITE      production: api.duskhq.xyz (Caddy obtains and renews the certificate itself)
+# DUSK_API_UPSTREAM  production: clashcookies-app:8081 (private Docker network name, never published)
+# Tests set DUSK_API_SITE to an http:// address so no certificate is needed.
+{
+	admin off
+	servers {
+		protocols h1 h2
+		max_header_size 8KB
+		timeouts {
+			read_header 5s
+			read_body 5s
+			write 15s
+			idle 30s
+		}
+	}
+}
+
+{$DUSK_API_SITE} {
+	# One structured line per request. Credentials and caller addresses are never recorded.
+	log {
+		output stdout
+		format filter {
+			wrap json
+			request>headers delete
+			request>remote_ip delete
+			request>remote_port delete
+			request>client_ip delete
+		}
+	}
+
+	header {
+		-Server
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		Cache-Control no-store
+	}
+
+	# The API accepts no request body.
+	request_body {
+		max_size 1KB
+	}
+
+	# Case-sensitive exact match: no prefixes, no trailing slash, no case variants.
+	@routes path_regexp ^/api/v1/(commands|fwa/layouts)$
+
+	handle @routes {
+		@notGet not method GET
+		handle @notGet {
+			header Allow GET
+			error "method not allowed" 405
+		}
+		reverse_proxy {$DUSK_API_UPSTREAM} {
+			# Do not forward caller addresses or proxy headers: the API neither needs nor logs them.
+			header_up -X-Forwarded-For
+			header_up -X-Forwarded-Proto
+			header_up -X-Forwarded-Host
+			header_up -Forwarded
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 8s
+				max_conns_per_host 16
+			}
+			# A short deadline for a restarting app, so callers get a clean 503 quickly.
+			lb_try_duration 2s
+			lb_try_interval 250ms
+		}
+	}
+
+	handle {
+		error "not found" 404
+	}
+
+	handle_errors {
+		header {
+			-Server
+			Content-Type "application/json; charset=utf-8"
+			Strict-Transport-Security "max-age=31536000"
+			X-Content-Type-Options nosniff
+			Cache-Control no-store
+		}
+		@unreachable `{err.status_code} == 502 || {err.status_code} == 503`
+		@timedOut `{err.status_code} == 504`
+		@bodyTooLarge `{err.status_code} == 413`
+		@notAllowed `{err.status_code} == 405`
+		@missing `{err.status_code} == 404`
+
+		respond @unreachable `{"error":{"code":"data_unavailable","message":"The Dusk API is temporarily unavailable.","requestId":"{http.request.uuid}"}}` 503
+		respond @timedOut `{"error":{"code":"timeout","message":"The request took too long.","requestId":"{http.request.uuid}"}}` 504
+		respond @bodyTooLarge `{"error":{"code":"payload_too_large","message":"Request bodies are not accepted.","requestId":"{http.request.uuid}"}}` 413
+		respond @notAllowed `{"error":{"code":"method_not_allowed","message":"Only GET is supported.","requestId":"{http.request.uuid}"}}` 405
+		respond @missing `{"error":{"code":"not_found","message":"Unknown API route.","requestId":"{http.request.uuid}"}}` 404
+		respond `{"error":{"code":"internal_error","message":"The request could not be completed.","requestId":"{http.request.uuid}"}}` 500
+	}
+}

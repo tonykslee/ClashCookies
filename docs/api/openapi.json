@@ -7,8 +7,12 @@
   },
   "servers": [
     {
+      "url": "https://api.duskhq.xyz",
+      "description": "Hosted over HTTPS once the owner activates the ingress (see docs/runbooks/dusk-api-https-ingress.md)."
+    },
+    {
       "url": "http://127.0.0.1:8081",
-      "description": "Local. No public deployment exists yet."
+      "description": "Local listener, or the optional fixture server."
     }
   ],
   "security": [

@@ -1,0 +1,423 @@
+import { ChildProcess, execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync, chmodSync } from "node:fs";
+import http from "node:http";
+import { AddressInfo, createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { Commands } from "../src/Commands";
+import { createDuskApiServer } from "../src/services/api/DuskApiServer";
+import { FwaLayoutService } from "../src/services/FwaLayoutService";
+
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { runChecks, scanForLeaks } = require("../scripts/dusk-api-external-check.js");
+
+const ROOT = process.cwd();
+const read = (path: string) => readFileSync(join(ROOT, path), "utf8");
+const KEY = "synthetic-ingress-key-0123456789abcdef";
+const NOW = new Date("2026-12-11T00:00:00.000Z");
+const ID = "123456789012345678";
+const caddyBin = process.env.CADDY_BIN || findOnPath("caddy");
+
+/** Purpose: locate an optional executable without failing when it is absent. */
+function findOnPath(name: string): string | null {
+  try {
+    return execFileSync("which", [name], { encoding: "utf8" }).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Purpose: reserve a free loopback port for a child process. */
+function freePort(): Promise<number> {
+  return new Promise((resolve) => {
+    const probe = createServer().listen(0, "127.0.0.1", () => {
+      const { port } = probe.address() as AddressInfo;
+      probe.close(() => resolve(port));
+    });
+  });
+}
+
+describe("ingress configuration contract", () => {
+  const caddyfile = read("ops/ingress/Caddyfile");
+  const compose = read("ops/ingress/docker-compose.yml");
+
+  it("exposes exactly the two read-only routes and answers everything else itself", () => {
+    expect(caddyfile).toContain("@routes path_regexp ^/api/v1/(commands|fwa/layouts)$");
+    expect(caddyfile.match(/reverse_proxy/g)).toHaveLength(1);
+    expect(caddyfile).toMatch(/handle \{\s+error "not found" 404/);
+    expect(caddyfile).not.toMatch(/healthz|metrics|8080|2019:|5432/);
+    expect(caddyfile).toContain("admin off");
+    expect(caddyfile).toContain("@notGet not method GET");
+  });
+
+  it("never records credentials or caller addresses in its access log", () => {
+    expect(caddyfile).toContain("request>headers delete");
+    expect(caddyfile).toContain("request>remote_ip delete");
+    expect(caddyfile).toContain("request>client_ip delete");
+  });
+
+  it("publishes only 80 and 443 and never the raw API, health or database ports", () => {
+    const published = [...compose.matchAll(/^\s+- "(\d+):(\d+)"$/gm)].map((m) => `${m[1]}:${m[2]}`);
+    expect(published.sort()).toEqual(["443:443", "80:80"]);
+    expect(compose).not.toMatch(/^\s+- "[^"]*(8080|8081|8085|5432|9428)[^"]*"/m);
+    expect(compose).not.toMatch(/network_mode:\s*host|privileged|docker\.sock/);
+  });
+
+  it("pins the image and bounds resources and privileges", () => {
+    expect(compose).toMatch(/image: .+@sha256:[0-9a-f]{64}/);
+    for (const setting of ["read_only: true", "no-new-privileges:true", "cap_drop:", "mem_limit:", "cpus:", "pids_limit:", "max-size: 10m"]) {
+      expect(compose).toContain(setting);
+    }
+  });
+
+  it("joins the existing production network and reaches the app by its deployed name and default port", () => {
+    const deploy = read("ops/deploy/deploy-prod.sh");
+    const network = /PROD_NETWORK="\$\{PROD_NETWORK:-([^}]+)\}"/.exec(deploy)?.[1];
+    const container = /NORMAL_CONTAINER="\$\{NORMAL_CONTAINER:-([^}]+)\}"/.exec(deploy)?.[1];
+    expect(network).toBeTruthy();
+    expect(compose).toContain(`name: ${network}`);
+    expect(compose).toContain("external: true");
+    expect(compose).toContain(`DUSK_API_UPSTREAM: ${container}:8081`);
+    // The API's own default port, so no DUSK_API_PORT override is needed in the runtime file.
+    expect(read("src/services/api/DuskApiServer.ts")).toContain(": 8081;");
+  });
+
+  it("keeps the immutable runtime's single published port unchanged", () => {
+    const lifecycle = read("scripts/immutable_runtime_lifecycle.py");
+    expect(lifecycle.match(/"--publish"/g)).toHaveLength(1);
+    expect(lifecycle).toContain('"--publish", f"127.0.0.1:{self.config.host_port}:8080"');
+  });
+});
+
+describe("dusk-api-keys.sh", () => {
+  const script = join(ROOT, "ops/ingress/dusk-api-keys.sh");
+  const dir = mkdtempSync(join(tmpdir(), "dusk-keys-"));
+  let counter = 0;
+
+  /** Purpose: create a private runtime file with the given contents. */
+  function envFile(contents: string, mode = 0o600): string {
+    const path = join(dir, `runtime-${(counter += 1)}.env`);
+    writeFileSync(path, contents);
+    chmodSync(path, mode);
+    return path;
+  }
+
+  /** Purpose: run the script, returning status and both streams. */
+  function run(args: string[]) {
+    try {
+      const stdout = execFileSync("bash", [script, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+      return { status: 0, stdout, stderr: "" };
+    } catch (error) {
+      const failure = error as { status: number; stdout: string; stderr: string };
+      return { status: failure.status, stdout: failure.stdout, stderr: failure.stderr };
+    }
+  }
+
+  it("generates a strong key, prints it once and keeps every other line intact", () => {
+    const original = "TOKEN=abc=def\n# comment\nDUSK_API_ENABLED=true\nDATABASE_URL=postgres://u:p@h/db?x=1";
+    const file = envFile(original);
+    const result = run([file, "generate"]);
+    expect(result.status).toBe(0);
+    const key = result.stdout.trim();
+    expect(key).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    const updated = readFileSync(file, "utf8");
+    expect(updated).toBe(`${original}\nDUSK_API_KEYS=${key}\n`);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(result.stderr).not.toContain(key);
+    expect(run([file, "status"]).stdout).not.toContain(key);
+  });
+
+  it("rotates: add a second key, revoke the first by fingerprint, keep the rest of the file", () => {
+    const file = envFile("A=1\nDUSK_API_KEYS=\nB=2\n");
+    const first = run([file, "generate"]).stdout.trim();
+    const second = run([file, "generate"]).stdout.trim();
+    expect(first).not.toBe(second);
+    expect(readFileSync(file, "utf8")).toBe(`A=1\nDUSK_API_KEYS=${first},${second}\nB=2\n`);
+    const fingerprint = /fingerprint=([0-9a-f]{8})/.exec(run([file, "status"]).stdout)?.[1] as string;
+    const revoked = run([file, "revoke", fingerprint]);
+    expect(revoked.status).toBe(0);
+    expect(readFileSync(file, "utf8")).toBe(`A=1\nDUSK_API_KEYS=${second}\nB=2\n`);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+  it("refuses to revoke the last key unless explicitly allowed, and an unknown fingerprint", () => {
+    const file = envFile("");
+    const only = run([file, "generate"]).stdout.trim();
+    const fingerprint = /fingerprint=([0-9a-f]{8})/.exec(run([file, "status"]).stdout)?.[1] as string;
+    expect(run([file, "revoke", fingerprint]).status).not.toBe(0);
+    expect(run([file, "revoke", "00000000"]).status).not.toBe(0);
+    expect(readFileSync(file, "utf8")).toContain(only);
+    expect(run([file, "revoke", fingerprint, "--allow-empty"]).status).toBe(0);
+    expect(readFileSync(file, "utf8")).toContain("DUSK_API_KEYS=\n");
+  });
+
+  it("stops at four keys", () => {
+    const file = envFile("");
+    for (let i = 0; i < 4; i += 1) expect(run([file, "generate"]).status).toBe(0);
+    const fifth = run([file, "generate"]);
+    expect(fifth.status).not.toBe(0);
+    expect(fifth.stdout).toBe("");
+  });
+
+  it("refuses a file the immutable runtime would also refuse or that is ambiguous", () => {
+    expect(run([envFile("A=1\n", 0o644), "status"]).stderr).toContain("chmod 600");
+    expect(run([join(dir, "missing.env"), "status"]).status).not.toBe(0);
+    expect(run([envFile("DUSK_API_KEYS=a\nDUSK_API_KEYS=b\n"), "generate"]).stderr).toContain("appears 2 times");
+    expect(run([envFile("A=1\n"), "bogus"]).status).not.toBe(0);
+  });
+});
+
+describe("external check script", () => {
+  it("accepts clean layouts and commands", () => {
+    expect(
+      scanForLeaks("layouts", {
+        layouts: [
+          {
+            townhall: 18,
+            type: "ICE",
+            title: "TH18 - ICE",
+            description: "Anti-3 base",
+            link: "https://link.clashofclans.com/en?action=OpenLayout&id=TH18%3AWB%3Aabc",
+            imageUrl: "https://i.imgur.com/a.png",
+            freshness: { status: "unknown", timestamp: null, basis: null },
+          },
+        ],
+      }),
+    ).toEqual([]);
+    expect(scanForLeaks("commands", { categories: [{ name: "FWA", commands: [{ usage: "/x tag:#PYLQ0289 <type:text>" }] }] })).toEqual([]);
+  });
+
+  it.each([
+    ["snowflake in a field name or value", { layouts: [{ title: `by ${ID}` }] }],
+    ["Discord host", { layouts: [{ description: "see discord.gg/x" }] }],
+    ["email", { layouts: [{ description: "mail me@example.com" }] }],
+    ["mention", { layouts: [{ description: "ping <@123>" }] }],
+    ["handle", { layouts: [{ description: "thanks @someone" }] }],
+    ["player tag", { layouts: [{ description: "from #2PP0LCY" }] }],
+    ["URL in text", { layouts: [{ description: "https://example.com/a" }] }],
+    ["extra field", { layouts: [{ postedByDiscordUserId: "x" }] }],
+    ["non-canonical link", { layouts: [{ link: "https://link.clashofclans.com/en?action=OpenLayout&id=TH18%3AWB%3Aabc&u=1" }] }],
+    ["image with query", { layouts: [{ imageUrl: "https://example.com/a.png?token=1" }] }],
+    ["Discord image", { layouts: [{ imageUrl: "https://cdn.discordapp.com/a.png" }] }],
+  ])("flags a leak: %s", (_name, body) => {
+    expect(scanForLeaks("layouts", body).length).toBeGreaterThan(0);
+  });
+
+  it("flags identifiers in the commands response", () => {
+    expect(scanForLeaks("commands", { categories: [{ description: "guild 918273645091827364" }] }).length).toBeGreaterThan(0);
+    // Dummy IDs in help examples are not identifiers.
+    expect(scanForLeaks("commands", { categories: [{ description: `x ${ID} 111111111111111111 234567890123456789` }] })).toEqual([]);
+  });
+});
+
+/** Purpose: stored layout rows whose member-authored fields try every disclosure path. */
+function hostileRows() {
+  const link = (tail: string) => `https://link.clashofclans.com/en?action=OpenLayout&id=TH18%3AWB%3A${tail}`;
+  const record = (n: number, extra: Record<string, unknown>) => ({
+    Townhall: 18,
+    Type: ["ICE", "RISINGDAWN", "ICE"][n],
+    LayoutLink: link("LEGACY"),
+    ImageUrl: `https://cdn.discordapp.com/attachments/${ID}/${ID}/legacy.png`,
+    LastUpdated: NOW,
+    layoutId: "private-row",
+    layoutRecord: {
+      id: "private-record",
+      layoutLink: link("SAFE" + n) + `&discordUserId=${ID}`,
+      title: `Base by <@${ID}> #2PP0LCY`,
+      description: `Contact @someone or me@example.com, discord.gg/invite, https://example.com/x?t=1 ${ID}`,
+      imageUrl: `https://cdn.discordapp.com/attachments/${ID}/${ID}/a.png`,
+      postedByDiscordUserId: ID,
+      discordGuildId: ID,
+      discordChannelId: ID,
+      discordMessageId: ID,
+      submittedAt: new Date("2026-12-01T00:00:00.000Z"),
+      lastConfirmedAt: null,
+      lastConfirmedByDiscordUserId: ID,
+      createdAt: NOW,
+      updatedAt: NOW,
+      ...extra,
+    },
+  });
+  return [record(0, {}), record(1, { imageUrl: "https://i.imgur.com/ok.png?sig=secret" }), record(2, { description: "<img src=x onerror=alert(1)>Plain note" })];
+}
+
+describe("real API with hostile stored data, checked through the external script", () => {
+  const servers: http.Server[] = [];
+  const persistent: http.Server[] = [];
+  afterEach(async () => {
+    await Promise.all(servers.splice(0).map((s) => new Promise<void>((r) => { s.closeAllConnections(); s.close(() => r()); })));
+  });
+
+  /** Purpose: serve the real API handler over the same stored-row shapes the database returns. */
+  async function serveApi(options: { persistent?: boolean } = {}) {
+    const rows = hostileRows();
+    const db = {
+      fwaLayouts: {
+        findMany: vi.fn(async (args: { take: number }) => rows.slice(0, args.take)),
+        count: vi.fn(async () => rows.length),
+      },
+    };
+    const service = new FwaLayoutService({ db: db as never });
+    const server = createDuskApiServer({ keys: [KEY], commands: Commands, layoutsReader: service, now: () => NOW, recordRequest: () => undefined });
+    (options.persistent ? persistent : servers).push(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    return (server.address() as AddressInfo).port;
+  }
+
+  it("passes every external acceptance check and publishes no private value", async () => {
+    const port = await serveApi();
+    const results = await runChecks({ baseUrl: `http://127.0.0.1:${port}/api/v1`, key: KEY, allowInsecure: true });
+    expect(results.filter((r: { ok: boolean }) => !r.ok)).toEqual([]);
+    const body = await new Promise<string>((resolve) =>
+      http.get({ port, path: "/api/v1/fwa/layouts", headers: { Authorization: `Bearer ${KEY}` } }, (res) => {
+        let text = "";
+        res.on("data", (c) => (text += c));
+        res.on("end", () => resolve(text));
+      }),
+    );
+    expect(body).not.toMatch(/\d{15,}|discord|@|private|2PP0LCY|secret|token|<img/i);
+    expect(body).toContain("Plain note");
+  });
+
+  it("fails the check when no key is supplied, without printing anything secret", async () => {
+    const port = await serveApi();
+    const results = await runChecks({ baseUrl: `http://127.0.0.1:${port}/api/v1`, key: null, allowInsecure: true });
+    expect(results.some((r: { ok: boolean; name: string }) => !r.ok && r.name.includes("DUSK_API_KEY"))).toBe(true);
+  });
+
+  it("refuses a plain-http base URL unless the test-only switch is set", async () => {
+    const results = await runChecks({ baseUrl: "http://127.0.0.1:1/api/v1", key: KEY, ports: [], ip: "127.0.0.1" });
+    expect(results.some((r: { ok: boolean; name: string }) => !r.ok && r.name === "uses https")).toBe(true);
+  });
+
+  const live = caddyBin ? describe : describe.skip;
+  live("through a real Caddy running the repository Caddyfile", () => {
+    let caddy: ChildProcess | null = null;
+    let front = 0;
+    let apiPort = 0;
+    const log: string[] = [];
+
+    /** Purpose: start Caddy with the production Caddyfile, pointed at a local stand-in site and upstream. */
+    async function startCaddy(upstreamPort: number): Promise<number> {
+      const port = await freePort();
+      caddy = spawn(caddyBin as string, ["run", "--config", join(ROOT, "ops/ingress/Caddyfile"), "--adapter", "caddyfile"], {
+        env: { PATH: process.env.PATH ?? "", HOME: tmpdir(), DUSK_API_SITE: `http://127.0.0.1:${port}`, DUSK_API_UPSTREAM: `127.0.0.1:${upstreamPort}` },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      caddy.stdout?.on("data", (c) => log.push(String(c)));
+      caddy.stderr?.on("data", (c) => log.push(String(c)));
+      for (let i = 0; i < 100; i += 1) {
+        if (await new Promise<boolean>((r) => { const s = require("node:net").connect(port, "127.0.0.1"); s.on("connect", () => { s.destroy(); r(true); }); s.on("error", () => r(false)); })) return port;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      throw new Error(`caddy did not start: ${log.join("")}`);
+    }
+
+    /** Purpose: one raw request to the ingress. */
+    function ingress(path: string, options: { method?: string; key?: string | null; body?: string } = {}) {
+      return new Promise<{ status: number; headers: http.IncomingHttpHeaders; text: string }>((resolve, reject) => {
+        const req = http.request(
+          { host: "127.0.0.1", port: front, path, method: options.method ?? "GET", agent: false, headers: { ...(options.key === null ? {} : { Authorization: `Bearer ${options.key ?? KEY}` }), ...(options.body ? { "Content-Length": String(Buffer.byteLength(options.body)) } : {}) } },
+          (res) => {
+            let text = "";
+            res.on("data", (c) => (text += c));
+            res.on("end", () => resolve({ status: res.statusCode as number, headers: res.headers, text }));
+          },
+        );
+        req.on("error", reject);
+        if (options.body) req.write(options.body);
+        req.end();
+      });
+    }
+
+    beforeAll(async () => {
+      apiPort = await serveApi({ persistent: true });
+      front = await startCaddy(apiPort);
+    }, 30_000);
+    afterAll(() => {
+      caddy?.kill("SIGTERM");
+      for (const server of persistent.splice(0)) {
+        server.closeAllConnections();
+        server.close();
+      }
+    });
+
+    it("passes the full external acceptance check end to end", async () => {
+      const results = await runChecks({ baseUrl: `http://127.0.0.1:${front}/api/v1`, key: KEY, allowInsecure: true });
+      expect(results.filter((r: { ok: boolean }) => !r.ok)).toEqual([]);
+    });
+
+    it("forwards the two routes, including the API's own authentication and validation", async () => {
+      expect((await ingress("/api/v1/commands")).status).toBe(200);
+      expect((await ingress("/api/v1/fwa/layouts?townhall=18&limit=1")).status).toBe(200);
+      expect((await ingress("/api/v1/commands", { key: null })).status).toBe(401);
+      expect((await ingress("/api/v1/commands", { key: "x".repeat(40) })).status).toBe(401);
+      expect((await ingress("/api/v1/fwa/layouts?bogus=1")).status).toBe(400);
+    });
+
+    it.each(["/healthz", "/metrics", "/api/v1", "/api/v1/", "/api/v1/commands/", "/API/V1/commands", "/api/v1/commands/../healthz", "/api/v1/commandsx", "/api/v2/commands", "/%2e%2e/healthz", "/api/v1/fwa"])(
+      "answers %s itself with a 404 envelope and never asks the bot",
+      async (path) => {
+        const reply = await ingress(path);
+        expect(reply.status).toBe(404);
+        expect(JSON.parse(reply.text).error.code).toBe("not_found");
+        expect(reply.headers.server).toBeUndefined();
+      },
+    );
+
+    it.each(["POST", "PUT", "DELETE", "PATCH", "OPTIONS"])("rejects %s on a real route with 405 and Allow: GET", async (method) => {
+      const reply = await ingress("/api/v1/commands", { method });
+      expect(reply.status).toBe(405);
+      expect(reply.headers.allow).toBe("GET");
+    });
+
+    it("rejects a request body", async () => {
+      expect((await ingress("/api/v1/commands", { method: "GET", body: "a".repeat(4000) })).status).toBe(413);
+    });
+
+    it("sends no forwarded or credential data into its access log", async () => {
+      await ingress("/api/v1/commands");
+      await new Promise((r) => setTimeout(r, 200));
+      const output = log.join("");
+      expect(output).toContain("handled request");
+      expect(output).not.toContain(KEY);
+      expect(output).not.toMatch(/Authorization|remote_ip|client_ip/);
+    });
+
+    it("answers with a clean 503 envelope when the app is down, then recovers", async () => {
+      const unusedPort = await freePort();
+      const stopped = await startCaddyFor(unusedPort);
+      const reply = await stopped.get("/api/v1/commands");
+      expect(reply.status).toBe(503);
+      expect(JSON.parse(reply.text).error.code).toBe("data_unavailable");
+      expect(reply.text).not.toMatch(/127\.0\.0\.1|dial|refused/);
+      stopped.stop();
+    }, 20_000);
+
+    /** Purpose: a second ingress whose upstream is closed, to prove the outage response. */
+    async function startCaddyFor(upstreamPort: number) {
+      const previous = caddy;
+      const port = await startCaddy(upstreamPort);
+      const outage = caddy as ChildProcess | null;
+      caddy = previous;
+      return {
+        get: (path: string) =>
+          new Promise<{ status: number; text: string }>((resolve, reject) => {
+            http.get({ host: "127.0.0.1", port, path, agent: false, headers: { Authorization: `Bearer ${KEY}` } }, (res) => {
+              let text = "";
+              res.on("data", (c) => (text += c));
+              res.on("end", () => resolve({ status: res.statusCode as number, text }));
+            }).on("error", reject);
+          }),
+        stop: () => outage?.kill("SIGTERM"),
+      };
+    }
+  });
+
+  it("documents why the live ingress group may be skipped", () => {
+    // CI runners do not ship Caddy; the live group runs when `caddy` is on PATH or CADDY_BIN is set.
+    expect(typeof caddyBin === "string" || caddyBin === null).toBe(true);
+    expect(existsSync(join(ROOT, "ops/ingress/Caddyfile"))).toBe(true);
+  });
+});

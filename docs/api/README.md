@@ -5,7 +5,17 @@ Read-only, server-to-server API served by the Dusk bot process. Tracking issue: 
 - Contract: [openapi.json](openapi.json) (OpenAPI 3.1: schemas, parameters, errors)
 - Synthetic examples: [commands.json](examples/commands.json), [fwa-layouts.json](examples/fwa-layouts.json)
 
-**Status:** implemented, disabled by default, not deployed. There is no public URL yet; HTTPS ingress is a separate, owner-approved step.
+**Status:** implemented and disabled by default. The hosted base URL will be `https://api.duskhq.xyz/api/v1`. HTTPS ingress is prepared in the repository ([runbook](../runbooks/dusk-api-https-ingress.md)) but not yet active; production activation needs the owner's approval, so the URL does not answer until it is announced in [#2292](https://github.com/tonykslee/ClashCookies/issues/2292).
+
+## Use the hosted API
+
+Consumers need only the base URL and a service key issued by the owner. No ClashCookies checkout, install or fixture server is required.
+
+```
+curl -H "Authorization: Bearer $DUSK_API_KEY" "https://api.duskhq.xyz/api/v1/fwa/layouts?townhall=18"
+```
+
+Keep the key in a server-side secret (a Vercel environment variable, never `NEXT_PUBLIC_*` and never browser code). Without a valid key every route returns `401`. Only `GET /api/v1/commands` and `GET /api/v1/fwa/layouts` exist; anything else is `404` (`405` for other methods). If Dusk is restarting or unavailable the response is `503` with the standard error envelope; keep serving your last good copy.
 
 ## Endpoints
 
@@ -18,9 +28,9 @@ Every request needs `Authorization: Bearer <service key>`.
 
 ## Frontend integration
 
-### Develop against fixtures now
+### Optional: develop offline against fixtures
 
-From a ClashCookies checkout (Node 18+, no install needed):
+Only if you want to work without network access. The hosted API above does not need this. From a ClashCookies checkout (Node 18+, no install needed):
 
 ```
 node scripts/dusk-api-fixture-server.js
@@ -28,12 +38,14 @@ node scripts/dusk-api-fixture-server.js
 
 It serves the example files at `http://127.0.0.1:8081/api/v1/` and accepts the key `local-fixture-key`. It ignores query filters and is not the real server.
 
-In the website's server environment (for example `.env.local` with `vercel dev`):
+In the website's server environment (for example `.env.local` with `vercel dev`), the fixture values are:
 
 ```
 DUSK_API_URL=http://127.0.0.1:8081/api/v1
 DUSK_API_KEY=local-fixture-key
 ```
+
+For the hosted API use `DUSK_API_URL=https://api.duskhq.xyz/api/v1` and the key you were given.
 
 ### Command directory
 
@@ -61,7 +73,7 @@ module.exports = async (req, res) => {
 Handle these cases:
 
 - `link`, `imageUrl` and `description` can be `null`.
-- `title` and `description` are plain text: mentions, handles, IDs, links, email addresses and markup are removed. Still escape them when rendering.
+- `title` and `description` are plain text: mentions, handles, IDs, links, email addresses, Clash player tags and markup are removed. Still escape them when rendering.
 - `link` is rebuilt from the layout ID; any other stored URL parts are dropped.
 - `imageUrl` is `null` unless it is an `https` image on a public host with no query string. Images hosted on Discord are always `null`.
 - `freshness.status: "unknown"` means there is no evidence either way. Show it as unknown, not as old or new.
@@ -77,7 +89,7 @@ Handle these cases:
 | --- | --- | --- |
 | `DUSK_API_ENABLED` | off | Set to `true` to start the listener |
 | `DUSK_API_KEYS` | none | 1–4 comma-separated service keys, each at least 32 characters |
-| `DUSK_API_HOST` | `127.0.0.1` | Bind address |
+| `DUSK_API_HOST` | `127.0.0.1` | Bind address. Behind the ingress, production uses `0.0.0.0` *inside the container*; the port is never published to the host |
 | `DUSK_API_PORT` | `8081` | Port; must differ from `HEALTHCHECK_PORT` |
 
 Generate a key:
@@ -86,13 +98,15 @@ Generate a key:
 node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"
 ```
 
-**Rotate:** add the new key to `DUSK_API_KEYS`, restart, switch the website, remove the old key, restart. **Revoke:** remove the key and restart.
+Better: `bash ops/ingress/dusk-api-keys.sh ENV_FILE generate` writes a new key to the private runtime file and prints it once; `status` lists fingerprints and `revoke FINGERPRINT` removes one.
+
+**Rotate:** add the new key to `DUSK_API_KEYS`, restart, switch the website, remove the old key, restart. **Revoke:** remove the key and restart (stop the ingress first for an immediate cut-off). Details: [HTTPS ingress runbook](../runbooks/dusk-api-https-ingress.md).
 
 If the API is enabled without a usable key, or the port is taken, it logs `[dusk-api] event=not_started` or `event=listener_error` and the bot keeps running. The listener is separate from the healthcheck; it only reads the local database and never polls upstream services.
 
 It runs in the active runtime only. With `POLLING_MODE=mirror` it does not start (`event=not_started reason=mirror_mode`), because the layout tables are not mirrored.
 
-Inside a container, the loopback default is reachable only from within that container. Publishing it is part of the separate ingress step; keep TLS in front of it because the key is sent on every request.
+Inside a container, the loopback default is reachable only from within that container. TLS is terminated by the Caddy ingress in front of it ([runbook](../runbooks/dusk-api-https-ingress.md)); never publish the raw listener, because the key is sent on every request.
 
 ## Limits and telemetry
 
