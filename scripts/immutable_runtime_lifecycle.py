@@ -570,8 +570,55 @@ class ImmutableRuntimeLifecycle:
         image_config = image.get("Config") or {}
         return image.get("Id") == expected_image_id and image_config.get("Entrypoint") == config.get("Entrypoint")
 
-    def _is_application_runtime(self, inspected: dict[str, Any], *, has_target_port: bool | None = None) -> bool:
-        """Identify app occupants without treating shared-host services as runtimes."""
+    # Identity of the repository-owned observability services whose image names
+    # contain "clashcookies" (ops/observability/docker-compose.yml).  This is not
+    # a name or image exclusion: every field below must match together, and it
+    # only withdraws the weak image-name signal.  Same-name, same-port, runtime
+    # label, release identity and application-command evidence still apply.
+    _OBSERVABILITY_PROJECT = "observability"
+    _OBSERVABILITY_COMPOSE_FILE_SUFFIX = "/ops/observability/docker-compose.yml"
+    _OBSERVABILITY_SERVICES: dict[str, dict[str, Any]] = {
+        "grafana": {"container": "clashcookies-grafana", "repository": "clashcookies-grafana", "entrypoint": ["/run.sh"], "restart": "unless-stopped"},
+    }
+    _MAX_DESCRIBED_OCCUPANTS = 8
+
+    def _is_verified_observability_service(self, inspected: dict[str, Any], *, has_target_port: bool) -> bool:
+        """Positively identify an owned observability service, never an application."""
+        config = inspected.get("Config") or {}
+        labels = config.get("Labels") or {}
+        if not isinstance(labels, dict):
+            return False
+        service = labels.get("com.docker.compose.service")
+        spec = self._OBSERVABILITY_SERVICES.get(service) if isinstance(service, str) else None
+        if spec is None or has_target_port:
+            return False
+        name = str(inspected.get("Name", "")).lstrip("/")
+        compose_file = labels.get("com.docker.compose.project.config_files")
+        reference = config.get("Image")
+        if not isinstance(reference, str) or not isinstance(compose_file, str):
+            return False
+        repository = reference.split("@", 1)[0]
+        last_segment = repository.rsplit("/", 1)[-1]
+        if ":" in last_segment:
+            repository = repository[: -(len(last_segment) - last_segment.index(":"))]
+        restart_policy = ((inspected.get("HostConfig") or {}).get("RestartPolicy") or {}).get("Name", "")
+        return bool(
+            labels.get("com.docker.compose.project") == self._OBSERVABILITY_PROJECT
+            and labels.get("com.docker.compose.oneoff") == "False"
+            and compose_file.startswith("/")
+            and "," not in compose_file
+            and compose_file.endswith(self._OBSERVABILITY_COMPOSE_FILE_SUFFIX)
+            and name == spec["container"]
+            and name != self.config.container_name
+            and repository == spec["repository"]
+            and (config.get("Entrypoint") or []) == spec["entrypoint"]
+            and not (config.get("Cmd") or [])
+            and restart_policy == spec["restart"]
+            and not any(str(key).startswith("com.clashcookies.") for key in labels)
+        )
+
+    def _application_signals(self, inspected: dict[str, Any], *, has_target_port: bool | None = None) -> tuple[str, ...]:
+        """Return the evidence that makes a container an application occupant."""
         config = inspected.get("Config") or {}
         labels = config.get("Labels") or {}
         name = str(inspected.get("Name", "")).lstrip("/")
@@ -580,17 +627,53 @@ class ImmutableRuntimeLifecycle:
             host_bindings = ((inspected.get("HostConfig") or {}).get("PortBindings") or {})
             has_target_port = any(isinstance(values, list) and any(str(item.get("HostPort")) == str(self.config.host_port) for item in values if isinstance(item, dict)) for values in ports.values()) or any(isinstance(values, list) and any(str(item.get("HostPort")) == str(self.config.host_port) for item in values if isinstance(item, dict)) for values in host_bindings.values())
         if self._is_verified_legacy_custody_anchor(inspected, has_target_port=has_target_port):
-            return False
-        owned = labels.get("com.clashcookies.runtime") in {"active", "immutable", "legacy"}
-        identity_bound = all(labels.get(key) for key in ("com.clashcookies.runtime", "com.clashcookies.release")) or all(labels.get(key) for key in ("com.clashcookies.runtime", "com.clashcookies.activation-operation"))
-        image = str(config.get("Image", inspected.get("Image", ""))).lower()
+            return ()
+        signals: list[str] = []
+        if name == self.config.container_name:
+            signals.append("same-name")
+        if has_target_port:
+            signals.append("target-port")
+        if labels.get("com.clashcookies.runtime") in {"active", "immutable", "legacy"}:
+            signals.append("runtime-label")
+        if all(labels.get(key) for key in ("com.clashcookies.runtime", "com.clashcookies.release")) or all(labels.get(key) for key in ("com.clashcookies.runtime", "com.clashcookies.activation-operation")):
+            signals.append("identity-labels")
         command = self._application_command(inspected)
-        startup_evidence = any(token in command for token in ("clashcookies.js", "container-start.sh", "start:runtime", "npm run start", "yarn start"))
-        return bool(name == self.config.container_name or has_target_port or owned or identity_bound or "clashcookies" in image or startup_evidence)
+        if any(token in command for token in ("clashcookies.js", "container-start.sh", "start:runtime", "npm run start", "yarn start")):
+            signals.append("startup-command")
+        image = str(config.get("Image", inspected.get("Image", ""))).lower()
+        # The image name alone is weak evidence: it stays fail-closed for an
+        # unlabeled or legacy container, but not for a verified observability
+        # service that carries none of the stronger signals above.
+        if "clashcookies" in image and (signals or not self._is_verified_observability_service(inspected, has_target_port=has_target_port)):
+            signals.append("image-name")
+        return tuple(signals)
+
+    def _is_application_runtime(self, inspected: dict[str, Any], *, has_target_port: bool | None = None) -> bool:
+        """Identify app occupants without treating shared-host services as runtimes."""
+        return bool(self._application_signals(inspected, has_target_port=has_target_port))
+
+    @staticmethod
+    def _safe_token(value: Any, limit: int = 64) -> str:
+        return re.sub(r"[^A-Za-z0-9_.-]", "?", str(value))[:limit] or "?"
+
+    def _describe_occupants(self, occupants: list[tuple[dict[str, Any], tuple[str, ...]]]) -> str:
+        """Name conflicting containers without environment, labels or command text."""
+        if not occupants:
+            return "none"
+        parts = []
+        for inspected, signals in occupants[: self._MAX_DESCRIBED_OCCUPANTS]:
+            state = inspected.get("State") or {}
+            policy = ((inspected.get("HostConfig") or {}).get("RestartPolicy") or {}).get("Name", "") or "no"
+            status = "restarting" if state.get("Restarting") is True else state.get("Status", "unknown")
+            identifier = self._safe_token(str(inspected.get("Id", ""))[:12], 12)
+            parts.append(f"{self._safe_token(str(inspected.get('Name', '')).lstrip('/'))}({identifier},{self._safe_token(status, 16)},restart={self._safe_token(policy, 16)},evidence={'+'.join(signals)})")
+        if len(occupants) > self._MAX_DESCRIBED_OCCUPANTS:
+            parts.append(f"+{len(occupants) - self._MAX_DESCRIBED_OCCUPANTS} more")
+        return "; ".join(parts)
 
     def _assert_singleton(self, *, exact_id: str | None = None) -> None:
         """Reject every active or identity-conflicting occupant before commit."""
-        matches: list[dict[str, Any]] = []
+        matches: list[tuple[dict[str, Any], tuple[str, ...]]] = []
         for container_id in self.docker.container_ids(timeout=self.config.docker_timeout_seconds):
             try:
                 inspected = self.docker.inspect_container(container_id, timeout=self.config.docker_timeout_seconds)
@@ -607,13 +690,13 @@ class ImmutableRuntimeLifecycle:
             # not an application occupant merely because it has a restart
             # policy.  Same-name and same-port occupants remain fail-closed
             # regardless of labels or command evidence.
-            relevant = self._is_application_runtime(inspected, has_target_port=has_target_port)
-            if relevant:
-                matches.append(inspected)
+            signals = self._application_signals(inspected, has_target_port=has_target_port)
+            if signals:
+                matches.append((inspected, signals))
         if exact_id is not None:
-            _require(len(matches) == 1 and str(matches[0].get("Id", "")).startswith(exact_id), "runtime singleton or exact identity is ambiguous")
+            _require(len(matches) == 1 and str(matches[0][0].get("Id", "")).startswith(exact_id), f"runtime singleton or exact identity is ambiguous: expected {self._safe_token(str(exact_id)[:12], 12)}; application occupants: {self._describe_occupants(matches)}")
         else:
-            _require(not matches, "runtime singleton is not empty before start")
+            _require(not matches, f"runtime singleton is not empty before start: application occupants: {self._describe_occupants(matches)}")
 
     def _expected_incumbent_id(self, operation: dict[str, Any]) -> str | None:
         release = operation["incumbent_release"] or retention.LEGACY_BASELINE_ID

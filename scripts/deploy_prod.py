@@ -1202,8 +1202,10 @@ try:
     require((inspected.get("State") or {}).get("Running") is True)
     coordinator._assert_singleton(exact_id=str(inspected.get("Id")))
     finding("incumbent-singleton", "PASS", "single-running-runtime", "exactly one application runtime is running")
-except Exception:
-    finding("incumbent-singleton", "BLOCKED", "singleton-not-proven", "a single running application runtime could not be proven")
+except Exception as error:
+    # Lifecycle messages name only sanitized container names, short ids, states and evidence kinds.
+    detail = str(error)[:800] if isinstance(error, lifecycle.LifecycleError) else ""
+    finding("incumbent-singleton", "BLOCKED", "singleton-not-proven", "a single running application runtime could not be proven" + (": " + detail if detail else ""))
 
 source_sha = None
 try:
