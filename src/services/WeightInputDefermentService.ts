@@ -1,4 +1,5 @@
 import { Client } from "discord.js";
+import type { Prisma } from "@prisma/client";
 import { formatError } from "../helper/formatError";
 import { prisma } from "../prisma";
 import { CommandPermissionService } from "./CommandPermissionService";
@@ -546,6 +547,156 @@ export async function addWeightInputDefermentWithPlayerProfile(input: {
   });
 
   return result;
+}
+
+/**
+ * What a reviewed weight entry replaces, read before the decision is made: the scope, the open
+ * deferment (if any) and the fallback `PlayerCurrent.currentWeight`. A commit applies only while
+ * this is still true, so it can never overwrite a weight entered after it was read.
+ */
+export type WeightEntryVersion = {
+  scopeKey: string;
+  deferment: { deferredWeight: number; status: string } | null;
+  currentWeight: number | null;
+};
+
+/** Purpose: read the weight-entry version a later atomic commit will be checked against. */
+export async function readWeightEntryVersion(input: {
+  guildId: string;
+  channelId: string | null;
+  playerTag: string;
+}): Promise<WeightEntryVersion> {
+  const playerTag = normalizePlayerTag(input.playerTag);
+  const scope = await resolveDefermentScopeContext({ guildId: input.guildId, channelId: input.channelId });
+  const deferment = playerTag ? await findWeightInputDeferment({ scopeKey: scope.scopeKey, playerTag }) : null;
+  const current = playerTag
+    ? await prisma.playerCurrent.findUnique({ where: { playerTag }, select: { currentWeight: true } })
+    : null;
+  return {
+    scopeKey: scope.scopeKey,
+    deferment: deferment ? { deferredWeight: deferment.deferredWeight, status: deferment.status } : null,
+    currentWeight: current?.currentWeight ?? null,
+  };
+}
+
+export type AtomicWeightCommitResult =
+  | { outcome: "committed"; result: AddDefermentResult }
+  | { outcome: "entry_changed"; playerTag: string }
+  | { outcome: "declined"; playerTag: string; reason: string }
+  | { outcome: "player_profile_not_found" | "player_profile_lookup_failed" | "write_failed"; playerTag: string };
+
+/** Purpose: unwinds the transaction when a precondition fails; never escapes this module. */
+class AtomicWeightAbort extends Error {
+  constructor(readonly kind: "entry_changed" | "declined", readonly reason = "") {
+    super(kind);
+  }
+}
+
+/**
+ * Purpose: record one reviewed weight so that the fallback weight on `PlayerCurrent` and the
+ * deferment change together or not at all. Everything that can fail on the network (scope, live
+ * profile) happens first, then one transaction: the caller's `guard` runs first and may decline
+ * (it is where a review decision is claimed, so a stale or duplicate approval writes nothing), then
+ * each write is conditional on the `expected` version. Any failure rolls the whole unit back, so the
+ * effective weight never moves unless the whole commit succeeds, and repeating a lost request is
+ * refused by the guard instead of being applied twice. Precedence among sources is unchanged.
+ */
+export async function commitWeightEntryAtomically(input: {
+  guildId: string;
+  channelId: string | null;
+  playerTag: string;
+  deferredWeight: number;
+  cocService: Pick<CoCService, "getPlayerRaw">;
+  expected: WeightEntryVersion;
+  guard?: (tx: Prisma.TransactionClient) => Promise<string | null>;
+}): Promise<AtomicWeightCommitResult> {
+  const playerTag = normalizePlayerTag(input.playerTag);
+  if (!playerTag) return { outcome: "player_profile_not_found", playerTag: "" };
+
+  let scope: DefermentScopeContext;
+  try {
+    scope = await resolveDefermentScopeContext({ guildId: input.guildId, channelId: input.channelId });
+  } catch {
+    return { outcome: "write_failed", playerTag };
+  }
+  if (scope.scopeKey !== input.expected.scopeKey) return { outcome: "entry_changed", playerTag };
+
+  let livePlayer: unknown;
+  try {
+    livePlayer = await input.cocService.getPlayerRaw(playerTag);
+  } catch {
+    return { outcome: "player_profile_lookup_failed", playerTag };
+  }
+  if (!livePlayer) return { outcome: "player_profile_not_found", playerTag };
+
+  const insertRow = playerCurrentService.buildProfileOnlyInsert({ playerTag, livePlayer });
+
+  try {
+    const record = await prisma.$transaction(async (tx) => {
+      const declined = input.guard ? await input.guard(tx) : null;
+      if (declined) throw new AtomicWeightAbort("declined", declined);
+
+      const expected = input.expected;
+      // Only ever inserts a missing row (weight fields null); an existing row, and the weight on it,
+      // is never rewritten from data read before this transaction.
+      await tx.playerCurrent.createMany({ data: [insertRow], skipDuplicates: true });
+      const current = await tx.playerCurrent.updateMany({
+        where: { playerTag, currentWeight: expected.currentWeight },
+        data: { currentWeight: input.deferredWeight },
+      });
+      if (current.count === 0) throw new AtomicWeightAbort("entry_changed");
+
+      const data = {
+        clanTag: scope.clanTag,
+        deferredWeight: input.deferredWeight,
+        status: "open",
+        resolvedAt: null,
+        clearedAt: null,
+        reminded48At: null,
+        escalated5dAt: null,
+        summarized7dAt: null,
+        processingLockToken: null,
+        processingLockExpiresAt: null,
+      };
+      if (expected.deferment) {
+        const changed = await tx.weightInputDeferment.updateMany({
+          where: {
+            scopeKey: scope.scopeKey,
+            playerTag,
+            deferredWeight: expected.deferment.deferredWeight,
+            status: expected.deferment.status,
+          },
+          data,
+        });
+        if (changed.count === 0) throw new AtomicWeightAbort("entry_changed");
+      } else {
+        try {
+          await tx.weightInputDeferment.create({
+            data: { guildId: scope.guildId, scopeKey: scope.scopeKey, playerTag, ...data },
+          });
+        } catch (error) {
+          if ((error as { code?: unknown } | null)?.code === "P2002") throw new AtomicWeightAbort("entry_changed");
+          throw error;
+        }
+      }
+      const written = await tx.weightInputDeferment.findUnique({
+        where: { scopeKey_playerTag: { scopeKey: scope.scopeKey, playerTag } },
+      });
+      if (!written) throw new Error("deferment missing after write");
+      return written;
+    });
+    return {
+      outcome: "committed",
+      result: { outcome: input.expected.deferment ? "updated" : "created", record },
+    };
+  } catch (error) {
+    if (error instanceof AtomicWeightAbort) {
+      return error.kind === "declined"
+        ? { outcome: "declined", playerTag, reason: error.reason }
+        : { outcome: "entry_changed", playerTag };
+    }
+    return { outcome: "write_failed", playerTag };
+  }
 }
 
 async function listOpenWeightInputDefermentsForClan(input: {

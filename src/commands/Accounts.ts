@@ -10,6 +10,7 @@ import {
   EmbedBuilder,
 } from "discord.js";
 import { Command } from "../Command";
+import { canAddWeight, runAddWeightFlow } from "./AccountsAddWeight";
 import { formatError } from "../helper/formatError";
 import { prisma } from "../prisma";
 import {
@@ -392,6 +393,7 @@ function buildAccountsControlsRow(
   page: number,
   totalPages: number,
   refreshing: boolean,
+  showAddWeight = false,
 ) {
   const row = new ActionRowBuilder<ButtonBuilder>();
   if (totalPages > 1) {
@@ -415,6 +417,11 @@ function buildAccountsControlsRow(
       .setStyle(ButtonStyle.Primary)
       .setDisabled(refreshing),
   );
+  if (showAddWeight) {
+    row.addComponents(
+      new ButtonBuilder().setCustomId(`${prefix}:addweight`).setLabel("Add Weight").setStyle(ButtonStyle.Secondary),
+    );
+  }
   return [row];
 }
 
@@ -671,12 +678,14 @@ export const Accounts: Command = {
       embed.setTitle(`Accounts by Clan (${rows.length})`);
     }
     const prefix = `accounts:${interaction.id}`;
+    // Only authorized members are offered Add Weight; every use re-checks.
+    const showAddWeight = await canAddWeight(interaction);
     let page = 0;
     let refreshing = false;
 
     const reply = await interaction.editReply({
       embeds: [embeds[page]],
-      components: buildAccountsControlsRow(prefix, page, embeds.length, refreshing),
+      components: buildAccountsControlsRow(prefix, page, embeds.length, refreshing, showAddWeight),
     });
 
     const collector = reply.createMessageComponentCollector({
@@ -687,18 +696,53 @@ export const Accounts: Command = {
         (
           btn.customId === `${prefix}:prev` ||
           btn.customId === `${prefix}:next` ||
-          btn.customId === `${prefix}:refresh`
+          btn.customId === `${prefix}:refresh` ||
+          btn.customId === `${prefix}:addweight`
         ),
     });
 
     collector.on("collect", async (btn) => {
+      if (btn.customId === `${prefix}:addweight`) {
+        try {
+          await runAddWeightFlow({
+            button: btn,
+            guildId,
+            targetDiscordUserId,
+            displayedTags: uniqueTags,
+            cocService: cocService as never,
+            onCommitted: async () => {
+              const [freshRows, freshMember] = await Promise.all([
+                buildAccountDisplayRowsWithTenure({ guildId, linkedNameByTag, tags: uniqueTags }),
+                resolveTargetGuildMember(interaction, targetDiscordUserId),
+              ]);
+              const freshEmbeds = buildEmbeds(
+                freshRows,
+                townHallEmojiByLevel,
+                linkedDiscordHeaderId,
+                formatServerMemberSince(freshMember),
+              );
+              for (const embed of freshEmbeds) embed.setTitle(`Accounts by Clan (${freshRows.length})`);
+              rows.splice(0, rows.length, ...freshRows);
+              embeds.splice(0, embeds.length, ...freshEmbeds);
+              if (page >= embeds.length) page = Math.max(0, embeds.length - 1);
+              await interaction.editReply({
+                embeds: [embeds[page]],
+                components: buildAccountsControlsRow(prefix, page, embeds.length, refreshing, showAddWeight),
+              });
+            },
+          });
+        } catch {
+          await btn.editReply("Add Weight failed. Nothing was saved unless it says so; try again.").catch(() => undefined);
+        }
+        return;
+      }
       if (btn.customId === `${prefix}:refresh`) {
         if (refreshing) return;
         refreshing = true;
         try {
           await btn.update({
             embeds: [embeds[page]],
-            components: buildAccountsControlsRow(prefix, page, embeds.length, true),
+            components: buildAccountsControlsRow(prefix, page, embeds.length, true, showAddWeight),
           });
           try {
             await runWithCoCQueueContext(
@@ -737,7 +781,7 @@ export const Accounts: Command = {
           } finally {
             await interaction.editReply({
               embeds: [embeds[page]],
-              components: buildAccountsControlsRow(prefix, page, embeds.length, false),
+              components: buildAccountsControlsRow(prefix, page, embeds.length, false, showAddWeight),
             }).catch(() => undefined);
           }
         } finally {
@@ -750,7 +794,7 @@ export const Accounts: Command = {
       if (btn.customId.endsWith(":next")) page = Math.min(embeds.length - 1, page + 1);
       await btn.update({
         embeds: [embeds[page]],
-        components: buildAccountsControlsRow(prefix, page, embeds.length, false),
+        components: buildAccountsControlsRow(prefix, page, embeds.length, false, showAddWeight),
       });
     });
 

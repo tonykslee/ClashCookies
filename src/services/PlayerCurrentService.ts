@@ -659,6 +659,24 @@ export class PlayerCurrentService {
     return resolved;
   }
 
+  /**
+   * Purpose: profile-only create data for a live player. Weight fields are always null, so the
+   * result may only be used to INSERT a missing row (skipDuplicates); it can never overwrite a
+   * weight that another writer has changed since the caller last read the row.
+   */
+  buildProfileOnlyInsert(input: { playerTag: string; livePlayer: unknown; now?: Date }) {
+    const playerTag = normalizePlayerTag(input.playerTag);
+    const state = createMissingPlayerCurrent({ playerTag });
+    applyLivePlayer(state, input.livePlayer, input.now ?? new Date());
+    state.lastSource = "live_refresh";
+    return {
+      ...buildPersistData(state),
+      currentWeight: null,
+      currentWeightSource: null,
+      currentWeightMeasuredAt: null,
+    };
+  }
+
   async upsertPlayerCurrentFromLivePlayer(input: {
     playerTag: string;
     livePlayer: unknown;

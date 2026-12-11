@@ -43,6 +43,7 @@ import {
   requireTicketBotPermissions,
   requireTicketTypeTargets,
 } from "./ticketDiscordChecks";
+import { EvidenceUploadPendingError, TicketRecruitmentService } from "./TicketRecruitmentService";
 import { describeTicketError } from "./ticketErrorLog";
 import { TicketConfigError } from "./ticketValidation";
 
@@ -75,7 +76,7 @@ const NO_ARCHIVE = { transcriptMessageId: null, transcriptChannelId: null, close
 
 export type TicketLifecycleDb = Pick<
   typeof prisma,
-  "ticket" | "ticketPanel" | "ticketType" | "ticketEmbed" | "ticketGuildConfig" | "$transaction"
+  "ticket" | "ticketPanel" | "ticketType" | "ticketEmbed" | "ticketGuildConfig" | "ticketRecruitment" | "ticketRecruitmentAccount" | "$transaction"
 >;
 
 export type TicketOpenRequest = {
@@ -169,6 +170,10 @@ export class TicketLifecycleService {
     private readonly db: TicketLifecycleDb = prisma,
     private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly now: () => Date = () => new Date(),
+    private readonly recruitment: Pick<TicketRecruitmentService, "cleanupEvidence" | "settle" | "unsettledTerminal" | "panelsNeedingSync" | "syncReviewPanelSafely"> = new TicketRecruitmentService(
+      db,
+      env,
+    ),
   ) {}
 
   /**
@@ -427,6 +432,17 @@ export class TicketLifecycleService {
           dozzleLog.warn(`[ticket] event=recovery_failed ticket=${ticket.id} ${describeTicketError(error)}`);
           if (ticket.status !== "PROVISIONING") await this.reportBlockedClose(guild, ticket, error);
         }
+      }
+      // Terminal tickets whose screenshot references were not cleared when they ended.
+      for (const ticketId of await this.recruitment.unsettledTerminal(RECOVERY_BATCH_SIZE)) {
+        await this.recruitment.settle(ticketId).catch((error: unknown) =>
+          dozzleLog.warn(`[ticket] event=settle_retry_failed ticket=${ticketId} ${describeTicketError(error)}`),
+        );
+      }
+      // Review panels whose post or last edit did not finish before a restart.
+      for (const panel of await this.recruitment.panelsNeedingSync(RECOVERY_BATCH_SIZE)) {
+        const guild = client.guilds.cache.get(panel.guildId);
+        if (guild) await this.recruitment.syncReviewPanelSafely(guild, panel.ticketId);
       }
     } finally {
       this.recovering = false;
@@ -756,6 +772,9 @@ export class TicketLifecycleService {
       await requireClosingPermissions(guild, channel);
 
       for (let round = 0; round < CAPTURE_ROUNDS; round += 1) {
+        // Temporary screenshot copies are deleted before the transcript is captured and the channel
+        // removed. A failure keeps the ticket closing and retried; the channel is never deleted over it.
+        await this.recruitment.cleanupEvidence(guild, ticket, channel);
         await this.ensureArchive(guild, await this.requireTicket(ticketId), channel, work.hold);
         const archived = await this.requireTicket(ticketId);
         if (!archived.transcriptMessageId) return await this.closeResult(ticketId);
@@ -771,7 +790,10 @@ export class TicketLifecycleService {
       const code = discordErrorCode(error);
       await this.db.ticket.updateMany({
         where: { id: ticketId, status: "CLOSING", workClaimToken: work.token },
-        data: { attemptCount: { increment: 1 }, lastErrorCode: String(code ?? "close_failed") },
+        // Waiting for an in-flight upload is not a failed attempt, so it never exhausts the retries.
+        data: error instanceof EvidenceUploadPendingError
+          ? { lastErrorCode: "upload_in_flight" }
+          : { attemptCount: { increment: 1 }, lastErrorCode: String(code ?? "close_failed") },
       });
       // Only the code is logged: Discord errors can echo the request, which holds ticket content.
       const reason = error instanceof TicketConfigError ? error.message : `code=${code ?? "unknown"}`;
@@ -946,6 +968,7 @@ export class TicketLifecycleService {
       closedByUserId: ticket.closeRequestedByUserId,
       lastErrorCode: null,
     });
+    await this.forgetEvidence(ticket.id);
     dozzleLog.info(`[ticket] event=closed ticket=${ticket.id} guild=${ticket.guildId}`);
   }
 
@@ -1170,7 +1193,15 @@ export class TicketLifecycleService {
   /** Purpose: end a ticket that cannot be provisioned and let the member try again. */
   private async fail(ticketId: string, code: string, hold: Hold): Promise<void> {
     await hold({ status: "FAILED", openKey: null, channelRequestedAt: null, lastErrorCode: code });
+    await this.forgetEvidence(ticketId);
     dozzleLog.warn(`[ticket] event=failed ticket=${ticketId} reason=${code}`);
+  }
+
+  /** Purpose: drop screenshot references once a ticket can no longer hold their copies; best effort. */
+  private async forgetEvidence(ticketId: string): Promise<void> {
+    await this.recruitment.settle(ticketId).catch((error: unknown) => {
+      dozzleLog.warn(`[ticket] event=evidence_reference_clear_failed ticket=${ticketId} ${describeTicketError(error)}`);
+    });
   }
 
   /** Purpose: retire a ticket whose channel no longer exists. It has no transcript, so it is not CLOSED. */
@@ -1180,6 +1211,7 @@ export class TicketLifecycleService {
       data: { status: "FAILED", openKey: null, lastErrorCode: "channel_deleted" },
     });
     if (released.count > 0) dozzleLog.warn(`[ticket] event=failed ticket=${ticket.id} reason=channel_deleted`);
+    await this.forgetEvidence(ticket.id);
   }
 
   /** Purpose: reload a ticket that must exist. */

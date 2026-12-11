@@ -468,6 +468,22 @@ describe("/ticket interactions", () => {
     expect(interaction.editReply.mock.calls[0][0].content).toContain("You claimed ticket #4");
   });
 
+  it("keeps the recruitment buttons when the claim updates the controls", async () => {
+    vi.spyOn(ticketLifecycleService, "claim").mockResolvedValue({
+      outcome: "claimed",
+      ticket: { id: "ticket-1", number: 4, claimedByUserId: "user-1" } as any,
+    });
+    const interaction = component("ticket:claim:ticket-1");
+    const recruitmentRow = { toJSON: () => ({ type: 1, components: [{ custom_id: "ticket:rec:done:ticket-1" }] }) };
+    interaction.message.components = [{ toJSON: () => ({ type: 1, components: [] }) }, recruitmentRow];
+
+    await handleTicketClaimButton(interaction);
+
+    const components = interaction.message.edit.mock.calls[0][0].components;
+    expect(components).toHaveLength(2);
+    expect(components[1]).toEqual({ type: 1, components: [{ custom_id: "ticket:rec:done:ticket-1" }] });
+  });
+
   it("changes nothing visible when a claim is rejected", async () => {
     vi.spyOn(ticketLifecycleService, "claim").mockRejectedValue(
       new TicketConfigError("Only this ticket's staff can claim it."),
