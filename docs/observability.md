@@ -252,14 +252,18 @@ JSON string `structured_conflicts`. `source:docker-jsonfile` still selects
 Docker input, and the original application `source` is searchable as
 `app_source`. The complete application message remains available in `_msg`.
 
-The source lifecycle is bounded and observable: partial lines are capped at
-64 KiB, each batch is capped at 100 records/256 KiB, one request may be in
-flight while one bounded batch accumulates, and oversized/busy/malformed/CLI
-diagnostics are counted without forwarding raw Docker CLI text. A Docker CLI
-close/error reconnects with `--since` set to the latest observed source
-timestamp (duplicates at the boundary are acceptable); `source_gap` and
-`ingest_loss` records plus systemd stderr counters make outages and dropped
-records visible. There is no durable second raw-log queue.
+Partial lines are capped at 64 KiB. One batch of up to 100 records and 256 KiB
+can accumulate while one request is in flight. If the next line cannot fit,
+the forwarder pauses both Docker pipes and retains the unconsumed part of the
+current chunk. It retries that line first once the pending batch starts, then
+resumes the pipes. This preserves order within each pipe and leaves unread
+data with the Docker follower and its existing source. Oversized, malformed,
+and CLI diagnostic lines still produce counters without forwarding raw CLI
+text. A Docker CLI close or error reconnects with `--since` set to the latest
+consumed source timestamp. Docker may repeat records at that inclusive
+boundary. `source_gap` and `ingest_loss` events and systemd stderr expose
+failures. The legacy `dropped_busy` field remains available for comparison
+with older releases.
 
 Credential and private-payload protection belongs at the application source.
 `src/helper/logRedaction.ts` is used by `dozzleLogger` for every application
@@ -438,6 +442,69 @@ Rollback stops only the newly added VictoriaLogs and, if enabled, Grafana
 containers. Do not use `docker compose down -v`, delete `grafana_data`, delete
 `victoria_logs_data`, delete the retained Kuma data volume, alter Dusk’s Docker
 logging, or restore a retired observability service.
+
+### Forwarder-only rollout
+
+Use this procedure after owner authorization for the reviewed revision. Start
+with an exact, CI-verified commit and the corresponding
+`stream-docker-logs.js` file and SHA-256. Use separate operator authorization
+for production activation. The current unit, its effective command, and its
+working directory determine the rollback target.
+
+**On the OVH host**, record UTC time, the running Dusk container ID, image and
+start time, and the current forwarder PID. Inspect the effective systemd unit
+before preparing its override.
+
+```bash
+date -u
+docker inspect --format '{{.Id}} {{.Image}} {{.State.StartedAt}}' clashcookies-app
+systemctl cat victorialogs-ingest.service
+systemctl show victorialogs-ingest.service -p User -p MainPID -p WorkingDirectory -p ExecStart -p DropInPaths
+```
+
+Stage the verified JavaScript file in a root-owned, release-specific
+directory under `/opt`. Check its checksum and syntax with
+`sha256sum <staged-file>` and `/usr/bin/node --check <staged-file>`.
+Keep the current release and unit available. As the authorized operator,
+add a release-specific drop-in under
+`/etc/systemd/system/victorialogs-ingest.service.d/`. Set
+`WorkingDirectory` to the staged directory. Clear `ExecStart` with an
+empty assignment and copy the effective command with the script path as
+the only argument change. Retain the existing source selector, authorized
+helper, loopback endpoint, and startup lookback.
+
+```bash
+systemd-analyze verify victorialogs-ingest.service
+systemctl daemon-reload
+systemctl show victorialogs-ingest.service -p User -p WorkingDirectory -p ExecStart
+date -u
+systemctl restart victorialogs-ingest.service
+systemctl is-active victorialogs-ingest.service
+systemctl show victorialogs-ingest.service -p MainPID -p NRestarts -p MemoryCurrent -p MemoryMax
+date -u
+```
+
+Verify the effective script path and running identity. Recheck the Dusk
+container ID, image and start time. Read the forwarder journal for
+`ingest_failed`, `ingest_loss`, `source_gap`, and `source_stop_timeout`
+inside the recorded UTC windows. Compare Docker logs against VictoriaLogs
+using equal half-open source-timestamp windows and a multiset of full
+messages and nanosecond timestamps. Emit counts only and repeat the query
+after the final pending batch has had time to arrive. Cover the restart
+boundary, at least 30 minutes of ordinary traffic, and an observed burst
+comparable to the 301-record incident. Acceptance requires zero missing
+records, zero extras, no new unconfirmed batches or busy drops, and
+memory within the existing cgroup limit. A period without a representative
+burst leaves burst acceptance pending.
+
+If startup or acceptance fails, restore the previous effective unit by
+removing the specific release drop-in or restoring its retained prior
+contents. Reload systemd, restart only `victorialogs-ingest.service`, and
+recheck the original command, service health and source coverage. Use
+retained Docker logs to identify any restart-boundary gap. Confirm missing
+records with a settled multiset comparison before any separately authorized
+targeted recovery. Replaying an entire overlapping interval can create
+duplicates in VictoriaLogs.
 
 ### Historical migration and retirement evidence
 

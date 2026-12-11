@@ -122,34 +122,57 @@ function logSafe(message) {
   process.stderr.write(`[victorialogs-ingest] ${message}\n`);
 }
 
-function consumeBoundedLines(stream, streamName, onLine, onOversized) {
+// Frame Docker lines while retaining at most a partial line and the current pipe chunk.
+function consumeBoundedLines(stream, streamName, onLine, onOversized, onBlocked) {
   let buffer = "";
   let discardingOversized = false;
+  let ended = false;
+  stream.setEncoding("utf8");
 
-  stream.on("data", (chunk) => {
-    let incoming = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
-    if (discardingOversized) {
-      const newline = incoming.indexOf("\n");
-      if (newline < 0) return;
-      incoming = incoming.slice(newline + 1);
-      discardingOversized = false;
-    }
-    buffer += incoming;
+  function drain() {
     let newline;
     while ((newline = buffer.indexOf("\n")) >= 0) {
-      const line = buffer.slice(0, newline).replace(/\r$/, "");
+      const line = buffer.slice(0, newline);
+      if (!discardingOversized && Buffer.byteLength(line, "utf8") > MAX_PARTIAL_LINE_BYTES) {
+        onOversized(streamName);
+      } else if (!discardingOversized && onLine(line.replace(/\r$/, ""), streamName) === false) {
+        // Keep the unconsumed line and the rest of this pipe chunk.
+        onBlocked(drain);
+        return;
+      }
+      discardingOversized = false;
       buffer = buffer.slice(newline + 1);
-      onLine(line, streamName);
     }
-    if (Buffer.byteLength(buffer, "utf8") > MAX_PARTIAL_LINE_BYTES) {
+    if (discardingOversized || Buffer.byteLength(buffer, "utf8") > MAX_PARTIAL_LINE_BYTES) {
       buffer = "";
+      if (!discardingOversized) onOversized(streamName);
       discardingOversized = true;
-      onOversized(streamName);
+    } else if (ended && buffer) {
+      if (onLine(buffer.replace(/\r$/, ""), streamName) === false) {
+        onBlocked(drain);
+        return;
+      }
+      buffer = "";
     }
-  });
-  stream.once("end", () => {
-    if (!discardingOversized && buffer) onLine(buffer.replace(/\r$/, ""), streamName);
-  });
+  }
+  function onData(chunk) {
+    buffer += chunk;
+    drain();
+  }
+  function onEnd() {
+    ended = true;
+    if (!stream.isPaused()) drain();
+  }
+  stream.on("data", onData);
+  stream.once("end", onEnd);
+  return {
+    drain,
+    detach() {
+      stream.pause();
+      stream.off("data", onData);
+      stream.off("end", onEnd);
+    },
+  };
 }
 
 function defaultPostBatch(endpointUrl, records) {
@@ -236,6 +259,7 @@ function createForwarder(options = {}) {
   let batch = [];
   let batchBytes = 0;
   let activeFlush = null;
+  let resumeSource = null;
   let currentStop = null;
   let reconnectTimer = null;
   let resolveReconnect = null;
@@ -253,17 +277,12 @@ function createForwarder(options = {}) {
     const encodedBytes = Buffer.byteLength(encoded, "utf8") + 1;
     if (encodedBytes > MAX_BATCH_BYTES) {
       state.oversizedRecords += 1;
-      return false;
-    }
-    if (activeFlush && (batch.length >= MAX_BATCH_RECORDS || batchBytes + encodedBytes > MAX_BATCH_BYTES)) {
-      state.droppedWhileBusy += 1;
-      return false;
+      return true;
     }
     if (!activeFlush && (batch.length >= MAX_BATCH_RECORDS || batchBytes + encodedBytes > MAX_BATCH_BYTES)) {
       flush();
     }
     if (batch.length >= MAX_BATCH_RECORDS || batchBytes + encodedBytes > MAX_BATCH_BYTES) {
-      state.droppedWhileBusy += 1;
       return false;
     }
     batch.push(record);
@@ -293,6 +312,7 @@ function createForwarder(options = {}) {
       .finally(() => {
         activeFlush = null;
         if (batch.length > 0) flush();
+        resumeSource?.();
       });
     return activeFlush;
   }
@@ -307,7 +327,7 @@ function createForwarder(options = {}) {
       .filter(([, value]) => value !== null && value !== undefined && value !== "")
       .map(([key, value]) => `${key}=${String(value).replace(/[\s\r\n]+/g, "_")}`)
       .join(" ");
-    enqueue(
+    const queued = enqueue(
       {
         ...fields,
         app: "clashcookies",
@@ -321,6 +341,7 @@ function createForwarder(options = {}) {
       "forwarder",
     );
     logSafe(`event=${event}${fieldText ? ` ${fieldText}` : ""}`);
+    return queued;
   }
 
   function reportLossEvidence(force = false) {
@@ -337,8 +358,7 @@ function createForwarder(options = {}) {
     if (!values.some(Boolean)) return;
     const snapshot = values.join(",");
     if (!force && snapshot === lastReportedLoss) return;
-    lastReportedLoss = snapshot;
-    emitEvent("ingest_loss", counters);
+    if (emitEvent("ingest_loss", counters)) lastReportedLoss = snapshot;
   }
 
   function handleLine(line, streamName) {
@@ -352,12 +372,12 @@ function createForwarder(options = {}) {
       state.discardedLines += 1;
       return;
     }
+    if (!enqueue(record)) return false;
     if (!state.lastSeenTimestamp || Date.parse(input.timestamp) >= Date.parse(state.lastSeenTimestamp)) {
       state.lastSeenTimestamp = input.timestamp;
     }
     if (streamName === "stderr") state.sourceStderrRecords += 1;
     else state.sourceStdoutRecords += 1;
-    enqueue(record);
   }
 
   function handleOversizedLine(streamName) {
@@ -374,29 +394,57 @@ function createForwarder(options = {}) {
       return Promise.resolve({ kind: "error", reason: "source_spawn_failed", detail: error instanceof Error ? error.message : "unknown" });
     }
 
-    if (child.stdout) consumeBoundedLines(child.stdout, "stdout", handleLine, handleOversizedLine);
-    if (child.stderr) consumeBoundedLines(child.stderr, "stderr", handleLine, handleOversizedLine);
     return new Promise((resolve) => {
       let settled = false;
       let stopTimer = null;
-      const finish = (result) => {
-        if (settled) return;
+      let sourceResult = null;
+      const streams = [child.stdout, child.stderr].filter(Boolean);
+      const readers = [];
+      function finish(force = false) {
+        if (settled || !sourceResult || (resumeSource && !force)) return;
         settled = true;
         if (stopTimer) clearTimeout(stopTimer);
+        resumeSource = null;
         currentStop = null;
-        resolve(result);
-      };
+        for (const reader of readers) reader.detach();
+        resolve(sourceResult);
+      }
+      // Retry the blocked reader before resuming either pipe.
+      function pauseSource(drain) {
+        for (const stream of streams) stream.pause();
+        resumeSource = () => {
+          resumeSource = null;
+          drain();
+          if (resumeSource) return;
+          for (const reader of readers) {
+            if (reader.drain !== drain) reader.drain();
+            if (resumeSource) return;
+          }
+          if (sourceResult) {
+            finish();
+            return;
+          }
+          for (const stream of streams) stream.resume();
+        };
+      }
+      if (child.stdout) readers.push(consumeBoundedLines(child.stdout, "stdout", handleLine, handleOversizedLine, pauseSource));
+      if (child.stderr) readers.push(consumeBoundedLines(child.stderr, "stderr", handleLine, handleOversizedLine, pauseSource));
+      function sourceClosed(result) {
+        if (settled) return;
+        sourceResult ??= result;
+        finish();
+      }
       currentStop = () => {
-        try {
-          if (typeof child.kill === "function") child.kill("SIGTERM");
-        } finally {
-          // A real child should emit close. The bounded fallback prevents a
-          // broken Docker CLI from holding shutdown forever.
-          stopTimer = setTimeout(() => finish({ kind: "stopped", reason: "requested" }), 5000);
-        }
+        // A blocked or broken Docker CLI cannot hold shutdown indefinitely.
+        stopTimer = setTimeout(() => {
+          logSafe("event=source_stop_timeout");
+          sourceResult = { kind: "stopped", reason: "requested" };
+          finish(true);
+        }, 5000);
+        if (typeof child.kill === "function") child.kill("SIGTERM");
       };
-      child.once("error", (error) => finish({ kind: "error", reason: "source_error", detail: error instanceof Error ? error.message : "unknown" }));
-      child.once("close", (code) => finish({ kind: "close", reason: "source_closed", code: Number.isInteger(code) ? code : "unknown" }));
+      child.once("error", (error) => sourceClosed({ kind: "error", reason: "source_error", detail: error instanceof Error ? error.message : "unknown" }));
+      child.once("close", (code) => sourceClosed({ kind: "close", reason: "source_closed", code: Number.isInteger(code) ? code : "unknown" }));
     });
   }
 

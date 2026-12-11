@@ -1,4 +1,4 @@
-import { createServer } from "node:http";
+import { createServer, type ClientRequest } from "node:http";
 import { PassThrough } from "node:stream";
 import { EventEmitter } from "node:events";
 import { spawnSync } from "node:child_process";
@@ -68,9 +68,11 @@ function mockDockerChild() {
   child.stdout = new PassThrough();
   child.stderr = new PassThrough();
   child.kill = vi.fn(() => {
-    child.stdout.end();
-    child.stderr.end();
-    queueMicrotask(() => child.emit("close", 0));
+    void Promise.all([child.stdout, child.stderr].map((stream) => new Promise<void>((resolve) => {
+      if (stream.readableEnded) resolve();
+      else stream.once("end", resolve);
+      stream.end();
+    }))).then(() => child.emit("close", 0));
     return true;
   });
   return child;
@@ -351,6 +353,104 @@ describe("VictoriaLogs private operational observability", () => {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       journal.mockRestore();
+    }
+  });
+
+  it.each([
+    { count: 301, padding: 0, stopWhilePaused: false },
+    { count: 41, padding: 16000, stopWhilePaused: true },
+  ])("drains a burst of $count records in order within both batch limits", async ({ count, padding, stopWhilePaused }) => {
+    const child = mockDockerChild();
+    const batches: Array<Array<Record<string, unknown>>> = [];
+    let releaseFirst!: () => void;
+    const firstPost = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const forwarder = createForwarder({
+      sourceFactory: () => child,
+      postBatch: async (records: Array<Record<string, unknown>>) => {
+        batches.push(records);
+        if (batches.length === 1) await firstPost;
+      },
+    });
+    const running = forwarder.start();
+    const lines = Array.from({ length: count }, (_, seq) =>
+      `2026-12-11T07:16:34.${String(40000000 + seq).padStart(9, "0")}Z [info] [burst] seq=${seq} ${"λ".repeat(padding)}\n`);
+    try {
+      child.stdout.write(lines.join(""));
+      await waitFor(() => child.stdout.isPaused());
+      expect(child.stderr.isPaused()).toBe(true);
+      expect(forwarder.state.acceptedRecords).toBeLessThan(count);
+      child.stderr.write("2026-12-11T07:16:34.050000001Z [warn] [burst] event=stderr_tail\n");
+
+      const stopping = stopWhilePaused ? forwarder.stop() : undefined;
+      releaseFirst();
+      if (!stopWhilePaused) await waitFor(() => forwarder.state.sourceStderrRecords === 1);
+      await (stopping ?? forwarder.stop());
+      await running;
+
+      expect(batches.flat().filter((record) => "seq" in record).map((record) => record.seq))
+        .toEqual(Array.from({ length: count }, (_, seq) => seq));
+      expect(batches.flat().filter((record) => record.event === "stderr_tail")).toHaveLength(1);
+      for (const batch of batches) {
+        expect(batch.length).toBeLessThanOrEqual(MAX_BATCH_RECORDS);
+        expect(Buffer.byteLength(batch.map((record) => JSON.stringify(record) + "\n").join(""))).toBeLessThanOrEqual(MAX_BATCH_BYTES);
+      }
+      expect(forwarder.state).toMatchObject({ acceptedRecords: count + 1, droppedWhileBusy: 0, failedBatches: 0 });
+    } finally {
+      releaseFirst();
+      await forwarder.stop();
+    }
+  });
+
+  it("waits for the new POST acknowledgement after a reused socket emits its idle timeout", async () => {
+    const http = require("node:http") as typeof import("node:http");
+    const request = http.request;
+    let injected = false;
+    const spy = vi.spyOn(http, "request").mockImplementation((...args) => {
+      const pending = Reflect.apply(request, http, args) as ClientRequest;
+      pending.once("socket", (socket) => {
+        if (!pending.reusedSocket || injected) return;
+        pending.once("finish", () => {
+          injected = true;
+          socket.emit("timeout");
+        });
+      });
+      return pending;
+    });
+    const received: number[] = [];
+    const server = createServer((incoming, response) => {
+      let body = "";
+      incoming.setEncoding("utf8");
+      incoming.on("data", (chunk) => { body += chunk; });
+      incoming.on("end", () => {
+        for (const line of body.trim().split("\n")) {
+          const record = JSON.parse(line);
+          if (typeof record.seq === "number") received.push(record.seq);
+        }
+        response.writeHead(200, { "content-length": 0 }).end();
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Mock receiver did not bind.");
+    const child = mockDockerChild();
+    const forwarder = createForwarder({ endpoint: `http://127.0.0.1:${address.port}/insert/jsonline`, sourceFactory: () => child });
+    const running = forwarder.start();
+    try {
+      for (let seq = 0; seq < MAX_BATCH_RECORDS - 1; seq += 1) {
+        child.stdout.write(`2026-12-11T07:02:38Z [info] [test] seq=${seq}\n`);
+      }
+      await waitFor(() => forwarder.state.forwardedRecords === MAX_BATCH_RECORDS);
+      child.stdout.write(`2026-12-11T07:02:39Z [info] [test] seq=${MAX_BATCH_RECORDS - 1}\n`);
+      await forwarder.stop();
+      await running;
+      expect(injected).toBe(true);
+      expect(forwarder.state).toMatchObject({ failedBatches: 0, unconfirmedSourceRecords: 0 });
+      expect(received).toEqual(Array.from({ length: MAX_BATCH_RECORDS }, (_, seq) => seq));
+    } finally {
+      spy.mockRestore();
+      server.closeAllConnections();
+      await forwarder.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 
