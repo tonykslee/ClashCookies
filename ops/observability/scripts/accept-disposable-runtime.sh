@@ -217,7 +217,7 @@ run_fixture() {
   if [[ "$phase" == first ]]; then
     script='printf "%s\\n" "[info] [interaction] stage=command_outcome command=accounts subcommand=root user=123456789012345678 guild=987654321098765432 interaction=111111111111111111 runId=fixture:first durationMs=42 status=completed outcome=handler_completed token=[REDACTED] privateContent=[REDACTED]"; printf "%s\\n" "[info] [scheduler] event=cycle_complete status=success"; printf "%s\\n" "[warn] [console] event=fixture_stderr status=observed" >&2; sleep 20'
   else
-    script='printf "%s\\n" "[info] [scheduler] event=cycle_complete status=success"; printf "%s\\n" "[error] [interaction] stage=command_outcome command=todo subcommand=root user=222222222222222222 guild=987654321098765432 interaction=222222222222222222 runId=fixture:second durationMs=91 status=failed outcome=handler_failed errorCategory=upstream_api errorCode=HTTP_503 exception=HTTP_503" >&2; sleep 20'
+    script='printf "%s\\n" "[info] [scheduler] event=cycle_complete status=success"; printf "%s\\n" "[error] [interaction] stage=command_outcome command=todo subcommand=root user=222222222222222222 guild=987654321098765432 interaction=222222222222222222 runId=fixture:second durationMs=91 source=slash_command status=failed outcome=handler_failed errorCategory=upstream_api errorCode=HTTP_503 status=503 exception=HTTP_503" >&2; sleep 20'
   fi
   # Create before starting so a container that fails to start is still owned and removed.
   app_container_id="$(docker create --name clashcookies-app --log-driver=json-file --log-opt max-size=10m --log-opt max-file=3 alpine:3.20 sh -c "$script")"
@@ -424,12 +424,27 @@ query_panel "Command latency" >"$tmp_dir/command-latency.result"
 query_panel "Command failures" >"$tmp_dir/command-failures.result"
 query_panel "Severity trend" >"$tmp_dir/severity.result"
 query_panel "Data freshness evidence" >"$tmp_dir/freshness.result"
+query_panel "Last forwarded record" >"$tmp_dir/last-forwarded.result"
+
+latest_source="$tmp_dir/latest-source.json"
+if ! curl -fsS --data-urlencode 'query=_time:15m source:docker-jsonfile | sort by (_time desc) | limit 1 | fields _time' \
+  "$victoria_url/select/logsql/query" >"$latest_source"; then
+  record_acceptance_failure "latest_source" "query" "VictoriaLogs source query failed"
+fi
+collision_source="$tmp_dir/collision-source.json"
+if ! curl -fsS --data-urlencode 'query=_time:15m source:docker-jsonfile app_source:=slash_command status:=failed | limit 1' \
+  "$victoria_url/select/logsql/query" >"$collision_source"; then
+  record_acceptance_failure "structured_collision" "query" "VictoriaLogs collision query failed"
+elif ! jq -e '(.structured_conflicts | fromjson | .status) == [503] and (.errorCode == "HTTP_503") and (._msg | contains("status=503"))' "$collision_source" >/dev/null || [[ ! -s "$collision_source" ]]; then
+  record_acceptance_failure "structured_collision" "fields" "expected canonical status, application source, and diagnostic status"
+fi
 
 semantic_results="$tmp_dir/semantic-results.json"
-python3 - "$panel_results" "$fixture_user_id" "$fixture_second_user_id" >"$semantic_results" <<'PY'
+python3 - "$panel_results" "$fixture_user_id" "$fixture_second_user_id" "$latest_source" >"$semantic_results" <<'PY'
+from datetime import datetime, timezone
 import json, sys
 panels = json.load(open(sys.argv[1], encoding="utf-8"))
-user_id, second_user_id = sys.argv[2:]
+user_id, second_user_id, latest_source = sys.argv[2:]
 def number(value): return float(value) if value is not None else None
 def rows(title): return panels.get(title, {}).get("rows", [])
 def metric(row, name, value):
@@ -443,7 +458,21 @@ check("command usage todo", any(str(r.get("command")) == "todo" and str(r.get("u
 check("command latency accounts", any(str(r.get("command")) == "accounts" and metric(r, "avg_duration_ms", 42) for r in rows("Command latency")), "Command latency")
 check("command failures todo", any(str(r.get("command")) == "todo" and str(r.get("errorCategory")) == "upstream_api" and metric(r, "failures", 1) for r in rows("Command failures")), "Command failures")
 check("severity error", any(str(r.get("level")) == "error" and metric(r, "log_count", 1) for r in rows("Severity trend")), "Severity trend")
-check("freshness cycle complete", any(str(r.get("event")) == "cycle_complete" and metric(r, "completions", 2) for r in rows("Data freshness evidence")), "Data freshness evidence")
+# Grafana may put the fixture's two completion events in adjacent time buckets.
+completion_values = [
+    number(r.get("Value")) for r in rows("Data freshness evidence")
+    if r.get("event") == "cycle_complete" and r.get("__name__") == "completions"
+]
+check("freshness cycle complete", all(v is not None and v > 0 and v.is_integer() for v in completion_values)
+      and sum(completion_values) == 2, "Data freshness evidence")
+try:
+    latest = json.load(open(latest_source, encoding="utf-8"))["_time"]
+    elapsed = datetime.fromisoformat(latest.replace("Z", "+00:00")) - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    timestamp_ms = elapsed // datetime.resolution // 1000
+except (ValueError, KeyError):
+    timestamp_ms = None
+last_rows = rows("Last forwarded record")
+check("latest source timestamp", timestamp_ms is not None and len(last_rows) == 1 and last_rows[0].get("Time") == timestamp_ms, "Last forwarded record")
 print(json.dumps(failures, separators=(",", ":")))
 PY
 
