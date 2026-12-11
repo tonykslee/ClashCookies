@@ -27,11 +27,29 @@ export type BaseSwapPhaseTiming = {
   warEndMs: number | null;
 };
 
+/** Purpose: identify the exact persisted CWL lineup a base-swap roster was resolved from. */
+export type BaseSwapCwlLineupIdentity = {
+  season: string;
+  roundDay: number;
+  roundState: string;
+  source: "preparation_snapshot" | "current_round";
+  opponentTag: string | null;
+  startTime: Date | null;
+  sourceUpdatedAt: Date | null;
+};
+
+/** Purpose: lineup member whose in-game map position is missing or conflicting, so it is never position-addressable. */
+export type BaseSwapUnpositionedMember = Omit<BaseSwapRosterMember, "position">;
+
 export type BaseSwapRosterResolution = {
   clanKind: BaseSwapClanKind;
   clanTag: string;
   clanName: string;
   rosterMembers: BaseSwapRosterMember[];
+  /** CWL only: lineup members with a missing or duplicated map position (selectable only through preview correction). */
+  unpositionedMembers?: BaseSwapUnpositionedMember[];
+  /** CWL only: identity of the persisted lineup the positions came from. */
+  cwlLineup?: BaseSwapCwlLineupIdentity | null;
   phaseTiming: BaseSwapPhaseTiming | null;
   currentWarIdentity: {
     warId: string | number | null;
@@ -141,18 +159,46 @@ function toPositiveIntegerOrNull(value: unknown): number | null {
   return parsed > 0 ? parsed : null;
 }
 
-function resolveBaseSwapRosterPosition(input: {
-  mapPosition: number | null | undefined;
-  fallbackIndex: number;
-}): number {
-  if (
-    typeof input.mapPosition === "number" &&
-    Number.isFinite(input.mapPosition) &&
-    Math.trunc(input.mapPosition) > 0
-  ) {
-    return Math.trunc(input.mapPosition);
+/**
+ * Purpose: split a persisted CWL lineup into position-addressable members and unpositioned members.
+ * A member is addressable only when its persisted map position is a positive integer held by exactly one member;
+ * missing or duplicated positions are never fabricated or silently resolved to one of the claimants.
+ */
+export function partitionCwlLineupByMapPosition(
+  members: ReadonlyArray<BaseSwapUnpositionedMember & { mapPosition: number | null | undefined }>,
+): {
+  positioned: BaseSwapRosterMember[];
+  unpositioned: BaseSwapUnpositionedMember[];
+} {
+  const seenTags = new Set<string>();
+  const uniqueMembers = members.filter((member) => {
+    if (seenTags.has(member.playerTag)) return false;
+    seenTags.add(member.playerTag);
+    return true;
+  });
+  const claimsByPosition = new Map<number, number>();
+  const positionOf = (value: number | null | undefined): number | null =>
+    typeof value === "number" && Number.isFinite(value) && Math.trunc(value) > 0
+      ? Math.trunc(value)
+      : null;
+  for (const member of uniqueMembers) {
+    const position = positionOf(member.mapPosition);
+    if (position === null) continue;
+    claimsByPosition.set(position, (claimsByPosition.get(position) ?? 0) + 1);
   }
-  return input.fallbackIndex + 1;
+  const positioned: BaseSwapRosterMember[] = [];
+  const unpositioned: BaseSwapUnpositionedMember[] = [];
+  for (const member of uniqueMembers) {
+    const { mapPosition, ...rest } = member;
+    const position = positionOf(mapPosition);
+    if (position !== null && claimsByPosition.get(position) === 1) {
+      positioned.push({ ...rest, position });
+    } else {
+      unpositioned.push(rest);
+    }
+  }
+  positioned.sort((a, b) => a.position - b.position);
+  return { positioned, unpositioned };
 }
 
 function buildPhaseTimingLineSource(input: {
@@ -381,6 +427,15 @@ async function loadCwlBaseSwapRoster(input: {
           startTime: currentPreparation.startTime,
           endTime: currentPreparation.endTime,
           members: currentPreparation.members,
+          identity: {
+            season: currentPreparation.season,
+            roundDay: currentPreparation.roundDay,
+            roundState: currentPreparation.roundState,
+            source: "preparation_snapshot" as const,
+            opponentTag: currentPreparation.opponentTag ?? null,
+            startTime: currentPreparation.startTime ?? null,
+            sourceUpdatedAt: currentPreparation.sourceUpdatedAt ?? null,
+          },
         }
       : !currentPreparation && currentRound?.members?.length && currentRound.members.length > 0
         ? {
@@ -389,6 +444,15 @@ async function loadCwlBaseSwapRoster(input: {
             startTime: currentRound.startTime,
             endTime: currentRound.endTime,
             members: currentRound.members,
+            identity: {
+              season: currentRound.season,
+              roundDay: currentRound.roundDay,
+              roundState: currentRound.roundState,
+              source: "current_round" as const,
+              opponentTag: currentRound.opponentTag ?? null,
+              startTime: currentRound.startTime ?? null,
+              sourceUpdatedAt: currentRound.sourceUpdatedAt ?? null,
+            },
           }
         : null;
 
@@ -399,33 +463,38 @@ async function loadCwlBaseSwapRoster(input: {
     };
   }
 
-  const rosterMembers = activeLineup.members
-    .map<BaseSwapRosterMember | null>((member, index) => {
+  const lineupMembers = activeLineup.members
+    .map((member) => {
       const playerTag = normalizeClanTag(member.playerTag);
       if (!playerTag) return null;
       return {
-        position: resolveBaseSwapRosterPosition({
-          mapPosition: member.mapPosition,
-          fallbackIndex: index,
-        }),
+        mapPosition: member.mapPosition,
         playerTag,
         playerName: normalizeDisplayName(member.playerName) ?? "Unknown",
         townhallLevel: toPositiveIntegerOrNull(member.townHall),
-        discordUserId: null,
+        discordUserId: null as string | null,
       };
     })
-    .filter(isBaseSwapRosterMember);
+    .filter((member): member is NonNullable<typeof member> => member !== null);
+  const partition = partitionCwlLineupByMapPosition(lineupMembers);
 
   const links = await listPlayerLinksForClanMembers({
-    memberTagsInOrder: rosterMembers.map((member) => member.playerTag),
+    memberTagsInOrder: [
+      ...partition.positioned.map((member) => member.playerTag),
+      ...partition.unpositioned.map((member) => member.playerTag),
+    ],
   });
   const linkByTag = new Map(
     links.map((link) => [normalizeClanTag(link.playerTag), link]),
   );
-  const linkedRosterMembers = rosterMembers.map((member) => ({
+  const withLink = <T extends { playerTag: string }>(member: T): T & {
+    discordUserId: string | null;
+  } => ({
     ...member,
     discordUserId: linkByTag.get(member.playerTag)?.discordUserId ?? null,
-  }));
+  });
+  const linkedRosterMembers = partition.positioned.map(withLink);
+  const linkedUnpositioned = partition.unpositioned.map(withLink);
 
   return {
     ok: true,
@@ -437,6 +506,8 @@ async function loadCwlBaseSwapRoster(input: {
         normalizeDisplayName(trackedClan.name) ??
         formatClanTagForDisplay(input.clanTag),
       rosterMembers: linkedRosterMembers,
+      unpositionedMembers: linkedUnpositioned,
+      cwlLineup: activeLineup.identity,
       currentWarIdentity: null,
       phaseTiming: buildPhaseTimingLineSource({
         roundState: activeLineup.roundState,
@@ -555,7 +626,8 @@ export async function buildBaseSwapClanAutocompleteChoices(input?: {
 export async function resolveBaseSwapRosterForClan(input: {
   clanRef: string;
   guildId: string | null;
-  cocService: CoCService;
+  /** Needed only for FWA rosters; CWL rosters resolve from persisted lineup state. */
+  cocService?: CoCService;
   season?: string;
 }): Promise<BaseSwapRosterResolutionResult> {
   const parsed = normalizeBaseSwapClanReference(input.clanRef);
@@ -577,7 +649,7 @@ export async function resolveBaseSwapRosterForClan(input: {
     const result = await loadFwaBaseSwapRoster({
       clanTag: parsed.clanTag,
       guildId: input.guildId,
-      cocService: input.cocService,
+      cocService: input.cocService ?? new CoCService(),
     });
     return result;
   }
@@ -629,7 +701,7 @@ export async function resolveBaseSwapRosterForClan(input: {
     const result = await loadFwaBaseSwapRoster({
       clanTag: parsed.clanTag,
       guildId: input.guildId,
-      cocService: input.cocService,
+      cocService: input.cocService ?? new CoCService(),
     });
     return result;
   }
