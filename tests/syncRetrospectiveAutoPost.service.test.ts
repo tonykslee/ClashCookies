@@ -1,5 +1,6 @@
 import { ChannelType, PermissionFlagsBits } from "discord.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { dozzleLog } from "../src/helper/dozzleLogger";
 import {
   SyncRetrospectiveAutoPostService,
   SYNC_RETROSPECTIVE_AUTO_POST_EVENT_TYPE,
@@ -119,7 +120,7 @@ function makeDependencies(overrides: {
     endedParticipantClanCount: 1,
   };
   const retrospectiveService = {
-    getCompletionState: vi.fn().mockResolvedValue(completion),
+    getCompletionStates: vi.fn(async (cycles: unknown[]) => cycles.map(() => completion)),
     getBySyncNumber: vi.fn().mockResolvedValue(makeResult()),
   };
   const routing = {
@@ -142,6 +143,43 @@ afterEach(() => {
 });
 
 describe("SyncRetrospectiveAutoPostService", () => {
+  it("counts unchanged skips on every cycle and logs only transitions before a late delivery", async () => {
+    const debug = vi.spyOn(dozzleLog, "debug").mockImplementation(() => undefined);
+    const deps = makeDependencies({
+      completion: {
+        complete: false, completedAt: null, reason: "incomplete_history", participantClanCount: 1, endedParticipantClanCount: 0,
+      },
+    });
+    const service = new SyncRetrospectiveAutoPostService(
+      deps.client, deps.routing as any, deps.retrospectiveService as any, deps.db as any,
+    );
+    try {
+      for (let cycle = 0; cycle < 2; cycle += 1) {
+        expect(await service.runCycle(completedAt)).toMatchObject({ skipped: 1, skippedByReason: { incomplete_history: 1 } });
+      }
+      expect(debug.mock.calls.filter(([message]) => String(message).includes("event=skip "))).toHaveLength(1);
+      expect(debug.mock.calls.filter(([message]) => String(message).includes("event=reconciliation_summary"))).toHaveLength(1);
+
+      deps.retrospectiveService.getCompletionStates.mockResolvedValueOnce([
+        { complete: false, completedAt: null, reason: "completion_time_unavailable", participantClanCount: 1, endedParticipantClanCount: 0 },
+      ]);
+      expect(await service.runCycle(completedAt)).toMatchObject({
+        skipped: 1, skippedByReason: { completion_time_unavailable: 1 },
+      });
+      expect(debug).toHaveBeenCalledWith(expect.stringContaining("reason=completion_time_unavailable"));
+
+      deps.retrospectiveService.getCompletionStates.mockResolvedValueOnce([
+        { complete: true, completedAt, reason: "complete", participantClanCount: 1, endedParticipantClanCount: 1 },
+      ]);
+      expect(await service.runCycle(completedAt)).toMatchObject({ delivered: 1, skipped: 0 });
+      expect(await service.runCycle(completedAt)).toMatchObject({ delivered: 0, skippedByReason: { terminal_delivery: 1 } });
+      expect(deps.retrospectiveService.getCompletionStates).toHaveBeenCalledTimes(4);
+      expect(deps.send).toHaveBeenCalledTimes(1);
+    } finally {
+      debug.mockRestore();
+    }
+  });
+
   it.each(["delivered", "suppressed"] as const)(
     "filters 100 %s candidates before any routing or completion lookup",
     async (status) => {
@@ -167,7 +205,7 @@ describe("SyncRetrospectiveAutoPostService", () => {
       expect(deps.db.syncEvent.findMany).toHaveBeenCalledTimes(1);
       expect(deps.routing.getRoutingConfigForType).not.toHaveBeenCalled();
       expect(deps.routing.getSyncRetrospectiveEnabledAt).not.toHaveBeenCalled();
-      expect(deps.retrospectiveService.getCompletionState).not.toHaveBeenCalled();
+      expect(deps.retrospectiveService.getCompletionStates).not.toHaveBeenCalled();
       expect(deps.client.guilds.fetch).not.toHaveBeenCalled();
       expect(deps.send).not.toHaveBeenCalled();
     },
@@ -187,7 +225,7 @@ describe("SyncRetrospectiveAutoPostService", () => {
 
     expect(deps.routing.getRoutingConfigForType).toHaveBeenCalledTimes(1);
     expect(deps.routing.getSyncRetrospectiveEnabledAt).not.toHaveBeenCalled();
-    expect(deps.retrospectiveService.getCompletionState).not.toHaveBeenCalled();
+    expect(deps.retrospectiveService.getCompletionStates).not.toHaveBeenCalled();
   });
 
   it("deduplicates enabledAt and channel lookups per enabled guild", async () => {
@@ -201,7 +239,8 @@ describe("SyncRetrospectiveAutoPostService", () => {
     expect(custom.routing.getRoutingConfigForType).toHaveBeenCalledTimes(1);
     expect(custom.routing.getSyncRetrospectiveEnabledAt).toHaveBeenCalledTimes(1);
     expect(custom.routing.getChannelId).not.toHaveBeenCalled();
-    expect(custom.retrospectiveService.getCompletionState).toHaveBeenCalledTimes(3);
+    expect(custom.retrospectiveService.getCompletionStates).toHaveBeenCalledWith(candidates);
+    expect(custom.retrospectiveService.getCompletionStates).toHaveBeenCalledTimes(1);
 
     const botLog = makeDependencies({ candidates, routingMode: "BOT_LOG" });
     await new SyncRetrospectiveAutoPostService(
@@ -293,7 +332,7 @@ describe("SyncRetrospectiveAutoPostService", () => {
 
     expect(summary.failed).toBe(1);
     expect(deps.routing.getRoutingConfigForType).toHaveBeenCalledTimes(1);
-    expect(deps.retrospectiveService.getCompletionState).not.toHaveBeenCalled();
+    expect(deps.retrospectiveService.getCompletionStates).not.toHaveBeenCalled();
   });
 
   it("does not read completion, claim, or send when disabled", async () => {
@@ -306,7 +345,7 @@ describe("SyncRetrospectiveAutoPostService", () => {
     ).runCycle(completedAt);
 
     expect(summary.delivered).toBe(0);
-    expect(deps.retrospectiveService.getCompletionState).not.toHaveBeenCalled();
+    expect(deps.retrospectiveService.getCompletionStates).not.toHaveBeenCalled();
     expect(deps.db.syncEvent.create).not.toHaveBeenCalled();
     expect(deps.send).not.toHaveBeenCalled();
   });
@@ -340,7 +379,7 @@ describe("SyncRetrospectiveAutoPostService", () => {
     });
 
     await service.runCycle(completedAt);
-    expect(deps.retrospectiveService.getCompletionState).toHaveBeenCalledTimes(1);
+    expect(deps.retrospectiveService.getCompletionStates).toHaveBeenCalledTimes(1);
     expect(deps.send).toHaveBeenCalledTimes(1);
   });
 
@@ -365,7 +404,7 @@ describe("SyncRetrospectiveAutoPostService", () => {
     expect(deps.send).not.toHaveBeenCalled();
     expect(deps.db.syncEvent.events.values().next().value.payload).toMatchObject({ status: "suppressed", reason: "completed_before_enabled" });
     await service.runCycle(completedAt);
-    expect(deps.retrospectiveService.getCompletionState).toHaveBeenCalledTimes(1);
+    expect(deps.retrospectiveService.getCompletionStates).toHaveBeenCalledTimes(1);
   });
 
   it("does not steal a fresh claimed reservation while suppressing", async () => {
@@ -400,7 +439,7 @@ describe("SyncRetrospectiveAutoPostService", () => {
     await new SyncRetrospectiveAutoPostService(
       deps.client, deps.routing as any, deps.retrospectiveService as any, deps.db as any,
     ).runCycle(completedAt);
-    expect(deps.retrospectiveService.getCompletionState).toHaveBeenCalledTimes(1);
+    expect(deps.retrospectiveService.getCompletionStates).toHaveBeenCalledTimes(1);
   });
 
   it("counts claim and suppression database failures as failures", async () => {
@@ -444,7 +483,7 @@ describe("SyncRetrospectiveAutoPostService", () => {
       deps.client, deps.routing as any, deps.retrospectiveService as any, deps.db as any,
     ).runCycle(completedAt);
 
-    expect(summary).toEqual({ candidates: 0, complete: 0, suppressed: 0, delivered: 0, skipped: 0, failed: 0 });
+    expect(summary).toEqual({ candidates: 0, complete: 0, suppressed: 0, delivered: 0, skipped: 0, skippedByReason: {}, failed: 0 });
     expect(deps.db.syncCycle.findMany).not.toHaveBeenCalled();
     expect(deps.db.syncEvent.create).not.toHaveBeenCalled();
     expect(deps.send).not.toHaveBeenCalled();

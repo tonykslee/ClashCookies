@@ -51,12 +51,17 @@ type AutoPostDb = {
   syncEvent: any;
 };
 
+type SkipReason = Exclude<SyncRetrospectiveCompletionState["reason"], "complete">
+  | "terminal_delivery" | "routing_disabled" | "enabled_at_unavailable"
+  | "destination_unconfigured" | "suppression_in_flight" | "delivery_in_flight";
+
 export type SyncRetrospectiveAutoPostSummary = {
   candidates: number;
   complete: number;
   suppressed: number;
   delivered: number;
   skipped: number;
+  skippedByReason: Partial<Record<SkipReason, number>>;
   failed: number;
 };
 
@@ -67,6 +72,7 @@ function zeroSummary(): SyncRetrospectiveAutoPostSummary {
     suppressed: 0,
     delivered: 0,
     skipped: 0,
+    skippedByReason: {},
     failed: 0,
   };
 }
@@ -141,15 +147,45 @@ function suppressedPayload(candidate: SyncCycleCandidate) {
 
 /** Purpose: reconcile recent completed sync retrospectives into one durable public delivery per sync. */
 export class SyncRetrospectiveAutoPostService {
+  private previousEvidenceSkips = new Map<string, SkipReason>();
+  private previousSummary = "";
+
   constructor(
     private readonly client: Client,
     private readonly botLogChannels: Pick<BotLogChannelService, "getRoutingConfigForType" | "getChannelId" | "getSyncRetrospectiveEnabledAt"> = botLogChannelService,
-    private readonly retrospectiveService: Pick<SyncRetrospectiveService, "getCompletionState" | "getBySyncNumber"> = new SyncRetrospectiveService(),
+    private readonly retrospectiveService: Pick<SyncRetrospectiveService, "getCompletionStates" | "getBySyncNumber"> = new SyncRetrospectiveService(),
     private readonly db: AutoPostDb = prisma as unknown as AutoPostDb,
   ) {}
 
   async runCycle(now: Date = new Date()): Promise<SyncRetrospectiveAutoPostSummary> {
     const summary = zeroSummary();
+    const evidenceSkips = new Map<string, SkipReason>();
+    const recordSkip = (reason: SkipReason, count = 1) => {
+      summary.skipped += count;
+      summary.skippedByReason[reason] = (summary.skippedByReason[reason] ?? 0) + count;
+    };
+    const recordEvidenceSkip = (candidate: SyncCycleCandidate, reason: SkipReason) => {
+      recordSkip(reason);
+      const key = syncEventKey(identityFor(candidate));
+      if (this.previousEvidenceSkips.get(key) !== reason) {
+        dozzleLog.debug(
+          `[retrospective-auto-post] event=skip guild_id=${candidate.guildId} sync_number=${candidate.syncNumber} reason=${reason}`,
+        );
+      }
+      evidenceSkips.set(key, reason);
+    };
+    const finish = () => {
+      this.previousEvidenceSkips = evidenceSkips;
+      const reasons = Object.entries(summary.skippedByReason).sort()
+        .map(([reason, count]) => `skip_${reason}=${count}`);
+      const message = `[retrospective-auto-post] event=reconciliation_summary candidates=${summary.candidates} complete=${summary.complete} suppressed=${summary.suppressed} delivered=${summary.delivered} skipped=${summary.skipped} failed=${summary.failed}${reasons.length ? " " + reasons.join(" ") : ""}`;
+      if (message !== this.previousSummary || summary.failed || summary.delivered || summary.suppressed) {
+        const log = summary.delivered > 0 ? dozzleLog.info : dozzleLog.debug;
+        log(message);
+      }
+      this.previousSummary = message;
+      return summary;
+    };
     if (isMirrorPollingMode(process.env)) {
       dozzleLog.debug("[retrospective-auto-post] event=reconciliation outcome=skip reason=mirror");
       return summary;
@@ -166,7 +202,7 @@ export class SyncRetrospectiveAutoPostService {
       .map(normalizeCandidate)
       .filter((candidate): candidate is SyncCycleCandidate => candidate !== null);
     summary.candidates = candidates.length;
-    if (candidates.length === 0) return summary;
+    if (candidates.length === 0) return finish();
 
     const events = (await this.db.syncEvent.findMany({
       where: {
@@ -183,10 +219,10 @@ export class SyncRetrospectiveAutoPostService {
     const pendingCandidates = candidates.filter((candidate) => {
       const existing = eventsByKey.get(syncEventKey(identityFor(candidate)));
       if (!existing || !isTerminalDelivery(existing.payload)) return true;
-      summary.skipped += 1;
+      recordSkip("terminal_delivery");
       return false;
     });
-    if (pendingCandidates.length === 0) return summary;
+    if (pendingCandidates.length === 0) return finish();
 
     const candidatesByGuild = new Map<string, SyncCycleCandidate[]>();
     for (const candidate of pendingCandidates) {
@@ -206,18 +242,22 @@ export class SyncRetrospectiveAutoPostService {
           guildId,
           "sync-retrospective",
         );
-        if (!routing.configured || routing.routingMode === "DISABLED") continue;
+        if (!routing.configured || routing.routingMode === "DISABLED") {
+          recordSkip("routing_disabled", guildCandidates.length);
+          continue;
+        }
         const enabledAt = await this.botLogChannels.getSyncRetrospectiveEnabledAt(guildId);
         if (!enabledAt) {
-          dozzleLog.debug(
-            `[retrospective-auto-post] event=skip guild_id=${guildId} reason=enabled_at_unavailable`,
-          );
+          for (const candidate of guildCandidates) recordEvidenceSkip(candidate, "enabled_at_unavailable");
           continue;
         }
         const channelId = routing.routingMode === "CUSTOM"
           ? routing.channelId
           : await this.botLogChannels.getChannelId(guildId);
-        if (!channelId) continue;
+        if (!channelId) {
+          recordSkip("destination_unconfigured", guildCandidates.length);
+          continue;
+        }
         for (const candidate of guildCandidates) {
           enabledCandidates.push({ candidate, enabledAt, channelId });
         }
@@ -228,27 +268,26 @@ export class SyncRetrospectiveAutoPostService {
         summary.failed += 1;
       }
     }
-    if (enabledCandidates.length === 0) return summary;
+    if (enabledCandidates.length === 0) return finish();
 
-    for (const item of enabledCandidates) {
+    let completions: SyncRetrospectiveCompletionState[];
+    try {
+      completions = await this.retrospectiveService.getCompletionStates(enabledCandidates.map(({ candidate }) => candidate));
+    } catch (error) {
+      summary.failed += enabledCandidates.length;
+      dozzleLog.error(
+        `[retrospective-auto-post] event=completion_evidence_lookup_failed candidate_count=${enabledCandidates.length} error=${formatError(error)}`,
+      );
+      return finish();
+    }
+    for (const [index, item] of enabledCandidates.entries()) {
       const { candidate, enabledAt, channelId } = item;
       const identity = identityFor(candidate);
-      const existing = eventsByKey.get(syncEventKey(identity));
-      if (existing && isTerminalDelivery(existing.payload)) {
-        summary.skipped += 1;
-        continue;
-      }
 
       try {
-        const completion: SyncRetrospectiveCompletionState =
-          await this.retrospectiveService.getCompletionState({
-            guildId: candidate.guildId,
-            syncNumber: candidate.syncNumber,
-          });
+        const completion = completions[index];
         if (!completion.complete || !completion.completedAt) {
-          dozzleLog.debug(
-            `[retrospective-auto-post] event=skip guild_id=${candidate.guildId} sync_number=${candidate.syncNumber} reason=${completion.reason}`,
-          );
+          recordEvidenceSkip(candidate, completion.reason === "complete" ? "completion_time_unavailable" : completion.reason);
           continue;
         }
         summary.complete += 1;
@@ -271,7 +310,7 @@ export class SyncRetrospectiveAutoPostService {
               `[retrospective-auto-post] event=suppression_failed guild_id=${candidate.guildId} sync_number=${candidate.syncNumber} error=${suppression.reason}`,
             );
           } else {
-            summary.skipped += 1;
+            recordSkip(suppression.state === "terminal" ? "terminal_delivery" : "suppression_in_flight");
           }
           continue;
         }
@@ -290,7 +329,8 @@ export class SyncRetrospectiveAutoPostService {
           continue;
         }
         if (claim.state !== "claimed") {
-          summary.skipped += 1;
+          recordSkip(claim.reason === "already_delivered" || claim.reason === "already_suppressed"
+            ? "terminal_delivery" : "delivery_in_flight");
           continue;
         }
 
@@ -365,10 +405,6 @@ export class SyncRetrospectiveAutoPostService {
       }
     }
 
-    const log = summary.delivered > 0 ? dozzleLog.info : dozzleLog.debug;
-    log(
-      `[retrospective-auto-post] event=reconciliation_summary candidates=${summary.candidates} complete=${summary.complete} suppressed=${summary.suppressed} delivered=${summary.delivered} skipped=${summary.skipped} failed=${summary.failed}`,
-    );
-    return summary;
+    return finish();
   }
 }
