@@ -21,6 +21,8 @@ export const FWA_LAYOUT_LINK_PREFIX =
 
 export const FWA_LAYOUT_MIN_SUPPORTED_TOWNHALL = 8;
 
+export const FWA_LAYOUT_PAGE_MAX_ROWS = 100;
+
 export type FwaLayoutSeedRow = {
   Townhall: number;
   Type: FwaLayoutType;
@@ -116,6 +118,34 @@ export class FwaLayoutService {
       orderBy: [{ Type: "asc" }, { Townhall: "asc" }],
       include: { layoutRecord: true },
     }) as Promise<FwaCanonicalLayout[]>;
+  }
+
+  /**
+   * Purpose: read at most one bounded page of canonical designations, filtered in the database,
+   * with the number of matching rows. Same ordering as `listCanonical`.
+   */
+  async listCanonicalPage(input: {
+    type?: FwaLayoutType | null;
+    townhall?: number | null;
+    limit: number;
+  }): Promise<{ rows: FwaCanonicalLayout[]; total: number }> {
+    const take = Math.max(1, Math.min(Math.trunc(input.limit) || 1, FWA_LAYOUT_PAGE_MAX_ROWS));
+    const where: Prisma.FwaLayoutsWhereInput = {
+      ...(input.type ? { Type: input.type } : {}),
+      ...(input.townhall != null ? { Townhall: input.townhall } : {}),
+    };
+    const rows = (await this.db.fwaLayouts.findMany({
+      where,
+      orderBy: [{ Type: "asc" }, { Townhall: "asc" }],
+      take,
+      include: { layoutRecord: true },
+    })) as FwaCanonicalLayout[];
+    // A short page already holds every match; only a full page needs a count.
+    const total =
+      rows.length < take
+        ? rows.length
+        : Math.max(rows.length, await this.db.fwaLayouts.count({ where }));
+    return { rows, total };
   }
 
   /** Purpose: delegate exact-link lookup to the shared LayoutService without duplicating persistence queries. */

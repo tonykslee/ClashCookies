@@ -528,6 +528,7 @@ async function replyPrivate(
 
 export const Layout: Command = {
   name: "layout",
+  enforcedAudience: { audience: "administrator" },
   description: "Create or update a tracked Clash layout post",
   options: [
     {
