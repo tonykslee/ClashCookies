@@ -3,6 +3,8 @@
 #
 # DUSK_API_SITE      production: api.duskhq.xyz (Caddy obtains and renews the certificate itself)
 # DUSK_API_UPSTREAM  production: clashcookies-app:8081 (private Docker network name, never published)
+# DUSK_API_DOCS_DIR  /srv/docs (read-only mount of ops/ingress/docs: the page and pinned Swagger UI files)
+# DUSK_API_SPEC_DIR  /srv/spec (read-only mount of docs/api/openapi.json, the single API contract)
 # Tests set DUSK_API_SITE to an http:// address so no certificate is needed.
 {
 	admin off
@@ -86,6 +88,39 @@
 			# A short deadline for a restarting app, so callers get a clean 503 quickly.
 			lb_try_duration 2s
 			lb_try_interval 250ms
+		}
+	}
+
+	# Interactive documentation: six fixed GET-only URLs, matched exactly like the API routes, and
+	# served by Caddy itself from read-only files. The page makes no request except to this origin.
+	@docs path_regexp docs ^/docs(/openapi\.json|/init\.js|/assets/(swagger-ui\.css|swagger-ui-bundle\.js))?$
+	handle @docs {
+		@docsNotGet not method GET
+		handle @docsNotGet {
+			header Allow GET
+			error "method not allowed" 405
+		}
+		header {
+			Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+			X-Frame-Options DENY
+		}
+		encode zstd gzip
+		@docsSpec path /docs/openapi.json
+		handle @docsSpec {
+			root * {$DUSK_API_SPEC_DIR:/srv/spec}
+			rewrite * /openapi.json
+			file_server
+		}
+		@docsPage path /docs
+		handle @docsPage {
+			root * {$DUSK_API_DOCS_DIR:/srv/docs}
+			rewrite * /index.html
+			file_server
+		}
+		handle {
+			uri strip_prefix /docs
+			root * {$DUSK_API_DOCS_DIR:/srv/docs}
+			file_server
 		}
 	}
 

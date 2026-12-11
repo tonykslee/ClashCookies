@@ -89,7 +89,7 @@ check "process count capped" test "$(inspect '{{.HostConfig.PidsLimit}}')" = 128
 check "restart policy unless-stopped" test "$(inspect '{{.HostConfig.RestartPolicy.Name}}')" = unless-stopped
 check "log rotation bounded (10m x 3)" test "$(inspect '{{index .HostConfig.LogConfig.Config "max-size"}} {{index .HostConfig.LogConfig.Config "max-file"}}')" = "10m 3"
 check "attached only to the scratch network" test "$(inspect '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}')" = "$net "
-check "no docker socket or host mount other than the read-only Caddyfile" test "$(inspect '{{range .Mounts}}{{.Destination}}:{{.RW}} {{end}}' | tr ' ' '\n' | sort | tr '\n' ' ')" = " /data:true /etc/caddy/Caddyfile:false "
+check "no docker socket or host mount other than the read-only Caddyfile, documentation files and OpenAPI file" test "$(inspect '{{range .Mounts}}{{.Destination}}:{{.RW}} {{end}}' | tr ' ' '\n' | sort | tr '\n' ' ')" = " /data:true /etc/caddy/Caddyfile:false /srv/docs:false /srv/spec/openapi.json:false "
 check "image is the pinned digest" test "$(docker inspect "$front_container" --format '{{.Image}}')" = "$(docker image inspect "$image" --format '{{.Id}}')"
 check "only the front port is published, on loopback (scratch override of the 80/443 mapping)" test "$(docker port "$front_container" | tr '\n' ' ')" = "80/tcp -> 127.0.0.1:$front_port "
 check "upstream publishes nothing" test -z "$(docker port clashcookies-app)"
@@ -98,6 +98,25 @@ wait_for 200 /api/v1/commands 15 && grep -q first "$work/body" && pass "allowed 
 for path in /healthz /metrics /api/v1/commands/ /API/V1/commands "/api/v1/commands/../healthz"; do
   [ "$(get "$path")" = 404 ] && ! grep -q standin "$work/body" && pass "404 without upstream contact: $path" || fail "404 for $path"
 done
+
+# Interactive documentation: served by Caddy itself from read-only files, pinned by SHA-256, with the
+# repository's single OpenAPI file mounted unchanged. None of it may reach the upstream.
+docs_status() { curl -s -m 5 -o "$work/doc" -D "$work/doc.headers" -w '%{http_code}' "http://127.0.0.1:$front_port$1" || true; }
+repo_root=$(cd "$here/../.." && pwd)
+[ "$(docs_status /docs)" = 200 ] && grep -qi '^content-security-policy:.*connect-src .self.' "$work/doc.headers" && ! grep -q standin "$work/doc" \
+  && pass "/docs serves the page with a same-origin-only CSP, without contacting the upstream" || fail "/docs"
+[ "$(docs_status /docs/openapi.json)" = 200 ] && cmp -s "$work/doc" "$repo_root/docs/api/openapi.json" \
+  && pass "/docs/openapi.json is byte-identical to docs/api/openapi.json (single source of truth)" || fail "openapi.json differs"
+docs_ok=1
+while read -r hash file; do
+  case "$file" in init.js) url=/docs/init.js ;; index.html) continue ;; *) url=/docs/$file ;; esac
+  [ "$(docs_status "$url")" = 200 ] && [ "$(sha256sum "$work/doc" | cut -d' ' -f1)" = "$hash" ] || { docs_ok=0; echo "mismatch: $url" >&2; }
+done <"$here/docs/SHA256SUMS"
+[ "$docs_ok" = 1 ] && pass "served init.js and Swagger UI files match the pinned SHA-256 list" || fail "pinned asset hashes"
+for path in /docs/ /DOCS /docs/index.html /docs/SHA256SUMS /docs/assets/README.md /docs/assets/LICENSE /docs/assets/init.js /docs/openapi.json/; do
+  [ "$(docs_status "$path")" = 404 ] && ! grep -q standin "$work/doc" && pass "404 for unlisted documentation path: $path" || fail "404 for $path"
+done
+[ "$(curl -s -m 5 -o /dev/null -X POST -w '%{http_code}' "http://127.0.0.1:$front_port/docs")" = 405 ] && pass "POST /docs is 405" || fail "POST /docs"
 
 # Upstream destroyed: clean fast 503, never a hang or an upstream address.
 docker rm -f clashcookies-app >/dev/null
@@ -114,10 +133,13 @@ second_ip=$(docker inspect clashcookies-app --format "{{(index .NetworkSettings.
 started=$SECONDS
 wait_for 200 /api/v1/commands 20 && grep -q second "$work/body" \
   && pass "recovered automatically to the recreated upstream in $((SECONDS - started))s (Caddy untouched)" || fail "recovery"
+[ "$(docs_status /docs)" = 200 ] && [ "$(docs_status /docs/openapi.json)" = 200 ] \
+  && pass "documentation is served the whole time, including while the app is down" || fail "documentation during outage"
 check "ingress container was not restarted" test "$(inspect '{{.RestartCount}} {{.State.Running}}')" = "0 true"
 
 # Nothing caller-controlled in the container log.
 get "/api/v1/commands?SENTINEL_QUERY=SENTINEL_VALUE" >/dev/null
+curl -s -m 5 -o /dev/null -H 'Authorization: Bearer SENTINEL_TOKEN' "http://127.0.0.1:$front_port/docs?SENTINEL_DOCS_QUERY=1" || true
 curl -s -m 5 -o /dev/null -H 'Cookie: SENTINEL_COOKIE=1' -H 'X-Probe: SENTINEL_HEADER' "http://127.0.0.1:$front_port/api/v1/SENTINEL_PATH" || true
 sleep 1
 logs=$(docker logs "$front_container" 2>&1)
