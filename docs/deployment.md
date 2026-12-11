@@ -515,3 +515,7 @@ Automatic restart is disabled; explicit committed-runtime restart is allowed
 only after revalidating the same immutable inputs. Production status remains
 `NO-GO` pending wrapper integration, live VM evidence, trust/authorization
 custody, migration policy, and controlled owner-approved release.
+
+## Dusk REST API HTTPS ingress
+
+The read-only [Dusk REST API](api/README.md) is exposed, once the owner approves activation, through a separate Caddy Compose project (`ops/ingress/`) on the production Docker network. It publishes only ports 80 and 443, never the API listener, health port or database, and does not change the immutable runtime's container contract, published port, env-file handling or deployment safeguards. API keys and `DUSK_API_*` settings live in the existing private runtime configuration file, which is applied by an activation (a committed-runtime restart refuses an edited file). Exact operator steps, rollback and credential handoff: [HTTPS ingress runbook](runbooks/dusk-api-https-ingress.md).

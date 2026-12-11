@@ -24,6 +24,8 @@ const TEXT_RULES: [RegExp, string][] = [
   [/[^\s@]+@[^\s@]+\.[a-z]{2,}/gi, ""],
   [/\b(?:[\w-]+\.)*(?:discord(?:app)?\.(?:com|net|gg|media)|dsc\.gg)\b\S*/gi, ""],
   [/\b(?:[a-z0-9-]+\.)+[a-z]{2,}\/\S*/gi, ""],
+  // Clash player tags identify a member's village; layout notes never need them.
+  [/(?<![\w&])#[0289PYLQGRJCUV]{4,12}(?![\w])/gi, ""],
   // @handles (including @everyone and @here), raw snowflake-length IDs and stray brackets.
   [/@[\w.]+/g, ""],
   [/\d{15,}/g, ""],

@@ -63,6 +63,8 @@ describe("toPublicText", () => {
     "someone@example.com",
     "@private_handle",
     "@everyone",
+    "#2PP0LCY",
+    "#p2ylj8cq",
   ])("removes %j entirely", (value) => {
     expect(toPublicText(value, 1000)).toBeNull();
   });
@@ -76,6 +78,13 @@ describe("toPublicText", () => {
     ).toBe("Anti-3 base, see the guide :fire:");
     expect(toPublicText("a < b > c <<script>>", 1000)).not.toMatch(/[<>]/);
     expect(toPublicText("[click](javascript:alert(1))", 1000)).not.toContain("javascript");
+  });
+
+  it("removes a player tag inside a sentence but keeps ordinary hash text", () => {
+    expect(toPublicText("Built by #2PP0LCY for CWL", 1000)).toBe("Built by for CWL");
+    expect(toPublicText("TH18 #1 base, 2 #3 attacks, #WAR", 1000)).toBe(
+      "TH18 #1 base, 2 #3 attacks, #WAR",
+    );
   });
 
   it("keeps ordinary layout notes, line breaks and emoji", () => {
