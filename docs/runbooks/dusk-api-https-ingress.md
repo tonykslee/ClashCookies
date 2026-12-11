@@ -33,7 +33,7 @@ Internet ──443/80──▶ dusk-ingress-caddy ──▶ clashcookies-app:808
 
 The API settings and keys live in the private runtime file (`DEPLOY_RUNTIME_ENV_FILE`). Reading `scripts/immutable_runtime_lifecycle.py` and proving it with `tests/test_immutable_runtime_lifecycle.py`:
 
-- **Activation applies the file.** `activate` builds the candidate contract from the file as it is at that moment, stops the incumbent by identity (`_stop_exact` checks labels, release and image, not its environment), starts the new container with `--env-file`, then verifies that container against the same file. An edit made *before dispatching an owner-approved activation* is therefore applied safely.
+- **Activation applies the file.** `activate` builds the candidate contract from the file as it is at that moment, stops the incumbent by identity (`_stop_exact` checks the singleton, labels, release and image, not its environment), starts the new container with `--env-file`, then verifies that container against the same file. An edit made *before dispatching an owner-approved activation* is therefore applied safely.
 - **A committed-runtime restart refuses an edited file.** `restart_committed` re-derives the contract from the current file and runs `_inspect_exact` on the incumbent, which was started from the old text; `container runtime environment is substituted` is raised and the restart is marked `recovery-required`. Tested for initial enablement, adding a key (rotation) and removing one of several keys (revocation). Deleting settings outright is not detected by that check; no step here relies on that gap, and nothing here weakens or works around the check.
 - **An edit during an activation** (after the candidate starts, before its health check) is refused the same way.
 - **Consequence:** the file must equal what the running container started with except inside an approved activation window. Run `dusk-api-keys.sh` only then. A stray edit does not affect the running app, but arms a failure for the next committed-runtime restart.
@@ -122,6 +122,7 @@ Requires explicit owner approval, in this order. Stage 1 and 2 touch no public l
 | --- | --- |
 | Caddy log repeats ACME errors | DNS not yet public, port 80 not reachable from the internet, or a firewall in front of the VPS |
 | `503 data_unavailable` for a long time | the bot is down, in mirror mode, runs a build without the API, or `DUSK_API_ENABLED`/`DUSK_API_HOST` are missing (bot log: `event=not_started`) |
+| Activation blocked with `application occupants: …` | The lifecycle's singleton check names each conflicting container by sanitized name, short ID, state and evidence kind. The ingress container (`dusk-ingress-caddy`, image `caddy`, ports 80/443, no ClashCookies labels, command or port) is not an application occupant and needs no exclusion (tested); an occupant named in the message is something else on the host and follows the deployment runbook |
 | `401` with the right key | key not yet loaded (activation pending), copied with whitespace, or revoked; compare `status` fingerprints |
 | `429` | per-key limit (120/min) or failed-auth limit; honor `Retry-After` |
 | `404` on a valid route | wrong path (case, trailing slash) |
@@ -133,6 +134,7 @@ Requires explicit owner approval, in this order. Stage 1 and 2 touch no public l
 | `tests/test_immutable_runtime_lifecycle.py` (env tests) | Committed-runtime restart refuses an edited file for enablement, rotation and revocation; a fresh start from the edited file verifies; a mid-activation edit is refused | CI |
 | `tests/duskApi.ingress.test.ts` (contract, keys, scanner, hostile data) | Routes, ports, image pin, limits, network/container names read from the deploy script, key script, privacy scanner, real handler end to end | CI |
 | `tests/duskApi.ingress.test.ts` (real Caddy group) | Production `Caddyfile` against the real handler: route/method/body/case/traversal variants, log hygiene with the app up and down, outage envelope. Runs when `caddy` is on `PATH` or `CADDY_BIN` is set; skipped in CI | local |
+| `tests/test_immutable_runtime_lifecycle.py` (ingress occupant test) | With the current singleton classification, the ingress container beside the production inventory is not an application occupant, and the singleton check still passes | CI |
 | `ops/ingress/validate-compose.sh` | The actual pinned Compose container on an isolated scratch Docker network: hardening, limits, published ports, routing, `503` when the upstream is destroyed, automatic recovery after the upstream is recreated under the same name with a new address, log hygiene. Refuses to run where production names exist | scratch Docker host |
 
 Not covered by anything in the repository, only by the live steps above: TLS issuance, public DNS, firewall, Docker starting at boot, production layout data, and the Vercel integration. Unknown-Host requests (for example by IP) receive an empty `200` from Caddy and reach nothing.

@@ -564,6 +564,27 @@ class ImmutableRuntimeLifecycleTests(unittest.TestCase):
             self.assertIn("same-name", lifecycle._application_signals(containers["app"]))
             self._inventory_singleton(lifecycle, containers, observation)
 
+    def test_api_ingress_container_is_not_an_application_occupant_and_is_not_excluded_by_name(self) -> None:
+        """The Caddy ingress (ops/ingress) shares the host and the production network. The current singleton
+        classification must neither count it as an application runtime nor need an exclusion for it."""
+        compose = (ROOT / "ops" / "ingress" / "docker-compose.yml").read_text(encoding="utf-8")
+        image = next(line.split("image:", 1)[1].strip() for line in compose.splitlines() if line.strip().startswith("image:"))
+        with tempfile.TemporaryDirectory() as directory:
+            lifecycle, containers, observation = self._production_inventory(Path(directory))
+            ingress = {
+                "Id": "5c0a1d2e3f40" + "9" * 52, "Name": "/dusk-ingress-caddy", "Image": "sha256:" + "7" * 64,
+                "Config": {"Image": image, "Cmd": ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"], "Entrypoint": [],
+                           "Labels": {"com.docker.compose.project": "dusk-ingress", "com.docker.compose.service": "caddy", "com.docker.compose.oneoff": "False"}},
+                "State": {"Status": "running", "Running": True, "Restarting": False},
+                "HostConfig": {"RestartPolicy": {"Name": "unless-stopped"}, "PortBindings": {"80/tcp": [{"HostIp": "", "HostPort": "80"}], "443/tcp": [{"HostIp": "", "HostPort": "443"}]}},
+                "NetworkSettings": {"Ports": {"80/tcp": [{"HostIp": "0.0.0.0", "HostPort": "80"}], "443/tcp": [{"HostIp": "0.0.0.0", "HostPort": "443"}]}},
+            }
+            self._install_docker(lifecycle, containers, observation, extra=(ingress,))
+            self.assertEqual(lifecycle._application_signals(ingress), ())
+            self._inventory_singleton(lifecycle, containers, observation, extra=(ingress,))
+            # A restarted production app still sees exactly one occupant with the ingress running beside it.
+            lifecycle._assert_singleton(exact_id=containers["app"]["Id"])
+
     def test_observability_identity_requires_every_field_and_is_not_a_name_exclusion(self) -> None:
         def labels(container, **changes):
             container["Config"]["Labels"].update(changes)
