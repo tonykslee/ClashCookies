@@ -2043,7 +2043,8 @@ describe("War outage recovery reconciliation", () => {
     expect(
       ensureSpy.mock.calls.some((call) => call?.[0]?.preserveExistingWarId === true),
     ).toBe(true);
-    expect(updateSpy).toHaveBeenCalled();
+    // Failed cycles write nothing, and finalization rejects the shifted start.
+    expect(updateSpy).not.toHaveBeenCalled();
     expect(sub.warId).toBe(1001);
     expect((sub.startTime as Date).toISOString()).toBe("2026-03-12T00:00:00.000Z");
   });
