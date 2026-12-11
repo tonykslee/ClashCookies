@@ -71,8 +71,9 @@ function history(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function pointsBridge(row: Record<string, any>, warId: number | null = row.warId, syncNum = 42) {
+function pointsBridge(row: Record<string, any>, warId: number | null = row.warId, syncNum = 42, guildId = "guild-1") {
   return {
+    guildId,
     clanTag: row.clanTag,
     warId: warId === null ? null : String(warId),
     warStartTime: row.warStartTime,
@@ -82,6 +83,44 @@ function pointsBridge(row: Record<string, any>, warId: number | null = row.warId
 }
 
 describe("SyncRetrospectiveService", () => {
+  it("batches exact guild and sync cohorts and sees late canonical history on the next read", async () => {
+    const ended = new Date("2026-08-16T00:00:00Z");
+    const direct = history({ warId: 2001, syncNumber: 42, warEndTime: ended });
+    const fallback = history({ warId: 2002, syncNumber: 43, clanTag: "#BBB222", warEndTime: ended });
+    const late = history({ warId: 2003, syncNumber: 42, clanTag: "#CCC333", warEndTime: ended });
+    const histories = [direct, fallback];
+    const db = makeDb({
+      histories,
+      pointsSync: [
+        pointsBridge(direct),
+        pointsBridge(fallback, null, 43),
+        pointsBridge(late, 2003, 42, "guild-2"),
+        pointsBridge(direct, 2001, 42, "another-guild"),
+      ],
+    });
+    const cycles = [
+      { guildId: "guild-1", syncNumber: 42, syncTime },
+      { guildId: "guild-1", syncNumber: 43, syncTime },
+      { guildId: "guild-2", syncNumber: 42, syncTime },
+    ];
+    const service = new SyncRetrospectiveService(db);
+
+    expect((await service.getCompletionStates(cycles)).map((completion) => completion.reason))
+      .toEqual(["complete", "complete", "incomplete_history"]);
+    expect(db.syncCycle.findUnique).not.toHaveBeenCalled();
+    expect(db.clanPointsSync.findMany).toHaveBeenCalledTimes(1);
+    expect(db.clanPointsSync.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { OR: cycles.map(({ guildId, syncNumber }) => ({ guildId, syncNum: syncNumber })) },
+    }));
+    expect(db.clanWarHistory.findMany).toHaveBeenCalledTimes(1);
+
+    histories.push(late);
+    expect((await service.getCompletionStates(cycles)).map((completion) => completion.reason))
+      .toEqual(["complete", "complete", "complete"]);
+    expect(db.clanPointsSync.findMany).toHaveBeenCalledTimes(2);
+    expect(db.clanWarHistory.findMany).toHaveBeenCalledTimes(2);
+  });
+
   it("proves completion from every distinct ClanPointsSync participant", async () => {
     const first = history({ warId: 1001, clanTag: "#AAA111", warEndTime: new Date("2026-08-16T00:00:00.000Z") });
     const second = history({ warId: 1002, clanTag: "#BBB222", warEndTime: new Date("2026-08-16T01:00:00.000Z") });
