@@ -1,13 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { TicketConfigService } from "../src/services/tickets/TicketConfigService";
 import { TicketEmbedService } from "../src/services/tickets/TicketEmbedService";
-import { buildOpeningPayload } from "../src/services/tickets/ticketChannel";
+import { buildIntroEmbeds, buildOpeningPayload, isOpeningMessage } from "../src/services/tickets/ticketChannel";
+import { buildTicketPanelPayload } from "../src/services/tickets/TicketPanelService";
 import {
   assertEmbedTextBudget,
+  resolveEmbedColor,
   validateEmbedColor,
   validateEmbedImageUrl,
 } from "../src/services/tickets/ticketValidation";
-import { CATEGORY_ID, GUILD_ID, STAFF_ROLE_ID, fakeGuild, fakeTicketDb } from "./helpers/ticketFakes";
+import { CATEGORY_ID, GUILD_ID, STAFF_ROLE_ID, TRANSCRIPT_ID, fakeGuild, fakeTicketDb } from "./helpers/ticketFakes";
 
 /** Purpose: a database with one ticket type, ready for intro embeds. */
 async function arrange() {
@@ -42,11 +44,12 @@ describe("intro embed validation", () => {
   });
 
   it("rejects text that could push the message past Discord's limit", () => {
-    const opening = { openingTitle: null, openingBody: "x".repeat(3000) };
-    expect(() => assertEmbedTextBudget(opening, [{ title: null, description: "y".repeat(3000) }])).toThrow(
-      "Discord allows 6000",
-    );
-    expect(() => assertEmbedTextBudget(opening, [{ title: null, description: "y".repeat(2800) }])).not.toThrow();
+    const legacy = { openingTitle: null, openingBody: "x".repeat(3000) };
+    const embed = (length: number) => [{ title: null, description: "y".repeat(length) }];
+    expect(() => assertEmbedTextBudget(legacy, [...embed(3000), ...embed(3000)])).toThrow("Discord allows 6000");
+    expect(() => assertEmbedTextBudget(legacy, [...embed(3000), ...embed(2900)])).not.toThrow();
+    // With embeds configured the legacy opening text is not posted, so it is not counted.
+    expect(() => assertEmbedTextBudget({ openingTitle: null, openingBody: "x".repeat(4000) }, embed(500))).not.toThrow();
   });
 });
 
@@ -97,14 +100,59 @@ describe("TicketEmbedService", () => {
     await expect(embeds.edit(GUILD_ID, "support", 3, { title: "C" })).rejects.toThrow("embeds 1 to 2");
   });
 
-  it("saves editor text by embed id and refuses another server's embed", async () => {
+  it("saves the whole editor form, clearing blank fields, and refuses another server's embed", async () => {
     const { embeds } = await arrange();
-    const added = await embeds.add(GUILD_ID, "support", { title: "A", imageUrl: "https://example.com/a.png" });
+    const added = await embeds.add(GUILD_ID, "support", {
+      title: "A",
+      colorHex: "#111111",
+      imageUrl: "https://example.com/a.png",
+      thumbnailUrl: "https://example.com/t.png",
+    });
 
-    const saved = await embeds.setText(GUILD_ID, added.id, { title: "", description: "New text" });
-    expect(saved.embed).toMatchObject({ title: null, description: "New text" });
-    await expect(embeds.setText("999", added.id, { title: "x", description: null })).rejects.toThrow("no longer exists");
-    await expect(embeds.setText(GUILD_ID, added.id, { title: null, description: null })).resolves.toBeTruthy();
+    const saved = await embeds.saveForm(GUILD_ID, added.id, added.updatedAt.getTime(), {
+      title: "",
+      description: "New text",
+      colorHex: "",
+      imageUrl: "https://example.com/a.png",
+      thumbnailUrl: "",
+    });
+    expect(saved.embed).toMatchObject({ title: null, description: "New text", colorHex: null, thumbnailUrl: null });
+    await expect(
+      embeds.saveForm("999", added.id, null, { title: "x", description: null, colorHex: null, imageUrl: null, thumbnailUrl: null }),
+    ).rejects.toThrow("no longer exists");
+  });
+
+  it("refuses a stale editor form instead of overwriting newer text", async () => {
+    const { embeds } = await arrange();
+    const added = await embeds.add(GUILD_ID, "support", { title: "A" });
+    const opened = added.updatedAt.getTime();
+    await embeds.edit(GUILD_ID, "support", 1, { title: "Newer" });
+
+    await expect(
+      embeds.saveForm(GUILD_ID, added.id, opened, { title: "Older", description: null, colorHex: null, imageUrl: null, thumbnailUrl: null }),
+    ).rejects.toThrow("changed after you opened the editor");
+    expect((await embeds.list(GUILD_ID, "support")).embeds[0]).toMatchObject({ title: "Newer" });
+    await embeds.remove(GUILD_ID, "support", 1);
+    await expect(
+      embeds.saveForm(GUILD_ID, added.id, opened, { title: "x", description: null, colorHex: null, imageUrl: null, thumbnailUrl: null }),
+    ).rejects.toThrow("no longer exists");
+  });
+
+  it("serializes concurrent mutations: the cap and positions hold, and each takes the type's row lock first", async () => {
+    const { embeds, db } = await arrange();
+    for (let index = 1; index <= 3; index += 1) await embeds.add(GUILD_ID, "support", { title: `E${index}` });
+    db.ticketType.update.mockClear();
+
+    const results = await Promise.allSettled(
+      Array.from({ length: 6 }, (_unused, index) => embeds.add(GUILD_ID, "support", { title: `N${index}` })),
+    );
+
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(2);
+    const stored = (await embeds.list(GUILD_ID, "support")).embeds;
+    expect(stored.map((embed) => embed.position)).toEqual([1, 2, 3, 4, 5]);
+    // Each transaction writes the type row before it reads the embeds it will count.
+    expect(db.ticketType.update).toHaveBeenCalledTimes(6);
+    expect(db.ticketType.update.mock.calls[0][0].data).toHaveProperty("updatedAt");
   });
 
   it("moves and removes embeds keeping positions contiguous", async () => {
@@ -125,47 +173,122 @@ describe("TicketEmbedService", () => {
     await expect(embeds.remove(GUILD_ID, "support", 1)).rejects.toThrow("has no intro embeds");
   });
 
-  it("keeps the opening message editable only while it leaves the embeds room", async () => {
-    const { embeds, config, type } = await arrange();
+  it("checks the combined text of the whole intro on add and edit", async () => {
+    const { embeds } = await arrange();
     await embeds.add(GUILD_ID, "support", { description: "y".repeat(3900) });
-    await expect(
-      config.setOpeningMessage(GUILD_ID, type.id, { title: null, body: "x".repeat(2400) }),
-    ).rejects.toThrow("Discord allows 6000");
-    await expect(
-      config.setOpeningMessage(GUILD_ID, type.id, { title: null, body: "x".repeat(1900) }),
-    ).resolves.toBeTruthy();
-    await expect(embeds.add(GUILD_ID, "support", { description: "z".repeat(500) })).rejects.toThrow("Discord allows 6000");
+    await expect(embeds.add(GUILD_ID, "support", { description: "z".repeat(2200) })).rejects.toThrow("Discord allows 6000");
+    const second = await embeds.add(GUILD_ID, "support", { description: "z".repeat(1000) });
+    await expect(embeds.edit(GUILD_ID, "support", 2, { description: "z".repeat(2200) })).rejects.toThrow(
+      "Discord allows 6000",
+    );
+    expect((await embeds.list(GUILD_ID, "support")).embeds[1]?.description).toHaveLength(1000);
+    expect(second.position).toBe(2);
+  });
+
+  it("does not let the last intro be removed from an enabled type with no opening message", async () => {
+    const db = fakeTicketDb();
+    const config = new TicketConfigService(db);
+    const guild = fakeGuild();
+    await config.saveGuildSetup(guild, { transcriptChannelId: TRANSCRIPT_ID, viewerRoleIds: [STAFF_ROLE_ID] });
+    await config.createType(guild, { key: "apply", label: "Apply", categoryId: CATEGORY_ID, staffRoleIds: [STAFF_ROLE_ID] });
+    const embeds = new TicketEmbedService(db);
+    await expect(config.setTypeEnabled(guild, "apply", true)).rejects.toThrow("Set the intro first");
+    await embeds.add(GUILD_ID, "apply", { imageUrl: "https://example.com/apply.png" });
+    await config.setTypeEnabled(guild, "apply", true);
+    await expect(embeds.remove(GUILD_ID, "apply", 1)).rejects.toThrow("only intro");
   });
 });
 
-describe("opening payload with intro embeds", () => {
-  const ticket = { id: "t1", number: 7, typeLabel: "Support", openerUserId: "500000000000000001", openerUsername: "alice" };
-  const type = {
-    openingTitle: null,
-    openingBody: "Hello",
-    openingImageUrl: null,
-    claimEnabled: true,
-    mentionOpener: true,
-    mentionHere: false,
-  };
-
-  it("posts only the opening embed when none are configured", () => {
-    expect(buildOpeningPayload(ticket, type, []).embeds).toHaveLength(1);
+describe("guild default embed color", () => {
+  it("is validated, persisted, replaced and cleared, and needs setup first", async () => {
+    const db = fakeTicketDb();
+    const config = new TicketConfigService(db);
+    await expect(config.setDefaultEmbedColor(GUILD_ID, "#FF8800")).rejects.toThrow("/ticket setup");
+    await config.saveGuildSetup(fakeGuild(), { transcriptChannelId: TRANSCRIPT_ID, viewerRoleIds: [STAFF_ROLE_ID] });
+    expect((await config.setDefaultEmbedColor(GUILD_ID, "ff8800")).defaultEmbedColor).toBe("#FF8800");
+    await expect(config.setDefaultEmbedColor(GUILD_ID, "orange")).rejects.toThrow("hex code");
+    expect((await config.getGuildConfig(GUILD_ID))?.defaultEmbedColor).toBe("#FF8800");
+    expect((await config.setDefaultEmbedColor(GUILD_ID, null)).defaultEmbedColor).toBeNull();
   });
 
-  it("renders every optional part, with placeholders filled and a plain color number", () => {
-    const payload = buildOpeningPayload(ticket, type, [], [
-      { colorHex: "#FF0000", title: "Ticket {number}", description: "Hi {user}", imageUrl: null, thumbnailUrl: "https://example.com/t.png" },
-      { colorHex: null, title: null, description: null, imageUrl: "https://example.com/i.png", thumbnailUrl: null },
-    ]);
+  it("resolves own color, then default, then Discord's default", () => {
+    expect(resolveEmbedColor("#112233", "#FF8800")).toBe(0x112233);
+    expect(resolveEmbedColor(null, "#FF8800")).toBe(0xff8800);
+    expect(resolveEmbedColor(null, null)).toBeUndefined();
+  });
+
+  it("clearing an embed's own color restores inheritance", async () => {
+    const { embeds } = await arrange();
+    await embeds.add(GUILD_ID, "support", { title: "A", colorHex: "#112233" });
+    const cleared = await embeds.edit(GUILD_ID, "support", 1, { colorHex: null });
+    expect(cleared.colorHex).toBeNull();
+    expect(buildIntroEmbeds(ticket, type, [cleared], "#FF8800")[0]?.toJSON().color).toBe(0xff8800);
+  });
+
+  it("colors the legacy embed, the intro embeds and the panel the same way", () => {
+    expect(buildIntroEmbeds(ticket, type, [], "#FF8800")[0]?.toJSON().color).toBe(0xff8800);
+    expect(buildIntroEmbeds(ticket, type, [], null)[0]?.toJSON()).not.toHaveProperty("color");
+    const panel = { id: "p", title: "T", description: "D", imageUrl: null };
+    expect(buildTicketPanelPayload(panel, [], {}, "#FF8800").embeds[0]?.toJSON().color).toBe(0xff8800);
+    expect(buildTicketPanelPayload(panel, [], {}, null).embeds[0]?.toJSON()).not.toHaveProperty("color");
+  });
+});
+
+const ticket = { id: "t1", number: 7, typeLabel: "Support", openerUserId: "500000000000000001", openerUsername: "alice" };
+const type = {
+  openingTitle: null,
+  openingBody: "Hello",
+  openingImageUrl: null,
+  claimEnabled: true,
+  mentionOpener: true,
+  mentionHere: false,
+};
+
+describe("opening payload", () => {
+  const row = (over: Record<string, unknown>) => ({
+    colorHex: null,
+    title: null,
+    description: null,
+    imageUrl: null,
+    thumbnailUrl: null,
+    ...over,
+  });
+
+  it("renders the legacy single embed, with the reserved footer, when nothing is configured", () => {
+    const embeds = buildOpeningPayload(ticket, { ...type, openingTitle: "Hi {username}" }, []).embeds;
+    expect(embeds).toHaveLength(1);
+    expect(embeds[0]?.toJSON()).toEqual({ title: "Hi alice", description: "Hello", footer: { text: "Ticket #7" } });
+  });
+
+  it("makes the configured sequence the whole intro: banner first, then instructions with a thumbnail", () => {
+    const payload = buildOpeningPayload(
+      ticket,
+      type,
+      [],
+      [
+        row({ imageUrl: "https://example.com/apply.png", colorHex: "#FF8800" }),
+        row({ title: "Ticket {number}", description: "Hi {user}", thumbnailUrl: "https://example.com/t.png" }),
+      ],
+      "#00AA00",
+    );
     const json = payload.embeds.map((embed) => embed.toJSON());
-    expect(json[0]).toMatchObject({ footer: { text: "Ticket #7" } });
-    expect(json[1]).toEqual({
-      title: "Ticket 7",
-      description: "Hi <@500000000000000001>",
-      color: 0xff0000,
-      thumbnail: { url: "https://example.com/t.png" },
-    });
-    expect(json[2]).toEqual({ image: { url: "https://example.com/i.png" } });
+    expect(json).toEqual([
+      { image: { url: "https://example.com/apply.png" }, color: 0xff8800 },
+      {
+        title: "Ticket 7",
+        description: "Hi <@500000000000000001>",
+        color: 0x00aa00,
+        thumbnail: { url: "https://example.com/t.png" },
+        footer: { text: "Ticket #7" },
+      },
+    ]);
+  });
+
+  it("recognizes both new (last-embed footer) and old (first-embed footer) opening messages", () => {
+    const message = (embeds: any[]) => ({ author: { id: "bot" }, embeds }) as any;
+    expect(isOpeningMessage(message([{}, { footer: { text: "Ticket #7" } }]), "bot", 7)).toBe(true);
+    expect(isOpeningMessage(message([{ footer: { text: "Ticket #7" } }, {}]), "bot", 7)).toBe(true);
+    expect(isOpeningMessage(message([{ footer: { text: "Ticket #8" } }]), "bot", 7)).toBe(false);
+    expect(isOpeningMessage({ author: { id: "other" }, embeds: [{ footer: { text: "Ticket #7" } }] } as any, "bot", 7)).toBe(false);
   });
 });

@@ -16,7 +16,7 @@ import { prisma } from "../../prisma";
 import { TicketConfigService, ticketConfigService } from "./TicketConfigService";
 import { isTicketOpeningEnabled } from "./ticketAvailability";
 import { requirePanelChannel, requireRestrictedTranscriptChannel } from "./ticketDiscordChecks";
-import { TICKET_LIMITS, TicketConfigError } from "./ticketValidation";
+import { TICKET_LIMITS, TicketConfigError, resolveEmbedColor } from "./ticketValidation";
 
 export const TICKET_PANEL_SELECT_PREFIX = "ticket:open:";
 export const TICKET_OPENING_UNAVAILABLE_TEXT = "Ticket opening is not available yet.";
@@ -32,7 +32,7 @@ const RECOVERY_CLOCK_SKEW_MS = 60 * 1000;
 const DISCORD_UNKNOWN_CHANNEL = 10003;
 const DISCORD_UNKNOWN_MESSAGE = 10008;
 
-export type TicketPanelDb = Pick<typeof prisma, "ticketPanel" | "ticketType">;
+export type TicketPanelDb = Pick<typeof prisma, "ticketPanel" | "ticketType" | "ticketGuildConfig">;
 
 export type TicketPanelPublishResult = {
   outcome: "created" | "updated" | "recovered";
@@ -56,6 +56,7 @@ export function buildTicketPanelPayload(
   panel: Pick<TicketPanel, "id" | "title" | "description" | "imageUrl">,
   types: Array<Pick<TicketType, "id" | "label" | "description" | "emoji">>,
   env: NodeJS.ProcessEnv = process.env,
+  defaultColor: string | null = null,
 ) {
   const enabled = isTicketOpeningEnabled(env);
   const embed = new EmbedBuilder()
@@ -63,6 +64,8 @@ export function buildTicketPanelPayload(
     .setDescription(panel.description)
     .setFooter({ text: enabled ? TICKET_OPENING_PILOT_NOTICE_TEXT : TICKET_OPENING_UNAVAILABLE_TEXT });
   if (panel.imageUrl) embed.setImage(panel.imageUrl);
+  const color = resolveEmbedColor(null, defaultColor);
+  if (color !== undefined) embed.setColor(color);
   const menu = new StringSelectMenuBuilder()
     .setCustomId(`${TICKET_PANEL_SELECT_PREFIX}${panel.id}`)
     .setPlaceholder(enabled ? "Choose a ticket type" : TICKET_OPENING_UNAVAILABLE_TEXT)
@@ -154,7 +157,8 @@ export class TicketPanelService {
       throw new TicketConfigError(`A panel supports at most ${TICKET_LIMITS.typesPerPanel} enabled ticket types.`);
     }
     const channel = await requirePanelChannel(guild, panel.channelId);
-    const payload = buildTicketPanelPayload(panel, types, this.env);
+    const config = await this.db.ticketGuildConfig.findUnique({ where: { guildId: guild.id } });
+    const payload = buildTicketPanelPayload(panel, types, this.env, config?.defaultEmbedColor ?? null);
     const { state, recovered } = await this.reconcilePendingSend(guild, panel, token, clock);
 
     let existing: Message | null = null;

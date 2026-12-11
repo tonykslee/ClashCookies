@@ -1,4 +1,6 @@
--- Configurable intro embeds posted after a ticket type's opening embed.
+-- Configurable ordered intro embeds per ticket type, and a guild-wide default embed color.
+ALTER TABLE "TicketGuildConfig" ADD COLUMN "defaultEmbedColor" TEXT;
+
 CREATE TABLE "TicketEmbed" (
     "id" TEXT NOT NULL,
     "typeId" TEXT NOT NULL,

@@ -3162,6 +3162,8 @@ model TicketGuildConfig {
   transcriptChannelId     String
   transcriptViewerRoleIds String[]
   nextNumber              Int      @default(1)
+  /// Guild-wide default sidebar color (`#RRGGBB`) for ticket embeds without their own; null is Discord's default.
+  defaultEmbedColor       String?
   createdAt               DateTime @default(now())
   updatedAt               DateTime @updatedAt
 }
@@ -3219,7 +3221,7 @@ model TicketType {
   @@index([panelId, sortOrder])
 }
 
-/// One extra intro embed posted after a ticket type's opening embed. Order is `position`, 1-based.
+/// One embed of a ticket type's intro. Order is `position`, 1-based. A type with none uses its legacy opening fields.
 model TicketEmbed {
   id           String     @id @default(cuid())
   typeId       String

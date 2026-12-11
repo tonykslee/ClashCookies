@@ -10,7 +10,7 @@ import {
 import {
   TICKET_LIMITS,
   TicketConfigError,
-  assertEmbedTextBudget,
+  validateEmbedColor,
   normalizeTicketKey,
   optionalText,
   requireText,
@@ -87,6 +87,14 @@ export class TicketConfigService {
       create: { guildId: guild.id, ...destination },
       update: destination,
     });
+  }
+
+  /** Purpose: set or clear (null) the guild-wide default embed color. Existing messages are not edited. */
+  async setDefaultEmbedColor(guildId: string, value: string | null): Promise<TicketGuildConfig> {
+    const defaultEmbedColor = validateEmbedColor(value);
+    const config = await this.getGuildConfig(guildId);
+    if (!config) throw new TicketConfigError("Run `/ticket setup` before setting a default embed color.");
+    return this.db.ticketGuildConfig.update({ where: { guildId }, data: { defaultEmbedColor } });
   }
 
   /** Purpose: list this guild's ticket types in panel display order. */
@@ -205,16 +213,18 @@ export class TicketConfigService {
     guildId: string,
     typeId: string,
     input: { title: string | null; body: string },
+    version?: number,
   ): Promise<TicketType> {
     const type = await this.db.ticketType.findFirst({ where: { id: typeId, guildId } });
     if (!type) throw new TicketConfigError("That ticket type no longer exists in this server.");
+    // A form opened before a later change must not overwrite it.
+    if (version !== undefined && type.updatedAt.getTime() !== version) {
+      throw new TicketConfigError(
+        "This ticket type changed after you opened the editor, so nothing was saved. Run `/ticket type edit` again.",
+      );
+    }
     const openingTitle = validateOpeningTitle(input.title);
     const openingBody = validateOpeningBody(input.body);
-    // The intro embeds share the message, so a longer opening text must still leave them room.
-    assertEmbedTextBudget(
-      { openingTitle, openingBody },
-      await this.db.ticketEmbed.findMany({ where: { typeId: type.id } }),
-    );
     return this.db.ticketType.update({ where: { id: type.id }, data: { openingTitle, openingBody } });
   }
 
@@ -224,9 +234,9 @@ export class TicketConfigService {
     if (enabled) {
       const config = await this.getGuildConfig(guild.id);
       if (!config) throw new TicketConfigError("Run `/ticket setup` before enabling ticket types.");
-      if (!type.openingBody) {
+      if (!type.openingBody && (await this.db.ticketEmbed.count({ where: { typeId: type.id } })) === 0) {
         throw new TicketConfigError(
-          `Set the opening message first: run \`/ticket type edit key:${type.key}\` with no other options.`,
+          `Set the intro first: add an embed with \`/ticket embed add key:${type.key}\`, or run \`/ticket type edit key:${type.key}\` with no other options for a single opening message.`,
         );
       }
       await requireRestrictedTranscriptChannel(guild, config.transcriptChannelId, config.transcriptViewerRoleIds);

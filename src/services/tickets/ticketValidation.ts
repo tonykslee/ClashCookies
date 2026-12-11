@@ -262,23 +262,32 @@ export function assertEmbedHasContent(embed: TicketEmbedContent): void {
 }
 
 /**
- * Purpose: keep the opening message within Discord's 6000-character embed limit once placeholders
- * are filled in, counting the opening embed and every intro embed.
+ * Purpose: keep the posted intro within Discord's 6000-character embed limit once placeholders are
+ * filled in. With intro embeds, they are the whole intro; otherwise the legacy opening embed is.
  */
 export function assertEmbedTextBudget(
-  opening: { openingTitle: string | null; openingBody: string | null },
+  legacy: { openingTitle: string | null; openingBody: string | null },
   embeds: Array<Pick<TicketEmbedContent, "title" | "description">>,
 ): void {
-  if (embeds.length === 0) return;
   const width = (text: string | null) => (text ? worstCaseLength(text, OPENING_PLACEHOLDER_WIDTHS) : 0);
-  const total =
-    (opening.openingTitle ? width(opening.openingTitle) : TICKET_LIMITS.label) +
-    width(opening.openingBody) +
-    TICKET_LIMITS.openingFooter +
-    embeds.reduce((sum, embed) => sum + width(embed.title) + width(embed.description), 0);
+  const body =
+    embeds.length > 0
+      ? embeds.reduce((sum, embed) => sum + width(embed.title) + width(embed.description), 0)
+      : (legacy.openingTitle ? width(legacy.openingTitle) : TICKET_LIMITS.label) + width(legacy.openingBody);
+  const total = body + TICKET_LIMITS.openingFooter;
   if (total > TICKET_LIMITS.messageEmbedText) {
     throw new TicketConfigError(
-      `The opening message and its embeds can reach ${total} characters once placeholders are filled in, but Discord allows ${TICKET_LIMITS.messageEmbedText}. Shorten the text.`,
+      `The intro can reach ${total} characters once placeholders are filled in, but Discord allows ${TICKET_LIMITS.messageEmbedText}. Shorten the text.`,
     );
   }
+}
+
+/** Purpose: turn a stored `#RRGGBB` into Discord's color number, or undefined for Discord's default. */
+export function colorNumber(hex: string | null | undefined): number | undefined {
+  return hex && /^#[0-9A-F]{6}$/i.test(hex) ? parseInt(hex.slice(1), 16) : undefined;
+}
+
+/** Purpose: the one color rule for ticket embeds: the embed's own color, else the guild default, else none. */
+export function resolveEmbedColor(own: string | null | undefined, guildDefault: string | null | undefined) {
+  return colorNumber(own) ?? colorNumber(guildDefault);
 }

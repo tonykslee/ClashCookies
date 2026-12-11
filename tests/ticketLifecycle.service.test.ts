@@ -236,7 +236,7 @@ describe("ticket opening", () => {
     });
   });
 
-  it("posts the intro embeds in order after the opening embed, in the same message", async () => {
+  it("posts the configured intro embeds, in order, as the whole intro in one message", async () => {
     const { db, lifecycle, request, created, tickets } = await arrange();
     const embeds = new TicketEmbedService(db);
     await embeds.add(GUILD_ID, "support", { title: "Rules", description: "Be kind, {username}", colorHex: "#5865f2" });
@@ -249,11 +249,58 @@ describe("ticket opening", () => {
     const posted = created[0].history;
     expect(posted).toHaveLength(1);
     const json = posted[0].payload.embeds.map((embed: any) => embed.toJSON());
-    expect(json).toHaveLength(4);
-    expect(json[0]).toMatchObject({ footer: { text: "Ticket #1" } });
-    expect(json[1]).toMatchObject({ title: "Hi", thumbnail: { url: "https://example.com/logo.png" }, color: 0x00ff00 });
-    expect(json[2]).toMatchObject({ title: "Rules", description: "Be kind, alice", color: 0x5865f2 });
-    expect(json[3]).toEqual({ image: { url: "https://example.com/banner.png" } });
+    expect(json).toHaveLength(3);
+    expect(json[0]).toMatchObject({ title: "Hi", thumbnail: { url: "https://example.com/logo.png" }, color: 0x00ff00 });
+    expect(json[1]).toMatchObject({ title: "Rules", description: "Be kind, alice", color: 0x5865f2 });
+    expect(json[2]).toEqual({ image: { url: "https://example.com/banner.png" }, footer: { text: "Ticket #1" } });
+    expect(tickets[0].status).toBe("OPEN");
+  });
+
+  it("opens a type that has only configured embeds, colored from the guild default, with legacy text unused", async () => {
+    const { db, config, guild, lifecycle, request, created, tickets } = await arrange();
+    const embeds = new TicketEmbedService(db);
+    await embeds.add(GUILD_ID, "support", { imageUrl: "https://example.com/apply.png" });
+    await embeds.add(GUILD_ID, "support", { title: "Apply", description: "Read", colorHex: "#112233", thumbnailUrl: "https://example.com/t.png" });
+    await config.setDefaultEmbedColor(GUILD_ID, "#ff8800");
+    Object.assign(db.tables.type[0], { openingBody: null });
+
+    await lifecycle.open(request());
+
+    const json = created[0].history[0].payload.embeds.map((embed: any) => embed.toJSON());
+    expect(json).toHaveLength(2);
+    expect(json[0]).toEqual({ image: { url: "https://example.com/apply.png" }, color: 0xff8800 });
+    expect(json[1]).toMatchObject({ title: "Apply", color: 0x112233, footer: { text: "Ticket #1" } });
+    expect(tickets[0].status).toBe("OPEN");
+  });
+
+  it("still opens a legacy type with no configured embeds, and refuses one with neither", async () => {
+    const { db, lifecycle, request, created } = await arrange();
+    await lifecycle.open(request());
+    expect(created[0].history[0].payload.embeds).toHaveLength(1);
+    Object.assign(db.tables.type[0], { openingBody: null });
+    await expect(lifecycle.open(request("500000000000000002"))).rejects.toThrow();
+  });
+
+  it("adopts an unconfirmed sequence whose reserved footer is on the last embed, and an old first-embed footer", async () => {
+    const { db, service, advance, request, client, created, tickets } = await arrange();
+    await new TicketEmbedService(db).add(GUILD_ID, "support", { imageUrl: "https://example.com/apply.png" });
+    await new TicketEmbedService(db).add(GUILD_ID, "support", { title: "Apply" });
+    await service().open(request());
+    for (const message of [created[0].history[0]]) {
+      // Old-style message: footer on the first embed only.
+      message.embeds = [{ footer: { text: "Ticket #1" } }, {}];
+    }
+    Object.assign(tickets[0], { status: "PROVISIONING", openingMessageId: null, openingRequestedAt: new Date() });
+    advance(10 * MINUTE);
+    await service().recoverPending(client);
+    expect(created[0].history).toHaveLength(1);
+    expect(tickets[0]).toMatchObject({ status: "OPEN", openingMessageId: created[0].history[0].id });
+
+    created[0].history[0].embeds = [{}, { footer: { text: "Ticket #1" } }];
+    Object.assign(tickets[0], { status: "PROVISIONING", openingMessageId: null, openingRequestedAt: new Date() });
+    advance(10 * MINUTE);
+    await service().recoverPending(client);
+    expect(created[0].history).toHaveLength(1);
     expect(tickets[0].status).toBe("OPEN");
   });
 

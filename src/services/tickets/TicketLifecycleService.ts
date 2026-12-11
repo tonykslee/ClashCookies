@@ -187,7 +187,7 @@ export class TicketLifecycleService {
     const type = await this.db.ticketType.findFirst({
       where: { id: request.typeId, guildId: guild.id, panelId: panel.id },
     });
-    if (!type || !type.enabled || !type.openingBody) throw new TicketConfigError(UNAVAILABLE_TYPE_TEXT);
+    if (!type || !type.enabled || !(await this.hasIntro(type))) throw new TicketConfigError(UNAVAILABLE_TYPE_TEXT);
 
     const openKey = `${guild.id}:${type.id}:${opener.id}`;
     const existing = await this.db.ticket.findUnique({ where: { openKey } });
@@ -973,7 +973,7 @@ export class TicketLifecycleService {
     }
 
     // Setup may have changed since the ticket was reserved, so check it all again before creating.
-    if (!type.enabled || !type.openingBody) {
+    if (!type.enabled || !(await this.hasIntro(type))) {
       throw new TicketConfigError(
         `Ticket #${ticket.number} is on hold because its ticket type is currently disabled. No channel was created.`,
       );
@@ -1059,6 +1059,11 @@ export class TicketLifecycleService {
     );
   }
 
+  /** Purpose: whether a type has anything to post as its intro: configured embeds or a legacy opening message. */
+  private async hasIntro(type: TicketType): Promise<boolean> {
+    return Boolean(type.openingBody) || (await this.db.ticketEmbed.count({ where: { typeId: type.id } })) > 0;
+  }
+
   /** Purpose: post the opening message once and mark the ticket open. */
   private async ensureOpeningMessage(
     guild: Guild,
@@ -1083,11 +1088,13 @@ export class TicketLifecycleService {
       where: { typeId: type.id },
       orderBy: [...TICKET_EMBED_ORDER],
     });
+    const config = await this.db.ticketGuildConfig.findUnique({ where: { guildId: guild.id } });
     const payload = buildOpeningPayload(
       ticket,
       type,
       type.mentionRoleIds.filter((roleId) => roles.has(roleId)),
       introEmbeds,
+      config?.defaultEmbedColor ?? null,
     );
     await hold({ openingRequestedAt: this.now() });
     let message: Message;

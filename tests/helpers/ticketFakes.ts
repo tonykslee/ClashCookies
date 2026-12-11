@@ -175,7 +175,7 @@ export function fakeTicketDb() {
         rows.some((row) => keys.every((key) => data[key] != null && row[key] === data[key])),
       );
       if (violated) throw Object.assign(new Error("Unique constraint failed"), { code: "P2002" });
-      const row = { id: `row${++sequence}`, createdAt: new Date(sequence), ...defaults(), ...data };
+      const row = { id: `row${++sequence}`, createdAt: new Date(sequence), updatedAt: new Date(sequence), ...defaults(), ...data };
       rows.push(row);
       return { ...row };
     };
@@ -214,6 +214,8 @@ export function fakeTicketDb() {
         const row = rows.find((candidate) => matches(candidate, where));
         if (!row) throw new Error("Record not found");
         assign(row, data);
+        // Every write moves the version, as the database's @updatedAt does.
+        row.updatedAt = new Date(1e12 + ++sequence);
         return { ...row };
       }),
       updateMany: vi.fn(async ({ where, data }: any) => {
@@ -238,7 +240,7 @@ export function fakeTicketDb() {
   let queue: Promise<unknown> = Promise.resolve();
   const db: any = {
     tables,
-    ticketGuildConfig: model(tables.config, () => ({ nextNumber: 1 })),
+    ticketGuildConfig: model(tables.config, () => ({ nextNumber: 1, defaultEmbedColor: null })),
     ticketCommand: model(tables.command, () => ({}), ["guildId", "trigger"]),
     ticketEmbed: model(tables.embed, () => ({ colorHex: null, title: null, description: null, imageUrl: null, thumbnailUrl: null })),
     ticketPlayer: model(tables.player, () => ({})),

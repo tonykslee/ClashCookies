@@ -43,11 +43,16 @@ export class TicketEmbedService {
     return { type, embeds: await this.listForType(type.id) };
   }
 
+  /** Purpose: count a type's intro embeds. */
+  async count(typeId: string): Promise<number> {
+    return this.db.ticketEmbed.count({ where: { typeId } });
+  }
+
   /** Purpose: append a new intro embed after the type's existing ones. */
   async add(guildId: string, typeKey: string, input: TicketEmbedPatch): Promise<TicketEmbed> {
     const content = this.validate(input);
     return this.db.$transaction(async (tx) => {
-      const type = await this.requireType(guildId, typeKey, tx);
+      const type = await this.lockType(guildId, typeKey, tx);
       const existing = await this.listForType(type.id, tx);
       if (existing.length >= TICKET_LIMITS.introEmbedsPerType) {
         throw new TicketConfigError(
@@ -67,17 +72,29 @@ export class TicketEmbedService {
     });
   }
 
-  /** Purpose: save the title and description submitted from the edit form for one embed. */
-  async setText(
+  /**
+   * Purpose: save the editor form for one embed. `version` is the embed's `updatedAt` when the form
+   * was opened, so a stale form cannot overwrite a newer change. Blank fields clear the value.
+   */
+  async saveForm(
     guildId: string,
     embedId: string,
-    input: { title: string | null; description: string | null },
+    version: number | null,
+    input: TicketEmbedPatch,
   ): Promise<{ type: TicketType; embed: TicketEmbed }> {
     return this.db.$transaction(async (tx) => {
-      const embed = await tx.ticketEmbed.findFirst({ where: { id: embedId } });
-      const type = embed ? await tx.ticketType.findFirst({ where: { id: embed.typeId, guildId } }) : null;
-      if (!embed || !type) throw new TicketConfigError("That intro embed no longer exists.");
+      const found = await tx.ticketEmbed.findFirst({ where: { id: embedId } });
+      const owner = found ? await tx.ticketType.findFirst({ where: { id: found.typeId, guildId } }) : null;
+      if (!found || !owner) throw new TicketConfigError("That intro embed no longer exists.");
+      const type = await this.lockType(guildId, owner.key, tx);
       const embeds = await this.listForType(type.id, tx);
+      const embed = embeds.find((candidate) => candidate.id === embedId);
+      if (!embed) throw new TicketConfigError("That intro embed no longer exists.");
+      if (version !== null && embed.updatedAt.getTime() !== version) {
+        throw new TicketConfigError(
+          "This embed was changed after you opened the editor, so nothing was saved. Run `/ticket embed edit` again.",
+        );
+      }
       return { type, embed: await this.save(tx, type, embeds, embed, input) };
     });
   }
@@ -85,7 +102,12 @@ export class TicketEmbedService {
   /** Purpose: delete one intro embed and close the gap so positions stay 1..n. */
   async remove(guildId: string, typeKey: string, position: number): Promise<TicketEmbed[]> {
     return this.db.$transaction(async (tx) => {
-      const { embeds, target } = await this.locate(tx, guildId, typeKey, position);
+      const { type, embeds, target } = await this.locate(tx, guildId, typeKey, position);
+      if (embeds.length === 1 && type.enabled && !type.openingBody) {
+        throw new TicketConfigError(
+          `\`${type.key}\` is enabled and this is its only intro. Disable it or set an opening message first.`,
+        );
+      }
       await tx.ticketEmbed.deleteMany({ where: { id: target.id } });
       return this.renumber(tx, embeds.filter((embed) => embed.id !== target.id));
     });
@@ -152,7 +174,7 @@ export class TicketEmbedService {
 
   /** Purpose: find a type's embed by position or explain what positions exist. */
   private async locate(tx: EmbedTables, guildId: string, typeKey: string, position: number) {
-    const type = await this.requireType(guildId, typeKey, tx);
+    const type = await this.lockType(guildId, typeKey, tx);
     const embeds = await this.listForType(type.id, tx);
     const target = embeds[position - 1];
     if (!Number.isInteger(position) || !target) {
@@ -163,6 +185,17 @@ export class TicketEmbedService {
       );
     }
     return { type, embeds, target };
+  }
+
+  /**
+   * Purpose: serialize intro changes for one type. Updating the type's row takes its row lock, so a
+   * concurrent mutation waits and then reads the committed embeds; the cap, positions and text
+   * budget are therefore checked against current state.
+   */
+  private async lockType(guildId: string, key: string, tx: EmbedTables): Promise<TicketType> {
+    const type = await this.requireType(guildId, key, tx);
+    await tx.ticketType.update({ where: { id: type.id }, data: { updatedAt: new Date() } });
+    return type;
   }
 
   /** Purpose: load a type by key within the guild. */
