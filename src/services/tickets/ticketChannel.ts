@@ -1,5 +1,5 @@
 /** Purpose: pure rendering of a ticket's private channel, access list and opening message. */
-import type { Ticket, TicketType } from "@prisma/client";
+import type { Ticket, TicketEmbed, TicketType } from "@prisma/client";
 import {
   ActionRowBuilder,
   ButtonBuilder,
@@ -13,7 +13,7 @@ import {
   type Role,
   type TextChannel,
 } from "discord.js";
-import { TICKET_LIMITS } from "./ticketValidation";
+import { TICKET_LIMITS, resolveEmbedColor } from "./ticketValidation";
 
 export const TICKET_CLAIM_BUTTON_PREFIX = "ticket:claim:";
 export const TICKET_CLOSE_BUTTON_PREFIX = "ticket:close:";
@@ -171,15 +171,22 @@ function openingFooter(number: number): string {
   return `Ticket #${number}`;
 }
 
-/** Purpose: render the opening message, pinging only what the type explicitly configures. */
-export function buildOpeningPayload(
-  ticket: Pick<Ticket, "id" | "number" | "typeLabel" | "openerUserId" | "openerUsername">,
-  type: Pick<
-    TicketType,
-    "openingTitle" | "openingBody" | "openingImageUrl" | "claimEnabled" | "mentionOpener" | "mentionHere"
-  >,
-  mentionRoleIds: string[],
-) {
+type IntroTicket = Pick<Ticket, "number" | "typeLabel" | "openerUserId" | "openerUsername">;
+type LegacyOpening = Pick<TicketType, "openingTitle" | "openingBody" | "openingImageUrl">;
+export type IntroEmbedRow = Pick<TicketEmbed, "colorHex" | "title" | "description" | "imageUrl" | "thumbnailUrl">;
+
+/**
+ * Purpose: render a ticket's whole intro, shared by the opening message and the admin preview. The
+ * configured embeds are the entire intro, in order; a type with none renders its legacy opening
+ * embed. Colors resolve from the embed, then the guild default. The reserved recovery footer goes on
+ * the last embed.
+ */
+export function buildIntroEmbeds(
+  ticket: IntroTicket,
+  legacy: LegacyOpening,
+  introEmbeds: IntroEmbedRow[],
+  defaultColor: string | null | undefined,
+): EmbedBuilder[] {
   const values: Record<string, string> = {
     user: `<@${ticket.openerUserId}>`,
     username: escapeMarkdown(ticket.openerUsername),
@@ -188,11 +195,40 @@ export function buildOpeningPayload(
   };
   const fill = (template: string) =>
     template.replace(/\{(user|username|number|type)\}/g, (_match, name: string) => values[name] ?? "");
-  const embed = new EmbedBuilder()
-    .setTitle(type.openingTitle ? fill(type.openingTitle) : ticket.typeLabel)
-    .setDescription(fill(type.openingBody ?? ""))
-    .setFooter({ text: openingFooter(ticket.number) });
-  if (type.openingImageUrl) embed.setImage(type.openingImageUrl);
+  const rows: IntroEmbedRow[] =
+    introEmbeds.length > 0
+      ? introEmbeds
+      : [
+          {
+            colorHex: null,
+            title: legacy.openingTitle || ticket.typeLabel,
+            description: legacy.openingBody ?? "",
+            imageUrl: legacy.openingImageUrl,
+            thumbnailUrl: null,
+          },
+        ];
+  const embeds = rows.map((row) => {
+    const embed = new EmbedBuilder();
+    if (row.title) embed.setTitle(fill(row.title));
+    if (row.description) embed.setDescription(fill(row.description));
+    if (row.imageUrl) embed.setImage(row.imageUrl);
+    if (row.thumbnailUrl) embed.setThumbnail(row.thumbnailUrl);
+    const color = resolveEmbedColor(row.colorHex, defaultColor);
+    if (color !== undefined) embed.setColor(color);
+    return embed;
+  });
+  embeds[embeds.length - 1]?.setFooter({ text: openingFooter(ticket.number) });
+  return embeds;
+}
+
+/** Purpose: render the opening message, pinging only what the type explicitly configures. */
+export function buildOpeningPayload(
+  ticket: Pick<Ticket, "id" | "number" | "typeLabel" | "openerUserId" | "openerUsername">,
+  type: Pick<TicketType, "claimEnabled" | "mentionOpener" | "mentionHere"> & LegacyOpening,
+  mentionRoleIds: string[],
+  introEmbeds: IntroEmbedRow[] = [],
+  defaultColor: string | null = null,
+) {
   const mentions = [
     ...(type.mentionOpener ? [`<@${ticket.openerUserId}>`] : []),
     ...(type.mentionHere ? ["@here"] : []),
@@ -200,7 +236,7 @@ export function buildOpeningPayload(
   ].join(" ");
   return {
     content: mentions || undefined,
-    embeds: [embed],
+    embeds: buildIntroEmbeds(ticket, type, introEmbeds, defaultColor),
     components: [buildTicketControls(ticket.id, type.claimEnabled ? "available" : "none")],
     allowedMentions: {
       parse: type.mentionHere ? (["everyone"] as const).slice() : [],
@@ -212,5 +248,5 @@ export function buildOpeningPayload(
 
 /** Purpose: recognize the bot's own opening message when reconciling an unrecorded send. */
 export function isOpeningMessage(message: Message, botUserId: string, ticketNumber: number): boolean {
-  return message.author?.id === botUserId && message.embeds?.[0]?.footer?.text === openingFooter(ticketNumber);
+  return message.author?.id === botUserId && (message.embeds ?? []).some((embed) => embed.footer?.text === openingFooter(ticketNumber));
 }

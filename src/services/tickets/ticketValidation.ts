@@ -16,6 +16,11 @@ export const TICKET_LIMITS = {
   mentionRoles: 5,
   viewerRoles: 10,
   sortOrder: 1000,
+  introEmbedsPerType: 5,
+  /** Discord's cap on all text across the embeds of one message. */
+  messageEmbedText: 6000,
+  /** Worst-case width of the opening embed's footer, `Ticket #<number>`. */
+  openingFooter: 8 + 10,
   startingNumber: 1_000_000_000,
 } as const;
 
@@ -195,4 +200,94 @@ export function validateSortOrder(value: number): number {
     throw new TicketConfigError(`Order must be a whole number from 0 to ${TICKET_LIMITS.sortOrder}.`);
   }
   return value;
+}
+
+/** Purpose: accept a sidebar color as `#RRGGBB` (the `#` is optional) and store it uppercase. */
+export function validateEmbedColor(value: string | null | undefined): string | null {
+  const text = String(value ?? "").trim();
+  if (!text) return null;
+  if (!/^#?[0-9a-f]{6}$/i.test(text)) {
+    throw new TicketConfigError("Color must be a hex code such as #5865F2 (six digits), or `none` to clear it.");
+  }
+  return `#${text.replace("#", "").toUpperCase()}`;
+}
+
+/** Purpose: validate an optional intro-embed title with the opening placeholders. */
+export function validateEmbedTitle(value: string | null | undefined): string | null {
+  const title = optionalText(value, "Embed title", TICKET_LIMITS.title);
+  if (!title) return null;
+  assertKnownPlaceholders(title, OPENING_PLACEHOLDERS, "Embed title");
+  if (worstCaseLength(title, OPENING_PLACEHOLDER_WIDTHS) > TICKET_LIMITS.title) {
+    throw new TicketConfigError(
+      `Embed title can exceed ${TICKET_LIMITS.title} characters once placeholders are filled in. Shorten it.`,
+    );
+  }
+  return title;
+}
+
+/** Purpose: validate optional intro-embed text with the opening placeholders. */
+export function validateEmbedDescription(value: string | null | undefined): string | null {
+  const text = optionalText(value, "Embed description", TICKET_LIMITS.modalBody);
+  if (!text) return null;
+  assertKnownPlaceholders(text, OPENING_PLACEHOLDERS, "Embed description");
+  if (worstCaseLength(text, OPENING_PLACEHOLDER_WIDTHS) > TICKET_LIMITS.embedBody) {
+    throw new TicketConfigError(
+      `Embed description can exceed ${TICKET_LIMITS.embedBody} characters once placeholders are filled in. Shorten it.`,
+    );
+  }
+  return text;
+}
+
+/** Purpose: require a thumbnail or banner URL to be a complete https link. */
+export function validateEmbedImageUrl(value: string | null | undefined, field: string): string | null {
+  try {
+    return validateImageUrl(value);
+  } catch (error) {
+    if (error instanceof TicketConfigError) throw new TicketConfigError(error.message.replace("Image URL", field));
+    throw error;
+  }
+}
+
+export type TicketEmbedContent = {
+  title: string | null;
+  description: string | null;
+  imageUrl: string | null;
+};
+
+/** Purpose: require an intro embed to show something; a thumbnail alone is not enough. */
+export function assertEmbedHasContent(embed: TicketEmbedContent): void {
+  if (!embed.title && !embed.description && !embed.imageUrl) {
+    throw new TicketConfigError("An embed needs a title, a description or an image.");
+  }
+}
+
+/**
+ * Purpose: keep the posted intro within Discord's 6000-character embed limit once placeholders are
+ * filled in. With intro embeds, they are the whole intro; otherwise the legacy opening embed is.
+ */
+export function assertEmbedTextBudget(
+  legacy: { openingTitle: string | null; openingBody: string | null },
+  embeds: Array<Pick<TicketEmbedContent, "title" | "description">>,
+): void {
+  const width = (text: string | null) => (text ? worstCaseLength(text, OPENING_PLACEHOLDER_WIDTHS) : 0);
+  const body =
+    embeds.length > 0
+      ? embeds.reduce((sum, embed) => sum + width(embed.title) + width(embed.description), 0)
+      : (legacy.openingTitle ? width(legacy.openingTitle) : TICKET_LIMITS.label) + width(legacy.openingBody);
+  const total = body + TICKET_LIMITS.openingFooter;
+  if (total > TICKET_LIMITS.messageEmbedText) {
+    throw new TicketConfigError(
+      `The intro can reach ${total} characters once placeholders are filled in, but Discord allows ${TICKET_LIMITS.messageEmbedText}. Shorten the text.`,
+    );
+  }
+}
+
+/** Purpose: turn a stored `#RRGGBB` into Discord's color number, or undefined for Discord's default. */
+export function colorNumber(hex: string | null | undefined): number | undefined {
+  return hex && /^#[0-9A-F]{6}$/i.test(hex) ? parseInt(hex.slice(1), 16) : undefined;
+}
+
+/** Purpose: the one color rule for ticket embeds: the embed's own color, else the guild default, else none. */
+export function resolveEmbedColor(own: string | null | undefined, guildDefault: string | null | undefined) {
+  return colorNumber(own) ?? colorNumber(guildDefault);
 }

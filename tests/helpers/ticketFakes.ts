@@ -159,6 +159,7 @@ export function fakeTicketDb() {
     config: [] as any[],
     panel: [] as any[],
     type: [] as any[],
+    embed: [] as any[],
     ticket: [] as any[],
     command: [] as any[],
     player: [] as any[],
@@ -174,7 +175,7 @@ export function fakeTicketDb() {
         rows.some((row) => keys.every((key) => data[key] != null && row[key] === data[key])),
       );
       if (violated) throw Object.assign(new Error("Unique constraint failed"), { code: "P2002" });
-      const row = { id: `row${++sequence}`, createdAt: new Date(sequence), ...defaults(), ...data };
+      const row = { id: `row${++sequence}`, createdAt: new Date(sequence), updatedAt: new Date(sequence), ...defaults(), ...data };
       rows.push(row);
       return { ...row };
     };
@@ -200,7 +201,9 @@ export function fakeTicketDb() {
           .sort((a, b) =>
             orderBy?.number === "desc"
               ? b.number - a.number
-              : (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || a.createdAt - b.createdAt,
+              : (a.sortOrder ?? 0) - (b.sortOrder ?? 0) ||
+                (a.position ?? 0) - (b.position ?? 0) ||
+                a.createdAt - b.createdAt,
           )
           .slice(0, take)
           .map((row) => withIncludes(row, include)),
@@ -211,11 +214,16 @@ export function fakeTicketDb() {
         const row = rows.find((candidate) => matches(candidate, where));
         if (!row) throw new Error("Record not found");
         assign(row, data);
+        // Every write moves the version, as the database's @updatedAt does.
+        row.updatedAt = new Date(1e12 + ++sequence);
         return { ...row };
       }),
       updateMany: vi.fn(async ({ where, data }: any) => {
         const found = rows.filter((row) => matches(row, where));
-        found.forEach((row) => assign(row, data));
+        found.forEach((row) => {
+          assign(row, data);
+          row.updatedAt = new Date(1e12 + ++sequence);
+        });
         return { count: found.length };
       }),
       deleteMany: vi.fn(async ({ where }: any) => {
@@ -235,8 +243,9 @@ export function fakeTicketDb() {
   let queue: Promise<unknown> = Promise.resolve();
   const db: any = {
     tables,
-    ticketGuildConfig: model(tables.config, () => ({ nextNumber: 1 })),
+    ticketGuildConfig: model(tables.config, () => ({ nextNumber: 1, defaultEmbedColor: null })),
     ticketCommand: model(tables.command, () => ({}), ["guildId", "trigger"]),
+    ticketEmbed: model(tables.embed, () => ({ colorHex: null, title: null, description: null, imageUrl: null, thumbnailUrl: null })),
     ticketPlayer: model(tables.player, () => ({})),
     playerCurrent: model(tables.playerCurrent, () => ({})),
     playerLink: model(tables.playerLink, () => ({})),

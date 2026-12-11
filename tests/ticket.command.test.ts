@@ -21,6 +21,7 @@ import {
 import { SettingsService } from "../src/services/SettingsService";
 import { ticketCommandService } from "../src/services/tickets/TicketCommandService";
 import { ticketSearchService } from "../src/services/tickets/TicketSearchService";
+import { ticketEmbedService } from "../src/services/tickets/TicketEmbedService";
 import { ticketConfigService } from "../src/services/tickets/TicketConfigService";
 import { ticketLifecycleService } from "../src/services/tickets/TicketLifecycleService";
 import { TicketConfigError } from "../src/services/tickets/ticketValidation";
@@ -37,7 +38,14 @@ function leafCommands(): Array<[string | null, string]> {
 
 /** Purpose: build a modal submission from an admin or ordinary member. */
 function modal(customId: string, isAdmin: boolean) {
-  const values: Record<string, string> = { title: "T", body: "Hello {user}", description: "D", image: "" };
+  const values: Record<string, string> = {
+    title: "T",
+    body: "Hello {user}",
+    description: "D",
+    image: "",
+    color: "#ff8800",
+    thumbnail: "",
+  };
   const interaction: any = {
     customId,
     guildId: GUILD_ID,
@@ -174,6 +182,67 @@ describe("/ticket staff commands", () => {
     expect(reply.content).not.toContain("**Alice**");
   });
 
+  it("previews the whole intro privately using the real renderer and the guild default color", async () => {
+    vi.spyOn(ticketEmbedService, "list").mockResolvedValue({
+      type: { key: "apply", label: "Apply", openingBody: null },
+      embeds: [
+        { colorHex: null, title: null, description: null, imageUrl: "https://example.com/apply.png", thumbnailUrl: null },
+        { colorHex: "#112233", title: "Hi {username}", description: "Read on", imageUrl: null, thumbnailUrl: "https://example.com/t.png" },
+      ],
+    } as any);
+    vi.spyOn(ticketConfigService, "getGuildConfig").mockResolvedValue({ defaultEmbedColor: "#FF8800" } as any);
+    const interaction = slash("embed", "preview", { key: "apply" });
+    interaction.user = { id: "user-1", username: "user-1" };
+    interaction.memberPermissions = new PermissionsBitField(PermissionsBitField.Flags.Administrator);
+
+    await Ticket.run({} as any, interaction, {} as any);
+
+    const reply = interaction.editReply.mock.calls[0][0];
+    expect(reply.allowedMentions).toEqual({ parse: [] });
+    expect(reply.content).toContain("2 configured embed(s)");
+    const json = reply.embeds.map((embed: any) => embed.toJSON());
+    expect(json[0]).toMatchObject({ image: { url: "https://example.com/apply.png" }, color: 0xff8800 });
+    expect(json[1]).toMatchObject({ title: "Hi user-1", color: 0x112233, footer: { text: "Ticket #1" } });
+  });
+
+  it("sets and clears the guild default embed color", async () => {
+    const set = vi.spyOn(ticketConfigService, "setDefaultEmbedColor").mockResolvedValue({ defaultEmbedColor: "#FF8800" } as any);
+    const interaction = slash("embed", "default", { color: "#ff8800" });
+    interaction.memberPermissions = new PermissionsBitField(PermissionsBitField.Flags.Administrator);
+    await Ticket.run({} as any, interaction, {} as any);
+    expect(set).toHaveBeenCalledWith(GUILD_ID, "#ff8800");
+
+    set.mockResolvedValue({ defaultEmbedColor: null } as any);
+    const clear = slash("embed", "default", { color: "None" });
+    clear.memberPermissions = new PermissionsBitField(PermissionsBitField.Flags.Administrator);
+    await Ticket.run({} as any, clear, {} as any);
+    expect(set).toHaveBeenLastCalledWith(GUILD_ID, null);
+    expect(clear.editReply.mock.calls[0][0].content).toContain("cleared");
+  });
+
+  it("opens a prefilled editor for an existing panel, keeping its channel, and explains a missing one", async () => {
+    vi.spyOn(ticketConfigService, "findPanel").mockResolvedValue({
+      key: "main",
+      channelId: "300000000000000003",
+      title: "Apply here",
+      description: "Pick one",
+      imageUrl: null,
+    } as any);
+    const edit = slash("panel", "edit", { key: "main" });
+    edit.memberPermissions = new PermissionsBitField(PermissionsBitField.Flags.Administrator);
+    await Ticket.run({} as any, edit, {} as any);
+    const form = edit.showModal.mock.calls[0][0].toJSON();
+    expect(form.custom_id).toBe("ticket:modal:panel:edit:300000000000000003:main");
+    expect(form.components[0].components[0].value).toBe("Apply here");
+
+    vi.spyOn(ticketConfigService, "findPanel").mockResolvedValue(null);
+    const missing = slash("panel", "edit", { key: "gone" });
+    missing.memberPermissions = new PermissionsBitField(PermissionsBitField.Flags.Administrator);
+    await Ticket.run({} as any, missing, {} as any);
+    expect(missing.showModal).not.toHaveBeenCalled();
+    expect(JSON.stringify(missing.editReply.mock.calls[0] ?? missing.reply.mock.calls[0])).toContain("No ticket panel");
+  });
+
   it("opens the response editor when only a trigger is given", async () => {
     vi.spyOn(ticketCommandService, "find").mockResolvedValue(null);
     const interaction = slash("command", "set", { trigger: "WelcomeAK" });
@@ -225,10 +294,11 @@ describe("/ticket staff commands", () => {
 });
 
 describe("/ticket modal submissions", () => {
-  it.each(["ticket:modal:message:type-1", "ticket:modal:panel:300000000000000003:main"])(
+  it.each(["ticket:modal:message:type-1", "ticket:modal:panel:300000000000000003:main", "ticket:modal:embed:embed-1:5"])(
     "rechecks permission before saving %s",
     async (customId) => {
       vi.spyOn(SettingsService.prototype, "get").mockResolvedValue(null);
+      const saveEmbedForm = vi.spyOn(ticketEmbedService, "saveForm");
       const setMessage = vi.spyOn(ticketConfigService, "setOpeningMessage");
       const savePanel = vi.spyOn(ticketConfigService, "savePanel");
       const interaction = modal(customId, false);
@@ -237,6 +307,7 @@ describe("/ticket modal submissions", () => {
 
       expect(setMessage).not.toHaveBeenCalled();
       expect(savePanel).not.toHaveBeenCalled();
+      expect(saveEmbedForm).not.toHaveBeenCalled();
       expect(interaction.editReply.mock.calls[0][0].content).toContain("do not have permission");
     },
   );
@@ -251,6 +322,74 @@ describe("/ticket modal submissions", () => {
 
     expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
     expect(savePanel.mock.calls[0][1]).toMatchObject({ key: "main", channelId: "300000000000000003" });
+  });
+
+  it("saves an administrator's whole intro embed form using the embed id and version in the form id", async () => {
+    const save = vi
+      .spyOn(ticketEmbedService, "saveForm")
+      .mockResolvedValue({ type: { key: "support" }, embed: { position: 2 } } as any);
+    const interaction = modal("ticket:modal:embed:embed-1:1700", true);
+
+    await handleTicketModalSubmit(interaction);
+
+    expect(save).toHaveBeenCalledWith(GUILD_ID, "embed-1", 1700, {
+      title: "T",
+      description: "D",
+      colorHex: "#ff8800",
+      imageUrl: "",
+      thumbnailUrl: "",
+    });
+    expect(interaction.editReply.mock.calls[0][0].content).toContain("Saved intro embed 2");
+  });
+
+  it("passes the opening-message form version so a stale form is refused", async () => {
+    const save = vi.spyOn(ticketConfigService, "setOpeningMessage").mockResolvedValue({ key: "support" } as any);
+    await handleTicketModalSubmit(modal("ticket:modal:message:type-1:55", true));
+    expect(save).toHaveBeenCalledWith(GUILD_ID, "type-1", { title: "T", body: "Hello {user}" }, 55);
+  });
+
+  it("shows an admin why an intro embed was rejected", async () => {
+    vi.spyOn(ticketEmbedService, "saveForm").mockRejectedValue(new TicketConfigError("An embed needs a title."));
+    const interaction = modal("ticket:modal:embed:embed-1", true);
+
+    await handleTicketModalSubmit(interaction);
+
+    expect(interaction.editReply.mock.calls[0][0].content).toBe("An embed needs a title.");
+  });
+
+  describe("panel forms are bound to the action that opened them", () => {
+    const saved = { key: "main", channelId: "300000000000000003", imageUrl: null } as any;
+
+    it.each([
+      ["ticket:modal:panel:edit:300000000000000003:main", "ticket:panel:edit"],
+      ["ticket:modal:panel:create:300000000000000003:main", "ticket:panel:create"],
+      ["ticket:modal:panel:300000000000000003:main", "ticket:panel:create"],
+    ])("checks %s against %s", async (customId, expected) => {
+      const check = vi.spyOn(CommandPermissionService.prototype, "canUseAnyTarget").mockResolvedValue(false);
+      const save = vi.spyOn(ticketConfigService, "savePanel").mockResolvedValue(saved);
+
+      const interaction = modal(customId, true);
+      await handleTicketModalSubmit(interaction);
+
+      expect(check).toHaveBeenCalledWith([expected, "ticket"], interaction);
+      expect(save).not.toHaveBeenCalled();
+      expect(interaction.editReply.mock.calls[0][0].content).toContain("do not have permission");
+    });
+
+    it("saves an edit form only for a panel that exists", async () => {
+      vi.spyOn(CommandPermissionService.prototype, "canUseAnyTarget").mockResolvedValue(true);
+      const save = vi.spyOn(ticketConfigService, "savePanel").mockResolvedValue(saved);
+      vi.spyOn(ticketConfigService, "findPanel").mockResolvedValue(null);
+
+      const missing = modal("ticket:modal:panel:edit:300000000000000003:main", true);
+      await handleTicketModalSubmit(missing);
+      expect(save).not.toHaveBeenCalled();
+      expect(missing.editReply.mock.calls[0][0].content).toContain("No ticket panel");
+
+      vi.spyOn(ticketConfigService, "findPanel").mockResolvedValue({ key: "main" } as any);
+      await handleTicketModalSubmit(modal("ticket:modal:panel:edit:300000000000000003:main", true));
+      expect(save).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("hides internal failure details", async () => {
