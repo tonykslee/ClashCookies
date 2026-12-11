@@ -61,7 +61,7 @@ Three accounts: a tester (`Ticket Pilot`), pilot staff, and an outsider with nei
 | --- | --- | --- |
 | 1 | Outsider looks for `#pilot-panel` and `#pilot-transcripts` | Neither is visible |
 | 2 | Tester chooses **Pilot** on the panel | Private channel with the opening message, the configured intro embeds in order (or the legacy opening message), **Claim** and **Close**; outsider cannot see it |
-| 3 | Tester chooses it again | Pointed to the existing ticket |
+| 3 | Tester chooses it again, straight away, without refreshing Discord | The dropdown is back to its placeholder after every choice, so the same type can be chosen again; pointed to the existing ticket (reply visible only to the tester). The panel message is edited in place, not reposted |
 | 4 | Staff presses **Claim** | Claimed |
 | 5 | Post text, upload an image and paste an image link | All visible in the ticket |
 | 6 | Staff types `!pilothello`, then the tester does | One reply for staff, mentioning only the tester; nothing for the tester |
@@ -73,6 +73,7 @@ Three accounts: a tester (`Ticket Pilot`), pilot staff, and an outsider with nei
 | 12 | Staff runs `/ticket search` by ticket number and by player tag; outsider tries it | Found, with a working transcript link; outsider refused |
 | 13 | Open another ticket, type `!pilotclose` and wait 15 minutes | Closes by itself with one transcript |
 | 14 | Open and close a Ticket Tool ticket as usual | Unchanged; Dusk posts nothing in it |
+| 15 | Run `/ticket embed default color:#5865F2`, then `color:none` (no `key`), then republish the panel | Both succeed; panels and embeds without their own color show the default, then Discord's default. Also try choosing a type that fails (for example disabled) and confirm the dropdown still resets |
 
 Record results on [#2202](https://github.com/tonykslee/ClashCookies/issues/2202). Do not open the panel to real members until every step passes and the owner approves.
 

@@ -656,17 +656,7 @@ async function runTicketCommand(interaction: ChatInputCommandInteraction): Promi
   }
 
   if (group === "embed") {
-    const key = interaction.options.getString("key", true);
-    if (sub === "list") {
-      const { type, embeds } = await ticketEmbedService.list(guild.id, key);
-      await respond(
-        interaction,
-        embeds.length === 0
-          ? `Ticket type \`${type.key}\` has no intro embeds. Add one with \`/ticket embed add\`.`
-          : [`Intro embeds for \`${type.key}\`, posted in this order as the whole intro:`, ...embeds.map((embed, index) => formatEmbedLine(embed, index + 1))].join("\n").slice(0, LIST_CHARACTER_BUDGET),
-      );
-      return;
-    }
+    // The guild-wide default takes no type key, so it is handled before the key is required.
     if (sub === "default") {
       const raw = interaction.options.getString("color", true);
       const cleared = raw.trim().toLowerCase() === CLEAR_VALUE;
@@ -677,6 +667,17 @@ async function runTicketCommand(interaction: ChatInputCommandInteraction): Promi
         config.defaultEmbedColor
           ? `Default ticket embed color is now ${config.defaultEmbedColor}. It applies to ticket embeds and panels without their own color; republish panels to update them. Existing ticket messages are not edited.`
           : "Default ticket embed color cleared. Embeds without their own color use Discord's default appearance. Existing ticket messages are not edited.",
+      );
+      return;
+    }
+    const key = interaction.options.getString("key", true);
+    if (sub === "list") {
+      const { type, embeds } = await ticketEmbedService.list(guild.id, key);
+      await respond(
+        interaction,
+        embeds.length === 0
+          ? `Ticket type \`${type.key}\` has no intro embeds. Add one with \`/ticket embed add\`.`
+          : [`Intro embeds for \`${type.key}\`, posted in this order as the whole intro:`, ...embeds.map((embed, index) => formatEmbedLine(embed, index + 1))].join("\n").slice(0, LIST_CHARACTER_BUDGET),
       );
       return;
     }
@@ -878,10 +879,27 @@ function describeOpenResult(result: TicketOpenResult): string {
   return `Ticket #${result.number} is still being set up${link ? `: ${link}` : ""}. Select the type again in a few minutes to check on it.`;
 }
 
+/**
+ * Purpose: put the panel's dropdown back to its placeholder so the same type can be chosen again.
+ * Discord keeps showing a chosen option until the message itself is edited, so this re-sends the
+ * message's current components (read fresh, so a concurrent republish is not overwritten with a
+ * stale copy). It never touches content or embeds, never recreates the panel, and is best effort:
+ * the member's private reply does not depend on it.
+ */
+async function resetPanelSelection(interaction: StringSelectMenuInteraction): Promise<void> {
+  try {
+    const current = await interaction.message.fetch();
+    await current.edit({ components: current.components.map((row) => row.toJSON()) });
+  } catch (error) {
+    dozzleLog.warn(`[ticket] event=panel_select_reset_failed panel=${interaction.customId.slice(TICKET_PANEL_SELECT_PREFIX.length)} ${describeTicketError(error)}`);
+  }
+}
+
 /** Purpose: open a ticket from a panel selection, replying only to the member who chose it. */
 export async function handleTicketPanelSelect(interaction: StringSelectMenuInteraction): Promise<void> {
   if (!isTicketOpeningEnabled()) {
     await interaction.reply({ content: `${TICKET_OPENING_UNAVAILABLE_TEXT} No ticket was created.`, ephemeral: true });
+    await resetPanelSelection(interaction);
     return;
   }
   await interaction.deferReply({ ephemeral: true });
@@ -908,7 +926,12 @@ export async function handleTicketPanelSelect(interaction: StringSelectMenuInter
   } catch (error) {
     content = describeMemberFailure(error);
   }
-  await interaction.editReply({ content, allowedMentions: { parse: [] } });
+  try {
+    await interaction.editReply({ content, allowedMentions: { parse: [] } });
+  } finally {
+    // After every outcome, so the member can choose the same type again without refreshing.
+    await resetPanelSelection(interaction);
+  }
 }
 
 /** Purpose: claim a ticket for staff, then show on the ticket who holds it. */
