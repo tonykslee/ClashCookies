@@ -743,7 +743,7 @@ class DeployProdTests(unittest.TestCase):
         import immutable_runtime_lifecycle as lifecycle
         import production_wrapper_immutable_runtime as wrapper
 
-        def run_case(root: Path, *, missing_auth: bool = False, mismatched_auth: bool = False, bad_generation: bool = False, bad_runtime: bool = False, bad_rollback: bool = False) -> str:
+        def run_case(root: Path, *, missing_auth: bool = False, mismatched_auth: bool = False, bad_generation: bool = False, bad_runtime: bool = False, bad_rollback: bool = False, migration_required: bool = False, migration_changes: dict | None = None, database_drift: bool = False) -> str:
             config, candidate, private_key = self._fixture(root, "receiver-probe")
             identity = candidate["identity"]
             identity_dict = dict(identity.__dict__)
@@ -770,8 +770,15 @@ class DeployProdTests(unittest.TestCase):
 
             state_generation = 4 if bad_generation else 5
             migration = {"required": False, "database_identity_sha256": None, "phase": "not-required", "outcome": None}
+            if migration_required:
+                # The durable shape a completed migration leaves behind: the result
+                # is on the migration record, with no "migration-observed" observation.
+                migration = retention._default_migration_state()
+                migration.update({"required": True, "phase": "observed", "outcome": "applied", "evidence_sha256": "e" * 64, "observed_at": "2026-12-10T23:47:28.489453Z"})
+                migration.update({field: "f" * 64 for field in ("candidate_inventory_sha256", "incumbent_inventory_sha256", "candidate_schema_sha256", "incumbent_schema_sha256", "incumbent_runtime_integrity_sha256", "database_identity_sha256", "rollback_compatibility_sha256")})
+                migration.update(migration_changes or {})
             operation = {"operation_id": operation_id, "retry_key": operation_id, "candidate_release": identity_sha, "preparation_metadata_sha256": metadata_sha, "incumbent_release": None, "previous_known_good_release": retention.LEGACY_BASELINE_ID, "rollback_target": retention.LEGACY_BASELINE_ID, "expected_pointer_generation": 4, "phase": "successful-activation", "migration": migration, "execution_mode": "operational", "observations": {"candidate-health-verified": {"outcome": "healthy", "evidence": {"operation_id": operation_id, "subject_release": identity_sha, "preparation_metadata_sha256": metadata_sha, "image_id": "sha256:image"}}}}
-            binding = activation.activation_binding(operation_id=operation_id, retry_key=operation_id, candidate_release=identity_sha, preparation_metadata_sha256=metadata_sha, incumbent_release=None, previous_known_good_release=retention.LEGACY_BASELINE_ID, rollback_target=retention.LEGACY_BASELINE_ID, expected_pointer_generation=4, destination=str(prepared), execution_mode="operational", migration=None)
+            binding = activation.activation_binding(operation_id=operation_id, retry_key=operation_id, candidate_release=identity_sha, preparation_metadata_sha256=metadata_sha, incumbent_release=None, previous_known_good_release=retention.LEGACY_BASELINE_ID, rollback_target=retention.LEGACY_BASELINE_ID, expected_pointer_generation=4, destination=str(prepared), execution_mode="operational", migration=migration if migration_required else None)
 
             allowlist = provenance.AuthorizationRevisionAllowlist(identity.producer_workflow, (identity.producer_revision,), identity.signer_workflow, (identity.signer_revision,))
             fingerprint = hashlib.sha256((root / "owner-public.der").read_bytes()).hexdigest()
@@ -831,6 +838,7 @@ class DeployProdTests(unittest.TestCase):
                     return ["container"]
 
             inspection_calls = []
+            compatibility_calls.clear()
             class Coordinator:
                 def __init__(self, transaction, _config):
                     self.docker = Docker()
@@ -843,6 +851,10 @@ class DeployProdTests(unittest.TestCase):
                     return None
                 def _health(self, *_args, **_kwargs):
                     return {"runtime": {"runtime_identity_sha256": "wrong" if bad_runtime else identity_sha, "preparation_metadata_sha256": metadata_sha, "operation_id": operation_id, "build_sha": identity.source_sha}}
+                def _assert_migration_database_compatibility(self, *_args, expected):
+                    compatibility_calls.append(expected)
+                    if database_drift:
+                        raise lifecycle.LifecycleError("database destination or effective schema identity changed")
 
             environment = {"CC_RECEIVER_MODULE_ROOT": str(ROOT / "scripts"), "CC_IMMUTABLE_RUNTIME_REQUEST_ID": operation_id, "CC_IMMUTABLE_RUNTIME_REQUEST_ROOT": str(request_root), "CC_IMMUTABLE_RUNTIME_OPERATION_ID": operation_id, "CC_IMMUTABLE_RUNTIME_RETRY_KEY": operation_id, "CC_IMMUTABLE_RUNTIME_IDENTITY_SHA256": identity_sha, "CC_IMMUTABLE_RUNTIME_PREPARATION_METADATA_SHA256": metadata_sha, "CC_IMMUTABLE_RUNTIME_APPROVED_MAIN_SHA": identity.source_sha, "CC_IMMUTABLE_RUNTIME_APPROVED_BINDING_SHA256": activation.activation_binding_digest(binding), "CC_IMMUTABLE_RUNTIME_EXPECTED_POINTER_GENERATION": "4", "CC_IMMUTABLE_RUNTIME_PUBLICATION_ROOT": str(publication), "CC_IMMUTABLE_RUNTIME_PREPARED_ROOT": str(prepared), "CC_IMMUTABLE_RUNTIME_REPOSITORY_ROOT": str(repository), "CC_IMMUTABLE_RUNTIME_TRUSTED_ROOT": str(trusted_root), "CC_RECEIVER_TRUSTED_ROOT": str(trusted_root), "CC_IMMUTABLE_RUNTIME_TRUSTED_ROOT_VERSION": "a" * 16, "CC_IMMUTABLE_RUNTIME_ACTIVATION_JOURNAL": str(journal_root), "CC_RECEIVER_ACTIVATION_JOURNAL": str(journal_root), "CC_RECEIVER_AUTHORIZATION_POLICY": str(root / "policy.json"), "CC_IMMUTABLE_RUNTIME_LEGACY_SOURCE_FILE": str(root / "legacy"), "DEPLOY_LOCK_FILE": str(root / "deployment.lock"), "DEPLOY_RUNTIME_ENV_FILE": str(root / "runtime.env"), "CC_IMMUTABLE_RUNTIME_CONTAINER_NAME": "clashcookies-app", "CC_IMMUTABLE_RUNTIME_NETWORK": "bridge", "CC_IMMUTABLE_RUNTIME_HOST_PORT": "8085", "CC_IMMUTABLE_RUNTIME_HEALTH_PATH": "/healthz"}
             if missing_auth:
@@ -870,12 +882,58 @@ class DeployProdTests(unittest.TestCase):
             journal.close()
             return output.getvalue()
 
+        compatibility_calls: list[str] = []
         with TemporaryDirectory() as directory:
             self.assertIn('"status": "PASS"', run_case(Path(directory) / "success"))
             for name, kwargs in (("missing-auth", {"missing_auth": True}), ("mismatched-auth", {"mismatched_auth": True}), ("generation", {"bad_generation": True}), ("runtime", {"bad_runtime": True}), ("rollback", {"bad_rollback": True})):
                 with self.subTest(case=name), TemporaryDirectory() as case_directory:
                     with self.assertRaises((SystemExit, RuntimeError)):
                         run_case(Path(case_directory), **kwargs)
+
+        for outcome in ("applied", "already-applied", "no-op"):
+            with self.subTest(outcome=outcome), TemporaryDirectory() as case_directory:
+                result = json.loads(run_case(Path(case_directory), migration_required=True, migration_changes={"outcome": outcome}))
+                self.assertEqual((result["status"], result["migration"]["outcome"]), ("PASS", outcome))
+                self.assertEqual(compatibility_calls, ["candidate"])
+        for field, value, refusal in (
+            ("phase", "intent", "required migration was not durably observed"),
+            ("outcome", None, "required migration outcome is not an accepted success"),
+            ("outcome", "failed", "required migration outcome is not an accepted success"),
+            ("outcome", "uncertain", "required migration outcome is not an accepted success"),
+            ("evidence_sha256", None, "required migration evidence digest is missing or malformed"),
+            ("evidence_sha256", "short", "required migration evidence digest is missing or malformed"),
+            ("observed_at", None, "required migration observation timestamp is missing or malformed"),
+            ("observed_at", "2026-12-10T23:47:28", "required migration observation timestamp is missing or malformed"),
+        ):
+            with self.subTest(field=field, value=value), TemporaryDirectory() as case_directory:
+                with self.assertRaisesRegex(SystemExit, refusal):
+                    run_case(Path(case_directory), migration_required=True, migration_changes={field: value})
+                self.assertIn(refusal, deploy_prod._VERIFY_PROBE_REFUSALS)
+        with TemporaryDirectory() as case_directory, self.assertRaisesRegex(lifecycle.LifecycleError, "schema identity changed"):
+            run_case(Path(case_directory), migration_required=True, database_drift=True)
+
+    def test_final_verification_failure_names_the_check_without_echoing_receiver_output(self) -> None:
+        def describe(stderr: str) -> str:
+            return deploy_prod._safe_verification_failure(deploy_prod.CommandResult(1, "", stderr))
+
+        self.assertEqual(describe("required migration was not durably observed\n"), "final receiver verification failed: required migration was not durably observed")
+        self.assertEqual(
+            describe("Traceback (most recent call last):\nimmutable_runtime_lifecycle.LifecycleError: database destination or effective schema identity changed\n"),
+            "final receiver verification failed with receiver LifecycleError: database destination or effective schema identity changed",
+        )
+        withheld = describe("immutable_runtime_lifecycle.LifecycleError: cannot read postgresql://user:sentinel@db/app")
+        self.assertEqual(withheld, "final receiver verification failed with receiver LifecycleError (detail withheld)")
+        for stderr in ("owner-private-sentinel", "ValueError: owner-private-sentinel"):
+            self.assertNotIn("sentinel", describe(stderr))
+        self.assertIn(deploy_prod.DEPLOYMENT_LOCK_CONTENTION_DIAGNOSTIC, describe("durable_activation_transaction.ActivationError: FB-027 deployment lock acquisition deadline exceeded"))
+
+        with TemporaryDirectory() as directory:
+            config, candidate, _ = self._fixture(Path(directory))
+            candidate["preparationMetadataSha256"] = "d" * 64
+            candidate["binding"], candidate["bindingDigest"] = self._binding(candidate, "activate-final")
+            failing = lambda *_args, **_kwargs: deploy_prod.CommandResult(1, "", "required migration was not durably observed\n")
+            with patch.object(deploy_prod, "_ssh_args", return_value=["ssh"]), self.assertRaisesRegex(deploy_prod.DeployProdError, "required migration was not durably observed"):
+                deploy_prod._verify_final(config, candidate, "activate-final", {"status": "success"}, failing)
 
     def test_fresh_receiver_expectation_changes_with_release_identity(self) -> None:
         with TemporaryDirectory() as directory:
@@ -1046,6 +1104,9 @@ class DeployProdTests(unittest.TestCase):
                 self.assertIn("production may be unavailable", stderr)
                 self.assertIn("section 9", stderr)
                 self.assertEqual(manifests()[0]["phase"], "reconciliation-required")
+                if "verification_error" in case:
+                    self.assertIn("durable pointer commit does not match", str(failure))
+                    self.assertIn("durable pointer commit does not match", manifests()[0]["failure"])
                 _code, failure, _stderr = run()
                 self.assertIsNotNone(failure)
                 self.assertEqual(effects.count("dispatch"), 1)

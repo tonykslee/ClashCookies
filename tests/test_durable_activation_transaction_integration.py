@@ -39,6 +39,7 @@ def load(name: str, filename: str):
     return module
 
 
+import deploy_prod
 import durable_artifact_retention as retention
 import runtime_artifact_provenance as provenance
 import immutable_runtime_preparation as preparation
@@ -588,6 +589,36 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             return subprocess.Popen(command, cwd=ROOT, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         return subprocess.run(command, cwd=ROOT, env=environment, capture_output=True, text=True, timeout=360, check=False)
 
+    def _run_launcher_final_verification(self, fixture: dict[str, object], *, operation_id: str, port: int, incumbent_generation: int, envelope: dict[str, object]) -> dict[str, object]:
+        """Run the launcher's real final verifier, executing the receiver probe locally instead of over SSH."""
+        identity = fixture["identity"]
+        assert isinstance(identity, provenance.TrustedReleaseIdentity)
+        tx = self._transaction(fixture)
+        operation = tx.store.load()["activation_operations"][operation_id]
+        binding = tx._operation_binding(operation)
+        context = json.loads((Path(fixture["publication"]) / f"release-{fixture['identity_digest']}" / "independent-verification-context.json").read_text(encoding="utf-8"))
+        trusted_root_version = hashlib.sha256(Path(fixture["trusted_root"]).read_bytes()).hexdigest()[:16]
+        request_root = Path(fixture["root"]) / "receiver-requests"
+        request_dir = request_root / operation_id
+        for path in (request_root, request_dir):
+            path.mkdir(mode=0o700)
+        runtime = {"publicationRoot": str(fixture["publication"]), "preparedRoot": str(fixture["prepared"]), "repositoryRoot": str(fixture["checkout"]), "trustedRoot": str(fixture["trusted_root"]), "activationJournal": str(fixture["activation_journal"].root), "authorizationPolicy": str(fixture["policy_path"]), "trustedRootVersion": trusted_root_version, "containerName": str(fixture["lifecycle_container_name"]), "network": str(fixture["lifecycle_network"]), "hostPort": port, "healthPath": "/healthz"}
+        digests = {"artifactServiceZipSha256": identity.artifact_service_zip_sha256, "archiveSha256": identity.archive_sha256}
+        request = {"contract": "clashcookies.production-activation-request", "version": 1, "requestId": operation_id, "mode": "activate", "approvedMain": {"sourceSha": identity.source_sha, "sourceRef": identity.source_ref, "event": identity.event, "producerRunId": identity.run_id, "producerRunAttempt": identity.run_attempt, **digests, "standardCi": {key: context["standardCi"][key] for key in ("workflow", "runId", "runAttempt", "sourceSha", "status", "conclusion")}}, "candidate": {"identitySha256": fixture["identity_digest"], "verificationContextSha256": hashlib.sha256(provenance._canonical_json(context) + b"\n").hexdigest(), **digests}, "preparation": {"metadataSha256": fixture["metadata_digest"]}, "operation": {"id": operation_id, "retryKey": operation["retry_key"], "incumbentPointerGeneration": incumbent_generation, "deliveryAuthorizationRecordSha256": activation.authorization_record_digest(fixture["delivery_envelope"]), "activationAuthorizationRecordSha256": activation.authorization_record_digest(envelope)}, "activationAuthorizationFile": "activation-authorization.json", "runtime": runtime}
+        for name, value in (("request.json", request), ("activation-authorization.json", envelope)):
+            (request_dir / name).write_bytes(provenance._canonical_json(value) + b"\n")
+            (request_dir / name).chmod(0o600)
+        config = deploy_prod.DeployConfig({"contract": deploy_prod.CONFIG_CONTRACT, "version": 1, "receiver": {"adapter_script": str(ROOT / "scripts" / "production_wrapper_immutable_runtime.py"), "receiver_python_executable": sys.executable, "activation_request_root": str(request_root), "publication_root": runtime["publicationRoot"], "prepared_root": runtime["preparedRoot"], "repository_root": runtime["repositoryRoot"], "trusted_root": runtime["trustedRoot"], "trusted_root_version": trusted_root_version, "activation_journal": runtime["activationJournal"], "authorization_policy": runtime["authorizationPolicy"], "legacy_source": str(fixture["legacy_runtime"]), "deployment_lock_file": str(fixture["deployment_lock"]), "runtime_env_file": str(fixture["runtime_env"]), "container_name": runtime["containerName"], "network": runtime["network"], "host_port": port, "health_path": "/healthz"}}, request_dir / "unused-config.json", ROOT)
+        candidate = {"targetSha": identity.source_sha, "identityDigest": fixture["identity_digest"], "preparationMetadataSha256": fixture["metadata_digest"], "binding": binding, "bindingDigest": activation.activation_binding_digest(binding)}
+
+        def run_locally(_config, command, _runner, *, timeout, input_text, describe_failure):
+            completed = subprocess.run(list(command), input=input_text, capture_output=True, text=True, timeout=timeout, check=False)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            return deploy_prod.CommandResult(completed.returncode, completed.stdout, completed.stderr)
+
+        with patch.object(deploy_prod, "_remote", side_effect=run_locally):
+            return deploy_prod._verify_final(config, candidate, operation_id, {"status": "success"}, deploy_prod._run)
+
     def _import_candidate_into_store(self, base: dict[str, object], candidate: dict[str, object]) -> dict[str, object]:
         identity = candidate["identity"]
         assert isinstance(identity, provenance.TrustedReleaseIdentity)
@@ -978,6 +1009,9 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 committed = tx.store.load()
                 self.assertEqual(committed["activation_operations"][operation_id]["phase"], "successful-activation")
                 self.assertEqual(committed["activation_operations"][operation_id]["migration"]["outcome"], "applied")
+                verified = self._run_launcher_final_verification(fixture, operation_id=operation_id, port=port, incumbent_generation=state["pointer_generation"], envelope=forward)
+                self.assertEqual(verified["status"], "PASS")
+                self.assertEqual((verified["result"]["migration"]["phase"], verified["result"]["migration"]["outcome"]), ("observed", "applied"))
                 ids = docker.container_ids(name=str(fixture["lifecycle_container_name"]), timeout=30)
                 self.assertEqual(len(ids), 1)
                 killed = docker.run(["container", "kill", ids[0]], timeout=30)

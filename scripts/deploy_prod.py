@@ -832,11 +832,12 @@ def _ssh_args(config: DeployConfig, *, scp: bool = False) -> list[str]:
     return args
 
 
-def _remote(config: DeployConfig, command: Sequence[str], runner: Runner, *, timeout: int = 1800, input_text: str | None = None) -> CommandResult:
+def _remote(config: DeployConfig, command: Sequence[str], runner: Runner, *, timeout: int = 1800, input_text: str | None = None, describe_failure: Callable[[CommandResult], str] | None = None) -> CommandResult:
     args = _ssh_args(config)
     args.append(" ".join(shlex.quote(str(part)) for part in command))
     result = runner(args, cwd=config.repository_root, timeout=timeout, input_text=input_text)
-    _require(result.returncode == 0, _safe_failure("receiver operation", result), EXIT_RECONCILIATION)
+    if result.returncode != 0:
+        _fail(describe_failure(result) if describe_failure else _safe_failure("receiver operation", result), EXIT_RECONCILIATION)
     return result
 
 
@@ -1684,10 +1685,19 @@ try:
   migration = operation.get("migration")
   if not isinstance(migration, dict):
       raise SystemExit("activation migration outcome is missing")
-  migration_observation = observations.get("migration-observed") if isinstance(observations, dict) else None
   if migration.get("required"):
-      if not isinstance(migration_observation, dict) or migration_observation.get("outcome") not in {"applied", "already-applied", "not-required"}:
-          raise SystemExit("required migration outcome is missing")
+      # The coordinator records migration results on the operation's migration
+      # record; it never writes a "migration-observed" runtime observation.
+      if migration.get("phase") != "observed":
+          raise SystemExit("required migration was not durably observed")
+      if migration.get("outcome") not in {"applied", "already-applied", "no-op"}:
+          raise SystemExit("required migration outcome is not an accepted success")
+      if retention.provenance.SHA256_RE.fullmatch(str(migration.get("evidence_sha256"))) is None:
+          raise SystemExit("required migration evidence digest is missing or malformed")
+      try:
+          retention.provenance._parse_timestamp(migration.get("observed_at"), "migration.observed_at")
+      except retention.provenance.ProvenanceError:
+          raise SystemExit("required migration observation timestamp is missing or malformed")
       coordinator._assert_migration_database_compatibility(operation, contract, expected="candidate")
   else:
       if migration.get("phase") != "not-required":
@@ -1706,11 +1716,33 @@ finally:
  stack.close()
 '''
 
+# Only text we control may leave the receiver: the probe's own fixed refusals,
+# and plain-words messages from the receiver's exception types.
+_VERIFY_PROBE_REFUSALS = frozenset(re.findall(r'raise SystemExit\("([^"]+)"\)', _VERIFY_PROBE))
+_RECEIVER_ERROR_RE = re.compile(r"(?:[a-z_]+\.)?(ActivationError|LifecycleError|MigrationCompatibilityError|PreparationError|ProvenanceError|RetentionError|WrapperError): (.+)")
+_PLAIN_WORDS_RE = re.compile(r"[A-Za-z][A-Za-z ,'-]{0,159}")
+
+
+def _safe_verification_failure(result: CommandResult) -> str:
+    """Name the failed final check without echoing arbitrary receiver output."""
+    lines = [line.strip() for line in (result.stderr or "").splitlines() if line.strip()]
+    last = lines[-1] if lines else ""
+    # Lock contention keeps its canonical wording so the bounded retry applies.
+    if "deployment lock acquisition deadline exceeded" not in (result.stderr or "").lower():
+        if last in _VERIFY_PROBE_REFUSALS:
+            return f"final receiver verification failed: {last}"
+        match = _RECEIVER_ERROR_RE.fullmatch(last)
+        if match:
+            kind, detail = match.groups()
+            suffix = f": {detail}" if _PLAIN_WORDS_RE.fullmatch(detail) else " (detail withheld)"
+            return f"final receiver verification failed with receiver {kind}{suffix}"
+    return _safe_failure("final receiver verification", result)
+
 
 def _verify_final(config: DeployConfig, candidate: dict[str, Any], operation_id: str, dispatch: dict[str, Any], runner: Runner) -> dict[str, Any]:
     module_root = str(PurePosixPath(config.receiver_path("adapter_script")).parent)
     env = {"CC_RECEIVER_MODULE_ROOT": module_root, "CC_IMMUTABLE_RUNTIME_MODE": "activate", "CC_IMMUTABLE_RUNTIME_REQUEST_ID": operation_id, "CC_IMMUTABLE_RUNTIME_REQUEST_ROOT": config.receiver_path("activation_request_root"), "CC_IMMUTABLE_RUNTIME_OPERATION_ID": operation_id, "CC_IMMUTABLE_RUNTIME_RETRY_KEY": operation_id, "CC_IMMUTABLE_RUNTIME_IDENTITY_SHA256": candidate["identityDigest"], "CC_IMMUTABLE_RUNTIME_PREPARATION_METADATA_SHA256": candidate["preparationMetadataSha256"], "CC_IMMUTABLE_RUNTIME_APPROVED_MAIN_SHA": candidate["targetSha"], "CC_IMMUTABLE_RUNTIME_APPROVED_BINDING_SHA256": candidate["bindingDigest"], "CC_IMMUTABLE_RUNTIME_EXPECTED_POINTER_GENERATION": str(candidate["binding"]["expected_pointer_generation"]), "CC_IMMUTABLE_RUNTIME_PUBLICATION_ROOT": config.receiver_path("publication_root"), "CC_IMMUTABLE_RUNTIME_PREPARED_ROOT": config.receiver_path("prepared_root"), "CC_IMMUTABLE_RUNTIME_REPOSITORY_ROOT": config.receiver_path("repository_root"), "CC_IMMUTABLE_RUNTIME_TRUSTED_ROOT": config.receiver_path("trusted_root"), "CC_RECEIVER_TRUSTED_ROOT": config.receiver_path("trusted_root"), "CC_IMMUTABLE_RUNTIME_TRUSTED_ROOT_VERSION": str(config.receiver["trusted_root_version"]), "CC_IMMUTABLE_RUNTIME_ACTIVATION_JOURNAL": config.receiver_path("activation_journal"), "CC_RECEIVER_ACTIVATION_JOURNAL": config.receiver_path("activation_journal"), "CC_RECEIVER_AUTHORIZATION_POLICY": config.receiver_path("authorization_policy"), "CC_IMMUTABLE_RUNTIME_LEGACY_SOURCE_FILE": config.receiver_path("legacy_source"), "DEPLOY_LOCK_FILE": config.receiver_path("deployment_lock_file"), "DEPLOY_RUNTIME_ENV_FILE": config.receiver.get("runtime_env_file") or f"{config.receiver_path('repository_root')}/.env", "CC_IMMUTABLE_RUNTIME_CONTAINER_NAME": str(config.receiver.get("container_name", "clashcookies-app")), "CC_IMMUTABLE_RUNTIME_NETWORK": str(config.receiver.get("network", "clashcookies-prod_default")), "CC_IMMUTABLE_RUNTIME_HOST_PORT": str(int(config.receiver.get("host_port", 8085))), "CC_IMMUTABLE_RUNTIME_HEALTH_PATH": str(config.receiver.get("health_path", "/healthz"))}
-    result = _remote(config, ["env", *[f"{key}={value}" for key, value in env.items()], str(config.receiver.get("receiver_python_executable", "python3")), "-"], runner, timeout=120, input_text=_VERIFY_PROBE)
+    result = _remote(config, ["env", *[f"{key}={value}" for key, value in env.items()], str(config.receiver.get("receiver_python_executable", "python3")), "-"], runner, timeout=120, input_text=_VERIFY_PROBE, describe_failure=_safe_verification_failure)
     try:
         value = json.loads(result.stdout)
     except json.JSONDecodeError:
@@ -1884,8 +1916,8 @@ def _continue_dispatch_locked(config: DeployConfig, manifest_path: Path, manifes
     try:
         dispatch = _dispatch_workflow(config, operation_id, candidate["targetSha"], runner, receipt_path=observation_path, allow_dispatch=False, preserved_dispatch=preserved_dispatch)
         verification = _verify_final_with_retries(config, candidate, operation_id, dispatch, runner)
-    except DeployProdError:
-        _mark_reconciliation(workspace, manifest, "exact workflow discovery or canonical terminal verification did not prove successful completion")
+    except DeployProdError as error:
+        _mark_reconciliation(workspace, manifest, f"exact workflow discovery or canonical terminal verification did not prove successful completion: {error}")
         _warn_production_may_be_unavailable(workspace, operation_id)
         raise
     _write_json(workspace / "verification-evidence.json", verification)
@@ -2169,9 +2201,11 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
     try:
         verification = _verify_final_with_retries(config, candidate, operation_id, dispatch, runner)
     except Exception as error:
-        _mark_reconciliation(workspace, manifest, "final receiver verification did not complete")
+        # DeployProdError text is sanitized at its source; anything else is not.
+        detail = str(error) if isinstance(error, DeployProdError) else type(error).__name__
+        _mark_reconciliation(workspace, manifest, f"final receiver verification did not complete: {detail}")
         _warn_production_may_be_unavailable(workspace, operation_id)
-        _fail(f"final receiver verification requires reconciliation: {type(error).__name__}", EXIT_RECONCILIATION)
+        _fail(f"final receiver verification requires reconciliation: {detail}", EXIT_RECONCILIATION)
     _write_json(workspace / "verification-evidence.json", verification)
     manifest.update({"phase": "verified", "verification": "verification-evidence.json"})
     _write_manifest(workspace, manifest)
