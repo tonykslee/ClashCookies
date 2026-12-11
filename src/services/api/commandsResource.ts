@@ -1,13 +1,11 @@
 import { ApplicationCommandOptionType, ChatInputCommandInteraction } from "discord.js";
-// `Commands` must load before `Help`: the two import each other.
-import { Commands } from "../../Commands";
-import { Command } from "../../Command";
+import type { Command } from "../../Command";
 import {
   buildUsageLines,
   getAdminDefaultTargetsForCommand,
   getFwaLeaderDefaultTargetsForCommand,
   getHelpCommandDoc,
-} from "../../commands/Help";
+} from "../CommandDocumentation";
 import {
   CommandPermissionService,
   getCommandTargetsFromInteraction,
@@ -202,7 +200,7 @@ function toCategoryName(commandName: string): string {
  * A command with subcommands forms its own category; single commands share "General".
  */
 export async function buildCommandsResponse(
-  commands: readonly Command[] = Commands,
+  commands: readonly Command[],
 ): Promise<CommandsResponse> {
   const categories = new Map<string, ApiCommandCategory>();
   for (const command of [...commands].sort((a, b) => a.name.localeCompare(b.name))) {

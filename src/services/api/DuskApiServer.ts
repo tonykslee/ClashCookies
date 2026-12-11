@@ -2,6 +2,7 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import http, { IncomingMessage, ServerResponse } from "node:http";
 import { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
+import type { Command } from "../../Command";
 import { dozzleLog } from "../../helper/dozzleLogger";
 import { isMirrorPollingMode } from "../PollingModeService";
 import { TelemetryIngestService } from "../telemetry/ingest";
@@ -54,9 +55,10 @@ export type DuskApiRequestLog = {
 
 export type DuskApiDependencies = {
   keys: string[];
+  /** The registered commands, supplied by the entry point so services never import command code. */
+  commands: readonly Command[];
   limits?: Partial<DuskApiLimits>;
   layoutsReader?: FwaLayoutsReader;
-  loadCommands?: () => Promise<CommandsResponse>;
   now?: () => Date;
   recordRequest?: (entry: DuskApiRequestLog) => void;
 };
@@ -150,7 +152,7 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
   let commandsCache: Promise<CommandsResponse> | null = null;
   /** Purpose: reuse the built command directory, retrying only after a failed build. */
   const loadCommands = (): Promise<CommandsResponse> => {
-    commandsCache ??= (dependencies.loadCommands ?? buildCommandsResponse)().catch((error) => {
+    commandsCache ??= buildCommandsResponse(dependencies.commands).catch((error) => {
       commandsCache = null;
       throw error;
     });
@@ -344,7 +346,10 @@ export function createDuskApiServer(dependencies: DuskApiDependencies): http.Ser
  * receive the layout tables, so it has no authoritative data to serve. A disabled, misconfigured or
  * unbindable API is skipped; it never stops the bot or touches the healthcheck listener.
  */
-export function startDuskApiServer(env: NodeJS.ProcessEnv): http.Server | null {
+export function startDuskApiServer(
+  env: NodeJS.ProcessEnv,
+  commands: readonly Command[],
+): http.Server | null {
   const config = resolveDuskApiConfigFromEnv(env);
   if (!config.enabled) return null;
   if (isMirrorPollingMode(env)) {
@@ -356,7 +361,7 @@ export function startDuskApiServer(env: NodeJS.ProcessEnv): http.Server | null {
     return null;
   }
 
-  const server = createDuskApiServer({ keys: config.keys });
+  const server = createDuskApiServer({ keys: config.keys, commands });
   server.on("error", (error: NodeJS.ErrnoException) => {
     dozzleLog.error(`[dusk-api] event=listener_error code=${error.code ?? "unknown"}`);
   });

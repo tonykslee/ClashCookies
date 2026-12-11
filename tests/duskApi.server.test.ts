@@ -101,6 +101,7 @@ async function serve(overrides: Partial<DuskApiDependencies> = {}) {
   const logs: DuskApiRequestLog[] = [];
   const server = createDuskApiServer({
     keys: [KEY],
+    commands: Commands,
     layoutsReader: reader([]),
     now: () => NOW,
     recordRequest: (entry) => logs.push(entry),
@@ -196,7 +197,7 @@ describe("Dusk API configuration and runtime gates", () => {
   it("is disabled unless explicitly enabled", () => {
     expect(resolveDuskApiConfigFromEnv({}).enabled).toBe(false);
     expect(resolveDuskApiConfigFromEnv({ DUSK_API_ENABLED: "maybe" }).enabled).toBe(false);
-    expect(startDuskApiServer({ DUSK_API_KEYS: KEY })).toBeNull();
+    expect(startDuskApiServer({ DUSK_API_KEYS: KEY }, Commands)).toBeNull();
   });
 
   it("binds to loopback on its own port and ignores healthcheck settings", () => {
@@ -219,12 +220,15 @@ describe("Dusk API configuration and runtime gates", () => {
   ])("refuses to start when misconfigured: %o", (env, problem) => {
     const full = { DUSK_API_ENABLED: "true", ...env };
     expect(resolveDuskApiConfigFromEnv(full).problem).toBe(problem);
-    expect(startDuskApiServer(full)).toBeNull();
+    expect(startDuskApiServer(full, Commands)).toBeNull();
   });
 
   it.each(["mirror", " Mirror "])("does not listen in a mirror runtime (%j)", (mode) => {
     expect(
-      startDuskApiServer({ DUSK_API_ENABLED: "true", DUSK_API_KEYS: KEY, POLLING_MODE: mode }),
+      startDuskApiServer(
+        { DUSK_API_ENABLED: "true", DUSK_API_KEYS: KEY, POLLING_MODE: mode },
+        Commands,
+      ),
     ).toBeNull();
   });
 
@@ -240,7 +244,7 @@ describe("Dusk API configuration and runtime gates", () => {
       DUSK_API_KEYS: KEY,
       DUSK_API_PORT: String(port),
       POLLING_MODE: mode,
-    });
+    }, Commands);
     expect(server).not.toBeNull();
     servers.push(server!);
     await new Promise((resolve) => server!.once("listening", resolve));
@@ -253,7 +257,7 @@ describe("Dusk API configuration and runtime gates", () => {
       DUSK_API_ENABLED: "true",
       DUSK_API_KEYS: KEY,
       DUSK_API_PORT: String(port),
-    });
+    }, Commands);
     expect(server).not.toBeNull();
     await new Promise((resolve) => server!.once("error", resolve));
     expect(server!.listening).toBe(false);
@@ -526,7 +530,7 @@ describe("GET /api/v1/commands", () => {
   });
 
   it("stays within the website proxy's limits so nothing is silently dropped", async () => {
-    const { categories } = await buildCommandsResponse();
+    const { categories } = await buildCommandsResponse(Commands);
     const commands = categories.flatMap((category) => category.commands);
     expect(commands.length).toBeLessThanOrEqual(500);
     for (const category of categories) expect(category.name.length).toBeLessThanOrEqual(40);
@@ -537,7 +541,7 @@ describe("GET /api/v1/commands", () => {
   });
 
   it("includes subcommands, parameters, usage and /help examples", async () => {
-    const { categories } = await buildCommandsResponse();
+    const { categories } = await buildCommandsResponse(Commands);
     const potion = categories
       .find((category) => category.name === "Potion")
       ?.commands.find((command) => command.name === "potion calc");
@@ -559,7 +563,7 @@ describe("GET /api/v1/commands", () => {
     ["roster list", "everyone", ""],
     ["ticket search", "ticket_staff", "Ticket staff"],
   ])("classifies the documented default for /%s", async (name, defaultAudience, permission) => {
-    const { categories } = await buildCommandsResponse();
+    const { categories } = await buildCommandsResponse(Commands);
     const command = categories.flatMap((c) => c.commands).find((c) => c.name === name);
     expect(command).toMatchObject({ defaultAudience, permission });
   });
@@ -579,7 +583,7 @@ describe("GET /api/v1/commands", () => {
   });
 
   it("never reports everyone for a path /help documents as restricted", async () => {
-    const { categories } = await buildCommandsResponse();
+    const { categories } = await buildCommandsResponse(Commands);
     const open = categories.flatMap((c) => c.commands).filter((c) => c.defaultAudience === "everyone");
     const contradicted = open.filter((command) =>
       [
