@@ -4,7 +4,7 @@ import type {
   FwaTrackedClanWarRosterMemberCurrent,
 } from "@prisma/client";
 import { prisma } from "../prisma";
-import { buildCompoStateOverviewLines } from "../helper/compoStateOverview";
+import { buildWarStateOverviewLines, type CompoWarOverviewClan } from "../helper/compoStateOverview";
 import { findHeatMapRefForWeight } from "../helper/compoHeatMap";
 import { normalizeCompoClanDisplayName } from "../helper/compoDisplay";
 import {
@@ -60,6 +60,8 @@ export type CompoWarStateContext = {
   renderableClanTags: string[];
   latestRefreshAt: Date | null;
   skipped: string[];
+  /** One factual entry per tracked clan, including clans without a usable snapshot. */
+  overview: CompoWarOverviewClan[];
   clans: CompoWarStateClanContext[];
   heatMapRefs: HeatMapRef[];
   referenceAvailability: HeatMapRefReferenceAvailability;
@@ -216,6 +218,7 @@ export async function loadCompoWarStateContext(
       renderableClanTags: [],
       latestRefreshAt: null,
       skipped: [],
+      overview: [],
       clans: [],
       heatMapRefs: [],
       referenceAvailability: {
@@ -255,6 +258,7 @@ export async function loadCompoWarStateContext(
 
   const clans: CompoWarStateClanContext[] = [];
   const skipped: string[] = [];
+  const overview: CompoWarOverviewClan[] = [];
   const renderableClanTags: string[] = [];
   const snapshotClanTags = parents.map((row) => row.clanTag);
   let latestRefreshAt: Date | null = null;
@@ -262,6 +266,18 @@ export async function loadCompoWarStateContext(
   for (const clanTag of trackedTags) {
     const parent = parentByTag.get(clanTag);
     if (!parent) {
+      overview.push({
+        name: normalizeWarStateClanDisplayName(trackedByTag.get(clanTag) || clanTag),
+        hasSnapshot: false,
+        warRosterPlayers: null,
+        persistedMemberRows: 0,
+        rawWeights: 0,
+        estimatedWeights: 0,
+        unresolvedWeights: 0,
+        totalEffectiveWeight: null,
+        snapshotAt: null,
+        tableExclusion: "no war roster snapshot",
+      });
       continue;
     }
     const clanMembers = membersByTag.get(clanTag) ?? [];
@@ -283,6 +299,20 @@ export async function loadCompoWarStateContext(
     if (!latestRefreshAt || freshness.getTime() > latestRefreshAt.getTime()) {
       latestRefreshAt = freshness;
     }
+
+    const tableExclusion = ineligibleReason ?? (buildCompoWarBucketCounts(clanMembers) ? null : "unresolved effective weights");
+    overview.push({
+      name: normalizeWarStateClanDisplayName(displayName),
+      hasSnapshot: true,
+      warRosterPlayers: parent.rosterSize,
+      persistedMemberRows: clanMembers.length,
+      rawWeights: clanMembers.filter((row) => row.effectiveWeightStatus === "RAW").length,
+      estimatedWeights: clanMembers.filter((row) => row.effectiveWeightStatus === "FILLED_FROM_LOWER_BLOCK").length,
+      unresolvedWeights: clanMembers.filter((row) => row.effectiveWeightStatus === "UNRESOLVED_TRAILING_ZERO").length,
+      totalEffectiveWeight: parent.totalEffectiveWeight,
+      snapshotAt: freshness,
+      tableExclusion,
+    });
 
     if (ineligibleReason) {
       skipped.push(`${normalizeWarStateClanDisplayName(displayName)} (${ineligibleReason})`);
@@ -313,6 +343,7 @@ export async function loadCompoWarStateContext(
     renderableClanTags,
     latestRefreshAt,
     skipped,
+    overview,
     clans,
     heatMapRefs: availableRefs,
     referenceAvailability,
@@ -387,19 +418,7 @@ export class CompoWarStateService {
       `Columns: Total=effective weight; Missing=unresolved weights; Players=roster size; ${includeTh19 ? nativeComparison ? "TH19=delta; " : "TH19=observed count; " : ""}TH columns=delta vs ${nativeComparison ? "provisional native targets (informational only)" : "HeatMapRef"}.`,
     ];
 
-    contentLines.splice(
-      1,
-      0,
-      ...buildCompoStateOverviewLines(
-        context.clans.map((clan) => ({
-          name: normalizeWarStateClanDisplayName(clan.clanName),
-          memberCount: clan.rosterSize,
-          totalWeight: clan.totalEffectiveWeight,
-          unknownWeights: clan.missingWeights,
-        })),
-        { allianceDataAsOf: context.latestRefreshAt },
-      ),
-    );
+    contentLines.splice(1, 0, ...buildWarStateOverviewLines(context.overview));
     if (context.skipped.length > 0) {
       contentLines.push(`Skipped ineligible clans: ${context.skipped.join("; ")}`);
     }

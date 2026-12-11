@@ -1,4 +1,4 @@
-import { buildCompoStateOverviewLines } from "../helper/compoStateOverview";
+import { buildActualStateOverviewLines } from "../helper/compoStateOverview";
 import { hasCompoActualRosterCountEvidence } from "../helper/compoActualRosterEvidence";
 import type {
   HeatMapRef,
@@ -1347,16 +1347,26 @@ export class CompoActualStateService {
     contentLines.splice(
       1,
       0,
-      ...buildCompoStateOverviewLines(
+      ...buildActualStateOverviewLines(
         context.clans.map((clan) => {
           const proven = hasCompoActualRosterCountEvidence(clan);
           return {
             name: buildTrackedClanDisplayName({ tag: clan.clanTag, name: clan.clanName }),
-            memberCount: proven ? clan.base.memberCount : null,
-            totalWeight: clan.base.resolvedTotalWeight,
-            unknownWeights: clan.base.unresolvedWeightCount,
-            dataAsOf: clan.base.rosterObservedAt ?? clan.sourceSyncedAt ?? null,
-            evidenceNote: `roster ${clan.base.rosterCoverage ?? "unavailable"}`,
+            provenMemberCount: proven ? clan.base.memberCount : null,
+            coverageNote: proven ? null : clan.base.rosterCoverage ?? "unavailable",
+            persistedRowCount: clan.members.length,
+            knownWeight: clan.base.resolvedTotalWeight,
+            // Counted from the resolved members: the base counter also includes resolved war fallbacks.
+            unresolvedWeights: clan.members.filter((member) => member.resolvedWeight === null).length,
+            fallbackWeights: clan.members.filter(
+              (member) =>
+                member.resolvedWeight !== null &&
+                (member.resolvedWeightSource === "war" || member.resolvedWeightSource === "current"),
+            ).length,
+            unclassifiedWeights: clan.members.filter(
+              (member) => member.resolvedWeight !== null && member.resolvedBucket === null,
+            ).length,
+            rosterObservedAt: clan.base.rosterObservedAt ?? clan.sourceSyncedAt ?? null,
           };
         }),
       ),

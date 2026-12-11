@@ -210,7 +210,7 @@ function makeOpenDeferment(input: {
   };
 }
 
-const withoutOverview = (lines: string[]) => lines.filter((line, index) => index === 0 || !/^(\*\*Overview\*\*|⚠ \d+ clans? without proven roster|• \*\*)/.test(line));
+const withoutOverview = (lines: string[]) => lines.filter((line, index) => index === 0 || !/^(\*\*Overview\*\*|⚠ \d+ clans? without proven roster|Weights come from|• \*\*)/.test(line));
 
 describe("CompoActualStateService", () => {
   it("generates valid unique Clash tags for the test index range", () => {
@@ -472,10 +472,50 @@ describe("CompoActualStateService", () => {
     // The state overview must not turn that unproven roster into members or vacancies.
     const actualState = await new CompoActualStateService().readState("guild-1", { view: "raw" });
     const overview = actualState.contentLines.join("\n");
-    expect(overview).toContain("0 members · 0 open slots in 0 clans");
-    expect(overview).toContain("1 clan without proven roster evidence is left out of member and vacancy totals: Alpha Clan");
-    expect(overview).toContain(`?/50 (roster ${expectedCoverage})`);
-    expect(overview).not.toMatch(/\d+ open\)/);
+    expect(overview).toContain("members ? · open slots ? (no clan has proven roster evidence)");
+    expect(overview).toContain("weights ? · unresolved weights ?");
+    expect(overview).toContain("1 clan without proven roster evidence is excluded from member, vacancy and weight totals");
+    expect(overview).toContain(`?/50 (roster ${expectedCoverage};`);
+    expect(overview).toContain("partial known weight");
+    expect(overview).not.toMatch(/\d+ open\)|\b0 (members|open slots)/);
+  });
+
+  it("reports a resolved war fallback as a fallback, not an unknown weight, on a proven roster", async () => {
+    const members = [
+      makeMember({ clanTag: "#AAA111", playerTag: "#P000002", weight: 145000 }),
+      makeMember({ clanTag: "#AAA111", playerTag: "#P000008", weight: 0 }), // war fallback
+      makeMember({ clanTag: "#AAA111", playerTag: "#P000009", weight: 0 }), // PlayerCurrent fallback
+      makeMember({ clanTag: "#AAA111", playerTag: "#P000020", weight: 0 }), // no weight anywhere
+    ];
+    prismaMock.trackedClan.findMany.mockResolvedValue([makeTrackedClan("#AAA111", "Alpha Clan-actual")]);
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue(members);
+    prismaMock.fwaTrackedClanWarRosterMemberCurrent.findMany.mockResolvedValue([
+      makeWarFallback({ clanTag: "#AAA111", playerTag: "#P000008", effectiveWeight: 166000 }),
+    ]);
+    prismaMock.playerCurrent.findMany.mockResolvedValue([
+      makePlayerCurrent({ playerTag: "#P000009", currentWeight: 177000 }),
+    ]);
+    prismaMock.heatMapRef.findMany.mockResolvedValue([makeHeatMapRef({ weightMinInclusive: 0, weightMaxInclusive: 2_000_000 })]);
+    const now = new Date();
+    prismaMock.fwaFeedSyncState.findMany.mockResolvedValue([{
+      scopeKey: "#AAA111",
+      lastAttemptAt: now,
+      lastSuccessAt: new Date(now.getTime() - 60_000),
+      lastStatus: "NOOP",
+      lastRowCount: 4,
+      lastChangedRowCount: 0,
+      lastContentHash: hashCurrentRows(members),
+    }]);
+
+    const result = await new CompoActualStateService().readState("guild-1", { view: "raw" });
+    const overview = result.contentLines.join("\n");
+
+    expect(overview).toContain("4/50 (46 open)");
+    expect(overview).toContain("1 unresolved weight");
+    expect(overview).toContain("2 fallback weights (lower confidence)");
+    expect(overview).toContain("known (incomplete)");
+    // The detailed table's own Missing counter (unresolved + war fallback) is unchanged.
+    expect(result.stateRows?.[1]?.[2]).toBe("2");
   });
 
   it("accepts a fresh current-row-count NOOP as authoritative roster coverage", async () => {
@@ -913,9 +953,9 @@ describe("CompoActualStateService", () => {
     expect(withoutOverview(result.contentLines)[1]).toContain("DF=deferred-weight count");
     expect(withoutOverview(result.contentLines)[1]).toContain("TH=resolved composition counts");
     // The factual overview follows the header and never replaces the detailed table rows.
-    expect(result.contentLines[1]).toContain("**Overview** · 1 clan");
-    expect(result.contentLines[1]).toContain("2 unknown weights");
-    expect(result.contentLines.some((line) => line.startsWith("• **") && line.includes("unknown weights"))).toBe(true);
+    expect(result.contentLines[1]).toContain("**Overview** · 1 tracked clan");
+    expect(result.contentLines[1]).toContain("roster observed");
+    expect(result.contentLines.some((line) => line.startsWith("• **") && line.includes("roster observed"))).toBe(true);
     expect(result.stateRows?.length).toBe(2);
   });
 
