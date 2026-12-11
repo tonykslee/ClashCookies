@@ -767,7 +767,7 @@ class RuntimeArtifactProvenanceTests(unittest.TestCase):
             with self.subTest(artifact_field=field), patch.object(provenance, "fetch_run_metadata", return_value=base), patch.object(provenance, "fetch_run_artifacts", return_value=response), self.assertRaises(provenance.ProvenanceError):
                 provenance.select_artifact_request(request, now=datetime(2026, 11, 25, 20, tzinfo=timezone.utc))
 
-    def test_run_attempt_creation_start_tolerance_is_exactly_one_second(self) -> None:
+    def test_run_attempt_creation_start_tolerance_is_exactly_five_seconds(self) -> None:
         request = selection_request()
         now = datetime(2026, 11, 25, 20, tzinfo=timezone.utc)
         normal = selection_run_metadata(request)
@@ -777,16 +777,20 @@ class RuntimeArtifactProvenanceTests(unittest.TestCase):
         equal["created_at"] = equal["run_started_at"]
         provenance.validate_exact_run_attempt_request_metadata(equal, request, now=now)
 
-        one_second = copy.deepcopy(normal)
-        one_second["created_at"] = "2026-11-25T19:45:15Z"
-        one_second["run_started_at"] = "2026-11-25T19:45:14Z"
-        provenance.validate_exact_run_attempt_request_metadata(one_second, request, now=now)
+        for created_at in ("2026-11-25T19:45:15Z", "2026-11-25T19:45:16Z", "2026-11-25T19:45:19Z"):
+            with self.subTest(accepted=created_at):
+                inverted = copy.deepcopy(normal)
+                inverted["created_at"] = created_at
+                inverted["run_started_at"] = "2026-11-25T19:45:14Z"
+                provenance.validate_exact_run_attempt_request_metadata(inverted, request, now=now)
 
-        larger = copy.deepcopy(normal)
-        larger["created_at"] = "2026-11-25T19:45:16Z"
-        larger["run_started_at"] = "2026-11-25T19:45:14Z"
-        with self.assertRaisesRegex(provenance.ProvenanceError, "creation/start"):
-            provenance.validate_exact_run_attempt_request_metadata(larger, request, now=now)
+        for created_at in ("2026-11-25T19:45:19.000001Z", "2026-11-25T19:45:20Z", "2026-11-25T19:46:14Z"):
+            with self.subTest(rejected=created_at):
+                larger = copy.deepcopy(normal)
+                larger["created_at"] = created_at
+                larger["run_started_at"] = "2026-11-25T19:45:14Z"
+                with self.assertRaisesRegex(provenance.ProvenanceError, "creation/start"):
+                    provenance.validate_exact_run_attempt_request_metadata(larger, request, now=now)
 
         future = copy.deepcopy(normal)
         future["updated_at"] = "2026-11-25T20:00:01Z"
@@ -797,6 +801,17 @@ class RuntimeArtifactProvenanceTests(unittest.TestCase):
         contradictory["updated_at"] = "2026-11-25T19:45:13Z"
         with self.assertRaises(provenance.ProvenanceError):
             provenance.validate_exact_run_attempt_request_metadata(contradictory, request, now=now)
+
+    def test_observed_two_second_rerun_inversion_is_accepted(self) -> None:
+        """Replay the timestamps GitHub reported for run 48764922645, attempt 3."""
+        request = selection_request()
+        metadata = selection_run_metadata(request)
+        metadata.update({
+            "created_at": "2026-12-11T15:59:09Z",
+            "run_started_at": "2026-12-11T15:59:07Z",
+            "updated_at": "2026-12-11T16:01:37Z",
+        })
+        provenance.validate_exact_run_attempt_request_metadata(metadata, request, now=datetime(2026, 12, 11, 17, tzinfo=timezone.utc))
 
     def test_one_second_creation_start_inversion_survives_candidate_and_context_round_trip(self) -> None:
         request = main_selection_request()
@@ -904,8 +919,16 @@ class RuntimeArtifactProvenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(provenance.ProvenanceError, "job chronology"):
             provenance.validate_completed_candidate_run(request, candidate_metadata, early_job, standard_ci_metadata=standard_ci_run_metadata(request), standard_ci_jobs=standard_ci_jobs(request))
 
+        # Even at the full tolerance, a job may not start before the later timestamp.
+        widest = copy.deepcopy(candidate_metadata)
+        widest["created_at"] = "2026-11-25T19:45:20Z"
+        before_created = candidate_jobs()
+        before_created[0]["started_at"] = "2026-11-25T19:45:19Z"
+        with self.assertRaisesRegex(provenance.ProvenanceError, "job chronology"):
+            provenance.validate_completed_candidate_run(request, widest, before_created, standard_ci_metadata=standard_ci_run_metadata(request), standard_ci_jobs=standard_ci_jobs(request))
+
         excessive = copy.deepcopy(candidate_metadata)
-        excessive["created_at"] = "2026-11-25T19:45:17Z"
+        excessive["created_at"] = "2026-11-25T19:45:21Z"
         with self.assertRaisesRegex(provenance.ProvenanceError, "creation/start"):
             provenance.validate_completed_candidate_run(request, excessive, candidate_jobs(), standard_ci_metadata=standard_ci_run_metadata(request), standard_ci_jobs=standard_ci_jobs(request))
 
