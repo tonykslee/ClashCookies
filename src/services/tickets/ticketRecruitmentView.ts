@@ -1,0 +1,198 @@
+/** Purpose: pure rendering for the recruitment checklist buttons and the consolidated review panel. */
+import type { TicketRecruitment, TicketRecruitmentAccount } from "@prisma/client";
+import {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  EmbedBuilder,
+  StringSelectMenuBuilder,
+  StringSelectMenuOptionBuilder,
+} from "discord.js";
+import { formatWeightConflict, type WeightConflict } from "../WeightClaimReview";
+
+export const RECRUITMENT_PREFIX = "ticket:rec:";
+export const REC_ACCOUNTS = `${RECRUITMENT_PREFIX}accounts:`;
+export const REC_LINK = `${RECRUITMENT_PREFIX}link:`;
+export const REC_WEIGHT = `${RECRUITMENT_PREFIX}weight:`;
+export const REC_DONE = `${RECRUITMENT_PREFIX}done:`;
+export const REC_PICK = `${RECRUITMENT_PREFIX}pick:`;
+export const REC_WEIGHT_PICK = `${RECRUITMENT_PREFIX}wpick:`;
+export const REC_LINK_MODAL = `${RECRUITMENT_PREFIX}linkm:`;
+export const REC_SUBMIT_MODAL = `${RECRUITMENT_PREFIX}subm:`;
+export const REC_REVIEW_PICK = `${RECRUITMENT_PREFIX}rv:`;
+export const REC_APPROVE = `${RECRUITMENT_PREFIX}ap:`;
+export const REC_REJECT = `${RECRUITMENT_PREFIX}rj:`;
+export const REC_REJECT_MODAL = `${RECRUITMENT_PREFIX}rjm:`;
+
+export const REVIEW_FOOTER_PREFIX = "Recruitment review · Ticket #";
+export const EVIDENCE_PREFIX = "Dusk evidence";
+export const MAX_RECRUITMENT_ACCOUNTS = 10;
+
+export type RecruitmentAccountRow = TicketRecruitmentAccount;
+export type ComponentKey = "weight" | "base";
+
+/** Purpose: footer identifying a ticket's review panel when reconciling an unrecorded post. */
+export function reviewFooter(number: number): string {
+  return `${REVIEW_FOOTER_PREFIX}${number}`;
+}
+
+/** Purpose: the line of text marking the bot's temporary screenshot copy, used to find it again. */
+export function evidenceLabel(number: number, playerTag: string, revision: number): string {
+  return `${EVIDENCE_PREFIX} · ticket #${number} · ${playerTag} · base r${revision}`;
+}
+
+/** Purpose: recognize an evidence copy among a ticket's messages. */
+export function isEvidenceLabel(content: string | null | undefined, number: number): boolean {
+  return String(content ?? "").startsWith(`${EVIDENCE_PREFIX} · ticket #${number} · `);
+}
+
+/** Purpose: the checklist buttons that sit beneath the welcome embeds. */
+export function buildRecruitmentRow(ticketId: string) {
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder().setCustomId(`${REC_ACCOUNTS}${ticketId}`).setLabel("Accounts").setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId(`${REC_LINK}${ticketId}`).setLabel("Link Account").setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId(`${REC_WEIGHT}${ticketId}`).setLabel("Add Weight").setStyle(ButtonStyle.Primary),
+    new ButtonBuilder().setCustomId(`${REC_DONE}${ticketId}`).setLabel("Done").setStyle(ButtonStyle.Success),
+  );
+}
+
+const STATUS_ICON: Record<string, string> = {
+  NONE: "⬜ not submitted",
+  PENDING: "⏳ pending review",
+  COMMITTING: "⏳ approving",
+  APPROVED: "✅ approved",
+  REJECTED: "❌ needs correction",
+};
+
+/** Purpose: describe one component's status with who decided and why, never including image data. */
+export function describeComponent(
+  status: string,
+  detail: { reasons: string[]; note: string | null; decidedBy: string | null },
+): string {
+  const base = STATUS_ICON[status] ?? status;
+  if (status === "APPROVED" && detail.decidedBy) return `${base} by <@${detail.decidedBy}>`;
+  if (status !== "REJECTED") return base;
+  const reasons = detail.reasons.length > 0 ? ` (${detail.reasons.join(", ").replace(/_/g, " ")})` : "";
+  const note = detail.note ? ` — ${detail.note}` : "";
+  return `${base}${reasons}${note}${detail.decidedBy ? ` · <@${detail.decidedBy}>` : ""}`;
+}
+
+/** Purpose: whether one component still needs a rep's decision. */
+export function needsReview(status: string): boolean {
+  return status === "PENDING" || status === "COMMITTING";
+}
+
+/**
+ * Purpose: render the single consolidated review panel. It is edited in place as submissions and
+ * decisions change; only its first post may ping.
+ */
+export function buildReviewPanel(input: {
+  ticket: { id: string; number: number; openerUserId: string; typeLabel: string };
+  recruitment: Pick<TicketRecruitment, "readyAt">;
+  accounts: RecruitmentAccountRow[];
+  evidenceLinks: Map<string, string | null>;
+  conflicts: Map<string, WeightConflict | null>;
+  verified: Map<string, boolean>;
+}) {
+  const { ticket, accounts } = input;
+  const open = accounts.filter((a) => needsReview(a.weightStatus) || needsReview(a.baseStatus));
+  const lines = accounts.map((account) => {
+    const name = account.playerName ? `**${account.playerName}** ` : "";
+    const trust = input.verified.get(account.playerTag) ? "verified link" : "link not token-verified";
+    const weight = account.claimedWeight === null ? "—" : account.claimedWeight.toLocaleString("en-US");
+    const evidence = input.evidenceLinks.get(account.playerTag);
+    const conflict = formatWeightConflict(
+      input.conflicts.get(account.playerTag) ?? {
+        effectiveWeight: null,
+        effectiveSource: null,
+        conflicts: false,
+        outcome: "no_existing_weight",
+      },
+      account.claimedWeight ?? 0,
+    );
+    return [
+      `${name}\`${account.playerTag}\` · ${trust}`,
+      `Weight ${weight} (r${account.weightRevision}): ${describeComponent(account.weightStatus, {
+        reasons: account.weightReasons,
+        note: account.weightNote,
+        decidedBy: account.weightDecidedByUserId,
+      })}`,
+      account.claimedWeight !== null && conflict && needsReview(account.weightStatus) ? conflict : null,
+      `Base (r${account.baseRevision}): ${describeComponent(account.baseStatus, {
+        reasons: account.baseReasons,
+        note: account.baseNote,
+        decidedBy: account.baseDecidedByUserId,
+      })}${evidence ? ` · [screenshot](${evidence})` : ""}`,
+    ]
+      .filter(Boolean)
+      .join("\n");
+  });
+  const embed = new EmbedBuilder()
+    .setTitle(open.length > 0 ? "Recruitment review — action needed" : "Recruitment review")
+    .setDescription(
+      [
+        `Applicant: <@${ticket.openerUserId}> · ${ticket.typeLabel}`,
+        open.length > 0
+          ? `${open.length} account(s) waiting. Pick an item below to approve or reject it.`
+          : "Nothing is waiting for review.",
+        "",
+        lines.join("\n\n") || "No accounts selected.",
+      ]
+        .join("\n")
+        .slice(0, 4000),
+    )
+    .setFooter({ text: reviewFooter(ticket.number) });
+
+  const items = accounts.flatMap((account) =>
+    (["weight", "base"] as const)
+      .filter((component) => needsReview(component === "weight" ? account.weightStatus : account.baseStatus))
+      .map((component) => {
+        const revision = component === "weight" ? account.weightRevision : account.baseRevision;
+        const label =
+          component === "weight"
+            ? `Weight ${account.claimedWeight?.toLocaleString("en-US") ?? "?"} — ${account.playerTag}`
+            : `Base screenshot — ${account.playerTag}`;
+        return new StringSelectMenuOptionBuilder()
+          .setLabel(label.slice(0, 100))
+          .setValue(`${account.id}:${component === "weight" ? "w" : "b"}:${revision}`);
+      }),
+  );
+  const components =
+    items.length > 0
+      ? [
+          new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(
+            new StringSelectMenuBuilder()
+              .setCustomId(`${REC_REVIEW_PICK}${ticket.id}`)
+              .setPlaceholder("Choose an item to review")
+              .addOptions(items.slice(0, 25)),
+          ),
+        ]
+      : [];
+  return { embeds: [embed], components, allowedMentions: { parse: [] as never[] } };
+}
+
+/** Purpose: the Approve / Reject buttons for one revision-bound item, shown only to the reviewing rep. */
+export function buildDecisionRow(ticketId: string, accountId: string, component: ComponentKey, revision: number, ack = false) {
+  const key = `${ticketId}:${accountId}:${component === "weight" ? "w" : "b"}:${revision}`;
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`${REC_APPROVE}${key}${ack ? ":ack" : ""}`)
+      .setLabel(ack ? "Approve anyway" : "Approve")
+      .setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId(`${REC_REJECT}${key}`).setLabel("Reject…").setStyle(ButtonStyle.Danger),
+  );
+}
+
+/** Purpose: parse a decision key `ticketId:accountId:w|b:revision[:ack]`. */
+export function parseDecisionKey(rest: string): {
+  ticketId: string;
+  accountId: string;
+  component: ComponentKey;
+  revision: number;
+  ack: boolean;
+} | null {
+  const [ticketId, accountId, kind, revision, ack] = rest.split(":");
+  const parsed = Number(revision);
+  if (!ticketId || !accountId || (kind !== "w" && kind !== "b") || !Number.isInteger(parsed) || parsed < 0) return null;
+  return { ticketId, accountId, component: kind === "w" ? "weight" : "base", revision: parsed, ack: ack === "ack" };
+}

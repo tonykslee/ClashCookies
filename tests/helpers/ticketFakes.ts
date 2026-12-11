@@ -138,6 +138,7 @@ function matches(row: any, where: any, related: (row: any) => any[] = () => []):
     // Compared by value, as the database does.
     if (expected instanceof Date) return row[key] instanceof Date && row[key].getTime() === expected.getTime();
     if (expected && typeof expected === "object") {
+      if ("in" in expected) return (expected.in as any[]).includes(row[key]);
       if ("not" in expected) return row[key] !== expected.not;
       if ("lt" in expected) return row[key] !== null && row[key] < expected.lt;
       if ("lte" in expected) return row[key] !== null && row[key] <= expected.lte;
@@ -166,6 +167,8 @@ export function fakeTicketDb() {
     playerCurrent: [] as any[],
     playerLink: [] as any[],
     catalog: [] as any[],
+    recruitment: [] as any[],
+    recruitmentAccount: [] as any[],
   };
   const playersOf = (ticket: any) => tables.player.filter((player) => player.ticketId === ticket.id);
   let sequence = 0;
@@ -250,6 +253,33 @@ export function fakeTicketDb() {
     playerCurrent: model(tables.playerCurrent, () => ({})),
     playerLink: model(tables.playerLink, () => ({})),
     fwaPlayerCatalog: model(tables.catalog, () => ({})),
+    ticketRecruitment: model(
+      tables.recruitment,
+      () => ({ readyAt: null, reviewChannelId: null, reviewMessageId: null, reviewRequestedAt: null }),
+      ["ticketId"],
+    ),
+    ticketRecruitmentAccount: model(
+      tables.recruitmentAccount,
+      () => ({
+        playerName: null,
+        claimedWeight: null,
+        weightRevision: 0,
+        weightStatus: "NONE",
+        weightReasons: [],
+        weightNote: null,
+        weightDecidedByUserId: null,
+        weightDecidedAt: null,
+        baseRevision: 0,
+        baseStatus: "NONE",
+        baseReasons: [],
+        baseNote: null,
+        baseDecidedByUserId: null,
+        baseDecidedAt: null,
+        baseEvidenceChannelId: null,
+        baseEvidenceMessageId: null,
+      }),
+      ["ticketId", "playerTag"],
+    ),
     ticketPanel: model(
       tables.panel,
       () => ({
@@ -280,6 +310,7 @@ export function fakeTicketDb() {
         openingBody: null,
         openingImageUrl: null,
         claimEnabled: true,
+        recruitmentEnabled: false,
       }),
       ["guildId", "key"],
     ),

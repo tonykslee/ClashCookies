@@ -43,6 +43,7 @@ import {
   requireTicketBotPermissions,
   requireTicketTypeTargets,
 } from "./ticketDiscordChecks";
+import { TicketRecruitmentService } from "./TicketRecruitmentService";
 import { describeTicketError } from "./ticketErrorLog";
 import { TicketConfigError } from "./ticketValidation";
 
@@ -75,7 +76,7 @@ const NO_ARCHIVE = { transcriptMessageId: null, transcriptChannelId: null, close
 
 export type TicketLifecycleDb = Pick<
   typeof prisma,
-  "ticket" | "ticketPanel" | "ticketType" | "ticketEmbed" | "ticketGuildConfig" | "$transaction"
+  "ticket" | "ticketPanel" | "ticketType" | "ticketEmbed" | "ticketGuildConfig" | "ticketRecruitment" | "ticketRecruitmentAccount" | "$transaction"
 >;
 
 export type TicketOpenRequest = {
@@ -169,6 +170,10 @@ export class TicketLifecycleService {
     private readonly db: TicketLifecycleDb = prisma,
     private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly now: () => Date = () => new Date(),
+    private readonly recruitment: Pick<TicketRecruitmentService, "cleanupEvidence" | "clearEvidenceReferences"> = new TicketRecruitmentService(
+      db,
+      env,
+    ),
   ) {}
 
   /**
@@ -756,6 +761,9 @@ export class TicketLifecycleService {
       await requireClosingPermissions(guild, channel);
 
       for (let round = 0; round < CAPTURE_ROUNDS; round += 1) {
+        // Temporary screenshot copies are deleted before the transcript is captured and the channel
+        // removed. A failure keeps the ticket closing and retried; the channel is never deleted over it.
+        await this.recruitment.cleanupEvidence(guild, ticket, channel);
         await this.ensureArchive(guild, await this.requireTicket(ticketId), channel, work.hold);
         const archived = await this.requireTicket(ticketId);
         if (!archived.transcriptMessageId) return await this.closeResult(ticketId);
@@ -946,6 +954,7 @@ export class TicketLifecycleService {
       closedByUserId: ticket.closeRequestedByUserId,
       lastErrorCode: null,
     });
+    await this.forgetEvidence(ticket.id);
     dozzleLog.info(`[ticket] event=closed ticket=${ticket.id} guild=${ticket.guildId}`);
   }
 
@@ -1170,7 +1179,15 @@ export class TicketLifecycleService {
   /** Purpose: end a ticket that cannot be provisioned and let the member try again. */
   private async fail(ticketId: string, code: string, hold: Hold): Promise<void> {
     await hold({ status: "FAILED", openKey: null, channelRequestedAt: null, lastErrorCode: code });
+    await this.forgetEvidence(ticketId);
     dozzleLog.warn(`[ticket] event=failed ticket=${ticketId} reason=${code}`);
+  }
+
+  /** Purpose: drop screenshot references once a ticket can no longer hold their copies; best effort. */
+  private async forgetEvidence(ticketId: string): Promise<void> {
+    await this.recruitment.clearEvidenceReferences(ticketId).catch((error: unknown) => {
+      dozzleLog.warn(`[ticket] event=evidence_reference_clear_failed ticket=${ticketId} ${describeTicketError(error)}`);
+    });
   }
 
   /** Purpose: retire a ticket whose channel no longer exists. It has no transcript, so it is not CLOSED. */
@@ -1180,6 +1197,7 @@ export class TicketLifecycleService {
       data: { status: "FAILED", openKey: null, lastErrorCode: "channel_deleted" },
     });
     if (released.count > 0) dozzleLog.warn(`[ticket] event=failed ticket=${ticket.id} reason=channel_deleted`);
+    await this.forgetEvidence(ticket.id);
   }
 
   /** Purpose: reload a ticket that must exist. */

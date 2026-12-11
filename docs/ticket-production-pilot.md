@@ -98,3 +98,8 @@ No deployment needed.
 Leave `DISCORD_MESSAGE_CONTENT_INTENT` and the Developer Portal setting as they are. If you do remove them, remove the variable first and turn off the portal setting only after that release is running.
 
 Do not roll back the release or its migrations to turn tickets off. Ticket records are kept, and turning the flag on again resumes them, including any scheduled close that has since come due.
+
+
+## Recruitment onboarding gate
+
+`recruitment` is off for every type and is not part of the pilot. Enable it per type only after closure has been verified with a test screenshot (see [Recruitment onboarding and screenshots](ticket-closure.md#recruitment-onboarding-and-screenshots)). Deploying it needs the `20261212120000_add_ticket_recruitment` migration, which adds one boolean column (default false) and two new tables; disabling the type stops new intake and existing tickets still clean up on close.

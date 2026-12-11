@@ -242,6 +242,12 @@ import {
   isTicketUnscheduleCustomId,
 } from "../commands/Ticket";
 import {
+  handleRecruitmentButton,
+  handleRecruitmentModal,
+  handleRecruitmentSelect,
+  isTicketRecruitmentCustomId,
+} from "../commands/TicketRecruitment";
+import {
   handleClanHealthNavigationButtonInteraction,
   isClanHealthNavigationButtonCustomId,
 } from "../commands/ClanHealthNavigation";
@@ -718,6 +724,11 @@ const handleSelectMenuInteraction = async (
   interaction: StringSelectMenuInteraction,
   cocService: CoCService
 ): Promise<void> => {
+  if (isTicketRecruitmentCustomId(interaction.customId)) {
+    await handleRecruitmentSelect(interaction);
+    return;
+  }
+
   if (isTicketPanelSelectCustomId(interaction.customId)) {
     try {
       await handleTicketPanelSelect(interaction);
@@ -1037,6 +1048,11 @@ const handleButtonInteraction = async (
   cocService: CoCService
 ): Promise<void> => {
   if (!interaction.isButton()) return;
+
+  if (isTicketRecruitmentCustomId(interaction.customId)) {
+    await handleRecruitmentButton(interaction, cocService);
+    return;
+  }
 
   if (isTicketClaimButtonCustomId(interaction.customId)) {
     await handleTicketClaimButton(interaction);
@@ -2000,6 +2016,11 @@ const handleModalSubmit = async (
   interaction: ModalSubmitInteraction,
   _cocService: CoCService,
 ): Promise<void> => {
+  if (isTicketRecruitmentCustomId(interaction.customId)) {
+    await handleRecruitmentModal(interaction, _cocService);
+    return;
+  }
+
   if (isTicketModalCustomId(interaction.customId)) {
     try {
       await handleTicketModalSubmit(interaction);

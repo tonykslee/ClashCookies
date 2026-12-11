@@ -146,6 +146,7 @@ function readTypePatch(interaction: ChatInputCommandInteraction): TicketTypePatc
     mentionOpener: interaction.options.getBoolean("mention-opener", false) ?? undefined,
     mentionHere: interaction.options.getBoolean("mention-here", false) ?? undefined,
     claimEnabled: interaction.options.getBoolean("claim", false) ?? undefined,
+    recruitmentEnabled: interaction.options.getBoolean("recruitment", false) ?? undefined,
     openingImageUrl: clearableOption(interaction, "image-url"),
   };
   return Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined)) as TicketTypePatch;
@@ -207,7 +208,7 @@ function formatTypeLine(type: TicketTypeWithPanel, introCount = 0): string {
   const state = type.enabled ? "enabled" : "disabled";
   const incomplete = type.openingBody || introCount > 0 ? "" : " · needs an intro";
   const staff = type.staffRoleIds.map((id) => `<@&${id}>`).join(" ");
-  return `\`${type.key}\` **${type.label}** (${state}${incomplete}) · panel ${type.panel ? `\`${type.panel.key}\`` : "none"} · order ${type.sortOrder} · category <#${type.categoryId}> · staff ${staff}`;
+  return `\`${type.key}\` **${type.label}** (${state}${incomplete}) · panel ${type.panel ? `\`${type.panel.key}\`` : "none"} · order ${type.sortOrder} · category <#${type.categoryId}> · staff ${staff}${type.recruitmentEnabled ? " · recruitment" : ""}`;
 }
 
 /** Purpose: render the type list within Discord's message limit. */
@@ -887,7 +888,9 @@ export async function handleTicketClaimButton(interaction: ButtonInteraction): P
     // The claim is already saved; these only reflect it, so a failure here is not a failed claim.
     const ignore = (error: unknown) =>
       dozzleLog.warn(`[ticket] event=claim_notice_failed ticket=${ticket.id} ${describeTicketError(error)}`);
-    await interaction.message.edit({ components: [buildTicketControls(ticket.id, "claimed")] }).catch(ignore);
+    // Only the first row is the ticket's own controls; recruitment buttons beneath it are kept.
+    const kept = (interaction.message.components ?? []).slice(1).map((row) => row.toJSON());
+    await interaction.message.edit({ components: [buildTicketControls(ticket.id, "claimed"), ...kept] }).catch(ignore);
     if (outcome === "claimed") {
       await (interaction.channel as TextChannel | null)
         ?.send({ content: `<@${interaction.user.id}> claimed this ticket.`, allowedMentions: { parse: [] } })
@@ -1143,6 +1146,11 @@ export const Ticket: Command = {
             {
               name: "claim",
               description: "Offer a Claim button",
+              type: ApplicationCommandOptionType.Boolean,
+            },
+            {
+              name: "recruitment",
+              description: "Offer FWA recruitment onboarding (accounts, weight, base screenshot)",
               type: ApplicationCommandOptionType.Boolean,
             },
             stringOption("image-url", "Opening artwork https URL, or none"),

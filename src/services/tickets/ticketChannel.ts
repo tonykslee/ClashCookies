@@ -1,4 +1,5 @@
 /** Purpose: pure rendering of a ticket's private channel, access list and opening message. */
+import { buildRecruitmentRow } from "./ticketRecruitmentView";
 import type { Ticket, TicketEmbed, TicketType } from "@prisma/client";
 import {
   ActionRowBuilder,
@@ -224,7 +225,7 @@ export function buildIntroEmbeds(
 /** Purpose: render the opening message, pinging only what the type explicitly configures. */
 export function buildOpeningPayload(
   ticket: Pick<Ticket, "id" | "number" | "typeLabel" | "openerUserId" | "openerUsername">,
-  type: Pick<TicketType, "claimEnabled" | "mentionOpener" | "mentionHere"> & LegacyOpening,
+  type: Pick<TicketType, "claimEnabled" | "mentionOpener" | "mentionHere"> & Partial<Pick<TicketType, "recruitmentEnabled">> & LegacyOpening,
   mentionRoleIds: string[],
   introEmbeds: IntroEmbedRow[] = [],
   defaultColor: string | null = null,
@@ -237,7 +238,10 @@ export function buildOpeningPayload(
   return {
     content: mentions || undefined,
     embeds: buildIntroEmbeds(ticket, type, introEmbeds, defaultColor),
-    components: [buildTicketControls(ticket.id, type.claimEnabled ? "available" : "none")],
+    components: [
+      buildTicketControls(ticket.id, type.claimEnabled ? "available" : "none"),
+      ...(type.recruitmentEnabled ? [buildRecruitmentRow(ticket.id)] : []),
+    ],
     allowedMentions: {
       parse: type.mentionHere ? (["everyone"] as const).slice() : [],
       users: type.mentionOpener ? [ticket.openerUserId] : [],

@@ -3211,6 +3211,8 @@ model TicketType {
   openingBody     String?
   openingImageUrl String?
   claimEnabled    Boolean      @default(true)
+  /// Opt-in FWA recruitment onboarding (accounts, weight and base submissions) in this type's tickets.
+  recruitmentEnabled Boolean   @default(false)
   createdAt       DateTime     @default(now())
   updatedAt       DateTime     @updatedAt
   panel           TicketPanel? @relation(fields: [panelId], references: [id], onDelete: SetNull)
@@ -3278,6 +3280,7 @@ model Ticket {
   updatedAt              DateTime     @updatedAt
   type                   TicketType   @relation(fields: [typeId], references: [id], onDelete: Restrict)
   players                TicketPlayer[]
+  recruitment            TicketRecruitment?
 
   @@unique([guildId, number])
   @@index([status, closeAt])
@@ -3315,4 +3318,51 @@ model TicketPlayer {
 
   @@id([ticketId, playerTag])
   @@index([playerTag])
+}
+
+/// Recruitment onboarding state of one ticket. Sole writer: TicketRecruitmentService.
+model TicketRecruitment {
+  ticketId          String                     @id
+  guildId           String
+  /// Set when the applicant pressed Done; the review panel exists only from then on.
+  readyAt           DateTime?
+  reviewChannelId   String?
+  reviewMessageId   String?
+  /// Set before posting the review panel and cleared once its id is saved.
+  reviewRequestedAt DateTime?
+  createdAt         DateTime                   @default(now())
+  updatedAt         DateTime                   @updatedAt
+  ticket            Ticket                     @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  accounts          TicketRecruitmentAccount[]
+}
+
+/// One linked account the applicant intends to join with: a claimed weight and a base screenshot,
+/// each reviewed independently. Claims never reach effective weight until a rep approves them.
+model TicketRecruitmentAccount {
+  id                    String            @id @default(cuid())
+  ticketId              String
+  playerTag             String
+  playerName            String?
+  claimedWeight         Int?
+  weightRevision        Int               @default(0)
+  /// NONE, PENDING, APPROVED or REJECTED.
+  weightStatus          String            @default("NONE")
+  weightReasons         String[]
+  weightNote            String?
+  weightDecidedByUserId String?
+  weightDecidedAt       DateTime?
+  baseRevision          Int               @default(0)
+  baseStatus            String            @default("NONE")
+  baseReasons           String[]
+  baseNote              String?
+  baseDecidedByUserId   String?
+  baseDecidedAt         DateTime?
+  /// The bot's temporary copy of the screenshot in the ticket channel; cleared when the ticket closes.
+  baseEvidenceChannelId String?
+  baseEvidenceMessageId String?
+  createdAt             DateTime          @default(now())
+  updatedAt             DateTime          @updatedAt
+  recruitment           TicketRecruitment @relation(fields: [ticketId], references: [ticketId], onDelete: Cascade)
+
+  @@unique([ticketId, playerTag])
 }

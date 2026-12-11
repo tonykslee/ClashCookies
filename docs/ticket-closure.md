@@ -100,3 +100,12 @@ Setup: enable the intent for the test application as above; run with `POLLING_EN
 | 18 | Restart without `DISCORD_MESSAGE_CONTENT_INTENT` and select a ticket type | Refused; no channel created |
 
 Record results on [#2202](https://github.com/tonykslee/ClashCookies/issues/2202).
+
+
+## Recruitment onboarding and screenshots
+
+Ticket types with `/ticket type edit recruitment:true` ask applicants for a base screenshot per account. Dusk keeps no copy: it reads the uploaded image into memory, posts it once in the ticket channel as its own message labelled `Dusk evidence · ticket #N · TAG · base rR` (so it can delete it), and stores only that message's ids. When a newer screenshot replaces it, or the applicant drops the account, the old copy is deleted.
+
+When a ticket is closed, every recorded copy is deleted, then the channel history is swept for any labelled copy that was posted but never recorded (for example across a crash), **before** the transcript is captured. If a copy cannot be deleted, the ticket stays closing, the channel is kept and the close is retried; it is never deleted over a remaining screenshot. The transcript never contains images, attachments or links.
+
+Limits: deleting a message removes it from Discord's interface, but Discord may retain copies in its caches for a period, and anyone in the ticket may have saved the image. **Do not enable `recruitment` on a type until closing has been verified in the target environment** (open a recruitment ticket, submit a test screenshot, close it, and confirm the channel and screenshot are gone and the transcript has no image or link).

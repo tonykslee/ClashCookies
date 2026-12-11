@@ -40,6 +40,7 @@ export type TicketTypePatch = {
   mentionOpener?: boolean;
   mentionHere?: boolean;
   claimEnabled?: boolean;
+  recruitmentEnabled?: boolean;
   openingImageUrl?: string | null;
 };
 
@@ -181,6 +182,7 @@ export class TicketConfigService {
     if (patch.openingImageUrl !== undefined) data.openingImageUrl = validateImageUrl(patch.openingImageUrl);
     if (patch.mentionOpener !== undefined) data.mentionOpener = patch.mentionOpener;
     if (patch.claimEnabled !== undefined) data.claimEnabled = patch.claimEnabled;
+    if (patch.recruitmentEnabled !== undefined) data.recruitmentEnabled = patch.recruitmentEnabled;
 
     const targetsChanged =
       patch.categoryId !== undefined ||
