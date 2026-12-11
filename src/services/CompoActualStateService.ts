@@ -1,3 +1,5 @@
+import { buildActualStateOverviewLines } from "../helper/compoStateOverview";
+import { hasCompoActualRosterCountEvidence } from "../helper/compoActualRosterEvidence";
 import type {
   HeatMapRef,
   FwaClanMemberCurrent,
@@ -1340,6 +1342,34 @@ export class CompoActualStateService {
       context.heatMapRefParents.length,
       displayNativeComparison ? [] : unsupportedTh19Comparisons,
       Boolean(displayNativeComparison),
+    );
+    // Factual overview follows the header line; it is independent of any reference or view.
+    contentLines.splice(
+      1,
+      0,
+      ...buildActualStateOverviewLines(
+        context.clans.map((clan) => {
+          const proven = hasCompoActualRosterCountEvidence(clan);
+          return {
+            name: buildTrackedClanDisplayName({ tag: clan.clanTag, name: clan.clanName }),
+            provenMemberCount: proven ? clan.base.memberCount : null,
+            coverageNote: proven ? null : clan.base.rosterCoverage ?? "unavailable",
+            persistedRowCount: clan.members.length,
+            knownWeight: clan.base.resolvedTotalWeight,
+            // Counted from the resolved members: the base counter also includes resolved war fallbacks.
+            unresolvedWeights: clan.members.filter((member) => member.resolvedWeight === null).length,
+            fallbackWeights: clan.members.filter(
+              (member) =>
+                member.resolvedWeight !== null &&
+                (member.resolvedWeightSource === "war" || member.resolvedWeightSource === "current"),
+            ).length,
+            unclassifiedWeights: clan.members.filter(
+              (member) => member.resolvedWeight !== null && member.resolvedBucket === null,
+            ).length,
+            rosterObservedAt: clan.base.rosterObservedAt ?? clan.sourceSyncedAt ?? null,
+          };
+        }),
+      ),
     );
     if (context.referenceAvailability.warning && !displayNativeComparison) {
       contentLines.push(
