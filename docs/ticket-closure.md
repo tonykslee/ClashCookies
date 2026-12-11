@@ -102,6 +102,10 @@ Setup: enable the intent for the test application as above; run with `POLLING_EN
 Record results on [#2202](https://github.com/tonykslee/ClashCookies/issues/2202).
 
 
+## Per-type transcript routing
+
+`/ticket setup` stays the guild-wide default. A ticket type may override the transcript channel and the transcript roles independently (`/ticket type edit transcript-channel:… transcript-roles:…`); `none` clears an override and restores inheritance. An override is validated like the default (a text channel the bot can use, visible only to the effective roles) and is never replaced by the default when unusable: closing fails and the ticket stays closing until the override is fixed or cleared. The destination is resolved from the ticket's type at each step; once a transcript upload has started, the ticket stays on that recorded channel, and if the type's effective destination then diverges recovery refuses to finish (and keeps the ticket channel) until it is set back. Screenshot cleanup and restart recovery are unchanged.
+
 ## Recruitment onboarding and screenshots
 
 Ticket types with `/ticket type edit recruitment:true` ask applicants for a base screenshot per account. Dusk keeps no copy: it reads the uploaded image into memory, posts it once in the ticket channel as its own message labelled `Dusk evidence · ticket #N · TAG · base rR` (so it can delete it), and stores only that message's ids. When a newer screenshot replaces it, or the applicant drops the account, the old copy is deleted. An upload holds a short durable fence while it downloads and posts; closing waits for it (or for its two-minute lease) before sweeping, so a screenshot posted late cannot outlive the sweep. Recording is refused after the lease, and Discord send retries/rate limits could in theory exceed it; a copy posted that late is deleted by the handler or by the next cleanup round.

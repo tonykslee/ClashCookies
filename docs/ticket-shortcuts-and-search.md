@@ -41,7 +41,7 @@ A delayed-close command schedules the ticket to close (default 3 hours) and post
 
 `/ticket search query:<text>` finds tickets by ticket number, opener's Discord username, display name or user ID, or a linked player's name or tag. Results are private, newest first, at most 10, with a link to the saved transcript.
 
-Only the transcript staff roles from `/ticket setup`, and administrators, can search. Names are as they were when the ticket was opened; search by user ID if someone has renamed. Transcript contents are not searched, and tickets from Ticket Tool are not included.
+Search access is per ticket: only the effective transcript roles of a ticket's type (its own `transcript-roles` override, else the `/ticket setup` default), and administrators, can find it or manage its players. Other types' tickets are filtered out of the query, so they are never listed, counted or paged, and an unknown ticket number gets the same answer as one the member cannot manage. Names are as they were when the ticket was opened; search by user ID if someone has renamed. Transcript contents are not searched, and tickets from Ticket Tool are not included.
 
 ## Linking players
 

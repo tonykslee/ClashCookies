@@ -9,6 +9,7 @@ import { prisma } from "../../prisma";
 import { normalizePlayerTag } from "../PlayerLinkService";
 import { isTicketOpeningEnabled } from "./ticketAvailability";
 import { redactLinks } from "./ticketTranscript";
+import { effectiveTranscriptRouting } from "./ticketTranscriptRouting";
 import { TicketConfigError } from "./ticketValidation";
 
 export const TICKET_SEARCH_LIMITS = { results: 10, query: 100, playersPerTicket: 50, playerName: 50 } as const;
@@ -19,7 +20,7 @@ const DISABLED_TEXT = "Ticket search and player links are not available yet.";
 
 export type TicketSearchDb = Pick<
   typeof prisma,
-  "ticket" | "ticketPlayer" | "ticketGuildConfig" | "playerCurrent" | "playerLink" | "fwaPlayerCatalog"
+  "ticket" | "ticketPlayer" | "ticketGuildConfig" | "ticketType" | "playerCurrent" | "playerLink" | "fwaPlayerCatalog"
 >;
 
 export type TicketSearchHit = Ticket & { players: TicketPlayer[] };
@@ -73,7 +74,11 @@ export class TicketSearchService {
   ): Promise<{ hits: TicketSearchHit[]; more: boolean }> {
     if (!isTicketOpeningEnabled(this.env)) throw new TicketConfigError(DISABLED_TEXT);
     const member = await this.requireMember(guild, userId);
-    if (!(await this.isTranscriptStaff(guild.id, member))) {
+    // Access is per ticket: a ticket is visible only when the member may read the archive of its
+    // type. Filtering happens in the query, so other types' tickets are neither returned, counted
+    // nor paged over.
+    const readable = await this.readableTypeIds(guild.id, member);
+    if (readable !== "all" && readable.length === 0) {
       throw new TicketConfigError("Only transcript staff can search tickets.");
     }
     const query = rawQuery.trim().slice(0, TICKET_SEARCH_LIMITS.query);
@@ -84,7 +89,7 @@ export class TicketSearchService {
       );
     }
     const found = await this.db.ticket.findMany({
-      where: { guildId: guild.id, OR: clauses },
+      where: { guildId: guild.id, OR: clauses, ...(readable === "all" ? {} : { typeId: { in: readable } }) },
       include: { players: { orderBy: { createdAt: "asc" } } },
       orderBy: { number: "desc" },
       take: TICKET_SEARCH_LIMITS.results + 1,
@@ -154,10 +159,17 @@ export class TicketSearchService {
           ? { guildId: guild.id, number: target.number }
           : { guildId: guild.id, channelId: target.channelId },
     });
+    const readable = await this.readableTypeIds(guild.id, member);
     const allowed =
-      (await this.isTranscriptStaff(guild.id, member)) ||
+      (ticket ? readable === "all" || readable.includes(ticket.typeId) : readable === "all" || readable.length > 0) ||
       Boolean(ticket?.staffRoleIds.some((roleId) => member.roles.cache.has(roleId)));
-    if (!allowed) throw new TicketConfigError("Only ticket staff can manage a ticket's players.");
+    // Whether a ticket exists is only revealed to someone who may manage it (or administrators):
+    // everyone else gets one answer for "not yours" and "not found".
+    if (!allowed || (!ticket && readable !== "all")) {
+      throw new TicketConfigError(
+        "Only ticket staff can manage a ticket's players. Check the ticket number, or run this in the ticket's channel.",
+      );
+    }
     if (!ticket) {
       throw new TicketConfigError(
         target.number !== null
@@ -175,11 +187,20 @@ export class TicketSearchService {
     return member;
   }
 
-  /** Purpose: whether the member may read transcripts. */
-  private async isTranscriptStaff(guildId: string, member: GuildMember): Promise<boolean> {
-    if (member.permissions.has(PermissionFlagsBits.Administrator)) return true;
+  /**
+   * Purpose: the ticket types whose transcripts this member may read, from each type's effective
+   * transcript roles (its own, else the guild default). Administrators read every type.
+   */
+  private async readableTypeIds(guildId: string, member: GuildMember): Promise<string[] | "all"> {
+    if (member.permissions.has(PermissionFlagsBits.Administrator)) return "all";
     const config = await this.db.ticketGuildConfig.findUnique({ where: { guildId } });
-    return Boolean(config?.transcriptViewerRoleIds.some((roleId) => member.roles.cache.has(roleId)));
+    if (!config) return [];
+    const types = await this.db.ticketType.findMany({ where: { guildId } });
+    return types
+      .filter((type) =>
+        effectiveTranscriptRouting(config, type).viewerRoleIds.some((roleId) => member.roles.cache.has(roleId)),
+      )
+      .map((type) => type.id);
   }
 
   /** Purpose: find a player's name in data Dusk already holds, without calling the game API. */

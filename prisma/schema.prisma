@@ -3213,6 +3213,10 @@ model TicketType {
   claimEnabled    Boolean      @default(true)
   /// Opt-in FWA recruitment onboarding (accounts, weight and base submissions) in this type's tickets.
   recruitmentEnabled Boolean   @default(false)
+  /// Optional per-type transcript destination; null inherits TicketGuildConfig.transcriptChannelId.
+  transcriptChannelId     String?
+  /// Optional per-type transcript staff roles; empty inherits TicketGuildConfig.transcriptViewerRoleIds.
+  transcriptViewerRoleIds String[]
   createdAt       DateTime     @default(now())
   updatedAt       DateTime     @updatedAt
   panel           TicketPanel? @relation(fields: [panelId], references: [id], onDelete: SetNull)

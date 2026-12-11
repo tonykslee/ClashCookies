@@ -43,6 +43,7 @@ import {
   requireTicketBotPermissions,
   requireTicketTypeTargets,
 } from "./ticketDiscordChecks";
+import { effectiveTranscriptRouting } from "./ticketTranscriptRouting";
 import { EvidenceUploadPendingError, TicketRecruitmentService } from "./TicketRecruitmentService";
 import { describeTicketError } from "./ticketErrorLog";
 import { TicketConfigError } from "./ticketValidation";
@@ -572,7 +573,7 @@ export class TicketLifecycleService {
 
   /** Purpose: confirm a ticket could be archived and deleted as things stand. */
   private async requireClosable(guild: Guild, ticket: Ticket): Promise<void> {
-    await this.requireArchiveDestination(guild);
+    await this.requireArchiveDestination(guild, ticket);
     const channel = await this.requireChannel(guild, ticket);
     this.requireTicketIdentity(guild, ticket, channel);
     await requireClosingPermissions(guild, channel);
@@ -610,7 +611,8 @@ export class TicketLifecycleService {
       requireMessageContentIntent(guild);
       const config = await this.db.ticketGuildConfig.findUnique({ where: { guildId: guild.id } });
       if (!config) throw new TicketConfigError("Ticket setup is missing.");
-      await requireRestrictedTranscriptChannel(guild, config.transcriptChannelId, config.transcriptViewerRoleIds);
+      const routing = effectiveTranscriptRouting(config, type);
+      await requireRestrictedTranscriptChannel(guild, routing.channelId, routing.viewerRoleIds);
       await requireTicketBotPermissions(guild, {
         mentionsEveryone: needsMentionEveryone(type, await guild.roles.fetch()),
       });
@@ -863,12 +865,12 @@ export class TicketLifecycleService {
       if (this.now().getTime() - ticket.closeAt.getTime() < CREATE_SETTLE_MS) return;
     }
 
-    await this.requireArchiveDestination(guild);
+    await this.requireArchiveDestination(guild, ticket);
     await requireNoThreads(channel);
     await lockTicketChannel(guild, channel);
     const file = await captureTranscript(channel, ticket, () => hold({}));
     // Checked again immediately before uploading, since reading a long ticket takes a while.
-    const destination = await this.requireArchiveDestination(guild);
+    const destination = await this.requireArchiveDestination(guild, ticket);
     await hold({ transcriptChannelId: destination.id, closeAt: this.now() });
     let message: Message;
     try {
@@ -891,21 +893,23 @@ export class TicketLifecycleService {
     await hold({ transcriptMessageId: message.id });
   }
 
-  /** Purpose: require the configured log channel to exist and still be restricted to transcript staff. */
-  private async requireArchiveDestination(guild: Guild): Promise<TextChannel> {
+  /**
+   * Purpose: require the ticket type's effective transcript channel (its own override, else the
+   * guild default) to exist and still be restricted to that type's transcript staff. An unusable
+   * override fails the close; it never falls back to the default channel.
+   */
+  private async requireArchiveDestination(guild: Guild, ticket: Ticket): Promise<TextChannel> {
     const config = await this.db.ticketGuildConfig.findUnique({ where: { guildId: guild.id } });
+    const type = await this.db.ticketType.findUnique({ where: { id: ticket.typeId } });
     try {
-      if (!config) throw new TicketConfigError("Ticket setup is missing.");
-      return await requireRestrictedTranscriptChannel(
-        guild,
-        config.transcriptChannelId,
-        config.transcriptViewerRoleIds,
-      );
+      if (!config || !type) throw new TicketConfigError("Ticket setup is missing.");
+      const routing = effectiveTranscriptRouting(config, type);
+      return await requireRestrictedTranscriptChannel(guild, routing.channelId, routing.viewerRoleIds);
     } catch (error) {
       if (!(error instanceof TicketConfigError)) throw error;
-      dozzleLog.warn(`[ticket] event=archive_unsafe guild=${guild.id} reason=${error.message}`);
+      dozzleLog.warn(`[ticket] event=archive_unsafe guild=${guild.id} type=${ticket.typeId} reason=${error.message}`);
       throw new TicketConfigError(
-        `The transcript channel is not set up safely, so the ticket cannot be closed. Please ask a server admin to check \`/ticket setup\`. ${KEPT_TEXT}`,
+        `The transcript channel for this ticket type is not set up safely, so the ticket cannot be closed. Please ask a server admin to check \`/ticket setup\` and the type's transcript settings. ${KEPT_TEXT}`,
       );
     }
   }
@@ -930,7 +934,7 @@ export class TicketLifecycleService {
       if (discordErrorCode(error) === DISCORD_UNKNOWN_CHANNEL) return null;
       throw error;
     }
-    const destination = await this.requireArchiveDestination(guild);
+    const destination = await this.requireArchiveDestination(guild, ticket);
     if (destination.id !== ticket.transcriptChannelId) {
       throw new TicketConfigError(
         `The transcript channel setting changed after this ticket's transcript was saved. Please ask a server admin to set it back to <#${ticket.transcriptChannelId}>. ${KEPT_TEXT}`,
