@@ -100,7 +100,7 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'
 
 Better: `bash ops/ingress/dusk-api-keys.sh ENV_FILE generate` writes a new key to the private runtime file and prints it once; `status` lists fingerprints and `revoke FINGERPRINT` removes one.
 
-**Rotate:** add the new key to `DUSK_API_KEYS`, restart, switch the website, remove the old key, restart. **Revoke:** remove the key and restart (stop the ingress first for an immediate cut-off). Details: [HTTPS ingress runbook](../runbooks/dusk-api-https-ingress.md).
+**Rotate:** add the new key to `DUSK_API_KEYS` in an approved activation, switch the website, remove the old key in the next one. **Revoke:** stop the ingress for an immediate cut-off, then remove the key at the next activation. In production the file is applied only by an activation, not by a restart. Details: [HTTPS ingress runbook](../runbooks/dusk-api-https-ingress.md).
 
 If the API is enabled without a usable key, or the port is taken, it logs `[dusk-api] event=not_started` or `event=listener_error` and the bot keeps running. The listener is separate from the healthcheck; it only reads the local database and never polls upstream services.
 

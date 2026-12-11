@@ -6,15 +6,20 @@
 #   dusk-api-keys.sh ENV_FILE revoke FINGERPRINT remove one key (add --allow-empty to remove the last)
 #
 # Run it as the user that owns ENV_FILE (no sudo): the immutable runtime refuses a configuration
-# file that is not private (mode 0600) and owned by the deploying user. Nothing is restarted; the
-# bot reads the file at its next supported restart or activation. Needs only bash, openssl, awk and
-# sha256sum.
+# file that is not private (mode 0600) and owned by the deploying user. Nothing is restarted.
+#
+# IMPORTANT: the file is applied only by an owner-approved ACTIVATION, which starts a fresh container
+# from the file as it is at that moment. The lifecycle's committed-runtime restart compares the running
+# container with the current file and REFUSES an edited one. So edit the file only inside an approved
+# activation window, before dispatching it (docs/runbooks/dusk-api-https-ingress.md). Needs only bash,
+# openssl, awk and sha256sum.
 set -euo pipefail
 umask 077
 
 readonly MAX_KEYS=4 MIN_KEY_LENGTH=32
 
 die() { echo "dusk-api-keys: $*" >&2; exit 1; }
+warn_activation() { echo "dusk-api-keys: file changed. It takes effect only at the next owner-approved activation; do not run a committed-runtime restart until then." >&2; }
 
 [ "$#" -ge 2 ] || die "usage: dusk-api-keys.sh ENV_FILE status|generate|revoke FINGERPRINT [--allow-empty]"
 env_file=$1
@@ -69,6 +74,7 @@ case "$command" in
     new=$(openssl rand -base64 48 | tr '+/' '-_' | tr -d '=\n' | cut -c1-43)
     [ "${#new}" -ge "$MIN_KEY_LENGTH" ] || die "key generation failed"
     write_keys "${keys[@]+"${keys[@]}"}" "$new"
+    warn_activation
     echo "added key fingerprint=$(fingerprint "$new"); the value below is shown once" >&2
     printf '%s\n' "$new"
     ;;
@@ -87,6 +93,7 @@ case "$command" in
       die "that is the last key; the API will not start without one. Add a new key first, or pass --allow-empty"
     fi
     write_keys "${kept[@]+"${kept[@]}"}"
+    warn_activation
     echo "revoked fingerprint=$target; ${#kept[@]} key(s) remain" >&2
     ;;
   *) die "unknown command: $command" ;;

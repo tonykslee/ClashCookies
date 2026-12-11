@@ -3,7 +3,10 @@
 // (Node 18+, no install, no ClashCookies checkout needed: this one file is enough).
 //
 //   DUSK_API_KEY=... node dusk-api-external-check.js \
-//     [--base-url https://api.duskhq.xyz/api/v1] [--ip 192.99.70.6] [--ports 8080,8081,8085,...]
+//     [--base-url https://api.duskhq.xyz/api/v1] [--ip 192.99.70.6] [--ports 8080,8081,8085,...] [--review]
+//
+// --review prints every published layout and the image hosts instead of running the checks, for the
+// owner's private read before any key is shared.
 //
 // The key is read from the environment only, so it never appears in a process list or shell
 // history, and is never printed. Read-only: it sends GET requests and two harmless rejected
@@ -252,11 +255,41 @@ async function runChecks({ baseUrl = DEFAULT_BASE_URL, key, ip = null, ports = D
   return results;
 }
 
+/**
+ * Purpose: print everything the layouts endpoint publishes so a person can read it before any key is
+ * shared. A pattern scan cannot judge free text or who owns an image host; this report is for that.
+ */
+async function reviewReport(baseUrl, key, { allowInsecure = false } = {}) {
+  const response = await request(`${baseUrl.replace(/\/+$/, "")}/fwa/layouts?limit=100`, { key, allowInsecure });
+  const body = parseJson(response.text);
+  if (response.status !== 200 || !body || !Array.isArray(body.layouts)) {
+    console.log(`review unavailable: status ${response.status ?? response.error}`);
+    return 1;
+  }
+  const hosts = new Map();
+  for (const [index, layout] of body.layouts.entries()) {
+    console.log(`#${index + 1} TH${layout.townhall} ${layout.type}\n  title: ${JSON.stringify(layout.title)}\n  description: ${JSON.stringify(layout.description)}\n  link: ${layout.link}\n  image: ${layout.imageUrl}`);
+    if (layout.imageUrl) {
+      const host = new URL(layout.imageUrl).hostname;
+      hosts.set(host, (hosts.get(host) || 0) + 1);
+    }
+  }
+  console.log(`\n${body.layouts.length} of ${body.meta?.total} layouts shown. Image hosts (consumers' visitors will load images from these; confirm each is intended):`);
+  for (const [host, count] of [...hosts].sort()) console.log(`  ${host}  x${count}`);
+  console.log("\nRead every title and description above. Share the key only after the owner confirms.");
+  return 0;
+}
+
 /** Purpose: parse flags; the key is deliberately not a flag. */
 function parseArgs(argv) {
-  const options = { baseUrl: DEFAULT_BASE_URL, ip: null, ports: DEFAULT_PORTS };
+  const options = { baseUrl: DEFAULT_BASE_URL, ip: null, ports: DEFAULT_PORTS, review: false };
   for (let i = 0; i < argv.length; i += 2) {
     const flag = argv[i];
+    if (flag === "--review") {
+      options.review = true;
+      i -= 1;
+      continue;
+    }
     const value = argv[i + 1];
     if (flag === "--base-url" && value) options.baseUrl = value;
     else if (flag === "--ip" && value) options.ip = value;
@@ -269,6 +302,11 @@ function parseArgs(argv) {
 async function main() {
   const options = parseArgs(process.argv.slice(2));
   const key = (process.env.DUSK_API_KEY || "").trim() || null;
+  if (options.review) {
+    process.exitCode = key ? await reviewReport(options.baseUrl, key) : 2;
+    if (!key) console.error("set DUSK_API_KEY");
+    return;
+  }
   const results = await runChecks({ ...options, key });
   for (const { name, ok, detail } of results) {
     console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `  -- ${String(detail).replaceAll(key || "\u0000", "[key]")}` : ""}`);
@@ -285,4 +323,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { runChecks, scanForLeaks };
+module.exports = { runChecks, scanForLeaks, reviewReport };

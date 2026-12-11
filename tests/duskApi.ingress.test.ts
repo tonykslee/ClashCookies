@@ -10,7 +10,7 @@ import { createDuskApiServer } from "../src/services/api/DuskApiServer";
 import { FwaLayoutService } from "../src/services/FwaLayoutService";
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
-const { runChecks, scanForLeaks } = require("../scripts/dusk-api-external-check.js");
+const { runChecks, scanForLeaks, reviewReport } = require("../scripts/dusk-api-external-check.js");
 
 const ROOT = process.cwd();
 const read = (path: string) => readFileSync(join(ROOT, path), "utf8");
@@ -51,10 +51,10 @@ describe("ingress configuration contract", () => {
     expect(caddyfile).toContain("@notGet not method GET");
   });
 
-  it("never records credentials or caller addresses in its access log", () => {
-    expect(caddyfile).toContain("request>headers delete");
-    expect(caddyfile).toContain("request>remote_ip delete");
-    expect(caddyfile).toContain("request>client_ip delete");
+  it("drops the whole request object from both the access log and the default (error) logger", () => {
+    expect(caddyfile.match(/^\s+request delete$/gm)).toHaveLength(2);
+    expect(caddyfile).toContain("log_append route {http.regexp.routes.1}");
+    expect(caddyfile).not.toMatch(/request>/);
   });
 
   it("publishes only 80 and 443 and never the raw API, health or database ports", () => {
@@ -280,6 +280,21 @@ describe("real API with hostile stored data, checked through the external script
     expect(body).toContain("Plain note");
   });
 
+  it("prints every published layout and the image hosts for the owner's private review", async () => {
+    const port = await serveApi();
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((line: string) => void lines.push(String(line)));
+    try {
+      expect(await reviewReport(`http://127.0.0.1:${port}/api/v1`, KEY, { allowInsecure: true })).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+    const text = lines.join("\n");
+    expect(text).toContain("Plain note");
+    expect(text).toContain("Image hosts");
+    expect(text).not.toContain(KEY);
+  });
+
   it("fails the check when no key is supplied, without printing anything secret", async () => {
     const port = await serveApi();
     const results = await runChecks({ baseUrl: `http://127.0.0.1:${port}/api/v1`, key: null, allowInsecure: true });
@@ -376,13 +391,74 @@ describe("real API with hostile stored data, checked through the external script
       expect((await ingress("/api/v1/commands", { method: "GET", body: "a".repeat(4000) })).status).toBe(413);
     });
 
-    it("sends no forwarded or credential data into its access log", async () => {
-      await ingress("/api/v1/commands");
-      await new Promise((r) => setTimeout(r, 200));
+    /** Purpose: markers an attacker controls: target, query, headers, host, method-less probes and credentials. */
+    const MARKERS = ["SENT_PATH_x", "SENT_QKEY", "SENT_QVAL", "SENT_AUTH", "SENT_COOKIE", "SENT_HDR", "SENT_UA", "SENT_HOST", "SENT_BODY", "SENT_RAW"];
+
+    /** Purpose: send hostile input over every failure path of one ingress. */
+    async function attack(port: number): Promise<void> {
+      const send = (path: string, options: http.RequestOptions & { body?: string } = {}) =>
+        new Promise<void>((resolve) => {
+          const { body, headers, ...rest } = options;
+          const req = http.request({ host: "127.0.0.1", port, path, agent: false, method: "GET", ...rest, headers: { Authorization: "Bearer SENT_AUTH", Cookie: "SENT_COOKIE=1", "X-Probe": "SENT_HDR", "User-Agent": "SENT_UA", ...headers } }, (res) => { res.resume(); res.on("end", () => resolve()); });
+          req.on("error", () => resolve());
+          if (body) req.write(body);
+          req.end();
+        });
+      await send("/api/v1/commands?SENT_QKEY=SENT_QVAL");
+      await send("/api/v1/fwa/layouts?townhall=SENT_QVAL&SENT_QKEY=1");
+      await send("/api/v1/commands/SENT_PATH_x?SENT_QKEY=SENT_QVAL");
+      await send("/SENT_PATH_x");
+      await send("/api/v1/commands?SENT_QKEY=SENT_QVAL", { method: "POST" });
+      await send("/api/v1/commands?SENT_QKEY=SENT_QVAL", { method: "GET", body: "SENT_BODY".repeat(500), headers: { "Content-Length": String(9 * 500) } });
+      await send("/api/v1/commands", { headers: { Host: "SENT_HOST.example" } });
+      await new Promise<void>((resolve) => {
+        const socket = require("node:net").connect(port, "127.0.0.1", () => {
+          socket.write("GET /SENT_RAW?SENT_QKEY=SENT_QVAL HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer SENT_AUTH\r\nBad Header SENT_HDR\r\n\r\n");
+          setTimeout(() => { socket.destroy(); resolve(); }, 300);
+        });
+        socket.on("error", () => resolve());
+      });
+      await new Promise((r) => setTimeout(r, 300));
+    }
+
+    it("never logs request targets, query values, headers, credentials or addresses, but keeps bounded telemetry", async () => {
+      log.length = 0;
+      expect((await ingress("/api/v1/commands")).status).toBe(200);
+      expect((await ingress("/api/v1/fwa/layouts?townhall=18")).status).toBe(200);
+      await attack(front);
       const output = log.join("");
-      expect(output).toContain("handled request");
-      expect(output).not.toContain(KEY);
-      expect(output).not.toMatch(/Authorization|remote_ip|client_ip/);
+      for (const marker of [...MARKERS, KEY, "townhall"]) expect(output).not.toContain(marker);
+      expect(output).not.toMatch(/"request"|remote_ip|client_ip|"headers"|Authorization/);
+      const lines = output.split("\n").filter((line) => line.includes("handled request")).map((line) => JSON.parse(line));
+      expect(lines.length).toBeGreaterThanOrEqual(5);
+      for (const line of lines) {
+        expect(Object.keys(line).filter((key) => !["level", "ts", "logger", "msg", "bytes_read", "duration", "size", "status", "route", "uuid"].includes(key))).toEqual([]);
+      }
+      expect(lines.some((line) => line.status === 200 && line.route === "commands")).toBe(true);
+      expect(lines.some((line) => line.status === 200 && line.route === "fwa/layouts")).toBe(true);
+      expect(lines.every((line) => line.route === null || ["commands", "fwa/layouts"].includes(line.route))).toBe(true);
+    });
+
+    it("keeps the same guarantee in the error logger while the app is down", async () => {
+      const stopped = await startCaddyFor(await freePort());
+      const before = log.length;
+      await attack(stopped.port);
+      stopped.stop();
+      const output = log.slice(before).join("");
+      expect(output).toContain('"status":503');
+      for (const marker of MARKERS) expect(output).not.toContain(marker);
+      expect(output).not.toMatch(/"request"|remote_ip|client_ip|"headers"|Authorization/);
+    }, 30_000);
+
+    it("serves nothing and contacts no upstream for an unknown Host", async () => {
+      const reply = await ingress("/api/v1/commands").then(() => new Promise<{ status: number; text: string }>((resolve, reject) => {
+        http.get({ host: "127.0.0.1", port: front, path: "/api/v1/commands", agent: false, headers: { Host: "other.example", Authorization: `Bearer ${KEY}` } }, (res) => {
+          let text = "";
+          res.on("data", (c) => (text += c));
+          res.on("end", () => resolve({ status: res.statusCode as number, text }));
+        }).on("error", reject);
+      }));
+      expect(reply.text).toBe("");
     });
 
     it("answers with a clean 503 envelope when the app is down, then recovers", async () => {
@@ -402,6 +478,7 @@ describe("real API with hostile stored data, checked through the external script
       const outage = caddy as ChildProcess | null;
       caddy = previous;
       return {
+        port,
         get: (path: string) =>
           new Promise<{ status: number; text: string }>((resolve, reject) => {
             http.get({ host: "127.0.0.1", port, path, agent: false, headers: { Authorization: `Bearer ${KEY}` } }, (res) => {

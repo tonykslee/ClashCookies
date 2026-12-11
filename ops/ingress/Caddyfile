@@ -6,6 +6,21 @@
 # Tests set DUSK_API_SITE to an http:// address so no certificate is needed.
 {
 	admin off
+	# The default logger carries every non-access line (proxy and server errors). Those lines embed
+	# the whole request (target, query, headers, caller address), so the request is dropped here.
+	# Server-level library messages, which can name caller addresses, are excluded as well.
+	log {
+		output stdout
+		exclude http.stdlib
+		format filter {
+			wrap json
+			fields {
+				request delete
+				resp_headers delete
+				user_id delete
+			}
+		}
+	}
 	servers {
 		protocols h1 h2
 		max_header_size 8KB
@@ -19,17 +34,21 @@
 }
 
 {$DUSK_API_SITE} {
-	# One structured line per request. Credentials and caller addresses are never recorded.
+	# One bounded line per request: time, status, size, duration, request ID and, for matched routes,
+	# the fixed route name. The request itself (target, query, headers, caller address) is never
+	# written, because callers control all of it.
 	log {
 		output stdout
 		format filter {
 			wrap json
-			request>headers delete
-			request>remote_ip delete
-			request>remote_port delete
-			request>client_ip delete
+			fields {
+				request delete
+				resp_headers delete
+				user_id delete
+			}
 		}
 	}
+	log_append route {http.regexp.routes.1}
 
 	header {
 		-Server

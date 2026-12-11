@@ -17,17 +17,28 @@ Internet ──443/80──▶ dusk-ingress-caddy ──▶ clashcookies-app:808
 - **The raw API listener stays private.** The bot listens on `0.0.0.0:8081` *inside its container only* (`DUSK_API_HOST=0.0.0.0`), reachable by container name on the private production Docker network. It is **not** published to the host, so it cannot be reached on `192.99.70.6:8081`, and the immutable lifecycle's single published port (`127.0.0.1:8085→8080`, health) is unchanged. The database and health listener are untouched.
 - **The API still authenticates every request** (bearer service key, per-key and failed-auth rate limits, concurrency and size caps). Caddy adds TLS, route allow-listing and size/time bounds; it does not replace the key.
 - **Outage behavior:** if the bot is restarting or down, Caddy answers `503` `{"error":{"code":"data_unavailable",…}}` within about 2 seconds (`504` `timeout` for a stalled read). Consumers keep their last good copy, as documented in [the API guide](../api/README.md).
-- **Logs:** Caddy writes one JSON line per request to its container log (rotated, 3 × 10 MB). Authorization headers, all request headers and caller addresses are removed. Keys are never logged by either side.
+- **Logs:** Caddy writes one JSON line per request to its container log (rotated, 3 × 10 MB) containing only time, status, size, duration, a request ID and, for the two real routes, the fixed route name. The whole request object (target, query, headers, caller address) is dropped from both the access log and the default logger that carries proxy and server errors, because callers control all of it. Real-Caddy regression tests send markers in the path, query, headers, Host, body and raw malformed requests, with the app up and down, and require that none appear. Keys are never logged by either side.
 - **Resources:** Caddy is capped at 0.5 CPU, 96 MiB RAM, 128 processes and 30 MB of logs. It runs read-only, with no capabilities except binding ports 80/443, and no Docker socket.
 
-### Why it survives deployments, restarts and rollback
+### What survives what
 
 | Event | Effect |
 | --- | --- |
-| Normal deploy / activation (container recreated under the same name on the same network) | Caddy resolves `clashcookies-app` on each new connection. Callers see `503` only while the app is down, then recover without any ingress action. The ingress is a separate Compose project the deploy scripts never touch. |
-| Explicit runtime restart or host reboot | Keys and the three `DUSK_API_*` settings live in the existing private runtime configuration file (`DEPLOY_RUNTIME_ENV_FILE`, outside the immutable runtime), which the lifecycle re-reads and hashes on every start. Caddy has `restart: unless-stopped`. |
-| Rollback to an older build | The runtime file is unchanged. A build without the API ignores the `DUSK_API_*` settings; Caddy then serves the `503` envelope. Nothing needs editing. |
+| Normal activation (container recreated under the same name on the same network) | Caddy resolves `clashcookies-app` on each new connection. Callers see `503` only while the app is down, then recover with no ingress action (validated, see below). The ingress is a separate Compose project the deploy scripts never touch. |
+| Rollback to an older build | The runtime file is unchanged. A build without the API ignores the `DUSK_API_*` settings; Caddy then serves the `503` envelope. |
+| Host reboot | **The application does not come back by itself.** The immutable lifecycle starts the app with restart policy `no` and automatic restart is disabled by design; it returns only through an owner-approved explicit restart or activation. Caddy has `restart: unless-stopped`, so it returns with the Docker daemon if the daemon starts at boot (verify in preflight) and serves `503` until the app is started. |
 | `POLLING_MODE=mirror` | The API does not start (`event=not_started reason=mirror_mode`); the ingress answers `503`. Only the active runtime serves it. |
+
+### How runtime configuration changes (verified, and its limit)
+
+The API settings and keys live in the private runtime file (`DEPLOY_RUNTIME_ENV_FILE`). Reading `scripts/immutable_runtime_lifecycle.py` and proving it with `tests/test_immutable_runtime_lifecycle.py`:
+
+- **Activation applies the file.** `activate` builds the candidate contract from the file as it is at that moment, stops the incumbent by identity (`_stop_exact` checks labels, release and image, not its environment), starts the new container with `--env-file`, then verifies that container against the same file. An edit made *before dispatching an owner-approved activation* is therefore applied safely.
+- **A committed-runtime restart refuses an edited file.** `restart_committed` re-derives the contract from the current file and runs `_inspect_exact` on the incumbent, which was started from the old text; `container runtime environment is substituted` is raised and the restart is marked `recovery-required`. Tested for initial enablement, adding a key (rotation) and removing one of several keys (revocation). Deleting settings outright is not detected by that check; no step here relies on that gap, and nothing here weakens or works around the check.
+- **An edit during an activation** (after the candidate starts, before its health check) is refused the same way.
+- **Consequence:** the file must equal what the running container started with except inside an approved activation window. Run `dusk-api-keys.sh` only then. A stray edit does not affect the running app, but arms a failure for the next committed-runtime restart.
+
+**Blocker for in-place changes (needs an owner decision, not done here):** no supported path changes the environment of the running release between activations. Initial enablement coincides with the first activation of a build containing the API, which is needed anyway. Key rotation takes two activations (add the new key; later remove the old one). Until the owner decides otherwise: emergency revocation is `docker stop dusk-ingress-caddy` (immediate, no lifecycle involvement), then the key is removed at the next activation. If faster routine rotation is wanted, the options are a lifecycle change that accepts an owner-authorized new environment digest at restart (touches the immutable safeguards, so it needs its own issue), or a key allow-list at the ingress (duplicates authentication). Neither is implemented.
 
 Deployment safeguards, resource budgets, the pinned immutable runtime and its exact-container verification are unchanged. No firewall or host package change is part of the repository change.
 
@@ -37,7 +48,7 @@ Layout responses are an allow-list built in `src/services/api/fwaLayoutsResource
 
 Evidence in this repository (`tests/duskApi.presentation.test.ts`, `tests/duskApi.server.test.ts`, `tests/duskApi.ingress.test.ts`): mentions, snowflakes (including look-alike and zero-width variants), Discord links/hosts, emails, handles, URLs, markup, player tags, non-canonical layout links, query-bearing and Discord-hosted images, and all private row columns, run through the real handler with hostile stored rows, then through the same checker used for production.
 
-**Production data is UNKNOWN until the first authenticated check is run.** [`scripts/dusk-api-external-check.js`](../../scripts/dusk-api-external-check.js) scans the live `/fwa/layouts` and `/commands` responses for these patterns. Do **not** hand the key to anyone until that scan passes and the owner has read the layouts output once (`curl -s -H "Authorization: Bearer $DUSK_API_KEY" https://api.duskhq.xyz/api/v1/fwa/layouts`). If it fails, revoke the key, and fix the presentation code before retrying.
+**Production data is UNKNOWN until a person has read it.** A pattern scanner cannot judge free text or who owns an image host. So, before any key leaves the operator: run `node dusk-api-external-check.js --review` (it prints every layout's title, description, link and image URL, and the distinct image hosts), and have the owner read all of it. Confirm each image host is one the owner is willing to have consumers' visitors load images from; images are third-party URLs members supplied. Then run the automated checks. If anything is wrong, stop the ingress, and fix the presentation code (or the stored data) before retrying; do not hand the key over.
 
 ## Preflight (read-only)
 
@@ -48,6 +59,7 @@ date -u +%FT%TZ; docker version --format '{{.Server.Version}}'; docker compose v
 docker ps --format '{{.Names}}\t{{.Image}}\t{{.Ports}}'
 docker inspect clashcookies-app --format '{{.HostConfig.NetworkMode}} {{json .NetworkSettings.Ports}} {{.State.Status}}'
 docker network inspect clashcookies-prod_default --format '{{range .Containers}}{{.Name}} {{end}}'
+systemctl is-enabled docker     # the ingress returns after a reboot only if the daemon starts at boot
 ss -ltnH | awk '{print $4}' | sort
 sudo ufw status verbose        # or the firewall tool actually in use
 getent hosts api.duskhq.xyz
@@ -62,14 +74,14 @@ Also confirm the running build contains the API (`docker logs clashcookies-app` 
 Requires explicit owner approval, in this order. Stage 1 and 2 touch no public listener.
 
 1. **Stage the files** from the approved commit (checksum against the PR), root-owned, e.g. `/opt/dusk-ingress/Caddyfile` and `/opt/dusk-ingress/docker-compose.yml`, plus `dusk-api-keys.sh`. No other file is needed.
-2. **Create the first key and enable the API** in the runtime configuration file, as the user that owns it (no `sudo`; the immutable runtime refuses a file that is not private and owned by the deploying user):
+2. **Edit the runtime file inside the approved activation window, before dispatching it.** As the user that owns the file (no `sudo`; the immutable runtime refuses a file that is not private and owned by the deploying user):
    ```bash
    ENV_FILE=<DEPLOY_RUNTIME_ENV_FILE>
    bash dusk-api-keys.sh "$ENV_FILE" generate      # prints the key ONCE on stdout; copy it straight into the secret store
    printf 'DUSK_API_ENABLED=true\nDUSK_API_HOST=0.0.0.0\n' >> "$ENV_FILE"   # skip lines already present
    bash dusk-api-keys.sh "$ENV_FILE" status        # fingerprints only
    ```
-   `DUSK_API_PORT` keeps its default `8081`. Apply by the existing supported explicit committed-runtime restart or the next owner-approved activation (see [deployment](../deployment.md)); a plain `docker restart` does not re-read the file. Verify `docker logs clashcookies-app 2>&1 | grep 'dusk-api'` shows `event=listening host=0.0.0.0 port=8081 key_count=1`, and that `docker port clashcookies-app` is unchanged.
+   `DUSK_API_PORT` keeps its default `8081`. Then dispatch the owner-approved `Deploy Production` activation of a build that contains the API. The file is read when the candidate starts. **Do not use a committed-runtime restart to apply it** (it refuses an edited file, see above), and do not edit the file again until this activation has completed. Afterwards verify `docker logs clashcookies-app 2>&1 | grep 'dusk-api'` shows `event=listening host=0.0.0.0 port=8081 key_count=1`, and that `docker port clashcookies-app` is unchanged.
 3. **Open the firewall** for `80/tcp` and `443/tcp` to the VPS (host firewall and the OVH network firewall, if used). Leave everything else as it is. Port 80 is required for certificate issuance and renewal.
 4. **Start the ingress:**
    ```bash
@@ -77,10 +89,11 @@ Requires explicit owner approval, in this order. Stage 1 and 2 touch no public l
    docker logs -f dusk-ingress-caddy      # expect "certificate obtained successfully" for api.duskhq.xyz
    ```
    If DNS has not propagated or port 80 is blocked, Caddy retries with back-off and serves nothing; fix the cause and watch the log. Do not repeatedly recreate the container (Let's Encrypt rate limits); the certificate is kept in the `dusk-ingress_caddy_data` volume.
-5. **Validate from a machine that is not the VPS** (Node 18+; the script is one file, no checkout needed):
+5. **Review, then validate, from a machine that is not the VPS** (Node 18+; the script is one file, no checkout needed):
    ```bash
    curl -fsSLO https://raw.githubusercontent.com/tonykslee/ClashCookies/<approved-sha>/scripts/dusk-api-external-check.js
    read -rs DUSK_API_KEY && export DUSK_API_KEY
+   node dusk-api-external-check.js --review              # owner reads every layout and image host
    node dusk-api-external-check.js --ip 192.99.70.6
    ```
    It checks DNS, certificate trust/expiry/TLS version, http→https redirect, 401 without or with a wrong key, both endpoints' shape, the privacy scan above, unlisted paths and methods, no server disclosure, and that ports 8080, 8081, 8085, 5432, 2019, 3000 and 9428 refuse connections on `192.99.70.6`. Every line must be `PASS`.
@@ -90,16 +103,16 @@ Requires explicit owner approval, in this order. Stage 1 and 2 touch no public l
 
 ## Key rotation and revocation
 
-`ops/ingress/dusk-api-keys.sh ENV_FILE status|generate|revoke FINGERPRINT` edits only the `DUSK_API_KEYS` line (atomic write, mode 0600, other lines byte-identical, never prints a stored key, refuses to remove the last key). Changes take effect at the next supported restart.
+`ops/ingress/dusk-api-keys.sh ENV_FILE status|generate|revoke FINGERPRINT` edits only the `DUSK_API_KEYS` line (atomic write, mode 0600, other lines byte-identical, never prints a stored key, refuses to remove the last key). Because the file is applied only by an activation (see above), each change below takes effect at the next owner-approved activation; do not run it outside an activation window.
 
-- **Rotate:** `generate` (a second key is valid alongside the first) → restart → give the new key to the consumer and confirm it works → `revoke <old fingerprint>` → restart.
-- **Revoke a leaked key now:** run `docker stop dusk-ingress-caddy` first. That cuts all external access immediately without touching the bot; then `revoke`, restart, and `docker start dusk-ingress-caddy`. The API also rate-limits repeated bad keys (30 failed attempts per minute across all callers).
+- **Rotate (two activations):** activation 1 carries the new key alongside the old one (`generate`); give the new key to the consumer and confirm it works; activation 2 carries `revoke <old fingerprint>`.
+- **Revoke a leaked key now:** `docker stop dusk-ingress-caddy`. That cuts all external access immediately without touching the bot (the API also rate-limits repeated bad keys: 30 failed attempts per minute across all callers). Keep the ingress stopped until the next activation removes the key, then `docker start dusk-ingress-caddy`.
 - Keys are 256-bit random values. Treat the runtime file like the other secrets in it.
 
 ## Rollback
 
 - **Remove public exposure** (instant, bot unaffected): `cd /opt/dusk-ingress && docker compose down` (never `-v`; that would delete the certificate), then close `80/443` if they were opened only for this.
-- **Disable the API:** set `DUSK_API_ENABLED=false` (or remove the line) and restart as above. Keys can stay or be revoked.
+- **Disable the API:** `docker compose down` above is enough for exposure. Removing `DUSK_API_ENABLED` from the file is applied by the next activation.
 - **Revert the application:** use the normal rollback. No ingress or key change is needed (see the table above).
 - The repository change itself reverts as one PR; it has no database, schema, scheduler or runtime-lifecycle change.
 
@@ -109,10 +122,17 @@ Requires explicit owner approval, in this order. Stage 1 and 2 touch no public l
 | --- | --- |
 | Caddy log repeats ACME errors | DNS not yet public, port 80 not reachable from the internet, or a firewall in front of the VPS |
 | `503 data_unavailable` for a long time | the bot is down, in mirror mode, runs a build without the API, or `DUSK_API_ENABLED`/`DUSK_API_HOST` are missing (bot log: `event=not_started`) |
-| `401` with the right key | key not yet loaded (restart pending), copied with whitespace, or revoked; compare `status` fingerprints |
+| `401` with the right key | key not yet loaded (activation pending), copied with whitespace, or revoked; compare `status` fingerprints |
 | `429` | per-key limit (120/min) or failed-auth limit; honor `Retry-After` |
 | `404` on a valid route | wrong path (case, trailing slash) |
 
 ## Validation in this repository
 
-`tests/duskApi.ingress.test.ts` runs in CI: the ingress configuration contract (routes, published ports, image pin, limits, network and container names read from the deploy script), `dusk-api-keys.sh` behavior, the privacy scanner, and the real API handler with hostile data checked end to end by the external script. When a `caddy` binary is available (`CADDY_BIN` or on `PATH`) the same file also starts a real Caddy with the production `Caddyfile` against the real handler and verifies routes, methods, bodies, case/traversal variants, log hygiene and the outage envelope. TLS issuance, public DNS and the firewall can only be verified live, by step 5.
+| Evidence | What it proves | Where |
+| --- | --- | --- |
+| `tests/test_immutable_runtime_lifecycle.py` (env tests) | Committed-runtime restart refuses an edited file for enablement, rotation and revocation; a fresh start from the edited file verifies; a mid-activation edit is refused | CI |
+| `tests/duskApi.ingress.test.ts` (contract, keys, scanner, hostile data) | Routes, ports, image pin, limits, network/container names read from the deploy script, key script, privacy scanner, real handler end to end | CI |
+| `tests/duskApi.ingress.test.ts` (real Caddy group) | Production `Caddyfile` against the real handler: route/method/body/case/traversal variants, log hygiene with the app up and down, outage envelope. Runs when `caddy` is on `PATH` or `CADDY_BIN` is set; skipped in CI | local |
+| `ops/ingress/validate-compose.sh` | The actual pinned Compose container on an isolated scratch Docker network: hardening, limits, published ports, routing, `503` when the upstream is destroyed, automatic recovery after the upstream is recreated under the same name with a new address, log hygiene. Refuses to run where production names exist | scratch Docker host |
+
+Not covered by anything in the repository, only by the live steps above: TLS issuance, public DNS, firewall, Docker starting at boot, production layout data, and the Vercel integration. Unknown-Host requests (for example by IP) receive an empty `200` from Caddy and reach nothing.

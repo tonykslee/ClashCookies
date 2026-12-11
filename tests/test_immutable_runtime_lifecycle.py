@@ -347,6 +347,95 @@ class ImmutableRuntimeLifecycleTests(unittest.TestCase):
                 lifecycle.activate("operation-1")
             self.assertEqual(calls, [("resume", "incumbent-stop-observed")])
 
+    def _runtime_env_fixture(self, root: Path, env_text: str):
+        env_file = root / "runtime.env"
+        env_file.write_text(env_text, encoding="utf-8")
+        env_file.chmod(0o600)
+        runtime = root / "runtime"
+        runtime.mkdir()
+        tx = SimpleNamespace(prepared_root=root / "prepared", store=SimpleNamespace(root=root / "retention", repository_root=root / "checkout"), trusted_root=root / "trusted")
+        lifecycle = lifecycle_module.ImmutableRuntimeLifecycle(tx, lifecycle_module.LifecycleConfig(container_name="cc-app", network="cc-prod", host_port=18080, env_file=env_file))
+
+        def contract():
+            # The same construction restart_committed and activate use: re-read the file, re-digest.
+            return lifecycle._finalize_contract(lifecycle_module.RuntimeExecutionContract(
+                operation_id="operation-1", release_id="a" * 64, preparation_metadata_sha256="b" * 64, runtime_root=runtime,
+                runtime_integrity={"tree_sha256": "c" * 64, "bytes": 1, "entries": 1}, image="node:20-bookworm@sha256:" + "d" * 64,
+                image_digest="sha256:" + "d" * 64, image_id="sha256:" + "e" * 64, platform="linux/amd64",
+                configuration_sha256="f" * 64, env_file=env_file, source_sha="a" * 40))
+
+        def container_started_from(current):
+            """Inspection of a container created by `docker run --env-file` from the file's current text."""
+            env = dict(lifecycle._expected_env(current))
+            return {
+                "Id": "container-id", "Image": current.image_id,
+                "State": {"Running": True, "Restarting": False, "Pid": 7, "StartedAt": "2026-12-11T00:00:00Z"},
+                "Config": {"Labels": {"com.clashcookies.runtime": "immutable", "com.clashcookies.activation-operation": current.operation_id, "com.clashcookies.release": current.release_id, "com.clashcookies.source-sha": "a" * 40},
+                           "Cmd": list(current.command), "Entrypoint": [], "WorkingDir": "/app", "Env": [f"{key}={value}" for key, value in env.items()]},
+                "HostConfig": {"ReadonlyRootfs": True, "LogConfig": {"Type": "json-file", "Config": dict(lifecycle_module.IMMUTABLE_LOG_OPTIONS)}, "RestartPolicy": {"Name": "no"}, "NetworkMode": "cc-prod", "PortBindings": {"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "18080"}]}},
+                "NetworkSettings": {"Networks": {"cc-prod": {}}},
+                "Mounts": [{"Type": "bind", "Source": str(runtime), "Destination": "/app", "RW": False}],
+            }
+        return env_file, lifecycle, contract, container_started_from
+
+    def test_editing_the_runtime_env_file_cannot_be_applied_by_committed_restart(self) -> None:
+        """restart_committed re-derives the contract from the CURRENT file, then runs _inspect_exact on the
+        incumbent that was started from the OLD file. Both enablement and key changes therefore fail closed."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env_file, lifecycle, contract, started_from = self._runtime_env_fixture(root, "TOKEN=abc\nDUSK_API_ENABLED=false\n")
+            incumbent = {}
+            lifecycle.docker = SimpleNamespace(inspect_container=lambda container_id, **_k: incumbent)
+
+            two_keys = "k" * 43 + "," + "m" * 43
+            cases = (
+                ("initial enablement", "TOKEN=abc\nDUSK_API_ENABLED=true\nDUSK_API_HOST=0.0.0.0\nDUSK_API_KEYS=" + "k" * 43 + "\n", "TOKEN=abc\nDUSK_API_ENABLED=false\n", True),
+                ("key rotation (add)", "TOKEN=abc\nDUSK_API_ENABLED=false\nDUSK_API_KEYS=" + two_keys + "\n", "TOKEN=abc\nDUSK_API_ENABLED=false\nDUSK_API_KEYS=" + "k" * 43 + "\n", True),
+                ("key revocation (one of two)", "TOKEN=abc\nDUSK_API_KEYS=" + "m" * 43 + "\n", "TOKEN=abc\nDUSK_API_KEYS=" + two_keys + "\n", True),
+                # Deleting a line outright is the one edit the exact-environment check does not notice:
+                # it compares only keys the file still names. Not relied upon for any step in the runbook.
+                ("deleting the settings entirely", "TOKEN=abc\n", "TOKEN=abc\nDUSK_API_KEYS=" + "k" * 43 + "\n", False),
+            )
+            for name, edited, original, refused in cases:
+                env_file.write_text(original, encoding="utf-8")
+                before = contract()
+                incumbent = started_from(before)
+                lifecycle._inspect_exact("container-id", before, require_running=True)
+                env_file.write_text(edited, encoding="utf-8")
+                after = contract()
+                self.assertNotEqual(after.configuration_sha256, before.configuration_sha256, name)
+                if refused:
+                    with self.assertRaisesRegex(lifecycle_module.LifecycleError, "runtime environment is substituted|configuration digest", msg=name):
+                        lifecycle._inspect_exact("container-id", after, require_running=False)
+                else:
+                    lifecycle._inspect_exact("container-id", after, require_running=False)
+
+    def test_a_container_started_from_the_edited_file_is_the_exact_runtime(self) -> None:
+        """A fresh start reads the file once and is verified against that same text: this is what an
+        approved activation does, and why an edit made before activation is applied safely."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env_file, lifecycle, contract, started_from = self._runtime_env_fixture(root, "TOKEN=abc\n")
+            env_file.write_text("TOKEN=abc\nDUSK_API_ENABLED=true\nDUSK_API_HOST=0.0.0.0\nDUSK_API_KEYS=" + "k" * 43 + "\n", encoding="utf-8")
+            current = contract()
+            started = started_from(current)
+            lifecycle.docker = SimpleNamespace(inspect_container=lambda container_id, **_k: started)
+            inspected, evidence = lifecycle._inspect_exact("container-id", current, require_running=True)
+            self.assertEqual(evidence["configuration_sha256"], current.configuration_sha256)
+
+            # Editing the file again before verification (mid-activation) is refused, not tolerated.
+            env_file.write_text("TOKEN=abc\nDUSK_API_ENABLED=true\nDUSK_API_HOST=0.0.0.0\nDUSK_API_KEYS=" + "z" * 43 + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(lifecycle_module.LifecycleError, "runtime environment is substituted|configuration digest"):
+                lifecycle._inspect_exact("container-id", contract(), require_running=True)
+
+    def test_runtime_env_file_must_stay_private_and_outside_the_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env_file, lifecycle, contract, started_from = self._runtime_env_fixture(root, "TOKEN=abc\n")
+            env_file.chmod(0o644)
+            with self.assertRaisesRegex(lifecycle_module.LifecycleError, "not private"):
+                lifecycle_module._safe_env_file(env_file, lifecycle.transaction)
+
     def test_unrelated_restart_enabled_container_is_not_an_application_runtime(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
