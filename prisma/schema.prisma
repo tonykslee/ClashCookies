@@ -3336,6 +3336,10 @@ model TicketRecruitment {
   reviewDirtyAt     DateTime?
   /// Set when the ticket reached a terminal state; recovery ignores it from then on.
   settledAt         DateTime?
+  /// Durable in-flight fence for a screenshot upload: held from before the copy is downloaded and
+  /// posted until it is recorded or abandoned. Closing waits for it (or its short lease) to end.
+  uploadToken       String?
+  uploadStartedAt   DateTime?
   createdAt         DateTime                   @default(now())
   updatedAt         DateTime                   @updatedAt
   ticket            Ticket                     @relation(fields: [ticketId], references: [id], onDelete: Cascade)

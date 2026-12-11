@@ -629,14 +629,7 @@ export async function commitWeightEntryAtomically(input: {
   }
   if (!livePlayer) return { outcome: "player_profile_not_found", playerTag };
 
-  // Profile fields only: the existing weight is carried over unchanged, and the weight itself is
-  // written inside the transaction below.
-  try {
-    const existing = (await playerCurrentService.listPlayerCurrentByTags([playerTag])).get(playerTag) ?? null;
-    await playerCurrentService.upsertPlayerCurrentFromLivePlayer({ playerTag, livePlayer, existing });
-  } catch {
-    return { outcome: "write_failed", playerTag };
-  }
+  const insertRow = playerCurrentService.buildProfileOnlyInsert({ playerTag, livePlayer });
 
   try {
     const record = await prisma.$transaction(async (tx) => {
@@ -644,6 +637,9 @@ export async function commitWeightEntryAtomically(input: {
       if (declined) throw new AtomicWeightAbort("declined", declined);
 
       const expected = input.expected;
+      // Only ever inserts a missing row (weight fields null); an existing row, and the weight on it,
+      // is never rewritten from data read before this transaction.
+      await tx.playerCurrent.createMany({ data: [insertRow], skipDuplicates: true });
       const current = await tx.playerCurrent.updateMany({
         where: { playerTag, currentWeight: expected.currentWeight },
         data: { currentWeight: input.deferredWeight },

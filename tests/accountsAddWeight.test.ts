@@ -147,7 +147,7 @@ describe("/accounts Add Weight", () => {
     const conflicting = () => {
       reset();
       mocks.snapshot
-        .mockRejectedValueOnce(new WeightConflictUnconfirmedError(conflict, 135000))
+        .mockRejectedValueOnce(new WeightConflictUnconfirmedError(conflict, 135000, "abcdef012345"))
         .mockResolvedValueOnce({ version: VERSION, conflict });
       mocks.effective.mockResolvedValue({ effectiveWeight: 150000, effectiveSource: "FwaClanMemberCurrent" });
     };
@@ -168,7 +168,7 @@ describe("/accounts Add Weight", () => {
       const prompt = t.submitted.editReply.mock.calls[0][0] as any;
       expect(prompt.content).toContain("FwaClanMemberCurrent reports 150,000");
       expect(prompt.components[0].toJSON().components[0].label).toBe("Record anyway");
-      expect(mocks.snapshot).toHaveBeenLastCalledWith(expect.objectContaining({ acknowledgedWeight: 150000 }));
+      expect(mocks.snapshot).toHaveBeenLastCalledWith(expect.objectContaining({ acknowledgedToken: "abcdef012345" }));
       expect(mocks.commit).toHaveBeenCalledWith(expect.objectContaining({ weight: 135000, expected: VERSION }));
       expect(t.lastReply().content).toContain("would not change the effective weight");
     });

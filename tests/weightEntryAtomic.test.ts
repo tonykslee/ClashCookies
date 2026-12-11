@@ -33,6 +33,16 @@ vi.mock("../src/prisma", () => {
   });
   const currentModel = {
     findUnique: vi.fn(async ({ where }: any) => store.current.get(where.playerTag) ?? null),
+    createMany: vi.fn(async ({ data }: any) => {
+      let count = 0;
+      for (const row of data) {
+        if (!store.current.has(row.playerTag)) {
+          store.current.set(row.playerTag, { ...row });
+          count += 1;
+        }
+      }
+      return { count };
+    }),
     updateMany: vi.fn(async ({ where, data }: any) => {
       const row = store.current.get(where.playerTag);
       if (!row || row.currentWeight !== where.currentWeight) return { count: 0 };
@@ -71,11 +81,11 @@ vi.mock("../src/prisma", () => {
 
 vi.mock("../src/services/PlayerCurrentService", () => ({
   playerCurrentService: {
-    listPlayerCurrentByTags: vi.fn(async () => new Map()),
-    upsertPlayerCurrentFromLivePlayer: vi.fn(async ({ playerTag }: any) => {
-      // Profile fields only; an existing weight is carried over.
-      if (!store.current.has(playerTag)) store.current.set(playerTag, { playerTag, currentWeight: null });
-      return null;
+    // Profile fields only, weight always null: it may only ever INSERT a missing row.
+    buildProfileOnlyInsert: vi.fn(({ playerTag }: any) => ({ playerTag, playerName: "Alpha", currentWeight: null })),
+    // The old refresh wrote a full row, weight included, from a stale read; it must not be used.
+    upsertPlayerCurrentFromLivePlayer: vi.fn(async () => {
+      throw new Error("must not refresh PlayerCurrent outside the transaction");
     }),
   },
 }));
@@ -154,6 +164,29 @@ describe("atomic weight entry", () => {
     expect(result.outcome).toBe("entry_changed");
     expect(store.current.get(TAG)?.currentWeight).toBe(110000);
     expect(store.deferments).toHaveLength(0);
+  });
+
+  it("never rewrites a weight another writer set while the live profile was being fetched", async () => {
+    store.current.set(TAG, { playerTag: TAG, currentWeight: 100000 });
+    const expected = await readWeightEntryVersion(base);
+    // A concurrent refresh or entry lands during the network step, before the transaction.
+    coc.getPlayerRaw.mockImplementation(async () => {
+      store.current.get(TAG)!.currentWeight = 118000;
+      return { tag: TAG };
+    });
+    const result = await commitWeightEntryAtomically({ ...base, expected });
+    expect(result.outcome).toBe("entry_changed");
+    expect(store.current.get(TAG)?.currentWeight).toBe(118000);
+    expect(store.deferments).toHaveLength(0);
+    const { playerCurrentService } = await import("../src/services/PlayerCurrentService");
+    expect(playerCurrentService.upsertPlayerCurrentFromLivePlayer).not.toHaveBeenCalled();
+  });
+
+  it("creates a missing row inside the transaction, so a rolled-back commit leaves none", async () => {
+    store.failDefermentWrite = true;
+    const expected = await readWeightEntryVersion(base);
+    expect((await commitWeightEntryAtomically({ ...base, expected })).outcome).toBe("write_failed");
+    expect(store.current.has(TAG)).toBe(false);
   });
 
   it("runs the caller's guard first; a declined guard writes nothing", async () => {

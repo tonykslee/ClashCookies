@@ -60,6 +60,26 @@ export type RecruitmentDeps = {
   now: () => Date;
 };
 
+/** How long an upload may hold the in-flight fence; downloads and sends are bounded well below it. */
+export const UPLOAD_LEASE_MS = 2 * 60 * 1000;
+
+/** Purpose: closing must wait because a screenshot upload may still be posting its copy; not a failure. */
+export class EvidenceUploadPendingError extends TicketConfigError {
+  constructor() {
+    super("A screenshot is still being uploaded, so closing is waiting for it and will be retried.");
+  }
+}
+
+/**
+ * Purpose: the post may or may not have reached Discord. The upload fence is deliberately NOT released
+ * for it, so closing waits out the lease and then sweeps by label instead of racing a late post.
+ */
+export class EvidenceSendAmbiguousError extends TicketConfigError {
+  constructor() {
+    super("The screenshot could not be confirmed as posted. Wait a moment, then upload it again.");
+  }
+}
+
 const defaultDeps: RecruitmentDeps = {
   listLinks: async (discordUserId) =>
     (await getPlayerLinksForDiscordUserWithTrust({ discordUserId })).map((link) => ({
@@ -258,14 +278,20 @@ export class TicketRecruitmentService {
     if (missing.length > 0) {
       throw new TicketConfigError(`${missing.join(", ")} is not linked to you. Use Link Account first.`);
     }
-    const existing = await this.db.ticketRecruitmentAccount.findMany({ where: { ticketId: ctx.ticket.id } });
-    const removed = existing.filter((account) => !wanted.includes(account.playerTag));
-    for (const account of removed) {
+    // The selection is a replacement. What to remove is decided from the rows read INSIDE the ticket
+    // lock; screenshot copies are deleted outside it (no network call in a transaction), so a read
+    // made here is only a plan. If the locked read needs a deletion the plan did not cover, the
+    // request is stale and nothing changes.
+    const planned = await this.db.ticketRecruitmentAccount.findMany({ where: { ticketId: ctx.ticket.id } });
+    const deleted = new Set<string>();
+    for (const account of planned) {
+      if (wanted.includes(account.playerTag)) continue;
       if (account.baseEvidenceChannelId && account.baseEvidenceMessageId) {
         await this.deleteEvidenceCopy(guild, {
           channelId: account.baseEvidenceChannelId,
           messageId: account.baseEvidenceMessageId,
         });
+        deleted.add(`${account.id}:${account.baseEvidenceMessageId}`);
       }
     }
     await this.withOpenTicket(ctx.ticket.id, async (tx) => {
@@ -279,8 +305,14 @@ export class TicketRecruitmentService {
           throw new TicketConfigError(`${tag} is no longer linked to you. Use Link Account first.`);
         }
       }
+      const existing = await tx.ticketRecruitmentAccount.findMany({ where: { ticketId: ctx.ticket.id } });
+      const removed = existing.filter((account) => !wanted.includes(account.playerTag));
       for (const account of removed) {
-        // Conditional on the evidence we just deleted, so a screenshot attached meanwhile is not lost.
+        if (account.baseEvidenceMessageId && !deleted.has(`${account.id}:${account.baseEvidenceMessageId}`)) {
+          throw new TicketConfigError("That application changed while you were editing it. Try again.");
+        }
+      }
+      for (const account of removed) {
         const gone = await tx.ticketRecruitmentAccount.deleteMany({
           where: { id: account.id, baseEvidenceMessageId: account.baseEvidenceMessageId },
         });
@@ -288,8 +320,9 @@ export class TicketRecruitmentService {
           throw new TicketConfigError("That application changed while you were editing it. Try again.");
         }
       }
+      const kept = new Set(existing.map((account) => account.playerTag));
       for (const tag of wanted) {
-        if (existing.some((account) => account.playerTag === tag)) continue;
+        if (kept.has(tag)) continue;
         try {
           await tx.ticketRecruitmentAccount.create({
             data: { ticketId: ctx.ticket.id, playerTag: tag, playerName: linkByTag.get(tag)?.playerName ?? null },
@@ -298,6 +331,11 @@ export class TicketRecruitmentService {
           // A concurrent identical selection already added it.
           if ((error as { code?: unknown } | null)?.code !== "P2002") throw error;
         }
+      }
+      // The cap is enforced on what the locked state will hold, not on the request alone.
+      const total = await tx.ticketRecruitmentAccount.count({ where: { ticketId: ctx.ticket.id } });
+      if (total > MAX_RECRUITMENT_ACCOUNTS) {
+        throw new TicketConfigError(`Choose at most ${MAX_RECRUITMENT_ACCOUNTS} accounts.`);
       }
       await this.touchPanel(tx, ctx.ticket.id);
     });
@@ -355,6 +393,7 @@ export class TicketRecruitmentService {
     guild: Guild,
     playerTag: string,
     evidence: EvidenceRef,
+    uploadToken?: string,
   ): Promise<TicketRecruitmentAccount> {
     const account = await this.requireSelected(ctx, playerTag);
     const previous =
@@ -363,6 +402,15 @@ export class TicketRecruitmentService {
         : null;
     if (previous) await this.deleteEvidenceCopy(guild, previous);
     await this.withOpenTicket(ctx.ticket.id, async (tx) => {
+      if (uploadToken !== undefined) {
+        // Only the upload that still holds the fence may record; one that outlived its lease may
+        // already have been swept, so its copy is removed by the caller instead.
+        const released = await tx.ticketRecruitment.updateMany({
+          where: { ticketId: ctx.ticket.id, uploadToken },
+          data: { uploadToken: null, uploadStartedAt: null },
+        });
+        if (released.count === 0) throw new TicketConfigError("That upload took too long and was dropped. Upload it again.");
+      }
       if (!(await this.deps.isLinked(tx, playerTag, ctx.ticket.openerUserId))) {
         throw new TicketConfigError(`${playerTag} is no longer linked to you.`);
       }
@@ -383,6 +431,41 @@ export class TicketRecruitmentService {
       await this.touchPanel(tx, ctx.ticket.id);
     });
     return this.requireAccount(account.id);
+  }
+
+  /**
+   * Purpose: take the durable in-flight fence for one screenshot upload, before anything is downloaded
+   * or posted. While it is held (and fresh) closing waits instead of sweeping, and a second upload for
+   * the ticket is refused. Returns the token the upload must present when it records or abandons.
+   */
+  async beginUpload(ctx: RecruitmentContext): Promise<string> {
+    const token = `${ctx.ticket.id}:${this.deps.now().getTime()}:${Math.random().toString(36).slice(2, 10)}`;
+    await this.withOpenTicket(ctx.ticket.id, async (tx) => {
+      const row = await tx.ticketRecruitment.upsert({
+        where: { ticketId: ctx.ticket.id },
+        create: { ticketId: ctx.ticket.id, guildId: ctx.ticket.guildId },
+        update: {},
+      });
+      const held = row.uploadToken && row.uploadStartedAt && this.fenceIsFresh(row.uploadStartedAt);
+      if (held) throw new TicketConfigError("A screenshot is already uploading. Try again in a moment.");
+      await tx.ticketRecruitment.updateMany({
+        where: { ticketId: ctx.ticket.id },
+        data: { uploadToken: token, uploadStartedAt: this.deps.now() },
+      });
+    });
+    return token;
+  }
+
+  /** Purpose: release the fence without recording; safe to repeat and safe after it was recorded. */
+  async endUpload(ticketId: string, token: string): Promise<void> {
+    await this.db.ticketRecruitment.updateMany({
+      where: { ticketId, uploadToken: token },
+      data: { uploadToken: null, uploadStartedAt: null },
+    });
+  }
+
+  private fenceIsFresh(startedAt: Date): boolean {
+    return this.deps.now().getTime() - startedAt.getTime() < UPLOAD_LEASE_MS;
   }
 
   /** Purpose: the revision a base screenshot will have once recorded, used to label its copy. */
@@ -446,7 +529,7 @@ export class TicketRecruitmentService {
    * unit with the weight write: the claim is marked approved inside the same transaction as the
    * deferment and fallback weight, so a failed write leaves the claim pending and the weight
    * unchanged, and a duplicate or stale approval writes nothing. A weight that crosses an existing
-   * entry needs `acknowledgedWeight` equal to that entry's current weight.
+   * entry needs `acknowledgedToken` matching the entries as they are now.
    */
   async decide(input: {
     ctx: RecruitmentContext;
@@ -461,7 +544,7 @@ export class TicketRecruitmentService {
     channelId: string | null;
     /** Required to approve a weight. */
     cocService?: Pick<CoCService, "getPlayerRaw">;
-    acknowledgedWeight?: number | null;
+    acknowledgedToken?: string | null;
   }): Promise<TicketRecruitmentAccount> {
     const { component } = input;
     // Fresh: the ticket must still be open and the actor still staff.
@@ -553,7 +636,7 @@ export class TicketRecruitmentService {
       channelId: input.channelId,
       playerTag: account.playerTag,
       claimedWeight: account.claimedWeight,
-      acknowledgedWeight: input.acknowledgedWeight,
+      acknowledgedToken: input.acknowledgedToken,
     });
     const result = await this.deps.commitWeight({
       guildId: ctx.ticket.guildId,
@@ -801,7 +884,7 @@ export class TicketRecruitmentService {
   async relayEvidence(
     channel: TextChannel,
     attachment: EvidenceAttachment,
-    label: { number: number; playerTag: string; revision: number; ticketId?: string },
+    label: { number: number; playerTag: string; revision: number; ticketId?: string; uploadToken?: string },
   ): Promise<Message> {
     validateEvidenceAttachment(attachment);
     if (label.ticketId) {
@@ -812,12 +895,24 @@ export class TicketRecruitmentService {
     if (data.length === 0 || data.length > MAX_IMAGE_BYTES) {
       throw new TicketConfigError("The base screenshot must be smaller than 8 MB.");
     }
+    if (label.ticketId && label.uploadToken) {
+      // Last check before posting: the fence must still be ours and fresh, or closing may have moved on.
+      const row = await this.db.ticketRecruitment.findUnique({ where: { ticketId: label.ticketId } });
+      if (!row || row.uploadToken !== label.uploadToken || !row.uploadStartedAt || !this.fenceIsFresh(row.uploadStartedAt)) {
+        throw new TicketConfigError("That upload took too long and was dropped. Upload it again.");
+      }
+    }
     const extension = String(attachment.contentType).split("/")[1]?.split(";")[0]?.replace("jpeg", "jpg") || "png";
-    return channel.send({
-      content: evidenceLabel(label.number, label.playerTag, label.revision),
-      files: [{ attachment: data, name: `base-${label.revision}.${extension}` }],
-      allowedMentions: { parse: [] },
-    });
+    try {
+      return await channel.send({
+        content: evidenceLabel(label.number, label.playerTag, label.revision),
+        files: [{ attachment: data, name: `base-${label.revision}.${extension}` }],
+        allowedMentions: { parse: [] },
+      });
+    } catch (error) {
+      dozzleLog.warn(`[ticket-recruitment] event=evidence_send_ambiguous ${describeTicketError(error)}`);
+      throw new EvidenceSendAmbiguousError();
+    }
   }
 
   /**
@@ -884,6 +979,17 @@ export class TicketRecruitmentService {
   async cleanupEvidence(guild: Guild, ticket: Ticket, channel: TextChannel): Promise<number> {
     const { recruitment, accounts } = await this.getState(ticket.id);
     if (!recruitment) return 0;
+    if (recruitment.uploadToken) {
+      // An upload that began before closing may still post its copy; wait for it or its lease. Once
+      // the lease passed it is abandoned (its record step is then refused) and the sweep finds the copy.
+      if (recruitment.uploadStartedAt && this.fenceIsFresh(recruitment.uploadStartedAt)) {
+        throw new EvidenceUploadPendingError();
+      }
+      await this.db.ticketRecruitment.updateMany({
+        where: { ticketId: ticket.id, uploadToken: recruitment.uploadToken },
+        data: { uploadToken: null, uploadStartedAt: null },
+      });
+    }
     let deleted = 0;
     for (const account of accounts) {
       if (!account.baseEvidenceChannelId || !account.baseEvidenceMessageId) continue;
@@ -919,6 +1025,15 @@ export class TicketRecruitmentService {
     return deleted;
   }
 
+  /** Purpose: terminal tickets whose recruitment state was never settled, so recovery can finish it. */
+  async unsettledTerminal(limit: number): Promise<string[]> {
+    const rows = await this.db.ticket.findMany({
+      where: { status: { in: ["CLOSED", "FAILED"] }, recruitment: { is: { settledAt: null } } },
+      take: limit,
+    });
+    return rows.map((row) => row.id);
+  }
+
   /**
    * Purpose: the ticket reached a terminal state and its channel is gone. Forget screenshot references
    * and stop recovery from touching its panel.
@@ -930,7 +1045,7 @@ export class TicketRecruitmentService {
     });
     await this.db.ticketRecruitment.updateMany({
       where: { ticketId },
-      data: { settledAt: this.deps.now(), reviewDirtyAt: null, reviewRequestedAt: null },
+      data: { settledAt: this.deps.now(), reviewDirtyAt: null, reviewRequestedAt: null, uploadToken: null, uploadStartedAt: null },
     });
   }
 }

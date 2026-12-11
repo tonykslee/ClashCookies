@@ -129,11 +129,17 @@ export function fakeGuild(overrides: Record<string, ReturnType<typeof fakeChanne
   } as any;
 }
 
+let tablesRef: { recruitment: any[] } | null = null;
+
 /** Purpose: match the subset of Prisma filters the ticket services use. */
 function matches(row: any, where: any, related: (row: any) => any[] = () => []): boolean {
   return Object.entries(where ?? {}).every(([key, expected]: [string, any]) => {
     if (key === "OR") return (expected as any[]).some((branch) => matches(row, branch, related));
     if (["guildId_key", "guildId_trigger", "ticketId_playerTag"].includes(key)) return matches(row, expected);
+    if (key === "recruitment") {
+      const found = tablesRef?.recruitment.find((entry: any) => entry.ticketId === row.id);
+      return Boolean(found) && matches(found, expected.is);
+    }
     if (key === "players") return related(row).some((player) => matches(player, expected.some));
     // Compared by value, as the database does.
     if (expected instanceof Date) return row[key] instanceof Date && row[key].getTime() === expected.getTime();
@@ -170,6 +176,7 @@ export function fakeTicketDb() {
     recruitment: [] as any[],
     recruitmentAccount: [] as any[],
   };
+  tablesRef = tables;
   const playersOf = (ticket: any) => tables.player.filter((player) => player.ticketId === ticket.id);
   let sequence = 0;
   const model = (rows: any[], defaults: () => any, ...constraints: string[][]) => {
@@ -263,6 +270,8 @@ export function fakeTicketDb() {
         reviewNotifiedAt: null,
         reviewDirtyAt: null,
         settledAt: null,
+        uploadToken: null,
+        uploadStartedAt: null,
       }),
       ["ticketId"],
     ),

@@ -191,7 +191,7 @@ export async function runAddWeightFlow(input: {
       return;
     }
     try {
-      snapshot = await snapshotAndRequireConfirmation({ ...target, acknowledgedWeight: error.conflict.effectiveWeight });
+      snapshot = await snapshotAndRequireConfirmation({ ...target, acknowledgedToken: error.token });
     } catch (again) {
       if (!(again instanceof WeightConflictUnconfirmedError)) throw again;
       await submitted.editReply({ content: "The existing weight changed while you were confirming. Nothing was saved; start again.", components: [] });

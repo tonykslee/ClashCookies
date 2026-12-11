@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { validateEvidenceAttachment } from "../src/services/tickets/TicketRecruitmentService";
+import {
+  EvidenceSendAmbiguousError,
+  EvidenceUploadPendingError,
+  UPLOAD_LEASE_MS,
+  validateEvidenceAttachment,
+} from "../src/services/tickets/TicketRecruitmentService";
 import { WeightConflictUnconfirmedError } from "../src/services/WeightClaimReview";
 import { STAFF_ROLE_ID } from "./helpers/ticketFakes";
 import { ADMIN, OPENER, STAFF, STRANGER, refused, uploadedHtml } from "./helpers/ticketHarness";
@@ -393,18 +398,31 @@ describe("weight conflicts", () => {
   it("requires confirmation of an authoritative entry before anything is written", async () => {
     const { h, approve } = await ready();
     h.weights.effective = { effectiveWeight: 150000, effectiveSource: "FwaClanMemberCurrent" };
-    await expect(approve()).rejects.toBeInstanceOf(WeightConflictUnconfirmedError);
+    const shown = (await approve().catch((error: unknown) => error)) as WeightConflictUnconfirmedError;
+    expect(shown).toBeInstanceOf(WeightConflictUnconfirmedError);
     expect(h.weights.committed).toEqual([]);
     expect(account(h).weightStatus).toBe("PENDING");
 
-    await approve({ acknowledgedWeight: 150000 });
+    await approve({ acknowledgedToken: shown.token });
     expect(h.weights.committed).toEqual([135000]);
+  });
+
+  it("binds the confirmation to the entry versions shown: a hidden lower deferment edited meanwhile is not covered", async () => {
+    const { h, approve } = await ready();
+    h.weights.effective = { effectiveWeight: 150000, effectiveSource: "FwaClanMemberCurrent" };
+    h.weights.version.deferment = { deferredWeight: 120000, status: "open" };
+    const shown = (await approve().catch((error: unknown) => error)) as WeightConflictUnconfirmedError;
+    // Same winning weight, different entry beneath it.
+    h.weights.version.deferment = { deferredWeight: 125000, status: "open" };
+    await expect(approve({ acknowledgedToken: shown.token })).rejects.toBeInstanceOf(WeightConflictUnconfirmedError);
+    expect(h.weights.committed).toEqual([]);
+    expect(account(h).weightStatus).toBe("PENDING");
   });
 
   it("does not accept a confirmation of an entry that has since changed", async () => {
     const { h, approve } = await ready();
     h.weights.effective = { effectiveWeight: 150000, effectiveSource: "FwaClanMemberCurrent" };
-    await expect(approve({ acknowledgedWeight: 140000 })).rejects.toBeInstanceOf(WeightConflictUnconfirmedError);
+    await expect(approve({ acknowledgedToken: "000000000000" })).rejects.toBeInstanceOf(WeightConflictUnconfirmedError);
     expect(h.weights.committed).toEqual([]);
   });
 
@@ -730,5 +748,164 @@ describe("closing a recruitment ticket", () => {
     await h.recruitment.cleanupEvidence(h.guild, h.ticket, h.channel);
     expect(evidence(h)).toHaveLength(0);
     expect(account(h, ACCOUNT_B).baseEvidenceMessageId).toBeNull();
+  });
+});
+
+const tagsOf = (h: any) => (h.db.tables.recruitmentAccount as any[]).map((row) => row.playerTag).sort();
+const link = (tag: string) => ({ playerTag: tag, playerName: tag, verified: true, revoked: false });
+const makeTags = (prefix: string, count: number) =>
+  Array.from({ length: count }, (_, index) => `#${prefix}${String(index).padStart(3, "0")}`);
+
+describe("concurrent account selection", () => {
+  it("two disjoint selections cannot leave more than the cap: the later one replaces, under the lock", async () => {
+    const h = await arrangeRecruitment();
+    const first = makeTags("AAA", 10);
+    const second = makeTags("BBB", 10);
+    h.setLinks([...first, ...second].map(link));
+    const applicant = await h.ctx();
+    // The second request has already read an empty state when the first one commits in full.
+    const real = h.db.ticketRecruitmentAccount.findMany.getMockImplementation?.() ?? h.db.ticketRecruitmentAccount.findMany;
+    h.db.ticketRecruitmentAccount.findMany.mockImplementationOnce(async (args: any) => {
+      const stale = await (real as any)(args);
+      await h.recruitment.selectAccounts(applicant, first, h.guild);
+      return stale;
+    });
+    await h.recruitment.selectAccounts(applicant, second, h.guild);
+    expect(tagsOf(h)).toEqual(second);
+    expect(tagsOf(h)).toHaveLength(10);
+  });
+
+  it("refuses a stale request that would have to drop a screenshot it never deleted, keeping prior state", async () => {
+    const h = await arrangeRecruitment();
+    const applicant = await h.prepare();
+    h.setLinks([ACCOUNT_A, ACCOUNT_B, "#CCC000"].map(link));
+    // The stale request planned from an empty-looking read; the first account then gained a screenshot.
+    const real = h.db.ticketRecruitmentAccount.findMany;
+    const evidenceId = account(h).baseEvidenceMessageId;
+    expect(evidenceId).toBeTruthy();
+    const snapshot = [];
+    real.mockImplementationOnce(async () => snapshot);
+    await expect(h.recruitment.selectAccounts(applicant, [ACCOUNT_B], h.guild)).rejects.toThrow("changed while");
+    expect(tagsOf(h)).toContain(ACCOUNT_A);
+    expect(account(h).baseEvidenceMessageId).toBe(evidenceId);
+    expect(evidence(h)).toHaveLength(1);
+  });
+
+  it("enforces the cap on the locked state, not only on the request", async () => {
+    const h = await arrangeRecruitment();
+    const tags = makeTags("AAA", 10);
+    h.setLinks([...tags, "#EXTRA00"].map(link));
+    const applicant = await h.ctx();
+    await h.recruitment.selectAccounts(applicant, tags, h.guild);
+    // A row appears between the plan and the commit (as a concurrent request's create would).
+    h.db.ticketRecruitmentAccount.findMany.mockImplementationOnce(async () => []);
+    const before = tagsOf(h);
+    await h.recruitment.selectAccounts(applicant, tags, h.guild);
+    expect(tagsOf(h)).toEqual(before);
+    await expect(h.recruitment.selectAccounts(applicant, [...tags, "#EXTRA00"], h.guild)).rejects.toThrow("at most 10");
+    expect(tagsOf(h)).toEqual(before);
+  });
+});
+
+describe("screenshot upload versus closure", () => {
+  const withClock = async () => {
+    const clock = { ms: Date.now() };
+    const h = await arrangeRecruitment({ now: () => new Date(clock.ms) });
+    const applicant = await h.ctx();
+    await h.recruitment.selectAccounts(applicant, [ACCOUNT_A], h.guild);
+    return { h, applicant, clock };
+  };
+  const upload = (h: any, token: string) =>
+    h.recruitment.relayEvidence(h.channel, h.attachment, {
+      number: h.ticket.number, playerTag: ACCOUNT_A, revision: 1, ticketId: h.ticket.id, uploadToken: token,
+    });
+
+  it("closing waits for an upload that began first, without spending a retry, and removes its copy", async () => {
+    const { h, applicant } = await withClock();
+    const token = await h.recruitment.beginUpload(applicant);
+    // Closing starts while the screenshot is still downloading.
+    let release!: () => void;
+    h.fetchImage.mockImplementationOnce(() => new Promise((resolve) => (release = () => resolve(Buffer.from("png")))));
+    const inFlight = upload(h, token);
+    await vi.waitFor(() => expect(h.fetchImage).toHaveBeenCalled());
+    const lifecycle = h.lifecycleWith();
+    await expect(lifecycle.close(h.request())).rejects.toBeInstanceOf(EvidenceUploadPendingError);
+    expect(h.ticket.status).toBe("CLOSING");
+    expect(h.ticket.attemptCount ?? 0).toBe(0);
+    expect(h.channel.delete).not.toHaveBeenCalled();
+
+    // The late post lands after closing began: the sweep has not run, so it still finds the copy.
+    release();
+    const copy = await inFlight;
+    await expect(
+      h.recruitment.recordBase(applicant, h.guild, ACCOUNT_A, { channelId: h.channel.id, messageId: copy.id }, token),
+    ).rejects.toThrow("not open");
+    await h.recruitment.endUpload(h.ticket.id, token);
+    await lifecycle.recoverPending(h.client);
+    expect(h.ticket.status).toBe("CLOSED");
+    expect(evidence(h)).toHaveLength(0);
+  });
+
+  it("holds the fence across a restart, then sweeps once its lease passed", async () => {
+    const { h, applicant, clock } = await withClock();
+    const token = await h.recruitment.beginUpload(applicant);
+    // The send was ambiguous: Discord posted the copy, but the response was lost.
+    const post = h.channel.send.getMockImplementation()!;
+    h.channel.send.mockImplementationOnce(async (payload: any) => {
+      await post(payload);
+      throw new Error("socket closed");
+    });
+    await expect(upload(h, token)).rejects.toBeInstanceOf(EvidenceSendAmbiguousError);
+    expect(evidence(h)).toHaveLength(1);
+
+    Object.assign(h.ticket, { status: "CLOSING", closeRequestedByUserId: OPENER });
+    const lifecycle = h.lifecycleWith();
+    await lifecycle.recoverPending(h.client);
+    expect(h.ticket.status).toBe("CLOSING");
+    expect(evidence(h)).toHaveLength(1);
+
+    clock.ms += UPLOAD_LEASE_MS + 1000;
+    await lifecycle.recoverPending(h.client);
+    expect(h.ticket.status).toBe("CLOSED");
+    expect(evidence(h)).toHaveLength(0);
+  });
+
+  it("refuses a second concurrent upload, and one that outlived its lease cannot record", async () => {
+    const { h, applicant, clock } = await withClock();
+    const token = await h.recruitment.beginUpload(applicant);
+    await expect(h.recruitment.beginUpload(applicant)).rejects.toThrow("already uploading");
+    const copy = await upload(h, token);
+    clock.ms += UPLOAD_LEASE_MS + 1;
+    // The lease ran out: a closure may have swept past it, so recording is refused.
+    await h.recruitment.cleanupEvidence(h.guild, h.ticket, h.channel);
+    await expect(
+      h.recruitment.recordBase(applicant, h.guild, ACCOUNT_A, { channelId: h.channel.id, messageId: copy.id }, token),
+    ).rejects.toThrow("took too long");
+    expect(account(h).baseEvidenceMessageId).toBeNull();
+  });
+
+  it("a normal upload records, releases the fence and lets a later one start", async () => {
+    const { h, applicant } = await withClock();
+    const token = await h.recruitment.beginUpload(applicant);
+    const copy = await upload(h, token);
+    await h.recruitment.recordBase(applicant, h.guild, ACCOUNT_A, { channelId: h.channel.id, messageId: copy.id }, token);
+    expect(h.db.tables.recruitment[0].uploadToken).toBeNull();
+    await expect(h.recruitment.beginUpload(applicant)).resolves.toBeTruthy();
+  });
+});
+
+describe("terminal settle is retried", () => {
+  it("clears references on a later recovery pass when settling failed as the ticket closed", async () => {
+    const h = await arrangeRecruitment();
+    await h.prepare();
+    const settle = vi.spyOn(h.recruitment, "settle").mockRejectedValueOnce(new Error("db blip"));
+    const lifecycle = h.lifecycleWith();
+    await lifecycle.close(h.request());
+    expect(h.ticket.status).toBe("CLOSED");
+    expect(h.db.tables.recruitment[0].settledAt).toBeNull();
+    await lifecycle.recoverPending(h.client);
+    expect(settle).toHaveBeenCalledTimes(2);
+    expect(h.db.tables.recruitment[0].settledAt).toBeTruthy();
+    expect(account(h)).toMatchObject({ baseEvidenceChannelId: null, baseEvidenceMessageId: null });
   });
 });

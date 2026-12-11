@@ -99,12 +99,30 @@ describe("confirming a conflict before writing", () => {
     owner.read.mockResolvedValue(version);
     rows.build.mockResolvedValue([{ tag: "#PYLQGRJC", weight: 150000, weightSource: "FwaClanMemberCurrent" }]);
     await expect(snapshotAndRequireConfirmation(input)).rejects.toBeInstanceOf(WeightConflictUnconfirmedError);
-    await expect(snapshotAndRequireConfirmation({ ...input, acknowledgedWeight: 140000 })).rejects.toBeInstanceOf(
+    const shown = await snapshotAndRequireConfirmation(input).catch((error) => error as WeightConflictUnconfirmedError);
+    await expect(snapshotAndRequireConfirmation({ ...input, acknowledgedToken: "not-the-token" })).rejects.toBeInstanceOf(
       WeightConflictUnconfirmedError,
     );
-    await expect(snapshotAndRequireConfirmation({ ...input, acknowledgedWeight: 150000 })).resolves.toMatchObject({
+    await expect(snapshotAndRequireConfirmation({ ...input, acknowledgedToken: shown.token })).resolves.toMatchObject({
       conflict: { conflicts: true, effectiveWeight: 150000 },
     });
+  });
+
+  it("does not accept a confirmation after a hidden lower deferment or the fallback weight changed", async () => {
+    owner.read.mockResolvedValue({ ...version, deferment: { deferredWeight: 120000, status: "open" } });
+    rows.build.mockResolvedValue([{ tag: "#PYLQGRJC", weight: 150000, weightSource: "FwaClanMemberCurrent" }]);
+    const shown = (await snapshotAndRequireConfirmation(input).catch((error) => error)) as WeightConflictUnconfirmedError;
+    // Same winning number, but the deferment that sits beneath it was edited meanwhile.
+    owner.read.mockResolvedValue({ ...version, deferment: { deferredWeight: 125000, status: "open" } });
+    await expect(snapshotAndRequireConfirmation({ ...input, acknowledgedToken: shown.token })).rejects.toBeInstanceOf(
+      WeightConflictUnconfirmedError,
+    );
+    owner.read.mockResolvedValue({ ...version, deferment: { deferredWeight: 120000, status: "open" }, currentWeight: 99 });
+    await expect(snapshotAndRequireConfirmation({ ...input, acknowledgedToken: shown.token })).rejects.toBeInstanceOf(
+      WeightConflictUnconfirmedError,
+    );
+    owner.read.mockResolvedValue({ ...version, deferment: { deferredWeight: 120000, status: "open" } });
+    await expect(snapshotAndRequireConfirmation({ ...input, acknowledgedToken: shown.token })).resolves.toBeTruthy();
   });
 
   it("reads the version before the effective weight, so a confirmation covers what is committed", async () => {

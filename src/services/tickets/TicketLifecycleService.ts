@@ -43,7 +43,7 @@ import {
   requireTicketBotPermissions,
   requireTicketTypeTargets,
 } from "./ticketDiscordChecks";
-import { TicketRecruitmentService } from "./TicketRecruitmentService";
+import { EvidenceUploadPendingError, TicketRecruitmentService } from "./TicketRecruitmentService";
 import { describeTicketError } from "./ticketErrorLog";
 import { TicketConfigError } from "./ticketValidation";
 
@@ -170,7 +170,7 @@ export class TicketLifecycleService {
     private readonly db: TicketLifecycleDb = prisma,
     private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly now: () => Date = () => new Date(),
-    private readonly recruitment: Pick<TicketRecruitmentService, "cleanupEvidence" | "settle" | "panelsNeedingSync" | "syncReviewPanelSafely"> = new TicketRecruitmentService(
+    private readonly recruitment: Pick<TicketRecruitmentService, "cleanupEvidence" | "settle" | "unsettledTerminal" | "panelsNeedingSync" | "syncReviewPanelSafely"> = new TicketRecruitmentService(
       db,
       env,
     ),
@@ -432,6 +432,12 @@ export class TicketLifecycleService {
           dozzleLog.warn(`[ticket] event=recovery_failed ticket=${ticket.id} ${describeTicketError(error)}`);
           if (ticket.status !== "PROVISIONING") await this.reportBlockedClose(guild, ticket, error);
         }
+      }
+      // Terminal tickets whose screenshot references were not cleared when they ended.
+      for (const ticketId of await this.recruitment.unsettledTerminal(RECOVERY_BATCH_SIZE)) {
+        await this.recruitment.settle(ticketId).catch((error: unknown) =>
+          dozzleLog.warn(`[ticket] event=settle_retry_failed ticket=${ticketId} ${describeTicketError(error)}`),
+        );
       }
       // Review panels whose post or last edit did not finish before a restart.
       for (const panel of await this.recruitment.panelsNeedingSync(RECOVERY_BATCH_SIZE)) {
@@ -784,7 +790,10 @@ export class TicketLifecycleService {
       const code = discordErrorCode(error);
       await this.db.ticket.updateMany({
         where: { id: ticketId, status: "CLOSING", workClaimToken: work.token },
-        data: { attemptCount: { increment: 1 }, lastErrorCode: String(code ?? "close_failed") },
+        // Waiting for an in-flight upload is not a failed attempt, so it never exhausts the retries.
+        data: error instanceof EvidenceUploadPendingError
+          ? { lastErrorCode: "upload_in_flight" }
+          : { attemptCount: { increment: 1 }, lastErrorCode: String(code ?? "close_failed") },
       });
       // Only the code is logged: Discord errors can echo the request, which holds ticket content.
       const reason = error instanceof TicketConfigError ? error.message : `code=${code ?? "unknown"}`;

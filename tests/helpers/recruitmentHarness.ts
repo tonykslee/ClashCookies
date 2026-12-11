@@ -6,7 +6,7 @@ import {
   type RecruitmentDeps,
 } from "../../src/services/tickets/TicketRecruitmentService";
 import { TicketLifecycleService } from "../../src/services/tickets/TicketLifecycleService";
-import { WeightConflictUnconfirmedError, describeWeightConflict } from "../../src/services/WeightClaimReview";
+import { WeightConflictUnconfirmedError, describeWeightConflict, weightConfirmationToken } from "../../src/services/WeightClaimReview";
 import { BOT_ID } from "./ticketFakes";
 import { OPENER, STAFF, arrange, chatMessage, refused, DEV } from "./ticketHarness";
 
@@ -80,8 +80,9 @@ export async function arrangeRecruitment(overrides: Partial<RecruitmentDeps> = {
     snapshotWeight: vi.fn(async (input: any) => {
       const version = JSON.parse(JSON.stringify(weights.version));
       const conflict = describeWeightConflict({ claimedWeight: input.claimedWeight, ...weights.effective });
-      if (conflict.conflicts && input.acknowledgedWeight !== conflict.effectiveWeight) {
-        throw new WeightConflictUnconfirmedError(conflict, input.claimedWeight);
+      if (conflict.conflicts) {
+        const token = weightConfirmationToken(version, conflict);
+        if (input.acknowledgedToken !== token) throw new WeightConflictUnconfirmedError(conflict, input.claimedWeight, token);
       }
       return { version, conflict: conflict.conflicts ? conflict : null };
     }),

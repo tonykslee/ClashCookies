@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 /**
  * Purpose: shared, UI-free rules for member-claimed weights that a rep reviews. Recruitment tickets
  * use it now; the standalone submission queue (#2213) is meant to reuse it. Claims are untrusted:
@@ -149,11 +150,25 @@ export function formatWeightConflict(conflict: WeightConflict, claimedWeight: nu
     : `⚠️ ${known}. Existing precedence keeps the higher of the two, so approving ${claimed} would not change the effective weight.`;
 }
 
+/**
+ * Purpose: a short fingerprint of exactly what a rep is shown when confirming a conflict: the scope,
+ * the deferment entry (including one that loses to a higher FWA weight), the fallback weight and
+ * the effective weight and source. Confirming binds to this, not to the winning number alone.
+ */
+export function weightConfirmationToken(version: WeightEntryVersion, conflict: WeightConflict): string {
+  return createHash("sha256")
+    .update(JSON.stringify([version.scopeKey, version.deferment, version.currentWeight, conflict.effectiveWeight, conflict.effectiveSource]))
+    .digest("hex")
+    .slice(0, 12);
+}
+
 /** Raised when a write would cross an existing entry and the caller has not confirmed that entry. */
 export class WeightConflictUnconfirmedError extends Error {
   constructor(
     readonly conflict: WeightConflict,
     readonly claimedWeight: number,
+    /** Identifies the exact entries shown; the confirmation must echo it back. */
+    readonly token: string = "",
   ) {
     super("weight conflict needs confirmation");
   }
@@ -198,21 +213,25 @@ export type WeightStateSnapshot = {
 /**
  * Purpose: read, in this order, the version of the weight entries a commit will replace and how the
  * claim relates to what is effective, and refuse (throw) when that crosses an existing entry the
- * caller has not confirmed. `acknowledgedWeight` is the effective weight the rep was shown; a
- * confirmation of an older state does not count, because the entry may have changed since.
+ * caller has not confirmed. `acknowledgedToken` fingerprints the entries the rep was shown; a
+ * confirmation of any other state (including a changed hidden entry) does not count.
  */
 export async function snapshotAndRequireConfirmation(input: {
   guildId: string;
   channelId: string | null;
   playerTag: string;
   claimedWeight: number;
-  acknowledgedWeight?: number | null;
+  /** Token from the confirmation the rep saw; must match the entries read now. */
+  acknowledgedToken?: string | null;
 }): Promise<WeightStateSnapshot> {
   const version = await readWeightEntryVersion(input);
   const effective = await loadEffectiveWeight(input);
   const conflict = describeWeightConflict({ claimedWeight: input.claimedWeight, ...effective });
-  if (conflict.conflicts && input.acknowledgedWeight !== conflict.effectiveWeight) {
-    throw new WeightConflictUnconfirmedError(conflict, input.claimedWeight);
+  if (conflict.conflicts) {
+    const token = weightConfirmationToken(version, conflict);
+    if (input.acknowledgedToken !== token) {
+      throw new WeightConflictUnconfirmedError(conflict, input.claimedWeight, token);
+    }
   }
   return { version, conflict: conflict.conflicts ? conflict : null };
 }

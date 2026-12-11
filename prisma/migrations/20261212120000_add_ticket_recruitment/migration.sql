@@ -11,6 +11,8 @@ CREATE TABLE "TicketRecruitment" (
     "reviewNotifiedAt" TIMESTAMP(3),
     "reviewDirtyAt" TIMESTAMP(3),
     "settledAt" TIMESTAMP(3),
+    "uploadToken" TEXT,
+    "uploadStartedAt" TIMESTAMP(3),
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" TIMESTAMP(3) NOT NULL,
 

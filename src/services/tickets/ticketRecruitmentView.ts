@@ -179,14 +179,14 @@ export function buildDecisionRow(
   accountId: string,
   component: ComponentKey,
   revision: number,
-  /** The existing weight the rep was shown; present on the confirmation step. */
-  ackWeight: number | null = null,
+  /** Fingerprint of the entries the rep was shown; present on the confirmation step. */
+  ackToken: string | null = null,
 ) {
-  const ack = ackWeight !== null;
+  const ack = ackToken !== null;
   const key = `${ticketId}:${accountId}:${component === "weight" ? "w" : "b"}:${revision}`;
   return new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
-      .setCustomId(`${REC_APPROVE}${key}${ack ? `:ack${ackWeight}` : ""}`)
+      .setCustomId(`${REC_APPROVE}${key}${ack ? `:ack${ackToken}` : ""}`)
       .setLabel(ack ? "Approve anyway" : "Approve")
       .setStyle(ButtonStyle.Success),
     new ButtonBuilder().setCustomId(`${REC_REJECT}${key}`).setLabel("Reject…").setStyle(ButtonStyle.Danger),
@@ -199,13 +199,13 @@ export function parseDecisionKey(rest: string): {
   accountId: string;
   component: ComponentKey;
   revision: number;
-  /** The existing weight acknowledged on the confirmation step, if this is that step. */
-  ackWeight: number | null;
+  /** The entry fingerprint acknowledged on the confirmation step, if this is that step. */
+  ackToken: string | null;
 } | null {
   const [ticketId, accountId, kind, revision, ack] = rest.split(":");
   const parsed = Number(revision);
   if (!ticketId || !accountId || (kind !== "w" && kind !== "b") || !Number.isInteger(parsed) || parsed < 0) return null;
-  const acknowledged = ack?.startsWith("ack") ? Number(ack.slice(3)) : null;
-  if (ack !== undefined && (acknowledged === null || !Number.isInteger(acknowledged))) return null;
-  return { ticketId, accountId, component: kind === "w" ? "weight" : "base", revision: parsed, ackWeight: acknowledged };
+  const acknowledged = ack?.startsWith("ack") ? ack.slice(3) : null;
+  if (ack !== undefined && (acknowledged === null || !/^[0-9a-f]{12}$/.test(acknowledged))) return null;
+  return { ticketId, accountId, component: kind === "w" ? "weight" : "base", revision: parsed, ackToken: acknowledged };
 }

@@ -20,7 +20,11 @@ import { dozzleLog } from "../helper/dozzleLogger";
 import type { CoCService } from "../services/CoCService";
 import { PlayerLinkVerificationService } from "../services/PlayerLinkVerificationService";
 import { createPlayerLink } from "../services/PlayerLinkService";
-import { ticketRecruitmentService, type RecruitmentContext } from "../services/tickets/TicketRecruitmentService";
+import {
+  EvidenceSendAmbiguousError,
+  ticketRecruitmentService,
+  type RecruitmentContext,
+} from "../services/tickets/TicketRecruitmentService";
 import { describeTicketError } from "../services/tickets/ticketErrorLog";
 import {
   MAX_RECRUITMENT_ACCOUNTS,
@@ -280,21 +284,32 @@ async function submitClaim(interaction: ModalSubmitInteraction, rest: string): P
     const channel = interaction.channel as TextChannel | null;
     if (!channel) throw new TicketConfigError("The ticket channel could not be found.");
     const revision = await service.nextBaseRevision(ctx, tag);
-    const copy = await service.relayEvidence(
-      channel,
-      { url: file.url, name: file.name, contentType: file.contentType, size: file.size },
-      { number: ctx.ticket.number, playerTag: tag, revision, ticketId: ctx.ticket.id },
-    );
+    // The durable fence is taken before anything is downloaded or posted, so closing waits for it.
+    const uploadToken = await service.beginUpload(ctx);
     try {
-      await service.recordBase(ctx, interaction.guild!, tag, { channelId: channel.id, messageId: copy.id });
-    } catch (error) {
-      // The copy is not recorded, so remove it now. If that fails too it is still labelled, and
-      // closing the ticket deletes it before anything is archived.
-      await copy.delete().catch((deleteError: unknown) =>
-        dozzleLog.warn(`[ticket-recruitment] event=unrecorded_copy_delete_failed ticket=${ctx.ticket.id} ${describeTicketError(deleteError)}`),
+      const copy = await service.relayEvidence(
+        channel,
+        { url: file.url, name: file.name, contentType: file.contentType, size: file.size },
+        { number: ctx.ticket.number, playerTag: tag, revision, ticketId: ctx.ticket.id, uploadToken },
       );
+      try {
+        await service.recordBase(ctx, interaction.guild!, tag, { channelId: channel.id, messageId: copy.id }, uploadToken);
+      } catch (error) {
+        // The copy is not recorded, so remove it now. If that fails too it is still labelled, and
+        // closing the ticket deletes it before anything is archived.
+        await copy.delete().catch((deleteError: unknown) =>
+          dozzleLog.warn(`[ticket-recruitment] event=unrecorded_copy_delete_failed ticket=${ctx.ticket.id} ${describeTicketError(deleteError)}`),
+        );
+        throw error;
+      }
+    } catch (error) {
+      // An ambiguous post keeps the fence until its lease ends; anything else releases it now.
+      if (!(error instanceof EvidenceSendAmbiguousError)) {
+        await service.endUpload(ctx.ticket.id, uploadToken).catch(() => undefined);
+      }
       throw error;
     }
+    await service.endUpload(ctx.ticket.id, uploadToken).catch(() => undefined);
     done.push("base screenshot saved for review");
   }
   await say(interaction, `${tag}: ${done.join(" and ")}. Press **Done** when every account is ready.`);
@@ -368,14 +383,14 @@ async function approve(interaction: ButtonInteraction, cocService: CoCService, r
       decision: "APPROVE",
       channelId: interaction.channelId,
       cocService,
-      acknowledgedWeight: key.ackWeight,
+      acknowledgedToken: key.ackToken,
     });
     await interaction.editReply({ content: `Approved ${key.component} for ${account.playerTag}.`, components: [] });
   } catch (error) {
-    if (error instanceof WeightConflictUnconfirmedError && error.conflict.effectiveWeight !== null) {
+    if (error instanceof WeightConflictUnconfirmedError && error.token) {
       await interaction.editReply({
         content: `${error.describe()}\nPress **Approve anyway** to record this claim over that entry.`,
-        components: [buildDecisionRow(key.ticketId, key.accountId, "weight", key.revision, error.conflict.effectiveWeight)],
+        components: [buildDecisionRow(key.ticketId, key.accountId, "weight", key.revision, error.token)],
       });
       return;
     }
