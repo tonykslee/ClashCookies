@@ -921,10 +921,27 @@ class DeployProdTests(unittest.TestCase):
             describe("Traceback (most recent call last):\nimmutable_runtime_lifecycle.LifecycleError: database destination or effective schema identity changed\n"),
             "final receiver verification failed with receiver LifecycleError: database destination or effective schema identity changed",
         )
-        withheld = describe("immutable_runtime_lifecycle.LifecycleError: cannot read postgresql://user:sentinel@db/app")
-        self.assertEqual(withheld, "final receiver verification failed with receiver LifecycleError (detail withheld)")
-        for stderr in ("owner-private-sentinel", "ValueError: owner-private-sentinel"):
+        self.assertEqual(
+            describe("immutable_runtime_lifecycle.LifecycleError: runtime health is not fresh and healthy: private-secret-sentinel"),
+            "final receiver verification failed with receiver LifecycleError: runtime health is not fresh and healthy (detail withheld)",
+        )
+        # Secrets made only of letters, spaces and hyphens look like ordinary messages.
+        for detail in (
+            "private-secret-sentinel",
+            "sentinel",
+            "correct horse battery staple sentinel",
+            "database destination or effective schema identity changed private-secret-sentinel",
+            "cannot read postgresql://user:sentinel@db/app",
+        ):
+            with self.subTest(detail=detail):
+                self.assertEqual(describe(f"immutable_runtime_lifecycle.LifecycleError: {detail}"), "final receiver verification failed with receiver LifecycleError (detail withheld)")
+        for stderr in ("private-secret-sentinel", "ValueError: private-secret-sentinel", "required migration was not durably observed private-secret-sentinel"):
             self.assertNotIn("sentinel", describe(stderr))
+        # Every allowlisted string must still be one the receiver actually raises.
+        receiver_source = "".join((ROOT / "scripts" / name).read_text(encoding="utf-8") for name in ("immutable_runtime_lifecycle.py", "production_wrapper_immutable_runtime.py"))
+        for message in (*deploy_prod._RECEIVER_ERROR_MESSAGES, *deploy_prod._RECEIVER_ERROR_CATEGORIES):
+            with self.subTest(message=message):
+                self.assertIn(message, receiver_source)
         self.assertIn(deploy_prod.DEPLOYMENT_LOCK_CONTENTION_DIAGNOSTIC, describe("durable_activation_transaction.ActivationError: FB-027 deployment lock acquisition deadline exceeded"))
 
         with TemporaryDirectory() as directory:

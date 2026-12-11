@@ -1716,11 +1716,37 @@ finally:
  stack.close()
 '''
 
-# Only text we control may leave the receiver: the probe's own fixed refusals,
-# and plain-words messages from the receiver's exception types.
+# Receiver exception text can carry secrets in any shape, so none of it is
+# echoed. A report is built only from strings written here: the probe's own
+# fixed refusals, a receiver exception class, and an exactly matching message.
 _VERIFY_PROBE_REFUSALS = frozenset(re.findall(r'raise SystemExit\("([^"]+)"\)', _VERIFY_PROBE))
 _RECEIVER_ERROR_RE = re.compile(r"(?:[a-z_]+\.)?(ActivationError|LifecycleError|MigrationCompatibilityError|PreparationError|ProvenanceError|RetentionError|WrapperError): (.+)")
-_PLAIN_WORDS_RE = re.compile(r"[A-Za-z][A-Za-z ,'-]{0,159}")
+_RECEIVER_ERROR_MESSAGES = frozenset({
+    "candidate container is not running",
+    "container command is not the migration-independent compiled entry point",
+    "container configuration digest is not bound to actual inspected configuration",
+    "container host port binding is not exact",
+    "container identity is not exact",
+    "container image ID is not the approved local image",
+    "container labels are not the exact lifecycle binding",
+    "container network is not exact",
+    "container runtime environment is substituted",
+    "container runtime mount source is substituted",
+    "database destination or effective schema identity changed",
+    "health response is not bound to the exact runtime operation",
+    "health response is not from the inspected container",
+    "health response is stale or from the future",
+    "historical Raid admission evidence changed after authorization",
+    "receiver request activation authorization digest does not match signed authority",
+    "receiver request candidate verification context digest does not match retained context",
+    "receiver request delivery authorization digest does not match retained authority",
+    "receiver request preparation metadata binding changed",
+    "runtime configuration file is not private",
+    "runtime configuration file is unavailable",
+    "runtime health is not application-ready",
+})
+# Messages with a variable tail are reported by their fixed category alone.
+_RECEIVER_ERROR_CATEGORIES = ("runtime health is not fresh and healthy",)
 
 
 def _safe_verification_failure(result: CommandResult) -> str:
@@ -1734,7 +1760,11 @@ def _safe_verification_failure(result: CommandResult) -> str:
         match = _RECEIVER_ERROR_RE.fullmatch(last)
         if match:
             kind, detail = match.groups()
-            suffix = f": {detail}" if _PLAIN_WORDS_RE.fullmatch(detail) else " (detail withheld)"
+            category = next((value for value in _RECEIVER_ERROR_CATEGORIES if detail.startswith(f"{value}: ")), None)
+            if detail in _RECEIVER_ERROR_MESSAGES:
+                suffix = f": {detail}"
+            else:
+                suffix = f": {category} (detail withheld)" if category else " (detail withheld)"
             return f"final receiver verification failed with receiver {kind}{suffix}"
     return _safe_failure("final receiver verification", result)
 
