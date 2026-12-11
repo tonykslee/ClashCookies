@@ -312,3 +312,97 @@ describe("ticket panel publishing", () => {
     expect(channel.send).not.toHaveBeenCalled();
   });
 });
+
+describe("ticket panel emoji handling", () => {
+  const CUSTOM = "<:crown:123456789012345678>";
+  const ANIMATED = "<a:party:223456789012345678>";
+  const DELETED = "<:gone:323456789012345678>";
+
+  /** Purpose: make these custom emojis exist for the bot. */
+  function knowEmojis(guild: any, ids: Array<[string, boolean]>) {
+    guild.client.emojis = { cache: new Collection(ids.map(([id, available]) => [id, { id, available }])) };
+  }
+
+  /** Purpose: add enabled types to the main panel. */
+  async function addTypes(world: Awaited<ReturnType<typeof arrange>>, specs: Array<[string, number, string | null]>) {
+    for (const [key, order, emoji] of specs) {
+      await world.config.createType(world.guild, {
+        key,
+        label: key.toUpperCase(),
+        categoryId: CATEGORY_ID,
+        staffRoleIds: [STAFF_ROLE_ID],
+        panelKey: "main",
+      });
+      const row = world.db.tables.type.find((type: any) => type.key === key);
+      Object.assign(row, { openingBody: "Hi", enabled: true, sortOrder: order, emoji });
+    }
+  }
+
+  it("accepts Unicode, static and animated custom emoji that exist, and rejects ones that do not", async () => {
+    const { config, guild } = await arrange();
+    knowEmojis(guild, [["123456789012345678", true], ["223456789012345678", true]]);
+    for (const emoji of ["🎫", CUSTOM, ANIMATED]) {
+      await expect(config.updateType(guild, "support", { emoji })).resolves.toMatchObject({ emoji });
+    }
+    await expect(config.updateType(guild, "support", { emoji: DELETED })).rejects.toThrow(/not available to the bot/);
+    knowEmojis(guild, [["123456789012345678", false]]);
+    await expect(config.updateType(guild, "support", { emoji: CUSTOM })).rejects.toThrow(/not available/);
+    // Clearing never needs the emoji to exist.
+    await expect(config.updateType(guild, "support", { emoji: null })).resolves.toMatchObject({ emoji: null });
+  });
+
+  it("publishes a type without its deleted emoji, keeps every enabled type in order, and warns", async () => {
+    const world = await arrange();
+    const { service, guild, channel, db } = world;
+    knowEmojis(guild, [["123456789012345678", true], ["223456789012345678", true]]);
+    Object.assign(db.tables.type[0], { sortOrder: 5, emoji: ANIMATED });
+    await addTypes(world, [["alpha", 1, CUSTOM], ["beta", 3, DELETED], ["gamma", 9, "🛡️"]]);
+
+    const result = await service.publish(guild, "main");
+
+    const options = channel.send.mock.calls[0][0].components[0].toJSON().components[0].options;
+    expect(options.map((option: any) => option.label)).toEqual(["ALPHA", "BETA", "General Support", "GAMMA"]);
+    expect(options.map((option: any) => option.emoji?.name ?? null)).toEqual(["crown", null, "party", "🛡️"]);
+    expect(options[2].emoji).toMatchObject({ animated: true });
+    expect(result.warnings).toHaveLength(1);
+    expect(result.warnings[0]).toContain("`beta`");
+    expect(result.warnings[0]).toContain("emoji:none");
+    // The stored setting is untouched, so the administrator decides what to do.
+    expect(db.tables.type.find((type: any) => type.key === "beta").emoji).toBe(DELETED);
+  });
+
+  it("reports no warnings when every emoji is usable", async () => {
+    const { service, guild } = await arrange();
+    await expect(service.publish(guild, "main")).resolves.toMatchObject({ warnings: [] });
+  });
+
+  it("names the affected type and field when Discord still rejects the panel", async () => {
+    const world = await arrange();
+    const { service, guild, channel } = world;
+    await addTypes(world, [["alpha", 1, null]]);
+    channel.send.mockRejectedValue(
+      Object.assign(new Error("Invalid Form Body"), {
+        status: 400,
+        rawError: {
+          code: 50035,
+          message: "Invalid Form Body",
+          errors: { components: { 0: { components: { 0: { options: { 1: { emoji: { id: { _errors: [{ message: "Invalid emoji" }] } } } } } } } } },
+        },
+      }),
+    );
+    // Options are alpha (order 1) then support (order 0 sorts first), so index 1 is alpha.
+    const error = await service.publish(guild, "main").catch((caught) => caught);
+    expect(error.message).toContain("ticket type `alpha`");
+    expect(error.message).toContain("Invalid emoji");
+    expect(error.message).toContain("/ticket type edit key:alpha emoji:none");
+    expect(error.message).toContain("50035");
+  });
+
+  it("keeps Discord's own code for failures it cannot attribute", async () => {
+    const { service, guild, channel } = await arrange();
+    channel.send.mockRejectedValue(Object.assign(new Error("Missing Permissions"), { status: 403, rawError: { code: 50013, message: "Missing Permissions" } }));
+    const error = await service.publish(guild, "main").catch((caught) => caught);
+    expect(error.message).toContain("50013");
+    expect(error.message).toContain("Missing Permissions");
+  });
+});

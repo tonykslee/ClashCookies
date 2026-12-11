@@ -3264,6 +3264,9 @@ model Ticket {
   openingRequestedAt     DateTime?
   claimedByUserId        String?
   claimedAt              DateTime?
+  /// Extra members and roles granted participant-level access with `/ticket add`; never staff powers.
+  supplementalUserIds    String[]
+  supplementalRoleIds    String[]
   /// While OPEN, the scheduled closing deadline. While CLOSING, when the latest transcript upload to
   /// `transcriptChannelId` was started.
   closeAt                DateTime?

@@ -7,6 +7,7 @@ import {
   requirePanelChannel,
   requireRestrictedTranscriptChannel,
   requireTicketTypeTargets,
+  requireUsableEmoji,
 } from "./ticketDiscordChecks";
 import {
   TICKET_LIMITS,
@@ -127,6 +128,13 @@ export class TicketConfigService {
     return type;
   }
 
+  /** Purpose: load one type with its panel for display. */
+  async requireTypeWithPanel(guildId: string, key: string): Promise<TicketTypeWithPanel> {
+    const type = await this.requireType(guildId, key);
+    const panel = type.panelId ? await this.db.ticketPanel.findFirst({ where: { id: type.panelId } }) : null;
+    return { ...type, panel };
+  }
+
   /** Purpose: look up a panel by key within the guild. */
   async findPanel(guildId: string, key: string): Promise<TicketPanel | null> {
     return this.db.ticketPanel.findUnique({
@@ -181,7 +189,10 @@ export class TicketConfigService {
     if (patch.description !== undefined) {
       data.description = optionalText(patch.description, "Description", TICKET_LIMITS.optionDescription);
     }
-    if (patch.emoji !== undefined) data.emoji = validateEmoji(patch.emoji);
+    if (patch.emoji !== undefined) {
+      data.emoji = validateEmoji(patch.emoji);
+      requireUsableEmoji(guild, data.emoji);
+    }
     if (patch.sortOrder !== undefined) data.sortOrder = validateSortOrder(patch.sortOrder);
     if (patch.nameTemplate !== undefined) data.nameTemplate = validateNameTemplate(patch.nameTemplate);
     if (patch.openingImageUrl !== undefined) data.openingImageUrl = validateImageUrl(patch.openingImageUrl);

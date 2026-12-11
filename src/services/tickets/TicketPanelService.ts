@@ -16,7 +16,7 @@ import { prisma } from "../../prisma";
 import { TicketConfigService, ticketConfigService } from "./TicketConfigService";
 import { isTicketOpeningEnabled } from "./ticketAvailability";
 import { effectiveTranscriptRouting } from "./ticketTranscriptRouting";
-import { requirePanelChannel, requireRestrictedTranscriptChannel } from "./ticketDiscordChecks";
+import { isEmojiUsable, requirePanelChannel, requireRestrictedTranscriptChannel } from "./ticketDiscordChecks";
 import { TICKET_LIMITS, TicketConfigError, resolveEmbedColor } from "./ticketValidation";
 
 export const TICKET_PANEL_SELECT_PREFIX = "ticket:open:";
@@ -41,12 +41,51 @@ export type TicketPanelPublishResult = {
   messageId: string;
   /** False while ticket opening is gated off in this environment. */
   menuEnabled: boolean;
+  /** Types published without their emoji because Discord can no longer use it. */
+  warnings: string[];
 };
 
 /** Purpose: read a Discord REST error code from an unknown failure. */
 function discordErrorCode(error: unknown): number | null {
   const code = (error as { code?: unknown } | null)?.code;
   return typeof code === "number" ? code : null;
+}
+
+type RejectionDetail = { path: string[]; message: string };
+
+/** Purpose: collect the field paths Discord names in a validation refusal. */
+function collectRejections(node: unknown, path: string[], out: RejectionDetail[]): void {
+  if (!node || typeof node !== "object") return;
+  const own = (node as { _errors?: Array<{ message?: string }> })._errors;
+  if (Array.isArray(own) && own.length > 0) out.push({ path, message: own[0]?.message ?? "invalid" });
+  for (const [key, value] of Object.entries(node)) if (key !== "_errors") collectRejections(value, [...path, key], out);
+}
+
+/**
+ * Purpose: turn a refused panel message into advice naming the affected type or field where Discord
+ * says which one it was. Anything else keeps Discord's own code and wording rather than being hidden.
+ */
+export function describeRejection(error: unknown, types: Array<Pick<TicketType, "key" | "label">>): string {
+  const raw = (error as { rawError?: { code?: number; message?: string; errors?: unknown } } | null)?.rawError;
+  const details: RejectionDetail[] = [];
+  collectRejections(raw?.errors, [], details);
+  const named = details.slice(0, 3).map(({ path, message }) => {
+    const option = path.indexOf("options");
+    const type = option >= 0 ? types[Number(path[option + 1])] : undefined;
+    if (type) {
+      const field = path[option + 2] ?? "option";
+      const fix =
+        field === "emoji"
+          ? ` Fix it with \`/ticket type edit key:${type.key} emoji:none\`.`
+          : ` Check that field with \`/ticket type edit key:${type.key}\`.`;
+      return `ticket type \`${type.key}\` (${field}): ${message}.${fix}`;
+    }
+    const field = path.includes("embeds") ? `panel ${path[path.length - 1] ?? "content"}` : path.join(".") || "request";
+    return `${field}: ${message}. Fix it with \`/ticket panel edit\`.`;
+  });
+  const code = raw?.code !== undefined ? `Discord error ${raw.code}${raw.message ? `: ${raw.message}` : ""}` : null;
+  if (named.length > 0) return `Discord rejected the panel. ${named.join(" ")}${code ? ` (${code})` : ""}`;
+  return `Discord rejected the panel message${code ? ` (${code})` : ""}. Check the bot's permissions and the image URL.`;
 }
 
 /**
@@ -169,7 +208,17 @@ export class TicketPanelService {
       validated.add(key);
       await requireRestrictedTranscriptChannel(guild, routing.channelId, routing.viewerRoleIds);
     }
-    const payload = buildTicketPanelPayload(panel, types, this.env, config?.defaultEmbedColor ?? null);
+    // A deleted custom emoji makes Discord refuse the whole panel, so that option is published
+    // without it and the administrator is told which type to fix.
+    const warnings: string[] = [];
+    const publishable = types.map((type) => {
+      if (!type.emoji || isEmojiUsable(guild, type.emoji)) return type;
+      warnings.push(
+        `Type \`${type.key}\` was published without its emoji because ${type.emoji} is no longer available. Set a new one with \`/ticket type edit key:${type.key} emoji:<emoji>\`, or clear it with \`emoji:none\`.`,
+      );
+      return { ...type, emoji: null };
+    });
+    const payload = buildTicketPanelPayload(panel, publishable, this.env, config?.defaultEmbedColor ?? null);
     const { state, recovered } = await this.reconcilePendingSend(guild, panel, token, clock);
 
     let existing: Message | null = null;
@@ -186,10 +235,10 @@ export class TicketPanelService {
       try {
         message = await existing.edit(payload);
       } catch (error) {
-        throw this.rejectedByDiscord(guild.id, panel.id, error);
+        throw this.rejectedByDiscord(guild.id, panel.id, error, publishable);
       }
     } else {
-      message = await this.sendRecorded(guild.id, panel.id, channel, payload, token, clock);
+      message = await this.sendRecorded(guild.id, panel.id, channel, payload, token, clock, publishable);
     }
 
     await this.holdClaim(panel.id, token, clock, {
@@ -204,6 +253,7 @@ export class TicketPanelService {
       channelId: channel.id,
       messageId: message.id,
       menuEnabled: isTicketOpeningEnabled(this.env),
+      warnings,
     };
   }
 
@@ -236,6 +286,7 @@ export class TicketPanelService {
     payload: ReturnType<typeof buildTicketPanelPayload>,
     token: string,
     clock: () => Date,
+    types: Array<Pick<TicketType, "key" | "label">>,
   ): Promise<Message> {
     await this.holdClaim(panelId, token, clock, { pendingSendAt: clock(), pendingSendChannelId: channel.id });
     try {
@@ -245,7 +296,7 @@ export class TicketPanelService {
       if (typeof status === "number" && status >= 400 && status < 500) {
         // Discord refused the request, so nothing was posted and a retry is safe immediately.
         await this.holdClaim(panelId, token, clock, { pendingSendAt: null, pendingSendChannelId: null });
-        throw this.rejectedByDiscord(guildId, panelId, error);
+        throw this.rejectedByDiscord(guildId, panelId, error, types);
       }
       this.logPublishFailure(guildId, panelId, error);
       throw new TicketConfigError(
@@ -262,11 +313,14 @@ export class TicketPanelService {
   }
 
   /** Purpose: explain a refused panel message to the admin. */
-  private rejectedByDiscord(guildId: string, panelId: string, error: unknown): TicketConfigError {
+  private rejectedByDiscord(
+    guildId: string,
+    panelId: string,
+    error: unknown,
+    types: Array<Pick<TicketType, "key" | "label">>,
+  ): TicketConfigError {
     this.logPublishFailure(guildId, panelId, error);
-    return new TicketConfigError(
-      "Discord rejected the panel message. Check the bot's permissions, the configured emojis and the image URL.",
-    );
+    return new TicketConfigError(describeRejection(error, types));
   }
 
   /**

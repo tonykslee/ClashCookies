@@ -51,6 +51,12 @@ import {
   parseRoleList,
 } from "../services/tickets/ticketValidation";
 import { effectiveTranscriptRouting } from "../services/tickets/ticketTranscriptRouting";
+import {
+  formatPanelList,
+  formatPanelView,
+  formatSettingsView,
+  formatTypeView,
+} from "../services/tickets/ticketConfigView";
 
 const MODAL_PREFIX = "ticket:modal:";
 const MESSAGE_MODAL_PREFIX = `${MODAL_PREFIX}message:`;
@@ -557,6 +563,69 @@ async function runTicketCommand(interaction: ChatInputCommandInteraction): Promi
     return;
   }
 
+  if (!group && (sub === "add" || sub === "remove")) {
+    const user = interaction.options.getUser("user", false);
+    const role = interaction.options.getRole("role", false);
+    if (Boolean(user) === Boolean(role)) {
+      throw new TicketConfigError(`Choose either a user or a role to ${sub}, not both.`);
+    }
+    const result = await ticketLifecycleService.changeAccess({
+      guild,
+      userId: interaction.user.id,
+      channelId: interaction.channelId,
+      action: sub,
+      target: user ? { kind: "user", id: user.id } : { kind: "role", id: role!.id },
+    });
+    const who = user ? `<@${user.id}>` : `<@&${role!.id}>`;
+    const text =
+      result.outcome === "unchanged"
+        ? sub === "add"
+          ? `${who} already has supplemental access to ticket #${result.number}.`
+          : `${who} has no supplemental access to ticket #${result.number}, so nothing changed.`
+        : sub === "add"
+          ? `${who} can now view and write in ticket #${result.number}. This does not make them ticket staff.`
+          : `Removed ${who}'s supplemental access to ticket #${result.number}.`;
+    await respond(interaction, text);
+    return;
+  }
+
+  if (!group && sub === "settings") {
+    await respond(interaction, formatSettingsView(await ticketConfigService.getGuildConfig(guild.id)));
+    return;
+  }
+
+  if (group === "type" && sub === "view") {
+    const type = await ticketConfigService.requireTypeWithPanel(guild.id, interaction.options.getString("key", true));
+    await respond(
+      interaction,
+      formatTypeView(type, {
+        defaults: await ticketConfigService.getGuildConfig(guild.id),
+        introEmbedCount: await ticketEmbedService.count(type.id),
+      }),
+    );
+    return;
+  }
+
+  if (group === "panel" && (sub === "view" || sub === "list")) {
+    const [types, config] = await Promise.all([
+      ticketConfigService.listTypes(guild.id),
+      ticketConfigService.getGuildConfig(guild.id),
+    ]);
+    if (sub === "list") {
+      await respond(interaction, formatPanelList(guild.id, await ticketConfigService.listPanels(guild.id), types));
+      return;
+    }
+    const panel = await ticketConfigService.requirePanel(guild.id, interaction.options.getString("key", true));
+    await respond(
+      interaction,
+      formatPanelView(guild.id, panel, types, {
+        menuEnabled: isTicketOpeningEnabled(),
+        defaultEmbedColor: config?.defaultEmbedColor ?? null,
+      }),
+    );
+    return;
+  }
+
   if (group === "command") {
     if (sub === "list") {
       const [commands, types] = await Promise.all([
@@ -743,7 +812,8 @@ async function runTicketCommand(interaction: ChatInputCommandInteraction): Promi
     const state = result.menuEnabled
       ? "Anyone who can see that channel can now open tickets."
       : "Its menu is disabled, because opening tickets is not available yet.";
-    await respond(interaction, `Panel ${result.outcome}: ${link}\n${state}`);
+    const warnings = result.warnings.map((warning) => `\n⚠️ ${warning}`).join("");
+    await respond(interaction, `Panel ${result.outcome}: ${link}\n${state}${warnings}`.slice(0, 2000));
     return;
   }
 
@@ -1228,6 +1298,12 @@ export const Ticket: Command = {
           type: ApplicationCommandOptionType.Subcommand,
         },
         {
+          name: "view",
+          description: "Privately show every saved setting of one type.",
+          type: ApplicationCommandOptionType.Subcommand,
+          options: [typeKeyOption],
+        },
+        {
           name: "enable",
           description: "Enable a ticket type.",
           type: ApplicationCommandOptionType.Subcommand,
@@ -1341,6 +1417,17 @@ export const Ticket: Command = {
           type: ApplicationCommandOptionType.Subcommand,
           options: [stringOption("key", "Panel key", { required: true, autocomplete: true })],
         },
+        {
+          name: "view",
+          description: "Privately show a panel's settings, types and message link.",
+          type: ApplicationCommandOptionType.Subcommand,
+          options: [stringOption("key", "Panel key", { required: true, autocomplete: true })],
+        },
+        {
+          name: "list",
+          description: "List every configured panel.",
+          type: ApplicationCommandOptionType.Subcommand,
+        },
       ],
     },
     {
@@ -1384,6 +1471,29 @@ export const Ticket: Command = {
           type: ApplicationCommandOptionType.Subcommand,
           options: [triggerOption],
         },
+      ],
+    },
+    {
+      name: "settings",
+      description: "Privately show guild-wide ticket settings.",
+      type: ApplicationCommandOptionType.Subcommand,
+    },
+    {
+      name: "add",
+      description: "Give a member or role access to this ticket.",
+      type: ApplicationCommandOptionType.Subcommand,
+      options: [
+        { name: "user", description: "Member to add", type: ApplicationCommandOptionType.User },
+        { name: "role", description: "Role to add", type: ApplicationCommandOptionType.Role },
+      ],
+    },
+    {
+      name: "remove",
+      description: "Remove access given with /ticket add from this ticket.",
+      type: ApplicationCommandOptionType.Subcommand,
+      options: [
+        { name: "user", description: "Member to remove", type: ApplicationCommandOptionType.User },
+        { name: "role", description: "Role to remove", type: ApplicationCommandOptionType.Role },
       ],
     },
     {
