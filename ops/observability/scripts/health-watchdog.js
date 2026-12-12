@@ -90,6 +90,25 @@ async function httpRequest(url, { method = "GET", body, timeoutMs, headers } = {
   return { status: response.status, text: text.slice(0, 1_000_000) };
 }
 
+// A short, secret-free reason for a failed probe: error code, signal, and the first characters of
+// stderr with URLs and control characters removed (the notification URL is never part of a probe,
+// and this keeps it that way).
+function describeError(error) {
+  if (!error || typeof error !== "object") return "unknown";
+  const parts = [];
+  if (error.code !== undefined) parts.push(`code=${error.code}`);
+  if (error.signal) parts.push(`signal=${error.signal}`);
+  if (error.killed) parts.push("killed");
+  const raw = error.stderr ? String(error.stderr) : error.message ? String(error.message) : "";
+  const text = raw
+    .replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>")
+    .replace(/[^\x20-\x7e]+/g, " ")
+    .trim()
+    .slice(0, 200);
+  if (text) parts.push(`msg=${text}`);
+  return parts.join(" ") || "unknown";
+}
+
 function defaultSystemctlState(unit, timeoutMs) {
   return new Promise((resolve, reject) => {
     execFile(
@@ -147,20 +166,21 @@ async function evaluate(config, probes, state, nowMs) {
   const [forwarder, storeHealth, app] = await Promise.all([
     probes.forwarderState().then(
       (value) => ({ state: value }),
-      () => ({ error: true }),
+      (error) => ({ error: true, reason: describeError(error) }),
     ),
     probes.storeHealth().then(
       (status) => ({ status }),
-      () => ({ error: true }),
+      (error) => ({ error: true, reason: describeError(error) }),
     ),
     probes.appHealth().then(
       (status) => ({ status }),
-      () => ({ error: true }),
+      (error) => ({ error: true, reason: describeError(error) }),
     ),
   ]);
 
   if (forwarder.error) {
     codes.add("forwarder_state_unreadable");
+    detail.forwarderError = forwarder.reason;
   } else if (forwarder.state !== "active") {
     codes.add("forwarder_inactive");
     detail.forwarder = forwarder.state;
@@ -170,6 +190,7 @@ async function evaluate(config, probes, state, nowMs) {
   if (!storeUp) {
     codes.add("store_unavailable");
     detail.store = storeHealth.error ? "unreachable" : `http_${storeHealth.status}`;
+    if (storeHealth.error) detail.storeError = storeHealth.reason;
   }
 
   const appUp = !app.error && app.status === 200;
@@ -177,6 +198,7 @@ async function evaluate(config, probes, state, nowMs) {
     // An application incident, reported separately: silence in the log store is expected then.
     codes.add("app_down");
     detail.app = app.error ? "unreachable" : `http_${app.status}`;
+    if (app.error) detail.appError = app.reason;
   }
 
   if (storeUp) {

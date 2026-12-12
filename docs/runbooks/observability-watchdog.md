@@ -113,6 +113,27 @@ otherwise:
    `sudo systemctl enable --now clashcookies-observability-watchdog.timer`. Do not re-run `--apply` to
    enable it.
 
+## Service account
+
+The unit runs as the static system account `clashcookies-watchdog`, **not** `DynamicUser=yes`: on the
+production host a dynamic identity could not query unit state over the system bus (the first manual
+run reported `forwarder_state_unreadable`; the bisect isolated `DynamicUser`). `install.sh --apply`:
+
+- creates the account if absent (`useradd --system --user-group --no-create-home --home-dir /nonexistent
+  --shell /usr/sbin/nologin`): no login, no home, its own group only, never in `docker`, `sudo` or `adm`;
+- **validates** an existing account and refuses to use it unless it is a non-root system account (uid < 1000)
+  with a nologin/false shell, primary group of the same name and gid, no other group members and no
+  supplementary groups; it also refuses a same-named group that has no account;
+- migrates state left by a DynamicUser install (`/var/lib/clashcookies-observability-watchdog` was a link
+  into `/var/lib/private`) back to a real directory owned by the account, mode 0700, only while the
+  service is not running; `--rollback` restores the link layout and root ownership for the older unit;
+- never deletes the account (`--remove` and `--rollback` keep it; remove it manually with `userdel` if wanted).
+
+The unit also no longer sets `RuntimeMaxSec=` (it is ineffective for `Type=oneshot`);
+`TimeoutStartSec=45s` bounds a run. A failing probe now records a short sanitized reason in the journal
+(`detail.forwarderError`, `storeError`, `appError`: error code, exit status, first 200 characters of stderr with
+URLs and control characters removed).
+
 ## Rollback and removal
 
 ```bash
