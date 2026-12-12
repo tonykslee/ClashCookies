@@ -1,10 +1,13 @@
 /**
  * Purpose: read the real qualifying rosters behind the current native reference generation, for roster scoring. The
  * generation's own lineage names them, so this never selects evidence again, never polls and never writes.
+ *
+ * Deferred weights are not stored with a generation, so one that used any cannot be rebuilt; current deferments are
+ * never substituted.
  */
 import type { PrismaClient } from "@prisma/client";
 import { prisma } from "../prisma";
-import { COMPO_ROSTER_SIZE, type CompoReferencePopulation, type CompoReferenceRoster } from "../helper/compoRosterScoring";
+import type { CompoReferencePopulation, CompoReferenceRoster } from "../helper/compoRosterScoring";
 import { classifyCompoWeight, resolveCompoWeightSchemeByFingerprint } from "../helper/compoWeightScheme";
 import { resolveFwaWeightRows } from "../helper/fwaWeightResolution";
 import {
@@ -12,8 +15,12 @@ import {
   NATIVE_REFERENCE_PROFILE_ID,
 } from "../helper/nativeHeatMapRefCandidate";
 import { isNativeReferenceExpired } from "../helper/nativeHeatMapRefExpiry";
+import { computeFwaWarMembersRosterFingerprint } from "./fwa-feeds/FwaWarMembersObservationService";
 import { normalizeFwaTag } from "./fwa-feeds/normalize";
-import { NATIVE_OBSERVATION_DETAIL_BATCH_SIZE } from "./NativeHeatMapRefObservationCandidateService";
+import {
+  NATIVE_OBSERVATION_DETAIL_BATCH_SIZE,
+  validateRetainedObservationMembers,
+} from "./NativeHeatMapRefObservationCandidateService";
 import {
   NATIVE_REFERENCE_POLICY_VERSION,
   validatePersistedNativeGeneration,
@@ -66,6 +73,13 @@ export class NativeHeatMapRefPopulationService {
     const selected = generation.lineage
       .filter((row) => row.role === "SELECTED_QUALIFYING")
       .sort((left, right) => left.ordinal - right.ordinal);
+    if (new Set(selected.map((row) => row.observationId)).size !== selected.length) {
+      return unknown("reference_identity_duplicate");
+    }
+    if (selected.some((row) => ((row.weightProvenance ?? {}) as Partial<Provenance>).DEFERRED !== 0)) {
+      return unknown("reference_deferment_not_reconstructable");
+    }
+    const clanTags = new Set<string>();
     const bands = [...generation.bands].sort((left, right) => left.ordinal - right.ordinal);
     const bandCounts = new Map<number, number>();
     const rosters: CompoReferenceRoster[] = [];
@@ -77,26 +91,34 @@ export class NativeHeatMapRefPopulationService {
           id: true,
           clanTag: true,
           rosterFingerprint: true,
-          members: { select: { playerTag: true, position: true, rawWeight: true } },
+          members: {
+            select: { observationId: true, playerTag: true, position: true, townHall: true, rawWeight: true },
+          },
         },
       });
       const byId = new Map(observations.map((row) => [row.id, row]));
       for (const row of batch) {
         const observation = byId.get(row.observationId);
-        if (!observation || observation.rosterFingerprint !== row.observationContentFingerprint) {
+        // The stored fingerprint only counts if the stored members still produce it.
+        if (
+          !observation ||
+          observation.rosterFingerprint !== row.observationContentFingerprint ||
+          computeFwaWarMembersRosterFingerprint(
+            observation.clanTag,
+            observation.members.map((member) => ({ ...member, weight: member.rawWeight })),
+          ) !== row.observationContentFingerprint
+        ) {
           return unknown("reference_lineage_evidence_mismatch");
         }
-        const members = [...observation.members].sort(
-          (left, right) =>
-            (left.position ?? Number.MAX_SAFE_INTEGER) - (right.position ?? Number.MAX_SAFE_INTEGER) ||
-            left.playerTag.localeCompare(right.playerTag),
-        );
-        const resolved = resolveFwaWeightRows(members);
+        const structure = validateRetainedObservationMembers(observation);
+        if (structure.reasonCode) return unknown("reference_roster_invalid");
+        const clanTag = normalizeFwaTag(observation.clanTag);
+        if (clanTags.has(clanTag)) return unknown("reference_identity_duplicate");
+        clanTags.add(clanTag);
+        const resolved = resolveFwaWeightRows(structure.members);
         const counts: Provenance = { RAW: 0, DEFERRED: 0, ESTIMATED: 0, UNRESOLVED: 0 };
         for (const member of resolved) counts[member.effectiveWeightStatus] += 1;
-        if (members.length !== COMPO_ROSTER_SIZE || !matchesProvenance(row.weightProvenance, counts)) {
-          return unknown("reference_lineage_evidence_mismatch");
-        }
+        if (!matchesProvenance(row.weightProvenance, counts)) return unknown("reference_lineage_evidence_mismatch");
         // The same qualification the generation applied after selection; these rosters never counted toward a band.
         if (
           resolved.some((member) => classifyCompoWeight(interpretation.scheme, member.effectiveWeight) === null) ||
@@ -112,7 +134,7 @@ export class NativeHeatMapRefPopulationService {
         const band = bands.find((entry) => total >= entry.weightMinInclusive && total <= entry.weightMaxInclusive);
         if (!band) continue;
         bandCounts.set(band.ordinal, (bandCounts.get(band.ordinal) ?? 0) + 1);
-        rosters.push(Object.freeze({ clanTag: normalizeFwaTag(observation.clanTag), weights: Object.freeze(weights) }));
+        rosters.push(Object.freeze({ clanTag, weights: Object.freeze(weights) }));
       }
     }
     const reproduced = generation.targets.every(
