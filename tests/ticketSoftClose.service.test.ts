@@ -535,6 +535,90 @@ describe("scheduled closure (!ct)", () => {
     expect(w.posted()).toHaveLength(1);
   });
 
+  describe("duration override", () => {
+    const deadline = (w: any) => w.ticket.closeAt.getTime() - Date.now();
+
+    it.each([
+      ["!ct 5m", 5 * MINUTE],
+      ["!ct 30m", 30 * MINUTE],
+      ["!ct 2h", 2 * HOUR],
+      ["!ct 24h", 24 * HOUR],
+      ["!CT  1M", MINUTE],
+      ["!ct 168h", 7 * 24 * HOUR],
+      ["!ct 10080m", 7 * 24 * HOUR],
+    ])("%s schedules that long, announces the real deadline and keeps the default", async (text, ms) => {
+      const w = await withCommand();
+      await w.type(text);
+      expect(deadline(w)).toBeGreaterThan(ms - 5000);
+      expect(deadline(w)).toBeLessThanOrEqual(ms);
+      const unix = Math.floor(w.ticket.closeAt.getTime() / 1000);
+      expect(w.posted().at(-1).content).toContain(`<t:${unix}:R>`);
+      expect((await w.commands.find(w.guild.id, "!ct"))?.closeAfterMinutes).toBe(180);
+    });
+
+    it("uses the configured default without an argument", async () => {
+      const w = await withCommand();
+      await w.type("!ct");
+      expect(deadline(w)).toBeGreaterThan(3 * HOUR - 5000);
+      expect(deadline(w)).toBeLessThanOrEqual(3 * HOUR);
+    });
+
+    it.each(["0m", "0h", "-5m", "1.5h", "5", "5s", "5d", "m", "abc", "1m30s", "10081m", "169h", "99999999h", "5 m"])(
+      "rejects %s with a usage message and schedules nothing",
+      async (arg) => {
+        const w = await withCommand();
+        await w.type(`!ct ${arg}`);
+        expect(w.ticket.closeAt).toBeNull();
+        expect(w.posted()).toHaveLength(1);
+        expect(w.posted()[0].content).toContain("Usage:");
+        expect(w.posted()[0].components).toBeUndefined();
+      },
+    );
+
+    it("is silent for unauthorized users, with or without a valid argument", async () => {
+      const w = await withCommand();
+      for (const arg of ["5m", "bogus"]) {
+        await w.type(`!ct ${arg}`, OPENER);
+        await w.type(`!ct ${arg}`, STRANGER);
+      }
+      expect(w.ticket.closeAt).toBeNull();
+      expect(w.posted()).toEqual([]);
+    });
+
+    it("does not accept arguments on a plain reply command", async () => {
+      const w = await withCommand();
+      await expect(w.type("!hi 5m")).resolves.toBe(false);
+      expect(w.posted()).toEqual([]);
+    });
+
+    it("works on a soft-closed ticket and archives and deletes at the override", async () => {
+      const w = await withCommand();
+      await w.lifecycle.softClose(w.request(OPENER));
+      await w.type("!ct 30m");
+      expect(w.ticket.status).toBe("SOFT_CLOSED");
+      expect(deadline(w)).toBeLessThanOrEqual(30 * MINUTE);
+      await w.restart(10 * MINUTE);
+      expect(w.ticket.status).toBe("SOFT_CLOSED");
+      await w.restart(30 * MINUTE);
+      expect(w.ticket.status).toBe("CLOSED");
+      expect(w.log.send).toHaveBeenCalledTimes(1);
+    });
+
+    it("reports an existing schedule instead of overwriting it, even with another duration", async () => {
+      const w = await withCommand();
+      await w.type("!ct 2h");
+      const first = w.ticket.closeAt;
+      await w.type("!ct 5m");
+      expect(w.ticket.closeAt).toEqual(first);
+      expect(w.posted().at(-1).content).toContain("already scheduled");
+      const cancel = w.posted().at(-1).components[0].toJSON().components[0];
+      expect(cancel.label).toBe("Cancel scheduled close");
+      await expect(w.lifecycle.cancelScheduledClose({ ...w.request(STAFF), closeAt: first })).resolves.toBe(true);
+      await w.type("!ct 5m");
+      expect(deadline(w)).toBeLessThanOrEqual(5 * MINUTE);
+    });
+  });
+
   it("lists only the delayed-close shortcut for a soft-closed ticket", async () => {
     const w = await withCommand();
     await w.lifecycle.softClose(w.request(OPENER));

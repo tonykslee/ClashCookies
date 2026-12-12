@@ -501,6 +501,7 @@ describe("!help", () => {
     expect(staffText).toContain("`!welcomeRR`");
     expect(staffText).toContain("`!hi` - posts a saved reply");
     expect(staffText).toContain("`!ct` - closes the ticket after 180 min");
+    expect(staffText).toContain("`!ct 30m`");
     expect(staffText).not.toContain("!welcome`");
 
     sent().length = 0;

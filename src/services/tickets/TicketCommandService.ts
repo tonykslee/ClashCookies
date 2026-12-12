@@ -19,7 +19,8 @@ import {
   usesMailChannel,
   isReservedTrigger,
   normalizeTrigger,
-  parseTrigger,
+  parseCloseDuration,
+  parseInvocation,
   renderCommandResponse,
   validateCommandContent,
 } from "./ticketCommandTemplate";
@@ -161,14 +162,17 @@ export class TicketCommandService {
     if (!isTicketOpeningEnabled(this.env)) return false;
     const guild = message.guild;
     if (!guild || message.author.bot || message.webhookId) return false;
-    const trigger = parseTrigger(message.content);
-    if (!trigger) return false;
+    const invocation = parseInvocation(message.content);
+    if (!invocation) return false;
+    const { trigger, args } = invocation;
     const ticket = await this.db.ticket.findUnique({ where: { channelId: message.channelId } });
     if (!ticket || ticket.guildId !== guild.id || (ticket.status !== "OPEN" && ticket.status !== "SOFT_CLOSED")) return false;
     const command = await this.db.ticketCommand.findUnique({
       where: { guildId_trigger: { guildId: guild.id, trigger } },
     });
     if (!command || isWelcomeTemplate(command)) return false;
+    // Only a delayed-close command takes an argument; any other spelling with one is not a shortcut.
+    if (args.length > 0 && command.closeAfterMinutes === null) return false;
     // A soft-closed ticket takes only the delayed-close command (`!ct`); plain replies stay off until it is reopened.
     if (ticket.status === "SOFT_CLOSED" && command.closeAfterMinutes === null) return false;
 
@@ -203,7 +207,21 @@ export class TicketCommandService {
         await audit("denied", refusal);
         return true;
       }
-      await this.run(guild, channel, message.author.id, ticket, command);
+      // Validated only after authorization, so unauthorized users get no reply at all.
+      let delayMinutes: number | undefined;
+      if (args.length > 0) {
+        const parsed = args.length === 1 ? parseCloseDuration(args[0]!) : null;
+        if (parsed === null) {
+          await audit("failure", "invalid_duration");
+          await channel.send({
+            content: `Usage: \`${trigger}\` or \`${trigger} <number>m|h\`, e.g. \`${trigger} 30m\` or \`${trigger} 2h\` (1 minute to 7 days). Nothing was scheduled.`,
+            allowedMentions: { parse: [] },
+          });
+          return true;
+        }
+        delayMinutes = parsed;
+      }
+      await this.run(guild, channel, message.author.id, ticket, command, delayMinutes);
       await audit("success", "ok");
     } catch (error) {
       if (!(error instanceof TicketConfigError)) {
@@ -269,6 +287,7 @@ export class TicketCommandService {
     userId: string,
     ticket: Ticket,
     command: TicketCommand,
+    delayOverride?: number,
   ): Promise<void> {
     // Only the opener can be pinged, whatever the template contains.
     const allowedMentions = { parse: [], users: [ticket.openerUserId] };
@@ -281,7 +300,7 @@ export class TicketCommandService {
       ticketId: ticket.id,
       userId,
       channelId: channel.id,
-      delayMinutes: command.closeAfterMinutes,
+      delayMinutes: delayOverride ?? command.closeAfterMinutes,
     });
     const components = [buildCancelCloseRow(ticket.id, closeAt)];
     const when = Math.floor(closeAt.getTime() / 1000);

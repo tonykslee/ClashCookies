@@ -297,7 +297,7 @@ export class PrefixCommandService {
           for (const command of available) {
             const detail =
               command.closeAfterMinutes !== null
-                ? `closes the ticket after ${command.closeAfterMinutes} min unless cancelled`
+                ? `closes the ticket after ${command.closeAfterMinutes} min unless cancelled; add a duration (\`${command.trigger} 30m\`, \`${command.trigger} 2h\`; 1m-7d) to override it once`
                 : "posts a saved reply";
             lines.push(`\`${command.trigger}\` - ${detail}.`);
           }
