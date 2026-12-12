@@ -1,0 +1,35 @@
+[Unit]
+Description=ClashCookies independent observability health watchdog
+Documentation=https://github.com/tonykslee/ClashCookies/blob/dev/docs/runbooks/observability-watchdog.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# No account to create and no container-runtime access: a transient identity reads only loopback endpoints
+# and systemd unit state. State lives in /var/lib/clashcookies-observability-watchdog.
+DynamicUser=yes
+StateDirectory=clashcookies-observability-watchdog
+StateDirectoryMode=0700
+# Optional file (leading "-"): root-owned, mode 0600, holds the notification URL secret.
+EnvironmentFile=-/etc/clashcookies/observability-watchdog.env
+ExecStart=/opt/clashcookies-node24/bin/node /opt/clashcookies-observability-watchdog/current/health-watchdog.js
+TimeoutStartSec=45s
+RuntimeMaxSec=60s
+MemoryMax=64M
+MemorySwapMax=0
+CPUQuota=20%
+TasksMax=32
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+UMask=0077

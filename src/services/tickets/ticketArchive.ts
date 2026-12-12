@@ -10,7 +10,12 @@ import {
   type Message,
   type TextChannel,
 } from "discord.js";
-import { buildTranscriptDocument, renderTranscriptMessage } from "./ticketTranscript";
+import {
+  buildTranscriptDocument,
+  renderTranscriptMessage,
+  transcriptIdentity,
+  type VerificationAccount,
+} from "./ticketTranscript";
 import { TicketConfigError } from "./ticketValidation";
 
 const PAGE_SIZE = 100;
@@ -115,14 +120,19 @@ function archivePrefix(ticket: Pick<Ticket, "id" | "number">): string {
 
 /**
  * Purpose: read the whole channel history as transcript entries, with a digest that changes if any
- * archived text is added, edited or removed. Fails rather than truncating when the ticket is too large.
+ * archived text, ticket summary value or recorded verification decision is added, edited or removed. Fails rather than truncating when the ticket is too large.
  */
 export async function readTicketHistory(
   channel: TextChannel,
   onPage: () => Promise<void>,
-): Promise<{ rendered: string[]; digest: string }> {
+  identity: { ticket: Ticket; verification: VerificationAccount[] },
+): Promise<{ rendered: string[]; digest: string; firstAt: Date | null; lastAt: Date | null }> {
   const rendered: string[] = [];
+  let firstAt: number | null = null;
+  let lastAt: number | null = null;
   const hash = createHash("sha256");
+  // Capture and the pre-deletion check both come through here, so they cannot disagree.
+  hash.update(`${transcriptIdentity(identity.ticket, identity.verification)}\n`);
   let bytes = 0;
   let after = channel.id;
   for (let page = 0; ; page += 1) {
@@ -133,6 +143,8 @@ export async function readTicketHistory(
       const html = renderTranscriptMessage(message);
       bytes += Buffer.byteLength(html);
       rendered.push(html);
+      firstAt = firstAt === null ? message.createdTimestamp : Math.min(firstAt, message.createdTimestamp);
+      lastAt = lastAt === null ? message.createdTimestamp : Math.max(lastAt, message.createdTimestamp);
       hash.update(`${message.id}\n${html}\n`);
     }
     if (bytes > TRANSCRIPT_MAX_BYTES) throw tooLarge();
@@ -140,7 +152,12 @@ export async function readTicketHistory(
     if (batch.length < PAGE_SIZE) break;
     after = batch[batch.length - 1]!.id;
   }
-  return { rendered, digest: hash.digest("hex").slice(0, 32) };
+  return {
+    rendered,
+    digest: hash.digest("hex").slice(0, 32),
+    firstAt: firstAt === null ? null : new Date(firstAt),
+    lastAt: lastAt === null ? null : new Date(lastAt),
+  };
 }
 
 /** Purpose: explain that nothing was deleted because the ticket cannot be archived whole. */
@@ -158,10 +175,11 @@ export async function captureTranscript(
   channel: TextChannel,
   ticket: Ticket,
   onPage: () => Promise<void>,
+  verification: VerificationAccount[],
 ): Promise<{ name: string; data: Buffer }> {
-  const { rendered, digest } = await readTicketHistory(channel, onPage);
+  const { rendered, digest, firstAt, lastAt } = await readTicketHistory(channel, onPage, { ticket, verification });
   const name = `${archivePrefix(ticket)}${digest}.html`;
-  const html = buildTranscriptDocument(ticket, rendered);
+  const html = buildTranscriptDocument(ticket, rendered, { verification, firstMessageAt: firstAt, lastMessageAt: lastAt });
   const document = Buffer.from(html, "utf8");
   if (document.length <= UPLOAD_MAX_BYTES) return { name, data: document };
   const compressed = gzipSync(html);

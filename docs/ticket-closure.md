@@ -26,17 +26,25 @@ An interrupted closure is resumed at startup and every 5 minutes. An upload that
 
 ## What a transcript contains
 
-Message text, embed text, author name and ID, and time.
+Message text, embed text, author name and ID, and time, in a Discord-style dark layout that adapts to phone and desktop widths. A **Ticket summary** lists the ticket number, type, opener, closing user, opened time, claimer and claim time (when claimed) and the first and last message times. Only stored values are used, never live lookups, so the same history and records always produce the same file.
 
-It never contains attachments, attachment names, images, stickers, or **any link**. Every link is replaced with `[link removed]`, because many screenshot hosts give no sign in the URL that it points to an image. Dusk does not download ticket attachments, and stores no message text or links in the database or logs.
+Safe Markdown is rendered: headings, bold, italics, underline, strikethrough, lists, quotes, inline code and code blocks. Embeds appear as cards with their sidebar colour (accepted only as a valid `#rrggbb` value), title, description, fields and footer. Nothing else becomes markup: all text is escaped, there is no script, link, image, font or external request, and the page's Content-Security-Policy blocks them anyway.
 
-Limits: up to 5,000 messages. A file over 8 MiB is uploaded gzip-compressed. A ticket that is still too large is kept and not deleted.
+### Recruitment verification summary
 
-### What Dusk cannot control
+A ticket with recruitment records gets a **Recruitment verification** table for each submitted account: player name and tag, submitted weight, and for weight and base separately the status, revision, reviewing rep, decision time and rejection reasons (and note). It is read from the persisted `TicketRecruitmentAccount` rows at archive time, after screenshot cleanup. A reviewer and time are shown only for a component whose status is `APPROVED` or `REJECTED` with both recorded; a pending, resubmitted or unsubmitted component never shows attribution, so nothing is inferred from chat or earlier embeds. Reviewers are shown by user ID only (no live name lookup, which would make the output vary). Recruitment writes require an open ticket, so the rows are stable while closing.
 
-Discord has no way to delete a channel only if it is unchanged. Something posted or edited, or a thread created, in the moment between the last check and the deletion is lost. Locking stops ordinary members from posting, but not administrators or webhooks, and members can still edit their own messages.
+### Archive identity
 
-Deleting the channel removes its messages and attachments from Discord's interface. Discord may keep copies on its own servers or caches for a period, and anyone who could see the ticket may have saved a screenshot or export beforehand.
+The digest in the archive file name covers a transcript format version, the ticket summary values, the recruitment verification records and the message history, and is computed by the same function at capture and before deletion. An archive made in an older format, or before a recorded decision changed, therefore never matches, even if the channel history is empty or unchanged: it is archived again and only then is the channel deleted. An older file may remain in the transcript channel. Bump `TRANSCRIPT_FORMAT_VERSION` whenever the layout or what it summarizes changes.
+
+### Download Transcript button
+
+The archive message carries a **Download Transcript** button next to the downloadable HTML file (which is unchanged). It cannot show the page in a browser: Discord serves uploaded HTML for download only. Each press re-checks the member's access exactly as `/ticket search` does (roles recorded on the archive plus real access to its channel; administrators allowed), re-reads the archive message from Discord and replies privately with a link to the attachment as it is now. Anyone not allowed gets the same answer as for a missing transcript.
+
+**About the link:** it is Discord's signed attachment URL. It is a bearer link: until Discord expires it, anyone who holds it can download the file without Discord permissions, so do not forward it. Dusk cannot revoke or shorten it, and removing someone's access afterwards only stops them getting a new link. Dusk stores no link; each press fetches the current one. The file contains no images, attachments or links.
+
+Rendering in the browser would need Dusk to host and authenticate transcripts itself (a web endpoint, sessions or signed URLs, and extra hosting). That was not added without approval.
 
 ## Message Content intent
 
@@ -88,7 +96,7 @@ Setup: enable the intent for the test application as above; run with `POLLING_EN
 | 6 | Press **Close**, then **Cancel** | Nothing changes |
 | 7 | Give an unrelated role access to the transcript channel, then confirm **Close** | Refused; ticket still usable. Remove the access |
 | 8 | Confirm **Close** while another member keeps typing | They are blocked from posting; one transcript uploaded; channel deleted |
-| 9 | Open the transcript file | Text and authors present and in order; no images, file names or links; nothing loads from the network |
+| 9 | Open the transcript file (or press **Download Transcript** as staff, then as an unrelated member with access removed) | Text and authors present and in order; no images, file names or links; nothing loads from the network |
 | 10 | Unrelated member looks for the transcript channel | Not visible |
 | 11 | Opener selects the same type again | A new ticket opens |
 | 12 | Opener and staff confirm **Close** at the same moment | Exactly one transcript |

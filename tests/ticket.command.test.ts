@@ -6,7 +6,9 @@ import {
   handleTicketCloseInteraction,
   handleTicketModalSubmit,
   handleTicketPanelSelect,
+  handleTicketTranscriptOpenButton,
   handleTicketUnscheduleButton,
+  isTicketTranscriptOpenCustomId,
   isTicketClaimButtonCustomId,
   isTicketCloseCustomId,
   isTicketModalCustomId,
@@ -654,5 +656,51 @@ describe("/ticket interactions", () => {
       expect(required).toEqual([...required].sort((a, b) => Number(b) - Number(a)));
     };
     walk(Ticket.options ?? []);
+  });
+});
+
+describe("Download Transcript button", () => {
+  /** Purpose: a button press on an archive message. */
+  function press(customId = "ticket:transcript-open:row1") {
+    return {
+      customId,
+      guild: { id: GUILD_ID },
+      user: { id: "500" },
+      inGuild: () => true,
+      deferReply: vi.fn(async () => undefined),
+      editReply: vi.fn(async () => undefined),
+    } as any;
+  }
+
+  it("recognizes only its own buttons", () => {
+    expect(isTicketTranscriptOpenCustomId("ticket:transcript-open:x")).toBe(true);
+    expect(isTicketTranscriptOpenCustomId("ticket:claim:x")).toBe(false);
+  });
+
+  it("replies privately with a fresh link button after re-checking access", async () => {
+    const resolve = vi.spyOn(ticketSearchService, "resolveTranscriptLink").mockResolvedValue({
+      number: 7,
+      url: "https://cdn.discordapp.com/attachments/1/2/t.html?ex=1",
+      name: "t.html",
+    });
+    const interaction = press();
+
+    await handleTicketTranscriptOpenButton(interaction);
+
+    expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+    expect(resolve).toHaveBeenCalledWith(interaction.guild, "500", "row1");
+    const reply = interaction.editReply.mock.calls[0][0];
+    expect(reply.components[0].toJSON().components[0]).toMatchObject({ style: 5, url: expect.stringContaining("t.html") });
+  });
+
+  it("shows only the refusal, with no link, when access is denied", async () => {
+    vi.spyOn(ticketSearchService, "resolveTranscriptLink").mockRejectedValue(new TicketConfigError("That transcript is not available to you, or no longer exists."));
+    const interaction = press();
+
+    await handleTicketTranscriptOpenButton(interaction);
+
+    const reply = interaction.editReply.mock.calls[0][0];
+    expect(reply.content).toContain("not available");
+    expect(reply.components).toBeUndefined();
   });
 });

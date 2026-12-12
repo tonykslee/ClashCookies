@@ -236,11 +236,13 @@ import {
   handleTicketCloseInteraction,
   handleTicketModalSubmit,
   handleTicketPanelSelect,
+  handleTicketTranscriptOpenButton,
   handleTicketUnscheduleButton,
   isTicketClaimButtonCustomId,
   isTicketCloseCustomId,
   isTicketModalCustomId,
   isTicketPanelSelectCustomId,
+  isTicketTranscriptOpenCustomId,
   isTicketUnscheduleCustomId,
 } from "../commands/Ticket";
 import {
@@ -1073,6 +1075,11 @@ const handleButtonInteraction = async (
 
   if (isTicketClaimButtonCustomId(interaction.customId)) {
     await handleTicketClaimButton(interaction);
+    return;
+  }
+
+  if (isTicketTranscriptOpenCustomId(interaction.customId)) {
+    await handleTicketTranscriptOpenButton(interaction);
     return;
   }
 

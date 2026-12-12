@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the ClashCookies observability health watchdog every five minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=5min
+AccuracySec=15s
+Unit=clashcookies-observability-watchdog.service
+
+[Install]
+WantedBy=timers.target

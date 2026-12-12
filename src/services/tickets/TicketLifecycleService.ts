@@ -32,6 +32,7 @@ import { isTicketOpeningEnabled } from "./ticketAvailability";
 import { TICKET_EMBED_ORDER } from "./TicketEmbedService";
 import {
   buildCancelCloseRow,
+  buildOpenTranscriptRow,
   buildOpeningPayload,
   buildTicketOverwrites,
   findTicketChannelProblems,
@@ -983,7 +984,10 @@ export class TicketLifecycleService {
     if (!digest) return false;
     await requireNoThreads(channel);
     // Read last, to leave as little time as possible for anything to be posted unnoticed.
-    const history = await readTicketHistory(channel, () => hold({}));
+    const history = await readTicketHistory(channel, () => hold({}), {
+      ticket,
+      verification: await this.loadVerification(ticket.id),
+    });
     if (history.digest !== digest) return false;
 
     // Renewing the claim here stops a superseded worker before the irreversible step.
@@ -1028,7 +1032,8 @@ export class TicketLifecycleService {
     await this.requireArchiveDestination(guild, ticket);
     await requireNoThreads(channel);
     await lockTicketChannel(guild, channel);
-    const file = await captureTranscript(channel, ticket, () => hold({}));
+    // Persisted decisions only (no live name lookups); recruitment writes need an OPEN ticket, so they are stable while closing.
+    const file = await captureTranscript(channel, ticket, () => hold({}), await this.loadVerification(ticket.id));
     // Checked again immediately before uploading, since reading a long ticket takes a while.
     const { channel: destination, viewerRoleIds } = await this.requireArchiveDestination(guild, ticket);
     // The audience is fixed with the destination, so later routing changes never widen who may read it.
@@ -1038,6 +1043,7 @@ export class TicketLifecycleService {
       message = await destination.send({
         content: `Ticket #${ticket.number} transcript · opened by <@${ticket.openerUserId}> · closed by <@${ticket.closeRequestedByUserId}>`,
         files: [{ attachment: file.data, name: file.name }],
+        components: [buildOpenTranscriptRow(ticket.id)],
         allowedMentions: { parse: [] },
       });
     } catch (error) {
@@ -1052,6 +1058,11 @@ export class TicketLifecycleService {
       throw new TicketConfigError(`Discord refused the transcript upload. ${KEPT_TEXT}`);
     }
     await hold({ transcriptMessageId: message.id });
+  }
+
+  /** Purpose: the persisted verification records the transcript and its digest are built from. */
+  private loadVerification(ticketId: string) {
+    return this.db.ticketRecruitmentAccount.findMany({ where: { ticketId }, orderBy: { playerTag: "asc" } });
   }
 
   /**

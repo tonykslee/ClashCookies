@@ -21,6 +21,7 @@ export const TICKET_CLOSE_BUTTON_PREFIX = "ticket:close:";
 export const TICKET_CLOSE_CONFIRM_PREFIX = "ticket:close-confirm:";
 export const TICKET_CLOSE_CANCEL_PREFIX = "ticket:close-cancel:";
 export const TICKET_UNSCHEDULE_PREFIX = "ticket:unschedule:";
+export const TICKET_TRANSCRIPT_OPEN_PREFIX = "ticket:transcript-open:";
 
 const PARTICIPANT_PERMISSIONS = [
   PermissionFlagsBits.ViewChannel,
@@ -185,6 +186,16 @@ export function buildCancelCloseRow(ticketId: string, closeAt: Date) {
       .setCustomId(`${TICKET_UNSCHEDULE_PREFIX}${ticketId}:${closeAt.getTime()}`)
       .setLabel("Cancel scheduled close")
       .setStyle(ButtonStyle.Secondary),
+  );
+}
+
+/** Purpose: the archive message's button; it carries only the ticket id and re-checks access on every press. */
+export function buildOpenTranscriptRow(ticketId: string) {
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`${TICKET_TRANSCRIPT_OPEN_PREFIX}${ticketId}`)
+      .setLabel("Download Transcript")
+      .setStyle(ButtonStyle.Primary),
   );
 }
 

@@ -1,6 +1,8 @@
 /** Purpose: ticket configuration and staff commands, plus the interactions used on tickets. */
 import {
   ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
   ApplicationCommandOptionType,
   AutocompleteInteraction,
   ButtonInteraction,
@@ -37,6 +39,7 @@ import {
   TICKET_CLOSE_BUTTON_PREFIX,
   TICKET_CLOSE_CANCEL_PREFIX,
   TICKET_CLOSE_CONFIRM_PREFIX,
+  TICKET_TRANSCRIPT_OPEN_PREFIX,
   TICKET_UNSCHEDULE_PREFIX,
   buildCloseConfirmRow,
   buildTicketControls,
@@ -1113,6 +1116,37 @@ export async function handleTicketUnscheduleButton(interaction: ButtonInteractio
     content = describeMemberFailure(error);
   }
   await interaction.editReply({ content, allowedMentions: { parse: [] } });
+}
+
+/** Purpose: whether a button is a ticket archive message's Download Transcript button. */
+export function isTicketTranscriptOpenCustomId(customId: string): boolean {
+  return customId.startsWith(TICKET_TRANSCRIPT_OPEN_PREFIX);
+}
+
+/**
+ * Purpose: give an authorized member a fresh link to the current transcript file. Access is
+ * re-checked and the attachment re-read from Discord on every press; the reply is private and no
+ * link is stored. Discord's CDN does not render HTML in a browser, so this is a download link.
+ */
+export async function handleTicketTranscriptOpenButton(interaction: ButtonInteraction): Promise<void> {
+  await interaction.deferReply({ ephemeral: true });
+  try {
+    const guild = interaction.guild;
+    if (!interaction.inGuild() || !guild) throw new TicketConfigError("Transcripts can only be opened in a server.");
+    const ticketId = interaction.customId.slice(TICKET_TRANSCRIPT_OPEN_PREFIX.length);
+    const { number, url, name } = await ticketSearchService.resolveTranscriptLink(guild, interaction.user.id, ticketId);
+    const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel("Download transcript").setURL(url),
+    );
+    const gz = name.endsWith(".gz") ? " This transcript is compressed (.gz): unzip it before opening." : "";
+    await interaction.editReply({
+      content: `Ticket #${number} transcript. Open the downloaded .html file in your browser; it is self-contained and loads nothing external.${gz} Do not share the link: until Discord expires it, anyone who has it can download the file.`,
+      components: [row],
+      allowedMentions: { parse: [] },
+    });
+  } catch (error) {
+    await interaction.editReply({ content: describeMemberFailure(error), allowedMentions: { parse: [] } });
+  }
 }
 
 /** Purpose: suggest existing type and panel keys to authorized admins only. */
