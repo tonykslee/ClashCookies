@@ -74,6 +74,27 @@ export function parseTrigger(content: string): string | null {
   return TRIGGER_PATTERN.test(text) ? text : null;
 }
 
+/**
+ * Purpose: read a typed message as a trigger plus at most the raw arguments that follow it. Only the
+ * trigger is validated here; a command decides whether it accepts arguments.
+ */
+export function parseInvocation(content: string): { trigger: string; args: string[] } | null {
+  const [first = "", ...args] = content.trim().split(/\s+/);
+  const trigger = parseTrigger(first);
+  return trigger ? { trigger, args } : null;
+}
+
+/**
+ * Purpose: read a delayed-close duration override (`5m`, `2h`): a positive whole number and `m` or `h`,
+ * from 1 minute to the maximum delay. Returns minutes, or null when it is not valid.
+ */
+export function parseCloseDuration(value: string): number | null {
+  const match = /^(\d{1,6})([mh])$/i.exec(value.trim());
+  if (!match) return null;
+  const minutes = Number(match[1]) * (match[2]!.toLowerCase() === "h" ? 60 : 1);
+  return minutes >= 1 && minutes <= TICKET_COMMAND_LIMITS.maxCloseMinutes ? minutes : null;
+}
+
 /** Purpose: normalize an admin-supplied trigger, adding the `!` if it was left off. */
 export function normalizeTrigger(value: string): string {
   const text = String(value ?? "").trim().toLowerCase();

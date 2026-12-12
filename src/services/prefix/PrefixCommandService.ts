@@ -12,7 +12,7 @@ import { CommandPermissionService, type PermissionActor, type PrefixPermissionTa
 import { emojiResolverService } from "../emoji/EmojiResolverService";
 import { FwaLayoutService, fwaLayoutService, isValidFwaLayoutLink, wrapDiscordLink } from "../FwaLayoutService";
 import { isActivePollingMode } from "../PollingModeService";
-import { ticketCommandService, type TicketCommandService } from "../tickets/TicketCommandService";
+import { DURATION_OVERRIDE_TRIGGER, ticketCommandService, type TicketCommandService } from "../tickets/TicketCommandService";
 import { isTicketOpeningEnabled } from "../tickets/ticketAvailability";
 import {
   TICKET_COMMAND_LIMITS,
@@ -297,7 +297,7 @@ export class PrefixCommandService {
           for (const command of available) {
             const detail =
               command.closeAfterMinutes !== null
-                ? `closes the ticket after ${command.closeAfterMinutes} min unless cancelled`
+                ? `closes the ticket after ${command.closeAfterMinutes} min unless cancelled${command.trigger === DURATION_OVERRIDE_TRIGGER ? "; add a duration (`!ct 30m`, `!ct 2h`; 1m-7d) to override it once" : ""}`
                 : "posts a saved reply";
             lines.push(`\`${command.trigger}\` - ${detail}.`);
           }
