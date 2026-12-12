@@ -3,7 +3,8 @@
  * typed in a ticket. Scheduling a closure is delegated to the lifecycle service, which owns ticket state.
  */
 import type { Ticket, TicketCommand } from "@prisma/client";
-import { PermissionFlagsBits, type Guild, type Message, type TextChannel } from "discord.js";
+import { PermissionFlagsBits, type Guild, type GuildMember, type Message, type TextChannel } from "discord.js";
+import type { PrefixAuditEvent, TicketShortcutHooks } from "../prefix/prefixTypes";
 import { dozzleLog } from "../../helper/dozzleLogger";
 import { prisma } from "../../prisma";
 import { ticketLifecycleService, type TicketLifecycleService } from "./TicketLifecycleService";
@@ -13,6 +14,10 @@ import { describeTicketError } from "./ticketErrorLog";
 import {
   DEFAULT_CLOSE_RESPONSE,
   TICKET_COMMAND_LIMITS,
+  WELCOME_TEMPLATE_TRIGGER,
+  isWelcomeTemplate,
+  usesMailChannel,
+  isReservedTrigger,
   normalizeTrigger,
   parseTrigger,
   renderCommandResponse,
@@ -58,6 +63,34 @@ export class TicketCommandService {
   async save(guild: Guild, rawTrigger: string, patch: TicketCommandPatch): Promise<TicketCommand> {
     const trigger = normalizeTrigger(rawTrigger);
     const current = await this.find(guild.id, trigger);
+    if (!current && isReservedTrigger(trigger)) {
+      throw new TicketConfigError(`\`${trigger}\` is a built-in \`!\` command and cannot be a ticket command.`);
+    }
+    // `{mail_channel}` is what makes a command the welcome template; see isWelcomeTemplate.
+    const isWelcome =
+      trigger === WELCOME_TEMPLATE_TRIGGER && usesMailChannel(patch.response ?? current?.response ?? "");
+    if (trigger === WELCOME_TEMPLATE_TRIGGER && current) {
+      if (isWelcome && !isWelcomeTemplate(current)) {
+        throw new TicketConfigError(
+          `A runnable ticket command named \`${trigger}\` already exists. Remove or rename it before using this name for the welcome template.`,
+        );
+      }
+      if (!isWelcome && isWelcomeTemplate(current)) {
+        throw new TicketConfigError(
+          `\`${trigger}\` is the welcome template and must keep \`{mail_channel}\`. Remove it first to use the name for a runnable command.`,
+        );
+      }
+    }
+    if (isWelcome) {
+      if (patch.action === "delayed-close" || patch.closeAfterMinutes !== undefined) {
+        throw new TicketConfigError("The welcome template cannot close tickets.");
+      }
+      if (patch.clanName || patch.clanLink || patch.roleIds?.length) {
+        throw new TicketConfigError(
+          "The welcome template takes its clan name, link and mail channel from the tracked clan, and its access from `/permission` (`!welcome commands`) and the ticket's staff roles. Leave `clan-name`, `clan-link` and `roles` out.",
+        );
+      }
+    }
     if (!current && (await this.db.ticketCommand.count({ where: { guildId: guild.id } })) >= TICKET_COMMAND_LIMITS.perGuild) {
       throw new TicketConfigError(`A server supports at most ${TICKET_COMMAND_LIMITS.perGuild} ticket commands.`);
     }
@@ -94,6 +127,7 @@ export class TicketCommandService {
       clanName: patch.clanName !== undefined ? patch.clanName : (current?.clanName ?? null),
       clanLink: patch.clanLink !== undefined ? patch.clanLink : (current?.clanLink ?? null),
       closes: closeAfterMinutes !== null,
+      welcomeTemplate: isWelcome,
     });
 
     if (patch.roleIds?.length) await requireGuildRoles(guild, patch.roleIds, "Command roles");
@@ -120,47 +154,109 @@ export class TicketCommandService {
 
   /**
    * Purpose: run a shortcut typed in an open ticket. Anything else, including an unauthorized use, is
-   * ignored without a reply.
+   * ignored without a reply. Returns whether the message named a configured shortcut for this ticket, so
+   * the prefix router knows whether to try its built-in commands.
    */
-  async handleMessage(message: Message): Promise<void> {
-    if (!isTicketOpeningEnabled(this.env)) return;
+  async handleMessage(message: Message, hooks: TicketShortcutHooks = {}): Promise<boolean> {
+    if (!isTicketOpeningEnabled(this.env)) return false;
     const guild = message.guild;
-    if (!guild || message.author.bot || message.webhookId) return;
+    if (!guild || message.author.bot || message.webhookId) return false;
     const trigger = parseTrigger(message.content);
-    if (!trigger) return;
+    if (!trigger) return false;
     const ticket = await this.db.ticket.findUnique({ where: { channelId: message.channelId } });
-    if (!ticket || ticket.guildId !== guild.id || ticket.status !== "OPEN") return;
+    if (!ticket || ticket.guildId !== guild.id || ticket.status !== "OPEN") return false;
     const command = await this.db.ticketCommand.findUnique({
       where: { guildId_trigger: { guildId: guild.id, trigger } },
     });
-    if (!command || (command.typeIds.length > 0 && !command.typeIds.includes(ticket.typeId))) return;
+    if (!command || isWelcomeTemplate(command)) return false;
 
     const channel = message.channel as TextChannel;
+    // An audit problem must never repeat or undo what the command already did.
+    const audit = async (outcome: PrefixAuditEvent["outcome"], reason: string) => {
+      try {
+        await hooks.audit?.({
+          guildId: guild.id,
+          channelId: message.channelId,
+          actorId: message.author.id,
+          family: "ticket",
+          trigger,
+          outcome,
+          reason,
+          ticketContext: true,
+        });
+      } catch {
+        // contained
+      }
+    };
+    if (command.typeIds.length > 0 && !command.typeIds.includes(ticket.typeId)) {
+      await audit("denied", "type_not_allowed");
+      return true;
+    }
     try {
-      if (!(await this.mayUse(guild, message.author.id, ticket, command))) {
+      const refusal = await this.refusal(guild, message.author.id, ticket, command, hooks.authorize);
+      if (refusal) {
         dozzleLog.info(
           `[ticket] event=command_denied ticket=${ticket.id} trigger=${trigger} actor=${message.author.id}`,
         );
-        return;
+        await audit("denied", refusal);
+        return true;
       }
       await this.run(guild, channel, message.author.id, ticket, command);
+      await audit("success", "ok");
     } catch (error) {
-      if (!(error instanceof TicketConfigError)) throw error;
+      if (!(error instanceof TicketConfigError)) {
+        await audit("failure", "error");
+        throw error;
+      }
+      await audit("failure", "config_error");
       await channel.send({ content: error.message, allowedMentions: { parse: [] } });
     }
+    return true;
   }
 
   /**
-   * Purpose: apply the command's role restriction against the member's current roles. A command that
-   * closes tickets additionally requires the ticket's staff, whatever roles it lists.
+   * Purpose: tell which shortcuts a member could run in an open ticket, for `!help`. Mirrors the checks
+   * `handleMessage` makes, without running anything.
    */
-  private async mayUse(guild: Guild, userId: string, ticket: Ticket, command: TicketCommand): Promise<boolean> {
+  async listAvailable(guild: Guild, userId: string, ticket: Ticket): Promise<TicketCommand[]> {
+    const commands = await this.db.ticketCommand.findMany({ where: { guildId: guild.id }, orderBy: { trigger: "asc" } });
+    const eligible = commands.filter(
+      (command) =>
+        !isWelcomeTemplate(command) &&
+        !isReservedTrigger(command.trigger) &&
+        (command.typeIds.length === 0 || command.typeIds.includes(ticket.typeId)),
+    );
+    if (eligible.length === 0) return [];
     const member = await guild.members.fetch({ user: userId, force: true }).catch(() => null);
-    if (!member) return false;
+    if (!member) return [];
+    return eligible.filter((command) => this.rolesAllow(member, ticket, command));
+  }
+
+  /** Purpose: the command's role restriction against the member's current roles. */
+  private rolesAllow(member: GuildMember, ticket: Ticket, command: TicketCommand): boolean {
     if (member.permissions.has(PermissionFlagsBits.Administrator)) return true;
     const holds = (roleIds: string[]) => roleIds.some((roleId) => member.roles.cache.has(roleId));
     if (command.closeAfterMinutes !== null && !holds(ticket.staffRoleIds)) return false;
     return holds(command.roleIds.length > 0 ? command.roleIds : ticket.staffRoleIds);
+  }
+
+  /**
+   * Purpose: why this member may not run the command, or null when they may. A command that closes
+   * tickets additionally requires the ticket's staff, whatever roles it lists. The central `prefix:ticket`
+   * policy can only narrow this: it never grants what the command's own roles do not.
+   */
+  private async refusal(
+    guild: Guild,
+    userId: string,
+    ticket: Ticket,
+    command: TicketCommand,
+    authorize?: TicketShortcutHooks["authorize"],
+  ): Promise<string | null> {
+    const member = await guild.members.fetch({ user: userId, force: true }).catch(() => null);
+    if (!member) return "member_unavailable";
+    if (!this.rolesAllow(member, ticket, command)) return "not_allowed";
+    if (authorize && !(await authorize(member))) return "policy";
+    return null;
   }
 
   /** Purpose: post the response, scheduling closure first when the command closes. */

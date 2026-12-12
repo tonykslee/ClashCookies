@@ -7,6 +7,13 @@ function sanitizeDisplayText(input: unknown): string | null {
   return normalized.length > 0 ? normalized : null;
 }
 
+/** Purpose: the in-game clan profile deep link for one tag, or null when the tag is invalid. */
+export function buildClanProfileUrl(clanTag: string | null): string | null {
+  const normalizedClanTag = normalizeClanTag(clanTag ?? "");
+  if (!normalizedClanTag) return null;
+  return `https://link.clashofclans.com/en/?action=OpenClanProfile&tag=${normalizedClanTag.replace(/^#/, "")}`;
+}
+
 /** Purpose: render one in-game clan profile link with a safe fallback label. */
 export function buildClanProfileMarkdownLink(
   clanName: string | null,

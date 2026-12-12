@@ -26,6 +26,7 @@ const BOT_LOGS_MAINTENANCE_TYPE: SimpleBotLogChannelType = "maintenance";
 const BOT_LOGS_SYNC_TYPE: SimpleBotLogChannelType = "sync";
 const BOT_LOGS_CHECKLIST_TYPE: SimpleBotLogChannelType = "checklist";
 const BOT_LOGS_LAYOUT_ALERTS_TYPE: SimpleBotLogChannelType = "layout-alerts";
+const BOT_LOGS_PREFIX_COMMANDS_TYPE: SimpleBotLogChannelType = "prefix-commands";
 const BOT_LOGS_BAN_LOG_TYPE: RoutedBotLogChannelType = "ban-log";
 const BOT_LOGS_BAN_JOIN_ALERT_TYPE: RoutedBotLogChannelType = "ban-join-alert";
 const BOT_LOGS_CLAN_GOALS_TYPE: RoutedBotLogChannelType = "clan-goals";
@@ -215,7 +216,8 @@ function isSimpleTypedDestination(type: BotLogChannelType | null): type is Simpl
     type === BOT_LOGS_MAINTENANCE_TYPE ||
     type === BOT_LOGS_SYNC_TYPE ||
     type === BOT_LOGS_CHECKLIST_TYPE ||
-    type === BOT_LOGS_LAYOUT_ALERTS_TYPE
+    type === BOT_LOGS_LAYOUT_ALERTS_TYPE ||
+    type === BOT_LOGS_PREFIX_COMMANDS_TYPE
   );
 }
 
@@ -223,6 +225,7 @@ function formatSimpleTypedDestinationLabel(type: SimpleBotLogChannelType): strin
   if (type === BOT_LOGS_SYNC_TYPE) return "Sync";
   if (type === BOT_LOGS_CHECKLIST_TYPE) return "Checklist";
   if (type === BOT_LOGS_LAYOUT_ALERTS_TYPE) return "Layout alerts";
+  if (type === BOT_LOGS_PREFIX_COMMANDS_TYPE) return "Prefix commands";
   return "Maintenance";
 }
 
@@ -233,6 +236,9 @@ function formatSimpleTypedCommandHint(type: SimpleBotLogChannelType): string {
   }
   if (type === BOT_LOGS_LAYOUT_ALERTS_TYPE) {
     return "/bot-logs type:layout-alerts channel:<channel>";
+  }
+  if (type === BOT_LOGS_PREFIX_COMMANDS_TYPE) {
+    return "/bot-logs type:prefix-commands channel:<channel>";
   }
   return "/bot-logs type:maintenance channel:<channel>";
 }
@@ -528,6 +534,12 @@ async function renderBotLogConfigurationSummary(
       guildId,
       "layout-alerts",
     ),
+    await renderSimpleTypedBotLogRow(
+      interaction,
+      botLogChannelService,
+      guildId,
+      "prefix-commands",
+    ),
     await renderRoutedBotLogRow(
       interaction,
       botLogChannelService,
@@ -678,6 +690,7 @@ export const BotLogs: Command = {
       requestedType !== BOT_LOGS_MAINTENANCE_TYPE &&
       requestedType !== BOT_LOGS_CHECKLIST_TYPE &&
       requestedType !== BOT_LOGS_LAYOUT_ALERTS_TYPE &&
+      requestedType !== BOT_LOGS_PREFIX_COMMANDS_TYPE &&
       requestedType !== BOT_LOGS_BAN_LOG_TYPE &&
       requestedType !== BOT_LOGS_BAN_JOIN_ALERT_TYPE &&
       requestedType !== BOT_LOGS_CLAN_GOALS_TYPE &&
@@ -690,7 +703,7 @@ export const BotLogs: Command = {
       await interaction.reply({
         ephemeral: true,
         content:
-          "`channel` is only supported for generic, maintenance, sync, checklist, layout-alerts, base-swap custom routing, or routed bot-log custom routing.",
+          "`channel` is only supported for generic, maintenance, sync, checklist, layout-alerts, prefix-commands, base-swap custom routing, or routed bot-log custom routing.",
       });
       return;
     }
@@ -846,6 +859,7 @@ export const BotLogs: Command = {
         requestedType === BOT_LOGS_MAINTENANCE_TYPE ||
         requestedType === BOT_LOGS_CHECKLIST_TYPE ||
         requestedType === BOT_LOGS_LAYOUT_ALERTS_TYPE ||
+        requestedType === BOT_LOGS_PREFIX_COMMANDS_TYPE ||
         requestedType === null
           ? isSupportedSyncBotLogsChannel(requestedChannel)
           : isSupportedBotLogsChannel(requestedChannel);
@@ -857,6 +871,7 @@ export const BotLogs: Command = {
           || requestedType === BOT_LOGS_MAINTENANCE_TYPE
           || requestedType === BOT_LOGS_CHECKLIST_TYPE
           || requestedType === BOT_LOGS_LAYOUT_ALERTS_TYPE
+          || requestedType === BOT_LOGS_PREFIX_COMMANDS_TYPE
           || requestedType === null
             ? "Selected channel must be a server text or announcement channel."
               : "Selected channel must be a server text, announcement, or thread channel.",
@@ -984,6 +999,8 @@ export const BotLogs: Command = {
               ? "No checklist bot-log channel is configured yet."
               : requestedType === BOT_LOGS_LAYOUT_ALERTS_TYPE
                 ? "No layout-alerts bot-log channel is configured yet."
+              : requestedType === BOT_LOGS_PREFIX_COMMANDS_TYPE
+                ? "No prefix-commands bot-log channel is configured yet. Recognized `!` command attempts are only written to the runtime log until one is set."
               : "No maintenance bot-log channel is configured yet.",
         });
         return;

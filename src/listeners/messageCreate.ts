@@ -1,7 +1,7 @@
-/** Purpose: pass typed messages to the ticket shortcut handler, which ignores everything else. */
+/** Purpose: pass typed messages to the `!` command router, which ignores everything else. */
 import { Client } from "discord.js";
 import { dozzleLog } from "../helper/dozzleLogger";
-import { ticketCommandService } from "../services/tickets/TicketCommandService";
+import { prefixCommandService } from "../services/prefix/PrefixCommandService";
 import { describeTicketError } from "../services/tickets/ticketErrorLog";
 
 const registeredClients = new WeakSet<Client>();
@@ -12,10 +12,10 @@ export default (client: Client): void => {
 
   client.on("messageCreate", async (message) => {
     try {
-      await ticketCommandService.handleMessage(message);
+      await prefixCommandService.handleMessage(message);
     } catch (error) {
       // Message text is never logged.
-      dozzleLog.error(`[ticket] event=command_failed channel=${message.channelId} ${describeTicketError(error)}`);
+      dozzleLog.error(`[prefix] event=command_failed channel=${message.channelId} ${describeTicketError(error)}`);
     }
   });
 };
