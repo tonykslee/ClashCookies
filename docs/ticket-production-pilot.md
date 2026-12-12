@@ -111,4 +111,21 @@ Do not roll back the release or its migrations to turn tickets off. Ticket recor
 
 ## Recruitment onboarding gate
 
-`recruitment` is off for every type and is not part of the pilot. Enable it per type only after closure has been verified with a test screenshot (see [Recruitment onboarding and screenshots](ticket-closure.md#recruitment-onboarding-and-screenshots)). Deploying it needs the `20261212120000_add_ticket_recruitment` migration, which adds one boolean column (default false) and two new tables, and is not yet applied anywhere; disabling the type stops new intake and existing tickets still clean up on close.
+`recruitment` is off for every type and is not part of the pilot. Enable it per type only after closure has been verified with a test screenshot (see [Recruitment onboarding and screenshots](ticket-closure.md#recruitment-onboarding-and-screenshots)). Clan recruitment profiles and applicant preferences (#2204 M6) additionally need the additive `20261216000000_add_clan_recruitment_profiles` migration (one new table and three nullable `TicketRecruitment` columns; no existing data changes; application rollback does not require reverting it). Deploying it needs the `20261212120000_add_ticket_recruitment` migration, which adds one boolean column (default false) and two new tables, and is not yet applied anywhere; disabling the type stops new intake and existing tickets still clean up on close.
+
+### Recruitment profiles and preferences acceptance (#2204 M6)
+
+Run on the test guild only, after the migration is applied and with `recruitment` enabled on a test type. Use made-up applicants and test clans; record results on [#2204](https://github.com/tonykslee/ClashCookies/issues/2204).
+
+| # | Step | Expected |
+| --- | --- | --- |
+| R1 | `/recruitment profile list` as an administrator, before configuring anything | Private; every managed clan shows **not configured** |
+| R2 | `/recruitment profile set clan:<test clan> type:A accepting-recruits:true`, then `family-friendly:true` alone, then `/recruitment profile view` | Saved privately; the second change keeps the first values; view shows A, family-friendly yes, accepting yes |
+| R3 | Run `set`, `view` and `list` as a member with neither the FWA Leader role nor Administrator; then grant `recruitment:profile:view` only with `/permission` and retry | Refused with a permission message; only `view` works after the grant |
+| R4 | `/recruitment profile set clan:<untracked tag> type:A` and `type` omitted with no other value | Refused with an explanation; nothing changes |
+| R5 | In a second server (if available), `/recruitment profile list` | Clans from the first server's configuration show **not configured** there |
+| R6 | In a recruitment ticket, the applicant presses **Preferences**, chooses type B and "Family-friendly clan required" | Private pickers pre-fill with saved values; nothing is posted publicly |
+| R7 | The applicant selects accounts, adds weight and base, presses **Done** | One review panel appears (single ping to the configured roles) showing the saved preferences |
+| R8 | Staff approves one weight; the applicant then changes preferences to type A / no preference | The same panel message is edited in place (no new message, no ping); the approval and base statuses are unchanged and no item returns to pending |
+| R9 | Someone else presses **Preferences** on the opening message or uses the applicant's picker | Refused ("Only the applicant") |
+| R10 | Soft-close the ticket, then try the old picker; reopen and retry | Refused while closed; works again once reopened |
