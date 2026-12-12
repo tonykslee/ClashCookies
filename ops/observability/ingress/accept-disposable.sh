@@ -109,6 +109,13 @@ docker network connect --alias driver "${id}-obs_default" "$id-driver"
 docker cp "$here/accept-driver.js" "$id-driver:/driver.js"
 docker cp "$repo/ops/observability/scripts/stream-docker-logs.js" "$id-driver:/forwarder.js"
 docker start "$id-driver" >/dev/null
+# Seed only once Grafana is up, so the queries follow the insert as closely on a slow host as on a
+# fast one and a missing visibility wait cannot pass by luck.
+for i in $(seq 1 90); do
+  docker exec "$id-grafana" wget -q -O /dev/null http://127.0.0.1:3000/api/health 2>/dev/null && break
+  [ "$i" -lt 90 ] || { echo "FAIL  Grafana did not become healthy"; exit 1; }
+  sleep 1
+done
 docker exec "$id-driver" node /driver.js seed
 
 if [ -n "$hold" ]; then

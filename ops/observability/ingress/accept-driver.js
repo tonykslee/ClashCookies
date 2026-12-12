@@ -101,6 +101,18 @@ async function seed() {
     assert.ok(i < 60, "VictoriaLogs accepted the fixture");
     await sleep();
   }
+  // An accepted insert is not searchable yet: VictoriaLogs takes a few seconds to expose it, and a
+  // query in that gap returns nothing. Wait until every record is, before anything asserts on them.
+  // (VictoriaLogs caps the time range, so the query needs both ends.)
+  const now = Math.floor(Date.now() / 1000);
+  const count = `start=${now - 3600}&end=${now + 3600}&query=${encodeURIComponent('{app="clashcookies"} | stats count() as n')}`;
+  for (let i = 0; ; i++) {
+    const res = await request(http, { host: "victoria-logs", port: 9428, path: `/select/logsql/query?${count}` }).catch(() => null);
+    const visible = res && res.status === 200 && res.text.trim() ? Number(JSON.parse(res.text).n) : 0;
+    if (visible === lines.length) break;
+    assert.ok(i < 60, `all ${lines.length} seeded records became searchable (status ${res?.status}: ${res?.text.slice(0, 300)})`);
+    await sleep();
+  }
 }
 
 async function ready(view) {
