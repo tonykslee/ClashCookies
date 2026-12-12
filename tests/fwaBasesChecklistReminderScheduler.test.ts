@@ -6,6 +6,14 @@ const plannerMocks = vi.hoisted(() => ({
   buildContent: vi.fn(() => "REMINDER CONTENT"),
 }));
 
+const carryoverMock = vi.hoisted(() => ({
+  resolve: vi.fn(),
+}));
+
+vi.mock("../src/services/fwa/FwaBasesCarryoverService", () => ({
+  resolveFwaBasesCheckDecision: carryoverMock.resolve,
+}));
+
 const dozzleLogMock = vi.hoisted(() => ({
   trace: vi.fn(),
   debug: vi.fn(),
@@ -112,6 +120,9 @@ describe("FwaBasesChecklistReminderSchedulerService", () => {
     vi.clearAllMocks();
     plannerMocks.findPending.mockResolvedValue([]);
     plannerMocks.buildContent.mockReturnValue("REMINDER CONTENT");
+    carryoverMock.resolve.mockImplementation(async (_war: unknown, completion: unknown) =>
+      completion ? { status: "confirmed", rosterDigest: null } : { status: "not_eligible", reason: "test", rosterDigest: null },
+    );
     prismaMock.trackedClan.findFirst.mockResolvedValue({
       tag: "#ABC",
       name: "Alpha Clan",
@@ -174,6 +185,99 @@ describe("FwaBasesChecklistReminderSchedulerService", () => {
         opponentTag: "#OPP1",
       }),
     );
+  });
+
+  it("skips and never claims a reminder when the shared decision says the base check is carried forward", async () => {
+    plannerMocks.findPending.mockResolvedValue([makeCandidate({ matchType: "FWA" })]);
+    carryoverMock.resolve.mockResolvedValue({ status: "carried_forward", originWarId: 1, carriedWarCount: 1, rosterDigest: "d" });
+    const { client, send } = makeClient();
+    const scheduler = await createScheduler(client);
+
+    const counts = await scheduler.runCycle(new Date("2026-05-26T15:00:00.000Z").getTime());
+
+    expect(counts).toMatchObject({ sent: 0, skipped: 1 });
+    expect(trackedMessageService.claimFwaBasesChecklistReminderMarker).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(carryoverMock.resolve).toHaveBeenCalledWith(
+      expect.objectContaining({ guildId: "guild-1", clanTag: "#ABC", warId: 1001, opponentTag: "#OPP1" }),
+      null,
+    );
+  });
+
+  it("releases the claimed marker when carryover becomes eligible after the claim", async () => {
+    plannerMocks.findPending.mockResolvedValue([makeCandidate({ matchType: "FWA" })]);
+    carryoverMock.resolve
+      .mockResolvedValueOnce({ status: "not_eligible", reason: "test", rosterDigest: null })
+      .mockResolvedValue({ status: "carried_forward", originWarId: 1, carriedWarCount: 1, rosterDigest: "d" });
+    const { client, send } = makeClient();
+    const scheduler = await createScheduler(client);
+
+    const counts = await scheduler.runCycle(new Date("2026-05-26T15:00:00.000Z").getTime());
+
+    expect(counts).toMatchObject({ sent: 0, skipped: 1 });
+    expect(trackedMessageService.releaseFwaBasesChecklistReminderMarker).toHaveBeenCalledTimes(1);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("fails closed and never claims when the shared decision cannot read its evidence", async () => {
+    plannerMocks.findPending.mockResolvedValue([makeCandidate({ matchType: "FWA" })]);
+    carryoverMock.resolve.mockResolvedValue({ status: "evidence_error", reason: "evidence_read_failed" });
+    const { client, send } = makeClient();
+    const scheduler = await createScheduler(client);
+
+    const counts = await scheduler.runCycle(new Date("2026-05-26T15:00:00.000Z").getTime());
+
+    expect(counts).toMatchObject({ sent: 0, skipped: 1, failed: 1 });
+    expect(trackedMessageService.claimFwaBasesChecklistReminderMarker).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("releases the claim and does not send when evidence fails between claim and send", async () => {
+    plannerMocks.findPending.mockResolvedValue([makeCandidate({ matchType: "FWA" })]);
+    carryoverMock.resolve
+      .mockResolvedValueOnce({ status: "not_eligible", reason: "test", rosterDigest: null })
+      .mockResolvedValue({ status: "evidence_error", reason: "evidence_read_failed" });
+    const { client, send } = makeClient();
+    const scheduler = await createScheduler(client);
+
+    const counts = await scheduler.runCycle(new Date("2026-05-26T15:00:00.000Z").getTime());
+
+    expect(counts).toMatchObject({ sent: 0, failed: 1 });
+    expect(trackedMessageService.releaseFwaBasesChecklistReminderMarker).toHaveBeenCalledTimes(1);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("passes the active completion to the shared decision and still reminds when a confirmed roster gained players", async () => {
+    plannerMocks.findPending.mockResolvedValue([makeCandidate({ matchType: "FWA" })]);
+    vi.mocked(trackedMessageService.findLatestActiveFwaMatchChecklistBasesCompletionForClan).mockResolvedValue({
+      messageId: "completion-1",
+      metadata: { checked: true, reviewedRosterTags: ["#PPPP"] },
+    } as any);
+    carryoverMock.resolve.mockResolvedValue({
+      status: "delta_required",
+      incoming: [{ playerTag: "#YYYY", position: 3, playerName: "New" }],
+      rosterDigest: "d",
+      basis: "reviewed_confirmation",
+    });
+    const { client, send } = makeClient();
+    const scheduler = await createScheduler(client);
+
+    await expect(scheduler.runCycle(new Date("2026-05-26T15:00:00.000Z").getTime())).resolves.toMatchObject({ sent: 1 });
+    expect(carryoverMock.resolve).toHaveBeenCalledWith(
+      expect.objectContaining({ guildId: "guild-1" }),
+      expect.objectContaining({ messageId: "completion-1" }),
+    );
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("still sends the reminder for a delta-required (non-carried) roster", async () => {
+    plannerMocks.findPending.mockResolvedValue([makeCandidate({ matchType: "FWA" })]);
+    carryoverMock.resolve.mockResolvedValue({ status: "delta_required", incoming: [], rosterDigest: "d", basis: "carried_baseline" });
+    const { client, send } = makeClient();
+    const scheduler = await createScheduler(client);
+
+    await expect(scheduler.runCycle(new Date("2026-05-26T15:00:00.000Z").getTime())).resolves.toMatchObject({ sent: 1 });
+    expect(send).toHaveBeenCalledTimes(1);
   });
 
   it("holds the reminder without claiming it until the clan's war is reconciled", async () => {

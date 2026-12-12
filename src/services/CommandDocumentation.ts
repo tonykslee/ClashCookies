@@ -846,6 +846,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "The `/fwa match` single-clan `Send Mail` button uses the same permissions and role-ping behavior as the underlying mail-send flow.",
       "Mail freshness is scoped to the current war identity (war start time/opponent/config): sent/up-to-date disables resend, sent/out-of-date re-enables resend on matchType/outcome change, and new wars reset to unsent across the `/fwa match` preview/send flow.",
       "Default access for the `/fwa match` single-clan `Send Mail` button is FWA leader role + Administrator.",
+      "Bases checklist: when a clan's roster is unchanged since an earlier human `Bases checked and all good` confirmation, the row shows `Base check not required (carried forward)` and no reminders are sent; only newly added players are listed as `Check new: #<position> <name>` (use the `New players` button for the full list). Confirmations cover the roster that was reviewed, and base errors, unchecks or missing roster evidence always require the normal full check.",
       "Default access for `/fwa match-checklist` is FWA leader role + Administrator (or override via `/permission add command:fwa:match-checklist`).",
       "Default access for `/fwa compliance` is FWA leader role + Administrator (or override via `/permission add command:fwa:compliance`).",
       "Default access for `/fwa police` is FWA leader role + Administrator (or override via `/permission add command:fwa:police`).",
