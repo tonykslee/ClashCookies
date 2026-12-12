@@ -143,6 +143,7 @@ let tablesRef: { recruitment: any[] } | null = null;
 function matches(row: any, where: any, related: (row: any) => any[] = () => []): boolean {
   return Object.entries(where ?? {}).every(([key, expected]: [string, any]) => {
     if (key === "OR") return (expected as any[]).some((branch) => matches(row, branch, related));
+    if (key === "AND") return (expected as any[]).every((branch) => matches(row, branch, related));
     if (["guildId_key", "guildId_trigger", "ticketId_playerTag"].includes(key)) return matches(row, expected);
     if (key === "recruitment") {
       const found = tablesRef?.recruitment.find((entry: any) => entry.ticketId === row.id);
@@ -370,6 +371,7 @@ export function fakeTicketDb() {
         softCloseNoticeMessageId: null,
         reopenRequestedAt: null,
         reopenRequestedByUserId: null,
+        controlsRestorePendingAt: null,
         closedByUserId: null,
         closedAt: null,
         transcriptChannelId: null,

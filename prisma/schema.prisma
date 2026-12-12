@@ -3287,6 +3287,8 @@ model Ticket {
   /// Durable intent of a reopen in progress; an interrupted one is rolled back to the closed state.
   reopenRequestedAt      DateTime?
   reopenRequestedByUserId String?
+  /// Set when a reopen returned the ticket to OPEN but its normal controls are not yet restored; recovery retries and clears it.
+  controlsRestorePendingAt DateTime?
   closedByUserId         String?
   closedAt               DateTime?
   transcriptChannelId    String?

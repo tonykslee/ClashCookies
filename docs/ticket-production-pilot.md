@@ -98,13 +98,15 @@ No deployment needed.
 
 ### Turning ticketing off
 
-1. Delete the open or closed pilot tickets first. With ticketing off, **Close**, **Reopen** and **Delete** are refused and unfinished deletions stop being retried; soft-closed tickets stay hidden from their openers. If closing is the problem, leave the channels in place.
+1. Delete the open or closed pilot tickets first. With ticketing off, **Close**, **Reopen** and **Delete** are refused and unfinished deletions stop being retried; soft-closed tickets stay hidden from their openers and cannot be reopened, so reopen or delete them before turning ticketing off. If closing is the problem, leave the channels in place.
 2. In the runtime environment file, set `NATIVE_TICKETS_PRODUCTION_ENABLED=false`. It takes effect when the next release is activated.
 3. Delete the pilot panel message.
 
 Leave `DISCORD_MESSAGE_CONTENT_INTENT` and the Developer Portal setting as they are. If you do remove them, remove the variable first and turn off the portal setting only after that release is running.
 
 Do not roll back the release or its migrations to turn tickets off. Ticket records are kept, and turning the flag on again resumes them, including any scheduled close that has since come due.
+
+**Rolling the application back is safe only when no ticket is soft-closed.** Older releases do not recognize the `SOFT_CLOSED` ticket state and fail to read such rows. Before any rollback, reopen or delete every soft-closed ticket and confirm `SELECT count(*) FROM "Ticket" WHERE status = 'SOFT_CLOSED';` returns `0`; never revert the migration (see [Migration and rollback](ticket-closure.md#migration-and-rollback)). If tickets are soft-closed, roll forward instead.
 
 
 ## Recruitment onboarding gate

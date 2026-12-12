@@ -6,4 +6,5 @@ ADD COLUMN "softClosedByUserId" TEXT,
 ADD COLUMN "softAccessVerifiedAt" TIMESTAMP(3),
 ADD COLUMN "softCloseNoticeMessageId" TEXT,
 ADD COLUMN "reopenRequestedAt" TIMESTAMP(3),
-ADD COLUMN "reopenRequestedByUserId" TEXT;
+ADD COLUMN "reopenRequestedByUserId" TEXT,
+ADD COLUMN "controlsRestorePendingAt" TIMESTAMP(3);

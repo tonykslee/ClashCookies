@@ -146,8 +146,10 @@ describe("closing reversibly", () => {
   it("answers repeated and simultaneous presses with one closed state and one message", async () => {
     const w = await setup();
     const results = await Promise.all([OPENER, OPENER, STAFF].map((userId) => w.lifecycle.softClose(w.request(userId))));
-    expect(results.every((result) => result.outcome === "closed")).toBe(true);
-    await w.lifecycle.softClose(w.request(STAFF));
+    // One press owns the channel's closing; the others are told it is in progress, never a second edit.
+    expect(results.filter((result) => result.outcome === "closed")).toHaveLength(1);
+    expect(results.every((result) => ["closed", "pending"].includes(result.outcome))).toBe(true);
+    await expect(w.lifecycle.softClose(w.request(STAFF))).resolves.toMatchObject({ outcome: "closed" });
     expect(w.notices()).toHaveLength(1);
     expect(w.ticket.status).toBe("SOFT_CLOSED");
   });
@@ -299,11 +301,13 @@ describe("reopening", () => {
     expect(w.hidden(OPENER)).toBe(true);
   });
 
-  it("tells a fresh concurrent reopen to wait instead of repeating it", async () => {
+  it("tells a concurrent reopen to wait while another operation holds the ticket", async () => {
     const w = await setup();
     await w.lifecycle.softClose(w.request(OPENER));
-    w.ticket.reopenRequestedAt = new Date();
-    await expect(w.lifecycle.reopen(w.control(STAFF))).rejects.toThrow("already being reopened");
+    w.ticket.workClaimToken = "someone-else";
+    w.ticket.workClaimedAt = new Date();
+    await expect(w.lifecycle.reopen(w.control(STAFF))).rejects.toThrow("being changed right now");
+    expect(w.hidden(OPENER)).toBe(true);
   });
 
   it("reports a deletion that won the race and keeps the opener hidden", async () => {
@@ -689,5 +693,252 @@ describe("the reservation and other consumers", () => {
     ).rejects.toThrow("not open");
     await w.lifecycle.reopen(w.control(STAFF));
     expect((await recruitment.panelsNeedingSync(10)).map((row) => row.ticketId)).toEqual([w.ticket.id]);
+  });
+});
+
+/** Purpose: hold the next ticket-channel permission edit mid-flight until released, then apply it as Discord would. */
+function gateNextEdit(w: Awaited<ReturnType<typeof setup>>) {
+  const real = w.channel.permissionOverwrites.edit.getMockImplementation()!;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  w.channel.permissionOverwrites.edit.mockImplementationOnce(async (...args: any[]) => {
+    await gate;
+    return real(...args);
+  });
+  return release;
+}
+
+/** Purpose: wait until the gated edit has been issued. */
+const edited = (w: Awaited<ReturnType<typeof setup>>) =>
+  vi.waitFor(() => expect(w.channel.permissionOverwrites.edit).toHaveBeenCalled());
+
+describe("serialized Discord permission changes", () => {
+  it("refuses to reopen until the closed-state access has been verified, and issues no restore", async () => {
+    const w = await setup();
+    w.channel.permissionOverwrites.edit.mockRejectedValueOnce(new Error("socket hang up"));
+    await expect(w.lifecycle.softClose(w.request(OPENER))).resolves.toMatchObject({ outcome: "pending" });
+    const calls = w.channel.permissionOverwrites.edit.mock.calls.length;
+
+    await expect(w.lifecycle.reopen(w.control(STAFF))).rejects.toThrow("still being closed");
+    expect(w.channel.permissionOverwrites.edit.mock.calls.length).toBe(calls);
+    expect(w.ticket.status).toBe("SOFT_CLOSED");
+
+    await w.restart();
+    await expect(w.lifecycle.reopen(w.control(STAFF))).resolves.toMatchObject({ outcome: "reopened" });
+  });
+
+  it("makes a repeated Close press and a reopen wait while a close is mid-flight", async () => {
+    const w = await setup();
+    const release = gateNextEdit(w);
+    const closing = w.lifecycle.softClose(w.request(OPENER));
+    await edited(w);
+
+    await expect(w.lifecycle.softClose(w.request(STAFF))).resolves.toMatchObject({ outcome: "pending" });
+    await expect(w.lifecycle.reopen(w.control(STAFF))).rejects.toThrow("still being closed");
+    expect(w.channel.permissionOverwrites.edit).toHaveBeenCalledTimes(1);
+
+    release();
+    await expect(closing).resolves.toMatchObject({ outcome: "closed" });
+    expect(w.hidden(OPENER)).toBe(true);
+    expect(w.ticket.workClaimToken).toBeNull();
+  });
+
+  it("never lets a delayed close hide the opener after a successful reopen", async () => {
+    const w = await setup();
+    const release = gateNextEdit(w);
+    const delayed = w.lifecycle.softClose(w.request(OPENER));
+    await edited(w);
+
+    // The delayed worker stalls past its lease; the sweep takes over, verifies and presents the closed state.
+    await w.restart(3 * MINUTE);
+    expect(w.ticket.softAccessVerifiedAt).toBeInstanceOf(Date);
+    await expect(w.lifecycle.reopen(w.control(STAFF))).resolves.toMatchObject({ outcome: "reopened" });
+    expect(w.ticket.status).toBe("OPEN");
+    expect(w.canView(OPENER)).toBe(true);
+
+    // Its old permission change now lands, but it notices it lost the ticket and puts the opener back.
+    release();
+    await delayed.catch(() => undefined);
+    expect(w.ticket.status).toBe("OPEN");
+    expect(w.canView(OPENER)).toBe(true);
+    expect(w.hidden(OPENER)).toBe(false);
+    expect(w.ticket.workClaimToken).toBeNull();
+  });
+
+  it("keeps a reopen and a delete from interleaving: the later one is told to wait", async () => {
+    const w = await setup();
+    await w.lifecycle.softClose(w.request(OPENER));
+    const release = gateNextEdit(w);
+    const reopening = w.lifecycle.reopen(w.control(STAFF));
+    await vi.waitFor(() => expect(w.ticket.reopenRequestedAt).toBeInstanceOf(Date));
+    await edited(w);
+
+    await expect(w.lifecycle.deleteClosed(w.control(ADMIN))).rejects.toThrow("being changed right now");
+    expect(w.ticket.status).toBe("SOFT_CLOSED");
+    expect(w.channel.delete).not.toHaveBeenCalled();
+
+    release();
+    await expect(reopening).resolves.toMatchObject({ outcome: "reopened" });
+    expect(w.ticket.status).toBe("OPEN");
+    expect(w.ticket.workClaimToken).toBeNull();
+  });
+
+  it("lets a deletion that won the lease finish, and refuses the reopen that came after", async () => {
+    const w = await setup();
+    await w.lifecycle.softClose(w.request(OPENER));
+    await w.lifecycle.deleteClosed(w.control(STAFF));
+    await expect(w.lifecycle.reopen(w.control(ADMIN))).rejects.toThrow();
+    expect(w.channel.delete).toHaveBeenCalledTimes(1);
+  });
+
+  it("rolls a failed reopen back under its lease and leaves nothing claimed", async () => {
+    const w = await setup();
+    await w.lifecycle.softClose(w.request(OPENER));
+    w.channel.permissionOverwrites.edit.mockRejectedValueOnce(refused(50013, 403));
+
+    await expect(w.lifecycle.reopen(w.control(STAFF))).rejects.toThrow("Discord refused");
+    expect(w.ticket).toMatchObject({ status: "SOFT_CLOSED", reopenRequestedAt: null, workClaimToken: null });
+    expect(w.hidden(OPENER)).toBe(true);
+    expect(w.ticket.softAccessVerifiedAt).toBeInstanceOf(Date);
+  });
+
+  it("recovers a reopen whose worker died holding the lease, once the lease expires", async () => {
+    const w = await setup();
+    await w.lifecycle.softClose(w.request(OPENER));
+    await w.channel.permissionOverwrites.edit(OPENER, { ViewChannel: true, SendMessages: true }, { type: 1 });
+    Object.assign(w.ticket, {
+      workClaimToken: "dead-worker",
+      workClaimedAt: new Date(),
+      reopenRequestedAt: new Date(),
+      reopenRequestedByUserId: STAFF,
+    });
+
+    await w.restart(30_000); // lease still live: nothing may touch the channel
+    expect(w.canView(OPENER)).toBe(true);
+    expect(w.ticket.workClaimToken).toBe("dead-worker");
+
+    await w.restart(3 * MINUTE);
+    expect(w.hidden(OPENER)).toBe(true);
+    expect(w.ticket).toMatchObject({ status: "SOFT_CLOSED", reopenRequestedAt: null, workClaimToken: null });
+    expect(w.ticket.softAccessVerifiedAt).toBeInstanceOf(Date);
+  });
+});
+
+describe("scheduled deletion follows the same guards", () => {
+  /** Purpose: a soft-closed ticket with an announced `!ct` deadline that has already passed. */
+  async function due() {
+    const w = await setup();
+    await w.commands.save(w.guild, "!ct", { action: "delayed-close" });
+    await w.type("!ct");
+    await w.lifecycle.softClose(w.request(OPENER));
+    const closeAt = w.ticket.closeAt;
+    expect(closeAt).toBeInstanceOf(Date);
+    w.advance(4 * HOUR);
+    return { w, closeAt };
+  }
+
+  it("waits for an active reopen, keeping the deadline and counting no failed attempt", async () => {
+    const { w, closeAt } = await due();
+    const release = gateNextEdit(w);
+    const reopening = w.lifecycle.reopen(w.control(STAFF));
+    await edited(w);
+
+    await w.service().recoverPending(w.client);
+    expect(w.ticket).toMatchObject({ status: "SOFT_CLOSED", closeAt, attemptCount: 0 });
+    expect(w.channel.delete).not.toHaveBeenCalled();
+
+    release();
+    await expect(reopening).resolves.toMatchObject({ outcome: "reopened" });
+    expect(w.ticket.closeAt).toEqual(closeAt); // the reopen preserved the deadline
+
+    await w.service().recoverPending(w.client); // the deadline then applies to the open ticket
+    expect(w.channel.delete).toHaveBeenCalledTimes(1);
+    expect(w.transcripts.length).toBeGreaterThan(0);
+  });
+
+  it("hides an opener restored by an interrupted reopen before archiving", async () => {
+    const { w } = await due();
+    await w.channel.permissionOverwrites.edit(OPENER, { ViewChannel: true, SendMessages: true }, { type: 1 });
+    Object.assign(w.ticket, { reopenRequestedAt: new Date(Date.now() - 10 * MINUTE), reopenRequestedByUserId: STAFF });
+    let visibleWhenArchived: boolean | undefined;
+    w.log.send.mockImplementationOnce(async (payload: any) => {
+      visibleWhenArchived = w.canView(OPENER);
+      return w.upload(payload);
+    });
+
+    await w.service().recoverPending(w.client);
+    expect(visibleWhenArchived).toBe(false);
+    expect(w.channel.delete).toHaveBeenCalledTimes(1);
+  });
+
+  it("stays soft-closed with the deadline kept when the opener cannot be hidden again", async () => {
+    const { w, closeAt } = await due();
+    await w.channel.permissionOverwrites.edit(OPENER, { ViewChannel: true, SendMessages: true }, { type: 1 });
+    Object.assign(w.ticket, { reopenRequestedAt: new Date(Date.now() - 10 * MINUTE), reopenRequestedByUserId: STAFF });
+    w.channel.permissionOverwrites.edit.mockRejectedValueOnce(refused(50013, 403));
+
+    await w.service().recoverPending(w.client);
+    expect(w.ticket).toMatchObject({ status: "SOFT_CLOSED", closeAt });
+    expect(w.channel.delete).not.toHaveBeenCalled();
+    expect(w.ticket.attemptCount).toBeGreaterThan(0);
+  });
+
+  it("is cancelled by a cancellation that lands first, and then deletes nothing", async () => {
+    const { w, closeAt } = await due();
+    await w.lifecycle.cancelScheduledClose({ ...w.request(STAFF), closeAt: closeAt! });
+    await w.service().recoverPending(w.client);
+    expect(w.ticket.status).toBe("SOFT_CLOSED");
+    expect(w.channel.delete).not.toHaveBeenCalled();
+  });
+});
+
+describe("recoverable restoration of the normal controls", () => {
+  const opening = (w: Awaited<ReturnType<typeof setup>>) => w.messages[0];
+  const enabled = (message: any) =>
+    message.components.flatMap((row: any) => row.toJSON().components.map((c: any) => !c.disabled));
+
+  it("marks a failed restore, reports it, and finishes it on the next sweep", async () => {
+    const w = await setup();
+    await w.lifecycle.softClose(w.request(OPENER));
+    opening(w).edit.mockRejectedValueOnce(new Error("socket hang up"));
+
+    await expect(w.lifecycle.reopen(w.control(STAFF))).resolves.toMatchObject({ outcome: "reopened", controlsRestored: false });
+    expect(w.ticket.status).toBe("OPEN");
+    expect(w.ticket.controlsRestorePendingAt).toBeInstanceOf(Date);
+    expect(enabled(opening(w)).some(Boolean)).toBe(false);
+
+    await w.restart();
+    expect(w.ticket.controlsRestorePendingAt).toBeNull();
+    expect(w.ticket.softCloseNoticeMessageId).toBeNull();
+    expect(enabled(opening(w)).every(Boolean)).toBe(true);
+    expect(w.notices().flatMap((notice: any) => w.labels(notice))).toEqual([]); // retired
+    await w.restart();
+    expect(opening(w).edit.mock.calls.length).toBe(3); // disable, failed restore, restore: then left alone
+  });
+
+  it("keeps the closed-state controls pending too when only retiring them failed", async () => {
+    const w = await setup();
+    await w.lifecycle.softClose(w.request(OPENER));
+    const [notice] = w.notices();
+    notice.edit.mockRejectedValueOnce(new Error("socket hang up"));
+
+    await expect(w.lifecycle.reopen(w.control(STAFF))).resolves.toMatchObject({ controlsRestored: false });
+    await w.restart();
+    expect(w.ticket.controlsRestorePendingAt).toBeNull();
+    expect(w.labels(w.messages.find((m: any) => m.id === notice.id))).toEqual([]);
+  });
+
+  it("does not re-enable the opening controls of a ticket that was closed again before the restore", async () => {
+    const w = await setup();
+    await w.lifecycle.softClose(w.request(OPENER));
+    opening(w).edit.mockRejectedValueOnce(new Error("socket hang up"));
+    await w.lifecycle.reopen(w.control(STAFF));
+    expect(w.ticket.controlsRestorePendingAt).toBeInstanceOf(Date);
+
+    await w.lifecycle.softClose(w.request(STAFF));
+    expect(w.ticket.controlsRestorePendingAt).toBeNull();
+    await w.restart();
+    expect(w.ticket.status).toBe("SOFT_CLOSED");
+    expect(enabled(opening(w)).some(Boolean)).toBe(false);
   });
 });
