@@ -77,6 +77,10 @@ Representative examples:
 Filtering by `level` hides high-volume trace chatter while keeping startup,
 command usage, scheduler milestones, and important side effects visible.
 
+Owner decision (2026-12-12): keep useful `debug` and `trace` diagnostics available in
+production; there is no blanket production level filter. Reduce volume under #2323 by
+aggregating redundant events at the source while preserving diagnostic fidelity.
+
 ### User-activity reminder scheduler failure containment (FB-026)
 
 The active-only `user_activity_reminder_scheduler` keeps its existing immediate startup run and 60-second interval. Both automatic entry points attach a local rejection handler that emits one bounded `[remindme] event=automatic_cycle_failed` record with `scheduler`, `trigger` (`startup` or `interval`), and a sanitized/truncated `failure_code` (for example, `P2024`). The handler contains the automatic rejection; directly awaited `runCycle()` calls still reject so callers and tests can observe the failure. The cycle's existing `finally` guard release, queue-skip handling, poll-job `started`/`succeeded`/`failed` reporting, and safe status-write isolation remain unchanged. No immediate retry is added; the next ordinary interval is the recovery opportunity.
@@ -224,6 +228,10 @@ Dusk recovery and rotation. This reviewed slice adds an independently optional
 least-privilege host forwarder that invokes `docker logs --follow`; it does not
 mount the Docker socket, tail Docker-managed files directly, or change the
 Docker logging driver.
+
+### Independent health watchdog
+
+A repository-managed systemd timer (`ops/observability/watchdog/`, `ops/observability/scripts/health-watchdog.js`) checks the forwarder, VictoriaLogs, ingestion freshness, loss indicators and disk headroom independently of Dusk and the log pipeline, and separates application downtime from ingestion failure. Installation, notifications, rollback and limits are in the [observability watchdog runbook](runbooks/observability-watchdog.md). It is inactive until an administrator enables it.
 
 ### Pinned evaluation service
 
