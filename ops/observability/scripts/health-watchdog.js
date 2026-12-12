@@ -14,6 +14,8 @@ const { execFile } = require("node:child_process");
 
 const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
+// Discrete loss evidence is never debounced and is latched into an incident (see run()).
+const LOSS_CODES = new Set(["ingest_loss_reported", "store_rejected_rows"]);
 const LOSS_FIELDS = [
   "dropped_busy",
   "failed_batches",
@@ -32,7 +34,7 @@ const DEFAULTS = Object.freeze({
   diskPath: "/",
   diskWarnBytes: 10 * GIB,
   diskCriticalBytes: 4 * GIB,
-  reminderSeconds: 12 * 3600,
+  lossHoldSeconds: 3600,
   confirmRuns: 2,
   httpTimeoutMs: 5000,
   notifyUrl: "",
@@ -55,7 +57,7 @@ function loadConfig(env) {
     diskPath: env.WATCHDOG_DISK_PATH || DEFAULTS.diskPath,
     diskWarnBytes: positiveNumber(env.WATCHDOG_DISK_WARN_BYTES, DEFAULTS.diskWarnBytes),
     diskCriticalBytes: positiveNumber(env.WATCHDOG_DISK_CRITICAL_BYTES, DEFAULTS.diskCriticalBytes),
-    reminderSeconds: positiveNumber(env.WATCHDOG_REMINDER_SECONDS, DEFAULTS.reminderSeconds),
+    lossHoldSeconds: positiveNumber(env.WATCHDOG_LOSS_HOLD_SECONDS, DEFAULTS.lossHoldSeconds),
     confirmRuns: positiveNumber(env.WATCHDOG_CONFIRM_RUNS, DEFAULTS.confirmRuns) >= 2 ? 2 : 1,
     httpTimeoutMs: positiveNumber(env.WATCHDOG_HTTP_TIMEOUT_MS, DEFAULTS.httpTimeoutMs),
     notifyUrl: (env.WATCHDOG_NOTIFY_URL || "").trim(),
@@ -134,15 +136,17 @@ function toSeconds(value) {
   return Math.round(value / 1000);
 }
 
-// Pure evaluation. `probe` supplies each observation; any probe may throw and is classified.
-async function evaluate(config, probes, previousCounters, nowMs) {
+// Observation only. Any probe may throw and is classified; nothing here repairs or restarts.
+async function evaluate(config, probes, state, nowMs) {
   const codes = new Set();
   const detail = {};
   const counters = {};
+  const previousCounters = state.counters || {};
+  let lossChecked = false;
 
   const [forwarder, storeHealth, app] = await Promise.all([
     probes.forwarderState().then(
-      (state) => ({ state }),
+      (value) => ({ state: value }),
       () => ({ error: true }),
     ),
     probes.storeHealth().then(
@@ -188,7 +192,13 @@ async function evaluate(config, probes, previousCounters, nowMs) {
     }
 
     try {
-      const lossEvents = await probes.recentLossEvents();
+      // Cover everything since the last successful check (plus margin), so a delayed or missed run
+      // cannot let an isolated loss event fall between two windows.
+      const windowSeconds = Number.isFinite(state.lossCheckedMs)
+        ? Math.min(86_400, Math.max(60, toSeconds(nowMs - state.lossCheckedMs) + 30))
+        : config.lossWindowSeconds;
+      const lossEvents = await probes.recentLossEvents(windowSeconds);
+      lossChecked = true;
       if (lossEvents > 0) {
         codes.add("ingest_loss_reported");
         detail.forwarderLossEvents = lossEvents;
@@ -199,14 +209,18 @@ async function evaluate(config, probes, previousCounters, nowMs) {
 
     try {
       const metrics = await probes.storeMetrics();
-      counters.rowsDropped = metrics.rowsDropped;
-      counters.insertErrors = metrics.insertErrors;
       for (const key of ["rowsDropped", "insertErrors"]) {
-        const before = previousCounters && previousCounters[key];
-        const now = counters[key];
-        if (typeof before === "number" && typeof now === "number" && now > before) {
+        if (typeof metrics[key] !== "number") {
+          // An expected series is missing: never read as healthy, and never overwrite the baseline.
+          codes.add("store_metrics_unavailable");
+          detail[`${key}Series`] = "missing";
+          continue;
+        }
+        counters[key] = metrics[key];
+        const before = previousCounters[key];
+        if (typeof before === "number" && metrics[key] > before) {
           codes.add("store_rejected_rows");
-          detail[key] = now - before;
+          detail[key] = metrics[key] - before;
         }
       }
     } catch {
@@ -223,7 +237,7 @@ async function evaluate(config, probes, previousCounters, nowMs) {
     codes.add("disk_unreadable");
   }
 
-  return { codes: [...codes].sort(), detail, counters };
+  return { codes: [...codes].sort(), detail, counters, lossChecked };
 }
 
 function buildProbes(config, deps) {
@@ -244,18 +258,20 @@ function buildProbes(config, deps) {
     appHealth: async () => (await deps.http(config.appHealthUrl, { timeoutMs })).status,
     newestRecordMs: async () => {
       // Dusk's own records only: the forwarder's self-events must not mask a silent application.
+      // Verified against v1.55.0: a window with no matching rows returns HTTP 200 and an empty body.
       const rows = await query("_time:1h source:docker-jsonfile -component:victorialogs-ingest | stats max(_time) as newest");
-      const value = rows[0] && rows[0].newest;
+      if (rows.length === 0) return undefined;
+      const value = rows[0].newest;
       if (value === undefined) throw new Error("query_shape");
       if (value === "" || value === null) return undefined;
       const ms = Date.parse(value);
       if (!Number.isFinite(ms)) throw new Error("query_shape");
       return ms;
     },
-    recentLossEvents: async () => {
+    recentLossEvents: async (windowSeconds) => {
       const clauses = LOSS_FIELDS.map((field) => `${field}:>0`).join(" OR ");
       const rows = await query(
-        `_time:${Math.ceil(config.lossWindowSeconds)}s component:victorialogs-ingest event:ingest_loss (${clauses}) | stats count() as n`,
+        `_time:${Math.ceil(windowSeconds)}s component:victorialogs-ingest event:ingest_loss (${clauses}) | stats count() as n`,
       );
       const n = Number(rows[0] && rows[0].n);
       if (!Number.isFinite(n)) throw new Error("query_shape");
@@ -288,14 +304,13 @@ function writeState(statePath, state) {
   fs.renameSync(tmp, statePath);
 }
 
-function notificationBody(kind, result, notified) {
-  const codes = result.codes.join(",") || "none";
-  const detail = Object.entries(result.detail)
+function notificationBody(kind, codes, detail, previousCodes) {
+  if (kind === "recovery") return `recovered; previous=${previousCodes || "unknown"}`;
+  if (kind === "ok") return "ok";
+  const text = Object.entries(detail)
     .map(([k, v]) => `${k}=${v}`)
     .join(" ");
-  if (kind === "recovery") return `recovered; previous=${(notified && notified.codes) || "unknown"}`;
-  if (kind === "ok") return "ok";
-  return `codes=${codes} ${detail}`.slice(0, 900);
+  return `codes=${codes.join(",")} ${text}`.slice(0, 900);
 }
 
 async function notify(config, deps, kind, body) {
@@ -312,9 +327,22 @@ async function notify(config, deps, kind, body) {
   }
 }
 
-// Returns { exitCode, summary }. Exit 0: healthy, or unhealthy and the incident is delivered or
-// already delivered. Exit 1: a needed notification could not be delivered (visible in systemd and
-// retried automatically on the next run because state is only advanced after delivery).
+const union = (...lists) => [...new Set(lists.flat())].sort();
+
+// Incident model (state.incident, null when none):
+//   codes      codes currently attributed to the open incident
+//   lossCodes  discrete loss evidence, latched for config.lossHoldSeconds after the last sighting
+//   lossAtMs   last time loss evidence was seen
+//   delivered  the opening failure has been accepted by the notification endpoint
+//   sentKey    codes of the last accepted failure ping
+// Availability codes need two consecutive runs; loss evidence opens an incident immediately and
+// cannot clear before it has been delivered. An undelivered incident survives a clean probe.
+//
+// Healthchecks.io notifies on down/up transitions only: repeated failure pings do not notify
+// again. So this sends one failure ping on open, informational updates to the check's log when
+// the code set changes (best effort, no new notification), nothing while the incident persists,
+// and one success ping on recovery. It never sends a success ping to force another down
+// transition.
 async function run(options = {}) {
   const config = loadConfig(options.env || process.env);
   const deps = {
@@ -334,47 +362,73 @@ async function run(options = {}) {
   const state = readState(statePath);
   const nowMs = deps.now();
 
-  const result = await evaluate(config, buildProbes(config, deps), state.counters, nowMs);
-  // A code must appear in two consecutive runs before it opens an incident, so a restart or a
-  // deploy that outlasts one probe does not page. Recovery is immediate.
+  const result = await evaluate(config, buildProbes(config, deps), state, nowMs);
   const rawCodes = result.codes;
   const previousRaw = Array.isArray(state.rawCodes) ? state.rawCodes : [];
-  result.codes = config.confirmRuns > 1 ? rawCodes.filter((code) => previousRaw.includes(code)) : rawCodes;
-  const healthy = result.codes.length === 0;
-  const codesKey = result.codes.join(",");
-  const notified = state.notified || { status: "ok", codes: "" };
+  const lossNow = rawCodes.filter((code) => LOSS_CODES.has(code));
+  const availability = rawCodes.filter((code) => !LOSS_CODES.has(code));
+  const confirmed = config.confirmRuns > 1 ? availability.filter((code) => previousRaw.includes(code)) : availability;
+
+  let incident = state.incident && typeof state.incident === "object" ? { ...state.incident } : null;
+  const evidence = union(confirmed, lossNow);
+  if (evidence.length > 0 && !incident) {
+    incident = { codes: [], lossCodes: [], lossAtMs: null, delivered: false, sentKey: "", openedMs: nowMs };
+  }
+  if (incident && lossNow.length > 0) {
+    incident.lossCodes = union(incident.lossCodes || [], lossNow);
+    incident.lossAtMs = nowMs;
+  }
+  const holdActive =
+    incident && Number.isFinite(incident.lossAtMs) && nowMs - incident.lossAtMs < config.lossHoldSeconds * 1000;
+  if (incident && !holdActive) incident.lossCodes = [];
+  if (incident) {
+    // Codes still attributed to the incident: current evidence, latched loss, and anything not yet reported.
+    incident.codes = union(evidence, incident.lossCodes || [], incident.delivered ? [] : incident.codes || []);
+  }
+  const unconfigured = notifyUrlProblem(config.notifyUrl) === "not_configured";
+  // Without a notification URL nothing can be reported off the host, so a clean incident closes
+  // locally (the journal keeps the evidence) instead of staying open forever.
+  if (incident && unconfigured && evidence.length === 0 && !holdActive) incident = null;
 
   let action = "none";
-  if (healthy) {
-    action = notified.status === "fail" ? "recovery" : "ok";
-  } else if (
-    notified.status !== "fail" ||
-    notified.codes !== codesKey ||
-    nowMs - (notified.atMs || 0) >= config.reminderSeconds * 1000
-  ) {
+  let body = "";
+  if (!incident) {
+    action = "ok";
+    body = notificationBody("ok");
+  } else if (incident.codes.length === 0) {
+    action = "recovery";
+    body = notificationBody("recovery", [], {}, incident.sentKey);
+  } else if (!incident.delivered || incident.sentKey !== incident.codes.join(",")) {
     action = "fail";
+    body = notificationBody("fail", incident.codes, result.detail);
   }
 
   let delivery = { ok: true };
-  if (action === "ok" && notifyUrlProblem(config.notifyUrl) === "not_configured") {
+  if (action === "ok" && unconfigured) {
     action = "none";
   }
   if (action !== "none") {
-    delivery = await notify(config, deps, action, notificationBody(action, result, notified));
+    delivery = await notify(config, deps, action, body);
   }
 
+  const essential = action === "recovery" || (action === "fail" && incident && !incident.delivered);
   const next = {
     counters: { ...(state.counters || {}), ...result.counters },
-    notified,
+    lossCheckedMs: result.lossChecked ? nowMs : state.lossCheckedMs,
+    incident,
     delivery: state.delivery || { consecutiveFailures: 0 },
     lastRunMs: nowMs,
     rawCodes,
-    lastCodes: codesKey,
   };
   if (action !== "none") {
     if (delivery.ok) {
       next.delivery = { consecutiveFailures: 0 };
-      next.notified = action === "fail" ? { status: "fail", codes: codesKey, atMs: nowMs } : { status: "ok", codes: "" };
+      if (action === "fail") {
+        incident.delivered = true;
+        incident.sentKey = incident.codes.join(",");
+      } else if (action === "recovery") {
+        next.incident = null;
+      }
     } else {
       next.delivery = {
         consecutiveFailures: (next.delivery.consecutiveFailures || 0) + 1,
@@ -385,18 +439,20 @@ async function run(options = {}) {
   }
   writeState(statePath, next);
 
+  const open = Boolean(next.incident);
   const summary = {
     event: "watchdog_run",
-    status: healthy ? "ok" : "fail",
-    codes: result.codes,
-    pendingConfirmation: rawCodes.filter((code) => !result.codes.includes(code)),
+    status: open ? "fail" : "ok",
+    codes: incident ? incident.codes : [],
+    pendingConfirmation: availability.filter((code) => !confirmed.includes(code)),
     detail: result.detail,
     action,
     delivered: delivery.ok,
     ...(delivery.ok ? {} : { reason: delivery.reason, consecutiveFailures: next.delivery.consecutiveFailures }),
   };
   log(JSON.stringify(summary));
-  return { exitCode: delivery.ok ? 0 : 1, summary };
+  // Exit 1 only when something essential could not be reported (opening failure or recovery).
+  return { exitCode: delivery.ok || !essential ? 0 : 1, summary };
 }
 
 module.exports = { evaluate, loadConfig, notifyUrlProblem, run, sumMetric, LOSS_FIELDS };
