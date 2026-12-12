@@ -1,0 +1,4 @@
+# Ingress with the logs site: the unchanged API Caddyfile (which holds the global options) first,
+# then the Grafana site.
+import /etc/caddy/Caddyfile.api
+import /etc/caddy/logs.caddy

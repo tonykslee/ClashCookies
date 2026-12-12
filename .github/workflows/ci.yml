@@ -157,7 +157,7 @@ jobs:
           head="$GITHUB_SHA"
           if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_HEAD_SHA" ]]; then head="$PR_HEAD_SHA"; fi
           changed_paths="$(git diff --name-only "$base" "$head")"
-          if printf '%s\n' "$changed_paths" | grep -Eq '^(ops/observability/|src/helper/logRedaction\.ts$|src/listeners/interactionCreate\.ts$|tests/victorialogsObservability\.test\.ts$|tests/interactionCreate\.test\.ts$|\.github/workflows/ci\.yml$)'; then
+          if printf '%s\n' "$changed_paths" | grep -Eq '^(ops/observability/|ops/ingress/|src/helper/logRedaction\.ts$|src/listeners/interactionCreate\.ts$|tests/victorialogsObservability\.test\.ts$|tests/interactionCreate\.test\.ts$|\.github/workflows/ci\.yml$)'; then
             echo 'run_observability=true' >> "$GITHUB_OUTPUT"
             echo 'Disposable observability acceptance: enabled for this change set' >> "$GITHUB_STEP_SUMMARY"
           else
@@ -183,6 +183,9 @@ jobs:
         env:
           OBSERVABILITY_EVIDENCE_FILE: ${{ runner.temp }}/clashcookies-observability-runtime-evidence.json
         run: bash ops/observability/scripts/accept-disposable-runtime.sh
+      - name: Run disposable Grafana ingress acceptance
+        if: steps.changes.outputs.run_full == 'true' && steps.changes.outputs.run_observability == 'true'
+        run: bash ops/observability/ingress/accept-disposable.sh
       - name: Upload disposable observability evidence
         if: steps.changes.outputs.run_full == 'true' && steps.changes.outputs.run_observability == 'true'
         uses: actions/upload-artifact@v4
