@@ -24,6 +24,7 @@ vi.mock("../src/helper/dozzleLogger", () => ({
 
 import {
   assessRepRoleSafety,
+  resolveRepRoleNotificationTarget,
   findRepRoleConflict,
   formatRepRoleReleaseSummary,
   noteRepRoleStateChanged,
@@ -92,7 +93,7 @@ function makeMember(
 }
 type FakeMember = ReturnType<typeof makeMember>;
 
-type RoleFlags = Partial<{ managed: boolean; editable: boolean; privileged: boolean; overwrite: boolean }>;
+type RoleFlags = Partial<{ managed: boolean; editable: boolean; privileged: boolean; overwrite: boolean; mentionable: boolean }>;
 
 function makeGuild(id: string, input: {
   members: FakeMember[];
@@ -130,6 +131,7 @@ function makeGuild(id: string, input: {
       id: roleId,
       guild: { id, channels: guild.channels },
       managed: flags.managed ?? false,
+      mentionable: flags.mentionable ?? true,
       editable: flags.editable ?? true,
       permissions: { has: () => flags.privileged ?? false },
     });
@@ -897,6 +899,91 @@ describe("TrackedClanRepRoleSyncService", () => {
       expect(
         await findRepRoleConflict({ roleId: "r1", guildId: GUILD_ID, clanTag: CLAN_A, pendingOtherRoleIds: ["r1"] }),
       ).toContain("same command");
+    });
+  });
+
+  describe("resolveRepRoleNotificationTarget", () => {
+    const bound = () => seed({ bindings: [{ tag: CLAN_A, repRoleId: "rep-a" }], reps: [], links: [] });
+
+    it("accepts the clan's own configured, safe, mentionable rep role", async () => {
+      const client = makeClient({ members: [] });
+      bound();
+      expect(await resolveRepRoleNotificationTarget(client, { clanTag: CLAN_A, repRoleId: "rep-a" })).toEqual({
+        ok: true,
+        roleId: "rep-a",
+      });
+    });
+
+    it("reports not configured, unset server, other-server and deleted roles without a target", async () => {
+      const client = makeClient({ members: [], otherGuild: { members: [], roles: { "foreign-role": {} } } });
+      bound();
+      expect(await resolveRepRoleNotificationTarget(client, { clanTag: CLAN_A, repRoleId: null })).toMatchObject({
+        ok: false,
+        reason: "rep_role_not_configured",
+      });
+      expect(await resolveRepRoleNotificationTarget(client, { clanTag: CLAN_A, repRoleId: "foreign-role" })).toMatchObject({
+        ok: false,
+        reason: "role_not_found",
+      });
+      expect(await resolveRepRoleNotificationTarget(client, { clanTag: CLAN_A, repRoleId: "deleted" })).toMatchObject({
+        ok: false,
+        reason: "role_not_found",
+      });
+      delete process.env.GUILD_ID;
+      expect(await resolveRepRoleNotificationTarget(client, { clanTag: CLAN_A, repRoleId: "rep-a" })).toMatchObject({
+        ok: false,
+        reason: "guild_not_configured",
+      });
+    });
+
+    it("rejects roles no longer bound to the clan, bound to another clan, or owned by another purpose", async () => {
+      const client = makeClient({ members: [] });
+      seed({ bindings: [], reps: [], links: [] });
+      expect(await resolveRepRoleNotificationTarget(client, { clanTag: CLAN_A, repRoleId: "rep-a" })).toMatchObject({
+        ok: false,
+        reason: "binding_changed",
+      });
+      seed({ bindings: [{ tag: CLAN_B, repRoleId: "rep-a" }], reps: [], links: [] });
+      expect(await resolveRepRoleNotificationTarget(client, { clanTag: CLAN_A, repRoleId: "rep-a" })).toMatchObject({
+        ok: false,
+        reason: "role_conflict",
+      });
+      seed({
+        bindings: [{ tag: CLAN_A, repRoleId: "rep-a" }],
+        reps: [],
+        links: [],
+        conflictClans: [{ tag: CLAN_B, clanRoleId: "rep-a" }],
+      });
+      expect(await resolveRepRoleNotificationTarget(client, { clanTag: CLAN_A, repRoleId: "rep-a" })).toMatchObject({
+        ok: false,
+        reason: "role_conflict",
+      });
+    });
+
+    it("rejects unsafe and non-mentionable roles, and fails closed on read errors", async () => {
+      bound();
+      const unsafe = makeClient({ members: [], roles: { "rep-a": { privileged: true } } });
+      const r = await resolveRepRoleNotificationTarget(unsafe, { clanTag: CLAN_A, repRoleId: "rep-a" });
+      expect(r.ok).toBe(false);
+      expect(!r.ok && r.reason.startsWith("role_unsafe")).toBe(true);
+
+      const quiet = makeClient({ members: [], roles: { "rep-a": { mentionable: false } } });
+      expect(await resolveRepRoleNotificationTarget(quiet, { clanTag: CLAN_A, repRoleId: "rep-a" })).toMatchObject({
+        ok: false,
+        reason: "role_not_mentionable",
+      });
+      quiet.guild.members.me = { permissions: { has: () => true } };
+      expect(await resolveRepRoleNotificationTarget(quiet, { clanTag: CLAN_A, repRoleId: "rep-a" })).toEqual({
+        ok: true,
+        roleId: "rep-a",
+      });
+
+      const client = makeClient({ members: [] });
+      prismaMock.trackedClan.findMany.mockRejectedValue(new Error("db down"));
+      expect(await resolveRepRoleNotificationTarget(client, { clanTag: CLAN_A, repRoleId: "rep-a" })).toMatchObject({
+        ok: false,
+        reason: "validation_read_failed",
+      });
     });
   });
 

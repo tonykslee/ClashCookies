@@ -57,7 +57,7 @@ describe("fwa bases checklist reminder service", () => {
         leaderChannelId: "leader-channel-1",
         notifyChannelId: "notify-channel-1",
         logChannelId: "log-channel-1",
-        clanRoleId: "role-1",
+        repRoleId: "role-1",
       },
     ]);
     prismaMock.currentWar.findMany.mockResolvedValue([
@@ -132,7 +132,7 @@ describe("fwa bases checklist reminder service", () => {
       clanShortName: "Alpha",
       destinationChannelId: "leader-channel-1",
       destinationChannelKind: "leader",
-      clanRoleId: "role-1",
+      repRoleId: "role-1",
       dueBucketHours: 3,
       remainingBucketHours: [1],
       warId: 1001,
@@ -155,7 +155,7 @@ describe("fwa bases checklist reminder service", () => {
         leaderChannelId: "leader-done",
         notifyChannelId: null,
         logChannelId: null,
-        clanRoleId: null,
+        repRoleId: null,
       },
       {
         tag: "#PYPL",
@@ -164,7 +164,7 @@ describe("fwa bases checklist reminder service", () => {
         leaderChannelId: "leader-open",
         notifyChannelId: null,
         logChannelId: null,
-        clanRoleId: null,
+        repRoleId: null,
       },
     ]);
     prismaMock.currentWar.findMany.mockResolvedValue([

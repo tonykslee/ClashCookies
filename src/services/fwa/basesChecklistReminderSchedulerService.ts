@@ -12,6 +12,7 @@ import {
   trackedMessageService,
   type FwaMatchChecklistBasesCompletionSnapshot,
 } from "../TrackedMessageService";
+import { resolveRepRoleNotificationTarget } from "../TrackedClanRepRoleSyncService";
 import {
   buildFwaBasesChecklistReminderContent,
   findPendingFwaBasesChecklistReminderCandidates,
@@ -62,12 +63,13 @@ function buildReminderTimeLeftLabel(battleDayStart: Date, nowMs: number): string
 function resolveReminderContent(input: {
   candidate: FwaBasesChecklistReminderCandidate;
   nowMs: number;
+  /** Validated clan rep role, or null to send without any role ping. */
+  pingRoleId: string | null;
 }): { content: string; allowedMentions: { parse: []; roles?: string[] } } {
   const clanLabel =
     input.candidate.clanShortName?.trim() ||
     input.candidate.clanName?.trim() ||
     input.candidate.clanTag;
-  const clanRoleId = String(input.candidate.clanRoleId ?? "").trim();
   return {
     content: buildFwaBasesChecklistReminderContent({
       clanLabel,
@@ -76,12 +78,35 @@ function resolveReminderContent(input: {
         input.candidate.battleDayStart,
         input.nowMs,
       ),
-      clanRoleId: clanRoleId || null,
+      pingRoleId: input.pingRoleId,
     }),
-    allowedMentions: clanRoleId
-      ? { roles: [clanRoleId], parse: [] }
+    allowedMentions: input.pingRoleId
+      ? { roles: [input.pingRoleId], parse: [] }
       : { parse: [] },
   };
+}
+
+/** Purpose: re-validate the configured clan rep role at send time; unusable roles mean "no ping", never a fallback role. */
+async function resolveReminderPingRole(
+  client: Client,
+  candidate: FwaBasesChecklistReminderCandidate,
+): Promise<{ roleId: string | null; reason: string }> {
+  try {
+    const target = await resolveRepRoleNotificationTarget(client, {
+      clanTag: candidate.clanTag,
+      repRoleId: candidate.repRoleId,
+    });
+    if (target.ok) return { roleId: target.roleId, reason: "ok" };
+    const message = `[fwa bases-check reminder] rep_role_ping_skipped guild=${candidate.guildId} clan=${candidate.clanTag} bucketHours=${candidate.dueBucketHours} roleId=${candidate.repRoleId ?? "none"} reason=${target.reason}${target.detail ? ` detail=${target.detail}` : ""}`;
+    if (target.reason === "rep_role_not_configured") dozzleLog.info(message);
+    else dozzleLog.warn(message);
+    return { roleId: null, reason: target.reason };
+  } catch (err) {
+    dozzleLog.warn(
+      `[fwa bases-check reminder] rep_role_ping_skipped guild=${candidate.guildId} clan=${candidate.clanTag} bucketHours=${candidate.dueBucketHours} roleId=${candidate.repRoleId ?? "none"} reason=validation_failed error=${formatError(err)}`,
+    );
+    return { roleId: null, reason: "validation_failed" };
+  }
 }
 
 function isMatchTypeMm(matchType: string | null | undefined): boolean {
@@ -367,7 +392,6 @@ export class FwaBasesChecklistReminderSchedulerService {
             bucketHours: candidate.dueBucketHours,
             destinationChannelId: candidate.destinationChannelId,
             destinationChannelKind: candidate.destinationChannelKind,
-            clanRoleId: candidate.clanRoleId,
             createdByUserId: "system",
             createdAtIso: new Date(nowMs).toISOString(),
           })
@@ -463,15 +487,17 @@ export class FwaBasesChecklistReminderSchedulerService {
           continue;
         }
 
+        const pingRole = await resolveReminderPingRole(this.client, candidate);
         const payload = resolveReminderContent({
           candidate,
           nowMs,
+          pingRoleId: pingRole.roleId,
         });
         try {
           await channel.send(payload);
           sent += 1;
           dozzleLog.info(
-            `[fwa bases-check reminder] reminder_sent guild=${candidate.guildId} clan=${candidate.clanTag} bucketHours=${candidate.dueBucketHours} destinationChannelId=${candidate.destinationChannelId} role_ping=${String(candidate.clanRoleId ?? "").trim() ? "yes" : "no"}`,
+            `[fwa bases-check reminder] reminder_sent guild=${candidate.guildId} clan=${candidate.clanTag} bucketHours=${candidate.dueBucketHours} destinationChannelId=${candidate.destinationChannelId} role_ping=${pingRole.roleId ? "yes" : "no"} role_ping_reason=${pingRole.reason}`,
           );
         } catch (err) {
           failed += 1;

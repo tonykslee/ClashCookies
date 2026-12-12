@@ -118,7 +118,7 @@ function configurePrismaRows(rows: any[] = []) {
       leaderChannelId: "leader-channel",
       notifyChannelId: null,
       logChannelId: null,
-      clanRoleId: "role-1",
+      repRoleId: "role-1",
     },
   ]);
   prismaMock.currentWar.findMany.mockResolvedValue([currentWarRow()]);
