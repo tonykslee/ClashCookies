@@ -479,13 +479,33 @@ export type RepRoleNotificationTarget =
  */
 export async function resolveRepRoleNotificationTarget(
   client: Client,
-  input: { clanTag: string; repRoleId: string | null | undefined },
+  input: {
+    clanTag: string;
+    repRoleId: string | null | undefined;
+    /** Reminder's guild; must be the configured server. */
+    guildId?: string | null;
+    /** Destination channel; when given, mention rights are evaluated for this channel (effective overwrites). */
+    channel?: {
+      guildId?: string | null;
+      guild?: { id?: string | null } | null;
+      permissionsFor?: (member: unknown) => { has: (flag: bigint) => boolean } | null;
+    } | null;
+  },
 ): Promise<RepRoleNotificationTarget> {
   const roleId = String(input.repRoleId ?? "").trim();
   if (!roleId) return { ok: false, reason: "rep_role_not_configured" };
   const clanTag = normalizeClanTag(input.clanTag);
   const guild = getConfiguredGuild(client);
   if (!guild) return { ok: false, reason: "guild_not_configured" };
+  if (input.guildId && input.guildId !== guild.id) {
+    return { ok: false, reason: "destination_guild_mismatch", detail: "the reminder's server is not the configured server" };
+  }
+  if (input.channel) {
+    const channelGuildId = input.channel.guildId ?? input.channel.guild?.id ?? null;
+    if (channelGuildId !== guild.id) {
+      return { ok: false, reason: "destination_guild_mismatch", detail: "the destination channel is not in the configured server" };
+    }
+  }
   const role = guild.roles.cache.get(roleId);
   if (!role) return { ok: false, reason: "role_not_found" };
 
@@ -508,11 +528,14 @@ export async function resolveRepRoleNotificationTarget(
   if (conflict) return { ok: false, reason: "role_conflict", detail: conflict };
   const unsafe = assessRepRoleSafety(role as unknown as RoleLike, guild.id);
   if (unsafe) return { ok: false, reason: `role_unsafe:${unsafe}`, detail: REP_ROLE_UNSAFE_MESSAGES[unsafe] };
-  const botCanMention =
-    Boolean((role as { mentionable?: boolean }).mentionable) ||
-    Boolean(guild.members.me?.permissions?.has(PermissionFlagsBits.MentionEveryone));
+  let botCanMention = Boolean((role as { mentionable?: boolean }).mentionable);
   if (!botCanMention) {
-    return { ok: false, reason: "role_not_mentionable", detail: "the role is not mentionable and the bot cannot mention all roles" };
+    const me = guild.members.me;
+    const perms = input.channel?.permissionsFor ? input.channel.permissionsFor(me) : me?.permissions;
+    botCanMention = Boolean(me && perms?.has(PermissionFlagsBits.MentionEveryone));
+  }
+  if (!botCanMention) {
+    return { ok: false, reason: "role_not_mentionable", detail: "the role is not mentionable and the bot cannot mention all roles in the destination" };
   }
   return { ok: true, roleId };
 }

@@ -197,6 +197,42 @@ describe("FwaBasesChecklistReminderSchedulerService", () => {
     );
   });
 
+  it("rechecks eligibility after role validation: confirmation or carryover during validation suppresses the send", async () => {
+    for (const status of ["confirmed", "carried_forward"]) {
+      vi.clearAllMocks();
+      plannerMocks.buildContent.mockReturnValue("REMINDER CONTENT");
+      plannerMocks.findPending.mockResolvedValue([makeCandidate()]);
+      let validating = false;
+      carryoverMock.resolve.mockImplementation(async () =>
+        validating
+          ? { status, rosterDigest: null }
+          : { status: "not_eligible", reason: "test", rosterDigest: null },
+      );
+      plannerMocks.resolveRepRole.mockImplementation(async () => {
+        validating = true;
+        return { ok: true, roleId: "role-1" };
+      });
+      const { client, send } = makeClient();
+      const scheduler = await createScheduler(client);
+      const counts = await scheduler.runCycle(new Date("2026-05-26T15:00:00.000Z").getTime());
+      expect(counts).toMatchObject({ sent: 0, skipped: 1 });
+      expect(send).not.toHaveBeenCalled();
+      expect(trackedMessageService.releaseFwaBasesChecklistReminderMarker).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("validates the destination channel and guild when resolving the ping role", async () => {
+    plannerMocks.findPending.mockResolvedValue([makeCandidate()]);
+    const channel = { isTextBased: () => true, send: vi.fn().mockResolvedValue({ id: "s" }), guildId: "guild-1" };
+    const { client } = makeClient({ channel });
+    const scheduler = await createScheduler(client);
+    await scheduler.runCycle(new Date("2026-05-26T15:00:00.000Z").getTime());
+    expect(plannerMocks.resolveRepRole).toHaveBeenCalledWith(
+      client,
+      expect.objectContaining({ guildId: "guild-1", channel }),
+    );
+  });
+
   it("sends without any ping and logs the reason when the rep role is unavailable", async () => {
     for (const reason of ["role_not_found", "role_conflict", "role_unsafe:managed", "binding_changed", "guild_not_configured"]) {
       vi.clearAllMocks();

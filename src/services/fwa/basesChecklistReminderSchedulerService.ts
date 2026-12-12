@@ -90,11 +90,14 @@ function resolveReminderContent(input: {
 async function resolveReminderPingRole(
   client: Client,
   candidate: FwaBasesChecklistReminderCandidate,
+  channel: unknown,
 ): Promise<{ roleId: string | null; reason: string }> {
   try {
     const target = await resolveRepRoleNotificationTarget(client, {
       clanTag: candidate.clanTag,
       repRoleId: candidate.repRoleId,
+      guildId: candidate.guildId,
+      channel: channel as Parameters<typeof resolveRepRoleNotificationTarget>[1]["channel"],
     });
     if (target.ok) return { roleId: target.roleId, reason: "ok" };
     const message = `[fwa bases-check reminder] rep_role_ping_skipped guild=${candidate.guildId} clan=${candidate.clanTag} bucketHours=${candidate.dueBucketHours} roleId=${candidate.repRoleId ?? "none"} reason=${target.reason}${target.detail ? ` detail=${target.detail}` : ""}`;
@@ -460,6 +463,10 @@ export class FwaBasesChecklistReminderSchedulerService {
           continue;
         }
 
+        // Resolve the ping target first: role validation is async, so the final completion/carryover
+        // recheck below must run after it and immediately before send.
+        const pingRole = await resolveReminderPingRole(this.client, candidate, channel);
+
         const completionBeforeSendLookup = await lookupBasesCompletion({
           candidate,
           syncMessageId: currentSyncIdentity,
@@ -487,7 +494,6 @@ export class FwaBasesChecklistReminderSchedulerService {
           continue;
         }
 
-        const pingRole = await resolveReminderPingRole(this.client, candidate);
         const payload = resolveReminderContent({
           candidate,
           nowMs,

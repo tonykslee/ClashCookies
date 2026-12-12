@@ -960,6 +960,32 @@ describe("TrackedClanRepRoleSyncService", () => {
       });
     });
 
+    it("evaluates mention rights in the destination channel and rejects foreign guilds/channels", async () => {
+      bound();
+      const client = makeClient({ members: [], roles: { "rep-a": { mentionable: false } } });
+      client.guild.members.me = { permissions: { has: () => true } };
+      const denied = { guildId: GUILD_ID, permissionsFor: () => ({ has: () => false }) };
+      const allowed = { guildId: GUILD_ID, permissionsFor: (m: unknown) => (m === client.guild.members.me ? { has: () => true } : null) };
+      expect(await resolveRepRoleNotificationTarget(client, { clanTag: CLAN_A, repRoleId: "rep-a", channel: denied })).toMatchObject({
+        ok: false,
+        reason: "role_not_mentionable",
+      });
+      expect(await resolveRepRoleNotificationTarget(client, { clanTag: CLAN_A, repRoleId: "rep-a", channel: allowed })).toEqual({
+        ok: true,
+        roleId: "rep-a",
+      });
+      expect(
+        await resolveRepRoleNotificationTarget(client, {
+          clanTag: CLAN_A,
+          repRoleId: "rep-a",
+          channel: { guildId: OTHER_GUILD_ID, permissionsFor: () => ({ has: () => true }) },
+        }),
+      ).toMatchObject({ ok: false, reason: "destination_guild_mismatch" });
+      expect(
+        await resolveRepRoleNotificationTarget(client, { clanTag: CLAN_A, repRoleId: "rep-a", guildId: OTHER_GUILD_ID, channel: allowed }),
+      ).toMatchObject({ ok: false, reason: "destination_guild_mismatch" });
+    });
+
     it("rejects unsafe and non-mentionable roles, and fails closed on read errors", async () => {
       bound();
       const unsafe = makeClient({ members: [], roles: { "rep-a": { privileged: true } } });
