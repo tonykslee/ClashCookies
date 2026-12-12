@@ -248,8 +248,6 @@ export type TranscriptTicket = Pick<
 export type TranscriptOptions = {
   /** Persisted recruitment records; omitted for tickets without recruitment. */
   verification?: VerificationAccount[];
-  /** Display names for reviewer ids, when known. */
-  people?: Record<string, string>;
   /** First and last archived message times, for the summary. */
   firstMessageAt?: Date | null;
   lastMessageAt?: Date | null;
@@ -272,10 +270,10 @@ function renderComponent(
   note: string | null,
   decidedBy: string | null,
   decidedAt: Date | null,
-  people: Record<string, string>,
 ): string {
   const decided = (status === "APPROVED" || status === "REJECTED") && decidedBy && decidedAt;
-  const who = decided ? `${plain(people[decidedBy] ?? decidedBy)} (${plain(decidedBy)})` : "—";
+  // Stable id only: a live name lookup would make the same records render differently.
+  const who = decided ? `user ${plain(decidedBy)}` : "—";
   const when = decided ? timeTag(decidedAt) : "—";
   const reasonText =
     status === "REJECTED" && reasons.length > 0
@@ -286,16 +284,49 @@ function renderComponent(
 }
 
 /** Purpose: the structured summary of submitted accounts, from persisted verification records only. */
-export function renderVerificationSummary(accounts: VerificationAccount[], people: Record<string, string> = {}): string {
+export function renderVerificationSummary(accounts: VerificationAccount[]): string {
   if (accounts.length === 0) return "";
   const rows = [...accounts]
     .sort((a, b) => (a.playerTag < b.playerTag ? -1 : a.playerTag > b.playerTag ? 1 : 0))
     .map((account) => {
       const weight = account.claimedWeight === null ? "—" : String(account.claimedWeight).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-      return `<tr><td data-label="Player"><strong>${plain(account.playerName ?? "Unknown")}</strong><div class="note">${plain(account.playerTag)}</div></td><td data-label="Submitted weight">${weight}</td>${renderComponent("Weight", account.weightStatus, account.weightRevision, account.weightReasons, account.weightNote, account.weightDecidedByUserId, account.weightDecidedAt, people)}${renderComponent("Base", account.baseStatus, account.baseRevision, account.baseReasons, account.baseNote, account.baseDecidedByUserId, account.baseDecidedAt, people)}</tr>`;
+      return `<tr><td data-label="Player"><strong>${plain(account.playerName ?? "Unknown")}</strong><div class="note">${plain(account.playerTag)}</div></td><td data-label="Submitted weight">${weight}</td>${renderComponent("Weight", account.weightStatus, account.weightRevision, account.weightReasons, account.weightNote, account.weightDecidedByUserId, account.weightDecidedAt)}${renderComponent("Base", account.baseStatus, account.baseRevision, account.baseReasons, account.baseNote, account.baseDecidedByUserId, account.baseDecidedAt)}</tr>`;
     })
     .join("");
   return `<section class="summary"><h2>Recruitment verification</h2><p class="note">Recorded decisions at archive time. Chat messages and earlier embeds are not used.</p><div class="table-wrap"><table><thead><tr><th>Player</th><th>Submitted weight</th><th>Weight status</th><th>Base status</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
+}
+
+/** Bump whenever the transcript layout or what it summarizes changes; it is part of the archive digest. */
+export const TRANSCRIPT_FORMAT_VERSION = 2;
+
+/**
+ * Purpose: the deterministic, persisted facts the document shows besides the messages (ticket
+ * summary and verification records, by stable ids, never looked-up names), plus the format version.
+ * Hashed into the archive digest, so an archive in another format or with different recorded
+ * decisions never matches, even with identical or empty history.
+ */
+export function transcriptIdentity(ticket: TranscriptTicket, verification: VerificationAccount[]): string {
+  const iso = (date: Date | null | undefined) => (date ? date.toISOString() : null);
+  return JSON.stringify({
+    format: TRANSCRIPT_FORMAT_VERSION,
+    ticket: [
+      ticket.number,
+      ticket.typeLabel,
+      ticket.openerUsername,
+      ticket.openerUserId,
+      ticket.closeRequestedByUserId ?? null,
+      iso(ticket.createdAt),
+      ticket.claimedByUserId ?? null,
+      iso(ticket.claimedAt),
+    ],
+    verification: [...verification]
+      .sort((a, b) => (a.playerTag < b.playerTag ? -1 : a.playerTag > b.playerTag ? 1 : 0))
+      .map((a) => [
+        a.playerTag, a.playerName, a.claimedWeight,
+        a.weightStatus, a.weightRevision, a.weightReasons, a.weightNote, a.weightDecidedByUserId, iso(a.weightDecidedAt),
+        a.baseStatus, a.baseRevision, a.baseReasons, a.baseNote, a.baseDecidedByUserId, iso(a.baseDecidedAt),
+      ]),
+  });
 }
 
 const STYLE = `:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#313338;color:#dbdee1;font:16px/1.375 "gg sans","Noto Sans","Helvetica Neue",Helvetica,Arial,sans-serif}main{max-width:62rem;margin:0 auto;padding:1rem}h1{font-size:1.4rem;margin:.2rem 0 1rem;color:#f2f3f5}h2{font-size:1.1rem;color:#f2f3f5;margin:.2rem 0}.summary,.ticket{background:#2b2d31;border-radius:8px;padding:1rem;margin-bottom:1rem}dl{display:grid;grid-template-columns:max-content 1fr;gap:.25rem 1rem;margin:0}dt{color:#949ba4}dd{margin:0;overflow-wrap:anywhere}.note,time,.uid{color:#949ba4;font-size:.8rem}.msg{display:flex;gap:1rem;padding:.35rem .5rem;border-radius:4px}.msg:hover{background:#2e3035}.avatar{flex:none;width:2.5rem;height:2.5rem;border-radius:50%;color:#fff;font-weight:600;display:flex;align-items:center;justify-content:center}.body{min-width:0;flex:1}header{display:flex;flex-wrap:wrap;align-items:baseline;gap:.5rem}.author{color:#f2f3f5;font-weight:500}.badge{background:#5865f2;color:#fff;border-radius:3px;font-size:.65rem;padding:0 .3rem}.text,.embed-desc,.field-value{overflow-wrap:anywhere}.text p,.embed-desc p,.field-value p{margin:0}h1.md,h2.md,h3.md{margin:.6rem 0 .2rem;color:#f2f3f5}h1.md{font-size:1.5rem}h2.md{font-size:1.25rem}h3.md{font-size:1.05rem}.subtext{font-size:.75rem;color:#949ba4}ul,ol{margin:.2rem 0;padding-left:1.6rem}blockquote{margin:.2rem 0;padding:0 .75rem;border-left:4px solid #4e5058}code{background:#1e1f22;border-radius:3px;padding:.1rem .3rem;font:.85em Consolas,Menlo,monospace}pre{background:#2b2d31;border:1px solid #1e1f22;border-radius:4px;padding:.5rem;overflow-x:auto;margin:.3rem 0}pre code{background:none;padding:0;white-space:pre}.mention{background:#3c4270;color:#c9cdfb;border-radius:3px;padding:0 .15rem}.spoiler{background:#1e1f22;border-radius:3px;padding:0 .15rem}.embed{max-width:32rem;background:#2b2d31;border-left:4px solid #4f545c;border-radius:4px;padding:.5rem .75rem;margin:.3rem 0}.embed-title{font-weight:600;color:#f2f3f5}.embed-author,.embed-footer{font-size:.8rem;color:#b5bac1}.fields{display:grid;grid-template-columns:repeat(3,1fr);gap:.5rem;margin-top:.4rem}.field{grid-column:1/-1}.field.inline{grid-column:auto}.field-name{font-weight:600;font-size:.85rem;color:#f2f3f5}.table-wrap{overflow-x:auto}table{border-collapse:collapse;width:100%}th,td{text-align:left;vertical-align:top;padding:.4rem .5rem;border-top:1px solid #3f4147}th{color:#949ba4;font-size:.8rem}.status{font-weight:600}.s-approved{color:#57f287}.s-rejected{color:#ed4245}.s-pending,.s-committing{color:#fee75c}@media (max-width:600px){main{padding:.5rem}table,tbody,tr,td{display:block;width:100%}thead{display:none}tr{border-top:1px solid #3f4147;padding:.4rem 0}td{border:0;padding:.2rem .25rem}td[data-label]::before{content:attr(data-label) ": ";color:#949ba4;font-size:.8rem}.msg{gap:.6rem;padding:.3rem 0}.avatar{width:2rem;height:2rem}.fields{grid-template-columns:1fr}.field.inline{grid-column:1/-1}dl{grid-template-columns:1fr}dt{margin-top:.3rem}.embed{max-width:100%}}`;
@@ -307,10 +338,9 @@ export function buildTranscriptDocument(
   options: TranscriptOptions = {},
 ): string {
   const title = plain(`Ticket #${ticket.number} · ${ticket.typeLabel}`);
-  const people = options.people ?? {};
   const entry = (label: string, value: string) => `<dt>${label}</dt><dd>${value}</dd>`;
   const user = (id: string | null | undefined, name?: string | null) =>
-    id ? `${plain(name ?? people[id] ?? id)} (${plain(id)})` : "unknown";
+    id ? (name ? `${plain(name)} (${plain(id)})` : plain(id)) : "unknown";
   const summary = [
     entry("Ticket", `#${ticket.number}`),
     entry("Type", plain(ticket.typeLabel)),
@@ -328,7 +358,7 @@ export function buildTranscriptDocument(
 <title>${title}</title>
 <style>${STYLE}</style>
 </head><body><main><h1>${title}</h1><section class="ticket"><h2>Ticket summary</h2><dl>${summary}</dl><p class="note">Attachments, images and links are not archived.</p></section>
-${renderVerificationSummary(options.verification ?? [], people)}<section class="ticket">
+${renderVerificationSummary(options.verification ?? [])}<section class="ticket">
 ${renderedMessages.join("")}</section></main></body></html>
 `;
 }

@@ -1125,7 +1125,7 @@ export async function handleTicketUnscheduleButton(interaction: ButtonInteractio
   await interaction.editReply({ content, allowedMentions: { parse: [] } });
 }
 
-/** Purpose: whether a button is a ticket archive message's Open Transcript button. */
+/** Purpose: whether a button is a ticket archive message's Download Transcript button. */
 export function isTicketTranscriptOpenCustomId(customId: string): boolean {
   return customId.startsWith(TICKET_TRANSCRIPT_OPEN_PREFIX);
 }
@@ -1147,7 +1147,7 @@ export async function handleTicketTranscriptOpenButton(interaction: ButtonIntera
     );
     const gz = name.endsWith(".gz") ? " This transcript is compressed (.gz): unzip it before opening." : "";
     await interaction.editReply({
-      content: `Ticket #${number} transcript. Open the downloaded .html file in your browser; it is self-contained and loads nothing external.${gz}`,
+      content: `Ticket #${number} transcript. Open the downloaded .html file in your browser; it is self-contained and loads nothing external.${gz} Do not share the link: until Discord expires it, anyone who has it can download the file.`,
       components: [row],
       allowedMentions: { parse: [] },
     });

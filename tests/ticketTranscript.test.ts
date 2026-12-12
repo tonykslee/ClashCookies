@@ -241,7 +241,6 @@ describe("transcript document", () => {
 
   it("has a ticket summary, a dark responsive layout and no way to run or load anything", () => {
     const html = buildTranscriptDocument(ticket, [renderTranscriptMessage(message())], {
-      people: { "600": "closer" },
       firstMessageAt: new Date("2026-12-01T10:01:00Z"),
       lastMessageAt: new Date("2026-12-01T11:00:00Z"),
     });
@@ -249,7 +248,7 @@ describe("transcript document", () => {
     for (const text of [
       "Ticket #12 · FWA Clan",
       "alice (500)",
-      "closer (600)",
+      "600",
       "2026-12-01 10:00 UTC",
       "Claimed by",
       "2026-12-01 11:00 UTC",
@@ -292,14 +291,14 @@ describe("recruitment verification summary", () => {
   });
 
   it("shows player, weight, statuses, reviewer, time and reasons from the records", () => {
-    const html = renderVerificationSummary([account()], { "900": "rep-one" });
+    const html = renderVerificationSummary([account()]);
 
     for (const text of [
       "Iron &lt;b&gt;Chief&lt;/b&gt;",
       "#2QG2C08UP",
       "150,000",
       "Approved",
-      "rep-one (900)",
+      "user 900",
       "2026-12-02 08:30 UTC",
       "Needs correction",
       "901",
@@ -320,13 +319,13 @@ describe("recruitment verification summary", () => {
     ]);
 
     expect(html).not.toContain("Approved");
-    expect(html).not.toMatch(/\(900\)|\(901\)|2026-12-02/);
+    expect(html).not.toMatch(/user 90[01]|2026-12-02/);
   });
 
   it("does not attribute a decision that has a reviewer but no timestamp", () => {
     const html = renderVerificationSummary([account({ weightDecidedAt: null })]);
 
-    expect(html).not.toContain("(900)");
+    expect(html).not.toContain("user 900");
   });
 
   it("is empty without recruitment and orders accounts by tag", () => {

@@ -984,7 +984,10 @@ export class TicketLifecycleService {
     if (!digest) return false;
     await requireNoThreads(channel);
     // Read last, to leave as little time as possible for anything to be posted unnoticed.
-    const history = await readTicketHistory(channel, () => hold({}));
+    const history = await readTicketHistory(channel, () => hold({}), {
+      ticket,
+      verification: await this.loadVerification(ticket.id),
+    });
     if (history.digest !== digest) return false;
 
     // Renewing the claim here stops a superseded worker before the irreversible step.
@@ -1029,10 +1032,8 @@ export class TicketLifecycleService {
     await this.requireArchiveDestination(guild, ticket);
     await requireNoThreads(channel);
     await lockTicketChannel(guild, channel);
-    // Persisted decisions only; recruitment writes need an OPEN ticket, so this is stable while closing.
-    const verification = await this.db.ticketRecruitmentAccount.findMany({ where: { ticketId: ticket.id }, orderBy: { playerTag: "asc" } });
-    const people = await this.reviewerNames(guild, verification);
-    const file = await captureTranscript(channel, ticket, () => hold({}), { verification, people });
+    // Persisted decisions only (no live name lookups); recruitment writes need an OPEN ticket, so they are stable while closing.
+    const file = await captureTranscript(channel, ticket, () => hold({}), await this.loadVerification(ticket.id));
     // Checked again immediately before uploading, since reading a long ticket takes a while.
     const { channel: destination, viewerRoleIds } = await this.requireArchiveDestination(guild, ticket);
     // The audience is fixed with the destination, so later routing changes never widen who may read it.
@@ -1059,20 +1060,9 @@ export class TicketLifecycleService {
     await hold({ transcriptMessageId: message.id });
   }
 
-  /** Purpose: reviewer display names for the summary; an unknown member is shown by id only. */
-  private async reviewerNames(guild: Guild, accounts: Array<{ weightDecidedByUserId: string | null; baseDecidedByUserId: string | null }>): Promise<Record<string, string>> {
-    const ids = new Set<string>();
-    for (const account of accounts) {
-      if (account.weightDecidedByUserId) ids.add(account.weightDecidedByUserId);
-      if (account.baseDecidedByUserId) ids.add(account.baseDecidedByUserId);
-    }
-    const names: Record<string, string> = {};
-    for (const id of [...ids].sort()) {
-      // Names are a convenience; a lookup failure never blocks archiving, the id is shown instead.
-      const member = await Promise.resolve(guild.members.cache?.get(id) ?? guild.members.fetch(id)).catch(() => null);
-      if (member?.user?.username) names[id] = member.user.username;
-    }
-    return names;
+  /** Purpose: the persisted verification records the transcript and its digest are built from. */
+  private loadVerification(ticketId: string) {
+    return this.db.ticketRecruitmentAccount.findMany({ where: { ticketId }, orderBy: { playerTag: "asc" } });
   }
 
   /**
