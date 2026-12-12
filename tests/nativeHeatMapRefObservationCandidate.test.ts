@@ -349,3 +349,40 @@ describe("NativeHeatMapRefObservationCandidateService", () => {
     expect(artifact.sourceCategory).toBe("retained_fwa_observations");
   });
 });
+
+/**
+ * #2296 freshness investigation. These pin CURRENT behaviour, including a known source-selection limitation:
+ * observations are deduplicated by (clanTag, rosterFingerprint) and ordered by first sighting.
+ */
+describe("identical-roster freshness", () => {
+  const at = (iso: string) => new Date(iso);
+  const eraPolicy30d = { ...eraPolicy, eraStartIso: "2026-10-22T00:00:00.000Z" };
+  const generate = (rows: unknown[]) => serviceWithRows(rows).service.generate({ evaluationAt, eraPolicy: eraPolicy30d, replay: true });
+
+  it("ages out an unchanged roster unless a new quality revision (such as a new opponent) confirms it", async () => {
+    const firstSeen = "2026-10-01T00:00:00.000Z";
+    const unconfirmed = makeObservation("#CLANA", firstSeen);
+    expect((await generate([unconfirmed])).observationAggregation!.selectedObservations).toEqual([]);
+
+    const confirmed = makeObservation("#CLANA", firstSeen, "roster", [
+      makeEvidence("#CLANA", firstSeen, "old-opponent"),
+      makeEvidence("#CLANA", "2026-11-20T00:00:00.000Z", "new-opponent"),
+    ]);
+    expect((await generate([confirmed])).observationAggregation!.selectedObservations[0]).toMatchObject({
+      lastConfirmedAtIso: "2026-11-20T00:00:00.000Z",
+      firstObservedAtIso: firstSeen,
+    });
+  });
+
+  it("selects the newer-first-seen roster after a clan reverts to an earlier exact roster (known limitation)", async () => {
+    const rosterA = makeObservation("#CLANA", "2026-11-01T00:00:00.000Z", "roster-a", [
+      makeEvidence("#CLANA", "2026-11-01T00:00:00.000Z", "a-first"),
+      // The source served A again after B; this revision confirms A but does not re-order it.
+      makeEvidence("#CLANA", "2026-11-20T00:00:00.000Z", "a-again"),
+    ], { id: "a" });
+    const rosterB = makeObservation("#CLANA", "2026-11-10T00:00:00.000Z", "roster-b", undefined, { id: "b" });
+    const selected = (await generate([rosterA, rosterB])).observationAggregation!.selectedObservations;
+    expect(at(selected[0]!.firstObservedAtIso)).toEqual(at("2026-11-10T00:00:00.000Z"));
+    expect(selected[0]!.observationId).toBe("b");
+  });
+});

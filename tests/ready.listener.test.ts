@@ -257,6 +257,11 @@ vi.mock("../src/services/HeatMapRefRebuildService", () => ({
   })),
 }));
 
+const nativeRegenRunTick = vi.hoisted(() => vi.fn().mockResolvedValue({ status: "skipped" }));
+vi.mock("../src/services/NativeHeatMapRefRegenerationService", () => ({
+  NativeHeatMapRefRegenerationService: vi.fn().mockImplementation(() => ({ runTick: nativeRegenRunTick })),
+}));
+
 vi.mock("../src/services/TodoSnapshotService", () => ({
   todoSnapshotService: {
     refreshActivatedTodoLinkedPlayerSnapshots: vi.fn().mockResolvedValue({
@@ -740,6 +745,12 @@ describe("ready listener startup", () => {
       }),
     );
     expect(cwlRegistryMock.rolloverCwlTrackedClanRegistryForSeason).toHaveBeenCalledTimes(1);
+  });
+
+  it("ticks native HeatMapRef regeneration from the sweep in the active runtime", async () => {
+    await runStartup();
+
+    expect(nativeRegenRunTick).toHaveBeenCalledWith(expect.objectContaining({ pollingMode: "active" }));
   });
 
   it.each([

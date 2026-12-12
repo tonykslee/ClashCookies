@@ -72,6 +72,8 @@ function generationRow(overrides: Record<string, unknown> = {}) {
   const row: Record<string, unknown> = {
     ...preview,
     generationId: "generation-1",
+    // Seed-fixed bands only ever existed under the historical v2 identity; v3 is canonical-layout only.
+    profileVersion: "native-reference-v2",
     status: "VERIFIED",
     createdAt: new Date("2026-11-24T03:00:00.000Z"),
     bands: preview.bands.map((band, ordinal) => ({ ordinal, ...band })),
@@ -99,7 +101,9 @@ function serviceFor(generation: Record<string, unknown>) {
 
 describe("native generation reads interpret the stored weight scheme", () => {
   it("reads an existing generation with its original scheme and reports it ineligible operationally", async () => {
-    const read = await serviceFor(generationRow()).readCurrent();
+    const row = generationRow() as { evaluationAt: string | Date };
+    // Read on the day it was produced: expiry is covered separately.
+    const read = await serviceFor(row).readCurrent({ now: new Date(row.evaluationAt) });
     expect(read.status).toBe("CURRENT");
     expect(read.weightScheme).toMatchObject({ schemeId: "fwa-defensive-weight", version: "v1", active: true });
     expect(read.eligibility).toEqual({ readable: true, operationallyEligible: false, reasons: ["operational_activation_not_approved"] });
