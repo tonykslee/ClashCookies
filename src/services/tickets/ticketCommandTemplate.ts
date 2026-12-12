@@ -14,6 +14,32 @@ export const TICKET_COMMAND_LIMITS = {
   maxCloseMinutes: 7 * 24 * 60,
 } as const;
 
+/**
+ * The stored template behind `!welcome<ABBR>`. It is never run as a shortcut itself: the clan name, link
+ * and mail channel are filled in from the tracked clan the abbreviation names. It deliberately is not
+ * `!welcome`, so a ticket command already configured under that name keeps working unchanged.
+ */
+export const WELCOME_TEMPLATE_TRIGGER = "!welcome-template";
+
+/** Purpose: whether a response uses `{mail_channel}` (or its spellings), which only the welcome template may. */
+export function usesMailChannel(response: string): boolean {
+  return [...String(response ?? "").matchAll(PLACEHOLDER_PATTERN)].some((match) => canonical(match[1]!) === "mail_channel");
+}
+
+/**
+ * Purpose: whether a saved command is the dynamic welcome template. The discriminator is the
+ * `{mail_channel}` placeholder, which no runnable command could ever save, so a runnable command that
+ * already has the template's name is never mistaken for it (or the reverse).
+ */
+export function isWelcomeTemplate(command: { trigger: string; response: string }): boolean {
+  return command.trigger === WELCOME_TEMPLATE_TRIGGER && usesMailChannel(command.response);
+}
+
+/** Purpose: whether a trigger is built in (`!help`, `!th10`-`!th19`) and so cannot be a custom shortcut. */
+export function isReservedTrigger(trigger: string): boolean {
+  return trigger === "!help" || /^!th1[0-9]$/.test(trigger);
+}
+
 export const DEFAULT_CLOSE_RESPONSE = "This ticket is scheduled to close {close_time}.";
 
 const TRIGGER_PATTERN = new RegExp(`^![a-z0-9][a-z0-9_-]{0,${TICKET_COMMAND_LIMITS.trigger - 2}}$`);
@@ -24,6 +50,8 @@ const ALIASES: Record<string, string> = {
   "ticket.user.name": "username",
   "clan name": "clan_name",
   "clan link": "clan_link",
+  "mail channel": "mail_channel",
+  "rr mail channel": "mail_channel",
 };
 
 /** Worst-case rendered width of each placeholder. */
@@ -34,6 +62,7 @@ const WIDTHS: Record<string, number> = {
   type: TICKET_LIMITS.label,
   clan_name: TICKET_COMMAND_LIMITS.clanName * 2,
   clan_link: TICKET_COMMAND_LIMITS.clanLink,
+  mail_channel: 23,
   close_time: 20,
 };
 
@@ -68,6 +97,8 @@ export function validateCommandContent(input: {
   clanName: string | null;
   clanLink: string | null;
   closes: boolean;
+  /** The welcome template takes its clan values from the tracked clan, not from the command. */
+  welcomeTemplate?: boolean;
 }): { response: string; clanName: string | null; clanLink: string | null } {
   const response = requireText(input.response, "Response", TICKET_COMMAND_LIMITS.response);
   const clanName = optionalText(input.clanName, "Clan name", TICKET_COMMAND_LIMITS.clanName);
@@ -86,8 +117,15 @@ export function validateCommandContent(input: {
   if (used.includes("close_time") && !input.closes) {
     throw new TicketConfigError("{close_time} only works in a delayed-close command.");
   }
-  if (used.includes("clan_name") && !clanName) throw new TicketConfigError("This response needs a clan name.");
-  if (used.includes("clan_link") && !clanLink) throw new TicketConfigError("This response needs a clan link.");
+  if (used.includes("mail_channel") && !input.welcomeTemplate) {
+    throw new TicketConfigError(
+      `{mail_channel} only works in the welcome template: \`/ticket command set trigger:${WELCOME_TEMPLATE_TRIGGER.slice(1)}\`.`,
+    );
+  }
+  if (!input.welcomeTemplate) {
+    if (used.includes("clan_name") && !clanName) throw new TicketConfigError("This response needs a clan name.");
+    if (used.includes("clan_link") && !clanLink) throw new TicketConfigError("This response needs a clan link.");
+  }
   const longest = response.replace(PLACEHOLDER_PATTERN, (_match, name: string) => "x".repeat(WIDTHS[canonical(name)]!));
   if (longest.length > TICKET_COMMAND_LIMITS.response) {
     throw new TicketConfigError(
@@ -112,6 +150,7 @@ export function renderCommandResponse(
   command: { response: string; clanName: string | null; clanLink: string | null },
   ticket: { openerUserId: string; openerUsername: string; number: number; typeLabel: string },
   closeAt: Date | null,
+  mailChannelId: string | null = null,
 ): string {
   const values: Record<string, string> = {
     user: `<@${ticket.openerUserId}>`,
@@ -120,6 +159,7 @@ export function renderCommandResponse(
     type: ticket.typeLabel,
     clan_name: escapeMarkdown(command.clanName ?? ""),
     clan_link: command.clanLink ?? "",
+    mail_channel: mailChannelId ? `<#${mailChannelId}>` : "",
     close_time: closeAt ? `<t:${Math.floor(closeAt.getTime() / 1000)}:R>` : "",
   };
   // One pass, so a value containing braces is never expanded again.
