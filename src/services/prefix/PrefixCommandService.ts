@@ -17,7 +17,7 @@ import { isTicketOpeningEnabled } from "../tickets/ticketAvailability";
 import {
   TICKET_COMMAND_LIMITS,
   WELCOME_TEMPLATE_TRIGGER,
-  isLegacyTemplateConflict,
+  isWelcomeTemplate,
   isReservedTrigger,
   renderCommandResponse,
 } from "../tickets/ticketCommandTemplate";
@@ -148,15 +148,15 @@ export class PrefixCommandService {
 
   /** Purpose: why a welcome cannot be posted for this clan in this ticket, or everything needed to post it. One rule for `!welcome<CLAN>` and `!help`. */
   private async welcomeStatus(guild: Guild, ticket: Ticket, template: TicketCommand | null, rows: ClanRow[]): Promise<WelcomeStatus> {
+    if (template && !isWelcomeTemplate(template)) {
+      return { ok: false, reason: "template_conflict", message: `A runnable ticket command named \`${WELCOME_TEMPLATE_TRIGGER}\` exists. Rename or remove it, then save the welcome template.` };
+    }
     if (template && template.typeIds.length > 0 && !template.typeIds.includes(ticket.typeId)) {
       return { ok: false, reason: "type_not_allowed", denied: true, message: "The welcome template is limited to other ticket types." };
     }
     if (rows.length > 1) return { ok: false, reason: "ambiguous", message: "More than one tracked clan uses this short name. Fix it with `/clan configure`." };
     if (!template) {
       return { ok: false, reason: "no_template", message: "No welcome message is configured. Create it with `/ticket command set trigger:welcome-template`." };
-    }
-    if (isLegacyTemplateConflict(template)) {
-      return { ok: false, reason: "template_conflict", message: `A runnable ticket command named \`${WELCOME_TEMPLATE_TRIGGER}\` exists. Rename or remove it, then save the welcome template.` };
     }
     const clan = rows[0]!;
     const clanLink = buildClanProfileUrl(clan.tag);
@@ -385,8 +385,8 @@ export class PrefixCommandService {
     const tokens = new Set(groups.filter((group) => !group.problem).map((group) => group.token));
     for (const command of commands) {
       const trigger = command.trigger;
-      if (trigger === WELCOME_TEMPLATE_TRIGGER) {
-        shadowed.set(trigger, isLegacyTemplateConflict(command) ? "name reserved for the welcome template: rename it" : "welcome template, not a typed command");
+      if (isWelcomeTemplate(command)) {
+        shadowed.set(trigger, "welcome template, not a typed command");
       } else if (isReservedTrigger(trigger)) {
         shadowed.set(trigger, "built-in command wins: rename it");
       } else if (/^!welcome[a-z0-9]+$/.test(trigger) && tokens.has(trigger.slice("!welcome".length))) {
@@ -441,7 +441,11 @@ export class PrefixCommandService {
   /** Purpose: audit one recognized attempt. Never throws, so an audit problem cannot repeat or undo the command. */
   private async record(context: Context, family: PrefixFamily, outcome: PrefixAuditEvent["outcome"], reason: string): Promise<void> {
     try {
-      const ticketContext = Boolean(await this.ticketOf(context).catch(() => null));
+      // Fail closed: if the context cannot be determined, the destination is assumed to be public.
+      const ticketContext = await this.ticketOf(context).then(
+        (ticket) => Boolean(ticket),
+        () => true,
+      );
       await context.audit({
         guildId: context.guild.id,
         channelId: context.message.channelId,

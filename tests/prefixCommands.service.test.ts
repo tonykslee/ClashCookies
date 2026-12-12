@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { Collection, PermissionsBitField } from "discord.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CommandPermissionService, COMMAND_PERMISSION_TARGETS } from "../src/services/CommandPermissionService";
@@ -6,6 +7,7 @@ import { PrefixAuditService, formatPrefixAuditLine } from "../src/services/prefi
 import { PrefixCommandService } from "../src/services/prefix/PrefixCommandService";
 import { parsePrefixCommand } from "../src/services/prefix/prefixParser";
 import { TicketCommandService } from "../src/services/tickets/TicketCommandService";
+import { renderCommandResponse, validateCommandContent } from "../src/services/tickets/ticketCommandTemplate";
 import { TicketConfigError } from "../src/services/tickets/ticketValidation";
 import { GUILD_ID, OTHER_ROLE_ID, STAFF_ROLE_ID } from "./helpers/ticketFakes";
 import { ADMIN, OPENER, STAFF, STRANGER, arrange } from "./helpers/ticketHarness";
@@ -824,5 +826,95 @@ describe("review corrections: guild boundary", () => {
     await permissions.removeRoleAccess("prefix:ticket", STAFF_ROLE_ID, GUILD_ID);
     await type("!hi", STAFF);
     expect(sent()).toHaveLength(1);
+  });
+});
+
+describe("review corrections: template discriminator", () => {
+  it("treats only a {mail_channel} response as the template, and a runnable !welcome-template keeps running", async () => {
+    const { type, sent, tickets, guild, db, events } = await setup();
+    await legacy(db, "!welcome-template", "plain {user}");
+    await type("!welcome-template", STAFF);
+    expect(sent().map((payload: any) => payload.content)).toEqual([`plain <@${OPENER}>`]);
+    await type("!welcomeRR", STAFF);
+    expect(sent()[1].content).toContain("Rename or remove it");
+    expect(events.at(-1)).toMatchObject({ reason: "template_conflict" });
+    await expect(tickets.save(guild, "welcome-template", { response: WELCOME })).rejects.toThrow("already exists");
+    expect((await tickets.find(GUILD_ID, "welcome-template"))?.response).toBe("plain {user}");
+  });
+
+  it("creates a runnable command under that name when no {mail_channel} is used, and keeps a template a template", async () => {
+    const { tickets, guild, type, sent, channel } = await setup();
+    await tickets.save(guild, "welcome-template", { response: WELCOME });
+    await expect(tickets.save(guild, "welcome-template", { response: "plain" })).rejects.toThrow("must keep");
+    await type("!welcome-template", STAFF);
+    expect(channel.send).not.toHaveBeenCalled();
+    // A patch without a response (for example types) leaves it a template.
+    await tickets.save(guild, "welcome-template", { typeKeys: ["support"] });
+    expect(sent()).toEqual([]);
+  });
+
+  it("does not mistake the template for a runnable command in help or the shadow report", async () => {
+    const { tickets, guild, service, type, sent } = await setup();
+    await tickets.save(guild, "welcome-template", { response: WELCOME });
+    const shadowed = await service.shadowedTicketCommands(await tickets.list(GUILD_ID));
+    expect(shadowed.get("!welcome-template")).toContain("welcome template");
+    await type("!help", STAFF);
+    expect(sent().map((payload: any) => payload.content).join("\n")).not.toContain("`!welcome-template`");
+  });
+});
+
+describe("review corrections: fail-closed audit privacy", () => {
+  it("treats an unknown ticket context as private for every family", async () => {
+    const { type, db, events, ordinary } = await setup();
+    vi.spyOn(db.ticket, "findUnique").mockRejectedValue(new Error("db down"));
+    await type("!th18", ADMIN, { channel: ordinary }).catch(() => undefined);
+    await type("!help", ADMIN, { channel: ordinary }).catch(() => undefined);
+    expect(events.length).toBeGreaterThan(0);
+    expect(events.every((event) => event.ticketContext === true)).toBe(true);
+    const line = formatPrefixAuditLine(events[0], new Date("2026-12-11T00:00:00Z"));
+    expect(line).not.toContain("<#");
+    expect(line).not.toContain("!th18");
+  });
+});
+
+describe("review corrections: shadowed legacy commands are not advertised", () => {
+  it("leaves legacy !help and !thNN commands out of the ticket shortcut list", async () => {
+    const { type, sent, tickets, guild, db } = await setup();
+    await legacy(db, "!help", "old help");
+    await legacy(db, "!th12", "old th");
+    await tickets.save(guild, "!hi", { response: "hello" });
+    await type("!help", STAFF);
+    const text = sent().map((payload: any) => payload.content).join("\n");
+    expect(text).toContain("`!hi` - posts a saved reply");
+    expect(text).not.toContain("`!th12`");
+    expect(text).not.toContain("`!help` - posts a saved reply");
+  });
+});
+
+describe("Rising Dawn welcome template in the docs", () => {
+  const docs = readFileSync("docs/ticket-shortcuts-and-search.md", "utf8");
+  const block = /Copy-ready Rising Dawn template[^\n]*\n\n```\n([\s\S]*?)\n```/.exec(docs)?.[1] ?? "";
+
+  it("is complete, saves as the template, and renders the owner's wording", async () => {
+    expect(block).toContain("See you on the other side!");
+    expect(block).toContain("{mail_channel} - FWA War outcomes will be posted here and in game.");
+    expect(block).toContain("https://discord.com/channels/1324040917602013261/1325247418404569179");
+    const content = validateCommandContent({ response: block, clanName: null, clanLink: null, closes: false, welcomeTemplate: true });
+    const rendered = renderCommandResponse(
+      { response: content.response, clanName: "Rising Dawn", clanLink: "https://link.clashofclans.com/en/?action=OpenClanProfile&tag=2QG2C08UP" },
+      { openerUserId: OPENER, openerUsername: "alice", number: 1, typeLabel: "FWA" },
+      null,
+      MAIL_CHANNEL,
+    );
+    expect(rendered.startsWith(`<@${OPENER}>\n# :risingdawn: Welcome to [Rising Dawn](https://link.clashofclans.com/en/?action=OpenClanProfile&tag=2QG2C08UP) alice!`)).toBe(true);
+    expect(rendered).toContain(`<#${MAIL_CHANNEL}> - FWA War outcomes`);
+    expect(rendered.length).toBeLessThanOrEqual(2000);
+  });
+
+  it("saves through the ticket command mechanism and posts end to end", async () => {
+    const { type, sent, tickets, guild } = await setup();
+    await tickets.save(guild, "welcome-template", { response: block });
+    await type("!welcomeRR", STAFF);
+    expect(sent()[0].content).toContain("We are excited to welcome you into our family.");
   });
 });

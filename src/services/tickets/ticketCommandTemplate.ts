@@ -21,14 +21,18 @@ export const TICKET_COMMAND_LIMITS = {
  */
 export const WELCOME_TEMPLATE_TRIGGER = "!welcome-template";
 
-/** Purpose: whether a saved command is really a runnable shortcut that happens to use the template's name. */
-export function isLegacyTemplateConflict(command: {
-  clanName: string | null;
-  clanLink: string | null;
-  roleIds: string[];
-  closeAfterMinutes: number | null;
-}): boolean {
-  return Boolean(command.clanName || command.clanLink || command.roleIds.length > 0 || command.closeAfterMinutes !== null);
+/** Purpose: whether a response uses `{mail_channel}` (or its spellings), which only the welcome template may. */
+export function usesMailChannel(response: string): boolean {
+  return [...String(response ?? "").matchAll(PLACEHOLDER_PATTERN)].some((match) => canonical(match[1]!) === "mail_channel");
+}
+
+/**
+ * Purpose: whether a saved command is the dynamic welcome template. The discriminator is the
+ * `{mail_channel}` placeholder, which no runnable command could ever save, so a runnable command that
+ * already has the template's name is never mistaken for it (or the reverse).
+ */
+export function isWelcomeTemplate(command: { trigger: string; response: string }): boolean {
+  return command.trigger === WELCOME_TEMPLATE_TRIGGER && usesMailChannel(command.response);
 }
 
 /** Purpose: whether a trigger is built in (`!help`, `!th10`-`!th19`) and so cannot be a custom shortcut. */
@@ -114,7 +118,9 @@ export function validateCommandContent(input: {
     throw new TicketConfigError("{close_time} only works in a delayed-close command.");
   }
   if (used.includes("mail_channel") && !input.welcomeTemplate) {
-    throw new TicketConfigError(`{mail_channel} only works in the \`${WELCOME_TEMPLATE_TRIGGER}\` welcome template.`);
+    throw new TicketConfigError(
+      `{mail_channel} only works in the welcome template: \`/ticket command set trigger:${WELCOME_TEMPLATE_TRIGGER.slice(1)}\`.`,
+    );
   }
   if (!input.welcomeTemplate) {
     if (used.includes("clan_name") && !clanName) throw new TicketConfigError("This response needs a clan name.");

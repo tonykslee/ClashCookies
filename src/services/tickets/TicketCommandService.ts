@@ -15,7 +15,8 @@ import {
   DEFAULT_CLOSE_RESPONSE,
   TICKET_COMMAND_LIMITS,
   WELCOME_TEMPLATE_TRIGGER,
-  isLegacyTemplateConflict,
+  isWelcomeTemplate,
+  usesMailChannel,
   isReservedTrigger,
   normalizeTrigger,
   parseTrigger,
@@ -65,11 +66,20 @@ export class TicketCommandService {
     if (!current && isReservedTrigger(trigger)) {
       throw new TicketConfigError(`\`${trigger}\` is a built-in \`!\` command and cannot be a ticket command.`);
     }
-    const isWelcome = trigger === WELCOME_TEMPLATE_TRIGGER;
-    if (isWelcome && current && isLegacyTemplateConflict(current)) {
-      throw new TicketConfigError(
-        `A runnable ticket command named \`${trigger}\` already exists. Remove or rename it before using this name for the welcome template.`,
-      );
+    // `{mail_channel}` is what makes a command the welcome template; see isWelcomeTemplate.
+    const isWelcome =
+      trigger === WELCOME_TEMPLATE_TRIGGER && usesMailChannel(patch.response ?? current?.response ?? "");
+    if (trigger === WELCOME_TEMPLATE_TRIGGER && current) {
+      if (isWelcome && !isWelcomeTemplate(current)) {
+        throw new TicketConfigError(
+          `A runnable ticket command named \`${trigger}\` already exists. Remove or rename it before using this name for the welcome template.`,
+        );
+      }
+      if (!isWelcome && isWelcomeTemplate(current)) {
+        throw new TicketConfigError(
+          `\`${trigger}\` is the welcome template and must keep \`{mail_channel}\`. Remove it first to use the name for a runnable command.`,
+        );
+      }
     }
     if (isWelcome) {
       if (patch.action === "delayed-close" || patch.closeAfterMinutes !== undefined) {
@@ -152,13 +162,13 @@ export class TicketCommandService {
     const guild = message.guild;
     if (!guild || message.author.bot || message.webhookId) return false;
     const trigger = parseTrigger(message.content);
-    if (!trigger || trigger === WELCOME_TEMPLATE_TRIGGER) return false;
+    if (!trigger) return false;
     const ticket = await this.db.ticket.findUnique({ where: { channelId: message.channelId } });
     if (!ticket || ticket.guildId !== guild.id || ticket.status !== "OPEN") return false;
     const command = await this.db.ticketCommand.findUnique({
       where: { guildId_trigger: { guildId: guild.id, trigger } },
     });
-    if (!command) return false;
+    if (!command || isWelcomeTemplate(command)) return false;
 
     const channel = message.channel as TextChannel;
     // An audit problem must never repeat or undo what the command already did.
@@ -212,7 +222,8 @@ export class TicketCommandService {
     const commands = await this.db.ticketCommand.findMany({ where: { guildId: guild.id }, orderBy: { trigger: "asc" } });
     const eligible = commands.filter(
       (command) =>
-        command.trigger !== WELCOME_TEMPLATE_TRIGGER &&
+        !isWelcomeTemplate(command) &&
+        !isReservedTrigger(command.trigger) &&
         (command.typeIds.length === 0 || command.typeIds.includes(ticket.typeId)),
     );
     if (eligible.length === 0) return [];

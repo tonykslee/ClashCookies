@@ -30,20 +30,22 @@ Each welcome variant is its own command with its own clan name and link, for exa
 
 One saved template serves every clan: `/ticket command set trigger:welcome-template` (opens a form, no `clan-name`, `clan-link`, `roles` or delayed close). Staff then type `!welcome` followed by a tracked clan's **uppercase** short name (set with `/clan configure short-name`), for example `!welcomeRR`, as a whole message in an open ticket. Dusk posts the template with the clan's name, in-game link and **mail channel** (`/clan configure mail-channel`), then deletes the typed command, in that order. If sending fails the command is left in place; if only the delete fails, nothing is posted twice and the failure is logged and audited.
 
-In addition to the placeholders above, the welcome template supports `{mail_channel}` (also written `{mail channel}` or `{RR mail channel}`), and `:name:` shortcodes for the bot's application emoji are expanded (existing `<:name:id>` syntax is used as written). Guild-specific text, the guide link and emoji all live in the template, not in code. Example (the Rising Dawn wording):
+In addition to the placeholders above, the welcome template supports `{mail_channel}` (also written `{mail channel}` or `{RR mail channel}`), and `:name:` shortcodes for the bot's application emoji are expanded (existing `<:name:id>` syntax is used as written). Guild-specific text, the guide link and emoji all live in the template, not in code. Copy-ready Rising Dawn template (paste it into the form that `/ticket command set trigger:welcome-template` opens; it uses only supported placeholders, and `:risingdawn:` and `:crown:` must be bot application emoji names, or replace them with `<:name:id>` tokens):
 
 ```
-{ticket.user}
-# :risingdawn: Welcome to [{clan name}]({clan link}) {ticket.user.name}!
+{user}
+# :risingdawn: Welcome to [{clan_name}]({clan_link}) {username}!
 
-We are excited to welcome you into our family. If you have any questions, first check <your guide link>. ...
+We are excited to welcome you into our family. If you have any questions, first check https://discord.com/channels/1324040917602013261/1325247418404569179. If you still need help after that, you can ping a :crown: FWA Rep. Don't be afraid to ask questions even a month down the road! Ensure your FWA Base is active when joining. When requesting to join the clan, mention your discord username and let us know when you request to join the clan.
 
-{RR mail channel} - FWA War outcomes will be posted here and in game.
+{mail_channel} - FWA War outcomes will be posted here and in game.
 
 See you on the other side!
 ```
 
-The command is case-sensitive (`!welcomerr` is ignored), needs a staff member of that ticket (or an Administrator) in an **open** ticket, and also respects the `!welcome commands` entry in `/permission`. A short name shared by two clans, an unusable short name, a missing template, or a missing or foreign mail channel gets an explanation instead of a guess. The template is stored as `!welcome-template` and is never runnable; a runnable `!welcome` command you already have keeps working, and saving the template refuses to overwrite a runnable command that already has the template's name. Existing per-clan commands such as `!welcomeak` keep working unchanged when typed in lowercase. Typing `!welcomeAK` with the uppercase abbreviation of a tracked clan runs the built-in instead, and `/ticket command list` flags such saved commands (and legacy `!help`/`!thNN` ones) so nothing is shadowed silently. Triggers `!help` and `!th10`-`!th19` are built in and cannot be created as new ticket commands.
+`{mail_channel}` is what makes a saved command the welcome template: only that name accepts it, and a response containing it is never run as a typed shortcut. A runnable ticket command that already uses the name `!welcome-template` keeps working, and saving the template over it (or turning the template back into a runnable command) is refused until you remove or rename one of them.
+
+The command is case-sensitive (`!welcomerr` is ignored), needs a staff member of that ticket (or an Administrator) in an **open** ticket, and also respects the `!welcome commands` entry in `/permission`. A short name shared by two clans, an unusable short name, a missing template, or a missing or foreign mail channel gets an explanation instead of a guess. The template is stored as `!welcome-template`; a runnable `!welcome` command you already have keeps working. Existing per-clan commands such as `!welcomeak` keep working unchanged when typed in lowercase. Typing `!welcomeAK` with the uppercase abbreviation of a tracked clan runs the built-in instead, and `/ticket command list` flags such saved commands (and legacy `!help`/`!thNN` ones, which `!help` no longer lists because they cannot run) so nothing is shadowed silently. Triggers `!help` and `!th10`-`!th19` are built in and cannot be created as new ticket commands.
 
 ## Delayed closing
 
