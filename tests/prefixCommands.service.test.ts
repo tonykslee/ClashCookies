@@ -1,4 +1,4 @@
-import { Collection } from "discord.js";
+import { Collection, PermissionsBitField } from "discord.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CommandPermissionService, COMMAND_PERMISSION_TARGETS } from "../src/services/CommandPermissionService";
 import { emojiResolverService } from "../src/services/emoji/EmojiResolverService";
@@ -10,7 +10,9 @@ import { TicketConfigError } from "../src/services/tickets/ticketValidation";
 import { GUILD_ID, OTHER_ROLE_ID, STAFF_ROLE_ID } from "./helpers/ticketFakes";
 import { ADMIN, OPENER, STAFF, STRANGER, arrange } from "./helpers/ticketHarness";
 
-const DEV = { POLLING_ENV: "dev" } as NodeJS.ProcessEnv;
+const MULTI = "500000000000000020";
+
+const DEV = { POLLING_ENV: "dev", GUILD_ID } as NodeJS.ProcessEnv;
 const MAIL_CHANNEL = "600000000000000001";
 const ORDINARY_CHANNEL = "600000000000000002";
 const LINK_TH18 = "https://link.clashofclans.com/en?action=OpenLayout&id=TH18%3AWB%3AAAAA";
@@ -45,8 +47,16 @@ function fakeClans(rows: Array<Record<string, any>>) {
 async function setup(options: { clans?: Array<Record<string, any>>; env?: NodeJS.ProcessEnv } = {}) {
   const base = await arrange();
   const { db, guild, lifecycle, channel } = base;
+  // Real members always hold @everyone as well as their own roles.
+  const baseFetch = guild.members.fetch;
+  guild.members.fetch = vi.fn(async (options: any) => {
+    const member = await baseFetch(options);
+    member.roles.cache.set(GUILD_ID, { id: GUILD_ID });
+    return member;
+  });
   guild.channelMap[MAIL_CHANNEL] = { id: MAIL_CHANNEL, guildId: GUILD_ID } as any;
   guild.channelMap[ORDINARY_CHANNEL] = { id: ORDINARY_CHANNEL, guildId: GUILD_ID } as any;
+  base.members.set(MULTI, { roleIds: [STAFF_ROLE_ID, OTHER_ROLE_ID] });
   const tickets = new TicketCommandService(db, lifecycle, DEV);
   const permissions = new CommandPermissionService(fakeSettings());
   const findCanonical = vi.fn(async ({ townhall }: { townhall: number }) =>
@@ -84,7 +94,7 @@ async function setup(options: { clans?: Array<Record<string, any>>; env?: NodeJS
     return message;
   };
   const sent = (target: any = channel) => target.send.mock.calls.map(([payload]: any[]) => payload);
-  const welcomeTemplate = () => tickets.save(guild, "welcome", { response: WELCOME });
+  const welcomeTemplate = () => tickets.save(guild, "welcome-template", { response: WELCOME });
   return { ...base, tickets, permissions, findCanonical, events, audit, clans, service, ordinary, type, sent, welcomeTemplate };
 }
 
@@ -366,7 +376,7 @@ describe("!welcome", () => {
   });
 
   it.each([
-    ["no template configured", async () => undefined, "no_template", "/ticket command set trigger:welcome"],
+    ["no template configured", async () => undefined, "no_template", "/ticket command set trigger:welcome-template"],
     [
       "a clan without a mail channel",
       async (s: any) => {
@@ -406,10 +416,10 @@ describe("!welcome", () => {
 
   it("validates and stores the template through the ticket command mechanism", async () => {
     const { tickets, guild } = await setup();
-    const saved = await tickets.save(guild, "welcome", { response: WELCOME });
-    expect(saved).toMatchObject({ trigger: "!welcome", closeAfterMinutes: null, clanName: null, clanLink: null });
-    await expect(tickets.save(guild, "welcome", { response: "{mail_channel}", clanName: "X" })).rejects.toThrow(TicketConfigError);
-    await expect(tickets.save(guild, "welcome", { action: "delayed-close" })).rejects.toThrow("cannot close");
+    const saved = await tickets.save(guild, "welcome-template", { response: WELCOME });
+    expect(saved).toMatchObject({ trigger: "!welcome-template", closeAfterMinutes: null, clanName: null, clanLink: null });
+    await expect(tickets.save(guild, "welcome-template", { response: "{mail_channel}", clanName: "X" })).rejects.toThrow(TicketConfigError);
+    await expect(tickets.save(guild, "welcome-template", { action: "delayed-close" })).rejects.toThrow("cannot close");
     await expect(tickets.save(guild, "other", { response: "see {RR mail channel}" })).rejects.toThrow("welcome template");
   });
 });
@@ -418,7 +428,7 @@ describe("custom ticket commands", () => {
   it("never runs the stored welcome template as a shortcut", async () => {
     const { type, channel, welcomeTemplate } = await setup();
     await welcomeTemplate();
-    await type("!welcome", STAFF);
+    await type("!welcome-template", STAFF);
     expect(channel.send).not.toHaveBeenCalled();
   });
 
@@ -516,7 +526,7 @@ describe("!help", () => {
     expect(messages.length).toBeGreaterThan(1);
     expect(messages.length).toBeLessThanOrEqual(3);
     expect(messages.every((payload: any) => payload.content.length <= 2000)).toBe(true);
-    expect(messages.map((payload: any) => payload.content).join("\n")).toContain("unavailable because of a conflict");
+    expect(messages.map((payload: any) => payload.content).join("\n")).toContain("`!dup`: shared by more than one tracked clan");
   });
 
   it("respects the help policy", async () => {
@@ -563,5 +573,256 @@ describe("audit routing", () => {
     expect(JSON.stringify(events)).not.toContain("Welcome to");
     expect(JSON.stringify(events)).not.toContain("OpenClanProfile");
     expect(JSON.stringify(events)).not.toContain("alice");
+  });
+});
+
+describe("review corrections: permissions with realistic roles", () => {
+  it("restricts a member who holds @everyone, staff and an unrelated role when the staff role is excluded", async () => {
+    const { type, sent, tickets, guild, permissions, events } = await setup();
+    await tickets.save(guild, "!hi", { response: "hello" });
+    await type("!hi", MULTI);
+    expect(sent()).toHaveLength(1);
+    await permissions.removeRoleAccess("prefix:ticket", STAFF_ROLE_ID, GUILD_ID);
+    await type("!hi", MULTI);
+    await type("!hi", STAFF);
+    expect(sent()).toHaveLength(1);
+    expect(events.filter((event) => event.reason === "policy")).toHaveLength(2);
+    await type("!hi", ADMIN); // administrators bypass
+    expect(sent()).toHaveLength(2);
+    await permissions.addRoleAccess("prefix:ticket", STAFF_ROLE_ID, GUILD_ID);
+    await type("!hi", MULTI);
+    expect(sent()).toHaveLength(3);
+  });
+
+  it("restricts welcomes the same way, and an @everyone exclusion closes the family", async () => {
+    const { type, channel, welcomeTemplate, permissions } = await setup();
+    await welcomeTemplate();
+    await permissions.removeRoleAccess("prefix:welcome", STAFF_ROLE_ID, GUILD_ID);
+    await type("!welcomeRR", MULTI);
+    expect(channel.send).not.toHaveBeenCalled();
+    await permissions.addRoleAccess("prefix:welcome", STAFF_ROLE_ID, GUILD_ID);
+    await permissions.removeRoleAccess("prefix:welcome", GUILD_ID, GUILD_ID);
+    await type("!welcomeRR", MULTI);
+    expect(channel.send).not.toHaveBeenCalled();
+  });
+
+  it("leaves slash-command evaluation and unrelated targets unchanged", async () => {
+    const permissions = new CommandPermissionService(fakeSettings());
+    await permissions.removeRoleAccess("ticket:search", STAFF_ROLE_ID, GUILD_ID);
+    const interaction: any = {
+      user: { id: "1" },
+      guildId: GUILD_ID,
+      inGuild: () => true,
+      memberPermissions: new PermissionsBitField(0n),
+      member: { roles: [STAFF_ROLE_ID, OTHER_ROLE_ID] },
+    };
+    // Existing per-role semantics: another allowed role still grants access to a slash target.
+    expect(await permissions.canUseAnyTarget(["help"], interaction)).toBe(true);
+    await permissions.removeRoleAccess("help", STAFF_ROLE_ID, GUILD_ID);
+    expect(await permissions.canUseAnyTarget(["help"], interaction)).toBe(true);
+  });
+});
+
+/** Purpose: save a command the way an older release could have, bypassing today's checks. */
+async function legacy(db: any, trigger: string, response: string, extra: Record<string, unknown> = {}) {
+  await db.ticketCommand.upsert({
+    where: { guildId_trigger: { guildId: GUILD_ID, trigger } },
+    create: { guildId: GUILD_ID, trigger, response, clanName: null, clanLink: null, closeAfterMinutes: null, roleIds: [], typeIds: [], ...extra },
+    update: {},
+  });
+}
+
+/** Purpose: limit a saved command to a ticket type the open ticket does not have. */
+function restrictToOtherType(db: any, trigger: string) {
+  db.tables.command.find((row: any) => row.trigger === trigger).typeIds = ["some-other-type"];
+}
+
+describe("review corrections: trigger collisions", () => {
+
+  it("keeps an existing runnable !welcome command and never turns it into the template", async () => {
+    const { type, sent, tickets, guild } = await setup();
+    await tickets.save(guild, "!welcome", { response: "Hi {user} from {clan_name}", clanName: "Old Clan" });
+    await type("!welcome", STAFF);
+    expect(sent().map((payload: any) => payload.content)).toEqual([`Hi <@${OPENER}> from Old Clan`]);
+    expect(await tickets.find(GUILD_ID, "welcome-template")).toBeNull();
+  });
+
+  it("refuses to save the template over a runnable command with that name and reports it at use", async () => {
+    const { type, sent, tickets, guild, db, events } = await setup();
+    await legacy(db, "!welcome-template", "x {clan_name}", { clanName: "Legacy" });
+    await expect(tickets.save(guild, "welcome-template", { response: WELCOME })).rejects.toThrow("already exists");
+    await type("!welcomeRR", STAFF);
+    expect(sent()[0].content).toContain("Rename or remove it");
+    expect(events.at(-1)).toMatchObject({ outcome: "failure", reason: "template_conflict" });
+    void db;
+  });
+
+  it("lets the built-in welcome win over a legacy lowercase welcome command only for the uppercase spelling", async () => {
+    const { type, sent, tickets, guild, welcomeTemplate } = await setup();
+    await welcomeTemplate();
+    await tickets.save(guild, "!welcomerr", { response: "legacy welcome" });
+    await type("!welcomerr", STAFF);
+    expect(sent().map((payload: any) => payload.content)).toEqual(["legacy welcome"]);
+    await type("!welcomeRR", STAFF);
+    expect(sent()[1].content).toContain("Welcome to [Rising Dawn]");
+  });
+
+  it("reports saved commands that a built-in now wins over instead of hiding it", async () => {
+    const { service, tickets, guild, db } = await setup();
+    await legacy(db, "!help", "old help");
+    await legacy(db, "!th12", "old th");
+    await tickets.save(guild, "!welcomerr", { response: "legacy welcome" });
+    await tickets.save(guild, "!rr", { response: "legacy rr" });
+    await tickets.save(guild, "welcome-template", { response: WELCOME });
+    const shadowed = await service.shadowedTicketCommands(await tickets.list(GUILD_ID));
+    expect([...shadowed.keys()].sort()).toEqual(["!help", "!rr", "!th12", "!welcome-template", "!welcomerr"]);
+    expect(shadowed.get("!help")).toContain("built-in");
+    expect(shadowed.get("!welcomerr")).toContain("!welcomeRR");
+  });
+
+  it("runs the built-in !help and !th18 even when an older release saved a command with that name", async () => {
+    const { type, sent, db } = await setup();
+    await legacy(db, "!help", "old help");
+    await type("!help", STAFF);
+    expect(sent()[0].content).toContain("Dusk `!` commands");
+    await legacy(db, "!th18", "old th");
+    await type("!th18", ADMIN);
+    expect(sent().at(-1).content).toBe(`<${LINK_TH18}>`);
+  });
+});
+
+describe("review corrections: audit completeness and privacy", () => {
+  it("marks ticket activity so the public log omits the channel and the exact trigger", async () => {
+    const { type, tickets, guild, welcomeTemplate, events, ordinary } = await setup();
+    await welcomeTemplate();
+    await tickets.save(guild, "!hi", { response: "hello" });
+    await type("!welcomeRR", STAFF);
+    await type("!hi", STAFF);
+    await type("!th18", ADMIN);
+    await type("!th18", ADMIN, { channel: ordinary });
+    expect(events.map((event) => event.ticketContext)).toEqual([true, true, true, false]);
+    const at = new Date("2026-12-11T00:00:00Z");
+    const privateLine = formatPrefixAuditLine(events[0], at);
+    expect(privateLine).not.toContain("welcomeRR");
+    expect(privateLine).not.toContain("<#");
+    expect(privateLine).toBe(`✅ ticket \`!welcome\` command by <@${STAFF}> · success: \`ok\` · <t:1796947200:f>`);
+    expect(formatPrefixAuditLine(events[3], at)).toContain("`!th18`");
+  });
+
+  it("audits type restrictions on ticket commands and on the welcome template", async () => {
+    const { type, sent, tickets, guild, welcomeTemplate, events, channel, db } = await setup();
+    await tickets.save(guild, "!hi", { response: "hello" });
+    restrictToOtherType(db, "!hi");
+    await type("!hi", STAFF);
+    expect(sent()).toEqual([]);
+    expect(events.at(-1)).toMatchObject({ family: "ticket", outcome: "denied", reason: "type_not_allowed" });
+    await welcomeTemplate();
+    restrictToOtherType(db, "!welcome-template");
+    await type("!welcomeRR", STAFF);
+    expect(channel.send).not.toHaveBeenCalled();
+    expect(events.at(-1)).toMatchObject({ family: "welcome", outcome: "denied", reason: "type_not_allowed" });
+  });
+
+  it("audits failures that happen before anything is delivered, without ordinary chat", async () => {
+    const { type, findCanonical, events, guild, channel } = await setup();
+    findCanonical.mockRejectedValueOnce(new Error("db down"));
+    await expect(type("!th18", ADMIN)).rejects.toThrow("db down");
+    expect(events.at(-1)).toMatchObject({ family: "layout", outcome: "failure", reason: "error" });
+    const base = guild.members.fetch;
+    guild.members.fetch = vi.fn(async () => {
+      throw Object.assign(new Error("gone"), { code: 10007 });
+    });
+    await type("!th18", ADMIN);
+    expect(events.at(-1)).toMatchObject({ outcome: "failure", reason: "member_unavailable" });
+    await type("!welcomeRR", STAFF);
+    expect(events.at(-1)).toMatchObject({ family: "welcome", outcome: "failure", reason: "member_unavailable" });
+    guild.members.fetch = base;
+    const count = events.length;
+    await type("good morning", STAFF);
+    await type("!notacommand", STAFF);
+    expect(events).toHaveLength(count);
+    expect(channel.send).not.toHaveBeenCalled();
+  });
+
+  it("never repeats a command effect because the audit failed", async () => {
+    const { type, sent, audit, tickets, guild, ordinary } = await setup();
+    audit.record.mockRejectedValue(new Error("audit down"));
+    await tickets.save(guild, "!hi", { response: "hello" });
+    await type("!hi", STAFF);
+    expect(sent()).toHaveLength(1);
+    await type("!th18", ADMIN, { channel: ordinary });
+    expect(sent(ordinary)).toHaveLength(1);
+  });
+});
+
+describe("review corrections: help matches execution", () => {
+  it("lists every shortcut it cannot run, with the reason the command itself would give", async () => {
+    const { type, sent, welcomeTemplate, tickets, guild, events } = await setup({
+      clans: [
+        RR,
+        { tag: "#PQL0289", name: "No Mail", shortName: "NM", mailChannelId: null },
+        { tag: "#8L0Y2", name: "Twin A", shortName: "TW", mailChannelId: MAIL_CHANNEL },
+        { tag: "#9L0Y2", name: "Twin B", shortName: "tw", mailChannelId: MAIL_CHANNEL },
+        { tag: "#2QG2C08UP", name: "Clash", shortName: "ct", mailChannelId: MAIL_CHANNEL },
+        { tag: "#2QG2C08UP", name: "Bad", shortName: "bad name", mailChannelId: MAIL_CHANNEL },
+      ],
+    });
+    await welcomeTemplate();
+    await tickets.save(guild, "!ct", { action: "delayed-close" });
+    await type("!help", ADMIN);
+    const text = sent().map((payload: any) => payload.content).join("\n");
+    expect(text).toContain("`!welcomeRR`");
+    expect(text).toContain("`!welcomeNM`: ");
+    expect(text).toContain("no usable mail channel");
+    expect(text).toContain("`!tw`: shared by more than one tracked clan");
+    expect(text).toContain("`!welcomeTW`: More than one tracked clan");
+    expect(text).toContain("`!ct`: also a ticket command");
+    expect(text).toContain("`!bad name`: the short name is reserved");
+
+    // Running the same shortcuts gives the same answers.
+    sent().length = 0;
+    await type("!welcomeNM", ADMIN);
+    expect(sent()[0].content).toContain("no usable mail channel");
+    expect(events.at(-1)).toMatchObject({ reason: "no_mail_channel" });
+  });
+
+  it("shows no welcome as available without a template, and says why", async () => {
+    const { type, sent } = await setup();
+    await type("!help", ADMIN);
+    const text = sent().map((payload: any) => payload.content).join("\n");
+    expect(text).not.toContain("**Welcome**");
+    expect(text).toContain("`!welcomeRR`: No welcome message is configured");
+  });
+
+  it("explains a template limited to other ticket types", async () => {
+    const { type, sent, welcomeTemplate, db } = await setup();
+    await welcomeTemplate();
+    restrictToOtherType(db, "!welcome-template");
+    await type("!help", ADMIN);
+    expect(sent().map((payload: any) => payload.content).join("\n")).toContain("limited to other ticket types");
+  });
+});
+
+describe("review corrections: guild boundary", () => {
+  it("answers built-ins only in the configured server and fails closed without one", async () => {
+    for (const env of [{ POLLING_ENV: "dev", GUILD_ID: "999999999999999999" }, { POLLING_ENV: "dev" }] as NodeJS.ProcessEnv[]) {
+      const { type, sent, events, welcomeTemplate, channel } = await setup({ env });
+      await welcomeTemplate();
+      await type("!th18", ADMIN);
+      await type("!help", ADMIN);
+      await type("!rr", ADMIN);
+      await type("!welcomeRR", ADMIN);
+      expect(sent()).toEqual([]);
+      expect(channel.send).not.toHaveBeenCalled();
+      expect(events).toEqual([]);
+    }
+  });
+
+  it("does not apply the globally stored ticket policy outside the configured server, and keeps ticket commands working", async () => {
+    const { type, sent, tickets, guild, permissions } = await setup({ env: { POLLING_ENV: "dev", GUILD_ID: "999999999999999999" } as NodeJS.ProcessEnv });
+    await tickets.save(guild, "!hi", { response: "hello" });
+    await permissions.removeRoleAccess("prefix:ticket", STAFF_ROLE_ID, GUILD_ID);
+    await type("!hi", STAFF);
+    expect(sent()).toHaveLength(1);
   });
 });

@@ -3,7 +3,7 @@
  * their own rules), then the built-in layout, clan, welcome and help commands. It owns no state: layouts,
  * tracked clans, ticket templates, permissions and log routing stay with their existing services.
  */
-import type { Ticket, TrackedClan } from "@prisma/client";
+import type { Ticket, TicketCommand, TrackedClan } from "@prisma/client";
 import { PermissionFlagsBits, type Guild, type GuildMember, type Message } from "discord.js";
 import { dozzleLog } from "../../helper/dozzleLogger";
 import { buildClanProfileUrl } from "../../helper/clanProfileLink";
@@ -14,7 +14,13 @@ import { FwaLayoutService, fwaLayoutService, isValidFwaLayoutLink, wrapDiscordLi
 import { isActivePollingMode } from "../PollingModeService";
 import { ticketCommandService, type TicketCommandService } from "../tickets/TicketCommandService";
 import { isTicketOpeningEnabled } from "../tickets/ticketAvailability";
-import { TICKET_COMMAND_LIMITS, WELCOME_TEMPLATE_TRIGGER, renderCommandResponse } from "../tickets/ticketCommandTemplate";
+import {
+  TICKET_COMMAND_LIMITS,
+  WELCOME_TEMPLATE_TRIGGER,
+  isLegacyTemplateConflict,
+  isReservedTrigger,
+  renderCommandResponse,
+} from "../tickets/ticketCommandTemplate";
 import { describeTicketError } from "../tickets/ticketErrorLog";
 import { PrefixAuditService, prefixAuditService } from "./PrefixAuditService";
 import { isReservedAbbreviation, isUsableAbbreviation, parsePrefixCommand, type ParsedPrefixCommand } from "./prefixParser";
@@ -38,7 +44,15 @@ export class PrefixCommandService {
     private readonly env: NodeJS.ProcessEnv = process.env,
   ) {}
 
-  /** Purpose: handle one typed message. Ordinary chat, bots and webhooks return before any lookup. */
+  /**
+   * Purpose: handle one typed message. Ordinary chat, bots, webhooks and servers other than the configured
+   * `GUILD_ID` return before any lookup (clan metadata and permission policies are stored globally, so the
+   * configured server is the boundary they are valid in).
+   *
+   * Precedence: `!help`, `!th10`-`!th19` and `!welcome<CLAN>` for a tracked clan are built in and win over a
+   * legacy (case-insensitive) ticket command of the same spelling. Every other message tries configured
+   * ticket shortcuts first, then clan shortcuts, so existing shortcuts keep working.
+   */
   async handleMessage(message: Message): Promise<void> {
     if (!isActivePollingMode(this.env)) return;
     const guild = message.guild;
@@ -46,20 +60,43 @@ export class PrefixCommandService {
     const content = message.content;
     if (typeof content !== "string" || !content.trimStart().startsWith("!")) return;
 
+    const inBoundary = this.inConfiguredGuild(guild);
     const audit = (event: PrefixAuditEvent) => this.auditService.record(guild, event);
+    const parsed = inBoundary ? parsePrefixCommand(content) : null;
+    const context: Context | null = parsed ? { message, guild, parsed, audit } : null;
+
+    if (context && parsed) {
+      try {
+        if (parsed.kind === "layout") return await this.layout(context, parsed);
+        if (parsed.kind === "help") return await this.help(context);
+        if (parsed.kind === "welcome") {
+          const clans = await this.clansFor(parsed.abbreviation);
+          if (clans.length > 0) return await this.welcome(context, parsed, clans);
+        }
+      } catch (error) {
+        await this.record(context, parsed.kind, "failure", "error");
+        throw error;
+      }
+    }
+
     const recognized = await this.tickets.handleMessage(message, {
       audit,
-      authorize: (member) => this.allows(guild, member, "prefix:ticket"),
+      // Policies are global settings: they only apply in the configured server.
+      authorize: (member) => (inBoundary ? this.allows(guild, member, "prefix:ticket") : Promise.resolve(true)),
     });
-    if (recognized) return;
+    if (recognized || !context || !parsed || parsed.kind !== "clan") return;
+    try {
+      await this.clan(context, parsed);
+    } catch (error) {
+      await this.record(context, "clan", "failure", "error");
+      throw error;
+    }
+  }
 
-    const parsed = parsePrefixCommand(content);
-    if (!parsed) return;
-    const context = { message, guild, parsed, audit };
-    if (parsed.kind === "layout") await this.layout(context, parsed);
-    else if (parsed.kind === "help") await this.help(context);
-    else if (parsed.kind === "clan") await this.clan(context, parsed);
-    else await this.welcome(context, parsed);
+  /** Purpose: whether this server is the one the bot's global settings belong to. */
+  private inConfiguredGuild(guild: Guild): boolean {
+    const configured = String(this.env.GUILD_ID ?? "").trim();
+    return configured.length > 0 && guild.id === configured;
   }
 
   // ---- layout ---------------------------------------------------------------------------------
@@ -67,113 +104,111 @@ export class PrefixCommandService {
   /** Purpose: `!th10`-`!th19`: the canonical RISINGDAWN link, read-only. */
   private async layout(context: Context, parsed: Extract<ParsedPrefixCommand, { kind: "layout" }>): Promise<void> {
     const member = await this.memberOf(context);
-    if (!member || !(await this.allows(context.guild, member, "prefix:layout"))) {
-      await this.record(context, "layout", "denied", "policy");
-      return;
+    if (!member) return this.record(context, "layout", "failure", "member_unavailable");
+    if (!(await this.allows(context.guild, member, "prefix:layout"))) {
+      return this.record(context, "layout", "denied", "policy");
     }
     const canonical = await this.layouts.findCanonical({ townhall: parsed.townhall, type: "RISINGDAWN" });
     const link = canonical?.layoutRecord?.layoutLink?.trim() ?? "";
     if (!link || !isValidFwaLayoutLink(link)) {
-      await this.reply(context, "layout", `No RISINGDAWN layout is set for TH${parsed.townhall} yet.`, "no_layout");
-      return;
+      return this.reply(context, "layout", `No RISINGDAWN layout is set for TH${parsed.townhall} yet.`, "no_layout");
     }
     await this.reply(context, "layout", wrapDiscordLink(link), "ok", "success");
   }
 
   // ---- clan -----------------------------------------------------------------------------------
 
+  /** Purpose: why a clan shortcut cannot be used, or the clan to use. One rule for `!<clan>` and `!help`. */
+  private clanShortcut(rows: ClanRow[], customTriggers: ReadonlySet<string>): ClanShortcut {
+    if (rows.length === 0) return { status: "none" };
+    if (rows.length > 1) return { status: "ambiguous" };
+    const clan = rows[0]!;
+    if (customTriggers.has(`!${clan.shortName!.trim().toLowerCase()}`)) return { status: "conflict" };
+    const link = buildClanProfileUrl(clan.tag);
+    return link ? { status: "ok", clan, link } : { status: "invalid_tag" };
+  }
+
   /** Purpose: `!rr`: the tracked clan's in-game profile link. */
   private async clan(context: Context, parsed: Extract<ParsedPrefixCommand, { kind: "clan" }>): Promise<void> {
-    const clans = await this.clansFor(parsed.token);
-    if (clans.length === 0) return; // not a configured shortcut: ordinary chat
+    const rows = await this.clansFor(parsed.token);
+    if (rows.length === 0) return; // not a configured shortcut: ordinary chat
     const member = await this.memberOf(context);
-    if (!member || !(await this.allows(context.guild, member, "prefix:clan"))) {
-      await this.record(context, "clan", "denied", "policy");
-      return;
+    if (!member) return this.record(context, "clan", "failure", "member_unavailable");
+    if (!(await this.allows(context.guild, member, "prefix:clan"))) return this.record(context, "clan", "denied", "policy");
+    const customs = new Set<string>();
+    if (await this.tickets.find(context.guild.id, parsed.trigger)) customs.add(parsed.trigger);
+    const resolved = this.clanShortcut(rows, customs);
+    if (resolved.status !== "ok") {
+      return this.reply(context, "clan", CLAN_PROBLEMS[resolved.status].replace("{trigger}", parsed.trigger), resolved.status);
     }
-    if (clans.length > 1) {
-      await this.reply(context, "clan", `More than one tracked clan uses the short name \`${parsed.token}\`, so it is not available. Fix it with \`/clan configure\`.`, "ambiguous");
-      return;
-    }
-    const url = buildClanProfileUrl(clans[0]!.tag);
-    if (!url) {
-      await this.reply(context, "clan", "That clan's saved tag is not valid.", "invalid_tag");
-      return;
-    }
-    if (await this.tickets.find(context.guild.id, parsed.trigger)) {
-      await this.reply(context, "clan", `\`${parsed.trigger}\` is also a ticket command, so the clan shortcut is not available.`, "conflict");
-      return;
-    }
-    await this.reply(context, "clan", wrapDiscordLink(url), "ok", "success");
+    await this.reply(context, "clan", wrapDiscordLink(resolved.link), "ok", "success");
   }
 
   // ---- welcome --------------------------------------------------------------------------------
 
-  /** Purpose: `!welcomeRR`: post the guild's welcome template for one clan in an open ticket, then remove the typed command. */
-  private async welcome(context: Context, parsed: Extract<ParsedPrefixCommand, { kind: "welcome" }>): Promise<void> {
-    if (!isTicketOpeningEnabled(this.env)) return;
-    const { message, guild } = context;
-    const clans = await this.clansFor(parsed.abbreviation);
-    if (clans.length === 0) return;
-    const member = await guild.members.fetch({ user: message.author.id, force: true }).catch(() => null);
-    if (!member) return;
-
-    const ticket = await this.db.ticket.findUnique({ where: { channelId: message.channelId } });
-    if (!ticket || ticket.guildId !== guild.id || ticket.status !== "OPEN") {
-      await this.record(context, "welcome", "denied", "not_open_ticket");
-      return;
-    }
-    const isAdministrator = member.permissions.has(PermissionFlagsBits.Administrator);
-    if (!isAdministrator && !ticket.staffRoleIds.some((roleId) => member.roles.cache.has(roleId))) {
-      await this.record(context, "welcome", "denied", "not_staff");
-      return;
-    }
-    if (!(await this.allows(guild, member, "prefix:welcome"))) {
-      await this.record(context, "welcome", "denied", "policy");
-      return;
-    }
-    const template = await this.tickets.find(guild.id, WELCOME_TEMPLATE_TRIGGER);
+  /** Purpose: why a welcome cannot be posted for this clan in this ticket, or everything needed to post it. One rule for `!welcome<CLAN>` and `!help`. */
+  private async welcomeStatus(guild: Guild, ticket: Ticket, template: TicketCommand | null, rows: ClanRow[]): Promise<WelcomeStatus> {
     if (template && template.typeIds.length > 0 && !template.typeIds.includes(ticket.typeId)) {
-      await this.record(context, "welcome", "denied", "type_not_allowed");
-      return;
+      return { ok: false, reason: "type_not_allowed", denied: true, message: "The welcome template is limited to other ticket types." };
     }
-    if (clans.length > 1) {
-      await this.reply(context, "welcome", `More than one tracked clan uses the short name \`${parsed.abbreviation}\`, so no welcome was posted. Fix it with \`/clan configure\`.`, "ambiguous");
-      return;
-    }
+    if (rows.length > 1) return { ok: false, reason: "ambiguous", message: "More than one tracked clan uses this short name. Fix it with `/clan configure`." };
     if (!template) {
-      await this.reply(context, "welcome", "No welcome message is configured. Create it with `/ticket command set trigger:welcome`.", "no_template");
-      return;
+      return { ok: false, reason: "no_template", message: "No welcome message is configured. Create it with `/ticket command set trigger:welcome-template`." };
     }
-    const clan = clans[0]!;
+    if (isLegacyTemplateConflict(template)) {
+      return { ok: false, reason: "template_conflict", message: `A runnable ticket command named \`${WELCOME_TEMPLATE_TRIGGER}\` exists. Rename or remove it, then save the welcome template.` };
+    }
+    const clan = rows[0]!;
     const clanLink = buildClanProfileUrl(clan.tag);
     const clanName = clan.name?.trim() || clan.shortName?.trim() || "";
-    if (!clanLink || !clanName) {
-      await this.reply(context, "welcome", "That clan's saved name or tag is not valid.", "invalid_clan");
-      return;
-    }
+    if (!clanLink || !clanName) return { ok: false, reason: "invalid_clan", message: "That clan's saved name or tag is not valid." };
     const mailChannelId = await this.usableMailChannel(guild, clan.mailChannelId);
     if (!mailChannelId) {
-      await this.reply(context, "welcome", `\`${clanName}\` has no usable mail channel in this server. Set one with \`/clan configure\`.`, "no_mail_channel");
-      return;
+      return { ok: false, reason: "no_mail_channel", message: `\`${clanName}\` has no usable mail channel in this server. Set one with \`/clan configure\`.` };
+    }
+    return { ok: true, template, clanName, clanLink, mailChannelId };
+  }
+
+  /** Purpose: `!welcomeRR`: post the guild's welcome template for one clan in an open ticket, then remove the typed command. */
+  private async welcome(context: Context, parsed: Extract<ParsedPrefixCommand, { kind: "welcome" }>, rows: ClanRow[]): Promise<void> {
+    if (!isTicketOpeningEnabled(this.env)) return;
+    const { message, guild } = context;
+    const member = await guild.members.fetch({ user: message.author.id, force: true }).catch(() => null);
+    if (!member) return this.record(context, "welcome", "failure", "member_unavailable");
+
+    const ticket = await this.ticketOf(context);
+    if (!ticket || ticket.status !== "OPEN") return this.record(context, "welcome", "denied", "not_open_ticket");
+    const isAdministrator = member.permissions.has(PermissionFlagsBits.Administrator);
+    if (!isAdministrator && !ticket.staffRoleIds.some((roleId) => member.roles.cache.has(roleId))) {
+      return this.record(context, "welcome", "denied", "not_staff");
+    }
+    if (!(await this.allows(guild, member, "prefix:welcome"))) return this.record(context, "welcome", "denied", "policy");
+
+    const status = await this.welcomeStatus(guild, ticket, await this.tickets.find(guild.id, WELCOME_TEMPLATE_TRIGGER), rows);
+    if (!status.ok) {
+      if (status.denied) return this.record(context, "welcome", "denied", status.reason);
+      return this.reply(context, "welcome", status.message, status.reason);
     }
 
-    const response = await this.withEmoji(message, template.response, ticket, { clanName, clanLink, mailChannelId });
-    const content = renderCommandResponse({ response, clanName, clanLink }, ticket, null, mailChannelId);
+    const response = await this.withEmoji(message, status.template.response, ticket, status);
+    const content = renderCommandResponse(
+      { response, clanName: status.clanName, clanLink: status.clanLink },
+      ticket,
+      null,
+      status.mailChannelId,
+    );
     try {
       // Only the opener can be pinged, whatever the template contains.
       await this.channelOf(context).send({ content, allowedMentions: { parse: [], users: [ticket.openerUserId] } });
     } catch (error) {
       dozzleLog.warn(`[prefix] event=welcome_send_failed channel=${message.channelId} ${describeTicketError(error)}`);
-      await this.record(context, "welcome", "failure", "send_failed");
-      return; // the typed command stays, so staff can see it was not answered
+      return this.record(context, "welcome", "failure", "send_failed"); // the typed command stays
     }
     try {
       await message.delete();
     } catch (error) {
       dozzleLog.warn(`[prefix] event=welcome_delete_failed channel=${message.channelId} ${describeTicketError(error)}`);
-      await this.record(context, "welcome", "partial", "delete_failed");
-      return;
+      return this.record(context, "welcome", "partial", "delete_failed");
     }
     await this.record(context, "welcome", "success", "ok");
   }
@@ -203,45 +238,55 @@ export class PrefixCommandService {
 
   // ---- help -----------------------------------------------------------------------------------
 
-  /** Purpose: `!help`: the commands this member can actually use here, filtered by policy and context. */
+  /** Purpose: `!help`: the commands this member can use here, using the same eligibility rules as running them. Nothing is silently omitted: unavailable shortcuts are listed with why. */
   private async help(context: Context): Promise<void> {
     const { message, guild } = context;
     const member = await this.memberOf(context);
-    if (!member || !(await this.allows(guild, member, "prefix:help"))) {
-      await this.record(context, "help", "denied", "policy");
-      return;
-    }
-    const lines = ["**Dusk `!` commands**", "`!help` - list the commands you can use here."];
+    if (!member) return this.record(context, "help", "failure", "member_unavailable");
+    if (!(await this.allows(guild, member, "prefix:help"))) return this.record(context, "help", "denied", "policy");
 
+    const lines = ["**Dusk `!` commands**", "`!help` - list the commands you can use here."];
+    const unavailable: string[] = [];
     if (await this.allows(guild, member, "prefix:layout")) {
       lines.push("`!th10` to `!th19` - the current RISINGDAWN FWA base link for that Town Hall.");
     }
-    let customTriggers = new Set<string>();
+
     let ticket: Ticket | null = null;
     if (isTicketOpeningEnabled(this.env)) {
-      ticket = await this.db.ticket.findUnique({ where: { channelId: message.channelId } });
-      if (!ticket || ticket.guildId !== guild.id || ticket.status !== "OPEN") ticket = null;
+      ticket = await this.ticketOf(context);
+      if (ticket?.status !== "OPEN") ticket = null;
     }
     const customList = await this.tickets.list(guild.id);
-    customTriggers = new Set(customList.map((command) => command.trigger));
+    const customTriggers = new Set(customList.map((command) => command.trigger));
+    const groups = await this.clanGroups();
+
     if (await this.allows(guild, member, "prefix:clan")) {
-      const { usable, unavailable } = await this.clanShortcuts(customTriggers);
-      if (unavailable > 0) {
-        lines.push(`${unavailable} clan short name(s) are unavailable because of a conflict. Check \`/clan configure\`.`);
+      const links: string[] = [];
+      for (const group of groups) {
+        const resolved = group.problem ? { status: group.problem } : this.clanShortcut(group.rows, customTriggers);
+        if (resolved.status === "ok") {
+          const clan = (resolved as Extract<ClanShortcut, { status: "ok" }>).clan;
+          links.push(`\`!${group.token}\` - ${clan.name?.trim() || clan.shortName}`);
+        } else unavailable.push(`\`!${group.token}\`: ${CLAN_REASONS[resolved.status as keyof typeof CLAN_REASONS]}`);
       }
-      if (usable.length > 0) {
-        lines.push("**Clan links** - post the clan's in-game link:");
-        for (const clan of usable) lines.push(`\`!${clan.shortName.toLowerCase()}\` - ${clan.name?.trim() || clan.shortName}`);
-      }
+      if (links.length > 0) lines.push("**Clan links** - post the clan's in-game link:", ...links);
     }
+
     if (ticket) {
       const isAdministrator = member.permissions.has(PermissionFlagsBits.Administrator);
       const staff = isAdministrator || ticket.staffRoleIds.some((roleId) => member.roles.cache.has(roleId));
-      if (staff && (await this.allows(guild, member, "prefix:welcome")) && customList.some((c) => c.trigger === WELCOME_TEMPLATE_TRIGGER)) {
-        const abbreviations = (await this.clanShortcuts(customTriggers)).usable.map((clan) => `!welcome${clan.shortName.toUpperCase()}`);
-        if (abbreviations.length > 0) {
-          lines.push("**Welcome** - post the welcome message for a clan, then remove your command:");
-          lines.push(abbreviations.map((trigger) => `\`${trigger}\``).join(" "));
+      if (staff && (await this.allows(guild, member, "prefix:welcome"))) {
+        const template = customList.find((command) => command.trigger === WELCOME_TEMPLATE_TRIGGER) ?? null;
+        const welcomes: string[] = [];
+        for (const group of groups) {
+          if (group.problem) continue; // unusable short names are reported with the clan links
+          const status = await this.welcomeStatus(guild, ticket, template, group.rows);
+          const trigger = `!welcome${group.token.toUpperCase()}`;
+          if (status.ok) welcomes.push(`\`${trigger}\``);
+          else unavailable.push(`\`${trigger}\`: ${status.message}`);
+        }
+        if (welcomes.length > 0) {
+          lines.push("**Welcome** - post the welcome message for a clan, then remove your command:", welcomes.join(" "));
         }
       }
       if (await this.allows(guild, member, "prefix:ticket")) {
@@ -258,6 +303,7 @@ export class PrefixCommandService {
         }
       }
     }
+    if (unavailable.length > 0) lines.splice(2, 0, "**Unavailable right now**:", ...unavailable.map((line) => `- ${line}`));
     const sent = await this.sendChunks(context, lines);
     await this.record(context, "help", sent ? "success" : "failure", sent ? "ok" : "send_failed");
   }
@@ -302,28 +348,54 @@ export class PrefixCommandService {
     return rows.filter((row) => isUsableAbbreviation(row.shortName));
   }
 
-  /** Purpose: shortcuts that can be typed, and how many are blocked by a duplicate short name or a ticket command. */
-  private async clanShortcuts(customTriggers: Set<string>): Promise<{ usable: Array<ClanRow & { shortName: string }>; unavailable: number }> {
+  /** Purpose: every tracked clan short name, grouped case-insensitively, for `!help`. Bounded. */
+  private async clanGroups(): Promise<ClanGroup[]> {
     const rows = await this.db.trackedClan.findMany({
       where: { shortName: { not: null } },
       select: { tag: true, name: true, shortName: true, mailChannelId: true },
       orderBy: { shortName: "asc" },
       take: 200,
     });
-    const counts = new Map<string, number>();
+    const groups = new Map<string, ClanGroup>();
     for (const row of rows) {
-      const key = row.shortName?.trim().toLowerCase() ?? "";
-      counts.set(key, (counts.get(key) ?? 0) + 1);
+      const token = row.shortName?.trim().toLowerCase() ?? "";
+      if (!token) continue;
+      const group = groups.get(token) ?? { token, rows: [], problem: isUsableAbbreviation(row.shortName) ? undefined : "unusable" };
+      group.rows.push(row);
+      groups.set(token, group);
     }
-    const usable: Array<ClanRow & { shortName: string }> = [];
-    let unavailable = 0;
-    for (const row of rows) {
-      if (!isUsableAbbreviation(row.shortName)) continue;
-      const key = row.shortName.trim().toLowerCase();
-      if ((counts.get(key) ?? 0) > 1 || customTriggers.has(`!${key}`)) unavailable += 1;
-      else usable.push({ ...row, shortName: row.shortName.trim() });
+    return [...groups.values()];
+  }
+
+  /** Purpose: the ticket in this channel (any status) in this server, looked up once per message. */
+  private ticketOf(context: Context): Promise<Ticket | null> {
+    context.ticketLookup ??= this.db.ticket
+      .findUnique({ where: { channelId: context.message.channelId } })
+      .then((ticket) => (ticket && ticket.guildId === context.guild.id ? ticket : null));
+    return context.ticketLookup;
+  }
+
+  /**
+   * Purpose: tell admins which saved ticket commands a built-in now wins over, so `/ticket command list`
+   * never leaves a silent collision. The saved command itself is untouched.
+   */
+  async shadowedTicketCommands(commands: TicketCommand[]): Promise<Map<string, string>> {
+    const shadowed = new Map<string, string>();
+    const groups = await this.clanGroups().catch(() => [] as ClanGroup[]);
+    const tokens = new Set(groups.filter((group) => !group.problem).map((group) => group.token));
+    for (const command of commands) {
+      const trigger = command.trigger;
+      if (trigger === WELCOME_TEMPLATE_TRIGGER) {
+        shadowed.set(trigger, isLegacyTemplateConflict(command) ? "name reserved for the welcome template: rename it" : "welcome template, not a typed command");
+      } else if (isReservedTrigger(trigger)) {
+        shadowed.set(trigger, "built-in command wins: rename it");
+      } else if (/^!welcome[a-z0-9]+$/.test(trigger) && tokens.has(trigger.slice("!welcome".length))) {
+        shadowed.set(trigger, `typing it as \`!welcome${trigger.slice("!welcome".length).toUpperCase()}\` runs the built-in welcome instead`);
+      } else if (tokens.has(trigger.slice(1))) {
+        shadowed.set(trigger, "also a clan shortcut: this ticket command wins, the clan shortcut is unavailable");
+      }
     }
-    return { usable, unavailable };
+    return shadowed;
   }
 
   /** Purpose: the author as a member, from cache when present. */
@@ -340,7 +412,8 @@ export class PrefixCommandService {
       isAdministrator: member.permissions.has(PermissionFlagsBits.Administrator),
       roleIds: [...member.roles.cache.keys()],
     };
-    return this.permissions.canActorUseAnyTarget([target], actor);
+    // Exclusions win so that removing a role restricts members who also hold @everyone or unrelated roles.
+    return this.permissions.canActorUseAnyTarget([target], actor, { exclusionsWin: true });
   }
 
   private channelOf(context: Context): Sendable {
@@ -365,24 +438,59 @@ export class PrefixCommandService {
     await this.record(context, family, outcome, reason);
   }
 
+  /** Purpose: audit one recognized attempt. Never throws, so an audit problem cannot repeat or undo the command. */
   private async record(context: Context, family: PrefixFamily, outcome: PrefixAuditEvent["outcome"], reason: string): Promise<void> {
-    await context.audit({
-      guildId: context.guild.id,
-      channelId: context.message.channelId,
-      actorId: context.message.author.id,
-      family,
-      trigger: context.parsed.trigger,
-      outcome,
-      reason,
-    });
+    try {
+      const ticketContext = Boolean(await this.ticketOf(context).catch(() => null));
+      await context.audit({
+        guildId: context.guild.id,
+        channelId: context.message.channelId,
+        actorId: context.message.author.id,
+        family,
+        trigger: context.parsed.trigger,
+        outcome,
+        reason,
+        ticketContext,
+      });
+    } catch {
+      // contained
+    }
   }
 }
+
+type ClanGroup = { token: string; rows: ClanRow[]; problem?: "unusable" };
+
+type ClanShortcut =
+  | { status: "ok"; clan: ClanRow; link: string }
+  | { status: "none" | "ambiguous" | "conflict" | "invalid_tag" };
+
+type WelcomeStatus =
+  | { ok: true; template: TicketCommand; clanName: string; clanLink: string; mailChannelId: string }
+  | { ok: false; reason: string; message: string; denied?: boolean };
+
+/** Purpose: what an authorized invoker is told when a clan shortcut cannot run. */
+const CLAN_PROBLEMS = {
+  none: "That clan shortcut is not set up.",
+  ambiguous: "More than one tracked clan uses the short name `{trigger}`, so it is not available. Fix it with `/clan configure`.",
+  conflict: "`{trigger}` is also a ticket command, so the clan shortcut is not available.",
+  invalid_tag: "That clan's saved tag is not valid.",
+} as const;
+
+/** Purpose: the same problems as one line each, for `!help`. */
+const CLAN_REASONS = {
+  none: "not set up",
+  ambiguous: "shared by more than one tracked clan",
+  conflict: "also a ticket command",
+  invalid_tag: "the clan's saved tag is not valid",
+  unusable: "the short name is reserved or not 1-15 letters/numbers",
+} as const;
 
 type Context = {
   message: Message;
   guild: Guild;
   parsed: ParsedPrefixCommand;
   audit: (event: PrefixAuditEvent) => Promise<void>;
+  ticketLookup?: Promise<Ticket | null>;
 };
 
 export const prefixCommandService = new PrefixCommandService();

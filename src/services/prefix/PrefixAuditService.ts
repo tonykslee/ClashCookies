@@ -16,12 +16,18 @@ const OUTCOME_ICON: Record<PrefixAuditEvent["outcome"], string> = {
   partial: "⚠️",
 };
 
-/** Purpose: one safe line: ids and codes only, never message content, links or ticket details. */
+/**
+ * Purpose: one safe line: ids and codes only, never message content, links or ticket details. Inside a
+ * ticket the destination may be a public channel, so the ticket's channel and the exact trigger (which can
+ * name the clan an applicant is being welcomed into) are left out; the runtime log keeps them.
+ */
 export function formatPrefixAuditLine(event: PrefixAuditEvent, at: Date): string {
-  return (
-    `${OUTCOME_ICON[event.outcome]} \`${event.trigger}\` (${event.family}) by <@${event.actorId}> in <#${event.channelId}> · ` +
-    `${event.outcome}: \`${event.reason}\` · <t:${Math.floor(at.getTime() / 1000)}:f>`
-  );
+  const when = `<t:${Math.floor(at.getTime() / 1000)}:f>`;
+  const result = `${event.outcome}: \`${event.reason}\``;
+  if (event.ticketContext) {
+    return `${OUTCOME_ICON[event.outcome]} ticket \`!${event.family}\` command by <@${event.actorId}> · ${result} · ${when}`;
+  }
+  return `${OUTCOME_ICON[event.outcome]} \`${event.trigger}\` (${event.family}) by <@${event.actorId}> in <#${event.channelId}> · ${result} · ${when}`;
 }
 
 export class PrefixAuditService {

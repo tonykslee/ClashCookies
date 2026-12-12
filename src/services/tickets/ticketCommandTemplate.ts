@@ -16,9 +16,20 @@ export const TICKET_COMMAND_LIMITS = {
 
 /**
  * The stored template behind `!welcome<ABBR>`. It is never run as a shortcut itself: the clan name, link
- * and mail channel are filled in from the tracked clan the abbreviation names.
+ * and mail channel are filled in from the tracked clan the abbreviation names. It deliberately is not
+ * `!welcome`, so a ticket command already configured under that name keeps working unchanged.
  */
-export const WELCOME_TEMPLATE_TRIGGER = "!welcome";
+export const WELCOME_TEMPLATE_TRIGGER = "!welcome-template";
+
+/** Purpose: whether a saved command is really a runnable shortcut that happens to use the template's name. */
+export function isLegacyTemplateConflict(command: {
+  clanName: string | null;
+  clanLink: string | null;
+  roleIds: string[];
+  closeAfterMinutes: number | null;
+}): boolean {
+  return Boolean(command.clanName || command.clanLink || command.roleIds.length > 0 || command.closeAfterMinutes !== null);
+}
 
 /** Purpose: whether a trigger is built in (`!help`, `!th10`-`!th19`) and so cannot be a custom shortcut. */
 export function isReservedTrigger(trigger: string): boolean {

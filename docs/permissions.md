@@ -37,6 +37,8 @@
 `/permission list|add|remove` (with autocomplete) manage five stable family targets for typed `!` commands, shown as `!layout commands` and so on, not one target per alias: `prefix:layout`, `prefix:clan`, `prefix:welcome`, `prefix:help`, `prefix:ticket`. They use the same additions, exclusions, legacy whitelist and Administrator-bypass rules as slash commands, evaluated for the message author at runtime.
 - `prefix:layout` and `prefix:clan` default to Administrator only. `prefix:help`, `prefix:welcome` and `prefix:ticket` default to everyone.
 - Ticket rules are never bypassed by a grant. `!welcome<CLAN>` also requires an open native ticket and that ticket's staff (or an Administrator); configured ticket shortcuts keep their own roles, ticket types and the delayed-close staff requirement. For these two families `/permission remove` narrows access and `/permission add` only restores it.
+- For these families an excluded role wins: a member holding any excluded role is denied even if another role they hold (such as @everyone) is allowed, so `/permission remove` restricts real members. Slash commands keep their existing per-role evaluation.
+- Policies are stored globally, so `!` commands apply them (and answer at all) only in the server configured by `GUILD_ID`; elsewhere configured ticket shortcuts keep working without the central policy.
 - Denied attempts are silent in chat and appear in `/bot-logs type:prefix-commands` when configured.
 
 ## Role Whitelisting

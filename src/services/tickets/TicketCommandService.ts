@@ -15,6 +15,7 @@ import {
   DEFAULT_CLOSE_RESPONSE,
   TICKET_COMMAND_LIMITS,
   WELCOME_TEMPLATE_TRIGGER,
+  isLegacyTemplateConflict,
   isReservedTrigger,
   normalizeTrigger,
   parseTrigger,
@@ -65,6 +66,11 @@ export class TicketCommandService {
       throw new TicketConfigError(`\`${trigger}\` is a built-in \`!\` command and cannot be a ticket command.`);
     }
     const isWelcome = trigger === WELCOME_TEMPLATE_TRIGGER;
+    if (isWelcome && current && isLegacyTemplateConflict(current)) {
+      throw new TicketConfigError(
+        `A runnable ticket command named \`${trigger}\` already exists. Remove or rename it before using this name for the welcome template.`,
+      );
+    }
     if (isWelcome) {
       if (patch.action === "delayed-close" || patch.closeAfterMinutes !== undefined) {
         throw new TicketConfigError("The welcome template cannot close tickets.");
@@ -152,19 +158,30 @@ export class TicketCommandService {
     const command = await this.db.ticketCommand.findUnique({
       where: { guildId_trigger: { guildId: guild.id, trigger } },
     });
-    if (!command || (command.typeIds.length > 0 && !command.typeIds.includes(ticket.typeId))) return false;
+    if (!command) return false;
 
     const channel = message.channel as TextChannel;
-    const audit = async (outcome: PrefixAuditEvent["outcome"], reason: string) =>
-      hooks.audit?.({
-        guildId: guild.id,
-        channelId: message.channelId,
-        actorId: message.author.id,
-        family: "ticket",
-        trigger,
-        outcome,
-        reason,
-      });
+    // An audit problem must never repeat or undo what the command already did.
+    const audit = async (outcome: PrefixAuditEvent["outcome"], reason: string) => {
+      try {
+        await hooks.audit?.({
+          guildId: guild.id,
+          channelId: message.channelId,
+          actorId: message.author.id,
+          family: "ticket",
+          trigger,
+          outcome,
+          reason,
+          ticketContext: true,
+        });
+      } catch {
+        // contained
+      }
+    };
+    if (command.typeIds.length > 0 && !command.typeIds.includes(ticket.typeId)) {
+      await audit("denied", "type_not_allowed");
+      return true;
+    }
     try {
       const refusal = await this.refusal(guild, message.author.id, ticket, command, hooks.authorize);
       if (refusal) {

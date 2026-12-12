@@ -17,6 +17,8 @@ export type PrefixAuditEvent = {
   trigger: string;
   outcome: PrefixAuditOutcome;
   reason: string;
+  /** Set when the command ran inside a native ticket: the log then omits the channel and trigger. */
+  ticketContext?: boolean;
 };
 
 export type PrefixAuditSink = (event: PrefixAuditEvent) => Promise<void> | void;

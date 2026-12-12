@@ -22,6 +22,7 @@ import { Command } from "../Command";
 import { dozzleLog } from "../helper/dozzleLogger";
 import { CommandPermissionService } from "../services/CommandPermissionService";
 import { CoCService } from "../services/CoCService";
+import { prefixCommandService } from "../services/prefix/PrefixCommandService";
 import { ticketCommandService, type TicketCommandPatch } from "../services/tickets/TicketCommandService";
 import { buildIntroEmbeds } from "../services/tickets/ticketChannel";
 import { ticketEmbedService, type TicketEmbedPatch } from "../services/tickets/TicketEmbedService";
@@ -312,7 +313,11 @@ function withinMessageLimit(lines: string[], hiddenNote: (hidden: number) => str
 }
 
 /** Purpose: render the shortcut list for admins. */
-function formatCommandList(commands: TicketCommand[], types: TicketTypeWithPanel[]): string {
+function formatCommandList(
+  commands: TicketCommand[],
+  types: TicketTypeWithPanel[],
+  shadowed: ReadonlyMap<string, string> = new Map(),
+): string {
   if (commands.length === 0) return "No ticket commands yet. Create one with `/ticket command set`.";
   const lines = commands.map((command) => {
     const action = command.closeAfterMinutes === null ? "reply" : `closes after ${command.closeAfterMinutes} min`;
@@ -321,7 +326,8 @@ function formatCommandList(commands: TicketCommand[], types: TicketTypeWithPanel
       .map((id) => `\`${types.find((type) => type.id === id)?.key ?? "removed"}\``)
       .join(" ");
     const clan = command.clanName ? ` · ${escapeMarkdown(command.clanName)}` : "";
-    return `\`${command.trigger}\` ${action} · ${roles} · ${scope || "all types"}${clan}`;
+    const note = shadowed.has(command.trigger) ? ` · ⚠️ ${shadowed.get(command.trigger)}` : "";
+    return `\`${command.trigger}\` ${action} · ${roles} · ${scope || "all types"}${clan}${note}`;
   });
   return withinMessageLimit(lines, (hidden) => `…and ${hidden} more.`);
 }
@@ -635,7 +641,8 @@ async function runTicketCommand(interaction: ChatInputCommandInteraction): Promi
         ticketCommandService.list(guild.id),
         ticketConfigService.listTypes(guild.id),
       ]);
-      await respond(interaction, formatCommandList(commands, types));
+      const shadowed = await prefixCommandService.shadowedTicketCommands(commands);
+      await respond(interaction, formatCommandList(commands, types, shadowed));
       return;
     }
     const trigger = interaction.options.getString("trigger", true);

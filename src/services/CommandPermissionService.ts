@@ -1156,13 +1156,19 @@ export class CommandPermissionService {
   /**
    * Purpose: evaluate the same policy for a non-interaction actor (a message author). Owner and
    * Administrator bypass, defaults, additions, exclusions and legacy whitelists behave exactly as for
-   * `canUseAnyTarget`.
+   * `canUseAnyTarget`. With `exclusionsWin`, holding any excluded role denies access even when another
+   * held role (such as @everyone) is allowed, so `/permission remove` on a default-open target restricts
+   * real members, who always hold several roles. Slash commands keep their existing per-role evaluation.
    */
-  async canActorUseAnyTarget(targets: string[], actor: PermissionActor): Promise<boolean> {
+  async canActorUseAnyTarget(
+    targets: string[],
+    actor: PermissionActor,
+    options: { exclusionsWin?: boolean } = {},
+  ): Promise<boolean> {
     if (hasOwnerBypassForUser(actor.userId)) return true;
     if (targets.length === 0) return true;
     if (actor.isAdministrator) return true;
-    return this.rolesAllowTargets(targets, actor.guildId, actor.roleIds);
+    return this.rolesAllowTargets(targets, actor.guildId, actor.roleIds, options.exclusionsWin === true);
   }
 
   /** Purpose: shared role evaluation against the resolved policy. */
@@ -1170,8 +1176,10 @@ export class CommandPermissionService {
     targets: string[],
     guildId: string | null,
     userRoles: string[],
+    exclusionsWin = false,
   ): Promise<boolean> {
     const policy = await this.getPermissionPolicy(targets, guildId);
+    if (exclusionsWin && userRoles.some((roleId) => policy.excludedRoleIds.includes(roleId))) return false;
     if (userRoles.length === 0) return policy.defaultKind === "everyone";
     for (const roleId of userRoles) {
       if (await this.roleHasPermission(policy, roleId, guildId)) return true;
