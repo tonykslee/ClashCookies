@@ -178,8 +178,13 @@ query. An empty set of observed rounds needs no member query.
 Per-round success records are replaced by these phase totals. The
 `status=retry` and `status=failed` records include the last block, elapsed time,
 attempt count, and sanitized error. Retry and failure records carry no
-committed counters. Historical-member row timestamps describe writes.
-Observation freshness continues to come from the round header.
+committed counters. Historical-member row timestamps describe writes and
+remain stable on identical replay. Seasonal CWL mapping ranks current persisted
+evidence above history. Among historical rows, the highest round day wins.
+On an equal day, the existing earlier-time preference uses the exact
+event/clan/day header's `CwlRoundHistory.sourceUpdatedAt`. Equal round day and
+equal header observation time still have no defined cross-event or cross-clan
+tie-breaker.
 
 ## Home Away sync alerts
 

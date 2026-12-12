@@ -792,8 +792,8 @@ async function runCwlPersistPhase(input: {
   }
 }
 
-// Readers use round-header times and member domain fields. Member row timestamps
-// describe storage operations, so an unchanged observation keeps them intact.
+// Member timestamps describe storage writes. Historical mapping uses the
+// matching round header's sourceUpdatedAt for equal-day evidence.
 type HistoryMemberRow = Omit<CwlRoundMemberHistory, "createdAt" | "updatedAt">;
 const HISTORY_MEMBER_DOMAIN_FIELDS = {
   eventInstanceId: true,
@@ -1535,7 +1535,13 @@ export class CwlStateService {
               townHall: true,
               roundDay: true,
             },
-            orderBy: [{ roundDay: "desc" }, { updatedAt: "desc" }, { playerTag: "asc" }],
+            // Equal-day history is last-wins in both maps below. Keep the
+            // earlier-time preference and use the exact round's observation time.
+            orderBy: [
+              { roundDay: "desc" },
+              { round: { sourceUpdatedAt: "desc" } },
+              { playerTag: "asc" },
+            ],
           })
         : Promise.resolve([]),
     ]);

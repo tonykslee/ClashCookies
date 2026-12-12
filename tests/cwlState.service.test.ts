@@ -1575,6 +1575,93 @@ describe("CwlStateService", () => {
     expect(cocService.getClanWarLeagueGroup).toHaveBeenCalledWith("#QGRJ");
   });
 
+  it("keeps equal-round mapping selection stable when an unchanged replay skips member writes", async () => {
+    const competingClan = "#2CCUGYG8V";
+    const competingEvent = "event-competing";
+    const unresolvedEvent = "event-unresolved";
+    const refresh = historyRefreshFixture([1]);
+    prismaMock.cwlTrackedClan.findMany.mockResolvedValue([{ tag: HISTORY_CLAN_TAG }]);
+    await refresh();
+    const [member] = writtenHistoryMembers();
+    const playerTag = member.playerTag;
+    const replayedRow = { ...member, updatedAt: new Date("2026-04-04T00:00:00Z") };
+    const competingRow = {
+      ...member,
+      clanTag: competingClan,
+      eventInstanceId: competingEvent,
+      updatedAt: new Date("2026-04-02T00:00:00Z"),
+      round: { sourceUpdatedAt: new Date("2026-04-02T00:00:00Z") },
+    };
+    const historicalRows = [
+      { ...replayedRow, round: { sourceUpdatedAt: new Date("2026-04-03T00:00:00Z") } },
+      competingRow,
+      {
+        ...competingRow,
+        eventInstanceId: unresolvedEvent,
+        roundDay: 7,
+        round: { sourceUpdatedAt: new Date("2026-04-01T00:00:00Z") },
+      },
+    ];
+    prismaMock.cwlTrackedClan.findMany.mockResolvedValue([{ tag: HISTORY_CLAN_TAG }, { tag: competingClan }]);
+    prismaMock.cwlEventClan.findMany.mockResolvedValue([
+      { clanTag: HISTORY_CLAN_TAG, eventInstanceId: DEFAULT_EVENT_INSTANCE_ID },
+      { clanTag: competingClan, eventInstanceId: competingEvent },
+    ]);
+    prismaMock.cwlRoundMemberHistory.findMany.mockImplementation(async (args: Prisma.CwlRoundMemberHistoryFindManyArgs) => {
+      const ids = (args.where?.eventInstanceId as { in: string[] }).in;
+      const players = (args.where?.playerTag as { in: string[] }).in;
+      const order = args.orderBy as Prisma.CwlRoundMemberHistoryOrderByWithRelationInput[];
+      const byObservation = order.find(({ round }) => round?.sourceUpdatedAt);
+      const time = (row: typeof historicalRows[number]) => byObservation ? row.round.sourceUpdatedAt : row.updatedAt;
+      const direction = (byObservation?.round?.sourceUpdatedAt ?? order.find(({ updatedAt }) => updatedAt)?.updatedAt) === "asc" ? 1 : -1;
+      return historicalRows.filter((row) => ids.includes(row.eventInstanceId) && players.includes(row.playerTag))
+        .sort((a, b) => b.roundDay - a.roundDay || direction * (time(a).getTime() - time(b).getTime()));
+    });
+    const learn = () => cwlStateService.refreshSeasonalCwlClanMappingsForPlayerTags({
+      season: "2026-04",
+      playerTags: [playerTag],
+    });
+    const expected = expect.objectContaining({
+      where: { eventInstanceId_playerTag: { eventInstanceId: competingEvent, playerTag } },
+      create: expect.objectContaining({ eventInstanceId: competingEvent, cwlClanTag: competingClan }),
+    });
+
+    await learn();
+    expect(txMock.cwlPlayerClanSeason.upsert).toHaveBeenCalledWith(expected);
+
+    // The legacy rewrite advanced member updatedAt. A no-op keeps the original storage time.
+    const retainedRow = { ...replayedRow, updatedAt: new Date("2026-04-01T00:00:00Z") };
+    txMock.cwlRoundMemberHistory.findMany.mockResolvedValue([retainedRow]);
+    txMock.cwlRoundMemberHistory.deleteMany.mockClear();
+    txMock.cwlRoundMemberHistory.createMany.mockClear();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-04-05T00:00:00Z"));
+      await refresh();
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(txMock.cwlRoundMemberHistory.deleteMany).not.toHaveBeenCalled();
+    expect(txMock.cwlRoundMemberHistory.createMany).not.toHaveBeenCalled();
+    const header = txMock.cwlRoundHistory.upsert.mock.calls.at(-1)?.[0].update;
+    expect(header.sourceUpdatedAt).toEqual(new Date("2026-04-05T00:00:00Z"));
+    historicalRows[0] = { ...retainedRow, round: { sourceUpdatedAt: header.sourceUpdatedAt } };
+    txMock.cwlPlayerClanSeason.upsert.mockClear();
+
+    await learn();
+    expect(txMock.cwlPlayerClanSeason.upsert).toHaveBeenCalledTimes(1);
+    expect(txMock.cwlPlayerClanSeason.upsert).toHaveBeenCalledWith(expected);
+
+    prismaMock.cwlRoundMemberCurrent.findMany.mockResolvedValue([member]);
+    historicalRows[1] = { ...competingRow, roundDay: 2 };
+    txMock.cwlPlayerClanSeason.upsert.mockClear();
+    await learn();
+    expect(txMock.cwlPlayerClanSeason.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      where: { eventInstanceId_playerTag: { eventInstanceId: DEFAULT_EVENT_INSTANCE_ID, playerTag } },
+      create: expect.objectContaining({ eventInstanceId: DEFAULT_EVENT_INSTANCE_ID, cwlClanTag: HISTORY_CLAN_TAG }),
+    }));
+  });
+
   it("learns a missing seasonal CWL mapping from live non-tracked CWL evidence when persisted rows are absent", async () => {
     prismaMock.cwlPlayerClanSeason.findMany.mockResolvedValue([]);
     prismaMock.cwlRoundMemberCurrent.findMany.mockResolvedValue([]);
