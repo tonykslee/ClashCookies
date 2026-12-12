@@ -34,7 +34,9 @@ import {
   backfillMissingDiscordUsernamesForClanMembers,
 } from "../services/PlayerLinkService";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
+import { BotLogChannelService } from "../services/BotLogChannelService";
 import { HeatMapRefRebuildService } from "../services/HeatMapRefRebuildService";
+import { NativeHeatMapRefRegenerationService } from "../services/NativeHeatMapRefRegenerationService";
 import { AutoRoleSchedulerService } from "../services/AutoRoleSchedulerService";
 import { getTrackedClanRepRoleSyncRuntime } from "../services/TrackedClanRepRoleSyncService";
 import { startActivityObserveLoop } from "../services/ActivityObserveStartupService";
@@ -683,6 +685,15 @@ export default (client: Client, cocService: CoCService): void => {
     const activePollingEnabled = isActivePollingMode(process.env);
     const mirrorSyncService = new MirrorSyncService();
     const heatMapRefRebuildService = new HeatMapRefRebuildService();
+    // Native regeneration is disabled until a mode is persisted; GUILD_ID's sync posts are its only cycle source.
+    const nativeHeatMapRefRegeneration = new NativeHeatMapRefRegenerationService({
+      notify: async (content) => {
+        const channelId = await new BotLogChannelService().getChannelId(guildId);
+        const channel = channelId ? await client.channels.fetch(channelId) : null;
+        if (!channel || !channel.isTextBased() || !("send" in channel)) return;
+        await channel.send({ content, allowedMentions: { parse: [] } });
+      },
+    });
     const warLookupCache: Map<string, Promise<unknown>> = new Map();
     const memoryAttributionService = MemoryAttributionService.getInstance();
     const telemetryIngest = TelemetryIngestService.getInstance();
@@ -1452,6 +1463,14 @@ export default (client: Client, cocService: CoCService): void => {
         sweepError ??= err;
         console.error(`[tracked-messages] heatmapref failed: ${formatError(err)}`);
       }
+      // Deliberately not awaited: an evaluation must not hold up the sweep or the legacy rebuild.
+      void pollCycleGuard
+        .run("heatmapref_native_regen", () =>
+          nativeHeatMapRefRegeneration.runTick({ guildId, pollingMode: activePollingEnabled ? "active" : "mirror" }),
+        )
+        .catch((err) => {
+          console.error(`[heatmapref-native] tick_failed error=${formatError(err)}`);
+        });
       if (sweepError) {
         await markPollJobFailed({
           jobKey: BOT_POLL_STATUS_JOB_KEYS.trackedMessageSweep,

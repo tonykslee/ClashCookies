@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { PrismaClient } from "@prisma/client";
+import type { Prisma, PrismaClient } from "@prisma/client";
 import { prisma } from "../prisma";
 import {
   DEFAULT_NATIVE_REFERENCE_BAND_LAYOUT_POLICY,
@@ -406,8 +406,9 @@ type PersistedTargetsInput = {
 
 /**
  * Purpose: version-aware structural validation of a persisted generation's targets, shared by readCurrent and
- * rollback. v2 is direct-only; v3 may carry labelled interior estimates whose support and neighbours are checked;
- * any other algorithm version is invalid. Returns the first failure reason, or null when valid.
+ * publication and rollback. v2 is direct-only; v3 always uses the canonical aligned layout and may carry labelled
+ * interior estimates whose support and neighbours are checked; any other algorithm version is invalid. A band is
+ * wholly SUPPORTED or wholly UNKNOWN. Returns the first failure reason, or null when valid.
  */
 export function validatePersistedNativeGenerationTargets(generation: PersistedTargetsInput): string | null {
   const isV2 = generation.profileVersion === NATIVE_REFERENCE_LEGACY_PROFILE_VERSION;
@@ -436,12 +437,16 @@ export function validatePersistedNativeGenerationTargets(generation: PersistedTa
       }
     }
     const supported = targets.filter((target) => target.status === "SUPPORTED");
+    if (supported.length > 0 && supported.length !== targets.length) return "band_status_mixed";
     if (supported.length > 0 && supported.reduce((sum, target) => sum + (target.targetCount ?? 0), 0) !== 50) return "supported_band_not_normalized";
     if (targets.some((target) => target.reasonCode === NATIVE_REFERENCE_ESTIMATE_REASON_CODE)) estimatedBandOrdinals.push(band.ordinal);
+    else if (supported.length > 0) {
+      const own = targets[0]!;
+      if (!isDirectSupported(targets) || targets.some((target) => target.qualifyingClanCount !== own.qualifyingClanCount || target.sampleCount !== own.sampleCount)) return "direct_band_support_invalid";
+    }
   }
-  if (estimatedBandOrdinals.length === 0) return null;
+  if (isV3 && validateAlignedBandLayout(bands, DEFAULT_NATIVE_REFERENCE_BAND_LAYOUT_POLICY) !== null) return "band_layout_not_canonical";
   // Estimated bands: complete label, below-threshold own support, directly supported adjacent aligned bands, plausible values.
-  if (validateAlignedBandLayout(bands, DEFAULT_NATIVE_REFERENCE_BAND_LAYOUT_POLICY) !== null) return "estimated_band_layout_not_aligned";
   for (const ordinal of estimatedBandOrdinals) {
     const targets = byBand.get(ordinal)!;
     const lower = byBand.get(ordinal - 1);
@@ -512,6 +517,27 @@ function persistedContentFingerprint(generation: {
     targets: generation.targets,
     lineage: generation.lineage,
   });
+}
+
+type PersistedGeneration = Parameters<typeof persistedContentFingerprint>[0] & {
+  status: string;
+  contentFingerprint: string;
+};
+
+/**
+ * Purpose: the single definition of a usable persisted generation, applied before a publication commits, on every
+ * read and to every rollback target. Returns the first failure reason, or null when valid.
+ */
+export function validatePersistedNativeGeneration(generation: PersistedGeneration): string | null {
+  if (generation.status !== "VERIFIED" || generation.authorityStatus !== NATIVE_REFERENCE_AUTHORITY_STATUS) return "native_generation_unverified";
+  if (validatePersistedNativeGenerationTargets(generation) !== null || persistedContentFingerprint(generation) !== generation.contentFingerprint) return "native_generation_integrity_mismatch";
+  // Interpret with the scheme that produced the generation, never the current one; unregistered definitions stay UNKNOWN.
+  const interpretation = resolveCompoWeightSchemeByFingerprint(generation.bucketDefinitionFingerprint);
+  if (interpretation.status !== "KNOWN") return "native_generation_weight_scheme_unknown";
+  const expectedBuckets = deriveNativeBucketRegistry(interpretation.scheme);
+  const storedBuckets = [...generation.buckets].sort((left, right) => left.ordinal - right.ordinal);
+  if (storedBuckets.length !== expectedBuckets.length || storedBuckets.some((bucket, index) => bucket.bucketId !== expectedBuckets[index]!.id || JSON.stringify(bucket.sourceBucketIds) !== JSON.stringify(expectedBuckets[index]!.sourceBuckets))) return "native_generation_bucket_definition_mismatch";
+  return null;
 }
 
 /** Publication always covers exactly the 30 days before the cutoff, whatever the caller passed. */
@@ -593,6 +619,8 @@ export class NativeHeatMapReferencePublicationService {
     actorDiscordUserId?: string | null;
     expectedGenerationId: string | null;
     expectedFenceToken: bigint | number;
+    /** Optional caller fence checked under the publication lock; a returned reason aborts without writing. */
+    guard?: (tx: Prisma.TransactionClient) => Promise<string | null>;
   }): Promise<{ published: boolean; idempotent: boolean; generationId: string | null; fenceToken: bigint | null; reason?: string }> {
     if (!input.requestKey.trim()) throw new Error("native reference publication requires requestKey");
     if (input.expectedGenerationId === undefined || input.expectedFenceToken === undefined) throw new Error("native reference publication requires expectedGenerationId and expectedFenceToken");
@@ -616,6 +644,8 @@ export class NativeHeatMapReferencePublicationService {
       const head = await tx.nativeHeatMapReferenceHead.findUnique({
         where: { profileId_policyVersion: { profileId: livePreview.profileId, policyVersion: livePreview.policyVersion } },
       });
+      const guardReason = input.guard ? await input.guard(tx) : null;
+      if (guardReason) return { published: false, idempotent: false, generationId: null, fenceToken: head?.fenceToken ?? 0n, reason: guardReason };
       const existing = await tx.nativeHeatMapReferenceGeneration.findUnique({
         where: { profileId_policyVersion_requestKey: { profileId: livePreview.profileId, policyVersion: livePreview.policyVersion, requestKey: input.requestKey } },
       });
@@ -713,12 +743,8 @@ export class NativeHeatMapReferencePublicationService {
       if (!persisted || persisted.bands.length !== livePreview.bands.length || persisted.buckets.length !== livePreview.buckets.length || persisted.targets.length !== livePreview.targets.length || persisted.lineage.length !== livePreview.lineage.length || persistedContentFingerprint(persisted) !== livePreview.contentFingerprint) {
         throw new Error("native reference persisted generation integrity verification failed");
       }
-      if (persisted.targets.some((target) => target.status === "UNKNOWN" ? target.targetCount !== null || !target.reasonCode : target.targetCount === null || !Number.isSafeInteger(target.targetCount) || target.targetCount < 0 || (target.reasonCode === NATIVE_REFERENCE_ESTIMATE_REASON_CODE ? target.qualifyingClanCount >= livePreview.sampleThreshold : target.reasonCode !== null || target.qualifyingClanCount < livePreview.sampleThreshold || target.sampleCount < livePreview.sampleThreshold))) {
-        throw new Error("native reference persisted target integrity verification failed");
-      }
-      if (persisted.bands.some((band) => persisted.targets.filter((target) => target.bandOrdinal === band.ordinal && target.status === "SUPPORTED").reduce((sum, target) => sum + (target.targetCount ?? 0), 0) !== 50 && persisted.targets.some((target) => target.bandOrdinal === band.ordinal && target.status === "SUPPORTED"))) {
-        throw new Error("native reference supported band does not sum to 50");
-      }
+      const persistedReason = validatePersistedNativeGeneration(persisted);
+      if (persistedReason) throw new Error(`native reference persisted generation is not readable: ${persistedReason}`);
       const nextFence = currentFence + 1n;
       const event = await tx.nativeHeatMapReferencePublicationEvent.create({ data: {
         profileId: livePreview.profileId,
@@ -750,15 +776,14 @@ export class NativeHeatMapReferencePublicationService {
       if (!head?.generationId) return { status: "UNKNOWN", informationalOnly: true, reason: "native_head_unavailable", generationId: null, fenceToken: head?.fenceToken ?? null, profileVersion: NATIVE_REFERENCE_PROFILE_VERSION, policyVersion, sampleThreshold: null, evaluationAt: null, createdAt: null, targets: [], bands: [] };
       if (head.generationProfileId !== profileId || head.generationPolicyVersion !== policyVersion) return { status: "UNKNOWN", informationalOnly: true, reason: "native_head_profile_policy_mismatch", generationId: head.generationId, fenceToken: head.fenceToken, profileVersion: NATIVE_REFERENCE_PROFILE_VERSION, policyVersion, sampleThreshold: null, evaluationAt: null, createdAt: null, targets: [], bands: [] };
       const generation = await tx.nativeHeatMapReferenceGeneration.findUnique({ where: { generationId: head.generationId }, include: { targets: true, bands: true, buckets: true, lineage: true } });
-      if (!generation || generation.profileId !== profileId || generation.policyVersion !== policyVersion || generation.status !== "VERIFIED" || generation.authorityStatus !== NATIVE_REFERENCE_AUTHORITY_STATUS) return { status: "UNKNOWN", informationalOnly: true, reason: "native_generation_unverified", generationId: head.generationId, fenceToken: head.fenceToken, profileVersion: generation?.profileVersion ?? NATIVE_REFERENCE_PROFILE_VERSION, policyVersion, sampleThreshold: generation?.sampleThreshold ?? null, evaluationAt: generation?.evaluationAt ?? null, createdAt: generation?.createdAt ?? null, targets: [], bands: [] };
-      if (validatePersistedNativeGenerationTargets(generation) !== null || persistedContentFingerprint(generation) !== generation.contentFingerprint) return { status: "UNKNOWN", informationalOnly: true, reason: "native_generation_integrity_mismatch", generationId: head.generationId, fenceToken: head.fenceToken, profileVersion: generation.profileVersion, policyVersion, sampleThreshold: generation.sampleThreshold, evaluationAt: generation.evaluationAt, createdAt: generation.createdAt, targets: [], bands: [] };
-      // Interpret with the scheme that produced the generation, never the current one; unregistered definitions stay UNKNOWN.
+      if (!generation || generation.profileId !== profileId || generation.policyVersion !== policyVersion) return { status: "UNKNOWN", informationalOnly: true, reason: "native_generation_unverified", generationId: head.generationId, fenceToken: head.fenceToken, profileVersion: generation?.profileVersion ?? NATIVE_REFERENCE_PROFILE_VERSION, policyVersion, sampleThreshold: generation?.sampleThreshold ?? null, evaluationAt: generation?.evaluationAt ?? null, createdAt: generation?.createdAt ?? null, targets: [], bands: [] };
+      const invalidReason = validatePersistedNativeGeneration(generation);
       const interpretation = resolveCompoWeightSchemeByFingerprint(generation.bucketDefinitionFingerprint);
-      const unknownRead = (reason: string): NativeHeatMapReferenceRead => ({ status: "UNKNOWN", informationalOnly: true, reason, generationId: head.generationId, fenceToken: head.fenceToken, profileVersion: generation.profileVersion, policyVersion, sampleThreshold: generation.sampleThreshold, evaluationAt: generation.evaluationAt, createdAt: generation.createdAt, targets: [], bands: [], eligibility: evaluateCompoGenerationEligibility(interpretation.status === "KNOWN" ? { status: "UNKNOWN", reason } : interpretation) });
-      if (interpretation.status !== "KNOWN") return unknownRead("native_generation_weight_scheme_unknown");
-      const expectedBuckets = deriveNativeBucketRegistry(interpretation.scheme);
-      const storedBuckets = [...generation.buckets].sort((left, right) => left.ordinal - right.ordinal);
-      if (storedBuckets.length !== expectedBuckets.length || storedBuckets.some((bucket, index) => bucket.bucketId !== expectedBuckets[index]!.id || JSON.stringify(bucket.sourceBucketIds) !== JSON.stringify(expectedBuckets[index]!.sourceBuckets))) return unknownRead("native_generation_bucket_definition_mismatch");
+      if (invalidReason || interpretation.status !== "KNOWN") {
+        const reason = invalidReason ?? "native_generation_weight_scheme_unknown";
+        const schemeFailure = reason === "native_generation_weight_scheme_unknown" || reason === "native_generation_bucket_definition_mismatch";
+        return { status: "UNKNOWN", informationalOnly: true, reason, generationId: head.generationId, fenceToken: head.fenceToken, profileVersion: generation.profileVersion, policyVersion, sampleThreshold: generation.sampleThreshold, evaluationAt: generation.evaluationAt, createdAt: generation.createdAt, targets: [], bands: [], ...(schemeFailure ? { eligibility: evaluateCompoGenerationEligibility(interpretation.status === "KNOWN" ? { status: "UNKNOWN", reason } : interpretation) } : {}) };
+      }
       return { status: "CURRENT", informationalOnly: true, reason: null, weightScheme: { schemeId: interpretation.scheme.schemeId, version: interpretation.scheme.version, bucketDefinitionVersion: interpretation.scheme.bucketDefinitionVersion, active: interpretation.active }, eligibility: evaluateCompoGenerationEligibility(interpretation), generationId: generation.generationId, fenceToken: head.fenceToken, profileVersion: generation.profileVersion, policyVersion: generation.policyVersion, sampleThreshold: generation.sampleThreshold, evaluationAt: generation.evaluationAt, createdAt: generation.createdAt, bands: [...generation.bands].sort((left, right) => left.ordinal - right.ordinal).map((band) => ({ weightMinInclusive: band.weightMinInclusive, weightMaxInclusive: band.weightMaxInclusive })), targets: [...generation.targets].sort((left, right) => left.bandOrdinal - right.bandOrdinal || left.bucketId.localeCompare(right.bucketId)).map((target) => ({ bandOrdinal: target.bandOrdinal, bucketId: target.bucketId, status: target.status, targetCount: target.targetCount, qualifyingClanCount: target.qualifyingClanCount, sampleCount: target.sampleCount, reasonCode: target.reasonCode })) };
     }, { isolationLevel: "RepeatableRead" });
   }
@@ -778,7 +803,7 @@ export class NativeHeatMapReferencePublicationService {
       let prior = null;
       if (publication?.previousGenerationId) {
         const candidate = await tx.nativeHeatMapReferenceGeneration.findUnique({ where: { generationId: publication.previousGenerationId }, include: { bands: true, buckets: true, targets: true, lineage: true } });
-        if (candidate && candidate.profileId === profileId && candidate.policyVersion === policyVersion && candidate.status === "VERIFIED" && candidate.authorityStatus === NATIVE_REFERENCE_AUTHORITY_STATUS && validatePersistedNativeGenerationTargets(candidate) === null && persistedContentFingerprint(candidate) === candidate.contentFingerprint) {
+        if (candidate && candidate.profileId === profileId && candidate.policyVersion === policyVersion && validatePersistedNativeGeneration(candidate) === null) {
           prior = candidate;
         }
       }

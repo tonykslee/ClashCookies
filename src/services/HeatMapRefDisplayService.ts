@@ -19,6 +19,12 @@ import {
   type HeatMapRefReferenceAvailability,
 } from "../helper/heatMapRefAvailability";
 import { resolveHeatMapRefReference } from "../helper/heatMapRefResolver";
+import {
+  summarizeNativeReferenceCoverage,
+  type NativeRegenMode,
+  type NativeRegenStatus,
+} from "../helper/nativeHeatMapRefLifecycle";
+import { NativeHeatMapRefRegenerationService } from "./NativeHeatMapRefRegenerationService";
 import { NativeHeatMapReferencePublicationService, type NativeHeatMapReferenceRead } from "./NativeHeatMapReferencePublicationService";
 import { getCompoProfileReferenceDisplayColumns, resolveNativeProvisionalCompositionProfile } from "../helper/compoCalculationProfile";
 import { COMPO_WEIGHT_SCHEME_REGISTRY, deriveNativeBucketRegistry, type CompoReferenceColumnLike } from "../helper/compoWeightScheme";
@@ -106,7 +112,39 @@ function isNativeBandEstimated(targets: readonly { reasonCode: string | null }[]
   return targets.some((target) => target.reasonCode === NATIVE_REFERENCE_ESTIMATE_REASON_CODE);
 }
 
-function buildNativeReferenceNotice(native: NativeHeatMapReferenceRead): string {
+type NativeRegenDisplayStatus = { mode: NativeRegenMode; lastStatus: NativeRegenStatus | null };
+
+const NATIVE_REGEN_STATUS_LABELS: Record<NativeRegenStatus, string> = {
+  running: "in progress",
+  retry: "waiting to retry",
+  approved: "approved for re-check",
+  published: "published",
+  evaluated: "passed, not published",
+  held: "held for review",
+  rejected: "rejected",
+  failed: "failed",
+};
+
+/** Lifecycle wording carries no sync time, cycle identity or reason detail. */
+function formatNativeRegenStatus(regen: NativeRegenDisplayStatus): string {
+  if (regen.mode === "disabled") return "automatic rebuild off";
+  const mode = regen.mode === "publish" ? "on" : "evaluate-only";
+  return `automatic rebuild ${mode}${regen.lastStatus ? ` (last check ${NATIVE_REGEN_STATUS_LABELS[regen.lastStatus]})` : ""}`;
+}
+
+/** Whole days only: a finer age would reveal when the sync-driven rebuild ran. */
+function formatNativeReferenceAge(native: NativeHeatMapReferenceRead, now: Date): string {
+  const producedAt = native.evaluationAt ?? native.createdAt;
+  if (!producedAt || Number.isNaN(producedAt.getTime())) return "age unknown";
+  const days = Math.floor(Math.max(0, now.getTime() - producedAt.getTime()) / (24 * 60 * 60 * 1000));
+  return days === 0 ? "age under 1 day" : `age ${days} day${days === 1 ? "" : "s"}`;
+}
+
+function buildNativeReferenceNotice(
+  native: NativeHeatMapReferenceRead,
+  now: Date = new Date(),
+  regen: NativeRegenDisplayStatus = { mode: "disabled", lastStatus: null },
+): string {
   const usableBands = native.bands.map((_, bandOrdinal) => {
     const targets = native.targets.filter((target) => target.bandOrdinal === bandOrdinal);
     return targets.length > 0 && targets.every((target) => target.status === "SUPPORTED" && target.targetCount !== null)
@@ -119,7 +157,9 @@ function buildNativeReferenceNotice(native: NativeHeatMapReferenceRead): string 
     ? `${directBandCount} direct + ${estimatedBandCount} estimated`
     : `${directBandCount}`;
   const fence = native.fenceToken === null ? "unknown" : native.fenceToken.toString();
-  return `Reference: provisional native · generation ${native.generationId ?? "unknown"} · fence ${fence} · supported bands ${supportedBandCount}/${native.bands.length} · ${native.profileVersion} · ${native.policyVersion} · sample threshold ≥${native.sampleThreshold ?? "?"} · informational only; legacy Match% is not shown.`;
+  const coverage = summarizeNativeReferenceCoverage(native);
+  const lifecycle = `${formatNativeReferenceAge(native, now)} · clans in usable bands ${coverage.clansInSupportedBands}/${coverage.qualifiedClans} qualified · ${formatNativeRegenStatus(regen)}`;
+  return `Reference: provisional native · generation ${native.generationId ?? "unknown"} · fence ${fence} · supported bands ${supportedBandCount}/${native.bands.length} · ${native.profileVersion} · ${native.policyVersion} · sample threshold ≥${native.sampleThreshold ?? "?"} · ${lifecycle} · informational only; legacy Match% is not shown.`;
 }
 
 type HeatMapRefSourceMember = {
@@ -291,10 +331,11 @@ export class HeatMapRefDisplayService {
       availability: reference.availability,
       historicalAvailability: reference.historicalAvailability,
     });
-    const [display, availability, nativeReference] = await Promise.all([
+    const [display, availability, nativeReference, regen] = await Promise.all([
       this.buildDisplayData(reference.heatMapRefs),
       Promise.resolve(reference.availability),
       this.readNativeReference(),
+      this.readNativeRegenStatus(),
     ]);
     const nativeDisplay = buildNativeReferenceDisplay(nativeReference);
     return {
@@ -305,11 +346,20 @@ export class HeatMapRefDisplayService {
       referenceState: {
         ...referenceState,
         notice: `${nativeReference.status === "CURRENT"
-          ? buildNativeReferenceNotice(nativeReference)
-          : `${referenceState.notice} ${HEATMAPREF_MATCH_PERCENT_NOTE}`}${buildDataDateSuffix({ heatMapRefs: reference.heatMapRefs, nativeReference })}`,
+          ? buildNativeReferenceNotice(nativeReference, new Date(), regen)
+          : `${referenceState.notice} ${HEATMAPREF_MATCH_PERCENT_NOTE}${regen.mode === "disabled" ? "" : ` Native ${formatNativeRegenStatus(regen)}.`}`}${buildDataDateSuffix({ heatMapRefs: reference.heatMapRefs, nativeReference })}`,
       },
       nativeReference,
     };
+  }
+
+  private async readNativeRegenStatus(): Promise<NativeRegenDisplayStatus> {
+    try {
+      const { mode, state } = await new NativeHeatMapRefRegenerationService().readStatus();
+      return { mode, lastStatus: state?.status ?? null };
+    } catch {
+      return { mode: "disabled", lastStatus: null };
+    }
   }
 
   private async readNativeReference(): Promise<NativeHeatMapReferenceRead> {

@@ -72,6 +72,8 @@ function generationRow(overrides: Record<string, unknown> = {}) {
   const row: Record<string, unknown> = {
     ...preview,
     generationId: "generation-1",
+    // Seed-fixed bands only ever existed under the historical v2 identity; v3 is canonical-layout only.
+    profileVersion: "native-reference-v2",
     status: "VERIFIED",
     createdAt: new Date("2026-11-24T03:00:00.000Z"),
     bands: preview.bands.map((band, ordinal) => ({ ordinal, ...band })),

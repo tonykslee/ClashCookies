@@ -516,6 +516,22 @@ labeled informational native comparisons through the profile-aware calculation
 engine; no native value can enter operational recommendations or activate P4e.
 Legacy-v1 rows, blacklist mode, provenance, schedulers, and gates are untouched.
 
+## FB-002 R3 scheduled native regeneration boundary (#2296 Phase 2B)
+
+`NativeHeatMapRefRegenerationService` owns automatic native regeneration. It runs from the existing 60-second tracked-message sweep, only in the active runtime, without new polling, and is separate from the legacy `HeatMapRef` rebuild.
+
+- **Mode:** `BotSetting` `native_heatmapref_regen_mode` is `disabled` (default, and any unknown value), `evaluate_only` or `publish`. Disabled performs one settings read and nothing else. It is also the kill switch and is rechecked inside the publication transaction. A mode change does not re-evaluate a cycle that already ended.
+- **Cycle source:** only the `GUILD_ID` guild's persisted root sync posts, including expired ones. A post replaced before its sync time never happened; a newer post less than 47h after an older sync supersedes it. Evaluation is due at sync + 47h, only the newest due cycle runs, and an older cycle is never re-opened.
+- **Readiness:** at least one `WAR_MEMBERS` clan fetch succeeded after the sync. If none has 12h after the due time, the cycle fails once without evaluating.
+- **Claim and retry:** `BotSetting` `native_heatmapref_regen_state` holds one global claim taken under an advisory lock before evaluation. The cutoff and expected head/fence are fixed at the first claim. Leases last 15 minutes; transient failures get at most 3 attempts (backoff 5 and 30 minutes) within 12h. `published`, `evaluated`, `held`, `rejected` and `failed` are terminal for the cycle.
+- **Outcomes:** integrity failures are `rejected` and cannot be overridden. Population shifts are `held`; `native-reference regen-approve-hold` waives exactly the held reasons for one fresh evaluation. Both keep the previous head.
+- **Holds:** no readable baseline, an operator rollback as the latest head change, too few qualified clans, a qualified-clan drop, changed bucket set, loss of supported bands, or per-band account movement. The values in `NATIVE_REGEN_GATE_POLICY` (200 clans, 5% relative drop, 1 band, 5 accounts, escalate after 2 cycles) are provisional proposals, not owner-approved thresholds.
+- **Persisted validity:** `validatePersistedNativeGeneration` is the single definition used before a publication commits, on every read and for every rollback target: verified status, known algorithm version, whole-band direct or labelled estimate support, canonical v3 layout, content fingerprint and registered weight scheme.
+
+### Known source-selection limitation (not changed here)
+
+WarMembers observations are deduplicated by `(clanTag, rosterFingerprint)` and selection orders them by first sighting. A clan that reverts to an earlier exact roster (A, B, A) is represented by B. An unchanged roster stays in the 30-day window only while some new quality revision (for example a new opponent) confirms it. `FwaMatchupSighting.lastSeenAt` is a possible later remedy and needs its own scoped change.
+
 ## FB-002 P4c source-evidence boundary
 
 `FwaWarMembersSourceEvidence` is a diagnostic-only typed boundary between raw FWAStats observations and native candidate authority. It preserves raw/accepted/discarded counts, strict row/weight/position checks, declared roster and total checks when available, opponent conflicts, local observation timestamps, order-independent source fingerprints, and deterministic reason codes. A 50-row normalized result is not completeness proof if the raw payload discarded records or the upstream source did not declare an authoritative roster size. `warNo=1`, a matching clan/opponent, a selected internal `CurrentWar`, a nearby timestamp, a roster-size match, or a generated hash is not exact-war proof.
