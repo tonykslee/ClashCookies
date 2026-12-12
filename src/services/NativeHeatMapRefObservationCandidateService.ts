@@ -1,3 +1,4 @@
+import type { NativeReferenceBandLayoutPolicy } from "../helper/nativeHeatMapRefBands";
 import { createHash } from "node:crypto";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import { prisma } from "../prisma";
@@ -28,7 +29,6 @@ import {
   selectActiveNativeReferencePopulation,
   type NativeReferenceActivePopulation,
 } from "../helper/nativeReferenceCoverage";
-import { HEAT_MAP_REF_SEED_ROWS } from "./HeatMapRefSeedData";
 import {
   listOpenDeferredWeightRowsByClanAndPlayerTags,
   type OpenWeightInputDefermentMatchRow,
@@ -134,6 +134,7 @@ type CandidateInput = {
   eraPolicy: NativeReferenceEraPolicy;
   sampleThreshold?: number;
   bandDefinitions?: readonly NativeReferenceBandDefinition[];
+  bandLayoutPolicy?: NativeReferenceBandLayoutPolicy;
   defermentScope?: { guildId: string; clanTag: string };
   /** Evaluate an earlier cutoff without catalog submission dates; the result cannot be published. */
   replay?: boolean;
@@ -859,10 +860,8 @@ export class NativeHeatMapRefObservationCandidateService {
 
     const base = generateNativeHeatMapRefCandidate({
       sourceRosters: ambiguous ? [] : sourceRosters,
-      bandDefinitions: input.bandDefinitions ?? HEAT_MAP_REF_SEED_ROWS.map((row) => ({
-        weightMinInclusive: row.weightMinInclusive,
-        weightMaxInclusive: row.weightMaxInclusive,
-      })),
+      bandDefinitions: input.bandDefinitions,
+      bandLayoutPolicy: input.bandLayoutPolicy,
       eraPolicy: input.eraPolicy,
       evaluationAt,
       sampleThreshold: input.sampleThreshold,

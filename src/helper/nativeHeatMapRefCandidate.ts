@@ -9,12 +9,29 @@ import {
 } from "./compoWeightScheme";
 import { resolveFwaWeightRows, type FwaResolvedWeightStatus } from "./fwaWeightResolution";
 import {
+  DEFAULT_NATIVE_REFERENCE_BAND_LAYOUT_POLICY,
+  NATIVE_REFERENCE_ESTIMATE_REASON_CODE,
+  NATIVE_REFERENCE_SPARSE_ESTIMATE_METHOD,
+  deriveAlignedBandLayout,
+  interpolateAdjacentAverages,
+  isEstimableBand,
+  normalizeAveragesToTotal,
+  validateAlignedBandLayout,
+  type NativeReferenceBandLayoutPolicy,
+} from "./nativeHeatMapRefBands";
+import {
   NATIVE_REFERENCE_WEIGHT_AGE_CLASSES,
   type NativeReferenceWeightAgeClass,
 } from "./nativeReferenceWeightAge";
 
 export const NATIVE_REFERENCE_PROFILE_ID = "fwa-native-composition-reference";
-export const NATIVE_REFERENCE_PROFILE_VERSION = "native-reference-v2";
+/**
+ * Current algorithm identity: epsilon-snapped largest-remainder rounding, aligned dynamic bands and labelled
+ * sparse-band estimates. Persisted generations carry it, so they are distinguishable from direct-only v2 ones.
+ */
+export const NATIVE_REFERENCE_PROFILE_VERSION = "native-reference-v3";
+/** Historical identity: seed/explicit bands, direct-only targets and the original floating-point rounding. */
+export const NATIVE_REFERENCE_LEGACY_PROFILE_VERSION = "native-reference-v2";
 export const NATIVE_REFERENCE_UNCERTAINTY_POLICY_VERSION = "resolved-weight-quality-v2";
 export const NATIVE_REFERENCE_SAMPLE_QUALITY_POLICY_VERSION = "anchor-sufficiency-v1";
 /** Provisional owner-approved policy: two direct anchors are the minimum for inferred reference evidence. */
@@ -151,6 +168,22 @@ export type NativeReferenceBucketTarget = {
   reasonCode: string | null;
 };
 
+/**
+ * Purpose: a labelled estimate for an interior band without sufficient direct evidence. It never replaces the direct
+ * fields of the band, which keep describing only the band's own rosters.
+ */
+export type NativeReferenceBandEstimate = {
+  method: string;
+  /** Immediately adjacent, directly supported bands the estimate is derived from. */
+  lowerBandKey: string;
+  upperBandKey: string;
+  lowerQualifyingRosterCount: number;
+  upperQualifyingRosterCount: number;
+  averageBucketCounts: Readonly<Record<string, number>>;
+  targetCounts: Readonly<Record<string, number>>;
+  reasonCode: string;
+};
+
 export type NativeReferenceBandDiagnostic = {
   band: NativeReferenceBandDefinition;
   status: "SUPPORTED" | "UNKNOWN";
@@ -174,6 +207,8 @@ export type NativeReferenceBandDiagnostic = {
     UNRESOLVED: number;
   }>;
   normalizedTargets: readonly NativeReferenceBucketTarget[];
+  /** Present only for an estimable interior band; absent means the band is direct-only or UNKNOWN. */
+  estimate?: NativeReferenceBandEstimate;
 };
 
 export type NativeReferenceCandidateArtifact = {
@@ -200,6 +235,8 @@ export type NativeReferenceCandidateArtifact = {
   bucketDefinitionFingerprint: string;
   bucketRegistry: readonly NativeReferenceBucketDefinition[];
   bandDefinitions: readonly NativeReferenceBandDefinition[];
+  /** Present when the bands follow the aligned fixed-width layout; legacy explicit-band artifacts omit it. */
+  bandLayout?: NativeReferenceBandLayoutPolicy;
   exclusions: readonly NativeReferenceExclusion[];
   exclusionCounts: Readonly<Record<string, number>>;
   diagnostics: readonly NativeReferenceBandDiagnostic[];
@@ -279,7 +316,9 @@ export type NativeReferenceObservationAggregationMetadata = {
 
 type NativeCandidateConfig = {
   sourceRosters: readonly NativeReferenceSourceRoster[];
-  bandDefinitions: readonly NativeReferenceBandDefinition[];
+  /** Omit to derive the aligned layout from the evidence; explicit bands are validated against `bandLayoutPolicy` when given. */
+  bandDefinitions?: readonly NativeReferenceBandDefinition[];
+  bandLayoutPolicy?: NativeReferenceBandLayoutPolicy;
   eraPolicy: NativeReferenceEraPolicy;
   evaluationAt: Date | string;
   sampleThreshold?: number;
@@ -301,6 +340,11 @@ export type NativeReferenceQualifiedRoster = {
 export type NativeReferenceCohortEvaluation = {
   qualified: readonly NativeReferenceQualifiedRoster[];
   exclusions: readonly NativeReferenceExclusion[];
+};
+
+export type NativeReferenceCohortDiagnosticOptions = {
+  /** Enables adjacent-band estimates; the bands must be a valid aligned layout for this policy. */
+  bandLayoutPolicy?: NativeReferenceBandLayoutPolicy;
 };
 
 export type NativeReferenceCohortEvaluationInput = {
@@ -553,6 +597,12 @@ function inferIndependentlySupportableBand(
   roster: NativeReferenceSourceRoster,
   bands: readonly NativeReferenceBandDefinition[],
 ): NativeReferenceBandDefinition | null {
+  const total = independentlySupportableTotalWeight(roster);
+  return total === null ? null : findBand(total, bands);
+}
+
+/** Total effective weight of a structurally valid, fully classified 50-player roster; null when not independently supportable. */
+function independentlySupportableTotalWeight(roster: NativeReferenceSourceRoster): number | null {
   if (
     roster.rosterSize !== NATIVE_REFERENCE_TARGET_TOTAL ||
     !Array.isArray(roster.members) ||
@@ -591,7 +641,7 @@ function inferIndependentlySupportableBand(
     roster.totalRawWeight !== totalRaw ||
     roster.totalEffectiveWeight !== totalEffective
   ) return null;
-  return findBand(totalEffective, bands);
+  return totalEffective;
 }
 
 function resolvedStatus(value: FwaResolvedWeightStatus): "RAW" | "DEFERRED" | "ESTIMATED" | "UNRESOLVED" {
@@ -620,6 +670,19 @@ function bucketForSource(
 }
 
 function normalizeAverageCounts(input: {
+  averages: Readonly<Record<string, number>>;
+  registry: readonly NativeReferenceBucketDefinition[];
+  targetTotal: number;
+}): { counts: Record<string, number>; invalidReason: string | null } {
+  return normalizeAveragesToTotal({
+    averages: input.averages,
+    bucketIds: input.registry.map((bucket) => bucket.id),
+    targetTotal: input.targetTotal,
+  });
+}
+
+/** Purpose: the v2 rounding exactly as shipped, kept only to re-validate historical direct-only artifacts. */
+function normalizeAverageCountsLegacy(input: {
   averages: Readonly<Record<string, number>>;
   registry: readonly NativeReferenceBucketDefinition[];
   targetTotal: number;
@@ -908,7 +971,7 @@ export function evaluateNativeReferenceCohort(
  * policy metadata.
  */
 export function evaluateNativeReferenceCohortDiagnostic(
-  input: NativeReferenceCohortEvaluationInput & { sampleThreshold: number },
+  input: NativeReferenceCohortEvaluationInput & NativeReferenceCohortDiagnosticOptions & { sampleThreshold: number },
 ): NativeReferenceCohortDiagnosticEvaluation {
   if (!Number.isInteger(input.sampleThreshold) || input.sampleThreshold <= 0) {
     throw new NativeReferenceCandidateConfigurationError(
@@ -985,12 +1048,56 @@ export function evaluateNativeReferenceCohortDiagnostic(
       normalizedTargets: targets,
     };
   });
-  const supportedBandCount = bandDiagnostics.filter((band) => band.status === "SUPPORTED").length;
+  const diagnostics = input.bandLayoutPolicy
+    && validateAlignedBandLayout(sortedBands(input.bandDefinitions), input.bandLayoutPolicy) === null
+    ? attachSparseBandEstimates(bandDiagnostics, registry)
+    : bandDiagnostics;
+  const supportedBandCount = diagnostics.filter((band) => band.status === "SUPPORTED").length;
   return {
     ...cohort,
-    diagnostics: bandDiagnostics,
-    overallStatus: supportedBandCount === 0 ? "UNKNOWN" : supportedBandCount === bandDiagnostics.length ? "SUPPORTED" : "PARTIAL",
+    diagnostics,
+    overallStatus: supportedBandCount === 0 ? "UNKNOWN" : supportedBandCount === diagnostics.length ? "SUPPORTED" : "PARTIAL",
   };
+}
+
+/** The estimate a band is entitled to, recomputed identically by generation and validation. */
+function deriveBandEstimate(
+  diagnostics: readonly NativeReferenceBandDiagnostic[],
+  index: number,
+  registry: readonly NativeReferenceBucketDefinition[],
+): NativeReferenceBandEstimate | null {
+  const evidence = diagnostics.map((diagnostic) => ({
+    supported: diagnostic.status === "SUPPORTED",
+    reasonCode: diagnostic.reasonCode,
+    averages: diagnostic.averageBucketCounts,
+  }));
+  if (!isEstimableBand(evidence, index)) return null;
+  const lower = diagnostics[index - 1]!;
+  const upper = diagnostics[index + 1]!;
+  const bucketIds = registry.map((bucket) => bucket.id);
+  const averageBucketCounts = interpolateAdjacentAverages(lower.averageBucketCounts, upper.averageBucketCounts, bucketIds);
+  const normalized = normalizeAveragesToTotal({ averages: averageBucketCounts, bucketIds, targetTotal: NATIVE_REFERENCE_TARGET_TOTAL });
+  if (normalized.invalidReason) return null;
+  return {
+    method: NATIVE_REFERENCE_SPARSE_ESTIMATE_METHOD,
+    lowerBandKey: bandKey(lower.band),
+    upperBandKey: bandKey(upper.band),
+    lowerQualifyingRosterCount: lower.qualifyingRosterCount,
+    upperQualifyingRosterCount: upper.qualifyingRosterCount,
+    averageBucketCounts,
+    targetCounts: normalized.counts,
+    reasonCode: NATIVE_REFERENCE_ESTIMATE_REASON_CODE,
+  };
+}
+
+function attachSparseBandEstimates(
+  diagnostics: readonly NativeReferenceBandDiagnostic[],
+  registry: readonly NativeReferenceBucketDefinition[],
+): NativeReferenceBandDiagnostic[] {
+  return diagnostics.map((diagnostic, index) => {
+    const estimate = deriveBandEstimate(diagnostics, index, registry);
+    return estimate ? { ...diagnostic, estimate } : diagnostic;
+  });
 }
 
 function buildUnknownTargets(
@@ -1054,7 +1161,17 @@ function canonicalizeSourceEvidence(rosters: readonly NativeReferenceSourceRoste
 export function generateNativeHeatMapRefCandidate(input: NativeCandidateConfig): NativeReferenceCandidateArtifact {
   const registry = input.bucketRegistry ?? NATIVE_REFERENCE_BUCKET_REGISTRY;
   const registryError = validateRegistry(registry);
-  const bandError = validateBandDefinitions(input.bandDefinitions);
+  const layoutPolicy = input.bandLayoutPolicy
+    ?? (input.bandDefinitions === undefined ? DEFAULT_NATIVE_REFERENCE_BAND_LAYOUT_POLICY : undefined);
+  const bandDefinitions: readonly NativeReferenceBandDefinition[] = input.bandDefinitions
+    ?? deriveAlignedBandLayout(
+      input.sourceRosters
+        .map((roster) => independentlySupportableTotalWeight(roster))
+        .filter((total): total is number => total !== null),
+      layoutPolicy,
+    );
+  const bandError = validateBandDefinitions(bandDefinitions)
+    ?? (layoutPolicy ? validateAlignedBandLayout(bandDefinitions, layoutPolicy) : null);
   const policyResult = validatePolicy(input);
   const threshold = input.sampleThreshold === undefined
     ? NATIVE_REFERENCE_DEFAULT_SAMPLE_THRESHOLD
@@ -1077,7 +1194,8 @@ export function generateNativeHeatMapRefCandidate(input: NativeCandidateConfig):
 
   const diagnostic = evaluateNativeReferenceCohortDiagnostic({
     sourceRosters: input.sourceRosters,
-    bandDefinitions: input.bandDefinitions,
+    bandDefinitions,
+    bandLayoutPolicy: layoutPolicy,
     eraPolicy: policyResult.policy,
     evaluationAt: policyResult.evaluationAt,
     minimumDirectWeightAnchors: NATIVE_REFERENCE_MIN_DIRECT_WEIGHT_ANCHORS,
@@ -1125,7 +1243,8 @@ export function generateNativeHeatMapRefCandidate(input: NativeCandidateConfig):
     bucketDefinitionVersion: NATIVE_REFERENCE_BUCKET_DEFINITION_VERSION,
     bucketDefinitionFingerprint: computeNativeReferenceBucketDefinitionFingerprint(registry),
     bucketRegistry: registry,
-    bandDefinitions: sortedBands(input.bandDefinitions),
+    bandDefinitions: sortedBands(bandDefinitions),
+    ...(layoutPolicy ? { bandLayout: { policyVersion: layoutPolicy.policyVersion, widthWeight: layoutPolicy.widthWeight } } : {}),
     exclusions: canonicalExclusions,
     exclusionCounts: countReasons(canonicalExclusions),
     unattributedExclusionCount: canonicalExclusions.filter((exclusion) => exclusion.bandAttribution === "UNATTRIBUTABLE").length,
@@ -1199,7 +1318,9 @@ function validateNativeReferenceCandidateArtifactInternal(
   const candidate = artifact;
   if (
     candidate.profileId !== NATIVE_REFERENCE_PROFILE_ID ||
-    candidate.profileVersion !== NATIVE_REFERENCE_PROFILE_VERSION ||
+    ![NATIVE_REFERENCE_PROFILE_VERSION, NATIVE_REFERENCE_LEGACY_PROFILE_VERSION].includes(String(candidate.profileVersion)) ||
+    // Historical v2 identity predates dynamic layouts and estimates and must not carry them.
+    (candidate.profileVersion === NATIVE_REFERENCE_LEGACY_PROFILE_VERSION && candidate.bandLayout !== undefined) ||
     !["SUPPORTED", "PARTIAL", "UNKNOWN"].includes(String(candidate.overallStatus)) ||
     ![NATIVE_REFERENCE_PERSISTED_SOURCE_CATEGORY, NATIVE_REFERENCE_RETAINED_OBSERVATION_SOURCE_CATEGORY, NATIVE_REFERENCE_SYNTHETIC_SOURCE_CATEGORY].includes(String(candidate.sourceCategory)) ||
     (candidate.sourceCategory === NATIVE_REFERENCE_PERSISTED_SOURCE_CATEGORY && candidate.evidenceTrust !== NATIVE_REFERENCE_PERSISTED_EVIDENCE_TRUST) ||
@@ -1389,7 +1510,7 @@ function validateNativeReferenceCandidateArtifactInternal(
       if (!isRecordValue(targetValue) || targetValue.bucketId !== registry[index]!.id) return false;
     }
     const normalized = diagnostic.qualifyingRosterCount > 0
-      ? normalizeAverageCounts({ averages: diagnostic.averageBucketCounts, registry, targetTotal: NATIVE_REFERENCE_TARGET_TOTAL })
+      ? (candidate.profileVersion === NATIVE_REFERENCE_LEGACY_PROFILE_VERSION ? normalizeAverageCountsLegacy : normalizeAverageCounts)({ averages: diagnostic.averageBucketCounts, registry, targetTotal: NATIVE_REFERENCE_TARGET_TOTAL })
       : { counts: {}, invalidReason: null };
     const expectedReasonCode: NativeReferenceBandDiagnostic["reasonCode"] = diagnostic.qualifyingRosterCount === 0
       ? diagnostic.observedCandidateCount === 0 ? "no_source" : "invalid_evidence"
@@ -1423,6 +1544,21 @@ function validateNativeReferenceCandidateArtifactInternal(
   }
   if (diagnosticKeys.size !== expectedBandKeys.size) return false;
   const diagnostics = candidate.diagnostics as unknown as NativeReferenceBandDiagnostic[];
+  // Dynamic layout and sparse-band estimates are recomputed, never trusted: absent layout means no estimates.
+  if (candidate.bandLayout !== undefined) {
+    if (
+      !isRecordValue(candidate.bandLayout) ||
+      !hasExactKeys(candidate.bandLayout, ["policyVersion", "widthWeight"]) ||
+      validateAlignedBandLayout(bands, candidate.bandLayout) !== null
+    ) return false;
+  }
+  for (let index = 0; index < diagnostics.length; index += 1) {
+    if (bandKey(diagnostics[index]!.band) !== bandKey(bands[index]!)) return false;
+    const expectedEstimate = candidate.bandLayout !== undefined ? deriveBandEstimate(diagnostics, index, registry) : null;
+    const actualEstimate = (diagnostics[index] as { estimate?: unknown }).estimate;
+    if ((expectedEstimate === null) !== (actualEstimate === undefined)) return false;
+    if (expectedEstimate !== null && canonicalSortKey(expectedEstimate) !== canonicalSortKey(actualEstimate)) return false;
+  }
   const totalQualifyingRosterCount = diagnostics.reduce((sum, diagnostic) => sum + diagnostic.qualifyingRosterCount, 0);
   if ((qualifyingBounds.minIso === null) !== (totalQualifyingRosterCount === 0)) return false;
   const supportedCount = diagnostics.filter((diagnostic) => diagnostic.status === "SUPPORTED").length;
@@ -1583,4 +1719,5 @@ export function validateNativeReferenceCandidateArtifact(
 }
 
 export const normalizeNativeReferenceAverageCountsForTest = normalizeAverageCounts;
+export const normalizeNativeReferenceAverageCountsLegacyForTest = normalizeAverageCountsLegacy;
 export const validateNativeReferenceRegistryForTest = validateRegistry;
