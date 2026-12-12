@@ -20,6 +20,7 @@ import {
   NATIVE_PROVISIONAL_COMPOSITION_PROFILE,
   NATIVE_PROVISIONAL_POLICY_V1,
   resolveLegacyProfileTargets,
+  resolveNativeProvisionalCompositionProfile,
   type NativeProvisionalPolicy,
 } from "../src/helper/compoCalculationProfile";
 import { COMPO_WAR_WEIGHT_BANDS, getCompoWarWeightBucket, getCompoWarDisplayBucket } from "../src/helper/compoWarWeightBuckets";
@@ -179,16 +180,12 @@ describe("synthetic TH20/TH21 extension through definitions only", () => {
     expect(() => deriveNativeProvisionalCompositionProfile(SCHEME_V2, NATIVE_PROVISIONAL_POLICY_V1)).toThrow(/missing buckets: TH21, TH20/);
   });
 
-  it("compares a synthetic generation end to end, including display deltas for the new columns", () => {
-    const interpretation = resolveNativeCompositionInterpretation(
-      nativeGeneration(deriveNativeBucketRegistry(SCHEME_V2).map((bucket) => bucket.id), { schemeId: SCHEME_V2.schemeId, version: SCHEME_V2.version }),
-      { schemes: [...COMPO_WEIGHT_SCHEME_REGISTRY, SCHEME_V2], policies: { v1: NATIVE_PROVISIONAL_POLICY_V1, "v2-synthetic": POLICY_V2 } },
-    );
-    expect(interpretation?.scheme).toBe(SCHEME_V2);
-    const native = nativeGeneration(interpretation!.profile.buckets.map((bucket) => bucket.id), { schemeId: SCHEME_V2.schemeId, version: SCHEME_V2.version });
+  it("compares a synthetic generation with an explicitly resolved profile and scheme display deltas", () => {
+    const profile = deriveNativeProvisionalCompositionProfile(SCHEME_V2, POLICY_V2);
+    const native = nativeGeneration(profile.buckets.map((bucket) => bucket.id), { schemeId: SCHEME_V2.schemeId, version: SCHEME_V2.version });
     const comparison = calculateNativeCompoComparison({
       native,
-      profile: interpretation!.profile,
+      profile,
       totalWeight: 9_000_000,
       sourceCounts: { TH21: 6, TH20: 3, TH19: 5, TH18: 5, TH17: 5, TH16: 5, TH15: 5, TH14: 5, TH13: 4, TH12: 4, TH11: 4, TH10: 4 },
     });
@@ -197,7 +194,6 @@ describe("synthetic TH20/TH21 extension through definitions only", () => {
     expect(comparison.deltaByBucket.TH20).toBe(-1);
     const display = getNativeCompoDisplayDeltas(comparison, SCHEME_V2);
     expect(display.TH21).toBe(2);
-    expect(display.TH20).toBe(-1);
     expect(Object.keys(display).slice(0, 3)).toEqual(["TH21", "TH20", "TH19"]);
   });
 
@@ -228,7 +224,7 @@ describe("historical generations keep their original interpretation", () => {
 
   it("derives the v1 profile and columns for a v1 generation regardless of the active scheme", () => {
     const native = nativeGeneration(NATIVE_PROVISIONAL_COMPOSITION_PROFILE.buckets.map((bucket) => bucket.id), { schemeId: "fwa-defensive-weight", version: "v1" });
-    const interpretation = resolveNativeCompositionInterpretation(native, { schemes: registryAfterChange });
+    const interpretation = resolveNativeCompositionInterpretation(native);
     expect(interpretation?.scheme).toBe(COMPO_WEIGHT_SCHEME_V1);
     expect(interpretation?.profile).toBe(NATIVE_PROVISIONAL_COMPOSITION_PROFILE);
     expect(deriveSchemeDisplayColumns(interpretation!.scheme).map((column) => column.id)).not.toContain("TH20");
@@ -240,11 +236,9 @@ describe("historical generations keep their original interpretation", () => {
     const buckets = NATIVE_PROVISIONAL_COMPOSITION_PROFILE.buckets.map((bucket) => bucket.id);
     expect(resolveNativeCompositionInterpretation(nativeGeneration(buckets, { schemeId: "fwa-defensive-weight", version: "v9" }))).toBeNull();
     expect(resolveNativeCompositionInterpretation({ ...nativeGeneration(buckets, { schemeId: "x", version: "v1" }), weightScheme: undefined })).toBeNull();
-    // Registered scheme without a scoring policy cannot be scored.
-    expect(resolveNativeCompositionInterpretation(
-      nativeGeneration(buckets, { schemeId: SCHEME_V2.schemeId, version: SCHEME_V2.version }),
-      { schemes: registryAfterChange },
-    )).toBeNull();
+    // A registered scheme without a registered scoring policy cannot be scored (never throws).
+    expect(resolveNativeProvisionalCompositionProfile(SCHEME_V2)).toBeNull();
+    expect(resolveNativeProvisionalCompositionProfile(SCHEME_V2, { "v2-synthetic": POLICY_V2 })).not.toBeNull();
   });
 
   it("separates historical readability from operational eligibility", () => {

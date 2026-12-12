@@ -25,10 +25,10 @@ import { NativeHeatMapReferencePublicationService } from "./NativeHeatMapReferen
 import {
   calculateNativeCompoComparison,
   getNativeCompoDisplayDeltas,
-  resolveNativeCompositionInterpretation,
+  resolveNativeComparisonInterpretation,
   type NativeCompoComparison,
 } from "../helper/nativeCompoComparison";
-import { deriveSchemeDisplayColumns, type CompoWeightScheme } from "../helper/compoWeightScheme";
+import { ACTIVE_COMPO_WEIGHT_SCHEME, deriveSchemeDisplayColumns, type CompoWeightScheme } from "../helper/compoWeightScheme";
 
 type CollapsedStateRow = {
   clanName: string;
@@ -96,13 +96,13 @@ type NativeWarComparisonState = {
   byClanTag: ReadonlyMap<string, NativeCompoComparison>;
 };
 
-function readNativeComparison(input: {
+export function readNativeComparison(input: {
   native: Awaited<ReturnType<NativeHeatMapReferencePublicationService["readCurrent"]>>;
   clans: readonly CompoWarStateClanContext[];
 }): NativeWarComparisonState | null {
   if (input.native.status !== "CURRENT") return null;
   // Interpret with the scheme that produced the generation; an unresolvable scheme stays UNKNOWN.
-  const interpretation = resolveNativeCompositionInterpretation(input.native);
+  const interpretation = resolveNativeComparisonInterpretation(input.native);
   if (!interpretation) return null;
   let supported = 0;
   let unknown = 0;
@@ -131,7 +131,7 @@ function readNativeComparison(input: {
   };
 }
 
-function appendNativeWarColumns(
+export function appendNativeWarColumns(
   row: string[],
   comparison: NativeCompoComparison | undefined,
   includeTh19: boolean,
@@ -391,8 +391,10 @@ export class CompoWarStateService {
       };
     }
     const renderableRows: string[][] = [];
-    const observedTh19 = context.clans.some(
-      (clan) => (clan.bucketCounts.TH19 ?? 0) > 0,
+    const observedTh19 = context.clans.some((clan) =>
+      deriveSchemeDisplayColumns(ACTIVE_COMPO_WEIGHT_SCHEME).some(
+        (column) => column.optional && column.sourceBuckets.some((bucket) => ((clan.bucketCounts as Record<string, number | undefined>)[bucket] ?? 0) > 0),
+      ),
     );
     const includeTh19 = observedTh19 || Boolean(nativeComparison);
     for (const clan of context.clans) {

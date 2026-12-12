@@ -1,6 +1,10 @@
 import type { HeatMapRef } from "@prisma/client";
 import {
-  ACTIVE_COMPO_WEIGHT_SCHEME,
+  NATIVE_PROVISIONAL_POLICY_BY_SCHEME_VERSION,
+  type NativeProvisionalPolicy,
+} from "./nativeProvisionalPolicyRegistry";
+import {
+  COMPO_WEIGHT_SCHEME_V1,
   deriveNativeBucketRegistry,
   validateCompoWeightScheme,
   type CompoWeightScheme,
@@ -540,36 +544,11 @@ export const LEGACY_COMPO_CALCULATION_PROFILE = createCompoCalculationProfile({
   maximumEstimatedWeightBucketId: "TH18",
 });
 
-/** Per-native-bucket calculation policy; scoring policy is data, separate from the weight scheme. */
-export type NativeProvisionalBucketPolicy = Readonly<{
-  deviationPenalty: number;
-  representativeWeight: number;
-  displayLabel?: string;
-}>;
-
-export type NativeProvisionalPolicy = Readonly<{
-  profileId: string;
-  policyVersion: string;
-  buckets: Readonly<Record<string, NativeProvisionalBucketPolicy>>;
-}>;
-
-/** Provisional native scoring policy for the v1 weight scheme (unchanged from the verified baseline). */
-export const NATIVE_PROVISIONAL_POLICY_V1: NativeProvisionalPolicy = Object.freeze({
-  profileId: "native-provisional-v1",
-  policyVersion: "native-provisional-v1-calculation-1",
-  buckets: Object.freeze({
-    TH19: { deviationPenalty: 6, representativeWeight: 185000 },
-    TH18: { deviationPenalty: 5, representativeWeight: 175000 },
-    TH17: { deviationPenalty: 4, representativeWeight: 165000 },
-    TH16: { deviationPenalty: 3, representativeWeight: 155000 },
-    TH15: { deviationPenalty: 2, representativeWeight: 145000 },
-    TH14: { deviationPenalty: 1.5, representativeWeight: 135000 },
-    TH13: { deviationPenalty: 1, representativeWeight: 125000 },
-    TH12: { deviationPenalty: 0.8, representativeWeight: 115000 },
-    TH11: { deviationPenalty: 0.6, representativeWeight: 100500 },
-    TH10_OR_LOWER: { deviationPenalty: 0.5, representativeWeight: 57000, displayLabel: "TH10 or lower" },
-  }),
-});
+export {
+  NATIVE_PROVISIONAL_POLICY_V1,
+  type NativeProvisionalBucketPolicy,
+  type NativeProvisionalPolicy,
+} from "./nativeProvisionalPolicyRegistry";
 
 /**
  * Derive the native calculation profile from a weight scheme and a scoring policy. Bucket
@@ -618,11 +597,33 @@ export function deriveNativeProvisionalCompositionProfile(
   });
 }
 
-/** Informational profile for provisional native references under the active scheme; never used by operational recommendation gates. */
-export const NATIVE_PROVISIONAL_COMPOSITION_PROFILE = deriveNativeProvisionalCompositionProfile(
-  ACTIVE_COMPO_WEIGHT_SCHEME,
-  NATIVE_PROVISIONAL_POLICY_V1,
-);
+const resolvedNativeProfiles = new WeakMap<CompoWeightScheme, CompoCalculationProfile | null>();
+
+/**
+ * Resolve the native profile for any registered scheme through the central policy registry.
+ * A scheme with no policy (or an invalid derivation) is null (UNKNOWN); this never throws.
+ */
+export function resolveNativeProvisionalCompositionProfile(
+  scheme: CompoWeightScheme,
+  policies: Readonly<Record<string, NativeProvisionalPolicy>> = NATIVE_PROVISIONAL_POLICY_BY_SCHEME_VERSION,
+): CompoCalculationProfile | null {
+  const policy = policies[scheme.version];
+  if (!policy) return null;
+  if (policies === NATIVE_PROVISIONAL_POLICY_BY_SCHEME_VERSION && resolvedNativeProfiles.has(scheme)) {
+    return resolvedNativeProfiles.get(scheme) ?? null;
+  }
+  let profile: CompoCalculationProfile | null;
+  try {
+    profile = deriveNativeProvisionalCompositionProfile(scheme, policy);
+  } catch {
+    profile = null;
+  }
+  if (policies === NATIVE_PROVISIONAL_POLICY_BY_SCHEME_VERSION) resolvedNativeProfiles.set(scheme, profile);
+  return profile;
+}
+
+/** Informational v1 native profile (the baseline scheme); other schemes resolve through the registry. */
+export const NATIVE_PROVISIONAL_COMPOSITION_PROFILE = resolveNativeProvisionalCompositionProfile(COMPO_WEIGHT_SCHEME_V1)!;
 
 /** True for profiles whose targets come from a native generation (read through a profile-native reader). */
 export function isNativeReferenceProfile(profile: CompoCalculationProfile): boolean {

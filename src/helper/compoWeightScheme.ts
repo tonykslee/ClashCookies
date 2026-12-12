@@ -35,6 +35,9 @@ export type CompoWeightScheme = Readonly<{
 export type CompoWeightSchemeBandInput = Omit<CompoWeightSchemeBand, "nativeBucketId" | "displayGroupId"> &
   Partial<Pick<CompoWeightSchemeBand, "nativeBucketId" | "displayGroupId">>;
 
+/** Minimal reference-column shape shared by profile-derived and scheme-derived displays. */
+export type CompoReferenceColumnLike = Readonly<{ id: string; label: string; referenceBucketIds: readonly string[] }>;
+
 export type CompoNativeBucketDefinition = Readonly<{
   id: string;
   sourceBuckets: readonly string[];

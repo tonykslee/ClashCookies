@@ -8,6 +8,11 @@ Status: implemented on the feature branch; not merged, deployed or activated. Au
 - Generations are read with the scheme resolved from their persisted `bucketDefinitionFingerprint`; unregistered or mismatching definitions are UNKNOWN. `readCurrent` now reports `weightScheme` and `eligibility` (readable vs operationally eligible; the latter is always false here).
 - The native adapter no longer fabricates legacy `th*Count: 0` columns or `contributingClanCount`; the projection engine takes a minimal band reference, and a native-generation profile never falls back to legacy columns. Profile identity checks (`=== NATIVE_PROVISIONAL_COMPOSITION_PROFILE`) became a `referenceSource` marker.
 
+## Review correction (consumer wiring)
+- Scheme-to-policy resolution is central: `nativeProvisionalPolicyRegistry.ts` (policy per scheme version) and `resolveNativeProvisionalCompositionProfile` (never throws; no policy = UNKNOWN). Activating a registered scheme plus its policy needs no consumer change and cannot fail module initialization. `NATIVE_PROVISIONAL_COMPOSITION_PROFILE` remains the v1 baseline.
+- ACTUAL/WAR classify member weights with the active scheme, so a generation built under a different weight definition is **withheld** from roster comparison (`resolveNativeComparisonInterpretation`) rather than compared with mismatched counts. It stays readable: `/compo heatmapref` renders it with its own scheme columns. Reclassifying under the generation's scheme is not done (would need raw weights at the service layer).
+- Optional display groups are shown when any optional group's bucket is observed (not only TH19).
+
 ## Compatibility
 - v1 outputs are byte-identical: the v1 bucket-definition fingerprint (`96fa5cf0…f4ba`) and the derived native profile are pinned by tests against the previous values. Legacy-v1 profile, deferment precedence and roster-evidence code are untouched.
 - Types: `HeatMapRef` parameters in the projection/advice engines widened to `CompoProjectionReference` (a structural supertype); legacy rows still satisfy it.

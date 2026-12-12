@@ -50,7 +50,7 @@ import { resolveHeatMapRefReference } from "../helper/heatMapRefResolver";
 import {
   buildNativeCompoProjectionReferences,
   readNativeCompoProjectionReferenceCount,
-  resolveNativeCompositionInterpretation,
+  resolveNativeComparisonInterpretation,
 } from "../helper/nativeCompoComparison";
 import { ACTIVE_COMPO_WEIGHT_SCHEME, deriveSchemeDisplayColumns, type CompoSchemeDisplayColumn, type CompoWeightScheme } from "../helper/compoWeightScheme";
 import { NativeHeatMapReferencePublicationService } from "./NativeHeatMapReferencePublicationService";
@@ -205,6 +205,11 @@ function normalizeActualStateClanDisplayName(value: string): string {
 
 /** Compact state-table columns derived from the active weight scheme (optional groups appear when observed or native). */
 const STATE_DISPLAY_COLUMNS = deriveSchemeDisplayColumns(ACTIVE_COMPO_WEIGHT_SCHEME);
+
+/** True when any optional display group (TH19 under v1; newer top groups later) has an observed member. */
+function hasObservedOptionalDisplayBucket(counts: Readonly<Record<string, number | undefined>>): boolean {
+  return STATE_DISPLAY_COLUMNS.some((column) => column.optional && column.sourceBuckets.some((bucket) => (counts[bucket] ?? 0) > 0));
+}
 
 function buildStateColumnHeaders(includeOptional: boolean, columns: readonly CompoSchemeDisplayColumn[] = STATE_DISPLAY_COLUMNS): string[] {
   return columns.filter((column) => includeOptional || !column.optional).map((column) => column.id);
@@ -531,7 +536,7 @@ async function readNativeInformationalComparison(
     const native = await new NativeHeatMapReferencePublicationService(prisma).readCurrent();
     if (native.status !== "CURRENT") return null;
     // Interpret with the scheme that produced the generation; an unresolvable scheme stays UNKNOWN.
-    const interpretation = resolveNativeCompositionInterpretation(native);
+    const interpretation = resolveNativeComparisonInterpretation(native);
     if (!interpretation) return null;
     const nativeHeatMapRefs = buildNativeCompoProjectionReferences(native, interpretation.profile);
     let supported = 0;
@@ -1282,9 +1287,7 @@ export class CompoActualStateService {
         : referenceMode === "historical"
           ? context.historicalHeatMapRefs ?? []
           : [];
-    const observedTh19 = context.clans.some(
-      (clan) => (clan.base.bucketCounts.TH19 ?? 0) > 0,
-    );
+    const observedTh19 = context.clans.some((clan) => hasObservedOptionalDisplayBucket(clan.base.bucketCounts));
     const includeTh19 = observedTh19 || Boolean(displayNativeComparison);
     const rows: string[][] = [];
     const totalMissingTo50Count = context.clans.reduce(

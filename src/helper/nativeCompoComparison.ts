@@ -1,15 +1,14 @@
 import {
   calculateProfileDeviationScore,
-  deriveNativeProvisionalCompositionProfile,
   NATIVE_PROVISIONAL_COMPOSITION_PROFILE,
-  NATIVE_PROVISIONAL_POLICY_V1,
-  type NativeProvisionalPolicy,
+  resolveNativeProvisionalCompositionProfile,
   type CompoCalculationProfile,
   type CompoProjectionReference,
 } from "./compoCalculationProfile";
 import {
   ACTIVE_COMPO_WEIGHT_SCHEME,
   COMPO_WEIGHT_SCHEME_REGISTRY,
+  computeCompoWeightSchemeFingerprint,
   deriveSchemeDisplayColumns,
   type CompoWeightScheme,
 } from "./compoWeightScheme";
@@ -87,11 +86,6 @@ export function readNativeCompoProjectionReferenceCount(
   return nativeReference.__nativeTargetCounts[bucketId] ?? null;
 }
 
-/** Scoring policy per weight-scheme version; a scheme without a policy cannot be scored (UNKNOWN). */
-const NATIVE_PROVISIONAL_POLICY_BY_SCHEME_VERSION: Readonly<Record<string, NativeProvisionalPolicy>> = {
-  v1: NATIVE_PROVISIONAL_POLICY_V1,
-};
-
 export type NativeCompositionInterpretation = {
   scheme: CompoWeightScheme;
   profile: CompoCalculationProfile;
@@ -103,22 +97,29 @@ export type NativeCompositionInterpretation = {
  */
 export function resolveNativeCompositionInterpretation(
   native: NativeReferenceRead,
-  options?: { schemes?: readonly CompoWeightScheme[]; policies?: Readonly<Record<string, NativeProvisionalPolicy>> },
 ): NativeCompositionInterpretation | null {
   if (!native.weightScheme) return null;
-  const scheme = (options?.schemes ?? COMPO_WEIGHT_SCHEME_REGISTRY).find(
+  const scheme = COMPO_WEIGHT_SCHEME_REGISTRY.find(
     (candidate) => candidate.schemeId === native.weightScheme?.schemeId && candidate.version === native.weightScheme?.version,
   );
-  const policy = (options?.policies ?? NATIVE_PROVISIONAL_POLICY_BY_SCHEME_VERSION)[scheme?.version ?? ""];
-  if (!scheme || !policy) return null;
-  if (scheme === ACTIVE_COMPO_WEIGHT_SCHEME && policy === NATIVE_PROVISIONAL_POLICY_V1) {
-    return { scheme, profile: NATIVE_PROVISIONAL_COMPOSITION_PROFILE };
-  }
-  try {
-    return { scheme, profile: deriveNativeProvisionalCompositionProfile(scheme, policy) };
-  } catch {
-    return null;
-  }
+  if (!scheme) return null;
+  const profile = resolveNativeProvisionalCompositionProfile(scheme);
+  return profile ? { scheme, profile } : null;
+}
+
+/**
+ * Interpretation usable for comparing current roster evidence. ACTUAL/WAR classify member weights
+ * with the active scheme, so a generation from a different weight definition is withheld (UNKNOWN)
+ * rather than compared with counts built under other boundaries. The generation stays readable.
+ */
+export function resolveNativeComparisonInterpretation(
+  native: NativeReferenceRead,
+): NativeCompositionInterpretation | null {
+  const interpretation = resolveNativeCompositionInterpretation(native);
+  if (!interpretation) return null;
+  return computeCompoWeightSchemeFingerprint(interpretation.scheme) === computeCompoWeightSchemeFingerprint(ACTIVE_COMPO_WEIGHT_SCHEME)
+    ? interpretation
+    : null;
 }
 
 /** The compact state-table columns shared by ACTUAL and WAR displays (always-shown groups), derived from the scheme. */
