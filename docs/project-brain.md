@@ -63,6 +63,8 @@ Core subsystems:
 
 Each domain concept has a single authoritative owner.
 
+The protected [Dusk member context](api/member-context.md) combines a targeted RD Discord membership read with canonical PlayerLink trust and persisted AccountRowsService profiles for the signed-in subject. Vercel's verified Discord session supplies the subject through a short-lived delegation. The website's legacy links are kept separate pending reconciliation.
+
 Important owners:
 
 | Concept | Owner |

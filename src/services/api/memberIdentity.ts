@@ -1,0 +1,95 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+export const MEMBER_CONTEXT_PATH = "/api/v1/members/me";
+export const MEMBER_IDENTITY_HEADER = "Dusk-Identity";
+export const MEMBER_IDENTITY_ISSUER = "risingdawn-vercel";
+export const MEMBER_IDENTITY_AUDIENCE = "dusk-api";
+export const MEMBER_IDENTITY_SCOPE = "members:read:self";
+
+const TOKEN_LIFETIME_SECONDS = 30;
+const FUTURE_SKEW_SECONDS = 5;
+const MAX_LIVE_NONCES = 256;
+const SNOWFLAKE = /^[1-9]\d{14,21}$/;
+const CREDENTIAL = /^[A-Za-z0-9_-]{43}$/;
+const JWS_HEADER = Buffer.from('{"alg":"HS256","typ":"JWT"}').toString("base64url");
+
+export type MemberApiConfig = {
+  key: string;
+  signingSecret: string;
+  guildId: string;
+  roleIds: readonly string[];
+};
+
+/** Purpose: keep the member route disabled until its independent credentials and disclosure scope are configured. */
+export function resolveMemberApiConfig(
+  env: NodeJS.ProcessEnv,
+  generalKeys: readonly string[],
+): MemberApiConfig | "invalid_config" | null {
+  const key = env.DUSK_MEMBER_API_KEY;
+  const signingSecret = env.DUSK_MEMBER_API_SIGNING_SECRET;
+  const rawRoleIds = env.DUSK_MEMBER_API_ROLE_IDS;
+  if (key === undefined && signingSecret === undefined && rawRoleIds === undefined) return null;
+
+  const guildId = env.GUILD_ID?.trim() ?? "";
+  const roleIds = [...new Set(rawRoleIds?.split(",").map((id) => id.trim()) ?? [])];
+  if (
+    !key || !CREDENTIAL.test(key) ||
+    !signingSecret || !CREDENTIAL.test(signingSecret) ||
+    key === signingSecret || generalKeys.includes(key) || generalKeys.includes(signingSecret) ||
+    !SNOWFLAKE.test(guildId) ||
+    roleIds.length === 0 || roleIds.length > 32 ||
+    roleIds.some((id) => id === guildId || !SNOWFLAKE.test(id))
+  ) return "invalid_config";
+
+  return { key, signingSecret, guildId, roleIds };
+}
+
+/** Purpose: validate the consumer's short-lived, single-use delegation and return its sole lookup subject. */
+export function createMemberIdentityVerifier(config: MemberApiConfig) {
+  const liveNonces = new Map<string, number>();
+
+  /** Purpose: consume one verified assertion before scheduling any protected work. */
+  return (token: string | undefined, now: Date): string | null => {
+    if (!token || token.length > 768) return null;
+    const [header, payload, signature, extra] = token.split(".");
+    if (
+      header !== JWS_HEADER || !payload || !/^[A-Za-z0-9_-]+$/.test(payload) ||
+      !signature || !CREDENTIAL.test(signature) || extra !== undefined
+    ) return null;
+
+    const expected = createHmac("sha256", config.signingSecret).update(`${header}.${payload}`).digest();
+    const supplied = Buffer.from(signature, "base64url");
+    if (
+      !timingSafeEqual(new Uint8Array(expected), new Uint8Array(supplied)) ||
+      supplied.toString("base64url") !== signature
+    ) return null;
+
+    let claims: Record<string, unknown>;
+    try {
+      const decoded: unknown = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+      if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) return null;
+      claims = decoded as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+    const { iss, aud, scope, guild, sub, iat, exp, jti } = claims;
+    const nowSeconds = Math.floor(now.getTime() / 1000);
+    if (
+      Object.keys(claims).length !== 8 ||
+      iss !== MEMBER_IDENTITY_ISSUER || aud !== MEMBER_IDENTITY_AUDIENCE ||
+      scope !== MEMBER_IDENTITY_SCOPE || guild !== config.guildId ||
+      typeof sub !== "string" || !SNOWFLAKE.test(sub) ||
+      typeof iat !== "number" || !Number.isSafeInteger(iat) || iat > nowSeconds + FUTURE_SKEW_SECONDS ||
+      typeof exp !== "number" || !Number.isSafeInteger(exp) ||
+      exp <= nowSeconds || exp <= iat || exp - iat > TOKEN_LIFETIME_SECONDS ||
+      typeof jti !== "string" || !/^[A-Za-z0-9_-]{22}$/.test(jti)
+    ) return null;
+
+    for (const [nonce, expiresAt] of liveNonces) {
+      if (expiresAt <= nowSeconds) liveNonces.delete(nonce);
+    }
+    if (liveNonces.has(jti) || liveNonces.size >= MAX_LIVE_NONCES) return null;
+    liveNonces.set(jti, exp);
+    return sub;
+  };
+}

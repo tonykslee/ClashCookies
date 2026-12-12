@@ -1,4 +1,4 @@
-# Dusk API HTTPS ingress. Public routes: GET /api/v1/commands and GET /api/v1/fwa/layouts only.
+# Dusk API HTTPS ingress. The three allowlisted GET routes authenticate in the bot.
 # Everything else is answered here and never reaches the bot. See docs/runbooks/dusk-api-https-ingress.md.
 #
 # DUSK_API_SITE      production: api.duskhq.xyz (Caddy obtains and renews the certificate itself)
@@ -66,7 +66,7 @@
 	}
 
 	# Case-sensitive exact match: no prefixes, no trailing slash, no case variants.
-	@routes path_regexp ^/api/v1/(commands|fwa/layouts)$
+	@routes path_regexp ^/api/v1/(commands|fwa/layouts|members/me)$
 
 	handle @routes {
 		@notGet not method GET

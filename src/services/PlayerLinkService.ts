@@ -323,12 +323,29 @@ export async function revokePlayerLinkVerification(input: {
 export async function getPlayerLinksForDiscordUserWithTrust(input: {
   discordUserId: string;
 }): Promise<PlayerLinkWithTrust[]> {
-  const normalizedUserId = normalizeDiscordUserId(input.discordUserId);
-  if (!normalizedUserId) return [];
+  return (await readDiscordUserLinks(input.discordUserId)).links;
+}
+
+/** Purpose: read only the first page and detect overflow even when stored links include malformed tags. */
+export async function getPlayerLinksForDiscordUserPage(input: {
+  discordUserId: string;
+  limit: number;
+}): Promise<{ links: PlayerLinkWithTrust[]; truncated: boolean }> {
+  return readDiscordUserLinks(input.discordUserId, input.limit);
+}
+
+/** Purpose: select canonical trust evidence for exactly one Discord subject in stable order. */
+async function readDiscordUserLinks(
+  discordUserId: string,
+  limit?: number,
+): Promise<{ links: PlayerLinkWithTrust[]; truncated: boolean }> {
+  const normalizedUserId = normalizeDiscordUserId(discordUserId);
+  if (!normalizedUserId) return { links: [], truncated: false };
 
   const rows = await prisma.playerLink.findMany({
     where: { discordUserId: normalizedUserId },
     orderBy: [{ createdAt: "asc" }, { playerTag: "asc" }],
+    ...(limit === undefined ? {} : { take: limit + 1 }),
     select: {
       playerTag: true,
       discordUserId: true,
@@ -347,9 +364,10 @@ export async function getPlayerLinksForDiscordUserWithTrust(input: {
     },
   });
 
-  return rows
-    .map((row) => normalizePlayerLinkTrustRecord(row))
-    .filter((row) => row.playerTag.length > 0);
+  return {
+    links: rows.slice(0, limit).map(normalizePlayerLinkTrustRecord).filter((row) => row.playerTag.length > 0),
+    truncated: limit !== undefined && rows.length > limit,
+  };
 }
 
 /** Purpose: render a linked timestamp in deterministic UTC format. */

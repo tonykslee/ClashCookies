@@ -428,7 +428,7 @@ database query
 - Health endpoints must stay cheap, side-effect free, and safe for frequent probes.
 - Telemetry aggregate/report tables are observability state, not command-domain source of truth.
 - Add telemetry to important command and scheduler paths without making commands depend on telemetry writes to succeed.
-- The optional [Dusk REST API](api/README.md) uses its own listener, off unless `DUSK_API_ENABLED` is set, runs in the active runtime only, and never changes the health endpoints. Request telemetry uses the existing API aggregate rollups. It is a read-only, authenticated projection of existing owners (command registry and help metadata, `FwaLayouts`, `LayoutRecord`): no writes to domain state, no upstream polling, and no private Discord identifiers in responses.
+- The optional [Dusk REST API](api/README.md) uses its own listener, off unless `DUSK_API_ENABLED` is set, runs in the active runtime only, and never changes the health endpoints. Request telemetry uses the existing API aggregate rollups. General credentials authorize the command and layout projections. A separate member credential and short-lived Vercel identity delegation authorize only the signed subject's context in `GUILD_ID`. Discord owns membership and roles, PlayerLink owns link trust, and AccountRowsService resolves persisted profiles. The endpoint uses a targeted Discord member read, bounded DB reads and private no-store responses. It makes no domain writes or upstream polling calls.
 
 ## 11) Schema evolution safety
 
