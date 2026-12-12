@@ -19,7 +19,8 @@ import {
 } from "../helper/heatMapRefAvailability";
 import { resolveHeatMapRefReference } from "../helper/heatMapRefResolver";
 import { NativeHeatMapReferencePublicationService, type NativeHeatMapReferenceRead } from "./NativeHeatMapReferencePublicationService";
-import { NATIVE_PROVISIONAL_COMPOSITION_PROFILE, getCompoProfileReferenceDisplayColumns } from "../helper/compoCalculationProfile";
+import { getCompoProfileReferenceDisplayColumns, resolveNativeProvisionalCompositionProfile } from "../helper/compoCalculationProfile";
+import { COMPO_WEIGHT_SCHEME_REGISTRY, deriveNativeBucketRegistry, type CompoReferenceColumnLike } from "../helper/compoWeightScheme";
 
 export type HeatMapRefDisplayReferenceStatus =
   | "validated"
@@ -42,10 +43,22 @@ function formatNativeBandLabel(band: { weightMinInclusive: number; weightMaxIncl
   return `${band.weightMinInclusive.toLocaleString("en-US")} - ${band.weightMaxInclusive.toLocaleString("en-US")}`;
 }
 
+function findNativeGenerationScheme(native: NativeHeatMapReferenceRead) {
+  return COMPO_WEIGHT_SCHEME_REGISTRY.find(
+    (scheme) => scheme.schemeId === native.weightScheme?.schemeId && scheme.version === native.weightScheme?.version,
+  ) ?? null;
+}
+
 /** Build one compact native table; native metadata is rendered in the message notice instead. */
 function buildNativeReferenceDisplay(native: NativeHeatMapReferenceRead): NativeReferenceDisplay {
   if (native.status !== "CURRENT") return { rows: [], copyText: "" };
-  const columns = getCompoProfileReferenceDisplayColumns(NATIVE_PROVISIONAL_COMPOSITION_PROFILE);
+  // Display is historical readability: columns come from the generation's own scheme, never the active one.
+  const scheme = findNativeGenerationScheme(native);
+  if (!scheme) return { rows: [], copyText: "" };
+  const profile = resolveNativeProvisionalCompositionProfile(scheme);
+  const columns: readonly CompoReferenceColumnLike[] = profile
+    ? getCompoProfileReferenceDisplayColumns(profile)
+    : deriveNativeBucketRegistry(scheme).map((bucket) => ({ id: bucket.id, label: bucket.id, referenceBucketIds: [bucket.id] }));
   const rows: string[][] = [
     ["Band", ...columns.map((column) => column.label), "Clans"],
   ];
@@ -289,7 +302,11 @@ export class HeatMapRefDisplayService {
       return { status: "UNKNOWN", informationalOnly: true, reason: "native_publication_tables_unavailable", generationId: null, fenceToken: null, profileVersion: "native-reference-v2", policyVersion: "native-provisional-v1", sampleThreshold: null, evaluationAt: null, createdAt: null, targets: [], bands: [] };
     }
     try {
-      return await new NativeHeatMapReferencePublicationService(prisma).readCurrent();
+      const read = await new NativeHeatMapReferencePublicationService(prisma).readCurrent();
+      // A CURRENT generation whose scheme cannot be resolved is not displayable: UNKNOWN, never guessed.
+      return read.status === "CURRENT" && !findNativeGenerationScheme(read)
+        ? { ...read, status: "UNKNOWN", reason: "native_generation_weight_scheme_unknown", targets: [], bands: [] }
+        : read;
     } catch {
       return { status: "UNKNOWN", informationalOnly: true, reason: "native_reference_read_failed", generationId: null, fenceToken: null, profileVersion: "native-reference-v2", policyVersion: "native-provisional-v1", sampleThreshold: null, evaluationAt: null, createdAt: null, targets: [], bands: [] };
     }

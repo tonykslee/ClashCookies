@@ -1,4 +1,4 @@
-import type { HeatMapRef } from "@prisma/client";
+import type { CompoProjectionReference } from "./compoCalculationProfile";
 import {
   calculateCompoDeviationScore,
   buildUnavailableProjection,
@@ -90,14 +90,14 @@ export type CompoAdviceSummary = {
   currentProjection: CompoActualStateProjection;
   projectedProjection: CompoActualStateProjection | null;
   targetDeltaByBucket: Record<CompoWarDisplayBucket, number | null>;
-  heatMapRefs: readonly HeatMapRef[];
+  heatMapRefs: readonly CompoProjectionReference[];
   resolvedRosterWeight: number;
   currentWeight: number | null;
   targetBandMidpoint: number | null;
   currentScore: number | null;
   currentBandLabel: string;
   targetBandLabel: string;
-  targetHeatMapRef: HeatMapRef | null;
+  targetHeatMapRef: CompoProjectionReference | null;
   recommendationText: string;
   resultingScore: number | null;
   resultingBandLabel: string;
@@ -182,7 +182,7 @@ export function buildCompoActualDeltaLines(input: {
 function formatBandMidpointLine(input: {
   currentWeight: number | null | undefined;
   targetBandMidpoint: number | null | undefined;
-  selectedHeatMapRef: HeatMapRef | null;
+  selectedHeatMapRef: CompoProjectionReference | null;
 }): string {
   if (
     input.currentWeight === null ||
@@ -219,16 +219,16 @@ export function formatSignedCompoAdviceDelta(delta: number | null | undefined): 
   return `${arrow} ${sign}${formatCompactWeight(Math.abs(normalized))}`;
 }
 
-function getBandLabel(ref: HeatMapRef | null): string {
+function getBandLabel(ref: CompoProjectionReference | null): string {
   return ref ? formatHeatMapRefBandLabel(ref) : "(no band)";
 }
 
 export function getAdjacentHeatMapRefs(input: {
-  heatMapRefs: readonly HeatMapRef[];
-  selectedHeatMapRef: HeatMapRef | null;
+  heatMapRefs: readonly CompoProjectionReference[];
+  selectedHeatMapRef: CompoProjectionReference | null;
 }): {
-  lower: HeatMapRef | null;
-  higher: HeatMapRef | null;
+  lower: CompoProjectionReference | null;
+  higher: CompoProjectionReference | null;
 } {
   if (!input.selectedHeatMapRef || input.heatMapRefs.length === 0) {
     return { lower: null, higher: null };
@@ -290,7 +290,7 @@ function cloneBucketCounts(
   return { ...counts };
 }
 
-function sortHeatMapRefs(refs: readonly HeatMapRef[]): HeatMapRef[] {
+function sortHeatMapRefs(refs: readonly CompoProjectionReference[]): CompoProjectionReference[] {
   return [...refs].sort((left, right) => {
     if (left.weightMinInclusive !== right.weightMinInclusive) {
       return left.weightMinInclusive - right.weightMinInclusive;
@@ -303,8 +303,8 @@ function sortHeatMapRefs(refs: readonly HeatMapRef[]): HeatMapRef[] {
 }
 
 function getHeatMapRefIndex(
-  refs: readonly HeatMapRef[],
-  target: HeatMapRef | null,
+  refs: readonly CompoProjectionReference[],
+  target: CompoProjectionReference | null,
 ): number | null {
   if (!target) return null;
   const targetKey = getHeatMapRefBandKey(target);
@@ -322,12 +322,12 @@ function clampHeatMapRefIndex(index: number, length: number): number {
 }
 
 function resolveCustomHeatMapRef(input: {
-  heatMapRefs: readonly HeatMapRef[];
+  heatMapRefs: readonly CompoProjectionReference[];
   currentProjection: CompoActualStateProjection;
   customBandIndex?: number | null;
 }): {
-  heatMapRefs: HeatMapRef[];
-  selectedHeatMapRef: HeatMapRef | null;
+  heatMapRefs: CompoProjectionReference[];
+  selectedHeatMapRef: CompoProjectionReference | null;
   selectedCustomBandIndex: number | null;
 } {
   const heatMapRefs = sortHeatMapRefs(input.heatMapRefs);
@@ -355,14 +355,14 @@ function resolveCustomHeatMapRef(input: {
 
 function buildCustomProjection(input: {
   base: CompoActualStateBaseMetrics;
-  heatMapRefs: readonly HeatMapRef[];
+  heatMapRefs: readonly CompoProjectionReference[];
   customBandIndex?: number | null;
   profile: CompoCalculationProfile;
 }): {
   currentProjection: CompoActualStateProjection;
   targetProjection: CompoActualStateProjection;
   selectedCustomBandIndex: number | null;
-  heatMapRefs: HeatMapRef[];
+  heatMapRefs: CompoProjectionReference[];
 } {
   const rawProjection = projectCompoActualStateView({
     view: "raw",
@@ -462,7 +462,7 @@ function buildCustomProjection(input: {
 function applyAdviceActionToBase(input: {
   base: CompoActualStateBaseMetrics;
   action: CompoAdviceAction;
-  referenceHeatMapRef: HeatMapRef | null;
+  referenceHeatMapRef: CompoProjectionReference | null;
   profile: CompoCalculationProfile;
   calculationAction?: ProfileBackedCompoAdviceAction;
 }): CompoActualStateBaseMetrics | null {
@@ -534,14 +534,14 @@ function applyAdviceActionToBase(input: {
 function projectAdviceState(input: {
   view: CompoAdviceView;
   base: CompoActualStateBaseMetrics;
-  heatMapRefs: readonly HeatMapRef[];
+  heatMapRefs: readonly CompoProjectionReference[];
   customBandIndex?: number | null;
   profile: CompoCalculationProfile;
 }): {
   currentProjection: CompoActualStateProjection;
   targetProjection: CompoActualStateProjection;
   selectedCustomBandIndex: number | null;
-  heatMapRefs: HeatMapRef[];
+  heatMapRefs: CompoProjectionReference[];
 } {
   if (input.view === "custom") {
     return buildCustomProjection({
@@ -571,7 +571,7 @@ function projectAdviceState(input: {
 function scoreProjectionIfNeeded(
   projection: CompoActualStateProjection,
   profile: CompoCalculationProfile = LEGACY_COMPO_CALCULATION_PROFILE,
-  profileReferenceCountReader?: CompoProfileReferenceCountReader<HeatMapRef>,
+  profileReferenceCountReader?: CompoProfileReferenceCountReader<CompoProjectionReference>,
 ): CompoActualStateProjection {
   if (projection.deviationScore !== null || projection.selectedHeatMapRef === null) {
     return projection;
@@ -591,7 +591,7 @@ function scoreProjectionIfNeeded(
 function evaluateAdviceAction(input: {
   view: CompoAdviceView;
   base: CompoActualStateBaseMetrics;
-  heatMapRefs: readonly HeatMapRef[];
+  heatMapRefs: readonly CompoProjectionReference[];
   currentProjection: CompoActualStateProjection;
   currentScore: number | null;
   action: CompoAdviceAction;
@@ -693,11 +693,11 @@ function generateAdviceActions(input: {
 }
 
 function resolveCurrentProjectionBandIndex(input: {
-  heatMapRefs: readonly HeatMapRef[];
+  heatMapRefs: readonly CompoProjectionReference[];
   currentProjection: CompoActualStateProjection;
   customBandIndex?: number | null;
 }): {
-  heatMapRefs: HeatMapRef[];
+  heatMapRefs: CompoProjectionReference[];
   selectedCustomBandIndex: number | null;
 } {
   const heatMapRefs = sortHeatMapRefs(input.heatMapRefs);
@@ -721,14 +721,14 @@ function resolveCurrentProjectionBandIndex(input: {
 }
 
 function resolveAdviceTargetBandMidpoint(input: {
-  heatMapRefs: readonly HeatMapRef[];
-  selectedHeatMapRef: HeatMapRef | null;
+  heatMapRefs: readonly CompoProjectionReference[];
+  selectedHeatMapRef: CompoProjectionReference | null;
 }): number | null {
   return getHeatMapRefAdviceMidpoint(input.heatMapRefs, input.selectedHeatMapRef);
 }
 
 export function stepCompoAdviceCustomBandIndex(input: {
-  heatMapRefs: readonly HeatMapRef[];
+  heatMapRefs: readonly CompoProjectionReference[];
   currentBandIndex: number;
   direction: "prev" | "next";
 }): number {
@@ -752,12 +752,12 @@ export function stepCompoAdviceCustomBandIndexByCount(input: {
 }
 
 export function getCompoAdviceCustomBandSelection(input: {
-  heatMapRefs: readonly HeatMapRef[];
+  heatMapRefs: readonly CompoProjectionReference[];
   currentProjection: CompoActualStateProjection;
   customBandIndex?: number | null;
 }): {
-  heatMapRefs: HeatMapRef[];
-  selectedHeatMapRef: HeatMapRef | null;
+  heatMapRefs: CompoProjectionReference[];
+  selectedHeatMapRef: CompoProjectionReference | null;
   selectedCustomBandIndex: number | null;
 } {
   const resolved = resolveCurrentProjectionBandIndex(input);
@@ -775,7 +775,7 @@ export function evaluateCompoAdvice(input: {
   mode: CompoAdviceMode;
   view: CompoAdviceView;
   base: CompoActualStateBaseMetrics;
-  heatMapRefs: readonly HeatMapRef[];
+  heatMapRefs: readonly CompoProjectionReference[];
   customBandIndex?: number | null;
   profile?: CompoCalculationProfile;
 }): CompoAdviceSummary {
@@ -997,7 +997,7 @@ export function buildCompoAdviceContentLines(input: {
 
 export function buildWarAdviceSummary(input: {
   base: CompoActualStateBaseMetrics;
-  heatMapRefs: readonly HeatMapRef[];
+  heatMapRefs: readonly CompoProjectionReference[];
 }): CompoAdviceSummary {
   return evaluateCompoAdvice({
     mode: "war",
@@ -1009,7 +1009,7 @@ export function buildWarAdviceSummary(input: {
 
 export function buildActualAdviceSummary(input: {
   base: CompoActualStateBaseMetrics;
-  heatMapRefs: readonly HeatMapRef[];
+  heatMapRefs: readonly CompoProjectionReference[];
   view: Exclude<CompoAdviceView, "custom">;
 }): CompoAdviceSummary {
   return evaluateCompoAdvice({
@@ -1022,7 +1022,7 @@ export function buildActualAdviceSummary(input: {
 
 export function buildCustomAdviceSummary(input: {
   base: CompoActualStateBaseMetrics;
-  heatMapRefs: readonly HeatMapRef[];
+  heatMapRefs: readonly CompoProjectionReference[];
   customBandIndex?: number | null;
 }): CompoAdviceSummary {
   return evaluateCompoAdvice({

@@ -1,10 +1,13 @@
 import type { HeatMapRef } from "@prisma/client";
 
+/** Weight-band bounds; legacy HeatMapRef rows and native band adapters both satisfy it. */
+export type HeatMapBandBounds = Pick<HeatMapRef, "weightMinInclusive" | "weightMaxInclusive">;
+
 /** Purpose: resolve the matching persisted HeatMapRef band for one total effective roster weight. */
-export function findHeatMapRefForWeight(
-  refs: readonly HeatMapRef[],
+export function findHeatMapRefForWeight<T extends HeatMapBandBounds>(
+  refs: readonly T[],
   totalEffectiveWeight: number,
-): HeatMapRef | null {
+): T | null {
   return (
     refs.find(
       (row) =>
@@ -28,7 +31,7 @@ export function getHeatMapRefBandMidpoint(
 
 /** Purpose: compute the advice-display midpoint for one HeatMapRef band using edge-band special cases. */
 export function getHeatMapRefAdviceMidpoint(
-  refs: readonly HeatMapRef[],
+  refs: readonly HeatMapBandBounds[],
   target: Pick<HeatMapRef, "weightMinInclusive" | "weightMaxInclusive"> | null,
 ): number | null {
   if (!target) return null;
@@ -72,11 +75,11 @@ export function formatHeatMapRefBandLabel(
 }
 
 /** Purpose: bound HeatMapRef candidate scans to bands that intersect one possible total-weight window. */
-export function listHeatMapRefsIntersectingWeightWindow(
-  refs: readonly HeatMapRef[],
+export function listHeatMapRefsIntersectingWeightWindow<T extends HeatMapBandBounds>(
+  refs: readonly T[],
   minWeightInclusive: number,
   maxWeightInclusive: number,
-): HeatMapRef[] {
+): T[] {
   return refs.filter(
     (row) =>
       row.weightMaxInclusive >= minWeightInclusive &&

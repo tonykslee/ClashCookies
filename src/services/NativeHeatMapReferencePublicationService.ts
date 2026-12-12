@@ -20,6 +20,12 @@ import {
   type NativeReferenceBandDiagnostic,
 } from "../helper/nativeHeatMapRefCandidate";
 import { HEAT_MAP_REF_SEED_ROWS } from "./HeatMapRefSeedData";
+import {
+  deriveNativeBucketRegistry,
+  evaluateCompoGenerationEligibility,
+  resolveCompoWeightSchemeByFingerprint,
+  type CompoGenerationEligibility,
+} from "../helper/compoWeightScheme";
 
 export const NATIVE_REFERENCE_POLICY_ID = "native-provisional-five-clan";
 export const NATIVE_REFERENCE_POLICY_VERSION = "native-provisional-v1";
@@ -83,6 +89,10 @@ export type NativeHeatMapReferenceRead = {
   status: "CURRENT" | "UNKNOWN";
   informationalOnly: true;
   reason: string | null;
+  /** Weight scheme that produced the generation (CURRENT reads only); consumers derive profiles from it. */
+  weightScheme?: { schemeId: string; version: string; bucketDefinitionVersion: string; active: boolean };
+  /** Readability of the stored generation versus current operational eligibility (never eligible in this slice). */
+  eligibility?: CompoGenerationEligibility;
   generationId: string | null;
   fenceToken: bigint | null;
   profileVersion: string;
@@ -187,6 +197,7 @@ function canonicalPolicyReason(candidate: NativeReferenceCandidateArtifact): str
     weightMinInclusive: row.weightMinInclusive,
     weightMaxInclusive: row.weightMaxInclusive,
   }));
+  // Publishing is a current-operational step: only the active scheme may be published, never a historical one.
   const canonicalBuckets = NATIVE_REFERENCE_BUCKET_REGISTRY.map((bucket) => ({
     id: bucket.id,
     sourceBuckets: [...bucket.sourceBuckets],
@@ -653,7 +664,14 @@ export class NativeHeatMapReferencePublicationService {
           : true;
       });
       if (!targetsValid || !supportedBandSumsValid || persistedContentFingerprint(generation) !== generation.contentFingerprint) return { status: "UNKNOWN", informationalOnly: true, reason: "native_generation_integrity_mismatch", generationId: head.generationId, fenceToken: head.fenceToken, profileVersion: generation.profileVersion, policyVersion, sampleThreshold: generation.sampleThreshold, evaluationAt: generation.evaluationAt, createdAt: generation.createdAt, targets: [], bands: [] };
-      return { status: "CURRENT", informationalOnly: true, reason: null, generationId: generation.generationId, fenceToken: head.fenceToken, profileVersion: generation.profileVersion, policyVersion: generation.policyVersion, sampleThreshold: generation.sampleThreshold, evaluationAt: generation.evaluationAt, createdAt: generation.createdAt, bands: [...generation.bands].sort((left, right) => left.ordinal - right.ordinal).map((band) => ({ weightMinInclusive: band.weightMinInclusive, weightMaxInclusive: band.weightMaxInclusive })), targets: [...generation.targets].sort((left, right) => left.bandOrdinal - right.bandOrdinal || left.bucketId.localeCompare(right.bucketId)).map((target) => ({ bandOrdinal: target.bandOrdinal, bucketId: target.bucketId, status: target.status, targetCount: target.targetCount, qualifyingClanCount: target.qualifyingClanCount, sampleCount: target.sampleCount, reasonCode: target.reasonCode })) };
+      // Interpret with the scheme that produced the generation, never the current one; unregistered definitions stay UNKNOWN.
+      const interpretation = resolveCompoWeightSchemeByFingerprint(generation.bucketDefinitionFingerprint);
+      const unknownRead = (reason: string): NativeHeatMapReferenceRead => ({ status: "UNKNOWN", informationalOnly: true, reason, generationId: head.generationId, fenceToken: head.fenceToken, profileVersion: generation.profileVersion, policyVersion, sampleThreshold: generation.sampleThreshold, evaluationAt: generation.evaluationAt, createdAt: generation.createdAt, targets: [], bands: [], eligibility: evaluateCompoGenerationEligibility(interpretation.status === "KNOWN" ? { status: "UNKNOWN", reason } : interpretation) });
+      if (interpretation.status !== "KNOWN") return unknownRead("native_generation_weight_scheme_unknown");
+      const expectedBuckets = deriveNativeBucketRegistry(interpretation.scheme);
+      const storedBuckets = [...generation.buckets].sort((left, right) => left.ordinal - right.ordinal);
+      if (storedBuckets.length !== expectedBuckets.length || storedBuckets.some((bucket, index) => bucket.bucketId !== expectedBuckets[index]!.id || JSON.stringify(bucket.sourceBucketIds) !== JSON.stringify(expectedBuckets[index]!.sourceBuckets))) return unknownRead("native_generation_bucket_definition_mismatch");
+      return { status: "CURRENT", informationalOnly: true, reason: null, weightScheme: { schemeId: interpretation.scheme.schemeId, version: interpretation.scheme.version, bucketDefinitionVersion: interpretation.scheme.bucketDefinitionVersion, active: interpretation.active }, eligibility: evaluateCompoGenerationEligibility(interpretation), generationId: generation.generationId, fenceToken: head.fenceToken, profileVersion: generation.profileVersion, policyVersion: generation.policyVersion, sampleThreshold: generation.sampleThreshold, evaluationAt: generation.evaluationAt, createdAt: generation.createdAt, bands: [...generation.bands].sort((left, right) => left.ordinal - right.ordinal).map((band) => ({ weightMinInclusive: band.weightMinInclusive, weightMaxInclusive: band.weightMaxInclusive })), targets: [...generation.targets].sort((left, right) => left.bandOrdinal - right.bandOrdinal || left.bucketId.localeCompare(right.bucketId)).map((target) => ({ bandOrdinal: target.bandOrdinal, bucketId: target.bucketId, status: target.status, targetCount: target.targetCount, qualifyingClanCount: target.qualifyingClanCount, sampleCount: target.sampleCount, reasonCode: target.reasonCode })) };
     }, { isolationLevel: "RepeatableRead" });
   }
 
@@ -689,3 +707,5 @@ export class NativeHeatMapReferencePublicationService {
 }
 
 export const NATIVE_REFERENCE_BUCKET_REGISTRY_FOR_PUBLICATION = NATIVE_REFERENCE_BUCKET_REGISTRY;
+
+export const persistedNativeGenerationContentFingerprintForTest = persistedContentFingerprint;
