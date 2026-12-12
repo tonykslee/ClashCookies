@@ -148,6 +148,10 @@ function matches(row: any, where: any, related: (row: any) => any[] = () => []):
       const found = tablesRef?.recruitment.find((entry: any) => entry.ticketId === row.id);
       return Boolean(found) && matches(found, expected.is);
     }
+    if (key === "ticket") {
+      const found = tablesRef?.ticket.find((entry: any) => entry.id === row.ticketId);
+      return Boolean(found) && matches(found, expected.is);
+    }
     if (key === "players") return related(row).some((player) => matches(player, expected.some));
     // Compared by value, as the database does.
     if (expected instanceof Date) return row[key] instanceof Date && row[key].getTime() === expected.getTime();
@@ -360,6 +364,12 @@ export function fakeTicketDb() {
         closeNoticeMessageId: null,
         closeBlockedNoticeAt: null,
         closeRequestedByUserId: null,
+        softClosedAt: null,
+        softClosedByUserId: null,
+        softAccessVerifiedAt: null,
+        softCloseNoticeMessageId: null,
+        reopenRequestedAt: null,
+        reopenRequestedByUserId: null,
         closedByUserId: null,
         closedAt: null,
         transcriptChannelId: null,

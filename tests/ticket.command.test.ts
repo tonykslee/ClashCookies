@@ -4,6 +4,7 @@ import {
   Ticket,
   handleTicketClaimButton,
   handleTicketCloseInteraction,
+  handleTicketClosedControlInteraction,
   handleTicketModalSubmit,
   handleTicketPanelSelect,
   handleTicketTranscriptOpenButton,
@@ -11,6 +12,7 @@ import {
   isTicketTranscriptOpenCustomId,
   isTicketClaimButtonCustomId,
   isTicketCloseCustomId,
+  isTicketClosedControlCustomId,
   isTicketModalCustomId,
   isTicketPanelSelectCustomId,
   isTicketUnscheduleCustomId,
@@ -598,9 +600,10 @@ describe("/ticket interactions", () => {
 
   it("asks for confirmation privately before closing anything", async () => {
     const authorize = vi
-      .spyOn(ticketLifecycleService, "authorizeClose")
+      .spyOn(ticketLifecycleService, "authorizeSoftClose")
       .mockResolvedValue({ id: "ticket-1", number: 4 } as any);
-    const close = vi.spyOn(ticketLifecycleService, "close");
+    const close = vi.spyOn(ticketLifecycleService, "softClose");
+    const terminal = vi.spyOn(ticketLifecycleService, "close");
     const interaction = component("ticket:close:ticket-1");
 
     await handleTicketCloseInteraction(interaction);
@@ -608,12 +611,14 @@ describe("/ticket interactions", () => {
     expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
     expect(authorize.mock.calls[0]![0]).toMatchObject({ ticketId: "ticket-1", messageId: "message-1" });
     expect(close).not.toHaveBeenCalled();
+    expect(terminal).not.toHaveBeenCalled();
+    expect(interaction.editReply.mock.calls[0][0].content).toMatch(/nothing is deleted/);
     const ids = interaction.editReply.mock.calls[0][0].components[0].toJSON().components.map((c: any) => c.custom_id);
     expect(ids).toEqual(["ticket:close-confirm:ticket-1", "ticket:close-cancel:ticket-1"]);
   });
 
   it("offers no confirmation to someone who may not close", async () => {
-    vi.spyOn(ticketLifecycleService, "authorizeClose").mockRejectedValue(new TicketConfigError("Only staff."));
+    vi.spyOn(ticketLifecycleService, "authorizeSoftClose").mockRejectedValue(new TicketConfigError("Only staff."));
     const interaction = component("ticket:close:ticket-1");
 
     await handleTicketCloseInteraction(interaction);
@@ -622,7 +627,8 @@ describe("/ticket interactions", () => {
   });
 
   it("closes on confirmation, even though the reply disappears with the channel", async () => {
-    const close = vi.spyOn(ticketLifecycleService, "close").mockResolvedValue({ outcome: "closed", number: 4 });
+    const close = vi.spyOn(ticketLifecycleService, "softClose").mockResolvedValue({ outcome: "closed", number: 4 });
+    const terminal = vi.spyOn(ticketLifecycleService, "close");
     const interaction = component("ticket:close-confirm:ticket-1");
     interaction.editReply = vi.fn(async () => {
       throw new Error("Unknown Channel");
@@ -631,6 +637,72 @@ describe("/ticket interactions", () => {
     await expect(handleTicketCloseInteraction(interaction)).resolves.toBeUndefined();
 
     expect(close.mock.calls[0]![0]).toMatchObject({ ticketId: "ticket-1", userId: "user-1", channelId: "channel-1" });
+    expect(terminal).not.toHaveBeenCalled();
+  });
+
+  it("routes the closed-state buttons, not the opening Close button, to their own handler", () => {
+    for (const id of ["ticket:reopen:t:1", "ticket:delete:t:1", "ticket:delete-confirm:t:1", "ticket:delete-cancel:t:1"]) {
+      expect(isTicketClosedControlCustomId(id)).toBe(true);
+      expect(isTicketCloseCustomId(id)).toBe(false);
+    }
+    expect(isTicketClosedControlCustomId("ticket:close:t")).toBe(false);
+  });
+
+  it("reopens from the closed-state message with the stamp it carries", async () => {
+    const reopen = vi.spyOn(ticketLifecycleService, "reopen").mockResolvedValue({ outcome: "reopened", number: 4, controlsRestored: true });
+    const interaction = component("ticket:reopen:ticket-1:1700000000000");
+
+    await handleTicketClosedControlInteraction(interaction);
+
+    expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+    expect(reopen.mock.calls[0]![0]).toMatchObject({ ticketId: "ticket-1", stamp: 1700000000000, userId: "user-1", channelId: "channel-1" });
+    expect(interaction.editReply.mock.calls[0][0].content).toBe("Ticket #4 is open again.");
+  });
+
+  it("tells staff when the original buttons could not be restored, and a stale or unauthorized press why", async () => {
+    vi.spyOn(ticketLifecycleService, "reopen").mockResolvedValueOnce({ outcome: "reopened", number: 4, controlsRestored: false });
+    const first = component("ticket:reopen:ticket-1:1");
+    await handleTicketClosedControlInteraction(first);
+    expect(first.editReply.mock.calls[0][0].content).toContain("could not be restored");
+
+    vi.spyOn(ticketLifecycleService, "reopen").mockRejectedValueOnce(new TicketConfigError("Only this ticket's staff can reopen it."));
+    const denied = component("ticket:reopen:ticket-1:1");
+    await handleTicketClosedControlInteraction(denied);
+    expect(denied.editReply.mock.calls[0][0].content).toBe("Only this ticket's staff can reopen it.");
+  });
+
+  it("asks staff to confirm Delete Ticket before deleting, and offers nothing to anyone else", async () => {
+    const authorize = vi.spyOn(ticketLifecycleService, "authorizeClosedControl").mockResolvedValue({ id: "ticket-1", number: 4 } as any);
+    const remove = vi.spyOn(ticketLifecycleService, "deleteClosed");
+    const interaction = component("ticket:delete:ticket-1:1700000000000");
+
+    await handleTicketClosedControlInteraction(interaction);
+
+    expect(authorize).toHaveBeenCalledTimes(1);
+    expect(remove).not.toHaveBeenCalled();
+    const ids = interaction.editReply.mock.calls[0][0].components[0].toJSON().components.map((c: any) => c.custom_id);
+    expect(ids).toEqual(["ticket:delete-confirm:ticket-1:1700000000000", "ticket:delete-cancel:ticket-1:1700000000000"]);
+
+    authorize.mockRejectedValueOnce(new TicketConfigError("Only this ticket's staff can delete it."));
+    const outsider = component("ticket:delete:ticket-1:1700000000000");
+    await handleTicketClosedControlInteraction(outsider);
+    expect(outsider.editReply.mock.calls[0][0]).toMatchObject({ content: "Only this ticket's staff can delete it.", components: [] });
+  });
+
+  it("deletes only on confirmation, and deletes nothing on cancel", async () => {
+    const remove = vi.spyOn(ticketLifecycleService, "deleteClosed").mockResolvedValue({ outcome: "closed", number: 4 });
+    const confirm = component("ticket:delete-confirm:ticket-1:1700000000000");
+    confirm.editReply = vi.fn(async () => {
+      throw new Error("Unknown Channel"); // the channel, and this reply, are gone
+    });
+    await expect(handleTicketClosedControlInteraction(confirm)).resolves.toBeUndefined();
+    expect(remove.mock.calls[0]![0]).toMatchObject({ ticketId: "ticket-1", stamp: 1700000000000 });
+
+    remove.mockClear();
+    const cancel = component("ticket:delete-cancel:ticket-1:1700000000000");
+    await handleTicketClosedControlInteraction(cancel);
+    expect(remove).not.toHaveBeenCalled();
+    expect(cancel.update).toHaveBeenCalledWith(expect.objectContaining({ components: [] }));
   });
 
   it("closes nothing on cancel", async () => {

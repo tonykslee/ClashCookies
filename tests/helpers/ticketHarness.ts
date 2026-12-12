@@ -153,11 +153,19 @@ export async function arrange() {
           overwrites.clear();
           entries.forEach(put);
         }),
-        edit: vi.fn(async (id: string, options: Record<string, boolean>, extra: { type: number }) => {
-          const flags = Object.entries(options)
-            .filter(([, on]) => on)
-            .reduce((all, [name]) => all | (PermissionFlagsBits as Record<string, bigint>)[name]!, 0n);
-          put({ id, type: extra.type, allow: flags });
+        // As Discord merges an edit into the existing overwrite: true allows, false denies, null clears.
+        edit: vi.fn(async (id: string, options: Record<string, boolean | null>, extra: { type: number }) => {
+          const existing = overwrites.get(id);
+          let allow = existing?.allow.bitfield ?? 0n;
+          let deny = existing?.deny.bitfield ?? 0n;
+          for (const [name, value] of Object.entries(options)) {
+            const bit = (PermissionFlagsBits as Record<string, bigint>)[name]!;
+            allow &= ~bit;
+            deny &= ~bit;
+            if (value === true) allow |= bit;
+            if (value === false) deny |= bit;
+          }
+          put({ id, type: extra.type, allow, deny });
         }),
         delete: vi.fn(async (id: string) => {
           if (!overwrites.delete(id)) throw refused(10009, 404);
@@ -166,9 +174,24 @@ export async function arrange() {
       threads: { fetchActive: vi.fn(none), fetchArchived: vi.fn(none) },
       messages: { fetch: history(messages) },
       send: vi.fn(async (payload: any) => {
-        const message = chatMessage("", {
+        // Components are kept as discord.js rows (with toJSON) so edits and later reads behave like a real message.
+        const rows = (list: any[] = []) =>
+          list.map((row: any) => {
+            const json = typeof row.toJSON === "function" ? row.toJSON() : row;
+            return { toJSON: () => json };
+          });
+        const message: any = chatMessage(payload.content ?? "", {
           author: { id: BOT_ID, username: "Dusk" },
-          embeds: payload.embeds.map((embed: any) => embed.toJSON()),
+          embeds: (payload.embeds ?? []).map((embed: any) => embed.toJSON()),
+          components: rows(payload.components),
+        });
+        message.edit = vi.fn(async (data: any) => {
+          if (data.components) message.components = rows(data.components);
+          if (typeof data.content === "string") message.content = data.content;
+          return message;
+        });
+        message.delete = vi.fn(async () => {
+          messages.splice(messages.indexOf(message), 1);
         });
         messages.push(message);
         return message;

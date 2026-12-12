@@ -38,11 +38,17 @@ import { isTicketOpeningEnabled } from "../services/tickets/ticketAvailability";
 import {
   TICKET_CLAIM_BUTTON_PREFIX,
   TICKET_CLOSE_BUTTON_PREFIX,
+  TICKET_DELETE_CANCEL_PREFIX,
+  TICKET_DELETE_CONFIRM_PREFIX,
+  TICKET_DELETE_PREFIX,
+  TICKET_REOPEN_PREFIX,
   TICKET_CLOSE_CANCEL_PREFIX,
   TICKET_CLOSE_CONFIRM_PREFIX,
   TICKET_TRANSCRIPT_OPEN_PREFIX,
   TICKET_UNSCHEDULE_PREFIX,
   buildCloseConfirmRow,
+  buildDeleteConfirmRow,
+  parseSoftCloseCustomId,
   buildTicketControls,
 } from "../services/tickets/ticketChannel";
 import { TICKET_COMMAND_LIMITS, normalizeTrigger } from "../services/tickets/ticketCommandTemplate";
@@ -99,6 +105,13 @@ export function isTicketClaimButtonCustomId(customId: string): boolean {
 export function isTicketCloseCustomId(customId: string): boolean {
   return [TICKET_CLOSE_BUTTON_PREFIX, TICKET_CLOSE_CONFIRM_PREFIX, TICKET_CLOSE_CANCEL_PREFIX].some((prefix) =>
     customId.startsWith(prefix),
+  );
+}
+
+/** Purpose: recognize the closed-state Reopen Ticket and Delete Ticket buttons and the delete confirmation. */
+export function isTicketClosedControlCustomId(customId: string): boolean {
+  return [TICKET_REOPEN_PREFIX, TICKET_DELETE_PREFIX, TICKET_DELETE_CONFIRM_PREFIX, TICKET_DELETE_CANCEL_PREFIX].some(
+    (prefix) => customId.startsWith(prefix),
   );
 }
 
@@ -337,6 +350,7 @@ function formatSearchResults(guildId: string, hits: TicketSearchHit[], more: boo
   if (hits.length === 0) return "No tickets matched.";
   const lines = hits.map((ticket) => {
     const opened = `<t:${Math.floor(ticket.createdAt.getTime() / 1000)}:d>`;
+    const state = ticket.status === "SOFT_CLOSED" ? "closed (not deleted)" : ticket.status.toLowerCase();
     const names = `${escapeMarkdown(ticket.openerUsername)} / ${escapeMarkdown(ticket.openerDisplayName)}`;
     const players = ticket.players
       .slice(0, 3)
@@ -346,10 +360,10 @@ function formatSearchResults(guildId: string, hits: TicketSearchHit[], more: boo
     const where =
       ticket.status === "CLOSED" && ticket.transcriptChannelId && ticket.transcriptMessageId
         ? ` · [transcript](https://discord.com/channels/${guildId}/${ticket.transcriptChannelId}/${ticket.transcriptMessageId})`
-        : ticket.status === "OPEN" && ticket.channelId
+        : (ticket.status === "OPEN" || ticket.status === "SOFT_CLOSED") && ticket.channelId
           ? ` · <#${ticket.channelId}>`
           : "";
-    return `**#${ticket.number}** ${escapeMarkdown(ticket.typeLabel)} · ${ticket.status.toLowerCase()} · ${opened} · <@${ticket.openerUserId}> (${names})${players ? ` · ${players}${extra}` : ""}${where}`;
+    return `**#${ticket.number}** ${escapeMarkdown(ticket.typeLabel)} · ${state} · ${opened} · <@${ticket.openerUserId}> (${names})${players ? ` · ${players}${extra}` : ""}${where}`;
   });
   let hidden = 0;
   const list = withinMessageLimit(lines, (count) => {
@@ -956,6 +970,9 @@ function describeOpenResult(result: TicketOpenResult): string {
   const link = result.channelId ? `<#${result.channelId}>` : null;
   if (result.outcome === "opened") return `Your ticket is ready: ${link}`;
   if (result.outcome === "existing") return `You already have an open ticket of this type: ${link}`;
+  if (result.outcome === "closed") {
+    return `Your ticket #${result.number} of this type was closed but not deleted, so no new one can be opened. Ask ticket staff to reopen it.`;
+  }
   return `Ticket #${result.number} is still being set up${link ? `: ${link}` : ""}. Select the type again in a few minutes to check on it.`;
 }
 
@@ -1052,8 +1069,8 @@ export async function handleTicketClaimButton(interaction: ButtonInteraction): P
 }
 
 /**
- * Purpose: handle Close: ask for confirmation, then close. Permission is checked on the first click
- * and again on confirmation.
+ * Purpose: handle Close: ask for confirmation, then close the ticket reversibly (hidden from its opener,
+ * nothing deleted). Permission is checked on the first click and again on confirmation.
  */
 export async function handleTicketCloseInteraction(interaction: ButtonInteraction): Promise<void> {
   const { customId } = interaction;
@@ -1073,22 +1090,69 @@ export async function handleTicketCloseInteraction(interaction: ButtonInteractio
     if (!interaction.inGuild() || !guild) throw new TicketConfigError("Tickets can only be closed in a server.");
     const request = { guild, ticketId, userId: interaction.user.id, channelId: interaction.channelId };
     if (confirmed) {
-      const result = await ticketLifecycleService.close(request);
+      const result = await ticketLifecycleService.softClose(request);
       content =
         result.outcome === "closed"
-          ? `Ticket #${result.number} is closed.`
-          : `Ticket #${result.number} is still closing. The channel is removed once its transcript is saved.`;
+          ? `Ticket #${result.number} is closed. Ticket staff can reopen or delete it.`
+          : `Ticket #${result.number} is closed, but some access changes are not confirmed yet. Dusk keeps retrying; ticket staff can reopen or delete it.`;
     } else {
-      const ticket = await ticketLifecycleService.authorizeClose({ ...request, messageId: interaction.message.id });
-      content = `Close ticket #${ticket.number}? A transcript is saved and this channel is then deleted. Attachments, images and links are not kept.`;
+      const ticket = await ticketLifecycleService.authorizeSoftClose({ ...request, messageId: interaction.message.id });
+      content = `Close ticket #${ticket.number}? The opener and anyone added to it lose access, but nothing is deleted. Ticket staff can reopen it or delete it later.`;
       components = [buildCloseConfirmRow(ticket.id)];
     }
   } catch (error) {
     content = describeMemberFailure(error);
   }
-  // After a successful close the channel, and with it this reply, no longer exists.
+  // The channel stays, so the reply can always be edited; the opener may no longer see it.
   await interaction.editReply({ content, components, allowedMentions: { parse: [] } }).catch((error) => {
     if (!confirmed) throw error;
+  });
+}
+
+/** Purpose: Reopen Ticket and Delete Ticket (with its confirmation) on the closed-state message. */
+export async function handleTicketClosedControlInteraction(interaction: ButtonInteraction): Promise<void> {
+  const { customId } = interaction;
+  if (customId.startsWith(TICKET_DELETE_CANCEL_PREFIX)) {
+    await interaction.update({ content: "The ticket was not deleted.", components: [] });
+    return;
+  }
+  const prefix = [TICKET_REOPEN_PREFIX, TICKET_DELETE_CONFIRM_PREFIX, TICKET_DELETE_PREFIX].find((candidate) =>
+    customId.startsWith(candidate),
+  )!;
+  const { ticketId, stamp } = parseSoftCloseCustomId(customId, prefix);
+  const confirmedDelete = prefix === TICKET_DELETE_CONFIRM_PREFIX;
+  if (confirmedDelete) await interaction.update({ content: "Deleting this ticket…", components: [] });
+  else await interaction.deferReply({ ephemeral: true });
+
+  let content: string;
+  let components: ReturnType<typeof buildDeleteConfirmRow>[] = [];
+  try {
+    const guild = interaction.guild;
+    if (!interaction.inGuild() || !guild) throw new TicketConfigError("Tickets can only be managed in a server.");
+    const request = { guild, ticketId, stamp, userId: interaction.user.id, channelId: interaction.channelId };
+    if (prefix === TICKET_REOPEN_PREFIX) {
+      const result = await ticketLifecycleService.reopen(request);
+      content =
+        result.outcome === "already_open"
+          ? `Ticket #${result.number} is already open.`
+          : `Ticket #${result.number} is open again.${result.controlsRestored ? "" : " Its original buttons could not be restored; use the ticket commands if needed."}`;
+    } else if (confirmedDelete) {
+      const result = await ticketLifecycleService.deleteClosed(request);
+      content =
+        result.outcome === "closed"
+          ? `Ticket #${result.number} is deleted.`
+          : `Ticket #${result.number} is still being deleted. The channel is removed once its transcript is saved.`;
+    } else {
+      // Authorization is checked now, so a button press by anyone else never reaches the confirmation.
+      const ticket = await ticketLifecycleService.authorizeClosedControl(request, "Only this ticket's staff can delete it.");
+      content = `Delete ticket #${ticket.number}? A transcript is saved and this channel is then permanently deleted. Attachments, images and links are not kept.`;
+      components = [buildDeleteConfirmRow(ticket.id, new Date(stamp))];
+    }
+  } catch (error) {
+    content = describeMemberFailure(error);
+  }
+  await interaction.editReply({ content, components, allowedMentions: { parse: [] } }).catch((error) => {
+    if (!confirmedDelete) throw error;
   });
 }
 

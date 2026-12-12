@@ -67,7 +67,7 @@ Three accounts: a tester (`Ticket Pilot`), pilot staff, and an outsider with nei
 | 6 | Staff types `!pilothello`, then the tester does | One reply for staff, mentioning only the tester; nothing for the tester |
 | 7 | Staff types `!pilotclose` twice; tester presses **Cancel scheduled close**; staff presses it | Same time both times; tester refused; staff cancels |
 | 8 | Staff runs `/ticket player add tag:<a real player tag>` in the ticket | Linked |
-| 9 | Give an outsider role access to `#pilot-transcripts`, press **Close** and confirm, then remove the access | Refused; ticket still usable |
+| 9 | Give an outsider role access to `#pilot-transcripts`, press **Close** and confirm, then **Delete Ticket**, then remove the access | Close works; Delete is refused; the ticket stays closed and can be reopened |
 | 10 | Press **Close** and confirm | One transcript uploaded, then the channel is deleted |
 | 11 | Open the transcript | Text and authors present; no images, file names or links |
 | 12 | Staff runs `/ticket search` by ticket number and by player tag; outsider tries it | Found, with a working transcript link; outsider refused |
@@ -76,7 +76,7 @@ Three accounts: a tester (`Ticket Pilot`), pilot staff, and an outsider with nei
 | 15 | Run `/ticket embed default color:#5865F2`, then `color:none` (no `key`), then republish the panel | Both succeed; panels and embeds without their own color show the default, then Discord's default. Also try choosing a type that fails (for example disabled) and confirm the dropdown still resets |
 | 16 | In the ticket, staff runs `/ticket add user:<a made-up outsider>`, then again; outsider posts; outsider tries **Claim**, **Close**, `!pilothello` and `/ticket add` | First reply says added, second says already has access (private); outsider sees the ticket, can post, react, embed and attach; all four actions refused |
 | 17 | Staff runs `/ticket add role:<a test role>`, `/ticket remove role:<it>`, then tries `/ticket add role:@everyone`, `/ticket add user:<the opener>`, `/ticket remove user:<the opener>` and `/ticket remove role:<pilot staff role>` | Role added then removed; every protected or unsafe target refused with an explanation; opener and staff keep access |
-| 18 | Add the outsider again, then press **Close** and confirm; try `/ticket add` in a ticket that is closing | While closing the outsider cannot post; the add is refused; the transcript uploads and the channel is deleted |
+| 18 | Add the outsider again, then press **Close** and confirm; try `/ticket add` in the closed ticket; press **Reopen Ticket**, **Close** again and **Delete Ticket** | Close removes the opener's and the outsider's access; the add is refused until reopened; reopening restores only the opener; Delete uploads the transcript and deletes the channel |
 | 19 | Run `/ticket settings`, `/ticket panel list`, `/ticket panel view key:pilot`, `/ticket type view key:pilot` | Private, each under 2000 characters; unset values, explicit overrides and inherited defaults (default color, transcript channel and readers) are labelled; panel view shows the message link and dropdown order |
 | 20 | Set a type's `emoji` to a custom emoji from a server the bot is in, then to one from a server it is not in | The first saves; the second is refused. Unicode, static and animated custom emoji all publish |
 | 21 | With a custom emoji set on a type, delete that emoji, then `/ticket panel publish key:pilot` | Publish succeeds with every enabled type in its configured order; the affected type has no emoji and a private warning names it with the `/ticket type edit key:<type> emoji:none` fix |
@@ -98,7 +98,7 @@ No deployment needed.
 
 ### Turning ticketing off
 
-1. Close the open pilot tickets first. With ticketing off, **Close** is refused and unfinished closures stop being retried. If closing is the problem, leave the channels in place.
+1. Delete the open or closed pilot tickets first. With ticketing off, **Close**, **Reopen** and **Delete** are refused and unfinished deletions stop being retried; soft-closed tickets stay hidden from their openers. If closing is the problem, leave the channels in place.
 2. In the runtime environment file, set `NATIVE_TICKETS_PRODUCTION_ENABLED=false`. It takes effect when the next release is activated.
 3. Delete the pilot panel message.
 

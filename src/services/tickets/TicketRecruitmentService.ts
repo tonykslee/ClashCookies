@@ -877,6 +877,8 @@ export class TicketRecruitmentService {
       where: {
         readyAt: { not: null },
         settledAt: null,
+        // A soft-closed ticket takes no applicant changes; its panel is refreshed again once reopened.
+        ticket: { is: { status: "OPEN" } },
         OR: [{ reviewMessageId: null }, { reviewDirtyAt: { not: null } }],
       },
       take: limit,
