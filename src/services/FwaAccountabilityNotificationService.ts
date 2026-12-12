@@ -319,7 +319,8 @@ export class FwaAccountabilityNotificationService {
     try {
       const sent = await destination.channel.send({
         content,
-        allowedMentions: { parse: [], users: [claim.actorUserId] },
+        // Actor mention stays clickable but must not notify the actor.
+        allowedMentions: { parse: [], users: [] },
       });
       const messageId = normalizeId(String(sent?.id ?? ""));
       const messageUrl = messageId

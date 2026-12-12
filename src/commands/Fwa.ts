@@ -708,12 +708,18 @@ type FwaBaseSwapAuditLogChannelLike = {
   id: string;
   guildId?: string | null;
   isTextBased?: () => boolean;
-  send?: (payload: { content: string }) => Promise<unknown>;
+  send?: (payload: {
+    content: string;
+    allowedMentions: { parse: [] };
+  }) => Promise<unknown>;
 };
 
 type FwaBaseSwapAuditLogDestination = {
   channelId: string;
-  send: (payload: { content: string }) => Promise<unknown>;
+  send: (payload: {
+    content: string;
+    allowedMentions: { parse: [] };
+  }) => Promise<unknown>;
 };
 
 function isFwaBaseSwapExpired(
@@ -3147,6 +3153,8 @@ async function logFwaBaseSwapPublication(input: {
         commandText: input.commandText,
         messageUrls: input.messageUrls,
       }),
+      // Keep the requester mention clickable without notifying them.
+      allowedMentions: { parse: [] },
     });
   } catch {
     // non-blocking: base-swap publishing must succeed even if bot-log posting fails
