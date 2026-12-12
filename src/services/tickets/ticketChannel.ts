@@ -30,6 +30,20 @@ const PARTICIPANT_PERMISSIONS = [
   PermissionFlagsBits.EmbedLinks,
 ];
 
+/**
+ * What `/ticket add` grants. Deliberately the participant set plus reactions, and nothing that
+ * manages the channel: claim, closure, recruitment review and transcripts follow the ticket's saved
+ * staff roles, never channel overwrites.
+ */
+export const SUPPLEMENTAL_PERMISSIONS = {
+  ViewChannel: true,
+  ReadMessageHistory: true,
+  SendMessages: true,
+  AddReactions: true,
+  EmbedLinks: true,
+  AttachFiles: true,
+} as const;
+
 /** Purpose: tag a channel with its ticket id so an unrecorded create can be found again. */
 export function ticketChannelTopic(ticketId: string): string {
   return `Dusk ticket ref:${ticketId}`;
@@ -87,7 +101,8 @@ export function buildTicketOverwrites(input: {
 export function findTicketChannelProblems(input: {
   guildId: string;
   channel: TextChannel;
-  ticket: Pick<Ticket, "id" | "openerUserId" | "staffRoleIds">;
+  ticket: Pick<Ticket, "id" | "openerUserId" | "staffRoleIds"> &
+    Partial<Pick<Ticket, "supplementalUserIds" | "supplementalRoleIds">>;
   roles: ReadonlyMap<string, Role>;
   botMember: GuildMember;
 }): string[] {
@@ -105,7 +120,13 @@ export function findTicketChannelProblems(input: {
   for (const id of participants) {
     if (!overwrites.get(id)?.allow.has(view)) problems.push(`${id} is not granted View Channel`);
   }
-  const expected = new Set([...participants, botMember.id]);
+  // Supplemental participants were added with `/ticket add`, so their access is expected.
+  const expected = new Set([
+    ...participants,
+    ...(ticket.supplementalUserIds ?? []),
+    ...(ticket.supplementalRoleIds ?? []),
+    botMember.id,
+  ]);
   for (const overwrite of overwrites.values()) {
     if (!overwrite.allow.has(view) || expected.has(overwrite.id)) continue;
     const role = overwrite.id !== guildId && overwrite.type === OverwriteType.Role ? roles.get(overwrite.id) : null;

@@ -99,7 +99,7 @@ afterEach(() => {
 });
 
 describe("/ticket permissions", () => {
-  const staffSubcommands = ["ticket:search", "ticket:player:add", "ticket:player:remove"];
+  const staffSubcommands = ["ticket:search", "ticket:player:add", "ticket:player:remove", "ticket:add", "ticket:remove"];
 
   it("registers an administrator-default target for every configuration subcommand", async () => {
     const service = new CommandPermissionService({ get: vi.fn(async () => null) } as any);

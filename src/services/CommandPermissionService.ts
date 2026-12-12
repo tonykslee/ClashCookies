@@ -17,11 +17,15 @@ export const COMMAND_PERMISSION_TARGETS = [
   "ticket:type:create",
   "ticket:type:edit",
   "ticket:type:list",
+  "ticket:type:view",
   "ticket:type:enable",
   "ticket:type:disable",
   "ticket:panel:create",
   "ticket:panel:edit",
   "ticket:panel:publish",
+  "ticket:panel:view",
+  "ticket:panel:list",
+  "ticket:settings",
   "ticket:embed:add",
   "ticket:embed:edit",
   "ticket:embed:remove",
@@ -35,6 +39,8 @@ export const COMMAND_PERMISSION_TARGETS = [
   "ticket:search",
   "ticket:player:add",
   "ticket:player:remove",
+  "ticket:add",
+  "ticket:remove",
   "dusk",
   "dusk-admin",
   "dusk-admin:audit",
@@ -234,11 +240,15 @@ const ADMIN_DEFAULT_TARGETS = new Set<string>([
   "ticket:type:create",
   "ticket:type:edit",
   "ticket:type:list",
+  "ticket:type:view",
   "ticket:type:enable",
   "ticket:type:disable",
   "ticket:panel:create",
   "ticket:panel:edit",
   "ticket:panel:publish",
+  "ticket:panel:view",
+  "ticket:panel:list",
+  "ticket:settings",
   "ticket:embed:add",
   "ticket:embed:edit",
   "ticket:embed:remove",
@@ -319,7 +329,7 @@ const ADMIN_DEFAULT_TARGETS = new Set<string>([
  * Ticket staff are not administrators, so these do not inherit `/ticket`'s default. Each one checks
  * the caller's ticket roles itself.
  */
-export const TICKET_STAFF_TARGETS = ["ticket:search", "ticket:player:add", "ticket:player:remove"];
+export const TICKET_STAFF_TARGETS = ["ticket:search", "ticket:player:add", "ticket:player:remove", "ticket:add", "ticket:remove"];
 
 const FWA_LEADER_DEFAULT_TARGETS = new Set<string>([
   "clan:list",

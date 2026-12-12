@@ -13,7 +13,8 @@ Internet ──443/80──▶ dusk-ingress-caddy ──▶ clashcookies-app:808
 ```
 
 - **Caddy** is the only public listener (`80/tcp` for certificate validation and the https redirect, `443/tcp`). It obtains and renews its Let's Encrypt certificate itself: no extra paid service, no cron, no package install (the image is pinned by digest and pulled by Docker).
-- **Only two routes** reach the bot: `GET /api/v1/commands` and `GET /api/v1/fwa/layouts`, matched exactly (case-sensitive, no prefixes, no trailing slash). Everything else, including `/healthz`, is answered by Caddy with the API's JSON error envelope and never forwarded. Other methods get `405`, request bodies `413`.
+- **Only two routes reach the bot** (the documentation above is answered by Caddy and never forwarded): `GET /api/v1/commands` and `GET /api/v1/fwa/layouts`, matched exactly (case-sensitive, no prefixes, no trailing slash). Everything else, including `/healthz`, is answered by Caddy with the API's JSON error envelope and never forwarded. Other methods get `405`, request bodies `413`.
+- **Interactive documentation** is served by Caddy itself at `https://api.duskhq.xyz/docs` (Swagger UI, "Try it out" and a Bearer **Authorize** button). Five fixed `GET` URLs exist, matched case-sensitively like the API routes: `/docs`, `/docs/openapi.json`, `/docs/init.js`, `/docs/assets/swagger-ui.css` and `/docs/assets/swagger-ui-bundle.js` (and nothing else under `/docs`). The OpenAPI file is `docs/api/openapi.json` mounted read-only, never copied, so the documentation cannot drift from the contract. The Swagger UI files (`swagger-ui-dist@5.36.0`, Apache-2.0) are vendored unmodified in `ops/ingress/docs/` and pinned by `SHA256SUMS`; nothing is fetched from a CDN, no service or framework is added, and no request leaves the API origin (CSP: `default-src 'none'`, `script-src 'self'`, `connect-src 'self'`, no framing). The page replaces the specification's server list with its own origin, so "Try it out" calls the API on the same host. The visitor's token stays in page memory: it is not persisted (`persistAuthorization: false`; no cookie, `localStorage` or `sessionStorage` use) and is sent only as an `Authorization` header to `/api/v1/*`. Caddy never logs headers, query or paths, so a token tried on this page is not logged. The documentation never reaches the bot and keeps working while it is down; it grants no API access (every API request still needs a key).
 - **The raw API listener stays private.** The bot listens on `0.0.0.0:8081` *inside its container only* (`DUSK_API_HOST=0.0.0.0`), reachable by container name on the private production Docker network. It is **not** published to the host, so it cannot be reached on `192.99.70.6:8081`, and the immutable lifecycle's single published port (`127.0.0.1:8085→8080`, health) is unchanged. The database and health listener are untouched.
 - **The API still authenticates every request** (bearer service key, per-key and failed-auth rate limits, concurrency and size caps). Caddy adds TLS, route allow-listing and size/time bounds; it does not replace the key.
 - **Outage behavior:** if the bot is restarting or down, Caddy answers `503` `{"error":{"code":"data_unavailable",…}}` within about 2 seconds (`504` `timeout` for a stalled read). Consumers keep their last good copy, as documented in [the API guide](../api/README.md).
@@ -71,39 +72,101 @@ Also confirm the running build contains the API (`docker logs clashcookies-app` 
 
 ## Activation
 
-Requires explicit owner approval, in this order. Stage 1 and 2 touch no public listener.
+Requires explicit owner approval. The ingress itself (steps 5-7) touches no part of the application; the API settings and keys (step 2) do, and that needs a release.
 
-1. **Stage the files** from the approved commit (checksum against the PR), root-owned, e.g. `/opt/dusk-ingress/Caddyfile` and `/opt/dusk-ingress/docker-compose.yml`, plus `dusk-api-keys.sh`. No other file is needed.
-2. **Edit the runtime file inside the approved activation window, before dispatching it.** As the user that owns the file (no `sudo`; the immutable runtime refuses a file that is not private and owned by the deploying user):
+**A new release SHA is required.** The runtime file is read only when an activation starts the candidate (see above). The only supported activation is the owner-operated [`scripts\deploy-prod.cmd`](../deployment.md#owner-operated-windows-entry-point-2235) for a newly promoted `dev` → `main` revision; it derives every release value anew, never reuses historical ones, and does not retry a SHA that was already prepared or released. So enabling the API, rotating a key or fixing a mistake each costs a new promoted SHA containing the API; re-running the launcher for the SHA that is already live is not a way to apply a file edit.
+
+**There is no pause for the file edit.** After the single `y/N` confirmation the launcher runs delivery, preparation, both signed authorities, request publication, dispatch and final verification in one run. The only later stop is a second question when the receiver's binding names a migration the first confirmation did not cover; declining there leaves a prepared operation needing manual reconciliation, not a window for editing. Therefore the runtime file is edited **before** the launcher is invoked, is left alone until it reports final verification, and every launcher step is assumed to read it.
+
+1. **Stage and verify the files from the exact approved commit.** Any failure in this step **stops the procedure**: do not stage, edit, open ports or continue until the cause is understood. On a trusted workstation with the repository, set `SHA` to the commit the owner approved (the promoted `main` SHA, or the `dev` SHA of this change) and build an independent manifest from git itself, not from the files being transferred. Run it as a script or with `set -euo pipefail` so a failure cannot be missed:
    ```bash
-   ENV_FILE=<DEPLOY_RUNTIME_ENV_FILE>
-   bash dusk-api-keys.sh "$ENV_FILE" generate      # prints the key ONCE on stdout; copy it straight into the secret store
-   printf 'DUSK_API_ENABLED=true\nDUSK_API_HOST=0.0.0.0\n' >> "$ENV_FILE"   # skip lines already present
-   bash dusk-api-keys.sh "$ENV_FILE" status        # fingerprints only
+   set -euo pipefail
+   SHA=<approved-sha>; STAGE=$(mktemp -d)
+   git cat-file -e "$SHA^{commit}"
+   git archive "$SHA" ops/ingress docs/api/openapi.json | tar -x -C "$STAGE"
+   for f in $(git ls-tree -r --name-only "$SHA" -- ops/ingress docs/api/openapi.json | LC_ALL=C sort); do
+     printf '%s  %s\n' "$(git show "$SHA:$f" | sha256sum | cut -d' ' -f1)" "$f"
+   done > /tmp/ingress.sha256
+   (cd "$STAGE" && sha256sum -c /tmp/ingress.sha256)          # exits non-zero on any mismatch or missing file
+   (cd "$STAGE/ops/ingress/docs" && sha256sum -c SHA256SUMS)  # the pinned Swagger UI files and page
+   sha256sum /tmp/ingress.sha256                              # note this digest
    ```
-   `DUSK_API_PORT` keeps its default `8081`. Then dispatch the owner-approved `Deploy Production` activation of a build that contains the API. The file is read when the candidate starts. **Do not use a committed-runtime restart to apply it** (it refuses an edited file, see above), and do not edit the file again until this activation has completed. Afterwards verify `docker logs clashcookies-app 2>&1 | grep 'dusk-api'` shows `event=listening host=0.0.0.0 port=8081 key_count=1`, and that `docker port clashcookies-app` is unchanged.
-3. **Open the firewall** for `80/tcp` and `443/tcp` to the VPS (host firewall and the OVH network firewall, if used). Leave everything else as it is. Port 80 is required for certificate issuance and renewal.
-4. **Start the ingress:**
+   Copy `$STAGE/ops/ingress`, `$STAGE/docs/api/openapi.json` and `/tmp/ingress.sha256` to the VPS as the root-owned tree `/opt/dusk-ingress/` (`/opt/dusk-ingress/ops/ingress/…` and `/opt/dusk-ingress/docs/api/openapi.json`; the relative mount in `docker-compose.yml` depends on that layout). On the VPS repeat the check under the same rule (a failed line, a digest that differs from the workstation's, or any output from `diff` means stop):
    ```bash
-   cd /opt/dusk-ingress && docker compose up -d
+   set -euo pipefail
+   cd /opt/dusk-ingress
+   sha256sum /tmp/ingress.sha256            # must equal the digest noted on the workstation (compare over a second channel)
+   sha256sum -c /tmp/ingress.sha256         # exits non-zero on any mismatch
+   diff <(find ops docs -type f | LC_ALL=C sort) <(awk '{print $2}' /tmp/ingress.sha256 | LC_ALL=C sort)   # no output = no extra or missing file
+   ```
+   Optionally confirm the Swagger UI package itself: `npm view swagger-ui-dist@5.36.0 dist.integrity` must equal the integrity in `ops/ingress/docs/assets/README.md`. `dusk-api-keys.sh` is run from the staged tree (`ops/ingress/dusk-api-keys.sh`). A checksum that is merely copied alongside the files, or "matches the PR" by eye, proves nothing and is not accepted.
+2. **Edit the runtime file before invoking the launcher, with a private recovery copy.** As the user that owns the file (no `sudo`; the immutable runtime refuses a file that is not private and owned by the deploying user). Never print the file, a key or `docker inspect` environment output. Every check below **stops the procedure on failure** (`set -euo pipefail`; an explicit `exit 1`); do not continue past a failed copy, checksum or mode check.
+   ```bash
+   set -euo pipefail
+   ENV_FILE=<DEPLOY_RUNTIME_ENV_FILE>
+   umask 077
+   RECOVERY=$(mktemp -d "$HOME/.dusk-env-recovery.XXXXXX")                     # mode 0700, private
+   cp -p -- "$ENV_FILE" "$RECOVERY/runtime.env.before"
+   cmp -- "$ENV_FILE" "$RECOVERY/runtime.env.before"                           # non-zero exit if the copy differs
+   sha256sum "$ENV_FILE" | cut -d' ' -f1 > "$RECOVERY/before.sha256"
+   stat -c '%a %U:%G' "$ENV_FILE" > "$RECOVERY/before.mode"
+   [ "$(cut -d' ' -f1 "$RECOVERY/before.mode")" = 600 ] || { echo "STOP: runtime file is not mode 600" >&2; exit 1; }
+   # Identity of the running container the file currently belongs to. No environment is printed.
+   docker inspect clashcookies-app --format '{{.Id}} {{.State.StartedAt}}' > "$RECOVERY/container.before"
+   bash ops/ingress/dusk-api-keys.sh "$ENV_FILE" generate    # prints the key ONCE on stdout; copy it straight into the secret store
+   printf 'DUSK_API_ENABLED=true\nDUSK_API_HOST=0.0.0.0\n' >> "$ENV_FILE"   # skip lines already present
+   bash ops/ingress/dusk-api-keys.sh "$ENV_FILE" status      # fingerprints only
+   sha256sum "$ENV_FILE" | cut -d' ' -f1 > "$RECOVERY/after.sha256"            # the bytes the launcher will use
+   ```
+   `DUSK_API_PORT` keeps its default `8081`. The recovery directory holds a full copy of the secrets in the file: keep it `0700`, never commit, copy or paste it, and delete it (`shred -u "$RECOVERY"/*; rmdir "$RECOVERY"`) only once the outcome is settled.
+3. **Run the launcher** from the owner's workstation for the new promoted SHA (`scripts\deploy-prod.cmd`, one `y/N` confirmation). Do not touch the runtime file again until it reports final verification.
+4. **Decide the outcome from facts, then keep the file, restore it, or reconcile.** Release identity alone never establishes which environment bytes the running container uses: a rollback recreates the incumbent release from the *current* file (`scripts/immutable_runtime_lifecycle.py` rollback, which finalizes its target against the file's current bytes), so an "old release" can be running on the **edited** file. Check `scripts\deploy-prod.cmd --status` and, on the VPS, `docker logs clashcookies-app 2>&1 | grep 'dusk-api'`, `docker port clashcookies-app` and the container identity (`docker inspect clashcookies-app --format '{{.Id}} {{.State.StartedAt}}'`).
+   - **The new release is active and verified** (the launcher reported final verification; the log shows `event=listening host=0.0.0.0 port=8081 key_count=1`): keep the file. It now equals what the running container started from. Delete the recovery copy.
+   - **Restore only if all three hold:** (a) the container identity equals `$RECOVERY/container.before`, i.e. the original container incarnation was never stopped or recreated, whatever its release; (b) `--status` shows the operation settled with no receiver mutation (declined, or stopped before any mutation), not in progress, `recovery-required` or unresolved; (c) the file still hashes to `$RECOVERY/after.sha256`, so nobody else changed it. Then put the original bytes back; each check stops the procedure on failure, and a failure after the file was replaced means stop and reconcile, not retry:
+     ```bash
+     set -euo pipefail
+     [ "$(docker inspect clashcookies-app --format '{{.Id}} {{.State.StartedAt}}')" = "$(cat "$RECOVERY/container.before")" ] || { echo "STOP: container was recreated; reconcile" >&2; exit 1; }
+     [ "$(sha256sum "$ENV_FILE" | cut -d' ' -f1)" = "$(cat "$RECOVERY/after.sha256")" ] || { echo "STOP: file changed since the edit; reconcile" >&2; exit 1; }
+     install -m 600 -- "$RECOVERY/runtime.env.before" "$ENV_FILE.restore"
+     mv -f -- "$ENV_FILE.restore" "$ENV_FILE"
+     [ "$(sha256sum "$ENV_FILE" | cut -d' ' -f1)" = "$(cat "$RECOVERY/before.sha256")" ] || { echo "STOP: restored checksum differs" >&2; exit 1; }
+     [ "$(stat -c '%a %U:%G' "$ENV_FILE")" = "$(cat "$RECOVERY/before.mode")" ] || { echo "STOP: restored mode or owner differs" >&2; exit 1; }
+     echo "restored and verified"
+     ```
+     A key generated for that attempt is discarded with the file; do not hand it out.
+   - **Anything else** (the container was recreated, including a rollback to the previous release; the operation is unsettled; the identity or status cannot be established; the new release is running but not verified): **do not restore, edit or delete anything.** Use the canonical, owner-approved reconciliation: [runbook section 9](production-immutable-first-release.md) for the named operation, then `scripts\deploy-prod.cmd --resolve-operation <operation-id> --resolution-evidence <file>`. A later release needs a new promoted SHA. Keep the recovery directory until that is settled.
+5. **Open the firewall** for `80/tcp` and `443/tcp` to the VPS (host firewall and the OVH network firewall, if used). Leave everything else as it is. Port 80 is required for certificate issuance and renewal.
+6. **Start the ingress:**
+   ```bash
+   cd /opt/dusk-ingress/ops/ingress && docker compose up -d
    docker logs -f dusk-ingress-caddy      # expect "certificate obtained successfully" for api.duskhq.xyz
    ```
    If DNS has not propagated or port 80 is blocked, Caddy retries with back-off and serves nothing; fix the cause and watch the log. Do not repeatedly recreate the container (Let's Encrypt rate limits); the certificate is kept in the `dusk-ingress_caddy_data` volume.
-5. **Review, then validate, from a machine that is not the VPS** (Node 18+; the script is one file, no checkout needed):
+7. **Review, then validate, from a machine that is not the VPS.** Node 18+ is needed, and **no checkout** on that machine: the expected hashes are computed once on a trusted workstation that has the repository, and the external machine only compares against them. Any mismatch **stops the procedure**; the script is never run after one.
    ```bash
+   # Trusted workstation, with the repository:
+   SHA=<approved-sha>
+   git show "$SHA:scripts/dusk-api-external-check.js" | sha256sum | cut -d' ' -f1   # EXPECTED_SCRIPT
+   git show "$SHA:docs/api/openapi.json" | sha256sum | cut -d' ' -f1                # EXPECTED_SPEC
+
+   # External machine, with only those two values:
+   set -euo pipefail
+   EXPECTED_SCRIPT=<digest>; EXPECTED_SPEC=<digest>
    curl -fsSLO https://raw.githubusercontent.com/tonykslee/ClashCookies/<approved-sha>/scripts/dusk-api-external-check.js
+   [ "$(sha256sum dusk-api-external-check.js | cut -d' ' -f1)" = "$EXPECTED_SCRIPT" ] || { echo "STOP: script does not match the approved commit" >&2; exit 1; }
+   [ "$(curl -fsS https://api.duskhq.xyz/docs/openapi.json | sha256sum | cut -d' ' -f1)" = "$EXPECTED_SPEC" ] || { echo "STOP: served spec differs from the approved commit" >&2; exit 1; }
    read -rs DUSK_API_KEY && export DUSK_API_KEY
    node dusk-api-external-check.js --review              # owner reads every layout and image host
    node dusk-api-external-check.js --ip 192.99.70.6
    ```
-   It checks DNS, certificate trust/expiry/TLS version, http→https redirect, 401 without or with a wrong key, both endpoints' shape, the privacy scan above, unlisted paths and methods, no server disclosure, and that ports 8080, 8081, 8085, 5432, 2019, 3000 and 9428 refuse connections on `192.99.70.6`. Every line must be `PASS`.
-6. **Prove outage behavior** (optional, approved window only): `docker stop clashcookies-app`-style actions are production changes. The repository tests already prove the `503` envelope against a real Caddy; if a live drill is wanted, the owner approves it separately.
-7. **Credential handoff** (the maintainer of the website, never over chat, issues, or Discord in plaintext): the owner either sets the Vercel project variables themselves or sends the key once through an end-to-end-encrypted one-time share, then deletes it. The website sets `DUSK_API_URL=https://api.duskhq.xyz/api/v1` and `DUSK_API_KEY=<key>` as **server-side, sensitive** variables only (never `NEXT_PUBLIC_*`, never client code). Give each consumer its own key so one can be revoked alone (at most 4 keys). Record only the key's fingerprint in the issue.
-8. Record exact SHA, UTC times and the check output in #2292. Close nothing until the website demonstrates a real request through Vercel.
+   Then open `https://api.duskhq.xyz/docs` in a browser, **Authorize** with the key (pasted only into the page), and **Try it out** `GET /api/v1/commands`; close the tab and reload to see the token is gone. The script checks DNS, certificate trust/expiry/TLS version, http→https redirect, 401 without or with a wrong key, both endpoints' shape, the privacy scan above, unlisted paths and methods, no server disclosure, and that ports 8080, 8081, 8085, 5432, 2019, 3000 and 9428 refuse connections on `192.99.70.6`. Every line must be `PASS`.
+8. **Prove outage behavior** (optional, approved window only): `docker stop clashcookies-app`-style actions are production changes. The repository tests already prove the `503` envelope against a real Caddy; if a live drill is wanted, the owner approves it separately.
+9. **Credential handoff** (the maintainer of the website, never over chat, issues, or Discord in plaintext): the owner either sets the Vercel project variables themselves or sends the key once through an end-to-end-encrypted one-time share, then deletes it. The website sets `DUSK_API_URL=https://api.duskhq.xyz/api/v1` and `DUSK_API_KEY=<key>` as **server-side, sensitive** variables only (never `NEXT_PUBLIC_*`, never client code). Give each consumer its own key so one can be revoked alone (at most 4 keys). Record only the key's fingerprint in the issue.
+10. Record exact SHA, UTC times and the check output in #2292. Close nothing until the website demonstrates a real request through Vercel.
 
 ## Key rotation and revocation
 
-`ops/ingress/dusk-api-keys.sh ENV_FILE status|generate|revoke FINGERPRINT` edits only the `DUSK_API_KEYS` line (atomic write, mode 0600, other lines byte-identical, never prints a stored key, refuses to remove the last key, refuses a file with duplicate or malformed keys). Key values are handled by shell builtins and pipes only, never as arguments of another process, so they are not visible in the process list. Because the file is applied only by an activation (see above), each change below takes effect at the next owner-approved activation; do not run it outside an activation window.
+`ops/ingress/dusk-api-keys.sh ENV_FILE status|generate|revoke FINGERPRINT` edits only the `DUSK_API_KEYS` line (atomic write, mode 0600, other lines byte-identical, never prints a stored key, refuses to remove the last key, refuses a file with duplicate or malformed keys). Key values are handled by shell builtins and pipes only, never as arguments of another process, so they are not visible in the process list. Because the file is applied only by an activation (see above), each change below takes effect at the next owner-approved activation of a new release SHA; edit before invoking the launcher, with the private recovery copy from step 2 of [Activation](#activation), and not at any other time.
 
 - **Rotate (two activations):** activation 1 carries the new key alongside the old one (`generate`); give the new key to the consumer and confirm it works; activation 2 carries `revoke <old fingerprint>`.
 - **Revoke a leaked key now:** `docker stop dusk-ingress-caddy`. That cuts all external access immediately without touching the bot (the API also rate-limits repeated bad keys: 30 failed attempts per minute across all callers). Keep the ingress stopped until the next activation removes the key, then `docker start dusk-ingress-caddy`.
@@ -111,8 +174,8 @@ Requires explicit owner approval, in this order. Stage 1 and 2 touch no public l
 
 ## Rollback
 
-- **Remove public exposure** (instant, bot unaffected): `cd /opt/dusk-ingress && docker compose down` (never `-v`; that would delete the certificate), then close `80/443` if they were opened only for this.
-- **Disable the API:** `docker compose down` above is enough for exposure. Removing `DUSK_API_ENABLED` from the file is applied by the next activation.
+- **Remove public exposure** (instant, bot unaffected): `cd /opt/dusk-ingress/ops/ingress && docker compose down` (never `-v`; that would delete the certificate), then close `80/443` if they were opened only for this.
+- **Disable the API:** `docker compose down` above is enough for exposure (the documentation goes with it). Removing `DUSK_API_ENABLED` from the file is applied by the next activation of a new release SHA.
 - **Revert the application:** use the normal rollback. No ingress or key change is needed (see the table above).
 - The repository change itself reverts as one PR; it has no database, schema, scheduler or runtime-lifecycle change.
 
@@ -135,6 +198,9 @@ Requires explicit owner approval, in this order. Stage 1 and 2 touch no public l
 | `tests/duskApi.ingress.test.ts` (contract, keys, scanner, hostile data) | Routes, ports, image pin, limits, network/container names read from the deploy script, key script, privacy scanner, real handler end to end | CI |
 | `tests/duskApi.ingress.test.ts` (real Caddy group) | Production `Caddyfile` against the real handler: route/method/body/case/traversal variants, log hygiene with the app up and down, outage envelope. Runs when `caddy` is on `PATH` or `CADDY_BIN` is set; skipped in CI | local |
 | `tests/test_immutable_runtime_lifecycle.py` (ingress occupant test) | With the current singleton classification, the ingress container beside the production inventory is not an application occupant, and the singleton check still passes | CI |
-| `ops/ingress/validate-compose.sh` | The actual pinned Compose container on an isolated scratch Docker network: hardening, limits, published ports, routing, `503` when the upstream is destroyed, automatic recovery after the upstream is recreated under the same name with a new address, log hygiene. Refuses to run where production names exist | scratch Docker host |
+| `tests/duskApi.ingress.test.ts` (documentation groups) | The five documentation URLs, case/trailing-slash/traversal variants, `405` for non-GET, CSP without third parties or eval, the OpenAPI file mounted not copied, the pinned SHA-256 of every served file, Swagger UI configured without persistence, and that documentation requests never reach the bot or the log | CI (contract) and local (real Caddy) |
+| `ops/ingress/validate-compose.sh` | The actual pinned Compose container on an isolated scratch Docker network: hardening, limits, published ports, routing, `503` when the upstream is destroyed, automatic recovery after the upstream is recreated under the same name with a new address, log hygiene, and the documentation (byte-identical spec, pinned asset hashes, served during the outage). Refuses to run where production names exist | scratch Docker host |
+
+Also checked once by hand on this change with a headless browser against the real Caddyfile and a stub upstream: the page loads under its CSP with no console errors, makes requests only to its own origin, **Authorize** + **Try it out** send `Authorization: Bearer <token>` to `/api/v1/commands` and nothing else, and `localStorage`, `sessionStorage` and cookies stay empty. That check is not automated in CI.
 
 Not covered by anything in the repository, only by the live steps above: TLS issuance, public DNS, firewall, Docker starting at boot, production layout data, and the Vercel integration. Unknown-Host requests (for example by IP) receive an empty `200` from Caddy and reach nothing.

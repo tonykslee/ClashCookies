@@ -153,6 +153,15 @@ export async function arrange() {
           overwrites.clear();
           entries.forEach(put);
         }),
+        edit: vi.fn(async (id: string, options: Record<string, boolean>, extra: { type: number }) => {
+          const flags = Object.entries(options)
+            .filter(([, on]) => on)
+            .reduce((all, [name]) => all | (PermissionFlagsBits as Record<string, bigint>)[name]!, 0n);
+          put({ id, type: extra.type, allow: flags });
+        }),
+        delete: vi.fn(async (id: string) => {
+          if (!overwrites.delete(id)) throw refused(10009, 404);
+        }),
       },
       threads: { fetchActive: vi.fn(none), fetchArchived: vi.fn(none) },
       messages: { fetch: history(messages) },

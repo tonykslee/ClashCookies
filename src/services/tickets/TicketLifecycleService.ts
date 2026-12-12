@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto";
 import type { Prisma, Ticket, TicketType } from "@prisma/client";
 import {
   ChannelType,
+  OverwriteType,
   PermissionFlagsBits,
   type Client,
   type Guild,
@@ -36,6 +37,7 @@ import {
   findTicketChannelProblems,
   isOpeningMessage,
   renderTicketChannelName,
+  SUPPLEMENTAL_PERMISSIONS,
   ticketChannelTopic,
 } from "./ticketChannel";
 import {
@@ -65,6 +67,7 @@ const CAPTURE_ROUNDS = 2;
 const DISCORD_UNKNOWN_CHANNEL = 10003;
 const DISCORD_UNKNOWN_MESSAGE = 10008;
 const DISCORD_UNKNOWN_MEMBER = 10007;
+const DISCORD_UNKNOWN_OVERWRITE = 10009;
 
 const OPENING_DISABLED_TEXT = "Ticket opening is not available yet. No ticket was created.";
 const STALE_PANEL_TEXT = "This ticket panel is out of date. Use the current panel. No ticket was created.";
@@ -72,6 +75,7 @@ const UNAVAILABLE_TYPE_TEXT = "That ticket type is not available. No ticket was 
 const MISCONFIGURED_TEXT = "This ticket type is not set up correctly right now. Please ask a server admin to check it.";
 const STALE_CLAIM_TEXT = "This button is no longer valid for this ticket.";
 const NOT_OPEN_TEXT = "This ticket is not open.";
+const CLOSING_ACCESS_TEXT = "This ticket is closing or closed, so its access can no longer be changed.";
 const KEPT_TEXT = "The ticket has been kept.";
 const NO_ARCHIVE = { transcriptMessageId: null, transcriptChannelId: null, transcriptViewerRoleIds: [], closeAt: null };
 
@@ -121,6 +125,23 @@ export type TicketScheduleResult = {
   /** True when a closure was already scheduled, so its deadline was kept. */
   alreadyScheduled: boolean;
 };
+
+export type TicketAccessTarget = { kind: "user" | "role"; id: string };
+
+export type TicketAccessRequest = {
+  guild: Guild;
+  /** The staff member or administrator making the change. */
+  userId: string;
+  /** The ticket channel the command ran in; the only ticket that can be changed. */
+  channelId: string;
+  action: "add" | "remove";
+  target: TicketAccessTarget;
+};
+
+export type TicketAccessResult = { outcome: "added" | "removed" | "unchanged"; number: number };
+
+/** Bounds the overwrites one ticket can accumulate. */
+export const SUPPLEMENTAL_LIMITS = { users: 25, roles: 10 };
 
 type ProvisionResult = { state: "open" | "pending"; ticket: Ticket };
 
@@ -284,6 +305,145 @@ export class TicketLifecycleService {
       ticket.staffRoleIds.some((roleId) => member.roles.cache.has(roleId));
     if (!authorized) throw new TicketConfigError("Only the person who opened this ticket or its staff can close it.");
     return ticket;
+  }
+
+  /**
+   * Purpose: grant or withdraw participant-level access to the ticket channel the command ran in.
+   * Only the ticket's staff and administrators may do this, only while the ticket is open, and never
+   * for the opener, the saved staff roles, the bot or @everyone. Supplemental access is recorded on
+   * the ticket so it survives restarts and is recognized by the channel privacy check; it grants no
+   * claim, closure, review or transcript rights, which follow the saved staff roles alone.
+   */
+  async changeAccess(input: TicketAccessRequest): Promise<TicketAccessResult> {
+    const { guild, userId, target, action } = input;
+    const ticket = await this.requireStaffTicketByChannel(guild, userId, input.channelId);
+    await this.requireAccessTarget(guild, ticket, target, action);
+    const channel = await this.requireChannel(guild, ticket);
+    this.requireTicketIdentity(guild, ticket, channel);
+
+    const field = target.kind === "user" ? "supplementalUserIds" : "supplementalRoleIds";
+    const limit = target.kind === "user" ? SUPPLEMENTAL_LIMITS.users : SUPPLEMENTAL_LIMITS.roles;
+    const overwriteType = target.kind === "user" ? OverwriteType.Member : OverwriteType.Role;
+    const reason = `Ticket #${ticket.number} access ${action} by ${userId}`;
+    const refusedText =
+      "Discord refused the permission change. Check that the bot can Manage Permissions in the ticket and holds the permissions it grants.";
+    const log = (event: string) =>
+      dozzleLog.info(`[ticket] event=${event} ticket=${ticket.id} guild=${guild.id} actor=${userId} ${target.kind}=${target.id}`);
+
+    if (action === "add") {
+      const recorded = await this.updateSupplemental(ticket.id, field, (ids) => {
+        if (ids.includes(target.id)) return ids;
+        if (ids.length >= limit) {
+          throw new TicketConfigError(`A ticket supports at most ${limit} supplemental ${target.kind}s.`);
+        }
+        return [...ids, target.id];
+      });
+      const existing = channel.permissionOverwrites.cache.get(target.id);
+      const applied = Object.keys(SUPPLEMENTAL_PERMISSIONS).every((name) =>
+        existing?.allow.has(PermissionFlagsBits[name as keyof typeof SUPPLEMENTAL_PERMISSIONS]),
+      );
+      // Re-applied when missing, so a repeat after a Discord failure repairs the channel.
+      if (!applied) {
+        try {
+          await channel.permissionOverwrites.edit(target.id, SUPPLEMENTAL_PERMISSIONS, { type: overwriteType, reason });
+        } catch (error) {
+          if (wasRefused(error)) throw new TicketConfigError(refusedText);
+          throw error;
+        }
+        // A closure that began meanwhile has already locked the channel; undo rather than leave a speaker.
+        const current = await this.requireTicket(ticket.id);
+        if (current.status !== "OPEN") {
+          await channel.permissionOverwrites.delete(target.id, "Ticket is closing").catch(() => undefined);
+          throw new TicketConfigError(CLOSING_ACCESS_TEXT);
+        }
+      }
+      log("access_added");
+      return { outcome: recorded.changed || !applied ? "added" : "unchanged", number: ticket.number };
+    }
+
+    // Withdrawn from Discord first: a failure leaves the record in place, so a repeat finishes the job.
+    const recordedIds = (ticket[field] ?? []) as string[];
+    if (!recordedIds.includes(target.id)) return { outcome: "unchanged", number: ticket.number };
+    try {
+      await channel.permissionOverwrites.delete(target.id, reason);
+    } catch (error) {
+      if (discordErrorCode(error) !== DISCORD_UNKNOWN_OVERWRITE) {
+        if (wasRefused(error)) throw new TicketConfigError(refusedText);
+        throw error;
+      }
+    }
+    await this.updateSupplemental(ticket.id, field, (ids) => ids.filter((id) => id !== target.id));
+    log("access_removed");
+    return { outcome: "removed", number: ticket.number };
+  }
+
+  /** Purpose: find the open ticket for a channel and require its staff or an administrator. */
+  private async requireStaffTicketByChannel(guild: Guild, userId: string, channelId: string): Promise<Ticket> {
+    if (!isTicketOpeningEnabled(this.env)) throw new TicketConfigError("Ticket access changes are not available yet.");
+    const ticket = await this.db.ticket.findFirst({ where: { guildId: guild.id, channelId } });
+    const member = await guild.members.fetch({ user: userId, force: true }).catch(() => null);
+    if (!member) throw new TicketConfigError("Could not verify your roles. Try again.");
+    const authorized =
+      member.permissions.has(PermissionFlagsBits.Administrator) ||
+      Boolean(ticket?.staffRoleIds.some((roleId) => member.roles.cache.has(roleId)));
+    if (!ticket || !authorized) {
+      throw new TicketConfigError("Only this ticket's staff or an administrator can change who has access, in the ticket's own channel.");
+    }
+    if (ticket.status !== "OPEN") throw new TicketConfigError(CLOSING_ACCESS_TEXT);
+    return ticket;
+  }
+
+  /** Purpose: refuse targets that are protected or unsafe to grant. */
+  private async requireAccessTarget(
+    guild: Guild,
+    ticket: Ticket,
+    target: TicketAccessTarget,
+    action: "add" | "remove",
+  ): Promise<void> {
+    const botUserId = guild.client.user?.id;
+    if (target.kind === "role") {
+      if (target.id === guild.id) throw new TicketConfigError("@everyone cannot be added to or removed from a ticket.");
+      if (ticket.staffRoleIds.includes(target.id)) {
+        throw new TicketConfigError("That role is already ticket staff, and its access is protected.");
+      }
+      if (action === "remove") return;
+      const role = (await guild.roles.fetch()).get(target.id);
+      if (!role) throw new TicketConfigError("That role was not found in this server.");
+      if (role.managed) throw new TicketConfigError("Bot and integration roles cannot be added to a ticket.");
+      return;
+    }
+    if (target.id === ticket.openerUserId) {
+      throw new TicketConfigError("The ticket opener always has access, and it is protected.");
+    }
+    if (target.id === botUserId) throw new TicketConfigError("The bot's access to the ticket is protected.");
+    if (action === "remove") return;
+    const member = await guild.members.fetch({ user: target.id, force: true }).catch(() => null);
+    if (!member) throw new TicketConfigError("That user is not a member of this server.");
+    if ((member as { user?: { bot?: boolean } }).user?.bot) throw new TicketConfigError("Bots cannot be added to a ticket.");
+  }
+
+  /**
+   * Purpose: change one supplemental list while the ticket is open, retrying if another change lands
+   * first, so concurrent adds are not lost and nothing changes once closing has begun.
+   */
+  private async updateSupplemental(
+    ticketId: string,
+    field: "supplementalUserIds" | "supplementalRoleIds",
+    change: (ids: string[]) => string[],
+  ): Promise<{ changed: boolean }> {
+    for (let attempt = 0; attempt < NUMBER_ATTEMPTS; attempt += 1) {
+      const ticket = await this.requireTicket(ticketId);
+      if (ticket.status !== "OPEN") throw new TicketConfigError(CLOSING_ACCESS_TEXT);
+      const before = ((ticket[field] ?? []) as string[]).slice();
+      const after = change(before);
+      if (after.length === before.length && after.every((id, index) => id === before[index])) return { changed: false };
+      const saved = await this.db.ticket.updateMany({
+        where: { id: ticketId, status: "OPEN", updatedAt: ticket.updatedAt },
+        data: { [field]: after },
+      });
+      if (saved.count > 0) return { changed: true };
+    }
+    throw new TicketConfigError("The ticket changed while updating access. Try again.");
   }
 
   /** Purpose: start closing a ticket, or continue a closure already under way. */

@@ -1,9 +1,10 @@
 import { ChildProcess, execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync, chmodSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync, chmodSync } from "node:fs";
 import http from "node:http";
 import { AddressInfo, createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Commands } from "../src/Commands";
 import { createDuskApiServer } from "../src/services/api/DuskApiServer";
@@ -87,6 +88,64 @@ describe("ingress configuration contract", () => {
     const lifecycle = read("scripts/immutable_runtime_lifecycle.py");
     expect(lifecycle.match(/"--publish"/g)).toHaveLength(1);
     expect(lifecycle).toContain('"--publish", f"127.0.0.1:{self.config.host_port}:8080"');
+  });
+});
+
+describe("interactive API documentation contract", () => {
+  const caddyfile = read("ops/ingress/Caddyfile");
+  const compose = read("ops/ingress/docker-compose.yml");
+  const docsDir = join(ROOT, "ops/ingress/docs");
+  const sha = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
+
+  it("serves exactly five fixed GET-only URLs, matched case-sensitively, from read-only files", () => {
+    expect(caddyfile).toContain(
+      "@docs path_regexp docs ^/docs(/openapi\\.json|/init\\.js|/assets/(swagger-ui\\.css|swagger-ui-bundle\\.js))?$",
+    );
+    expect(caddyfile).toContain("@docsNotGet not method GET");
+    expect(caddyfile.match(/file_server/g)).toHaveLength(3);
+    expect(caddyfile).not.toMatch(/browse|file_server\s+\{|root \* \/(?!srv)/);
+    // The API route allow-list and its single upstream are untouched by the documentation routes.
+    expect(caddyfile).toContain("@routes path_regexp ^/api/v1/(commands|fwa/layouts)$");
+    expect(caddyfile.match(/reverse_proxy/g)).toHaveLength(1);
+  });
+
+  it("restricts the page to its own origin: no third-party host, eval or framing", () => {
+    const csp = /Content-Security-Policy "([^"]+)"/.exec(caddyfile)?.[1] ?? "";
+    expect(csp).toContain("default-src 'none'");
+    for (const directive of ["script-src 'self'", "connect-src 'self'", "frame-ancestors 'none'", "base-uri 'none'", "form-action 'none'"]) {
+      expect(csp).toContain(directive);
+    }
+    expect(csp).not.toMatch(/unsafe-eval|https?:|\*/);
+    expect(csp.match(/script-src [^;]+/)?.[0]).not.toContain("unsafe-inline");
+  });
+
+  it("uses the repository's single OpenAPI file by read-only mount and keeps no copy of it", () => {
+    expect(compose).toContain("- ../../docs/api/openapi.json:/srv/spec/openapi.json:ro");
+    expect(compose).toContain("- ./docs:/srv/docs:ro");
+    const files = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? files(join(dir, e.name)) : [join(dir, e.name)]));
+    expect(files(docsDir).filter((file) => /openapi/i.test(file))).toEqual([]);
+    expect(compose).not.toMatch(/docker\.sock|^\s+- "(?!80:80|443:443)\d+:\d+"/m);
+  });
+
+  it("pins every served file by SHA-256, including the vendored Swagger UI release", () => {
+    const listed = read("ops/ingress/docs/SHA256SUMS").trim().split("\n").map((line) => line.split(/\s+/) as [string, string]);
+    expect(listed.map(([, file]) => file).sort()).toEqual(["assets/swagger-ui-bundle.js", "assets/swagger-ui.css", "index.html", "init.js"]);
+    for (const [hash, file] of listed) expect(sha(join(docsDir, file)), file).toBe(hash);
+    expect(read("ops/ingress/docs/assets/README.md")).toContain("swagger-ui-dist@5.36.0");
+    expect(read("ops/ingress/docs/assets/LICENSE")).toContain("Apache License");
+  });
+
+  it("starts Swagger UI without persistence, third-party requests or storage access", () => {
+    const init = read("ops/ingress/docs/init.js");
+    const html = read("ops/ingress/docs/index.html");
+    expect(init).toContain("persistAuthorization: false");
+    expect(init).toContain("validatorUrl: null");
+    expect(init).toContain("request.credentials = \"omit\"");
+    expect(init).not.toMatch(/localStorage|sessionStorage|document\.cookie|indexedDB|https?:\/\//);
+    expect(html).not.toMatch(/https?:\/\/|<script>|onload=|style=/);
+    expect(html.match(/(?:src|href)="([^"]+)"/g)?.every((attribute) => /="\/docs\//.test(attribute))).toBe(true);
+    // Only the bundled Swagger UI release's own text mentions other hosts; the bundle makes none by default.
+    expect(relative(ROOT, docsDir)).toBe("ops/ingress/docs");
   });
 });
 
@@ -288,6 +347,8 @@ function hostileRows() {
 describe("real API with hostile stored data, checked through the external script", () => {
   const servers: http.Server[] = [];
   const persistent: http.Server[] = [];
+  /** Requests that reached the real API handler. */
+  let upstreamHits = 0;
   afterEach(async () => {
     await Promise.all(servers.splice(0).map((s) => new Promise<void>((r) => { s.closeAllConnections(); s.close(() => r()); })));
   });
@@ -304,7 +365,7 @@ describe("real API with hostile stored data, checked through the external script
       },
     };
     const service = new FwaLayoutService({ db: db as never });
-    const server = createDuskApiServer({ keys: [KEY], commands: Commands, layoutsReader: service, now: () => NOW, recordRequest: () => undefined });
+    const server = createDuskApiServer({ keys: [KEY], commands: Commands, layoutsReader: service, now: () => NOW, recordRequest: () => { upstreamHits += 1; } });
     (options.persistent ? persistent : servers).push(server);
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     return (server.address() as AddressInfo).port;
@@ -441,7 +502,7 @@ describe("real API with hostile stored data, checked through the external script
     async function startCaddy(upstreamPort: number): Promise<number> {
       const port = await freePort();
       caddy = spawn(caddyBin as string, ["run", "--config", join(ROOT, "ops/ingress/Caddyfile"), "--adapter", "caddyfile"], {
-        env: { PATH: process.env.PATH ?? "", HOME: tmpdir(), DUSK_API_SITE: `http://127.0.0.1:${port}`, DUSK_API_UPSTREAM: `127.0.0.1:${upstreamPort}` },
+        env: { PATH: process.env.PATH ?? "", HOME: tmpdir(), DUSK_API_SITE: `http://127.0.0.1:${port}`, DUSK_API_UPSTREAM: `127.0.0.1:${upstreamPort}`, DUSK_API_DOCS_DIR: join(ROOT, "ops/ingress/docs"), DUSK_API_SPEC_DIR: join(ROOT, "docs/api") },
         stdio: ["ignore", "pipe", "pipe"],
       });
       caddy.stdout?.on("data", (c) => log.push(String(c)));
@@ -451,6 +512,17 @@ describe("real API with hostile stored data, checked through the external script
         await new Promise((r) => setTimeout(r, 100));
       }
       throw new Error(`caddy did not start: ${log.join("")}`);
+    }
+
+    /** Purpose: fetch raw bytes from the ingress, for hash comparison. */
+    function ingressBytes(path: string) {
+      return new Promise<{ status: number; body: Buffer }>((resolve, reject) => {
+        http.get({ host: "127.0.0.1", port: front, path, agent: false }, (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk) => chunks.push(chunk));
+          res.on("end", () => resolve({ status: res.statusCode as number, body: Buffer.concat(chunks) }));
+        }).on("error", reject);
+      });
     }
 
     /** Purpose: one raw request to the ingress. */
@@ -504,6 +576,63 @@ describe("real API with hostile stored data, checked through the external script
         expect(reply.headers.server).toBeUndefined();
       },
     );
+
+    it("serves the documentation page, pinned assets and the unchanged OpenAPI file without contacting the bot", async () => {
+      const upstreamBefore = upstreamHits;
+      const page = await ingress("/docs", { key: null });
+      expect(page.status).toBe(200);
+      expect(page.headers["content-type"]).toContain("text/html");
+      expect(page.headers["content-security-policy"]).toContain("connect-src 'self'");
+      expect(page.headers["cache-control"]).toBe("no-store");
+      expect(page.headers["x-frame-options"]).toBe("DENY");
+      expect(page.headers.server).toBeUndefined();
+      const spec = await ingress("/docs/openapi.json", { key: null });
+      expect(spec.status).toBe(200);
+      expect(spec.text).toBe(read("docs/api/openapi.json"));
+      const hashes = new Map(read("ops/ingress/docs/SHA256SUMS").trim().split("\n").map((line) => line.split(/\s+/) as [string, string]).map(([hash, file]) => [file, hash]));
+      for (const [url, file] of [["/docs/init.js", "init.js"], ["/docs/assets/swagger-ui.css", "assets/swagger-ui.css"], ["/docs/assets/swagger-ui-bundle.js", "assets/swagger-ui-bundle.js"]] as const) {
+        const asset = await ingressBytes(url);
+        expect(asset.status, url).toBe(200);
+        expect(createHash("sha256").update(asset.body).digest("hex"), url).toBe(hashes.get(file));
+      }
+      expect(upstreamHits).toBe(upstreamBefore);
+    });
+
+    it.each([
+      "/docs/", "/DOCS", "/Docs", "/docs/index.html", "/docs/SHA256SUMS", "/docs/assets", "/docs/assets/", "/docs/assets/init.js",
+      "/docs/assets/README.md", "/docs/assets/LICENSE", "/docs/openapi.json/", "/docs/OPENAPI.json", "/docs/%2e%2e/healthz",
+      "/docs/assets/../index.html", "/docs/openapi.json%00", "/docsx", "/docs/x",
+    ])("answers %s with the 404 envelope, not a file", async (path) => {
+      const reply = await ingress(path, { key: null });
+      expect(reply.status).toBe(404);
+      expect(JSON.parse(reply.text).error.code).toBe("not_found");
+    });
+
+    it.each(["POST", "PUT", "DELETE", "PATCH", "OPTIONS"])("rejects %s on the documentation with 405 and Allow: GET", async (method) => {
+      for (const path of ["/docs", "/docs/openapi.json", "/docs/init.js"]) {
+        const reply = await ingress(path, { method, key: null });
+        expect(reply.status).toBe(405);
+        expect(reply.headers.allow).toBe("GET");
+      }
+    });
+
+    it("never logs documentation requests' targets, queries, headers or the token a visitor tries", async () => {
+      log.length = 0;
+      await ingress("/docs?SENT_QKEY=SENT_QVAL", { key: "SENT_AUTH" });
+      await ingress("/docs/openapi.json?SENT_QKEY=SENT_QVAL", { key: "SENT_AUTH" });
+      await ingress("/docs/SENT_PATH_x?SENT_QKEY=SENT_QVAL", { key: "SENT_AUTH" });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const output = log.join("");
+      for (const marker of MARKERS) expect(output).not.toContain(marker);
+      expect(output).not.toMatch(/"request"|remote_ip|client_ip|"headers"|Authorization/);
+      expect(output.split("\n").filter((line) => line.includes("handled request")).length).toBeGreaterThanOrEqual(3);
+    });
+
+    it("does not widen the API: documentation never reaches the bot and API routes behave as before", async () => {
+      expect((await ingress("/api/v1/commands")).status).toBe(200);
+      expect((await ingress("/api/v1/docs")).status).toBe(404);
+      expect((await ingress("/api/v1/openapi.json")).status).toBe(404);
+    });
 
     it.each(["POST", "PUT", "DELETE", "PATCH", "OPTIONS"])("rejects %s on a real route with 405 and Allow: GET", async (method) => {
       const reply = await ingress("/api/v1/commands", { method });

@@ -3,6 +3,7 @@
 Read-only, server-to-server API served by the Dusk bot process. Tracking issue: [#2292](https://github.com/tonykslee/ClashCookies/issues/2292).
 
 - Contract: [openapi.json](openapi.json) (OpenAPI 3.1: schemas, parameters, errors)
+- Interactive documentation: `https://api.duskhq.xyz/docs` (Swagger UI with Try it out and Bearer **Authorize**), built from that same file, once the ingress is active
 - Synthetic examples: [commands.json](examples/commands.json), [fwa-layouts.json](examples/fwa-layouts.json)
 
 **Status:** implemented and disabled by default. The hosted base URL will be `https://api.duskhq.xyz/api/v1`. HTTPS ingress is prepared in the repository ([runbook](../runbooks/dusk-api-https-ingress.md)) but not yet active; production activation needs the owner's approval, so the URL does not answer until it is announced in [#2292](https://github.com/tonykslee/ClashCookies/issues/2292).
@@ -16,6 +17,10 @@ curl -H "Authorization: Bearer $DUSK_API_KEY" "https://api.duskhq.xyz/api/v1/fwa
 ```
 
 Keep the key in a server-side secret (a Vercel environment variable, never `NEXT_PUBLIC_*` and never browser code). Without a valid key every route returns `401`. Only `GET /api/v1/commands` and `GET /api/v1/fwa/layouts` exist; anything else is `404` (`405` for other methods). If Dusk is restarting or unavailable the response is `503` with the standard error envelope; keep serving your last good copy.
+
+## Interactive documentation
+
+`https://api.duskhq.xyz/docs` renders [openapi.json](openapi.json) with Swagger UI. Click **Authorize**, paste a service key, then **Try it out** on `GET /api/v1/commands` or `GET /api/v1/fwa/layouts`. The key stays in the open page only (not stored, not logged, sent only to this API); close or reload the tab to forget it. Use a key you are allowed to expose to your own browser, never paste one into a shared screen. The page is served by the ingress itself, stays available while the bot restarts, and lists only the two read-only endpoints.
 
 ## Endpoints
 
