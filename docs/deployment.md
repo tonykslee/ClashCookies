@@ -180,6 +180,12 @@ unavailable and points to
 [runbook section 9](runbooks/production-immutable-first-release.md); automatic
 rollback is not implemented (#2270).
 
+Launcher SSH and SCP calls never read the console: a command with no payload gets
+an empty, closed stdin. A command that exceeds its limit is reported as timed out
+with the failed step. A timeout does not show whether the receiver applied the
+command, so after receiver mutation began it needs the same reconciliation as any
+other failure.
+
 Stage durations (CI wait, verification, preflight, delivery, preparation,
 dispatch, activation, final verification) are printed and written to
 `timings.json` in the operation directory. Time spent at a prompt is excluded.

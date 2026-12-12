@@ -93,6 +93,7 @@ class CommandResult:
     returncode: int
     stdout: str = ""
     stderr: str = ""
+    timeout_seconds: int = 0
 
 
 class GitHubQueryError(DeployProdError):
@@ -217,7 +218,11 @@ def _workflow_parity_pins(config: DeployConfig, approved_main_sha: str, runner: 
 def _run(command: Sequence[str], *, cwd: Path | None = None, timeout: int = 60, input_text: str | None = None) -> CommandResult:
     try:
         result = subprocess.run(list(command), cwd=str(cwd) if cwd else None, input=input_text, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False)
-    except (OSError, subprocess.TimeoutExpired) as error:
+    except subprocess.TimeoutExpired:
+        # str(TimeoutExpired) repeats the whole command line, whose words would
+        # then be misread by the failure categories and could disclose paths.
+        return CommandResult(1, "", f"command timed out after {timeout} seconds", timeout)
+    except OSError as error:
         return CommandResult(1, "", str(error))
     if len(result.stdout.encode("utf-8", errors="replace")) > MAX_OUTPUT or len(result.stderr.encode("utf-8", errors="replace")) > MAX_OUTPUT:
         return CommandResult(1, "", "bounded command output exceeded")
@@ -227,6 +232,8 @@ def _run(command: Sequence[str], *, cwd: Path | None = None, timeout: int = 60, 
 def _safe_failure(label: str, result: CommandResult) -> str:
     # Never echo command output: SSH, signing, and GitHub tools may include
     # operator-local paths or credential-bearing diagnostics.
+    if result.timeout_seconds:
+        return f"{label} timed out after {result.timeout_seconds} seconds with no result; it may already have taken effect"
     diagnostic = " ".join(f"{result.stderr or ''} {result.stdout or ''}".split()).lower()
     categories = (
         ("fb-027 deployment lock acquisition deadline exceeded", f"{DEPLOYMENT_LOCK_CONTENTION_DIAGNOSTIC}; bounded retry is permitted"),
@@ -835,18 +842,20 @@ def _ssh_args(config: DeployConfig, *, scp: bool = False) -> list[str]:
 def _remote(config: DeployConfig, command: Sequence[str], runner: Runner, *, timeout: int = 1800, input_text: str | None = None, describe_failure: Callable[[CommandResult], str] | None = None) -> CommandResult:
     args = _ssh_args(config)
     args.append(" ".join(shlex.quote(str(part)) for part in command))
-    result = runner(args, cwd=config.repository_root, timeout=timeout, input_text=input_text)
+    # SSH must never inherit the launcher's console input: without a payload it
+    # gets an empty, closed pipe.
+    result = runner(args, cwd=config.repository_root, timeout=timeout, input_text=input_text if input_text is not None else "")
     if result.returncode != 0:
         _fail(describe_failure(result) if describe_failure else _safe_failure("receiver operation", result), EXIT_RECONCILIATION)
     return result
 
 
-def _remote_shell(config: DeployConfig, command: str, runner: Runner, *, timeout: int = 1800) -> CommandResult:
+def _remote_shell(config: DeployConfig, command: str, runner: Runner, *, timeout: int = 1800, label: str = "receiver operation") -> CommandResult:
     """Run one locally constructed, path-quoted receiver shell expression."""
     args = _ssh_args(config)
     args.append(command)
-    result = runner(args, cwd=config.repository_root, timeout=timeout)
-    _require(result.returncode == 0, _safe_failure("receiver operation", result), EXIT_RECONCILIATION)
+    result = runner(args, cwd=config.repository_root, timeout=timeout, input_text="")
+    _require(result.returncode == 0, _safe_failure(label, result), EXIT_RECONCILIATION)
     return result
 
 
@@ -1385,10 +1394,10 @@ def _publish_private_no_replace(config: DeployConfig, local_path: Path, remote_d
     host = f"{config.local['ssh_user']}@{config.local['ssh_host']}"
     remote_final = f"{remote_dir}/{remote_name}"
     remote_temp = f"{remote_dir}/.{remote_name}.{uuid.uuid4().hex}.tmp"
-    result = runner(_ssh_args(config, scp=True) + [str(local_path), f"{host}:{remote_temp}"], cwd=config.repository_root, timeout=120)
+    result = runner(_ssh_args(config, scp=True) + [str(local_path), f"{host}:{remote_temp}"], cwd=config.repository_root, timeout=120, input_text="")
     _require(result.returncode == 0, _safe_failure(f"{label} staging", result), EXIT_RECONCILIATION)
     finalize = _private_no_replace_shell(remote_temp, remote_final, digest, size)
-    _remote_shell(config, finalize, runner, timeout=60)
+    _remote_shell(config, finalize, runner, timeout=60, label=f"{label} publication")
     return remote_final
 
 
@@ -1403,7 +1412,7 @@ def _prepare_receiver_expectations(config: DeployConfig, candidate: dict[str, An
     remote_dir = f"{remote_parent}/{operation_id}"
     _remote_path(remote_parent, "receiver expectation parent")
     _remote_path(remote_dir, "receiver expectation directory")
-    _remote_shell(config, f"set -eu; umask 077; mkdir -m 700 -p -- {shlex.quote(remote_parent)}; test -d {shlex.quote(remote_parent)}; test ! -L {shlex.quote(remote_parent)}; test \"$(stat -c '%a' -- {shlex.quote(remote_parent)})\" = 700; test ! -e {shlex.quote(remote_dir)}; mkdir -m 700 -- {shlex.quote(remote_dir)}; test \"$(stat -c '%a' -- {shlex.quote(remote_dir)})\" = 700", runner, timeout=60)
+    _remote_shell(config, f"set -eu; umask 077; mkdir -m 700 -p -- {shlex.quote(remote_parent)}; test -d {shlex.quote(remote_parent)}; test ! -L {shlex.quote(remote_parent)}; test \"$(stat -c '%a' -- {shlex.quote(remote_parent)})\" = 700; test ! -e {shlex.quote(remote_dir)}; mkdir -m 700 -- {shlex.quote(remote_dir)}; test \"$(stat -c '%a' -- {shlex.quote(remote_dir)})\" = 700", runner, timeout=60, label="receiver expectation directory creation")
     remote_identity = f"{remote_dir}/expected-identity.json"
     remote_expectation = f"{remote_dir}/offline-expectation.json"
     _publish_private_no_replace(config, identity_path, remote_dir, "expected-identity.json", runner, label="receiver identity expectation")
@@ -2141,8 +2150,10 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
     try:
         receiver_expectations = _prepare_receiver_expectations(config, candidate, operation_id, workspace, runner)
     except Exception as error:
-        _mark_reconciliation(workspace, manifest, "receiver expectation publication did not complete")
-        _fail(f"receiver expectation publication requires reconciliation: {type(error).__name__}", EXIT_RECONCILIATION)
+        # DeployProdError text is sanitized at its source; anything else is not.
+        detail = str(error) if isinstance(error, DeployProdError) else type(error).__name__
+        _mark_reconciliation(workspace, manifest, f"receiver expectation publication did not complete: {detail}")
+        _fail(f"receiver expectation publication requires reconciliation: {detail}", EXIT_RECONCILIATION)
     candidate["receiverExpectationPaths"] = receiver_expectations
     manifest.update({"phase": "receiver-expectations-published", "receiverExpectationPaths": receiver_expectations})
     _write_manifest(workspace, manifest)
