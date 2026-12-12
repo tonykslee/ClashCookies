@@ -44,13 +44,15 @@ import {
   REC_SUBMIT_MODAL,
   REC_WEIGHT,
   REC_WEIGHT_PICK,
+  SCREENSHOT_NOTE,
   buildDecisionRow,
   buildPreferenceComponents,
+  evidenceUrlFor,
   describePreferences,
   parseDecisionKey,
 } from "../services/tickets/ticketRecruitmentView";
 import { TicketConfigError } from "../services/tickets/ticketValidation";
-import { CLAIM_NOTE_LIMIT, WeightConflictUnconfirmedError, rejectionReasonsFor } from "../services/WeightClaimReview";
+import { CLAIM_NOTE_LIMIT, WeightConflictUnconfirmedError, formatExpectedStorage, rejectionReasonsFor } from "../services/WeightClaimReview";
 
 const service = ticketRecruitmentService;
 const GENERIC_FAILURE = "Something went wrong. Nothing was lost; try again shortly.";
@@ -390,9 +392,11 @@ async function showDecision(interaction: StringSelectMenuInteraction, ticketId: 
   if (current !== revision) throw new TicketConfigError("That submission changed. Pick it again from the panel.");
   const summary =
     component === "weight"
-      ? `**${account.playerTag}** claimed weight **${account.claimedWeight?.toLocaleString("en-US") ?? "?"}**.`
-      : `**${account.playerTag}** base screenshot (see the panel's screenshot link).`;
-  await say(interaction, summary, [buildDecisionRow(ticketId, accountId, component, revision)]);
+      ? `**${account.playerTag}** claimed weight **${account.claimedWeight?.toLocaleString("en-US") ?? "?"}**.\n${formatExpectedStorage(account.claimedWeight)}\n${SCREENSHOT_NOTE}`
+      : `**${account.playerTag}** base screenshot (linked below).`;
+  await say(interaction, summary, [
+    buildDecisionRow(ticketId, accountId, component, revision, null, evidenceUrlFor(interaction.guildId!, account)),
+  ]);
 }
 
 /**
@@ -420,9 +424,13 @@ async function approve(interaction: ButtonInteraction, cocService: CoCService, r
     await interaction.editReply({ content: `Approved ${key.component} for ${account.playerTag}.`, components: [] });
   } catch (error) {
     if (error instanceof WeightConflictUnconfirmedError && error.token) {
+      // Show the storage of the weight being confirmed (the conflict's own claimed weight) and the screenshot link.
+      const shown = await service.loadForDecision(ctx, key.accountId).catch(() => null);
       await interaction.editReply({
-        content: `${error.describe()}\nPress **Approve anyway** to record this claim over that entry.`,
-        components: [buildDecisionRow(key.ticketId, key.accountId, "weight", key.revision, error.token)],
+        content: `${error.describe()}\n${formatExpectedStorage(error.claimedWeight)}\nPress **Approve anyway** to record this claim over that entry.`,
+        components: [
+          buildDecisionRow(key.ticketId, key.accountId, "weight", key.revision, error.token, shown ? evidenceUrlFor(interaction.guildId!, shown) : null),
+        ],
       });
       return;
     }

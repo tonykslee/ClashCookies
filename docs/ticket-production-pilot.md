@@ -129,3 +129,5 @@ Run on the test guild only, after the migration is applied and with `recruitment
 | R8 | Staff approves one weight; the applicant then changes preferences to type A / no preference | The same panel message is edited in place (no new message, no ping); the approval and base statuses are unchanged and no item returns to pending |
 | R9 | Someone else presses **Preferences** on the opening message or uses the applicant's picker | Refused ("Only the applicant") |
 | R10 | Soft-close the ticket, then try the old picker; reopen and retry | Refused while closed; works again once reopened |
+| R11 | Applicant submits weight `141k`, then corrects it to `185k`; staff open the panel and pick the weight | Panel and individual view show expected storage **28,200** then **37,000** (never the previous value); an applicant with no weight shows "unknown", never 0 |
+| R12 | Approve a weight that differs from an existing entry | Confirmation shows the existing entry, the storage for the submitted weight and an **Open base screenshot** link; the note says the image may not show storage |
