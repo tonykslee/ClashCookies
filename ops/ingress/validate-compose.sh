@@ -124,6 +124,11 @@ started=$SECONDS
 wait_for 503 /api/v1/commands 10 && grep -q data_unavailable "$work/body" && ! grep -qE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|dial' "$work/body" \
   && pass "upstream gone: clean 503 envelope in $((SECONDS - started))s" || fail "outage response"
 
+# The upstream is absent right now: documentation is answered by Caddy itself, and the API route is 503.
+[ "$(docs_status /docs)" = 200 ] && [ "$(docs_status /docs/openapi.json)" = 200 ] && [ "$(docs_status /docs/init.js)" = 200 ] \
+  && [ -z "$(docker ps -aq --filter name='^clashcookies-app$')" ] \
+  && pass "documentation is served while the upstream is absent (container destroyed)" || fail "documentation during outage"
+
 # Recreate under the same name with a different container and address, without touching Caddy.
 old_ip=$(echo "$first_ip")
 docker run -d --name spacer-1 --network "$net" "$image" sleep 300 >/dev/null
@@ -133,8 +138,6 @@ second_ip=$(docker inspect clashcookies-app --format "{{(index .NetworkSettings.
 started=$SECONDS
 wait_for 200 /api/v1/commands 20 && grep -q second "$work/body" \
   && pass "recovered automatically to the recreated upstream in $((SECONDS - started))s (Caddy untouched)" || fail "recovery"
-[ "$(docs_status /docs)" = 200 ] && [ "$(docs_status /docs/openapi.json)" = 200 ] \
-  && pass "documentation is served the whole time, including while the app is down" || fail "documentation during outage"
 check "ingress container was not restarted" test "$(inspect '{{.RestartCount}} {{.State.Running}}')" = "0 true"
 
 # Nothing caller-controlled in the container log.

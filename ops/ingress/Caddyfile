@@ -91,7 +91,7 @@
 		}
 	}
 
-	# Interactive documentation: six fixed GET-only URLs, matched exactly like the API routes, and
+	# Interactive documentation: five fixed GET-only URLs, matched exactly like the API routes, and
 	# served by Caddy itself from read-only files. The page makes no request except to this origin.
 	@docs path_regexp docs ^/docs(/openapi\.json|/init\.js|/assets/(swagger-ui\.css|swagger-ui-bundle\.js))?$
 	handle @docs {

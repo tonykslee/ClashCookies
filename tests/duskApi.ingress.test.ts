@@ -97,7 +97,7 @@ describe("interactive API documentation contract", () => {
   const docsDir = join(ROOT, "ops/ingress/docs");
   const sha = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
 
-  it("serves exactly six fixed GET-only URLs, matched case-sensitively, from read-only files", () => {
+  it("serves exactly five fixed GET-only URLs, matched case-sensitively, from read-only files", () => {
     expect(caddyfile).toContain(
       "@docs path_regexp docs ^/docs(/openapi\\.json|/init\\.js|/assets/(swagger-ui\\.css|swagger-ui-bundle\\.js))?$",
     );
