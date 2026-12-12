@@ -1,6 +1,7 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { nativeRegenReviewId } from "../src/helper/nativeHeatMapRefLifecycle";
 import { prisma } from "../src/prisma";
+import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
 import {
   FWA_WAR_MEMBERS_EVIDENCE_SCHEMA_VERSION,
   FWA_WAR_MEMBERS_OBSERVATION_SCHEMA_VERSION,
@@ -13,22 +14,31 @@ import { NATIVE_REGEN_GATE_POLICY } from "../src/helper/nativeHeatMapRefLifecycl
 
 /**
  * Real PostgreSQL lock and transaction checks for native regeneration. Skipped unless
- * HEATMAPREF_REGEN_PG_TEST_URL names a disposable database that already has the Prisma schema
- * (its tables are emptied):
- *   DATABASE_URL=<url> npx prisma db push --skip-generate
- *   HEATMAPREF_REGEN_PG_TEST_URL=<url> npx vitest run tests/nativeHeatMapRefRegeneration.postgres.test.ts
+ * HEATMAPREF_REGEN_PG_TEST_URL is set. Its tables are emptied, so the target must be a local database
+ * made for this purpose (see helpers/disposableDatabase.ts); anything else fails the file:
+ *   createdb -h 127.0.0.1 -U <user> heatmapref_regen_test
+ *   psql -h 127.0.0.1 -U <user> -d heatmapref_regen_test \
+ *     -c "COMMENT ON DATABASE heatmapref_regen_test IS 'clashcookies:disposable-test-database'"
+ *   DATABASE_URL=<that database> npx prisma db push --skip-generate
+ *   HEATMAPREF_REGEN_PG_TEST_URL=<that database> npx vitest run tests/nativeHeatMapRefRegeneration.postgres.test.ts
  */
 const databaseUrl = process.env.HEATMAPREF_REGEN_PG_TEST_URL;
-if (databaseUrl) process.env.DATABASE_URL = databaseUrl;
+if (databaseUrl) {
+  // Checked before the shared Prisma client can be pointed at it.
+  assertDisposableDatabaseUrl(databaseUrl);
+  process.env.DATABASE_URL = databaseUrl;
+}
 
 const GUILD = "guild-pg";
 const HOUR = 60 * 60 * 1000;
 
-async function reset() {
-  await prisma.$executeRawUnsafe(`TRUNCATE TABLE "NativeHeatMapReferenceHead", "NativeHeatMapReferencePublicationEvent",
-    "NativeHeatMapReferenceGeneration", "FwaWarMembersObservation", "FwaClanCatalog", "FwaFeedSyncState",
-    "TrackedMessage", "BotSetting" CASCADE`);
-}
+const RESET_TABLES = [
+  "NativeHeatMapReferenceHead", "NativeHeatMapReferencePublicationEvent", "NativeHeatMapReferenceGeneration",
+  "FwaWarMembersObservation", "FwaClanCatalog", "FwaFeedSyncState", "TrackedMessage", "BotSetting",
+];
+
+/** Verifies the connected database on every call, including the cleanup after a failed run. */
+const reset = () => resetDisposableDatabase(prisma, databaseUrl!, RESET_TABLES);
 
 async function seed() {
   const at = new Date(Date.now() - 2 * HOUR);
