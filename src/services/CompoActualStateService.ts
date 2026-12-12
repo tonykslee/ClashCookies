@@ -50,8 +50,9 @@ import { resolveHeatMapRefReference } from "../helper/heatMapRefResolver";
 import {
   buildNativeCompoProjectionReferences,
   readNativeCompoProjectionReferenceCount,
+  resolveNativeComparisonInterpretation,
 } from "../helper/nativeCompoComparison";
-import { NATIVE_PROVISIONAL_COMPOSITION_PROFILE } from "../helper/compoCalculationProfile";
+import { ACTIVE_COMPO_WEIGHT_SCHEME, deriveSchemeDisplayColumns, isLegacyHeatMapRefCompatible, type CompoSchemeDisplayColumn, type CompoWeightScheme } from "../helper/compoWeightScheme";
 import { NativeHeatMapReferencePublicationService } from "./NativeHeatMapReferencePublicationService";
 import {
   getConfiguredClanMembersCadenceMinutes,
@@ -188,6 +189,7 @@ export type CompoActualStateReadResult = {
 };
 
 type NativeActualComparisonState = {
+  scheme: CompoWeightScheme;
   summaryLine: string;
   byClanTag: ReadonlyMap<string, CompoActualStateProjection>;
 };
@@ -201,6 +203,18 @@ function normalizeActualStateClanDisplayName(value: string): string {
   return normalizeCompoClanDisplayName(value).trimEnd();
 }
 
+/** Compact state-table columns derived from the active weight scheme (optional groups appear when observed or native). */
+const STATE_DISPLAY_COLUMNS = deriveSchemeDisplayColumns(ACTIVE_COMPO_WEIGHT_SCHEME);
+
+/** True when any optional display group (TH19 under v1; newer top groups later) has an observed member. */
+function hasObservedOptionalDisplayBucket(counts: Readonly<Record<string, number | undefined>>): boolean {
+  return STATE_DISPLAY_COLUMNS.some((column) => column.optional && column.sourceBuckets.some((bucket) => (counts[bucket] ?? 0) > 0));
+}
+
+function buildStateColumnHeaders(includeOptional: boolean, columns: readonly CompoSchemeDisplayColumn[] = STATE_DISPLAY_COLUMNS): string[] {
+  return columns.filter((column) => includeOptional || !column.optional).map((column) => column.id);
+}
+
 function buildActualStateRow(input: {
   clanName: string;
   view: CompoActualStateView;
@@ -208,21 +222,18 @@ function buildActualStateRow(input: {
   projection: CompoActualStateProjection;
   includeTh19: boolean;
   nativeProjection?: CompoActualStateProjection;
+  /** Columns of the scheme that produced the native generation; defaults to the active scheme. */
+  columns?: readonly CompoSchemeDisplayColumn[];
 }): string[] {
   const row = [normalizeActualStateClanDisplayName(input.clanName)];
+  const visibleColumns = (input.columns ?? STATE_DISPLAY_COLUMNS).filter((column) => input.includeTh19 || !column.optional);
   if (input.view === "raw") {
     row.push(
       input.base.resolvedTotalWeight.toLocaleString("en-US"),
       `${input.projection.unresolvedWeightCount}`,
       `${input.projection.deferredWeightCount}`,
       `${input.projection.memberCount}`,
-      ...(input.includeTh19 ? [`${input.projection.displayCounts.TH19 ?? 0}`] : []),
-      `${input.projection.displayCounts.TH18}`,
-      `${input.projection.displayCounts.TH17}`,
-      `${input.projection.displayCounts.TH16}`,
-      `${input.projection.displayCounts.TH15}`,
-      `${input.projection.displayCounts.TH14}`,
-      `${input.projection.displayCounts["<=TH13"]}`,
+      ...visibleColumns.map((column) => `${input.projection.displayCounts[column.id as keyof typeof input.projection.displayCounts] ?? 0}`),
     );
     return row;
   }
@@ -234,29 +245,29 @@ function buildActualStateRow(input: {
     `${input.projection.deferredWeightCount}`,
     `${input.projection.memberCount}`,
   );
-  const displayBuckets = input.nativeProjection
-    ? (["TH19", "TH18", "TH17", "TH16", "TH15", "TH14", "<=TH13"] as const)
-    : (["TH18", "TH17", "TH16", "TH15", "TH14", "<=TH13"] as const);
-  if (!input.nativeProjection && input.includeTh19) {
-    row.push(`${input.projection.displayCounts.TH19 ?? 0}`);
-  }
-  if (input.nativeProjection && input.includeTh19) {
-    row.push(input.nativeProjection.deltaByBucket.TH19 === null ? "?" : `${input.nativeProjection.deltaByBucket.TH19}`);
-  }
-  for (const bucketId of displayBuckets) {
-    if (bucketId === "TH19") continue;
-    const nativeLowerBucketIds = ["TH13", "TH12", "TH11", "TH10_OR_LOWER"] as const;
-    const delta = input.nativeProjection && bucketId === "<=TH13"
-      ? nativeLowerBucketIds.every(
-          (lowerBucket) => input.nativeProjection?.deltaByBucket[lowerBucket as keyof typeof input.nativeProjection.deltaByBucket] !== null &&
-            input.nativeProjection?.deltaByBucket[lowerBucket as keyof typeof input.nativeProjection.deltaByBucket] !== undefined,
-        )
-        ? nativeLowerBucketIds.reduce(
-            (sum, lowerBucket) => sum + (input.nativeProjection?.deltaByBucket[lowerBucket as keyof typeof input.nativeProjection.deltaByBucket] ?? 0),
-            0,
-          )
-        : null
-      : input.projection.deltaByBucket[bucketId];
+  for (const column of visibleColumns) {
+    if (column.optional) {
+      // Optional groups show the observed count for legacy targets and the native delta for native targets.
+      if (input.nativeProjection) {
+        const delta = input.nativeProjection.deltaByBucket[column.id as keyof typeof input.nativeProjection.deltaByBucket] ?? null;
+        row.push(delta === null ? "?" : `${delta}`);
+      } else {
+        row.push(`${input.projection.displayCounts[column.id as keyof typeof input.projection.displayCounts] ?? 0}`);
+      }
+      continue;
+    }
+    let delta: number | null;
+    if (input.nativeProjection) {
+      // A native column owns whole native buckets; any unknown bucket keeps the column UNKNOWN.
+      const parts = column.nativeBucketIds.map(
+        (bucketId) => input.nativeProjection?.deltaByBucket[bucketId as keyof typeof input.nativeProjection.deltaByBucket] ?? null,
+      );
+      delta = parts.every((value): value is number => typeof value === "number")
+        ? parts.reduce((sum, value) => sum + value, 0)
+        : null;
+    } else {
+      delta = input.projection.deltaByBucket[column.id as keyof typeof input.projection.deltaByBucket] ?? null;
+    }
     row.push(delta === null ? "?" : `${delta}`);
   }
   return row;
@@ -524,7 +535,10 @@ async function readNativeInformationalComparison(
     if (!nativeDb.nativeHeatMapReferenceHead) return null;
     const native = await new NativeHeatMapReferencePublicationService(prisma).readCurrent();
     if (native.status !== "CURRENT") return null;
-    const nativeHeatMapRefs = buildNativeCompoProjectionReferences(native);
+    // Interpret with the scheme that produced the generation; an unresolvable scheme stays UNKNOWN.
+    const interpretation = resolveNativeComparisonInterpretation(native);
+    if (!interpretation) return null;
+    const nativeHeatMapRefs = buildNativeCompoProjectionReferences(native, interpretation.profile);
     let supported = 0;
     let unknown = 0;
     const byClanTag = new Map<string, CompoActualStateProjection>();
@@ -535,12 +549,18 @@ async function readNativeInformationalComparison(
           ...clan.base,
           bucketCounts: {
             ...clan.base.bucketCounts,
-            TH19: clan.base.bucketCounts.TH19 ?? 0,
+            // Optional top groups are absent until observed; an absent observation is a zero count here.
+            ...Object.fromEntries(
+              deriveSchemeDisplayColumns(interpretation.scheme)
+                .filter((column) => column.optional)
+                .flatMap((column) => column.sourceBuckets)
+                .map((bucket) => [bucket, (clan.base.bucketCounts as Record<string, number | undefined>)[bucket] ?? 0]),
+            ),
           },
           profileReferenceCountReader: readNativeCompoProjectionReferenceCount,
         },
         heatMapRefs: nativeHeatMapRefs,
-        profile: NATIVE_PROVISIONAL_COMPOSITION_PROFILE,
+        profile: interpretation.profile,
       });
       byClanTag.set(clan.clanTag, projection);
       if (projection.targetStatus !== "supported" || !projection.selectedHeatMapRef) {
@@ -550,6 +570,7 @@ async function readNativeInformationalComparison(
       }
     }
     return {
+      scheme: interpretation.scheme,
       summaryLine: `Provisional native targets (informational only; no recommendations): ${supported} supported / ${unknown} UNKNOWN clans · ${native.profileVersion} · ${native.policyVersion} · generation ${native.generationId ?? "unknown"}`,
       byClanTag,
     };
@@ -1254,8 +1275,11 @@ export class CompoActualStateService {
       sourceVersion: null,
       warning: null,
     };
-    const referenceMode: CompoActualStateReferenceMode =
-      context.referenceAvailability.status === "validated"
+    // Legacy targets are v1-shaped: under any other active scheme they are never compared with active-scheme counts.
+    const legacyTargetsIncompatible = !isLegacyHeatMapRefCompatible(ACTIVE_COMPO_WEIGHT_SCHEME);
+    const referenceMode: CompoActualStateReferenceMode = legacyTargetsIncompatible
+      ? "unavailable"
+      : context.referenceAvailability.status === "validated"
         ? "current"
         : historicalReferenceAvailability.status === "verified"
           ? "historical"
@@ -1266,9 +1290,7 @@ export class CompoActualStateService {
         : referenceMode === "historical"
           ? context.historicalHeatMapRefs ?? []
           : [];
-    const observedTh19 = context.clans.some(
-      (clan) => (clan.base.bucketCounts.TH19 ?? 0) > 0,
-    );
+    const observedTh19 = context.clans.some((clan) => hasObservedOptionalDisplayBucket(clan.base.bucketCounts));
     const includeTh19 = observedTh19 || Boolean(displayNativeComparison);
     const rows: string[][] = [];
     const totalMissingTo50Count = context.clans.reduce(
@@ -1316,6 +1338,7 @@ export class CompoActualStateService {
         projection,
         includeTh19,
         nativeProjection,
+        columns: displayNativeComparison ? deriveSchemeDisplayColumns(displayNativeComparison.scheme) : undefined,
       });
       maybeLogCompoActualDiagnostics({
         surface: "state",
@@ -1379,13 +1402,19 @@ export class CompoActualStateService {
       );
     }
     if (displayNativeComparison) contentLines.push(displayNativeComparison.summaryLine);
-    const imageNotice = buildHeatMapRefUnknownNotice(
-      displayNativeComparison ? { status: "validated", warning: null } as HeatMapRefReferenceAvailability : context.referenceAvailability,
-      historicalReferenceAvailability,
-      referenceMode,
-      view,
-      unsupportedTh19Comparisons.length,
-    );
+    const incompatibleLegacyNotice = legacyTargetsIncompatible && !displayNativeComparison && view !== "raw";
+    if (incompatibleLegacyNotice) {
+      contentLines.push("Legacy HeatMapRef targets are incompatible with the active weight scheme; target comparisons remain UNKNOWN.");
+    }
+    const imageNotice = incompatibleLegacyNotice
+      ? "TH comparisons unavailable - legacy HeatMapRef incompatible with the active weight scheme"
+      : buildHeatMapRefUnknownNotice(
+          displayNativeComparison ? { status: "validated", warning: null } as HeatMapRefReferenceAvailability : context.referenceAvailability,
+          historicalReferenceAvailability,
+          referenceMode,
+          view,
+          unsupportedTh19Comparisons.length,
+        );
 
     return {
       stateRows: [
@@ -1396,13 +1425,7 @@ export class CompoActualStateService {
               "Missing",
               "DF",
               "Players",
-              ...(includeTh19 ? ["TH19"] : []),
-              "TH18",
-              "TH17",
-              "TH16",
-              "TH15",
-              "TH14",
-              "<=TH13",
+              ...buildStateColumnHeaders(includeTh19, displayNativeComparison ? deriveSchemeDisplayColumns(displayNativeComparison.scheme) : undefined),
             ]
           : [
               "Clan",
@@ -1411,13 +1434,7 @@ export class CompoActualStateService {
               "Missing",
               "DF",
               "Players",
-              ...(includeTh19 ? ["TH19"] : []),
-              "TH18",
-              "TH17",
-              "TH16",
-              "TH15",
-              "TH14",
-              "<=TH13",
+              ...buildStateColumnHeaders(includeTh19, displayNativeComparison ? deriveSchemeDisplayColumns(displayNativeComparison.scheme) : undefined),
             ],
         ...rows,
       ],

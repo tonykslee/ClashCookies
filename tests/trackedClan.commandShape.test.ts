@@ -57,6 +57,14 @@ describe("/clan command shape", () => {
       ApplicationCommandOptionType.Role,
     );
     expect(configure?.options?.find((o: any) => o.name === "lead-role")?.required).toBe(false);
+    expect(configure?.options?.find((o: any) => o.name === "clan-rep")?.type).toBe(
+      ApplicationCommandOptionType.Role,
+    );
+    expect(configure?.options?.find((o: any) => o.name === "clan-rep")?.required).toBe(false);
+    expect(configure?.options?.find((o: any) => o.name === "clear-clan-rep")?.type).toBe(
+      ApplicationCommandOptionType.Boolean,
+    );
+    expect(configure?.options?.find((o: any) => o.name === "clear-clan-rep")?.required).toBe(false);
     expect(configure?.options?.find((o: any) => o.name === "reps")?.type).toBe(
       ApplicationCommandOptionType.String,
     );

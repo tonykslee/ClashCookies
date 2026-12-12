@@ -1,4 +1,14 @@
 import type { HeatMapRef } from "@prisma/client";
+import {
+  NATIVE_PROVISIONAL_POLICY_BY_SCHEME_VERSION,
+  type NativeProvisionalPolicy,
+} from "./nativeProvisionalPolicyRegistry";
+import {
+  COMPO_WEIGHT_SCHEME_V1,
+  deriveNativeBucketRegistry,
+  validateCompoWeightScheme,
+  type CompoWeightScheme,
+} from "./compoWeightScheme";
 
 /**
  * Calculation profiles describe policy, not reference authority. A profile can
@@ -49,6 +59,8 @@ export type CompoCalculationProfile = Readonly<{
     displayBucketByCalculationBucket: Readonly<Record<string, string>>;
   }>;
   maximumEstimatedWeightBucketId: string;
+  /** Where targets come from; absent means the legacy HeatMapRef columns. */
+  referenceSource?: "native-generation";
 }>;
 
 export type CompoProfileReferenceCountReader<TReference> = (
@@ -532,48 +544,101 @@ export const LEGACY_COMPO_CALCULATION_PROFILE = createCompoCalculationProfile({
   maximumEstimatedWeightBucketId: "TH18",
 });
 
-/** Immutable informational profile for provisional native references; it is never used by operational recommendation gates. */
-export const NATIVE_PROVISIONAL_COMPOSITION_PROFILE = createCompoCalculationProfile({
-  profileId: "native-provisional-v1",
-  policyVersion: "native-provisional-v1-calculation-1",
-  buckets: [
-    { id: "TH19", order: 0, sourceBucketIds: ["TH19"], displayLabel: "TH19", deviationPenalty: 6, actionPriority: 0, representativeWeight: { kind: "fixed", value: 185000 } },
-    { id: "TH18", order: 1, sourceBucketIds: ["TH18"], displayLabel: "TH18", deviationPenalty: 5, actionPriority: 1, representativeWeight: { kind: "fixed", value: 175000 } },
-    { id: "TH17", order: 2, sourceBucketIds: ["TH17"], displayLabel: "TH17", deviationPenalty: 4, actionPriority: 2, representativeWeight: { kind: "fixed", value: 165000 } },
-    { id: "TH16", order: 3, sourceBucketIds: ["TH16"], displayLabel: "TH16", deviationPenalty: 3, actionPriority: 3, representativeWeight: { kind: "fixed", value: 155000 } },
-    { id: "TH15", order: 4, sourceBucketIds: ["TH15"], displayLabel: "TH15", deviationPenalty: 2, actionPriority: 4, representativeWeight: { kind: "fixed", value: 145000 } },
-    { id: "TH14", order: 5, sourceBucketIds: ["TH14"], displayLabel: "TH14", deviationPenalty: 1.5, actionPriority: 5, representativeWeight: { kind: "fixed", value: 135000 } },
-    { id: "TH13", order: 6, sourceBucketIds: ["TH13"], displayLabel: "TH13", deviationPenalty: 1, actionPriority: 6, representativeWeight: { kind: "fixed", value: 125000 } },
-    { id: "TH12", order: 7, sourceBucketIds: ["TH12"], displayLabel: "TH12", deviationPenalty: 0.8, actionPriority: 7, representativeWeight: { kind: "fixed", value: 115000 } },
-    { id: "TH11", order: 8, sourceBucketIds: ["TH11"], displayLabel: "TH11", deviationPenalty: 0.6, actionPriority: 8, representativeWeight: { kind: "fixed", value: 100500 } },
-    { id: "TH10_OR_LOWER", order: 9, sourceBucketIds: ["TH10", "TH9", "TH8_OR_LOWER"], displayLabel: "TH10 or lower", deviationPenalty: 0.5, actionPriority: 9, representativeWeight: { kind: "fixed", value: 57000 } },
-  ],
-  unsupportedFactualBucketIds: [],
-  factualToCalculationBucket: { TH19: "TH19", TH18: "TH18", TH17: "TH17", TH16: "TH16", TH15: "TH15", TH14: "TH14", TH13: "TH13", TH12: "TH12", TH11: "TH11", TH10: "TH10_OR_LOWER", TH9: "TH10_OR_LOWER", TH8_OR_LOWER: "TH10_OR_LOWER" },
-  targetMappings: [
-    ...["TH19", "TH18", "TH17", "TH16", "TH15", "TH14", "TH13", "TH12", "TH11"].map((id) => ({ calculationBucketId: id, referenceBucketIds: [id] })),
-    { calculationBucketId: "TH10_OR_LOWER", referenceBucketIds: ["TH10_OR_LOWER"] },
-  ],
-  referenceDisplayColumns: [
-    { id: "TH19", label: "TH19", referenceBucketIds: ["TH19"], status: "supported" },
-    { id: "TH18", label: "TH18", referenceBucketIds: ["TH18"], status: "supported" },
-    { id: "TH17", label: "TH17", referenceBucketIds: ["TH17"], status: "supported" },
-    { id: "TH16", label: "TH16", referenceBucketIds: ["TH16"], status: "supported" },
-    { id: "TH15", label: "TH15", referenceBucketIds: ["TH15"], status: "supported" },
-    { id: "TH14", label: "TH14", referenceBucketIds: ["TH14"], status: "supported" },
-    { id: "TH13", label: "TH13", referenceBucketIds: ["TH13"], status: "supported" },
-    { id: "TH12", label: "TH12", referenceBucketIds: ["TH12"], status: "supported" },
-    { id: "TH11", label: "TH11", referenceBucketIds: ["TH11"], status: "supported" },
-    { id: "TH10_OR_LOWER", label: "TH10 or lower", referenceBucketIds: ["TH10_OR_LOWER"], status: "supported" },
-  ],
-  compatibility: {
-    plannerBucketByCalculationBucket: { TH19: "TH19", TH18: "TH18", TH17: "TH17", TH16: "TH16", TH15: "TH15", TH14: "TH14", TH13: "TH13", TH12: "TH12", TH11: "TH11", TH10_OR_LOWER: "TH10" },
-    displayBucketByCalculationBucket: { TH19: "TH19", TH18: "TH18", TH17: "TH17", TH16: "TH16", TH15: "TH15", TH14: "TH14", TH13: "TH13", TH12: "TH12", TH11: "TH11", TH10_OR_LOWER: "TH10_OR_LOWER" },
-  },
-  maximumEstimatedWeightBucketId: "TH19",
-});
+export {
+  NATIVE_PROVISIONAL_POLICY_V1,
+  type NativeProvisionalBucketPolicy,
+  type NativeProvisionalPolicy,
+} from "./nativeProvisionalPolicyRegistry";
 
-export function getCompoLegacyReferenceBucketCount(ref: HeatMapRef, bucketId: string): number | null {
+/**
+ * Derive the native calculation profile from a weight scheme and a scoring policy. Bucket
+ * identity, ordering, source coverage, target mappings, columns and compatibility all come
+ * from the scheme; a bucket without policy fails closed instead of receiving a guessed value.
+ */
+export function deriveNativeProvisionalCompositionProfile(
+  scheme: CompoWeightScheme,
+  policy: NativeProvisionalPolicy,
+): CompoCalculationProfile {
+  const schemeError = validateCompoWeightScheme(scheme);
+  if (schemeError) throw new Error(`Invalid composition weight scheme: ${schemeError}`);
+  const registry = deriveNativeBucketRegistry(scheme);
+  const missing = registry.filter((bucket) => !policy.buckets[bucket.id]).map((bucket) => bucket.id);
+  if (missing.length > 0) throw new Error(`Native scoring policy is missing buckets: ${missing.join(", ")}`);
+  return createCompoCalculationProfile({
+    profileId: policy.profileId,
+    policyVersion: policy.policyVersion,
+    referenceSource: "native-generation",
+    buckets: registry.map((bucket, order) => {
+      const bucketPolicy = policy.buckets[bucket.id]!;
+      return {
+        id: bucket.id,
+        order,
+        sourceBucketIds: [...bucket.sourceBuckets],
+        displayLabel: bucketPolicy.displayLabel ?? bucket.id,
+        deviationPenalty: bucketPolicy.deviationPenalty,
+        actionPriority: order,
+        representativeWeight: { kind: "fixed" as const, value: bucketPolicy.representativeWeight },
+      };
+    }),
+    unsupportedFactualBucketIds: [],
+    factualToCalculationBucket: Object.fromEntries(scheme.bands.map((band) => [band.bucket, band.nativeBucketId])),
+    targetMappings: registry.map((bucket) => ({ calculationBucketId: bucket.id, referenceBucketIds: [bucket.id] })),
+    referenceDisplayColumns: registry.map((bucket) => ({
+      id: bucket.id,
+      label: policy.buckets[bucket.id]!.displayLabel ?? bucket.id,
+      referenceBucketIds: [bucket.id],
+      status: "supported" as const,
+    })),
+    compatibility: {
+      plannerBucketByCalculationBucket: Object.fromEntries(registry.map((bucket) => [bucket.id, bucket.sourceBuckets[0]!])),
+      displayBucketByCalculationBucket: Object.fromEntries(registry.map((bucket) => [bucket.id, bucket.id])),
+    },
+    maximumEstimatedWeightBucketId: registry[0]!.id,
+  });
+}
+
+const resolvedNativeProfiles = new WeakMap<CompoWeightScheme, CompoCalculationProfile | null>();
+
+/**
+ * Resolve the native profile for any registered scheme through the central policy registry.
+ * A scheme with no policy (or an invalid derivation) is null (UNKNOWN); this never throws.
+ */
+export function resolveNativeProvisionalCompositionProfile(
+  scheme: CompoWeightScheme,
+  policies: Readonly<Record<string, NativeProvisionalPolicy>> = NATIVE_PROVISIONAL_POLICY_BY_SCHEME_VERSION,
+): CompoCalculationProfile | null {
+  const policy = policies[scheme.version];
+  if (!policy) return null;
+  if (policies === NATIVE_PROVISIONAL_POLICY_BY_SCHEME_VERSION && resolvedNativeProfiles.has(scheme)) {
+    return resolvedNativeProfiles.get(scheme) ?? null;
+  }
+  let profile: CompoCalculationProfile | null;
+  try {
+    profile = deriveNativeProvisionalCompositionProfile(scheme, policy);
+  } catch {
+    profile = null;
+  }
+  if (policies === NATIVE_PROVISIONAL_POLICY_BY_SCHEME_VERSION) resolvedNativeProfiles.set(scheme, profile);
+  return profile;
+}
+
+/** Informational v1 native profile (the baseline scheme); other schemes resolve through the registry. */
+export const NATIVE_PROVISIONAL_COMPOSITION_PROFILE = resolveNativeProvisionalCompositionProfile(COMPO_WEIGHT_SCHEME_V1)!;
+
+/** True for profiles whose targets come from a native generation (read through a profile-native reader). */
+export function isNativeReferenceProfile(profile: CompoCalculationProfile): boolean {
+  return profile.referenceSource === "native-generation";
+}
+
+/** Legacy per-bucket count columns; absent columns read as invalid, never as zero. */
+export type CompoLegacyCountSource = Partial<
+  Pick<HeatMapRef, "th18Count" | "th17Count" | "th16Count" | "th15Count" | "th14Count" | "th13Count" | "th12Count" | "th11Count" | "th10OrLowerCount">
+>;
+
+/** Minimal band reference the projection engine needs: weight bounds plus an optional legacy count source. */
+export type CompoProjectionReference = Pick<HeatMapRef, "weightMinInclusive" | "weightMaxInclusive"> & CompoLegacyCountSource;
+
+export function getCompoLegacyReferenceBucketCount(ref: CompoLegacyCountSource, bucketId: string): number | null {
   const values: Record<string, unknown> = {
     TH18: ref.th18Count, TH17: ref.th17Count, TH16: ref.th16Count, TH15: ref.th15Count,
     TH14: ref.th14Count, TH13: ref.th13Count, TH12: ref.th12Count, TH11: ref.th11Count,
@@ -616,7 +681,7 @@ export function resolveCompoProfileTargets<TReference>(input: {
   return { status: "supported", counts, unsupportedBucketIds: input.profile.unsupportedFactualBucketIds, reason: null };
 }
 
-export function resolveLegacyProfileTargets(ref: HeatMapRef | null): CompoCalculationTargetResolution {
+export function resolveLegacyProfileTargets(ref: CompoLegacyCountSource | null): CompoCalculationTargetResolution {
   return resolveCompoProfileTargets({ profile: LEGACY_COMPO_CALCULATION_PROFILE, reference: ref, readCount: getCompoLegacyReferenceBucketCount });
 }
 
@@ -742,7 +807,7 @@ export function validateCompoProfileCalculationCounts(
   return { status: validation.status, reason: validation.reason };
 }
 
-export function getCompoProfileRepresentativeWeight<TReference = HeatMapRef>(
+export function getCompoProfileRepresentativeWeight<TReference = CompoProjectionReference>(
   profile: CompoCalculationProfile,
   calculationBucketId: string,
   reference: TReference | null,
@@ -775,7 +840,7 @@ export function getCompoProfileRepresentativeWeight<TReference = HeatMapRef>(
   return isSafeArithmeticNumber(representative) ? representative : null;
 }
 
-export function getCompoProfileMaximumRepresentativeWeight<TReference = HeatMapRef>(
+export function getCompoProfileMaximumRepresentativeWeight<TReference = CompoProjectionReference>(
   profile: CompoCalculationProfile,
   reference: TReference | null,
   readCount?: CompoProfileReferenceCountReader<TReference>,
@@ -819,7 +884,7 @@ export function calculateProfileDeviationScore(input: { profile: CompoCalculatio
 }
 
 /** Project missing slots once using the selected profile's ordered policy. */
-export function projectCompoProfileCounts<TReference = HeatMapRef>(input: { profile: CompoCalculationProfile; observedCounts: Readonly<Record<string, number>>; targetCounts: Readonly<Record<string, number>> | null; missingCount: number; reference: TReference | null; readReferenceCount?: CompoProfileReferenceCountReader<TReference> }): CompoProfileProjection {
+export function projectCompoProfileCounts<TReference = CompoProjectionReference>(input: { profile: CompoCalculationProfile; observedCounts: Readonly<Record<string, number>>; targetCounts: Readonly<Record<string, number>> | null; missingCount: number; reference: TReference | null; readReferenceCount?: CompoProfileReferenceCountReader<TReference> }): CompoProfileProjection {
   if (!isUsableProfile(input.profile)) {
     return { status: "unavailable", counts: { ...input.observedCounts }, addedWeight: 0, deviationScore: null, reason: "profile is not validated and immutable" };
   }

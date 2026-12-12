@@ -390,6 +390,8 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "/clan configure tag:#2QG2C08UP leader-channel:#leaders",
       "/clan configure tag:#2QG2C08UP chat-channel:#clan-chat",
       "/clan configure tag:#2QG2C08UP lead-role:@Leaders",
+      "/clan configure tag:#2QG2C08UP clan-rep:@AC-rep",
+      "/clan configure tag:#2QG2C08UP clear-clan-rep:true",
       "/clan configure tag:#2QG2C08UP clan-badge::Logo_Gabbar:",
       "/clan configure tag:#2QG2C08UP short-name:GB",
       "/clan list type:FWA display:minimal",

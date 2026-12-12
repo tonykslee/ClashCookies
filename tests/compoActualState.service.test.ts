@@ -1636,6 +1636,7 @@ describe("CompoActualStateService", () => {
       generationId: "cmwuba01p0001104anu6a4d6u",
       fenceToken: 1n,
       profileVersion: "native-reference-v2",
+      weightScheme: { schemeId: "fwa-defensive-weight", version: "v1", bucketDefinitionVersion: "compo-war-buckets-v1", active: true },
       policyVersion: "native-provisional-v1",
       sampleThreshold: 5,
       evaluationAt: new Date("2026-11-23T00:00:00.000Z"),
@@ -2162,6 +2163,191 @@ describe("CompoActualStateService", () => {
       expect(result?.selectedHeatMapRefAvailable).toBe(false);
       expect(result?.deviationScore).toBeNull();
       expect(result?.healthy).toBe(false);
+    });
+  });
+
+  describe("weight scheme wiring through the real service", () => {
+    const V1_REF = { schemeId: "fwa-defensive-weight", version: "v1", bucketDefinitionVersion: "compo-war-buckets-v1", active: false };
+    const V2_REF = { schemeId: "fwa-defensive-weight", version: "v2-synthetic", bucketDefinitionVersion: "compo-war-buckets-v2-synthetic", active: true };
+
+    /** Re-import the service graph with a synthetic active TH20/TH21 scheme and its registered policy. */
+    async function loadWithSyntheticActiveScheme(variant: "th20-th21" | "moved-boundaries" = "th20-th21") {
+      vi.resetModules();
+      const actualScheme = await vi.importActual<typeof import("../src/helper/compoWeightScheme")>("../src/helper/compoWeightScheme");
+      const actualPolicy = await vi.importActual<typeof import("../src/helper/nativeProvisionalPolicyRegistry")>("../src/helper/nativeProvisionalPolicyRegistry");
+      const v2 = actualScheme.createCompoWeightScheme({
+        schemeId: "fwa-defensive-weight",
+        version: "v2-synthetic",
+        bucketDefinitionVersion: "compo-war-buckets-v2-synthetic",
+        optionalDisplayGroupIds: variant === "th20-th21" ? ["TH21", "TH20", "TH19"] : ["TH19"],
+        bands: variant === "th20-th21"
+          ? [
+              { bucket: "TH21", minInclusive: 201000, maxInclusive: 210000 },
+              { bucket: "TH20", minInclusive: 191000, maxInclusive: 200000 },
+              ...actualScheme.COMPO_WEIGHT_SCHEME_V1.bands,
+            ]
+          : actualScheme.COMPO_WEIGHT_SCHEME_V1.bands.map((band) =>
+              band.bucket === "TH19" ? { ...band, minInclusive: 186000 }
+                : band.bucket === "TH18" ? { ...band, maxInclusive: 185000 }
+                : band),
+      });
+      vi.doMock("../src/helper/compoWeightScheme", () => ({
+        ...actualScheme,
+        ACTIVE_COMPO_WEIGHT_SCHEME: v2,
+        COMPO_WEIGHT_SCHEME_REGISTRY: [actualScheme.COMPO_WEIGHT_SCHEME_V1, v2],
+      }));
+      vi.doMock("../src/helper/nativeProvisionalPolicyRegistry", () => ({
+        ...actualPolicy,
+        NATIVE_PROVISIONAL_POLICY_BY_SCHEME_VERSION: {
+          ...actualPolicy.NATIVE_PROVISIONAL_POLICY_BY_SCHEME_VERSION,
+          "v2-synthetic": {
+            profileId: "native-provisional-v2-synthetic",
+            policyVersion: "native-provisional-v2-synthetic-calculation-1",
+            buckets: {
+              ...actualPolicy.NATIVE_PROVISIONAL_POLICY_V1.buckets,
+              TH21: { deviationPenalty: 8, representativeWeight: 205000 },
+              TH20: { deviationPenalty: 7, representativeWeight: 195000 },
+            },
+          },
+        },
+      }));
+      const service = await import("../src/services/CompoActualStateService");
+      const publication = await import("../src/services/NativeHeatMapReferencePublicationService");
+      return { service, publication, v2 };
+    }
+
+    function seedRoster(clanTag: string, weights: number[]) {
+      prismaMock.nativeHeatMapReferenceHead = {};
+      prismaMock.trackedClan.findMany.mockResolvedValue([makeTrackedClan(clanTag, "Synthetic-actual")]);
+      prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue(
+        weights.map((weight, index) => makeMember({ clanTag, playerTag: makeValidPlayerTag(index), weight })),
+      );
+      prismaMock.heatMapRef.findMany.mockResolvedValue([]);
+      prismaMock.fwaTrackedClanWarRosterMemberCurrent.findMany.mockResolvedValue([]);
+    }
+
+    function generation(weightScheme: typeof V1_REF, targets: Record<string, number | null>) {
+      return {
+        status: "CURRENT" as const,
+        informationalOnly: true as const,
+        reason: null,
+        generationId: "gen-wiring",
+        fenceToken: 1n,
+        profileVersion: "native-reference-v2",
+        weightScheme,
+        policyVersion: "native-provisional-v1",
+        sampleThreshold: 5,
+        evaluationAt: new Date("2026-11-23T00:00:00.000Z"),
+        createdAt: new Date("2026-11-23T00:00:00.000Z"),
+        bands: [{ weightMinInclusive: 0, weightMaxInclusive: 100_000_000 }],
+        targets: Object.entries(targets).map(([bucketId, targetCount]) => ({
+          bandOrdinal: 0,
+          bucketId,
+          status: targetCount === null ? ("UNKNOWN" as const) : ("SUPPORTED" as const),
+          targetCount,
+          qualifyingClanCount: 5,
+          sampleCount: 5,
+          reasonCode: targetCount === null ? "insufficient_support" : null,
+        })),
+      };
+    }
+
+    const V2_TARGETS = { TH21: 0, TH20: 10, TH19: 0, TH18: 0, TH17: 0, TH16: 0, TH15: 40, TH14: 0, TH13: 0, TH12: 0, TH11: 0, TH10_OR_LOWER: 0 };
+    const V1_TARGETS = { TH19: 0, TH18: 0, TH17: 0, TH16: 0, TH15: 50, TH14: 0, TH13: 0, TH12: 0, TH11: 0, TH10_OR_LOWER: 0 };
+
+    it("renders a TH20 roster against a v2 generation using the registered policy, with optional columns", async () => {
+      const { service, publication } = await loadWithSyntheticActiveScheme();
+      seedRoster("#2RVV0L0VP", [...Array(10).fill(195000), ...Array(40).fill(150000)]);
+      vi.spyOn(publication.NativeHeatMapReferencePublicationService.prototype, "readCurrent").mockResolvedValue(generation(V2_REF, V2_TARGETS));
+
+      const auto = await new service.CompoActualStateService().readState("guild-1", { view: "auto" });
+      expect(auto.stateRows?.[0]).toEqual([
+        "Clan", "Resolved Total", "Planning Total", "Missing", "DF", "Players",
+        "TH21", "TH20", "TH19", "TH18", "TH17", "TH16", "TH15", "TH14", "<=TH13",
+      ]);
+      expect(auto.stateRows?.[1]?.slice(6)).toEqual(["0", "0", "0", "0", "0", "0", "0", "0", "0"]);
+      expect(auto.contentLines.join("\n")).toContain("provisional native targets");
+
+      // RAW stays factual: optional columns appear because TH20 is observed, with observed counts.
+      const raw = await new service.CompoActualStateService().readState("guild-1", { view: "raw" });
+      expect(raw.stateRows?.[0]).toEqual([
+        "Clan", "Resolved Total", "Missing", "DF", "Players",
+        "TH21", "TH20", "TH19", "TH18", "TH17", "TH16", "TH15", "TH14", "<=TH13",
+      ]);
+      expect(raw.stateRows?.[1]?.slice(5)).toEqual(["0", "10", "0", "0", "0", "0", "40", "0", "0"]);
+    });
+
+    it("RAW hides optional columns when no optional bucket is observed", async () => {
+      const { service } = await loadWithSyntheticActiveScheme();
+      seedRoster("#2RVV0L0VP", Array(50).fill(150000));
+      const raw = await new service.CompoActualStateService().readState("guild-1", { view: "raw" });
+      expect(raw.stateRows?.[0]).toEqual(["Clan", "Resolved Total", "Missing", "DF", "Players", "TH18", "TH17", "TH16", "TH15", "TH14", "<=TH13"]);
+    });
+
+    it("keeps unsupported targets UNKNOWN for the new bucket", async () => {
+      const { service, publication } = await loadWithSyntheticActiveScheme();
+      seedRoster("#2RVV0L0VP", [...Array(10).fill(195000), ...Array(40).fill(150000)]);
+      vi.spyOn(publication.NativeHeatMapReferencePublicationService.prototype, "readCurrent").mockResolvedValue(
+        generation(V2_REF, { ...V2_TARGETS, TH20: null, TH15: 50 }),
+      );
+      const auto = await new service.CompoActualStateService().readState("guild-1", { view: "auto" });
+      const header = auto.stateRows![0]!;
+      const row = auto.stateRows![1]!;
+      expect(row[header.indexOf("TH20")]).toBe("?");
+      expect(row[header.indexOf("TH21")]).toBe("?");
+    });
+
+    it("withholds a historical v1 generation after weight boundaries change instead of comparing mismatched counts", async () => {
+      const { service, publication } = await loadWithSyntheticActiveScheme();
+      seedRoster("#2RVV0L0VP", Array(50).fill(150000));
+      vi.spyOn(publication.NativeHeatMapReferencePublicationService.prototype, "readCurrent").mockResolvedValue(generation(V1_REF, V1_TARGETS));
+      const auto = await new service.CompoActualStateService().readState("guild-1", { view: "auto" });
+      expect(auto.contentLines.join("\n")).not.toContain("provisional native targets");
+      expect(auto.stateRows?.[0]).not.toContain("TH20");
+    });
+
+    it("never compares active-scheme counts with an available legacy reference (TH20/TH21 accounts)", async () => {
+      const { service } = await loadWithSyntheticActiveScheme();
+      seedRoster("#2RVV0L0VP", [...Array(3).fill(205000), ...Array(5).fill(195000), ...Array(42).fill(150000)]);
+      // A validated legacy reference that would otherwise yield TH15 delta -8 and 0 elsewhere.
+      prismaMock.heatMapRef.findMany.mockResolvedValue([makeHeatMapRef({ th15Count: 50 })]);
+      prismaMock.nativeHeatMapReferenceHead = undefined;
+
+      const auto = await new service.CompoActualStateService().readState("guild-1", { view: "auto" });
+      const header = auto.stateRows![0]!;
+      const row = auto.stateRows![1]!;
+      expect(header.slice(6)).toEqual(["TH21", "TH20", "TH19", "TH18", "TH17", "TH16", "TH15", "TH14", "<=TH13"]);
+      // Factual optional counts survive; every legacy delta is UNKNOWN.
+      expect(row.slice(6, 9)).toEqual(["3", "5", "0"]);
+      expect(row.slice(9)).toEqual(Array(6).fill("?"));
+      expect(auto.contentLines.join("\n")).toContain("incompatible with the active weight scheme");
+
+      const raw = await new service.CompoActualStateService().readState("guild-1", { view: "raw" });
+      expect(raw.stateRows![1]!.slice(5)).toEqual(["3", "5", "0", "0", "0", "0", "42", "0", "0"]);
+    });
+
+    it("never compares counts classified under changed weight boundaries with legacy targets", async () => {
+      const { service } = await loadWithSyntheticActiveScheme("moved-boundaries");
+      seedRoster("#2RVV0L0VP", [...Array(1).fill(186500), ...Array(49).fill(183000)]);
+      // Under v1 boundaries 183000 is TH18; a legacy TH18=49 target would have produced a misleading 0 delta.
+      prismaMock.heatMapRef.findMany.mockResolvedValue([makeHeatMapRef({ th18Count: 49, th15Count: 1 })]);
+      prismaMock.nativeHeatMapReferenceHead = undefined;
+      const auto = await new service.CompoActualStateService().readState("guild-1", { view: "auto" });
+      const header = auto.stateRows![0]!;
+      const row = auto.stateRows![1]!;
+      expect(header.slice(6)).toEqual(["TH19", "TH18", "TH17", "TH16", "TH15", "TH14", "<=TH13"]);
+      expect(row.slice(6)).toEqual(["1", "?", "?", "?", "?", "?", "?"]);
+    });
+
+    it("keeps unregistered or absent generation schemes UNKNOWN (no native comparison)", async () => {
+      const { service, publication } = await loadWithSyntheticActiveScheme();
+      seedRoster("#2RVV0L0VP", Array(50).fill(150000));
+      const spy = vi.spyOn(publication.NativeHeatMapReferencePublicationService.prototype, "readCurrent");
+      for (const weightScheme of [{ ...V1_REF, version: "v9" }, undefined]) {
+        spy.mockResolvedValue({ ...generation(V2_REF, V2_TARGETS), weightScheme } as never);
+        const auto = await new service.CompoActualStateService().readState("guild-1", { view: "auto" });
+        expect(auto.contentLines.join("\n")).not.toContain("provisional native targets");
+      }
     });
   });
 });

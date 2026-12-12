@@ -279,6 +279,7 @@ describe("HeatMapRefDisplayService", () => {
       generationId: "cmwuba01p0001104anu6a4d6u",
       fenceToken: 1n,
       profileVersion: "native-reference-v2",
+      weightScheme: { schemeId: "fwa-defensive-weight", version: "v1", bucketDefinitionVersion: "compo-war-buckets-v1", active: true },
       policyVersion: "native-provisional-v1",
       sampleThreshold: 5,
       evaluationAt: new Date("2026-11-23T00:00:00.000Z"),
