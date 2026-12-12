@@ -3,12 +3,12 @@
   "info": {
     "title": "Dusk REST API",
     "version": "1.0.0",
-    "description": "Read-only, server-to-server API for Dusk. Never call it from a browser: the credential must stay on your server. No CORS headers are sent."
+    "description": "Read-only, server-to-server API for Dusk. Your application must call it from a server, with the credential kept in a server-side secret and never in browser code of your own site: no CORS headers are sent, so other sites cannot call it from a browser. The hosted interactive documentation at https://api.duskhq.xyz/docs is served from the same origin and is the one browser that can: paste a service key into Authorize, which keeps it in page memory only (nothing is written to browser storage) and sends it only to this server."
   },
   "servers": [
     {
       "url": "https://api.duskhq.xyz",
-      "description": "Hosted over HTTPS once the owner activates the ingress (see docs/runbooks/dusk-api-https-ingress.md)."
+      "description": "Hosted over HTTPS through the Caddy ingress (docs/runbooks/dusk-api-https-ingress.md). The interactive documentation sends Try it out calls to the origin that served it."
     },
     {
       "url": "http://127.0.0.1:8081",

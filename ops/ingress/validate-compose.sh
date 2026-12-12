@@ -89,7 +89,7 @@ check "process count capped" test "$(inspect '{{.HostConfig.PidsLimit}}')" = 128
 check "restart policy unless-stopped" test "$(inspect '{{.HostConfig.RestartPolicy.Name}}')" = unless-stopped
 check "log rotation bounded (10m x 3)" test "$(inspect '{{index .HostConfig.LogConfig.Config "max-size"}} {{index .HostConfig.LogConfig.Config "max-file"}}')" = "10m 3"
 check "attached only to the scratch network" test "$(inspect '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}')" = "$net "
-check "no docker socket or host mount other than the read-only Caddyfile" test "$(inspect '{{range .Mounts}}{{.Destination}}:{{.RW}} {{end}}' | tr ' ' '\n' | sort | tr '\n' ' ')" = " /data:true /etc/caddy/Caddyfile:false "
+check "no docker socket or host mount other than the read-only Caddyfile, documentation files and specification" test "$(inspect '{{range .Mounts}}{{.Destination}}:{{.RW}} {{end}}' | tr ' ' '\n' | sort | tr '\n' ' ')" = " /data:true /etc/caddy/Caddyfile:false /srv/docs:false /srv/spec/openapi.json:false "
 check "image is the pinned digest" test "$(docker inspect "$front_container" --format '{{.Image}}')" = "$(docker image inspect "$image" --format '{{.Id}}')"
 check "only the front port is published, on loopback (scratch override of the 80/443 mapping)" test "$(docker port "$front_container" | tr '\n' ' ')" = "80/tcp -> 127.0.0.1:$front_port "
 check "upstream publishes nothing" test -z "$(docker port clashcookies-app)"
@@ -99,11 +99,39 @@ for path in /healthz /metrics /api/v1/commands/ /API/V1/commands "/api/v1/comman
   [ "$(get "$path")" = 404 ] && ! grep -q standin "$work/body" && pass "404 without upstream contact: $path" || fail "404 for $path"
 done
 
+# Interactive documentation: served by Caddy itself from the pinned files and the repository's one
+# specification, byte for byte, never by the upstream, GET only, exactly five paths.
+repo=$(cd "$here/../.." && pwd)
+docs_ok=1
+for file in index.html swagger-ui.css swagger-ui-bundle.js swagger-initializer.js; do
+  path=/docs/$file; [ "$file" = index.html ] && path=/docs
+  [ "$(get "$path")" = 200 ] && cmp -s "$work/body" "$here/docs-site/$file" || docs_ok=0
+done
+[ "$docs_ok" = 1 ] && pass "/docs and its three pinned files are served byte-identical to the repository" || fail "documentation files"
+[ "$(get /docs/openapi.json)" = 200 ] && cmp -s "$work/body" "$repo/docs/api/openapi.json" \
+  && pass "/docs/openapi.json is the repository's docs/api/openapi.json byte for byte" || fail "specification served"
+check "pinned files match the recorded SHA-256 sums" bash -c "cd '$here/docs-site' && sha256sum -c --quiet SHA256SUMS"
+headers=$(curl -s -m 5 -D - -o /dev/null "http://127.0.0.1:$front_port/docs")
+grep -qi "^content-security-policy: default-src 'none'; script-src 'self'.*connect-src 'self'" <<<"$headers" \
+  && grep -qi '^x-frame-options: DENY' <<<"$headers" && grep -qi '^cache-control: no-cache' <<<"$headers" \
+  && ! grep -qi '^server:' <<<"$headers" && pass "documentation carries the same-origin CSP and no server banner" || fail "documentation headers"
+for path in /docs/ /DOCS /docs/index.html /docs/LICENSE /docs/SHA256SUMS /docs/VENDORED.md /docs/Swagger-UI.css /docs/openapi.json/x /docs/../Caddyfile /docs/%2e%2e/x; do
+  code=$(curl -s --path-as-is -m 5 -o "$work/body" -w '%{http_code}' "http://127.0.0.1:$front_port$path" || true)
+  [ "$code" = 404 ] && ! grep -q standin "$work/body" && pass "404 without upstream contact: $path" || fail "404 for $path" "$code"
+done
+code=$(curl -s -m 5 -X POST -o /dev/null -w '%{http_code}' "http://127.0.0.1:$front_port/docs")
+[ "$code" = 405 ] && pass "POST /docs is 405" || fail "POST /docs" "$code"
+code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$front_port/docs")
+[ "$code" = 200 ] && pass "documentation needs no credential and the upstream is not involved" || fail "documentation anonymous"
+
 # Upstream destroyed: clean fast 503, never a hang or an upstream address.
 docker rm -f clashcookies-app >/dev/null
 started=$SECONDS
 wait_for 503 /api/v1/commands 10 && grep -q data_unavailable "$work/body" && ! grep -qE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|dial' "$work/body" \
   && pass "upstream gone: clean 503 envelope in $((SECONDS - started))s" || fail "outage response"
+
+# Documentation does not depend on the upstream.
+[ "$(get /docs)" = 200 ] && pass "documentation still served while the upstream is gone" || fail "documentation during outage"
 
 # Recreate under the same name with a different container and address, without touching Caddy.
 old_ip=$(echo "$first_ip")
@@ -119,6 +147,7 @@ check "ingress container was not restarted" test "$(inspect '{{.RestartCount}} {
 # Nothing caller-controlled in the container log.
 get "/api/v1/commands?SENTINEL_QUERY=SENTINEL_VALUE" >/dev/null
 curl -s -m 5 -o /dev/null -H 'Cookie: SENTINEL_COOKIE=1' -H 'X-Probe: SENTINEL_HEADER' "http://127.0.0.1:$front_port/api/v1/SENTINEL_PATH" || true
+curl -s -m 5 -o /dev/null -H 'X-Probe: SENTINEL_DOCS_HEADER' "http://127.0.0.1:$front_port/docs?SENTINEL_DOCS_QUERY=1" || true
 sleep 1
 logs=$(docker logs "$front_container" 2>&1)
 if grep -q SENTINEL <<<"$logs"; then fail "container log contains caller-controlled data"; else pass "container log contains no target, query, header or credential"; fi

@@ -1,5 +1,6 @@
 import { ChildProcess, execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync, chmodSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync, chmodSync } from "node:fs";
 import http from "node:http";
 import { AddressInfo, createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -83,10 +84,67 @@ describe("ingress configuration contract", () => {
     expect(read("src/services/api/DuskApiServer.ts")).toContain(": 8081;");
   });
 
+  it("serves interactive documentation from five exact, case-sensitive static paths, GET only, never from the bot", () => {
+    expect(caddyfile).toContain("@docs path_regexp ^/docs(/(openapi\\.json|swagger-ui-bundle\\.js|swagger-ui\\.css|swagger-initializer\\.js))?$");
+    expect(caddyfile).toContain("@docsNotGet not method GET");
+    expect(caddyfile).toMatch(/log_append route docs/);
+    const docsBlock = /handle @docs \{[\s\S]*?\n\t\}\n/.exec(caddyfile)?.[0] ?? "";
+    expect(docsBlock).not.toContain("reverse_proxy");
+    expect(docsBlock.match(/file_server/g)).toHaveLength(3);
+    expect(docsBlock).not.toMatch(/browse|\bindex\b|templates/);
+  });
+
+  it("locks the documentation page to its own origin", () => {
+    const csp = /Content-Security-Policy "([^"]+)"/.exec(caddyfile)?.[1] ?? "";
+    for (const directive of ["default-src 'none'", "script-src 'self'", "connect-src 'self'", "base-uri 'none'", "form-action 'none'", "frame-ancestors 'none'"]) {
+      expect(csp).toContain(directive);
+    }
+    expect(csp).not.toMatch(/https?:|unsafe-eval|script-src[^;]*unsafe-inline|\*/);
+    expect(caddyfile).toContain("X-Frame-Options DENY");
+  });
+
+  it("mounts the one OpenAPI specification from its repository path and the documentation files read-only", () => {
+    expect(compose).toContain("- ./docs-site:/srv/docs:ro");
+    expect(compose).toContain("- ../../docs/api/openapi.json:/srv/spec/openapi.json:ro");
+    expect(existsSync(join(ROOT, "docs/api/openapi.json"))).toBe(true);
+    expect(existsSync(join(ROOT, "ops/ingress/docs-site/openapi.json"))).toBe(false);
+  });
+
   it("keeps the immutable runtime's single published port unchanged", () => {
     const lifecycle = read("scripts/immutable_runtime_lifecycle.py");
     expect(lifecycle.match(/"--publish"/g)).toHaveLength(1);
     expect(lifecycle).toContain('"--publish", f"127.0.0.1:{self.config.host_port}:8080"');
+  });
+});
+
+describe("documentation page and pinned Swagger UI files", () => {
+  const dir = "ops/ingress/docs-site";
+  const html = read(`${dir}/index.html`);
+  const initializer = read(`${dir}/swagger-initializer.js`);
+  const hex = (file: string) => createHash("sha256").update(readFileSync(join(ROOT, dir, file))).digest("hex");
+
+  it("matches the recorded SHA-256 sums exactly, and nothing else is in the directory", () => {
+    const lines = read(`${dir}/SHA256SUMS`).trim().split("\n").map((line) => /^([0-9a-f]{64}) {2}(\S+)$/.exec(line) as RegExpExecArray);
+    expect(lines.every(Boolean)).toBe(true);
+    for (const [, sum, file] of lines) expect(hex(file), `${file}: regenerate SHA256SUMS (see VENDORED.md)`).toBe(sum);
+    const listed = lines.map((m) => m[2]).sort();
+    expect(readdirSync(join(ROOT, dir)).filter((f) => !["SHA256SUMS", "VENDORED.md", ".gitattributes"].includes(f)).sort()).toEqual(listed);
+    expect(read(`${dir}/VENDORED.md`)).toContain("swagger-ui-dist@5.36.0");
+    expect(read(`${dir}/.gitattributes`)).toContain("* -text");
+  });
+
+  it("loads only same-origin files and never contacts a third party or the public validator", () => {
+    expect(html + initializer).not.toMatch(/https?:\/\//);
+    expect(html).not.toMatch(/<script(?![^>]*\bsrc="\/docs\/)[^>]*>|onload=|onclick=/);
+    expect(initializer).toContain('url: "/docs/openapi.json"');
+    expect(initializer).toContain("validatorUrl: null");
+  });
+
+  it("keeps credentials in page memory only and sends requests nowhere but this origin", () => {
+    expect(initializer).toContain("persistAuthorization: false");
+    expect(initializer).not.toMatch(/localStorage|sessionStorage|document\.cookie|indexedDB|oauth2|fetch\(|XMLHttpRequest|sendBeacon/);
+    expect(initializer).toContain("window.location.origin");
+    expect(initializer).toContain('supportedSubmitMethods: ["get"]');
   });
 });
 
@@ -441,7 +499,7 @@ describe("real API with hostile stored data, checked through the external script
     async function startCaddy(upstreamPort: number): Promise<number> {
       const port = await freePort();
       caddy = spawn(caddyBin as string, ["run", "--config", join(ROOT, "ops/ingress/Caddyfile"), "--adapter", "caddyfile"], {
-        env: { PATH: process.env.PATH ?? "", HOME: tmpdir(), DUSK_API_SITE: `http://127.0.0.1:${port}`, DUSK_API_UPSTREAM: `127.0.0.1:${upstreamPort}` },
+        env: { PATH: process.env.PATH ?? "", HOME: tmpdir(), DUSK_API_SITE: `http://127.0.0.1:${port}`, DUSK_API_UPSTREAM: `127.0.0.1:${upstreamPort}`, DUSK_DOCS_ROOT: join(ROOT, "ops/ingress/docs-site"), DUSK_SPEC_ROOT: join(ROOT, "docs/api") },
         stdio: ["ignore", "pipe", "pipe"],
       });
       caddy.stdout?.on("data", (c) => log.push(String(c)));
@@ -505,6 +563,49 @@ describe("real API with hostile stored data, checked through the external script
       },
     );
 
+    it("serves the documentation page and its pinned files itself, without any credential, with a same-origin CSP", async () => {
+      for (const [path, file, type] of [["/docs", "index.html", "text/html"], ["/docs/swagger-ui.css", "swagger-ui.css", "text/css"], ["/docs/swagger-ui-bundle.js", "swagger-ui-bundle.js", "javascript"], ["/docs/swagger-initializer.js", "swagger-initializer.js", "javascript"]]) {
+        const reply = await ingress(path, { key: null });
+        expect(reply.status, path).toBe(200);
+        expect(reply.headers["content-type"]).toContain(type);
+        expect(reply.text).toBe(readFileSync(join(ROOT, "ops/ingress/docs-site", file), "utf8"));
+        expect(reply.headers["content-security-policy"]).toContain("connect-src 'self'");
+        expect(reply.headers["x-frame-options"]).toBe("DENY");
+        expect(reply.headers["cache-control"]).toBe("no-cache");
+        expect(reply.headers.server).toBeUndefined();
+      }
+    });
+
+    it("serves docs/api/openapi.json byte for byte as the single specification", async () => {
+      const reply = await ingress("/docs/openapi.json", { key: null });
+      expect(reply.status).toBe(200);
+      expect(reply.text).toBe(readFileSync(join(ROOT, "docs/api/openapi.json"), "utf8"));
+      expect(JSON.parse(reply.text).components.securitySchemes.serviceKey).toMatchObject({ type: "http", scheme: "bearer" });
+    });
+
+    it.each(["/docs/", "/DOCS", "/docs/index.html", "/docs/LICENSE", "/docs/SHA256SUMS", "/docs/VENDORED.md", "/docs/Swagger-UI.css", "/docs/openapi.json/x", "/docs/../Caddyfile", "/docs/%2e%2e/%2e%2e/Caddyfile", "/docs/swagger-ui-bundle.js.map", "/docsx"])(
+      "answers %s itself with a 404 envelope",
+      async (path) => {
+        const reply = await ingress(path);
+        expect(reply.status).toBe(404);
+        expect(JSON.parse(reply.text).error.code).toBe("not_found");
+      },
+    );
+
+    it.each(["POST", "PUT", "DELETE", "PATCH", "OPTIONS"])("rejects %s on /docs with 405 and Allow: GET", async (method) => {
+      const reply = await ingress("/docs", { method });
+      expect(reply.status).toBe(405);
+      expect(reply.headers.allow).toBe("GET");
+    });
+
+    it("keeps API responses uncacheable and the API routes' own contract unchanged by the documentation routes", async () => {
+      const reply = await ingress("/api/v1/commands");
+      expect(reply.status).toBe(200);
+      expect(reply.headers["cache-control"]).toMatch(/^no-store/);
+      expect(reply.headers["content-security-policy"]).toBeUndefined();
+      expect((await ingress("/api/v1/commands", { key: null })).status).toBe(401);
+    });
+
     it.each(["POST", "PUT", "DELETE", "PATCH", "OPTIONS"])("rejects %s on a real route with 405 and Allow: GET", async (method) => {
       const reply = await ingress("/api/v1/commands", { method });
       expect(reply.status).toBe(405);
@@ -532,6 +633,10 @@ describe("real API with hostile stored data, checked through the external script
       await send("/api/v1/fwa/layouts?townhall=SENT_QVAL&SENT_QKEY=1");
       await send("/api/v1/commands/SENT_PATH_x?SENT_QKEY=SENT_QVAL");
       await send("/SENT_PATH_x");
+      await send("/docs?SENT_QKEY=SENT_QVAL");
+      await send("/docs/openapi.json?SENT_QKEY=SENT_QVAL");
+      await send("/docs/SENT_PATH_x?SENT_QKEY=SENT_QVAL");
+      await send("/docs?SENT_QKEY=SENT_QVAL", { method: "POST" });
       await send("/api/v1/commands?SENT_QKEY=SENT_QVAL", { method: "POST" });
       await send("/api/v1/commands?SENT_QKEY=SENT_QVAL", { method: "GET", body: "SENT_BODY".repeat(500), headers: { "Content-Length": String(9 * 500) } });
       await send("/api/v1/commands", { headers: { Host: "SENT_HOST.example" } });
@@ -549,6 +654,7 @@ describe("real API with hostile stored data, checked through the external script
       log.length = 0;
       expect((await ingress("/api/v1/commands")).status).toBe(200);
       expect((await ingress("/api/v1/fwa/layouts?townhall=18")).status).toBe(200);
+      expect((await ingress("/docs", { key: null })).status).toBe(200);
       await attack(front);
       const output = log.join("");
       for (const marker of [...MARKERS, KEY, "townhall"]) expect(output).not.toContain(marker);
@@ -560,7 +666,8 @@ describe("real API with hostile stored data, checked through the external script
       }
       expect(lines.some((line) => line.status === 200 && line.route === "commands")).toBe(true);
       expect(lines.some((line) => line.status === 200 && line.route === "fwa/layouts")).toBe(true);
-      expect(lines.every((line) => line.route === null || ["commands", "fwa/layouts"].includes(line.route))).toBe(true);
+      expect(lines.some((line) => line.status === 200 && line.route === "docs")).toBe(true);
+      expect(lines.every((line) => line.route === undefined || line.route === null || ["commands", "fwa/layouts", "docs"].includes(line.route))).toBe(true);
     });
 
     it("keeps the same guarantee in the error logger while the app is down", async () => {

@@ -1,8 +1,12 @@
-# Dusk API HTTPS ingress. Public routes: GET /api/v1/commands and GET /api/v1/fwa/layouts only.
-# Everything else is answered here and never reaches the bot. See docs/runbooks/dusk-api-https-ingress.md.
+# Dusk API HTTPS ingress. Public routes: GET /api/v1/commands and GET /api/v1/fwa/layouts (proxied
+# to the bot) and the static documentation GET /docs plus four fixed files beneath it (served here,
+# never by the bot). Everything else is answered here and never reaches the bot.
+# See docs/runbooks/dusk-api-https-ingress.md.
 #
 # DUSK_API_SITE      production: api.duskhq.xyz (Caddy obtains and renews the certificate itself)
 # DUSK_API_UPSTREAM  production: clashcookies-app:8081 (private Docker network name, never published)
+# DUSK_DOCS_ROOT    documentation page and pinned Swagger UI files (default /srv/docs)
+# DUSK_SPEC_ROOT    directory holding only openapi.json, the repository's docs/api/openapi.json (default /srv/spec)
 # Tests set DUSK_API_SITE to an http:// address so no certificate is needed.
 {
 	admin off
@@ -48,14 +52,12 @@
 			}
 		}
 	}
-	log_append route {http.regexp.routes.1}
 
 	header {
 		-Server
 		Strict-Transport-Security "max-age=31536000"
 		X-Content-Type-Options nosniff
 		Referrer-Policy no-referrer
-		Cache-Control no-store
 	}
 
 	# The API accepts no request body.
@@ -67,6 +69,8 @@
 	@routes path_regexp ^/api/v1/(commands|fwa/layouts)$
 
 	handle @routes {
+		log_append route {http.regexp.routes.1}
+		header Cache-Control no-store
 		@notGet not method GET
 		handle @notGet {
 			header Allow GET
@@ -86,6 +90,42 @@
 			# A short deadline for a restarting app, so callers get a clean 503 quickly.
 			lb_try_duration 2s
 			lb_try_interval 250ms
+		}
+	}
+
+	# Interactive documentation: a fixed, case-sensitive allow-list of five paths, static files only, GET only.
+	# The page, its pinned assets and the specification all come from this origin, so Try it out
+	# is same-origin (no CORS) and the page can be locked to this origin by CSP.
+	@docs path_regexp ^/docs(/(openapi\.json|swagger-ui-bundle\.js|swagger-ui\.css|swagger-initializer\.js))?$
+	handle @docs {
+		@docsNotGet not method GET
+		handle @docsNotGet {
+			header Allow GET
+			error "method not allowed" 405
+		}
+		log_append route docs
+		header {
+			Cache-Control "no-cache"
+			Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+			X-Frame-Options DENY
+			Cross-Origin-Resource-Policy same-origin
+		}
+		@docsSpec path /docs/openapi.json
+		handle @docsSpec {
+			rewrite * /openapi.json
+			root * {$DUSK_SPEC_ROOT:/srv/spec}
+			file_server
+		}
+		@docsPage path /docs
+		handle @docsPage {
+			rewrite * /
+			root * {$DUSK_DOCS_ROOT:/srv/docs}
+			file_server
+		}
+		handle {
+			uri strip_prefix /docs
+			root * {$DUSK_DOCS_ROOT:/srv/docs}
+			file_server
 		}
 	}
 

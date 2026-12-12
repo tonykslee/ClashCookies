@@ -3,6 +3,7 @@
 Read-only, server-to-server API served by the Dusk bot process. Tracking issue: [#2292](https://github.com/tonykslee/ClashCookies/issues/2292).
 
 - Contract: [openapi.json](openapi.json) (OpenAPI 3.1: schemas, parameters, errors)
+- Interactive documentation: `https://api.duskhq.xyz/docs` (Swagger UI with Try it out and Bearer authorization). It serves this `openapi.json` as is; see [below](#interactive-documentation).
 - Synthetic examples: [commands.json](examples/commands.json), [fwa-layouts.json](examples/fwa-layouts.json)
 
 **Status:** implemented and disabled by default. The hosted base URL will be `https://api.duskhq.xyz/api/v1`. HTTPS ingress is prepared in the repository ([runbook](../runbooks/dusk-api-https-ingress.md)) but not yet active; production activation needs the owner's approval, so the URL does not answer until it is announced in [#2292](https://github.com/tonykslee/ClashCookies/issues/2292).
@@ -16,6 +17,10 @@ curl -H "Authorization: Bearer $DUSK_API_KEY" "https://api.duskhq.xyz/api/v1/fwa
 ```
 
 Keep the key in a server-side secret (a Vercel environment variable, never `NEXT_PUBLIC_*` and never browser code). Without a valid key every route returns `401`. Only `GET /api/v1/commands` and `GET /api/v1/fwa/layouts` exist; anything else is `404` (`405` for other methods). If Dusk is restarting or unavailable the response is `503` with the standard error envelope; keep serving your last good copy.
+
+## Interactive documentation
+
+`https://api.duskhq.xyz/docs` (live only once the ingress is activated) renders [openapi.json](openapi.json) with Swagger UI. Press **Authorize**, paste a service key, then use **Try it out**. The page is static, served by the ingress with pinned local files (no CDN, no extra service), and calls the API from the same origin. The key is kept in page memory only: nothing is stored in the browser, a reload forgets it, and requests go nowhere but this server. Reading the page needs no key; every API call still does. Treat it as a tool for you at your own keyboard: your website must still call the API from server code, because no CORS headers are sent.
 
 ## Endpoints
 

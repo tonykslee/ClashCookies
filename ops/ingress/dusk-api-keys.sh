@@ -10,9 +10,10 @@
 #
 # IMPORTANT: the file is applied only by an owner-approved ACTIVATION, which starts a fresh container
 # from the file as it is at that moment. The lifecycle's committed-runtime restart compares the running
-# container with the current file and REFUSES an edited one. So edit the file only inside an approved
-# activation window, before dispatching it (docs/runbooks/dusk-api-https-ingress.md). Needs only bash,
-# openssl and sha256sum. Key values are handled by shell builtins and pipes only, never as arguments of
+# container with the current file and REFUSES an edited one. So edit the file only immediately before
+# starting an approved launcher run (it does not pause before dispatch), after keeping a private backup,
+# and follow the recovery rules in docs/runbooks/dusk-api-https-ingress.md. Needs only bash, openssl and
+# sha256sum. Key values are handled by shell builtins and pipes only, never as arguments of
 # another process (arguments are visible in the process list); the tests enforce this.
 set -euo pipefail
 umask 077
