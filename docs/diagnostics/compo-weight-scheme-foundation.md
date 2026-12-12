@@ -13,6 +13,9 @@ Status: implemented on the feature branch; not merged, deployed or activated. Au
 - ACTUAL/WAR classify member weights with the active scheme, so a generation built under a different weight definition is **withheld** from roster comparison (`resolveNativeComparisonInterpretation`) rather than compared with mismatched counts. It stays readable: `/compo heatmapref` renders it with its own scheme columns. Reclassifying under the generation's scheme is not done (would need raw weights at the service layer).
 - Optional display groups are shown when any optional group's bucket is observed (not only TH19).
 
+## Final correction (legacy fallback under a non-v1 scheme)
+Legacy HeatMapRef targets are v1-shaped. When the active scheme is not exactly v1 (`isLegacyHeatMapRefCompatible`), ACTUAL and WAR never match them to active-scheme counts: ACTUAL runs in the existing "reference unavailable" mode, and WAR drops the legacy band match. Factual active-scheme counts stay visible (RAW; optional groups such as TH20/TH21 as observed counts) and every delta is UNKNOWN (`?`). WAR headers and rows are built from the active scheme's display columns, so observed newer buckets are not omitted. v1 behavior is unchanged.
+
 ## Compatibility
 - v1 outputs are byte-identical: the v1 bucket-definition fingerprint (`96fa5cf0…f4ba`) and the derived native profile are pinned by tests against the previous values. Legacy-v1 profile, deferment precedence and roster-evidence code are untouched.
 - Types: `HeatMapRef` parameters in the projection/advice engines widened to `CompoProjectionReference` (a structural supertype); legacy rows still satisfy it.

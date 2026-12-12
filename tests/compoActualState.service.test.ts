@@ -2171,7 +2171,7 @@ describe("CompoActualStateService", () => {
     const V2_REF = { schemeId: "fwa-defensive-weight", version: "v2-synthetic", bucketDefinitionVersion: "compo-war-buckets-v2-synthetic", active: true };
 
     /** Re-import the service graph with a synthetic active TH20/TH21 scheme and its registered policy. */
-    async function loadWithSyntheticActiveScheme() {
+    async function loadWithSyntheticActiveScheme(variant: "th20-th21" | "moved-boundaries" = "th20-th21") {
       vi.resetModules();
       const actualScheme = await vi.importActual<typeof import("../src/helper/compoWeightScheme")>("../src/helper/compoWeightScheme");
       const actualPolicy = await vi.importActual<typeof import("../src/helper/nativeProvisionalPolicyRegistry")>("../src/helper/nativeProvisionalPolicyRegistry");
@@ -2179,12 +2179,17 @@ describe("CompoActualStateService", () => {
         schemeId: "fwa-defensive-weight",
         version: "v2-synthetic",
         bucketDefinitionVersion: "compo-war-buckets-v2-synthetic",
-        optionalDisplayGroupIds: ["TH21", "TH20", "TH19"],
-        bands: [
-          { bucket: "TH21", minInclusive: 201000, maxInclusive: 210000 },
-          { bucket: "TH20", minInclusive: 191000, maxInclusive: 200000 },
-          ...actualScheme.COMPO_WEIGHT_SCHEME_V1.bands,
-        ],
+        optionalDisplayGroupIds: variant === "th20-th21" ? ["TH21", "TH20", "TH19"] : ["TH19"],
+        bands: variant === "th20-th21"
+          ? [
+              { bucket: "TH21", minInclusive: 201000, maxInclusive: 210000 },
+              { bucket: "TH20", minInclusive: 191000, maxInclusive: 200000 },
+              ...actualScheme.COMPO_WEIGHT_SCHEME_V1.bands,
+            ]
+          : actualScheme.COMPO_WEIGHT_SCHEME_V1.bands.map((band) =>
+              band.bucket === "TH19" ? { ...band, minInclusive: 186000 }
+                : band.bucket === "TH18" ? { ...band, maxInclusive: 185000 }
+                : band),
       });
       vi.doMock("../src/helper/compoWeightScheme", () => ({
         ...actualScheme,
@@ -2299,6 +2304,39 @@ describe("CompoActualStateService", () => {
       const auto = await new service.CompoActualStateService().readState("guild-1", { view: "auto" });
       expect(auto.contentLines.join("\n")).not.toContain("provisional native targets");
       expect(auto.stateRows?.[0]).not.toContain("TH20");
+    });
+
+    it("never compares active-scheme counts with an available legacy reference (TH20/TH21 accounts)", async () => {
+      const { service } = await loadWithSyntheticActiveScheme();
+      seedRoster("#2RVV0L0VP", [...Array(3).fill(205000), ...Array(5).fill(195000), ...Array(42).fill(150000)]);
+      // A validated legacy reference that would otherwise yield TH15 delta -8 and 0 elsewhere.
+      prismaMock.heatMapRef.findMany.mockResolvedValue([makeHeatMapRef({ th15Count: 50 })]);
+      prismaMock.nativeHeatMapReferenceHead = undefined;
+
+      const auto = await new service.CompoActualStateService().readState("guild-1", { view: "auto" });
+      const header = auto.stateRows![0]!;
+      const row = auto.stateRows![1]!;
+      expect(header.slice(6)).toEqual(["TH21", "TH20", "TH19", "TH18", "TH17", "TH16", "TH15", "TH14", "<=TH13"]);
+      // Factual optional counts survive; every legacy delta is UNKNOWN.
+      expect(row.slice(6, 9)).toEqual(["3", "5", "0"]);
+      expect(row.slice(9)).toEqual(Array(6).fill("?"));
+      expect(auto.contentLines.join("\n")).toContain("incompatible with the active weight scheme");
+
+      const raw = await new service.CompoActualStateService().readState("guild-1", { view: "raw" });
+      expect(raw.stateRows![1]!.slice(5)).toEqual(["3", "5", "0", "0", "0", "0", "42", "0", "0"]);
+    });
+
+    it("never compares counts classified under changed weight boundaries with legacy targets", async () => {
+      const { service } = await loadWithSyntheticActiveScheme("moved-boundaries");
+      seedRoster("#2RVV0L0VP", [...Array(1).fill(186500), ...Array(49).fill(183000)]);
+      // Under v1 boundaries 183000 is TH18; a legacy TH18=49 target would have produced a misleading 0 delta.
+      prismaMock.heatMapRef.findMany.mockResolvedValue([makeHeatMapRef({ th18Count: 49, th15Count: 1 })]);
+      prismaMock.nativeHeatMapReferenceHead = undefined;
+      const auto = await new service.CompoActualStateService().readState("guild-1", { view: "auto" });
+      const header = auto.stateRows![0]!;
+      const row = auto.stateRows![1]!;
+      expect(header.slice(6)).toEqual(["TH19", "TH18", "TH17", "TH16", "TH15", "TH14", "<=TH13"]);
+      expect(row.slice(6)).toEqual(["1", "?", "?", "?", "?", "?", "?"]);
     });
 
     it("keeps unregistered or absent generation schemes UNKNOWN (no native comparison)", async () => {

@@ -52,7 +52,7 @@ import {
   readNativeCompoProjectionReferenceCount,
   resolveNativeComparisonInterpretation,
 } from "../helper/nativeCompoComparison";
-import { ACTIVE_COMPO_WEIGHT_SCHEME, deriveSchemeDisplayColumns, type CompoSchemeDisplayColumn, type CompoWeightScheme } from "../helper/compoWeightScheme";
+import { ACTIVE_COMPO_WEIGHT_SCHEME, deriveSchemeDisplayColumns, isLegacyHeatMapRefCompatible, type CompoSchemeDisplayColumn, type CompoWeightScheme } from "../helper/compoWeightScheme";
 import { NativeHeatMapReferencePublicationService } from "./NativeHeatMapReferencePublicationService";
 import {
   getConfiguredClanMembersCadenceMinutes,
@@ -1275,8 +1275,11 @@ export class CompoActualStateService {
       sourceVersion: null,
       warning: null,
     };
-    const referenceMode: CompoActualStateReferenceMode =
-      context.referenceAvailability.status === "validated"
+    // Legacy targets are v1-shaped: under any other active scheme they are never compared with active-scheme counts.
+    const legacyTargetsIncompatible = !isLegacyHeatMapRefCompatible(ACTIVE_COMPO_WEIGHT_SCHEME);
+    const referenceMode: CompoActualStateReferenceMode = legacyTargetsIncompatible
+      ? "unavailable"
+      : context.referenceAvailability.status === "validated"
         ? "current"
         : historicalReferenceAvailability.status === "verified"
           ? "historical"
@@ -1399,13 +1402,19 @@ export class CompoActualStateService {
       );
     }
     if (displayNativeComparison) contentLines.push(displayNativeComparison.summaryLine);
-    const imageNotice = buildHeatMapRefUnknownNotice(
-      displayNativeComparison ? { status: "validated", warning: null } as HeatMapRefReferenceAvailability : context.referenceAvailability,
-      historicalReferenceAvailability,
-      referenceMode,
-      view,
-      unsupportedTh19Comparisons.length,
-    );
+    const incompatibleLegacyNotice = legacyTargetsIncompatible && !displayNativeComparison && view !== "raw";
+    if (incompatibleLegacyNotice) {
+      contentLines.push("Legacy HeatMapRef targets are incompatible with the active weight scheme; target comparisons remain UNKNOWN.");
+    }
+    const imageNotice = incompatibleLegacyNotice
+      ? "TH comparisons unavailable - legacy HeatMapRef incompatible with the active weight scheme"
+      : buildHeatMapRefUnknownNotice(
+          displayNativeComparison ? { status: "validated", warning: null } as HeatMapRefReferenceAvailability : context.referenceAvailability,
+          historicalReferenceAvailability,
+          referenceMode,
+          view,
+          unsupportedTh19Comparisons.length,
+        );
 
     return {
       stateRows: [

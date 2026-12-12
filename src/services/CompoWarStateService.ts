@@ -28,7 +28,7 @@ import {
   resolveNativeComparisonInterpretation,
   type NativeCompoComparison,
 } from "../helper/nativeCompoComparison";
-import { ACTIVE_COMPO_WEIGHT_SCHEME, deriveSchemeDisplayColumns, type CompoWeightScheme } from "../helper/compoWeightScheme";
+import { ACTIVE_COMPO_WEIGHT_SCHEME, deriveSchemeDisplayColumns, isLegacyHeatMapRefCompatible, type CompoWeightScheme } from "../helper/compoWeightScheme";
 
 type CollapsedStateRow = {
   clanName: string;
@@ -289,13 +289,14 @@ export async function loadCompoWarStateContext(
     }
     const clanMembers = membersByTag.get(clanTag) ?? [];
     const effectiveWeight = parent.totalEffectiveWeight;
+    // Legacy targets are v1-shaped; under another active scheme they are never matched to active-scheme counts.
     const heatMapRef =
-      effectiveWeight === null ? null : findHeatMapRefForWeight(availableRefs, effectiveWeight);
+      effectiveWeight === null || !isLegacyHeatMapRefCompatible(ACTIVE_COMPO_WEIGHT_SCHEME) ? null : findHeatMapRefForWeight(availableRefs, effectiveWeight);
     const ineligibleReason = getIneligibleReason({
       parent,
       memberCount: clanMembers.length,
       heatMapRef,
-      allowMissingHeatMapRef: referenceAvailability.status !== "validated",
+      allowMissingHeatMapRef: referenceAvailability.status !== "validated" || !isLegacyHeatMapRefCompatible(ACTIVE_COMPO_WEIGHT_SCHEME),
     });
     const displayName =
       parent.clanName?.trim() ||
@@ -352,7 +353,7 @@ export async function loadCompoWarStateContext(
     skipped,
     overview,
     clans,
-    heatMapRefs: availableRefs,
+    heatMapRefs: isLegacyHeatMapRefCompatible(ACTIVE_COMPO_WEIGHT_SCHEME) ? availableRefs : [],
     referenceAvailability,
   };
 }
@@ -397,6 +398,8 @@ export class CompoWarStateService {
       ),
     );
     const includeTh19 = observedTh19 || Boolean(nativeComparison);
+    const legacyIncompatible = !isLegacyHeatMapRefCompatible(ACTIVE_COMPO_WEIGHT_SCHEME);
+    const activeColumns = deriveSchemeDisplayColumns(ACTIVE_COMPO_WEIGHT_SCHEME);
     for (const clan of context.clans) {
       const collapsed = buildCollapsedStateRow({
         clanName: clan.clanName,
@@ -407,6 +410,21 @@ export class CompoWarStateService {
         heatMapRef: clan.heatMapRef,
         includeTh19,
       });
+      if (!nativeComparison && legacyIncompatible) {
+        // Factual active-scheme counts for optional groups; every delta against legacy targets is UNKNOWN.
+        renderableRows.push([
+          collapsed.clanName,
+          collapsed.totalWeight,
+          collapsed.missingWeights,
+          collapsed.players,
+          ...activeColumns
+            .filter((column) => includeTh19 || !column.optional)
+            .map((column) => column.optional
+              ? `${column.sourceBuckets.reduce((sum, bucket) => sum + ((clan.bucketCounts as Record<string, number | undefined>)[bucket] ?? 0), 0)}`
+              : "?"),
+        ]);
+        continue;
+      }
       renderableRows.push(appendNativeWarColumns([
         collapsed.clanName,
         collapsed.totalWeight,
@@ -435,6 +453,9 @@ export class CompoWarStateService {
       contentLines.push(`Reference warning: ${context.referenceAvailability.warning}`);
     }
     if (nativeComparison) contentLines.push(nativeComparison.summaryLine);
+    if (legacyIncompatible && !nativeComparison) {
+      contentLines.push("Legacy HeatMapRef targets are incompatible with the active weight scheme; TH delta columns are UNKNOWN (?).");
+    }
 
     if (renderableRows.length === 0) {
       contentLines.push("No DB-backed WAR roster snapshots are currently renderable.");
@@ -454,8 +475,8 @@ export class CompoWarStateService {
           "Total",
           "Missing",
           "Players",
-          ...(nativeComparison
-            ? deriveSchemeDisplayColumns(nativeComparison.scheme)
+          ...(nativeComparison || legacyIncompatible
+            ? deriveSchemeDisplayColumns(nativeComparison?.scheme ?? ACTIVE_COMPO_WEIGHT_SCHEME)
                 .filter((column) => includeTh19 || !column.optional)
                 .map((column) => column.id)
             : [

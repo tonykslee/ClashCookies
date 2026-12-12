@@ -683,4 +683,73 @@ describe("CompoWarStateService", () => {
     expect(result.contentLines.join("\n")).toContain("normalized target evidence could not be read");
     expect(result.contentLines.join("\n")).toContain("Reference warning:");
   });
+
+  describe("non-v1 active weight scheme with an available legacy reference", () => {
+    async function loadWarWithScheme(variant: "th20-th21" | "moved-boundaries") {
+      vi.resetModules();
+      const actual = await vi.importActual<typeof import("../src/helper/compoWeightScheme")>("../src/helper/compoWeightScheme");
+      const v1 = actual.COMPO_WEIGHT_SCHEME_V1;
+      const scheme = actual.createCompoWeightScheme({
+        schemeId: "fwa-defensive-weight",
+        version: `${variant}-synthetic`,
+        bucketDefinitionVersion: `compo-war-buckets-${variant}-synthetic`,
+        optionalDisplayGroupIds: variant === "th20-th21" ? ["TH21", "TH20", "TH19"] : ["TH19"],
+        bands: variant === "th20-th21"
+          ? [
+              { bucket: "TH21", minInclusive: 201000, maxInclusive: 210000 },
+              { bucket: "TH20", minInclusive: 191000, maxInclusive: 200000 },
+              ...v1.bands,
+            ]
+          : v1.bands.map((band) =>
+              band.bucket === "TH19" ? { ...band, minInclusive: 186000 }
+                : band.bucket === "TH18" ? { ...band, maxInclusive: 185000 }
+                : band),
+      });
+      vi.doMock("../src/helper/compoWeightScheme", () => ({
+        ...actual,
+        ACTIVE_COMPO_WEIGHT_SCHEME: scheme,
+        COMPO_WEIGHT_SCHEME_REGISTRY: [v1, scheme],
+      }));
+      return import("../src/services/CompoWarStateService");
+    }
+
+    function seed(weights: number[]) {
+      prismaMock.trackedClan.findMany.mockResolvedValue([{ tag: "#AAA111", name: "Alpha Clan-war" }]);
+      prismaMock.fwaTrackedClanWarRosterCurrent.findMany.mockResolvedValue([
+        makeParent({ clanTag: "#AAA111", clanName: "Alpha Clan-war", totalEffectiveWeight: 8_100_000 }),
+      ]);
+      prismaMock.fwaTrackedClanWarRosterMemberCurrent.findMany.mockResolvedValue(
+        weights.map((weight, index) => makeMember({ clanTag: "#AAA111", position: index + 1, townHall: 18, rawWeight: weight, effectiveWeight: weight })),
+      );
+      // A validated legacy reference covering the roster total.
+      prismaMock.heatMapRef.findMany.mockResolvedValue([makeHeatMapRef({ th15Count: 50 })]);
+    }
+
+    it("includes observed TH20/TH21 buckets and marks legacy deltas UNKNOWN", async () => {
+      const { CompoWarStateService } = await loadWarWithScheme("th20-th21");
+      seed([...Array(3).fill(205000), ...Array(5).fill(195000), ...Array(42).fill(150000)]);
+      const result = await new CompoWarStateService({ runTracked: vi.fn() } as any).readState();
+      expect(result.stateRows).toEqual([
+        ["Clan", "Total", "Missing", "Players", "TH21", "TH20", "TH19", "TH18", "TH17", "TH16", "TH15", "TH14", "<=TH13"],
+        ["Alpha Clan", "8,100,000", "0", "50", "3", "5", "0", "?", "?", "?", "?", "?", "?"],
+      ]);
+      expect(result.contentLines.join("\n")).toContain("incompatible with the active weight scheme");
+    });
+
+    it("does not compare counts classified under changed boundaries with legacy targets", async () => {
+      const { CompoWarStateService } = await loadWarWithScheme("moved-boundaries");
+      seed([186500, ...Array(49).fill(183000)]);
+      prismaMock.heatMapRef.findMany.mockResolvedValue([makeHeatMapRef({ th18Count: 49, th15Count: 1 })]);
+      const result = await new CompoWarStateService({ runTracked: vi.fn() } as any).readState();
+      expect(result.stateRows?.[1]).toEqual(["Alpha Clan", "8,100,000", "0", "50", "1", "?", "?", "?", "?", "?", "?"]);
+    });
+
+    it("keeps weights outside every active range UNKNOWN (clan withheld, not guessed)", async () => {
+      const { CompoWarStateService } = await loadWarWithScheme("th20-th21");
+      seed([200500, ...Array(49).fill(150000)]);
+      const result = await new CompoWarStateService({ runTracked: vi.fn() } as any).readState();
+      expect(result.renderableClanTags).toEqual([]);
+      expect(result.contentLines.join("\n")).toContain("unresolved effective weights");
+    });
+  });
 });

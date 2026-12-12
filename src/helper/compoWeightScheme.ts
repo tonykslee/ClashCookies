@@ -290,3 +290,12 @@ export function evaluateCompoGenerationEligibility(interpretation: CompoWeightSc
     reasons: [...(interpretation.active ? [] : ["weight_scheme_not_active"]), "operational_activation_not_approved"],
   };
 }
+
+/**
+ * Legacy HeatMapRef targets are v1-shaped (fixed buckets, no TH19+ targets). They may only be compared
+ * with roster counts classified under the exact v1 definition; any other active scheme makes the
+ * comparison UNKNOWN while factual active-scheme counts stay visible.
+ */
+export function isLegacyHeatMapRefCompatible(scheme: CompoWeightScheme = ACTIVE_COMPO_WEIGHT_SCHEME): boolean {
+  return computeCompoWeightSchemeFingerprint(scheme) === computeCompoWeightSchemeFingerprint(COMPO_WEIGHT_SCHEME_V1);
+}
