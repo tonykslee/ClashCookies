@@ -1,4 +1,5 @@
 import type { FwaTrackedClanWarRosterMemberCurrent } from "@prisma/client";
+import { ACTIVE_COMPO_WEIGHT_SCHEME, deriveSchemeDisplayColumns } from "./compoWeightScheme";
 import {
   type CompoWarDisplayBucket,
   type CompoWarWeightBucket,
@@ -13,28 +14,23 @@ export type CompoWarDisplayBucketCounts = Record<Exclude<CompoWarDisplayBucket, 
   TH19?: number;
 };
 
-export const EMPTY_COMPO_WAR_BUCKET_COUNTS: CompoWarBucketCounts = {
-  TH18: 0,
-  TH17: 0,
-  TH16: 0,
-  TH15: 0,
-  TH14: 0,
-  TH13: 0,
-  TH12: 0,
-  TH11: 0,
-  TH10: 0,
-  TH9: 0,
-  TH8_OR_LOWER: 0,
-};
+/** Zeroed counts derived from the active weight scheme; optional display groups appear only once observed. */
+function buildEmptyCounts(): Record<string, number> {
+  const optional = new Set(ACTIVE_COMPO_WEIGHT_SCHEME.optionalDisplayGroupIds);
+  return Object.fromEntries(
+    ACTIVE_COMPO_WEIGHT_SCHEME.bands
+      .filter((band) => !optional.has(band.displayGroupId))
+      .map((band) => [band.bucket, 0]),
+  );
+}
 
-export const EMPTY_COMPO_WAR_DISPLAY_BUCKET_COUNTS: CompoWarDisplayBucketCounts = {
-  TH18: 0,
-  TH17: 0,
-  TH16: 0,
-  TH15: 0,
-  TH14: 0,
-  "<=TH13": 0,
-};
+export const EMPTY_COMPO_WAR_BUCKET_COUNTS = buildEmptyCounts() as CompoWarBucketCounts;
+
+export const EMPTY_COMPO_WAR_DISPLAY_BUCKET_COUNTS = Object.fromEntries(
+  deriveSchemeDisplayColumns(ACTIVE_COMPO_WEIGHT_SCHEME)
+    .filter((column) => !column.optional)
+    .map((column) => [column.id, 0]),
+) as CompoWarDisplayBucketCounts;
 
 /** Purpose: count granular WAR compo buckets from persisted effective member weights. */
 export function buildCompoWarBucketCounts(

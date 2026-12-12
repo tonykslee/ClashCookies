@@ -1720,7 +1720,7 @@ function formatCompoAdviceSignedDistance(value: number | null): string {
 function formatCompoAdviceBandMidpointLine(input: {
   currentWeight: number | null;
   targetBandMidpoint: number | null;
-  selectedHeatMapRef: HeatMapRef | null;
+  selectedHeatMapRef: Pick<HeatMapRef, "weightMinInclusive" | "weightMaxInclusive"> | null;
 }): string {
   const { currentWeight, targetBandMidpoint, selectedHeatMapRef } = input;
   if (

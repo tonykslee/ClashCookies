@@ -1,4 +1,4 @@
-import type { HeatMapRef } from "@prisma/client";
+import type { CompoProjectionReference } from "./compoCalculationProfile";
 import {
   collapseCompoWarBucketCountsForDisplay,
   EMPTY_COMPO_WAR_BUCKET_COUNTS,
@@ -14,7 +14,7 @@ import {
   getCompoProfileMaximumEstimatedWeightBound,
   getCompoProfileRepresentativeWeight,
   LEGACY_COMPO_CALCULATION_PROFILE,
-  NATIVE_PROVISIONAL_COMPOSITION_PROFILE,
+  isNativeReferenceProfile,
   projectCompoProfileCounts,
   resolveCompoProfileTargets,
   resolveLegacyProfileTargets,
@@ -89,7 +89,7 @@ export type CompoActualStateBaseMetrics = {
   /** Optional profile-space counts used by synthetic/profile-aware callers. */
   calculationCounts?: Readonly<Record<string, number>>;
   /** Optional profile-native reference reader; legacy HeatMapRef columns remain the default adapter. */
-  profileReferenceCountReader?: CompoProfileReferenceCountReader<HeatMapRef>;
+  profileReferenceCountReader?: CompoProfileReferenceCountReader<CompoProjectionReference>;
 };
 
 export type CompoActualStateProjection = {
@@ -103,7 +103,7 @@ export type CompoActualStateProjection = {
   deferredWeightCount: number;
   nMissing: number;
   displayCounts: CompoWarDisplayBucketCounts;
-  selectedHeatMapRef: HeatMapRef | null;
+  selectedHeatMapRef: CompoProjectionReference | null;
   deltaByBucket: Record<CompoWarDisplayBucket, number | null>;
   deviationScore: number | null;
   /** Target evidence is independent from factual observations and never inferred from selection alone. */
@@ -206,8 +206,8 @@ function buildCalculationDeltaByDisplay(input: {
 
 function getProfileTargetResolution(
   profile: CompoCalculationProfile,
-  heatMapRef: HeatMapRef | null,
-  readCount?: CompoProfileReferenceCountReader<HeatMapRef>,
+  heatMapRef: CompoProjectionReference | null,
+  readCount?: CompoProfileReferenceCountReader<CompoProjectionReference>,
 ) {
   if (profile === LEGACY_COMPO_CALCULATION_PROFILE) {
     return readCount
@@ -217,15 +217,16 @@ function getProfileTargetResolution(
   return resolveCompoProfileTargets({
     profile,
     reference: heatMapRef,
-    readCount: readCount ?? getCompoLegacyReferenceBucketCount,
+    // A native-generation profile never falls back to legacy HeatMapRef columns.
+    readCount: readCount ?? (isNativeReferenceProfile(profile) ? () => null : getCompoLegacyReferenceBucketCount),
   });
 }
 
 export function getSupportedCompoCalculationHeatMapRefs(
-  heatMapRefs: readonly HeatMapRef[],
+  heatMapRefs: readonly CompoProjectionReference[],
   profile: CompoCalculationProfile = LEGACY_COMPO_CALCULATION_PROFILE,
-  readCount?: CompoProfileReferenceCountReader<HeatMapRef>,
-): HeatMapRef[] {
+  readCount?: CompoProfileReferenceCountReader<CompoProjectionReference>,
+): CompoProjectionReference[] {
   return heatMapRefs.filter(
     (ref) => getProfileTargetResolution(profile, ref, readCount).status === "supported",
   );
@@ -269,9 +270,9 @@ function deriveCalculationCounts(input: {
 }
 
 function buildTargetCounts(
-  heatMapRef: HeatMapRef,
+  heatMapRef: CompoProjectionReference,
   profile: CompoCalculationProfile = LEGACY_COMPO_CALCULATION_PROFILE,
-  readCount?: CompoProfileReferenceCountReader<HeatMapRef>,
+  readCount?: CompoProfileReferenceCountReader<CompoProjectionReference>,
 ): { displayCounts: CompoWarDisplayBucketCounts; calculationCounts: Readonly<Record<string, number>> } | null {
   const resolved = getProfileTargetResolution(profile, heatMapRef, readCount);
   if (resolved.status !== "supported") return null;
@@ -285,14 +286,14 @@ function buildTargetCounts(
 
 /** Purpose: expose the exact target display counts implied by one HeatMapRef. */
 export function getCompoActualStateTargetDisplayCounts(
-  heatMapRef: HeatMapRef | null,
+  heatMapRef: CompoProjectionReference | null,
 ): CompoWarDisplayBucketCounts | null {
   return heatMapRef ? buildTargetCounts(heatMapRef)?.displayCounts ?? null : null;
 }
 
 /** Purpose: expose planner-friendly target bucket counts for one HeatMapRef, collapsing the low display band into TH13. */
 export function getCompoActualStateTargetBucketCounts(
-  heatMapRef: HeatMapRef | null,
+  heatMapRef: CompoProjectionReference | null,
 ): CompoWarBucketCounts | null {
   if (!heatMapRef) {
     return null;
@@ -312,9 +313,9 @@ export function getCompoActualStateTargetBucketCounts(
 
 export function getCompoActualStateDeltaByBucket(
   counts: CompoWarDisplayBucketCounts,
-  heatMapRef: HeatMapRef | null,
+  heatMapRef: CompoProjectionReference | null,
   profile: CompoCalculationProfile = LEGACY_COMPO_CALCULATION_PROFILE,
-  profileReferenceCountReader?: CompoProfileReferenceCountReader<HeatMapRef>,
+  profileReferenceCountReader?: CompoProfileReferenceCountReader<CompoProjectionReference>,
   calculationCounts?: Readonly<Record<string, number>>,
 ): Record<CompoWarDisplayBucket, number | null> {
   const result: Record<string, number | null> = {};
@@ -350,10 +351,10 @@ export function getCompoActualStateDeltaByBucket(
 /** Purpose: compute the spreadsheet-style weighted deviation score for one projected ACTUAL or WAR display state. */
 export function calculateCompoDeviationScore(input: {
   displayCounts: CompoWarDisplayBucketCounts;
-  heatMapRef: HeatMapRef | null;
+  heatMapRef: CompoProjectionReference | null;
   profile?: CompoCalculationProfile;
   calculationCounts?: Readonly<Record<string, number>>;
-  profileReferenceCountReader?: CompoProfileReferenceCountReader<HeatMapRef>;
+  profileReferenceCountReader?: CompoProfileReferenceCountReader<CompoProjectionReference>;
 }): number | null {
   const profile = input.profile ?? LEGACY_COMPO_CALCULATION_PROFILE;
   const unsupportedObserved =
@@ -393,7 +394,7 @@ export function isCompoActualStateDeviationHealthy(
 
 function getRepresentativeWeight(
   bucket: CompoWarDisplayBucket,
-  heatMapRef: HeatMapRef | null,
+  heatMapRef: CompoProjectionReference | null,
   profile: CompoCalculationProfile = LEGACY_COMPO_CALCULATION_PROFILE,
 ): number {
   const calculationBucket = profile.buckets.find(
@@ -408,7 +409,7 @@ function getRepresentativeWeight(
 /** Purpose: estimate one representative total-weight delta for a displayed ACTUAL/WAR bucket. */
 export function getCompoDisplayBucketRepresentativeWeight(
   bucket: CompoWarDisplayBucket,
-  heatMapRef: HeatMapRef | null,
+  heatMapRef: CompoProjectionReference | null,
   profile: CompoCalculationProfile = LEGACY_COMPO_CALCULATION_PROFILE,
 ): number {
   return getRepresentativeWeight(bucket, heatMapRef, profile);
@@ -477,10 +478,10 @@ export function buildUnavailableProjection(input: {
 function buildFillPlan(input: {
   displayCounts: CompoWarDisplayBucketCounts;
   nMissing: number;
-  heatMapRef: HeatMapRef | null;
+  heatMapRef: CompoProjectionReference | null;
   calculationCounts: Readonly<Record<string, number>>;
   profile: CompoCalculationProfile;
-  profileReferenceCountReader?: CompoProfileReferenceCountReader<HeatMapRef>;
+  profileReferenceCountReader?: CompoProfileReferenceCountReader<CompoProjectionReference>;
 }): FillPlan {
   const fillCounts = buildEmptyDisplayCounts();
   for (const displayBucket of getProfileDisplayBucketIds(input.profile)) {
@@ -538,7 +539,7 @@ function buildFillPlan(input: {
 
 function isProjectedTotalWithinBand(
   totalWeight: number,
-  heatMapRef: HeatMapRef | null,
+  heatMapRef: CompoProjectionReference | null,
 ): boolean {
   return Boolean(
     heatMapRef &&
@@ -569,7 +570,7 @@ function buildPlausibleNativeBandProjections(input: {
   view: "auto" | "best";
   base: CompoActualStateBaseMetrics;
   displayCounts: CompoWarDisplayBucketCounts;
-  heatMapRefs: readonly HeatMapRef[];
+  heatMapRefs: readonly CompoProjectionReference[];
   profile: CompoCalculationProfile;
   rawProjection: CompoActualStateProjection;
 }): CompoActualStateProjection[] {
@@ -634,10 +635,10 @@ function buildEstimatedProjectionForBand(input: {
   view: "auto" | "best";
   base: CompoActualStateBaseMetrics;
   displayCounts: CompoWarDisplayBucketCounts;
-  heatMapRef: HeatMapRef;
+  heatMapRef: CompoProjectionReference;
   profile: CompoCalculationProfile;
   calculationCounts: Readonly<Record<string, number>>;
-  profileReferenceCountReader?: CompoProfileReferenceCountReader<HeatMapRef>;
+  profileReferenceCountReader?: CompoProfileReferenceCountReader<CompoProjectionReference>;
 }): CompoActualStateProjection {
   const metadata = getValidatedProjectionMetadata(input.base);
   if (!metadata) {
@@ -736,14 +737,14 @@ function buildEstimatedProjectionForBand(input: {
 }
 
 function compareHeatMapRefResolvedFit(
-  left: HeatMapRef,
-  right: HeatMapRef,
+  left: CompoProjectionReference,
+  right: CompoProjectionReference,
   input: {
     displayCounts: CompoWarDisplayBucketCounts;
     resolvedTotalWeight: number;
     profile: CompoCalculationProfile;
     calculationCounts: Readonly<Record<string, number>>;
-    profileReferenceCountReader?: CompoProfileReferenceCountReader<HeatMapRef>;
+    profileReferenceCountReader?: CompoProfileReferenceCountReader<CompoProjectionReference>;
   },
 ): number {
   const leftScore = calculateCompoDeviationScore({
@@ -796,13 +797,13 @@ function compareHeatMapRefResolvedFit(
 }
 
 function selectBestFitHeatMapRefForResolvedCounts(input: {
-  heatMapRefs: readonly HeatMapRef[];
+  heatMapRefs: readonly CompoProjectionReference[];
   displayCounts: CompoWarDisplayBucketCounts;
   resolvedTotalWeight: number;
   profile: CompoCalculationProfile;
   calculationCounts: Readonly<Record<string, number>>;
-  profileReferenceCountReader?: CompoProfileReferenceCountReader<HeatMapRef>;
-}): HeatMapRef | null {
+  profileReferenceCountReader?: CompoProfileReferenceCountReader<CompoProjectionReference>;
+}): CompoProjectionReference | null {
   if (input.heatMapRefs.length === 0) {
     return null;
   }
@@ -815,7 +816,7 @@ function selectBestFitHeatMapRefForResolvedCounts(input: {
 function buildRawProjection(input: {
   base: CompoActualStateBaseMetrics;
   displayCounts: CompoWarDisplayBucketCounts;
-  heatMapRefs: readonly HeatMapRef[];
+  heatMapRefs: readonly CompoProjectionReference[];
   profile: CompoCalculationProfile;
 }): CompoActualStateProjection {
   const calculationState = deriveCalculationCounts({ profile: input.profile, base: input.base });
@@ -875,11 +876,11 @@ function buildRawProjection(input: {
 function buildAutoProjection(input: {
   base: CompoActualStateBaseMetrics;
   displayCounts: CompoWarDisplayBucketCounts;
-  heatMapRefs: readonly HeatMapRef[];
+  heatMapRefs: readonly CompoProjectionReference[];
   profile: CompoCalculationProfile;
 }): CompoActualStateProjection {
   const rawProjection = buildRawProjection(input);
-  if (input.profile === NATIVE_PROVISIONAL_COMPOSITION_PROFILE) {
+  if (isNativeReferenceProfile(input.profile)) {
     const plausibleProjections = buildPlausibleNativeBandProjections({
       view: "auto",
       base: input.base,
@@ -975,7 +976,7 @@ function buildAutoProjection(input: {
     }
     const projectedTotalWeight = rawProjection.totalWeight + fillPlan.addedWeight;
     if (
-      input.profile === NATIVE_PROVISIONAL_COMPOSITION_PROFILE &&
+      isNativeReferenceProfile(input.profile) &&
       !isProjectedTotalWithinBand(projectedTotalWeight, selectedHeatMapRef)
     ) {
       return {
@@ -1060,7 +1061,7 @@ function buildAutoProjection(input: {
   }
   const projectedTotalWeight = rawProjection.totalWeight + fillPlan.addedWeight;
   if (
-    input.profile === NATIVE_PROVISIONAL_COMPOSITION_PROFILE &&
+    isNativeReferenceProfile(input.profile) &&
     !isProjectedTotalWithinBand(projectedTotalWeight, selectedHeatMapRef)
   ) {
     return buildUnavailableProjection({
@@ -1123,11 +1124,11 @@ function buildAutoProjection(input: {
 function buildBestFitProjection(input: {
   base: CompoActualStateBaseMetrics;
   displayCounts: CompoWarDisplayBucketCounts;
-  heatMapRefs: readonly HeatMapRef[];
+  heatMapRefs: readonly CompoProjectionReference[];
   profile: CompoCalculationProfile;
 }): CompoActualStateProjection {
   const rawProjection = buildRawProjection(input);
-  if (input.profile === NATIVE_PROVISIONAL_COMPOSITION_PROFILE) {
+  if (isNativeReferenceProfile(input.profile)) {
     const plausibleProjections = buildPlausibleNativeBandProjections({
       view: "best",
       base: input.base,
@@ -1220,7 +1221,7 @@ function buildBestFitProjection(input: {
 export function projectCompoActualStateView(input: {
   view: CompoActualStateView;
   base: CompoActualStateBaseMetrics;
-  heatMapRefs: readonly HeatMapRef[];
+  heatMapRefs: readonly CompoProjectionReference[];
   profile?: CompoCalculationProfile;
 }): CompoActualStateProjection {
   const profile = input.profile ?? LEGACY_COMPO_CALCULATION_PROFILE;

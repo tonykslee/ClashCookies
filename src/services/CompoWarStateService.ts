@@ -25,8 +25,10 @@ import { NativeHeatMapReferencePublicationService } from "./NativeHeatMapReferen
 import {
   calculateNativeCompoComparison,
   getNativeCompoDisplayDeltas,
+  resolveNativeCompositionInterpretation,
   type NativeCompoComparison,
 } from "../helper/nativeCompoComparison";
+import { deriveSchemeDisplayColumns, type CompoWeightScheme } from "../helper/compoWeightScheme";
 
 type CollapsedStateRow = {
   clanName: string;
@@ -89,6 +91,7 @@ function toRefreshLine(value: Date | null): string {
 }
 
 type NativeWarComparisonState = {
+  scheme: CompoWeightScheme;
   summaryLine: string;
   byClanTag: ReadonlyMap<string, NativeCompoComparison>;
 };
@@ -98,6 +101,9 @@ function readNativeComparison(input: {
   clans: readonly CompoWarStateClanContext[];
 }): NativeWarComparisonState | null {
   if (input.native.status !== "CURRENT") return null;
+  // Interpret with the scheme that produced the generation; an unresolvable scheme stays UNKNOWN.
+  const interpretation = resolveNativeCompositionInterpretation(input.native);
+  if (!interpretation) return null;
   let supported = 0;
   let unknown = 0;
   const scores: number[] = [];
@@ -105,6 +111,7 @@ function readNativeComparison(input: {
   for (const clan of input.clans) {
     const comparison = calculateNativeCompoComparison({
       native: input.native,
+      profile: interpretation.profile,
       totalWeight: clan.totalEffectiveWeight,
       sourceCounts: clan.bucketCounts,
     });
@@ -118,6 +125,7 @@ function readNativeComparison(input: {
   }
   const scoreText = scores.length > 0 ? ` · profile score avg ${ (scores.reduce((sum, score) => sum + score, 0) / scores.length).toFixed(1) }` : "";
   return {
+    scheme: interpretation.scheme,
     summaryLine: `Provisional native targets (informational only; no recommendations): ${supported} supported / ${unknown} UNKNOWN clans · ${input.native.profileVersion} · ${input.native.policyVersion} · generation ${input.native.generationId ?? "unknown"}${scoreText}`,
     byClanTag,
   };
@@ -127,18 +135,17 @@ function appendNativeWarColumns(
   row: string[],
   comparison: NativeCompoComparison | undefined,
   includeTh19: boolean,
+  scheme: CompoWeightScheme | undefined,
 ): string[] {
-  if (!comparison) return row;
-  const nativeDeltas = getNativeCompoDisplayDeltas(comparison);
-  const nativeColumns = [
-    ...(includeTh19 ? [comparison.deltaByBucket.TH19] : []),
-    ...(["TH18", "TH17", "TH16", "TH15", "TH14", "<=TH13"] as const).map(
-      (bucketId) => nativeDeltas[bucketId],
-    ),
-  ];
+  if (!comparison || !scheme) return row;
+  const nativeDeltas = getNativeCompoDisplayDeltas(comparison, scheme);
+  const nativeColumns = deriveSchemeDisplayColumns(scheme)
+    .filter((column) => includeTh19 || !column.optional)
+    .map((column) => nativeDeltas[column.id] ?? null);
+  // The first four cells (clan, total, missing, players) are scheme independent.
   return [
-    ...row.slice(0, -(includeTh19 ? 7 : 6)),
-    ...nativeColumns.map((delta) => (delta === null || delta === undefined ? "?" : `${delta}`)),
+    ...row.slice(0, 4),
+    ...nativeColumns.map((delta) => (delta === null ? "?" : `${delta}`)),
   ];
 }
 
@@ -410,7 +417,7 @@ export class CompoWarStateService {
         collapsed.th15Delta,
         collapsed.th14Delta,
         collapsed.th13OrLowerDelta,
-      ], nativeComparison?.byClanTag.get(clan.clanTag), includeTh19));
+      ], nativeComparison?.byClanTag.get(clan.clanTag), includeTh19, nativeComparison?.scheme));
     }
 
     const contentLines = [
@@ -445,13 +452,19 @@ export class CompoWarStateService {
           "Total",
           "Missing",
           "Players",
-          ...(includeTh19 ? ["TH19"] : []),
-          "TH18",
-          "TH17",
-          "TH16",
-          "TH15",
-          "TH14",
-          "<=TH13",
+          ...(nativeComparison
+            ? deriveSchemeDisplayColumns(nativeComparison.scheme)
+                .filter((column) => includeTh19 || !column.optional)
+                .map((column) => column.id)
+            : [
+                ...(includeTh19 ? ["TH19"] : []),
+                "TH18",
+                "TH17",
+                "TH16",
+                "TH15",
+                "TH14",
+                "<=TH13",
+              ]),
         ],
         ...renderableRows,
       ],
