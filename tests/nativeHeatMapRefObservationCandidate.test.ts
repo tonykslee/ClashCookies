@@ -484,21 +484,42 @@ describe("identical-roster freshness", () => {
     expect((await generate(at("2026-11-25T00:00:00.000Z"))).contentFingerprint).toBe(before.contentFingerprint);
   });
 
-  it("revalidates a publication after the only confirming run advances past the cutoff", async () => {
+  it("cannot reconstruct a confirmation once the only confirming run advances past the cutoff", async () => {
     const at = (lastSeenAt: string) => [roster("a", longAgo, { matchupSightings: [run(longAgo, lastSeenAt)] })];
-    const options = { sampleThreshold: undefined };
-    const generated = await generate(at("2026-11-20T00:00:00.000Z"), options);
+    const generated = await generate(at("2026-11-20T00:00:00.000Z"), { sampleThreshold: undefined });
     const revalidation = buildCanonicalRevalidationInput(generated);
-    const advanced = at("2026-11-21T00:30:00.000Z");
-    const revalidated = await generate(advanced, revalidation);
-    const original = await generate(at("2026-11-20T00:00:00.000Z"), revalidation);
-    expect(revalidated.contentFingerprint).toBe(original.contentFingerprint);
-    // A recorded time outside every stored run is not evidence.
-    const invented = new Map([["a", "2026-11-20T00:00:00.000Z"]]);
-    expect(await selected([roster("a", longAgo, { matchupSightings: [run(longAgo, "2026-10-21T00:00:00.000Z")] })], {
-      recordedConfirmedAtIso: invented,
-    })).toEqual([]);
+
+    const unchanged = await generate(at("2026-11-20T00:00:00.000Z"), revalidation);
+    expect(unchanged.contentFingerprint).toBe(generated.contentFingerprint);
+
+    const advanced = await generate(at("2026-11-21T00:30:00.000Z"), revalidation);
+    expect(advanced.observationAggregation!.selectedObservations).toEqual([]);
+    expect(advanced.contentFingerprint).not.toBe(generated.contentFingerprint);
   });
+
+  it.each(["2026-11-20T00:00:00.000Z", "2026-11-19T00:00:00.000Z"])(
+    "never adopts a candidate-supplied confirmation of %s, although a stored run covers it",
+    async (claimed) => {
+      const rows = (lastSeenAt: string) => [roster("a", longAgo, { matchupSightings: [run(longAgo, lastSeenAt)] })];
+      const genuine = await generate(rows("2026-11-20T00:00:00.000Z"), { sampleThreshold: undefined });
+      const aggregation = genuine.observationAggregation!;
+      const { contentFingerprint: _fingerprint, ...payload } = {
+        ...genuine,
+        observationAggregation: {
+          ...aggregation,
+          selectedObservations: aggregation.selectedObservations.map((row) => ({ ...row, lastConfirmedAtIso: claimed })),
+          lineage: aggregation.lineage.map((row) => ({ ...row, lastConfirmedAtIso: claimed })),
+        },
+      };
+      const fabricated = { ...payload, contentFingerprint: computeNativeReferenceCandidateContentFingerprint(payload) };
+      // Internally consistent, so only regeneration from retained rows can expose it.
+      expect(validateNativeReferenceCandidateArtifact(fabricated)).toBe(true);
+
+      const rebuilt = await generate(rows("2026-11-21T00:30:00.000Z"), buildCanonicalRevalidationInput(fabricated));
+      expect(rebuilt.observationAggregation!.selectedObservations).toEqual([]);
+      expect(rebuilt.contentFingerprint).not.toBe(fabricated.contentFingerprint);
+    },
+  );
 
   it("publishes lineage for a roster confirmed only by capture", async () => {
     const rows = Array.from({ length: 5 }, (_, index) => {

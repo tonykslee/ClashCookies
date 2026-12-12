@@ -575,9 +575,6 @@ export function buildCanonicalRevalidationInput(candidate: NativeReferenceCandid
     bandLayoutPolicy: DEFAULT_NATIVE_REFERENCE_BAND_LAYOUT_POLICY,
     defermentScope: candidate.observationAggregation?.defermentScope ?? undefined,
     recordedCatalogSyncedAtIso: candidate.observationAggregation?.population.catalogSyncedAtIso ?? undefined,
-    recordedConfirmedAtIso: new Map(
-      (candidate.observationAggregation?.lineage ?? []).map((row) => [row.observationId, row.lastConfirmedAtIso]),
-    ),
   };
 }
 

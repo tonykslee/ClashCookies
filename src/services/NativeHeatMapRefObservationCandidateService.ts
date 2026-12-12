@@ -144,8 +144,6 @@ type CandidateInput = {
   replay?: boolean;
   /** Publish revalidation only: keep the catalog sync time recorded when the candidate was generated. */
   recordedCatalogSyncedAtIso?: string;
-  /** Publish revalidation only: confirmation times recorded at generation, keyed by observation id. */
-  recordedConfirmedAtIso?: ReadonlyMap<string, string>;
 };
 
 export type NativeReferenceClanSelectionSummary = {
@@ -246,7 +244,8 @@ function evidenceAvailableAsOf(
 /**
  * Purpose: the latest time, as known at the cutoff, that the source was seen serving this exact roster.
  * Only times that never change are used first: the first sighting, quality revisions and capture-run starts.
- * A run's lastSeenAt advances in place, so it is read only when nothing else falls inside the window.
+ * A run's lastSeenAt advances in place, so it is read only when nothing else falls inside the window, and only
+ * while it is at or before the cutoff: once it has moved past, the earlier value cannot be reconstructed.
  * Confirmation never dates the roster's weights.
  */
 function rosterConfirmedAtMs(input: {
@@ -255,7 +254,6 @@ function rosterConfirmedAtMs(input: {
   observedAt: Date;
   eraStart: Date;
   evaluationAt: Date;
-  recordedIso: string | undefined;
 }): number {
   const cutoffMs = input.evaluationAt.getTime();
   const runs = (input.header.matchupSightings ?? []).flatMap((run) => {
@@ -272,15 +270,7 @@ function rosterConfirmedAtMs(input: {
     ...runs.map((run) => run.first),
   );
   if (fixed >= input.eraStart.getTime()) return fixed;
-  // A recorded time is only honoured inside a stored run and at or before the cutoff.
-  const recordedMs = input.recordedIso ? parseDate(input.recordedIso)?.getTime() : undefined;
-  return Math.max(
-    fixed,
-    ...runs.filter((run) => run.last <= cutoffMs).map((run) => run.last),
-    ...(recordedMs !== undefined && recordedMs <= cutoffMs && runs.some((run) => run.first <= recordedMs && recordedMs <= run.last)
-      ? [recordedMs]
-      : []),
-  );
+  return Math.max(fixed, ...runs.filter((run) => run.last <= cutoffMs).map((run) => run.last));
 }
 
 function reasonCodes(value: unknown): string[] {
@@ -750,14 +740,7 @@ export class NativeHeatMapRefObservationCandidateService {
       const ingestedAt = parseDate(header.ingestedAt);
       const availableAsOf = !ingestedAt || ingestedAt <= evaluationAt;
       const confirmedAtMs = observedAt
-        ? rosterConfirmedAtMs({
-            header,
-            clanTag,
-            observedAt,
-            eraStart,
-            evaluationAt,
-            recordedIso: input.recordedConfirmedAtIso?.get(header.id),
-          })
+        ? rosterConfirmedAtMs({ header, clanTag, observedAt, eraStart, evaluationAt })
         : 0;
       const firstSeenBeforeWindow = Boolean(
         firstObservedAt && observedAt && ingestedAt &&
