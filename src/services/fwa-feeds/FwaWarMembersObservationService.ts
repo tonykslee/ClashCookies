@@ -42,7 +42,10 @@ function sha256(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
-function canonicalMember(row: FwaWarMemberFeedRow, clanTag: string): SemanticMember {
+/** The only row fields that identify a roster. */
+export type FwaWarMembersFingerprintRow = Pick<FwaWarMemberFeedRow, "playerTag" | "position" | "townHall" | "weight">;
+
+function canonicalMember(row: FwaWarMembersFingerprintRow, clanTag: string): SemanticMember {
   return {
     clanTag,
     playerTag: normalizeFwaTag(row.playerTag) || null,
@@ -110,7 +113,7 @@ export function computeFwaWarMembersSourceQualityFingerprint(
 /** Purpose: compute the order-independent semantic fingerprint used for observation deduplication. */
 export function computeFwaWarMembersRosterFingerprint(
   clanTag: string,
-  rows: readonly FwaWarMemberFeedRow[],
+  rows: readonly FwaWarMembersFingerprintRow[],
 ): string {
   const normalizedClanTag = normalizeFwaTag(clanTag);
   const members = rows

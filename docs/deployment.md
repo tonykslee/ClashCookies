@@ -522,6 +522,28 @@ only after revalidating the same immutable inputs. Production status remains
 `NO-GO` pending wrapper integration, live VM evidence, trust/authorization
 custody, migration policy, and controlled owner-approved release.
 
+The singleton classifier recognizes Grafana when its Compose identity is
+either the existing single observability base file or the exact ordered OVH
+pair `/opt/clashcookies-observability-52dc2f08/ops/observability/docker-compose.yml,/opt/dusk-logs-ingress/docker-compose.grafana.yml`.
+This is an exact exception for the verified base plus Grafana ingress overlay;
+unknown, extra, or reordered Compose files remain application evidence and
+block the singleton check. All other runtime identity signals and duplicate
+Dusk runtime checks remain active.
+
+This code change does not update an installed receiver. `immutable_runtime_lifecycle.py`
+is one of the nine receiver modules whose Git blob identities are checked by
+the launcher against the exact approved `main` revision. After the reviewed
+change is merged to `dev`, its receiver code can be installed only through the
+existing separately authorized receiver-maintenance/host-transition
+procedure, and the corresponding release must be promoted to `main` before
+receiver drift validation can pass for that release. Follow
+[production host transition](runbooks/production-host-transition.md): install
+the reviewed module set from the approved commit at the receiver-owned paths,
+verify each installed file against that commit, preserve the signed record's
+nine module digests, and independently verify the installed wrapper, adapter,
+and dispatch hashes against their workflow pins. No production receiver is
+changed by this repository task.
+
 ## Dusk REST API HTTPS ingress
 
 The read-only [Dusk REST API](api/README.md) is exposed, once the owner approves activation, through a separate Caddy Compose project (`ops/ingress/`) on the production Docker network. It publishes only ports 80 and 443, never the API listener, health port or database, and does not change the immutable runtime's container contract, published port, env-file handling or deployment safeguards. API keys and `DUSK_API_*` settings live in the existing private runtime configuration file, which is applied by an activation (a committed-runtime restart refuses an edited file). The same ingress serves the interactive API documentation at `/docs` (Swagger UI from pinned, vendored files and the repository's single `docs/api/openapi.json`; no CDN, no extra service). Enabling it needs the runtime file edited before the launcher is invoked (the launcher has no pause for edits) and a new release SHA. Exact operator steps, checksum verification, private environment recovery, rollback and credential handoff: [HTTPS ingress runbook](runbooks/dusk-api-https-ingress.md).
