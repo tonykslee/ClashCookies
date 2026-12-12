@@ -1,6 +1,11 @@
 import { createHash } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
 import { prisma } from "../prisma";
+import {
+  DEFAULT_NATIVE_REFERENCE_BAND_LAYOUT_POLICY,
+  NATIVE_REFERENCE_ESTIMATE_REASON_CODE,
+  validateAlignedBandLayout,
+} from "../helper/nativeHeatMapRefBands";
 import { NativeHeatMapRefObservationCandidateService } from "./NativeHeatMapRefObservationCandidateService";
 import {
   NATIVE_REFERENCE_BUCKET_REGISTRY,
@@ -14,12 +19,10 @@ import {
   NATIVE_REFERENCE_ERA_POLICY_VERSION,
   NATIVE_REFERENCE_UNCERTAINTY_POLICY_VERSION,
   NATIVE_REFERENCE_SAMPLE_QUALITY_POLICY_VERSION,
-  type NativeReferenceBandDefinition,
   validateNativeReferenceCandidateArtifact,
   type NativeReferenceCandidateArtifact,
   type NativeReferenceBandDiagnostic,
 } from "../helper/nativeHeatMapRefCandidate";
-import { HEAT_MAP_REF_SEED_ROWS } from "./HeatMapRefSeedData";
 import {
   deriveNativeBucketRegistry,
   evaluateCompoGenerationEligibility,
@@ -193,10 +196,7 @@ function diagnosticForBand(
 
 function canonicalPolicyReason(candidate: NativeReferenceCandidateArtifact): string | null {
   if (!candidate || typeof candidate !== "object" || !Array.isArray(candidate.bucketRegistry) || !Array.isArray(candidate.bandDefinitions) || !candidate.sampleQualityPolicy || !candidate.sourceAuthority || !candidate.eraPolicy) return "publication_requires_validated_candidate";
-  const canonicalBands: NativeReferenceBandDefinition[] = HEAT_MAP_REF_SEED_ROWS.map((row) => ({
-    weightMinInclusive: row.weightMinInclusive,
-    weightMaxInclusive: row.weightMaxInclusive,
-  }));
+
   // Publishing is a current-operational step: only the active scheme may be published, never a historical one.
   const canonicalBuckets = NATIVE_REFERENCE_BUCKET_REGISTRY.map((bucket) => ({
     id: bucket.id,
@@ -211,7 +211,12 @@ function canonicalPolicyReason(candidate: NativeReferenceCandidateArtifact): str
   if (candidate.uncertaintyPolicyVersion !== NATIVE_REFERENCE_UNCERTAINTY_POLICY_VERSION || candidate.sampleQualityPolicyVersion !== NATIVE_REFERENCE_SAMPLE_QUALITY_POLICY_VERSION) return "publication_requires_canonical_quality_policy";
   if (candidate.bucketDefinitionVersion !== NATIVE_REFERENCE_BUCKET_DEFINITION_VERSION) return "publication_requires_canonical_bucket_policy";
   if (JSON.stringify(candidateBuckets) !== JSON.stringify(canonicalBuckets)) return "publication_requires_canonical_bucket_registry";
-  if (JSON.stringify(candidate.bandDefinitions) !== JSON.stringify(canonicalBands)) return "publication_requires_canonical_band_definitions";
+  // Bands are derived, not seed-bound: the layout must be exactly the canonical aligned fixed-width policy.
+  if (
+    !candidate.bandLayout ||
+    JSON.stringify(candidate.bandLayout) !== JSON.stringify(DEFAULT_NATIVE_REFERENCE_BAND_LAYOUT_POLICY) ||
+    validateAlignedBandLayout(candidate.bandDefinitions, candidate.bandLayout) !== null
+  ) return "publication_requires_canonical_band_definitions";
   if (candidate.eraPolicy.policyVersion !== NATIVE_REFERENCE_ERA_POLICY_VERSION) return "publication_requires_canonical_era_policy";
   const authorityStatuses = [
     candidate.sourceAuthority.identityStatus,
@@ -287,6 +292,21 @@ export function buildNativeHeatMapReferencePreview(
   const targets: PreviewTarget[] = [];
   for (let bandOrdinal = 0; bandOrdinal < bands.length; bandOrdinal += 1) {
     const diagnostic = diagnosticForBand(candidate, bandOrdinal);
+    if (diagnostic.estimate) {
+      // Labelled estimate: persisted as a usable target whose reason code and below-threshold direct counts mark it as estimated.
+      for (const bucket of candidate.bucketRegistry) {
+        targets.push({
+          bandOrdinal,
+          bucketId: bucket.id,
+          status: "SUPPORTED",
+          targetCount: diagnostic.estimate.targetCounts[bucket.id]!,
+          qualifyingClanCount: diagnostic.distinctQualifyingClanCount,
+          sampleCount: diagnostic.qualifyingRosterCount,
+          reasonCode: diagnostic.estimate.reasonCode,
+        });
+      }
+      continue;
+    }
     for (const target of diagnostic.normalizedTargets) {
       const supported = diagnostic.status === "SUPPORTED" && target.status === "SUPPORTED";
       targets.push({
@@ -454,6 +474,7 @@ export class NativeHeatMapReferencePublicationService {
       eraPolicy: candidate.eraPolicy,
       sampleThreshold: candidate.sampleThreshold,
       bandDefinitions: candidate.bandDefinitions,
+      bandLayoutPolicy: candidate.bandLayout,
       defermentScope: candidate.observationAggregation?.defermentScope ?? undefined,
       recordedCatalogSyncedAtIso: candidate.observationAggregation?.population.catalogSyncedAtIso ?? undefined,
     }),
@@ -617,7 +638,7 @@ export class NativeHeatMapReferencePublicationService {
       if (!persisted || persisted.bands.length !== livePreview.bands.length || persisted.buckets.length !== livePreview.buckets.length || persisted.targets.length !== livePreview.targets.length || persisted.lineage.length !== livePreview.lineage.length || persistedContentFingerprint(persisted) !== livePreview.contentFingerprint) {
         throw new Error("native reference persisted generation integrity verification failed");
       }
-      if (persisted.targets.some((target) => target.status === "UNKNOWN" ? target.targetCount !== null || !target.reasonCode : target.targetCount === null || !Number.isSafeInteger(target.targetCount) || target.targetCount < 0 || target.qualifyingClanCount < livePreview.sampleThreshold || target.sampleCount < livePreview.sampleThreshold)) {
+      if (persisted.targets.some((target) => target.status === "UNKNOWN" ? target.targetCount !== null || !target.reasonCode : target.targetCount === null || !Number.isSafeInteger(target.targetCount) || target.targetCount < 0 || (target.reasonCode === NATIVE_REFERENCE_ESTIMATE_REASON_CODE ? target.qualifyingClanCount >= livePreview.sampleThreshold : target.reasonCode !== null || target.qualifyingClanCount < livePreview.sampleThreshold || target.sampleCount < livePreview.sampleThreshold))) {
         throw new Error("native reference persisted target integrity verification failed");
       }
       if (persisted.bands.some((band) => persisted.targets.filter((target) => target.bandOrdinal === band.ordinal && target.status === "SUPPORTED").reduce((sum, target) => sum + (target.targetCount ?? 0), 0) !== 50 && persisted.targets.some((target) => target.bandOrdinal === band.ordinal && target.status === "SUPPORTED"))) {
@@ -656,7 +677,7 @@ export class NativeHeatMapReferencePublicationService {
       const generation = await tx.nativeHeatMapReferenceGeneration.findUnique({ where: { generationId: head.generationId }, include: { targets: true, bands: true, buckets: true, lineage: true } });
       if (!generation || generation.profileId !== profileId || generation.policyVersion !== policyVersion || generation.status !== "VERIFIED" || generation.authorityStatus !== NATIVE_REFERENCE_AUTHORITY_STATUS) return { status: "UNKNOWN", informationalOnly: true, reason: "native_generation_unverified", generationId: head.generationId, fenceToken: head.fenceToken, profileVersion: generation?.profileVersion ?? NATIVE_REFERENCE_PROFILE_VERSION, policyVersion, sampleThreshold: generation?.sampleThreshold ?? null, evaluationAt: generation?.evaluationAt ?? null, createdAt: generation?.createdAt ?? null, targets: [], bands: [] };
       const expectedTargetCount = generation.bands.length * generation.buckets.length;
-      const targetsValid = generation.targets.length === expectedTargetCount && generation.targets.every((target) => target.status === "SUPPORTED" ? Number.isSafeInteger(target.targetCount) && (target.targetCount ?? -1) >= 0 && target.reasonCode === null : target.targetCount === null && Boolean(target.reasonCode));
+      const targetsValid = generation.targets.length === expectedTargetCount && generation.targets.every((target) => target.status === "SUPPORTED" ? Number.isSafeInteger(target.targetCount) && (target.targetCount ?? -1) >= 0 && (target.reasonCode === null || target.reasonCode === NATIVE_REFERENCE_ESTIMATE_REASON_CODE) : target.targetCount === null && Boolean(target.reasonCode));
       const supportedBandSumsValid = generation.bands.every((band) => {
         const bandTargets = generation.targets.filter((target) => target.bandOrdinal === band.ordinal);
         return bandTargets.some((target) => target.status === "SUPPORTED")

@@ -6,7 +6,6 @@ import {
   NATIVE_REFERENCE_SYNTHETIC_SOURCE_CATEGORY,
   type NativeReferenceSourceRoster,
 } from "../helper/nativeHeatMapRefCandidate";
-import { HEAT_MAP_REF_SEED_ROWS } from "../services/HeatMapRefSeedData";
 
 type CliOptions = {
   fixturePath: string | null;
@@ -113,9 +112,8 @@ async function main(): Promise<void> {
     const options = parseOptions(process.argv.slice(2));
     dbMode = options.useDb || options.useRetainedObservations || options.useCohortAudit;
     const eraPolicy = { policyId: "fwa-native-current-era", policyVersion: NATIVE_REFERENCE_ERA_POLICY_VERSION, eraStartIso: options.eraStart, eraEndIso: options.eraEnd };
-    const bandDefinitions = HEAT_MAP_REF_SEED_ROWS.map((row) => ({ weightMinInclusive: row.weightMinInclusive, weightMaxInclusive: row.weightMaxInclusive }));
     const artifact = options.fixturePath
-      ? generateNativeHeatMapRefCandidate({ sourceRosters: await loadFixture(options.fixturePath), bandDefinitions, eraPolicy, evaluationAt: options.evaluationAt, sampleThreshold: options.threshold, sourceCategory: NATIVE_REFERENCE_SYNTHETIC_SOURCE_CATEGORY, evidenceTrust: NATIVE_REFERENCE_SYNTHETIC_EVIDENCE_TRUST })
+      ? generateNativeHeatMapRefCandidate({ sourceRosters: await loadFixture(options.fixturePath), eraPolicy, evaluationAt: options.evaluationAt, sampleThreshold: options.threshold, sourceCategory: NATIVE_REFERENCE_SYNTHETIC_SOURCE_CATEGORY, evidenceTrust: NATIVE_REFERENCE_SYNTHETIC_EVIDENCE_TRUST })
       : options.useCohortAudit
         ? await (async () => {
           const { NativeHeatMapRefCohortAuditService, compareNativeCohortAudits } = await import("../services/NativeHeatMapRefCohortAuditService");
@@ -124,7 +122,6 @@ async function main(): Promise<void> {
             evaluationAt: options.evaluationAt,
             eraPolicy,
             sampleThreshold: options.threshold,
-            bandDefinitions,
             defermentScope: options.deferGuildId && options.deferClanTag
               ? { guildId: options.deferGuildId, clanTag: options.deferClanTag }
               : undefined,
@@ -150,7 +147,6 @@ async function main(): Promise<void> {
             evaluationAt: options.evaluationAt,
             eraPolicy,
             sampleThreshold: options.threshold,
-            bandDefinitions,
             defermentScope: options.deferGuildId && options.deferClanTag
               ? { guildId: options.deferGuildId, clanTag: options.deferClanTag }
               : undefined,
@@ -162,7 +158,6 @@ async function main(): Promise<void> {
             evaluationAt: options.evaluationAt,
             eraPolicy,
             sampleThreshold: options.threshold,
-            bandDefinitions,
             defermentScope: options.deferGuildId && options.deferClanTag
               ? { guildId: options.deferGuildId, clanTag: options.deferClanTag }
               : undefined,

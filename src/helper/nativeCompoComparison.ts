@@ -1,3 +1,4 @@
+import { NATIVE_REFERENCE_ESTIMATE_REASON_CODE } from "./nativeHeatMapRefBands";
 import {
   calculateProfileDeviationScore,
   NATIVE_PROVISIONAL_COMPOSITION_PROFILE,
@@ -28,6 +29,7 @@ type NativeReferenceRead = {
     bucketId: string;
     status: "SUPPORTED" | "UNKNOWN";
     targetCount: number | null;
+    reasonCode?: string | null;
   }[];
 };
 
@@ -46,6 +48,8 @@ export type NativeCompoComparison = {
   score: number | null;
   reason: string | null;
   deltaByBucket: Readonly<Record<string, number | null>>;
+  /** DIRECT: the band's own rosters; ESTIMATED: adjacent-band interpolation; null when UNKNOWN. */
+  referenceEvidence?: "DIRECT" | "ESTIMATED" | null;
 };
 
 /** Adapt the published native head to the shared profile-aware projection engine. */
@@ -202,7 +206,10 @@ export function calculateNativeCompoComparison(input: {
     targetCounts,
   });
   if (score === null) return unknown("profile calculation unavailable", bandOrdinal);
-  return { status: "SUPPORTED", bandOrdinal, score, reason: null, deltaByBucket };
+  const referenceEvidence = [...targets.values()].some((target) => target.reasonCode === NATIVE_REFERENCE_ESTIMATE_REASON_CODE)
+    ? "ESTIMATED" as const
+    : "DIRECT" as const;
+  return { status: "SUPPORTED", bandOrdinal, score, reason: null, deltaByBucket, referenceEvidence };
 }
 
 export const NATIVE_COMPO_COMPARISON_BUCKETS = NATIVE_PROVISIONAL_COMPOSITION_PROFILE.buckets.map(

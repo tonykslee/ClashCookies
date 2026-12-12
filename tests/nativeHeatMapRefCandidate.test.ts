@@ -676,7 +676,9 @@ describe("native HeatMapRef candidate generation", () => {
     expect(findMany).toHaveBeenCalledTimes(1);
     expect(report.sourceCategory).toBe("persisted_fwa_snapshot");
     expect(report.evidenceTrust).toBe("persisted_unverified_source_binding");
-    expect(report.overallStatus).toBe("PARTIAL");
+    // Dynamic bands cover only the evidence, so a single populated band is the whole (supported) layout.
+    expect(report.overallStatus).toBe("SUPPORTED");
+    expect(report.bandLayout).toEqual({ policyVersion: "fixed-width-aligned-v1", widthWeight: 100_000 });
     expect(report.diagnostics.some((diagnostic) => diagnostic.status === "SUPPORTED")).toBe(true);
     expect(report.sourceAuthority.referencePublicationStatus).toBe("UNAVAILABLE");
   });
