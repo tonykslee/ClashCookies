@@ -10,6 +10,7 @@ import {
   trackedMessageService,
 } from "../TrackedMessageService";
 import { buildFwaMatchChecklistRenderStateForGuild } from "../FwaMatchChecklistStateService";
+import { resolveFwaBasesCheckDecision } from "./FwaBasesCarryoverService";
 
 export const BASES_CHECKLIST_REMINDER_OFFSETS_HOURS = [12, 6, 3, 1] as const;
 
@@ -54,6 +55,7 @@ type CurrentWarGuildRow = {
   guildId: string;
   clanTag: string;
   warId: string | number | null;
+
   opponentTag: string | null;
   prepStartTime: Date | null;
   endTime: Date | null;
@@ -312,12 +314,38 @@ export async function findPendingFwaBasesChecklistReminderCandidates(input: {
           syncReferenceId: currentSyncIdentity,
         })
         .catch(() => null);
-      if (currentBaseSwap || activeCompletion) {
+      // One shared decision: a confirmation only suppresses while it still covers the current roster, and a
+      // carried-forward check suppresses too. Evidence failures never turn into reminders.
+      const rosterDecision = currentBaseSwap
+        ? null
+        : await resolveFwaBasesCheckDecision(
+            {
+              guildId,
+              clanTag,
+              warId: row.warId ?? null,
+              opponentTag: row.opponentTag ?? null,
+              prepStartTime: currentWarRow?.prepStartTime ?? null,
+              startTime: battleDayStart,
+              matchType: row.matchType ?? null,
+            },
+            activeCompletion,
+          );
+      if (rosterDecision?.status === "evidence_error") {
+        dozzleLog.warn(
+          `[fwa bases-check reminder] candidate_suppressed guildId=${guildId} clanTag=${clanTag} reason=${rosterDecision.reason}`,
+        );
+        continue;
+      }
+      const coveredByDecision =
+        rosterDecision?.status === "confirmed" || rosterDecision?.status === "carried_forward";
+      if (currentBaseSwap || coveredByDecision) {
         const suppressionReason = currentBaseSwap
           ? currentBaseSwapCompleted
             ? "base_swap_completed"
             : "base_swap_active_issues"
-          : "bases_completion_exists";
+          : rosterDecision?.status === "carried_forward"
+            ? "bases_check_carried_forward"
+            : "bases_completion_exists";
         dozzleLog.debug(
           `[fwa bases-check reminder] candidate_suppressed guildId=${guildId} clanTag=${clanTag} warId=${row.warId ?? "missing"} opponentTag=${row.opponentTag ?? "missing"} warStartTimeIso=${row.warStartTimeIso ?? "missing"} reason=${suppressionReason} syncIdentitySource=${currentSyncIdentitySource} syncMessageId=${currentSyncIdentity ?? "missing"} baseSwapMessageId=${currentBaseSwap?.messageId ?? "missing"} completionMessageId=${activeCompletion?.messageId ?? "missing"}`,
         );
