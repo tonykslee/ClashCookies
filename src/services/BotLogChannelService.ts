@@ -10,6 +10,7 @@ export const BOT_LOG_CHANNEL_TYPES = [
   "sync",
   "checklist",
   "layout-alerts",
+  "prefix-commands",
   "ban-log",
   "ban-join-alert",
   "clan-goals",
@@ -25,6 +26,7 @@ export const SIMPLE_BOT_LOG_CHANNEL_TYPES = [
   "sync",
   "checklist",
   "layout-alerts",
+  "prefix-commands",
 ] as const;
 export type SimpleBotLogChannelType =
   (typeof SIMPLE_BOT_LOG_CHANNEL_TYPES)[number];

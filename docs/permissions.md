@@ -25,12 +25,19 @@
 - `/kick-list build`, `/kick-list add`, `/kick-list remove`, `/kick-list show`, `/kick-list clear`
 - `/sync time post`
 - `/bot-logs`
+- `!th10`-`!th19` layout links (`prefix:layout`) and `!<clan>` clan links (`prefix:clan`): administrator-only until a role is granted
 - `/notify war`
 - `/autorole`, `/autorole config`, `/autorole rules`, `/autorole exclusions`, `/autorole refresh user`, `/autorole refresh role`
 - `/cwl rotations create`
 - `/cwl rotations import`
 - `/cwl rotations export`
 - `/roster ping` (inherits `roster:manage` unless an explicit `roster:ping` policy is configured)
+
+## Typed `!` command families
+`/permission list|add|remove` (with autocomplete) manage five stable family targets for typed `!` commands, shown as `!layout commands` and so on, not one target per alias: `prefix:layout`, `prefix:clan`, `prefix:welcome`, `prefix:help`, `prefix:ticket`. They use the same additions, exclusions, legacy whitelist and Administrator-bypass rules as slash commands, evaluated for the message author at runtime.
+- `prefix:layout` and `prefix:clan` default to Administrator only. `prefix:help`, `prefix:welcome` and `prefix:ticket` default to everyone.
+- Ticket rules are never bypassed by a grant. `!welcome<CLAN>` also requires an open native ticket and that ticket's staff (or an Administrator); configured ticket shortcuts keep their own roles, ticket types and the delayed-close staff requirement. For these two families `/permission remove` narrows access and `/permission add` only restores it.
+- Denied attempts are silent in chat and appear in `/bot-logs type:prefix-commands` when configured.
 
 ## Role Whitelisting
 - Use `/permission add` to add roles to a command target without replacing its built-in default or existing added roles. Repeating the same add is a no-op.

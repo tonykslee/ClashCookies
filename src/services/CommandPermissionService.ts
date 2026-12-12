@@ -8,6 +8,25 @@ import {
 import { SettingsService } from "./SettingsService";
 
 export const MANAGE_COMMAND_ROLES_COMMAND = "permission";
+
+/**
+ * Family targets for `!` prefix commands. They share the `/permission` policy store; there is no
+ * per-alias ACL. Layout and clan shortcuts are Administrator-only until granted; the others default to
+ * everyone and keep their own ticket gates (see PrefixCommandService).
+ */
+export const PREFIX_COMMAND_PERMISSION_TARGETS = [
+  "prefix:layout",
+  "prefix:clan",
+  "prefix:welcome",
+  "prefix:help",
+  "prefix:ticket",
+] as const;
+export type PrefixPermissionTarget = (typeof PREFIX_COMMAND_PERMISSION_TARGETS)[number];
+
+/** Purpose: label a permission target as the user types it (`/ticket` or `!` families). */
+export function formatPermissionTargetLabel(target: string): string {
+  return target.startsWith("prefix:") ? `!${target.slice("prefix:".length)} commands` : `/${target}`;
+}
 export const FWA_LEADER_ROLE_SETTING_KEY = "fwa_leader_role";
 
 export const COMMAND_PERMISSION_TARGETS = [
@@ -223,6 +242,7 @@ export const COMMAND_PERMISSION_TARGETS = [
   `${MANAGE_COMMAND_ROLES_COMMAND}:add`,
   `${MANAGE_COMMAND_ROLES_COMMAND}:remove`,
   `${MANAGE_COMMAND_ROLES_COMMAND}:list`,
+  ...PREFIX_COMMAND_PERMISSION_TARGETS,
 ] as const;
 
 export type CommandPermissionTarget =
@@ -284,6 +304,8 @@ const ADMIN_DEFAULT_TARGETS = new Set<string>([
   "link:sync-clashperk",
   "link:delete:admin",
   "bot-logs",
+  "prefix:layout",
+  "prefix:clan",
   "bot:status",
   "warplan",
   "ban",
@@ -599,10 +621,23 @@ function getOwnerBypassIds(): Set<string> {
 
 /** Purpose: has owner bypass. */
 function hasOwnerBypass(interaction: GuildInteraction): boolean {
+  return hasOwnerBypassForUser(interaction.user.id);
+}
+
+/** Purpose: owner bypass for any actor, interaction or message. */
+function hasOwnerBypassForUser(userId: string): boolean {
   const owners = getOwnerBypassIds();
   if (owners.size === 0) return false;
-  return owners.has(interaction.user.id);
+  return owners.has(userId);
 }
+
+/** Purpose: the identity facts policy evaluation needs, so a message author needs no fake interaction. */
+export type PermissionActor = {
+  userId: string;
+  guildId: string;
+  isAdministrator: boolean;
+  roleIds: string[];
+};
 
 /** Purpose: get command targets from interaction. */
 export function getCommandTargetsFromInteraction(
@@ -1114,11 +1149,32 @@ export class CommandPermissionService {
       return true;
     }
 
-    const policy = await this.getPermissionPolicy(targets, interaction.guildId);
     const userRoles = await getInteractionRoleIds(interaction);
+    return this.rolesAllowTargets(targets, interaction.guildId, userRoles);
+  }
+
+  /**
+   * Purpose: evaluate the same policy for a non-interaction actor (a message author). Owner and
+   * Administrator bypass, defaults, additions, exclusions and legacy whitelists behave exactly as for
+   * `canUseAnyTarget`.
+   */
+  async canActorUseAnyTarget(targets: string[], actor: PermissionActor): Promise<boolean> {
+    if (hasOwnerBypassForUser(actor.userId)) return true;
+    if (targets.length === 0) return true;
+    if (actor.isAdministrator) return true;
+    return this.rolesAllowTargets(targets, actor.guildId, actor.roleIds);
+  }
+
+  /** Purpose: shared role evaluation against the resolved policy. */
+  private async rolesAllowTargets(
+    targets: string[],
+    guildId: string | null,
+    userRoles: string[],
+  ): Promise<boolean> {
+    const policy = await this.getPermissionPolicy(targets, guildId);
     if (userRoles.length === 0) return policy.defaultKind === "everyone";
     for (const roleId of userRoles) {
-      if (await this.roleHasPermission(policy, roleId, interaction.guildId)) return true;
+      if (await this.roleHasPermission(policy, roleId, guildId)) return true;
     }
     return false;
   }

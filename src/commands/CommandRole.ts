@@ -17,6 +17,7 @@ import { CoCService } from "../services/CoCService";
 import {
   COMMAND_PERMISSION_TARGETS,
   CommandPermissionService,
+  formatPermissionTargetLabel,
   MANAGE_COMMAND_ROLES_COMMAND,
   type PermissionRoleMutation,
 } from "../services/CommandPermissionService";
@@ -36,18 +37,18 @@ function formatRoleMutation(
 ): string {
   const role = `<@&${mutation.roleId}>`;
   if (action === "add") {
-    if (mutation.outcome === "added") return `Added access for ${role} to \`/${commandName}\`.`;
-    if (mutation.outcome === "restored") return `Restored access for ${role} to \`/${commandName}\`.`;
-    return `No change: ${role} already has access to \`/${commandName}\`.`;
+    if (mutation.outcome === "added") return `Added access for ${role} to \`${formatPermissionTargetLabel(commandName)}\`.`;
+    if (mutation.outcome === "restored") return `Restored access for ${role} to \`${formatPermissionTargetLabel(commandName)}\`.`;
+    return `No change: ${role} already has access to \`${formatPermissionTargetLabel(commandName)}\`.`;
   }
 
-  if (mutation.outcome === "removed") return `Removed explicit access for ${role} from \`/${commandName}\`.`;
-  if (mutation.outcome === "excluded") return `Excluded ${role} from effective access to \`/${commandName}\`.`;
-  if (mutation.outcome === "already_excluded") return `No change: ${role} is already excluded from \`/${commandName}\`.`;
+  if (mutation.outcome === "removed") return `Removed explicit access for ${role} from \`${formatPermissionTargetLabel(commandName)}\`.`;
+  if (mutation.outcome === "excluded") return `Excluded ${role} from effective access to \`${formatPermissionTargetLabel(commandName)}\`.`;
+  if (mutation.outcome === "already_excluded") return `No change: ${role} is already excluded from \`${formatPermissionTargetLabel(commandName)}\`.`;
   if (mutation.outcome === "administrator_bypass") {
-    return `No change: Discord Administrator bypass cannot be revoked for \`/${commandName}\`.`;
+    return `No change: Discord Administrator bypass cannot be revoked for \`${formatPermissionTargetLabel(commandName)}\`.`;
   }
-  return `No change: ${role} has no removable access to \`/${commandName}\`; Discord Administrator bypass remains unconditional.`;
+  return `No change: ${role} has no removable access to \`${formatPermissionTargetLabel(commandName)}\`; Discord Administrator bypass remains unconditional.`;
 }
 
 function getRoleIdsForAdd(interaction: ChatInputCommandInteraction): string[] {
@@ -212,7 +213,7 @@ export const CommandRole: Command = {
         const summary = await permissionService.getPolicySummary(commandInput, interaction.guildId);
         await safeReply(interaction, {
           ephemeral: true,
-          content: `\`/${commandInput}\` roles:\n${summary}`,
+          content: `\`${formatPermissionTargetLabel(commandInput)}\` roles:\n${summary}`,
         });
         return;
       }
@@ -227,7 +228,7 @@ export const CommandRole: Command = {
       }
       for (const target of COMMAND_PERMISSION_TARGETS) {
         const summary = await permissionService.getPolicySummary(target, interaction.guildId);
-        allLines.push(`- \`/${target}\`: ${summary}`);
+        allLines.push(`- \`${formatPermissionTargetLabel(target)}\`: ${summary}`);
       }
 
       if (allLines.length === 0) {
@@ -339,7 +340,7 @@ export const CommandRole: Command = {
         : "";
       await safeReply(interaction, {
         ephemeral: true,
-        content: `/${commandInput}\nAllowed: ${allowedRoles}${excludedLine}`,
+        content: `${formatPermissionTargetLabel(commandInput)}\nAllowed: ${allowedRoles}${excludedLine}`,
       });
       return;
     }
