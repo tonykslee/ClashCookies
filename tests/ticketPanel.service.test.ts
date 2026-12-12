@@ -404,19 +404,37 @@ describe("ticket panel emoji handling", () => {
     expect(result.warnings).toEqual([]);
   });
 
-  it("drops a deleted application emoji at publish, but publishes as stored when the lookup fails", async () => {
+  it("omits a confirmed deleted application emoji at publish with a warning", async () => {
     const world = await arrange();
     const { service, guild, channel, db, resolver } = world;
     Object.assign(db.tables.type[0], { emoji: APP_EMOJI.rendered });
     resolver.listApplicationEmojis.mockResolvedValueOnce([]);
-    const dropped = await service.publish(guild, "main");
+    const result = await service.publish(guild, "main");
     expect(channel.send.mock.calls[0][0].components[0].toJSON().components[0].options[0].emoji).toBeUndefined();
-    expect(dropped.warnings[0]).toContain("emoji:none");
+    expect(result.warnings[0]).toContain("emoji:none");
+  });
 
-    resolver.listApplicationEmojis.mockRejectedValueOnce(new Error("down"));
-    const unverified = await service.publish(guild, "main");
-    expect(unverified.warnings[0]).toContain("Could not verify");
-    expect(db.tables.type[0].emoji).toBe(APP_EMOJI.rendered);
+  it("reads the emoji inventory once per publication", async () => {
+    const world = await arrange();
+    const { service, guild, resolver } = world;
+    await addTypes(world, [["alpha", 1, APP_EMOJI.rendered], ["beta", 2, APP_EMOJI.rendered], ["gamma", 3, "<:gone:323456789012345678>"]]);
+    await service.publish(guild, "main");
+    expect(resolver.listApplicationEmojis).toHaveBeenCalledTimes(1);
+  });
+
+  it("aborts publication on a failed inventory lookup, reading once, and changes nothing", async () => {
+    const world = await arrange();
+    const { service, guild, channel, db, resolver } = world;
+    await addTypes(world, [["alpha", 1, APP_EMOJI.rendered], ["beta", 2, APP_EMOJI.rendered]]);
+    const before = JSON.stringify(db.tables);
+    resolver.listApplicationEmojis.mockRejectedValue(new Error("down"));
+    await expect(service.publish(guild, "main")).rejects.toThrow(/was not published and nothing was changed.*run `\/ticket panel publish` again/);
+    expect(resolver.listApplicationEmojis).toHaveBeenCalledTimes(1);
+    expect(channel.send).not.toHaveBeenCalled();
+    expect(JSON.stringify(db.tables.type)).toBe(JSON.stringify(JSON.parse(before).type));
+    // The claim is released, so a retry after recovery publishes.
+    resolver.listApplicationEmojis.mockResolvedValue([APP_EMOJI]);
+    await expect(service.publish(guild, "main")).resolves.toMatchObject({ warnings: [] });
   });
 
   it("publishes a type without its deleted emoji, keeps every enabled type in order, and warns", async () => {

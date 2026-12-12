@@ -17,7 +17,7 @@ import { TicketConfigService, ticketConfigService } from "./TicketConfigService"
 import { isTicketOpeningEnabled } from "./ticketAvailability";
 import { effectiveTranscriptRouting } from "./ticketTranscriptRouting";
 import { emojiResolverService } from "../emoji/EmojiResolverService";
-import { checkTicketEmoji, type TicketEmojiLookup, requirePanelChannel, requireRestrictedTranscriptChannel } from "./ticketDiscordChecks";
+import { PUBLISH_EMOJI_LOOKUP_FAILED, checkTicketEmoji, createApplicationEmojiInventory, type TicketEmojiLookup, requirePanelChannel, requireRestrictedTranscriptChannel } from "./ticketDiscordChecks";
 import { TICKET_LIMITS, TicketConfigError, resolveEmbedColor } from "./ticketValidation";
 
 export const TICKET_PANEL_SELECT_PREFIX = "ticket:open:";
@@ -42,7 +42,7 @@ export type TicketPanelPublishResult = {
   messageId: string;
   /** False while ticket opening is gated off in this environment. */
   menuEnabled: boolean;
-  /** Types published without their emoji, or whose emoji could not be verified. */
+  /** Types published without their emoji because Discord can no longer use it. */
   warnings: string[];
 };
 
@@ -211,23 +211,22 @@ export class TicketPanelService {
       await requireRestrictedTranscriptChannel(guild, routing.channelId, routing.viewerRoleIds);
     }
     // A deleted custom emoji makes Discord refuse the whole panel, so that option is published
-    // without it and the administrator is told which type to fix. If the bot's emoji inventory could
-    // not be read, the emoji is published as stored and the administrator is told it was unchecked.
+    // without it and the administrator is told which type to fix. The emoji inventory is read at most
+    // once for the whole publication; if it cannot be read, nothing is sent or stored, because a
+    // confirmed deletion cannot be told apart from an unread inventory.
     const warnings: string[] = [];
     const publishable: typeof types = [];
+    const inventory = createApplicationEmojiInventory(guild, this.emojiResolver);
     for (const type of types) {
       if (!type.emoji) {
         publishable.push(type);
         continue;
       }
-      const checked = await checkTicketEmoji(guild, type.emoji, this.emojiResolver);
+      const checked = await checkTicketEmoji(guild, type.emoji, inventory);
       if (checked.status === "usable") {
         publishable.push({ ...type, emoji: checked.token });
       } else if (checked.status === "lookup_failed") {
-        warnings.push(
-          `Could not verify the emoji for type \`${type.key}\` because the bot's application emojis could not be read; it was published as stored. Republish if it does not appear.`,
-        );
-        publishable.push(type);
+        throw new TicketConfigError(PUBLISH_EMOJI_LOOKUP_FAILED);
       } else {
         warnings.push(
           `Type \`${type.key}\` was published without its emoji because ${type.emoji} is no longer available. Set a new one with \`/ticket type edit key:${type.key} emoji:<emoji>\`, or clear it with \`emoji:none\`.`,

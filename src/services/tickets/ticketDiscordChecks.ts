@@ -194,18 +194,32 @@ export type TicketEmojiAvailability =
 
 const CUSTOM_EMOJI_TOKEN = /^<a?:\w{2,32}:(\d{15,22})>$/;
 const EMOJI_LOOKUP_FAILED =
-  "Could not look up the bot's application emojis right now, so the emoji was not changed. Try again shortly.";
+  "Could not look up the bot's application emojis right now, so the emoji was not changed. Wait a moment and run the command again.";
+export const PUBLISH_EMOJI_LOOKUP_FAILED =
+  "Could not look up the bot's application emojis, so the panel was not published and nothing was changed. Wait a moment and run `/ticket panel publish` again.";
+
+/** Purpose: one lazily read, memoized view of the bot's application emojis; null when the read failed. */
+export type ApplicationEmojiInventory = () => Promise<Array<{ id: string; rendered: string }> | null>;
+
+/** Purpose: read the shared resolver's inventory at most once per operation, remembering a failure too. */
+export function createApplicationEmojiInventory(guild: Guild, resolver: TicketEmojiLookup): ApplicationEmojiInventory {
+  let pending: Promise<Array<{ id: string; rendered: string }> | null> | null = null;
+  return () => {
+    pending ??= resolver.listApplicationEmojis(guild.client).catch(() => null);
+    return pending;
+  };
+}
 
 /**
  * Purpose: whether the bot can currently show this stored emoji. Unicode always can. A custom one must
  * be an available guild emoji the bot can see, or one of the bot's own application emojis (read through
- * the shared resolver). A failed inventory read is reported separately from an emoji that is gone, and
+ * the shared inventory). A failed inventory read is reported separately from an emoji that is gone, and
  * a usable result carries the canonical token to publish.
  */
 export async function checkTicketEmoji(
   guild: Guild,
   emoji: string,
-  resolver: TicketEmojiLookup = emojiResolverService,
+  inventory: ApplicationEmojiInventory,
 ): Promise<TicketEmojiAvailability> {
   const custom = CUSTOM_EMOJI_TOKEN.exec(emoji);
   if (!custom) return { status: "usable", token: emoji };
@@ -214,12 +228,10 @@ export async function checkTicketEmoji(
   if (guildEmoji) {
     return guildEmoji.available !== false ? { status: "usable", token: emoji } : { status: "unavailable" };
   }
-  try {
-    const found = (await resolver.listApplicationEmojis(guild.client)).find((entry) => entry.id === id);
-    return found ? { status: "usable", token: found.rendered } : { status: "unavailable" };
-  } catch {
-    return { status: "lookup_failed" };
-  }
+  const entries = await inventory();
+  if (!entries) return { status: "lookup_failed" };
+  const found = entries.find((entry) => entry.id === id);
+  return found ? { status: "usable", token: found.rendered } : { status: "unavailable" };
 }
 
 /**
@@ -242,7 +254,7 @@ export async function resolveTicketEmoji(
     invalid = error;
   }
   if (direct !== null) {
-    const checked = await checkTicketEmoji(guild, direct, resolver);
+    const checked = await checkTicketEmoji(guild, direct, createApplicationEmojiInventory(guild, resolver));
     if (checked.status === "usable") return checked.token;
     if (checked.status === "lookup_failed") throw new TicketConfigError(EMOJI_LOOKUP_FAILED);
     throw new TicketConfigError(
