@@ -27,6 +27,7 @@ import {
   findRepRoleConflict,
   formatRepRoleReleaseSummary,
   noteRepRoleStateChanged,
+  runRepRoleTransition,
   reconcileRepRoles,
   reconcileRepRolesForUser,
   releaseRepRole,
@@ -696,7 +697,8 @@ describe("TrackedClanRepRoleSyncService", () => {
       seed({ bindings: [{ tag: CLAN_B, repRoleId: "rep-a" }], reps: [], links: [] });
       const bound = await releaseRepRole(client, { roleId: "rep-a", clanTag: CLAN_A, userIds: [REP] });
       expect(bound.status).toBe("role_conflict");
-      expect(formatRepRoleReleaseSummary(bound)).toContain("OPERATOR ACTION REQUIRED");
+      expect(formatRepRoleReleaseSummary(bound)).not.toContain("OPERATOR ACTION REQUIRED");
+      expect(formatRepRoleReleaseSummary(bound)).toContain("must not be removed manually");
 
       seed({ bindings: [], reps: [], links: [], conflictClans: [{ tag: CLAN_B, clanRoleId: "rep-a" }] });
       const owned = await releaseRepRole(client, { roleId: "rep-a", clanTag: CLAN_A, userIds: [REP] });
@@ -712,6 +714,142 @@ describe("TrackedClanRepRoleSyncService", () => {
       expect(await snapshotRepRoleForRelease(CLAN_A)).toBeNull();
       prismaMock.trackedClan.findUnique.mockRejectedValue(new Error("db down"));
       await expect(snapshotRepRoleForRelease(CLAN_A)).rejects.toThrow("db down");
+    });
+  });
+
+  describe("binding transitions are coordinated with reconciles and releases", () => {
+    /** Mutable in-memory binding for CLAN_A so snapshot/release read real "current" state. */
+    function bindingStore(initial: string | null) {
+      const state = { role: initial as string | null, reps: [{ clanTag: CLAN_A, playerTag: P1 }] };
+      prismaMock.trackedClan.findUnique.mockImplementation(async () => ({ repRoleId: state.role }));
+      prismaMock.trackedClan.findMany.mockImplementation(async (args: any) => {
+        if (args.where?.OR) return [];
+        return state.role ? [{ tag: CLAN_A, repRoleId: state.role }] : [];
+      });
+      prismaMock.trackedClanRep.findMany.mockImplementation(async () => state.reps);
+      prismaMock.playerLink.findMany.mockResolvedValue([link(P1, U1)]);
+      return state;
+    }
+
+    it("runs a transition only after an in-flight reconcile and before later operations", async () => {
+      const gate = makeGate();
+      const m = makeMember(U1, [], { addGate: gate });
+      const client = makeClient({ members: [m] });
+      seed({
+        bindings: [{ tag: CLAN_A, repRoleId: "rep-a" }],
+        reps: [{ clanTag: CLAN_A, playerTag: P1 }],
+        links: [link(P1, U1)],
+      });
+      const order: string[] = [];
+      const reconcile = reconcileRepRoles(client, { clanTags: [CLAN_A] }).then(() => order.push("reconcile"));
+      await vi.waitFor(() => expect(m.roles.add).toHaveBeenCalled());
+      const transition = runRepRoleTransition(async () => {
+        order.push("transition");
+      });
+      const later = reconcileRepRolesForUser(client, { discordUserId: U1 }).then(() => order.push("later"));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(order).toEqual([]);
+      gate.open();
+      await Promise.all([reconcile, transition, later]);
+      expect(order).toEqual(["reconcile", "transition", "later"]);
+    });
+
+    it("overlapping replacements X->Y and Y->Z read each other's result, so no intermediate role is stranded", async () => {
+      const holder = makeMember(U1, ["rep-x", "rep-y", "rep-z"]);
+      const client = makeClient({ members: [holder], roles: { "rep-x": {}, "rep-y": {}, "rep-z": {} } });
+      const state = bindingStore("rep-x");
+      const gate = makeGate();
+      const evidence: Record<string, { roleId: string; userIds: string[] } | null> = {};
+
+      const replace = (label: string, next: string, hold?: Gate) =>
+        runRepRoleTransition(async () => {
+          evidence[label] = await snapshotRepRoleForRelease(CLAN_A);
+          if (hold) await hold.promise;
+          state.role = next;
+          noteRepRoleStateChanged();
+        });
+      const a = replace("A", "rep-y", gate);
+      const b = replace("B", "rep-z");
+      await new Promise((r) => setTimeout(r, 20));
+      expect(evidence.B).toBeUndefined(); // B has not read anything while A holds the queue
+      gate.open();
+      await Promise.all([a, b]);
+
+      expect(evidence.A?.roleId).toBe("rep-x");
+      expect(evidence.B?.roleId).toBe("rep-y");
+      const releases = await Promise.all([
+        releaseRepRole(client, { roleId: evidence.A!.roleId, clanTag: CLAN_A, userIds: evidence.A!.userIds }),
+        releaseRepRole(client, { roleId: evidence.B!.roleId, clanTag: CLAN_A, userIds: evidence.B!.userIds }),
+      ]);
+      expect(releases.map((r) => r.status)).toEqual(["synced", "synced"]);
+      expect(holder.roles.cache.has("rep-x")).toBe(false);
+      expect(holder.roles.cache.has("rep-y")).toBe(false);
+      expect(holder.roles.cache.has("rep-z")).toBe(true); // the current role is never stripped
+    });
+
+    it("does not strip a role that was rebound before its queued release ran", async () => {
+      const holder = makeMember(U1, ["rep-x"]);
+      const client = makeClient({ members: [holder], roles: { "rep-x": {}, "rep-y": {} } });
+      const state = bindingStore("rep-x");
+      let evidence: { roleId: string; userIds: string[] } | null = null;
+      await runRepRoleTransition(async () => {
+        evidence = await snapshotRepRoleForRelease(CLAN_A);
+        state.role = "rep-y"; // X -> Y; release of X is queued by the caller...
+      });
+      await runRepRoleTransition(async () => {
+        state.role = "rep-x"; // ...but another configure rebinds X first.
+      });
+      const result = await releaseRepRole(client, { roleId: evidence!.roleId, clanTag: CLAN_A, userIds: evidence!.userIds });
+      expect(result.status).toBe("role_conflict");
+      expect(holder.roles.remove).not.toHaveBeenCalled();
+      expect(formatRepRoleReleaseSummary(result)).not.toContain("OPERATOR ACTION REQUIRED");
+    });
+
+    it("stops releasing the moment the role is rebound mid-release", async () => {
+      const state = bindingStore(null);
+      const first = makeMember(U1, ["rep-x"]);
+      const second = makeMember(U2, ["rep-x"]);
+      first.roles.remove.mockImplementation(async () => {
+        state.role = "rep-x"; // a configure re-binds the role right after the first removal
+      });
+      const client = makeClient({ members: [first, second], roles: { "rep-x": {} } });
+      const result = await releaseRepRole(client, { roleId: "rep-x", clanTag: CLAN_A, userIds: [U1, U2] });
+      expect(first.roles.remove).toHaveBeenCalledTimes(1);
+      expect(second.roles.remove).not.toHaveBeenCalled();
+      expect(result.status).toBe("role_conflict");
+      expect(result.failedUserIds).toEqual([U2]);
+      const text = formatRepRoleReleaseSummary(result);
+      expect(text).toContain("must not be removed manually");
+      expect(text).not.toContain("OPERATOR ACTION REQUIRED");
+    });
+
+    it("stops releasing when another purpose takes the role mid-release", async () => {
+      bindingStore(null);
+      const first = makeMember(U1, ["rep-x"]);
+      const second = makeMember(U2, ["rep-x"]);
+      first.roles.remove.mockImplementation(async () => {
+        prismaMock.autoRoleRule.findMany.mockResolvedValue([{ discordRoleId: "rep-x" }]);
+      });
+      const client = makeClient({ members: [first, second], roles: { "rep-x": {} } });
+      const result = await releaseRepRole(client, { roleId: "rep-x", clanTag: CLAN_A, userIds: [U1, U2] });
+      expect(second.roles.remove).not.toHaveBeenCalled();
+      expect(result.status).toBe("role_conflict");
+      expect(result.detail).toContain("autorole");
+    });
+
+    it("only recommends manual cleanup for verified-unmanaged roles", () => {
+      const base = { clanTag: CLAN_A, roleId: "rep-x", expectedUserCount: 1, unlinkedRepTagCount: 0, added: [], removed: [], alreadyCorrect: 0, absentUserIds: [], removalsSkipped: false } as const;
+      const failedWrites = formatRepRoleReleaseSummary({ ...base, status: "synced", failedUserIds: [U1] } as any);
+      expect(failedWrites).toContain("OPERATOR ACTION REQUIRED");
+      expect(failedWrites).toContain("may be removed manually");
+      const unsafe = formatRepRoleReleaseSummary({ ...base, status: "role_unsafe", detail: "cannot manage", failedUserIds: [U1] } as any);
+      expect(unsafe).toContain("may be removed manually");
+      for (const status of ["role_conflict", "error", "role_not_found", "guild_not_configured"]) {
+        const text = formatRepRoleReleaseSummary({ ...base, status, detail: "x", failedUserIds: [U1] } as any);
+        expect(text).not.toContain("OPERATOR ACTION REQUIRED");
+        expect(text).not.toMatch(/may be removed manually|remove it manually/);
+        expect(text).toMatch(/NOT released/);
+      }
     });
   });
 

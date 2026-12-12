@@ -68,6 +68,16 @@ function runExclusive<T>(work: () => Promise<T>): Promise<T> {
   return run;
 }
 
+/**
+ * Purpose: run a rep-role binding change (read previous binding + membership evidence, then save) as ONE step in the
+ * same exclusive queue as reconciles and releases, so overlapping replacements cannot read the same "previous" role
+ * and strand an intermediate one. `work` must only use unlocked helpers (prisma, snapshotRepRoleForRelease,
+ * findRepRoleConflict); calling reconcile/release inside it would deadlock.
+ */
+export function runRepRoleTransition<T>(work: () => Promise<T>): Promise<T> {
+  return runExclusive(work);
+}
+
 /** Purpose: writers call this right after committing rep/binding/link changes so in-flight passes stop writing. */
 export function noteRepRoleStateChanged(): void {
   stateGeneration += 1;
@@ -323,18 +333,27 @@ export function formatRepRoleReconcileSummary(result: RepRoleReconcileResult): s
   return `rep role sync: ${parts.join(", ")}`;
 }
 
-/** Purpose: honest summary of an old-role release; anything not fully released names the operator action needed. */
+/**
+ * Purpose: honest summary of an old-role release. Manual cleanup is recommended ONLY when ownership was verified and the
+ * role is unmanaged and unowned (write failures / bot cannot manage it). A role that is currently managed or owned by
+ * another purpose, or whose state could not be verified, is never recommended for manual removal.
+ */
 export function formatRepRoleReleaseSummary(result: RepRoleReconcileResult): string {
   const role = result.roleId ? `<@&${result.roleId}>` : "the previous rep role";
+  const holders = result.failedUserIds.slice(0, 10).map((id) => `<@${id}>`).join(", ");
   if (result.status === "synced" && result.failedUserIds.length === 0) {
     return `released ${role} from ${result.removed.length} former rep(s)`;
   }
-  const holders = result.failedUserIds.slice(0, 10).map((id) => `<@${id}>`).join(", ");
-  const reason =
-    result.status === "synced"
-      ? `${result.failedUserIds.length} removal(s) failed: ${holders}`
-      : `${result.status}${result.detail ? ` (${result.detail})` : ""}`;
-  return `OPERATOR ACTION REQUIRED: ${role} was NOT fully released (${reason}); it is no longer managed automatically, remove it manually from former reps`;
+  if (result.status === "synced") {
+    return `OPERATOR ACTION REQUIRED: ${role} is no longer managed here and ${result.failedUserIds.length} removal(s) failed (${holders}); ownership was re-verified, so it may be removed manually from them`;
+  }
+  if (result.status === "role_unsafe") {
+    return `OPERATOR ACTION REQUIRED: ${role} is no longer managed here but could not be released automatically (${result.detail ?? "not manageable"}); it may be removed manually from former reps`;
+  }
+  if (result.status === "role_conflict") {
+    return `${role} was NOT released: it is currently in use (${result.detail ?? "managed or owned elsewhere"}); no further removals were made and it must not be removed manually from its current holders${result.removed.length > 0 ? ` (${result.removed.length} removal(s) happened before this was detected)` : ""}`;
+  }
+  return `${role} was NOT released (${result.status}${result.detail ? `: ${result.detail}` : ""}); ownership could not be verified, so no removals were made and no manual removal is recommended until it is re-checked`;
 }
 
 type RepAssignmentRow = { clanTag: string; playerTag: string };
@@ -709,36 +728,33 @@ async function releaseRepRoleLocked(
   const role = guild.roles.cache.get(input.roleId);
   if (!role) return { ...result, status: "role_not_found", failedUserIds: [...input.userIds] };
 
-  let bound: RoleBinding[];
-  let conflicts: Map<string, string>;
-  try {
-    bound = (await loadRoleBindings()).filter((b) => b.roleId === input.roleId);
-    conflicts = await findRoleOwnershipConflicts([input.roleId], guild.id);
-  } catch (error) {
-    return { ...result, status: "error", detail: formatError(error), failedUserIds: [...input.userIds] };
-  }
-  if (bound.length > 0) {
-    return {
-      ...result,
-      status: "role_conflict",
-      detail: "the role is still configured as a rep role",
-      failedUserIds: [...input.userIds],
-    };
-  }
-  const conflict = conflicts.get(input.roleId);
-  if (conflict) {
-    return { ...result, status: "role_conflict", detail: conflict, failedUserIds: [...input.userIds] };
-  }
-  const unsafe = assessRepRoleSafety(role as unknown as RoleLike, guild.id);
-  if (unsafe) {
-    return { ...result, status: "role_unsafe", detail: REP_ROLE_UNSAFE_MESSAGES[unsafe], failedUserIds: [...input.userIds] };
-  }
+  // Ownership is re-verified before the first write AND before every individual removal, so a role that was
+  // rebound (or taken by another purpose) while this release was running is never stripped.
+  const blockedBy = async (): Promise<{ status: RepRoleReconcileStatus; detail: string } | null> => {
+    try {
+      const bound = (await loadRoleBindings()).some((b) => b.roleId === input.roleId);
+      if (bound) return { status: "role_conflict", detail: "the role is currently configured as a rep role" };
+      const conflict = (await findRoleOwnershipConflicts([input.roleId], guild.id)).get(input.roleId);
+      if (conflict) return { status: "role_conflict", detail: conflict };
+    } catch (error) {
+      return { status: "error", detail: formatError(error) };
+    }
+    const unsafe = assessRepRoleSafety(role as unknown as RoleLike, guild.id);
+    if (unsafe) return { status: "role_unsafe", detail: REP_ROLE_UNSAFE_MESSAGES[unsafe] };
+    return null;
+  };
+  const unreleased = (userIds: string[]) => [...new Set(userIds)].filter((id) => !result.removed.includes(id));
+  const initial = await blockedBy();
+  if (initial) return { ...result, ...initial, failedUserIds: [...new Set(input.userIds)] };
 
-  const releaseOne = async (userId: string): Promise<"removed" | "skipped" | "failed"> => {
+  type ReleaseOutcome = "removed" | "skipped" | "failed" | { blocked: { status: RepRoleReconcileStatus; detail: string } };
+  const releaseOne = async (userId: string): Promise<ReleaseOutcome> => {
     const member = await fetchMemberOrNull(guild, userId);
     if (member === "absent") return "skipped";
     if (member === "error") return "failed";
     if (!member.roles.cache.has(input.roleId)) return "skipped";
+    const blocked = await blockedBy();
+    if (blocked) return { blocked };
     try {
       await member.roles.remove(input.roleId, "Clan rep role released");
       return "removed";
@@ -750,13 +766,20 @@ async function releaseRepRoleLocked(
     }
   };
   const failedFirst: string[] = [];
-  for (const userId of new Set(input.userIds)) {
+  const attempted = [...new Set(input.userIds)];
+  for (const [index, userId] of attempted.entries()) {
     const outcome = await releaseOne(userId);
+    if (typeof outcome === "object") {
+      return { ...result, ...outcome.blocked, failedUserIds: unreleased(attempted.slice(index)) };
+    }
     if (outcome === "removed") result.removed.push(userId);
     else if (outcome === "failed") failedFirst.push(userId);
   }
-  for (const userId of failedFirst) {
+  for (const [index, userId] of failedFirst.entries()) {
     const outcome = await releaseOne(userId);
+    if (typeof outcome === "object") {
+      return { ...result, ...outcome.blocked, failedUserIds: unreleased(failedFirst.slice(index)) };
+    }
     if (outcome === "removed") result.removed.push(userId);
     else if (outcome === "failed") result.failedUserIds.push(userId);
   }

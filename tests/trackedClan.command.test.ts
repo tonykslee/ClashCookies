@@ -170,6 +170,7 @@ const repRoleSyncMock = vi.hoisted(() => ({
   snapshotRepRoleForRelease: vi.fn(),
   listDiscordUserIdsForPlayerTags: vi.fn(),
   findClanUsingRoleAsRepRole: vi.fn(),
+  runRepRoleTransition: vi.fn(),
 }));
 
 vi.mock("../src/services/TrackedClanRepRoleSyncService", async () => {
@@ -339,6 +340,7 @@ describe("/clan command behavior", () => {
     repRoleSyncMock.releaseRepRole.mockResolvedValue({ status: "synced", removed: [], failedUserIds: [] });
     repRoleSyncMock.snapshotRepRoleForRelease.mockResolvedValue(null);
     repRoleSyncMock.findClanUsingRoleAsRepRole.mockResolvedValue(null);
+    repRoleSyncMock.runRepRoleTransition.mockImplementation((work: () => Promise<unknown>) => work());
     repRoleSyncMock.listDiscordUserIdsForPlayerTags.mockResolvedValue([]);
 
     prismaMock.trackedClan.findMany.mockResolvedValue([]);
@@ -3321,7 +3323,8 @@ describe("/clan command behavior", () => {
         booleans: { "clear-clan-rep": true },
       });
       await TrackedClan.run({} as any, second as any, cocService() as any);
-      expect(getReplyContent(second)).toContain("OPERATOR ACTION REQUIRED");
+      expect(getReplyContent(second)).toContain("release failed unexpectedly");
+      expect(getReplyContent(second)).not.toContain("remove it manually");
     });
 
     it("rejects roles with privileged permissions before persisting", async () => {
@@ -3418,6 +3421,85 @@ describe("/clan command behavior", () => {
       await TrackedClan.run({} as any, interaction as any, cocService() as any);
       expect(getReplyContent(interaction)).toContain("already the rep role of another clan");
       expect(repRoleSyncMock.reconcileRepRoles).not.toHaveBeenCalled();
+    });
+
+    it("reads previous evidence and saves inside one exclusive transition, and re-checks ownership there", async () => {
+      const order: string[] = [];
+      repRoleSyncMock.runRepRoleTransition.mockImplementation(async (work: () => Promise<unknown>) => {
+        order.push("enter");
+        const out = await work();
+        order.push("exit");
+        return out;
+      });
+      prismaMock.trackedClan.findUnique.mockResolvedValueOnce(savedRow("old-role"));
+      repRoleSyncMock.snapshotRepRoleForRelease.mockImplementationOnce(async () => {
+        order.push("snapshot");
+        return { roleId: "old-role", userIds: ["former-rep"] };
+      });
+      prismaMock.trackedClan.upsert.mockImplementationOnce(async () => {
+        order.push("save");
+        return savedRow("rep-role-1");
+      });
+      prismaMock.currentWar.upsert.mockResolvedValue({});
+      repRoleSyncMock.releaseRepRole.mockImplementationOnce(async () => {
+        order.push("release");
+        return syncedResult({ roleId: "old-role", removed: ["former-rep"] });
+      });
+      repRoleSyncMock.reconcileRepRoles.mockResolvedValueOnce([syncedResult()]);
+      const interaction = createInteraction({
+        subcommand: "configure",
+        strings: { tag: "#2QG2C08UP" },
+        roles: { "clan-rep": { id: "rep-role-1" } },
+        guildRoles: { "rep-role-1": safeRole },
+      });
+
+      await TrackedClan.run({} as any, interaction as any, cocService() as any);
+
+      expect(order).toEqual(["enter", "snapshot", "save", "exit", "release"]);
+    });
+
+    it("rejects inside the transition when ownership changed after the early check (nothing saved)", async () => {
+      repRoleSyncMock.findRepRoleConflict
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce("it is the clan role for #PYLQ0289");
+      prismaMock.trackedClan.findUnique.mockResolvedValueOnce(savedRow("old-role"));
+      const interaction = createInteraction({
+        subcommand: "configure",
+        strings: { tag: "#2QG2C08UP" },
+        roles: { "clan-rep": { id: "rep-role-1" } },
+        guildRoles: { "rep-role-1": safeRole },
+      });
+
+      await TrackedClan.run({} as any, interaction as any, cocService() as any);
+
+      expect(prismaMock.trackedClan.upsert).not.toHaveBeenCalled();
+      expect(repRoleSyncMock.snapshotRepRoleForRelease).not.toHaveBeenCalled();
+      expect(getReplyContent(interaction)).toContain("clan role for #PYLQ0289");
+    });
+
+    it("captures evidence and deletes the clan inside one exclusive transition", async () => {
+      const order: string[] = [];
+      repRoleSyncMock.runRepRoleTransition.mockImplementation(async (work: () => Promise<unknown>) => {
+        order.push("enter");
+        const out = await work();
+        order.push("exit");
+        return out;
+      });
+      repRoleSyncMock.snapshotRepRoleForRelease.mockImplementationOnce(async () => {
+        order.push("snapshot");
+        return { roleId: "rep-role-1", userIds: ["u1"] };
+      });
+      prismaMock.trackedClan.deleteMany.mockImplementationOnce(async () => {
+        order.push("delete");
+        return { count: 1 };
+      });
+      repRoleSyncMock.releaseRepRole.mockImplementationOnce(async () => {
+        order.push("release");
+        return syncedResult({ removed: ["u1"] });
+      });
+      const interaction = createInteraction({ subcommand: "remove", strings: { tag: "#2QG2C08UP", type: "FWA" } });
+      await TrackedClan.run({} as any, interaction as any, {} as any);
+      expect(order).toEqual(["enter", "snapshot", "delete", "exit", "release"]);
     });
 
     it("rejects clan-rep combined with clear-clan-rep", async () => {
