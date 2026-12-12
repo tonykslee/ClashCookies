@@ -1,3 +1,4 @@
+import { notifyPlayerLinkChanged } from "./playerLinkChangeNotifier";
 import {
   PlayerLinkSource,
   PlayerLinkVerificationMethod,
@@ -295,6 +296,7 @@ export async function markPlayerLinkVerified(input: {
       verificationFailureReason: null,
     },
   });
+  if (updateResult.count > 0) notifyPlayerLinkChanged({ playerTags: [normalizedTag] });
   return updateResult.count > 0;
 }
 
@@ -314,6 +316,7 @@ export async function revokePlayerLinkVerification(input: {
       verificationFailureReason: null,
     },
   });
+  if (updateResult.count > 0) notifyPlayerLinkChanged({ playerTags: [normalizedTag] });
   return updateResult.count > 0;
 }
 
@@ -473,6 +476,7 @@ export async function createPlayerLink(input: {
       existingDiscordUserId: racedExisting?.discordUserId ?? null,
     };
   }
+  notifyPlayerLinkChanged({ discordUserIds: [normalizedUserId], playerTags: [normalizedTag] });
   return {
     outcome: "created",
     playerTag: normalizedTag,
@@ -535,6 +539,7 @@ export async function createPlayerLinkFromEmbed(input: {
         },
       });
     }
+    notifyPlayerLinkChanged({ discordUserIds: [normalizedUserId], playerTags: [normalizedTag] });
     return {
       outcome: "created",
       playerTag: normalizedTag,
@@ -593,6 +598,7 @@ export async function deletePlayerLink(input: {
   await prisma.playerLink.delete({
     where: { playerTag: normalizedTag },
   });
+  notifyPlayerLinkChanged({ discordUserIds: [existing.discordUserId], playerTags: [normalizedTag] });
   return {
     outcome: "deleted",
     playerTag: normalizedTag,

@@ -7,6 +7,7 @@ import messageReactionAdd from "./listeners/messageReactionAdd";
 import messageReactionRemove from "./listeners/messageReactionRemove";
 import messageCreate from "./listeners/messageCreate";
 import messageDelete from "./listeners/messageDelete";
+import guildMemberAdd from "./listeners/guildMemberAdd";
 import { CoCService } from "./services/CoCService";
 import {
   formatStartupLogFields,
@@ -81,6 +82,7 @@ messageReactionAdd(client);
 messageReactionRemove(client);
 messageCreate(client);
 messageDelete(client);
+guildMemberAdd(client);
 ready(client, cocService);
 
 async function loginWithRetry(): Promise<void> {

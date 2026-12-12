@@ -159,6 +159,7 @@ Each domain concept must have exactly one authoritative owner.
 | Durable FB-020 accountability event identity, actor, claims, and Discord outcomes | FwaAccountabilityNotification |
 | Tracked FWA clan rep accounts | TrackedClanRep |
 | Tracked FWA clan rep user profile metadata | TrackedClanRepUserProfile |
+| Clan-specific rep notification role ID (configuration only; membership is derived) | TrackedClan.repRoleId |
 | Current player state | PlayerCurrent |
 | Current FWA clan roster state | FwaClanMemberCurrent |
 | Seasonal CWL tracked clans | CwlTrackedClan |
@@ -392,6 +393,7 @@ Rules:
 
 - `TrackedClan` owns default clan metadata plus default mail/log/notify destinations and the optional clan-owned designated chat destination (`chatChannelId`).
 - `TrackedClan.leaderChannelId` and `TrackedClan.leadRoleId` remain the routing owner for the FWA weight-alert policy in `FwaWeightAlertConfig`; the policy table owns only enablement and threshold.
+- `TrackedClan.repRoleId` (#2366 Phase 1) owns only the configured clan rep role ID. Role membership is derived, never stored: `TrackedClanRep` (clan → player tags) joined through trusted `PlayerLink` (player tag → Discord user), deduplicated per user, maintained by `TrackedClanRepRoleSyncService` with no Clash API calls. It reconciles on configure, rep add/remove/replace, link changes (`playerLinkChangeNotifier`), member join, startup and an hourly DB-only pass in active mode; mirror mode never writes roles. Removals require successful source reads and a complete guild member list; the service never creates or deletes Discord roles and rep roles grant no permissions. Notification targeting does not consume this role until Phase 2.
 - `FwaWeightAlertDelivery` owns only durable per-clan/per-weight-submission-date claim and delivery state; it does not duplicate alert policy or routing fields.
 - `LayoutAlertConfig` owns layout alert policy only; `LayoutAlertDelivery` owns per-layout/freshness-episode/target claim and delivery state, while default-channel routing remains the dynamic typed bot-log setting for the canonical post guild.
 - `ClanNotifyConfig` owns per-guild notify overrides.

@@ -36,6 +36,7 @@ import {
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { HeatMapRefRebuildService } from "../services/HeatMapRefRebuildService";
 import { AutoRoleSchedulerService } from "../services/AutoRoleSchedulerService";
+import { getTrackedClanRepRoleSyncRuntime } from "../services/TrackedClanRepRoleSyncService";
 import { startActivityObserveLoop } from "../services/ActivityObserveStartupService";
 import {
   CollectionCycleReport,
@@ -1137,6 +1138,8 @@ export default (client: Client, cocService: CoCService): void => {
       const autoRoleScheduler = new AutoRoleSchedulerService(client, cocService);
       autoRoleScheduler.start();
       console.log("Autorole scheduler loop initialized.");
+      // DB-only clan rep role reconcile (startup + hourly); no Clash API calls.
+      getTrackedClanRepRoleSyncRuntime(client).start();
     } else {
       startupPhase = "autorole_scheduler";
       await markStartupPhase(startupPhase, { pollingMode, skipped: true });
