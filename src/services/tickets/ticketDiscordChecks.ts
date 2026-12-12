@@ -271,7 +271,7 @@ export async function resolveTicketEmoji(
   }
   if (!resolved) {
     throw new TicketConfigError(
-      `No bot application emoji named \`${name}\` exists. Check the name with \`/emoji list\`, or use a Unicode emoji or a full custom emoji.`,
+      `No bot application emoji named \`${name}\` exists. Check the name with \`/emoji\`, or use a Unicode emoji or a full custom emoji.`,
     );
   }
   return resolved.rendered;

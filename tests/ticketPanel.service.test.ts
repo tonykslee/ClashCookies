@@ -379,7 +379,8 @@ describe("ticket panel emoji handling", () => {
 
   it("rejects unknown application emoji names and malformed input without changing the type", async () => {
     const { config, guild, db } = await arrange();
-    await expect(config.updateType(guild, "support", { emoji: "nope" })).rejects.toThrow(/No bot application emoji named `nope`/);
+    await expect(config.updateType(guild, "support", { emoji: "nope" })).rejects.toThrow(/No bot application emoji named `nope`.*`\/emoji`/);
+    await expect(config.updateType(guild, "support", { emoji: "nope" })).rejects.not.toThrow(/emoji list/);
     await expect(config.updateType(guild, "support", { emoji: "not an emoji!" })).rejects.toThrow(/application emojis/);
     await expect(config.updateType(guild, "support", { emoji: "<a:gone:523456789012345678>" })).rejects.toThrow(/not available/);
     expect(db.tables.type[0].emoji ?? null).toBeNull();
