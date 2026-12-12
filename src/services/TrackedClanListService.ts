@@ -31,6 +31,7 @@ export type FwaTrackedClanDisplayRow = {
   chatChannelId?: string | null;
   clanRoleId: string | null;
   leadRoleId: string | null;
+  repRoleId?: string | null;
   clanBadge: string | null;
   shortName: string | null;
   repPlayerTags?: string[];
@@ -672,6 +673,7 @@ export async function listFwaTrackedClansForDisplay(input?: {
       chatChannelId: true,
       clanRoleId: true,
       leadRoleId: true,
+      repRoleId: true,
       clanBadge: true,
       shortName: true,
       createdAt: true,
@@ -689,6 +691,7 @@ export async function listFwaTrackedClansForDisplay(input?: {
     chatChannelId: row.chatChannelId,
     clanRoleId: row.clanRoleId,
     leadRoleId: row.leadRoleId,
+    repRoleId: row.repRoleId,
     clanBadge: row.clanBadge,
     shortName: row.shortName,
     repPlayerTags: repTagsByClan.get(normalizeClanTag(row.tag) || row.tag) ?? [],

@@ -77,6 +77,18 @@ vi.mock("../src/services/AccountDisplayService", async () => {
   };
 });
 
+const repRoleSyncMock = vi.hoisted(() => ({
+  listDiscordUserIdsForPlayerTags: vi.fn(),
+  reconcileRepRolesForUser: vi.fn(),
+}));
+
+vi.mock("../src/services/TrackedClanRepRoleSyncService", async () => {
+  const actual = await vi.importActual<typeof import("../src/services/TrackedClanRepRoleSyncService")>(
+    "../src/services/TrackedClanRepRoleSyncService",
+  );
+  return { ...actual, ...repRoleSyncMock };
+});
+
 vi.mock("../src/services/TrackedClanRepService", async () => {
   const actual = await vi.importActual<typeof import("../src/services/TrackedClanRepService")>(
     "../src/services/TrackedClanRepService",
@@ -204,6 +216,33 @@ describe("/clan rep commands", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it("re-evaluates rep role membership for the linked user after rep add and remove, but not for no-ops", async () => {
+    repRoleSyncMock.listDiscordUserIdsForPlayerTags.mockResolvedValue(["222222222222222222"]);
+    repRoleSyncMock.reconcileRepRolesForUser.mockResolvedValue({ added: [], removed: [], failed: [] });
+    prismaMock.trackedClan.findUnique.mockResolvedValue({ tag: "#2QG2C08UP", name: "Alpha Clan" });
+    prismaMock.trackedClanRep.create.mockResolvedValueOnce({});
+    prismaMock.playerLink.findMany.mockResolvedValueOnce([
+      { playerTag: "#PYLQ0289", playerName: null, discordUserId: "222222222222222222" },
+    ]);
+    const added = makeRepInteraction({ group: "rep", subcommand: "add", clan: "#2QG2C08UP", player: "#PYLQ0289" });
+    await TrackedClan.run({} as any, added as any, { getPlayerRaw: vi.fn() } as any);
+    expect(repRoleSyncMock.reconcileRepRolesForUser).toHaveBeenCalledWith(undefined, {
+      discordUserId: "222222222222222222",
+    });
+
+    repRoleSyncMock.reconcileRepRolesForUser.mockClear();
+    prismaMock.trackedClanRep.deleteMany.mockResolvedValueOnce({ count: 1 });
+    const removed = makeRepInteraction({ group: "rep", subcommand: "remove", clan: "#2QG2C08UP", player: "#PYLQ0289" });
+    await TrackedClan.run({} as any, removed as any, { getPlayerRaw: vi.fn() } as any);
+    expect(repRoleSyncMock.reconcileRepRolesForUser).toHaveBeenCalledTimes(1);
+
+    repRoleSyncMock.reconcileRepRolesForUser.mockClear();
+    prismaMock.trackedClanRep.deleteMany.mockResolvedValueOnce({ count: 0 });
+    const noop = makeRepInteraction({ group: "rep", subcommand: "remove", clan: "#2QG2C08UP", player: "#PYLQ0289" });
+    await TrackedClan.run({} as any, noop as any, { getPlayerRaw: vi.fn() } as any);
+    expect(repRoleSyncMock.reconcileRepRolesForUser).not.toHaveBeenCalled();
   });
 
   it("adds a rep assignment with linked feedback", async () => {
