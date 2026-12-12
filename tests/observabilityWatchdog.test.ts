@@ -323,13 +323,39 @@ describe("observability watchdog", () => {
     expect(sumMetric("b 1\n", "a")).toBeUndefined();
   });
 
+  it("reports a sanitized reason when the forwarder state cannot be read", async () => {
+    const h = harness(tmp(), { WATCHDOG_CONFIRM_RUNS: "1" });
+    const error = Object.assign(new Error("Command failed"), {
+      code: 1,
+      stderr: "Failed to connect to bus: Permission denied\u0000 https://hc-ping.example.test/secret-token-123 " + "x".repeat(500),
+    });
+    const r = await h.exec({ forwarder: error });
+    expect(r.summary?.codes).toContain("forwarder_state_unreadable");
+    const reason = String((r.summary?.detail as Record<string, unknown>).forwarderError);
+    expect(reason).toContain("code=1");
+    expect(reason).toContain("Failed to connect to bus: Permission denied");
+    expect(reason).toContain("<url>");
+    expect(reason).not.toContain("secret-token-123");
+    expect([...reason].some((c) => c.charCodeAt(0) < 32)).toBe(false);
+    expect(reason.length).toBeLessThan(260);
+    expect(JSON.stringify(h.logs)).not.toContain("secret-token-123");
+  });
+
   it("keeps state private and never touches Docker, the app database or Grafana", () => {
     const source = readFileSync("ops/observability/scripts/health-watchdog.js", "utf8");
     expect(source).not.toMatch(/docker\.sock|\/var\/run\/docker|3000\/|prisma|postgres/i);
     const unit = readFileSync("ops/observability/watchdog/clashcookies-observability-watchdog.service", "utf8");
-    expect(unit).toMatch(/^DynamicUser=yes$/m);
+    expect(unit).toMatch(/^User=clashcookies-watchdog$/m);
+    expect(unit).toMatch(/^Group=clashcookies-watchdog$/m);
+    expect(unit).toMatch(/^SupplementaryGroups=$/m);
+    expect(unit).not.toMatch(/^DynamicUser=/m);
     expect(unit).toMatch(/^MemoryMax=64M$/m);
-    expect(unit).toMatch(/^RuntimeMaxSec=60s$/m);
+    expect(unit).toMatch(/^TimeoutStartSec=45s$/m);
+    expect(unit).not.toMatch(/^RuntimeMaxSec=/m);
+    for (const kept of ["ProtectSystem=strict", "ProtectHome=true", "PrivateTmp=true", "PrivateDevices=true", "NoNewPrivileges=true", "CapabilityBoundingSet=", "MemorySwapMax=0", "TasksMax=32", "UMask=0077"]) {
+      expect(unit).toContain(kept);
+    }
+    expect(unit).toMatch(/^RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6$/m);
     expect(unit).not.toMatch(/docker|Restart=|ExecStartPost|ExecStopPost/i);
     const example = readFileSync("ops/observability/watchdog/watchdog.env.example", "utf8");
     expect(example).toContain(".invalid");
@@ -373,7 +399,37 @@ exit 0
     );
     const stubAnalyze = join(base, "analyze-stub.sh");
     writeFileSync(stubAnalyze, '#!/bin/sh\n[ "$STUB_FAIL" = verify ] && exit 1\nexit 0\n');
-    sh('chmod +x "$0" "$1"', stubCtl, stubAnalyze);
+    const stubGetent = join(base, "getent-stub.sh");
+    writeFileSync(stubGetent, `#!/bin/sh
+S="${toBash(stub)}"
+[ -f "$S/$1" ] && grep "^$2:" "$S/$1"
+`);
+    const stubUseradd = join(base, "useradd-stub.sh");
+    writeFileSync(
+      stubUseradd,
+      `#!/bin/sh
+S="${toBash(stub)}"
+echo "$*" >> "$S/useradd.log"
+[ "$STUB_FAIL" = useradd ] && exit 1
+for last; do :; done
+echo "$last:x:900:900::/nonexistent:/usr/sbin/nologin" >> "$S/passwd"
+echo "$last:x:900:" >> "$S/group"
+exit 0
+`,
+    );
+    const stubId = join(base, "id-stub.sh");
+    writeFileSync(stubId, `#!/bin/sh
+S="${toBash(stub)}"
+[ -f "$S/ids" ] && { cat "$S/ids"; exit 0; }
+grep "^$2:" "$S/passwd" | cut -d: -f4
+`);
+    const stubChown = join(base, "chown-stub.sh");
+    writeFileSync(stubChown, `#!/bin/sh
+echo "$*" >> "${toBash(stub)}/chown.log"
+[ "$STUB_FAIL" = chown ] && exit 1
+exit 0
+`);
+    sh('chmod +x "$0" "$1" "$2" "$3" "$4" "$5"', stubCtl, stubAnalyze, stubGetent, stubUseradd, stubId, stubChown);
     const uid = sh('stat -c %u "$0"', stage).stdout.trim();
     const run = (args: string[], env: Record<string, string> = {}, installer?: string) =>
       spawnSync("bash", [installer ?? join(stage, STAGED_INSTALLER), ...args], {
@@ -384,6 +440,10 @@ exit 0
           WATCHDOG_SYSTEMCTL: toBash(stubCtl),
           WATCHDOG_ANALYZE: toBash(stubAnalyze),
           WATCHDOG_NODE: toBash(process.execPath),
+          WATCHDOG_GETENT: toBash(stubGetent),
+          WATCHDOG_USERADD: toBash(stubUseradd),
+          WATCHDOG_ID: toBash(stubId),
+          WATCHDOG_CHOWN: toBash(stubChown),
           WATCHDOG_TEST_ALLOW_NONROOT: "1",
           WATCHDOG_TRUSTED_UID: uid,
           WATCHDOG_TRUST_STOP: toBash(base),
@@ -415,7 +475,11 @@ exit 0
       writeFileSync(file, `${readFileSync(file, "utf8")}\n// ${marker}\n`);
     };
     const currentTarget = (): string => readlinkSync(join(opt, "current"));
-    return { base, stage, run, pins, repoPins, opt, unit, calls, setTimer, timerState, editStagedScript, currentTarget, sysRoot, uid };
+    const seed = (name: string, content: string) => writeFileSync(join(stub, name), content);
+    const readStub = (name: string): string => (existsSync(join(stub, name)) ? readFileSync(join(stub, name), "utf8") : "");
+    const stateDir = join(sysRoot, "var/lib/clashcookies-observability-watchdog");
+    const privDir = join(sysRoot, "var/lib/private/clashcookies-observability-watchdog");
+    return { base, stage, run, pins, repoPins, opt, unit, calls, setTimer, timerState, editStagedScript, currentTarget, sysRoot, uid, seed, readStub, stateDir, privDir, stub };
   }
 
   // Windows file modes do not reflect chmod; the Linux CI job exercises this.
@@ -589,6 +653,140 @@ exit 0
     expect(existsSync(sb.unit(SERVICE))).toBe(false);
     expect(existsSync(sb.opt)).toBe(false);
     expect(existsSync(join(sb.sysRoot, "etc/clashcookies/observability-watchdog.env"))).toBe(true);
+  });
+
+  const GOOD_PW = "clashcookies-watchdog:x:901:901::/nonexistent:/usr/sbin/nologin\n";
+  const GOOD_GR = "clashcookies-watchdog:x:901:\n";
+  const seedGood = (sb: ReturnType<typeof sandbox>) => {
+    sb.seed("passwd", GOOD_PW);
+    sb.seed("group", GOOD_GR);
+  };
+
+  it("creates the unprivileged static account once, with no login, home or extra groups", () => {
+    const sb = sandbox();
+    const pre = sb.run(["--preflight"]);
+    expect(pre.status).toBe(0);
+    expect(pre.stdout).toContain("will be created");
+    expect(sb.readStub("useradd.log")).toBe("");
+    const r = sb.run(["--apply", ...sb.pins()]);
+    expect(r.status).toBe(0);
+    const log = sb.readStub("useradd.log");
+    for (const arg of ["--system", "--user-group", "--no-create-home", "--home-dir /nonexistent", "--shell /usr/sbin/nologin"]) expect(log).toContain(arg);
+    expect(log).not.toMatch(/docker|sudo|wheel|--groups|-G\b|--uid 0/);
+    expect(log.trim().split("\n")).toHaveLength(1);
+    sb.editStagedScript("v2");
+    expect(sb.run(["--apply", ...sb.pins()]).status).toBe(0);
+    expect(sb.readStub("useradd.log").trim().split("\n")).toHaveLength(1);
+    expect(readFileSync(sb.unit(SERVICE), "utf8")).toMatch(/^User=clashcookies-watchdog$/m);
+  });
+
+  it("accepts a valid existing account and refuses one with privileges, without installing anything", () => {
+    const ok = sandbox();
+    seedGood(ok);
+    expect(ok.run(["--preflight"]).stdout).toContain("is a valid unprivileged system account");
+    expect(ok.run(["--apply", ...ok.pins()]).status).toBe(0);
+    expect(ok.readStub("useradd.log")).toBe("");
+
+    const bad: [string, () => ReturnType<typeof sandbox>, string][] = [
+      ["login shell", () => { const b = sandbox(); b.seed("passwd", GOOD_PW.replace("/usr/sbin/nologin", "/bin/bash")); b.seed("group", GOOD_GR); return b; }, "login shell"],
+      ["interactive uid", () => { const b = sandbox(); b.seed("passwd", GOOD_PW.replace(":901:901:", ":1001:1001:")); b.seed("group", GOOD_GR.replace(":901:", ":1001:")); return b; }, "non-root system account"],
+      ["root account", () => { const b = sandbox(); b.seed("passwd", GOOD_PW.replace(":901:901:", ":0:901:")); b.seed("group", GOOD_GR); return b; }, "non-root system account"],
+      ["root primary group", () => { const b = sandbox(); b.seed("passwd", GOOD_PW.replace(":901:901:", ":901:0:")); b.seed("group", GOOD_GR.replace(":901:", ":0:")); return b; }, "root as its primary group"],
+      ["supplementary groups", () => { const b = sandbox(); seedGood(b); b.seed("ids", "901 988\n"); return b; }, "supplementary groups"],
+      ["shared group", () => { const b = sandbox(); b.seed("passwd", GOOD_PW); b.seed("group", "clashcookies-watchdog:x:901:tilo\n"); return b; }, "other members"],
+      ["group without account", () => { const b = sandbox(); b.seed("group", GOOD_GR); return b; }, "without the account"],
+    ];
+    for (const [name, make, message] of bad) {
+      const b = make();
+      const pre = b.run(["--preflight"]);
+      const r = b.run(["--apply", ...b.pins()]);
+      expect(pre.status, name).not.toBe(0);
+      expect(r.status, name).not.toBe(0);
+      expect(r.stderr, name).toContain(message);
+      expect(existsSync(b.unit(SERVICE)), name).toBe(false);
+      expect(b.readStub("useradd.log"), name).toBe("");
+    }
+    const failing = sandbox();
+    const f = failing.run(["--apply", ...failing.pins()], { STUB_FAIL: "useradd" });
+    expect(f.status).not.toBe(0);
+    expect(f.stderr).toContain("useradd failed");
+    expect(existsSync(failing.unit(SERVICE))).toBe(false);
+  });
+
+  it("refuses a staged unit that still uses DynamicUser or RuntimeMaxSec", () => {
+    for (const line of ["DynamicUser=yes", "RuntimeMaxSec=60s"]) {
+      const sb = sandbox();
+      const file = join(sb.stage, "ops/observability/watchdog", SERVICE);
+      writeFileSync(file, readFileSync(file, "utf8").replace(/\[Service\]\r?\n/, `[Service]\n${line}\n`));
+      const r = sb.run(["--preflight"]);
+      expect(r.status, line).not.toBe(0);
+      expect(r.stderr, line).toMatch(/must not use DynamicUser/);
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("migrates DynamicUser state to the static account and rolls it back", () => {
+    const sb = sandbox();
+    mkdirSync(sb.privDir, { recursive: true });
+    writeFileSync(join(sb.privDir, "state.json"), '{"keep":1}');
+    sh('ln -s private/clashcookies-observability-watchdog "$0"', sb.stateDir);
+    sb.setTimer("disabled", "inactive");
+    const r = sb.run(["--apply", ...sb.pins()]);
+    expect(r.status).toBe(0);
+    expect(sh('test -L "$0"', sb.stateDir).status).not.toBe(0);
+    expect(existsSync(sb.privDir)).toBe(false);
+    expect(readFileSync(join(sb.stateDir, "state.json"), "utf8")).toBe('{"keep":1}');
+    expect(sb.readStub("chown.log")).toContain("clashcookies-watchdog:clashcookies-watchdog");
+    const rb = sb.run(["--rollback"]);
+    expect(rb.status).toBe(0);
+    expect(sh('test -L "$0"', sb.stateDir).status).toBe(0);
+    expect(readFileSync(join(sb.privDir, "state.json"), "utf8")).toBe('{"keep":1}');
+    expect(sb.readStub("chown.log")).toContain("root:root");
+    expect(rb.stdout).toContain("account clashcookies-watchdog was created");
+  });
+
+  it.skipIf(process.platform === "win32")("keeps the checkpoint selectable when the migration fails midway, and can roll back and retry", () => {
+    const sb = sandbox();
+    mkdirSync(sb.privDir, { recursive: true });
+    writeFileSync(join(sb.privDir, "state.json"), '{"keep":1}');
+    sh('ln -s private/clashcookies-observability-watchdog "$0"', sb.stateDir);
+    sb.setTimer("disabled", "inactive");
+    const failed = sb.run(["--apply", ...sb.pins()], { STUB_FAIL: "chown" });
+    expect(failed.status).not.toBe(0);
+    expect(failed.stderr).toContain("run --rollback to restore it");
+    // The state was already moved, and this run's checkpoint is the selectable one.
+    expect(sh('test -L "$0"', sb.stateDir).status).not.toBe(0);
+    const name = readFileSync(join(sb.opt, "backup/LATEST"), "utf8").trim();
+    expect(readFileSync(join(sb.opt, "backup", name, "state.layout"), "utf8").trim()).toBe("dynamic");
+    expect(existsSync(sb.unit(SERVICE))).toBe(false);
+    const rb = sb.run(["--rollback"]);
+    expect(rb.status).toBe(0);
+    expect(sh('test -L "$0"', sb.stateDir).status).toBe(0);
+    expect(readFileSync(join(sb.privDir, "state.json"), "utf8")).toBe('{"keep":1}');
+    expect(sb.timerState()).toEqual(["disabled", "inactive"]);
+    // Retry after the cause is fixed.
+    const again = sb.run(["--apply", ...sb.pins()]);
+    expect(again.status).toBe(0);
+    expect(readFileSync(join(sb.stateDir, "state.json"), "utf8")).toBe('{"keep":1}');
+    expect(sb.timerState()).toEqual(["disabled", "inactive"]);
+  });
+
+  it.skipIf(process.platform === "win32")("does not migrate state while the service is running, and adopts a real state directory", () => {
+    const busy = sandbox();
+    mkdirSync(busy.privDir, { recursive: true });
+    sh('ln -s private/clashcookies-observability-watchdog "$0"', busy.stateDir);
+    busy.setTimer("enabled", "active");
+    const r = busy.run(["--apply", ...busy.pins()]);
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("service is running");
+    expect(existsSync(busy.privDir)).toBe(true);
+    expect(sh('test -L "$0"', busy.stateDir).status).toBe(0);
+
+    const real = sandbox();
+    mkdirSync(real.stateDir, { recursive: true });
+    writeFileSync(join(real.stateDir, "state.json"), "{}");
+    expect(real.run(["--apply", ...real.pins()]).status).toBe(0);
+    expect(real.readStub("chown.log")).toContain("clashcookies-watchdog:clashcookies-watchdog");
+    expect(existsSync(join(real.stateDir, "state.json"))).toBe(true);
   });
 
   it("fails rollback clearly when no checkpoint exists", () => {

@@ -639,6 +639,65 @@ function restrictToOtherType(db: any, trigger: string) {
   db.tables.command.find((row: any) => row.trigger === trigger).typeIds = ["some-other-type"];
 }
 
+describe("prefix:welcome end to end: remove @everyone, add FWA Rep, list, execute", () => {
+  it("grants the selected role after @everyone is removed and reports the effective access", async () => {
+    const { type, channel, welcomeTemplate, permissions, events } = await setup();
+    await welcomeTemplate();
+    await permissions.removeRoleAccess("prefix:welcome", GUILD_ID, GUILD_ID);
+    await type("!welcomeRR", STAFF);
+    expect(channel.send).not.toHaveBeenCalled();
+
+    const added = await permissions.addRoleAccess("prefix:welcome", STAFF_ROLE_ID, GUILD_ID);
+    expect(added.outcome).toBe("added");
+    expect(await permissions.getEffectiveAllowedRoleSummary("prefix:welcome", GUILD_ID)).toEqual({
+      everyone: false,
+      roleIds: [STAFF_ROLE_ID],
+      excludedRoleIds: [],
+    });
+    await type("!welcomeRR", MULTI); // @everyone + FWA Rep + unrelated role
+    expect(channel.send).toHaveBeenCalledTimes(1);
+    await type("!welcomeRR", ADMIN);
+    expect(channel.send).toHaveBeenCalledTimes(2);
+
+    await permissions.removeRoleAccess("prefix:welcome", STAFF_ROLE_ID, GUILD_ID);
+    await type("!welcomeRR", STAFF);
+    expect(channel.send).toHaveBeenCalledTimes(2);
+    expect(events.filter((event) => event.reason === "policy")).toHaveLength(2);
+  });
+
+  it("keeps ticket staff authorization when the family is public", async () => {
+    const { type, channel, welcomeTemplate } = await setup();
+    await welcomeTemplate();
+    await type("!welcomeRR", STRANGER);
+    expect(channel.send).not.toHaveBeenCalled();
+  });
+});
+
+describe("soft-closed tickets", () => {
+  it("refuses !welcome and lists only the delayed-close shortcut in !help", async () => {
+    const { type, channel, welcomeTemplate, tickets, guild, ticket, sent, events } = await setup();
+    await welcomeTemplate();
+    await tickets.save(guild, "!hi", { response: "hello" });
+    await tickets.save(guild, "!ct", { action: "delayed-close" });
+    ticket.status = "SOFT_CLOSED";
+    channel.send.mockClear();
+
+    await type("!welcomeRR", STAFF);
+    expect(channel.send).not.toHaveBeenCalled();
+    expect(events.at(-1)).toMatchObject({ family: "welcome", outcome: "denied", reason: "not_open_ticket" });
+
+    await type("!help", STAFF);
+    const help = sent().map((payload: any) => payload.content).join("\n");
+    expect(help).toContain("`!ct`");
+    expect(help).not.toContain("`!hi`");
+    expect(help).not.toContain("!welcomeRR");
+
+    channel.send.mockClear();
+    await type("!hi", STAFF); // plain replies stay off while closed
+    expect(channel.send).not.toHaveBeenCalled();
+  });
+});
+
 describe("review corrections: trigger collisions", () => {
 
   it("keeps an existing runnable !welcome command and never turns it into the template", async () => {

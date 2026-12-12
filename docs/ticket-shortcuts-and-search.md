@@ -53,10 +53,10 @@ A delayed-close command schedules the ticket to close (default 3 hours) and post
 
 - Typing it again keeps the original time. To change the time, cancel first. A button only cancels the schedule it was posted for.
 - Nothing closes unless the notice was posted and recorded. If the bot stops in between, or the notice's delivery cannot be recorded, the schedule is dropped when it falls due and the ticket is told so.
-- **Close** still closes immediately.
+- **Close** is a reversible soft close and does not cancel a deadline; `!ct` works on open **and** soft-closed tickets (staff only) and still archives and deletes at the deadline. A deadline set before a soft close survives it and a reopen until staff cancel it. **Delete Ticket** deletes immediately and replaces the schedule. See [Close, reopen and delete](ticket-closure.md#close-reopen-and-delete).
 - The deadline is saved, so it survives restarts. A sweep runs every 5 minutes, so closing starts up to 5 minutes after the deadline; one that passed while the bot was down starts at startup.
-- Closing then follows [the same checks as the Close button](ticket-closure.md). Permission is checked when it is scheduled, not again at the deadline.
-- If a scheduled close is blocked (for example the ticket has threads, or the transcript channel is exposed), the bot posts **one** notice in the ticket saying why, with the Cancel button if closing has not started. It keeps retrying up to 20 times without posting again. Once the cause is fixed, press **Close** if it has not closed on its own. If the bot cannot post in the ticket, only the logs show it: `[ticket] event=recovery_failed ticket=<id>`.
+- Closing then follows [the same checks as Delete Ticket](ticket-closure.md#what-closing-and-deleting-does). Permission is checked when it is scheduled, not again at the deadline.
+- If a scheduled close is blocked (for example the ticket has threads, or the transcript channel is exposed), the bot posts **one** notice in the ticket saying why, with the Cancel button if closing has not started. It keeps retrying up to 20 times without posting again. Once the cause is fixed, press **Delete Ticket** (on a closed ticket) if it has not closed on its own. If the bot cannot post in the ticket, only the logs show it: `[ticket] event=recovery_failed ticket=<id>`.
 
 ## Search
 
@@ -70,7 +70,7 @@ Search access is per ticket and follows the audience the archive was written for
 
 ## Permissions
 
-Typed `!` commands answer only in the server configured by `GUILD_ID`, and are governed by `/permission` family targets, shown as `!layout commands`, `!clan commands`, `!welcome commands`, `!help commands` and `!ticket commands`. `!ticket commands` can **narrow** who may run configured ticket shortcuts (for example `/permission remove command:prefix:ticket role:@Reps`), but never widens them: each shortcut's own roles, types and the delayed-close staff rule always apply. Removing a role excludes it even for members who also hold @everyone or other roles. Every recognized attempt, including these shortcuts, can be audited with `/bot-logs type:prefix-commands`; inside a ticket the log line omits the ticket channel and exact trigger, because the destination may be public.
+Typed `!` commands answer only in the server configured by `GUILD_ID`, and are governed by `/permission` family targets, shown as `!layout commands`, `!clan commands`, `!welcome commands`, `!help commands` and `!ticket commands`. `!ticket commands` can **narrow** who may run configured ticket shortcuts (for example `/permission remove command:prefix:ticket role:@Reps`), but never widens them: each shortcut's own roles, types and the delayed-close staff rule always apply. Removing a named role excludes it even for members who also hold @everyone or other roles; removing @everyone turns the public default off, and `/permission add` of a role then grants it explicitly (see [permissions](permissions.md#typed--command-families)). Every recognized attempt, including these shortcuts, can be audited with `/bot-logs type:prefix-commands`; inside a ticket the log line omits the ticket channel and exact trigger, because the destination may be public.
 
 `/ticket command …` is administrator-only by default. `/ticket search` and `/ticket player …` are open to run but check the ticket roles above; `/permission` can restrict them further.
 

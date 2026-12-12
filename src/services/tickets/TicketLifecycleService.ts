@@ -5,7 +5,7 @@
  * is verifiably intact, restricted and complete.
  */
 import { randomUUID } from "node:crypto";
-import type { Prisma, Ticket, TicketType } from "@prisma/client";
+import type { Prisma, Ticket, TicketStatus, TicketType } from "@prisma/client";
 import {
   ChannelType,
   OverwriteType,
@@ -31,10 +31,15 @@ import {
 import { isTicketOpeningEnabled } from "./ticketAvailability";
 import { TICKET_EMBED_ORDER } from "./TicketEmbedService";
 import {
+  OPENER_CLOSED_PERMISSIONS,
+  OPENER_OPEN_PERMISSIONS,
   buildCancelCloseRow,
   buildOpenTranscriptRow,
+  buildOpeningComponents,
   buildOpeningPayload,
+  buildSoftClosedRow,
   buildTicketOverwrites,
+  findSoftClosedChannelProblems,
   findTicketChannelProblems,
   isOpeningMessage,
   renderTicketChannelName,
@@ -76,7 +81,15 @@ const UNAVAILABLE_TYPE_TEXT = "That ticket type is not available. No ticket was 
 const MISCONFIGURED_TEXT = "This ticket type is not set up correctly right now. Please ask a server admin to check it.";
 const STALE_CLAIM_TEXT = "This button is no longer valid for this ticket.";
 const NOT_OPEN_TEXT = "This ticket is not open.";
-const CLOSING_ACCESS_TEXT = "This ticket is closing or closed, so its access can no longer be changed.";
+const CLOSING_ACCESS_TEXT = "This ticket is closed or closing, so its access can no longer be changed. Reopen it first if it is only closed.";
+const STALE_CLOSED_CONTROL_TEXT = "This button is out of date for this ticket.";
+const DELETING_TEXT = "This ticket is already being deleted.";
+const PERMISSION_REFUSED_TEXT =
+  "Discord refused the permission change. Check that the bot can Manage Permissions in the ticket and holds the permissions it grants.";
+/** States in which a scheduled (`!ct`) deadline lives: open, or soft-closed and waiting for staff. */
+const STILL_CLOSING_TEXT = "This ticket is still being closed. It can be reopened once it has finished closing; try again shortly.";
+const BUSY_TEXT = "This ticket is being changed right now. Try again shortly.";
+const SCHEDULABLE: TicketStatus[] = ["OPEN", "SOFT_CLOSED"];
 const KEPT_TEXT = "The ticket has been kept.";
 const NO_ARCHIVE = { transcriptMessageId: null, transcriptChannelId: null, transcriptViewerRoleIds: [], closeAt: null };
 
@@ -96,8 +109,8 @@ export type TicketOpenRequest = {
 };
 
 export type TicketOpenResult = {
-  /** `pending` means the ticket is reserved but Discord has not confirmed every step yet. */
-  outcome: "opened" | "existing" | "pending";
+  /** `pending` means the ticket is reserved but Discord has not confirmed every step yet; `closed` means a soft-closed ticket still holds the reservation and staff must reopen it. */
+  outcome: "opened" | "existing" | "pending" | "closed";
   number: number;
   channelId: string | null;
 };
@@ -119,6 +132,28 @@ export type TicketCloseResult = {
   /** `pending` means closing has started and will be finished by this or a later attempt. */
   outcome: "closed" | "pending";
   number: number;
+};
+
+export type TicketSoftCloseResult = {
+  /** `pending` means the ticket is closed but Discord has not confirmed every access change yet; Dusk keeps retrying. */
+  outcome: "closed" | "pending";
+  number: number;
+};
+
+export type TicketClosedControlRequest = {
+  guild: Guild;
+  ticketId: string;
+  userId: string;
+  channelId: string;
+  /** The soft-close stamp carried by the pressed button. */
+  stamp: number;
+};
+
+export type TicketReopenResult = {
+  outcome: "reopened" | "already_open";
+  number: number;
+  /** False when the original controls could not be restored; the ticket is open regardless. */
+  controlsRestored: boolean;
 };
 
 export type TicketScheduleResult = {
@@ -157,7 +192,8 @@ const NO_SCHEDULE = {
 };
 
 /** Purpose: keep a claimed worker's writes conditional on still holding the claim. */
-type Hold = (data: Prisma.TicketUncheckedUpdateManyInput) => Promise<void>;
+/** Purpose: renew the work lease and optionally write; `where` adds a condition that, if no longer true, counts as losing the ticket. */
+type Hold = (data: Prisma.TicketUncheckedUpdateManyInput, where?: Prisma.TicketWhereInput) => Promise<void>;
 
 /** Purpose: signal that another worker took over, so this one must stop writing. */
 class SupersededError extends Error {}
@@ -306,6 +342,600 @@ export class TicketLifecycleService {
       ticket.staffRoleIds.some((roleId) => member.roles.cache.has(roleId));
     if (!authorized) throw new TicketConfigError("Only the person who opened this ticket or its staff can close it.");
     return ticket;
+  }
+
+  /**
+   * Purpose: confirm this member may close (soft-close) this ticket: its opener, saved staff or an
+   * administrator, checked against current roles. An already soft-closed ticket is accepted so a
+   * repeated press is answered rather than refused.
+   */
+  async authorizeSoftClose(input: TicketCloseRequest & { messageId?: string }): Promise<Ticket> {
+    const { guild, userId } = input;
+    if (!isTicketOpeningEnabled(this.env)) throw new TicketConfigError("Ticket closing is not available yet.");
+    const ticket = await this.db.ticket.findFirst({ where: { id: input.ticketId, guildId: guild.id } });
+    if (
+      !ticket ||
+      ticket.channelId !== input.channelId ||
+      (input.messageId !== undefined && ticket.openingMessageId !== input.messageId)
+    ) {
+      throw new TicketConfigError(STALE_CLAIM_TEXT);
+    }
+    if (ticket.status === "CLOSING") throw new TicketConfigError(DELETING_TEXT);
+    if (ticket.status !== "OPEN" && ticket.status !== "SOFT_CLOSED") throw new TicketConfigError(NOT_OPEN_TEXT);
+    const member = await guild.members.fetch({ user: userId, force: true }).catch(() => null);
+    if (!member) throw new TicketConfigError("Could not verify your roles. Try again.");
+    const authorized =
+      userId === ticket.openerUserId ||
+      member.permissions.has(PermissionFlagsBits.Administrator) ||
+      ticket.staffRoleIds.some((roleId) => member.roles.cache.has(roleId));
+    if (!authorized) throw new TicketConfigError("Only the person who opened this ticket or its staff can close it.");
+    return ticket;
+  }
+
+  /**
+   * Purpose: the Close button. Records the soft-closed state first (so nothing can be changed in the
+   * ticket from then on), then removes the opener's and supplemental access in Discord and verifies it.
+   * Nothing is archived or deleted, and a scheduled `!ct` deadline is kept.
+   */
+  async softClose(input: TicketCloseRequest): Promise<TicketSoftCloseResult> {
+    const { guild, userId } = input;
+    const ticket = await this.authorizeSoftClose(input);
+    if (ticket.status === "OPEN") {
+      // Checked before the state changes, so a ticket the bot cannot manage stays usable.
+      await this.requireSoftClosable(guild, ticket);
+      const started = await this.db.ticket.updateMany({
+        where: { id: ticket.id, status: "OPEN" },
+        data: {
+          status: "SOFT_CLOSED",
+          softClosedAt: this.now(),
+          softClosedByUserId: userId,
+          softAccessVerifiedAt: null,
+          softCloseNoticeMessageId: null,
+          reopenRequestedAt: null,
+          reopenRequestedByUserId: null,
+          // A closed ticket must never have its opening controls re-enabled by a late restore, and an
+          // open-state repair lease is fenced out (its next write fails) by clearing the claim.
+          controlsRestorePendingAt: null,
+          workClaimToken: null,
+          workClaimedAt: null,
+        },
+      });
+      if (started.count > 0) {
+        dozzleLog.info(`[ticket] event=soft_close_requested ticket=${ticket.id} guild=${guild.id} actor=${userId}`);
+      }
+    }
+    return this.reconcileSoftClosed(guild, ticket.id);
+  }
+
+  /**
+   * Purpose: bring a soft-closed ticket's channel to its closed state and present it. Idempotent, so
+   * the Close button, a repeated press and the recovery sweep all converge. Every Discord permission
+   * change runs under the ticket's exclusive work lease (see `acquire`), so it can never interleave
+   * with a reopen, a deletion or another close sync. Success is reported only once the access was
+   * re-read from Discord and matches.
+   */
+  private async reconcileSoftClosed(
+    guild: Guild,
+    ticketOrId: Ticket | string,
+    repairOnLoss = true,
+  ): Promise<TicketSoftCloseResult> {
+    const ticketId = typeof ticketOrId === "string" ? ticketOrId : ticketOrId.id;
+    const first = await this.requireTicket(ticketId);
+    if (first.status !== "SOFT_CLOSED") {
+      throw new TicketConfigError(first.status === "OPEN" ? "This ticket was reopened." : DELETING_TEXT);
+    }
+    const lease = await this.acquire(ticketId, "SOFT_CLOSED");
+    // Another close sync, a reopen or a deletion is in flight: it owns the channel, so only report.
+    if (!lease) return { outcome: "pending", number: first.number };
+    try {
+      const ticket = await this.requireTicket(ticketId);
+      if (ticket.status !== "SOFT_CLOSED") throw new SupersededError();
+      await this.syncClosedState(guild, ticket, lease.hold);
+    } catch (error) {
+      if (error instanceof SupersededError) {
+        // The ticket changed state while a permission change may have been in flight: reconcile the
+        // channel against the state it is in now, durably and under a lease.
+        if (repairOnLoss) await this.repairAccess(guild, ticketId);
+      } else if (error instanceof TicketConfigError && /channel was removed|no longer tagged/.test(error.message)) {
+        // A removed channel releases the ticket; say so.
+        throw error;
+      } else {
+        // Anything else is retried by the sweep.
+        dozzleLog.warn(`[ticket] event=soft_close_sync_failed ticket=${ticketId} ${describeTicketError(error)}`);
+        await this.db.ticket.updateMany({
+          where: { id: ticketId, status: "SOFT_CLOSED", workClaimToken: lease.token },
+          data: { lastErrorCode: String(discordErrorCode(error) ?? "soft_close_sync") },
+        });
+        return { outcome: "pending", number: first.number };
+      }
+    } finally {
+      await lease.release();
+    }
+    const current = await this.requireTicket(ticketId);
+    return { outcome: current.status === "SOFT_CLOSED" && current.softAccessVerifiedAt ? "closed" : "pending", number: current.number };
+  }
+
+  /**
+   * Purpose: under the lease, make the soft-closed channel match its closed state: roll back an
+   * interrupted reopen, hide the opener when that is not yet verified, and show the closed-state message.
+   */
+  private async syncClosedState(guild: Guild, ticket: Ticket, hold: Hold): Promise<void> {
+    let current = ticket;
+    if (current.reopenRequestedAt) {
+      // An interrupted reopen was never reported as done: the opener may be visible again, so the closed state is re-applied.
+      await hold({ reopenRequestedAt: null, reopenRequestedByUserId: null, softAccessVerifiedAt: null });
+      current = { ...current, reopenRequestedAt: null, reopenRequestedByUserId: null, softAccessVerifiedAt: null };
+    }
+    if (!current.softAccessVerifiedAt) await this.applyClosedAccess(guild, current, hold);
+    current = await this.requireTicket(ticket.id);
+    if (current.status !== "SOFT_CLOSED") throw new SupersededError();
+    await hold({});
+    await this.presentClosedState(guild, current);
+  }
+
+  /**
+   * Purpose: after a worker lost its lease with a permission change possibly still in flight, bring the
+   * channel back in line with the ticket's current state, in both directions. The need is first recorded
+   * durably (so a failure here is retried by the recovery sweep), then the repair runs under a lease:
+   * - SOFT_CLOSED: the closed-state verification is withdrawn and the reopen-intent marker is raised,
+   *   which refuses reopen and deletion and makes the sweep re-hide the opener; any verification that
+   *   was already underway cannot be recorded over the marker.
+   * - OPEN: the restore marker is bumped, so the sweep re-asserts the opener's access and the controls.
+   */
+  private async repairAccess(guild: Guild, ticketId: string): Promise<void> {
+    try {
+      const ticket = await this.requireTicket(ticketId);
+      if (ticket.status === "SOFT_CLOSED") {
+        await this.db.ticket.updateMany({
+          where: { id: ticketId, status: "SOFT_CLOSED" },
+          data: { softAccessVerifiedAt: null, reopenRequestedAt: ticket.reopenRequestedAt ?? this.now() },
+        });
+        await this.reconcileSoftClosed(guild, ticketId, false);
+      } else if (ticket.status === "OPEN") {
+        await this.db.ticket.updateMany({
+          where: { id: ticketId, status: "OPEN" },
+          data: { controlsRestorePendingAt: this.nextMarker(ticket.controlsRestorePendingAt) },
+        });
+        await this.restoreOpeningControls(guild, ticketId, undefined, false);
+      }
+    } catch (error) {
+      // The durable marker above is what the recovery sweep retries from.
+      dozzleLog.warn(`[ticket] event=access_repair_failed ticket=${ticketId} ${describeTicketError(error)}`);
+    }
+  }
+
+  /** Purpose: a marker time that always differs from the previous one, so a clear conditional on the old value cannot erase a newer need. */
+  private nextMarker(previous: Date | null): Date {
+    const now = this.now();
+    return previous && previous.getTime() >= now.getTime() ? new Date(previous.getTime() + 1) : now;
+  }
+
+  /** Purpose: refuse to soft-close a ticket whose channel the bot cannot verifiably change. */
+  private async requireSoftClosable(guild: Guild, ticket: Ticket): Promise<void> {
+    const channel = await this.requireChannel(guild, ticket);
+    this.requireTicketIdentity(guild, ticket, channel);
+    const permissions = channel.permissionsFor(await guild.members.fetchMe({ force: true }));
+    const needed = [
+      PermissionFlagsBits.ViewChannel,
+      PermissionFlagsBits.SendMessages,
+      PermissionFlagsBits.ManageChannels,
+      PermissionFlagsBits.ManageRoles,
+    ];
+    if (!needed.every((flag) => permissions?.has(flag))) {
+      throw new TicketConfigError(
+        "The bot is missing View Channel, Send Messages, Manage Channels or Manage Permissions in this ticket, so it cannot be closed. It is still open.",
+      );
+    }
+  }
+
+  /**
+   * Purpose: deny the opener, withdraw supplemental access, then re-read the channel and verify. The
+   * opener's member overwrite wins over any staff role they hold; only Discord's Administrator bypass
+   * remains. Records the verification, and clears the supplemental lists, only when it holds.
+   */
+  private async applyClosedAccess(guild: Guild, ticket: Ticket, hold: Hold): Promise<void> {
+    const channel = await this.requireChannel(guild, ticket);
+    this.requireTicketIdentity(guild, ticket, channel);
+    const reason = `Ticket #${ticket.number} closed`;
+    const refuse = (error: unknown): never => {
+      if (wasRefused(error)) throw new TicketConfigError(PERMISSION_REFUSED_TEXT);
+      throw error;
+    };
+    // The lease is renewed before every Discord mutation and re-checked after the opener's, so a
+    // worker that lost it (a reopen or deletion took over) stops instead of changing the channel.
+    await hold({});
+    try {
+      await channel.permissionOverwrites.edit(ticket.openerUserId, OPENER_CLOSED_PERMISSIONS, {
+        type: OverwriteType.Member,
+        reason,
+      });
+    } catch (error) {
+      refuse(error);
+    }
+    await hold({});
+    for (const id of [...(ticket.supplementalUserIds ?? []), ...(ticket.supplementalRoleIds ?? [])]) {
+      await hold({});
+      try {
+        await channel.permissionOverwrites.delete(id, reason);
+      } catch (error) {
+        if (discordErrorCode(error) !== DISCORD_UNKNOWN_OVERWRITE) refuse(error);
+      }
+    }
+    const fresh = await this.requireChannel(guild, ticket);
+    const botMemberId = (await guild.members.fetchMe({ force: true })).id;
+    const problems = findSoftClosedChannelProblems({
+      guildId: guild.id,
+      channel: fresh,
+      ticket: { ...ticket, supplementalUserIds: [], supplementalRoleIds: [] },
+      roles: await guild.roles.fetch(),
+      botMemberId,
+    });
+    if (problems.length > 0) {
+      dozzleLog.warn(`[ticket] event=soft_close_unverified ticket=${ticket.id} problems=${problems.join("; ")}`);
+      throw new TicketConfigError(
+        `Ticket #${ticket.number} could not be fully hidden from its opener: ${problems[0]}. Dusk will retry; a server admin can check the channel's permissions.`,
+      );
+    }
+    await hold(
+      {
+        softAccessVerifiedAt: this.now(),
+        supplementalUserIds: [],
+        supplementalRoleIds: [],
+        lastErrorCode: null,
+      },
+      // A repair need raised while this ran (a late permission edit) must not be verified over.
+      { reopenRequestedAt: null },
+    );
+    dozzleLog.info(`[ticket] event=soft_closed ticket=${ticket.id} guild=${guild.id}`);
+  }
+
+  /**
+   * Purpose: show the closed state: disable the opening message's controls and post the closed-state
+   * message once. Presentation only, so a failure here is retried but never undoes the verified access.
+   */
+  private async presentClosedState(guild: Guild, ticket: Ticket): Promise<void> {
+    const channel = await this.requireChannel(guild, ticket);
+    if (ticket.openingMessageId) {
+      await channel.messages
+        .fetch({ message: ticket.openingMessageId, force: true })
+        .then((message) =>
+          message.edit({
+            components: message.components.map((row) => {
+              const json = row.toJSON() as { components: Array<{ disabled?: boolean }> };
+              json.components.forEach((component) => (component.disabled = true));
+              return json;
+            }) as never,
+          }),
+        )
+        .catch((error: unknown) =>
+          dozzleLog.warn(`[ticket] event=controls_disable_failed ticket=${ticket.id} ${describeTicketError(error)}`),
+        );
+    }
+    if (ticket.softCloseNoticeMessageId || !ticket.softClosedAt) return;
+    const scheduled =
+      ticket.closeAt && ticket.closeNoticeMessageId
+        ? `\nIt is also scheduled to be archived and deleted <t:${Math.floor(ticket.closeAt.getTime() / 1000)}:R> unless that is cancelled.`
+        : "";
+    const message = await channel.send({
+      content:
+        `Ticket #${ticket.number} was closed by <@${ticket.softClosedByUserId}>. The opener can no longer see this channel, and nothing was deleted.${scheduled}\n` +
+        "Ticket staff can **Reopen Ticket**, or **Delete Ticket** to save the transcript and delete the channel.",
+      components: [buildSoftClosedRow(ticket.id, ticket.softClosedAt)],
+      allowedMentions: { parse: [] },
+    });
+    const saved = await this.db.ticket.updateMany({
+      where: { id: ticket.id, status: "SOFT_CLOSED", softCloseNoticeMessageId: null },
+      data: { softCloseNoticeMessageId: message.id },
+    });
+    // A concurrent run saved its message first: keep one.
+    if (saved.count === 0) await message.delete().catch(() => undefined);
+  }
+
+  /** Purpose: authorize a closed-state control: ticket staff or an administrator, on this ticket's own channel and soft-close. */
+  private async requireClosedControl(input: TicketClosedControlRequest, refusal: string): Promise<Ticket> {
+    const { guild, userId } = input;
+    if (!isTicketOpeningEnabled(this.env)) throw new TicketConfigError("Ticket closing is not available yet.");
+    const ticket = await this.db.ticket.findFirst({ where: { id: input.ticketId, guildId: guild.id } });
+    if (!ticket || ticket.channelId !== input.channelId) throw new TicketConfigError(STALE_CLOSED_CONTROL_TEXT);
+    const member = await guild.members.fetch({ user: userId, force: true }).catch(() => null);
+    if (!member) throw new TicketConfigError("Could not verify your roles. Try again.");
+    const authorized =
+      member.permissions.has(PermissionFlagsBits.Administrator) ||
+      ticket.staffRoleIds.some((roleId) => member.roles.cache.has(roleId));
+    if (!authorized) throw new TicketConfigError(refusal);
+    return ticket;
+  }
+
+  /** Purpose: authorize a closed-state control and require the ticket to still be soft-closed under this stamp, without changing anything. */
+  async authorizeClosedControl(input: TicketClosedControlRequest, refusal: string): Promise<Ticket> {
+    const ticket = await this.requireClosedControl(input, refusal);
+    if (ticket.status === "OPEN") throw new TicketConfigError("This ticket was reopened.");
+    if (ticket.status !== "SOFT_CLOSED") throw new TicketConfigError(DELETING_TEXT);
+    if (ticket.softClosedAt?.getTime() !== input.stamp) throw new TicketConfigError(STALE_CLOSED_CONTROL_TEXT);
+    return ticket;
+  }
+
+  /**
+   * Purpose: Reopen Ticket: restore the opener's access, verify it, then return the ticket to OPEN.
+   * It runs under the ticket's exclusive work lease and only once the closed-state access has been
+   * verified, so a delayed or interrupted close can never hide the opener after a successful reopen.
+   */
+  async reopen(input: TicketClosedControlRequest): Promise<TicketReopenResult> {
+    const { guild, userId } = input;
+    const ticket = await this.requireClosedControl(input, "Only this ticket's staff can reopen it.");
+    if (ticket.status === "OPEN") return { outcome: "already_open", number: ticket.number, controlsRestored: !ticket.controlsRestorePendingAt };
+    if (ticket.status !== "SOFT_CLOSED") throw new TicketConfigError(DELETING_TEXT);
+    if (ticket.softClosedAt?.getTime() !== input.stamp) throw new TicketConfigError(STALE_CLOSED_CONTROL_TEXT);
+    if (!ticket.softAccessVerifiedAt) throw new TicketConfigError(STILL_CLOSING_TEXT);
+
+    const lease = await this.acquire(ticket.id, "SOFT_CLOSED", {
+      softClosedAt: ticket.softClosedAt,
+      softAccessVerifiedAt: { not: null },
+    });
+    if (!lease) {
+      const current = await this.requireTicket(ticket.id);
+      if (current.status === "OPEN") return { outcome: "already_open", number: current.number, controlsRestored: !current.controlsRestorePendingAt };
+      if (current.status !== "SOFT_CLOSED") throw new TicketConfigError(DELETING_TEXT);
+      if (!current.softAccessVerifiedAt) throw new TicketConfigError(STILL_CLOSING_TEXT);
+      throw new TicketConfigError(BUSY_TEXT);
+    }
+
+    try {
+      // The intent is saved first, so an interruption is rolled back by recovery instead of left half-done.
+      await lease.hold({ reopenRequestedAt: this.now(), reopenRequestedByUserId: userId });
+      const channel = await this.requireChannel(guild, ticket);
+      this.requireTicketIdentity(guild, ticket, channel);
+      try {
+        await channel.permissionOverwrites.edit(ticket.openerUserId, OPENER_OPEN_PERMISSIONS, {
+          type: OverwriteType.Member,
+          reason: `Ticket #${ticket.number} reopened by ${userId}`,
+        });
+      } catch (error) {
+        if (wasRefused(error)) throw new TicketConfigError(PERMISSION_REFUSED_TEXT);
+        throw error;
+      }
+      // Re-check the lease after the call returns: if recovery took over while it was in flight, the
+      // restored access must be reconciled against the ticket's current state (see repairAccess).
+      await lease.hold({});
+      // The ticket is only reopened if the channel is provably private to the opener, staff and the bot again.
+      await this.requireSafeChannel(guild, await this.requireTicket(ticket.id), await this.requireChannel(guild, ticket));
+      // The state change is conditional on still holding the lease, and releases it.
+      const reopened = await this.db.ticket.updateMany({
+        where: { id: ticket.id, status: "SOFT_CLOSED", softClosedAt: ticket.softClosedAt, workClaimToken: lease.token },
+        data: {
+          status: "OPEN",
+          softClosedAt: null,
+          softClosedByUserId: null,
+          softAccessVerifiedAt: null,
+          reopenRequestedAt: null,
+          reopenRequestedByUserId: null,
+          // The closed-state message id stays until its controls are retired, with the pending marker.
+          controlsRestorePendingAt: this.now(),
+          workClaimToken: null,
+          workClaimedAt: null,
+          lastErrorCode: null,
+        },
+      });
+      if (reopened.count === 0) throw new SupersededError();
+    } catch (error) {
+      if (error instanceof SupersededError) {
+        await this.repairAccess(guild, ticket.id);
+        const current = await this.requireTicket(ticket.id);
+        if (current.status === "OPEN") return { outcome: "already_open", number: current.number, controlsRestored: !current.controlsRestorePendingAt };
+        throw new TicketConfigError(current.status === "SOFT_CLOSED" ? BUSY_TEXT : DELETING_TEXT);
+      }
+      await this.rollbackReopen(guild, ticket, lease.hold);
+      if (error instanceof TicketConfigError) throw error;
+      dozzleLog.warn(`[ticket] event=reopen_failed ticket=${ticket.id} ${describeTicketError(error)}`);
+      throw new TicketConfigError("The ticket could not be reopened. It is still closed; try again shortly.");
+    } finally {
+      await lease.release();
+    }
+    dozzleLog.info(`[ticket] event=reopened ticket=${ticket.id} guild=${guild.id} actor=${userId}`);
+    const controlsRestored = await this.restoreOpeningControls(guild, ticket.id, userId);
+    return { outcome: "reopened", number: ticket.number, controlsRestored };
+  }
+
+  /**
+   * Purpose: undo a failed reopen under the same lease: clear the intent and hide the opener again.
+   * If that cannot finish, the ticket stays unverified and the recovery sweep completes it.
+   */
+  private async rollbackReopen(guild: Guild, ticket: Ticket, hold: Hold): Promise<void> {
+    try {
+      await hold({ reopenRequestedAt: null, reopenRequestedByUserId: null, softAccessVerifiedAt: null });
+      await this.applyClosedAccess(guild, { ...ticket, reopenRequestedAt: null, softAccessVerifiedAt: null }, hold);
+    } catch (error) {
+      dozzleLog.warn(`[ticket] event=reopen_rollback_failed ticket=${ticket.id} ${describeTicketError(error)}`);
+    }
+  }
+
+  /**
+   * Purpose: after a reopen (or an access repair of an open ticket), under the ticket's work lease:
+   * re-assert and verify the opener's access, retire the closed-state controls and restore the
+   * opening controls. The durable `controlsRestorePendingAt` marker is cleared only once everything
+   * succeeded and no newer need was raised meanwhile, so a failure is retried by the recovery sweep.
+   * Returns whether the ticket is fully restored.
+   */
+  private async restoreOpeningControls(
+    guild: Guild,
+    ticketId: string,
+    reopenedBy?: string,
+    repairOnLoss = true,
+  ): Promise<boolean> {
+    const first = await this.requireTicket(ticketId);
+    if (first.status !== "OPEN" || !first.controlsRestorePendingAt) return first.status === "OPEN";
+    const lease = await this.acquire(ticketId, "OPEN");
+    if (!lease) return false; // another worker is restoring it; the marker keeps it pending
+    let restored = true;
+    const fail = (event: string) => (error: unknown) => {
+      restored = false;
+      dozzleLog.warn(`[ticket] event=${event} ticket=${ticketId} ${describeTicketError(error)}`);
+    };
+    try {
+      const ticket = await this.requireTicket(ticketId);
+      if (ticket.status !== "OPEN") throw new SupersededError();
+      const marker = ticket.controlsRestorePendingAt;
+      if (!marker) return true;
+      const channel = await this.requireChannel(guild, ticket);
+      this.requireTicketIdentity(guild, ticket, channel);
+      // The opener's access is re-asserted from the current state; the lease is re-checked after the
+      // call so a ticket closed meanwhile is reconciled instead of left visible.
+      await lease.hold({});
+      try {
+        await channel.permissionOverwrites.edit(ticket.openerUserId, OPENER_OPEN_PERMISSIONS, {
+          type: OverwriteType.Member,
+          reason: `Ticket #${ticket.number} reopened`,
+        });
+      } catch (error) {
+        if (wasRefused(error)) throw new TicketConfigError(PERMISSION_REFUSED_TEXT);
+        throw error;
+      }
+      await lease.hold({});
+      await this.requireSafeChannel(guild, await this.requireTicket(ticketId), await this.requireChannel(guild, ticket));
+      const type = await this.db.ticketType.findFirst({ where: { id: ticket.typeId, guildId: guild.id } });
+      if (ticket.softCloseNoticeMessageId) {
+        await channel.messages
+          .fetch({ message: ticket.softCloseNoticeMessageId, force: true })
+          .then((message) =>
+            message.edit({
+              components: [],
+              content: `${message.content}\n(Reopened${reopenedBy ? ` by <@${reopenedBy}>` : ""}.)`,
+              allowedMentions: { parse: [] },
+            }),
+          )
+          // A closed-state message that no longer exists has nothing left to retire.
+          .catch((error: unknown) => {
+            if (discordErrorCode(error) !== DISCORD_UNKNOWN_MESSAGE) fail("closed_controls_disable_failed")(error);
+          });
+      }
+      if (ticket.openingMessageId && type) {
+        await channel.messages
+          .fetch({ message: ticket.openingMessageId, force: true })
+          .then((message) => message.edit({ components: buildOpeningComponents(ticket.id, type, Boolean(ticket.claimedByUserId)) }))
+          .catch(fail("controls_restore_failed"));
+      }
+      if (restored) {
+        await lease.hold({}, { status: "OPEN", controlsRestorePendingAt: marker });
+        if (reopenedBy) {
+          await channel
+            .send({
+              content: `<@${reopenedBy}> reopened this ticket. <@${ticket.openerUserId}> can see it again.`,
+              allowedMentions: { parse: [], users: [ticket.openerUserId] },
+            })
+            .catch((error: unknown) => dozzleLog.warn(`[ticket] event=reopen_notice_failed ticket=${ticketId} ${describeTicketError(error)}`));
+        }
+        // Cleared only if no newer need was raised since it was read, and only while the lease is held.
+        await lease.hold({ controlsRestorePendingAt: null, softCloseNoticeMessageId: null }, { controlsRestorePendingAt: marker });
+      }
+    } catch (error) {
+      if (error instanceof SupersededError) {
+        // Closed again or deleted while restoring: the opening controls must not stay enabled on a
+        // closed ticket, and a late access edit is reconciled against the current state.
+        if (repairOnLoss) await this.repairAccess(guild, ticketId);
+        const current = await this.requireTicket(ticketId).catch(() => null);
+        if (current?.status === "SOFT_CLOSED") await this.presentClosedState(guild, current).catch(() => undefined);
+        return false;
+      }
+      fail("controls_restore_failed")(error);
+    } finally {
+      await lease.release();
+    }
+    return restored;
+  }
+
+  /**
+   * Purpose: the single guarded transition from SOFT_CLOSED to terminal CLOSING, shared by the Delete
+   * Ticket button and a scheduled `!ct` deadline. It takes the ticket's work lease, so it cannot race
+   * an active reopen or close sync; an interrupted reopen is first rolled back to the verified closed
+   * state. When it cannot start, nothing changes, so a deadline stays scheduled and is retried.
+   */
+  private async beginDeletionFromSoftClosed(
+    guild: Guild,
+    ticket: Ticket,
+    extraWhere: Prisma.TicketWhereInput,
+    data: Prisma.TicketUncheckedUpdateManyInput,
+  ): Promise<"started" | "busy" | "changed"> {
+    const lease = await this.acquire(ticket.id, "SOFT_CLOSED", extraWhere);
+    if (!lease) {
+      const current = await this.requireTicket(ticket.id);
+      return current.status === "SOFT_CLOSED" && this.matchesExtra(current, extraWhere) ? "busy" : "changed";
+    }
+    try {
+      const current = await this.requireTicket(ticket.id);
+      if (current.status !== "SOFT_CLOSED") return "changed";
+      if (current.reopenRequestedAt || !current.softAccessVerifiedAt) {
+        // Terminal deletion needs verified closed access, however the verification was lost (an
+        // unfinished close, an interrupted reopen, or a recovery that cleared the intent but failed to
+        // re-hide the opener). Re-apply it now; if that cannot be verified the ticket stays closed and
+        // the deletion or deadline is retried.
+        await lease.hold({ reopenRequestedAt: null, reopenRequestedByUserId: null, softAccessVerifiedAt: null });
+        await this.applyClosedAccess(guild, { ...current, reopenRequestedAt: null, softAccessVerifiedAt: null }, lease.hold);
+      }
+      const started = await this.db.ticket.updateMany({
+        where: { id: ticket.id, status: "SOFT_CLOSED", workClaimToken: lease.token, softAccessVerifiedAt: { not: null }, reopenRequestedAt: null, ...extraWhere },
+        data: {
+          status: "CLOSING",
+          reopenRequestedAt: null,
+          reopenRequestedByUserId: null,
+          workClaimToken: null,
+          workClaimedAt: null,
+          ...data,
+        },
+      });
+      return started.count > 0 ? "started" : "changed";
+    } catch (error) {
+      if (error instanceof SupersededError) return "changed";
+      throw error;
+    } finally {
+      await lease.release();
+    }
+  }
+
+  /** Purpose: whether a ticket still satisfies the simple equality conditions of a guard (used to tell busy from changed). */
+  private matchesExtra(ticket: Ticket, where: Prisma.TicketWhereInput): boolean {
+    return Object.entries(where).every(([key, expected]) => {
+      const actual = (ticket as Record<string, unknown>)[key];
+      return expected instanceof Date ? actual instanceof Date && actual.getTime() === expected.getTime() : actual === expected;
+    });
+  }
+
+  /**
+   * Purpose: Delete Ticket: run the existing terminal closure on a soft-closed ticket, for staff and
+   * administrators only. Everything after the state change is the unchanged archive-before-delete path.
+   */
+  async deleteClosed(input: TicketClosedControlRequest): Promise<TicketCloseResult> {
+    const { guild, userId } = input;
+    const ticket = await this.requireClosedControl(input, "Only this ticket's staff can delete it.");
+    if (ticket.softClosedAt?.getTime() !== input.stamp) throw new TicketConfigError(STALE_CLOSED_CONTROL_TEXT);
+    if (ticket.status === "OPEN") throw new TicketConfigError("This ticket was reopened.");
+    if (ticket.status === "CLOSED" || ticket.status === "FAILED") throw new TicketConfigError(DELETING_TEXT);
+    if (ticket.status === "SOFT_CLOSED") {
+      requireMessageContentIntent(guild);
+      // Checked before the state changes, so a ticket that cannot be archived stays closed and reopenable.
+      await this.requireClosable(guild, ticket);
+      const began = await this.beginDeletionFromSoftClosed(
+        guild,
+        ticket,
+        { softClosedAt: ticket.softClosedAt },
+        // Deleting replaces any scheduled deadline, as the former Close did.
+        {
+          closeRequestedByUserId: userId,
+          closeAt: null,
+          closeNoticeMessageId: null,
+          closeBlockedNoticeAt: null,
+          attemptCount: 0,
+          lastErrorCode: null,
+        },
+      );
+      if (began === "started") {
+        dozzleLog.info(`[ticket] event=delete_requested ticket=${ticket.id} guild=${guild.id} actor=${userId}`);
+      } else {
+        const current = await this.requireTicket(ticket.id);
+        if (current.status === "OPEN") throw new TicketConfigError("This ticket was reopened.");
+        if (current.status === "SOFT_CLOSED") throw new TicketConfigError(BUSY_TEXT);
+      }
+    }
+    return this.finishClosure(guild, ticket.id);
   }
 
   /**
@@ -465,6 +1095,9 @@ export class TicketLifecycleService {
           closeBlockedNoticeAt: null,
           attemptCount: 0,
           lastErrorCode: null,
+          // Fences out an open-state repair lease so the closing claim starts clean.
+          workClaimToken: null,
+          workClaimedAt: null,
         },
       });
       if (started.count > 0) {
@@ -481,12 +1114,12 @@ export class TicketLifecycleService {
    */
   async scheduleClose(input: TicketCloseRequest & { delayMinutes: number }): Promise<TicketScheduleResult> {
     const { guild, userId } = input;
-    const ticket = await this.requireStaffTicket(input, "Only this ticket's staff can schedule it to close.");
+    const ticket = await this.requireStaffTicket(input, "Only this ticket's staff can schedule it to close.", SCHEDULABLE);
     requireMessageContentIntent(guild);
     await this.requireClosable(guild, ticket);
     const closeAt = new Date(this.now().getTime() + input.delayMinutes * 60 * 1000);
     const scheduled = await this.db.ticket.updateMany({
-      where: { id: ticket.id, status: "OPEN", closeAt: null },
+      where: { id: ticket.id, status: { in: SCHEDULABLE }, closeAt: null },
       data: {
         closeAt,
         closeRequestedByUserId: userId,
@@ -503,12 +1136,12 @@ export class TicketLifecycleService {
       return { closeAt, alreadyScheduled: false };
     }
     const current = await this.requireTicket(ticket.id);
-    if (current.status !== "OPEN") throw new TicketConfigError(NOT_OPEN_TEXT);
+    if (!SCHEDULABLE.includes(current.status)) throw new TicketConfigError(NOT_OPEN_TEXT);
     // Cancelled between the two reads.
     if (!current.closeAt) throw new TicketConfigError("The schedule just changed. Run the command again.");
     // Asking again also revives a closure that background retries had given up on.
     await this.db.ticket.updateMany({
-      where: { id: ticket.id, status: "OPEN", closeAt: current.closeAt },
+      where: { id: ticket.id, status: { in: SCHEDULABLE }, closeAt: current.closeAt },
       data: { attemptCount: 0 },
     });
     return { closeAt: current.closeAt, alreadyScheduled: true };
@@ -517,7 +1150,7 @@ export class TicketLifecycleService {
   /** Purpose: record that the ticket was told about the schedule ending at `closeAt`. */
   async confirmCloseNotice(ticketId: string, closeAt: Date, messageId: string): Promise<void> {
     await this.db.ticket.updateMany({
-      where: { id: ticketId, status: "OPEN", closeAt, closeNoticeMessageId: null },
+      where: { id: ticketId, status: { in: SCHEDULABLE }, closeAt, closeNoticeMessageId: null },
       data: { closeNoticeMessageId: messageId },
     });
   }
@@ -528,7 +1161,7 @@ export class TicketLifecycleService {
    */
   async discardUnannouncedClose(ticketId: string, closeAt: Date): Promise<boolean> {
     const discarded = await this.db.ticket.updateMany({
-      where: { id: ticketId, status: "OPEN", closeAt, closeNoticeMessageId: null },
+      where: { id: ticketId, status: { in: SCHEDULABLE }, closeAt, closeNoticeMessageId: null },
       data: NO_SCHEDULE,
     });
     return discarded.count > 0;
@@ -539,9 +1172,9 @@ export class TicketLifecycleService {
    * when that schedule no longer exists; one that replaced it is left alone.
    */
   async cancelScheduledClose(input: TicketCloseRequest & { closeAt: Date }): Promise<boolean> {
-    const ticket = await this.requireStaffTicket(input, "Only this ticket's staff can cancel its closure.");
+    const ticket = await this.requireStaffTicket(input, "Only this ticket's staff can cancel its closure.", SCHEDULABLE);
     const cancelled = await this.db.ticket.updateMany({
-      where: { id: ticket.id, status: "OPEN", closeAt: input.closeAt },
+      where: { id: ticket.id, status: { in: SCHEDULABLE }, closeAt: input.closeAt },
       data: NO_SCHEDULE,
     });
     if (cancelled.count === 0) return false;
@@ -574,25 +1207,54 @@ export class TicketLifecycleService {
         take: RECOVERY_BATCH_SIZE,
       });
       const due = await this.db.ticket.findMany({
-        where: { status: "OPEN", closeAt: { lte: this.now() }, attemptCount: { lt: CLOSE_MAX_ATTEMPTS } },
+        where: { status: { in: SCHEDULABLE }, closeAt: { lte: this.now() }, attemptCount: { lt: CLOSE_MAX_ATTEMPTS } },
         // Least recently tried first, so one that keeps failing does not hold back the rest.
         orderBy: { updatedAt: "asc" },
         take: RECOVERY_BATCH_SIZE,
       });
-      for (const ticket of [...pending, ...closing, ...due]) {
+      // Soft-closed tickets whose closed-state access or notice is unfinished, or whose reopen was interrupted.
+      const softPending = await this.db.ticket.findMany({
+        where: {
+          status: "SOFT_CLOSED",
+          OR: [
+            { softAccessVerifiedAt: null },
+            { softCloseNoticeMessageId: null },
+            // A live reopen holds the work lease, so this only reaches interrupted ones.
+            { reopenRequestedAt: { not: null } },
+          ],
+        },
+        orderBy: { updatedAt: "asc" },
+        take: RECOVERY_BATCH_SIZE,
+      });
+      // Reopened tickets whose normal controls were not restored yet.
+      const controlsPending = await this.db.ticket.findMany({
+        where: { status: "OPEN", controlsRestorePendingAt: { not: null } },
+        orderBy: { updatedAt: "asc" },
+        take: RECOVERY_BATCH_SIZE,
+      });
+      const handled = new Set<string>();
+      for (const ticket of [...pending, ...closing, ...due, ...softPending, ...controlsPending]) {
+        if (handled.has(ticket.id)) continue;
+        handled.add(ticket.id);
         const guild = client.guilds.cache.get(ticket.guildId);
         if (!guild) continue;
+        const scheduledDue = ticket.closeAt !== null && ticket.closeAt <= this.now() && SCHEDULABLE.includes(ticket.status);
         try {
           const state =
             ticket.status === "CLOSING"
               ? (await this.finishClosure(guild, ticket.id)).outcome
-              : ticket.status === "OPEN"
+              : scheduledDue
                 ? (await this.closeDue(guild, ticket)).outcome
-                : (await this.provision(guild, ticket)).state;
+                : ticket.status === "SOFT_CLOSED"
+                  ? (await this.reconcileSoftClosed(guild, ticket)).outcome
+                  : ticket.status === "OPEN"
+                    ? (await this.restoreOpeningControls(guild, ticket.id)) ? "controls_restored" : "controls_pending"
+                    : (await this.provision(guild, ticket)).state;
           dozzleLog.info(`[ticket] event=recovery ticket=${ticket.id} state=${state}`);
         } catch (error) {
           dozzleLog.warn(`[ticket] event=recovery_failed ticket=${ticket.id} ${describeTicketError(error)}`);
-          if (ticket.status !== "PROVISIONING") await this.reportBlockedClose(guild, ticket, error);
+          // Only a scheduled or deleting closure is announced as blocked, never a soft-close sync.
+          if (scheduledDue || ticket.status === "CLOSING") await this.reportBlockedClose(guild, ticket, error);
         }
       }
       // Terminal tickets whose screenshot references were not cleared when they ended.
@@ -644,9 +1306,23 @@ export class TicketLifecycleService {
     try {
       requireMessageContentIntent(guild);
       await this.requireClosable(guild, ticket);
+      if (ticket.status === "SOFT_CLOSED") {
+        // The same guarded transition as the Delete Ticket button: it takes the work lease, so it
+        // cannot race an active reopen. When it cannot start, the deadline stays and is retried.
+        const began = await this.beginDeletionFromSoftClosed(
+          guild,
+          ticket,
+          { closeAt },
+          // The notice id stays, marking this closure as a scheduled one.
+          { closeAt: null, attemptCount: 0, lastErrorCode: null },
+        );
+        if (began !== "started") return this.closeResult(ticket.id);
+        dozzleLog.info(`[ticket] event=close_due ticket=${ticket.id} guild=${guild.id}`);
+        return this.finishClosure(guild, ticket.id);
+      }
     } catch (error) {
       await this.db.ticket.updateMany({
-        where: { id: ticket.id, status: "OPEN", closeAt },
+        where: { id: ticket.id, status: { in: SCHEDULABLE }, closeAt },
         data: {
           attemptCount: { increment: 1 },
           lastErrorCode: String(discordErrorCode(error) ?? "close_blocked"),
@@ -657,7 +1333,7 @@ export class TicketLifecycleService {
     const started = await this.db.ticket.updateMany({
       where: { id: ticket.id, status: "OPEN", closeAt },
       // The notice id stays, marking this closure as a scheduled one.
-      data: { status: "CLOSING", closeAt: null, attemptCount: 0, lastErrorCode: null },
+      data: { status: "CLOSING", closeAt: null, attemptCount: 0, lastErrorCode: null, workClaimToken: null, workClaimedAt: null },
     });
     if (started.count === 0) return this.closeResult(ticket.id);
     dozzleLog.info(`[ticket] event=close_due ticket=${ticket.id} guild=${guild.id}`);
@@ -672,9 +1348,9 @@ export class TicketLifecycleService {
     try {
       const ticket = await this.requireTicket(attempted.id);
       if (!ticket.closeNoticeMessageId || ticket.closeBlockedNoticeAt) return;
-      if (ticket.status !== "OPEN" && ticket.status !== "CLOSING") return;
+      if (!SCHEDULABLE.includes(ticket.status) && ticket.status !== "CLOSING") return;
       // A schedule that replaced the attempted one has not been tried yet.
-      if (ticket.status === "OPEN" && ticket.closeAt?.getTime() !== attempted.closeAt?.getTime()) return;
+      if (ticket.status !== "CLOSING" && ticket.closeAt?.getTime() !== attempted.closeAt?.getTime()) return;
       // Claimed before sending, so overlapping workers post one notice between them.
       const claimedAt = this.now();
       const claimed = await this.db.ticket.updateMany({
@@ -682,7 +1358,7 @@ export class TicketLifecycleService {
           id: ticket.id,
           status: ticket.status,
           closeBlockedNoticeAt: null,
-          ...(ticket.status === "OPEN" ? { closeAt: ticket.closeAt } : {}),
+          ...(ticket.status !== "CLOSING" ? { closeAt: ticket.closeAt } : {}),
         },
         data: { closeBlockedNoticeAt: claimedAt },
       });
@@ -692,7 +1368,7 @@ export class TicketLifecycleService {
       try {
         await this.postToTicket(guild, ticket, {
           content: `Dusk could not close this ticket as scheduled. ${reason}\nOnce that is fixed, press **Close** if it has not closed on its own.`,
-          components: ticket.status === "OPEN" && ticket.closeAt ? [buildCancelCloseRow(ticket.id, ticket.closeAt)] : [],
+          components: ticket.status !== "CLOSING" && ticket.closeAt ? [buildCancelCloseRow(ticket.id, ticket.closeAt)] : [],
         });
       } catch (error) {
         await this.db.ticket.updateMany({
@@ -717,12 +1393,16 @@ export class TicketLifecycleService {
   }
 
   /** Purpose: load an open ticket on behalf of its staff or an administrator, checking current roles. */
-  private async requireStaffTicket(input: TicketCloseRequest, refusal: string): Promise<Ticket> {
+  private async requireStaffTicket(
+    input: TicketCloseRequest,
+    refusal: string,
+    statuses: TicketStatus[] = ["OPEN"],
+  ): Promise<Ticket> {
     const { guild, userId } = input;
     if (!isTicketOpeningEnabled(this.env)) throw new TicketConfigError("Ticket closing is not available yet.");
     const ticket = await this.db.ticket.findFirst({ where: { id: input.ticketId, guildId: guild.id } });
     if (!ticket || ticket.channelId !== input.channelId) throw new TicketConfigError(STALE_CLAIM_TEXT);
-    if (ticket.status !== "OPEN") throw new TicketConfigError(NOT_OPEN_TEXT);
+    if (!statuses.includes(ticket.status)) throw new TicketConfigError(NOT_OPEN_TEXT);
     const member = await guild.members.fetch({ user: userId, force: true }).catch(() => null);
     if (!member) throw new TicketConfigError("Could not verify your roles. Try again.");
     const authorized =
@@ -751,6 +1431,8 @@ export class TicketLifecycleService {
       await this.releaseDeleted(ticket);
       return null;
     }
+    // A soft-closed ticket keeps the member's reservation: no duplicate is made, and the channel is not revealed.
+    if (ticket.status === "SOFT_CLOSED") return { outcome: "closed", number: ticket.number, channelId: null };
     if (ticket.status !== "PROVISIONING") {
       return { outcome: "existing", number: ticket.number, channelId: ticket.channelId };
     }
@@ -837,7 +1519,8 @@ export class TicketLifecycleService {
   /** Purpose: take the exclusive work claim on a ticket in one state, or null if another worker has it. */
   private async acquire(
     ticketId: string,
-    status: "PROVISIONING" | "CLOSING",
+    status: "PROVISIONING" | "CLOSING" | "SOFT_CLOSED" | "OPEN",
+    extra: Prisma.TicketWhereInput = {},
   ): Promise<{ token: string; hold: Hold; release: () => Promise<void> } | null> {
     const token = randomUUID();
     const startedAt = this.now();
@@ -845,9 +1528,14 @@ export class TicketLifecycleService {
       where: {
         id: ticketId,
         status,
-        OR: [
-          { workClaimToken: null },
-          { workClaimedAt: { lt: new Date(startedAt.getTime() - WORK_CLAIM_TTL_MS) } },
+        AND: [
+          extra,
+          {
+            OR: [
+              { workClaimToken: null },
+              { workClaimedAt: { lt: new Date(startedAt.getTime() - WORK_CLAIM_TTL_MS) } },
+            ],
+          },
         ],
       },
       data: { workClaimToken: token, workClaimedAt: startedAt },
@@ -855,9 +1543,9 @@ export class TicketLifecycleService {
     if (claimed.count === 0) return null;
     return {
       token,
-      hold: async (data) => {
+      hold: async (data, where = {}) => {
         const held = await this.db.ticket.updateMany({
-          where: { id: ticketId, status, workClaimToken: token },
+          where: { id: ticketId, status, workClaimToken: token, ...where },
           data: { workClaimedAt: this.now(), ...data },
         });
         if (held.count === 0) throw new SupersededError();

@@ -6,16 +6,20 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-# No account to create and no container-runtime access: a transient identity reads only loopback endpoints
-# and systemd unit state. State lives in /var/lib/clashcookies-observability-watchdog.
-DynamicUser=yes
+# A dedicated static account (created by install.sh): no login shell, no home, no supplementary groups
+# and no container-runtime access. It reads only loopback endpoints and systemd unit state.
+# DynamicUser=yes is deliberately not used: on the production host a dynamic identity cannot query
+# unit state over the system bus (forwarder_state_unreadable). State lives in
+# /var/lib/clashcookies-observability-watchdog and is owned by this account.
+User=clashcookies-watchdog
+Group=clashcookies-watchdog
+SupplementaryGroups=
 StateDirectory=clashcookies-observability-watchdog
 StateDirectoryMode=0700
 # Optional file (leading "-"): root-owned, mode 0600, holds the notification URL secret.
 EnvironmentFile=-/etc/clashcookies/observability-watchdog.env
 ExecStart=/opt/clashcookies-node24/bin/node /opt/clashcookies-observability-watchdog/current/health-watchdog.js
 TimeoutStartSec=45s
-RuntimeMaxSec=60s
 MemoryMax=64M
 MemorySwapMax=0
 CPUQuota=20%

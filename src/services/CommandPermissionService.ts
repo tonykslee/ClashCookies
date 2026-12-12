@@ -23,6 +23,11 @@ export const PREFIX_COMMAND_PERMISSION_TARGETS = [
 ] as const;
 export type PrefixPermissionTarget = (typeof PREFIX_COMMAND_PERMISSION_TARGETS)[number];
 
+/** Purpose: whether a target is one of the `!` prefix families, which treat `@everyone` as the public-default switch. */
+export function isPrefixPermissionTarget(target: string): boolean {
+  return (PREFIX_COMMAND_PERMISSION_TARGETS as readonly string[]).includes(target);
+}
+
 /** Purpose: label a permission target as the user types it (`/ticket` or `!` families). */
 export function formatPermissionTargetLabel(target: string): string {
   return target.startsWith("prefix:") ? `!${target.slice("prefix:".length)} commands` : `/${target}`;
@@ -548,6 +553,11 @@ function getPermissionDefaultKind(target: string): PermissionDefaultKind {
   return "everyone";
 }
 
+/** Purpose: whether `@everyone` (the guild id) is excluded from a prefix family, switching its public default off. */
+function prefixPublicDefaultOff(policy: CommandPermissionPolicy, guildId?: string | null): boolean {
+  return Boolean(guildId) && policy.excludedRoleIds.includes(guildId!);
+}
+
 /** Purpose: format permission role mentions for policy summaries. */
 function formatPermissionRoleIds(roleIds: string[]): string {
   return roleIds.length > 0
@@ -853,7 +863,13 @@ export class CommandPermissionService {
       if (layer.excludedRoleIds.includes(roleId)) return false;
       if (layer.hasLegacyRestrictivePolicy) return false;
     }
-    if (policy.defaultKind === "everyone") return true;
+    // Prefix families: an explicit @everyone grant makes every member eligible (named exclusions above still win).
+    if (isPrefixPermissionTarget(policy.requestedTarget) && guildId && policy.addedRoleIds.includes(guildId)) return true;
+    if (policy.defaultKind === "everyone") {
+      // Prefix families: excluding @everyone (the guild id) switches the public default off, so a role
+      // is then allowed only by an explicit grant (handled above). Slash targets keep the old rule.
+      return !isPrefixPermissionTarget(policy.requestedTarget) || !prefixPublicDefaultOff(policy, guildId);
+    }
     if (policy.defaultKind !== "fwa_leader" || !guildId) return false;
     const leaderRoleId = await this.getFwaLeaderRoleId(guildId);
     return leaderRoleId === roleId;
@@ -868,14 +884,21 @@ export class CommandPermissionService {
       includeKnownParents: true,
     });
 
+    const prefix = isPrefixPermissionTarget(policy.requestedTarget);
+    const publicOff = prefix && prefixPublicDefaultOff(policy, guildId);
     const excludedRoleIds: string[] = [];
     for (const roleId of [...new Set(policy.excludedRoleIds)]) {
+      if (prefix && roleId === guildId) continue; // reported as the switched-off public default
       if (!(await this.roleHasPermission(policy, roleId, guildId))) {
         excludedRoleIds.push(roleId);
       }
     }
 
-    if (policy.defaultKind === "everyone") {
+    if (policy.defaultKind === "everyone" && !publicOff) {
+      return { everyone: true, roleIds: [], excludedRoleIds };
+    }
+    if (prefix && guildId && policy.addedRoleIds.includes(guildId)) {
+      // An explicit @everyone grant is public access; named exclusions still apply.
       return { everyone: true, roleIds: [], excludedRoleIds };
     }
 
@@ -893,7 +916,7 @@ export class CommandPermissionService {
       }
     }
 
-    return { everyone: false, roleIds, excludedRoleIds: [] };
+    return { everyone: false, roleIds, excludedRoleIds: prefix ? excludedRoleIds : [] };
   }
 
   /** Purpose: add one role without replacing defaults or existing grants. */
@@ -1179,6 +1202,16 @@ export class CommandPermissionService {
     exclusionsWin = false,
   ): Promise<boolean> {
     const policy = await this.getPermissionPolicy(targets, guildId);
+    if (targets.length === 1 && isPrefixPermissionTarget(targets[0]!)) {
+      // Prefix families: every member holds @everyone (the guild id). Excluding it only switches the
+      // public default off; excluding a named role denies its holders even when another role grants access.
+      const held = new Set(guildId ? [...userRoles, guildId] : userRoles);
+      if ([...held].some((roleId) => roleId !== guildId && policy.excludedRoleIds.includes(roleId))) return false;
+      for (const roleId of held) {
+        if (await this.roleHasPermission(policy, roleId, guildId)) return true;
+      }
+      return false;
+    }
     if (exclusionsWin && userRoles.some((roleId) => policy.excludedRoleIds.includes(roleId))) return false;
     if (userRoles.length === 0) return policy.defaultKind === "everyone";
     for (const roleId of userRoles) {
@@ -1218,6 +1251,8 @@ export class CommandPermissionService {
       }
     } else if (policy.defaultKind === "administrator") {
       lines.push("Effective default: Administrator only.");
+    } else if (isPrefixPermissionTarget(policy.requestedTarget) && prefixPublicDefaultOff(policy, guildId)) {
+      lines.push("Effective default: Administrator only (public access removed; only explicitly added roles can use it).");
     } else {
       lines.push("Effective default: Everyone can use this command.");
     }
