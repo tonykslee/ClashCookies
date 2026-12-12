@@ -700,3 +700,23 @@ describe("ticket error logs", () => {
     expect(output.join("\n")).not.toContain(SECRET);
   });
 });
+
+describe("ticket command argument parsing", () => {
+  it("splits a trigger from its arguments and keeps trigger validation", async () => {
+    const t = await import("../src/services/tickets/ticketCommandTemplate");
+    expect(t.parseInvocation("  !CT   2h ")).toEqual({ trigger: "!ct", args: ["2h"] });
+    expect(t.parseInvocation("!ct")).toEqual({ trigger: "!ct", args: [] });
+    expect(t.parseInvocation("hello !ct")).toBeNull();
+    expect(t.parseInvocation("!")).toBeNull();
+  });
+
+  it("accepts only whole m/h durations from one minute to seven days", async () => {
+    const t = await import("../src/services/tickets/ticketCommandTemplate");
+    expect(t.parseCloseDuration("1m")).toBe(1);
+    expect(t.parseCloseDuration("2H")).toBe(120);
+    expect(t.parseCloseDuration("168h")).toBe(10080);
+    for (const bad of ["0m", "10081m", "169h", "1.5h", "-1m", "5", "h", "5d", "", "1e3m"]) {
+      expect(t.parseCloseDuration(bad)).toBeNull();
+    }
+  });
+});

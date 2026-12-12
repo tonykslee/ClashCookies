@@ -1,4 +1,5 @@
 const FWA_MATCH_CHECKLIST_REFRESH_PREFIX = "fwa-match-checklist-refresh";
+const FWA_MATCH_CHECKLIST_NEW_PLAYERS_PREFIX = "fwa-match-checklist-new-players";
 const FWA_COMPLIANCE_VIEW_PREFIX = "fwa-compliance-view";
 
 export type FwaComplianceViewAction = "open_missed" | "open_main" | "prev" | "next";
@@ -7,6 +8,16 @@ export type FwaComplianceViewParams = {
   key: string;
   action: FwaComplianceViewAction;
 };
+
+/** Purpose: custom-id for the Bases checklist "New players" button (full incoming-player list). */
+export function buildFwaMatchChecklistNewPlayersCustomId(): string {
+  return FWA_MATCH_CHECKLIST_NEW_PLAYERS_PREFIX;
+}
+
+/** Purpose: detect the Bases checklist "New players" button. */
+export function isFwaMatchChecklistNewPlayersButtonCustomId(customId: string): boolean {
+  return customId === FWA_MATCH_CHECKLIST_NEW_PLAYERS_PREFIX;
+}
 
 /** Purpose: build custom-id for checklist refresh button. */
 export function buildFwaMatchChecklistRefreshCustomId(): string {

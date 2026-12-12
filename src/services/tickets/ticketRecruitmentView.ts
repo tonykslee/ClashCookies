@@ -8,12 +8,16 @@ import {
   StringSelectMenuBuilder,
   StringSelectMenuOptionBuilder,
 } from "discord.js";
-import { formatWeightConflict, type WeightConflict } from "../WeightClaimReview";
+import { BLACKLIST_TYPES, BLACKLIST_TYPE_TEXT, parseBlacklistType } from "../ClanRecruitmentProfileService";
+import { formatExpectedStorage, formatWeightConflict, type WeightConflict } from "../WeightClaimReview";
 
 export const RECRUITMENT_PREFIX = "ticket:rec:";
 export const REC_ACCOUNTS = `${RECRUITMENT_PREFIX}accounts:`;
 export const REC_LINK = `${RECRUITMENT_PREFIX}link:`;
 export const REC_WEIGHT = `${RECRUITMENT_PREFIX}weight:`;
+export const REC_PREFS = `${RECRUITMENT_PREFIX}prefs:`;
+export const REC_PREF_TYPE = `${RECRUITMENT_PREFIX}ptype:`;
+export const REC_PREF_FAMILY = `${RECRUITMENT_PREFIX}pfam:`;
 export const REC_DONE = `${RECRUITMENT_PREFIX}done:`;
 export const REC_PICK = `${RECRUITMENT_PREFIX}pick:`;
 export const REC_WEIGHT_PICK = `${RECRUITMENT_PREFIX}wpick:`;
@@ -54,8 +58,54 @@ export function buildRecruitmentRow(ticketId: string) {
     new ButtonBuilder().setCustomId(`${REC_ACCOUNTS}${ticketId}`).setLabel("Accounts").setStyle(ButtonStyle.Secondary),
     new ButtonBuilder().setCustomId(`${REC_LINK}${ticketId}`).setLabel("Link Account").setStyle(ButtonStyle.Secondary),
     new ButtonBuilder().setCustomId(`${REC_WEIGHT}${ticketId}`).setLabel("Add Weight").setStyle(ButtonStyle.Primary),
+    new ButtonBuilder().setCustomId(`${REC_PREFS}${ticketId}`).setLabel("Preferences").setStyle(ButtonStyle.Secondary),
     new ButtonBuilder().setCustomId(`${REC_DONE}${ticketId}`).setLabel("Done").setStyle(ButtonStyle.Success),
   );
+}
+
+type PreferenceFields = {
+  preferredType?: string | null;
+  familyFriendlyRequired?: boolean | null;
+};
+
+/** Purpose: one line stating the applicant's saved preferences; unset values are labelled as such. */
+export function describePreferences(prefs: PreferenceFields): string {
+  const type = parseBlacklistType(prefs.preferredType);
+  const typeText = type ? `Type ${type} — ${BLACKLIST_TYPE_TEXT[type]}` : "type not chosen";
+  const family =
+    prefs.familyFriendlyRequired === true
+      ? "family-friendly clan required"
+      : prefs.familyFriendlyRequired === false
+        ? "no family-friendly preference"
+        : "family-friendly not chosen";
+  return `Preferences: ${typeText} · ${family}`;
+}
+
+/** Purpose: the applicant's private preference pickers, each pre-selected with the saved value. */
+export function buildPreferenceComponents(ticketId: string, prefs: PreferenceFields) {
+  const current = parseBlacklistType(prefs.preferredType);
+  const typeMenu = new StringSelectMenuBuilder()
+    .setCustomId(`${REC_PREF_TYPE}${ticketId}`)
+    .setPlaceholder("What kind of clan do you want?")
+    .addOptions(
+      BLACKLIST_TYPES.map((type) => ({
+        label: `Type ${type}`,
+        description: BLACKLIST_TYPE_TEXT[type],
+        value: type,
+        default: current === type,
+      })),
+    );
+  const familyMenu = new StringSelectMenuBuilder()
+    .setCustomId(`${REC_PREF_FAMILY}${ticketId}`)
+    .setPlaceholder("Family-friendly clan?")
+    .addOptions([
+      { label: "Family-friendly clan required", value: "required", default: prefs.familyFriendlyRequired === true },
+      { label: "No preference", value: "none", default: prefs.familyFriendlyRequired === false },
+    ]);
+  return [
+    new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(typeMenu),
+    new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(familyMenu),
+  ];
 }
 
 const STATUS_ICON: Record<string, string> = {
@@ -90,7 +140,7 @@ export function needsReview(status: string): boolean {
  */
 export function buildReviewPanel(input: {
   ticket: { id: string; number: number; openerUserId: string; typeLabel: string };
-  recruitment: Pick<TicketRecruitment, "readyAt">;
+  recruitment: Pick<TicketRecruitment, "readyAt"> & PreferenceFields;
   accounts: RecruitmentAccountRow[];
   evidenceLinks: Map<string, string | null>;
   conflicts: Map<string, WeightConflict | null>;
@@ -119,6 +169,7 @@ export function buildReviewPanel(input: {
         note: account.weightNote,
         decidedBy: account.weightDecidedByUserId,
       })}`,
+      formatExpectedStorage(account.claimedWeight),
       account.claimedWeight !== null && conflict && needsReview(account.weightStatus) ? conflict : null,
       `Base (r${account.baseRevision}): ${describeComponent(account.baseStatus, {
         reasons: account.baseReasons,
@@ -134,6 +185,7 @@ export function buildReviewPanel(input: {
     .setDescription(
       [
         `Applicant: <@${ticket.openerUserId}> · ${ticket.typeLabel}`,
+        describePreferences(input.recruitment),
         open.length > 0
           ? `${open.length} account(s) waiting. Pick an item below to approve or reject it.`
           : "Nothing is waiting for review.",
@@ -181,6 +233,8 @@ export function buildDecisionRow(
   revision: number,
   /** Fingerprint of the entries the rep was shown; present on the confirmation step. */
   ackToken: string | null = null,
+  /** Link to the applicant's submitted base screenshot, when one is recorded. */
+  evidenceUrl: string | null = null,
 ) {
   const ack = ackToken !== null;
   const key = `${ticketId}:${accountId}:${component === "weight" ? "w" : "b"}:${revision}`;
@@ -190,8 +244,25 @@ export function buildDecisionRow(
       .setLabel(ack ? "Approve anyway" : "Approve")
       .setStyle(ButtonStyle.Success),
     new ButtonBuilder().setCustomId(`${REC_REJECT}${key}`).setLabel("Reject…").setStyle(ButtonStyle.Danger),
+    ...(evidenceUrl
+      ? [new ButtonBuilder().setLabel("Open base screenshot").setStyle(ButtonStyle.Link).setURL(evidenceUrl)]
+      : []),
   );
 }
+
+/** Purpose: link to the bot's temporary screenshot copy, or null when none is recorded. */
+export function evidenceUrlFor(
+  guildId: string,
+  account: { baseEvidenceChannelId: string | null; baseEvidenceMessageId: string | null },
+): string | null {
+  return account.baseEvidenceChannelId && account.baseEvidenceMessageId
+    ? `https://discord.com/channels/${guildId}/${account.baseEvidenceChannelId}/${account.baseEvidenceMessageId}`
+    : null;
+}
+
+/** Purpose: neutral note shown with the screenshot link; a base layout need not show storage. */
+export const SCREENSHOT_NOTE =
+  "Submitted base screenshot is linked below. It is a base-layout image and may not show storage; compare storage only if it is visible.";
 
 /** Purpose: parse a decision key `ticketId:accountId:w|b:revision[:ack]`. */
 export function parseDecisionKey(rest: string): {

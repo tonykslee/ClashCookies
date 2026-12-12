@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   handleRecruitmentButton,
   handleRecruitmentModal,
+  handleRecruitmentSelect,
   isTicketRecruitmentCustomId,
 } from "../src/commands/TicketRecruitment";
 import { ticketRecruitmentService as service } from "../src/services/tickets/TicketRecruitmentService";
@@ -105,9 +106,25 @@ describe("rep approval", () => {
     expect(decide).toHaveBeenCalledWith(expect.objectContaining({ acknowledgedToken: null }));
     const payload = interaction.editReply.mock.calls[0][0];
     expect(payload.content).toContain("FwaClanMemberCurrent reports 150,000");
+    // The storage of the weight being confirmed, not of the existing 150,000.
+    expect(payload.content).toContain("Expected gold/elixir storage: **27,000** (135,000 ÷ 5)");
+    expect(payload.content).not.toContain("30,000");
     const approveAnyway = payload.components[0].toJSON().components[0];
     expect(approveAnyway.label).toBe("Approve anyway");
     expect(approveAnyway.custom_id).toBe("ticket:rec:ap:t1:a1:w:1:ackabcdef012345");
+  });
+
+  it("links the screenshot on the conflict confirmation when one is recorded", async () => {
+    vi.spyOn(service, "requireStaff").mockResolvedValue(ctx);
+    const conflict = { effectiveWeight: 150000, effectiveSource: "FwaClanMemberCurrent", conflicts: true, outcome: "claim_not_higher_ignored" } as const;
+    vi.spyOn(service, "decide").mockRejectedValue(new WeightConflictUnconfirmedError(conflict, 135000, "abcdef012345"));
+    vi.spyOn(service, "loadForDecision").mockResolvedValue({ ...account, baseEvidenceChannelId: "ec", baseEvidenceMessageId: "em" });
+    const interaction = button("ticket:rec:ap:t1:a1:w:1");
+    interaction.guildId = "g";
+    await handleRecruitmentButton(interaction, {} as any);
+    const row = interaction.editReply.mock.calls[0][0].components[0].toJSON().components;
+    expect(row.map((c: any) => c.label)).toEqual(["Approve anyway", "Reject…", "Open base screenshot"]);
+    expect(row[2].url).toBe("https://discord.com/channels/g/ec/em");
   });
 
   it("approves once acknowledged and refreshes the panel", async () => {
@@ -133,5 +150,84 @@ describe("rep approval", () => {
     const interaction = button("ticket:rec:ap:garbage");
     await handleRecruitmentButton(interaction, {} as any);
     expect(JSON.stringify(interaction.reply.mock.calls)).toContain("no longer valid");
+  });
+});
+
+describe("applicant preferences", () => {
+  it("opens private pickers pre-filled with the saved preferences, only for the applicant", async () => {
+    const require = vi.spyOn(service, "requireApplicant").mockResolvedValue(ctx);
+    vi.spyOn(service, "getState").mockResolvedValue({ recruitment: { preferredType: "B", familyFriendlyRequired: true }, accounts: [] } as any);
+    const interaction = base({ customId: "ticket:rec:prefs:t1", message: { id: "m1" } });
+    await handleRecruitmentButton(interaction, {} as any);
+    expect(require).toHaveBeenCalledWith(expect.objectContaining({ ticketId: "t1", userId: "u", messageId: "m1" }));
+    expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+    const reply = interaction.editReply.mock.calls[0][0];
+    expect(reply.content).toContain("Type B");
+    expect(reply.components).toHaveLength(2);
+  });
+
+  it("saves a choice, redraws the pickers and refreshes the review panel in place", async () => {
+    vi.spyOn(service, "requireApplicant").mockResolvedValue(ctx);
+    const save = vi.spyOn(service, "savePreferences").mockResolvedValue({ preferredType: "A", familyFriendlyRequired: null });
+    const sync = vi.spyOn(service, "syncReviewPanelSafely").mockResolvedValue();
+    const type = base({ customId: "ticket:rec:ptype:t1", values: ["A"] });
+    await handleRecruitmentSelect(type);
+    expect(save).toHaveBeenCalledWith(ctx, { preferredType: "A" });
+    expect(type.editReply.mock.calls[0][0].content).toContain("Type A");
+    expect(sync).toHaveBeenCalledWith(expect.anything(), "t1");
+
+    await handleRecruitmentSelect(base({ customId: "ticket:rec:pfam:t1", values: ["required"] }));
+    expect(save).toHaveBeenLastCalledWith(ctx, { familyFriendlyRequired: true });
+    await handleRecruitmentSelect(base({ customId: "ticket:rec:pfam:t1", values: ["none"] }));
+    expect(save).toHaveBeenLastCalledWith(ctx, { familyFriendlyRequired: false });
+  });
+
+  it("refuses a closed ticket privately and does not touch the panel", async () => {
+    vi.spyOn(service, "requireApplicant").mockRejectedValue(new TicketConfigError("This ticket is not open."));
+    const sync = vi.spyOn(service, "syncReviewPanelSafely").mockResolvedValue();
+    const select = base({ customId: "ticket:rec:ptype:t1", values: ["A"] });
+    await handleRecruitmentSelect(select);
+    expect(select.editReply.mock.calls[0][0].content).toBe("This ticket is not open.");
+    expect(sync).not.toHaveBeenCalled();
+  });
+});
+
+describe("individual weight review", () => {
+  const select = (value: string) => base({ customId: "ticket:rec:rv:t1", values: [value], guildId: "g", user: { id: "rep" } });
+  const account = (over: Record<string, unknown> = {}) =>
+    ({ id: "a1", playerTag: "#PYLQGRJC", claimedWeight: 141000, weightRevision: 2, baseRevision: 1, baseEvidenceChannelId: "ec", baseEvidenceMessageId: "em", ...over }) as any;
+
+  it("shows the expected storage, a neutral screenshot note and a screenshot link", async () => {
+    vi.spyOn(service, "requireStaff").mockResolvedValue(ctx);
+    vi.spyOn(service, "loadForDecision").mockResolvedValue(account());
+    const interaction = select("a1:w:2");
+    await handleRecruitmentSelect(interaction);
+    const payload = interaction.editReply.mock.calls[0][0];
+    expect(payload.content).toContain("claimed weight **141,000**");
+    expect(payload.content).toContain("Expected gold/elixir storage: **28,200** (141,000 ÷ 5)");
+    expect(payload.content).toContain("may not show storage");
+    expect(payload.content).toContain("only if it is visible");
+    const row = payload.components[0].toJSON().components;
+    expect(row.map((c: any) => c.label)).toEqual(["Approve", "Reject…", "Open base screenshot"]);
+    expect(row[0].custom_id).toBe("ticket:rec:ap:t1:a1:w:2");
+  });
+
+  it("uses the corrected weight and omits the link when there is no screenshot", async () => {
+    vi.spyOn(service, "requireStaff").mockResolvedValue(ctx);
+    vi.spyOn(service, "loadForDecision").mockResolvedValue(account({ claimedWeight: 185000, baseEvidenceChannelId: null, baseEvidenceMessageId: null }));
+    const interaction = select("a1:w:2");
+    await handleRecruitmentSelect(interaction);
+    const payload = interaction.editReply.mock.calls[0][0];
+    expect(payload.content).toContain("**37,000** (185,000 ÷ 5)");
+    expect(payload.components[0].toJSON().components).toHaveLength(2);
+  });
+
+  it("refuses a stale revision before showing any storage", async () => {
+    vi.spyOn(service, "requireStaff").mockResolvedValue(ctx);
+    vi.spyOn(service, "loadForDecision").mockResolvedValue(account({ weightRevision: 3 }));
+    const interaction = select("a1:w:2");
+    await handleRecruitmentSelect(interaction);
+    expect(interaction.editReply.mock.calls[0][0].content).toContain("changed");
+    expect(interaction.editReply.mock.calls[0][0].content).not.toContain("storage");
   });
 });

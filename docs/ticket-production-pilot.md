@@ -78,8 +78,8 @@ Three accounts: a tester (`Ticket Pilot`), pilot staff, and an outsider with nei
 | 17 | Staff runs `/ticket add role:<a test role>`, `/ticket remove role:<it>`, then tries `/ticket add role:@everyone`, `/ticket add user:<the opener>`, `/ticket remove user:<the opener>` and `/ticket remove role:<pilot staff role>` | Role added then removed; every protected or unsafe target refused with an explanation; opener and staff keep access |
 | 18 | Add the outsider again, then press **Close** and confirm; try `/ticket add` in the closed ticket; press **Reopen Ticket**, **Close** again and **Delete Ticket** | Close removes the opener's and the outsider's access; the add is refused until reopened; reopening restores only the opener; Delete uploads the transcript and deletes the channel |
 | 19 | Run `/ticket settings`, `/ticket panel list`, `/ticket panel view key:pilot`, `/ticket type view key:pilot` | Private, each under 2000 characters; unset values, explicit overrides and inherited defaults (default color, transcript channel and readers) are labelled; panel view shows the message link and dropdown order |
-| 20 | Set a type's `emoji` to a custom emoji from a server the bot is in, then to one from a server it is not in | The first saves; the second is refused. Unicode, static and animated custom emoji all publish |
-| 21 | With a custom emoji set on a type, delete that emoji, then `/ticket panel publish key:pilot` | Publish succeeds with every enabled type in its configured order; the affected type has no emoji and a private warning names it with the `/ticket type edit key:<type> emoji:none` fix |
+| 20 | Set a type's `emoji` to a custom emoji from a server the bot is in or a bot application emoji (`a_cheer`, `:a_cheer:` or its full token), then to one that exists nowhere the bot can see | The first saves as the canonical token; the second is refused. Unicode, static and animated custom emoji, including application emoji, all publish |
+| 21 | With a custom emoji set on a type, delete that emoji, then `/ticket panel publish key:pilot` | Publish succeeds with every enabled type in its configured order (the application emoji inventory is read once; if it cannot be read, publish stops with a retry message and changes nothing); the affected type has no emoji and a private warning names it with the `/ticket type edit key:<type> emoji:none` fix |
 
 Record results on [#2202](https://github.com/tonykslee/ClashCookies/issues/2202). Do not open the panel to real members until every step passes and the owner approves.
 
@@ -111,4 +111,23 @@ Do not roll back the release or its migrations to turn tickets off. Ticket recor
 
 ## Recruitment onboarding gate
 
-`recruitment` is off for every type and is not part of the pilot. Enable it per type only after closure has been verified with a test screenshot (see [Recruitment onboarding and screenshots](ticket-closure.md#recruitment-onboarding-and-screenshots)). Deploying it needs the `20261212120000_add_ticket_recruitment` migration, which adds one boolean column (default false) and two new tables, and is not yet applied anywhere; disabling the type stops new intake and existing tickets still clean up on close.
+`recruitment` is off for every type and is not part of the pilot. Enable it per type only after closure has been verified with a test screenshot (see [Recruitment onboarding and screenshots](ticket-closure.md#recruitment-onboarding-and-screenshots)). Clan recruitment profiles and applicant preferences (#2204 M6) additionally need the additive `20261216000000_add_clan_recruitment_profiles` migration (one new table and three nullable `TicketRecruitment` columns; no existing data changes; application rollback does not require reverting it). Deploying it needs the `20261212120000_add_ticket_recruitment` migration, which adds one boolean column (default false) and two new tables, and is not yet applied anywhere; disabling the type stops new intake and existing tickets still clean up on close.
+
+### Recruitment profiles and preferences acceptance (#2204 M6)
+
+Run on the test guild only, after the migration is applied and with `recruitment` enabled on a test type. Use made-up applicants and test clans; record results on [#2204](https://github.com/tonykslee/ClashCookies/issues/2204).
+
+| # | Step | Expected |
+| --- | --- | --- |
+| R1 | `/recruitment profile list` as an administrator, before configuring anything | Private; every managed clan shows **not configured** |
+| R2 | `/recruitment profile set clan:<test clan> type:A accepting-recruits:true`, then `family-friendly:true` alone, then `/recruitment profile view` | Saved privately; the second change keeps the first values; view shows A, family-friendly yes, accepting yes |
+| R3 | Run `set`, `view` and `list` as a member with neither the FWA Leader role nor Administrator; then grant `recruitment:profile:view` only with `/permission` and retry | Refused with a permission message; only `view` works after the grant |
+| R4 | `/recruitment profile set clan:<untracked tag> type:A` and `type` omitted with no other value | Refused with an explanation; nothing changes |
+| R5 | In a second server (if available), `/recruitment profile list` | Clans from the first server's configuration show **not configured** there |
+| R6 | In a recruitment ticket, the applicant presses **Preferences**, chooses type B and "Family-friendly clan required" | Private pickers pre-fill with saved values; nothing is posted publicly |
+| R7 | The applicant selects accounts, adds weight and base, presses **Done** | One review panel appears (single ping to the configured roles) showing the saved preferences |
+| R8 | Staff approves one weight; the applicant then changes preferences to type A / no preference | The same panel message is edited in place (no new message, no ping); the approval and base statuses are unchanged and no item returns to pending |
+| R9 | Someone else presses **Preferences** on the opening message or uses the applicant's picker | Refused ("Only the applicant") |
+| R10 | Soft-close the ticket, then try the old picker; reopen and retry | Refused while closed; works again once reopened |
+| R11 | Applicant submits weight `141k`, then corrects it to `185k`; staff open the panel and pick the weight | Panel and individual view show expected storage **28,200** then **37,000** (never the previous value); an applicant with no weight shows "unknown", never 0 |
+| R12 | Approve a weight that differs from an existing entry | Confirmation shows the existing entry, the storage for the submitted weight and an **Open base screenshot** link; the note says the image may not show storage |

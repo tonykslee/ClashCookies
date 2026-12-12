@@ -72,6 +72,17 @@ vi.mock("../src/prisma", () => ({
   hasInitializedPrismaClient: () => false,
 }));
 
+const rosterEvidenceMock = vi.hoisted(() => ({ load: vi.fn() }));
+vi.mock("../src/services/fwa/FwaBasesRosterEvidence", async () => {
+  const actual = await vi.importActual<typeof import("../src/services/fwa/FwaBasesRosterEvidence")>(
+    "../src/services/fwa/FwaBasesRosterEvidence",
+  );
+  return {
+    ...actual,
+    loadFwaBasesCurrentRosterEvidence: async (...args: unknown[]) => (await rosterEvidenceMock.load(...args)) ?? null,
+  };
+});
+
 vi.mock("../src/services/BlacklistClanService", () => ({
   blacklistClanService: blacklistClanServiceMock,
 }));
@@ -2226,6 +2237,100 @@ describe("/fwa match response normalization", () => {
         warId: 1001,
         warStartTime: new Date("2026-05-13T18:00:00.000Z"),
         opponentTag: "#OPP1",
+      }),
+    );
+    expect(accountabilitySpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        clanTag: "#PYPY",
+        actorUserId: "user-1",
+        warId: 1001,
+        warStartTime: new Date("2026-05-13T18:00:00.000Z"),
+        opponentTag: "#OPP1",
+      }),
+    );
+    expect(syncIdentitySpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        guildId: "guild-1",
+        clanTag: "#PYPY",
+        battleDayStart: new Date("2026-05-13T18:00:00.000Z"),
+      }),
+    );
+    expect(prismaMock.currentWar.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          guildId: "guild-1",
+          OR: expect.arrayContaining([
+            { clanTag: "PYPY" },
+            { clanTag: "#PYPY" },
+          ]),
+        }),
+      }),
+    );
+    expect(run.editReply).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: expect.stringContaining("Bases checked and all good saved"),
+      }),
+    );
+  });
+
+  it("binds the explicit command confirmation to the validated current roster", async () => {
+    prismaMock.trackedClan.findMany.mockResolvedValue([
+      { tag: "#PYPY", name: "Alpha", shortName: "A" },
+    ]);
+    prismaMock.currentWar.findFirst.mockImplementation(async ({ where }) => {
+      const candidates = Array.isArray(where?.OR) ? where.OR : [];
+      const found = candidates.some(
+        (candidate: { clanTag?: string | null }) => candidate?.clanTag === "PYPY",
+      );
+      return found
+        ? {
+            warId: 1001,
+            startTime: new Date("2026-05-13T18:00:00.000Z"),
+            opponentTag: "#OPP1",
+            state: "preparation",
+          }
+        : null;
+    });
+    const completionSpy = vi
+      .spyOn(trackedMessageService, "setFwaMatchChecklistBasesCompletion")
+      .mockImplementation(mockBasesCompletionTransition);
+    const accountabilitySpy = vi
+      .spyOn(fwaAccountabilityNotificationService, "notifyBasesChecked")
+      .mockResolvedValue(true);
+    const syncIdentitySpy = vi
+      .spyOn(trackedMessageService, "resolveFwaBaseSwapSyncIdentityForClanWar")
+      .mockResolvedValue({
+        syncMessageId: "sync-expired",
+        source: "expired_sync_post_fallback",
+      });
+
+    rosterEvidenceMock.load.mockResolvedValue({
+      digest: "d",
+      syncNumber: 1,
+      members: [
+        { playerTag: "#PPPP", playerName: "A", position: 1 },
+        { playerTag: "#YYYY", playerName: "B", position: 2 },
+      ],
+    });
+    const run = makeMatchInteraction({
+      subcommand: "match-checklist",
+      visibility: "public",
+      type: "Bases",
+      clan: "A",
+      checked: true,
+    });
+
+    await Fwa.run({} as any, run.interaction as any, {} as any);
+
+    expect(run.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+    expect(rosterEvidenceMock.load).toHaveBeenCalledWith(
+      expect.objectContaining({ guildId: "guild-1", clanTag: "#PYPY", warId: 1001, opponentTag: "OPP1" }),
+    );
+    expect(completionSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        checked: true,
+        completionActorUserId: "user-1",
+        reviewedRosterTags: ["#PPPP", "#YYYY"],
       }),
     );
     expect(accountabilitySpy).toHaveBeenCalledWith(

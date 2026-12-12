@@ -4690,10 +4690,49 @@ describe("FWA base-swap bot-log audit", () => {
     expect(String(payload.content ?? "")).toContain(
       "<@user-1> (driedsheets, user-1) posted /fwa base-swap in <#channel-1> for Test Clan (#2QG2C08UP)",
     );
+    expect(payload.allowedMentions).toEqual({ parse: [] });
     expect(String(payload.content ?? "")).toContain("Posted message link(s):");
     expect(String(payload.content ?? "")).toContain(
       "Command: `/fwa base-swap clan:2QG2C08UP war-bases:1 fwa-bases:5 base-errors:2 swap-reminder:true`",
     );
+  });
+
+  it("suppresses actor notifications for split base-swap audit logs while keeping the mention", async () => {
+    const botLogSend = vi.fn().mockResolvedValue(undefined);
+    vi.spyOn(BotLogChannelService.prototype, "getChannelId").mockResolvedValue(
+      "bot-log-1",
+    );
+    const client = {
+      channels: {
+        fetch: vi.fn().mockResolvedValue({
+          guildId: "guild-1",
+          isTextBased: () => true,
+          send: botLogSend,
+        }),
+      },
+    } as any;
+
+    await logFwaBaseSwapPublicationForTest({
+      client,
+      guildId: "guild-1",
+      sourceChannelId: "channel-1",
+      userId: "user-1",
+      username: "Requester",
+      displayName: "driedsheets",
+      clanTag: "2QG2C08UP",
+      clanName: "Test Clan",
+      commandText: "/fwa base-swap clan:2QG2C08UP",
+      messageUrls: [
+        "https://discord.com/channels/guild-1/channel-1/msg-1",
+        "https://discord.com/channels/guild-1/channel-1/msg-2",
+      ],
+    });
+
+    expect(botLogSend).toHaveBeenCalledTimes(1);
+    const payload = botLogSend.mock.calls[0]?.[0] ?? {};
+    expect(String(payload.content)).toContain("<@user-1>");
+    expect(String(payload.content)).toContain("msg-2");
+    expect(payload.allowedMentions).toEqual({ parse: [] });
   });
 
   it("sends the audit log to the typed base-swap bot-log channel when configured", async () => {

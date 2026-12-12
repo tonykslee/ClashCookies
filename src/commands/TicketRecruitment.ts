@@ -35,17 +35,24 @@ import {
   REC_LINK,
   REC_LINK_MODAL,
   REC_PICK,
+  REC_PREFS,
+  REC_PREF_FAMILY,
+  REC_PREF_TYPE,
   REC_REJECT,
   REC_REJECT_MODAL,
   REC_REVIEW_PICK,
   REC_SUBMIT_MODAL,
   REC_WEIGHT,
   REC_WEIGHT_PICK,
+  SCREENSHOT_NOTE,
   buildDecisionRow,
+  buildPreferenceComponents,
+  evidenceUrlFor,
+  describePreferences,
   parseDecisionKey,
 } from "../services/tickets/ticketRecruitmentView";
 import { TicketConfigError } from "../services/tickets/ticketValidation";
-import { CLAIM_NOTE_LIMIT, WeightConflictUnconfirmedError, rejectionReasonsFor } from "../services/WeightClaimReview";
+import { CLAIM_NOTE_LIMIT, WeightConflictUnconfirmedError, formatExpectedStorage, rejectionReasonsFor } from "../services/WeightClaimReview";
 
 const service = ticketRecruitmentService;
 const GENERIC_FAILURE = "Something went wrong. Nothing was lost; try again shortly.";
@@ -83,6 +90,7 @@ export async function handleRecruitmentButton(interaction: ButtonInteraction, co
     if (id.startsWith(REC_ACCOUNTS)) return await showAccountPicker(interaction, id.slice(REC_ACCOUNTS.length));
     if (id.startsWith(REC_LINK)) return await showLinkModal(interaction, id.slice(REC_LINK.length));
     if (id.startsWith(REC_WEIGHT)) return await showWeightPicker(interaction, id.slice(REC_WEIGHT.length));
+    if (id.startsWith(REC_PREFS)) return await showPreferences(interaction, id.slice(REC_PREFS.length));
     if (id.startsWith(REC_DONE)) return await markDone(interaction, id.slice(REC_DONE.length));
     if (id.startsWith(REC_APPROVE)) return await approve(interaction, cocService, id.slice(REC_APPROVE.length));
     if (id.startsWith(REC_REJECT)) return await showRejectModal(interaction, id.slice(REC_REJECT.length));
@@ -96,6 +104,8 @@ export async function handleRecruitmentSelect(interaction: StringSelectMenuInter
   const id = interaction.customId;
   try {
     if (id.startsWith(REC_PICK)) return await saveAccounts(interaction, id.slice(REC_PICK.length));
+    if (id.startsWith(REC_PREF_TYPE)) return await savePreference(interaction, id.slice(REC_PREF_TYPE.length), "type");
+    if (id.startsWith(REC_PREF_FAMILY)) return await savePreference(interaction, id.slice(REC_PREF_FAMILY.length), "family");
     if (id.startsWith(REC_WEIGHT_PICK)) return await showSubmitModal(interaction, id.slice(REC_WEIGHT_PICK.length));
     if (id.startsWith(REC_REVIEW_PICK)) return await showDecision(interaction, id.slice(REC_REVIEW_PICK.length));
   } catch (error) {
@@ -316,6 +326,30 @@ async function submitClaim(interaction: ModalSubmitInteraction, rest: string): P
   await service.syncReviewPanelSafely(interaction.guild!, ticketId);
 }
 
+/** Purpose: show the applicant's saved preferences with pickers to change them while the ticket is open. */
+async function showPreferences(interaction: ButtonInteraction, ticketId: string): Promise<void> {
+  await interaction.deferReply({ ephemeral: true });
+  const ctx = await applicant(interaction, ticketId, true);
+  const { recruitment } = await service.getState(ctx.ticket.id);
+  await say(interaction, describePreferences(recruitment ?? {}), buildPreferenceComponents(ticketId, recruitment ?? {}));
+}
+
+/** Purpose: save one preference, refresh the private pickers and update the review panel in place. */
+async function savePreference(interaction: StringSelectMenuInteraction, ticketId: string, field: "type" | "family"): Promise<void> {
+  await interaction.deferUpdate();
+  const ctx = await applicant(interaction, ticketId);
+  const value = interaction.values[0] ?? "";
+  const saved = await service.savePreferences(
+    ctx,
+    field === "type" ? { preferredType: value } : { familyFriendlyRequired: value === "required" ? true : value === "none" ? false : undefined },
+  );
+  await interaction.editReply({
+    content: describePreferences(saved),
+    components: buildPreferenceComponents(ticketId, saved) as never[],
+  });
+  await service.syncReviewPanelSafely(interaction.guild!, ticketId);
+}
+
 /** Purpose: the applicant marks the application ready; the review panel is posted or refreshed. */
 async function markDone(interaction: ButtonInteraction, ticketId: string): Promise<void> {
   await interaction.deferReply({ ephemeral: true });
@@ -358,9 +392,11 @@ async function showDecision(interaction: StringSelectMenuInteraction, ticketId: 
   if (current !== revision) throw new TicketConfigError("That submission changed. Pick it again from the panel.");
   const summary =
     component === "weight"
-      ? `**${account.playerTag}** claimed weight **${account.claimedWeight?.toLocaleString("en-US") ?? "?"}**.`
-      : `**${account.playerTag}** base screenshot (see the panel's screenshot link).`;
-  await say(interaction, summary, [buildDecisionRow(ticketId, accountId, component, revision)]);
+      ? `**${account.playerTag}** claimed weight **${account.claimedWeight?.toLocaleString("en-US") ?? "?"}**.\n${formatExpectedStorage(account.claimedWeight)}\n${SCREENSHOT_NOTE}`
+      : `**${account.playerTag}** base screenshot (linked below).`;
+  await say(interaction, summary, [
+    buildDecisionRow(ticketId, accountId, component, revision, null, evidenceUrlFor(interaction.guildId!, account)),
+  ]);
 }
 
 /**
@@ -388,9 +424,13 @@ async function approve(interaction: ButtonInteraction, cocService: CoCService, r
     await interaction.editReply({ content: `Approved ${key.component} for ${account.playerTag}.`, components: [] });
   } catch (error) {
     if (error instanceof WeightConflictUnconfirmedError && error.token) {
+      // Show the storage of the weight being confirmed (the conflict's own claimed weight) and the screenshot link.
+      const shown = await service.loadForDecision(ctx, key.accountId).catch(() => null);
       await interaction.editReply({
-        content: `${error.describe()}\nPress **Approve anyway** to record this claim over that entry.`,
-        components: [buildDecisionRow(key.ticketId, key.accountId, "weight", key.revision, error.token)],
+        content: `${error.describe()}\n${formatExpectedStorage(error.claimedWeight)}\nPress **Approve anyway** to record this claim over that entry.`,
+        components: [
+          buildDecisionRow(key.ticketId, key.accountId, "weight", key.revision, error.token, shown ? evidenceUrlFor(interaction.guildId!, shown) : null),
+        ],
       });
       return;
     }

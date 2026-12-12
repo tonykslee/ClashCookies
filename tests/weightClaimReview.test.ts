@@ -177,3 +177,32 @@ describe("committing an approved weight", () => {
     }
   });
 });
+
+describe("expected storage", () => {
+  it("is the submitted weight divided by five, formatted with separators", async () => {
+    const { expectedStorageForWeight, formatExpectedStorage } = await import("../src/services/WeightClaimReview");
+    expect(expectedStorageForWeight(141000)).toBe(28200);
+    expect(expectedStorageForWeight(185000)).toBe(37000);
+    expect(formatExpectedStorage(141000)).toBe("Expected gold/elixir storage: **28,200** (141,000 ÷ 5)");
+    expect(formatExpectedStorage(185000)).toBe("Expected gold/elixir storage: **37,000** (185,000 ÷ 5)");
+    expect(formatExpectedStorage(1234567)).toContain("**246,913.4**");
+  });
+
+  it("never rounds silently and never treats a missing weight as zero", async () => {
+    const { expectedStorageForWeight, formatExpectedStorage } = await import("../src/services/WeightClaimReview");
+    expect(expectedStorageForWeight(141001)).toBeCloseTo(28200.2);
+    expect(formatExpectedStorage(141001)).toContain("**28,200.2**");
+    for (const missing of [null, undefined, 0, -5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(expectedStorageForWeight(missing as any)).toBeNull();
+      expect(formatExpectedStorage(missing as any)).toBe("Expected gold/elixir storage: unknown (no valid weight submitted)");
+    }
+  });
+
+  it("uses the normalized submission, so 141k and 141,000 agree", async () => {
+    const { parseClaimedWeight, formatExpectedStorage } = await import("../src/services/WeightClaimReview");
+    for (const input of ["141k", "141,000", "141000"]) {
+      const parsed = parseClaimedWeight(input);
+      expect(parsed.ok && formatExpectedStorage(parsed.weight)).toContain("**28,200**");
+    }
+  });
+});

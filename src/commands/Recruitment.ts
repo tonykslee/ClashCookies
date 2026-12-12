@@ -34,6 +34,12 @@ import {
   toImageUrlsCsv,
   upsertRecruitmentTemplate,
 } from "../services/RecruitmentService";
+import {
+  ClanRecruitmentProfileError,
+  clanRecruitmentProfileService,
+  formatProfile,
+  formatProfileList,
+} from "../services/ClanRecruitmentProfileService";
 import { recruitmentCountdownReminderPreferenceService } from "../services/RecruitmentCountdownReminderPreferenceService";
 import {
   autocompleteRecruitmentTimeZones,
@@ -1547,6 +1553,53 @@ export async function handleRecruitmentModalSubmit(
   );
 }
 
+/** Purpose: leadership view/set/list of clan recruitment profiles; replies are always private. */
+async function handleProfileSubcommand(interaction: ChatInputCommandInteraction): Promise<void> {
+  if (!interaction.guildId) {
+    await interaction.reply({ ephemeral: true, content: "This command can only be used in a server." });
+    return;
+  }
+  await interaction.deferReply({ ephemeral: true });
+  const sub = interaction.options.getSubcommand(true);
+  const noMentions = { parse: [] as never[] };
+  try {
+    if (sub === "list") {
+      const views = await clanRecruitmentProfileService.listProfiles(interaction.guildId);
+      await interaction.editReply({ content: truncateDiscordContent(formatProfileList(views)), allowedMentions: noMentions });
+      return;
+    }
+    const clan = interaction.options.getString("clan", true);
+    if (sub === "view") {
+      const view = await clanRecruitmentProfileService.getProfile(interaction.guildId, clan);
+      await interaction.editReply({ content: truncateDiscordContent(formatProfile(view)), allowedMentions: noMentions });
+      return;
+    }
+    if (sub === "set") {
+      const view = await clanRecruitmentProfileService.setProfile({
+        guildId: interaction.guildId,
+        clanInput: clan,
+        actorId: interaction.user.id,
+        blacklistType: interaction.options.getString("type", false) ?? undefined,
+        familyFriendly: interaction.options.getBoolean("family-friendly", false) ?? undefined,
+        acceptingRecruits: interaction.options.getBoolean("accepting-recruits", false) ?? undefined,
+      });
+      await interaction.editReply({
+        content: truncateDiscordContent(`Saved.\n${formatProfile(view)}`),
+        allowedMentions: noMentions,
+      });
+      return;
+    }
+    await interaction.editReply("Unknown subcommand.");
+  } catch (err) {
+    if (err instanceof ClanRecruitmentProfileError) {
+      await interaction.editReply(err.message);
+      return;
+    }
+    console.error(`[recruitment] profile_failed guildId=${interaction.guildId} sub=${sub} error=${formatError(err)}`);
+    await interaction.editReply("Could not complete that. Nothing was changed; try again shortly.");
+  }
+}
+
 export const Recruitment: Command = {
   name: "recruitment",
   description: "Manage recruitment templates and posting cooldowns",
@@ -1590,6 +1643,69 @@ export const Recruitment: Command = {
           type: ApplicationCommandOptionType.String,
           required: true,
           autocomplete: true,
+        },
+      ],
+    },
+    {
+      name: "profile",
+      description: "Leadership: view or set each managed clan's recruitment profile",
+      type: ApplicationCommandOptionType.SubcommandGroup,
+      options: [
+        {
+          name: "view",
+          description: "Show one clan's recruitment profile",
+          type: ApplicationCommandOptionType.Subcommand,
+          options: [
+            {
+              name: "clan",
+              description: "Tracked clan tag (with or without #)",
+              type: ApplicationCommandOptionType.String,
+              required: true,
+              autocomplete: true,
+            },
+          ],
+        },
+        {
+          name: "set",
+          description: "Set a clan's blacklist type, family-friendly and accepting-recruits status",
+          type: ApplicationCommandOptionType.Subcommand,
+          options: [
+            {
+              name: "clan",
+              description: "Tracked clan tag (with or without #)",
+              type: ApplicationCommandOptionType.String,
+              required: true,
+              autocomplete: true,
+            },
+            {
+              name: "type",
+              description: "Blacklist type (A: serious, B: help when available, C: relaxed)",
+              type: ApplicationCommandOptionType.String,
+              required: false,
+              choices: [
+                { name: "A", value: "A" },
+                { name: "B", value: "B" },
+                { name: "C", value: "C" },
+              ],
+            },
+            {
+              name: "family-friendly",
+              description: "Whether the clan is family-friendly",
+              type: ApplicationCommandOptionType.Boolean,
+              required: false,
+            },
+            {
+              name: "accepting-recruits",
+              description: "Whether the clan is accepting recruits",
+              type: ApplicationCommandOptionType.Boolean,
+              required: false,
+            },
+          ],
+        },
+        {
+          name: "list",
+          description: "List every managed clan's recruitment profile",
+          type: ApplicationCommandOptionType.Subcommand,
         },
       ],
     },
@@ -1672,6 +1788,10 @@ export const Recruitment: Command = {
     }
     if (group === "countdown" && sub === "settings") {
       await handleCountdownSettingsSubcommand(interaction);
+      return;
+    }
+    if (group === "profile") {
+      await handleProfileSubcommand(interaction);
       return;
     }
     if (group) {

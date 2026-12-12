@@ -493,6 +493,7 @@ describe("!help", () => {
     await welcomeTemplate();
     await tickets.save(guild, "!hi", { response: "hello" });
     await tickets.save(guild, "!ct", { action: "delayed-close" });
+    await tickets.save(guild, "!later", { action: "delayed-close", closeAfterMinutes: 60 });
     await type("!help", STAFF);
     const staffText = sent().map((payload: any) => payload.content).join("\n");
     expect(staffText).toContain("`!help`");
@@ -501,6 +502,9 @@ describe("!help", () => {
     expect(staffText).toContain("`!welcomeRR`");
     expect(staffText).toContain("`!hi` - posts a saved reply");
     expect(staffText).toContain("`!ct` - closes the ticket after 180 min");
+    expect(staffText).toContain("`!ct 30m`");
+    expect(staffText).toContain("`!later` - closes the ticket after 60 min unless cancelled.");
+    expect(staffText).not.toContain("!later 30m");
     expect(staffText).not.toContain("!welcome`");
 
     sent().length = 0;

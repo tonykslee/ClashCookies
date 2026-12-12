@@ -1,0 +1,75 @@
+# Owner-only Grafana site for the existing Dusk ingress (issue #2360). Loaded only through
+# Caddyfile.with-logs; the API site is unchanged. See docs/runbooks/grafana-https-ingress.md.
+#
+# Grafana authenticates every request. This block additionally keeps password and token login,
+# sign-up, anonymous sharing, metrics and raw datasource proxying off the public side. Those stay
+# reachable over the SSH tunnel, which does not pass through Caddy.
+{$DUSK_LOGS_SITE} {
+	# Empty in production (public certificate). The disposable test sets "tls internal".
+	{$DUSK_LOGS_TLS}
+
+	# Same rule as the API: the request (OAuth codes, headers, caller address) is never written.
+	log {
+		output stdout
+		format filter {
+			wrap json
+			fields {
+				request delete
+				resp_headers delete
+				user_id delete
+			}
+		}
+	}
+
+	header {
+		-Server
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy same-origin
+		X-Robots-Tag "noindex, nofollow"
+	}
+
+	request_body {
+		max_size 1MB
+	}
+
+	# Path matching is case-insensitive and applied to the decoded, cleaned path.
+	@closed path /metrics /metrics/* /api/health /signup /signup/* /invite /invite/* /verify /verify/* /api/user/signup /api/user/signup/* /api/user/invite/* /api/user/password/send-reset-email /api/user/password/reset /user/password/* /api/snapshots /api/snapshots/* /api/snapshots-delete/* /dashboard/snapshot/* /public-dashboards/* /api/public/* /api/datasources/proxy/* /api/live/* /render/*
+	# Grafana writes a URL auth_token into its own log when authentication fails, and nothing
+	# legitimate here sends one.
+	@urlToken query auth_token=*
+	handle @urlToken {
+		error 403
+	}
+
+	@passwordLogin {
+		not method GET HEAD
+		path /login /login/* /api/login /api/login/*
+	}
+
+	handle @closed {
+		error 403
+	}
+	handle @passwordLogin {
+		error 403
+	}
+	handle {
+		reverse_proxy {$DUSK_LOGS_UPSTREAM} {
+			# No basic auth, API key or service-account token from outside.
+			header_up -Authorization
+			header_up -X-Webauth-*
+			# Secure cookies at the public edge only, so the plain-http SSH tunnel login keeps working.
+			header_down Set-Cookie "^(.*)$" "$1; Secure"
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 15s
+			}
+		}
+	}
+
+	handle_errors {
+		header -Server
+		respond "{err.status_code} {err.status_text}" {err.status_code}
+	}
+}

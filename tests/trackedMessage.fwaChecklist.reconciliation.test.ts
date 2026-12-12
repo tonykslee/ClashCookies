@@ -18,6 +18,14 @@ vi.mock("../src/prisma", () => ({
   prisma: prismaMock,
 }));
 
+const rosterEvidenceMock = vi.hoisted(() => ({ load: vi.fn() }));
+vi.mock("../src/services/fwa/FwaBasesRosterEvidence", async () => {
+  const actual = await vi.importActual<typeof import("../src/services/fwa/FwaBasesRosterEvidence")>(
+    "../src/services/fwa/FwaBasesRosterEvidence",
+  );
+  return { ...actual, loadFwaBasesCurrentRosterEvidence: rosterEvidenceMock.load };
+});
+
 import {
   TRACKED_MESSAGE_FEATURE_TYPE,
   TRACKED_MESSAGE_STATUS,
@@ -1374,6 +1382,74 @@ describe("fwa checklist badge reaction reconciliation", () => {
       );
       expect(edit).toHaveBeenCalledTimes(1);
       expect(errorSpy).toHaveBeenCalled();
+    });
+
+    describe("roster-bound reaction confirmations", () => {
+      const runAdd = async (rowOverrides: Record<string, any>) => {
+        const storedRow = makeBasesTrackedChecklistRow();
+        // The reaction handler confirms against the STORED row the human saw, so the digest lives there.
+        storedRow.metadata.rows[0] = { ...storedRow.metadata.rows[0], ...rowOverrides };
+        prismaMock.trackedMessage.findUnique.mockResolvedValue(storedRow);
+        const finalRows = [makeActiveAlphaRow()]; // freshly rebuilt rows never carry the stale digest
+        const stateServiceModule = await import("../src/services/FwaMatchChecklistStateService");
+        vi.spyOn(stateServiceModule, "buildFwaMatchChecklistRenderStateForGuild").mockResolvedValue({
+          rows: finalRows,
+          scopeKey: "fwa_match_bases|guild=guild-1|clan=all|rows=ctx-roster",
+          expiresAt: new Date("2026-06-13T22:00:00.000Z"),
+        } as any);
+        const setCompletion = vi
+          .spyOn(trackedMessageService, "setFwaMatchChecklistBasesCompletion")
+          .mockImplementation(mockBasesCompletionTransition);
+        const recordBasesChecklistChecked = vi.spyOn(repWorkActivityService, "recordBasesChecklistChecked");
+        const { message } = makeRefreshMessage({ id: "bases-message-1", reactionEntries: [] });
+        await trackedMessageService.refreshFwaMatchChecklistMessage(
+          message as any,
+          { kind: "add", reactorUserId: "111111111111111111", reaction: { emoji: { id: "111", name: "alpha" }, count: 1 } } as any,
+          {
+            rows: finalRows as any,
+            scopeKey: "fwa_match_bases|guild=guild-1|clan=all|rows=ctx-roster",
+            expiresAt: new Date("2026-06-13T22:00:00.000Z"),
+          },
+        );
+        return { setCompletion, recordBasesChecklistChecked };
+      };
+      const evidence = (digest: string) => ({
+        digest,
+        syncNumber: 1,
+        members: [
+          { playerTag: "#PPPP", playerName: "A", position: 1 },
+          { playerTag: "#YYYY", playerName: "B", position: 2 },
+        ],
+      });
+
+      it("persists the reviewed roster when the row's digest still matches the current roster", async () => {
+        rosterEvidenceMock.load.mockResolvedValue(evidence("same"));
+        const { setCompletion, recordBasesChecklistChecked } = await runAdd({ rosterDigest: "same" });
+        expect(setCompletion).toHaveBeenCalledWith(
+          expect.objectContaining({ checked: true, reviewedRosterTags: ["#PPPP", "#YYYY"], completionActorUserId: "111111111111111111" }),
+        );
+        expect(recordBasesChecklistChecked).toHaveBeenCalledTimes(1);
+      });
+
+      it("rejects a stale reaction when players joined after the checklist was rendered (no confirmation, no credit)", async () => {
+        rosterEvidenceMock.load.mockResolvedValue(evidence("grown"));
+        const { setCompletion, recordBasesChecklistChecked } = await runAdd({ rosterDigest: "rendered-earlier" });
+        expect(setCompletion).not.toHaveBeenCalled();
+        expect(recordBasesChecklistChecked).not.toHaveBeenCalled();
+      });
+
+      it("fails closed when roster evidence is unavailable or unreadable for a roster-bound row", async () => {
+        rosterEvidenceMock.load.mockResolvedValueOnce(null);
+        expect((await runAdd({ rosterDigest: "same" })).setCompletion).not.toHaveBeenCalled();
+        rosterEvidenceMock.load.mockRejectedValueOnce(new Error("db down"));
+        expect((await runAdd({ rosterDigest: "same" })).setCompletion).not.toHaveBeenCalled();
+      });
+
+      it("rows without a digest (legacy/unbound) confirm without claiming a reviewed roster", async () => {
+        const { setCompletion } = await runAdd({});
+        expect(setCompletion).toHaveBeenCalledWith(expect.objectContaining({ checked: true, reviewedRosterTags: null }));
+        expect(rosterEvidenceMock.load).not.toHaveBeenCalled();
+      });
     });
 
     it("leaves a pending baseline unresolved when a remove event cannot be authoritatively observed", async () => {

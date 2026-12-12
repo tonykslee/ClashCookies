@@ -130,7 +130,7 @@ describe("FWA accountability notifications", () => {
     expect(harness.sent[0].content).toContain("Alpha (#PYPY)");
     expect(harness.sent[0].allowedMentions).toEqual({
       parse: [],
-      users: ["123456789012345678"],
+      users: [],
     });
     expect(harness.getRow().status).toBe(FwaAccountabilityNotificationStatus.SENT);
   });
@@ -198,6 +198,10 @@ describe("FWA accountability notifications", () => {
 
     expect(harness.sent).toHaveLength(2);
     expect(harness.sent[0].content).toContain("📨 Clan mail posted");
+    expect(harness.sent.map((payload) => payload.allowedMentions)).toEqual([
+      { parse: [], users: [] },
+      { parse: [], users: [] },
+    ]);
     expect(harness.sent[1].content).toContain("📨 Clan mail resent");
     expect(harness.sent[0].content).toContain("https://discord.com/channels/1000/123456789012345679/123456789012345680");
     await expect(harness.service.notifyMailPosted({
@@ -222,6 +226,7 @@ describe("FWA accountability notifications", () => {
     expect(harness.sent[0].content).toContain("✅ Clan mail marked as sent by <@123456789012345678>");
     expect(harness.sent[0].content).toContain("[View Checklist](https://discord.com/channels/1000/123456789012345679/123456789012345682)");
     expect(harness.sent[0].content).not.toContain("Clan mail posted");
+    expect(harness.sent[0].allowedMentions).toEqual({ parse: [], users: [] });
   });
 
   it("does not deliver disabled routes and preserves source-action failure isolation", async () => {

@@ -1,3 +1,9 @@
+import {
+  FWA_BASES_CARRIED_FORWARD_LABEL,
+  buildFwaBasesIncomingDetailLines,
+  formatFwaBasesIncomingSuffix,
+  resolveFwaBasesCheckDecision,
+} from "./fwa/FwaBasesCarryoverService";
 import { Client } from "discord.js";
 import { prisma } from "../prisma";
 import { CoCService } from "./CoCService";
@@ -1378,17 +1384,50 @@ async function buildFwaMatchBasesRenderStateForGuild(params: {
         : currentBaseSwapCompleted
           ? "base_swap_completed"
         : "none";
-    const visibleReaction = issueSummary.hasIssues || Boolean(allGoodCompletion);
+    // Precedence: base issues > (fresh confirmation, narrowed to the roster it reviewed) > derived carryover > full check.
+    const rosterDecision =
+      issueSummary.hasIssues || !activeCurrentWar || (currentBaseSwapCompleted && !exactCompletion && !fallbackCompletion)
+        ? null
+        : await resolveFwaBasesCheckDecision(
+            {
+              guildId: params.guildId,
+              clanTag,
+              warId: activeCurrentWar.warId ?? null,
+              opponentTag: activeCurrentWar.opponentTag ?? null,
+              prepStartTime: activeCurrentWar.prepStartTime ?? null,
+              startTime: activeCurrentWar.startTime ?? null,
+              matchType,
+            },
+            exactCompletion ?? fallbackCompletion ?? null,
+          );
+    const carriedForward = rosterDecision?.status === "carried_forward";
+    const incomingDelta = rosterDecision?.status === "delta_required" ? rosterDecision.incoming : null;
+    const rosterDigest =
+      rosterDecision && "rosterDigest" in rosterDecision ? rosterDecision.rosterDigest ?? null : null;
+    // A roster-bound completion without valid roster evidence is unverified, never fully covered.
+    const rosterUnverified =
+      Boolean((allGoodCompletion?.metadata as { reviewedRosterTags?: string[] | null } | undefined)?.reviewedRosterTags?.length) &&
+      (rosterDecision?.status === "not_eligible" || rosterDecision?.status === "evidence_error");
+    const effectiveAllGood = Boolean(allGoodCompletion) && !incomingDelta && !rosterUnverified;
+    const visibleReaction = issueSummary.hasIssues || effectiveAllGood;
     const basesStatus = issueSummary.hasIssues
       ? "issues"
-      : allGoodCompletion
+      : effectiveAllGood
         ? "all_good"
-        : "not_checked";
+        : carriedForward
+          ? "carried_forward"
+          : "not_checked";
     const statusText = issueSummary.hasIssues
       ? `${issueSummary.statusText}${issueLink ? `: [base-swap post](${issueLink})` : ""}`
-      : allGoodCompletion
+      : effectiveAllGood
         ? "\u2705 Bases checked and all good"
-        : "\u274c Bases not checked";
+        : carriedForward
+          ? FWA_BASES_CARRIED_FORWARD_LABEL
+          : incomingDelta
+            ? `\u274c Bases not checked \u00b7 ${formatFwaBasesIncomingSuffix(incomingDelta)}`
+            : rosterUnverified
+              ? "\u274c Bases not checked \u00b7 roster unverified"
+              : "\u274c Bases not checked";
     console.debug(
       `[fwa_checklist_bases_row] guildId=${params.guildId} clanTag=${clanTag} visibleReaction=${visibleReaction} matchSource=${effectiveMatchState.inferred ? "inferred" : "confirmed"} matchType=${matchType} outcome=${outcome ?? "none"} persistedOutcome=${persistedSyncRow?.outcome ?? persistedSyncRow?.lastKnownOutcome ?? "none"} syncIdentitySource=${rowSyncIdentitySource} syncMessageId=${rowSyncIdentity ?? "missing"} baseSwapReason=${baseSwapSource} baseSwapSyncMessageId=${currentBaseSwapSyncIdentity ?? "missing"} completionReason=${completionSource} finalStatus=${basesStatus}`,
     );
@@ -1412,7 +1451,8 @@ async function buildFwaMatchBasesRenderStateForGuild(params: {
             opponentTag: activeCurrentWar.opponentTag ?? null,
           })
         : null,
-      detailLines: null,
+      detailLines: incomingDelta ? buildFwaBasesIncomingDetailLines(incomingDelta) : null,
+      rosterDigest,
     });
   }
 

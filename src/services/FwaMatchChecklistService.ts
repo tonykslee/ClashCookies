@@ -19,9 +19,12 @@ import {
   type FwaMatchChecklistTrackedRow,
 } from "./TrackedMessageService";
 import {
+  buildFwaMatchChecklistNewPlayersCustomId,
   buildFwaMatchChecklistRefreshCustomId,
+  isFwaMatchChecklistNewPlayersButtonCustomId,
   isFwaMatchChecklistRefreshButtonCustomId,
 } from "./fwaCustomIds";
+import { chunkFwaBasesIncomingLines } from "./fwa/FwaBasesCarryoverService";
 import {
   buildFwaMatchChecklistRenderStateForGuild,
 } from "./FwaMatchChecklistStateService";
@@ -301,15 +304,79 @@ export function buildFwaMatchChecklistComponents(params?: {
   const state = params?.state ?? "refresh";
   const refreshing = state === "refreshing";
   const expired = state === "expired";
-  return [
-    new ActionRowBuilder<ButtonBuilder>().addComponents(
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(buildFwaMatchChecklistRefreshCustomId())
+      .setLabel(refreshing ? "Refreshing..." : expired ? "Expired" : "Refresh")
+      .setDisabled(refreshing || expired)
+      .setStyle(ButtonStyle.Secondary),
+  );
+  if (params?.viewType === "Bases" || expired) {
+    // Full, untruncated incoming-player list for rows whose inline text would be too long.
+    row.addComponents(
       new ButtonBuilder()
-        .setCustomId(buildFwaMatchChecklistRefreshCustomId())
-        .setLabel(refreshing ? "Refreshing..." : expired ? "Expired" : "Refresh")
-        .setDisabled(refreshing || expired)
+        .setCustomId(buildFwaMatchChecklistNewPlayersCustomId())
+        .setLabel("New players")
+        .setDisabled(expired)
         .setStyle(ButtonStyle.Secondary),
-    ),
-  ];
+    );
+  }
+  return [row];
+}
+
+/** Purpose: answer the "New players" button with every incoming player, chunked to Discord limits (never truncated). */
+export async function handleFwaMatchChecklistNewPlayersButton(
+  interaction: ButtonInteraction,
+): Promise<void> {
+  if (!isFwaMatchChecklistNewPlayersButtonCustomId(interaction.customId)) return;
+  await interaction.deferReply({ ephemeral: true });
+  const guildId = interaction.guildId ?? null;
+  const tracked = guildId
+    ? await trackedMessageService.getActiveByMessageId(interaction.message.id).catch(() => null)
+    : null;
+  if (!guildId || !tracked || tracked.status !== "ACTIVE" || tracked.guildId !== guildId) {
+    await interaction.editReply({ content: "This checklist post is no longer active." });
+    return;
+  }
+  // Scope to the exact Bases checklist message this button belongs to.
+  if (resolveFwaMatchChecklistViewType(tracked.metadata) !== "Bases") {
+    await interaction.editReply({ content: "This button only applies to the Bases checklist." });
+    return;
+  }
+  const state = await buildFwaMatchChecklistRenderStateForGuild({
+    cocService: new CoCService(),
+    guildId,
+    warLookupCache: new Map(),
+    client: interaction.client,
+    viewType: "Bases",
+    syncMessageId: tracked.referenceId ?? null,
+  }).catch(() => null);
+  if (!state) {
+    await interaction.editReply({ content: "Could not load the current roster review. Please try again." });
+    return;
+  }
+  const sections = buildFwaBasesIncomingSections(state.rows);
+  if (sections.length === 0) {
+    await interaction.editReply({ content: "No new players need a base check right now." });
+    return;
+  }
+  const chunks = chunkFwaBasesIncomingLines(sections);
+  await interaction.editReply({ content: chunks[0] });
+  for (const chunk of chunks.slice(1)) {
+    await interaction.followUp({ ephemeral: true, content: chunk }).catch(() => undefined);
+  }
+}
+
+/** Purpose: one section per clan row that has full incoming-player detail lines. */
+export function buildFwaBasesIncomingSections(
+  rows: ReadonlyArray<{ clanTag: string; compactCopyLine: string; detailLines?: string[] | null }>,
+): Array<{ title: string; lines: string[] }> {
+  return rows
+    .filter((row) => row.detailLines && row.detailLines.length > 0)
+    .map((row) => ({
+      title: row.compactCopyLine.split(" | ")[0] ?? row.clanTag,
+      lines: row.detailLines ?? [],
+    }));
 }
 
 /** Purpose: add clan badge reactions for a published checklist message. */
@@ -476,6 +543,15 @@ export async function postFwaMatchChecklistMessage(params: {
       ? buildFwaMatchChecklistComponents({ viewType })
       : [],
   });
+  if (viewType === "Bases") {
+    // Private (and public) previews must never hide incoming players behind a count that has no reachable detail.
+    const sections = buildFwaBasesIncomingSections(params.rows);
+    if (!params.isPublic && sections.length > 0) {
+      for (const chunk of chunkFwaBasesIncomingLines(sections)) {
+        await params.interaction.followUp({ ephemeral: true, content: chunk });
+      }
+    }
+  }
   if (!params.isPublic) return;
 
   const postedMessage = await params.interaction.fetchReply();

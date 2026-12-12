@@ -9,7 +9,13 @@ import {
   type Role,
   type TextChannel,
 } from "discord.js";
-import { TicketConfigError } from "./ticketValidation";
+import {
+  emojiResolverService,
+  isValidEmojiShortcodeName,
+  normalizeEmojiLookupName,
+  type EmojiResolverService,
+} from "../emoji/EmojiResolverService";
+import { TicketConfigError, validateEmoji } from "./ticketValidation";
 
 type NamedPermission = readonly [bigint, string];
 
@@ -179,22 +185,94 @@ export async function requireTicketBotPermissions(
   }
 }
 
-/**
- * Purpose: whether the bot can currently show this emoji. Unicode emoji always can; a custom one needs
- * to still exist in a server the bot is in and not be unavailable (for example after a boost loss).
- */
-export function isEmojiUsable(guild: Guild, emoji: string): boolean {
-  const custom = /^<a?:\w{2,32}:(\d{15,22})>$/.exec(emoji);
-  if (!custom) return true;
-  const found = guild.client.emojis?.cache.get(custom[1]!);
-  return Boolean(found) && found!.available !== false;
+export type TicketEmojiLookup = Pick<EmojiResolverService, "resolveByName" | "listApplicationEmojis">;
+
+export type TicketEmojiAvailability =
+  | { status: "usable"; token: string }
+  | { status: "unavailable" }
+  | { status: "lookup_failed" };
+
+const CUSTOM_EMOJI_TOKEN = /^<a?:\w{2,32}:(\d{15,22})>$/;
+const EMOJI_LOOKUP_FAILED =
+  "Could not look up the bot's application emojis right now, so the emoji was not changed. Wait a moment and run the command again.";
+export const PUBLISH_EMOJI_LOOKUP_FAILED =
+  "Could not look up the bot's application emojis, so the panel was not published and nothing was changed. Wait a moment and run `/ticket panel publish` again.";
+
+/** Purpose: one lazily read, memoized view of the bot's application emojis; null when the read failed. */
+export type ApplicationEmojiInventory = () => Promise<Array<{ id: string; rendered: string }> | null>;
+
+/** Purpose: read the shared resolver's inventory at most once per operation, remembering a failure too. */
+export function createApplicationEmojiInventory(guild: Guild, resolver: TicketEmojiLookup): ApplicationEmojiInventory {
+  let pending: Promise<Array<{ id: string; rendered: string }> | null> | null = null;
+  return () => {
+    pending ??= resolver.listApplicationEmojis(guild.client).catch(() => null);
+    return pending;
+  };
 }
 
-/** Purpose: refuse to save a custom emoji Discord would reject when the panel is published. */
-export function requireUsableEmoji(guild: Guild, emoji: string | null): void {
-  if (emoji && !isEmojiUsable(guild, emoji)) {
+/**
+ * Purpose: whether the bot can currently show this stored emoji. Unicode always can. A custom one must
+ * be an available guild emoji the bot can see, or one of the bot's own application emojis (read through
+ * the shared inventory). A failed inventory read is reported separately from an emoji that is gone, and
+ * a usable result carries the canonical token to publish.
+ */
+export async function checkTicketEmoji(
+  guild: Guild,
+  emoji: string,
+  inventory: ApplicationEmojiInventory,
+): Promise<TicketEmojiAvailability> {
+  const custom = CUSTOM_EMOJI_TOKEN.exec(emoji);
+  if (!custom) return { status: "usable", token: emoji };
+  const id = custom[1]!;
+  const guildEmoji = guild.client.emojis?.cache.get(id);
+  if (guildEmoji) {
+    return guildEmoji.available !== false ? { status: "usable", token: emoji } : { status: "unavailable" };
+  }
+  const entries = await inventory();
+  if (!entries) return { status: "lookup_failed" };
+  const found = entries.find((entry) => entry.id === id);
+  return found ? { status: "usable", token: found.rendered } : { status: "unavailable" };
+}
+
+/**
+ * Purpose: turn administrator input into the canonical emoji to store: a Unicode emoji, a custom emoji
+ * token, or an application emoji given by name or `:shortcode:`. Throws a specific error when the emoji
+ * is invalid, unknown or unavailable, or when the lookup itself failed.
+ */
+export async function resolveTicketEmoji(
+  guild: Guild,
+  input: string | null | undefined,
+  resolver: TicketEmojiLookup = emojiResolverService,
+): Promise<string | null> {
+  const text = String(input ?? "").trim();
+  if (!text) return null;
+  let direct: string | null = null;
+  let invalid: unknown = null;
+  try {
+    direct = validateEmoji(text);
+  } catch (error) {
+    invalid = error;
+  }
+  if (direct !== null) {
+    const checked = await checkTicketEmoji(guild, direct, createApplicationEmojiInventory(guild, resolver));
+    if (checked.status === "usable") return checked.token;
+    if (checked.status === "lookup_failed") throw new TicketConfigError(EMOJI_LOOKUP_FAILED);
     throw new TicketConfigError(
-      "That custom emoji is not available to the bot. It must exist in a server the bot is in. Use a Unicode emoji, or an emoji from one of the bot's servers.",
+      "That custom emoji is not available to the bot. Use a Unicode emoji, an emoji from a server the bot is in, or one of the bot's application emojis by name (for example `a_cheer`).",
     );
   }
+  const name = normalizeEmojiLookupName(text);
+  if (!isValidEmojiShortcodeName(name)) throw invalid;
+  let resolved;
+  try {
+    resolved = await resolver.resolveByName(guild.client, name);
+  } catch {
+    throw new TicketConfigError(EMOJI_LOOKUP_FAILED);
+  }
+  if (!resolved) {
+    throw new TicketConfigError(
+      `No bot application emoji named \`${name}\` exists. Check the name with \`/emoji\`, or use a Unicode emoji or a full custom emoji.`,
+    );
+  }
+  return resolved.rendered;
 }

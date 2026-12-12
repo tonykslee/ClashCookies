@@ -3,11 +3,13 @@ import { effectiveTranscriptRouting } from "./ticketTranscriptRouting";
 import { Prisma, type TicketGuildConfig, type TicketPanel, type TicketType } from "@prisma/client";
 import type { Guild } from "discord.js";
 import { prisma } from "../../prisma";
+import { emojiResolverService } from "../emoji/EmojiResolverService";
 import {
   requirePanelChannel,
   requireRestrictedTranscriptChannel,
   requireTicketTypeTargets,
-  requireUsableEmoji,
+  resolveTicketEmoji,
+  type TicketEmojiLookup,
 } from "./ticketDiscordChecks";
 import {
   TICKET_LIMITS,
@@ -16,7 +18,6 @@ import {
   normalizeTicketKey,
   optionalText,
   requireText,
-  validateEmoji,
   validateImageUrl,
   validateNameTemplate,
   validateOpeningBody,
@@ -57,7 +58,10 @@ function isUniqueViolation(error: unknown): boolean {
 
 export class TicketConfigService {
   /** Purpose: initialize with an injectable database client. */
-  constructor(private readonly db: TicketConfigDb = prisma) {}
+  constructor(
+    private readonly db: TicketConfigDb = prisma,
+    private readonly emojiResolver: TicketEmojiLookup = emojiResolverService,
+  ) {}
 
   /** Purpose: read one guild's ticket settings. */
   async getGuildConfig(guildId: string): Promise<TicketGuildConfig | null> {
@@ -190,8 +194,7 @@ export class TicketConfigService {
       data.description = optionalText(patch.description, "Description", TICKET_LIMITS.optionDescription);
     }
     if (patch.emoji !== undefined) {
-      data.emoji = validateEmoji(patch.emoji);
-      requireUsableEmoji(guild, data.emoji);
+      data.emoji = await resolveTicketEmoji(guild, patch.emoji, this.emojiResolver);
     }
     if (patch.sortOrder !== undefined) data.sortOrder = validateSortOrder(patch.sortOrder);
     if (patch.nameTemplate !== undefined) data.nameTemplate = validateNameTemplate(patch.nameTemplate);

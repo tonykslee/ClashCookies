@@ -11,6 +11,7 @@ Staff type a command, such as `!welcome`, as a whole message in an open ticket. 
 | Write or edit a reply, with its clan name and link | `/ticket command set trigger:!welcomeak` (opens a form) |
 | Create a delayed-close command | `/ticket command set trigger:!ct action:delayed-close` |
 | Change the delay | `/ticket command set trigger:!ct close-after-minutes:180` |
+| Override the delay once | Staff type `!ct 5m`, `!ct 30m`, `!ct 2h` or `!ct 24h` (a whole number plus `m` or `h`, 1 minute to 7 days); plain `!ct` uses the configured delay; other delayed-close shortcuts take no duration. Archive and deletion run on the existing five-minute recovery sweep after the deadline, so expect up to about five minutes of lag. The saved delay never changes, `{close_time}` shows the actual deadline, and an invalid argument gets a usage message with nothing scheduled. An existing schedule is reported, not overwritten: cancel it, then run `!ct <duration>` again. |
 | Limit who can use it | add `roles:@Reps` (`none` returns it to ticket staff) |
 | Limit it to some ticket types | add `types:fwa,support` (`none` allows all) |
 | List or delete | `/ticket command list`, `/ticket command remove trigger:!ct` |
