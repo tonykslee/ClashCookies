@@ -2,14 +2,19 @@ import { readFile } from "node:fs/promises";
 import { NativeHeatMapReferencePublicationService, buildNativeHeatMapReferencePreview } from "../services/NativeHeatMapReferencePublicationService";
 import { validateNativeReferenceCandidateArtifact, type NativeReferenceCandidateArtifact } from "../helper/nativeHeatMapRefCandidate";
 import { prisma } from "../prisma";
+import { nativeRegenReviewId, parseNativeRegenMode } from "../helper/nativeHeatMapRefLifecycle";
+import { NativeHeatMapRefRegenerationService } from "../services/NativeHeatMapRefRegenerationService";
 
 type Args = Record<string, string | boolean>;
-const VALUE_FLAGS = new Set(["candidate", "request-key", "expected-generation-id", "expected-fence-token", "actor"]);
+const VALUE_FLAGS = new Set(["candidate", "request-key", "expected-generation-id", "expected-fence-token", "actor", "mode", "cycle-id", "review-id"]);
 const COMMAND_FLAGS: Record<string, ReadonlySet<string>> = {
   preview: new Set(["candidate", "request-key"]),
   publish: new Set(["candidate", "request-key", "expected-generation-id", "expected-fence-token", "actor", "confirm"]),
   verify: new Set(),
   rollback: new Set(["expected-generation-id", "expected-fence-token", "actor", "confirm"]),
+  "regen-status": new Set(),
+  "regen-mode": new Set(["mode", "confirm"]),
+  "regen-approve-hold": new Set(["cycle-id", "review-id", "actor", "confirm"]),
 };
 
 export function parseArgs(argv: readonly string[]): { command: string; args: Args } {
@@ -75,6 +80,9 @@ function usage(): string {
     "  native-reference publish --candidate <json> --request-key <key> --expected-generation-id <id|none> --expected-fence-token <n> --confirm",
     "  native-reference verify",
     "  native-reference rollback --expected-generation-id <id> --expected-fence-token <n> --confirm",
+    "  native-reference regen-status",
+    "  native-reference regen-mode --mode <disabled|evaluate_only|publish> --confirm",
+    "  native-reference regen-approve-hold --cycle-id <id> --review-id <id> [--actor <discord user id>] --confirm",
     "",
     "Publication is provisional and informational only. No command activates operational recommendations.",
   ].join("\n");
@@ -119,6 +127,36 @@ export async function main(): Promise<void> {
     });
     console.log(jsonSafe(result));
     if (!result.rolledBack) process.exitCode = 2;
+    return;
+  }
+  if (command === "regen-status") {
+    const { mode, state } = await new NativeHeatMapRefRegenerationService().readStatus();
+    // Private operator diagnostics (they include the sync-linked cutoff): never post this output to Discord.
+    console.log(jsonSafe({
+      mode,
+      cycle: state && { cycleId: state.cycleId, status: state.status, attempts: state.attempts, reasonCodes: state.reasonCodes, holdStreaks: state.holdStreaks, approval: state.approval },
+      review: state?.review ? { reviewId: nativeRegenReviewId(state.review), ...state.review } : null,
+    }));
+    return;
+  }
+  if (command === "regen-mode") {
+    if (!args.confirm) throw new Error("regen-mode requires explicit --confirm");
+    const requested = required(args, "mode");
+    const mode = parseNativeRegenMode(requested);
+    if (mode !== requested) throw new Error("--mode must be disabled, evaluate_only or publish");
+    await new NativeHeatMapRefRegenerationService().setMode(mode);
+    console.log(jsonSafe({ mode }));
+    return;
+  }
+  if (command === "regen-approve-hold") {
+    if (!args.confirm) throw new Error("regen-approve-hold requires explicit --confirm");
+    const result = await new NativeHeatMapRefRegenerationService().approveHold({
+      cycleId: required(args, "cycle-id"),
+      reviewId: required(args, "review-id"),
+      actorDiscordUserId: optional(args, "actor"),
+    });
+    console.log(jsonSafe(result));
+    if (!result.approved) process.exitCode = 2;
     return;
   }
   console.log(usage());
