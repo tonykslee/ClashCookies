@@ -12,6 +12,7 @@ import {
   NATIVE_REFERENCE_MIN_DIRECT_WEIGHT_ANCHORS,
   NATIVE_REFERENCE_PROFILE_ID,
   NATIVE_REFERENCE_PROFILE_VERSION,
+  NATIVE_REFERENCE_LEGACY_PROFILE_VERSION,
   NATIVE_REFERENCE_DEFAULT_SAMPLE_THRESHOLD,
   NATIVE_REFERENCE_RETAINED_OBSERVATION_SOURCE_CATEGORY,
   NATIVE_REFERENCE_RETAINED_OBSERVATION_EVIDENCE_TRUST,
@@ -395,6 +396,72 @@ export function classifyNativePublicationRetry(input: {
   return { eventType: "PUBLISHED", reasonCode: "exact_retry", idempotent: true };
 }
 
+type PersistedTargetsInput = {
+  profileVersion: string;
+  sampleThreshold: number;
+  bands: readonly { ordinal: number; weightMinInclusive: number; weightMaxInclusive: number }[];
+  buckets: readonly { bucketId: string }[];
+  targets: readonly { bandOrdinal: number; bucketId: string; status: string; targetCount: number | null; qualifyingClanCount: number; sampleCount: number; reasonCode: string | null }[];
+};
+
+/**
+ * Purpose: version-aware structural validation of a persisted generation's targets, shared by readCurrent and
+ * rollback. v2 is direct-only; v3 may carry labelled interior estimates whose support and neighbours are checked;
+ * any other algorithm version is invalid. Returns the first failure reason, or null when valid.
+ */
+export function validatePersistedNativeGenerationTargets(generation: PersistedTargetsInput): string | null {
+  const isV2 = generation.profileVersion === NATIVE_REFERENCE_LEGACY_PROFILE_VERSION;
+  const isV3 = generation.profileVersion === NATIVE_REFERENCE_PROFILE_VERSION;
+  if (!isV2 && !isV3) return "unknown_algorithm_version";
+  const bucketIds = generation.buckets.map((bucket) => bucket.bucketId);
+  if (generation.targets.length !== generation.bands.length * bucketIds.length) return "target_count_mismatch";
+  const bands = [...generation.bands].sort((left, right) => left.ordinal - right.ordinal);
+  const byBand = new Map<number, typeof generation.targets[number][]>();
+  for (const band of bands) {
+    const targets = generation.targets.filter((target) => target.bandOrdinal === band.ordinal);
+    if (targets.length !== bucketIds.length || new Set(targets.map((target) => target.bucketId)).size !== bucketIds.length || targets.some((target) => !bucketIds.includes(target.bucketId))) return "band_target_set_invalid";
+    byBand.set(band.ordinal, targets);
+  }
+  const isDirectSupported = (targets: readonly typeof generation.targets[number][] | undefined) => Boolean(targets) &&
+    targets!.every((target) => target.status === "SUPPORTED" && target.reasonCode === null && target.targetCount !== null && target.qualifyingClanCount >= generation.sampleThreshold && target.sampleCount >= generation.sampleThreshold);
+  const estimatedBandOrdinals: number[] = [];
+  for (const band of bands) {
+    const targets = byBand.get(band.ordinal)!;
+    for (const target of targets) {
+      if (target.status === "SUPPORTED") {
+        if (target.targetCount === null || !Number.isSafeInteger(target.targetCount) || target.targetCount < 0) return "supported_target_invalid";
+        if (target.reasonCode !== null && !(isV3 && target.reasonCode === NATIVE_REFERENCE_ESTIMATE_REASON_CODE)) return isV2 ? "v2_must_be_direct_only" : "supported_reason_invalid";
+      } else if (target.status !== "UNKNOWN" || target.targetCount !== null || !target.reasonCode || target.reasonCode === NATIVE_REFERENCE_ESTIMATE_REASON_CODE) {
+        return "unknown_target_invalid";
+      }
+    }
+    const supported = targets.filter((target) => target.status === "SUPPORTED");
+    if (supported.length > 0 && supported.reduce((sum, target) => sum + (target.targetCount ?? 0), 0) !== 50) return "supported_band_not_normalized";
+    if (targets.some((target) => target.reasonCode === NATIVE_REFERENCE_ESTIMATE_REASON_CODE)) estimatedBandOrdinals.push(band.ordinal);
+  }
+  if (estimatedBandOrdinals.length === 0) return null;
+  // Estimated bands: complete label, below-threshold own support, directly supported adjacent aligned bands, plausible values.
+  if (validateAlignedBandLayout(bands, DEFAULT_NATIVE_REFERENCE_BAND_LAYOUT_POLICY) !== null) return "estimated_band_layout_not_aligned";
+  for (const ordinal of estimatedBandOrdinals) {
+    const targets = byBand.get(ordinal)!;
+    const lower = byBand.get(ordinal - 1);
+    const upper = byBand.get(ordinal + 1);
+    if (targets.some((target) => target.status !== "SUPPORTED" || target.reasonCode !== NATIVE_REFERENCE_ESTIMATE_REASON_CODE)) return "estimated_band_label_inconsistent";
+    const support = new Set(targets.map((target) => `${target.qualifyingClanCount}:${target.sampleCount}`));
+    if (support.size !== 1) return "estimated_band_support_inconsistent";
+    const own = targets[0]!;
+    if (own.qualifyingClanCount !== own.sampleCount || own.sampleCount < 0 || own.sampleCount >= generation.sampleThreshold) return "estimated_band_support_invalid";
+    if (!isDirectSupported(lower) || !isDirectSupported(upper)) return "estimated_band_neighbours_not_direct";
+    for (const target of targets) {
+      const lowerCount = lower!.find((candidate) => candidate.bucketId === target.bucketId)!.targetCount!;
+      const upperCount = upper!.find((candidate) => candidate.bucketId === target.bucketId)!.targetCount!;
+      // Interpolated average within <1 of each neighbour average, rounding within <1: normalized values stay within 2.
+      if (Math.abs(target.targetCount! - (lowerCount + upperCount) / 2) >= 2) return "estimated_target_implausible";
+    }
+  }
+  return null;
+}
+
 function persistedContentFingerprint(generation: {
   profileId: string;
   profileVersion: string;
@@ -684,15 +751,7 @@ export class NativeHeatMapReferencePublicationService {
       if (head.generationProfileId !== profileId || head.generationPolicyVersion !== policyVersion) return { status: "UNKNOWN", informationalOnly: true, reason: "native_head_profile_policy_mismatch", generationId: head.generationId, fenceToken: head.fenceToken, profileVersion: NATIVE_REFERENCE_PROFILE_VERSION, policyVersion, sampleThreshold: null, evaluationAt: null, createdAt: null, targets: [], bands: [] };
       const generation = await tx.nativeHeatMapReferenceGeneration.findUnique({ where: { generationId: head.generationId }, include: { targets: true, bands: true, buckets: true, lineage: true } });
       if (!generation || generation.profileId !== profileId || generation.policyVersion !== policyVersion || generation.status !== "VERIFIED" || generation.authorityStatus !== NATIVE_REFERENCE_AUTHORITY_STATUS) return { status: "UNKNOWN", informationalOnly: true, reason: "native_generation_unverified", generationId: head.generationId, fenceToken: head.fenceToken, profileVersion: generation?.profileVersion ?? NATIVE_REFERENCE_PROFILE_VERSION, policyVersion, sampleThreshold: generation?.sampleThreshold ?? null, evaluationAt: generation?.evaluationAt ?? null, createdAt: generation?.createdAt ?? null, targets: [], bands: [] };
-      const expectedTargetCount = generation.bands.length * generation.buckets.length;
-      const targetsValid = generation.targets.length === expectedTargetCount && generation.targets.every((target) => target.status === "SUPPORTED" ? Number.isSafeInteger(target.targetCount) && (target.targetCount ?? -1) >= 0 && (target.reasonCode === null || target.reasonCode === NATIVE_REFERENCE_ESTIMATE_REASON_CODE) : target.targetCount === null && Boolean(target.reasonCode));
-      const supportedBandSumsValid = generation.bands.every((band) => {
-        const bandTargets = generation.targets.filter((target) => target.bandOrdinal === band.ordinal);
-        return bandTargets.some((target) => target.status === "SUPPORTED")
-          ? bandTargets.filter((target) => target.status === "SUPPORTED").reduce((sum, target) => sum + (target.targetCount ?? 0), 0) === 50
-          : true;
-      });
-      if (!targetsValid || !supportedBandSumsValid || persistedContentFingerprint(generation) !== generation.contentFingerprint) return { status: "UNKNOWN", informationalOnly: true, reason: "native_generation_integrity_mismatch", generationId: head.generationId, fenceToken: head.fenceToken, profileVersion: generation.profileVersion, policyVersion, sampleThreshold: generation.sampleThreshold, evaluationAt: generation.evaluationAt, createdAt: generation.createdAt, targets: [], bands: [] };
+      if (validatePersistedNativeGenerationTargets(generation) !== null || persistedContentFingerprint(generation) !== generation.contentFingerprint) return { status: "UNKNOWN", informationalOnly: true, reason: "native_generation_integrity_mismatch", generationId: head.generationId, fenceToken: head.fenceToken, profileVersion: generation.profileVersion, policyVersion, sampleThreshold: generation.sampleThreshold, evaluationAt: generation.evaluationAt, createdAt: generation.createdAt, targets: [], bands: [] };
       // Interpret with the scheme that produced the generation, never the current one; unregistered definitions stay UNKNOWN.
       const interpretation = resolveCompoWeightSchemeByFingerprint(generation.bucketDefinitionFingerprint);
       const unknownRead = (reason: string): NativeHeatMapReferenceRead => ({ status: "UNKNOWN", informationalOnly: true, reason, generationId: head.generationId, fenceToken: head.fenceToken, profileVersion: generation.profileVersion, policyVersion, sampleThreshold: generation.sampleThreshold, evaluationAt: generation.evaluationAt, createdAt: generation.createdAt, targets: [], bands: [], eligibility: evaluateCompoGenerationEligibility(interpretation.status === "KNOWN" ? { status: "UNKNOWN", reason } : interpretation) });
@@ -719,7 +778,7 @@ export class NativeHeatMapReferencePublicationService {
       let prior = null;
       if (publication?.previousGenerationId) {
         const candidate = await tx.nativeHeatMapReferenceGeneration.findUnique({ where: { generationId: publication.previousGenerationId }, include: { bands: true, buckets: true, targets: true, lineage: true } });
-        if (candidate && candidate.profileId === profileId && candidate.policyVersion === policyVersion && candidate.status === "VERIFIED" && candidate.authorityStatus === NATIVE_REFERENCE_AUTHORITY_STATUS && candidate.targets.length === candidate.bands.length * candidate.buckets.length && persistedContentFingerprint(candidate) === candidate.contentFingerprint) {
+        if (candidate && candidate.profileId === profileId && candidate.policyVersion === policyVersion && candidate.status === "VERIFIED" && candidate.authorityStatus === NATIVE_REFERENCE_AUTHORITY_STATUS && validatePersistedNativeGenerationTargets(candidate) === null && persistedContentFingerprint(candidate) === candidate.contentFingerprint) {
           prior = candidate;
         }
       }
