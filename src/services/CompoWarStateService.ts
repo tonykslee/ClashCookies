@@ -25,8 +25,10 @@ import { NativeHeatMapReferencePublicationService } from "./NativeHeatMapReferen
 import {
   calculateNativeCompoComparison,
   getNativeCompoDisplayDeltas,
+  resolveNativeComparisonInterpretation,
   type NativeCompoComparison,
 } from "../helper/nativeCompoComparison";
+import { ACTIVE_COMPO_WEIGHT_SCHEME, deriveSchemeDisplayColumns, isLegacyHeatMapRefCompatible, type CompoWeightScheme } from "../helper/compoWeightScheme";
 
 type CollapsedStateRow = {
   clanName: string;
@@ -89,15 +91,19 @@ function toRefreshLine(value: Date | null): string {
 }
 
 type NativeWarComparisonState = {
+  scheme: CompoWeightScheme;
   summaryLine: string;
   byClanTag: ReadonlyMap<string, NativeCompoComparison>;
 };
 
-function readNativeComparison(input: {
+export function readNativeComparison(input: {
   native: Awaited<ReturnType<NativeHeatMapReferencePublicationService["readCurrent"]>>;
   clans: readonly CompoWarStateClanContext[];
 }): NativeWarComparisonState | null {
   if (input.native.status !== "CURRENT") return null;
+  // Interpret with the scheme that produced the generation; an unresolvable scheme stays UNKNOWN.
+  const interpretation = resolveNativeComparisonInterpretation(input.native);
+  if (!interpretation) return null;
   let supported = 0;
   let unknown = 0;
   const scores: number[] = [];
@@ -105,6 +111,7 @@ function readNativeComparison(input: {
   for (const clan of input.clans) {
     const comparison = calculateNativeCompoComparison({
       native: input.native,
+      profile: interpretation.profile,
       totalWeight: clan.totalEffectiveWeight,
       sourceCounts: clan.bucketCounts,
     });
@@ -118,27 +125,27 @@ function readNativeComparison(input: {
   }
   const scoreText = scores.length > 0 ? ` · profile score avg ${ (scores.reduce((sum, score) => sum + score, 0) / scores.length).toFixed(1) }` : "";
   return {
+    scheme: interpretation.scheme,
     summaryLine: `Provisional native targets (informational only; no recommendations): ${supported} supported / ${unknown} UNKNOWN clans · ${input.native.profileVersion} · ${input.native.policyVersion} · generation ${input.native.generationId ?? "unknown"}${scoreText}`,
     byClanTag,
   };
 }
 
-function appendNativeWarColumns(
+export function appendNativeWarColumns(
   row: string[],
   comparison: NativeCompoComparison | undefined,
   includeTh19: boolean,
+  scheme: CompoWeightScheme | undefined,
 ): string[] {
-  if (!comparison) return row;
-  const nativeDeltas = getNativeCompoDisplayDeltas(comparison);
-  const nativeColumns = [
-    ...(includeTh19 ? [comparison.deltaByBucket.TH19] : []),
-    ...(["TH18", "TH17", "TH16", "TH15", "TH14", "<=TH13"] as const).map(
-      (bucketId) => nativeDeltas[bucketId],
-    ),
-  ];
+  if (!comparison || !scheme) return row;
+  const nativeDeltas = getNativeCompoDisplayDeltas(comparison, scheme);
+  const nativeColumns = deriveSchemeDisplayColumns(scheme)
+    .filter((column) => includeTh19 || !column.optional)
+    .map((column) => nativeDeltas[column.id] ?? null);
+  // The first four cells (clan, total, missing, players) are scheme independent.
   return [
-    ...row.slice(0, -(includeTh19 ? 7 : 6)),
-    ...nativeColumns.map((delta) => (delta === null || delta === undefined ? "?" : `${delta}`)),
+    ...row.slice(0, 4),
+    ...nativeColumns.map((delta) => (delta === null ? "?" : `${delta}`)),
   ];
 }
 
@@ -282,13 +289,14 @@ export async function loadCompoWarStateContext(
     }
     const clanMembers = membersByTag.get(clanTag) ?? [];
     const effectiveWeight = parent.totalEffectiveWeight;
+    // Legacy targets are v1-shaped; under another active scheme they are never matched to active-scheme counts.
     const heatMapRef =
-      effectiveWeight === null ? null : findHeatMapRefForWeight(availableRefs, effectiveWeight);
+      effectiveWeight === null || !isLegacyHeatMapRefCompatible(ACTIVE_COMPO_WEIGHT_SCHEME) ? null : findHeatMapRefForWeight(availableRefs, effectiveWeight);
     const ineligibleReason = getIneligibleReason({
       parent,
       memberCount: clanMembers.length,
       heatMapRef,
-      allowMissingHeatMapRef: referenceAvailability.status !== "validated",
+      allowMissingHeatMapRef: referenceAvailability.status !== "validated" || !isLegacyHeatMapRefCompatible(ACTIVE_COMPO_WEIGHT_SCHEME),
     });
     const displayName =
       parent.clanName?.trim() ||
@@ -345,7 +353,7 @@ export async function loadCompoWarStateContext(
     skipped,
     overview,
     clans,
-    heatMapRefs: availableRefs,
+    heatMapRefs: isLegacyHeatMapRefCompatible(ACTIVE_COMPO_WEIGHT_SCHEME) ? availableRefs : [],
     referenceAvailability,
   };
 }
@@ -384,10 +392,14 @@ export class CompoWarStateService {
       };
     }
     const renderableRows: string[][] = [];
-    const observedTh19 = context.clans.some(
-      (clan) => (clan.bucketCounts.TH19 ?? 0) > 0,
+    const observedTh19 = context.clans.some((clan) =>
+      deriveSchemeDisplayColumns(ACTIVE_COMPO_WEIGHT_SCHEME).some(
+        (column) => column.optional && column.sourceBuckets.some((bucket) => ((clan.bucketCounts as Record<string, number | undefined>)[bucket] ?? 0) > 0),
+      ),
     );
     const includeTh19 = observedTh19 || Boolean(nativeComparison);
+    const legacyIncompatible = !isLegacyHeatMapRefCompatible(ACTIVE_COMPO_WEIGHT_SCHEME);
+    const activeColumns = deriveSchemeDisplayColumns(ACTIVE_COMPO_WEIGHT_SCHEME);
     for (const clan of context.clans) {
       const collapsed = buildCollapsedStateRow({
         clanName: clan.clanName,
@@ -398,6 +410,21 @@ export class CompoWarStateService {
         heatMapRef: clan.heatMapRef,
         includeTh19,
       });
+      if (!nativeComparison && legacyIncompatible) {
+        // Factual active-scheme counts for optional groups; every delta against legacy targets is UNKNOWN.
+        renderableRows.push([
+          collapsed.clanName,
+          collapsed.totalWeight,
+          collapsed.missingWeights,
+          collapsed.players,
+          ...activeColumns
+            .filter((column) => includeTh19 || !column.optional)
+            .map((column) => column.optional
+              ? `${column.sourceBuckets.reduce((sum, bucket) => sum + ((clan.bucketCounts as Record<string, number | undefined>)[bucket] ?? 0), 0)}`
+              : "?"),
+        ]);
+        continue;
+      }
       renderableRows.push(appendNativeWarColumns([
         collapsed.clanName,
         collapsed.totalWeight,
@@ -410,7 +437,7 @@ export class CompoWarStateService {
         collapsed.th15Delta,
         collapsed.th14Delta,
         collapsed.th13OrLowerDelta,
-      ], nativeComparison?.byClanTag.get(clan.clanTag), includeTh19));
+      ], nativeComparison?.byClanTag.get(clan.clanTag), includeTh19, nativeComparison?.scheme));
     }
 
     const contentLines = [
@@ -426,6 +453,9 @@ export class CompoWarStateService {
       contentLines.push(`Reference warning: ${context.referenceAvailability.warning}`);
     }
     if (nativeComparison) contentLines.push(nativeComparison.summaryLine);
+    if (legacyIncompatible && !nativeComparison) {
+      contentLines.push("Legacy HeatMapRef targets are incompatible with the active weight scheme; TH delta columns are UNKNOWN (?).");
+    }
 
     if (renderableRows.length === 0) {
       contentLines.push("No DB-backed WAR roster snapshots are currently renderable.");
@@ -445,13 +475,19 @@ export class CompoWarStateService {
           "Total",
           "Missing",
           "Players",
-          ...(includeTh19 ? ["TH19"] : []),
-          "TH18",
-          "TH17",
-          "TH16",
-          "TH15",
-          "TH14",
-          "<=TH13",
+          ...(nativeComparison || legacyIncompatible
+            ? deriveSchemeDisplayColumns(nativeComparison?.scheme ?? ACTIVE_COMPO_WEIGHT_SCHEME)
+                .filter((column) => includeTh19 || !column.optional)
+                .map((column) => column.id)
+            : [
+                ...(includeTh19 ? ["TH19"] : []),
+                "TH18",
+                "TH17",
+                "TH16",
+                "TH15",
+                "TH14",
+                "<=TH13",
+              ]),
         ],
         ...renderableRows,
       ],

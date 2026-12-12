@@ -1,9 +1,12 @@
 import { createHash } from "node:crypto";
+import { getCompoWarWeightBucket } from "./compoWarWeightBuckets";
 import {
-  type CompoWarWeightBucket,
-  COMPO_WAR_WEIGHT_BANDS,
-  getCompoWarWeightBucket,
-} from "./compoWarWeightBuckets";
+  ACTIVE_COMPO_WEIGHT_SCHEME,
+  computeCompoWeightSchemeFingerprint,
+  deriveNativeBucketRegistry,
+  resolveCompoWeightSchemeByDefinitionVersion,
+  type CompoWeightScheme,
+} from "./compoWeightScheme";
 import { resolveFwaWeightRows, type FwaResolvedWeightStatus } from "./fwaWeightResolution";
 import {
   NATIVE_REFERENCE_WEIGHT_AGE_CLASSES,
@@ -16,7 +19,7 @@ export const NATIVE_REFERENCE_UNCERTAINTY_POLICY_VERSION = "resolved-weight-qual
 export const NATIVE_REFERENCE_SAMPLE_QUALITY_POLICY_VERSION = "anchor-sufficiency-v1";
 /** Provisional owner-approved policy: two direct anchors are the minimum for inferred reference evidence. */
 export const NATIVE_REFERENCE_MIN_DIRECT_WEIGHT_ANCHORS = 2;
-export const NATIVE_REFERENCE_BUCKET_DEFINITION_VERSION = "compo-war-buckets-v1";
+export const NATIVE_REFERENCE_BUCKET_DEFINITION_VERSION = ACTIVE_COMPO_WEIGHT_SCHEME.bucketDefinitionVersion;
 export const NATIVE_REFERENCE_ERA_POLICY_VERSION = "explicit-window-v1";
 /** Owner-approved provisional native qualification threshold. Authoritative publication has a separate gate. */
 export const NATIVE_REFERENCE_DEFAULT_SAMPLE_THRESHOLD = 5;
@@ -43,22 +46,12 @@ export class NativeReferenceCandidateConfigurationError extends Error {
 
 export type NativeReferenceBucketDefinition = {
   id: string;
-  sourceBuckets: readonly CompoWarWeightBucket[];
+  sourceBuckets: readonly string[];
 };
 
-/** Purpose: define the native candidate's ordered, normalized bucket contract. */
-export const NATIVE_REFERENCE_BUCKET_REGISTRY: readonly NativeReferenceBucketDefinition[] = [
-  { id: "TH19", sourceBuckets: ["TH19"] },
-  { id: "TH18", sourceBuckets: ["TH18"] },
-  { id: "TH17", sourceBuckets: ["TH17"] },
-  { id: "TH16", sourceBuckets: ["TH16"] },
-  { id: "TH15", sourceBuckets: ["TH15"] },
-  { id: "TH14", sourceBuckets: ["TH14"] },
-  { id: "TH13", sourceBuckets: ["TH13"] },
-  { id: "TH12", sourceBuckets: ["TH12"] },
-  { id: "TH11", sourceBuckets: ["TH11"] },
-  { id: "TH10_OR_LOWER", sourceBuckets: ["TH10", "TH9", "TH8_OR_LOWER"] },
-] as const;
+/** Purpose: the native candidate's ordered, normalized bucket contract, derived from the active weight scheme. */
+export const NATIVE_REFERENCE_BUCKET_REGISTRY: readonly NativeReferenceBucketDefinition[] =
+  deriveNativeBucketRegistry(ACTIVE_COMPO_WEIGHT_SCHEME);
 
 export type NativeReferenceBandDefinition = {
   weightMinInclusive: number;
@@ -410,11 +403,12 @@ function emptyCounts(registry: readonly NativeReferenceBucketDefinition[]): Reco
 
 function validateRegistry(
   registry: unknown,
+  scheme: CompoWeightScheme = ACTIVE_COMPO_WEIGHT_SCHEME,
 ): string | null {
   if (!Array.isArray(registry)) return "bucket registry is not an array";
   if (registry.length === 0) return "bucket registry is empty";
   const ids = new Set<string>();
-  const mapped = new Map<CompoWarWeightBucket, number>();
+  const mapped = new Map<string, number>();
   for (const bucket of registry) {
     if (!isRecordValue(bucket) || typeof bucket.id !== "string" || !Array.isArray(bucket.sourceBuckets)) {
       return "bucket registry contains a malformed entry";
@@ -423,7 +417,7 @@ function validateRegistry(
     ids.add(bucket.id);
     if (bucket.sourceBuckets.length === 0) return `bucket ${bucket.id} has no source buckets`;
     for (const sourceBucket of bucket.sourceBuckets) {
-      if (!COMPO_WAR_WEIGHT_BANDS.some((band) => band.bucket === sourceBucket)) {
+      if (!scheme.bands.some((band) => band.bucket === sourceBucket)) {
         return `source bucket ${String(sourceBucket)} is unsupported`;
       }
       const count = (mapped.get(sourceBucket) ?? 0) + 1;
@@ -431,7 +425,7 @@ function validateRegistry(
       mapped.set(sourceBucket, count);
     }
   }
-  for (const sourceBucket of COMPO_WAR_WEIGHT_BANDS.map((band) => band.bucket)) {
+  for (const sourceBucket of scheme.bands.map((band) => band.bucket)) {
     if (!mapped.has(sourceBucket)) return `source bucket ${sourceBucket} is not represented`;
   }
   return null;
@@ -617,7 +611,7 @@ function findBand(
 }
 
 function bucketForSource(
-  sourceBucket: CompoWarWeightBucket,
+  sourceBucket: string,
   registry: readonly NativeReferenceBucketDefinition[],
 ): NativeReferenceBucketDefinition | null {
   return (
@@ -1147,21 +1141,10 @@ export function generateNativeHeatMapRefCandidate(input: NativeCandidateConfig):
 
 export function computeNativeReferenceBucketDefinitionFingerprint(
   registry: readonly NativeReferenceBucketDefinition[] = NATIVE_REFERENCE_BUCKET_REGISTRY,
-  weightBands: readonly { bucket: CompoWarWeightBucket; minInclusive: number; maxInclusive: number }[] = COMPO_WAR_WEIGHT_BANDS,
+  weightBands: readonly { bucket: string; minInclusive: number; maxInclusive: number }[] = ACTIVE_COMPO_WEIGHT_SCHEME.bands,
+  scheme: CompoWeightScheme = ACTIVE_COMPO_WEIGHT_SCHEME,
 ): string {
-  return sha256({
-    version: NATIVE_REFERENCE_BUCKET_DEFINITION_VERSION,
-    orderedRegistry: registry.map((bucket, index) => ({
-      order: index,
-      id: bucket.id,
-      sourceBuckets: [...bucket.sourceBuckets],
-    })),
-    orderedWeightBands: weightBands.map((band) => ({
-      bucket: band.bucket,
-      minInclusive: band.minInclusive,
-      maxInclusive: band.maxInclusive,
-    })),
-  });
+  return computeCompoWeightSchemeFingerprint(scheme, registry, weightBands);
 }
 
 /** Purpose: expose the artifact checksum calculation for contract tests and offline tooling. */
@@ -1295,18 +1278,20 @@ function validateNativeReferenceCandidateArtifactInternal(
     const evaluation = new Date(candidate.evaluationAtIso).getTime();
     if (new Date(qualifyingBounds.minIso).getTime() < eraStart || new Date(qualifyingBounds.maxIso).getTime() > eraEnd || new Date(qualifyingBounds.maxIso).getTime() > evaluation) return false;
   }
+  // A stored candidate is read with the scheme that produced it, not the currently active one.
+  const candidateScheme = resolveCompoWeightSchemeByDefinitionVersion(String(candidate.bucketDefinitionVersion));
+  if (!candidateScheme) return false;
   if (
     !Array.isArray(candidate.bucketRegistry) ||
-    validateRegistry(candidate.bucketRegistry) !== null ||
+    validateRegistry(candidate.bucketRegistry, candidateScheme) !== null ||
     !Array.isArray(candidate.bandDefinitions) ||
     validateBandDefinitions(candidate.bandDefinitions) !== null
   ) return false;
   const registry = candidate.bucketRegistry as NativeReferenceBucketDefinition[];
   const bands = candidate.bandDefinitions as NativeReferenceBandDefinition[];
   if (
-    candidate.bucketDefinitionVersion !== NATIVE_REFERENCE_BUCKET_DEFINITION_VERSION ||
     typeof candidate.bucketDefinitionFingerprint !== "string" ||
-    candidate.bucketDefinitionFingerprint !== computeNativeReferenceBucketDefinitionFingerprint(registry) ||
+    candidate.bucketDefinitionFingerprint !== computeNativeReferenceBucketDefinitionFingerprint(registry, candidateScheme.bands, candidateScheme) ||
     !/^[a-f0-9]{64}$/i.test(String(candidate.sourceEvidenceFingerprint)) ||
     !/^[a-f0-9]{64}$/i.test(String(candidate.contentFingerprint)) ||
     !Array.isArray(candidate.exclusions) ||
