@@ -32,6 +32,7 @@ import { isTicketOpeningEnabled } from "./ticketAvailability";
 import { TICKET_EMBED_ORDER } from "./TicketEmbedService";
 import {
   buildCancelCloseRow,
+  buildOpenTranscriptRow,
   buildOpeningPayload,
   buildTicketOverwrites,
   findTicketChannelProblems,
@@ -1028,7 +1029,10 @@ export class TicketLifecycleService {
     await this.requireArchiveDestination(guild, ticket);
     await requireNoThreads(channel);
     await lockTicketChannel(guild, channel);
-    const file = await captureTranscript(channel, ticket, () => hold({}));
+    // Persisted decisions only; recruitment writes need an OPEN ticket, so this is stable while closing.
+    const verification = await this.db.ticketRecruitmentAccount.findMany({ where: { ticketId: ticket.id }, orderBy: { playerTag: "asc" } });
+    const people = await this.reviewerNames(guild, verification);
+    const file = await captureTranscript(channel, ticket, () => hold({}), { verification, people });
     // Checked again immediately before uploading, since reading a long ticket takes a while.
     const { channel: destination, viewerRoleIds } = await this.requireArchiveDestination(guild, ticket);
     // The audience is fixed with the destination, so later routing changes never widen who may read it.
@@ -1038,6 +1042,7 @@ export class TicketLifecycleService {
       message = await destination.send({
         content: `Ticket #${ticket.number} transcript · opened by <@${ticket.openerUserId}> · closed by <@${ticket.closeRequestedByUserId}>`,
         files: [{ attachment: file.data, name: file.name }],
+        components: [buildOpenTranscriptRow(ticket.id)],
         allowedMentions: { parse: [] },
       });
     } catch (error) {
@@ -1052,6 +1057,22 @@ export class TicketLifecycleService {
       throw new TicketConfigError(`Discord refused the transcript upload. ${KEPT_TEXT}`);
     }
     await hold({ transcriptMessageId: message.id });
+  }
+
+  /** Purpose: reviewer display names for the summary; an unknown member is shown by id only. */
+  private async reviewerNames(guild: Guild, accounts: Array<{ weightDecidedByUserId: string | null; baseDecidedByUserId: string | null }>): Promise<Record<string, string>> {
+    const ids = new Set<string>();
+    for (const account of accounts) {
+      if (account.weightDecidedByUserId) ids.add(account.weightDecidedByUserId);
+      if (account.baseDecidedByUserId) ids.add(account.baseDecidedByUserId);
+    }
+    const names: Record<string, string> = {};
+    for (const id of [...ids].sort()) {
+      // Names are a convenience; a lookup failure never blocks archiving, the id is shown instead.
+      const member = await Promise.resolve(guild.members.cache?.get(id) ?? guild.members.fetch(id)).catch(() => null);
+      if (member?.user?.username) names[id] = member.user.username;
+    }
+    return names;
   }
 
   /**
