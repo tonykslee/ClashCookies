@@ -19,9 +19,10 @@ const row = (compactCopyLine: string, basesStatus: FwaMatchChecklistTrackedRow["
 describe("applyFwaMatchChecklistBasesCompletionToRow carryover wording", () => {
   it("a human confirmation on a delta row replaces the delta text with the canonical all-good text", () => {
     const next = applyFwaMatchChecklistBasesCompletionToRow(
-      row("Alpha | 🟢 | ❌ Bases not checked · Check new: #2 Newbie, #4 Zed ⚠️", "not_checked"),
+      { ...row("Alpha | 🟢 | ❌ Bases not checked · Check new: #2 Newbie, #4 Zed ⚠️", "not_checked"), detailLines: ["#2 Newbie (#PPPP)"] },
       true,
     );
+    expect(next.detailLines).toBeNull();
     expect(next.basesStatus).toBe("all_good");
     expect(next.compactCopyLine).toBe("Alpha | 🟢 | ✅ Bases checked and all good ⚠️");
   });
@@ -43,40 +44,12 @@ describe("applyFwaMatchChecklistBasesCompletionToRow carryover wording", () => {
   });
 });
 
-describe("TrackedMessageService carryover guards", () => {
-  it("detects an explicit uncheck only for the exact war identity", async () => {
-    const { prisma } = await import("../src/prisma");
-    const { TrackedMessageService } = await import("../src/services/TrackedMessageService");
-    const service = new TrackedMessageService();
-    const findUnique = vi.fn();
-    (prisma as any).trackedMessage = { findUnique, findMany: vi.fn() };
-    const id = {
-      guildId: "g1",
-      clanTag: "#2PYLQ",
-      warId: 5,
-      warStartTime: new Date("2026-12-01T00:00:00Z"),
-      opponentTag: "#VVV0",
-    };
-    findUnique.mockResolvedValueOnce({
-      guildId: "g1",
-      status: "REPLACED",
-      metadata: {
-        kind: "bases_completion",
-        createdByUserId: "u",
-        createdAtIso: "x",
-        clanTag: "#2PYLQ",
-        clanName: null,
-        checked: false,
-        warId: "5",
-        opponentTag: "#VVV0",
-        warStartTimeIso: id.warStartTime.toISOString(),
-      },
-    });
-    expect(await service.hasExplicitFwaMatchChecklistBasesUncheck(id)).toBe(true);
-    findUnique.mockResolvedValueOnce({ guildId: "other", status: "REPLACED", metadata: {} });
-    expect(await service.hasExplicitFwaMatchChecklistBasesUncheck(id)).toBe(false);
-    findUnique.mockResolvedValueOnce(null);
-    expect(await service.hasExplicitFwaMatchChecklistBasesUncheck(id)).toBe(false);
-    expect(await service.hasExplicitFwaMatchChecklistBasesUncheck({ ...id, warId: "" as any })).toBe(false);
+describe("applyFwaMatchChecklistBasesCompletionToRow count-style delta", () => {
+  it("also replaces the 'see New players' wording", () => {
+    const next = applyFwaMatchChecklistBasesCompletionToRow(
+      row("Alpha | 🟢 | ❌ Bases not checked · Check 20 new players (see New players)", "not_checked"),
+      true,
+    );
+    expect(next.compactCopyLine).toBe("Alpha | 🟢 | ✅ Bases checked and all good");
   });
 });

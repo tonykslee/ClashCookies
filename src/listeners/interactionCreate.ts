@@ -50,6 +50,7 @@ import {
   handleFwaMailGateResumeButton,
   handleFwaMailRefreshButton,
   handleFwaMatchChecklistRefreshButton,
+  handleFwaMatchChecklistNewPlayersButton,
   handleFwaMatchSendMailButton,
   handleFwaMatchTieBreakerButton,
   handleFwaBaseSwapSplitPostButton,
@@ -66,6 +67,7 @@ import {
   isFwaMailGateResumeButtonCustomId,
   isFwaMailRefreshButtonCustomId,
   isFwaMatchChecklistRefreshButtonCustomId,
+  isFwaMatchChecklistNewPlayersButtonCustomId,
   isFwaMatchSendMailButtonCustomId,
   isFwaMatchTieBreakerButtonCustomId,
   isFwaMatchTypeEditButtonCustomId,
@@ -1968,6 +1970,17 @@ const handleButtonInteraction = async (
           ephemeral: true,
           content: "Failed to refresh war mail.",
         });
+      }
+    }
+  }
+
+  if (isFwaMatchChecklistNewPlayersButtonCustomId(interaction.customId)) {
+    try {
+      await handleFwaMatchChecklistNewPlayersButton(interaction);
+    } catch (err) {
+      console.error(`FWA match checklist new-players button failed: ${formatError(err)}`);
+      if (!interaction.replied && !interaction.deferred) {
+        await interaction.reply({ ephemeral: true, content: "Failed to list new players." });
       }
     }
   }

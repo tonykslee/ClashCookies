@@ -1,52 +1,55 @@
 import { prisma } from "../../prisma";
 import { formatError } from "../../helper/formatError";
 import { normalizeClanTag, normalizePlayerTag } from "../PlayerLinkService";
-import { trackedMessageService } from "../TrackedMessageService";
+import type { FwaMatchChecklistBasesCompletionMetadata } from "../TrackedMessageService";
+import {
+  clanTagQueryVariants,
+  loadFwaBasesCurrentRosterEvidence,
+  type FwaBasesCurrentRosterEvidence,
+  type FwaBasesRosterMember,
+} from "./FwaBasesRosterEvidence";
 
 /**
- * Purpose: single eligibility decision for FWA Bases-check carryover.
+ * Purpose: the single eligibility decision for FWA Bases checks (checklist rendering/refresh, reminder
+ * candidate selection and scheduler pre-delivery rechecks all call it).
  *
- * Carryover is DERIVED from existing state owners and never persisted:
- * - completion state stays in the existing `bases_completion` TrackedMessage rows;
- * - previous-war rosters come from ClanWarParticipation (cross-checked with WarAttacks);
- * - the current roster comes from the DB-first FwaTrackedClanWarRosterCurrent snapshot;
- * - war ordering/match types come from ClanWarHistory.
- * Because it is recomputed from durable rows, results are stable across refreshes and restarts,
- * and checklist rendering, reminder candidate selection and scheduler rechecks all share it.
+ * State ownership (nothing here is persisted):
+ * - confirmations and unchecks: existing `bases_completion` TrackedMessage rows (the completion owner), which
+ *   also carry the roster the human actually reviewed (`reviewedRosterTags`);
+ * - historical rosters: ClanWarParticipation (canonical), gated by the existing archive-completeness check;
+ * - current roster: DB-first FwaTrackedClanWarRosterCurrent, identity/freshness/completeness validated;
+ * - war order, match type and sync continuity: ClanWarHistory.syncNumber vs CurrentWar sync number;
+ * - game-war identity of historical wars: ClanPointsSync (never the internal ClanWarHistory.warId).
  */
 
-/** Max previous wars inspected when walking the carryover chain. */
-export const FWA_BASES_CARRYOVER_MAX_LOOKBACK_WARS = 8;
-/** Max gap between one war ending and the next war's battle day starting before continuity is unproven. */
-export const FWA_BASES_CARRYOVER_MAX_GAP_MS = 48 * 60 * 60 * 1000;
 export const FWA_BASES_CARRIED_FORWARD_LABEL = "Base check not required (carried forward)";
 
-export type FwaBasesCarryoverIncomingPlayer = {
+export type FwaBasesIncomingPlayer = {
   playerTag: string;
   position: number;
   playerName: string;
 };
 
-export type FwaBasesCarryoverDecision =
+export type FwaBasesCheckDecision =
+  | { status: "confirmed"; rosterDigest: string | null }
   | {
       status: "carried_forward";
       /** War whose fresh human confirmation anchors the chain. */
       originWarId: number;
-      /** Number of consecutive FWA wars carried since the anchor, including this one. */
+      /** Consecutive FWA wars carried since the anchor, including this one. */
       carriedWarCount: number;
+      rosterDigest: string;
     }
   | {
       status: "delta_required";
-      originWarId: number;
-      incoming: FwaBasesCarryoverIncomingPlayer[];
+      incoming: FwaBasesIncomingPlayer[];
+      rosterDigest: string;
+      basis: "reviewed_confirmation" | "carried_baseline";
     }
-  | {
-      /** Normal full-check behavior applies. */
-      status: "not_eligible";
-      reason: string;
-    };
+  | { status: "not_eligible"; reason: string; rosterDigest: string | null }
+  | { status: "evidence_error"; reason: string };
 
-export type FwaBasesCarryoverCurrentWar = {
+export type FwaBasesCheckWar = {
   guildId: string;
   clanTag: string;
   warId: string | number | null;
@@ -56,10 +59,17 @@ export type FwaBasesCarryoverCurrentWar = {
   matchType: string | null;
 };
 
-type RosterMember = { playerTag: string; playerName: string; position: number | null };
+export type FwaBasesCompletionLike = { metadata: FwaMatchChecklistBasesCompletionMetadata } | null;
+
+type CompletionRow = {
+  messageId: string;
+  status: string;
+  metadata: FwaMatchChecklistBasesCompletionMetadata;
+};
 
 type HistoryWar = {
   warId: number;
+  syncNumber: number | null;
   matchType: string | null;
   warStartTime: Date;
   warEndTime: Date | null;
@@ -67,20 +77,22 @@ type HistoryWar = {
   opponentTag: string | null;
 };
 
-export type FwaBasesCarryoverDeps = {
-  loadHistory(input: { clanTag: string; before: Date; limit: number }): Promise<HistoryWar[]>;
-  loadPreviousRoster(input: { guildId: string; clanTag: string; war: HistoryWar }): Promise<RosterMember[] | null>;
-  loadCurrentRoster(input: { clanTag: string; warId: number; startTime: Date; opponentTag: string }): Promise<RosterMember[] | null>;
-  hasFreshConfirmation(input: { guildId: string; clanTag: string; warId: number; startTime: Date; opponentTag: string }): Promise<boolean>;
-  hasExplicitUncheck(input: { guildId: string; clanTag: string; warId: number; startTime: Date; opponentTag: string }): Promise<boolean>;
-  hasUnresolvedBaseIssues(input: { guildId: string; clanTag: string }): Promise<boolean>;
-};
+type GameWarId = { startMs: number; opponentTag: string; warId: string };
 
-function clanTagVariants(tag: string): string[] {
-  const normalized = normalizeClanTag(tag);
-  if (!normalized) return [];
-  return [normalized, normalized.replace(/^#/, "")];
-}
+export type FwaBasesCheckDeps = {
+  loadCurrentRoster(input: {
+    guildId: string;
+    clanTag: string;
+    warId: number;
+    startTime: Date;
+    opponentTag: string;
+  }): Promise<FwaBasesCurrentRosterEvidence | null>;
+  listCompletionRows(input: { guildId: string; clanTag: string }): Promise<CompletionRow[]>;
+  loadHistorySince(input: { clanTag: string; from: Date; before: Date }): Promise<HistoryWar[]>;
+  loadGameWarIds(input: { guildId: string; clanTag: string; from: Date; before: Date }): Promise<GameWarId[]>;
+  loadPreviousRoster(input: { guildId: string; clanTag: string; war: HistoryWar }): Promise<FwaBasesRosterMember[] | null>;
+  hasUnresolvedBaseIssues(input: { guildId: string; clanTag: string; since: Date }): Promise<boolean>;
+};
 
 function positiveInt(value: unknown): number | null {
   const parsed = Number(String(value ?? "").trim());
@@ -91,10 +103,9 @@ function validDate(value: unknown): Date | null {
   return value instanceof Date && Number.isFinite(value.getTime()) ? value : null;
 }
 
-/** Purpose: build a tag-keyed roster, rejecting empty/duplicate/invalid tags so partial evidence never compares as complete. */
-function toRosterMap(members: readonly RosterMember[] | null): Map<string, RosterMember> | null {
+function toRosterMap(members: readonly FwaBasesRosterMember[] | null): Map<string, FwaBasesRosterMember> | null {
   if (!members || members.length === 0) return null;
-  const map = new Map<string, RosterMember>();
+  const map = new Map<string, FwaBasesRosterMember>();
   for (const member of members) {
     const tag = normalizePlayerTag(member.playerTag);
     if (!tag || map.has(tag)) return null;
@@ -103,14 +114,28 @@ function toRosterMap(members: readonly RosterMember[] | null): Map<string, Roste
   return map;
 }
 
-const defaultDeps: FwaBasesCarryoverDeps = {
-  async loadHistory({ clanTag, before, limit }) {
+let historyServicePromise: Promise<{ isWarEndArchiveComplete: (input: any) => Promise<boolean> }> | null = null;
+/** Purpose: lazily reuse the canonical archive-completeness validator without a static import cycle. */
+async function getArchiveValidator() {
+  historyServicePromise ??= import("../war-events/history").then(
+    ({ WarEventHistoryService }) => new WarEventHistoryService({} as never),
+  );
+  return historyServicePromise;
+}
+
+const defaultDeps: FwaBasesCheckDeps = {
+  loadCurrentRoster: loadFwaBasesCurrentRosterEvidence,
+  async listCompletionRows({ guildId, clanTag }) {
+    const { trackedMessageService } = await import("../TrackedMessageService");
+    return trackedMessageService.listFwaMatchChecklistBasesCompletionRowsForClan({ guildId, clanTag });
+  },
+  async loadHistorySince({ clanTag, from, before }) {
     const rows = await prisma.clanWarHistory.findMany({
-      where: { clanTag: { in: clanTagVariants(clanTag) }, warStartTime: { lt: before } },
-      orderBy: { warStartTime: "desc" },
-      take: limit,
+      where: { clanTag: { in: clanTagQueryVariants(clanTag) }, warStartTime: { gte: from, lt: before } },
+      orderBy: { warStartTime: "asc" },
       select: {
         warId: true,
+        syncNumber: true,
         matchType: true,
         warStartTime: true,
         warEndTime: true,
@@ -120,191 +145,299 @@ const defaultDeps: FwaBasesCarryoverDeps = {
     });
     return rows.map((row) => ({ ...row, matchType: row.matchType ?? null }));
   },
+  async loadGameWarIds({ guildId, clanTag, from, before }) {
+    const rows = await prisma.clanPointsSync.findMany({
+      where: { guildId, clanTag: { in: clanTagQueryVariants(clanTag) }, warStartTime: { gte: from, lt: before } },
+      select: { warId: true, warStartTime: true, opponentTag: true },
+    });
+    return rows.flatMap((row) =>
+      row.warId ? [{ startMs: row.warStartTime.getTime(), opponentTag: normalizeClanTag(row.opponentTag), warId: String(row.warId) }] : [],
+    );
+  },
   async loadPreviousRoster({ guildId, clanTag, war }) {
+    const validator = await getArchiveValidator();
+    const complete = await validator.isWarEndArchiveComplete({
+      guildId,
+      clanTag,
+      opponentTag: war.opponentTag,
+      warStartTime: war.warStartTime,
+      warId: war.warId,
+    });
+    if (!complete) return null;
     const rows = await prisma.clanWarParticipation.findMany({
-      where: { guildId, warId: String(war.warId), clanTag: { in: clanTagVariants(clanTag) } },
+      where: { guildId, warId: String(war.warId), clanTag: { in: clanTagQueryVariants(clanTag) } },
       select: { playerTag: true, playerName: true, playerPosition: true, warStartTime: true },
     });
-    if (rows.length === 0) return null;
-    // Rows must belong to this exact war instance.
-    if (rows.some((row) => row.warStartTime.getTime() !== war.warStartTime.getTime())) return null;
-    const roster = rows.map((row) => ({
+    if (rows.length === 0 || rows.some((row) => row.warStartTime.getTime() !== war.warStartTime.getTime())) return null;
+    return rows.map((row) => ({
       playerTag: row.playerTag,
       playerName: row.playerName ?? row.playerTag,
       position: row.playerPosition ?? null,
     }));
-    // Cross-check with attack evidence: any attacker missing from the roster means the roster is incomplete.
-    const attackers = await prisma.warAttacks.findMany({
-      where: { warId: war.warId, clanTag: { in: clanTagVariants(clanTag) } },
-      distinct: ["playerTag"],
-      select: { playerTag: true },
-    });
-    const rosterTags = new Set(roster.map((member) => normalizePlayerTag(member.playerTag)));
-    if (attackers.some((row) => !rosterTags.has(normalizePlayerTag(row.playerTag)))) return null;
-    return roster;
-  },
-  async loadCurrentRoster({ clanTag, warId, startTime, opponentTag }) {
-    const row = await prisma.fwaTrackedClanWarRosterCurrent.findFirst({
-      where: { clanTag: { in: clanTagVariants(clanTag) } },
-      include: { members: true },
-    });
-    if (!row) return null;
-    const sourceStart = validDate(row.sourceWarStartTime);
-    if (!sourceStart || sourceStart.getTime() !== startTime.getTime()) return null;
-    if (row.sourceWarId !== null && row.sourceWarId !== warId) return null;
-    if (row.opponentTag && normalizeClanTag(row.opponentTag) !== opponentTag) return null;
-    if (row.rosterSize !== row.members.length) return null;
-    return row.members.map((member) => ({
-      playerTag: member.playerTag,
-      playerName: member.playerName,
-      position: member.position,
-    }));
-  },
-  async hasFreshConfirmation(input) {
-    const completion = await trackedMessageService.findLatestFwaMatchChecklistBasesCompletionForClan({
-      guildId: input.guildId,
-      clanTag: input.clanTag,
-      warId: input.warId,
-      warStartTime: input.startTime,
-      opponentTag: input.opponentTag,
-    });
-    return Boolean(completion);
-  },
-  async hasExplicitUncheck(input) {
-    return trackedMessageService.hasExplicitFwaMatchChecklistBasesUncheck({
-      guildId: input.guildId,
-      clanTag: input.clanTag,
-      warId: input.warId,
-      warStartTime: input.startTime,
-      opponentTag: input.opponentTag,
-    });
   },
   async hasUnresolvedBaseIssues(input) {
+    const { trackedMessageService } = await import("../TrackedMessageService");
     return trackedMessageService.hasUnresolvedFwaBaseSwapIssuesForClan(input);
   },
 };
 
-const notEligible = (reason: string): FwaBasesCarryoverDecision => ({ status: "not_eligible", reason });
+const notEligible = (reason: string, rosterDigest: string | null = null): FwaBasesCheckDecision => ({
+  status: "not_eligible",
+  reason,
+  rosterDigest,
+});
 
 /**
- * Purpose: decide whether the current FWA war's Bases check is carried forward, needs only a roster-delta
- * review, or falls back to the normal full check. Missing/ambiguous evidence always falls back.
+ * Purpose: decide whether a war's Bases check is confirmed, carried forward, needs only a roster-delta review,
+ * or falls back to a full check. Read failures are reported distinctly so delivery can fail closed.
  */
-export async function resolveFwaBasesCarryoverDecision(
-  war: FwaBasesCarryoverCurrentWar,
-  overrides?: Partial<FwaBasesCarryoverDeps>,
-): Promise<FwaBasesCarryoverDecision> {
+export async function resolveFwaBasesCheckDecision(
+  war: FwaBasesCheckWar,
+  completion: FwaBasesCompletionLike,
+  overrides?: Partial<FwaBasesCheckDeps>,
+): Promise<FwaBasesCheckDecision> {
   const deps = { ...defaultDeps, ...overrides };
   try {
-    return await resolveDecision(war, deps);
+    return await resolveDecision(war, completion, deps);
   } catch (err) {
     console.warn(
-      `[fwa bases-carryover] decision_failed guild=${war.guildId} clan=${war.clanTag} error=${formatError(err)}`,
+      `[fwa bases-check] decision_failed guild=${war.guildId} clan=${war.clanTag} error=${formatError(err)}`,
     );
-    return notEligible("evidence_read_failed");
+    return { status: "evidence_error", reason: "evidence_read_failed" };
   }
 }
 
+/** Purpose: shared rule for matching a persisted completion row to a historical war by exact canonical identity. */
+export function matchesHistoricalCompletion(
+  metadata: FwaMatchChecklistBasesCompletionMetadata,
+  identity: { clanTag: string; startTime: Date; opponentTag: string; gameWarIds: readonly string[] },
+): boolean {
+  if (normalizeClanTag(metadata.clanTag) !== identity.clanTag) return false;
+  if (!metadata.warStartTimeIso || new Date(metadata.warStartTimeIso).getTime() !== identity.startTime.getTime()) return false;
+  if (normalizeClanTag(metadata.opponentTag ?? "") !== identity.opponentTag) return false;
+  // Persisted game-war id (when present) must agree with canonical correlation; never compare to the internal id.
+  if (metadata.warId && identity.gameWarIds.length > 0 && !identity.gameWarIds.includes(String(metadata.warId))) return false;
+  return true;
+}
+
+type WarCompletionState =
+  | { state: "confirmed"; reviewed: Set<string> | null }
+  | { state: "unchecked" }
+  | { state: "none" };
+
+function completionStateForWar(
+  rows: readonly CompletionRow[],
+  identity: { clanTag: string; startTime: Date; opponentTag: string; gameWarIds: readonly string[] },
+): WarCompletionState {
+  const matching = rows.filter((row) => matchesHistoricalCompletion(row.metadata, identity));
+  const active = matching.filter((row) => row.status === "ACTIVE" && row.metadata.checked);
+  if (active.length > 0) {
+    const reviewed = new Set<string>();
+    let any = false;
+    for (const row of active) {
+      for (const tag of row.metadata.reviewedRosterTags ?? []) {
+        reviewed.add(tag);
+        any = true;
+      }
+    }
+    return { state: "confirmed", reviewed: any ? reviewed : null };
+  }
+  if (matching.some((row) => row.status === "REPLACED" && !row.metadata.checked)) return { state: "unchecked" };
+  return { state: "none" };
+}
+
+function incomingFrom(current: Map<string, FwaBasesRosterMember>, baseline: ReadonlySet<string>): FwaBasesIncomingPlayer[] | null {
+  const incoming: FwaBasesIncomingPlayer[] = [];
+  for (const [tag, member] of current) {
+    if (baseline.has(tag)) continue;
+    if (member.position === null) return null;
+    incoming.push({ playerTag: tag, position: member.position, playerName: member.playerName || tag });
+  }
+  return incoming.sort((a, b) => a.position - b.position || a.playerTag.localeCompare(b.playerTag));
+}
+
 async function resolveDecision(
-  war: FwaBasesCarryoverCurrentWar,
-  deps: FwaBasesCarryoverDeps,
-): Promise<FwaBasesCarryoverDecision> {
+  war: FwaBasesCheckWar,
+  completion: FwaBasesCompletionLike,
+  deps: FwaBasesCheckDeps,
+): Promise<FwaBasesCheckDecision> {
   const guildId = String(war.guildId ?? "").trim();
   const clanTag = normalizeClanTag(war.clanTag);
   const opponentTag = normalizeClanTag(String(war.opponentTag ?? ""));
   const warId = positiveInt(war.warId);
   const startTime = validDate(war.startTime);
-  if (!guildId || !clanTag || !opponentTag || !warId || !startTime) {
-    return notEligible("incomplete_current_war_identity");
+  const isFwa = String(war.matchType ?? "").toUpperCase() === "FWA";
+  if (!guildId || !clanTag || !opponentTag || !warId || !startTime || !isFwa) {
+    return completion ? { status: "confirmed", rosterDigest: null } : notEligible("not_applicable");
   }
-  if (String(war.matchType ?? "").toUpperCase() !== "FWA") return notEligible("current_war_not_fwa");
   const identity = { guildId, clanTag, warId, startTime, opponentTag };
+  const evidence = await deps.loadCurrentRoster(identity);
+  const digest = evidence?.digest ?? null;
+  const current = toRosterMap(evidence?.members ?? null);
 
-  if (await deps.hasExplicitUncheck(identity)) return notEligible("explicit_uncheck");
-  if (await deps.hasUnresolvedBaseIssues({ guildId, clanTag })) return notEligible("unresolved_base_issues");
+  // A fresh human confirmation covers exactly the roster that was reviewed.
+  if (completion) {
+    const reviewed = completion.metadata.reviewedRosterTags;
+    if (!reviewed?.length || !current) return { status: "confirmed", rosterDigest: digest };
+    const incoming = incomingFrom(current, new Set(reviewed));
+    if (incoming === null) return notEligible("incoming_player_position_unknown", digest);
+    return incoming.length === 0
+      ? { status: "confirmed", rosterDigest: digest }
+      : { status: "delta_required", incoming, rosterDigest: digest!, basis: "reviewed_confirmation" };
+  }
+  if (!current || !digest) return notEligible("current_roster_unavailable");
 
-  const currentRoster = toRosterMap(await deps.loadCurrentRoster({ clanTag, warId, startTime, opponentTag }));
-  if (!currentRoster) return notEligible("current_roster_unavailable");
+  const rows = await deps.listCompletionRows({ guildId, clanTag });
+  const currentState = completionStateForWar(rows, {
+    clanTag,
+    startTime,
+    opponentTag,
+    gameWarIds: [String(warId)],
+  });
+  if (currentState.state === "unchecked") return notEligible("explicit_uncheck", digest);
 
-  const history = (
-    await deps.loadHistory({ clanTag, before: startTime, limit: FWA_BASES_CARRYOVER_MAX_LOOKBACK_WARS })
-  ).slice().reverse(); // oldest -> newest
-  if (history.length === 0) return notEligible("no_previous_war");
+  // Latest anchor: a confirmed earlier war whose reviewed roster is recorded.
+  const anchorRow = rows
+    .filter(
+      (row) =>
+        row.status === "ACTIVE" &&
+        row.metadata.checked &&
+        (row.metadata.reviewedRosterTags?.length ?? 0) > 0 &&
+        row.metadata.warStartTimeIso &&
+        new Date(row.metadata.warStartTimeIso).getTime() < startTime.getTime(),
+    )
+    .sort((a, b) => new Date(b.metadata.warStartTimeIso!).getTime() - new Date(a.metadata.warStartTimeIso!).getTime())[0];
+  if (!anchorRow) return notEligible("no_reviewed_confirmation", digest);
+  const anchorStart = new Date(anchorRow.metadata.warStartTimeIso!);
 
-  type Chain = { tags: Set<string>; originWarId: number; carried: number };
-  let chain: Chain | null = null;
-  let previous: HistoryWar | null = null;
-  for (const hist of history) {
-    // Continuity: a missing or stale link breaks the chain instead of silently skipping a war.
-    if (previous) {
-      const prevEnd = validDate(previous.warEndTime);
-      if (!prevEnd || prevEnd.getTime() > hist.warStartTime.getTime() ||
-          hist.warStartTime.getTime() - prevEnd.getTime() > FWA_BASES_CARRYOVER_MAX_GAP_MS) {
-        chain = null;
+  const [history, gameWarIds] = await Promise.all([
+    deps.loadHistorySince({ clanTag, from: anchorStart, before: startTime }),
+    deps.loadGameWarIds({ guildId, clanTag, from: anchorStart, before: startTime }),
+  ]);
+  const gameIdsFor = (hist: HistoryWar): string[] =>
+    gameWarIds
+      .filter((entry) => entry.startMs === hist.warStartTime.getTime() && entry.opponentTag === normalizeClanTag(hist.opponentTag ?? ""))
+      .map((entry) => entry.warId);
+
+  const first = history[0];
+  if (!first || first.warStartTime.getTime() !== anchorStart.getTime() || String(first.matchType ?? "").toUpperCase() !== "FWA") {
+    return notEligible("anchor_war_not_in_history", digest);
+  }
+  if (
+    !matchesHistoricalCompletion(anchorRow.metadata, {
+      clanTag,
+      startTime: first.warStartTime,
+      opponentTag: normalizeClanTag(first.opponentTag ?? ""),
+      gameWarIds: gameIdsFor(first),
+    })
+  ) {
+    return notEligible("anchor_identity_mismatch", digest);
+  }
+
+  let baseline = new Set(anchorRow.metadata.reviewedRosterTags);
+  // Reviewed updates after the anchor also count as reviewed.
+  let carried = 0;
+  let previous: HistoryWar = first;
+  const continuous = (from: HistoryWar, toSync: number | null, toStart: Date): boolean => {
+    const end = validDate(from.warEndTime);
+    return (
+      from.syncNumber !== null &&
+      toSync !== null &&
+      toSync === from.syncNumber + 1 &&
+      end !== null &&
+      end.getTime() <= toStart.getTime()
+    );
+  };
+  for (const hist of history.slice(1)) {
+    if (!continuous(previous, hist.syncNumber, hist.warStartTime)) return notEligible("sync_continuity_unproven", digest);
+    const type = String(hist.matchType ?? "").toUpperCase();
+    const histOpponent = normalizeClanTag(hist.opponentTag ?? "");
+    if (!histOpponent) return notEligible("history_identity_incomplete", digest);
+    const completionState = completionStateForWar(rows, {
+      clanTag,
+      startTime: hist.warStartTime,
+      opponentTag: histOpponent,
+      gameWarIds: gameIdsFor(hist),
+    });
+    if (completionState.state === "unchecked") return notEligible("explicit_uncheck_in_chain", digest);
+    const roster = toRosterMap(await deps.loadPreviousRoster({ guildId, clanTag, war: hist }));
+    if (!roster) return notEligible("previous_roster_unavailable", digest);
+    if (type === "FWA") {
+      if (completionState.state === "confirmed" && completionState.reviewed) {
+        baseline = completionState.reviewed;
+        carried = 0;
+      } else {
+        const unseen = [...roster.keys()].filter((tag) => !baseline.has(tag));
+        if (unseen.length > 0) return notEligible("unconfirmed_intervening_fwa_war", digest);
+        baseline = new Set(roster.keys());
+        carried += 1;
       }
+    } else if (type !== "BL" && type !== "MM") {
+      return notEligible("unknown_match_type_in_chain", digest);
     }
     previous = hist;
-    const type = String(hist.matchType ?? "").toUpperCase();
-    const histIdentity = {
-      guildId,
-      clanTag,
-      warId: hist.warId,
-      startTime: hist.warStartTime,
-      opponentTag: normalizeClanTag(String(hist.opponentTag ?? "")),
-    };
-    if (type === "FWA") {
-      if (!histIdentity.opponentTag || (await deps.hasExplicitUncheck(histIdentity))) {
-        chain = null;
-        continue;
-      }
-      const roster = toRosterMap(await deps.loadPreviousRoster({ guildId, clanTag, war: hist }));
-      if (!roster) {
-        chain = null;
-        continue;
-      }
-      const tags = new Set(roster.keys());
-      if (await deps.hasFreshConfirmation(histIdentity)) {
-        chain = { tags, originWarId: hist.warId, carried: 0 };
-      } else if (chain && [...tags].every((tag) => chain!.tags.has(tag))) {
-        // Same or reduced roster: still covered by the anchoring confirmation.
-        chain = { tags, originWarId: chain.originWarId, carried: chain.carried + 1 };
-      } else {
-        // Unconfirmed FWA war with incoming players (or no prior eligibility): never skip over it.
-        chain = null;
-      }
-    } else if (type === "BL" || type === "MM") {
-      // Non-FWA wars only bridge the chain when their own roster evidence is reliable.
-      if (!chain || !toRosterMap(await deps.loadPreviousRoster({ guildId, clanTag, war: hist }))) chain = null;
-    } else {
-      chain = null; // unknown match type => unproven continuity
-    }
   }
-  if (!chain || !previous) return notEligible("no_eligible_previous_confirmation");
+  if (!continuous(previous, validNumber(evidence?.syncNumber), startTime)) return notEligible("sync_continuity_unproven", digest);
 
-  const lastEnd = validDate(previous.warEndTime);
-  if (!lastEnd || lastEnd.getTime() > startTime.getTime() ||
-      startTime.getTime() - lastEnd.getTime() > FWA_BASES_CARRYOVER_MAX_GAP_MS) {
-    return notEligible("previous_war_not_contiguous");
+  const sinceBase = validDate(first.prepStartTime) ?? new Date(anchorStart.getTime() - 24 * 60 * 60 * 1000);
+  if (await deps.hasUnresolvedBaseIssues({ guildId, clanTag, since: sinceBase })) {
+    return notEligible("unresolved_base_issues", digest);
   }
 
-  const incoming: FwaBasesCarryoverIncomingPlayer[] = [];
-  for (const [tag, member] of currentRoster) {
-    if (chain.tags.has(tag)) continue;
-    if (member.position === null) return notEligible("incoming_player_position_unknown");
-    incoming.push({ playerTag: tag, position: member.position, playerName: member.playerName || tag });
-  }
+  const incoming = incomingFrom(current, baseline);
+  if (incoming === null) return notEligible("incoming_player_position_unknown", digest);
   if (incoming.length === 0) {
-    return { status: "carried_forward", originWarId: chain.originWarId, carriedWarCount: chain.carried + 1 };
+    return { status: "carried_forward", originWarId: warIdOrdinal(first), carriedWarCount: carried + 1, rosterDigest: digest };
   }
-  incoming.sort((a, b) => a.position - b.position || a.playerTag.localeCompare(b.playerTag));
-  return { status: "delta_required", originWarId: chain.originWarId, incoming };
+  return { status: "delta_required", incoming, rosterDigest: digest, basis: "carried_baseline" };
 }
 
-const MAX_RENDERED_INCOMING = 12;
+function validNumber(value: unknown): number | null {
+  const n = Number(value);
+  return value !== null && value !== undefined && Number.isInteger(n) ? n : null;
+}
 
-/** Purpose: compact checklist suffix naming the exact incoming players to review. */
-export function formatFwaBasesCarryoverDeltaSuffix(incoming: readonly FwaBasesCarryoverIncomingPlayer[]): string {
-  const shown = incoming.slice(0, MAX_RENDERED_INCOMING).map((p) => `#${p.position} ${p.playerName}`);
-  const extra = incoming.length - shown.length;
-  return `Check new: ${shown.join(", ")}${extra > 0 ? ` +${extra} more` : ""}`;
+function warIdOrdinal(hist: HistoryWar): number {
+  return hist.warId;
+}
+
+const INLINE_INCOMING_MAX_CHARS = 120;
+
+/** Purpose: row suffix naming incoming players inline when short; otherwise a count pointing at the full list. */
+export function formatFwaBasesIncomingSuffix(incoming: readonly FwaBasesIncomingPlayer[]): string {
+  const names = incoming.map((p) => `#${p.position} ${escapeChecklistName(p.playerName)}`).join(", ");
+  return names.length <= INLINE_INCOMING_MAX_CHARS
+    ? `Check new: ${names}`
+    : `Check ${incoming.length} new players (see New players)`;
+}
+
+/** Purpose: one full, untruncated detail line per incoming player. */
+export function buildFwaBasesIncomingDetailLines(incoming: readonly FwaBasesIncomingPlayer[]): string[] {
+  return incoming.map((p) => `#${p.position} ${escapeChecklistName(p.playerName)} (${p.playerTag})`);
+}
+
+function escapeChecklistName(name: string): string {
+  return String(name ?? "").replace(/[\\*_~`|>@#<:]/g, (ch) => `\\${ch}`).trim();
+}
+
+const DISCORD_MESSAGE_LIMIT = 2000;
+
+/** Purpose: pack detail lines into ephemeral-message-sized chunks without ever dropping a line. */
+export function chunkFwaBasesIncomingLines(sections: Array<{ title: string; lines: string[] }>): string[] {
+  const chunks: string[] = [];
+  let buffer = "";
+  const push = (line: string) => {
+    const safe = line.length > DISCORD_MESSAGE_LIMIT ? line.slice(0, DISCORD_MESSAGE_LIMIT) : line;
+    if (buffer && buffer.length + 1 + safe.length > DISCORD_MESSAGE_LIMIT) {
+      chunks.push(buffer);
+      buffer = "";
+    }
+    buffer = buffer ? `${buffer}\n${safe}` : safe;
+  };
+  for (const section of sections) {
+    push(`**${section.title}**`);
+    for (const line of section.lines) push(`- ${line}`);
+  }
+  if (buffer) chunks.push(buffer);
+  return chunks;
 }

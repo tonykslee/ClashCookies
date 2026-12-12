@@ -1,6 +1,6 @@
 import { warStartupReconciliationGate } from "../WarStartupReconciliationGate";
 import { type Client } from "discord.js";
-import { resolveFwaBasesCarryoverDecision } from "./FwaBasesCarryoverService";
+import { resolveFwaBasesCheckDecision } from "./FwaBasesCarryoverService";
 import { dozzleLog } from "../../helper/dozzleLogger";
 import { formatError } from "../../helper/formatError";
 import {
@@ -142,18 +142,27 @@ async function lookupBasesCompletion(input: {
   }
 }
 
-/** Purpose: re-run the shared carryover decision so delivery never contradicts the checklist. */
-async function isBasesCheckCarriedForward(candidate: FwaBasesChecklistReminderCandidate): Promise<boolean> {
-  const decision = await resolveFwaBasesCarryoverDecision({
-    guildId: candidate.guildId,
-    clanTag: candidate.clanTag,
-    warId: candidate.warId,
-    opponentTag: candidate.opponentTag,
-    prepStartTime: candidate.prepStartTime,
-    startTime: candidate.battleDayStart,
-    matchType: candidate.matchType,
-  });
-  return decision.status === "carried_forward";
+/** Purpose: re-run the shared eligibility decision so delivery never contradicts the checklist. */
+async function evaluateReminderEligibility(
+  candidate: FwaBasesChecklistReminderCandidate,
+  completion: FwaMatchChecklistBasesCompletionSnapshot | null,
+): Promise<{ outcome: "send" | "covered" | "error"; reason: string }> {
+  const decision = await resolveFwaBasesCheckDecision(
+    {
+      guildId: candidate.guildId,
+      clanTag: candidate.clanTag,
+      warId: candidate.warId,
+      opponentTag: candidate.opponentTag,
+      prepStartTime: candidate.prepStartTime,
+      startTime: candidate.battleDayStart,
+      matchType: candidate.matchType,
+    },
+    completion,
+  );
+  if (decision.status === "evidence_error") return { outcome: "error", reason: decision.reason };
+  if (decision.status === "carried_forward") return { outcome: "covered", reason: "bases_check_carried_forward" };
+  if (decision.status === "confirmed") return { outcome: "covered", reason: "bases_completion_exists" };
+  return { outcome: "send", reason: decision.status };
 }
 
 async function releaseClaimedReminderMarker(input: {
@@ -322,23 +331,26 @@ export class FwaBasesChecklistReminderSchedulerService {
           continue;
         }
         const activeCompletion = activeCompletionLookup.completion;
-        if (currentBaseSwap || activeCompletion) {
+        const eligibility = currentBaseSwap
+          ? null
+          : await evaluateReminderEligibility(candidate, activeCompletion);
+        if (eligibility?.outcome === "error") {
+          failed += 1;
+          skipped += 1;
+          dozzleLog.warn(
+            `[fwa bases-check reminder] reminder_skipped guild=${candidate.guildId} clan=${candidate.clanTag} bucketHours=${candidate.dueBucketHours} reason=${eligibility.reason}`,
+          );
+          continue;
+        }
+        if (currentBaseSwap || eligibility?.outcome === "covered") {
           skipped += 1;
           const suppressionReason = currentBaseSwap
             ? currentBaseSwapCompleted
               ? "base_swap_completed"
               : "base_swap_active_issues"
-            : "bases_completion_exists";
+            : eligibility?.reason ?? "bases_completion_exists";
           dozzleLog.info(
             `[fwa bases-check reminder] reminder_skipped guild=${candidate.guildId} clan=${candidate.clanTag} bucketHours=${candidate.dueBucketHours} destinationChannelId=${candidate.destinationChannelId ?? "missing"} reason=${suppressionReason} syncIdentitySource=${currentSyncIdentitySource} syncMessageId=${currentSyncIdentity ?? "missing"} baseSwapMessageId=${currentBaseSwap?.messageId ?? "missing"} completionMessageId=${activeCompletion?.messageId ?? "missing"}`,
-          );
-          continue;
-        }
-
-        if (await isBasesCheckCarriedForward(candidate)) {
-          skipped += 1;
-          dozzleLog.info(
-            `[fwa bases-check reminder] reminder_skipped guild=${candidate.guildId} clan=${candidate.clanTag} bucketHours=${candidate.dueBucketHours} destinationChannelId=${candidate.destinationChannelId ?? "missing"} reason=bases_check_carried_forward`,
           );
           continue;
         }
@@ -386,20 +398,18 @@ export class FwaBasesChecklistReminderSchedulerService {
           continue;
         }
         const completionAfterClaim = completionAfterClaimLookup.completion;
-        if (completionAfterClaim) {
+        const eligibilityAfterClaim = await evaluateReminderEligibility(candidate, completionAfterClaim);
+        if (eligibilityAfterClaim.outcome === "error") {
+          failed += 1;
           skipped += 1;
           await releaseClaimedReminderMarker({ candidate, claimCreatedAtIso });
-          dozzleLog.info(
-            `[fwa bases-check reminder] reminder_skipped guild=${candidate.guildId} clan=${candidate.clanTag} bucketHours=${candidate.dueBucketHours} destinationChannelId=${candidate.destinationChannelId ?? "missing"} reason=bases_completion_exists_after_claim syncIdentitySource=${currentSyncIdentitySource} syncMessageId=${currentSyncIdentity ?? "missing"} completionMessageId=${completionAfterClaim.messageId}`,
-          );
           continue;
         }
-
-        if (await isBasesCheckCarriedForward(candidate)) {
+        if (eligibilityAfterClaim.outcome === "covered") {
           skipped += 1;
           await releaseClaimedReminderMarker({ candidate, claimCreatedAtIso });
           dozzleLog.info(
-            `[fwa bases-check reminder] reminder_skipped guild=${candidate.guildId} clan=${candidate.clanTag} bucketHours=${candidate.dueBucketHours} destinationChannelId=${candidate.destinationChannelId ?? "missing"} reason=bases_check_carried_forward_after_claim`,
+            `[fwa bases-check reminder] reminder_skipped guild=${candidate.guildId} clan=${candidate.clanTag} bucketHours=${candidate.dueBucketHours} destinationChannelId=${candidate.destinationChannelId ?? "missing"} reason=${eligibilityAfterClaim.reason}_after_claim syncIdentitySource=${currentSyncIdentitySource} syncMessageId=${currentSyncIdentity ?? "missing"} completionMessageId=${completionAfterClaim?.messageId ?? "missing"}`,
           );
           continue;
         }
@@ -437,20 +447,18 @@ export class FwaBasesChecklistReminderSchedulerService {
           continue;
         }
         const completionBeforeSend = completionBeforeSendLookup.completion;
-        if (completionBeforeSend) {
+        const eligibilityBeforeSend = await evaluateReminderEligibility(candidate, completionBeforeSend);
+        if (eligibilityBeforeSend.outcome === "error") {
+          failed += 1;
           skipped += 1;
           await releaseClaimedReminderMarker({ candidate, claimCreatedAtIso });
-          dozzleLog.info(
-            `[fwa bases-check reminder] reminder_skipped guild=${candidate.guildId} clan=${candidate.clanTag} bucketHours=${candidate.dueBucketHours} destinationChannelId=${candidate.destinationChannelId} reason=bases_completion_exists_before_send syncIdentitySource=${currentSyncIdentitySource} syncMessageId=${currentSyncIdentity ?? "missing"} completionMessageId=${completionBeforeSend.messageId}`,
-          );
           continue;
         }
-
-        if (await isBasesCheckCarriedForward(candidate)) {
+        if (eligibilityBeforeSend.outcome === "covered") {
           skipped += 1;
           await releaseClaimedReminderMarker({ candidate, claimCreatedAtIso });
           dozzleLog.info(
-            `[fwa bases-check reminder] reminder_skipped guild=${candidate.guildId} clan=${candidate.clanTag} bucketHours=${candidate.dueBucketHours} destinationChannelId=${candidate.destinationChannelId} reason=bases_check_carried_forward_before_send`,
+            `[fwa bases-check reminder] reminder_skipped guild=${candidate.guildId} clan=${candidate.clanTag} bucketHours=${candidate.dueBucketHours} destinationChannelId=${candidate.destinationChannelId} reason=${eligibilityBeforeSend.reason}_before_send syncIdentitySource=${currentSyncIdentitySource} syncMessageId=${currentSyncIdentity ?? "missing"} completionMessageId=${completionBeforeSend?.messageId ?? "missing"}`,
           );
           continue;
         }

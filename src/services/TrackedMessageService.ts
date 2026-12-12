@@ -1,6 +1,7 @@
 import { Client, EmbedBuilder } from "discord.js";
 import { Prisma } from "@prisma/client";
-import { normalizeClanTag, normalizeDiscordUserId } from "./PlayerLinkService";
+import { normalizeClanTag, normalizeDiscordUserId, normalizePlayerTag } from "./PlayerLinkService";
+import { loadFwaBasesCurrentRosterEvidence } from "./fwa/FwaBasesRosterEvidence";
 import {
   lookupClanLeadershipForPairs,
   type ClanLeadershipLookupPair,
@@ -150,6 +151,8 @@ export type FwaMatchChecklistTrackedRow = {
   outcome?: "WIN" | "LOSE" | "UNKNOWN" | null;
   contextKey?: string | null;
   detailLines?: string[] | null;
+  /** Digest of the current-war roster tags this row was rendered against (Bases view, FWA rows only). */
+  rosterDigest?: string | null;
   warId?: string | number | null;
   opponentTag?: string | null;
   warStartTimeIso?: string | null;
@@ -293,6 +296,10 @@ export type FwaMatchChecklistBasesCompletionMetadata = {
   warId: string | null;
   opponentTag: string | null;
   warStartTimeIso: string | null;
+  /** Normalized player tags of the roster the confirming human actually reviewed; absent on legacy rows. */
+  reviewedRosterTags?: string[] | null;
+  /** Later genuine reviews that extended the reviewed roster (actor attribution preserved). */
+  reviewedRosterUpdates?: Array<{ userId: string | null; atIso: string; addedTags: string[] }> | null;
 };
 
 export type FwaMatchChecklistBasesCompletionSnapshot = {
@@ -737,6 +744,7 @@ const FWA_CHECKLIST_WAR_IDENTITY_ROW_FIELDS = new Set([
   "outcome",
   "contextKey",
   "detailLines",
+  "rosterDigest",
   "warId",
   "opponentTag",
   "warStartTimeIso",
@@ -1907,6 +1915,7 @@ function parseFwaMatchChecklistRow(value: unknown): FwaMatchChecklistTrackedRow 
         : null,
     contextKey: String(value.contextKey ?? "").trim() || null,
     detailLines: detailLines && detailLines.length > 0 ? detailLines : null,
+    rosterDigest: String(value.rosterDigest ?? "").trim() || null,
     warId: normalizeWarIdText(value.warId as string | number | null | undefined),
     opponentTag: String(value.opponentTag ?? "").trim() || null,
     warStartTimeIso: String(value.warStartTimeIso ?? "").trim() || null,
@@ -1948,7 +1957,30 @@ function parseFwaMatchChecklistBasesCompletionMetadata(
     warId,
     opponentTag: opponentTag || null,
     warStartTimeIso,
+    reviewedRosterTags: parseReviewedRosterTags(value.reviewedRosterTags),
+    reviewedRosterUpdates: parseReviewedRosterUpdates(value.reviewedRosterUpdates),
   };
+}
+
+function parseReviewedRosterTags(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const tags = [...new Set(value.map((tag) => normalizePlayerTag(String(tag ?? ""))).filter(Boolean))].sort();
+  return tags.length > 0 ? tags : null;
+}
+
+function parseReviewedRosterUpdates(
+  value: unknown,
+): Array<{ userId: string | null; atIso: string; addedTags: string[] }> | null {
+  if (!Array.isArray(value)) return null;
+  const updates = value
+    .filter(isObject)
+    .map((entry) => ({
+      userId: String(entry.userId ?? "").trim() || null,
+      atIso: String(entry.atIso ?? "").trim(),
+      addedTags: parseReviewedRosterTags(entry.addedTags) ?? [],
+    }))
+    .filter((entry) => entry.atIso && entry.addedTags.length > 0);
+  return updates.length > 0 ? updates : null;
 }
 
 /** Purpose: accept a Bases completion only when its persisted identity proves the requested current scope. */
@@ -2160,6 +2192,7 @@ export function areFwaMatchChecklistRowsEqual(
     outcome: row.outcome ?? null,
     contextKey: row.contextKey ?? null,
     detailLines: row.detailLines ?? null,
+    rosterDigest: row.rosterDigest ?? null,
     warId: normalizeWarIdText(row.warId ?? null),
     opponentTag: normalizeChecklistClanTag(row.opponentTag ?? "") || null,
     warStartTimeIso: row.warStartTimeIso ?? null,
@@ -2906,7 +2939,7 @@ export function applyFwaMatchChecklistBasesCompletionToRow(
   // A human confirmation/uncheck replaces carried-forward and delta wording with the canonical text.
   const stripped = row.compactCopyLine
     .replace(/Base check not required \(carried forward\)/, checked ? "✅ Bases checked and all good" : "❌ Bases not checked")
-    .replace(/(❌ Bases not checked) · Check new: .*?(?= ⚠️|$)/, "$1");
+    .replace(/(❌ Bases not checked) · Check .*?(?= ⚠️|$)/, "$1");
   const nextCompactCopyLine = checked
     ? stripped.replace("❌ Bases not checked", "✅ Bases checked and all good")
     : stripped.replace("✅ Bases checked and all good", "❌ Bases not checked");
@@ -2914,6 +2947,7 @@ export function applyFwaMatchChecklistBasesCompletionToRow(
     ...row,
     basesStatus: nextStatus,
     compactCopyLine: nextCompactCopyLine,
+    detailLines: checked ? null : row.detailLines ?? null,
   };
 }
 
@@ -4758,6 +4792,8 @@ export class TrackedMessageService {
     completionActorUserId?: string | null;
     syncMessageId?: string | null;
     syncReferenceId?: string | null;
+    /** Roster tags the confirming human reviewed; omitted when unproven (legacy-compatible). */
+    reviewedRosterTags?: readonly string[] | null;
   }): Promise<FwaMatchChecklistBasesCompletionTransition> {
     const canonicalMessageId = buildFwaMatchChecklistBasesCompletionKey({
       guildId: params.guildId,
@@ -4798,6 +4834,9 @@ export class TrackedMessageService {
       warId: normalizeWarIdText(params.warId ?? null),
       opponentTag: normalizeChecklistClanTag(String(params.opponentTag ?? "")) || null,
       warStartTimeIso: normalizeDateTimeIso(params.warStartTime ?? null),
+      ...(params.checked && params.reviewedRosterTags?.length
+        ? { reviewedRosterTags: parseReviewedRosterTags([...params.reviewedRosterTags]) }
+        : {}),
     };
     const baseData = {
       guildId: params.guildId,
@@ -4949,11 +4988,38 @@ export class TrackedMessageService {
     let current = candidate?.row ?? null;
     const readCurrent = () =>
       prisma.trackedMessage.findUnique({ where: { messageId } });
+    /** Extend (never replace) the reviewed roster when a genuine later review covers more players. */
+    const extendReviewedRoster = async (row: any): Promise<void> => {
+      const provided = metadata.reviewedRosterTags ?? null;
+      if (!provided?.length) return;
+      const existing = parseFwaMatchChecklistBasesCompletionMetadata(row?.metadata);
+      if (!existing) return;
+      const known = new Set(existing.reviewedRosterTags ?? []);
+      const added = provided.filter((tag) => !known.has(tag));
+      if (added.length === 0) return;
+      const merged = {
+        ...existing,
+        reviewedRosterTags: parseReviewedRosterTags([...known, ...added]),
+        reviewedRosterUpdates: [
+          ...(existing.reviewedRosterUpdates ?? []),
+          {
+            userId: String(params.completionActorUserId ?? "").trim() || null,
+            atIso: createdAtIso,
+            addedTags: added,
+          },
+        ],
+      };
+      await prisma.trackedMessage.updateMany({
+        where: { messageId, status: TRACKED_MESSAGE_STATUS.ACTIVE },
+        data: { metadata: merged as any },
+      });
+    };
     if (params.checked) {
       if (
         current?.status === TRACKED_MESSAGE_STATUS.ACTIVE &&
         parseFwaMatchChecklistBasesCompletionMetadata(current.metadata)?.checked === true
       ) {
+        await extendReviewedRoster(current);
         return result(messageId, "ALREADY_COMPLETED", committedActor(current));
       }
 
@@ -5040,39 +5106,64 @@ export class TrackedMessageService {
     return result(messageId, "CLEARED", metadata.checkedByUserId ?? null);
   }
 
-  /** Purpose: true only when this exact war identity holds an explicit human uncheck (cleared completion marker). */
-  async hasExplicitFwaMatchChecklistBasesUncheck(params: {
+  /** Purpose: list persisted Bases completion rows (active confirmations and cleared markers) for one clan, newest first. */
+  async listFwaMatchChecklistBasesCompletionRowsForClan(params: {
     guildId: string;
     clanTag: string;
-    warId: string | number;
-    warStartTime: Date;
-    opponentTag: string;
-  }): Promise<boolean> {
-    if (!hasCompleteFwaBasesWarIdentity(params)) return false;
-    const messageId = buildFwaMatchChecklistBasesCompletionKey(params);
-    if (!messageId) return false;
-    const row = await prisma.trackedMessage.findUnique({ where: { messageId } });
-    if (!row || row.status !== TRACKED_MESSAGE_STATUS.REPLACED) return false;
-    if (row.guildId !== String(params.guildId ?? "").trim()) return false;
-    const metadata = parseFwaMatchChecklistBasesCompletionMetadata(row.metadata);
-    return Boolean(metadata) && metadata?.checked === false;
+    take?: number;
+  }): Promise<
+    Array<{
+      messageId: string;
+      status: string;
+      referenceId: string | null;
+      metadata: FwaMatchChecklistBasesCompletionMetadata;
+    }>
+  > {
+    const guildId = String(params.guildId ?? "").trim();
+    const clanTag = normalizeChecklistClanTag(String(params.clanTag ?? ""));
+    if (!guildId || !clanTag) return [];
+    const bare = clanTag.replace(/^#/, "");
+    const rows = await prisma.trackedMessage.findMany({
+      where: {
+        guildId,
+        featureType: TRACKED_MESSAGE_FEATURE_TYPE.FWA_MATCH_CHECKLIST as any,
+        status: { in: [TRACKED_MESSAGE_STATUS.ACTIVE, TRACKED_MESSAGE_STATUS.REPLACED] },
+        messageId: { startsWith: FWA_MATCH_CHECKLIST_BASES_COMPLETION_PREFIX },
+        OR: [
+          { clanTag: { equals: clanTag, mode: "insensitive" } },
+          { clanTag: { equals: bare, mode: "insensitive" } },
+        ],
+      },
+      orderBy: [{ updatedAt: "desc" }],
+      take: Math.max(1, Math.min(500, Math.trunc(params.take ?? 200))),
+      select: { messageId: true, status: true, referenceId: true, guildId: true, metadata: true },
+    });
+    return rows.flatMap((row) => {
+      const metadata = parseFwaMatchChecklistBasesCompletionMetadata(row.metadata);
+      if (!metadata || row.guildId !== guildId) return [];
+      return [{ messageId: row.messageId, status: row.status, referenceId: row.referenceId ?? null, metadata }];
+    });
   }
 
-  /** Purpose: true when any unexpired base-swap post for the clan still reports unresolved base issues. */
+  /**
+   * Purpose: true when any base-swap post created since `since` still has unacknowledged issues.
+   * Expiry is deliberately NOT resolution evidence: an expired or deleted unresolved post still blocks.
+   */
   async hasUnresolvedFwaBaseSwapIssuesForClan(params: {
     guildId: string;
     clanTag: string;
+    since: Date;
   }): Promise<boolean> {
     const guildId = String(params.guildId ?? "").trim();
     const clanTag = normalizeChecklistClanTag(String(params.clanTag ?? ""));
-    if (!guildId || !clanTag) return true;
+    if (!guildId || !clanTag || !Number.isFinite(params.since.getTime())) return true;
     const bare = clanTag.replace(/^#/, "");
     const rows = await prisma.trackedMessage.findMany({
       where: {
         guildId,
         featureType: TRACKED_MESSAGE_FEATURE_TYPE.FWA_BASE_SWAP as any,
-        status: TRACKED_MESSAGE_STATUS.ACTIVE,
-        expiresAt: { gt: new Date() },
+        status: { not: TRACKED_MESSAGE_STATUS.REPLACED },
+        createdAt: { gte: params.since },
         OR: [
           { clanTag: { equals: clanTag, mode: "insensitive" } },
           { clanTag: { equals: bare, mode: "insensitive" } },
@@ -5082,7 +5173,7 @@ export class TrackedMessageService {
     });
     return rows.some((row) => {
       const metadata = parseFwaBaseSwapMetadata(row.metadata);
-      if (!metadata) return false;
+      if (!metadata) return true; // unreadable post: continuity unproven
       if (String(metadata.clanKind ?? "FWA").trim().toUpperCase() !== "FWA") return false;
       return buildFwaBaseSwapIssueSummary(metadata, null).hasIssues;
     });
@@ -6441,6 +6532,43 @@ export class TrackedMessageService {
           logPersistenceFailure(row, "no_safe_war_or_sync_identity", checked);
           return failedPersistence();
         }
+        // Bind the confirmation to the roster actually reviewed: a row rendered against a roster digest may
+        // only confirm while the current roster still matches it (stale reactions cannot confirm an unseen delta).
+        // The digest that counts is the one on the STORED message row (what the human actually saw), not the
+        // freshly rebuilt row, which always matches current evidence.
+        const renderedRosterDigest =
+          metadata.rows.find((storedRow) => normalizeChecklistClanTag(storedRow.clanTag) === clanTag)
+            ?.rosterDigest ?? null;
+        let reviewedRosterTags: string[] | null = null;
+        if (checked && renderedRosterDigest) {
+          const warIdNumber = Number(resolvedWarIdentity?.warId ?? NaN);
+          const evidence =
+            resolvedWarIdentity &&
+            Number.isInteger(warIdNumber) &&
+            resolvedWarIdentity.warStartTime &&
+            resolvedWarIdentity.opponentTag
+              ? await loadFwaBasesCurrentRosterEvidence({
+                  guildId: tracked.guildId,
+                  clanTag: row.clanTag,
+                  warId: warIdNumber,
+                  startTime: resolvedWarIdentity.warStartTime,
+                  opponentTag: normalizeChecklistClanTag(resolvedWarIdentity.opponentTag),
+                }).catch(() => undefined)
+              : null;
+          if (!evidence || evidence.digest !== renderedRosterDigest) {
+            logPersistenceFailure(
+              row,
+              evidence === undefined
+                ? "roster_evidence_read_failed"
+                : evidence === null
+                  ? "roster_evidence_unavailable"
+                  : "roster_changed_since_render",
+              checked,
+            );
+            return failedPersistence();
+          }
+          reviewedRosterTags = evidence.members.map((member) => member.playerTag);
+        }
         let persisted: FwaMatchChecklistBasesCompletionTransition;
         try {
           persisted = await this.setFwaMatchChecklistBasesCompletion({
@@ -6460,6 +6588,7 @@ export class TrackedMessageService {
                 }),
             checked,
             completionActorUserId: completionActorUserId ?? null,
+            reviewedRosterTags,
           });
         } catch (err) {
           logPersistenceFailure(row, "completion_write_error", checked);

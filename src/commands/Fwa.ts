@@ -1,4 +1,5 @@
 import axios from "axios";
+import { loadFwaBasesCurrentRosterEvidence } from "../services/fwa/FwaBasesRosterEvidence";
 import { Prisma } from "@prisma/client";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -14165,8 +14166,10 @@ export {
   buildFwaMatchChecklistRowsFromCopyView,
   buildFwaMatchChecklistTrackedMessageInput,
   handleFwaMatchChecklistRefreshButton,
+  handleFwaMatchChecklistNewPlayersButton,
 } from "../services/FwaMatchChecklistService";
 export { isFwaMatchChecklistRefreshButtonCustomId } from "./fwa/customIds";
+export { isFwaMatchChecklistNewPlayersButtonCustomId } from "../services/fwaCustomIds";
 export const buildSingleClanMatchLinksForTest = buildSingleClanMatchLinks;
 export const resolveAllianceDropdownMatchStateEmojiForTest =
   resolveAllianceDropdownMatchStateEmoji;
@@ -19709,11 +19712,27 @@ export const Fwa: Command = {
             prepStartTime: currentWar.prepStartTime ?? null,
           })
           .catch(() => ({ syncMessageId: null }));
+        // Bind the explicit confirmation to the roster that exists right now (validated evidence only).
+        const reviewedRoster =
+          checklistCheckedOption &&
+          currentWar.warId !== null &&
+          currentWar.warId !== undefined &&
+          currentWar.startTime instanceof Date &&
+          currentWar.opponentTag
+            ? await loadFwaBasesCurrentRosterEvidence({
+                guildId: interaction.guildId ?? "",
+                clanTag: resolvedClan.tag,
+                warId: Number(currentWar.warId),
+                startTime: currentWar.startTime,
+                opponentTag: normalizeTag(currentWar.opponentTag),
+              }).catch(() => null)
+            : null;
         const updated =
           await trackedMessageService.setFwaMatchChecklistBasesCompletion({
             guildId: interaction.guildId ?? "",
             channelId: interaction.channelId,
             createdByUserId: interaction.user.id,
+            reviewedRosterTags: reviewedRoster?.members.map((member) => member.playerTag) ?? null,
             clanTag: resolvedClan.tag,
             clanName:
               sanitizeClanName(resolvedClan.shortName) ??

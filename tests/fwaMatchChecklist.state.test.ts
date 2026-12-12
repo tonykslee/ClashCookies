@@ -40,7 +40,7 @@ vi.mock("../src/services/fwa/FwaBasesCarryoverService", async () => {
   const actual = await vi.importActual<typeof import("../src/services/fwa/FwaBasesCarryoverService")>(
     "../src/services/fwa/FwaBasesCarryoverService",
   );
-  return { ...actual, resolveFwaBasesCarryoverDecision: carryoverMock.resolve };
+  return { ...actual, resolveFwaBasesCheckDecision: carryoverMock.resolve };
 });
 
 vi.mock("../src/services/CoCService", () => ({
@@ -1487,47 +1487,65 @@ describe("FwaMatchChecklistStateService checklist expiry", () => {
     }
 
     it("renders carried-forward status for an identical roster", async () => {
-      carryoverMock.resolve.mockResolvedValue({ status: "carried_forward", originWarId: 900, carriedWarCount: 1 });
+      carryoverMock.resolve.mockResolvedValue({ status: "carried_forward", originWarId: 900, carriedWarCount: 1, rosterDigest: "dig1" });
       const state = await render();
       expect(state.rows[0].basesStatus).toBe("carried_forward");
       expect(state.rows[0].compactCopyLine).toContain("Base check not required (carried forward)");
       expect(state.rows[0].compactCopyLine).not.toContain("Bases not checked");
       expect(carryoverMock.resolve).toHaveBeenCalledWith(
         expect.objectContaining({ guildId: "guild-1", clanTag: "#PYPY", warId: 1001, opponentTag: "#OPP1", matchType: "FWA" }),
+        null,
       );
     });
 
-    it("lists only incoming players for a changed roster and keeps the row unchecked", async () => {
+    it("lists only incoming players for a changed roster, keeps the row unchecked and records the reviewed digest", async () => {
       carryoverMock.resolve.mockResolvedValue({
         status: "delta_required",
-        originWarId: 900,
         incoming: [{ playerTag: "#JJJJ", position: 7, playerName: "Newbie" }],
+        rosterDigest: "dig2",
+        basis: "carried_baseline",
       });
       const state = await render();
       expect(state.rows[0].basesStatus).toBe("not_checked");
       expect(state.rows[0].compactCopyLine).toContain("❌ Bases not checked · Check new: #7 Newbie");
+      expect(state.rows[0].detailLines).toEqual(["#7 Newbie (#JJJJ)"]);
+      expect(state.rows[0].rosterDigest).toBe("dig2");
     });
 
-    it("never consults carryover when a fresh completion already exists", async () => {
-      carryoverMock.resolve.mockClear();
-      carryoverMock.resolve.mockResolvedValue({ status: "carried_forward", originWarId: 900, carriedWarCount: 1 });
-      prismaMock.trackedClan.findMany.mockResolvedValue([
-        { tag: "#PYPY", clanBadge: "<:rr:111>", name: "Alpha", shortName: "A" },
-      ]);
-      await render();
-      vi.mocked(trackedMessageService.findLatestFwaMatchChecklistBasesCompletionForClan).mockResolvedValue({
-        metadata: { kind: "bases_completion", checked: true },
-      } as any);
-      carryoverMock.resolve.mockClear();
-      const state = await buildFwaMatchChecklistRenderStateForGuild({
+    it("points at the full list (never truncating) when many players are incoming", async () => {
+      const incoming = Array.from({ length: 20 }, (_, i) => ({ playerTag: `#P${i}PP`, position: i + 1, playerName: `Name${i}` }));
+      carryoverMock.resolve.mockResolvedValue({ status: "delta_required", incoming, rosterDigest: "dig3", basis: "carried_baseline" });
+      const state = await render();
+      expect(state.rows[0].compactCopyLine).toContain("Check 20 new players (see New players)");
+      expect(state.rows[0].detailLines).toHaveLength(20);
+    });
+
+    it("keeps a fresh confirmation all-good while it still covers the roster, and reopens it when players joined later", async () => {
+      const completion = { messageId: "completion-1", metadata: { kind: "bases_completion", checked: true, reviewedRosterTags: ["#PPPP"] } };
+      carryoverMock.resolve.mockResolvedValue({ status: "confirmed", rosterDigest: "dig4" });
+      vi.mocked(trackedMessageService.findLatestFwaMatchChecklistBasesCompletionForClan).mockResolvedValue(completion as any);
+      const covered = await renderWithCurrentSetup();
+      expect(covered.rows[0].basesStatus).toBe("all_good");
+      expect(carryoverMock.resolve).toHaveBeenCalledWith(expect.anything(), completion);
+      carryoverMock.resolve.mockResolvedValue({
+        status: "delta_required",
+        incoming: [{ playerTag: "#YYYY", position: 3, playerName: "Late" }],
+        rosterDigest: "dig5",
+        basis: "reviewed_confirmation",
+      });
+      const reopened = await renderWithCurrentSetup();
+      expect(reopened.rows[0].basesStatus).toBe("not_checked");
+      expect(reopened.rows[0].compactCopyLine).toContain("Check new: #3 Late");
+    });
+
+    async function renderWithCurrentSetup() {
+      return buildFwaMatchChecklistRenderStateForGuild({
         cocService: { getCurrentWar: vi.fn().mockResolvedValue(null) } as any,
         guildId: "guild-1",
         client: {} as any,
         viewType: "Bases",
       });
-      expect(state.rows[0].basesStatus).toBe("all_good");
-      expect(carryoverMock.resolve).not.toHaveBeenCalled();
-    });
+    }
   });
 
   it("ignores stale current-war timing and falls back to the provided sync+48h expiry", async () => {
