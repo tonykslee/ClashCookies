@@ -1858,4 +1858,199 @@ describe("FwaPoliceService", () => {
     expect(result.logSent).toBe(1);
     expect(logSend).toHaveBeenCalledTimes(1);
   });
+
+  describe("leader channel mirror", () => {
+    const LEADER = "leader-1";
+    function setup(opts: {
+      log?: boolean;
+      leader?: string | null;
+      logChannelId?: string | null;
+      dm?: boolean;
+      channels: Record<string, unknown>;
+      claimed?: boolean;
+    }) {
+      prismaMock.trackedClan.findFirst.mockResolvedValue({
+        tag: "#2QG2C08UP",
+        name: "Alpha",
+        loseStyle: "TRIPLE_TOP_30",
+        fwaPoliceDmEnabled: opts.dm ?? false,
+        fwaPoliceLogEnabled: opts.log ?? true,
+        logChannelId: opts.logChannelId === undefined ? "channel-1" : opts.logChannelId,
+        leaderChannelId: opts.leader === undefined ? LEADER : opts.leader,
+      });
+      if (opts.claimed === false) {
+        prismaMock.fwaPoliceHandledViolation.create.mockRejectedValue({ code: "P2002" });
+      }
+      playerLinkServiceMock.listPlayerLinksForClanMembers.mockResolvedValue([
+        { playerTag: "#P2YLC8R0", discordUserId: "222222222222222222" },
+      ]);
+      const dmSend = vi.fn().mockResolvedValue({});
+      const client = {
+        users: {
+          fetch: vi.fn().mockResolvedValue({
+            createDM: vi.fn().mockResolvedValue({ send: dmSend }),
+          }),
+        },
+        channels: {
+          fetch: vi.fn(async (id: string) => {
+            const v = opts.channels[id];
+            if (v instanceof Error) throw v;
+            return v ?? null;
+          }),
+        },
+      } as any;
+      const warCompliance = {
+        evaluateComplianceForCommand: vi.fn().mockResolvedValue({
+          status: "ok",
+          report: {
+            warId: 12345,
+            clanName: "Alpha",
+            opponentName: "Bravo",
+            matchType: "FWA",
+            expectedOutcome: "WIN",
+            loseStyle: "TRIPLE_TOP_30",
+            notFollowingPlan: [buildIssue()],
+          },
+        }),
+      } as any;
+      const run = () =>
+        new FwaPoliceService().enforceWarViolations({
+          client,
+          guildId: "guild-1",
+          clanTag: "#2QG2C08UP",
+          warId: 12345,
+          warCompliance,
+        });
+      return { client, dmSend, run };
+    }
+    const chan = (send: unknown, guildId = "guild-1") => ({
+      isTextBased: () => true,
+      guildId,
+      send,
+    });
+
+    it("mirrors once to a distinct leader channel with identical content and no extra ping", async () => {
+      const logSend = vi.fn().mockResolvedValue({});
+      const leaderSend = vi.fn().mockResolvedValue({});
+      const { run } = setup({
+        channels: { "channel-1": chan(logSend), [LEADER]: chan(leaderSend) },
+      });
+      const result = await run();
+      expect(result.logSent).toBe(1);
+      expect(logSend).toHaveBeenCalledTimes(1);
+      expect(leaderSend).toHaveBeenCalledTimes(1);
+      const primary = logSend.mock.calls[0][0];
+      const mirror = leaderSend.mock.calls[0][0];
+      expect(mirror.content).toBe(primary.content);
+      expect(mirror.content).toContain("<@222222222222222222>");
+      expect(mirror.embeds[0].toJSON()).toEqual(primary.embeds[0].toJSON());
+      expect(mirror.allowedMentions).toEqual({ users: [], parse: [] });
+      expect(primary.allowedMentions).toEqual({ users: ["222222222222222222"], parse: [] });
+    });
+
+    it("sends exactly one post when leader channel equals the primary log channel", async () => {
+      const logSend = vi.fn().mockResolvedValue({});
+      const { run, client } = setup({
+        leader: "channel-1",
+        channels: { "channel-1": chan(logSend) },
+      });
+      await run();
+      expect(logSend).toHaveBeenCalledTimes(1);
+      expect(logSend.mock.calls[0][0].allowedMentions.users).toEqual(["222222222222222222"]);
+      expect(client.channels.fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("sends exactly one post when leader equals the /bot-logs fallback destination", async () => {
+      botLogServiceMock.getChannelId.mockResolvedValue(LEADER);
+      const send = vi.fn().mockResolvedValue({});
+      const { run } = setup({ logChannelId: null, channels: { [LEADER]: chan(send) } });
+      await run();
+      expect(send).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not re-send primary or mirror for an already-handled violation", async () => {
+      const logSend = vi.fn().mockResolvedValue({});
+      const leaderSend = vi.fn().mockResolvedValue({});
+      const { run } = setup({
+        claimed: false,
+        channels: { "channel-1": chan(logSend), [LEADER]: chan(leaderSend) },
+      });
+      const result = await run();
+      expect(result.deduped).toBe(1);
+      expect(logSend).not.toHaveBeenCalled();
+      expect(leaderSend).not.toHaveBeenCalled();
+    });
+
+    it("does not mirror when log enforcement is disabled", async () => {
+      const leaderSend = vi.fn().mockResolvedValue({});
+      const { run, client } = setup({
+        log: false,
+        dm: true,
+        channels: { [LEADER]: chan(leaderSend) },
+      });
+      const result = await run();
+      expect(result.dmSent).toBe(1);
+      expect(leaderSend).not.toHaveBeenCalled();
+      expect(client.channels.fetch).not.toHaveBeenCalled();
+    });
+
+    it("does not mirror when no leader channel is configured", async () => {
+      const logSend = vi.fn().mockResolvedValue({});
+      const { run, client } = setup({
+        leader: null,
+        channels: { "channel-1": chan(logSend) },
+      });
+      await run();
+      expect(logSend).toHaveBeenCalledTimes(1);
+      expect(client.channels.fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["missing", undefined],
+      ["fetch error", new Error("Missing Access")],
+      ["wrong guild", chan(vi.fn().mockResolvedValue({}), "guild-2")],
+      ["non-text", { isTextBased: () => false, guildId: "guild-1", send: vi.fn() }],
+      ["non-sendable", { isTextBased: () => true, guildId: "guild-1" }],
+    ])("keeps DM/log delivery working with %s leader destination", async (_n, leader) => {
+      const logSend = vi.fn().mockResolvedValue({});
+      const { run, dmSend } = setup({
+        dm: true,
+        channels: { "channel-1": chan(logSend), [LEADER]: leader },
+      });
+      const wrongGuildSend = (leader as any)?.send;
+      const result = await run();
+      expect(result.dmSent).toBe(1);
+      expect(result.logSent).toBe(1);
+      expect(dmSend).toHaveBeenCalledTimes(1);
+      expect(logSend).toHaveBeenCalledTimes(1);
+      if (typeof wrongGuildSend === "function") {
+        expect(wrongGuildSend).not.toHaveBeenCalled();
+      }
+    });
+
+    it("isolates a mirror send failure from DM/log delivery and fetches leader once per invocation", async () => {
+      const logSend = vi.fn().mockResolvedValue({});
+      const leaderSend = vi.fn().mockRejectedValue(new Error("Missing Permissions"));
+      const { run, dmSend, client } = setup({
+        dm: true,
+        channels: { "channel-1": chan(logSend), [LEADER]: chan(leaderSend) },
+      });
+      const result = await run();
+      expect(result).toMatchObject({ created: 1, dmSent: 1, logSent: 1 });
+      expect(dmSend).toHaveBeenCalledTimes(1);
+      expect(leaderSend).toHaveBeenCalledTimes(1);
+      expect(
+        client.channels.fetch.mock.calls.filter((c: string[]) => c[0] === LEADER),
+      ).toHaveLength(1);
+      expect(prismaMock.fwaPoliceHandledViolation.update).toHaveBeenCalled();
+    });
+
+    it("still mirrors when the primary log destination is unavailable", async () => {
+      const leaderSend = vi.fn().mockResolvedValue({});
+      const { run } = setup({ channels: { [LEADER]: chan(leaderSend) } });
+      const result = await run();
+      expect(result.logSent).toBe(0);
+      expect(leaderSend).toHaveBeenCalledTimes(1);
+    });
+  });
 });
