@@ -1,4 +1,5 @@
 import {
+  computeFwaWarMembersRosterFingerprint,
   FWA_WAR_MEMBERS_EVIDENCE_SCHEMA_VERSION,
   FWA_WAR_MEMBERS_OBSERVATION_SCHEMA_VERSION,
   FWA_WAR_MEMBERS_UNKNOWN_SOURCE_AUTHORITY,
@@ -13,10 +14,28 @@ const eraPolicy = {
   eraEndIso: "2026-11-22T00:00:00.000Z",
 };
 
+/** Purpose: the fingerprint capture would have stored for these members. */
+function rosterFingerprint(
+  clanTag: string,
+  members: readonly { playerTag: string; position: number | null; townHall: number | null; rawWeight: number | null }[],
+): string {
+  return computeFwaWarMembersRosterFingerprint(
+    clanTag,
+    members.map((member) => ({ ...member, weight: member.rawWeight })),
+  );
+}
+
 /** Purpose: one clean retained 50-player observation, ten minutes before the cutoff. */
 function observation(clanTag: string, weight: (index: number) => number) {
   const id = `${clanTag}-observation`;
   const at = new Date(evaluationAt.getTime() - 10 * 60_000);
+  const members = Array.from({ length: 50 }, (_, index) => ({
+    observationId: id,
+    playerTag: `#PLAYER${index + 1}`,
+    position: index + 1,
+    townHall: 17,
+    rawWeight: weight(index),
+  }));
   return {
     id,
     clanTag,
@@ -26,14 +45,8 @@ function observation(clanTag: string, weight: (index: number) => number) {
     firstObservedAt: at,
     observedAt: at,
     ingestedAt: at,
-    rosterFingerprint: `${id}-roster`,
-    members: Array.from({ length: 50 }, (_, index) => ({
-      observationId: id,
-      playerTag: `#PLAYER${index + 1}`,
-      position: index + 1,
-      townHall: 17,
-      rawWeight: weight(index),
-    })),
+    rosterFingerprint: rosterFingerprint(clanTag, members),
+    members,
     qualityEvidence: [{
       id: `${id}-evidence`,
       observationId: id,
@@ -53,4 +66,4 @@ function observation(clanTag: string, weight: (index: number) => number) {
   };
 }
 
-export const fwaWarMembersFixtureDefaults = { evaluationAt, eraPolicy, observation };
+export const fwaWarMembersFixtureDefaults = { evaluationAt, eraPolicy, observation, rosterFingerprint };

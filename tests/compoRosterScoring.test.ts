@@ -168,6 +168,31 @@ describe("unknown evidence", () => {
   });
 });
 
+describe("malformed reference population", () => {
+  const roster = members(weights());
+  const broken = (entry: unknown) => population([...references, entry as CompoReferenceRoster]);
+
+  it.each([
+    ["a short roster", { clanTag: "#BAD", weights: weights().slice(1) }],
+    ["a long roster", { clanTag: "#BAD", weights: [...weights(), 150_000] }],
+    ["a NaN weight", { clanTag: "#BAD", weights: [Number.NaN, ...weights().slice(1)] }],
+    ["a zero weight", { clanTag: "#BAD", weights: [0, ...weights().slice(1)] }],
+    ["an unsupported weight", { clanTag: "#BAD", weights: [195_000, ...weights().slice(1)] }],
+    ["a missing weight list", { clanTag: "#BAD" }],
+    ["a blank clan", { clanTag: " ", weights: weights() }],
+    ["a repeated clan", { clanTag: "ref2", weights: weights() }],
+  ])("is UNKNOWN as a whole for %s, never a smaller cohort", (_label, entry) => {
+    const result = createCompoRosterScorer(broken(entry)).evaluate(roster);
+    expect(reasonOf(result)).toBe("invalid_reference_population");
+    expect(result).not.toHaveProperty("score");
+  });
+
+  it("is checked even when the bad entry is the excluded clan", () => {
+    const scorer = createCompoRosterScorer(broken({ clanTag: "#BAD", weights: [] }), { excludeClanTag: "#BAD" });
+    expect(reasonOf(scorer.evaluate(roster))).toBe("invalid_reference_population");
+  });
+});
+
 describe("weight schemes", () => {
   const future = createCompoWeightScheme({
     schemeId: "fwa-defensive-weight",

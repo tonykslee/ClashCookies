@@ -84,6 +84,7 @@ export type CompoRosterChange = Readonly<{
 export type CompoRosterUnknownReason =
   | "invalid_scoring_policy"
   | "reference_scheme_incompatible"
+  | "invalid_reference_population"
   | "insufficient_reference"
   | "invalid_change"
   | "invalid_player_identity"
@@ -214,6 +215,22 @@ function isValidPolicy(policy: CompoRosterScoringPolicy): boolean {
   );
 }
 
+/** Purpose: one full roster of supported weights per clan; anything else would skew or silently shrink the cohort. */
+function isValidPopulation(rosters: CompoReferencePopulation["rosters"], scheme: CompoWeightScheme): boolean {
+  if (!Array.isArray(rosters)) return false;
+  const clanTags = new Set<string>();
+  return rosters.every((roster) => {
+    const clanTag = identity(roster?.clanTag);
+    if (!clanTag || clanTags.has(clanTag)) return false;
+    clanTags.add(clanTag);
+    return (
+      Array.isArray(roster.weights) &&
+      roster.weights.length === COMPO_ROSTER_SIZE &&
+      roster.weights.every((weight: number) => weight > 0 && classifyCompoWeight(scheme, weight) !== null)
+    );
+  });
+}
+
 /** Purpose: apply one change; null when it names an absent player or removes the same one twice. */
 function applyChange(
   members: readonly CompoScoringMember[],
@@ -245,17 +262,21 @@ export function createCompoRosterScorer(
   const policy = options.policy ?? COMPO_SIMILAR_CORE_POLICY;
   const scheme = options.scheme ?? ACTIVE_COMPO_WEIGHT_SCHEME;
   const excluded = identity(options.excludeClanTag);
-  const references = population.rosters
-    .filter((roster) => roster.weights.length === COMPO_ROSTER_SIZE && identity(roster.clanTag) !== excluded)
+  const incompatible = population.schemeFingerprint !== computeCompoWeightSchemeFingerprint(scheme);
+  const malformed = !incompatible && !isValidPopulation(population.rosters, scheme);
+  const references = (incompatible || malformed ? [] : population.rosters)
+    .filter((roster) => identity(roster.clanTag) !== excluded)
     .map((roster) => ({ clanTag: identity(roster.clanTag), weights: sortHeaviestFirst(roster.weights) }))
     .sort((left, right) => left.clanTag.localeCompare(right.clanTag));
   const blocked: CompoRosterUnknownReason | null = !isValidPolicy(policy)
     ? "invalid_scoring_policy"
-    : population.schemeFingerprint !== computeCompoWeightSchemeFingerprint(scheme)
+    : incompatible
       ? "reference_scheme_incompatible"
-      : references.length < COMPO_SCORING_MIN_REFERENCE_ROSTERS
-        ? "insufficient_reference"
-        : null;
+      : malformed
+        ? "invalid_reference_population"
+        : references.length < COMPO_SCORING_MIN_REFERENCE_ROSTERS
+          ? "insufficient_reference"
+          : null;
   const medianTotal = blocked ? 0 : median(references.map((roster) => sum(roster.weights)));
   const medianTopEnd = blocked ? 0 : median(references.map((roster) => topEndMean(roster.weights)));
   const identityFields = {

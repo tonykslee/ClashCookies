@@ -3,19 +3,35 @@ import { createCompoRosterScorer } from "../src/helper/compoRosterScoring";
 import { fwaWarMembersFixtureDefaults } from "./helpers/nativePopulationFixture";
 import { NativeHeatMapRefObservationCandidateService } from "../src/services/NativeHeatMapRefObservationCandidateService";
 import { NativeHeatMapRefPopulationService } from "../src/services/NativeHeatMapRefPopulationService";
-import { buildNativeHeatMapReferencePreview } from "../src/services/NativeHeatMapReferencePublicationService";
+import {
+  buildNativeHeatMapReferencePreview,
+  persistedNativeGenerationContentFingerprintForTest,
+} from "../src/services/NativeHeatMapReferencePublicationService";
 import { fakeRetainedObservationDb } from "./helpers/fakeRetainedObservationDb";
 
-const { evaluationAt, eraPolicy, observation } = fwaWarMembersFixtureDefaults;
+const { evaluationAt, eraPolicy, observation, rosterFingerprint } = fwaWarMembersFixtureDefaults;
 
 /** Purpose: publish a generation in memory through the real candidate and preview pipeline. */
-async function publish(rows: ReturnType<typeof observation>[]) {
+async function publish(
+  rows: ReturnType<typeof observation>[],
+  deferred: { scopeClanTag: string; weights: Record<string, number> } | null = null,
+) {
   const fake = fakeRetainedObservationDb(rows);
   const candidate = await new NativeHeatMapRefObservationCandidateService(
     fake.db,
-    vi.fn().mockResolvedValue(new Map()),
+    vi.fn().mockResolvedValue(new Map(deferred ? [[
+      deferred.scopeClanTag,
+      new Map(Object.entries(deferred.weights).map(([playerTag, deferredWeight]) => [
+        playerTag,
+        { deferredWeight, createdAt: rows[0]!.observedAt },
+      ])),
+    ]] : [])),
     { now: () => evaluationAt },
-  ).generate({ evaluationAt, eraPolicy });
+  ).generate({
+    evaluationAt,
+    eraPolicy,
+    defermentScope: deferred ? { guildId: "guild", clanTag: deferred.scopeClanTag } : undefined,
+  });
   const preview = buildNativeHeatMapReferencePreview(candidate);
   const { bands, buckets, targets, lineage, ...header } = preview;
   const generation = {
@@ -34,7 +50,11 @@ async function publish(rows: ReturnType<typeof observation>[]) {
     nativeHeatMapReferenceGeneration: { findUnique: vi.fn(async () => generation) },
     fwaWarMembersObservation: fake.db.fwaWarMembersObservation,
   };
-  return { rows, generation, findHead, service: new NativeHeatMapRefPopulationService(db as never) };
+  /** Recompute the generation checksum, so only the loader's own checks can notice an alteration. */
+  const reseal = () => {
+    generation.contentFingerprint = persistedNativeGenerationContentFingerprintForTest(generation as never);
+  };
+  return { rows, generation, findHead, reseal, service: new NativeHeatMapRefPopulationService(db as never) };
 }
 
 /** Six clean clans, one with two missing weights, and one without enough direct anchors to qualify. */
@@ -84,28 +104,95 @@ describe("reference population behind the current generation", () => {
     expect(await service.loadCurrent()).toEqual({ status: "UNKNOWN", reason: "native_generation_integrity_mismatch" });
   });
 
-  it.each([
-    ["a missing observation", (rows: ReturnType<typeof observation>[]) => { rows[0]!.id = "gone"; }],
-    ["a changed roster fingerprint", (rows: ReturnType<typeof observation>[]) => { rows[0]!.rosterFingerprint = "other"; }],
-    ["changed weight provenance", (rows: ReturnType<typeof observation>[]) => { rows[0]!.members[0]!.rawWeight = 0; }],
-  ])("is UNKNOWN for %s", async (_label, alter) => {
+  type Rows = ReturnType<typeof cohort>;
+  /** The loader over altered retained rows; the fake indexes rows when created, so it is rebuilt. */
+  function reload(published: Awaited<ReturnType<typeof publish>>, rows: Rows) {
+    return new NativeHeatMapRefPopulationService({
+      nativeHeatMapReferenceHead: { findUnique: published.findHead },
+      nativeHeatMapReferenceGeneration: { findUnique: vi.fn(async () => published.generation) },
+      fwaWarMembersObservation: fakeRetainedObservationDb(rows).db.fwaWarMembersObservation,
+    } as never).loadCurrent({ now: evaluationAt });
+  }
+  const lineageOf = (published: Awaited<ReturnType<typeof publish>>, row: Rows[number]) =>
+    published.generation.lineage.find((entry) => entry.observationId === row.id)!;
+  /** Make altered rows look self-consistent: new observation and lineage fingerprints, new checksum. */
+  function resealRow(published: Awaited<ReturnType<typeof publish>>, row: Rows[number]) {
+    row.rosterFingerprint = rosterFingerprint(row.clanTag, row.members);
+    lineageOf(published, row).observationContentFingerprint = row.rosterFingerprint;
+    published.reseal();
+  }
+
+  it.each<[string, (rows: Rows) => void]>([
+    ["a missing observation", (rows) => { rows[0]!.id = "gone"; }],
+    ["a changed stored fingerprint", (rows) => { rows[0]!.rosterFingerprint = "other"; }],
+    ["a same-band weight change", (rows) => { rows[0]!.members[0]!.rawWeight = 166_000; }],
+    ["swapped positions", (rows) => { rows[0]!.members[0]!.position = 2; rows[0]!.members[1]!.position = 1; }],
+    ["a changed player", (rows) => { rows[0]!.members[0]!.playerTag = "#SOMEONE"; }],
+    ["a changed town hall", (rows) => { rows[0]!.members[0]!.townHall = 16; }],
+  ])("is UNKNOWN for %s under an unchanged stored fingerprint", async (_label, alter) => {
     const rows = cohort();
-    const fake = await publish(rows);
+    const published = await publish(rows);
     alter(rows);
-    // The fake indexes rows when created, so rebuild its lookup from the altered rows.
-    const altered = fakeRetainedObservationDb(rows);
-    const service = new NativeHeatMapRefPopulationService({
-      nativeHeatMapReferenceHead: { findUnique: fake.findHead },
-      nativeHeatMapReferenceGeneration: { findUnique: vi.fn(async () => fake.generation) },
-      fwaWarMembersObservation: altered.db.fwaWarMembersObservation,
-    } as never);
-    expect(await service.loadCurrent()).toEqual({ status: "UNKNOWN", reason: "reference_lineage_evidence_mismatch" });
+    expect(await reload(published, rows)).toEqual({ status: "UNKNOWN", reason: "reference_lineage_evidence_mismatch" });
+  });
+
+  it.each<[string, (rows: Rows) => void]>([
+    ["a repeated player", (rows) => { rows[0]!.members[1]!.playerTag = rows[0]!.members[0]!.playerTag; }],
+    ["a repeated position", (rows) => { rows[0]!.members[1]!.position = 1; }],
+    ["a position outside the roster", (rows) => { rows[0]!.members[0]!.position = 51; }],
+    ["a foreign member row", (rows) => { rows[0]!.members[0]!.observationId = "other"; }],
+    ["49 members", (rows) => { rows[0]!.members.pop(); }],
+  ])("is UNKNOWN for %s even with a matching fingerprint", async (_label, alter) => {
+    const rows = cohort();
+    const published = await publish(rows);
+    alter(rows);
+    resealRow(published, rows[0]!);
+    expect(await reload(published, rows)).toEqual({ status: "UNKNOWN", reason: "reference_roster_invalid" });
+  });
+
+  it("is UNKNOWN when two references are the same clan or the same observation", async () => {
+    const rows = cohort();
+    const sameClan = await publish(rows);
+    rows[1]!.clanTag = rows[0]!.clanTag.toLowerCase();
+    resealRow(sameClan, rows[1]!);
+    expect(await reload(sameClan, rows)).toEqual({ status: "UNKNOWN", reason: "reference_identity_duplicate" });
+
+    const sameObservation = await publish(cohort());
+    const [first, second] = sameObservation.generation.lineage;
+    second!.observationId = first!.observationId;
+    sameObservation.reseal();
+    expect(await sameObservation.service.loadCurrent()).toEqual({ status: "UNKNOWN", reason: "reference_identity_duplicate" });
+  });
+
+  it("is UNKNOWN when recorded weight provenance differs from the resolved evidence", async () => {
+    const published = await publish(cohort());
+    published.generation.lineage[0]!.weightProvenance = { RAW: 49, DEFERRED: 0, ESTIMATED: 1, UNRESOLVED: 0 };
+    published.reseal();
+    expect(await published.service.loadCurrent()).toEqual({ status: "UNKNOWN", reason: "reference_lineage_evidence_mismatch" });
   });
 
   it("is UNKNOWN when the rebuilt rosters do not reproduce the recorded band samples", async () => {
-    const rows = cohort();
-    const { service } = await publish(rows);
-    for (const member of rows[0]!.members) member.rawWeight = 175_000;
-    expect(await service.loadCurrent()).toEqual({ status: "UNKNOWN", reason: "reference_population_mismatch" });
+    const published = await publish(cohort());
+    for (const target of published.generation.targets) {
+      if (target.sampleCount === 0) continue;
+      target.sampleCount += 1;
+      target.qualifyingClanCount += 1;
+    }
+    published.reseal();
+    expect(await published.service.loadCurrent()).toEqual({ status: "UNKNOWN", reason: "reference_population_mismatch" });
+  });
+});
+
+describe("deferment-scoped generations", () => {
+  const scoped = (weights: Record<string, number>) => publish(cohort(), { scopeClanTag: "#GAPS", weights });
+
+  it("is UNKNOWN when deferred weights were used, without reading current deferments", async () => {
+    const { service } = await scoped({ "#PLAYER4": 165_000 });
+    expect(await service.loadCurrent()).toEqual({ status: "UNKNOWN", reason: "reference_deferment_not_reconstructable" });
+  });
+
+  it("is rebuilt when the scope applied no deferred weight", async () => {
+    const { service } = await scoped({});
+    expect(await service.loadCurrent({ now: evaluationAt })).toMatchObject({ status: "AVAILABLE" });
   });
 });
