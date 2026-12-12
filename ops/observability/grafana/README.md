@@ -95,5 +95,5 @@ a separate reviewed handling path.
 Do not use `down -v`; retain `grafana_data`, `victoria_logs_data`, and the
 historical dormant observability data.
 
-Owner-only HTTPS access at `logs.duskhq.xyz` is an opt-in overlay; see
+Allowlisted GitHub-account HTTPS access at `logs.duskhq.xyz` is an opt-in overlay; see
 [the Grafana ingress runbook](../../../docs/runbooks/grafana-https-ingress.md). The loopback port above stays.

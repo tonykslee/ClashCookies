@@ -20,7 +20,6 @@ work="$(mktemp -d)"
 chmod 755 "$work"
 
 export DUSK_LOGS_DIR="$here" DUSK_API_CADDYFILE="$repo/ops/ingress/Caddyfile" DUSK_LOGS_NETWORK="$id-edge"
-export DUSK_LOGS_OWNER_GITHUB_ID=18295450
 export GRAFANA_ADMIN_PASSWORD_FILE="$work/password"
 export DUSK_LOGS_CLIENT_ID_FILE="$work/client-id" DUSK_LOGS_CLIENT_SECRET_FILE="$work/client-secret"
 password="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
@@ -28,6 +27,15 @@ printf '%s' "$password" >"$work/password"
 printf 'disposable-id' >"$work/client-id"
 printf 'SENTINELSECRET' >"$work/client-secret"
 chmod 444 "$work/password" "$work/client-id" "$work/client-secret"
+
+# The allowlist and role expression come from the real access.sh, run against the disposable
+# Grafana. Its loopback curl runs inside that container, since no port is published.
+mkdir "$work/etc" "$work/bin"
+cp "$work/password" "$work/etc/grafana-admin-password"
+printf '#!/bin/sh\nexec docker exec -i "%s-grafana" curl "$@"\n' "$id" >"$work/bin/curl"
+chmod +x "$work/bin/curl"
+access() { PATH="$work/bin:$PATH" DUSK_LOGS_TEST=1 DUSK_LOGS_ETC="$work/etc" DUSK_LOGS_GRAFANA="$id-grafana" bash "$here/access.sh" "$@"; }
+access prepare 18295450 "$work/etc"
 
 auth_url=http://provider.invalid/authorize
 site=logs.duskhq.xyz
@@ -73,7 +81,7 @@ networks:
   app:
     name: $id-app
 YML
-observability=(docker compose -p "$id-obs" -f "$repo/ops/observability/docker-compose.yml"
+observability=(docker compose -p "$id-obs" --env-file "$work/etc/logs-ingress.env" -f "$repo/ops/observability/docker-compose.yml"
   -f "$here/docker-compose.grafana.yml" -f "$work/observability.yml" --profile grafana)
 ingress=(docker compose -p "$id-in" -f "$repo/ops/ingress/docker-compose.yml"
   -f "$here/docker-compose.ingress.yml" -f "$work/ingress.yml")
@@ -132,6 +140,25 @@ done
 chmod 444 "$work/ca.crt"
 docker cp "$work/ca.crt" "$id-driver:/ca.crt"
 docker exec "$id-driver" node /driver.js test
+
+# Grant, downgrade and revoke a second account. Each phase checks that earlier sessions are dead.
+access grant 5550001 Editor maintainer
+docker exec "$id-driver" node /driver.js promoted
+access grant 5550001 Viewer
+docker exec "$id-driver" node /driver.js demoted
+access revoke 5550001
+docker exec "$id-driver" node /driver.js revoked
+
+# A change that cannot end sessions must disconnect the public side, and sync must restore it.
+rm -f "$work/etc/grafana-admin-password"
+printf 'wrong' >"$work/etc/grafana-admin-password"
+code=0
+access sync || code=$?
+[ "$code" = 2 ] || fail "sync without a working admin password exited $code"
+[ "$(docker ps -a --filter "network=$id-edge" --format '{{.Names}}')" = "$id-caddy" ] || fail "public side left connected"
+cp -f "$work/password" "$work/etc/grafana-admin-password"
+access sync
+echo "PASS  an unenforceable change closes public access and sync restores it"
 
 # Isolation, by membership and by address, not only by name.
 members="$(docker ps -a --filter "network=$id-edge" --format '{{.Names}}' | LC_ALL=C sort | tr '\n' ' ')"
