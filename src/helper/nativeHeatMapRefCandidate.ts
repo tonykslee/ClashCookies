@@ -48,7 +48,7 @@ export const NATIVE_REFERENCE_PERSISTED_EVIDENCE_TRUST = "persisted_unverified_s
 export const NATIVE_REFERENCE_RETAINED_OBSERVATION_EVIDENCE_TRUST = "retained_observation_unverified_source_binding";
 export const NATIVE_REFERENCE_SYNTHETIC_EVIDENCE_TRUST = "synthetic_untrusted";
 export const NATIVE_REFERENCE_OBSERVATION_AGGREGATION_CONTRACT_VERSION = "native-observation-aggregation-v2";
-export const NATIVE_REFERENCE_OBSERVATION_SELECTION_POLICY_VERSION = "latest-usable-roster-as-of-v2";
+export const NATIVE_REFERENCE_OBSERVATION_SELECTION_POLICY_VERSION = "latest-confirmed-usable-roster-as-of-v3";
 export const NATIVE_REFERENCE_OBSERVATION_QUALITY_POLICY_VERSION = "quality-evidence-as-of-v1";
 
 export class NativeReferenceCandidateConfigurationError extends Error {
@@ -1638,7 +1638,8 @@ function validateNativeReferenceCandidateArtifactInternal(
           !isIso(value.qualityFirstObservedAtIso) || !isIso(value.qualityObservedAtIso) || !isIso(value.qualityIngestedAtIso) ||
           new Date(value.qualityFirstObservedAtIso).getTime() > new Date(value.qualityObservedAtIso).getTime() ||
           new Date(value.qualityObservedAtIso).getTime() > new Date(value.qualityIngestedAtIso).getTime() ||
-          new Date(value.qualityFirstObservedAtIso).getTime() < eraStartMs ||
+          // A confirmed roster first seen before the window may carry its quality revision from then.
+          (new Date(value.qualityFirstObservedAtIso).getTime() < eraStartMs && new Date(value.firstObservedAtIso).getTime() >= eraStartMs) ||
           new Date(value.qualityIngestedAtIso).getTime() > evaluationMs
         ))) return false;
       if (value.status === "QUALIFYING" && !allQualityPresent) return false;
