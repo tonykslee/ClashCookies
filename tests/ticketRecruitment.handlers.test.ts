@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   handleRecruitmentButton,
   handleRecruitmentModal,
+  handleRecruitmentSelect,
   isTicketRecruitmentCustomId,
 } from "../src/commands/TicketRecruitment";
 import { ticketRecruitmentService as service } from "../src/services/tickets/TicketRecruitmentService";
@@ -133,5 +134,44 @@ describe("rep approval", () => {
     const interaction = button("ticket:rec:ap:garbage");
     await handleRecruitmentButton(interaction, {} as any);
     expect(JSON.stringify(interaction.reply.mock.calls)).toContain("no longer valid");
+  });
+});
+
+describe("applicant preferences", () => {
+  it("opens private pickers pre-filled with the saved preferences, only for the applicant", async () => {
+    const require = vi.spyOn(service, "requireApplicant").mockResolvedValue(ctx);
+    vi.spyOn(service, "getState").mockResolvedValue({ recruitment: { preferredType: "B", familyFriendlyRequired: true }, accounts: [] } as any);
+    const interaction = base({ customId: "ticket:rec:prefs:t1", message: { id: "m1" } });
+    await handleRecruitmentButton(interaction, {} as any);
+    expect(require).toHaveBeenCalledWith(expect.objectContaining({ ticketId: "t1", userId: "u", messageId: "m1" }));
+    expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+    const reply = interaction.editReply.mock.calls[0][0];
+    expect(reply.content).toContain("Type B");
+    expect(reply.components).toHaveLength(2);
+  });
+
+  it("saves a choice, redraws the pickers and refreshes the review panel in place", async () => {
+    vi.spyOn(service, "requireApplicant").mockResolvedValue(ctx);
+    const save = vi.spyOn(service, "savePreferences").mockResolvedValue({ preferredType: "A", familyFriendlyRequired: null });
+    const sync = vi.spyOn(service, "syncReviewPanelSafely").mockResolvedValue();
+    const type = base({ customId: "ticket:rec:ptype:t1", values: ["A"] });
+    await handleRecruitmentSelect(type);
+    expect(save).toHaveBeenCalledWith(ctx, { preferredType: "A" });
+    expect(type.editReply.mock.calls[0][0].content).toContain("Type A");
+    expect(sync).toHaveBeenCalledWith(expect.anything(), "t1");
+
+    await handleRecruitmentSelect(base({ customId: "ticket:rec:pfam:t1", values: ["required"] }));
+    expect(save).toHaveBeenLastCalledWith(ctx, { familyFriendlyRequired: true });
+    await handleRecruitmentSelect(base({ customId: "ticket:rec:pfam:t1", values: ["none"] }));
+    expect(save).toHaveBeenLastCalledWith(ctx, { familyFriendlyRequired: false });
+  });
+
+  it("refuses a closed ticket privately and does not touch the panel", async () => {
+    vi.spyOn(service, "requireApplicant").mockRejectedValue(new TicketConfigError("This ticket is not open."));
+    const sync = vi.spyOn(service, "syncReviewPanelSafely").mockResolvedValue();
+    const select = base({ customId: "ticket:rec:ptype:t1", values: ["A"] });
+    await handleRecruitmentSelect(select);
+    expect(select.editReply.mock.calls[0][0].content).toBe("This ticket is not open.");
+    expect(sync).not.toHaveBeenCalled();
   });
 });

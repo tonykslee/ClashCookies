@@ -28,6 +28,7 @@ import {
   type ClaimComponent,
   type WeightConflict,
 } from "../WeightClaimReview";
+import { parseBlacklistType, type BlacklistType } from "../ClanRecruitmentProfileService";
 import { isTicketOpeningEnabled } from "./ticketAvailability";
 import { describeTicketError } from "./ticketErrorLog";
 import {
@@ -346,6 +347,43 @@ export class TicketRecruitmentService {
     });
     const { accounts } = await this.getState(ctx.ticket.id);
     return { selected: accounts };
+  }
+
+  /**
+   * Purpose: save the applicant's clan preferences on the application. Only the supplied fields
+   * change, and only the preference columns are written: account rows, their weight/base statuses and
+   * revisions, and the ready state are untouched, so no decision is reset. Runs under the open-ticket
+   * lock like every mutation, so a closed ticket refuses it. The review panel is marked for an
+   * in-place refresh when it already exists.
+   */
+  async savePreferences(
+    ctx: RecruitmentContext,
+    patch: { preferredType?: unknown; familyFriendlyRequired?: boolean },
+  ): Promise<{ preferredType: BlacklistType | null; familyFriendlyRequired: boolean | null }> {
+    const data: { preferredType?: BlacklistType; familyFriendlyRequired?: boolean } = {};
+    if (patch.preferredType !== undefined) {
+      const parsed = parseBlacklistType(patch.preferredType);
+      if (!parsed) throw new TicketConfigError("Choose type A, B or C.");
+      data.preferredType = parsed;
+    }
+    if (patch.familyFriendlyRequired !== undefined) {
+      if (typeof patch.familyFriendlyRequired !== "boolean") throw new TicketConfigError("Choose an option.");
+      data.familyFriendlyRequired = patch.familyFriendlyRequired;
+    }
+    if (Object.keys(data).length === 0) throw new TicketConfigError("Choose an option.");
+    return this.withOpenTicket(ctx.ticket.id, async (tx) => {
+      const stamp = { ...data, preferencesUpdatedAt: this.deps.now() };
+      const row = await tx.ticketRecruitment.upsert({
+        where: { ticketId: ctx.ticket.id },
+        create: { ticketId: ctx.ticket.id, guildId: ctx.ticket.guildId, ...stamp },
+        update: stamp,
+      });
+      await this.touchPanel(tx, ctx.ticket.id);
+      return {
+        preferredType: parseBlacklistType(row.preferredType),
+        familyFriendlyRequired: row.familyFriendlyRequired ?? null,
+      };
+    });
   }
 
   /** Purpose: require one of the applicant's selected accounts that is still linked to them. */

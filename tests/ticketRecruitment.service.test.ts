@@ -938,3 +938,82 @@ describe("terminal settle is retried", () => {
     expect(account(h)).toMatchObject({ baseEvidenceChannelId: null, baseEvidenceMessageId: null });
   });
 });
+
+describe("applicant preferences", () => {
+  const stored = (h: any) => h.db.tables.recruitment[0];
+
+  it("saves and changes preferences field by field while the ticket is open", async () => {
+    const h = await arrangeRecruitment();
+    const applicant = await h.ctx();
+    await expect(h.recruitment.savePreferences(applicant, { preferredType: "b" })).resolves.toEqual({
+      preferredType: "B",
+      familyFriendlyRequired: null,
+    });
+    await h.recruitment.savePreferences(applicant, { familyFriendlyRequired: true });
+    expect(stored(h)).toMatchObject({ preferredType: "B", familyFriendlyRequired: true });
+    await h.recruitment.savePreferences(applicant, { preferredType: "A" });
+    await h.recruitment.savePreferences(applicant, { familyFriendlyRequired: false });
+    expect(stored(h)).toMatchObject({ preferredType: "A", familyFriendlyRequired: false });
+    expect(stored(h).preferencesUpdatedAt).toBeInstanceOf(Date);
+    expect(stored(h).readyAt).toBeNull();
+  });
+
+  it("rejects invalid values and empty changes without writing", async () => {
+    const h = await arrangeRecruitment();
+    const applicant = await h.ctx();
+    await expect(h.recruitment.savePreferences(applicant, { preferredType: "D" })).rejects.toThrow("A, B or C");
+    await expect(h.recruitment.savePreferences(applicant, { familyFriendlyRequired: "yes" as any })).rejects.toThrow("Choose an option");
+    await expect(h.recruitment.savePreferences(applicant, {})).rejects.toThrow("Choose an option");
+    expect(h.db.tables.recruitment).toHaveLength(0);
+  });
+
+  it("revalidates ownership, type opt-in and lifecycle state", async () => {
+    const h = await arrangeRecruitment();
+    await expect(h.ctx(STRANGER)).rejects.toThrow("Only the applicant");
+    const applicant = await h.ctx();
+    for (const status of ["SOFT_CLOSED", "CLOSING", "CLOSED"]) {
+      h.ticket.status = status;
+      await expect(h.recruitment.savePreferences(applicant, { preferredType: "A" })).rejects.toThrow("not open");
+      await expect(h.ctx()).rejects.toThrow("not open");
+    }
+    expect(h.db.tables.recruitment).toHaveLength(0);
+    h.ticket.status = "OPEN";
+    h.db.tables.type[0].recruitmentEnabled = false;
+    await expect(h.ctx()).rejects.toThrow("not enabled");
+  });
+
+  it("keeps every verification decision and the ready state when preferences change", async () => {
+    const { h, applicant, approve } = await ready();
+    await approve();
+    const before = JSON.stringify([stored(h).readyAt, h.db.tables.recruitmentAccount]);
+    await h.recruitment.savePreferences(applicant, { preferredType: "C", familyFriendlyRequired: true });
+    expect(account(h)).toMatchObject({ weightStatus: "APPROVED", weightRevision: 1 });
+    expect(JSON.stringify([stored(h).readyAt, h.db.tables.recruitmentAccount])).toBe(before);
+  });
+
+  it("shows preferences on the consolidated panel and updates it in place without new messages", async () => {
+    const { h, applicant } = await ready();
+    await h.recruitment.savePreferences(applicant, { preferredType: "B" });
+    await h.recruitment.syncReviewPanel(h.guild, h.ticket.id);
+    expect(panels(h)).toHaveLength(1);
+    expect(panels(h)[0].embeds[0].description).toContain("Preferences: Type B — Help when available, but don't sweat it · family-friendly not chosen");
+
+    const sends = h.channel.send.mock.calls.length;
+    await h.recruitment.savePreferences(applicant, { preferredType: "A", familyFriendlyRequired: true });
+    expect(stored(h).reviewDirtyAt).not.toBeNull();
+    await h.recruitment.syncReviewPanelSafely(h.guild, h.ticket.id);
+    expect(h.channel.send.mock.calls.length).toBe(sends);
+    expect(panels(h)).toHaveLength(1);
+    expect(panels(h)[0].edit).toHaveBeenCalled();
+    expect(panels(h)[0].embeds[0].description).toContain("Type A — Swap to war base and attack seriously · family-friendly clan required");
+    expect(stored(h).reviewDirtyAt).toBeNull();
+  });
+
+  it("does not post a panel for preferences saved before the applicant is done", async () => {
+    const h = await arrangeRecruitment();
+    await h.recruitment.savePreferences(await h.ctx(), { preferredType: "C" });
+    await h.recruitment.syncReviewPanel(h.guild, h.ticket.id);
+    expect(panels(h)).toHaveLength(0);
+    expect(stored(h).reviewDirtyAt).toBeNull();
+  });
+});
