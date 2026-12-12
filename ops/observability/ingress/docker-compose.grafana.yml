@@ -20,6 +20,19 @@ services:
       GF_AUTH_OAUTH_ALLOW_INSECURE_EMAIL_LOOKUP: "false"
       GF_AUTH_LOGIN_MAXIMUM_INACTIVE_LIFETIME_DURATION: 24h
       GF_AUTH_LOGIN_MAXIMUM_LIFETIME_DURATION: 7d
+      # GitHub is the only external login. Every other mechanism is switched off explicitly.
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_AUTH_PROXY_ENABLED: "false"
+      GF_AUTH_JWT_ENABLED: "false"
+      GF_AUTH_JWT_URL_LOGIN: "false"
+      GF_AUTH_LDAP_ENABLED: "false"
+      GF_AUTH_PASSWORDLESS_ENABLED: "false"
+      GF_AUTH_GENERIC_OAUTH_ENABLED: "false"
+      GF_AUTH_GOOGLE_ENABLED: "false"
+      GF_AUTH_GITLAB_ENABLED: "false"
+      GF_AUTH_AZUREAD_ENABLED: "false"
+      GF_AUTH_OKTA_ENABLED: "false"
+      GF_AUTH_GRAFANA_COM_ENABLED: "false"
       GF_USERS_ALLOW_ORG_CREATE: "false"
       GF_SNAPSHOTS_ENABLED: "false"
       GF_SNAPSHOTS_EXTERNAL_ENABLED: "false"

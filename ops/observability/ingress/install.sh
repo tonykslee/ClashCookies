@@ -17,6 +17,7 @@ ENV_FILE="$ETC/logs-ingress.env"
 NETWORK=dusk-logs-edge
 GRAFANA=clashcookies-grafana
 CADDY=dusk-ingress-caddy
+VICTORIA=clashcookies-victoria-logs
 API_HOST=api.duskhq.xyz
 LOGS_HOST=logs.duskhq.xyz
 FILES=(logs.caddy Caddyfile.with-logs docker-compose.ingress.yml docker-compose.grafana.yml install.sh)
@@ -90,6 +91,76 @@ grafana_ready() {
   return 1
 }
 
+# The staging copy runs as root: it and everything in it must be root's and nobody else's to write.
+check_staging() {
+  [ "$TEST_MODE" -eq 1 ] && return 0
+  local p owner mode
+  for p in "$HERE" "$(dirname "$HERE")" "${FILES[@]/#/$HERE/}"; do
+    [ ! -L "$p" ] || die "symlink not allowed in staging: $p"
+    read -r owner mode < <(stat -c '%u %a' "$p")
+    { [ "$owner" = 0 ] && [ $((8#$mode & 8#022)) -eq 0 ]; } || die "staging must be root-owned and not group/other writable: $p"
+  done
+}
+
+# An existing edge network is used or removed only if it is what this installer creates: an internal
+# bridge with no member other than Grafana and Caddy (stopped containers included).
+network_ok() {
+  docker network inspect "$NETWORK" >/dev/null 2>&1 || return 0
+  local shape member
+  shape="$(docker network inspect "$NETWORK" --format '{{.Driver}} {{.Internal}}')"
+  [ "$shape" = "bridge true" ] || { echo "network $NETWORK is '$shape', not an internal bridge" >&2; return 1; }
+  for member in $(docker ps -a --filter "network=$NETWORK" --format '{{.Names}}'); do
+    [ "$member" = "$GRAFANA" ] || [ "$member" = "$CADDY" ] || { echo "network $NETWORK has an unexpected member: $member" >&2; return 1; }
+  done
+}
+
+# Effective host port bindings. They must be identical before and after any change made here.
+bindings() {
+  local c
+  for c in "$GRAFANA" "$CADDY" "$VICTORIA"; do
+    echo "== $c"
+    docker port "$c" | LC_ALL=C sort
+  done
+}
+loopback_only() { # container
+  local out
+  out="$(docker port "$1")" || die "cannot read the port bindings of $1"
+  if printf '%s\n' "$out" | grep -v -e '-> 127\.0\.0\.1:' | grep -q .; then die "$1 publishes beyond loopback: $out"; fi
+}
+
+# Any Grafana session is accepted at the public edge, so only the local admin and GitHub-created
+# users may exist. This also proves the break-glass password works before anything changes. The
+# password goes to curl on stdin, never on a command line.
+check_accounts() {
+  local pw users
+  pw="$(cat "$ETC/grafana-admin-password")"
+  pw="${pw//\\/\\\\}"
+  pw="${pw//\"/\\\"}"
+  users="$(printf 'user = "admin:%s"\n' "$pw" | curl -fsS -m 10 -K - http://127.0.0.1:3000/api/users)" \
+    || die "break-glass admin login failed; make $ETC/grafana-admin-password match the Grafana admin password"
+  printf '%s' "$users" | python3 -I -c '
+import json, sys
+extra = [u["login"] for u in json.load(sys.stdin) if u["login"] != "admin" and u.get("authLabels") != ["GitHub"]]
+sys.exit("unexpected local Grafana accounts: " + ", ".join(extra) if extra else 0)
+' || die "review or remove those accounts over the SSH tunnel first"
+}
+
+# After apply: exactly the two members, and no route from Caddy to the log store.
+check_isolation() {
+  network_ok || return 1
+  local members ip
+  members="$(docker ps -a --filter "network=$NETWORK" --format '{{.Names}}' | LC_ALL=C sort | tr '\n' ' ')"
+  [ "$members" = "$GRAFANA $CADDY " ] || [ "$members" = "$CADDY $GRAFANA " ] \
+    || { echo "unexpected members of $NETWORK: $members" >&2; return 1; }
+  ip="$(docker inspect "$VICTORIA" --format '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}')"
+  ip="${ip%% *}"
+  [ -n "$ip" ] || { echo "cannot read the VictoriaLogs address" >&2; return 1; }
+  if docker exec "$CADDY" wget -q -T 3 -O /dev/null "http://$ip:9428/health" >/dev/null 2>&1; then
+    echo "Caddy can reach VictoriaLogs at $ip" >&2
+    return 1
+  fi
+}
+
 write_env() { # owner-id target
   (umask 077; printf 'DUSK_LOGS_OWNER_GITHUB_ID=%s\n' "$1" >"$2")
 }
@@ -99,6 +170,8 @@ preflight() { # owner-id
   [[ "$1" =~ ^[1-9][0-9]{0,18}$ ]] || die "--owner-id must be the owner's numeric GitHub user ID"
   local f s
   for f in "${FILES[@]}"; do [ -f "$HERE/$f" ] || die "missing source: $HERE/$f"; done
+  check_staging
+  command -v python3 >/dev/null || die "python3 is required"
   for f in grafana-admin-password grafana-github-client-id grafana-github-client-secret; do
     [ -s "$ETC/$f" ] || die "missing or empty secret file: $ETC/$f (see the runbook)"
     s="$(stat -c '%a %u %g' "$ETC/$f")"
@@ -106,6 +179,10 @@ preflight() { # owner-id
   done
   load_base
   grafana_ready || die "Grafana is not healthy before the change; fix that first"
+  network_ok || die "refusing to adopt the existing network $NETWORK"
+  loopback_only "$GRAFANA"
+  loopback_only "$VICTORIA"
+  check_accounts
 
   local want got
   want="$(getent ahostsv4 "$API_HOST" | awk 'NR==1{print $1}')"
@@ -140,7 +217,13 @@ restore() {
   caddy_compose "" up -d --no-deps caddy || failed=1
   grafana_compose "" up -d --no-deps --no-build grafana || failed=1
   grafana_ready || failed=1
-  if docker network inspect "$NETWORK" >/dev/null 2>&1; then docker network rm "$NETWORK" >/dev/null || failed=1; fi
+  if docker network inspect "$NETWORK" >/dev/null 2>&1; then
+    if network_ok; then
+      docker network rm "$NETWORK" >/dev/null || failed=1
+    else
+      echo "WARNING: left network $NETWORK in place; inspect it by hand" >&2
+    fi
+  fi
   expect "$API_HOST" /api/v1/commands 401 || failed=1
   return "$failed"
 }
@@ -155,7 +238,9 @@ apply() { # owner-id
   write_env "$1" "$ENV_FILE"
   printf 'BASE_GRAFANA=%q\nBASE_CADDY=%q\nGRAFANA_PROJECT=%q\nCADDY_PROJECT=%q\n' \
     "$BASE_GRAFANA" "$BASE_CADDY" "$GRAFANA_PROJECT" "$CADDY_PROJECT" >"$DEST/base.env"
-  docker network inspect "$NETWORK" >/dev/null 2>&1 || docker network create --internal "$NETWORK" >/dev/null
+  local before
+  before="$(bindings)"
+  docker network inspect "$NETWORK" >/dev/null 2>&1 || docker network create --driver bridge --internal "$NETWORK" >/dev/null
 
   if grafana_compose "$DEST" up -d --no-deps --no-build grafana \
     && grafana_ready \
@@ -163,7 +248,9 @@ apply() { # owner-id
     && expect "$API_HOST" /api/v1/commands 401 \
     && expect "$API_HOST" /docs 200 \
     && expect "$LOGS_HOST" /api/user 401 \
-    && expect "$LOGS_HOST" /metrics 403; then
+    && expect "$LOGS_HOST" /metrics 403 \
+    && check_isolation \
+    && [ "$(bindings)" = "$before" ]; then
     echo "APPLY OK. Now sign in at https://$LOGS_HOST and run the external checks in the runbook."
     return 0
   fi
@@ -175,7 +262,10 @@ apply() { # owner-id
 rollback() {
   need_root
   load_base
+  local before
+  before="$(bindings)"
   restore || die "rollback incomplete; follow the runbook's break-glass steps" 2
+  [ "$(bindings)" = "$before" ] || die "host port bindings changed during rollback; inspect them" 2
   echo "ROLLBACK OK (Grafana data, secrets, certificates and DNS are unchanged)"
 }
 

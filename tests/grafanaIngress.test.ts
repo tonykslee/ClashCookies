@@ -26,7 +26,11 @@ describe("Grafana ingress configuration", () => {
       expect(compose).not.toContain("victoria");
       expect(compose).toContain("external: true");
     }
-    expect(read(`${DIR}/install.sh`)).toContain('docker network create --internal "$NETWORK"');
+    const installer = read(`${DIR}/install.sh`);
+    expect(installer).toContain('docker network create --driver bridge --internal "$NETWORK"');
+    // Skipped by the sandbox below (it needs real root ownership), so pinned here.
+    expect(installer).toMatch(/\n {2}check_staging\n/);
+    expect(installer).toContain("staging must be root-owned and not group/other writable");
   });
 
   it("allows one GitHub account, strictly, with no anonymous access or secret in the repository", () => {
@@ -44,6 +48,7 @@ describe("Grafana ingress configuration", () => {
     expect(site).toContain("/api/datasources/proxy/*");
     expect(site).toContain("/metrics");
     expect(site).toContain("request delete");
+    expect(site).toContain("@urlToken query auth_token=*\n\thandle @urlToken {\n\t\terror 403");
     expect(site.match(/reverse_proxy/g)).toHaveLength(1);
   });
 });
@@ -73,10 +78,22 @@ case "$*" in
   *project.config_files*) case "$2" in *grafana*) echo "${toBash(live)}/observability.yml";; *) echo "${toBash(live)}/ingress.yml";; esac ;;
   *com.docker.compose.project\\"*) case "$2" in *grafana*) echo observability;; *) echo dusk-ingress;; esac ;;
   *Config.Image*) echo caddy-image ;;
+  "network inspect"*--format*) echo "\${STUB_SHAPE:-bridge true}" ;;
   "network inspect"*) [ -f "${toBash(base)}/network" ] ;;
   "network create"*) : > "${toBash(base)}/network" ;;
   "network rm"*) rm -f "${toBash(base)}/network" ;;
-  compose*docker-compose.grafana.yml*" up "*) [ "$STUB_FAIL" != grafana-up ] ;;
+  "ps -a --filter network="*)
+    [ -z "$STUB_MEMBER" ] || echo "$STUB_MEMBER"
+    for m in clashcookies-grafana dusk-ingress-caddy; do [ ! -f "${toBash(base)}/member-$m" ] || echo "$m"; done ;;
+  "port clashcookies-grafana") echo "3000/tcp -> \${STUB_BIND:-127.0.0.1}:3000" ;;
+  "port clashcookies-victoria-logs") echo "9428/tcp -> 127.0.0.1:9428" ;;
+  "port dusk-ingress-caddy") echo "443/tcp -> 0.0.0.0:443" ;;
+  "inspect clashcookies-victoria-logs"*) echo "172.20.0.2 " ;;
+  "exec dusk-ingress-caddy wget"*) [ "$STUB_FAIL" = isolation ] ;;
+  compose*docker-compose.grafana.yml*" up "*) [ "$STUB_FAIL" != grafana-up ] && : > "${toBash(base)}/member-clashcookies-grafana" ;;
+  compose*docker-compose.ingress.yml*" up "*) : > "${toBash(base)}/member-dusk-ingress-caddy" ;;
+  compose*observability.yml*" up "*) rm -f "${toBash(base)}/member-clashcookies-grafana" ;;
+  compose*ingress.yml*" up "*) rm -f "${toBash(base)}/member-dusk-ingress-caddy" ;;
   *) exit 0 ;;
 esac
 `,
@@ -86,6 +103,13 @@ esac
       `#!/bin/sh
 for last; do :; done
 case "$last" in
+  http://127.0.0.1:3000/api/users)
+    read -r credentials
+    [ "$credentials" = 'user = "admin:SECRET_SENTINEL"' ] || exit 22
+    case "$*" in *SECRET_SENTINEL*) exit 99 ;; esac
+    printf '%s' '[{"login":"admin","authLabels":[]},{"login":"owner","authLabels":["GitHub"]}'
+    [ -z "$STUB_ACCOUNT" ] || printf ',{"login":"%s","authLabels":[]}' "$STUB_ACCOUNT"
+    printf ']' ;;
   http://127.0.0.1:3000/*) exit 0 ;;
   https://api.duskhq.xyz/api/v1/commands) printf 401 ;;
   https://api.duskhq.xyz/docs) printf 200 ;;
@@ -104,6 +128,8 @@ case "$2" in
 esac
 `,
     );
+    // Windows resolves python3 to a store placeholder; Linux and the host have the real one.
+    if (process.platform === "win32") writeFileSync(join(stub, "python3"), '#!/bin/sh\nexec python "$@"\n');
     spawnSync("bash", ["-c", 'chmod +x "$0"/*', toBash(stub)]);
     const run = (args: string[], env: Record<string, string> = {}) =>
       spawnSync("bash", ["-c", 'PATH="$(cd "$0" && pwd):$PATH" exec bash "$@"', toBash(stub), `${DIR}/install.sh`, ...args], {
@@ -144,7 +170,7 @@ esac
     const result = box.run(["--apply", `--owner-id=${OWNER}`]);
     expect(result.status).toBe(0);
     const [network, grafana, caddy, ...rest] = box.changes();
-    expect(network).toBe("network create --internal dusk-logs-edge");
+    expect(network).toBe("network create --driver bridge --internal dusk-logs-edge");
     expect(grafana).toMatch(/docker-compose\.grafana\.yml .*up -d --no-deps --no-build grafana$/);
     expect(caddy).toMatch(/docker-compose\.ingress\.yml up -d --no-deps caddy$/);
     expect(rest).toEqual([]);
@@ -152,7 +178,31 @@ esac
     expect(result.stdout + result.stderr).not.toContain("SECRET_SENTINEL");
   });
 
-  it.each(["logs", "grafana-up"])("restores the base configuration when apply fails (%s)", (failure) => {
+  it.each([
+    ["a network that is not internal", { STUB_SHAPE: "bridge false" }, "not an internal bridge"],
+    ["a network with another driver", { STUB_SHAPE: "overlay true" }, "not an internal bridge"],
+    ["a network with a foreign member", { STUB_MEMBER: "clashcookies-app" }, "unexpected member: clashcookies-app"],
+    ["a Grafana port beyond loopback", { STUB_BIND: "0.0.0.0" }, "publishes beyond loopback"],
+    ["an unexpected Grafana account", { STUB_ACCOUNT: "intruder" }, "unexpected local Grafana accounts: intruder"],
+  ])("refuses %s without changing or removing anything", (_name, env, message) => {
+    const box = sandbox();
+    writeFileSync(join(box.base, "network"), "");
+    const result = box.run(["--apply", `--owner-id=${OWNER}`], env as Record<string, string>);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(message);
+    expect(box.changes()).toEqual([]);
+    expect(existsSync(box.dest)).toBe(false);
+  });
+
+  it("rollback leaves a network it does not recognize in place", () => {
+    const box = sandbox();
+    box.run(["--apply", `--owner-id=${OWNER}`]);
+    const result = box.run(["--rollback"], { STUB_MEMBER: "something-else" });
+    expect(result.stderr).toContain("left network dusk-logs-edge in place");
+    expect(existsSync(join(box.base, "network"))).toBe(true);
+  });
+
+  it.each(["logs", "grafana-up", "isolation"])("restores the base configuration when apply fails (%s)", (failure) => {
     const box = sandbox();
     const result = box.run(["--apply", `--owner-id=${OWNER}`], { STUB_FAIL: failure });
     expect(result.status).toBe(1);

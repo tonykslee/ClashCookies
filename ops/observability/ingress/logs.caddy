@@ -5,6 +5,9 @@
 # sign-up, anonymous sharing, metrics and raw datasource proxying off the public side. Those stay
 # reachable over the SSH tunnel, which does not pass through Caddy.
 {$DUSK_LOGS_SITE} {
+	# Empty in production (public certificate). The disposable test sets "tls internal".
+	{$DUSK_LOGS_TLS}
+
 	# Same rule as the API: the request (OAuth codes, headers, caller address) is never written.
 	log {
 		output stdout
@@ -33,6 +36,13 @@
 
 	# Path matching is case-insensitive and applied to the decoded, cleaned path.
 	@closed path /metrics /metrics/* /api/health /signup /signup/* /invite /invite/* /verify /verify/* /api/user/signup /api/user/signup/* /api/user/invite/* /api/user/password/send-reset-email /api/user/password/reset /user/password/* /api/snapshots /api/snapshots/* /api/snapshots-delete/* /dashboard/snapshot/* /public-dashboards/* /api/public/* /api/datasources/proxy/* /api/live/* /render/*
+	# Grafana writes a URL auth_token into its own log when authentication fails, and nothing
+	# legitimate here sends one.
+	@urlToken query auth_token=*
+	handle @urlToken {
+		error 403
+	}
+
 	@passwordLogin {
 		not method GET HEAD
 		path /login /login/* /api/login /api/login/*
