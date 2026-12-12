@@ -18,6 +18,7 @@ export const BOT_LOG_CHANNEL_TYPES = [
   "bases-checked",
   "mail-posted",
   "mail-confirmed",
+  "fwa-police-mirror",
 ] as const;
 export type BotLogChannelType = (typeof BOT_LOG_CHANNEL_TYPES)[number];
 export const SIMPLE_BOT_LOG_CHANNEL_TYPES = [
@@ -38,6 +39,7 @@ export const ROUTED_BOT_LOG_CHANNEL_TYPES = [
   "bases-checked",
   "mail-posted",
   "mail-confirmed",
+  "fwa-police-mirror",
 ] as const;
 export type RoutedBotLogChannelType =
   (typeof ROUTED_BOT_LOG_CHANNEL_TYPES)[number];
