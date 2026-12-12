@@ -10,6 +10,11 @@ import {
 } from "../src/helper/nativeHeatMapRefCandidate";
 import { FWA_WAR_MEMBERS_SOURCE_CONTRACT_VERSION } from "../src/services/fwa-feeds/FwaWarMembersSourceEvidence";
 import { NativeHeatMapRefObservationCandidateService } from "../src/services/NativeHeatMapRefObservationCandidateService";
+import {
+  buildCanonicalRevalidationInput,
+  buildNativeHeatMapReferencePreview,
+  validatePublishableCandidate,
+} from "../src/services/NativeHeatMapReferencePublicationService";
 import { fakeRetainedObservationDb } from "./helpers/fakeRetainedObservationDb";
 
 const evaluationAt = new Date("2026-11-21T00:00:00.000Z");
@@ -351,38 +356,186 @@ describe("NativeHeatMapRefObservationCandidateService", () => {
 });
 
 /**
- * #2296 freshness investigation. These pin CURRENT behaviour, including a known source-selection limitation:
- * observations are deduplicated by (clanTag, rosterFingerprint) and ordered by first sighting.
+ * #2296 roster freshness. Observations are deduplicated by (clanTag, rosterFingerprint), so selection orders them by
+ * the latest time the source was seen serving each one: first sighting, quality revision or matchup-capture run.
  */
 describe("identical-roster freshness", () => {
-  const at = (iso: string) => new Date(iso);
-  const eraPolicy30d = { ...eraPolicy, eraStartIso: "2026-10-22T00:00:00.000Z" };
-  const generate = (rows: unknown[]) => serviceWithRows(rows).service.generate({ evaluationAt, eraPolicy: eraPolicy30d, replay: true });
+  const window = { ...eraPolicy, eraStartIso: "2026-10-22T00:00:00.000Z", eraEndIso: evaluationAt.toISOString() };
+  const longAgo = "2026-10-01T00:00:00.000Z";
+  const run = (firstSeenAt: string, lastSeenAt = firstSeenAt, clanTag = "#CLANA") => ({
+    clanTag,
+    firstSeenAt: new Date(firstSeenAt),
+    lastSeenAt: new Date(lastSeenAt),
+  });
+  const roster = (id: string, firstSeenAt: string, overrides: Record<string, unknown> = {}, evidence?: ReturnType<typeof makeEvidence>[]) =>
+    makeObservation("#CLANA", firstSeenAt, `roster-${id}`, evidence ?? [makeEvidence("#CLANA", firstSeenAt, `${id}-quality`)], {
+      id,
+      ...overrides,
+    });
+  const generate = (rows: unknown[], options: Record<string, unknown> = {}, submittedAt: string | null = null) => {
+    const catalog = [{ clanTag: "#CLANA", lastSeenAt: evaluationAt, weightSubmitDate: submittedAt ? new Date(submittedAt) : null }];
+    const service = new NativeHeatMapRefObservationCandidateService(
+      fakeRetainedObservationDb(rows, catalog).db,
+      vi.fn().mockResolvedValue(new Map()),
+      { now: () => evaluationAt },
+    );
+    return service.generate({ evaluationAt, eraPolicy: window, sampleThreshold: 1, ...options });
+  };
+  const selected = async (rows: unknown[], options?: Record<string, unknown>, submittedAt?: string) => {
+    const artifact = await generate(rows, options, submittedAt);
+    expect(validateNativeReferenceCandidateArtifact(artifact)).toBe(true);
+    return artifact.observationAggregation!.selectedObservations;
+  };
 
-  it("ages out an unchanged roster unless a new quality revision (such as a new opponent) confirms it", async () => {
-    const firstSeen = "2026-10-01T00:00:00.000Z";
-    const unconfirmed = makeObservation("#CLANA", firstSeen);
-    expect((await generate([unconfirmed])).observationAggregation!.selectedObservations).toEqual([]);
+  it("expires an unchanged roster that nothing inside the window confirms", async () => {
+    expect(await selected([roster("a", longAgo)])).toEqual([]);
+    expect(await selected([roster("a", longAgo, { matchupSightings: [run(longAgo, "2026-10-21T00:00:00.000Z")] })])).toEqual([]);
+  });
 
-    const confirmed = makeObservation("#CLANA", firstSeen, "roster", [
-      makeEvidence("#CLANA", firstSeen, "old-opponent"),
+  it("keeps an unchanged roster confirmed by a new quality revision", async () => {
+    const confirmed = roster("a", longAgo, {}, [
+      makeEvidence("#CLANA", longAgo, "old-opponent"),
       makeEvidence("#CLANA", "2026-11-20T00:00:00.000Z", "new-opponent"),
     ]);
-    expect((await generate([confirmed])).observationAggregation!.selectedObservations[0]).toMatchObject({
+    expect((await selected([confirmed]))[0]).toMatchObject({
+      status: "QUALIFYING",
+      firstObservedAtIso: longAgo,
       lastConfirmedAtIso: "2026-11-20T00:00:00.000Z",
-      firstObservedAtIso: firstSeen,
     });
   });
 
-  it("selects the newer-first-seen roster after a clan reverts to an earlier exact roster (known limitation)", async () => {
-    const rosterA = makeObservation("#CLANA", "2026-11-01T00:00:00.000Z", "roster-a", [
+  it("selects A after A, B, A when a new quality revision confirms the return", async () => {
+    const a = roster("a", "2026-11-01T00:00:00.000Z", {}, [
       makeEvidence("#CLANA", "2026-11-01T00:00:00.000Z", "a-first"),
-      // The source served A again after B; this revision confirms A but does not re-order it.
       makeEvidence("#CLANA", "2026-11-20T00:00:00.000Z", "a-again"),
-    ], { id: "a" });
-    const rosterB = makeObservation("#CLANA", "2026-11-10T00:00:00.000Z", "roster-b", undefined, { id: "b" });
-    const selected = (await generate([rosterA, rosterB])).observationAggregation!.selectedObservations;
-    expect(at(selected[0]!.firstObservedAtIso)).toEqual(at("2026-11-10T00:00:00.000Z"));
-    expect(selected[0]!.observationId).toBe("b");
+    ]);
+    const b = roster("b", "2026-11-10T00:00:00.000Z");
+    expect((await selected([a, b]))[0]).toMatchObject({ observationId: "a", lastConfirmedAtIso: "2026-11-20T00:00:00.000Z" });
+  });
+
+  it("selects A after A, B, A when only matchup capture saw the return", async () => {
+    const a = roster("a", "2026-11-01T00:00:00.000Z", {
+      matchupSightings: [run("2026-11-01T00:00:00.000Z", "2026-11-09T00:00:00.000Z"), run("2026-11-18T00:00:00.000Z")],
+    });
+    const b = roster("b", "2026-11-10T00:00:00.000Z", { matchupSightings: [run("2026-11-10T00:00:00.000Z", "2026-11-17T00:00:00.000Z")] });
+    expect((await selected([a, b]))[0]).toMatchObject({ observationId: "a", lastConfirmedAtIso: "2026-11-18T00:00:00.000Z" });
+    // Without capture there is no record of the return, so B remains the latest confirmed roster.
+    expect((await selected([{ ...a, matchupSightings: undefined }, b]))[0]).toMatchObject({ observationId: "b" });
+  });
+
+  it("keeps a roster that one unbroken capture run still confirms, without treating its weights as new", async () => {
+    const a = roster("a", longAgo, { matchupSightings: [run(longAgo, "2026-11-20T00:00:00.000Z")] });
+    const artifact = await generate([a]);
+    expect(artifact.observationAggregation!.selectedObservations[0]).toMatchObject({
+      status: "QUALIFYING",
+      firstObservedAtIso: longAgo,
+      lastConfirmedAtIso: "2026-11-20T00:00:00.000Z",
+      weightAge: { class: "AGE_UNKNOWN", changedWeightCount: 0 },
+    });
+    expect(validateNativeReferenceCandidateArtifact(artifact)).toBe(true);
+    expect(artifact.observationAggregation!.lineage[0]!.qualityEvidenceIds).toEqual(["#CLANA-evidence-a-quality"]);
+    expect((await selected([a], {}, "2026-09-01T00:00:00.000Z"))[0]).toMatchObject({
+      status: "EXCLUDED",
+      reasonCode: "weights_stale",
+    });
+  });
+
+  it("does not let a reverted roster's earlier weights count as changed", async () => {
+    const a = roster("a", longAgo, { matchupSightings: [run("2026-11-18T00:00:00.000Z")] });
+    const b = roster("b", "2026-11-10T00:00:00.000Z");
+    b.members = makeMembers("#CLANA", 171_000, "b");
+    expect((await selected([a, b], {}, "2026-09-01T00:00:00.000Z"))[0]).toMatchObject({
+      observationId: "a",
+      reasonCode: "weights_stale",
+      weightAge: { changeEvidenceObservationIds: [] },
+    });
+  });
+
+  it("keeps a confirmed roster excluded when its newest quality revision conflicts", async () => {
+    const a = roster("a", longAgo, { matchupSightings: [run("2026-11-18T00:00:00.000Z")] }, [
+      makeEvidence("#CLANA", longAgo, "clean"),
+      makeEvidence("#CLANA", "2026-10-02T00:00:00.000Z", "conflict", { structuralStatus: "CONFLICTING" }),
+    ]);
+    expect((await selected([a]))[0]).toMatchObject({ status: "EXCLUDED", reasonCode: "quality_conflict" });
+  });
+
+  it("fails closed when two rosters are confirmed at the same instant", async () => {
+    const artifact = await generate([
+      roster("a", "2026-11-01T00:00:00.000Z", { matchupSightings: [run("2026-11-18T00:00:00.000Z")] }),
+      roster("b", "2026-11-10T00:00:00.000Z", { matchupSightings: [run("2026-11-18T00:00:00.000Z")] }),
+    ]);
+    expect(artifact.observationAggregation!.coverageStatus).toBe("AMBIGUOUS");
+    expect(artifact.diagnostics.every((diagnostic) => diagnostic.status === "UNKNOWN")).toBe(true);
+    expect(validateNativeReferenceCandidateArtifact(artifact)).toBe(true);
+  });
+
+  it.each([
+    ["starts after the cutoff", run("2026-11-22T00:00:00.000Z")],
+    ["straddles the cutoff with no confirmation inside the window", run(longAgo, "2026-11-22T00:00:00.000Z")],
+    ["ends before it starts", run("2026-11-20T00:00:00.000Z", "2026-11-19T00:00:00.000Z")],
+    ["belongs to another clan", run("2026-11-18T00:00:00.000Z", "2026-11-18T00:00:00.000Z", "#OTHER")],
+  ])("ignores a capture run that %s", async (_label, sighting) => {
+    expect(await selected([roster("a", longAgo, { matchupSightings: [sighting] })])).toEqual([]);
+  });
+
+  it("is unchanged at the same cutoff after an in-window run advances", async () => {
+    const at = (lastSeenAt: string) => [roster("a", longAgo, { matchupSightings: [run("2026-11-18T00:00:00.000Z", lastSeenAt)] })];
+    const before = await generate(at("2026-11-20T00:00:00.000Z"));
+    expect((await generate(at("2026-11-25T00:00:00.000Z"))).contentFingerprint).toBe(before.contentFingerprint);
+  });
+
+  it("cannot reconstruct a confirmation once the only confirming run advances past the cutoff", async () => {
+    const at = (lastSeenAt: string) => [roster("a", longAgo, { matchupSightings: [run(longAgo, lastSeenAt)] })];
+    const generated = await generate(at("2026-11-20T00:00:00.000Z"), { sampleThreshold: undefined });
+    const revalidation = buildCanonicalRevalidationInput(generated);
+
+    const unchanged = await generate(at("2026-11-20T00:00:00.000Z"), revalidation);
+    expect(unchanged.contentFingerprint).toBe(generated.contentFingerprint);
+
+    const advanced = await generate(at("2026-11-21T00:30:00.000Z"), revalidation);
+    expect(advanced.observationAggregation!.selectedObservations).toEqual([]);
+    expect(advanced.contentFingerprint).not.toBe(generated.contentFingerprint);
+  });
+
+  it.each(["2026-11-20T00:00:00.000Z", "2026-11-19T00:00:00.000Z"])(
+    "never adopts a candidate-supplied confirmation of %s, although a stored run covers it",
+    async (claimed) => {
+      const rows = (lastSeenAt: string) => [roster("a", longAgo, { matchupSightings: [run(longAgo, lastSeenAt)] })];
+      const genuine = await generate(rows("2026-11-20T00:00:00.000Z"), { sampleThreshold: undefined });
+      const aggregation = genuine.observationAggregation!;
+      const { contentFingerprint: _fingerprint, ...payload } = {
+        ...genuine,
+        observationAggregation: {
+          ...aggregation,
+          selectedObservations: aggregation.selectedObservations.map((row) => ({ ...row, lastConfirmedAtIso: claimed })),
+          lineage: aggregation.lineage.map((row) => ({ ...row, lastConfirmedAtIso: claimed })),
+        },
+      };
+      const fabricated = { ...payload, contentFingerprint: computeNativeReferenceCandidateContentFingerprint(payload) };
+      // Internally consistent, so only regeneration from retained rows can expose it.
+      expect(validateNativeReferenceCandidateArtifact(fabricated)).toBe(true);
+
+      const rebuilt = await generate(rows("2026-11-21T00:30:00.000Z"), buildCanonicalRevalidationInput(fabricated));
+      expect(rebuilt.observationAggregation!.selectedObservations).toEqual([]);
+      expect(rebuilt.contentFingerprint).not.toBe(fabricated.contentFingerprint);
+    },
+  );
+
+  it("publishes lineage for a roster confirmed only by capture", async () => {
+    const rows = Array.from({ length: 5 }, (_, index) => {
+      const clanTag = `#CLAN${index}`;
+      return makeObservation(clanTag, longAgo, undefined, undefined, {
+        matchupSightings: [run("2026-11-18T00:00:00.000Z", "2026-11-18T00:00:00.000Z", clanTag)],
+      });
+    });
+    const service = new NativeHeatMapRefObservationCandidateService(fakeRetainedObservationDb(rows).db, vi.fn(), {
+      now: () => evaluationAt,
+    });
+    const artifact = await service.generate({ evaluationAt, eraPolicy: window });
+    expect(validatePublishableCandidate(artifact)).toBeNull();
+    expect(buildNativeHeatMapReferencePreview(artifact).lineage[0]!.weightProvenance.weightAge).toMatchObject({
+      rosterFirstObservedAtIso: longAgo,
+      rosterLastConfirmedAtIso: "2026-11-18T00:00:00.000Z",
+    });
   });
 });
