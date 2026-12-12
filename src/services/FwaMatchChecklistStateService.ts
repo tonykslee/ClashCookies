@@ -1,3 +1,8 @@
+import {
+  FWA_BASES_CARRIED_FORWARD_LABEL,
+  formatFwaBasesCarryoverDeltaSuffix,
+  resolveFwaBasesCarryoverDecision,
+} from "./fwa/FwaBasesCarryoverService";
 import { Client } from "discord.js";
 import { prisma } from "../prisma";
 import { CoCService } from "./CoCService";
@@ -1378,17 +1383,37 @@ async function buildFwaMatchBasesRenderStateForGuild(params: {
         : currentBaseSwapCompleted
           ? "base_swap_completed"
         : "none";
+    // Precedence: base issues > fresh human completion > derived carryover > normal full check.
+    const carryover =
+      issueSummary.hasIssues || allGoodCompletion || !activeCurrentWar
+        ? null
+        : await resolveFwaBasesCarryoverDecision({
+            guildId: params.guildId,
+            clanTag,
+            warId: activeCurrentWar.warId ?? null,
+            opponentTag: activeCurrentWar.opponentTag ?? null,
+            prepStartTime: activeCurrentWar.prepStartTime ?? null,
+            startTime: activeCurrentWar.startTime ?? null,
+            matchType,
+          });
+    const carriedForward = carryover?.status === "carried_forward";
     const visibleReaction = issueSummary.hasIssues || Boolean(allGoodCompletion);
     const basesStatus = issueSummary.hasIssues
       ? "issues"
       : allGoodCompletion
         ? "all_good"
-        : "not_checked";
+        : carriedForward
+          ? "carried_forward"
+          : "not_checked";
     const statusText = issueSummary.hasIssues
       ? `${issueSummary.statusText}${issueLink ? `: [base-swap post](${issueLink})` : ""}`
       : allGoodCompletion
         ? "\u2705 Bases checked and all good"
-        : "\u274c Bases not checked";
+        : carriedForward
+          ? FWA_BASES_CARRIED_FORWARD_LABEL
+          : carryover?.status === "delta_required"
+            ? `\u274c Bases not checked \u00b7 ${formatFwaBasesCarryoverDeltaSuffix(carryover.incoming)}`
+            : "\u274c Bases not checked";
     console.debug(
       `[fwa_checklist_bases_row] guildId=${params.guildId} clanTag=${clanTag} visibleReaction=${visibleReaction} matchSource=${effectiveMatchState.inferred ? "inferred" : "confirmed"} matchType=${matchType} outcome=${outcome ?? "none"} persistedOutcome=${persistedSyncRow?.outcome ?? persistedSyncRow?.lastKnownOutcome ?? "none"} syncIdentitySource=${rowSyncIdentitySource} syncMessageId=${rowSyncIdentity ?? "missing"} baseSwapReason=${baseSwapSource} baseSwapSyncMessageId=${currentBaseSwapSyncIdentity ?? "missing"} completionReason=${completionSource} finalStatus=${basesStatus}`,
     );

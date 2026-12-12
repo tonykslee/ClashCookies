@@ -1,5 +1,6 @@
 import { warStartupReconciliationGate } from "../WarStartupReconciliationGate";
 import { type Client } from "discord.js";
+import { resolveFwaBasesCarryoverDecision } from "./FwaBasesCarryoverService";
 import { dozzleLog } from "../../helper/dozzleLogger";
 import { formatError } from "../../helper/formatError";
 import {
@@ -139,6 +140,20 @@ async function lookupBasesCompletion(input: {
     );
     return { completion: null, failed: true };
   }
+}
+
+/** Purpose: re-run the shared carryover decision so delivery never contradicts the checklist. */
+async function isBasesCheckCarriedForward(candidate: FwaBasesChecklistReminderCandidate): Promise<boolean> {
+  const decision = await resolveFwaBasesCarryoverDecision({
+    guildId: candidate.guildId,
+    clanTag: candidate.clanTag,
+    warId: candidate.warId,
+    opponentTag: candidate.opponentTag,
+    prepStartTime: candidate.prepStartTime,
+    startTime: candidate.battleDayStart,
+    matchType: candidate.matchType,
+  });
+  return decision.status === "carried_forward";
 }
 
 async function releaseClaimedReminderMarker(input: {
@@ -320,6 +335,14 @@ export class FwaBasesChecklistReminderSchedulerService {
           continue;
         }
 
+        if (await isBasesCheckCarriedForward(candidate)) {
+          skipped += 1;
+          dozzleLog.info(
+            `[fwa bases-check reminder] reminder_skipped guild=${candidate.guildId} clan=${candidate.clanTag} bucketHours=${candidate.dueBucketHours} destinationChannelId=${candidate.destinationChannelId ?? "missing"} reason=bases_check_carried_forward`,
+          );
+          continue;
+        }
+
         const claimed = await trackedMessageService
           .claimFwaBasesChecklistReminderMarker({
             guildId: candidate.guildId,
@@ -372,6 +395,15 @@ export class FwaBasesChecklistReminderSchedulerService {
           continue;
         }
 
+        if (await isBasesCheckCarriedForward(candidate)) {
+          skipped += 1;
+          await releaseClaimedReminderMarker({ candidate, claimCreatedAtIso });
+          dozzleLog.info(
+            `[fwa bases-check reminder] reminder_skipped guild=${candidate.guildId} clan=${candidate.clanTag} bucketHours=${candidate.dueBucketHours} destinationChannelId=${candidate.destinationChannelId ?? "missing"} reason=bases_check_carried_forward_after_claim`,
+          );
+          continue;
+        }
+
         if (!candidate.destinationChannelId) {
           skipped += 1;
           dozzleLog.warn(
@@ -410,6 +442,15 @@ export class FwaBasesChecklistReminderSchedulerService {
           await releaseClaimedReminderMarker({ candidate, claimCreatedAtIso });
           dozzleLog.info(
             `[fwa bases-check reminder] reminder_skipped guild=${candidate.guildId} clan=${candidate.clanTag} bucketHours=${candidate.dueBucketHours} destinationChannelId=${candidate.destinationChannelId} reason=bases_completion_exists_before_send syncIdentitySource=${currentSyncIdentitySource} syncMessageId=${currentSyncIdentity ?? "missing"} completionMessageId=${completionBeforeSend.messageId}`,
+          );
+          continue;
+        }
+
+        if (await isBasesCheckCarriedForward(candidate)) {
+          skipped += 1;
+          await releaseClaimedReminderMarker({ candidate, claimCreatedAtIso });
+          dozzleLog.info(
+            `[fwa bases-check reminder] reminder_skipped guild=${candidate.guildId} clan=${candidate.clanTag} bucketHours=${candidate.dueBucketHours} destinationChannelId=${candidate.destinationChannelId} reason=bases_check_carried_forward_before_send`,
           );
           continue;
         }

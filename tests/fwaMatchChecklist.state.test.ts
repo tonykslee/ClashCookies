@@ -32,6 +32,17 @@ vi.mock("../src/prisma", () => ({
   prisma: prismaMock,
 }));
 
+const carryoverMock = vi.hoisted(() => ({
+  resolve: vi.fn(),
+}));
+
+vi.mock("../src/services/fwa/FwaBasesCarryoverService", async () => {
+  const actual = await vi.importActual<typeof import("../src/services/fwa/FwaBasesCarryoverService")>(
+    "../src/services/fwa/FwaBasesCarryoverService",
+  );
+  return { ...actual, resolveFwaBasesCarryoverDecision: carryoverMock.resolve };
+});
+
 vi.mock("../src/services/CoCService", () => ({
   CoCService: vi.fn().mockImplementation(() => ({})),
 }));
@@ -1440,6 +1451,82 @@ describe("FwaMatchChecklistStateService checklist expiry", () => {
       warId: 1001,
       warStartTime: currentWarStartTime,
       opponentTag: "#OPP1",
+    });
+  });
+
+  describe("FWA Bases carryover rendering", () => {
+    async function render() {
+      prismaMock.trackedClan.findMany.mockResolvedValue([
+        { tag: "#PYPY", clanBadge: "<:rr:111>", name: "Alpha", shortName: "A" },
+      ]);
+      prismaMock.currentWar.findMany.mockResolvedValue([
+        {
+          clanTag: "#PYPY",
+          warId: 1001,
+          prepStartTime: new Date("2026-05-13T13:00:00.000Z"),
+          startTime: new Date("2026-05-13T18:00:00.000Z"),
+          endTime: new Date("2026-05-14T18:00:00.000Z"),
+          opponentTag: "#OPP1",
+          matchType: "FWA",
+          inferredMatchType: null,
+          outcome: null,
+          state: "preparation",
+        },
+      ]);
+      vi.mocked(trackedMessageService.resolveLatestActiveSyncPost).mockResolvedValue(null);
+      vi.mocked(trackedMessageService.resolveLatestRelevantSyncPostForClanWar).mockResolvedValue(null);
+      vi.mocked(trackedMessageService.findLatestActiveFwaBaseSwapTrackedMessageForClan).mockResolvedValue(null);
+      vi.mocked(trackedMessageService.findLatestFwaMatchChecklistBasesCompletionForClan).mockResolvedValue(null);
+      vi.spyOn(trackedMessageService, "findLatestActiveFwaMatchChecklistBasesCompletionForClan").mockResolvedValue(null);
+      return buildFwaMatchChecklistRenderStateForGuild({
+        cocService: { getCurrentWar: vi.fn().mockResolvedValue(null) } as any,
+        guildId: "guild-1",
+        client: {} as any,
+        viewType: "Bases",
+      });
+    }
+
+    it("renders carried-forward status for an identical roster", async () => {
+      carryoverMock.resolve.mockResolvedValue({ status: "carried_forward", originWarId: 900, carriedWarCount: 1 });
+      const state = await render();
+      expect(state.rows[0].basesStatus).toBe("carried_forward");
+      expect(state.rows[0].compactCopyLine).toContain("Base check not required (carried forward)");
+      expect(state.rows[0].compactCopyLine).not.toContain("Bases not checked");
+      expect(carryoverMock.resolve).toHaveBeenCalledWith(
+        expect.objectContaining({ guildId: "guild-1", clanTag: "#PYPY", warId: 1001, opponentTag: "#OPP1", matchType: "FWA" }),
+      );
+    });
+
+    it("lists only incoming players for a changed roster and keeps the row unchecked", async () => {
+      carryoverMock.resolve.mockResolvedValue({
+        status: "delta_required",
+        originWarId: 900,
+        incoming: [{ playerTag: "#JJJJ", position: 7, playerName: "Newbie" }],
+      });
+      const state = await render();
+      expect(state.rows[0].basesStatus).toBe("not_checked");
+      expect(state.rows[0].compactCopyLine).toContain("❌ Bases not checked · Check new: #7 Newbie");
+    });
+
+    it("never consults carryover when a fresh completion already exists", async () => {
+      carryoverMock.resolve.mockClear();
+      carryoverMock.resolve.mockResolvedValue({ status: "carried_forward", originWarId: 900, carriedWarCount: 1 });
+      prismaMock.trackedClan.findMany.mockResolvedValue([
+        { tag: "#PYPY", clanBadge: "<:rr:111>", name: "Alpha", shortName: "A" },
+      ]);
+      await render();
+      vi.mocked(trackedMessageService.findLatestFwaMatchChecklistBasesCompletionForClan).mockResolvedValue({
+        metadata: { kind: "bases_completion", checked: true },
+      } as any);
+      carryoverMock.resolve.mockClear();
+      const state = await buildFwaMatchChecklistRenderStateForGuild({
+        cocService: { getCurrentWar: vi.fn().mockResolvedValue(null) } as any,
+        guildId: "guild-1",
+        client: {} as any,
+        viewType: "Bases",
+      });
+      expect(state.rows[0].basesStatus).toBe("all_good");
+      expect(carryoverMock.resolve).not.toHaveBeenCalled();
     });
   });
 

@@ -142,7 +142,7 @@ export type FwaMatchChecklistTrackedRow = {
   badgeEmojiId: string | null;
   badgeEmojiName: string | null;
   badgeEmojiInline: string;
-  basesStatus?: "not_checked" | "issues" | "all_good" | "skipped" | null;
+  basesStatus?: "not_checked" | "issues" | "all_good" | "skipped" | "carried_forward" | null;
   matchType?: "FWA" | "BL" | "MM" | "SKIP" | "UNKNOWN" | null;
   /** True when the displayed match state came from unconfirmed/current or persisted inference. */
   matchStateInferred?: boolean;
@@ -1872,6 +1872,7 @@ function parseFwaMatchChecklistRow(value: unknown): FwaMatchChecklistTrackedRow 
     basesStatusRaw === "not_checked" ||
     basesStatusRaw === "issues" ||
     basesStatusRaw === "all_good" ||
+    basesStatusRaw === "carried_forward" ||
     basesStatusRaw === "skipped"
       ? basesStatusRaw
       : null;
@@ -2902,15 +2903,13 @@ export function applyFwaMatchChecklistBasesCompletionToRow(
     return { ...row };
   }
   const nextStatus = checked ? "all_good" : "not_checked";
+  // A human confirmation/uncheck replaces carried-forward and delta wording with the canonical text.
+  const stripped = row.compactCopyLine
+    .replace(/Base check not required \(carried forward\)/, checked ? "✅ Bases checked and all good" : "❌ Bases not checked")
+    .replace(/(❌ Bases not checked) · Check new: .*?(?= ⚠️|$)/, "$1");
   const nextCompactCopyLine = checked
-    ? row.compactCopyLine.replace(
-        "❌ Bases not checked",
-        "✅ Bases checked and all good",
-      )
-    : row.compactCopyLine.replace(
-        "✅ Bases checked and all good",
-        "❌ Bases not checked",
-      );
+    ? stripped.replace("❌ Bases not checked", "✅ Bases checked and all good")
+    : stripped.replace("✅ Bases checked and all good", "❌ Bases not checked");
   return {
     ...row,
     basesStatus: nextStatus,
@@ -5039,6 +5038,54 @@ export class TrackedMessageService {
       return result(messageId, "ALREADY_CLEARED", committedActor(current));
     }
     return result(messageId, "CLEARED", metadata.checkedByUserId ?? null);
+  }
+
+  /** Purpose: true only when this exact war identity holds an explicit human uncheck (cleared completion marker). */
+  async hasExplicitFwaMatchChecklistBasesUncheck(params: {
+    guildId: string;
+    clanTag: string;
+    warId: string | number;
+    warStartTime: Date;
+    opponentTag: string;
+  }): Promise<boolean> {
+    if (!hasCompleteFwaBasesWarIdentity(params)) return false;
+    const messageId = buildFwaMatchChecklistBasesCompletionKey(params);
+    if (!messageId) return false;
+    const row = await prisma.trackedMessage.findUnique({ where: { messageId } });
+    if (!row || row.status !== TRACKED_MESSAGE_STATUS.REPLACED) return false;
+    if (row.guildId !== String(params.guildId ?? "").trim()) return false;
+    const metadata = parseFwaMatchChecklistBasesCompletionMetadata(row.metadata);
+    return Boolean(metadata) && metadata?.checked === false;
+  }
+
+  /** Purpose: true when any unexpired base-swap post for the clan still reports unresolved base issues. */
+  async hasUnresolvedFwaBaseSwapIssuesForClan(params: {
+    guildId: string;
+    clanTag: string;
+  }): Promise<boolean> {
+    const guildId = String(params.guildId ?? "").trim();
+    const clanTag = normalizeChecklistClanTag(String(params.clanTag ?? ""));
+    if (!guildId || !clanTag) return true;
+    const bare = clanTag.replace(/^#/, "");
+    const rows = await prisma.trackedMessage.findMany({
+      where: {
+        guildId,
+        featureType: TRACKED_MESSAGE_FEATURE_TYPE.FWA_BASE_SWAP as any,
+        status: TRACKED_MESSAGE_STATUS.ACTIVE,
+        expiresAt: { gt: new Date() },
+        OR: [
+          { clanTag: { equals: clanTag, mode: "insensitive" } },
+          { clanTag: { equals: bare, mode: "insensitive" } },
+        ],
+      },
+      select: { metadata: true },
+    });
+    return rows.some((row) => {
+      const metadata = parseFwaBaseSwapMetadata(row.metadata);
+      if (!metadata) return false;
+      if (String(metadata.clanKind ?? "FWA").trim().toUpperCase() !== "FWA") return false;
+      return buildFwaBaseSwapIssueSummary(metadata, null).hasIssues;
+    });
   }
 
   async findLatestFwaMatchChecklistBasesCompletionForClan(params: {
