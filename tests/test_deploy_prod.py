@@ -591,6 +591,69 @@ class DeployProdTests(unittest.TestCase):
         result = deploy_prod._run([sys.executable, "-c", f"import sys; sys.stdout.buffer.write({text.encode('utf-8')!r})"])
         self.assertEqual((result.returncode, result.stdout), (0, text))
 
+    def test_every_launcher_ssh_and_scp_call_closes_stdin_unless_it_sends_a_payload(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = self._config(root)
+            config.local.update({"ssh_user": "operator", "ssh_host": "receiver.invalid"})
+            payload = root / "expectation.json"
+            payload.write_text("{}", encoding="utf-8")
+            sent: list[str | None] = []
+
+            def runner(command, **kwargs):
+                sent.append(kwargs.get("input_text"))
+                return deploy_prod.CommandResult(0)
+
+            with patch.object(deploy_prod, "_ssh_args", return_value=["ssh"]):
+                deploy_prod._remote(config, ["true"], runner)
+                deploy_prod._remote(config, ["python3", "-"], runner, input_text="probe source")
+                deploy_prod._remote_shell(config, "true", runner)
+                deploy_prod._publish_private_no_replace(config, payload, "/srv/custody", "expected-identity.json", runner, label="receiver identity expectation")
+            # remote, remote with payload, remote shell, scp staging, finalize
+            self.assertEqual(sent, ["", "probe source", "", "", ""])
+
+    def test_remote_shell_does_not_inherit_a_console_that_never_reaches_end_of_file(self) -> None:
+        """The launcher's own stdin stays open; a child that reads it must still finish."""
+        child = "import sys; sys.exit(len(sys.stdin.read()))"
+        parent = "\n".join((
+            "import sys",
+            "from pathlib import Path",
+            "from unittest.mock import patch",
+            f"sys.path.insert(0, {str(ROOT / 'scripts')!r})",
+            "import deploy_prod",
+            "config = deploy_prod.DeployConfig({'contract': deploy_prod.CONFIG_CONTRACT, 'version': 1, 'repository': 'tonykslee/ClashCookies'}, Path('config.json'), Path.cwd())",
+            f"with patch.object(deploy_prod, '_ssh_args', return_value=[sys.executable, '-c', {child!r}]):",
+            "    deploy_prod._remote_shell(config, 'true', deploy_prod._run, timeout=20)",
+        ))
+        process = subprocess.Popen([sys.executable, "-c", parent], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            # Deliberately leave process.stdin open for the whole run.
+            self.assertEqual(process.wait(timeout=60), 0, process.stderr.read().decode("utf-8", "replace"))
+        finally:
+            process.kill()
+            process.communicate()
+
+    def test_command_timeout_is_reported_as_a_timeout_without_reading_the_command_line(self) -> None:
+        # These words are in the real expectation commands and used to select a
+        # configuration or selector category from the echoed command line.
+        command = [sys.executable, "-c", "import time; time.sleep(30)", "/srv/private/.candidate-expectations/configuration"]
+        result = deploy_prod._run(command, timeout=1)
+        message = deploy_prod._safe_failure("receiver expectation directory creation", result)
+        self.assertEqual(result.timeout_seconds, 1)
+        self.assertEqual(message, "receiver expectation directory creation timed out after 1 seconds with no result; it may already have taken effect")
+        self.assertNotIn("private", result.stderr)
+
+    def test_expectation_publication_failure_retains_the_failed_step(self) -> None:
+        with TemporaryDirectory() as directory:
+            detail = "receiver expectation directory creation timed out after 60 seconds with no result; it may already have taken effect"
+            _config, run, effects, _prompts, manifests = self._flow(directory, "expectation-timeout", expectation_error=deploy_prod.DeployProdError(detail, deploy_prod.EXIT_RECONCILIATION))
+            _code, failure, _stderr = run()
+            self.assertEqual(failure.code, deploy_prod.EXIT_RECONCILIATION)
+            self.assertIn(detail, str(failure))
+            self.assertNotIn("delivery", effects)
+            self.assertEqual([(item["phase"], item["mutationStarted"], item["uncertainFromPhase"]) for item in manifests()], [("reconciliation-required", True, "receiver-expectations-started")])
+            self.assertIn(detail, manifests()[0]["failure"])
+
     def test_command_failure_diagnostic_does_not_echo_secret_output(self) -> None:
         secret = "owner-private-passphrase-sentinel"
         message = deploy_prod._safe_failure("synthetic command", deploy_prod.CommandResult(1, "", secret))
@@ -1056,7 +1119,7 @@ class DeployProdTests(unittest.TestCase):
             with self.assertRaisesRegex(deploy_prod.DeployProdError, "conflicts with preserved dispatch"):
                 deploy_prod._dispatch_workflow(config, "activate-conflict", target, runner, allow_dispatch=False, preserved_dispatch=preserved)
 
-    def _flow(self, directory: str, nonce: str, *, answers=None, migration_required: bool = False, dispatch_error: bool = False, verification_error: bool = False):
+    def _flow(self, directory: str, nonce: str, *, answers=None, migration_required: bool = False, dispatch_error: bool = False, verification_error: bool = False, expectation_error: Exception | None = None):
         """Run the real orchestration with disposable receiver effects."""
         config, candidate, _ = self._fixture(Path(directory), nonce)
         identity = candidate["identity"]
@@ -1104,7 +1167,7 @@ class DeployProdTests(unittest.TestCase):
         def run():
             stderr = io.StringIO()
             code, failure = None, None
-            with patch.object(deploy_prod, "resolve_candidate", return_value=candidate), patch.object(deploy_prod, "_verify_receiver_revision_policy", return_value=dict(PASSING_POLICY)), patch.object(deploy_prod, "_prepare_receiver_expectations", side_effect=effect("expectations", {"expected_identity": "/srv/e.json", "offline_expectation": "/srv/o.json"})), patch.object(deploy_prod.sender, "deliver_exact_artifact_over_ssh", side_effect=effect("delivery", delivery)), patch.object(deploy_prod, "_probe_binding", side_effect=binding_probe), patch.object(deploy_prod, "_publish_request", side_effect=effect("request", None)), patch.object(deploy_prod, "_dispatch_workflow", side_effect=dispatch), patch.object(deploy_prod, "_verify_final", side_effect=verify), contextlib.redirect_stderr(stderr):
+            with patch.object(deploy_prod, "resolve_candidate", return_value=candidate), patch.object(deploy_prod, "_verify_receiver_revision_policy", return_value=dict(PASSING_POLICY)), patch.object(deploy_prod, "_prepare_receiver_expectations", side_effect=expectation_error or effect("expectations", {"expected_identity": "/srv/e.json", "offline_expectation": "/srv/o.json"})), patch.object(deploy_prod.sender, "deliver_exact_artifact_over_ssh", side_effect=effect("delivery", delivery)), patch.object(deploy_prod, "_probe_binding", side_effect=binding_probe), patch.object(deploy_prod, "_publish_request", side_effect=effect("request", None)), patch.object(deploy_prod, "_dispatch_workflow", side_effect=dispatch), patch.object(deploy_prod, "_verify_final", side_effect=verify), contextlib.redirect_stderr(stderr):
                 try:
                     code = deploy_prod.deploy(config, runner=runner, input_fn=answer)
                 except deploy_prod.DeployProdError as error:
