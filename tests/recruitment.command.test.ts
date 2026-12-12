@@ -35,6 +35,7 @@ vi.mock("../src/services/RecruitmentCountdownReminderPreferenceService", () => (
 }));
 
 import { Recruitment, handleRecruitmentModalSubmit } from "../src/commands/Recruitment";
+import { clanRecruitmentProfileService } from "../src/services/ClanRecruitmentProfileService";
 
 function createEditInteraction(input?: { clan?: string; platform?: string }) {
   return {
@@ -251,5 +252,67 @@ describe("/recruitment command", () => {
     expect(interaction.editReply).toHaveBeenCalledWith(
       "Recruitment reminder pings are now disabled for your cooldown timers.",
     );
+  });
+});
+
+describe("/recruitment profile", () => {
+  const profile = (sub: string, values: Record<string, unknown> = {}, guildId: string | null = "guild-1") => ({
+    guildId,
+    user: { id: "user-1" },
+    deferred: false,
+    replied: false,
+    options: {
+      getSubcommandGroup: vi.fn().mockReturnValue("profile"),
+      getSubcommand: vi.fn().mockReturnValue(sub),
+      getString: vi.fn((name: string) => (values[name] as string | undefined) ?? null),
+      getBoolean: vi.fn((name: string) => (values[name] as boolean | undefined) ?? null),
+    },
+    deferReply: vi.fn().mockResolvedValue(undefined),
+    reply: vi.fn().mockResolvedValue(undefined),
+    editReply: vi.fn().mockResolvedValue(undefined),
+  }) as any;
+  const view = { clanTag: "#2QG2C08UP", clanName: "Rising Dawn", shortName: "RD", blacklistType: "A", familyFriendly: null, acceptingRecruits: true, configured: true, updatedByDiscordUserId: null, updatedAt: null };
+
+  it("sets only the supplied fields in the invoking guild, privately and without mentions", async () => {
+    const set = vi.spyOn(clanRecruitmentProfileService, "setProfile").mockResolvedValue(view as any);
+    const interaction = profile("set", { clan: "2QG2C08UP", type: "A", "accepting-recruits": true });
+    await Recruitment.run({} as any, interaction, {} as any);
+    expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+    expect(set).toHaveBeenCalledWith({
+      guildId: "guild-1", clanInput: "2QG2C08UP", actorId: "user-1",
+      blacklistType: "A", familyFriendly: undefined, acceptingRecruits: true,
+    });
+    const reply = interaction.editReply.mock.calls[0][0];
+    expect(reply.content).toContain("Blacklist type: A");
+    expect(reply.allowedMentions).toEqual({ parse: [] });
+  });
+
+  it("lists and views from the invoking guild, and refuses use outside a server", async () => {
+    const list = vi.spyOn(clanRecruitmentProfileService, "listProfiles").mockResolvedValue([{ ...view, configured: false, blacklistType: null, acceptingRecruits: null } as any]);
+    const listed = profile("list");
+    await Recruitment.run({} as any, listed, {} as any);
+    expect(list).toHaveBeenCalledWith("guild-1");
+    expect(listed.editReply.mock.calls[0][0].content).toContain("not configured");
+
+    const get = vi.spyOn(clanRecruitmentProfileService, "getProfile").mockResolvedValue(view as any);
+    await Recruitment.run({} as any, profile("view", { clan: "2QG2C08UP" }), {} as any);
+    expect(get).toHaveBeenCalledWith("guild-1", "2QG2C08UP");
+
+    const dm = profile("list", {}, null);
+    await Recruitment.run({} as any, dm, {} as any);
+    expect(dm.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(list).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports validation failures without exposing internals", async () => {
+    const { ClanRecruitmentProfileError } = await import("../src/services/ClanRecruitmentProfileService");
+    vi.spyOn(clanRecruitmentProfileService, "setProfile").mockRejectedValueOnce(new ClanRecruitmentProfileError("Choose at least one value to change."));
+    const a = profile("set", { clan: "2QG2C08UP" });
+    await Recruitment.run({} as any, a, {} as any);
+    expect(a.editReply).toHaveBeenCalledWith("Choose at least one value to change.");
+    vi.spyOn(clanRecruitmentProfileService, "setProfile").mockRejectedValueOnce(new Error("secret db detail"));
+    const b = profile("set", { clan: "2QG2C08UP", type: "A" });
+    await Recruitment.run({} as any, b, {} as any);
+    expect(b.editReply.mock.calls[0][0]).not.toContain("secret");
   });
 });

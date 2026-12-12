@@ -3363,10 +3363,31 @@ model TicketRecruitment {
   /// posted until it is recorded or abandoned. Closing waits for it (or its short lease) to end.
   uploadToken       String?
   uploadStartedAt   DateTime?
+  /// Applicant preference for a clan blacklist type (A, B or C); null until chosen. Display only.
+  preferredType          String?
+  /// Applicant family-friendly choice: true = required, false = no preference, null = not chosen.
+  familyFriendlyRequired Boolean?
+  preferencesUpdatedAt   DateTime?
   createdAt         DateTime                   @default(now())
   updatedAt         DateTime                   @updatedAt
   ticket            Ticket                     @relation(fields: [ticketId], references: [id], onDelete: Cascade)
   accounts          TicketRecruitmentAccount[]
+}
+
+/// Leadership-configured recruitment suitability of one managed clan in one guild. Sole writer:
+/// ClanRecruitmentProfileService. A null field is explicitly unconfigured; no row means unconfigured.
+model ClanRecruitmentProfile {
+  guildId                String
+  clanTag                String   @db.VarChar(16)
+  /// A, B or C; null = not configured.
+  blacklistType          String?  @db.VarChar(1)
+  familyFriendly         Boolean?
+  acceptingRecruits      Boolean?
+  updatedByDiscordUserId String?
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+
+  @@id([guildId, clanTag])
 }
 
 /// One linked account the applicant intends to join with: a claimed weight and a base screenshot,
