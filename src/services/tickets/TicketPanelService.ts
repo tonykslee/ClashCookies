@@ -16,7 +16,8 @@ import { prisma } from "../../prisma";
 import { TicketConfigService, ticketConfigService } from "./TicketConfigService";
 import { isTicketOpeningEnabled } from "./ticketAvailability";
 import { effectiveTranscriptRouting } from "./ticketTranscriptRouting";
-import { isEmojiUsable, requirePanelChannel, requireRestrictedTranscriptChannel } from "./ticketDiscordChecks";
+import { emojiResolverService } from "../emoji/EmojiResolverService";
+import { PUBLISH_EMOJI_LOOKUP_FAILED, checkTicketEmoji, createApplicationEmojiInventory, type TicketEmojiLookup, requirePanelChannel, requireRestrictedTranscriptChannel } from "./ticketDiscordChecks";
 import { TICKET_LIMITS, TicketConfigError, resolveEmbedColor } from "./ticketValidation";
 
 export const TICKET_PANEL_SELECT_PREFIX = "ticket:open:";
@@ -140,6 +141,7 @@ export class TicketPanelService {
     private readonly db: TicketPanelDb = prisma,
     private readonly config: Pick<TicketConfigService, "getGuildConfig" | "requirePanel"> = ticketConfigService,
     private readonly env: NodeJS.ProcessEnv = process.env,
+    private readonly emojiResolver: TicketEmojiLookup = emojiResolverService,
   ) {}
 
   /** Purpose: create or refresh a panel message under a short-lived publish claim. */
@@ -209,15 +211,29 @@ export class TicketPanelService {
       await requireRestrictedTranscriptChannel(guild, routing.channelId, routing.viewerRoleIds);
     }
     // A deleted custom emoji makes Discord refuse the whole panel, so that option is published
-    // without it and the administrator is told which type to fix.
+    // without it and the administrator is told which type to fix. The emoji inventory is read at most
+    // once for the whole publication; if it cannot be read, nothing is sent or stored, because a
+    // confirmed deletion cannot be told apart from an unread inventory.
     const warnings: string[] = [];
-    const publishable = types.map((type) => {
-      if (!type.emoji || isEmojiUsable(guild, type.emoji)) return type;
-      warnings.push(
-        `Type \`${type.key}\` was published without its emoji because ${type.emoji} is no longer available. Set a new one with \`/ticket type edit key:${type.key} emoji:<emoji>\`, or clear it with \`emoji:none\`.`,
-      );
-      return { ...type, emoji: null };
-    });
+    const publishable: typeof types = [];
+    const inventory = createApplicationEmojiInventory(guild, this.emojiResolver);
+    for (const type of types) {
+      if (!type.emoji) {
+        publishable.push(type);
+        continue;
+      }
+      const checked = await checkTicketEmoji(guild, type.emoji, inventory);
+      if (checked.status === "usable") {
+        publishable.push({ ...type, emoji: checked.token });
+      } else if (checked.status === "lookup_failed") {
+        throw new TicketConfigError(PUBLISH_EMOJI_LOOKUP_FAILED);
+      } else {
+        warnings.push(
+          `Type \`${type.key}\` was published without its emoji because ${type.emoji} is no longer available. Set a new one with \`/ticket type edit key:${type.key} emoji:<emoji>\`, or clear it with \`emoji:none\`.`,
+        );
+        publishable.push({ ...type, emoji: null });
+      }
+    }
     const payload = buildTicketPanelPayload(panel, publishable, this.env, config?.defaultEmbedColor ?? null);
     const { state, recovered } = await this.reconcilePendingSend(guild, panel, token, clock);
 

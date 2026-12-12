@@ -172,7 +172,7 @@ export function validateEmoji(value: string | null | undefined): string | null {
   const unicodeEmoji =
     /^(?:\p{Regional_Indicator}{2}|[#*0-9]️?⃣|\p{Extended_Pictographic}(?:️|\p{Emoji_Modifier}|[\u{E0020}-\u{E007F}]|‍\p{Extended_Pictographic}️?\p{Emoji_Modifier}?)*)$/u;
   if (unicodeEmoji.test(text)) return text;
-  throw new TicketConfigError("Emoji must be a single emoji or a custom emoji such as <:name:123456789012345678>.");
+  throw new TicketConfigError("Emoji must be a Unicode emoji, a custom emoji such as <:name:123456789012345678> or <a:name:123456789012345678>, or the name of one of the bot's application emojis such as `a_cheer` or `:a_cheer:`.");
 }
 
 /** Purpose: parse a free-text list of role mentions or ids into unique role ids. */
