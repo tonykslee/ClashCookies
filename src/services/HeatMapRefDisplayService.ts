@@ -20,6 +20,11 @@ import {
 } from "../helper/heatMapRefAvailability";
 import { resolveHeatMapRefReference } from "../helper/heatMapRefResolver";
 import {
+  isNativeReferenceExpired,
+  nativeReferenceAgeDays,
+  NATIVE_REFERENCE_PROVISIONAL_MAX_AGE_DAYS,
+} from "../helper/nativeHeatMapRefExpiry";
+import {
   summarizeNativeReferenceCoverage,
   type NativeRegenMode,
   type NativeRegenStatus,
@@ -118,6 +123,7 @@ const NATIVE_REGEN_STATUS_LABELS: Record<NativeRegenStatus, string> = {
   running: "in progress",
   retry: "waiting to retry",
   approved: "approved for re-check",
+  refresh: "waiting to re-check",
   published: "published",
   evaluated: "passed, not published",
   held: "held for review",
@@ -132,12 +138,15 @@ function formatNativeRegenStatus(regen: NativeRegenDisplayStatus): string {
   return `automatic rebuild ${mode}${regen.lastStatus ? ` (last check ${NATIVE_REGEN_STATUS_LABELS[regen.lastStatus]})` : ""}`;
 }
 
-/** Whole days only: a finer age would reveal when the sync-driven rebuild ran. */
+/** Whole calendar days only: a finer age would reveal when the sync-driven rebuild ran. */
 function formatNativeReferenceAge(native: NativeHeatMapReferenceRead, now: Date): string {
   const producedAt = native.evaluationAt ?? native.createdAt;
-  if (!producedAt || Number.isNaN(producedAt.getTime())) return "age unknown";
-  const days = Math.floor(Math.max(0, now.getTime() - producedAt.getTime()) / (24 * 60 * 60 * 1000));
-  return days === 0 ? "age under 1 day" : `age ${days} day${days === 1 ? "" : "s"}`;
+  const days = nativeReferenceAgeDays(producedAt, now);
+  if (days === null) return "age unknown";
+  const age = days === 0 ? "age under 1 day" : `age ${days} day${days === 1 ? "" : "s"}`;
+  return isNativeReferenceExpired(producedAt, now)
+    ? `${age} · EXPIRED (over ${NATIVE_REFERENCE_PROVISIONAL_MAX_AGE_DAYS} days, provisional), historical only`
+    : age;
 }
 
 function buildNativeReferenceNotice(

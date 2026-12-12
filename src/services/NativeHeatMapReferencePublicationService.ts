@@ -24,6 +24,7 @@ import {
   type NativeReferenceCandidateArtifact,
   type NativeReferenceBandDiagnostic,
 } from "../helper/nativeHeatMapRefCandidate";
+import { isNativeReferenceExpired } from "../helper/nativeHeatMapRefExpiry";
 import {
   deriveNativeBucketRegistry,
   evaluateCompoGenerationEligibility,
@@ -97,6 +98,8 @@ export type NativeHeatMapReferenceRead = {
   weightScheme?: { schemeId: string; version: string; bucketDefinitionVersion: string; active: boolean };
   /** Readability of the stored generation versus current operational eligibility (never eligible in this slice). */
   eligibility?: CompoGenerationEligibility;
+  /** Older than the provisional maximum age: still readable as history, never eligible for operational use. */
+  expired?: boolean;
   generationId: string | null;
   fenceToken: bigint | null;
   profileVersion: string;
@@ -768,7 +771,7 @@ export class NativeHeatMapReferencePublicationService {
     });
   }
 
-  async readCurrent(input?: { profileId?: string; policyVersion?: string }): Promise<NativeHeatMapReferenceRead> {
+  async readCurrent(input?: { profileId?: string; policyVersion?: string; now?: Date }): Promise<NativeHeatMapReferenceRead> {
     const profileId = input?.profileId ?? NATIVE_REFERENCE_PROFILE_ID;
     const policyVersion = input?.policyVersion ?? NATIVE_REFERENCE_POLICY_VERSION;
     return this.db.$transaction(async (tx) => {
@@ -784,7 +787,8 @@ export class NativeHeatMapReferencePublicationService {
         const schemeFailure = reason === "native_generation_weight_scheme_unknown" || reason === "native_generation_bucket_definition_mismatch";
         return { status: "UNKNOWN", informationalOnly: true, reason, generationId: head.generationId, fenceToken: head.fenceToken, profileVersion: generation.profileVersion, policyVersion, sampleThreshold: generation.sampleThreshold, evaluationAt: generation.evaluationAt, createdAt: generation.createdAt, targets: [], bands: [], ...(schemeFailure ? { eligibility: evaluateCompoGenerationEligibility(interpretation.status === "KNOWN" ? { status: "UNKNOWN", reason } : interpretation) } : {}) };
       }
-      return { status: "CURRENT", informationalOnly: true, reason: null, weightScheme: { schemeId: interpretation.scheme.schemeId, version: interpretation.scheme.version, bucketDefinitionVersion: interpretation.scheme.bucketDefinitionVersion, active: interpretation.active }, eligibility: evaluateCompoGenerationEligibility(interpretation), generationId: generation.generationId, fenceToken: head.fenceToken, profileVersion: generation.profileVersion, policyVersion: generation.policyVersion, sampleThreshold: generation.sampleThreshold, evaluationAt: generation.evaluationAt, createdAt: generation.createdAt, bands: [...generation.bands].sort((left, right) => left.ordinal - right.ordinal).map((band) => ({ weightMinInclusive: band.weightMinInclusive, weightMaxInclusive: band.weightMaxInclusive })), targets: [...generation.targets].sort((left, right) => left.bandOrdinal - right.bandOrdinal || left.bucketId.localeCompare(right.bucketId)).map((target) => ({ bandOrdinal: target.bandOrdinal, bucketId: target.bucketId, status: target.status, targetCount: target.targetCount, qualifyingClanCount: target.qualifyingClanCount, sampleCount: target.sampleCount, reasonCode: target.reasonCode })) };
+      const expired = isNativeReferenceExpired(generation.evaluationAt, input?.now ?? new Date());
+      return { status: "CURRENT", expired, informationalOnly: true, reason: null, weightScheme: { schemeId: interpretation.scheme.schemeId, version: interpretation.scheme.version, bucketDefinitionVersion: interpretation.scheme.bucketDefinitionVersion, active: interpretation.active }, eligibility: evaluateCompoGenerationEligibility(interpretation, { expired }), generationId: generation.generationId, fenceToken: head.fenceToken, profileVersion: generation.profileVersion, policyVersion: generation.policyVersion, sampleThreshold: generation.sampleThreshold, evaluationAt: generation.evaluationAt, createdAt: generation.createdAt, bands: [...generation.bands].sort((left, right) => left.ordinal - right.ordinal).map((band) => ({ weightMinInclusive: band.weightMinInclusive, weightMaxInclusive: band.weightMaxInclusive })), targets: [...generation.targets].sort((left, right) => left.bandOrdinal - right.bandOrdinal || left.bucketId.localeCompare(right.bucketId)).map((target) => ({ bandOrdinal: target.bandOrdinal, bucketId: target.bucketId, status: target.status, targetCount: target.targetCount, qualifyingClanCount: target.qualifyingClanCount, sampleCount: target.sampleCount, reasonCode: target.reasonCode })) };
     }, { isolationLevel: "RepeatableRead" });
   }
 

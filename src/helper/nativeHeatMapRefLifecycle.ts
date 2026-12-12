@@ -9,6 +9,8 @@ export type NativeRegenMode = "disabled" | "evaluate_only" | "publish";
 
 export const NATIVE_HEATMAPREF_REGEN_MODE_KEY = "native_heatmapref_regen_mode";
 export const NATIVE_HEATMAPREF_REGEN_STATE_KEY = "native_heatmapref_regen_state";
+export const NATIVE_HEATMAPREF_REGEN_ALERT_KEY = "native_heatmapref_regen_alert";
+export const NATIVE_HEATMAPREF_REGEN_APPROVALS_KEY = "native_heatmapref_regen_approvals";
 
 /** Anything other than an explicit known value is disabled. */
 export function parseNativeRegenMode(raw: string | null | undefined): NativeRegenMode {
@@ -21,6 +23,11 @@ export const NATIVE_REGEN_RETRY_DELAYS_MS: readonly number[] = [5 * 60_000, 30 *
 export const NATIVE_REGEN_LEASE_MS = 15 * 60_000;
 /** Retries keep the first cutoff, and publication rejects cutoffs older than 24h, so give up well before that. */
 export const NATIVE_REGEN_RETRY_WINDOW_MS = 12 * 60 * 60_000;
+/** An approved review keeps its cutoff, so it must finish before publication treats that cutoff as a replay (24h). */
+export const NATIVE_REGEN_APPROVAL_WINDOW_MS = 23 * 60 * 60_000;
+/** A full WarMembers sweep takes about 17.5h at default settings; older success means the clan was missed. Provisional. */
+export const NATIVE_REGEN_FEED_MAX_AGE_MS = 36 * 60 * 60_000;
+export const NATIVE_REGEN_MINIMUM_FRESH_FEED_SHARE = 0.9;
 /** A war lasts 47 hours, so two real syncs cannot be closer than this; a closer newer post is a reschedule. */
 export const NATIVE_REGEN_MIN_CYCLE_SPACING_SECONDS = 47 * 60 * 60;
 
@@ -66,13 +73,42 @@ export type NativeRegenStatus =
   | "running"
   | "retry"
   | "approved"
+  | "refresh"
   | "published"
   | "evaluated"
   | "held"
   | "rejected"
   | "failed";
 
-const STATUSES: ReadonlySet<string> = new Set(["running", "retry", "approved", "published", "evaluated", "held", "rejected", "failed"]);
+const STATUSES: ReadonlySet<string> = new Set(["running", "retry", "approved", "refresh", "published", "evaluated", "held", "rejected", "failed"]);
+
+/** Everything an owner approves. A change to any of it needs a new review. */
+export type NativeRegenReview = {
+  candidateFingerprint: string;
+  cutoffIso: string;
+  expectedGenerationId: string | null;
+  expectedFenceToken: string;
+  gatePolicyVersion: string;
+  catalogSyncedAtIso: string | null;
+  reasonCodes: string[];
+};
+
+export function nativeRegenReviewId(review: NativeRegenReview): string {
+  return createHash("sha256")
+    .update(JSON.stringify([
+      review.candidateFingerprint,
+      review.cutoffIso,
+      review.expectedGenerationId,
+      review.expectedFenceToken,
+      review.gatePolicyVersion,
+      review.catalogSyncedAtIso,
+      [...review.reasonCodes].sort(),
+    ]))
+    .digest("hex")
+    .slice(0, 16);
+}
+
+export type NativeRegenApproval = { reviewId: string; actorDiscordUserId: string | null; approvedAtIso: string };
 
 export type NativeRegenState = {
   version: 1;
@@ -87,8 +123,9 @@ export type NativeRegenState = {
   leaseExpiresAtIso: string | null;
   nextAttemptAtIso: string | null;
   reasonCodes: string[];
-  approvedReasonCodes: string[];
-  approvedBy: string | null;
+  /** Evidence behind the current hold, or behind the approval being acted on. */
+  review: NativeRegenReview | null;
+  approval: NativeRegenApproval | null;
   /** Consecutive cycles held per reason code; drives escalation without relying on identical content. */
   holdStreaks: Record<string, number>;
 };
@@ -98,7 +135,7 @@ export function parseNativeRegenState(raw: string | null | undefined): NativeReg
   try {
     const value = JSON.parse(raw) as NativeRegenState;
     return value && value.version === 1 && Number.isSafeInteger(value.syncEpochSeconds) && STATUSES.has(value.status) &&
-      Array.isArray(value.reasonCodes) && Array.isArray(value.approvedReasonCodes)
+      Array.isArray(value.reasonCodes)
       ? value
       : null;
   } catch {
@@ -110,6 +147,10 @@ export type NativeRegenClaimDecision =
   | { kind: "claim"; state: NativeRegenState }
   | { kind: "exhausted"; state: NativeRegenState }
   | { kind: "skip"; reason: string };
+
+export function nativeRegenAttemptWindowMs(state: Pick<NativeRegenState, "approval">): number {
+  return state.approval ? NATIVE_REGEN_APPROVAL_WINDOW_MS : NATIVE_REGEN_RETRY_WINDOW_MS;
+}
 
 /** Decide, from durable state alone, whether this tick may evaluate the cycle. */
 export function decideNativeRegenClaim(input: {
@@ -134,20 +175,34 @@ export function decideNativeRegenClaim(input: {
     leaseExpiresAtIso: new Date(nowMs + NATIVE_REGEN_LEASE_MS).toISOString(),
     nextAttemptAtIso: null,
     reasonCodes: [],
-    approvedReasonCodes: [],
-    approvedBy: null,
+    review: null,
+    approval: null,
     holdStreaks: state?.holdStreaks ?? {},
   };
   if (!state || cycle.syncEpochSeconds > state.syncEpochSeconds) return { kind: "claim", state: fresh };
   // Monotonic: a deleted or re-ordered post can never re-open an older cycle.
   if (cycle.syncEpochSeconds < state.syncEpochSeconds) return { kind: "skip", reason: "superseded_cycle" };
+  if (state.status === "refresh") return { kind: "claim", state: fresh };
   if (state.status === "approved") {
-    return { kind: "claim", state: { ...fresh, approvedReasonCodes: state.approvedReasonCodes, approvedBy: state.approvedBy } };
+    const review = state.review;
+    // An approval that can no longer be published is dropped: fresh evidence must be reviewed again.
+    if (!review || !state.approval || nowMs - Date.parse(review.cutoffIso) > NATIVE_REGEN_APPROVAL_WINDOW_MS) return { kind: "claim", state: fresh };
+    return {
+      kind: "claim",
+      state: {
+        ...fresh,
+        cutoffIso: review.cutoffIso,
+        expectedGenerationId: review.expectedGenerationId,
+        expectedFenceToken: review.expectedFenceToken,
+        review,
+        approval: state.approval,
+      },
+    };
   }
   if (state.status === "running" && Date.parse(state.leaseExpiresAtIso ?? "") > nowMs) return { kind: "skip", reason: "claimed" };
   if (state.status === "retry" && Date.parse(state.nextAttemptAtIso ?? "") > nowMs) return { kind: "skip", reason: "retry_backoff" };
   if (state.status !== "running" && state.status !== "retry") return { kind: "skip", reason: `already_${state.status}` };
-  if (state.attempts >= NATIVE_REGEN_MAX_ATTEMPTS || nowMs - Date.parse(state.cutoffIso) > NATIVE_REGEN_RETRY_WINDOW_MS) {
+  if (state.attempts >= NATIVE_REGEN_MAX_ATTEMPTS || nowMs - Date.parse(state.cutoffIso) > nativeRegenAttemptWindowMs(state)) {
     return {
       kind: "exhausted",
       state: {

@@ -15,12 +15,16 @@ import { NativeHeatMapRefRegenerationService } from "../src/services/NativeHeatM
 import { buildNativeReferenceNoticeForTest } from "../src/services/HeatMapRefDisplayService";
 import {
   evaluateNativeRegenPopulationGates,
+  nativeRegenReviewId,
+  NATIVE_HEATMAPREF_REGEN_APPROVALS_KEY,
   NATIVE_HEATMAPREF_REGEN_MODE_KEY,
   NATIVE_HEATMAPREF_REGEN_STATE_KEY,
   NATIVE_REGEN_GATE_POLICY,
   parseNativeRegenMode,
   selectDueNativeRegenCycle,
 } from "../src/helper/nativeHeatMapRefLifecycle";
+import { evaluateCompoGenerationEligibility } from "../src/helper/compoWeightScheme";
+import { isNativeReferenceExpired, nativeReferenceAgeDays } from "../src/helper/nativeHeatMapRefExpiry";
 
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
@@ -61,7 +65,7 @@ function createWorld() {
     },
     fwaClanCatalog: { findMany: async () => [...tables.catalog.values()] },
     trackedMessage: { findMany: async ({ where }: { where: Row }) => tables.posts.filter((row) => row.guildId === where.guildId && where.status.in.includes(row.status)) },
-    fwaFeedSyncState: { findFirst: async ({ where }: { where: Row }) => tables.feed.find((row) => row.lastSuccessAt >= where.lastSuccessAt.gte) ?? null },
+    fwaFeedSyncState: { findMany: async ({ where }: { where: Row }) => tables.feed.filter((row) => row.lastSuccessAt >= where.lastSuccessAt.gte) },
     nativeHeatMapReferenceHead: {
       findUnique: async () => (tables.heads[0] ? { ...tables.heads[0] } : null),
       upsert: async ({ create, update }: { create: Row; update: Row }) => {
@@ -163,7 +167,12 @@ function createWorld() {
   function nextCycle() {
     now += 3 * DAY;
     syncPost(now - 48 * HOUR, "EXPIRED");
-    tables.feed.push({ lastSuccessAt: new Date(now - HOUR) });
+    fetchFeeds(new Date(now - HOUR));
+  }
+
+  /** One successful WarMembers fetch per catalog clan, keeping the first `count` only when given. */
+  function fetchFeeds(at: Date, count = tables.catalog.size) {
+    tables.feed = [...tables.catalog.keys()].slice(0, count).map((scopeKey) => ({ scopeKey, lastSuccessAt: at }));
   }
 
   const mode = (value: string) => tables.settings.set(NATIVE_HEATMAPREF_REGEN_MODE_KEY, value);
@@ -172,12 +181,24 @@ function createWorld() {
   const head = () => tables.heads[0]?.generationId ?? null;
 
   return {
-    tables, db, settings, generate, notify, publication, service, observe, syncPost, nextCycle, mode, state, tick, head, clock,
+    tables, db, settings, generate, notify, publication, service, observe, syncPost, nextCycle, fetchFeeds, mode, state, tick, head, clock,
     advance: (ms: number) => { now += ms; },
   };
 }
 
 type World = ReturnType<typeof createWorld>;
+
+/** Approve exactly what is currently held. */
+function approve(world: World, actorDiscordUserId = "owner") {
+  const state = world.state();
+  return world.service().approveHold({ cycleId: state.cycleId, reviewId: nativeRegenReviewId(state.review), actorDiscordUserId });
+}
+
+/** Alerts are held back to the next UTC day; a later tick delivers them. */
+async function deliverAlerts(world: World) {
+  world.advance(DAY);
+  await world.tick();
+}
 
 /** Two adjacent aligned bands with six clans each. */
 function observeCohort(world: World) {
@@ -191,7 +212,7 @@ async function publishBaseline(world: World) {
   observeCohort(world);
   world.nextCycle();
   await world.tick();
-  await world.service().approveHold({ cycleId: world.state().cycleId, actorDiscordUserId: "owner" });
+  await approve(world);
   await world.tick();
 }
 
@@ -273,11 +294,11 @@ describe("native regeneration modes and cycle source", () => {
     world.notify.mockClear();
     world.advance(3 * DAY);
     world.syncPost(world.clock().getTime() - 48 * HOUR, "EXPIRED");
-    world.tables.feed.length = 0;
+    world.tables.feed = [];
     await expect(world.tick()).resolves.toMatchObject({ status: "waiting" });
     world.advance(13 * HOUR);
     await expect(world.tick()).resolves.toMatchObject({ status: "failed", reason: "source_evidence_unavailable" });
-    await world.tick();
+    await deliverAlerts(world);
     expect(world.generate).not.toHaveBeenCalled();
     expect(world.notify).toHaveBeenCalledTimes(1);
     expect(world.head()).toBe(published);
@@ -293,11 +314,13 @@ describe("native regeneration publication lifecycle", () => {
     await expect(world.tick()).resolves.toMatchObject({ status: "held", reason: "no_baseline_generation" });
     world.advance(60_000);
     await expect(world.tick()).resolves.toMatchObject({ reason: "already_held" });
-    expect(world.notify).toHaveBeenCalledTimes(1);
     expect(world.tables.generations).toHaveLength(0);
 
-    await expect(world.service().approveHold({ cycleId: "unrelated" })).resolves.toMatchObject({ approved: false });
-    await expect(world.service().approveHold({ cycleId: world.state().cycleId, actorDiscordUserId: "owner" })).resolves.toMatchObject({ approved: true });
+    await expect(world.service().approveHold({ cycleId: "unrelated", reviewId: "x" })).resolves.toMatchObject({ approved: false, reason: "cycle_not_current" });
+    await expect(world.service().approveHold({ cycleId: world.state().cycleId, reviewId: "stale" })).resolves.toMatchObject({ approved: false, reason: "review_changed" });
+    await expect(approve(world)).resolves.toMatchObject({ approved: true });
+    const audit = JSON.parse(world.tables.settings.get(NATIVE_HEATMAPREF_REGEN_APPROVALS_KEY)!);
+    expect(audit).toEqual([expect.objectContaining({ actorDiscordUserId: "owner", expectedFenceToken: "0", gatePolicyVersion: NATIVE_REGEN_GATE_POLICY.version })]);
     await expect(world.tick()).resolves.toMatchObject({ status: "published" });
     expect(world.head()).toBe(world.tables.generations[0]!.generationId);
     expect(world.tables.generations).toHaveLength(1);
@@ -336,6 +359,7 @@ describe("native regeneration publication lifecycle", () => {
     await expect(world.tick()).resolves.toMatchObject({ reason: "already_failed" });
     expect(world.generate).toHaveBeenCalledTimes(3);
     expect(new Set(world.generate.mock.calls.map(([input]) => input.evaluationAt)).size).toBe(1);
+    await deliverAlerts(world);
     expect(world.notify).toHaveBeenCalledTimes(1);
     expect(world.head()).toBe(published);
   });
@@ -369,6 +393,8 @@ describe("native regeneration publication lifecycle", () => {
   });
 
   it.each([
+    ["the claim lease expires", (world: World) => world.advance(16 * 60_000), "abandoned"],
+    ["a newer sync post supersedes the cycle", (world: World) => world.syncPost(world.clock().getTime() - 47.5 * HOUR), "abandoned"],
     ["a superseding claimant", (world: World) => world.tables.settings.set(NATIVE_HEATMAPREF_REGEN_STATE_KEY, JSON.stringify({ ...world.state(), claimToken: "other" })), "abandoned"],
     ["the kill switch", (world: World) => world.mode("disabled"), "evaluated"],
   ])("does not publish when %s intervenes during evaluation", async (_label, intervene, status) => {
@@ -397,7 +423,7 @@ describe("native regeneration publication lifecycle", () => {
     world.observe("LOW0", 4, { at });
     world.nextCycle();
     await expect(world.tick()).resolves.toMatchObject({ status: "rejected" });
-    await expect(world.service().approveHold({ cycleId: world.state().cycleId })).resolves.toMatchObject({ approved: false, reason: "cycle_is_rejected" });
+    await expect(world.service().approveHold({ cycleId: world.state().cycleId, reviewId: "x" })).resolves.toMatchObject({ approved: false, reason: "cycle_is_rejected" });
     expect(world.head()).toBe(published);
   });
 
@@ -405,16 +431,18 @@ describe("native regeneration publication lifecycle", () => {
     const world = createWorld();
     await publishBaseline(world);
     const published = world.head();
-    world.notify.mockClear();
     for (let index = 0; index < 6; index += 1) world.tables.catalog.delete(`#CLANHIGH${index}`);
     world.nextCycle();
     await expect(world.tick()).resolves.toMatchObject({ status: "held", reason: "qualified_clan_drop" });
+    world.notify.mockClear();
     world.nextCycle();
     await expect(world.tick()).resolves.toMatchObject({ status: "held" });
-    expect(world.notify.mock.calls[0]![0]).not.toContain("Escalation");
-    expect(world.notify.mock.calls[1]![0]).toContain("Escalation: held 2 cycles");
+    await deliverAlerts(world);
+    expect(world.notify.mock.calls.at(-1)![0]).toContain("happened repeatedly");
     expect(world.head()).toBe(published);
-    await world.service().approveHold({ cycleId: world.state().cycleId });
+    world.nextCycle();
+    await world.tick();
+    await approve(world);
     await expect(world.tick()).resolves.toMatchObject({ status: "published" });
     expect(world.head()).not.toBe(published);
   });
@@ -450,6 +478,109 @@ describe("native regeneration publication lifecycle", () => {
     await expect(world.tick()).resolves.toMatchObject({ status: "published" });
     const current = await world.publication.readCurrent();
     expect(current.bands.map((band) => band.weightMaxInclusive)).toEqual([8_600_000, 8_700_000, 8_800_000, 8_900_000]);
+  });
+});
+
+describe("owner approval is bound to the reviewed evidence", () => {
+  async function heldWorld() {
+    const world = createWorld();
+    world.mode("publish");
+    observeCohort(world);
+    world.nextCycle();
+    await expect(world.tick()).resolves.toMatchObject({ status: "held" });
+    return world;
+  }
+
+  it("holds again when the candidate changes after approval", async () => {
+    const world = await heldWorld();
+    const reviewed = world.state().review;
+    await approve(world);
+    // Evidence dated before the reviewed cutoff arrives late and changes the candidate.
+    world.observe("LATE0", 2, { at: Date.parse(reviewed.cutoffIso) - HOUR });
+    await expect(world.tick()).resolves.toMatchObject({ status: "held", reason: expect.stringContaining("approved_evidence_changed") });
+    expect(world.state().review.cutoffIso).toBe(reviewed.cutoffIso);
+    expect(world.state().review.candidateFingerprint).not.toBe(reviewed.candidateFingerprint);
+    expect(world.tables.generations).toHaveLength(0);
+    await expect(world.service().approveHold({ cycleId: world.state().cycleId, reviewId: nativeRegenReviewId(reviewed) })).resolves.toMatchObject({ reason: "review_changed" });
+    await approve(world);
+    await expect(world.tick()).resolves.toMatchObject({ status: "published" });
+  });
+
+  it("holds again when the head or gate policy changes between approval and publication", async () => {
+    const world = await heldWorld();
+    await approve(world);
+    world.tables.heads.push({ profileId: "p", policyVersion: "v", generationId: null, fenceToken: 1n });
+    await expect(world.tick()).resolves.toMatchObject({ status: "held", reason: expect.stringContaining("approved_evidence_changed") });
+    expect(world.tables.generations).toHaveLength(0);
+  });
+
+  it.each([
+    ["the head moved", (world: World) => { world.tables.heads.push({ generationId: null, fenceToken: 7n }); }, "reference_head_changed_reevaluation_scheduled"],
+    ["the review is too old", (world: World) => { world.advance(24 * HOUR); world.fetchFeeds(world.clock()); }, "review_expired_reevaluation_scheduled"],
+  ])("refuses approval and re-evaluates when %s", async (_label, change, reason) => {
+    const world = await heldWorld();
+    const cutoff = world.state().review.cutoffIso;
+    world.advance(60_000);
+    change(world);
+    await expect(approve(world)).resolves.toMatchObject({ approved: false, reason });
+    expect(world.state()).toMatchObject({ status: "refresh", review: null });
+    await expect(world.tick()).resolves.toMatchObject({ status: "held" });
+    expect(world.state().review.cutoffIso).not.toBe(cutoff);
+  });
+});
+
+describe("readiness, alert privacy and expiry", () => {
+  it("does not treat partial or stale feed success as ready", async () => {
+    const world = createWorld();
+    await publishBaseline(world);
+    world.generate.mockClear();
+    world.nextCycle();
+    world.fetchFeeds(world.clock(), 1);
+    await expect(world.tick()).resolves.toMatchObject({ status: "waiting" });
+    world.fetchFeeds(world.clock(), 10);
+    await expect(world.tick()).resolves.toMatchObject({ status: "waiting" });
+    // Successful, but before this sync.
+    world.fetchFeeds(new Date(world.clock().getTime() - 3 * DAY));
+    await expect(world.tick()).resolves.toMatchObject({ status: "waiting" });
+    expect(world.generate).not.toHaveBeenCalled();
+    world.fetchFeeds(world.clock(), 11);
+    await expect(world.tick()).resolves.toMatchObject({ status: "published" });
+  });
+
+  it("delays alerts to the next UTC day and omits cycle identity, reasons and times", async () => {
+    const world = createWorld();
+    world.mode("publish");
+    observeCohort(world);
+    world.nextCycle();
+    await world.tick();
+    const { cycleId } = world.state();
+    world.advance(11 * HOUR);
+    await world.tick();
+    expect(world.notify).not.toHaveBeenCalled();
+    world.advance(HOUR);
+    await world.tick();
+    await world.tick();
+    expect(world.notify).toHaveBeenCalledTimes(1);
+    const message = world.notify.mock.calls[0]![0];
+    expect(message).not.toContain(cycleId);
+    expect(message).not.toContain("no_baseline_generation");
+    expect(message).not.toMatch(/\d{2}:\d{2}|<t:/);
+  });
+
+  it("expires operational eligibility by calendar day while keeping the reference readable", async () => {
+    const world = createWorld();
+    await publishBaseline(world);
+    const now = world.clock().getTime();
+    const fresh = await world.publication.readCurrent({ now: new Date(now + 14 * DAY) });
+    const expired = await world.publication.readCurrent({ now: new Date(now + 15 * DAY) });
+    expect(fresh).toMatchObject({ status: "CURRENT", expired: false });
+    expect(expired).toMatchObject({ status: "CURRENT", expired: true, eligibility: { readable: true, operationallyEligible: false } });
+    expect(expired.eligibility!.reasons).toContain("reference_expired");
+    expect(expired.targets).toEqual(fresh.targets);
+    expect(buildNativeReferenceNoticeForTest(expired, new Date(now + 15 * DAY))).toContain("EXPIRED");
+    expect(isNativeReferenceExpired(null, new Date(now))).toBe(true);
+    expect(nativeReferenceAgeDays(new Date("2026-11-01T23:59:00Z"), new Date("2026-11-02T00:01:00Z"))).toBe(1);
+    expect(evaluateCompoGenerationEligibility({ status: "UNKNOWN", reason: "x" } as never, { expired: true }).readable).toBe(false);
   });
 });
 
