@@ -1,5 +1,5 @@
 import { warStartupReconciliationGate } from "../src/services/WarStartupReconciliationGate";
-import { Prisma } from "@prisma/client";
+import { Prisma, type CwlRoundMemberHistory } from "@prisma/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const txMock = vi.hoisted(() => ({
@@ -37,6 +37,7 @@ const txMock = vi.hoisted(() => ({
     upsert: vi.fn(),
   },
   cwlRoundMemberHistory: {
+    findMany: vi.fn(),
     deleteMany: vi.fn(),
     createMany: vi.fn(),
   },
@@ -138,6 +139,48 @@ const DEFAULT_EVENT_RECORD = {
   lastObservedAt: new Date("2026-04-01T00:00:00.000Z"),
 };
 
+const HISTORY_CLAN_TAG = "#2QG2C08UP";
+
+/** Supplies ended rounds through the normal public refresh entry point. */
+function historyRefreshFixture(roundSizes: number[]) {
+  const warTags = roundSizes.map((_, index) => buildValidCwlTag(5001 + index));
+  const wars = new Map(warTags.map((warTag, index) => [warTag, {
+    ...buildNeutralLeagueWar(HISTORY_CLAN_TAG),
+    state: "warEnded",
+    teamSize: 30,
+    clan: {
+      tag: HISTORY_CLAN_TAG,
+      name: "CWL Alpha",
+      members: buildValidCwlRosterMembers(roundSizes[index]).map((member, position) => ({
+        tag: member.tag,
+        name: member.name,
+        townhallLevel: member.townHallLevel,
+        mapPosition: position + 1,
+        attacks: [{ stars: 2, destructionPercentage: 80 }],
+      })),
+    },
+  }]));
+  const cocService = {
+    getClanWarLeagueGroup: vi.fn().mockResolvedValue({
+      season: "2026-04",
+      state: "warEnded",
+      clans: [{ tag: HISTORY_CLAN_TAG, members: buildValidCwlRosterMembers(30) }],
+      rounds: warTags.map((warTag) => ({ warTags: [warTag] })),
+    }),
+    getClanWarLeagueWar: vi.fn(async (warTag: string) => wars.get(warTag)),
+  };
+  return () => cwlStateService.refreshTrackedCwlStateForClan({
+    cocService: cocService as unknown as Parameters<typeof cwlStateService.refreshTrackedCwlStateForClan>[0]["cocService"],
+    clanTag: HISTORY_CLAN_TAG,
+    season: "2026-04",
+  });
+}
+
+/** Reads the staged member payloads for use as the persisted replay fixture. */
+function writtenHistoryMembers(): Omit<CwlRoundMemberHistory, "createdAt" | "updatedAt">[] {
+  return txMock.cwlRoundMemberHistory.createMany.mock.calls.flatMap(([{ data }]) => data);
+}
+
 vi.mock("../src/prisma", () => ({
   prisma: prismaMock,
 }));
@@ -190,6 +233,7 @@ describe("CwlStateService", () => {
     txMock.cwlRoundMemberCurrent.deleteMany.mockResolvedValue({ count: 0 });
     txMock.cwlRoundMemberCurrent.createMany.mockResolvedValue({ count: 0 });
     txMock.cwlRoundHistory.upsert.mockResolvedValue(undefined);
+    txMock.cwlRoundMemberHistory.findMany.mockResolvedValue([]);
     txMock.cwlRoundMemberHistory.deleteMany.mockResolvedValue({ count: 0 });
     txMock.cwlRoundMemberHistory.createMany.mockResolvedValue({ count: 0 });
     txMock.cwlPlayerClanSeason.count.mockResolvedValue(0);
@@ -197,6 +241,144 @@ describe("CwlStateService", () => {
     txMock.cwlPlayerClanSeason.deleteMany.mockResolvedValue({ count: 0 });
     txMock.cwlSeasonRosterState.findUnique.mockResolvedValue(null);
     txMock.cwlSeasonRosterState.upsert.mockResolvedValue(undefined);
+  });
+
+  it("replays a seven-round, 30-player history with one read and zero writes", async () => {
+    prismaMock.cwlTrackedClan.findMany.mockResolvedValue([{ tag: HISTORY_CLAN_TAG }]);
+    const refresh = historyRefreshFixture([30, 30, 30, 30, 30, 30, 30]);
+    await refresh();
+    expect(txMock.cwlRoundMemberHistory.deleteMany).toHaveBeenCalledTimes(7);
+    expect(txMock.cwlRoundMemberHistory.createMany).toHaveBeenCalledTimes(7);
+    const stored = writtenHistoryMembers();
+    expect(stored).toHaveLength(210);
+    txMock.cwlRoundMemberHistory.findMany.mockResolvedValue(stored.reverse().map((row) => ({
+      ...row,
+      createdAt: new Date("2026-04-01T00:00:00Z"),
+      updatedAt: new Date("2026-04-02T00:00:00Z"),
+    })));
+    vi.clearAllMocks();
+
+    await refresh();
+
+    expect(txMock.cwlRoundMemberHistory.deleteMany).not.toHaveBeenCalled();
+    expect(txMock.cwlRoundMemberHistory.createMany).not.toHaveBeenCalled();
+    expect(txMock.cwlRoundMemberHistory.findMany).toHaveBeenCalledTimes(1);
+    expect(txMock.cwlRoundMemberHistory.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: {
+        eventInstanceId: DEFAULT_EVENT_INSTANCE_ID,
+        clanTag: HISTORY_CLAN_TAG,
+        roundDay: { in: [1, 2, 3, 4, 5, 6, 7] },
+      },
+    }));
+    expect(prismaMock.cwlRoundMemberHistory.findMany).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["season", "2025-04"], ["playerName", "Old name"], ["mapPosition", null],
+    ["townHall", null], ["attacksUsed", 0], ["attacksAvailable", 2],
+    ["stars", 1], ["destruction", 79.5], ["subbedIn", false], ["subbedOut", true],
+  ])("replaces a round after a same-count correction to %s", async (field, previousValue) => {
+    prismaMock.cwlTrackedClan.findMany.mockResolvedValue([{ tag: HISTORY_CLAN_TAG }]);
+    const refresh = historyRefreshFixture([1]);
+    await refresh();
+    const [observed] = writtenHistoryMembers();
+    txMock.cwlRoundMemberHistory.findMany.mockResolvedValue([{ ...observed, [field]: previousValue }]);
+    vi.clearAllMocks();
+
+    await refresh();
+
+    expect(txMock.cwlRoundMemberHistory.deleteMany).toHaveBeenCalledTimes(1);
+    expect(txMock.cwlRoundMemberHistory.createMany).toHaveBeenCalledTimes(1);
+    expect(txMock.cwlRoundMemberHistory.createMany).toHaveBeenCalledWith({ data: [observed] });
+  });
+
+  it("fills missing members, removes extras and clears an empty observed round", async () => {
+    prismaMock.cwlTrackedClan.findMany.mockResolvedValue([{ tag: HISTORY_CLAN_TAG }]);
+    const refresh = historyRefreshFixture([2, 1, 0, 0]);
+    await refresh();
+    const [first, second, third] = writtenHistoryMembers();
+    txMock.cwlRoundMemberHistory.findMany.mockResolvedValue([
+      first,
+      third,
+      { ...third, playerTag: buildValidCwlTag(19) },
+      { ...third, roundDay: 3 },
+    ]);
+    txMock.cwlRoundMemberHistory.deleteMany
+      .mockResolvedValueOnce({ count: 1 })
+      .mockResolvedValueOnce({ count: 2 })
+      .mockResolvedValueOnce({ count: 1 });
+    txMock.cwlRoundMemberHistory.createMany
+      .mockResolvedValueOnce({ count: 2 })
+      .mockResolvedValueOnce({ count: 1 });
+    vi.clearAllMocks();
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    try {
+      await refresh();
+      expect(txMock.cwlRoundMemberHistory.deleteMany.mock.calls).toEqual([1, 2, 3].map((roundDay) => [{
+        where: { eventInstanceId: DEFAULT_EVENT_INSTANCE_ID, clanTag: HISTORY_CLAN_TAG, roundDay },
+      }]));
+      expect(txMock.cwlRoundMemberHistory.createMany.mock.calls).toEqual([
+        [{ data: [first, second] }],
+        [{ data: [third] }],
+      ]);
+      const logs = info.mock.calls.map(([message]) => String(message));
+      const phaseLogs = logs.filter((message) => message.includes("phase=history_members"));
+      expect(phaseLogs).toHaveLength(3);
+      expect(phaseLogs[2]).toMatch(/status=complete.*duration_ms=\d+.*compared_round_count=4 unchanged_round_count=1 replaced_round_count=3 deleted_row_count=4 inserted_row_count=3/);
+    } finally {
+      info.mockRestore();
+    }
+  });
+
+  it.each([true, false])("reports only committed effects after a history-member commit error (retry=%s)", async (retry) => {
+    prismaMock.cwlTrackedClan.findMany.mockResolvedValue([{ tag: HISTORY_CLAN_TAG }]);
+    const refresh = historyRefreshFixture([1]);
+    await refresh();
+    const stored = writtenHistoryMembers();
+    txMock.cwlRoundMemberHistory.findMany.mockResolvedValueOnce([]);
+    if (retry) txMock.cwlRoundMemberHistory.findMany.mockResolvedValueOnce(stored);
+    txMock.cwlRoundMemberHistory.createMany.mockResolvedValueOnce({ count: 1 });
+    vi.clearAllMocks();
+    let failedAttempt = false;
+    prismaMock.$transaction.mockImplementation(async (work, options) => {
+      const readsBefore = txMock.cwlRoundMemberHistory.findMany.mock.calls.length;
+      const result = await work(txMock);
+      if (txMock.cwlRoundMemberHistory.findMany.mock.calls.length > readsBefore) {
+        expect(options).toEqual({ isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+        if (!failedAttempt) {
+          failedAttempt = true;
+          throw Object.assign(new Error("commit failed"), { code: retry ? "P2034" : "P2028" });
+        }
+      }
+      return result;
+    });
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      if (retry) {
+        await refresh();
+        expect(warn).toHaveBeenCalledWith(expect.stringMatching(/phase=history_members status=retry.*last_block=history_members_1.*attempts=1.*commit failed/));
+      } else {
+        await expect(refresh()).rejects.toBeInstanceOf(CwlTrackedStateRefreshPartialError);
+        expect(error).toHaveBeenCalledWith(expect.stringMatching(/phase=history_members status=failed.*last_block=history_members_1.*attempts=1.*commit failed/));
+      }
+      const committed = info.mock.calls.map(([message]) => String(message))
+        .filter((message) => message.includes("phase=history_members status=complete"));
+      expect(committed).toHaveLength(retry ? 1 : 0);
+      if (retry) {
+        expect(committed[0]).toContain("attempts=2 compared_round_count=1 unchanged_round_count=1 replaced_round_count=0 deleted_row_count=0 inserted_row_count=0");
+      }
+      expect(txMock.cwlRoundMemberHistory.findMany).toHaveBeenCalledTimes(retry ? 2 : 1);
+      expect(txMock.cwlRoundMemberHistory.createMany).toHaveBeenCalledTimes(1);
+      for (const [message] of [...warn.mock.calls, ...error.mock.calls]) {
+        expect(String(message)).not.toContain("unchanged_round_count=");
+      }
+    } finally {
+      info.mockRestore();
+      warn.mockRestore();
+      error.mockRestore();
+    }
   });
 
   it("persists a current preparation round and current-member summaries for tracked clans", async () => {

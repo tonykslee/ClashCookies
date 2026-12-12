@@ -5,7 +5,7 @@ import {
   type ClanWarLeagueGroup,
   type ClanWarMember,
 } from "../generated/coc-api";
-import { Prisma } from "@prisma/client";
+import { Prisma, type CwlRoundMemberHistory } from "@prisma/client";
 import { formatError } from "../helper/formatError";
 import { prisma } from "../prisma";
 import { CoCService } from "./CoCService";
@@ -408,6 +408,14 @@ function buildPrepSnapshotLineupJson(
   }));
 }
 
+type HistoryMemberPersistCounts = {
+  comparedRounds: number;
+  unchangedRounds: number;
+  replacedRounds: number;
+  deletedRows: number;
+  insertedRows: number;
+};
+
 function buildCwlPersistLogSuffix(input: {
   season: string;
   clanTag: string;
@@ -422,6 +430,7 @@ function buildCwlPersistLogSuffix(input: {
   lastBlock?: string | null;
   attempts?: number | null;
   error?: unknown;
+  historyMemberCounts?: HistoryMemberPersistCounts | void;
 }): string {
   const parts = [
     `season=${input.season}`,
@@ -437,28 +446,28 @@ function buildCwlPersistLogSuffix(input: {
   if (input.lastBlock) parts.push(`last_block=${input.lastBlock}`);
   if (typeof input.durationMs === "number") parts.push(`duration_ms=${input.durationMs}`);
   if (typeof input.attempts === "number") parts.push(`attempts=${input.attempts}`);
+  if (input.historyMemberCounts) {
+    const counts = input.historyMemberCounts;
+    parts.push(
+      `compared_round_count=${counts.comparedRounds}`,
+      `unchanged_round_count=${counts.unchangedRounds}`,
+      `replaced_round_count=${counts.replacedRounds}`,
+      `deleted_row_count=${counts.deletedRows}`,
+      `inserted_row_count=${counts.insertedRows}`,
+    );
+  }
   if (input.error) parts.push(`error=${formatError(input.error)}`);
   return parts.join(" ");
 }
 
-function logCwlPersistPhase(input: {
-  season: string;
-  clanTag: string;
-  currentRoundCount: number;
-  currentMemberCount: number;
-  historyRoundCount: number;
-  historyMemberCount: number;
-  phase: string;
-  block?: string | null;
-  status: string;
-  durationMs?: number | null;
-  lastBlock?: string | null;
-  attempts?: number | null;
-  error?: unknown;
-}): void {
+function logCwlPersistPhase(input: Parameters<typeof buildCwlPersistLogSuffix>[0]): void {
   const message = `[cwl-state] event=tracked_cwl_persist ${buildCwlPersistLogSuffix(input)}`;
   if (input.status === "failed") {
     console.error(message);
+    return;
+  }
+  if (input.status === "retry") {
+    console.warn(message);
     return;
   }
   console.info(message);
@@ -726,6 +735,9 @@ async function runCwlSeasonRosterReconciliationWithRetry(input: {
   throw error;
 }
 
+const CWL_HISTORY_MEMBER_TRANSACTION_ATTEMPTS = 3;
+
+/** Completes a persistence phase and logs counts only after its transaction commits. */
 async function runCwlPersistPhase(input: {
   season: string;
   clanTag: string;
@@ -734,65 +746,89 @@ async function runCwlPersistPhase(input: {
   historyRoundCount: number;
   historyMemberCount: number;
   phase: string;
-  work: (tx: Prisma.TransactionClient, trackBlock: (block: string) => void) => Promise<void>;
+  work: (tx: Prisma.TransactionClient, trackBlock: (block: string) => void) => Promise<void | HistoryMemberPersistCounts>;
 }): Promise<void> {
+  const { work, ...phase } = input;
   const startedAt = Date.now();
-  let lastBlock = "phase_start";
-  logCwlPersistPhase({
-    season: input.season,
-    clanTag: input.clanTag,
-    currentRoundCount: input.currentRoundCount,
-    currentMemberCount: input.currentMemberCount,
-    historyRoundCount: input.historyRoundCount,
-    historyMemberCount: input.historyMemberCount,
-    phase: input.phase,
-    status: "start",
-  });
+  const compareHistory = phase.phase === "history_members" && phase.historyRoundCount > 0;
+  const attemptLimit = compareHistory ? CWL_HISTORY_MEMBER_TRANSACTION_ATTEMPTS : 1;
+  const transactionOptions = compareHistory
+    ? { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }
+    : undefined;
+  logCwlPersistPhase({ ...phase, status: "start" });
 
-  try {
-    await prisma.$transaction(async (tx) => {
+  for (let attempt = 1; attempt <= attemptLimit; attempt += 1) {
+    let lastBlock = "phase_start";
+    const attempts = compareHistory ? attempt : undefined;
+    try {
+      const historyMemberCounts = await prisma.$transaction(async (tx) => {
+        logCwlPersistPhase({ ...phase, status: "transaction_started", attempts });
+        return work(tx, (block) => {
+          lastBlock = block;
+        });
+      }, transactionOptions);
       logCwlPersistPhase({
-        season: input.season,
-        clanTag: input.clanTag,
-        currentRoundCount: input.currentRoundCount,
-        currentMemberCount: input.currentMemberCount,
-        historyRoundCount: input.historyRoundCount,
-        historyMemberCount: input.historyMemberCount,
-        phase: input.phase,
-        status: "transaction_started",
+        ...phase,
+        status: "complete",
+        durationMs: Date.now() - startedAt,
+        lastBlock,
+        attempts,
+        historyMemberCounts,
       });
-      await input.work(tx, (block) => {
-        lastBlock = block;
+      return;
+    } catch (error) {
+      const retry = attempt < attemptLimit &&
+        !!error && typeof error === "object" && "code" in error && error.code === "P2034";
+      logCwlPersistPhase({
+        ...phase,
+        status: retry ? "retry" : "failed",
+        durationMs: Date.now() - startedAt,
+        lastBlock,
+        attempts,
+        error,
       });
-    });
-    logCwlPersistPhase({
-      season: input.season,
-      clanTag: input.clanTag,
-      currentRoundCount: input.currentRoundCount,
-      currentMemberCount: input.currentMemberCount,
-      historyRoundCount: input.historyRoundCount,
-      historyMemberCount: input.historyMemberCount,
-      phase: input.phase,
-      status: "complete",
-      durationMs: Date.now() - startedAt,
-      lastBlock,
-    });
-  } catch (error) {
-    logCwlPersistPhase({
-      season: input.season,
-      clanTag: input.clanTag,
-      currentRoundCount: input.currentRoundCount,
-      currentMemberCount: input.currentMemberCount,
-      historyRoundCount: input.historyRoundCount,
-      historyMemberCount: input.historyMemberCount,
-      phase: input.phase,
-      status: "failed",
-      durationMs: Date.now() - startedAt,
-      lastBlock,
-      error,
-    });
-    throw error;
+      if (!retry) throw error;
+    }
   }
+}
+
+// Readers use round-header times and member domain fields. Member row timestamps
+// describe storage operations, so an unchanged observation keeps them intact.
+type HistoryMemberRow = Omit<CwlRoundMemberHistory, "createdAt" | "updatedAt">;
+const HISTORY_MEMBER_DOMAIN_FIELDS = {
+  eventInstanceId: true,
+  season: true,
+  clanTag: true,
+  roundDay: true,
+  playerTag: true,
+  playerName: true,
+  mapPosition: true,
+  townHall: true,
+  attacksUsed: true,
+  attacksAvailable: true,
+  stars: true,
+  destruction: true,
+  subbedIn: true,
+  subbedOut: true,
+} satisfies Record<keyof HistoryMemberRow, true>;
+const HISTORY_MEMBER_KEYS = Object.keys(HISTORY_MEMBER_DOMAIN_FIELDS) as (keyof HistoryMemberRow)[];
+
+/** Compares all history-member domain fields, matching rows by player regardless of order. */
+function historyMemberRowsMatch(
+  stored: ReadonlyMap<string, HistoryMemberRow> | undefined,
+  observed: HistoryMemberRow[],
+): boolean {
+  if ((stored?.size ?? 0) !== observed.length) return false;
+  const seenPlayers = new Set<string>();
+  for (const member of observed) {
+    const existing = stored?.get(member.playerTag);
+    if (!existing || seenPlayers.has(member.playerTag) ||
+      !HISTORY_MEMBER_KEYS.every((key) => member[key] === existing[key])) {
+      return false;
+    }
+    seenPlayers.add(member.playerTag);
+  }
+  return true;
 }
 
 /** Purpose: map one persisted CWL round owner row into a lineup response with sorted members. */
@@ -2296,43 +2332,57 @@ export class CwlStateService {
         historyMemberCount: historyMemberCountForClan,
         phase: "history_members",
         work: async (tx, trackBlock) => {
-          for (const round of historyRoundPlans) {
-            trackBlock(`history_members_${round.roundDay}`);
-            logCwlPersistPhase({
-              season: observed.season,
+          const counts: HistoryMemberPersistCounts = {
+            comparedRounds: historyRoundPlans.length,
+            unchangedRounds: 0,
+            replacedRounds: 0,
+            deletedRows: 0,
+            insertedRows: 0,
+          };
+          if (historyRoundPlans.length === 0) return counts;
+
+          trackBlock("load_history_members");
+          const storedMembers = await tx.cwlRoundMemberHistory.findMany({
+            where: {
+              eventInstanceId,
               clanTag: observed.clanTag,
-              currentRoundCount: currentRoundCountForClan,
-              currentMemberCount: currentMemberCountForClan,
-              historyRoundCount: historyRoundCountForClan,
-              historyMemberCount: historyMemberCountForClan,
-              phase: "history_members",
-              block: `history_members_${round.roundDay}`,
-              status: "block_start",
-            });
-            await tx.cwlRoundMemberHistory.deleteMany({
+              roundDay: { in: historyRoundPlans.map((round) => round.roundDay) },
+            },
+            select: HISTORY_MEMBER_DOMAIN_FIELDS,
+          });
+          const storedByRound = new Map<number, Map<string, HistoryMemberRow>>();
+          for (const member of storedMembers) {
+            let members = storedByRound.get(member.roundDay);
+            if (!members) {
+              members = new Map();
+              storedByRound.set(member.roundDay, members);
+            }
+            members.set(member.playerTag, member);
+          }
+
+          for (const round of historyRoundPlans) {
+            if (historyMemberRowsMatch(storedByRound.get(round.roundDay), round.memberRows)) {
+              counts.unchangedRounds += 1;
+              continue;
+            }
+            trackBlock(`history_members_${round.roundDay}`);
+            const deleted = await tx.cwlRoundMemberHistory.deleteMany({
               where: {
                 eventInstanceId,
                 clanTag: observed.clanTag,
                 roundDay: round.roundDay,
               },
             });
+            counts.deletedRows += deleted.count;
             if (round.memberRows.length > 0) {
-              await tx.cwlRoundMemberHistory.createMany({
+              const inserted = await tx.cwlRoundMemberHistory.createMany({
                 data: round.memberRows,
               });
+              counts.insertedRows += inserted.count;
             }
-            logCwlPersistPhase({
-              season: observed.season,
-              clanTag: observed.clanTag,
-              currentRoundCount: currentRoundCountForClan,
-              currentMemberCount: currentMemberCountForClan,
-              historyRoundCount: historyRoundCountForClan,
-              historyMemberCount: historyMemberCountForClan,
-              phase: "history_members",
-              block: `history_members_${round.roundDay}`,
-              status: "block_complete",
-            });
+            counts.replacedRounds += 1;
           }
+          return counts;
         },
       });
 

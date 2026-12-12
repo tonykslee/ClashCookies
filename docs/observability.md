@@ -165,6 +165,22 @@ Scheduled Todo player refreshes run in chunks of 25 with no delay between chunks
 | Queue pressure | `event=war_event_player_refresh_deferred`; `[coc-queue] event=background_skipped`; `coc_queue` interactive wait | No sustained increase |
 | Rate limits | `[coc-queue] event=rate_limited` (HTTP 429) | No increase |
 
+## CWL historical-member persistence (#2323)
+
+Filter `component:cwl-state event:tracked_cwl_persist phase:history_members`.
+The `status=complete` record is emitted after commit and includes
+`compared_round_count`, `unchanged_round_count`, `replaced_round_count`,
+`deleted_row_count`, `inserted_row_count`, and `duration_ms`. The row
+counters are the database-reported effects of the committed replacement.
+Each attempt reads the observed round days for the event and clan in one
+query. An empty set of observed rounds needs no member query.
+
+Per-round success records are replaced by these phase totals. The
+`status=retry` and `status=failed` records include the last block, elapsed time,
+attempt count, and sanitized error. Retry and failure records carry no
+committed counters. Historical-member row timestamps describe writes.
+Observation freshness continues to come from the round header.
+
 ## Home Away sync alerts
 
 The existing scheduled-sync scheduler runs the Home Away alert lifecycle as a failure-isolated sibling. Useful bounded lifecycle events include:
