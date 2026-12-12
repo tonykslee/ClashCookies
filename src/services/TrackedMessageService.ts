@@ -3057,6 +3057,35 @@ export class TrackedMessageService {
   }
 
   /** Purpose: reconcile a Discord edit with newer tracked metadata after a failed CAS. */
+  /**
+   * Purpose: refreshed Bases posts created before the New players button existed must still expose the full
+   * incoming list. Best-effort, only when the live message's component rows are known and lack the button.
+   */
+  private async ensureFwaBasesNewPlayersComponent(
+    message: FwaMatchChecklistDiscordMessage,
+    rows: ReadonlyArray<{ detailLines?: string[] | null }>,
+    checklistService: { buildFwaMatchChecklistComponents: (params?: any) => unknown[] },
+  ): Promise<void> {
+    if (!rows.some((row) => row.detailLines && row.detailLines.length > 0)) return;
+    const live = message as unknown as {
+      components?: unknown;
+      edit: (payload: { components: unknown[]; allowedMentions: { parse: [] } }) => Promise<unknown>;
+    };
+    if (!Array.isArray(live.components)) return;
+    const hasButton = JSON.stringify(live.components).includes("fwa-match-checklist-new-players");
+    if (hasButton) return;
+    try {
+      await live.edit({
+        components: checklistService.buildFwaMatchChecklistComponents({ viewType: "Bases" }),
+        allowedMentions: { parse: [] },
+      });
+    } catch (err) {
+      console.warn(
+        `[tracked-message] event=fwa_checklist_new_players_component_failed messageId=${message.id} error=${formatError(err)}`,
+      );
+    }
+  }
+
   private async reconcileFwaChecklistMetadataAfterConflict(params: {
     tracked: {
       id: string;
@@ -4988,38 +5017,54 @@ export class TrackedMessageService {
     let current = candidate?.row ?? null;
     const readCurrent = () =>
       prisma.trackedMessage.findUnique({ where: { messageId } });
-    /** Extend (never replace) the reviewed roster when a genuine later review covers more players. */
-    const extendReviewedRoster = async (row: any): Promise<void> => {
+    /**
+     * Extend (never replace) the reviewed roster when a genuine later review covers more players.
+     * Compare-and-swap on the row version (updatedAt) with bounded re-read/revalidation; a zero-row update is
+     * never reported as success. Returns "failed" when the extension could not be proven persisted.
+     */
+    const extendReviewedRoster = async (initial: any): Promise<"noop" | "extended" | "failed"> => {
       const provided = metadata.reviewedRosterTags ?? null;
-      if (!provided?.length) return;
-      const existing = parseFwaMatchChecklistBasesCompletionMetadata(row?.metadata);
-      if (!existing) return;
-      const known = new Set(existing.reviewedRosterTags ?? []);
-      const added = provided.filter((tag) => !known.has(tag));
-      if (added.length === 0) return;
-      const merged = {
-        ...existing,
-        reviewedRosterTags: parseReviewedRosterTags([...known, ...added]),
-        reviewedRosterUpdates: [
-          ...(existing.reviewedRosterUpdates ?? []),
-          {
-            userId: String(params.completionActorUserId ?? "").trim() || null,
-            atIso: createdAtIso,
-            addedTags: added,
+      if (!provided?.length) return "noop";
+      let row = initial;
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        if (row?.status !== TRACKED_MESSAGE_STATUS.ACTIVE) return "failed";
+        const existing = parseFwaMatchChecklistBasesCompletionMetadata(row?.metadata);
+        if (!existing || existing.checked !== true) return "failed";
+        const known = new Set(existing.reviewedRosterTags ?? []);
+        const added = provided.filter((tag) => !known.has(tag));
+        if (added.length === 0) return "noop";
+        const merged = {
+          ...existing,
+          reviewedRosterTags: parseReviewedRosterTags([...known, ...added]),
+          reviewedRosterUpdates: [
+            ...(existing.reviewedRosterUpdates ?? []),
+            {
+              userId: String(params.completionActorUserId ?? "").trim() || null,
+              atIso: createdAtIso,
+              addedTags: added,
+            },
+          ],
+        };
+        const updated = await prisma.trackedMessage.updateMany({
+          where: {
+            messageId,
+            status: TRACKED_MESSAGE_STATUS.ACTIVE,
+            ...(row?.updatedAt ? { updatedAt: row.updatedAt } : {}),
           },
-        ],
-      };
-      await prisma.trackedMessage.updateMany({
-        where: { messageId, status: TRACKED_MESSAGE_STATUS.ACTIVE },
-        data: { metadata: merged as any },
-      });
+          data: { metadata: merged as any },
+        });
+        if (updated.count === 1) return "extended";
+        row = await readCurrent();
+      }
+      return "failed";
     };
     if (params.checked) {
       if (
         current?.status === TRACKED_MESSAGE_STATUS.ACTIVE &&
         parseFwaMatchChecklistBasesCompletionMetadata(current.metadata)?.checked === true
       ) {
-        await extendReviewedRoster(current);
+        const extension = await extendReviewedRoster(current);
+        if (extension === "failed") return result(messageId, "FAILED", null, false);
         return result(messageId, "ALREADY_COMPLETED", committedActor(current));
       }
 
@@ -5039,6 +5084,8 @@ export class TrackedMessageService {
           current?.status === TRACKED_MESSAGE_STATUS.ACTIVE &&
           parseFwaMatchChecklistBasesCompletionMetadata(current.metadata)?.checked === true
         ) {
+          // The winning writer may not have reviewed our roster; extend or report failure honestly.
+          if ((await extendReviewedRoster(current)) === "failed") return result(messageId, "FAILED", null, false);
           return result(messageId, "ALREADY_COMPLETED", committedActor(current));
         }
         return result(messageId, "FAILED", null, false);
@@ -5060,6 +5107,8 @@ export class TrackedMessageService {
           current?.status === TRACKED_MESSAGE_STATUS.ACTIVE &&
           parseFwaMatchChecklistBasesCompletionMetadata(current.metadata)?.checked === true
         ) {
+          // The winning writer may not have reviewed our roster; extend or report failure honestly.
+          if ((await extendReviewedRoster(current)) === "failed") return result(messageId, "FAILED", null, false);
           return result(messageId, "ALREADY_COMPLETED", committedActor(current));
         }
         return result(messageId, "FAILED", null, false);
@@ -6889,6 +6938,11 @@ export class TrackedMessageService {
       if (!persistedMetadata) {
         return false;
       }
+      await this.ensureFwaBasesNewPlayersComponent(
+        message,
+        persistedMetadata.metadata.rows,
+        checklistService,
+      );
       await reconcileChecklistBadgeReactions({
         guildId: tracked.guildId,
         messageId: message.id,

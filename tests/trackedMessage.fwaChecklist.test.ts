@@ -2033,6 +2033,40 @@ describe("fwa checklist tracked messages", () => {
     ).resolves.toBeNull();
   });
 
+  it("backfills the New players button on refreshed Bases posts that predate it", async () => {
+    const service = trackedMessageService as any;
+    const checklistService = await import("../src/services/FwaMatchChecklistService");
+    const rows = [{ detailLines: ["#7 Newbie (#JJJJ)"] }];
+    const edit = vi.fn().mockResolvedValue(undefined);
+    await service.ensureFwaBasesNewPlayersComponent(
+      { id: "m1", components: [{ components: [{ custom_id: "fwa-match-checklist-refresh" }] }], edit },
+      rows,
+      checklistService,
+    );
+    expect(edit).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(edit.mock.calls[0][0].components)).toContain("fwa-match-checklist-new-players");
+    // Already present, no delta, or unknown component state: no edit.
+    const noEdit = vi.fn();
+    await service.ensureFwaBasesNewPlayersComponent(
+      { id: "m2", components: [{ components: [{ custom_id: "fwa-match-checklist-new-players" }] }], edit: noEdit },
+      rows,
+      checklistService,
+    );
+    await service.ensureFwaBasesNewPlayersComponent(
+      { id: "m3", components: [], edit: noEdit },
+      [{ detailLines: null }],
+      checklistService,
+    );
+    await service.ensureFwaBasesNewPlayersComponent({ id: "m4", edit: noEdit }, rows, checklistService);
+    expect(noEdit).not.toHaveBeenCalled();
+    // Edit failures never fail the refresh.
+    const failing = vi.fn().mockRejectedValue(new Error("403"));
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    await expect(
+      service.ensureFwaBasesNewPlayersComponent({ id: "m5", components: [], edit: failing }, rows, checklistService),
+    ).resolves.toBeUndefined();
+  });
+
   it("replaces older public bases checklist rows and unpins pinned messages", async () => {
     const oldUnpin = vi.fn().mockResolvedValue(undefined);
     const resolveMessageForCleanup = vi.fn().mockResolvedValue({

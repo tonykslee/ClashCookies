@@ -267,18 +267,23 @@ async function resolveDecision(
   const warId = positiveInt(war.warId);
   const startTime = validDate(war.startTime);
   const isFwa = String(war.matchType ?? "").toUpperCase() === "FWA";
+  const reviewed = completion?.metadata.reviewedRosterTags ?? [];
+  // Legacy (pre-roster-binding) confirmations keep their own-war acknowledgement meaning without roster evidence.
+  if (completion && reviewed.length === 0) return { status: "confirmed", rosterDigest: null };
   if (!guildId || !clanTag || !opponentTag || !warId || !startTime || !isFwa) {
-    return completion ? { status: "confirmed", rosterDigest: null } : notEligible("not_applicable");
+    if (!completion) return notEligible("not_applicable");
+    // Roster-bound completion on a non-FWA war keeps its meaning; an FWA war with unusable identity is unverified.
+    return isFwa ? notEligible("roster_bound_identity_incomplete") : { status: "confirmed", rosterDigest: null };
   }
   const identity = { guildId, clanTag, warId, startTime, opponentTag };
   const evidence = await deps.loadCurrentRoster(identity);
   const digest = evidence?.digest ?? null;
   const current = toRosterMap(evidence?.members ?? null);
 
-  // A fresh human confirmation covers exactly the roster that was reviewed.
+  // A fresh human confirmation covers exactly the roster that was reviewed; it is never "confirmed" without
+  // valid current-roster evidence to compare against.
   if (completion) {
-    const reviewed = completion.metadata.reviewedRosterTags;
-    if (!reviewed?.length || !current) return { status: "confirmed", rosterDigest: digest };
+    if (!current) return notEligible("roster_bound_evidence_unavailable", digest);
     const incoming = incomingFrom(current, new Set(reviewed));
     if (incoming === null) return notEligible("incoming_player_position_unknown", digest);
     return incoming.length === 0
@@ -334,8 +339,15 @@ async function resolveDecision(
     return notEligible("anchor_identity_mismatch", digest);
   }
 
-  let baseline = new Set(anchorRow.metadata.reviewedRosterTags);
-  // Reviewed updates after the anchor also count as reviewed.
+  // The reviewed roster must cover the anchor war's canonical final roster, which is the next baseline
+  // (members who left before the war ended no longer count as reviewed).
+  const anchorFinal = toRosterMap(await deps.loadPreviousRoster({ guildId, clanTag, war: first }));
+  if (!anchorFinal) return notEligible("anchor_final_roster_unavailable", digest);
+  const anchorReviewed = new Set(anchorRow.metadata.reviewedRosterTags);
+  if ([...anchorFinal.keys()].some((tag) => !anchorReviewed.has(tag))) {
+    return notEligible("anchor_final_roster_not_reviewed", digest);
+  }
+  let baseline: Set<string> = new Set(anchorFinal.keys());
   let carried = 0;
   let previous: HistoryWar = first;
   const continuous = (from: HistoryWar, toSync: number | null, toStart: Date): boolean => {
@@ -364,7 +376,12 @@ async function resolveDecision(
     if (!roster) return notEligible("previous_roster_unavailable", digest);
     if (type === "FWA") {
       if (completionState.state === "confirmed" && completionState.reviewed) {
-        baseline = completionState.reviewed;
+        // Confirmed war: its final roster must be covered by what was reviewed, and becomes the baseline.
+        const reviewedTags = completionState.reviewed;
+        if ([...roster.keys()].some((tag) => !reviewedTags.has(tag))) {
+          return notEligible("confirmed_war_final_roster_not_reviewed", digest);
+        }
+        baseline = new Set(roster.keys());
         carried = 0;
       } else {
         const unseen = [...roster.keys()].filter((tag) => !baseline.has(tag));

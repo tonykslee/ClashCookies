@@ -2,6 +2,10 @@ import { createHash } from "node:crypto";
 import { prisma } from "../../prisma";
 import { normalizeClanTag, normalizePlayerTag } from "../PlayerLinkService";
 import {
+  buildActiveWarSyncIdentity,
+  resolveActiveWarSyncNumberReadOnly,
+} from "../ActiveWarSyncResolutionService";
+import {
   classifyTrackedWarRosterCurrentIdentity,
   isTodoWarStateActive,
 } from "../TodoTrackedWarStateService";
@@ -19,7 +23,7 @@ export type FwaBasesRosterMember = {
 
 export type FwaBasesCurrentRosterEvidence = {
   members: FwaBasesRosterMember[];
-  /** CurrentWar.syncNumber ?? syncNum for continuity proof; null when unknown. */
+  /** Canonical active-war sync (ActiveWarSyncResolutionService, same-war persisted evidence); null when unproven. */
   syncNumber: number | null;
   /** Stable digest of the normalized tag set; names and positions never participate. */
   digest: string;
@@ -54,7 +58,7 @@ export async function loadFwaBasesCurrentRosterEvidence(
   const variants = clanTagQueryVariants(war.clanTag);
   const opponentTag = normalizeClanTag(war.opponentTag);
   if (variants.length === 0 || !opponentTag) return null;
-  const [currentWar, roster] = await Promise.all([
+  const [currentWar, roster, syncRows] = await Promise.all([
     prisma.currentWar.findFirst({
       where: { guildId: war.guildId, clanTag: { in: variants } },
       select: {
@@ -63,8 +67,6 @@ export async function loadFwaBasesCurrentRosterEvidence(
         prepStartTime: true,
         state: true,
         teamSize: true,
-        syncNumber: true,
-        syncNum: true,
         opponentTag: true,
         updatedAt: true,
       },
@@ -73,10 +75,21 @@ export async function loadFwaBasesCurrentRosterEvidence(
       where: { clanTag: { in: variants } },
       include: { members: true },
     }),
+    prisma.clanPointsSync.findMany({
+      where: {
+        guildId: war.guildId,
+        clanTag: { in: variants },
+        warStartTime: war.startTime,
+        needsValidation: false,
+      },
+      select: { warId: true, syncNum: true, opponentTag: true, warStartTime: true },
+    }),
   ]);
   if (!currentWar || !roster) return null;
   if (!isTodoWarStateActive(currentWar.state) || !isTodoWarStateActive(roster.sourceWarState)) return null;
   if (currentWar.warId !== war.warId || currentWar.startTime?.getTime() !== war.startTime.getTime()) return null;
+  // Complete current-war identity: the selected CurrentWar opponent must be the exact opponent being decided.
+  if (normalizeClanTag(currentWar.opponentTag ?? "") !== opponentTag) return null;
   const identity = classifyTrackedWarRosterCurrentIdentity({
     roster,
     currentWar: {
@@ -109,9 +122,28 @@ export async function loadFwaBasesCurrentRosterEvidence(
     seenPositions.add(member.position);
     members.push({ playerTag: tag, playerName: member.playerName || tag, position: member.position });
   }
+  // Canonical sync resolution: only same-war persisted, validated evidence whose identity matches exactly.
+  const sameWarRows = syncRows.filter(
+    (row) =>
+      normalizeClanTag(row.opponentTag) === opponentTag &&
+      row.warStartTime.getTime() === war.startTime.getTime() &&
+      (row.warId === null || String(row.warId) === String(war.warId)),
+  );
+  const distinctSyncs = new Set(sameWarRows.map((row) => row.syncNum));
+  const syncIdentity = buildActiveWarSyncIdentity({
+    warState: String(currentWar.state ?? "").toLowerCase().includes("prep") ? "preparation" : "inWar",
+    warId: war.warId,
+    warStartTime: war.startTime,
+    opponentTag,
+  });
+  const resolvedSync = resolveActiveWarSyncNumberReadOnly({
+    identity: syncIdentity,
+    latestPersistedSyncNumber: null,
+    sameWarPersistedSyncNumber: distinctSyncs.size === 1 ? [...distinctSyncs][0] : null,
+  });
   return {
     members,
-    syncNumber: currentWar.syncNumber ?? currentWar.syncNum ?? null,
+    syncNumber: syncIdentity.positivelyResolved ? resolvedSync.syncNumber : null,
     digest: computeFwaRosterDigest(seenTags),
   };
 }

@@ -1404,7 +1404,11 @@ async function buildFwaMatchBasesRenderStateForGuild(params: {
     const incomingDelta = rosterDecision?.status === "delta_required" ? rosterDecision.incoming : null;
     const rosterDigest =
       rosterDecision && "rosterDigest" in rosterDecision ? rosterDecision.rosterDigest ?? null : null;
-    const effectiveAllGood = Boolean(allGoodCompletion) && !incomingDelta;
+    // A roster-bound completion without valid roster evidence is unverified, never fully covered.
+    const rosterUnverified =
+      Boolean((allGoodCompletion?.metadata as { reviewedRosterTags?: string[] | null } | undefined)?.reviewedRosterTags?.length) &&
+      (rosterDecision?.status === "not_eligible" || rosterDecision?.status === "evidence_error");
+    const effectiveAllGood = Boolean(allGoodCompletion) && !incomingDelta && !rosterUnverified;
     const visibleReaction = issueSummary.hasIssues || effectiveAllGood;
     const basesStatus = issueSummary.hasIssues
       ? "issues"
@@ -1421,7 +1425,9 @@ async function buildFwaMatchBasesRenderStateForGuild(params: {
           ? FWA_BASES_CARRIED_FORWARD_LABEL
           : incomingDelta
             ? `\u274c Bases not checked \u00b7 ${formatFwaBasesIncomingSuffix(incomingDelta)}`
-            : "\u274c Bases not checked";
+            : rosterUnverified
+              ? "\u274c Bases not checked \u00b7 roster unverified"
+              : "\u274c Bases not checked";
     console.debug(
       `[fwa_checklist_bases_row] guildId=${params.guildId} clanTag=${clanTag} visibleReaction=${visibleReaction} matchSource=${effectiveMatchState.inferred ? "inferred" : "confirmed"} matchType=${matchType} outcome=${outcome ?? "none"} persistedOutcome=${persistedSyncRow?.outcome ?? persistedSyncRow?.lastKnownOutcome ?? "none"} syncIdentitySource=${rowSyncIdentitySource} syncMessageId=${rowSyncIdentity ?? "missing"} baseSwapReason=${baseSwapSource} baseSwapSyncMessageId=${currentBaseSwapSyncIdentity ?? "missing"} completionReason=${completionSource} finalStatus=${basesStatus}`,
     );

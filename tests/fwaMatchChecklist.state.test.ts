@@ -1538,6 +1538,25 @@ describe("FwaMatchChecklistStateService checklist expiry", () => {
       expect(reopened.rows[0].compactCopyLine).toContain("Check new: #3 Late");
     });
 
+    it("never renders a roster-bound completion all-good when roster evidence is missing, contradictory or unreadable", async () => {
+      const completion = { messageId: "completion-1", metadata: { kind: "bases_completion", checked: true, reviewedRosterTags: ["#PPPP"] } };
+      vi.mocked(trackedMessageService.findLatestFwaMatchChecklistBasesCompletionForClan).mockResolvedValue(completion as any);
+      for (const decision of [
+        { status: "not_eligible", reason: "roster_bound_evidence_unavailable", rosterDigest: null },
+        { status: "evidence_error", reason: "evidence_read_failed" },
+      ] as const) {
+        carryoverMock.resolve.mockResolvedValue(decision);
+        const state = await renderWithCurrentSetup();
+        expect(state.rows[0].basesStatus).toBe("not_checked");
+        expect(state.rows[0].compactCopyLine).toContain("Bases not checked · roster unverified");
+      }
+      // Legacy completions (no reviewed roster) keep own-war acknowledgement semantics.
+      const legacy = { messageId: "completion-2", metadata: { kind: "bases_completion", checked: true } };
+      vi.mocked(trackedMessageService.findLatestFwaMatchChecklistBasesCompletionForClan).mockResolvedValue(legacy as any);
+      carryoverMock.resolve.mockResolvedValue({ status: "confirmed", rosterDigest: null });
+      expect((await renderWithCurrentSetup()).rows[0].basesStatus).toBe("all_good");
+    });
+
     async function renderWithCurrentSetup() {
       return buildFwaMatchChecklistRenderStateForGuild({
         cocService: { getCurrentWar: vi.fn().mockResolvedValue(null) } as any,

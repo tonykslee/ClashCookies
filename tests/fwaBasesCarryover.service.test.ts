@@ -152,7 +152,7 @@ describe("resolveFwaBasesCheckDecision", () => {
     expect((await resolveFwaBasesCheckDecision(longGap, null, makeDeps({ wars: [0] }))).status).toBe("carried_forward");
   });
 
-  it("a reviewed delta confirmation anchors later wars; unreviewed late joiners are not covered", async () => {
+  it("a final anchor roster containing unreviewed late joiners requires a full check", async () => {
     const reviewed = [...base, m(20)];
     const rows = [completionRow(1, { reviewed: reviewed.map((p) => p.playerTag) })];
     // War 1 final roster also contains m(21), who joined after the confirmation.
@@ -161,8 +161,48 @@ describe("resolveFwaBasesCheckDecision", () => {
       null,
       makeDeps({ wars: [1], rows, rosters: { 1: [...reviewed, m(21, 5, "Late")] }, current: [...reviewed, m(21, 5, "Late")] }),
     );
+    expect(d).toMatchObject({ status: "not_eligible", reason: "anchor_final_roster_not_reviewed" });
+  });
+
+  it("uses the anchor's canonical final roster as baseline: an absent-then-returning member is a delta", async () => {
+    const reviewed = [...base, m(20)];
+    const rows = [completionRow(1, { reviewed: reviewed.map((p) => p.playerTag) })];
+    // m(20) was reviewed but left before war 1 ended; they return for war 2.
+    const d = await resolveFwaBasesCheckDecision(
+      current(2),
+      null,
+      makeDeps({ wars: [1], rows, rosters: { 1: base }, current: reviewed }),
+    );
     expect(d.status).toBe("delta_required");
-    if (d.status === "delta_required") expect(d.incoming.map((p) => p.playerName)).toEqual(["Late"]);
+    if (d.status === "delta_required") expect(d.incoming.map((p) => p.playerTag)).toEqual([m(20).playerTag]);
+  });
+
+  it("requires the anchor's canonical final roster evidence", async () => {
+    const reviewed = [...base];
+    const rows = [completionRow(1, { reviewed: reviewed.map((p) => p.playerTag) })];
+    const d = await resolveFwaBasesCheckDecision(
+      current(2),
+      null,
+      makeDeps({ wars: [1], rows, rosters: { 1: null as any }, current: reviewed }),
+    );
+    expect(d).toMatchObject({ status: "not_eligible", reason: "anchor_final_roster_unavailable" });
+  });
+
+  it("a roster-bound completion is never confirmed without valid roster evidence", async () => {
+    const reviewed = base.map((p) => p.playerTag);
+    const completion = { metadata: { ...completionRow(1, { reviewed }).metadata } } as any;
+    const missing = await resolveFwaBasesCheckDecision(current(1), completion, makeDeps({ wars: [], current: null as any }));
+    expect(missing).toMatchObject({ status: "not_eligible", reason: "roster_bound_evidence_unavailable" });
+    const failing = await resolveFwaBasesCheckDecision(current(1), completion, {
+      ...makeDeps({ wars: [] }),
+      loadCurrentRoster: async () => {
+        throw new Error("db down");
+      },
+    });
+    expect(failing.status).toBe("evidence_error");
+    // Legacy own-war acknowledgements keep their meaning without any roster evidence.
+    const legacy = { metadata: { ...completion.metadata, reviewedRosterTags: undefined } } as any;
+    expect((await resolveFwaBasesCheckDecision(current(1), legacy, makeDeps({ wars: [], current: null as any }))).status).toBe("confirmed");
   });
 
   it("does not skip an unconfirmed intervening FWA war that added players", async () => {

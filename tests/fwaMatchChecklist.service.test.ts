@@ -49,6 +49,8 @@ import {
   buildFwaMatchBasesMessageContent,
   buildFwaMatchChecklistRowsFromCopyView,
   handleFwaMatchChecklistRefreshButton,
+  buildFwaBasesIncomingSections,
+  handleFwaMatchChecklistNewPlayersButton,
   postFwaMatchChecklistMessage,
   publishFwaMatchChecklistMessageToChannel,
 } from "../src/services/FwaMatchChecklistService";
@@ -1343,5 +1345,64 @@ describe("FWA match checklist service", () => {
     );
     expect(react).toHaveBeenCalledWith("<:rr:111>");
     expect(pin).toHaveBeenCalledTimes(1);
+  });
+
+  describe("Bases incoming-player reachability", () => {
+    const incomingRows = (count: number) => [
+      {
+        clanTag: "#PYPY",
+        compactCopyLine: `RR | x | ❌ Bases not checked · Check ${count} new players (see New players)`,
+        badgeEmojiId: "1",
+        badgeEmojiName: "rr",
+        badgeEmojiInline: "<:rr:1>",
+        contextKey: "ctx",
+        detailLines: Array.from({ length: count }, (_, i) => `#${i + 1} Player${i} (#T${i})`),
+      },
+    ] as any;
+
+    it("private Bases previews deliver every incoming player through ephemeral follow-ups (no button exists)", async () => {
+      const editReply = vi.fn().mockResolvedValue(undefined);
+      const followUp = vi.fn().mockResolvedValue(undefined);
+      const rows = incomingRows(150);
+      await postFwaMatchChecklistMessage({
+        interaction: { guildId: "guild-1", channelId: "channel-1", user: { id: "u" }, editReply, followUp, fetchReply: vi.fn() } as any,
+        isPublic: false,
+        viewType: "Bases",
+        rows,
+        clanTag: null,
+        scopeKey: "s",
+        checkedClanTags: [],
+      });
+      expect(editReply.mock.calls[0][0].components).toEqual([]);
+      const delivered = followUp.mock.calls.map(([payload]) => payload.content as string).join("\n");
+      expect(followUp.mock.calls.every(([payload]) => payload.ephemeral === true && payload.content.length <= 2000)).toBe(true);
+      for (let i = 0; i < 150; i += 1) expect(delivered).toContain(`Player${i} (#T${i})`);
+    });
+
+    it("the New players button is limited to the exact active Bases tracked message", async () => {
+      trackedMessageMock.getActiveByMessageId.mockResolvedValueOnce({
+        status: "ACTIVE",
+        guildId: "guild-1",
+        referenceId: null,
+        metadata: { kind: "mail_checklist", viewType: "Mail", rows: [] },
+      });
+      const editReply = vi.fn().mockResolvedValue(undefined);
+      await handleFwaMatchChecklistNewPlayersButton({
+        customId: "fwa-match-checklist-new-players",
+        guildId: "guild-1",
+        message: { id: "m1" },
+        client: {},
+        deferReply: vi.fn().mockResolvedValue(undefined),
+        editReply,
+        followUp: vi.fn(),
+      } as any);
+      expect(editReply).toHaveBeenCalledWith({ content: "This button only applies to the Bases checklist." });
+    });
+
+    it("groups full detail lines per clan without dropping any", () => {
+      const sections = buildFwaBasesIncomingSections(incomingRows(30));
+      expect(sections).toHaveLength(1);
+      expect(sections[0].lines).toHaveLength(30);
+    });
   });
 });

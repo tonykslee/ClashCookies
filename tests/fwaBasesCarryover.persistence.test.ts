@@ -22,6 +22,7 @@ const eq = (value: unknown, cond: any): boolean => {
       return (!("gte" in cond) || t >= cond.gte.getTime()) && (!("lt" in cond) || t < cond.lt.getTime());
     }
   }
+  if (cond instanceof Date) return value instanceof Date && value.getTime() === cond.getTime();
   return value === cond;
 };
 const matches = (row: Row, where: Row = {}): boolean =>
@@ -96,7 +97,7 @@ function seedEndedWar(n: number, players: number[], matchType = "FWA") {
     clanTag: CLAN,
     opponentTag: opp(n),
   });
-  db.clanPointsSync.push({ guildId: GUILD, clanTag: CLAN, warStartTime: start(n), opponentTag: opp(n), warId: String(gameWarId(n)) });
+  db.clanPointsSync.push({ guildId: GUILD, clanTag: CLAN, warStartTime: start(n), opponentTag: opp(n), warId: String(gameWarId(n)), syncNum: 100 + n, needsValidation: false });
   for (const p of players) {
     db.clanWarParticipation.push({
       guildId: GUILD, warId: String(internalWarId(n)), clanTag: CLAN, playerTag: tag(p),
@@ -113,6 +114,8 @@ function seedCurrentWar(n: number, players: Array<{ n: number; name?: string }>)
     prepStartTime: new Date(start(n).getTime() - 24 * HOUR), state: "preparation",
     teamSize: players.length, syncNumber: 100 + n, syncNum: null, opponentTag: opp(n), updatedAt: observedAt,
   });
+  db.clanPointsSync = db.clanPointsSync.filter((r) => r.warStartTime.getTime() !== start(n).getTime());
+  db.clanPointsSync.push({ guildId: GUILD, clanTag: CLAN, warStartTime: start(n), opponentTag: opp(n), warId: String(gameWarId(n)), syncNum: 100 + n, needsValidation: false });
   db.roster.length = 0;
   db.roster.push({
     clanTag: CLAN, sourceWarId: gameWarId(n), sourceWarStartTime: start(n), sourceWarState: "preparation",
@@ -214,11 +217,80 @@ describe("Bases carryover over real persistence adapters", () => {
   it("players who joined after the confirmation are not silently carried into the next war", async () => {
     seedCurrentWar(0, roster.map((n) => ({ n })));
     await confirm(0, "leader-1", roster);
-    seedEndedWar(0, [...roster, 60]); // 60 joined after the review and finished the war
+    seedEndedWar(0, [...roster, 60]); // 60 joined after the review and finished the war unreviewed
     seedCurrentWar(1, [...roster, 60].map((n) => ({ n, name: "Joiner" })));
+    expect(await decide(1)).toMatchObject({ status: "not_eligible", reason: "anchor_final_roster_not_reviewed" });
+  });
+
+  it("a reviewed-then-departed member who returns is a delta, not carried", async () => {
+    seedCurrentWar(0, roster.map((n) => ({ n })));
+    await confirm(0, "leader-1", roster);
+    seedEndedWar(0, roster.slice(0, 3)); // player 3 left before the war ended
+    seedCurrentWar(1, roster.map((n) => ({ n, name: `P${n}` })));
     const d = await decide(1);
     expect(d.status).toBe("delta_required");
-    if (d.status === "delta_required") expect(d.incoming.map((p) => p.playerTag)).toEqual([tag(60)]);
+    if (d.status === "delta_required") expect(d.incoming.map((p) => p.playerTag)).toEqual([tag(3)]);
+  });
+
+  it("a roster-bound confirmation with missing/contradictory current evidence is unverified; legacy stays own-war", async () => {
+    seedCurrentWar(0, roster.map((n) => ({ n })));
+    await confirm(0, "leader-1", roster);
+    db.roster[0].opponentTag = opp(5); // contradictory opponent identity
+    expect(await decide(0)).toMatchObject({ status: "not_eligible", reason: "roster_bound_evidence_unavailable" });
+    db.roster.length = 0; // missing
+    expect(await decide(0)).toMatchObject({ status: "not_eligible", reason: "roster_bound_evidence_unavailable" });
+    // A legacy confirmation (no reviewed roster) for its own war is unchanged.
+    await confirm(3, "leader-1", null);
+    expect(await resolveFwaBasesCheckDecision(currentWarInput(3), await completionFor(3))).toMatchObject({ status: "confirmed" });
+  });
+
+  it("current-war identity requires the selected CurrentWar opponent and canonical same-war sync", async () => {
+    seedCurrentWar(0, roster.map((n) => ({ n })));
+    await confirm(0, "leader-1", roster);
+    seedEndedWar(0, roster);
+    seedCurrentWar(1, roster.map((n) => ({ n })));
+    expect((await decide(1)).status).toBe("carried_forward");
+    // A raw CurrentWar.syncNumber alone is not evidence: without a validated same-war sync row, continuity is unproven.
+    db.clanPointsSync = db.clanPointsSync.filter((r) => r.warStartTime.getTime() !== start(1).getTime());
+    db.currentWar[0].syncNumber = 101;
+    expect(await decide(1)).toMatchObject({ status: "not_eligible", reason: "sync_continuity_unproven" });
+    // A needs-validation row is not canonical either.
+    seedCurrentWar(1, roster.map((n) => ({ n })));
+    db.clanPointsSync.find((r) => r.warStartTime.getTime() === start(1).getTime())!.needsValidation = true;
+    expect((await decide(1)).status).toBe("not_eligible");
+    // The selected CurrentWar row must carry the exact opponent being decided.
+    seedCurrentWar(1, roster.map((n) => ({ n })));
+    db.currentWar[0].opponentTag = opp(9);
+    expect((await decide(1)).status).toBe("not_eligible");
+  });
+
+  it("reviewed-roster extensions are compare-and-swap guarded and report honest results", async () => {
+    seedCurrentWar(0, roster.map((n) => ({ n })));
+    await confirm(0, "leader-1", roster);
+    const row = db.trackedMessage[0];
+    const original = db.trackedMessage[0].updatedAt;
+    // Simulate a concurrent writer bumping the row version once between our read and our write.
+    const realFind = row;
+    let bumped = false;
+    const prismaMod = await import("../src/prisma");
+    const spy = vi.spyOn((prismaMod as any).prisma.trackedMessage, "updateMany").mockImplementation(async (args: any) => {
+      if (!bumped && args?.data?.metadata?.reviewedRosterTags) {
+        bumped = true;
+        realFind.metadata = {
+          ...realFind.metadata,
+          reviewedRosterTags: [...realFind.metadata.reviewedRosterTags, tag(70)],
+        };
+        realFind.updatedAt = new Date(original.getTime() + 1000);
+        return { count: 0 };
+      }
+      spy.mockRestore();
+      return (prismaMod as any).prisma.trackedMessage.updateMany(args);
+    });
+    const res = await confirm(0, "leader-2", [...roster, 50]);
+    expect(res).toMatchObject({ persisted: true, transition: "ALREADY_COMPLETED", committedByUserId: "leader-1" });
+    const stored = (await completionFor(0))!.metadata;
+    // Neither writer's reviewed tags are lost.
+    expect(stored.reviewedRosterTags).toEqual(expect.arrayContaining([tag(50), tag(70)]));
   });
 
   it("an explicit uncheck of the current or an intervening war prevents carryover", async () => {
