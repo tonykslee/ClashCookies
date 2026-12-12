@@ -1,4 +1,6 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import type { DiscordUserLinkPosition } from "../PlayerLinkService";
+import { ApiError } from "./apiError";
 
 export const MEMBER_CONTEXT_PATH = "/api/v1/members/me";
 export const MEMBER_IDENTITY_HEADER = "Dusk-Identity";
@@ -19,6 +21,47 @@ export type MemberApiConfig = {
   guildId: string;
   roleIds: readonly string[];
 };
+
+/** Purpose: encode stable keyset positions scoped to the authenticated subject and configured guild. */
+export function createMemberCursor(config: MemberApiConfig, subject: string) {
+  /** Purpose: authenticate pagination separately from identity assertions. */
+  function sign(payload: string): string {
+    return createHmac("sha256", config.signingSecret)
+      .update(JSON.stringify(["member-page-v1", config.guildId, subject, payload]))
+      .digest("base64url");
+  }
+
+  return {
+    /** Purpose: return an opaque continuation that is independent of the lifetime of a single assertion. */
+    encode(position: DiscordUserLinkPosition): string {
+      const payload = Buffer.from(JSON.stringify([position.createdAt.getTime(), position.playerTag])).toString("base64url");
+      return `${payload}.${sign(payload)}`;
+    },
+    /** Purpose: accept exactly one signed cursor from this subject, or the initial path with no query. */
+    decode(target: string): DiscordUserLinkPosition | undefined {
+      if (target === MEMBER_CONTEXT_PATH) return undefined;
+      const match = /^\?cursor=([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]{43})$/.exec(target.slice(MEMBER_CONTEXT_PATH.length));
+      if (match && timingSafeEqual(
+        new Uint8Array(Buffer.from(sign(match[1]))),
+        new Uint8Array(Buffer.from(match[2])),
+      )) {
+        try {
+          const position: unknown = JSON.parse(Buffer.from(match[1], "base64url").toString("utf8"));
+          if (Array.isArray(position) && position.length === 2) {
+            const [time, playerTag] = position;
+            if (Number.isSafeInteger(time) && typeof playerTag === "string") {
+              const createdAt = new Date(time);
+              if (Number.isFinite(createdAt.getTime())) return { createdAt, playerTag };
+            }
+          }
+        } catch {
+          // An authenticated cursor can still contain malformed data.
+        }
+      }
+      throw new ApiError(400, "invalid_request", "A valid member cursor is required for continuation.");
+    },
+  };
+}
 
 /** Purpose: keep the member route disabled until its independent credentials and disclosure scope are configured. */
 export function resolveMemberApiConfig(

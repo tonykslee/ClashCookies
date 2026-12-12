@@ -6,6 +6,7 @@ import { PLAYER_CURRENT_SIGNUP_MAX_AGE_MS } from "../PlayerCurrentFreshness";
 import {
   getPlayerLinksForDiscordUserPage,
   getPlayerLinkTrustTier,
+  type DiscordUserLinkPosition,
   type PlayerLinkWithTrust,
 } from "../PlayerLinkService";
 
@@ -84,14 +85,23 @@ function buildProfile(row: AccountRow | undefined, link: PlayerLinkWithTrust, ow
 
 /** Purpose: read self context with one guild-member lookup, one link page and one batched profile hydration. */
 export async function buildMemberContextResponse(
-  input: { guildId: string; userId: string; roleIds: readonly string[]; now: () => Date },
+  input: {
+    guildId: string;
+    userId: string;
+    roleIds: readonly string[];
+    now: () => Date;
+    after?: DiscordUserLinkPosition;
+    encodeCursor: (position: DiscordUserLinkPosition) => string;
+  },
   dependencies: MemberContextDependencies,
 ) {
   const listLinks = dependencies.listLinks ?? getPlayerLinksForDiscordUserPage;
   const membershipPending = readMembership(dependencies.client, input).catch((): Membership => ({
     status: "unavailable", checkedAt: null, roles: [],
   }));
-  const page = await listLinks({ discordUserId: input.userId, limit: MAX_ACCOUNT_LINKS }).catch(() => null);
+  const page = await listLinks({
+    discordUserId: input.userId, limit: MAX_ACCOUNT_LINKS, after: input.after,
+  }).catch(() => null);
   const links = page?.links ?? [];
   const rows = links.length === 0 ? [] : await buildAccountsRows({
     guildId: input.guildId,
@@ -108,7 +118,7 @@ export async function buildMemberContextResponse(
     discord: { userId: input.userId, guildId: input.guildId, ...membership },
     links: {
       status: page ? "available" : "unavailable",
-      truncated: page?.truncated ?? false,
+      nextCursor: page?.next ? input.encodeCursor(page.next) : null,
       profilesStatus: !page || !rows ? "unavailable" : "available",
       accounts: links.map((link) => {
         const trustTier = getPlayerLinkTrustTier(link);

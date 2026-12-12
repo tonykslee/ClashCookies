@@ -9,10 +9,12 @@ import { createDuskApiServer, type DuskApiRequestLog } from "../src/services/api
 import type { MemberContextDependencies } from "../src/services/api/memberContextResource";
 import { resolveMemberApiConfig, type MemberApiConfig } from "../src/services/api/memberIdentity";
 import { TelemetryIngestService } from "../src/services/telemetry/ingest";
+import { playerCurrentService } from "../src/services/PlayerCurrentService";
+import { todoSnapshotService } from "../src/services/TodoSnapshotService";
 
 const db = vi.hoisted(() => ({
   playerLink: { findMany: vi.fn() },
-  playerCurrent: { findMany: vi.fn() },
+  playerCurrent: { findMany: vi.fn(), updateMany: vi.fn() },
   playerActivity: { findMany: vi.fn() },
   trackedClan: { findMany: vi.fn() },
   fwaClanMemberCurrent: { findMany: vi.fn() },
@@ -22,7 +24,7 @@ const db = vi.hoisted(() => ({
 }));
 vi.mock("../src/prisma", () => ({ prisma: db }));
 
-const { fetchOwnMemberContext } = require("../docs/api/examples/rising-dawn-member-context.cjs");
+const { fetchOwnMemberContext, checkOwnDuskAccount } = require("../docs/api/examples/rising-dawn-member-context.cjs");
 const { guildId, userId, roles } = examples.member.discord;
 const otherUser = "100000000000000004";
 const unapprovedRole = "100000000000000005";
@@ -267,18 +269,111 @@ describe("protected member context over HTTP", () => {
     }
   });
 
-  it("bounds profile hydration to the first page and reports truncation", async () => {
+  it("keeps selected values but leaves mixed PlayerCurrent and activity fallback dates unknown", async () => {
+    const api = await serve();
+    const playerTag = "#PYLQ0289";
+    db.playerCurrent.findMany.mockResolvedValue([]);
+    db.fwaPlayerCatalog.findMany.mockResolvedValueOnce([
+      { playerTag, latestName: "Catalog", latestTownHall: null, latestKnownWeight: null, lastSeenAt: fresh, lastSyncedAt: fresh },
+    ]);
+    vi.spyOn(todoSnapshotService, "listSnapshotsByPlayerTags").mockResolvedValueOnce([
+      { playerTag, playerName: "Snapshot", townHall: 16, clanTag: "#PQLG0289", clanName: "Older clan", updatedAt: stale },
+    ] as never);
+    db.playerCurrent.updateMany.mockImplementationOnce(async ({ data }) => {
+      db.playerCurrent.findMany.mockResolvedValue([{ playerTag, ...data }]);
+      return { count: 1 };
+    });
+    await playerCurrentService.resolveCurrentPlayersForTags({ playerTags: [playerTag] });
+    expect(db.playerCurrent.updateMany.mock.calls[0][0].data).toMatchObject({
+      lastFetchedAt: fresh, currentClanTag: "#PQLG0289", townHall: 16,
+    });
+    db.playerActivity.findMany.mockResolvedValue([
+      { tag: "#QGRJ0289", clanTag: "#PQLG0222", clanName: "Activity clan", lastSeenAt: fresh },
+    ]);
+    const response = await (await api.get()).json();
+    const unknown = { status: "unknown", observedAt: null };
+    expect(response.links.accounts[0].profile).toMatchObject({
+      townHall: 16, townHallFreshness: unknown,
+      clan: { tag: "#PQLG0289", freshness: unknown },
+    });
+    expect(response.links.accounts[1].profile.clan).toMatchObject({ tag: "#PQLG0222", freshness: unknown });
+  });
+
+  it("attributes roster TH and clan evidence without re-dating retained roster weight", async () => {
+    const api = await serve();
+    db.playerCurrent.findMany.mockResolvedValue([]);
+    db.externalPlayerWeightCurrent.findMany.mockResolvedValue([]);
+    db.trackedClan.findMany.mockResolvedValue([{ tag: "#PQLG0289", name: "Tracked" }]);
+    db.fwaClanMemberCurrent.findMany.mockResolvedValue([
+      { playerTag: "#PYLQ0289", clanTag: "#PQLG0289", townHall: 17, weight: 172000, sourceSyncedAt: fresh },
+    ]);
+    const response = await (await api.get()).json();
+    expect(response.links.accounts[0].profile).toMatchObject({
+      townHall: 17, townHallFreshness: { status: "fresh", observedAt: fresh.toISOString() },
+      clan: { tag: "#PQLG0289", freshness: { status: "fresh", observedAt: fresh.toISOString() } },
+      effectiveWeight: 172000, weightFreshness: { status: "unknown", observedAt: null },
+    });
+  });
+
+  it("pages deterministically across tied dates, deleted anchors and verification beyond page one", async () => {
     const api = await serve();
     const alphabet = "PYLQGRJCUV0289";
-    const tags = Array.from({ length: 21 }, (_, index) =>
-      `#PYLQ${alphabet[Math.floor(index / alphabet.length)]}${alphabet[index % alphabet.length]}`);
-    db.playerLink.findMany.mockResolvedValue(tags.map((tag) => link(tag)));
+    const tags = Array.from({ length: 82 }, (_, index) =>
+      `#PYLQ${alphabet[Math.floor(index / alphabet.length)]}${alphabet[index % alphabet.length]}`).sort();
+    const rows = tags.map((tag, index) => link(tag, index === 20 ? {
+      verificationStatus: "VERIFIED", verificationMethod: "PLAYER_API_TOKEN",
+      verifiedAt: stale, verifiedByDiscordUserId: userId,
+    } : {}));
+    db.playerLink.findMany.mockImplementation(async ({ where, take }) => rows.filter((row) =>
+      row.discordUserId === where.discordUserId &&
+      (!where.OR || row.playerTag > where.OR[1].playerTag.gt)).slice(0, take));
     const context = await (await api.get()).json();
-    expect(context.links.truncated).toBe(true);
+    expect(context.links.nextCursor).toEqual(expect.any(String));
     expect(context.links.accounts.map((account: { tag: string }) => account.tag)).toEqual(tags.slice(0, 20));
     expect(db.playerCurrent.findMany).toHaveBeenCalledWith(expect.objectContaining({
       where: { playerTag: { in: tags.slice(0, 20) } },
     }));
+    const path = `${PATH}?cursor=${context.links.nextCursor}`;
+    rows.splice(19, 1);
+    const next = await (await api.get(assertion(), config.key, path)).json();
+    expect(next.links.accounts.map((account: { tag: string }) => account.tag)).toEqual(tags.slice(20, 40));
+    expect(db.playerLink.findMany).toHaveBeenLastCalledWith(expect.objectContaining({
+      where: { discordUserId: userId, OR: [
+        { createdAt: { gt: stale } }, { createdAt: stale, playerTag: { gt: tags[19] } },
+      ] }, take: 21,
+    }));
+    const reads = db.playerLink.findMany.mock.calls.length;
+    expect((await api.get(assertion({ sub: otherUser }), config.key, path)).status).toBe(400);
+    expect((await api.get(assertion(), config.key, path + "x")).status).toBe(400);
+    expect((await api.get(assertion(), config.key, path + "&cursor=" + context.links.nextCursor)).status).toBe(400);
+    const malformed = Buffer.from('["invalid timestamp",null]').toString("base64url");
+    const malformedMac = createHmac("sha256", config.signingSecret)
+      .update(JSON.stringify(["member-page-v1", guildId, userId, malformed]))
+      .digest("base64url");
+    expect((await api.get(assertion(), config.key, `${PATH}?cursor=${malformed}.${malformedMac}`)).status).toBe(400);
+    expect((await api.get(null, config.key, path)).status).toBe(401);
+    expect(db.playerLink.findMany).toHaveBeenCalledTimes(reads);
+    expect(JSON.stringify(api.logs)).not.toContain(context.links.nextCursor);
+
+    rows.splice(19, 0, link(tags[19]));
+    vi.stubEnv("DUSK_API_URL", api.baseUrl + "/api/v1");
+    vi.stubEnv("DUSK_MEMBER_API_KEY", config.key);
+    vi.stubEnv("DUSK_MEMBER_API_SIGNING_SECRET", config.signingSecret);
+    vi.stubEnv("DUSK_MEMBER_API_GUILD_ID", guildId);
+    vi.spyOn(Date, "now").mockReturnValue(now.getTime());
+    expect(await checkOwnDuskAccount({ id: userId }, tags[20])).toEqual({
+      status: "verified", verifiedAt: stale.toISOString(),
+    });
+    expect(await checkOwnDuskAccount({ id: userId }, tags[81])).toEqual({ status: "unknown" });
+    const readLinks = db.playerLink.findMany.getMockImplementation()!;
+    db.playerLink.findMany.mockImplementation(async (query) => {
+      if (query.where.OR) throw new Error("Link source unavailable");
+      return readLinks(query);
+    });
+    expect(await checkOwnDuskAccount({ id: userId }, tags[81])).toEqual({ status: "unavailable" });
+    db.playerLink.findMany.mockImplementation(readLinks);
+    rows.splice(41);
+    expect(await checkOwnDuskAccount({ id: userId }, tags[81])).toEqual({ status: "unverified" });
   });
 
   it("fails closed for every invalid proof and never reads Discord or DB", async () => {

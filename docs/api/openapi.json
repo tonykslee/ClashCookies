@@ -552,7 +552,7 @@
       "get": {
         "operationId": "getOwnMemberContext",
         "summary": "Own Discord membership and linked accounts",
-        "description": "Server-to-server only. Requires the dedicated member bearer credential AND one short-lived signed Dusk-Identity delegation from the Rising Dawn Vercel server. Takes no parameters or body. The signed subject is the sole lookup key. Guests may read their own links. Membership, link and profile sources can degrade independently. See docs/api/member-context.md for the signing contract and Vercel adapter.",
+        "description": "Server-to-server only. Requires the dedicated member bearer credential AND one short-lived signed Dusk-Identity delegation from the Rising Dawn Vercel server. Accepts no body. Omit the cursor for the first page. Each page has a maximum of 20 link rows and requires a new signed delegation. The signed subject is the sole lookup key. Guests may read their own links. Membership, link and profile sources can degrade independently. See docs/api/member-context.md for the signing contract and Vercel adapter.",
         "security": [
           {
             "memberServiceKey": [],
@@ -597,7 +597,7 @@
                       },
                       "links": {
                         "status": "available",
-                        "truncated": false,
+                        "nextCursor": null,
                         "profilesStatus": "available",
                         "accounts": [
                           {
@@ -615,8 +615,8 @@
                                 "tag": "#PQLG0289",
                                 "name": "Synthetic Dawn",
                                 "freshness": {
-                                  "status": "fresh",
-                                  "observedAt": "2026-12-12T17:00:00.000Z"
+                                  "status": "unknown",
+                                  "observedAt": null
                                 }
                               },
                               "effectiveWeight": 172000,
@@ -625,8 +625,8 @@
                                 "observedAt": "2026-12-11T18:00:00.000Z"
                               },
                               "townHallFreshness": {
-                                "status": "fresh",
-                                "observedAt": "2026-12-12T17:00:00.000Z"
+                                "status": "unknown",
+                                "observedAt": null
                               }
                             }
                           },
@@ -645,8 +645,8 @@
                                 "tag": null,
                                 "name": null,
                                 "freshness": {
-                                  "status": "stale",
-                                  "observedAt": "2026-12-11T18:00:00.000Z"
+                                  "status": "unknown",
+                                  "observedAt": null
                                 }
                               },
                               "effectiveWeight": null,
@@ -655,8 +655,8 @@
                                 "observedAt": null
                               },
                               "townHallFreshness": {
-                                "status": "stale",
-                                "observedAt": "2026-12-11T18:00:00.000Z"
+                                "status": "unknown",
+                                "observedAt": null
                               }
                             }
                           }
@@ -677,7 +677,7 @@
                       },
                       "links": {
                         "status": "available",
-                        "truncated": false,
+                        "nextCursor": null,
                         "profilesStatus": "available",
                         "accounts": []
                       }
@@ -696,7 +696,7 @@
                       },
                       "links": {
                         "status": "unavailable",
-                        "truncated": false,
+                        "nextCursor": null,
                         "profilesStatus": "unavailable",
                         "accounts": []
                       }
@@ -757,7 +757,20 @@
           "504": {
             "$ref": "#/components/responses/Timeout"
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "Opaque links.nextCursor from a successful response for the same signed subject and guild. Invalid, altered and cross-subject cursors return 400.",
+            "schema": {
+              "type": "string",
+              "maxLength": 998,
+              "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]{43}$"
+            }
+          }
+        ]
       }
     }
   },
@@ -1735,7 +1748,7 @@
             "additionalProperties": false,
             "required": [
               "status",
-              "truncated",
+              "nextCursor",
               "profilesStatus",
               "accounts"
             ],
@@ -1747,9 +1760,14 @@
                   "unavailable"
                 ]
               },
-              "truncated": {
-                "type": "boolean",
-                "description": "True when additional canonical links fall beyond the 20-row limit."
+              "nextCursor": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Continuation for this signed subject and guild. On an available page, null marks the end. An unavailable page supplies no continuation or absence evidence.",
+                "maxLength": 998,
+                "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]{43}$"
               },
               "profilesStatus": {
                 "type": "string",

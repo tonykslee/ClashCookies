@@ -16,6 +16,7 @@ import {
 } from "./fwaLayoutsResource";
 import { buildMemberContextResponse, type MemberContextDependencies } from "./memberContextResource";
 import {
+  createMemberCursor,
   createMemberIdentityVerifier,
   MEMBER_CONTEXT_PATH,
   MEMBER_IDENTITY_HEADER,
@@ -311,17 +312,18 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
         if (request.method !== "GET") {
           throw new ApiError(405, "method_not_allowed", "Only GET is supported.", { Allow: "GET" });
         }
-        if (target !== MEMBER_CONTEXT_PATH) {
-          throw new ApiError(400, "invalid_request", "This endpoint takes no query parameters.");
-        }
         const tokens = request.headersDistinct[MEMBER_IDENTITY_HEADER.toLowerCase()];
         const userId = memberAuthorization.verifyIdentity(tokens?.length === 1 ? tokens[0] : undefined, now());
         if (!userId) rejectAuthentication();
+        const cursor = createMemberCursor(memberContext.config, userId);
+        const after = cursor.decode(target);
         const result = await runBounded(() => buildMemberContextResponse({
           guildId: memberContext.config.guildId,
           roleIds: memberContext.config.roleIds,
           userId,
           now,
+          after,
+          encodeCursor: cursor.encode,
         }, memberContext.readers));
         if (result.discord.status === "unavailable") unavailableSources.push("discord");
         if (result.links.status === "unavailable") unavailableSources.push("links");

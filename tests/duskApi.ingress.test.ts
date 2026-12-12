@@ -578,7 +578,7 @@ describe("real API with hostile stored data, checked through the external script
           config: memberConfig,
           readers: {
             client: { isReady: () => false, guilds: { cache: new Map() } } as never,
-            listLinks: async () => ({ links: [], truncated: false }),
+            listLinks: async () => ({ links: [], next: null }),
           },
         },
       });

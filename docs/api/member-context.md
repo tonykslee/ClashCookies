@@ -20,7 +20,7 @@ Send both `Authorization: Bearer <member key>` and `Dusk-Identity: <signed JWS>`
 | `iat`, `exp` | Integer Unix seconds, with a positive lifetime of at most 30 seconds. Dusk accepts issuance up to 5 seconds ahead and rejects at expiry. |
 | `jti` | 16 random bytes encoded as unpadded base64url |
 
-Use a new assertion on retries. Dusk rejects a reused nonce until expiry within the running process. Send an exact GET without query, body, browser headers, or cookies. Dusk derives the lookup from the signed subject and never reads a requested Discord ID or role from the browser. All application responses use `Cache-Control: no-store`. Avoid client-side storage, shared caches, or request/response logging for these paths.
+Use a new assertion on every request, including retries and continuation. Dusk rejects a reused nonce until expiry within the running process. Send a GET without a body, browser headers or cookies. The sole optional query parameter is `cursor`. Dusk derives the lookup from the signed subject and never reads a requested Discord ID or role from the browser. All application responses use `Cache-Control: no-store`. Avoid client-side storage, shared caches, or request/response logging for these paths.
 
 For each valid request Dusk forces one targeted Discord member read for the configured guild. `discord.checkedAt` is the completion time of that membership read. Dusk intersects assigned roles with the operator's ID allowlist and gets their display names from the bot's gateway role registry. Role removal is reflected on the next successful read. Pending membership screening, a confirmed nonmember, or unavailable evidence yields zero roles. Use IDs only after a successful fresh server-side check for any future role policy. The owner still needs to approve the disclosure IDs and the mapping from RD roles to website capabilities. This slice leaves the existing staff panel policy in place.
 
@@ -32,14 +32,16 @@ Signed-in guests may read their own canonical links, including verified profiles
 | --- | --- |
 | `links.status: "available"` and empty accounts | No readable canonical links for this account |
 | `links.status: "unavailable"` | Link source failed. Show an outage and retry. |
-| `links.truncated: true` | Only the first 20 link rows were read, ordered by link creation then tag. Absence from this response cannot decide ownership. |
+| `links.nextCursor` | On an available page, a cursor means more rows and null marks the end. Continue even if the current page returned no readable accounts. |
 | `links.profilesStatus: "unavailable"` | Profile hydration failed. When link evidence was available, the accounts and trust fields remain usable with `profile: null`. |
 | Profile fields missing | The read completed and the missing fields have no usable persisted evidence. `clan.status` distinguishes observed clanlessness from unknown. |
-| `fresh`, `stale`, `unknown` | Fresh and stale refer to the selected persisted observation, with a six-hour cutoff. Keep stale values labeled as historical. An unknown observation date is null. |
+| `fresh`, `stale`, `unknown` | The six-hour cutoff applies only when the timestamp belongs to the selected field. Mixed PlayerCurrent data, activity clan fallback and weight retained during a roster refresh can have an unknown date even when the value is available. Clan freshness describes the membership observation. |
 | `weightFreshness.status: "withheld"` | The signed-in subject lacks token-verified ownership, so effective weight is omitted as a null value. |
 | `401`, `429`, `503`, `504` | Authentication failed, caller limit reached, service unavailable, or deadline exceeded. Treat the context as unavailable. |
 
 `ownershipVerified` requires Dusk's `PLAYER_API_TOKEN` verification, a recorded timestamp and the current subject as verifier. `trustTier` and `verificationStatus` describe the stored link. Tag-only, trusted, imported, legacy and revoked link evidence never substitutes for the subject's ownership verification. Effective weight uses Dusk's existing account-row rules. It is separate from the weight submitted for a website CWL signup. Escape names and other response strings as text when rendering.
+
+Each request reads up to 20 link rows plus one lookahead, ordered by link creation time then stored player tag. Pass the returned cursor unchanged as `?cursor=<nextCursor>` on the next request. Dusk binds cursors to the subject and guild, and credential rotation can invalidate them. Invalid, altered or wrong-subject cursors return `400`. On a request failure, retry the same page with a new assertion. To start over, omit the cursor. Pagination follows the current link set, so changes during traversal can affect which links are seen. Absence from a partial traversal cannot establish ownership or its absence.
 
 ## Vercel adapter
 
@@ -65,7 +67,11 @@ if (req.method === "GET") {
   if (!session) return res.status(200).json({ user: null, accounts: [] });
   const user = { id: session.id, username: session.displayName, handle: session.username };
   try {
-    const { discord, links } = await fetchOwnMemberContext(session);
+    const requested = new URL(req.url, "https://site.invalid").searchParams.getAll("cursor");
+    if (requested.length > 1 || requested[0] === "") {
+      return res.status(400).json({ user, error: "Invalid member cursor." });
+    }
+    const { discord, links } = await fetchOwnMemberContext(session, { cursor: requested[0] });
     if (links.status !== "available") {
       return res.status(503).json({ user, error: "Linked accounts are temporarily unavailable." });
     }
@@ -97,14 +103,14 @@ if (req.method === "GET") {
       };
     });
     return res.status(200).json({ user, accounts, membership: discord,
-      profilesStatus: links.profilesStatus, truncated: links.truncated });
+      profilesStatus: links.profilesStatus, nextCursor: links.nextCursor });
   } catch {
     return res.status(503).json({ user, error: "Linked accounts are temporarily unavailable." });
   }
 }
 ```
 
-Update `public/lazy-cwl.html` with the view change. Show a distinct outage for HTTP `503`, distinguish `joined: null` from a confirmed mismatch, and use `ownershipVerified` when offering Discord registration. Keep the in-game token choice visible. A signed-in user's website registration status remains owned by the existing CWL signup flow.
+Update `public/lazy-cwl.html` with the view change. Use a Load more control that calls `/api/me?cursor=` with the encoded cursor and appends accounts by tag. Keep the last successful page on an error and offer to reload from the first page if the cursor is no longer usable. Show a distinct outage for HTTP `503`, distinguish `joined: null` from a confirmed mismatch, and use `ownershipVerified` when offering Discord registration. Keep the in-game token choice visible.
 
 ### `GET /api/auth/session`
 
@@ -133,23 +139,22 @@ When an approved cutover switches the Discord signup path to Dusk, replace its `
 
 ```js
 if (method === "discord") {
-  const context = await fetchOwnMemberContext(session).catch(() => null);
-  if (context?.links.status !== "available") {
+  const ownership = await checkOwnDuskAccount(session, tag);
+  if (ownership.status === "unavailable") {
     return res.status(503).json({ error: "Discord ownership checks are temporarily unavailable. You can still verify with an in-game token." });
   }
-  const account = context.links.accounts.find((a) => a.tag === tag);
-  if (!account && context.links.truncated) {
+  if (ownership.status === "unknown") {
     return res.status(409).json({ error: "This account could not be checked. Use an in-game token.", code: "ownership_unknown" });
   }
-  if (!account?.ownershipVerified || !account.verifiedAt) {
+  if (ownership.status !== "verified") {
     return res.status(403).json({ error: "Use an in-game token to verify this account.", code: "ownership_unverified" });
   }
-  ownershipVerifiedAt = account.verifiedAt;
+  ownershipVerifiedAt = ownership.verifiedAt;
   method = "discord_bot"; // Existing website Supabase signup enum.
 }
 ```
 
-The current site code can turn a tag-only bot link into a successful registration by using `link.verified_at || new Date().toISOString()`. Remove that fallback for Dusk-backed signup. Avoid using `effectiveWeight`, stale TH or stale clan evidence to replace the website's present signup-rule checks. A profile outage alone does not invalidate a fresh, successful trust read.
+Import `checkOwnDuskAccount` from `./_lib/dusk-member` in `api/register.js`. It stops on a matching link, an exhausted traversal, a source failure, or its four-page and six-second budget. When that budget prevents a decision, keep the in-game token path available and report ownership as unknown. A profile outage alone does not invalidate a successful trust read. Remove the old `link.verified_at || new Date().toISOString()` fallback for Dusk-backed signup and keep the existing signup-rule checks.
 
 ## Legacy coexistence and activation
 

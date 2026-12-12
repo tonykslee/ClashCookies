@@ -138,7 +138,7 @@ export async function buildAccountsRows(input: {
       playerCurrentService.listPlayerCurrentByTags(input.tags),
       prisma.playerActivity.findMany({
         where: { guildId: input.guildId, tag: { in: input.tags } },
-        select: { tag: true, name: true, clanTag: true, clanName: true, lastSeenAt: true },
+        select: { tag: true, name: true, clanTag: true, clanName: true },
       }),
       prisma.fwaClanMemberCurrent.findMany({
         where: { playerTag: { in: input.tags } },
@@ -288,10 +288,9 @@ export async function buildAccountsRows(input: {
       clanTag: clanState === "known" ? clanTag : null,
       clanName: clanState === "known" ? clanName : null,
       clanState,
-      clanObservedAt: preferredTrackedMemberRow?.sourceSyncedAt ??
-        (currentClanTag || clanState === "no_clan"
-          ? playerCurrent?.lastFetchedAt ?? null
-          : fallback?.lastSeenAt ?? null),
+      // PlayerCurrent can combine fields from different observations. Activity's
+      // lastSeenAt describes activity, so neither supplies clan observation time.
+      clanObservedAt: preferredTrackedMemberRow?.sourceSyncedAt ?? null,
       preferredMemberRow,
       fwaCatalogRow,
       playerCurrentWeight: normalizePositiveInteger(playerCurrent?.currentWeight),
@@ -332,18 +331,18 @@ export async function buildAccountsRows(input: {
     });
 
     const weightObservations: Partial<Record<NonNullable<AccountRow["weightSource"]>, Date | null>> = {
-      FwaClanMemberCurrent: context.preferredMemberRow?.sourceSyncedAt,
       FwaPlayerCatalog: context.fwaCatalogRow?.lastSyncedAt,
       ExternalPlayerWeightCurrent: context.externalWeightRow?.measuredAt,
-      PlayerCurrent: context.playerCurrent?.currentWeightMeasuredAt,
     };
     const observedAt = input.includeObservations ? {
       townHall: currentTownHall !== null
-        ? context.playerCurrent?.lastFetchedAt ?? null
+        ? null
         : context.preferredMemberRow?.townHall != null
           ? context.preferredMemberRow.sourceSyncedAt
           : context.fwaCatalogRow?.lastSyncedAt ?? null,
       clan: context.clanObservedAt,
+      // Clan roster refreshes can retain weight and PlayerCurrent hydrates its
+      // weight and measurement time independently.
       weight: weight.resolvedWeightSource ? weightObservations[weight.resolvedWeightSource] ?? null : null,
     } : undefined;
 

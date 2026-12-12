@@ -7,7 +7,7 @@ const snowflake = /^[1-9]\d{14,21}$/;
 const credential = /^[A-Za-z0-9_-]{43}$/;
 
 /** Sign one self-context request from the website's verified Discord session. */
-async function fetchOwnMemberContext(session) {
+async function fetchOwnMemberContext(session, { cursor, signal = AbortSignal.timeout(6000) } = {}) {
   const sub = session?.id;
   const guild = process.env.DUSK_MEMBER_API_GUILD_ID;
   const key = process.env.DUSK_MEMBER_API_KEY;
@@ -24,6 +24,12 @@ async function fetchOwnMemberContext(session) {
     throw new Error("Dusk member context is unavailable.");
   }
   url.pathname = "/api/v1/members/me";
+  if (cursor != null) {
+    if (typeof cursor !== "string" || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/.test(cursor) || cursor.length > 998) {
+      throw new Error("Invalid member cursor.");
+    }
+    url.searchParams.set("cursor", cursor);
+  }
 
   const iat = Math.floor(Date.now() / 1000);
   const claims = {
@@ -47,7 +53,7 @@ async function fetchOwnMemberContext(session) {
     },
     cache: "no-store",
     redirect: "error",
-    signal: AbortSignal.timeout(6000),
+    signal,
   });
   if (!response.ok) throw new Error("Dusk member context is unavailable.");
   const context = await response.json();
@@ -57,4 +63,28 @@ async function fetchOwnMemberContext(session) {
   return context;
 }
 
-module.exports = { fetchOwnMemberContext };
+/** Check one normalized signup tag with a shared deadline and a four-page request budget. */
+async function checkOwnDuskAccount(session, tag) {
+  const signal = AbortSignal.timeout(6000);
+  let cursor;
+  try {
+    for (let page = 0; page < 4; page += 1) {
+      const { links } = await fetchOwnMemberContext(session, { cursor, signal });
+      if (links.status !== "available") return { status: "unavailable" };
+      const account = links.accounts.find((entry) => entry.tag === tag);
+      if (account) {
+        return account.ownershipVerified && account.verifiedAt
+          ? { status: "verified", verifiedAt: account.verifiedAt }
+          : { status: "unverified" };
+      }
+      if (links.nextCursor === null) return { status: "unverified" };
+      if (!links.nextCursor || links.nextCursor === cursor) return { status: "unknown" };
+      cursor = links.nextCursor;
+    }
+  } catch {
+    return { status: "unavailable" };
+  }
+  return { status: "unknown" };
+}
+
+module.exports = { fetchOwnMemberContext, checkOwnDuskAccount };

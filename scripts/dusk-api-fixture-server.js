@@ -37,7 +37,7 @@ http
       }
       if (request.method !== "GET") return send(response, 405, errorBody("method_not_allowed", "Only GET is supported."));
       if (request.url !== "/api/v1/members/me") {
-        return send(response, 400, errorBody("invalid_request", "This endpoint takes no query parameters."));
+        return send(response, 400, errorBody("invalid_request", "Synthetic member fixtures have no continuation."));
       }
       // Loopback synthetic data only. The real HTTP integration tests exercise signature verification.
       return send(response, 200, JSON.stringify(memberExamples[memberCase]));

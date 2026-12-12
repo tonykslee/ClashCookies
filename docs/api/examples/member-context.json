@@ -6,11 +6,16 @@
       "guildId": "100000000000000002",
       "status": "member",
       "checkedAt": "2026-12-12T18:00:00.000Z",
-      "roles": [{ "id": "100000000000000003", "name": "Member" }]
+      "roles": [
+        {
+          "id": "100000000000000003",
+          "name": "Member"
+        }
+      ]
     },
     "links": {
       "status": "available",
-      "truncated": false,
+      "nextCursor": null,
       "profilesStatus": "available",
       "accounts": [
         {
@@ -27,11 +32,20 @@
               "status": "known",
               "tag": "#PQLG0289",
               "name": "Synthetic Dawn",
-              "freshness": { "status": "fresh", "observedAt": "2026-12-12T17:00:00.000Z" }
+              "freshness": {
+                "status": "unknown",
+                "observedAt": null
+              }
             },
             "effectiveWeight": 172000,
-            "weightFreshness": { "status": "stale", "observedAt": "2026-12-11T18:00:00.000Z" },
-            "townHallFreshness": { "status": "fresh", "observedAt": "2026-12-12T17:00:00.000Z" }
+            "weightFreshness": {
+              "status": "stale",
+              "observedAt": "2026-12-11T18:00:00.000Z"
+            },
+            "townHallFreshness": {
+              "status": "unknown",
+              "observedAt": null
+            }
           }
         },
         {
@@ -48,11 +62,20 @@
               "status": "no_clan",
               "tag": null,
               "name": null,
-              "freshness": { "status": "stale", "observedAt": "2026-12-11T18:00:00.000Z" }
+              "freshness": {
+                "status": "unknown",
+                "observedAt": null
+              }
             },
             "effectiveWeight": null,
-            "weightFreshness": { "status": "withheld", "observedAt": null },
-            "townHallFreshness": { "status": "stale", "observedAt": "2026-12-11T18:00:00.000Z" }
+            "weightFreshness": {
+              "status": "withheld",
+              "observedAt": null
+            },
+            "townHallFreshness": {
+              "status": "unknown",
+              "observedAt": null
+            }
           }
         }
       ]
@@ -67,7 +90,12 @@
       "checkedAt": "2026-12-12T18:00:00.000Z",
       "roles": []
     },
-    "links": { "status": "available", "truncated": false, "profilesStatus": "available", "accounts": [] }
+    "links": {
+      "status": "available",
+      "nextCursor": null,
+      "profilesStatus": "available",
+      "accounts": []
+    }
   },
   "unavailable": {
     "apiVersion": "v1",
@@ -78,6 +106,11 @@
       "checkedAt": null,
       "roles": []
     },
-    "links": { "status": "unavailable", "truncated": false, "profilesStatus": "unavailable", "accounts": [] }
+    "links": {
+      "status": "unavailable",
+      "nextCursor": null,
+      "profilesStatus": "unavailable",
+      "accounts": []
+    }
   }
 }
