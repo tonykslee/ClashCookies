@@ -426,6 +426,7 @@ grep "^$2:" "$S/passwd" | cut -d: -f4
     const stubChown = join(base, "chown-stub.sh");
     writeFileSync(stubChown, `#!/bin/sh
 echo "$*" >> "${toBash(stub)}/chown.log"
+[ "$STUB_FAIL" = chown ] && exit 1
 exit 0
 `);
     sh('chmod +x "$0" "$1" "$2" "$3" "$4" "$5"', stubCtl, stubAnalyze, stubGetent, stubUseradd, stubId, stubChown);
@@ -741,6 +742,32 @@ exit 0
     expect(readFileSync(join(sb.privDir, "state.json"), "utf8")).toBe('{"keep":1}');
     expect(sb.readStub("chown.log")).toContain("root:root");
     expect(rb.stdout).toContain("account clashcookies-watchdog was created");
+  });
+
+  it.skipIf(process.platform === "win32")("keeps the checkpoint selectable when the migration fails midway, and can roll back and retry", () => {
+    const sb = sandbox();
+    mkdirSync(sb.privDir, { recursive: true });
+    writeFileSync(join(sb.privDir, "state.json"), '{"keep":1}');
+    sh('ln -s private/clashcookies-observability-watchdog "$0"', sb.stateDir);
+    sb.setTimer("disabled", "inactive");
+    const failed = sb.run(["--apply", ...sb.pins()], { STUB_FAIL: "chown" });
+    expect(failed.status).not.toBe(0);
+    expect(failed.stderr).toContain("run --rollback to restore it");
+    // The state was already moved, and this run's checkpoint is the selectable one.
+    expect(sh('test -L "$0"', sb.stateDir).status).not.toBe(0);
+    const name = readFileSync(join(sb.opt, "backup/LATEST"), "utf8").trim();
+    expect(readFileSync(join(sb.opt, "backup", name, "state.layout"), "utf8").trim()).toBe("dynamic");
+    expect(existsSync(sb.unit(SERVICE))).toBe(false);
+    const rb = sb.run(["--rollback"]);
+    expect(rb.status).toBe(0);
+    expect(sh('test -L "$0"', sb.stateDir).status).toBe(0);
+    expect(readFileSync(join(sb.privDir, "state.json"), "utf8")).toBe('{"keep":1}');
+    expect(sb.timerState()).toEqual(["disabled", "inactive"]);
+    // Retry after the cause is fixed.
+    const again = sb.run(["--apply", ...sb.pins()]);
+    expect(again.status).toBe(0);
+    expect(readFileSync(join(sb.stateDir, "state.json"), "utf8")).toBe('{"keep":1}');
+    expect(sb.timerState()).toEqual(["disabled", "inactive"]);
   });
 
   it.skipIf(process.platform === "win32")("does not migrate state while the service is running, and adopts a real state directory", () => {

@@ -127,6 +127,9 @@ run reported `forwarder_state_unreadable`; the bisect isolated `DynamicUser`). `
 - migrates state left by a DynamicUser install (`/var/lib/clashcookies-observability-watchdog` was a link
   into `/var/lib/private`) back to a real directory owned by the account, mode 0700, only while the
   service is not running; `--rollback` restores the link layout and root ownership for the older unit;
+  the rollback checkpoint is published **before** the account or state is touched, so a failure partway
+  (for example a failed `chown` after the move) leaves a selectable checkpoint: run `--rollback` to restore
+  the original layout, or fix the cause and re-run `--apply`;
 - never deletes the account (`--remove` and `--rollback` keep it; remove it manually with `userdel` if wanted).
 
 The unit also no longer sets `RuntimeMaxSec=` (it is ineffective for `Type=oneshot`);

@@ -140,13 +140,18 @@ migrate_state() { # checkpoint dir
     fi
   fi
   if [ -d "$STATE" ] && [ ! -L "$STATE" ]; then
-    "$CHOWN" -R --no-dereference "$ACCT:$ACCT" "$STATE" || die "could not give $ACCT ownership of $STATE"
-    chmod 0700 "$STATE" || die "could not restrict $STATE"
+    "$CHOWN" -R --no-dereference "$ACCT:$ACCT" "$STATE" || die "could not give $ACCT ownership of $STATE; the state was moved, so run --rollback to restore it or fix the cause and re-run --apply"
+    chmod 0700 "$STATE" || die "could not restrict $STATE; run --rollback to restore it or fix the cause and re-run --apply"
   fi
 }
 
 # Reverse of migrate_state, for rolling back to a DynamicUser unit.
 restore_state_layout() {
+  # Interrupted before the move finished: the link is gone but the private directory is intact.
+  if [ ! -e "$STATE" ] && [ ! -L "$STATE" ] && [ -d "$PRIV" ]; then
+    ln -s private/clashcookies-observability-watchdog "$STATE" || die "could not restore the state link; rollback incomplete" 2
+    return 0
+  fi
   [ -d "$STATE" ] && [ ! -L "$STATE" ] || return 0
   [ ! -e "$PRIV" ] || die "$PRIV already exists; rollback incomplete" 2
   install -d -m 0700 "$(dirname "$PRIV")" || die "could not create $(dirname "$PRIV"); rollback incomplete" 2
@@ -238,12 +243,15 @@ apply() {
   if [ -e "$UNITDIR/$TIMER" ]; then cp -p "$UNITDIR/$TIMER" "$bak/$TIMER"; fi
   if [ -L "$OPT/current" ]; then readlink "$OPT/current" > "$bak/current.target"; fi
   timer_state > "$bak/timer.state"
+  # Publish the checkpoint BEFORE any account or state change, so a failure in the middle of the
+  # migration can always be rolled back (or retried) from this checkpoint. Invalid accounts were
+  # already refused by the preflight above, before anything was published.
+  basename "$bak" > "$OPT/backup/LATEST.tmp"
+  mv -f "$OPT/backup/LATEST.tmp" "$OPT/backup/LATEST"
   local acct_result
   acct_result="$(ensure_account)" || exit 1
   echo "$acct_result" > "$bak/account"
   migrate_state "$bak"
-  basename "$bak" > "$OPT/backup/LATEST.tmp"
-  mv -f "$OPT/backup/LATEST.tmp" "$OPT/backup/LATEST"
 
   install -d -m 0755 "$rel"
   install -m 0644 "$WORK/health-watchdog.js" "$rel/health-watchdog.js"
