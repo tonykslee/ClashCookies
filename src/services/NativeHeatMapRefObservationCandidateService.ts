@@ -1,3 +1,4 @@
+import type { NativeReferenceBandLayoutPolicy } from "../helper/nativeHeatMapRefBands";
 import { createHash } from "node:crypto";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import { prisma } from "../prisma";
@@ -28,7 +29,6 @@ import {
   selectActiveNativeReferencePopulation,
   type NativeReferenceActivePopulation,
 } from "../helper/nativeReferenceCoverage";
-import { HEAT_MAP_REF_SEED_ROWS } from "./HeatMapRefSeedData";
 import {
   listOpenDeferredWeightRowsByClanAndPlayerTags,
   type OpenWeightInputDefermentMatchRow,
@@ -59,12 +59,16 @@ type ObservationHeader = {
   observedAt: Date;
   ingestedAt: Date;
   qualityEvidence?: Pick<RetainedEvidence, "firstObservedAt" | "observedAt" | "ingestedAt">[];
+  /** Optional capture evidence; absent or partial coverage only means fewer confirmations. */
+  matchupSightings?: SightingRun[];
 };
+
+type SightingRun = { clanTag: string; firstSeenAt: Date; lastSeenAt: Date };
 
 /** A header accepted into the window, with the latest time the source was seen serving this roster. */
 type WindowHeader = ObservationHeader & {
   lastConfirmedAt: Date;
-  /** True when the roster was first seen before the window and only a later revision confirms it. */
+  /** True when the roster was first seen before the window and only later evidence confirms it. */
   carriedIntoWindow: boolean;
 };
 
@@ -134,6 +138,7 @@ type CandidateInput = {
   eraPolicy: NativeReferenceEraPolicy;
   sampleThreshold?: number;
   bandDefinitions?: readonly NativeReferenceBandDefinition[];
+  bandLayoutPolicy?: NativeReferenceBandLayoutPolicy;
   defermentScope?: { guildId: string; clanTag: string };
   /** Evaluate an earlier cutoff without catalog submission dates; the result cannot be published. */
   replay?: boolean;
@@ -220,7 +225,6 @@ function compareDesc(left: Date, right: Date): number {
 
 function evidenceAvailableAsOf(
   evidence: Pick<RetainedEvidence, "firstObservedAt" | "observedAt" | "ingestedAt">,
-  eraStart: Date,
   evaluationAt: Date,
 ): boolean {
   const firstObservedAt = parseDate(evidence.firstObservedAt);
@@ -232,10 +236,41 @@ function evidenceAvailableAsOf(
     ingestedAt &&
     firstObservedAt <= observedAt &&
     observedAt <= ingestedAt &&
-    firstObservedAt >= eraStart &&
     observedAt <= evaluationAt &&
     ingestedAt <= evaluationAt,
   );
+}
+
+/**
+ * Purpose: the latest time, as known at the cutoff, that the source was seen serving this exact roster.
+ * Only times that never change are used first: the first sighting, quality revisions and capture-run starts.
+ * A run's lastSeenAt advances in place, so it is read only when nothing else falls inside the window, and only
+ * while it is at or before the cutoff: once it has moved past, the earlier value cannot be reconstructed.
+ * Confirmation never dates the roster's weights.
+ */
+function rosterConfirmedAtMs(input: {
+  header: ObservationHeader;
+  clanTag: string;
+  observedAt: Date;
+  eraStart: Date;
+  evaluationAt: Date;
+}): number {
+  const cutoffMs = input.evaluationAt.getTime();
+  const runs = (input.header.matchupSightings ?? []).flatMap((run) => {
+    const first = parseDate(run.firstSeenAt)?.getTime();
+    const last = parseDate(run.lastSeenAt)?.getTime();
+    const sound = first !== undefined && last !== undefined && first <= last && first <= cutoffMs;
+    return sound && normalizeFwaTag(run.clanTag) === input.clanTag ? [{ first, last }] : [];
+  });
+  const fixed = Math.max(
+    input.observedAt.getTime(),
+    ...(input.header.qualityEvidence ?? [])
+      .filter((evidence) => evidenceAvailableAsOf(evidence, input.evaluationAt))
+      .map((evidence) => parseDate(evidence.observedAt)!.getTime()),
+    ...runs.map((run) => run.first),
+  );
+  if (fixed >= input.eraStart.getTime()) return fixed;
+  return Math.max(fixed, ...runs.filter((run) => run.last <= cutoffMs).map((run) => run.last));
 }
 
 function reasonCodes(value: unknown): string[] {
@@ -301,9 +336,10 @@ function validateMembers(observation: RetainedObservation): { members: RetainedM
 }
 
 /** Purpose: judge one observation against the as-of quality revision and structural rules. */
-function evaluateObservation(observation: RetainedObservation, eraStart: Date, evaluationAt: Date): ObservationEvaluation {
+function evaluateObservation(observation: RetainedObservation, evaluationAt: Date): ObservationEvaluation {
+  // The newest revision governs even if it predates the window: an identical recapture writes no new one.
   const evidenceCandidates = observation.qualityEvidence
-    .filter((evidence) => evidenceAvailableAsOf(evidence, eraStart, evaluationAt))
+    .filter((evidence) => evidenceAvailableAsOf(evidence, evaluationAt))
     .sort((left, right) => compareDesc(parseDate(left.observedAt)!, parseDate(right.observedAt)!) || left.id.localeCompare(right.id));
   const newestEvidence = evidenceCandidates[0] ?? null;
   const evidenceAmbiguous = newestEvidence
@@ -326,6 +362,16 @@ function evaluateObservation(observation: RetainedObservation, eraStart: Date, e
   return { observation, evidence, members: memberValidation.members, reasonCode, evidenceAmbiguous };
 }
 
+/** Purpose: list the in-window quality revisions, or the governing one when a confirmed roster has none. */
+function lineageQualityEvidenceIds(row: RetainedObservation, eraStart: Date, evaluationAt: Date): string[] {
+  const available = row.qualityEvidence.filter((evidence) => evidenceAvailableAsOf(evidence, evaluationAt));
+  const inWindow = available.filter((evidence) => parseDate(evidence.firstObservedAt)! >= eraStart);
+  const newestMs = Math.max(...available.map((evidence) => parseDate(evidence.observedAt)!.getTime()));
+  return (inWindow.length > 0 ? inWindow : available.filter((evidence) => parseDate(evidence.observedAt)!.getTime() === newestMs))
+    .map((evidence) => evidence.id)
+    .sort((left, right) => left.localeCompare(right));
+}
+
 /** Purpose: describe one observation for lineage without copying member data. */
 function lineageEntry(
   clanTag: string,
@@ -344,10 +390,7 @@ function lineageEntry(
     observedAtIso: iso(parseDate(row.observedAt)!),
     ingestedAtIso: iso(parseDate(row.ingestedAt)!),
     selectionStatus,
-    qualityEvidenceIds: row.qualityEvidence
-      .filter((evidence) => evidenceAvailableAsOf(evidence, eraStart, evaluationAt))
-      .sort((left, right) => left.id.localeCompare(right.id))
-      .map((evidence) => evidence.id),
+    qualityEvidenceIds: lineageQualityEvidenceIds(row, eraStart, evaluationAt),
     weightProvenance: row.members.reduce((counts, member) => {
       if (member.rawWeight !== null && member.rawWeight > 0) counts.RAW += 1;
       else counts.UNRESOLVED += 1;
@@ -368,6 +411,8 @@ function collectWeightChanges(
   if (!walk.decided || walk.decided.reasonCode !== null) return;
   if (older.reasonCode !== null && older.reasonCode !== "member_count_mismatch") return;
   if (parseDate(older.observation.firstObservedAt)!.getTime() < recencyFloor.getTime()) return;
+  // Only a roster first seen before the selected one shows a change; a later confirmation never makes weights new.
+  if (parseDate(older.observation.firstObservedAt)! >= parseDate(walk.decided.observation.firstObservedAt)!) return;
   const selected = new Map(walk.decided.members.map((member) => [member.playerTag, member.rawWeight]));
   const before = walk.changedPlayerTags.size;
   for (const member of older.observation.members) {
@@ -383,21 +428,22 @@ function collectWeightChanges(
 }
 
 /**
- * Purpose: advance a clan's newest-first walk by one observation. Only a clean roster of the
+ * Purpose: advance a clan's latest-confirmed-first walk by one observation. Only a clean roster of the
  * wrong size is stepped over; any other problem ends the walk and excludes the clan.
  */
 function advanceClanWalk(walk: ClanWalk, row: RetainedObservation, eraStart: Date, evaluationAt: Date): void {
   const index = walk.processed;
   walk.processed += 1;
   if (row.members.length > 0) walk.onlyEmptyRosters = false;
-  const evaluation = evaluateObservation(row, eraStart, evaluationAt);
+  const evaluation = evaluateObservation(row, evaluationAt);
   if (index === 0) walk.newest = evaluation;
   const header = walk.headers[index]!;
-  const time = header.firstObservedAt.getTime();
-  const sharesTime = (other: WindowHeader | undefined) => other?.firstObservedAt.getTime() === time;
+  const time = header.lastConfirmedAt.getTime();
+  const sharesTime = (other: WindowHeader | undefined) => other?.lastConfirmedAt.getTime() === time;
 
   if (walk.decided) {
-    if (walk.tied.length > 0 && parseDate(walk.decided.observation.firstObservedAt)!.getTime() === time) {
+    const decidedId = walk.decided.observation.id;
+    if (walk.tied.length > 0 && walk.headers.find((entry) => entry.id === decidedId)!.lastConfirmedAt.getTime() === time) {
       walk.tied.push(lineageEntry(walk.clanTag, row, "AMBIGUOUS", header, eraStart, evaluationAt));
       return;
     }
@@ -539,6 +585,7 @@ export class NativeHeatMapRefObservationCandidateService {
             { firstObservedAt: { gte: input.eraStart } },
             // An unchanged roster first seen earlier stays in scope when the source confirmed it again.
             { qualityEvidence: { some: { firstObservedAt: { gte: input.eraStart }, ingestedAt: { lte: input.evaluationAt } } } },
+            { matchupSightings: { some: { firstSeenAt: { lte: input.evaluationAt }, lastSeenAt: { gte: input.eraStart } } } },
           ],
           ...(afterId === null ? {} : { id: { gt: afterId } }),
         },
@@ -553,6 +600,10 @@ export class NativeHeatMapRefObservationCandidateService {
           qualityEvidence: {
             where: { firstObservedAt: { gte: input.eraStart }, ingestedAt: { lte: input.evaluationAt } },
             select: { firstObservedAt: true, observedAt: true, ingestedAt: true },
+          },
+          matchupSightings: {
+            where: { firstSeenAt: { lte: input.evaluationAt }, lastSeenAt: { gte: input.eraStart } },
+            select: { clanTag: true, firstSeenAt: true, lastSeenAt: true },
           },
         },
       });
@@ -573,7 +624,7 @@ export class NativeHeatMapRefObservationCandidateService {
     return byId;
   }
 
-  /** Purpose: walk every clan newest-first while holding at most one detail batch in memory. */
+  /** Purpose: walk every clan latest-confirmed-first while holding at most one detail batch in memory. */
   private async walkClans(walks: ClanWalk[], eraStart: Date, evaluationAt: Date): Promise<void> {
     const queue = walks.flatMap((walk) => walk.headers.map((header) => ({ walk, id: header.id })));
     for (let start = 0; start < queue.length; start += this.detailBatchSize) {
@@ -688,17 +739,15 @@ export class NativeHeatMapRefObservationCandidateService {
       const observedAt = parseDate(header.observedAt);
       const ingestedAt = parseDate(header.ingestedAt);
       const availableAsOf = !ingestedAt || ingestedAt <= evaluationAt;
-      const confirmedAtMs = (header.qualityEvidence ?? []).reduce((latest, evidence) => {
-        return evidenceAvailableAsOf(evidence, eraStart, evaluationAt)
-          ? Math.max(latest, parseDate(evidence.observedAt)!.getTime())
-          : latest;
-      }, 0);
+      const confirmedAtMs = observedAt
+        ? rosterConfirmedAtMs({ header, clanTag, observedAt, eraStart, evaluationAt })
+        : 0;
       const firstSeenBeforeWindow = Boolean(
         firstObservedAt && observedAt && ingestedAt &&
         firstObservedAt <= observedAt && observedAt <= ingestedAt && observedAt < eraStart,
       );
       // Without a confirmation inside the window, an older roster is simply out of scope.
-      if (firstSeenBeforeWindow && confirmedAtMs === 0) continue;
+      if (firstSeenBeforeWindow && confirmedAtMs < eraStart.getTime()) continue;
       const malformed = !firstSeenBeforeWindow && (
         !firstObservedAt ||
         !observedAt ||
@@ -721,7 +770,7 @@ export class NativeHeatMapRefObservationCandidateService {
         firstObservedAt,
         observedAt,
         ingestedAt,
-        lastConfirmedAt: new Date(Math.max(observedAt.getTime(), confirmedAtMs)),
+        lastConfirmedAt: new Date(confirmedAtMs),
         carriedIntoWindow: firstSeenBeforeWindow,
       });
       byClan.set(clanTag, entries);
@@ -734,7 +783,7 @@ export class NativeHeatMapRefObservationCandidateService {
         eligibleObservationCount += rows.length;
         return {
           clanTag,
-          headers: rows.sort((left, right) => compareDesc(left.firstObservedAt, right.firstObservedAt) || left.id.localeCompare(right.id)),
+          headers: rows.sort((left, right) => compareDesc(left.lastConfirmedAt, right.lastConfirmedAt) || left.id.localeCompare(right.id)),
           processed: 0,
           decided: null,
           newest: null,
@@ -859,10 +908,8 @@ export class NativeHeatMapRefObservationCandidateService {
 
     const base = generateNativeHeatMapRefCandidate({
       sourceRosters: ambiguous ? [] : sourceRosters,
-      bandDefinitions: input.bandDefinitions ?? HEAT_MAP_REF_SEED_ROWS.map((row) => ({
-        weightMinInclusive: row.weightMinInclusive,
-        weightMaxInclusive: row.weightMaxInclusive,
-      })),
+      bandDefinitions: input.bandDefinitions,
+      bandLayoutPolicy: input.bandLayoutPolicy,
       eraPolicy: input.eraPolicy,
       evaluationAt,
       sampleThreshold: input.sampleThreshold,

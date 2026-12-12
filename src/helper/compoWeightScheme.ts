@@ -280,14 +280,21 @@ export type CompoGenerationEligibility = Readonly<{
  * original scheme; eligibility additionally needs the active scheme and an approved
  * activation policy, which does not exist yet.
  */
-export function evaluateCompoGenerationEligibility(interpretation: CompoWeightSchemeInterpretation): CompoGenerationEligibility {
+export function evaluateCompoGenerationEligibility(
+  interpretation: CompoWeightSchemeInterpretation,
+  input: { expired?: boolean } = {},
+): CompoGenerationEligibility {
   if (interpretation.status === "UNKNOWN") {
     return { readable: false, operationallyEligible: false, reasons: [interpretation.reason, "operational_activation_not_approved"] };
   }
   return {
     readable: true,
     operationallyEligible: false,
-    reasons: [...(interpretation.active ? [] : ["weight_scheme_not_active"]), "operational_activation_not_approved"],
+    reasons: [
+      ...(interpretation.active ? [] : ["weight_scheme_not_active"]),
+      ...(input.expired ? ["reference_expired"] : []),
+      "operational_activation_not_approved",
+    ],
   };
 }
 

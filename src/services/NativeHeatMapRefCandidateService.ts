@@ -1,4 +1,5 @@
 import type { PrismaClient } from "@prisma/client";
+import type { NativeReferenceBandLayoutPolicy } from "../helper/nativeHeatMapRefBands";
 import { prisma } from "../prisma";
 import {
   generateNativeHeatMapRefCandidate,
@@ -9,7 +10,6 @@ import {
   type NativeReferenceEraPolicy,
   type NativeReferenceSourceRoster,
 } from "../helper/nativeHeatMapRefCandidate";
-import { HEAT_MAP_REF_SEED_ROWS } from "./HeatMapRefSeedData";
 import { listOpenDeferredWeightRowsByClanAndPlayerTags } from "./WeightInputDefermentService";
 import type { OpenWeightInputDefermentMatchRow } from "./WeightInputDefermentService";
 import { resolveFwaWeightRows } from "../helper/fwaWeightResolution";
@@ -131,6 +131,7 @@ export class NativeHeatMapRefCandidateService {
     eraPolicy: NativeReferenceEraPolicy;
     sampleThreshold?: number;
     bandDefinitions?: readonly NativeReferenceBandDefinition[];
+    bandLayoutPolicy?: NativeReferenceBandLayoutPolicy;
     defermentScope?: { guildId: string; clanTag: string };
   }): Promise<NativeReferenceCandidateArtifact> {
     const sourceRosters = await this.readPersistedSourceRosters({
@@ -141,10 +142,8 @@ export class NativeHeatMapRefCandidateService {
     });
     return generateNativeHeatMapRefCandidate({
       sourceRosters,
-      bandDefinitions: input.bandDefinitions ?? HEAT_MAP_REF_SEED_ROWS.map((row) => ({
-        weightMinInclusive: row.weightMinInclusive,
-        weightMaxInclusive: row.weightMaxInclusive,
-      })),
+      bandDefinitions: input.bandDefinitions,
+      bandLayoutPolicy: input.bandLayoutPolicy,
       eraPolicy: input.eraPolicy,
       evaluationAt: input.evaluationAt,
       sampleThreshold: input.sampleThreshold,

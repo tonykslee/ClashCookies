@@ -1668,6 +1668,76 @@ describe("CompoActualStateService", () => {
     expect(result.contentLines.join("\n")).not.toContain("Reference warning:");
   });
 
+  it("marks a projected-band estimated native comparison in the ACTUAL rows, legend and summary", async () => {
+    const clanTag = "#2RVV0L0VP";
+    prismaMock.nativeHeatMapReferenceHead = {};
+    prismaMock.trackedClan.findMany.mockResolvedValue([makeTrackedClan(clanTag, "Akatsuki-actual")]);
+    const playerTags = Array.from({ length: 49 }, (_, index) => makeValidPlayerTag(index));
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
+      ...Array.from({ length: 41 }, (_, index) => makeMember({ clanTag, playerTag: playerTags[index]!, weight: 150000 })),
+      makeMember({ clanTag, playerTag: playerTags[41]!, weight: 0 }),
+      ...Array.from({ length: 6 }, (_, index) => makeMember({ clanTag, playerTag: playerTags[42 + index]!, weight: 0 })),
+      makeMember({ clanTag, playerTag: playerTags[48]!, weight: 0 }),
+    ]);
+    prismaMock.weightInputDeferment.findMany.mockResolvedValue([
+      makeOpenDeferment({ scopeKey: buildDeferScopeKey("guild-1", clanTag), playerTag: playerTags[41]!, deferredWeight: 136000 }),
+    ]);
+    prismaMock.fwaTrackedClanWarRosterMemberCurrent.findMany.mockResolvedValue(
+      Array.from({ length: 6 }, (_, index) => makeWarFallback({ clanTag, playerTag: playerTags[42 + index]!, effectiveWeight: index === 5 ? 173000 : 172000 })),
+    );
+    prismaMock.heatMapRef.findMany.mockResolvedValue([]);
+    const bucketTargets = (bandOrdinal: number, estimated: boolean) => [
+      ["TH19", 0], ["TH18", 6], ["TH17", 0], ["TH16", 0], ["TH15", 41],
+      ["TH14", 1], ["TH13", 0], ["TH12", 0], ["TH11", 0], ["TH10_OR_LOWER", 2],
+    ].map(([bucketId, targetCount]) => ({
+      bandOrdinal,
+      bucketId: String(bucketId),
+      status: "SUPPORTED" as const,
+      targetCount: Number(targetCount),
+      qualifyingClanCount: estimated ? 2 : 5,
+      sampleCount: estimated ? 2 : 5,
+      reasonCode: estimated ? "estimated_adjacent_band_interpolation" : null,
+    }));
+    const readCurrent = (estimatedBand: 0 | 1 | null) => ({
+      status: "CURRENT" as const,
+      informationalOnly: true as const,
+      reason: null,
+      generationId: "cmwuba01p0001104anu6a4d6u",
+      fenceToken: 1n,
+      profileVersion: "native-reference-v3",
+      weightScheme: { schemeId: "fwa-defensive-weight", version: "v1", bucketDefinitionVersion: "compo-war-buckets-v1", active: true },
+      policyVersion: "native-provisional-v1",
+      sampleThreshold: 5,
+      evaluationAt: new Date("2026-11-23T00:00:00.000Z"),
+      createdAt: new Date("2026-11-23T00:00:00.000Z"),
+      // Resolved total 7,319,000 sits in band 0; the planned 7,433,000 total projects into band 1.
+      bands: [
+        { weightMinInclusive: 7_300_001, weightMaxInclusive: 7_400_000 },
+        { weightMinInclusive: 7_400_001, weightMaxInclusive: 7_500_000 },
+      ],
+      targets: [...bucketTargets(0, estimatedBand === 0), ...bucketTargets(1, estimatedBand === 1)],
+    });
+    const spy = vi.spyOn(NativeHeatMapReferencePublicationService.prototype, "readCurrent");
+
+    spy.mockResolvedValue(readCurrent(1));
+    const estimated = await new CompoActualStateService().readState("guild-1", { view: "auto" });
+    expect(estimated.stateRows?.[1]?.[0]).toBe("Akatsuki ~");
+    const estimatedText = estimated.contentLines.join("\n");
+    expect(estimatedText).toContain("~ = target estimated from adjacent HeatMapRef bands, not direct evidence (1 clan): Akatsuki");
+    expect(estimatedText).toContain("1 supported (1 estimated) / 0 UNKNOWN");
+
+    // Only the band the projection actually selects decides the label.
+    spy.mockResolvedValue(readCurrent(0));
+    const otherBand = await new CompoActualStateService().readState("guild-1", { view: "auto" });
+    expect(otherBand.stateRows?.[1]?.[0]).toBe("Akatsuki");
+
+    spy.mockResolvedValue(readCurrent(null));
+    const direct = await new CompoActualStateService().readState("guild-1", { view: "auto" });
+    expect(direct.stateRows?.[1]?.[0]).toBe("Akatsuki");
+    expect(direct.contentLines.join("\n")).not.toContain("estimated from adjacent");
+    expect(direct.contentLines.join("\n")).not.toContain("(1 estimated)");
+  });
+
   it("renders native TH19 as a delta while RAW remains factual", () => {
     const projection = {
       view: "auto" as const,

@@ -50,6 +50,9 @@ import { resolveHeatMapRefReference } from "../helper/heatMapRefResolver";
 import {
   buildNativeCompoProjectionReferences,
   readNativeCompoProjectionReferenceCount,
+  isNativeProjectionReferenceEstimated,
+  markNativeEstimatedClanName,
+  buildNativeEstimateLegend,
   resolveNativeComparisonInterpretation,
 } from "../helper/nativeCompoComparison";
 import { ACTIVE_COMPO_WEIGHT_SCHEME, deriveSchemeDisplayColumns, isLegacyHeatMapRefCompatible, type CompoSchemeDisplayColumn, type CompoWeightScheme } from "../helper/compoWeightScheme";
@@ -541,6 +544,7 @@ async function readNativeInformationalComparison(
     const nativeHeatMapRefs = buildNativeCompoProjectionReferences(native, interpretation.profile);
     let supported = 0;
     let unknown = 0;
+    let estimated = 0;
     const byClanTag = new Map<string, CompoActualStateProjection>();
     for (const clan of input.clans) {
       const projection = projectCompoActualStateView({
@@ -567,11 +571,12 @@ async function readNativeInformationalComparison(
         unknown += 1;
       } else {
         supported += 1;
+        if (isNativeProjectionReferenceEstimated(projection.selectedHeatMapRef)) estimated += 1;
       }
     }
     return {
       scheme: interpretation.scheme,
-      summaryLine: `Provisional native targets (informational only; no recommendations): ${supported} supported / ${unknown} UNKNOWN clans · ${native.profileVersion} · ${native.policyVersion} · generation ${native.generationId ?? "unknown"}`,
+      summaryLine: `Provisional native targets (informational only; no recommendations): ${supported} supported${estimated > 0 ? ` (${estimated} estimated)` : ""} / ${unknown} UNKNOWN clans · ${native.profileVersion} · ${native.policyVersion} · generation ${native.generationId ?? "unknown"}`,
       byClanTag,
     };
   } catch {
@@ -1293,6 +1298,7 @@ export class CompoActualStateService {
     const observedTh19 = context.clans.some((clan) => hasObservedOptionalDisplayBucket(clan.base.bucketCounts));
     const includeTh19 = observedTh19 || Boolean(displayNativeComparison);
     const rows: string[][] = [];
+    const estimatedClanNames: string[] = [];
     const totalMissingTo50Count = context.clans.reduce(
       (sum, clan) => sum + Math.max(0, 50 - clan.base.memberCount),
       0,
@@ -1349,6 +1355,11 @@ export class CompoActualStateService {
         projection,
         heatMapRefs: stateHeatMapRefs,
       });
+      // Estimated targets (including a re-selected projected band) are never rendered as direct evidence.
+      if (nativeProjection && isNativeProjectionReferenceEstimated(nativeProjection.selectedHeatMapRef)) {
+        row[0] = markNativeEstimatedClanName(row[0] ?? displayName);
+        estimatedClanNames.push(normalizeActualStateClanDisplayName(displayName));
+      }
       rows.push(row);
       renderableClanTags.push(clan.clanTag);
     }
@@ -1402,6 +1413,8 @@ export class CompoActualStateService {
       );
     }
     if (displayNativeComparison) contentLines.push(displayNativeComparison.summaryLine);
+    const estimateLegend = displayNativeComparison ? buildNativeEstimateLegend(estimatedClanNames) : null;
+    if (estimateLegend) contentLines.push(estimateLegend);
     const incompatibleLegacyNotice = legacyTargetsIncompatible && !displayNativeComparison && view !== "raw";
     if (incompatibleLegacyNotice) {
       contentLines.push("Legacy HeatMapRef targets are incompatible with the active weight scheme; target comparisons remain UNKNOWN.");

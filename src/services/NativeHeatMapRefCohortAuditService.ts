@@ -1,3 +1,4 @@
+import type { NativeReferenceBandLayoutPolicy } from "../helper/nativeHeatMapRefBands";
 import { createHash } from "node:crypto";
 import {
   evaluateNativeReferenceCohort,
@@ -21,7 +22,6 @@ import {
   buildNativeReferenceAccuracyReport,
   type NativeReferenceAccuracyReport,
 } from "../helper/nativeReferenceAccuracy";
-import { HEAT_MAP_REF_SEED_ROWS } from "./HeatMapRefSeedData";
 import {
   NativeHeatMapRefObservationCandidateService,
   type NativeHeatMapRefObservationCandidateContext,
@@ -36,6 +36,7 @@ type CandidateInput = {
   eraPolicy: NativeReferenceEraPolicy;
   sampleThreshold?: number;
   bandDefinitions?: readonly NativeReferenceBandDefinition[];
+  bandLayoutPolicy?: NativeReferenceBandLayoutPolicy;
   defermentScope?: { guildId: string; clanTag: string };
   replay?: boolean;
 };
@@ -360,18 +361,15 @@ export class NativeHeatMapRefCohortAuditService {
   }
 
   async generate(input: CandidateInput): Promise<NativeCohortQualificationAudit> {
-    const bandDefinitions = input.bandDefinitions ?? HEAT_MAP_REF_SEED_ROWS.map((row) => ({
-      weightMinInclusive: row.weightMinInclusive,
-      weightMaxInclusive: row.weightMaxInclusive,
-    }));
     const context = await this.observationService.generateWithContext({
       ...input,
       sampleThreshold: input.sampleThreshold ?? NATIVE_REFERENCE_DEFAULT_SAMPLE_THRESHOLD,
-      bandDefinitions,
     });
     if (!validateNativeReferenceCandidateArtifact(context.artifact)) {
       throw new Error("retained candidate artifact failed validation");
     }
+    // The audit follows the candidate's own band layout (dynamic unless the caller pinned explicit bands).
+    const bandDefinitions = context.artifact.bandDefinitions;
     const aggregation = context.artifact.observationAggregation!;
     const selectedRows = aggregation.selectedObservations;
     const selectionExclusions = selectedRows.filter((row) => row.status === "EXCLUDED");

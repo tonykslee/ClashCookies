@@ -33,8 +33,8 @@ describe("Grafana ingress configuration", () => {
     expect(installer).toContain("staging must be root-owned and not group/other writable");
   });
 
-  it("allows one GitHub account, strictly, with no anonymous access or secret in the repository", () => {
-    expect(grafana).toContain("\"id == `${DUSK_LOGS_OWNER_GITHUB_ID:?set DUSK_LOGS_OWNER_GITHUB_ID}` && 'Editor'\"");
+  it("allows only listed GitHub accounts, strictly, with no anonymous access or secret in the repository", () => {
+    expect(grafana).toContain('GF_AUTH_GITHUB_ROLE_ATTRIBUTE_PATH: "${DUSK_LOGS_ROLE_PATH:?set DUSK_LOGS_ROLE_PATH}"');
     expect(grafana).toContain('GF_AUTH_GITHUB_ROLE_ATTRIBUTE_STRICT: "true"');
     expect(grafana).toContain('GF_AUTH_GITHUB_SKIP_ORG_ROLE_SYNC: "false"');
     expect(grafana).toContain('GF_AUTH_GITHUB_ORG_MAPPING: ""');
@@ -75,7 +75,14 @@ describe("Grafana ingress installer", () => {
       `#!/bin/sh
 echo "$*" >> "${toBash(calls)}"
 case "$*" in
-  *project.config_files*) case "$2" in *grafana*) echo "${toBash(live)}/observability.yml";; *) echo "${toBash(live)}/ingress.yml";; esac ;;
+  *Config.Env*) [ ! -f "${toBash(base)}/running.env" ] || sed -n 's/^DUSK_LOGS_ROLE_PATH="\\(.*\\)"$/GF_AUTH_GITHUB_ROLE_ATTRIBUTE_PATH=\\1/p' "${toBash(base)}/running.env" ;;
+  *project.config_files*) case "$2" in
+      *grafana*)
+        if [ -f "${toBash(base)}/running.env" ]; then echo "${toBash(live)}/observability.yml,${toBash(dest)}/docker-compose.grafana.yml"
+        else echo "${toBash(live)}/observability.yml"; fi ;;
+      *) echo "${toBash(live)}/ingress.yml" ;;
+    esac ;;
+  "network disconnect"*) exit 0 ;;
   *com.docker.compose.project\\"*) case "$2" in *grafana*) echo observability;; *) echo dusk-ingress;; esac ;;
   *Config.Image*) echo caddy-image ;;
   "network inspect"*--format*) echo "\${STUB_SHAPE:-bridge true}" ;;
@@ -90,9 +97,12 @@ case "$*" in
   "port dusk-ingress-caddy") echo "443/tcp -> 0.0.0.0:443" ;;
   "inspect clashcookies-victoria-logs"*) echo "172.20.0.2 " ;;
   "exec dusk-ingress-caddy wget"*) [ "$STUB_FAIL" = isolation ] ;;
-  compose*docker-compose.grafana.yml*" up "*) [ "$STUB_FAIL" != grafana-up ] && : > "${toBash(base)}/member-clashcookies-grafana" ;;
+  compose*docker-compose.grafana.yml*" up "*)
+    [ "$STUB_FAIL" != grafana-up ] || exit 1
+    : > "${toBash(base)}/member-clashcookies-grafana"
+    [ "$STUB_FAIL" = stale ] || cp "${toBash(etc)}/logs-ingress.env" "${toBash(base)}/running.env" ;;
   compose*docker-compose.ingress.yml*" up "*) : > "${toBash(base)}/member-dusk-ingress-caddy" ;;
-  compose*observability.yml*" up "*) rm -f "${toBash(base)}/member-clashcookies-grafana" ;;
+  compose*observability.yml*" up "*) rm -f "${toBash(base)}/member-clashcookies-grafana" "${toBash(base)}/running.env" ;;
   compose*ingress.yml*" up "*) rm -f "${toBash(base)}/member-dusk-ingress-caddy" ;;
   *) exit 0 ;;
 esac
@@ -103,6 +113,17 @@ esac
       `#!/bin/sh
 for last; do :; done
 case "$last" in
+  http://127.0.0.1:3000/api/users\\?perpage=1000)
+    read -r credentials
+    [ "$credentials" = 'user = "admin:SECRET_SENTINEL"' ] || exit 22
+    printf '%s' '[{"id":1,"login":"admin"},{"id":2,"login":"owner"},{"id":3,"login":"maintainer"}]' ;;
+  http://127.0.0.1:3000/api/admin/users/*/logout)
+    read -r credentials
+    [ "$STUB_FAIL" != logout ] || exit 22
+    echo "logout $last" >> "${toBash(calls)}" ;;
+  http://127.0.0.1:3000/api/admin/users/*/auth-tokens)
+    read -r credentials
+    if [ "$STUB_FAIL" = tokens-left ]; then printf '[{"id":9}]'; else printf '[]'; fi ;;
   http://127.0.0.1:3000/api/users)
     read -r credentials
     [ "$credentials" = 'user = "admin:SECRET_SENTINEL"' ] || exit 22
@@ -131,8 +152,8 @@ esac
     // Windows resolves python3 to a store placeholder; Linux and the host have the real one.
     if (process.platform === "win32") writeFileSync(join(stub, "python3"), '#!/bin/sh\nexec python "$@"\n');
     spawnSync("bash", ["-c", 'chmod +x "$0"/*', toBash(stub)]);
-    const run = (args: string[], env: Record<string, string> = {}) =>
-      spawnSync("bash", ["-c", 'PATH="$(cd "$0" && pwd):$PATH" exec bash "$@"', toBash(stub), `${DIR}/install.sh`, ...args], {
+    const run = (args: string[], env: Record<string, string> = {}, script = "install.sh") =>
+      spawnSync("bash", ["-c", 'PATH="$(cd "$0" && pwd):$PATH" exec bash "$@"', toBash(stub), `${DIR}/${script}`, ...args], {
         encoding: "utf8",
         env: {
           ...process.env,
@@ -144,7 +165,19 @@ esac
         },
       });
     const changes = () => read(calls).split("\n").filter((line) => / up |^network (create|rm)/.test(line));
-    return { base, etc, dest, run, changes };
+    const access = (args: string[], env: Record<string, string> = {}) => run(args, env, "access.sh");
+    // Enforcement steps in order, since the last call to reset().
+    const steps = () =>
+      read(calls).split("\n").flatMap((line) => {
+        if (/ up /.test(line)) return ["recreate"];
+        if (line.startsWith("network disconnect")) return ["disconnect"];
+        const logout = line.match(/^logout .*\/users\/(\d+)\/logout$/);
+        return logout ? [`logout ${logout[1]}`] : [];
+      });
+    const reset = () => writeFileSync(calls, "");
+    const list = () => read(join(etc, "grafana-access.list")).split("\n").filter((line) => line && !line.startsWith("#"));
+    const rolePath = () => read(join(etc, "logs-ingress.env")).match(/^DUSK_LOGS_ROLE_PATH="(.*)"$/m)?.[1];
+    return { base, etc, dest, run, access, changes, steps, reset, list, rolePath };
   }
 
   it("preflight passes without changing anything", () => {
@@ -174,7 +207,10 @@ esac
     expect(grafana).toMatch(/docker-compose\.grafana\.yml .*up -d --no-deps --no-build grafana$/);
     expect(caddy).toMatch(/docker-compose\.ingress\.yml up -d --no-deps caddy$/);
     expect(rest).toEqual([]);
-    expect(read(join(box.etc, "logs-ingress.env"))).toBe(`DUSK_LOGS_OWNER_GITHUB_ID=${OWNER}\n`);
+    expect(read(join(box.etc, "logs-ingress.env"))).toBe(
+      `DUSK_LOGS_OWNER_GITHUB_ID=${OWNER}\nDUSK_LOGS_ROLE_PATH="id == \`${OWNER}\` && 'Editor'"\n`,
+    );
+    expect(box.list()).toEqual([`${OWNER} Editor`]);
     expect(result.stdout + result.stderr).not.toContain("SECRET_SENTINEL");
   });
 
@@ -224,4 +260,107 @@ esac
     expect(box.changes().at(-1)).toBe("network rm dusk-logs-edge");
     expect(existsSync(join(box.base, "network"))).toBe(false);
   });
+
+  describe("access commands", () => {
+    const MAINTAINER = "5550001";
+    function installed() {
+      const box = sandbox();
+      expect(box.run(["--apply", `--owner-id=${OWNER}`]).status).toBe(0);
+      box.reset();
+      return box;
+    }
+
+    it("grants and revokes: recreates Grafana first, then ends every GitHub session", () => {
+      const box = installed();
+      const granted = box.access(["grant", MAINTAINER, "Viewer", "maintainer"]);
+      expect(granted.stderr).toBe("");
+      expect(granted.status).toBe(0);
+      expect(box.list()).toEqual([`${OWNER} Editor`, `${MAINTAINER} Viewer maintainer`]);
+      expect(box.rolePath()).toBe(`id == \`${OWNER}\` && 'Editor' || id == \`${MAINTAINER}\` && 'Viewer'`);
+      expect(box.steps()).toEqual(["recreate", "logout 2", "logout 3"]);
+      expect(box.access(["list"]).stdout).toMatch(/5550001 +Viewer +maintainer[\s\S]*Applied to the running Grafana: yes/);
+
+      box.reset();
+      const revoked = box.access(["revoke", MAINTAINER]);
+      expect(revoked.status).toBe(0);
+      expect(box.list()).toEqual([`${OWNER} Editor`]);
+      expect(box.rolePath()).not.toContain(MAINTAINER);
+      expect(box.steps()).toEqual(["recreate", "logout 2", "logout 3"]);
+      expect(granted.stdout + revoked.stdout).not.toContain("SECRET_SENTINEL");
+    });
+
+    it("protects the owner and refuses anything but a numeric ID with Viewer or Editor", () => {
+      const box = installed();
+      for (const args of [
+        ["revoke", OWNER],
+        ["grant", OWNER, "Viewer"],
+        ["grant", MAINTAINER, "Admin"],
+        ["grant", "some-login", "Viewer"],
+        ["grant", `${MAINTAINER}\` || \`1`, "Viewer"],
+        ["grant", MAINTAINER, "Viewer", "bad label"],
+        ["revoke"],
+      ]) {
+        expect(box.access(args).status, args.join(" ")).not.toBe(0);
+      }
+      expect(box.list()).toEqual([`${OWNER} Editor`]);
+      expect(box.steps()).toEqual([]);
+    });
+
+    it.each([
+      ["a malformed line", `${OWNER} Editor\n5550001 Admin\n`, "invalid line"],
+      ["a duplicated ID", `${OWNER} Editor\n5550001 Viewer\n5550001 Editor\n`, "listed twice"],
+      ["a missing owner", `5550001 Viewer\n`, "must list the owner"],
+    ])("stops on %s in the list without changing anything", (_name, content, message) => {
+      const box = installed();
+      writeFileSync(join(box.etc, "grafana-access.list"), content);
+      const result = box.access(["sync"]);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(message);
+      expect(box.steps()).toEqual([]);
+    });
+
+    it.each([
+      ["grafana-up", ["recreate", "disconnect"]],
+      ["stale", ["recreate", "disconnect"]],
+      ["logout", ["recreate", "disconnect"]],
+      ["tokens-left", ["recreate", "logout 2", "disconnect"]],
+    ])("closes public access when enforcement fails (%s), and a repeat completes it", (failure, steps) => {
+      const box = installed();
+      box.access(["grant", MAINTAINER, "Viewer"]);
+      box.reset();
+      const failed = box.access(["revoke", MAINTAINER], { STUB_FAIL: failure });
+      expect(failed.status).toBe(2);
+      expect(failed.stderr).toContain("Public access is now CLOSED");
+      expect(box.steps()).toEqual(steps);
+      expect(box.list()).toEqual([`${OWNER} Editor`]);
+
+      box.reset();
+      expect(box.access(["revoke", MAINTAINER]).status).toBe(0);
+      expect(box.steps()).toEqual(["recreate", "logout 2", "logout 3"]);
+    });
+
+    it("still ends sessions when the overlay is not applied, and a re-install keeps the list", () => {
+      const box = installed();
+      box.access(["grant", MAINTAINER, "Viewer"]);
+      expect(box.run(["--rollback"]).status).toBe(0);
+      expect(box.access(["list"]).stdout).toContain("Applied to the running Grafana: NO");
+      box.reset();
+      const revoked = box.access(["revoke", MAINTAINER]);
+      expect(revoked.stdout).toContain("not applied");
+      expect(box.steps()).toEqual(["logout 2", "logout 3"]);
+
+      box.access(["grant", MAINTAINER, "Editor"]);
+      expect(box.run(["--apply", `--owner-id=${OWNER}`]).status).toBe(0);
+      expect(box.list()).toEqual([`${OWNER} Editor`, `${MAINTAINER} Editor`]);
+    });
+
+    it("refuses a different owner ID on re-install", () => {
+      const box = installed();
+      const result = box.run(["--apply", "--owner-id=999"]);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(`recorded owner is ${OWNER}`);
+      expect(box.list()).toEqual([`${OWNER} Editor`]);
+      expect(box.steps()).toEqual([]);
+    });
+  }, 90_000);
 });

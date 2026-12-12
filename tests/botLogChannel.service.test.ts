@@ -384,4 +384,51 @@ describe("BotLogChannelService typed routing", () => {
       legacy: false,
     });
   });
+
+  it("defaults fwa-police-mirror to disabled and persists each supported mode independently", async () => {
+    const stub = createSettingsStub();
+    const service = new BotLogChannelService(stub.settings as any);
+    await expect(service.getRoutingConfigForType("guild-1", "fwa-police-mirror")).resolves.toEqual({
+      routingMode: "DISABLED",
+      channelId: null,
+      legacy: false,
+      configured: false,
+    });
+    const modes = [
+      ["CLAN_LOG", null],
+      ["CLAN_LEAD", null],
+      ["BOT_LOG", null],
+      ["CUSTOM", "555555555555555555"],
+      ["DISABLED", null],
+    ] as const;
+    for (const [routingMode, channelId] of modes) {
+      await service.setRoutingConfigForType({
+        guildId: "guild-1",
+        type: "fwa-police-mirror",
+        routingMode,
+        channelId,
+      });
+      await expect(service.getRoutingConfigForType("guild-1", "fwa-police-mirror")).resolves.toEqual({
+        routingMode,
+        channelId,
+        legacy: false,
+        configured: true,
+      });
+    }
+    await expect(service.getRoutingConfigForType("guild-2", "fwa-police-mirror")).resolves.toMatchObject({ configured: false });
+    await expect(service.getRoutingConfigForType("guild-1", "mail-posted")).resolves.toMatchObject({ configured: false, routingMode: "CLAN_LEAD" });
+  });
+
+  it("rejects clan-chat and malformed custom routing for fwa-police-mirror", async () => {
+    const service = new BotLogChannelService(createSettingsStub().settings as any);
+    await expect(
+      service.setRoutingConfigForType({ guildId: "g", type: "fwa-police-mirror", routingMode: "CLAN_CHAT" }),
+    ).rejects.toThrow("INVALID_ROUTED_BOT_LOG_ROUTING");
+    await expect(
+      service.setRoutingConfigForType({ guildId: "g", type: "fwa-police-mirror", routingMode: "CUSTOM" }),
+    ).rejects.toThrow("INVALID_ROUTED_BOT_LOG_CHANNEL");
+    await expect(
+      service.setRoutingConfigForType({ guildId: "g", type: "fwa-police-mirror", routingMode: "BOT_LOG", channelId: "1" }),
+    ).rejects.toThrow("INVALID_ROUTED_BOT_LOG_CHANNEL");
+  });
 });

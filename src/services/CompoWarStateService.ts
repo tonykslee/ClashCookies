@@ -27,6 +27,8 @@ import {
   getNativeCompoDisplayDeltas,
   resolveNativeComparisonInterpretation,
   type NativeCompoComparison,
+  markNativeEstimatedClanName,
+  buildNativeEstimateLegend,
 } from "../helper/nativeCompoComparison";
 import { ACTIVE_COMPO_WEIGHT_SCHEME, deriveSchemeDisplayColumns, isLegacyHeatMapRefCompatible, type CompoWeightScheme } from "../helper/compoWeightScheme";
 
@@ -106,6 +108,7 @@ export function readNativeComparison(input: {
   if (!interpretation) return null;
   let supported = 0;
   let unknown = 0;
+  let estimated = 0;
   const scores: number[] = [];
   const byClanTag = new Map<string, NativeCompoComparison>();
   for (const clan of input.clans) {
@@ -120,13 +123,14 @@ export function readNativeComparison(input: {
       unknown += 1;
     } else {
       supported += 1;
+      if (comparison.referenceEvidence === "ESTIMATED") estimated += 1;
       if (comparison.score !== null) scores.push(comparison.score);
     }
   }
   const scoreText = scores.length > 0 ? ` · profile score avg ${ (scores.reduce((sum, score) => sum + score, 0) / scores.length).toFixed(1) }` : "";
   return {
     scheme: interpretation.scheme,
-    summaryLine: `Provisional native targets (informational only; no recommendations): ${supported} supported / ${unknown} UNKNOWN clans · ${input.native.profileVersion} · ${input.native.policyVersion} · generation ${input.native.generationId ?? "unknown"}${scoreText}`,
+    summaryLine: `Provisional native targets (informational only; no recommendations): ${supported} supported${estimated > 0 ? ` (${estimated} estimated)` : ""} / ${unknown} UNKNOWN clans · ${input.native.profileVersion} · ${input.native.policyVersion} · generation ${input.native.generationId ?? "unknown"}${scoreText}`,
     byClanTag,
   };
 }
@@ -399,6 +403,7 @@ export class CompoWarStateService {
     );
     const includeTh19 = observedTh19 || Boolean(nativeComparison);
     const legacyIncompatible = !isLegacyHeatMapRefCompatible(ACTIVE_COMPO_WEIGHT_SCHEME);
+    const estimatedClanNames: string[] = [];
     const activeColumns = deriveSchemeDisplayColumns(ACTIVE_COMPO_WEIGHT_SCHEME);
     for (const clan of context.clans) {
       const collapsed = buildCollapsedStateRow({
@@ -438,6 +443,12 @@ export class CompoWarStateService {
         collapsed.th14Delta,
         collapsed.th13OrLowerDelta,
       ], nativeComparison?.byClanTag.get(clan.clanTag), includeTh19, nativeComparison?.scheme));
+      // Estimated targets are never rendered as direct evidence.
+      if (nativeComparison?.byClanTag.get(clan.clanTag)?.referenceEvidence === "ESTIMATED") {
+        const last = renderableRows[renderableRows.length - 1]!;
+        last[0] = markNativeEstimatedClanName(last[0] ?? clan.clanName);
+        estimatedClanNames.push(clan.clanName);
+      }
     }
 
     const contentLines = [
@@ -453,6 +464,8 @@ export class CompoWarStateService {
       contentLines.push(`Reference warning: ${context.referenceAvailability.warning}`);
     }
     if (nativeComparison) contentLines.push(nativeComparison.summaryLine);
+    const estimateLegend = nativeComparison ? buildNativeEstimateLegend(estimatedClanNames) : null;
+    if (estimateLegend) contentLines.push(estimateLegend);
     if (legacyIncompatible && !nativeComparison) {
       contentLines.push("Legacy HeatMapRef targets are incompatible with the active weight scheme; TH delta columns are UNKNOWN (?).");
     }

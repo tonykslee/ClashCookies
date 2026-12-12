@@ -102,13 +102,23 @@ describe("native provisional publication boundary", () => {
       sourceRosters: Array.from({ length: 5 }, (_, index) => roster(index + 1)),
       eraPolicy,
       evaluationAt: eraPolicy.eraEndIso,
-      bandDefinitions: HEAT_MAP_REF_SEED_ROWS.map((row) => ({ weightMinInclusive: row.weightMinInclusive, weightMaxInclusive: row.weightMaxInclusive })),
       sampleThreshold: 5,
       bucketRegistry: NATIVE_REFERENCE_BUCKET_REGISTRY,
       sourceCategory: "synthetic_fixture",
       evidenceTrust: "synthetic_untrusted",
     });
     expect(validatePublishableCandidate(candidate)).toBe("publication_requires_retained_observation_source");
+    // Fixed seed bands are no longer a canonical publication layout.
+    const seedBanded = generateNativeHeatMapRefCandidate({
+      sourceRosters: Array.from({ length: 5 }, (_, index) => roster(index + 1)),
+      eraPolicy,
+      evaluationAt: eraPolicy.eraEndIso,
+      bandDefinitions: HEAT_MAP_REF_SEED_ROWS.map((row) => ({ weightMinInclusive: row.weightMinInclusive, weightMaxInclusive: row.weightMaxInclusive })),
+      sampleThreshold: 5,
+      sourceCategory: "synthetic_fixture",
+      evidenceTrust: "synthetic_untrusted",
+    });
+    expect(validatePublishableCandidate(seedBanded)).toBe("publication_requires_canonical_band_definitions");
     expect(NATIVE_PROVISIONAL_COMPOSITION_PROFILE.buckets[0]?.id).toBe("TH19");
     expect(Object.isFrozen(NATIVE_PROVISIONAL_COMPOSITION_PROFILE)).toBe(true);
   });

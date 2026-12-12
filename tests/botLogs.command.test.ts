@@ -79,6 +79,7 @@ describe("/bot-logs command shape", () => {
       { name: "bases-checked", value: "bases-checked" },
       { name: "mail-posted", value: "mail-posted" },
       { name: "mail-confirmed", value: "mail-confirmed" },
+      { name: "fwa-police-mirror", value: "fwa-police-mirror" },
     ]);
     expect(setChannelOption).toBeUndefined();
     expect(enableOption?.type).toBe(ApplicationCommandOptionType.String);
@@ -542,6 +543,123 @@ describe("/bot-logs behavior", () => {
     });
   });
 
+  it.each([
+    ["clan-log channel", "CLAN_LOG", "FWA Police mirror routing saved: clan-log channel."],
+    ["clan-lead channel", "CLAN_LEAD", "FWA Police mirror routing saved: clan-lead channel."],
+    ["bot-log channel", "BOT_LOG", "FWA Police mirror routing saved: bot-log channel."],
+    ["false", "DISABLED", "FWA Police mirror routing saved: disabled."],
+  ])("saves fwa-police-mirror enable:%s", async (enable, mode, content) => {
+    const set = vi
+      .spyOn(BotLogChannelService.prototype, "setRoutingConfigForType")
+      .mockResolvedValue(undefined);
+    const interaction = createInteraction({ guildId: "111", type: "fwa-police-mirror", enable });
+    await BotLogs.run({} as any, interaction as any, {} as any);
+    expect(set).toHaveBeenCalledWith({
+      guildId: "111",
+      type: "fwa-police-mirror",
+      routingMode: mode,
+      channelId: null,
+    });
+    expect(interaction.reply).toHaveBeenCalledWith({ ephemeral: true, content });
+  });
+
+  it("saves fwa-police-mirror custom routing and validates channel boundaries", async () => {
+    const set = vi
+      .spyOn(BotLogChannelService.prototype, "setRoutingConfigForType")
+      .mockResolvedValue(undefined);
+    const ok = createInteraction({
+      guildId: "111",
+      type: "fwa-police-mirror",
+      enable: "custom",
+      channel: { id: "999999999999999999", guildId: "111", type: ChannelType.GuildText },
+    });
+    await BotLogs.run({} as any, ok as any, {} as any);
+    expect(set).toHaveBeenCalledWith({
+      guildId: "111",
+      type: "fwa-police-mirror",
+      routingMode: "CUSTOM",
+      channelId: "999999999999999999",
+    });
+    expect(ok.reply).toHaveBeenCalledWith({
+      ephemeral: true,
+      content: "FWA Police mirror routing saved: custom <#999999999999999999>.",
+    });
+
+    set.mockClear();
+    const foreign = createInteraction({
+      guildId: "111",
+      type: "fwa-police-mirror",
+      enable: "custom",
+      channel: { id: "999999999999999999", guildId: "222", type: ChannelType.GuildText },
+    });
+    await BotLogs.run({} as any, foreign as any, {} as any);
+    const voice = createInteraction({
+      guildId: "111",
+      type: "fwa-police-mirror",
+      enable: "custom",
+      channel: { id: "999999999999999999", guildId: "111", type: ChannelType.GuildVoice },
+    });
+    await BotLogs.run({} as any, voice as any, {} as any);
+    const missing = createInteraction({ guildId: "111", type: "fwa-police-mirror", enable: "custom" });
+    await BotLogs.run({} as any, missing as any, {} as any);
+    const withChannelNonCustom = createInteraction({
+      guildId: "111",
+      type: "fwa-police-mirror",
+      enable: "bot-log channel",
+      channel: { id: "999999999999999999", guildId: "111", type: ChannelType.GuildText },
+    });
+    await BotLogs.run({} as any, withChannelNonCustom as any, {} as any);
+    expect(set).not.toHaveBeenCalled();
+    expect(foreign.reply).toHaveBeenCalledWith({ ephemeral: true, content: "Selected channel must belong to this server." });
+    expect(voice.reply).toHaveBeenCalledWith({
+      ephemeral: true,
+      content: "Selected channel must be a server text, announcement, or thread channel.",
+    });
+    expect(missing.reply).toHaveBeenCalledWith({ ephemeral: true, content: "`enable:custom` requires `channel`." });
+    expect(withChannelNonCustom.reply).toHaveBeenCalledWith({
+      ephemeral: true,
+      content: "`channel` is only valid with `type:fwa-police-mirror enable:custom`.",
+    });
+  });
+
+  it("rejects clan-chat and non-admin fwa-police-mirror changes without persisting", async () => {
+    const set = vi
+      .spyOn(BotLogChannelService.prototype, "setRoutingConfigForType")
+      .mockResolvedValue(undefined);
+    const chat = createInteraction({ type: "fwa-police-mirror", enable: "clan-chat channel" });
+    await BotLogs.run({} as any, chat as any, {} as any);
+    expect(chat.reply).toHaveBeenCalledWith({
+      ephemeral: true,
+      content:
+        "Invalid fwa-police-mirror routing mode. Use clan-log channel, clan-lead channel, bot-log channel, custom, or false.",
+    });
+    const nonAdmin = createInteraction({ type: "fwa-police-mirror", enable: "false", isAdmin: false });
+    await BotLogs.run({} as any, nonAdmin as any, {} as any);
+    expect(nonAdmin.reply).toHaveBeenCalledWith({
+      ephemeral: true,
+      content: "You do not have permission to use /bot-logs.",
+    });
+    expect(set).not.toHaveBeenCalled();
+  });
+
+  it("inspects fwa-police-mirror as disabled by default and reflects configured routing", async () => {
+    const get = vi.mocked(BotLogChannelService.prototype.getRoutingConfigForType);
+    get.mockResolvedValue({ routingMode: "DISABLED", channelId: null, legacy: false, configured: false });
+    const unset = createInteraction({ type: "fwa-police-mirror" });
+    await BotLogs.run({} as any, unset as any, {} as any);
+    expect(unset.reply).toHaveBeenCalledWith({
+      ephemeral: true,
+      content: "FWA Police mirror routing is disabled.",
+    });
+    get.mockResolvedValue({ routingMode: "CLAN_LEAD", channelId: null, legacy: false, configured: true });
+    const lead = createInteraction({ type: "fwa-police-mirror" });
+    await BotLogs.run({} as any, lead as any, {} as any);
+    expect(lead.reply).toHaveBeenCalledWith({
+      ephemeral: true,
+      content: "Current fwa police mirror routing: clan-lead channel.",
+    });
+  });
+
   it("does not accept a channel argument with clan-chat routing", async () => {
     const setRoutingConfigForType = vi.mocked(
       BotLogChannelService.prototype.setRoutingConfigForType,
@@ -719,7 +837,7 @@ describe("/bot-logs behavior", () => {
     expect(interaction.reply).toHaveBeenCalledWith({
       ephemeral: true,
         content:
-          "`enable` is only supported with `type:base-swap`, `type:ban-log`, `type:ban-join-alert`, `type:clan-goals`, `type:sync-retrospective`, `type:bases-checked`, `type:mail-posted`, or `type:mail-confirmed`.",
+          "`enable` is only supported with `type:base-swap`, `type:ban-log`, `type:ban-join-alert`, `type:clan-goals`, `type:sync-retrospective`, `type:bases-checked`, `type:mail-posted`, `type:mail-confirmed`, or `type:fwa-police-mirror`.",
     });
   });
 
@@ -850,6 +968,7 @@ describe("/bot-logs behavior", () => {
         "Bases checked: Disabled",
         "Mail posted: Disabled",
         "Mail confirmed: Disabled",
+        "FWA Police mirror: Disabled",
       ].join("\n"),
     });
   });
@@ -1033,6 +1152,7 @@ describe("/bot-logs behavior", () => {
         "Bases checked: Disabled",
         "Mail posted: Disabled",
         "Mail confirmed: Disabled",
+        "FWA Police mirror: Disabled",
       ].join("\n"),
     });
   });
@@ -1065,6 +1185,7 @@ describe("/bot-logs behavior", () => {
         "Bases checked: Disabled",
         "Mail posted: Disabled",
         "Mail confirmed: Disabled",
+        "FWA Police mirror: Disabled",
       ].join("\n"),
     });
   });
@@ -1118,6 +1239,7 @@ describe("/bot-logs behavior", () => {
         "Bases checked: Disabled",
         "Mail posted: Disabled",
         "Mail confirmed: Disabled",
+        "FWA Police mirror: Disabled",
       ].join("\n"),
     });
   });
@@ -1161,7 +1283,8 @@ describe("/bot-logs behavior", () => {
         "Sync retrospective: Disabled\n" +
         "Bases checked: Disabled\n" +
         "Mail posted: Disabled\n" +
-        "Mail confirmed: Disabled",
+        "Mail confirmed: Disabled\n" +
+        "FWA Police mirror: Disabled",
       ].join("\n"),
     });
   });
@@ -1254,7 +1377,8 @@ describe("/bot-logs behavior", () => {
         "Sync retrospective: Disabled\n" +
         "Bases checked: Disabled\n" +
         "Mail posted: Disabled\n" +
-        "Mail confirmed: Disabled",
+        "Mail confirmed: Disabled\n" +
+        "FWA Police mirror: Disabled",
     });
   });
 
@@ -1393,7 +1517,8 @@ describe("/bot-logs behavior", () => {
         "Sync retrospective: Disabled\n" +
         "Bases checked: Disabled\n" +
         "Mail posted: Disabled\n" +
-        "Mail confirmed: Disabled",
+        "Mail confirmed: Disabled\n" +
+        "FWA Police mirror: Disabled",
     });
   });
 

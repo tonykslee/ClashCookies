@@ -1,4 +1,4 @@
-# Overlay for ops/observability/docker-compose.yml: owner-only GitHub sign-in for Grafana behind
+# Overlay for ops/observability/docker-compose.yml: allowlisted GitHub sign-in for Grafana behind
 # the ingress. The loopback port, volumes, datasource and dashboards are those of the base file.
 services:
   grafana:
@@ -9,10 +9,11 @@ services:
       GF_AUTH_GITHUB_CLIENT_SECRET__FILE: /run/secrets/grafana_github_client_secret
       GF_AUTH_GITHUB_SCOPES: user:email,read:org
       GF_AUTH_GITHUB_USE_PKCE: "true"
-      # "Sign up" creates the Grafana user for an accepted GitHub login. Only one numeric GitHub
-      # user ID yields a role; strict mapping rejects every other account before a user exists.
+      # "Sign up" creates the Grafana user for an accepted GitHub login. Only numeric GitHub user IDs
+      # on the allowlist (access.sh) yield a role; strict mapping rejects every other account before
+      # a user exists.
       GF_AUTH_GITHUB_ALLOW_SIGN_UP: "true"
-      GF_AUTH_GITHUB_ROLE_ATTRIBUTE_PATH: "id == `${DUSK_LOGS_OWNER_GITHUB_ID:?set DUSK_LOGS_OWNER_GITHUB_ID}` && 'Editor'"
+      GF_AUTH_GITHUB_ROLE_ATTRIBUTE_PATH: "${DUSK_LOGS_ROLE_PATH:?set DUSK_LOGS_ROLE_PATH}"
       GF_AUTH_GITHUB_ROLE_ATTRIBUTE_STRICT: "true"
       GF_AUTH_GITHUB_SKIP_ORG_ROLE_SYNC: "false"
       GF_AUTH_GITHUB_ORG_MAPPING: ""
