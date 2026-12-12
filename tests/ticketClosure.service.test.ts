@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   Collection,
   IntentsBitField,
@@ -15,6 +16,7 @@ import {
   STAFF,
   STRANGER,
   arrange,
+  chatMessage,
   refused,
   uploadedHtml,
 } from "./helpers/ticketHarness";
@@ -614,7 +616,7 @@ describe("opening without the Message Content intent", () => {
 });
 
 describe("archive message and recruitment summary", () => {
-  it("posts an Open Transcript button bound to the ticket, beside the downloadable HTML", async () => {
+  it("posts an Download Transcript button bound to the ticket, beside the downloadable HTML", async () => {
     const { lifecycle, request, ticket, transcripts } = await arrange();
 
     await lifecycle.close(request());
@@ -624,7 +626,7 @@ describe("archive message and recruitment summary", () => {
     expect(payload.files[0].name).toMatch(/\.html(\.gz)?$/);
     const [row] = payload.components.map((component: any) => component.toJSON());
     expect(row.components).toHaveLength(1);
-    expect(row.components[0]).toMatchObject({ label: "Open Transcript", custom_id: `ticket:transcript-open:${ticket.id}` });
+    expect(row.components[0]).toMatchObject({ label: "Download Transcript", custom_id: `ticket:transcript-open:${ticket.id}` });
     expect(JSON.stringify(row)).not.toMatch(/discordapp|https?:/);
   });
 
@@ -634,7 +636,11 @@ describe("archive message and recruitment summary", () => {
     // The evidence sweep reads history newest first, which the shared fake does not model.
     const paged = channel.messages.fetch;
     channel.messages.fetch = vi.fn(async (options: any) =>
-      options.after || options.message ? paged(options) : paged({ ...options, after: "0" }),
+      typeof options === "string"
+        ? paged({ message: options })
+        : options.after || options.message
+          ? paged(options)
+          : paged({ ...options, after: "0" }),
     );
     db.tables.recruitment.push({ ticketId: ticket.id, guildId: ticket.guildId, readyAt: new Date("2026-12-01T00:00:00Z") });
     db.tables.recruitmentAccount.push({
@@ -664,9 +670,9 @@ describe("archive message and recruitment summary", () => {
     expect(html).toContain("Recruitment verification");
     expect(html).toContain("Iron Chief");
     expect(html).toContain("150,000");
-    expect(html).toContain(`(${STAFF})`);
+    expect(html).toContain(`user ${STAFF}`);
     expect(html).toContain("2026-12-02 08:30 UTC");
-    expect(html).not.toContain(`(${ADMIN})`);
+    expect(html).not.toContain(`user ${ADMIN}`);
     expect(html).not.toContain("2026-12-01 00:00 UTC");
   });
 
@@ -676,6 +682,117 @@ describe("archive message and recruitment summary", () => {
     await lifecycle.close(request());
 
     expect(uploadedHtml(transcripts[0])).not.toContain("Recruitment verification");
+  });
+});
+
+describe("archive identity covers the transcript format and verification records", () => {
+  /** Purpose: add one recruitment account and let the fake channel answer the evidence sweep's newest-first reads. */
+  function recruit(setup: Awaited<ReturnType<typeof arrange>>, extra: Record<string, unknown> = {}) {
+    const { db, ticket, channel } = setup;
+    const paged = channel.messages.fetch;
+    channel.messages.fetch = vi.fn(async (options: any) =>
+      typeof options === "string"
+        ? paged({ message: options })
+        : options.after || options.message
+          ? paged(options)
+          : paged({ ...options, after: "0" }),
+    );
+    db.tables.recruitment.push({ ticketId: ticket.id, guildId: ticket.guildId, readyAt: new Date("2026-12-01T00:00:00Z") });
+    const account = {
+      id: "a1",
+      ticketId: ticket.id,
+      playerTag: "#2QG2C08UP",
+      playerName: "Iron Chief",
+      claimedWeight: 150000,
+      weightRevision: 1,
+      weightStatus: "APPROVED",
+      weightReasons: [],
+      weightNote: null,
+      weightDecidedByUserId: STAFF,
+      weightDecidedAt: new Date("2026-12-02T08:30:00Z"),
+      baseRevision: 1,
+      baseStatus: "APPROVED",
+      baseReasons: [],
+      baseNote: null,
+      baseDecidedByUserId: STAFF,
+      baseDecidedAt: new Date("2026-12-02T08:45:00Z"),
+      baseEvidenceChannelId: null,
+      baseEvidenceMessageId: null,
+      ...extra,
+    };
+    db.tables.recruitmentAccount.push(account);
+    return account;
+  }
+
+  it("re-archives an old-format archive even when the channel history is empty", async () => {
+    const setup = await archivedButNotDeleted();
+    // The old digest covered messages only; for an empty channel that is the hash of nothing.
+    const legacy = createHash("sha256").update("").digest("hex").slice(0, 32);
+    setup.messages.splice(0);
+    setup.transcripts[0].attachments = new Collection([
+      ["1", { name: `ticket-${setup.ticket.number}-${setup.ticket.id}-${legacy}.html` }],
+    ]);
+
+    await setup.restart();
+
+    expect(setup.log.send).toHaveBeenCalledTimes(2);
+    expect(setup.ticket).toMatchObject({ status: "CLOSED", transcriptMessageId: setup.transcripts[1].id });
+    expect(setup.transcripts[1].payload.files[0].name).not.toContain(legacy);
+  });
+
+  it("re-archives when only a recorded decision changed after the archive was saved", async () => {
+    const setup = await arrange();
+    const account = recruit(setup, { baseStatus: "PENDING", baseDecidedByUserId: null, baseDecidedAt: null });
+    setup.channel.delete.mockRejectedValueOnce(refused(50013, 403));
+    await expect(setup.lifecycle.close(setup.request())).rejects.toThrow("could not be deleted");
+    expect(uploadedHtml(setup.transcripts[0])).not.toContain("2026-12-02 08:45 UTC");
+    Object.assign(account, { baseStatus: "APPROVED", baseDecidedByUserId: ADMIN, baseDecidedAt: new Date("2026-12-03T00:00:00Z") });
+
+    await setup.restart();
+
+    expect(setup.transcripts).toHaveLength(2);
+    expect(uploadedHtml(setup.transcripts[1])).toContain(`user ${ADMIN}`);
+    expect(setup.ticket.status).toBe("CLOSED");
+  });
+
+  it("is stable across recapture and ignores live name lookups", async () => {
+    const setup = await arrange();
+    recruit(setup);
+    setup.channel.delete.mockRejectedValueOnce(refused(50013, 403));
+    await expect(setup.lifecycle.close(setup.request())).rejects.toThrow("could not be deleted");
+    const original = setup.guild.members.fetch;
+    setup.guild.members.fetch = vi.fn(async (arg: any) =>
+      typeof arg === "string" ? { user: { username: "renamed" } } : original(arg),
+    );
+
+    await setup.restart();
+
+    expect(setup.transcripts).toHaveLength(1);
+    expect(setup.ticket.status).toBe("CLOSED");
+    expect(uploadedHtml(setup.transcripts[0])).not.toContain("renamed");
+  });
+
+  it("keeps an approved base's reviewer and time after the screenshot copy is cleaned up", async () => {
+    const setup = await arrange();
+    const copy: any = chatMessage(`Dusk evidence · ticket #${setup.ticket.number} · #2QG2C08UP · base r1`, {
+      author: { id: BOT_ID },
+    });
+    copy.delete = vi.fn(async () => void setup.messages.splice(setup.messages.indexOf(copy), 1));
+    setup.messages.push(copy);
+    recruit(setup, { baseEvidenceChannelId: setup.channel.id, baseEvidenceMessageId: copy.id });
+
+    await expect(setup.lifecycle.close(setup.request())).resolves.toEqual({ outcome: "closed", number: 1 });
+
+    expect(copy.delete).toHaveBeenCalled();
+    const html = uploadedHtml(setup.transcripts[0]);
+    expect(html).toContain(`Reviewer: user ${STAFF}`);
+    expect(html).toContain("2026-12-02 08:45 UTC");
+    expect(html).not.toContain("Dusk evidence");
+    expect(setup.db.tables.recruitmentAccount[0]).toMatchObject({
+      baseStatus: "APPROVED",
+      baseDecidedByUserId: STAFF,
+      baseEvidenceMessageId: null,
+    });
   });
 });
 

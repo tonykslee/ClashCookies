@@ -194,7 +194,7 @@ export function buildOpenTranscriptRow(ticketId: string) {
   return new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
       .setCustomId(`${TICKET_TRANSCRIPT_OPEN_PREFIX}${ticketId}`)
-      .setLabel("Open Transcript")
+      .setLabel("Download Transcript")
       .setStyle(ButtonStyle.Primary),
   );
 }

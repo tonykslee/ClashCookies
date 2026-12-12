@@ -659,7 +659,7 @@ describe("/ticket interactions", () => {
   });
 });
 
-describe("Open Transcript button", () => {
+describe("Download Transcript button", () => {
   /** Purpose: a button press on an archive message. */
   function press(customId = "ticket:transcript-open:row1") {
     return {

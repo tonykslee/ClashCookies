@@ -197,7 +197,7 @@ export class TicketSearchService {
   }
 
   /**
-   * Purpose: for the Open Transcript button. Re-checks, on every press, that the member may read this
+   * Purpose: for the Download Transcript button. Re-checks, on every press, that the member may read this
    * ticket's archive, then re-reads the archive message from Discord and returns its current
    * attachment URL (Discord CDN links are signed and expire, so none is ever stored). Anyone not
    * allowed gets the same answer as for a missing archive.
