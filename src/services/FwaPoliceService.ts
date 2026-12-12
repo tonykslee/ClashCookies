@@ -1,5 +1,5 @@
 import { createHash } from "crypto";
-import { Client, EmbedBuilder } from "discord.js";
+import { Client, EmbedBuilder, PermissionFlagsBits } from "discord.js";
 import { formatError } from "../helper/formatError";
 import { prisma } from "../prisma";
 import {
@@ -310,11 +310,34 @@ function isTextChannelWithSend(
   return "send" in (channel as object);
 }
 
-/** Purpose: accept a fetched leader channel only when it is same-guild and text-sendable. */
-function asLeaderMirrorChannel(channel: unknown, guildId: string) {
+/** Purpose: accept a fetched mirror channel only when it is same-guild, text-sendable and not permission-blocked. */
+function asMirrorChannel(
+  channel: unknown,
+  input: { client: Client; guildId: string },
+) {
   if (!isTextChannelWithSend(channel)) return null;
-  const channelGuildId = (channel as { guildId?: unknown }).guildId;
-  if (String(channelGuildId ?? "") !== guildId) return null;
+  const candidate = channel as {
+    guildId?: unknown;
+    isThread?: () => boolean;
+    permissionsFor?: (member: unknown) => { has?: (flag: bigint) => boolean } | null;
+  };
+  if (String(candidate.guildId ?? "") !== input.guildId) return null;
+  if (typeof candidate.permissionsFor === "function") {
+    const guild = input.client.guilds?.cache?.get(input.guildId) ?? null;
+    const permissions = candidate.permissionsFor(
+      guild?.members?.me ?? input.client.user,
+    );
+    const required = candidate.isThread?.()
+      ? PermissionFlagsBits.SendMessagesInThreads
+      : PermissionFlagsBits.SendMessages;
+    if (
+      permissions &&
+      typeof permissions.has === "function" &&
+      !permissions.has(required)
+    ) {
+      return null;
+    }
+  }
   return channel;
 }
 
@@ -740,10 +763,18 @@ async function resolveWarplanContextForClan(input: {
 }
 
 export class FwaPoliceService {
-  private readonly botLogChannels: Pick<BotLogChannelService, "getChannelId">;
+  private readonly botLogChannels: Pick<
+    BotLogChannelService,
+    "getChannelId" | "getRoutingConfigForType"
+  >;
 
   /** Purpose: initialize shared dependencies for police delivery behavior. */
-  constructor(botLogChannels?: Pick<BotLogChannelService, "getChannelId">) {
+  constructor(
+    botLogChannels?: Pick<
+      BotLogChannelService,
+      "getChannelId" | "getRoutingConfigForType"
+    >,
+  ) {
     this.botLogChannels = botLogChannels ?? new BotLogChannelService();
   }
 
@@ -771,6 +802,34 @@ export class FwaPoliceService {
       resolvedChannelId: normalizedBotLogChannelId,
       source: normalizedBotLogChannelId ? "bot_logs" : "none",
     };
+  }
+
+  /**
+   * Purpose: resolve the optional `fwa-police-mirror` destination id from existing /bot-logs routing.
+   * Unset/disabled/unresolvable routing returns null; there is never a fallback destination.
+   */
+  private async resolveMirrorChannelId(input: {
+    guildId: string;
+    tracked: TrackedClanPoliceRow;
+  }): Promise<string | null> {
+    const routing = await this.botLogChannels
+      .getRoutingConfigForType(input.guildId, "fwa-police-mirror")
+      .catch(() => null);
+    if (!routing || !routing.configured) return null;
+    let channelId: string | null = null;
+    if (routing.routingMode === "CLAN_LOG") {
+      channelId = normalizeFwaPoliceText(input.tracked.logChannelId) || null;
+    } else if (routing.routingMode === "CLAN_LEAD") {
+      channelId = normalizeFwaPoliceText(input.tracked.leaderChannelId) || null;
+    } else if (routing.routingMode === "BOT_LOG") {
+      channelId =
+        normalizeFwaPoliceText(
+          await this.botLogChannels.getChannelId(input.guildId).catch(() => null),
+        ) || null;
+    } else if (routing.routingMode === "CUSTOM") {
+      channelId = normalizeFwaPoliceText(routing.channelId) || null;
+    }
+    return channelId && /^\d+$/.test(channelId) ? channelId : null;
   }
 
   /** Purpose: classify channel health for status visibility without throwing. */
@@ -1348,23 +1407,31 @@ export class FwaPoliceService {
         : null;
     const canSendLog = isTextChannelWithSend(resolvedLogChannel);
 
-    // Leadership mirror: resolved once per invocation; best-effort and failure-isolated.
-    const leaderChannelId = enableLog
-      ? normalizeFwaPoliceText(tracked.leaderChannelId) || null
-      : null;
-    let leaderChannel: ReturnType<typeof asLeaderMirrorChannel> = null;
-    if (leaderChannelId && leaderChannelId !== resolvedLogChannelId) {
+    // Configurable mirror: routed once per invocation; best-effort and failure-isolated.
+    let mirrorChannelId: string | null = null;
+    let mirrorChannel: ReturnType<typeof asMirrorChannel> = null;
+    if (enableLog) {
       try {
-        const fetched = await input.client.channels.fetch(leaderChannelId);
-        leaderChannel = asLeaderMirrorChannel(fetched, input.guildId);
-        if (!leaderChannel) {
-          console.warn(
-            `[fwa-police] leader_mirror_unavailable guild=${input.guildId} clan=${normalizedClanTag} channel=${leaderChannelId} reason=not_eligible`,
-          );
+        mirrorChannelId = await this.resolveMirrorChannelId({
+          guildId: input.guildId,
+          tracked,
+        });
+        if (mirrorChannelId && mirrorChannelId !== resolvedLogChannelId) {
+          const fetched = await input.client.channels.fetch(mirrorChannelId);
+          mirrorChannel = asMirrorChannel(fetched, {
+            client: input.client,
+            guildId: input.guildId,
+          });
+          if (!mirrorChannel) {
+            console.warn(
+              `[fwa-police] mirror_unavailable guild=${input.guildId} clan=${normalizedClanTag} channel=${mirrorChannelId} reason=not_eligible`,
+            );
+          }
         }
       } catch (err) {
+        mirrorChannel = null;
         console.warn(
-          `[fwa-police] leader_mirror_unavailable guild=${input.guildId} clan=${normalizedClanTag} channel=${leaderChannelId} reason=fetch_failed error=${formatError(err)}`,
+          `[fwa-police] mirror_unavailable guild=${input.guildId} clan=${normalizedClanTag} channel=${mirrorChannelId ?? "unknown"} reason=resolve_failed error=${formatError(err)}`,
         );
       }
     }
@@ -1489,16 +1556,16 @@ export class FwaPoliceService {
         }
       }
 
-      if (leaderChannel) {
+      if (mirrorChannel) {
         try {
-          await leaderChannel.send({
+          await mirrorChannel.send({
             content: presentation.renderedTemplate,
             embeds: [presentation.embed],
             allowedMentions: { users: [], parse: [] },
           });
         } catch (err) {
           console.warn(
-            `[fwa-police] leader_mirror_failed guild=${input.guildId} clan=${normalizedClanTag} warId=${effectiveWarId} channel=${leaderChannelId} error=${formatError(err)}`,
+            `[fwa-police] mirror_failed guild=${input.guildId} clan=${normalizedClanTag} warId=${effectiveWarId} channel=${mirrorChannelId} error=${formatError(err)}`,
           );
         }
       }
