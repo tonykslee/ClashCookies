@@ -1,7 +1,8 @@
 # Dusk API HTTPS ingress: one small Caddy container in its own Compose project.
 # It joins the production app's existing Docker network, so the API listener is reached by
 # container name and is never published on the host. Only 80/tcp (certificate challenge and
-# redirect) and 443/tcp are published. See docs/runbooks/dusk-api-https-ingress.md.
+# redirect) and 443/tcp are published. Staged with `git archive <sha> ops/ingress docs/api/openapi.json`
+# so the relative spec mount below resolves exactly as it does in the repository. See docs/runbooks/dusk-api-https-ingress.md.
 name: dusk-ingress
 
 services:
@@ -37,6 +38,10 @@ services:
       - "443:443"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Interactive API documentation. The specification is the repository's single contract file,
+      # mounted read-only, never copied; the page and pinned Swagger UI files are served as they are.
+      - ./docs:/srv/docs:ro
+      - ../../docs/api/openapi.json:/srv/spec/openapi.json:ro
       # Certificates and the ACME account: keeping them avoids re-issuing (and rate limits) on recreate.
       - caddy_data:/data
     networks:
