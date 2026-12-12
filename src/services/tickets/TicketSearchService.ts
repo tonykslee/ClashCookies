@@ -8,6 +8,7 @@ import { dozzleLog } from "../../helper/dozzleLogger";
 import { prisma } from "../../prisma";
 import { normalizePlayerTag } from "../PlayerLinkService";
 import { isTicketOpeningEnabled } from "./ticketAvailability";
+import { readArchiveDigest } from "./ticketArchive";
 import { redactLinks } from "./ticketTranscript";
 import { effectiveTranscriptRouting } from "./ticketTranscriptRouting";
 import { TicketConfigError } from "./ticketValidation";
@@ -193,6 +194,31 @@ export class TicketSearchService {
       );
     }
     return ticket;
+  }
+
+  /**
+   * Purpose: for the Open Transcript button. Re-checks, on every press, that the member may read this
+   * ticket's archive, then re-reads the archive message from Discord and returns its current
+   * attachment URL (Discord CDN links are signed and expire, so none is ever stored). Anyone not
+   * allowed gets the same answer as for a missing archive.
+   */
+  async resolveTranscriptLink(guild: Guild, userId: string, ticketId: string): Promise<{ number: number; url: string; name: string }> {
+    const denied = new TicketConfigError("That transcript is not available to you, or no longer exists.");
+    if (!isTicketOpeningEnabled(this.env)) throw new TicketConfigError(DISABLED_TEXT);
+    const member = await this.requireMember(guild, userId);
+    const ticket = await this.db.ticket.findFirst({ where: { id: ticketId, guildId: guild.id } });
+    if (!ticket || ticket.status !== "CLOSED" || !ticket.transcriptChannelId || !ticket.transcriptMessageId) throw denied;
+    const access = await this.accessFor(guild, member);
+    if (!(await access.canRead(ticket))) throw denied;
+    const channel = await guild.channels.fetch(ticket.transcriptChannelId, { force: true }).catch(() => null);
+    const botUserId = guild.client.user?.id;
+    if (!channel?.isTextBased() || !botUserId) throw denied;
+    const message = await channel.messages.fetch({ message: ticket.transcriptMessageId, force: true }).catch(() => null);
+    if (!message || !readArchiveDigest(message, botUserId, ticket)) throw denied;
+    const prefix = `ticket-${ticket.number}-${ticket.id}-`;
+    const file = [...message.attachments.values()].find((entry) => entry.name?.startsWith(prefix));
+    if (!file?.url) throw denied;
+    return { number: ticket.number, url: file.url, name: file.name! };
   }
 
   /** Purpose: read the member fresh, so removed roles stop counting immediately. */

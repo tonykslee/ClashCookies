@@ -613,6 +613,72 @@ describe("opening without the Message Content intent", () => {
   });
 });
 
+describe("archive message and recruitment summary", () => {
+  it("posts an Open Transcript button bound to the ticket, beside the downloadable HTML", async () => {
+    const { lifecycle, request, ticket, transcripts } = await arrange();
+
+    await lifecycle.close(request());
+
+    const payload = transcripts[0].payload;
+    expect(payload.files).toHaveLength(1);
+    expect(payload.files[0].name).toMatch(/\.html(\.gz)?$/);
+    const [row] = payload.components.map((component: any) => component.toJSON());
+    expect(row.components).toHaveLength(1);
+    expect(row.components[0]).toMatchObject({ label: "Open Transcript", custom_id: `ticket:transcript-open:${ticket.id}` });
+    expect(JSON.stringify(row)).not.toMatch(/discordapp|https?:/);
+  });
+
+  it("archives persisted verification records with their attribution, and still closes intact", async () => {
+    const { lifecycle, request, ticket, db, transcripts, say, channel } = await arrange();
+    say("my weight is 150k, approved by someone");
+    // The evidence sweep reads history newest first, which the shared fake does not model.
+    const paged = channel.messages.fetch;
+    channel.messages.fetch = vi.fn(async (options: any) =>
+      options.after || options.message ? paged(options) : paged({ ...options, after: "0" }),
+    );
+    db.tables.recruitment.push({ ticketId: ticket.id, guildId: ticket.guildId, readyAt: new Date("2026-12-01T00:00:00Z") });
+    db.tables.recruitmentAccount.push({
+      id: "a1",
+      ticketId: ticket.id,
+      playerTag: "#2QG2C08UP",
+      playerName: "Iron Chief",
+      claimedWeight: 150000,
+      weightRevision: 2,
+      weightStatus: "APPROVED",
+      weightReasons: [],
+      weightNote: null,
+      weightDecidedByUserId: STAFF,
+      weightDecidedAt: new Date("2026-12-02T08:30:00Z"),
+      baseRevision: 3,
+      baseStatus: "PENDING",
+      baseReasons: [],
+      baseNote: null,
+      // Left over from an earlier revision: not a current decision.
+      baseDecidedByUserId: ADMIN,
+      baseDecidedAt: new Date("2026-12-01T00:00:00Z"),
+    });
+
+    await expect(lifecycle.close(request())).resolves.toEqual({ outcome: "closed", number: 1 });
+
+    const html = uploadedHtml(transcripts[0]);
+    expect(html).toContain("Recruitment verification");
+    expect(html).toContain("Iron Chief");
+    expect(html).toContain("150,000");
+    expect(html).toContain(`(${STAFF})`);
+    expect(html).toContain("2026-12-02 08:30 UTC");
+    expect(html).not.toContain(`(${ADMIN})`);
+    expect(html).not.toContain("2026-12-01 00:00 UTC");
+  });
+
+  it("omits the summary for a ticket without recruitment", async () => {
+    const { lifecycle, request, transcripts } = await arrange();
+
+    await lifecycle.close(request());
+
+    expect(uploadedHtml(transcripts[0])).not.toContain("Recruitment verification");
+  });
+});
+
 describe("Message Content intent opt-in", () => {
   it.each([
     [{}, false],
