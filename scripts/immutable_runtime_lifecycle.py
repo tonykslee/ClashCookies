@@ -577,6 +577,10 @@ class ImmutableRuntimeLifecycle:
     # label, release identity and application-command evidence still apply.
     _OBSERVABILITY_PROJECT = "observability"
     _OBSERVABILITY_COMPOSE_FILE_SUFFIX = "/ops/observability/docker-compose.yml"
+    _GRAFANA_INGRESS_COMPOSE_FILES = (
+        "/opt/clashcookies-observability-52dc2f08/ops/observability/docker-compose.yml,"
+        "/opt/dusk-logs-ingress/docker-compose.grafana.yml"
+    )
     _OBSERVABILITY_SERVICES: dict[str, dict[str, Any]] = {
         "grafana": {"container": "clashcookies-grafana", "repository": "clashcookies-grafana", "entrypoint": ["/run.sh"], "restart": "unless-stopped"},
     }
@@ -606,8 +610,10 @@ class ImmutableRuntimeLifecycle:
             labels.get("com.docker.compose.project") == self._OBSERVABILITY_PROJECT
             and labels.get("com.docker.compose.oneoff") == "False"
             and compose_file.startswith("/")
-            and "," not in compose_file
-            and compose_file.endswith(self._OBSERVABILITY_COMPOSE_FILE_SUFFIX)
+            and (
+                ("," not in compose_file and compose_file.endswith(self._OBSERVABILITY_COMPOSE_FILE_SUFFIX))
+                or (service == "grafana" and compose_file == self._GRAFANA_INGRESS_COMPOSE_FILES)
+            )
             and name == spec["container"]
             and name != self.config.container_name
             and repository == spec["repository"]
