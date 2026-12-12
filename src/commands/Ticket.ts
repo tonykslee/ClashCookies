@@ -1354,7 +1354,7 @@ export const Ticket: Command = {
             stringOption("description", "Menu description, or none", {
               max_length: TICKET_LIMITS.optionDescription,
             }),
-            stringOption("emoji", "Menu emoji, or none"),
+            stringOption("emoji", "Menu emoji: Unicode, custom, bot emoji name like a_cheer, or none"),
             {
               name: "order",
               description: "Menu position; lower numbers come first",

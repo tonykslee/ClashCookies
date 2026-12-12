@@ -39,10 +39,29 @@ function later(): Date {
   return new Date(Date.now() + 10 * 60_000);
 }
 
+const APP_EMOJI = { id: "423456789012345678", name: "a_cheer", shortcode: ":a_cheer:", rendered: "<a:a_cheer:423456789012345678>", animated: true };
+
+/** Purpose: a stand-in for the shared emoji resolver holding the bot's application emojis. */
+function fakeResolver(entries: Array<typeof APP_EMOJI> = [APP_EMOJI], failing = false) {
+  const check = () => {
+    if (failing) throw new Error("fetch failed");
+  };
+  return {
+    resolveByName: vi.fn(async (_client: unknown, name: string) => {
+      check();
+      return entries.find((entry) => entry.name.toLowerCase() === name.replace(/^:|:$/g, "").toLowerCase()) ?? null;
+    }),
+    listApplicationEmojis: vi.fn(async () => {
+      check();
+      return entries;
+    }),
+  };
+}
+
 /** Purpose: prepare a configured guild with one enabled type on one panel. */
-async function arrange() {
+async function arrange(resolver: ReturnType<typeof fakeResolver> = fakeResolver()) {
   const db = fakeTicketDb();
-  const config = new TicketConfigService(db);
+  const config = new TicketConfigService(db, resolver as any);
   const guild = fakeGuild({
     [SECOND_CHANNEL_ID]: fakeChannel({ id: SECOND_CHANNEL_ID, type: ChannelType.GuildText }),
   });
@@ -110,8 +129,8 @@ async function arrange() {
   const stealClaim = () => {
     Object.assign(db.tables.panel[0], { publishClaimToken: "newer-worker", publishClaimedAt: new Date() });
   };
-  const service = new TicketPanelService(db, config, PROD);
-  return { db, config, guild, channel, posted, panel, service, post, chatter, failNextRecord, stealClaim };
+  const service = new TicketPanelService(db, config, PROD, resolver as any);
+  return { resolver, db, config, guild, channel, posted, panel, service, post, chatter, failNextRecord, stealClaim };
 }
 
 describe("ticket panel rendering", () => {
@@ -349,6 +368,55 @@ describe("ticket panel emoji handling", () => {
     await expect(config.updateType(guild, "support", { emoji: CUSTOM })).rejects.toThrow(/not available/);
     // Clearing never needs the emoji to exist.
     await expect(config.updateType(guild, "support", { emoji: null })).resolves.toMatchObject({ emoji: null });
+  });
+
+  it("accepts application emoji by name, :shortcode:, or full animated token, and stores the canonical token", async () => {
+    const { config, guild } = await arrange();
+    for (const input of ["a_cheer", ":a_cheer:", "A_Cheer", APP_EMOJI.rendered]) {
+      await expect(config.updateType(guild, "support", { emoji: input })).resolves.toMatchObject({ emoji: APP_EMOJI.rendered });
+    }
+  });
+
+  it("rejects unknown application emoji names and malformed input without changing the type", async () => {
+    const { config, guild, db } = await arrange();
+    await expect(config.updateType(guild, "support", { emoji: "nope" })).rejects.toThrow(/No bot application emoji named `nope`/);
+    await expect(config.updateType(guild, "support", { emoji: "not an emoji!" })).rejects.toThrow(/application emojis/);
+    await expect(config.updateType(guild, "support", { emoji: "<a:gone:523456789012345678>" })).rejects.toThrow(/not available/);
+    expect(db.tables.type[0].emoji ?? null).toBeNull();
+  });
+
+  it("reports a failed emoji lookup distinctly from an unavailable emoji", async () => {
+    const { config, guild } = await arrange(fakeResolver([APP_EMOJI], true));
+    await expect(config.updateType(guild, "support", { emoji: "a_cheer" })).rejects.toThrow(/Could not look up/);
+    await expect(config.updateType(guild, "support", { emoji: APP_EMOJI.rendered })).rejects.toThrow(/Could not look up/);
+    // Unicode and clearing never need the lookup.
+    await expect(config.updateType(guild, "support", { emoji: "🎫" })).resolves.toMatchObject({ emoji: "🎫" });
+    await expect(config.updateType(guild, "support", { emoji: null })).resolves.toMatchObject({ emoji: null });
+  });
+
+  it("publishes the animated application emoji in the dropdown", async () => {
+    const world = await arrange();
+    const { service, guild, channel, config } = world;
+    await config.updateType(guild, "support", { emoji: "a_cheer" });
+    const result = await service.publish(guild, "main");
+    const options = channel.send.mock.calls[0][0].components[0].toJSON().components[0].options;
+    expect(options[0].emoji).toMatchObject({ id: APP_EMOJI.id, name: "a_cheer", animated: true });
+    expect(result.warnings).toEqual([]);
+  });
+
+  it("drops a deleted application emoji at publish, but publishes as stored when the lookup fails", async () => {
+    const world = await arrange();
+    const { service, guild, channel, db, resolver } = world;
+    Object.assign(db.tables.type[0], { emoji: APP_EMOJI.rendered });
+    resolver.listApplicationEmojis.mockResolvedValueOnce([]);
+    const dropped = await service.publish(guild, "main");
+    expect(channel.send.mock.calls[0][0].components[0].toJSON().components[0].options[0].emoji).toBeUndefined();
+    expect(dropped.warnings[0]).toContain("emoji:none");
+
+    resolver.listApplicationEmojis.mockRejectedValueOnce(new Error("down"));
+    const unverified = await service.publish(guild, "main");
+    expect(unverified.warnings[0]).toContain("Could not verify");
+    expect(db.tables.type[0].emoji).toBe(APP_EMOJI.rendered);
   });
 
   it("publishes a type without its deleted emoji, keeps every enabled type in order, and warns", async () => {
