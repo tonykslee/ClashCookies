@@ -49,6 +49,34 @@ export function parseClaimedWeight(input: string): { ok: true; weight: number } 
   return { ok: true, weight };
 }
 
+/** Divisor of the manual storage check: expected gold or elixir storage = submitted weight / 5. */
+export const STORAGE_WEIGHT_DIVISOR = 5;
+
+/**
+ * Purpose: the expected gold or elixir storage content for a submitted weight (weight / 5), for a rep's
+ * manual comparison. Pure and shared (also for standalone weight verification, #2213). A missing,
+ * non-finite or non-positive weight yields null, never 0; the result is exact, not rounded.
+ */
+export function expectedStorageForWeight(weight: number | null | undefined): number | null {
+  if (typeof weight !== "number" || !Number.isFinite(weight) || weight <= 0) return null;
+  return weight / STORAGE_WEIGHT_DIVISOR;
+}
+
+/** Purpose: thousands-separated number; a weight not divisible by 5 keeps its exact tenths. */
+function formatStorageNumber(value: number): string {
+  return value.toLocaleString("en-US", { maximumFractionDigits: 1 });
+}
+
+/**
+ * Purpose: the one display of the expected storage, e.g. `Expected gold/elixir storage: **28,200**
+ * (141,000 ÷ 5)`. A missing weight is stated as unknown, never shown as 0.
+ */
+export function formatExpectedStorage(weight: number | null | undefined): string {
+  const storage = expectedStorageForWeight(weight);
+  if (storage === null || typeof weight !== "number") return "Expected gold/elixir storage: unknown (no valid weight submitted)";
+  return `Expected gold/elixir storage: **${formatStorageNumber(storage)}** (${weight.toLocaleString("en-US")} ÷ ${STORAGE_WEIGHT_DIVISOR})`;
+}
+
 export type ClaimDecision =
   | { ok: true; status: "APPROVED" | "REJECTED"; reasons: string[]; note: string | null }
   | { ok: false; error: "stale" | "not_pending" | "reason_required" | "invalid_reason" | "note_required" };

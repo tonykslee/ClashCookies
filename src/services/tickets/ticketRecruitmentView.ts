@@ -9,7 +9,7 @@ import {
   StringSelectMenuOptionBuilder,
 } from "discord.js";
 import { BLACKLIST_TYPES, BLACKLIST_TYPE_TEXT, parseBlacklistType } from "../ClanRecruitmentProfileService";
-import { formatWeightConflict, type WeightConflict } from "../WeightClaimReview";
+import { formatExpectedStorage, formatWeightConflict, type WeightConflict } from "../WeightClaimReview";
 
 export const RECRUITMENT_PREFIX = "ticket:rec:";
 export const REC_ACCOUNTS = `${RECRUITMENT_PREFIX}accounts:`;
@@ -169,6 +169,7 @@ export function buildReviewPanel(input: {
         note: account.weightNote,
         decidedBy: account.weightDecidedByUserId,
       })}`,
+      formatExpectedStorage(account.claimedWeight),
       account.claimedWeight !== null && conflict && needsReview(account.weightStatus) ? conflict : null,
       `Base (r${account.baseRevision}): ${describeComponent(account.baseStatus, {
         reasons: account.baseReasons,
@@ -232,6 +233,8 @@ export function buildDecisionRow(
   revision: number,
   /** Fingerprint of the entries the rep was shown; present on the confirmation step. */
   ackToken: string | null = null,
+  /** Link to the applicant's submitted base screenshot, when one is recorded. */
+  evidenceUrl: string | null = null,
 ) {
   const ack = ackToken !== null;
   const key = `${ticketId}:${accountId}:${component === "weight" ? "w" : "b"}:${revision}`;
@@ -241,8 +244,25 @@ export function buildDecisionRow(
       .setLabel(ack ? "Approve anyway" : "Approve")
       .setStyle(ButtonStyle.Success),
     new ButtonBuilder().setCustomId(`${REC_REJECT}${key}`).setLabel("Reject…").setStyle(ButtonStyle.Danger),
+    ...(evidenceUrl
+      ? [new ButtonBuilder().setLabel("Open base screenshot").setStyle(ButtonStyle.Link).setURL(evidenceUrl)]
+      : []),
   );
 }
+
+/** Purpose: link to the bot's temporary screenshot copy, or null when none is recorded. */
+export function evidenceUrlFor(
+  guildId: string,
+  account: { baseEvidenceChannelId: string | null; baseEvidenceMessageId: string | null },
+): string | null {
+  return account.baseEvidenceChannelId && account.baseEvidenceMessageId
+    ? `https://discord.com/channels/${guildId}/${account.baseEvidenceChannelId}/${account.baseEvidenceMessageId}`
+    : null;
+}
+
+/** Purpose: neutral note shown with the screenshot link; a base layout need not show storage. */
+export const SCREENSHOT_NOTE =
+  "Submitted base screenshot is linked below. It is a base-layout image and may not show storage; compare storage only if it is visible.";
 
 /** Purpose: parse a decision key `ticketId:accountId:w|b:revision[:ack]`. */
 export function parseDecisionKey(rest: string): {
