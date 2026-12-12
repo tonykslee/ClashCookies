@@ -164,11 +164,13 @@ export class TicketCommandService {
     const trigger = parseTrigger(message.content);
     if (!trigger) return false;
     const ticket = await this.db.ticket.findUnique({ where: { channelId: message.channelId } });
-    if (!ticket || ticket.guildId !== guild.id || ticket.status !== "OPEN") return false;
+    if (!ticket || ticket.guildId !== guild.id || (ticket.status !== "OPEN" && ticket.status !== "SOFT_CLOSED")) return false;
     const command = await this.db.ticketCommand.findUnique({
       where: { guildId_trigger: { guildId: guild.id, trigger } },
     });
     if (!command || isWelcomeTemplate(command)) return false;
+    // A soft-closed ticket takes only the delayed-close command (`!ct`); plain replies stay off until it is reopened.
+    if (ticket.status === "SOFT_CLOSED" && command.closeAfterMinutes === null) return false;
 
     const channel = message.channel as TextChannel;
     // An audit problem must never repeat or undo what the command already did.
@@ -223,6 +225,7 @@ export class TicketCommandService {
     const eligible = commands.filter(
       (command) =>
         !isWelcomeTemplate(command) &&
+        (ticket.status !== "SOFT_CLOSED" || command.closeAfterMinutes !== null) &&
         !isReservedTrigger(command.trigger) &&
         (command.typeIds.length === 0 || command.typeIds.includes(ticket.typeId)),
     );

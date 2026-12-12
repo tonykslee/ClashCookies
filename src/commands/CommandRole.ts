@@ -335,7 +335,7 @@ export const CommandRole: Command = {
             (role, index, roles) => roles.indexOf(role) === index,
           ).join(", ");
       const excludedRoleIds = [...new Set(allowed.excludedRoleIds)];
-      const excludedLine = allowed.everyone && excludedRoleIds.length > 0
+      const excludedLine = excludedRoleIds.length > 0
         ? `\nExcluded: ${excludedRoleIds.map((roleId) => `<@&${roleId}>`).join(", ")}`
         : "";
       await safeReply(interaction, {

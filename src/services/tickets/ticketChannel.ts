@@ -22,6 +22,11 @@ export const TICKET_CLOSE_CONFIRM_PREFIX = "ticket:close-confirm:";
 export const TICKET_CLOSE_CANCEL_PREFIX = "ticket:close-cancel:";
 export const TICKET_UNSCHEDULE_PREFIX = "ticket:unschedule:";
 export const TICKET_TRANSCRIPT_OPEN_PREFIX = "ticket:transcript-open:";
+/** Closed-state controls. Each carries the ticket id and the soft-close stamp, so a button from an earlier close cannot act on a later one. */
+export const TICKET_REOPEN_PREFIX = "ticket:reopen:";
+export const TICKET_DELETE_PREFIX = "ticket:delete:";
+export const TICKET_DELETE_CONFIRM_PREFIX = "ticket:delete-confirm:";
+export const TICKET_DELETE_CANCEL_PREFIX = "ticket:delete-cancel:";
 
 const PARTICIPANT_PERMISSIONS = [
   PermissionFlagsBits.ViewChannel,
@@ -44,6 +49,11 @@ export const SUPPLEMENTAL_PERMISSIONS = {
   EmbedLinks: true,
   AttachFiles: true,
 } as const;
+
+/** What a soft-closed ticket takes away from its opener (the same set the opener was granted at opening). */
+export const OPENER_ACCESS_FLAGS = ["ViewChannel", "SendMessages", "ReadMessageHistory", "AttachFiles", "EmbedLinks"] as const;
+export const OPENER_CLOSED_PERMISSIONS = Object.fromEntries(OPENER_ACCESS_FLAGS.map((flag) => [flag, false])) as Record<(typeof OPENER_ACCESS_FLAGS)[number], false>;
+export const OPENER_OPEN_PERMISSIONS = Object.fromEntries(OPENER_ACCESS_FLAGS.map((flag) => [flag, true])) as Record<(typeof OPENER_ACCESS_FLAGS)[number], true>;
 
 /** Purpose: tag a channel with its ticket id so an unrecorded create can be found again. */
 export function ticketChannelTopic(ticketId: string): string {
@@ -139,6 +149,67 @@ export function findTicketChannelProblems(input: {
   const needed = [view, PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks, PermissionFlagsBits.ReadMessageHistory];
   if (!needed.every((flag) => botPermissions?.has(flag))) problems.push("the bot cannot read and post in it");
   return problems;
+}
+
+/**
+ * Purpose: list why a soft-closed ticket's channel does not yet match its closed state; empty means
+ * verified. The opener must be explicitly denied View Channel (a member overwrite beats any staff role
+ * the opener holds), supplemental access must be gone, and only the saved staff roles, the bot and
+ * administrator roles may still see it. Discord Administrator bypass cannot be removed.
+ */
+export function findSoftClosedChannelProblems(input: {
+  guildId: string;
+  channel: TextChannel;
+  ticket: Pick<Ticket, "id" | "openerUserId" | "staffRoleIds"> &
+    Partial<Pick<Ticket, "supplementalUserIds" | "supplementalRoleIds">>;
+  roles: ReadonlyMap<string, Role>;
+  botMemberId: string;
+}): string[] {
+  const { guildId, channel, ticket, roles, botMemberId } = input;
+  if (channel.guildId !== guildId) return ["it belongs to another server"];
+  const problems: string[] = [];
+  if (channel.topic !== ticketChannelTopic(ticket.id)) problems.push("its topic does not identify this ticket");
+  const view = PermissionFlagsBits.ViewChannel;
+  const overwrites = channel.permissionOverwrites.cache;
+  if (!overwrites.get(guildId)?.deny.has(view)) problems.push("@everyone is not denied View Channel");
+  const opener = overwrites.get(ticket.openerUserId);
+  if (!opener?.deny.has(view) || opener.allow.has(view)) problems.push("the opener is not denied View Channel");
+  const staffRoleIds = ticket.staffRoleIds.filter((roleId) => roles.has(roleId));
+  for (const id of staffRoleIds) {
+    if (!overwrites.get(id)?.allow.has(view)) problems.push(`${id} is not granted View Channel`);
+  }
+  const expected = new Set([...staffRoleIds, botMemberId]);
+  for (const overwrite of overwrites.values()) {
+    if (!overwrite.allow.has(view) || expected.has(overwrite.id)) continue;
+    const role = overwrite.id !== guildId && overwrite.type === OverwriteType.Role ? roles.get(overwrite.id) : null;
+    if (role?.permissions.has(PermissionFlagsBits.Administrator) || role?.tags?.botId === botMemberId) continue;
+    problems.push(`${overwrite.id} has unexpected View Channel access`);
+  }
+  return problems;
+}
+
+/** Purpose: the closed-state message's controls: staff reopen the ticket or delete it for good. */
+export function buildSoftClosedRow(ticketId: string, softClosedAt: Date) {
+  const stamp = softClosedAt.getTime();
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder().setCustomId(`${TICKET_REOPEN_PREFIX}${ticketId}:${stamp}`).setLabel("Reopen Ticket").setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId(`${TICKET_DELETE_PREFIX}${ticketId}:${stamp}`).setLabel("Delete Ticket").setStyle(ButtonStyle.Danger),
+  );
+}
+
+/** Purpose: confirm the permanent deletion of a soft-closed ticket. */
+export function buildDeleteConfirmRow(ticketId: string, softClosedAt: Date) {
+  const stamp = softClosedAt.getTime();
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder().setCustomId(`${TICKET_DELETE_CONFIRM_PREFIX}${ticketId}:${stamp}`).setLabel("Delete ticket").setStyle(ButtonStyle.Danger),
+    new ButtonBuilder().setCustomId(`${TICKET_DELETE_CANCEL_PREFIX}${ticketId}:${stamp}`).setLabel("Cancel").setStyle(ButtonStyle.Secondary),
+  );
+}
+
+/** Purpose: split a closed-state button id into its ticket and soft-close stamp. */
+export function parseSoftCloseCustomId(customId: string, prefix: string): { ticketId: string; stamp: number } {
+  const [ticketId = "", stamp] = customId.slice(prefix.length).split(":");
+  return { ticketId, stamp: Number(stamp) || 0 };
 }
 
 /**
@@ -254,6 +325,18 @@ export function buildIntroEmbeds(
   return embeds;
 }
 
+/** Purpose: the opening message's own controls, as they were opened or as restored on reopen (claimed state kept). */
+export function buildOpeningComponents(
+  ticketId: string,
+  type: Pick<TicketType, "claimEnabled"> & Partial<Pick<TicketType, "recruitmentEnabled">>,
+  claimed: boolean,
+) {
+  return [
+    buildTicketControls(ticketId, type.claimEnabled ? (claimed ? "claimed" : "available") : "none"),
+    ...(type.recruitmentEnabled ? [buildRecruitmentRow(ticketId)] : []),
+  ];
+}
+
 /** Purpose: render the opening message, pinging only what the type explicitly configures. */
 export function buildOpeningPayload(
   ticket: Pick<Ticket, "id" | "number" | "typeLabel" | "openerUserId" | "openerUsername">,
@@ -270,10 +353,7 @@ export function buildOpeningPayload(
   return {
     content: mentions || undefined,
     embeds: buildIntroEmbeds(ticket, type, introEmbeds, defaultColor),
-    components: [
-      buildTicketControls(ticket.id, type.claimEnabled ? "available" : "none"),
-      ...(type.recruitmentEnabled ? [buildRecruitmentRow(ticket.id)] : []),
-    ],
+    components: buildOpeningComponents(ticket.id, type, false),
     allowedMentions: {
       parse: type.mentionHere ? (["everyone"] as const).slice() : [],
       users: type.mentionOpener ? [ticket.openerUserId] : [],

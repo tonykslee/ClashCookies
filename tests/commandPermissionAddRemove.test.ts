@@ -462,4 +462,45 @@ describe("additive command permission management", () => {
       content: `/help\nAllowed: Everyone\nExcluded: <@&${FIRST_ROLE}>, <@&${SECOND_ROLE}>`,
     });
   });
+
+  it("reports the effective access for a prefix family after @everyone is removed and a role is added", async () => {
+    const GUILD = "100000000000000001"; // @everyone shares the guild id
+    const settings = buildSettings();
+    const { SettingsService } = await import("../src/services/SettingsService");
+    vi.spyOn(SettingsService.prototype, "get").mockImplementation(settings.get as any);
+    vi.spyOn(SettingsService.prototype, "set").mockImplementation(settings.set as any);
+    vi.spyOn(SettingsService.prototype, "delete").mockImplementation(settings.delete as any);
+
+    const call = async (subcommand: "add" | "remove", role: string) => {
+      const editReply = vi.fn(async () => undefined);
+      await CommandRole.run(
+        {} as any,
+        {
+          guildId: GUILD,
+          commandName: "permission",
+          deferred: true,
+          replied: false,
+          inGuild: vi.fn().mockReturnValue(true),
+          deferReply: vi.fn(async () => undefined),
+          editReply,
+          options: {
+            getSubcommand: vi.fn().mockReturnValue(subcommand),
+            getString: vi.fn().mockReturnValue("prefix:welcome"),
+            getRole: vi.fn((name: string) => (name === "role" ? { id: role } : null)),
+          },
+        } as any,
+        {} as any,
+      );
+      return (editReply.mock.calls[0] as any)[0].content as string;
+    };
+
+    expect(await call("remove", GUILD)).toContain("Administrator only");
+    const added = await call("add", FIRST_ROLE);
+    expect(added).toBe(`!welcome commands\nAllowed: Administrator, <@&${FIRST_ROLE}>`);
+    expect(await call("add", FIRST_ROLE)).toBe(added); // idempotent
+    const removed = await call("remove", FIRST_ROLE);
+    expect(removed).toContain("Removed explicit access");
+    expect(removed).toContain("Administrator only");
+    expect(await call("add", GUILD)).toBe("!welcome commands\nAllowed: Everyone");
+  });
 });

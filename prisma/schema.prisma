@@ -3152,6 +3152,8 @@ model NativeHeatMapReferencePublicationEvent {
 enum TicketStatus {
   PROVISIONING
   OPEN
+  /// Reversible close: hidden from the opener, kept with its history until staff reopen or delete it.
+  SOFT_CLOSED
   CLOSING
   CLOSED
   FAILED
@@ -3275,6 +3277,18 @@ model Ticket {
   /// When the ticket was told that its scheduled close is blocked, so it is told only once.
   closeBlockedNoticeAt   DateTime?
   closeRequestedByUserId String?
+  /// Soft close: set while SOFT_CLOSED, cleared on reopen. Terminal closure never reads these.
+  softClosedAt           DateTime?
+  softClosedByUserId     String?
+  /// When the closed-state channel access was last verified in Discord; null means it still has to be applied.
+  softAccessVerifiedAt   DateTime?
+  /// The closed-state message carrying Reopen Ticket and Delete Ticket.
+  softCloseNoticeMessageId String?
+  /// Durable intent of a reopen in progress; an interrupted one is rolled back to the closed state.
+  reopenRequestedAt      DateTime?
+  reopenRequestedByUserId String?
+  /// Set when a reopen returned the ticket to OPEN but its normal controls are not yet restored; recovery retries and clears it.
+  controlsRestorePendingAt DateTime?
   closedByUserId         String?
   closedAt               DateTime?
   transcriptChannelId    String?

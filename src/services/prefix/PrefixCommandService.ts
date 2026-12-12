@@ -254,7 +254,8 @@ export class PrefixCommandService {
     let ticket: Ticket | null = null;
     if (isTicketOpeningEnabled(this.env)) {
       ticket = await this.ticketOf(context);
-      if (ticket?.status !== "OPEN") ticket = null;
+      // A soft-closed ticket still answers its delayed-close shortcut, so `!help` lists that one.
+      if (ticket?.status !== "OPEN" && ticket?.status !== "SOFT_CLOSED") ticket = null;
     }
     const customList = await this.tickets.list(guild.id);
     const customTriggers = new Set(customList.map((command) => command.trigger));
@@ -275,7 +276,7 @@ export class PrefixCommandService {
     if (ticket) {
       const isAdministrator = member.permissions.has(PermissionFlagsBits.Administrator);
       const staff = isAdministrator || ticket.staffRoleIds.some((roleId) => member.roles.cache.has(roleId));
-      if (staff && (await this.allows(guild, member, "prefix:welcome"))) {
+      if (staff && ticket.status === "OPEN" && (await this.allows(guild, member, "prefix:welcome"))) {
         const template = customList.find((command) => command.trigger === WELCOME_TEMPLATE_TRIGGER) ?? null;
         const welcomes: string[] = [];
         for (const group of groups) {
