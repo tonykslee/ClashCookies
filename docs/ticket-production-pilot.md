@@ -74,6 +74,12 @@ Three accounts: a tester (`Ticket Pilot`), pilot staff, and an outsider with nei
 | 13 | Open another ticket, type `!pilotclose` and wait 15 minutes | Closes by itself with one transcript |
 | 14 | Open and close a Ticket Tool ticket as usual | Unchanged; Dusk posts nothing in it |
 | 15 | Run `/ticket embed default color:#5865F2`, then `color:none` (no `key`), then republish the panel | Both succeed; panels and embeds without their own color show the default, then Discord's default. Also try choosing a type that fails (for example disabled) and confirm the dropdown still resets |
+| 16 | In the ticket, staff runs `/ticket add user:<a made-up outsider>`, then again; outsider posts; outsider tries **Claim**, **Close**, `!pilothello` and `/ticket add` | First reply says added, second says already has access (private); outsider sees the ticket, can post, react, embed and attach; all four actions refused |
+| 17 | Staff runs `/ticket add role:<a test role>`, `/ticket remove role:<it>`, then tries `/ticket add role:@everyone`, `/ticket add user:<the opener>`, `/ticket remove user:<the opener>` and `/ticket remove role:<pilot staff role>` | Role added then removed; every protected or unsafe target refused with an explanation; opener and staff keep access |
+| 18 | Add the outsider again, then press **Close** and confirm; try `/ticket add` in a ticket that is closing | While closing the outsider cannot post; the add is refused; the transcript uploads and the channel is deleted |
+| 19 | Run `/ticket settings`, `/ticket panel list`, `/ticket panel view key:pilot`, `/ticket type view key:pilot` | Private, each under 2000 characters; unset values, explicit overrides and inherited defaults (default color, transcript channel and readers) are labelled; panel view shows the message link and dropdown order |
+| 20 | Set a type's `emoji` to a custom emoji from a server the bot is in, then to one from a server it is not in | The first saves; the second is refused. Unicode, static and animated custom emoji all publish |
+| 21 | With a custom emoji set on a type, delete that emoji, then `/ticket panel publish key:pilot` | Publish succeeds with every enabled type in its configured order; the affected type has no emoji and a private warning names it with the `/ticket type edit key:<type> emoji:none` fix |
 
 Record results on [#2202](https://github.com/tonykslee/ClashCookies/issues/2202). Do not open the panel to real members until every step passes and the owner approves.
 

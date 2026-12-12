@@ -178,3 +178,23 @@ export async function requireTicketBotPermissions(
     throw new TicketConfigError(`The bot is missing ${missing.join(", ")} in this server.`);
   }
 }
+
+/**
+ * Purpose: whether the bot can currently show this emoji. Unicode emoji always can; a custom one needs
+ * to still exist in a server the bot is in and not be unavailable (for example after a boost loss).
+ */
+export function isEmojiUsable(guild: Guild, emoji: string): boolean {
+  const custom = /^<a?:\w{2,32}:(\d{15,22})>$/.exec(emoji);
+  if (!custom) return true;
+  const found = guild.client.emojis?.cache.get(custom[1]!);
+  return Boolean(found) && found!.available !== false;
+}
+
+/** Purpose: refuse to save a custom emoji Discord would reject when the panel is published. */
+export function requireUsableEmoji(guild: Guild, emoji: string | null): void {
+  if (emoji && !isEmojiUsable(guild, emoji)) {
+    throw new TicketConfigError(
+      "That custom emoji is not available to the bot. It must exist in a server the bot is in. Use a Unicode emoji, or an emoji from one of the bot's servers.",
+    );
+  }
+}
