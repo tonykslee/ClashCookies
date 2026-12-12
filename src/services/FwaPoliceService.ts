@@ -41,6 +41,7 @@ type TrackedClanPoliceRow = {
   fwaPoliceDmEnabled: boolean;
   fwaPoliceLogEnabled: boolean;
   logChannelId: string | null;
+  leaderChannelId?: string | null;
 };
 
 type WarComplianceEvaluator = Pick<
@@ -307,6 +308,14 @@ function isTextChannelWithSend(
   if (!("isTextBased" in channel) || typeof (channel as any).isTextBased !== "function") return false;
   if (!(channel as any).isTextBased()) return false;
   return "send" in (channel as object);
+}
+
+/** Purpose: accept a fetched leader channel only when it is same-guild and text-sendable. */
+function asLeaderMirrorChannel(channel: unknown, guildId: string) {
+  if (!isTextChannelWithSend(channel)) return null;
+  const channelGuildId = (channel as { guildId?: unknown }).guildId;
+  if (String(channelGuildId ?? "") !== guildId) return null;
+  return channel;
 }
 
 function buildSampleExpectedBehavior(violation: FwaPoliceViolation): string {
@@ -579,6 +588,7 @@ async function resolveTrackedClanByTag(
       fwaPoliceDmEnabled: true,
       fwaPoliceLogEnabled: true,
       logChannelId: true,
+      leaderChannelId: true,
     },
   });
 }
@@ -1338,6 +1348,27 @@ export class FwaPoliceService {
         : null;
     const canSendLog = isTextChannelWithSend(resolvedLogChannel);
 
+    // Leadership mirror: resolved once per invocation; best-effort and failure-isolated.
+    const leaderChannelId = enableLog
+      ? normalizeFwaPoliceText(tracked.leaderChannelId) || null
+      : null;
+    let leaderChannel: ReturnType<typeof asLeaderMirrorChannel> = null;
+    if (leaderChannelId && leaderChannelId !== resolvedLogChannelId) {
+      try {
+        const fetched = await input.client.channels.fetch(leaderChannelId);
+        leaderChannel = asLeaderMirrorChannel(fetched, input.guildId);
+        if (!leaderChannel) {
+          console.warn(
+            `[fwa-police] leader_mirror_unavailable guild=${input.guildId} clan=${normalizedClanTag} channel=${leaderChannelId} reason=not_eligible`,
+          );
+        }
+      } catch (err) {
+        console.warn(
+          `[fwa-police] leader_mirror_unavailable guild=${input.guildId} clan=${normalizedClanTag} channel=${leaderChannelId} reason=fetch_failed error=${formatError(err)}`,
+        );
+      }
+    }
+
     let created = 0;
     let deduped = 0;
     let dmSent = 0;
@@ -1454,6 +1485,20 @@ export class FwaPoliceService {
         } catch (err) {
           console.error(
             `[fwa-police] log_failed guild=${input.guildId} clan=${normalizedClanTag} warId=${effectiveWarId} player=${playerTag} channel=${resolvedLogChannelId ?? "unknown"} error=${formatError(err)}`,
+          );
+        }
+      }
+
+      if (leaderChannel) {
+        try {
+          await leaderChannel.send({
+            content: presentation.renderedTemplate,
+            embeds: [presentation.embed],
+            allowedMentions: { users: [], parse: [] },
+          });
+        } catch (err) {
+          console.warn(
+            `[fwa-police] leader_mirror_failed guild=${input.guildId} clan=${normalizedClanTag} warId=${effectiveWarId} channel=${leaderChannelId} error=${formatError(err)}`,
           );
         }
       }
