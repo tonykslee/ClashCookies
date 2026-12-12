@@ -1,3 +1,4 @@
+import { NATIVE_REFERENCE_ESTIMATE_REASON_CODE } from "./nativeHeatMapRefBands";
 import {
   calculateProfileDeviationScore,
   NATIVE_PROVISIONAL_COMPOSITION_PROFILE,
@@ -28,6 +29,7 @@ type NativeReferenceRead = {
     bucketId: string;
     status: "SUPPORTED" | "UNKNOWN";
     targetCount: number | null;
+    reasonCode?: string | null;
   }[];
 };
 
@@ -38,7 +40,26 @@ type NativeReferenceRead = {
  */
 type NativeProjectionReference = CompoProjectionReference & {
   __nativeTargetCounts: Readonly<Record<string, number | null>>;
+  /** True when the band's targets are an adjacent-band estimate rather than direct evidence. */
+  __nativeEstimated: boolean;
 };
+
+export const NATIVE_ESTIMATED_CLAN_MARK = "~";
+
+/** Whether a projected reference band (including a re-selected projected band) is an estimate. */
+export function isNativeProjectionReferenceEstimated(reference: CompoProjectionReference | null | undefined): boolean {
+  return Boolean(reference && (reference as Partial<NativeProjectionReference>).__nativeEstimated);
+}
+
+export function markNativeEstimatedClanName(name: string): string {
+  return `${name} ${NATIVE_ESTIMATED_CLAN_MARK}`;
+}
+
+/** One legend line for the state views; null when no displayed comparison is estimated. */
+export function buildNativeEstimateLegend(estimatedClanNames: readonly string[]): string | null {
+  if (estimatedClanNames.length === 0) return null;
+  return `${NATIVE_ESTIMATED_CLAN_MARK} = target estimated from adjacent HeatMapRef bands, not direct evidence (${estimatedClanNames.length} clan${estimatedClanNames.length === 1 ? "" : "s"}): ${estimatedClanNames.join(", ")}`;
+}
 
 export type NativeCompoComparison = {
   status: "SUPPORTED" | "UNKNOWN";
@@ -46,6 +67,8 @@ export type NativeCompoComparison = {
   score: number | null;
   reason: string | null;
   deltaByBucket: Readonly<Record<string, number | null>>;
+  /** DIRECT: the band's own rosters; ESTIMATED: adjacent-band interpolation; null when UNKNOWN. */
+  referenceEvidence?: "DIRECT" | "ESTIMATED" | null;
 };
 
 /** Adapt the published native head to the shared profile-aware projection engine. */
@@ -72,6 +95,9 @@ export function buildNativeCompoProjectionReferences(
       weightMinInclusive: band.weightMinInclusive,
       weightMaxInclusive: band.weightMaxInclusive,
       __nativeTargetCounts: targetCounts,
+      __nativeEstimated: native.targets.some(
+        (target) => target.bandOrdinal === bandOrdinal && target.reasonCode === NATIVE_REFERENCE_ESTIMATE_REASON_CODE,
+      ),
     };
   });
 }
@@ -202,7 +228,10 @@ export function calculateNativeCompoComparison(input: {
     targetCounts,
   });
   if (score === null) return unknown("profile calculation unavailable", bandOrdinal);
-  return { status: "SUPPORTED", bandOrdinal, score, reason: null, deltaByBucket };
+  const referenceEvidence = [...targets.values()].some((target) => target.reasonCode === NATIVE_REFERENCE_ESTIMATE_REASON_CODE)
+    ? "ESTIMATED" as const
+    : "DIRECT" as const;
+  return { status: "SUPPORTED", bandOrdinal, score, reason: null, deltaByBucket, referenceEvidence };
 }
 
 export const NATIVE_COMPO_COMPARISON_BUCKETS = NATIVE_PROVISIONAL_COMPOSITION_PROFILE.buckets.map(

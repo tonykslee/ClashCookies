@@ -1,5 +1,6 @@
 import type { HeatMapRef } from "@prisma/client";
 import { prisma } from "../prisma";
+import { NATIVE_REFERENCE_ESTIMATE_REASON_CODE } from "../helper/nativeHeatMapRefBands";
 import { normalizeFwaTag } from "./fwa-feeds/normalize";
 import {
   buildHeatMapRefRebuildRows,
@@ -63,17 +64,19 @@ function buildNativeReferenceDisplay(native: NativeHeatMapReferenceRead): Native
     ["Band", ...columns.map((column) => column.label), "Clans"],
   ];
   const copyRows: string[][] = [
-    ["WeightMin", "WeightMax", ...columns.map((column) => column.label), "# Clans"],
+    ["WeightMin", "WeightMax", ...columns.map((column) => column.label), "# Clans", "Evidence"],
   ];
   for (const [bandOrdinal, band] of native.bands.entries()) {
     const targets = native.targets.filter((target) => target.bandOrdinal === bandOrdinal);
     const byBucket = new Map(targets.map((target) => [target.bucketId, target]));
+    // Estimated bands (adjacent-band interpolation) keep their numbers but are visibly marked, never shown as direct evidence.
+    const estimated = isNativeBandEstimated(targets);
     const counts = columns.map((column) => {
       const columnTargets = column.referenceBucketIds.map((bucketId) => byBucket.get(bucketId));
       return columnTargets.length > 0 && columnTargets.every(
         (target) => target?.status === "SUPPORTED" && target.targetCount !== null,
       )
-        ? `${columnTargets.reduce((sum, target) => sum + (target?.targetCount ?? 0), 0)}`
+        ? `${estimated ? "~" : ""}${columnTargets.reduce((sum, target) => sum + (target?.targetCount ?? 0), 0)}`
         : "?";
     });
     const qualifyingClanCounts = targets
@@ -83,12 +86,14 @@ function buildNativeReferenceDisplay(native: NativeHeatMapReferenceRead): Native
       ? `${qualifyingClanCounts[0]}`
       : "?";
     const bandLabel = formatNativeBandLabel(band);
-    rows.push([bandLabel, ...counts, qualifyingClanCount]);
+    rows.push([bandLabel, ...counts, estimated ? `${qualifyingClanCount} est` : qualifyingClanCount]);
     copyRows.push([
       `${band.weightMinInclusive}`,
       `${band.weightMaxInclusive}`,
-      ...counts,
+      ...counts.map((count) => count.replace(/^~/, "")),
       qualifyingClanCount,
+      // UNKNOWN: some target of the band is unavailable ("?"); never labelled DIRECT.
+      counts.includes("?") ? "UNKNOWN" : estimated ? "ESTIMATED" : "DIRECT",
     ]);
   }
   return {
@@ -97,11 +102,22 @@ function buildNativeReferenceDisplay(native: NativeHeatMapReferenceRead): Native
   };
 }
 
+function isNativeBandEstimated(targets: readonly { reasonCode: string | null }[]): boolean {
+  return targets.some((target) => target.reasonCode === NATIVE_REFERENCE_ESTIMATE_REASON_CODE);
+}
+
 function buildNativeReferenceNotice(native: NativeHeatMapReferenceRead): string {
-  const supportedBandCount = native.bands.filter((_, bandOrdinal) => {
+  const usableBands = native.bands.map((_, bandOrdinal) => {
     const targets = native.targets.filter((target) => target.bandOrdinal === bandOrdinal);
-    return targets.length > 0 && targets.every((target) => target.status === "SUPPORTED" && target.targetCount !== null);
-  }).length;
+    return targets.length > 0 && targets.every((target) => target.status === "SUPPORTED" && target.targetCount !== null)
+      ? { estimated: isNativeBandEstimated(targets) }
+      : null;
+  });
+  const estimatedBandCount = usableBands.filter((band) => band?.estimated).length;
+  const directBandCount = usableBands.filter((band) => band && !band.estimated).length;
+  const supportedBandCount = estimatedBandCount > 0
+    ? `${directBandCount} direct + ${estimatedBandCount} estimated`
+    : `${directBandCount}`;
   const fence = native.fenceToken === null ? "unknown" : native.fenceToken.toString();
   return `Reference: provisional native · generation ${native.generationId ?? "unknown"} · fence ${fence} · supported bands ${supportedBandCount}/${native.bands.length} · ${native.profileVersion} · ${native.policyVersion} · sample threshold ≥${native.sampleThreshold ?? "?"} · informational only; legacy Match% is not shown.`;
 }

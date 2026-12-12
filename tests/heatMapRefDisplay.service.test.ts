@@ -323,6 +323,9 @@ describe("HeatMapRefDisplayService", () => {
     expect(result.rows.flat().join(" ")).not.toContain("Match%");
     expect(result.copyText).toContain("WeightMin,WeightMax,TH19,TH18");
     expect(result.copyText).toContain("7300001,7400000,?,0,1,1,1,1,1,1,1,1,5");
+    // A band with any unavailable target is UNKNOWN evidence, never DIRECT.
+    expect(result.copyText).toMatch(/7300001,7400000,[^\n]*,5,UNKNOWN/);
+    expect(result.copyText).toMatch(/7400001,7500000,[^\n]*,5,DIRECT/);
     expect(result.copyText).not.toContain("legacy");
     expect(result.referenceState.notice).toContain("generation cmwuba01p0001104anu6a4d6u");
     expect(result.referenceState.notice).toContain("supported bands 1/2");
@@ -330,5 +333,49 @@ describe("HeatMapRefDisplayService", () => {
     const direct = buildNativeReferenceDisplayForTest((await new NativeHeatMapReferencePublicationService(prismaMock as never).readCurrent()) as never);
     expect(direct.rows).toEqual(result.rows);
     expect(buildNativeReferenceNoticeForTest((await new NativeHeatMapReferencePublicationService(prismaMock as never).readCurrent()) as never)).toContain("fence");
+  });
+
+  it("marks estimated dynamic bands distinctly from direct bands in the table, copy text and notice", async () => {
+    prismaMock.nativeHeatMapReferenceHead = {};
+    const bucketIds = ["TH19", "TH18", "TH17", "TH16", "TH15", "TH14", "TH13", "TH12", "TH11", "TH10_OR_LOWER"];
+    const counts = [5, 5, 5, 5, 5, 5, 5, 5, 5, 5];
+    const row = (bandOrdinal: number, estimated: boolean) => bucketIds.map((bucketId, index) => ({
+      bandOrdinal,
+      bucketId,
+      status: "SUPPORTED" as const,
+      targetCount: counts[index]!,
+      qualifyingClanCount: estimated ? 2 : 7,
+      sampleCount: estimated ? 2 : 7,
+      reasonCode: estimated ? "estimated_adjacent_band_interpolation" : null,
+    }));
+    vi.spyOn(NativeHeatMapReferencePublicationService.prototype, "readCurrent").mockResolvedValue({
+      status: "CURRENT",
+      informationalOnly: true,
+      reason: null,
+      generationId: "cmwuba01p0001104anu6a4d6u",
+      fenceToken: 1n,
+      profileVersion: "native-reference-v2",
+      weightScheme: { schemeId: "fwa-defensive-weight", version: "v1", bucketDefinitionVersion: "compo-war-buckets-v1", active: true },
+      policyVersion: "native-provisional-v1",
+      sampleThreshold: 5,
+      evaluationAt: new Date("2026-11-23T00:00:00.000Z"),
+      createdAt: new Date("2026-11-23T00:00:00.000Z"),
+      bands: [
+        { weightMinInclusive: 8_500_001, weightMaxInclusive: 8_600_000 },
+        { weightMinInclusive: 8_600_001, weightMaxInclusive: 8_700_000 },
+        { weightMinInclusive: 8_700_001, weightMaxInclusive: 8_800_000 },
+      ],
+      targets: [...row(0, false), ...row(1, true), ...row(2, false)],
+    });
+    prismaMock.heatMapRef.findMany.mockResolvedValue([makeHeatMapRef()]);
+    prismaMock.fwaClanCatalog.findMany.mockResolvedValue([]);
+
+    const result = await new HeatMapRefDisplayService().readHeatMapRefDisplayTable();
+
+    expect(result.rows[1]?.slice(1)).toEqual(["5", "5", "5", "5", "5", "5", "5", "5", "5", "5", "7"]);
+    expect(result.rows[2]?.slice(1)).toEqual(["~5", "~5", "~5", "~5", "~5", "~5", "~5", "~5", "~5", "~5", "2 est"]);
+    expect(result.copyText).toContain("8500001,8600000,5,5,5,5,5,5,5,5,5,5,7,DIRECT");
+    expect(result.copyText).toContain("8600001,8700000,5,5,5,5,5,5,5,5,5,5,2,ESTIMATED");
+    expect(result.referenceState.notice).toContain("supported bands 2 direct + 1 estimated/3");
   });
 });
