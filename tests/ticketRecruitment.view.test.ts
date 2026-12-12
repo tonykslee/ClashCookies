@@ -21,7 +21,7 @@ describe("opening message", () => {
     const on = buildOpeningPayload(ticket as any, { ...type, recruitmentEnabled: true } as any, []);
     expect(on.components).toHaveLength(2);
     const labels = on.components[1]!.toJSON().components.map((c: any) => c.label);
-    expect(labels).toEqual(["Accounts", "Link Account", "Add Weight", "Done"]);
+    expect(labels).toEqual(["Accounts", "Link Account", "Add Weight", "Preferences", "Done"]);
     for (const c of on.components[1]!.toJSON().components as any[]) {
       expect(c.custom_id.startsWith(RECRUITMENT_PREFIX)).toBe(true);
       expect(c.custom_id.length).toBeLessThanOrEqual(100);
@@ -86,6 +86,23 @@ describe("decision keys", () => {
     expect(parseDecisionKey("t1:a1:w:1:ackx")).toBeNull();
     expect(parseDecisionKey("t1:a1:w:1:other")).toBeNull();
     expect(parseDecisionKey("t1:a1:w:1")).toMatchObject({ ackToken: null });
-    expect(buildRecruitmentRow("t1").components).toHaveLength(4);
+    expect(buildRecruitmentRow("t1").components).toHaveLength(5);
+  });
+});
+
+describe("applicant preferences view", () => {
+  it("describes saved and unset preferences and pre-selects the saved values", async () => {
+    const { describePreferences, buildPreferenceComponents } = await import("../src/services/tickets/ticketRecruitmentView");
+    expect(describePreferences({})).toBe("Preferences: type not chosen · family-friendly not chosen");
+    expect(describePreferences({ preferredType: "C", familyFriendlyRequired: false })).toBe(
+      "Preferences: Type C — Prefer a relaxed experience · no family-friendly preference",
+    );
+    const rows = buildPreferenceComponents("t1", { preferredType: "B", familyFriendlyRequired: true }).map((row) => row.toJSON());
+    expect(rows).toHaveLength(2);
+    const [type, family] = rows.map((row: any) => row.components[0]);
+    expect(type.custom_id).toBe(`${RECRUITMENT_PREFIX}ptype:t1`);
+    expect(type.options.filter((o: any) => o.default).map((o: any) => o.value)).toEqual(["B"]);
+    expect(family.custom_id).toBe(`${RECRUITMENT_PREFIX}pfam:t1`);
+    expect(family.options.filter((o: any) => o.default).map((o: any) => o.value)).toEqual(["required"]);
   });
 });
