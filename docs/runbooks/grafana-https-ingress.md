@@ -1,0 +1,123 @@
+# Grafana HTTPS ingress runbook (`logs.duskhq.xyz`)
+
+Tracking issue: [#2360](https://github.com/tonykslee/ClashCookies/issues/2360). Related: #2290, #2292.
+
+**Status: prepared, not activated.** Nothing here changes DNS or production until the owner approves it.
+
+## Design
+
+```
+Internet ─443─▶ dusk-ingress-caddy ─┬─ api.duskhq.xyz  ─▶ clashcookies-app:8081   (unchanged)
+                                    └─ logs.duskhq.xyz ─▶ clashcookies-grafana:3000
+                                         network dusk-logs-edge (internal; Caddy and Grafana only)
+Owner ──ssh -L 3000──▶ 127.0.0.1:3000 on the VPS (unchanged, break-glass)
+```
+
+- Overlay only. `ops/ingress/` and `ops/observability/docker-compose.yml` are not edited. No new service, port or cost.
+- Sign-in is GitHub OAuth. Only the numeric GitHub user ID given to the installer gets a role (`Editor`); strict
+  role mapping rejects every other account before a Grafana user exists. No anonymous access, no local sign-up.
+- **MFA is enforced by GitHub, not by Grafana.** Grafana cannot see whether 2FA was used, so keeping 2FA on the
+  GitHub account is the control.
+- At the public edge: password and token (`Authorization` header) login, sign-up, snapshots, public dashboards,
+  metrics, Grafana Live and the raw datasource proxy are refused. VictoriaLogs is on no shared network with Caddy.
+- The access log records no request, header or address, as for the API.
+
+## Owner steps
+
+Do 1 to 3 any time. **Do step 4 (DNS) only when you approve activation.**
+
+1. **GitHub 2FA.** <https://github.com/settings/security> must show two-factor authentication enabled
+   (authenticator app or passkey).
+2. **OAuth app.** <https://github.com/settings/developers> → OAuth Apps → New OAuth App:
+   - Application name: `Dusk logs`
+   - Homepage URL: `https://logs.duskhq.xyz`
+   - Authorization callback URL: `https://logs.duskhq.xyz/login/github`
+   - Leave device flow off. Create it, then generate a client secret.
+3. **Store the two values on the VPS** (`ssh clash-ovh-admin`). Each command prompts; nothing is echoed or saved in history:
+
+   ```bash
+   sudo bash -c 'umask 337; read -rsp "Client ID: " v; printf %s "$v" > /etc/clashcookies/grafana-github-client-id; echo'
+   sudo bash -c 'umask 337; read -rsp "Client secret: " v; printf %s "$v" > /etc/clashcookies/grafana-github-client-secret; echo'
+   sudo stat -c '%a %U:%G %n' /etc/clashcookies/grafana-github-client-*   # expect 440 root:root
+   ```
+4. **Porkbun DNS.** Domain Management → `duskhq.xyz` → DNS → add record: Type `A`, Host `logs`,
+   Answer `192.99.70.6`, TTL `600`. Add no `AAAA`. Leave `api` and the parking records as they are; the explicit
+   record overrides the wildcard. Check from another machine: `nslookup logs.duskhq.xyz 1.1.1.1` shows only
+   `192.99.70.6`. The hostname becomes public in certificate transparency logs once the certificate is issued.
+
+The owner's numeric GitHub ID (public): `gh api users/<login> --jq .id`.
+
+## Install (administrator, after approval and DNS)
+
+1. On a trusted workstation, from the reviewed and merged revision:
+
+   ```bash
+   git archive -o grafana-ingress.tar <sha> ops/observability/ingress
+   sha256sum grafana-ingress.tar
+   scp grafana-ingress.tar clash-ovh:
+   ```
+   On Windows add `-c core.autocrlf=false` after `git` so the scripts keep LF endings.
+2. On the VPS (`ssh clash-ovh-admin`), verify and unpack into a root-owned directory:
+
+   ```bash
+   sudo install -d -m 0755 /opt/dusk-logs-staging
+   sudo cp /home/tilo/grafana-ingress.tar /opt/dusk-logs-staging/
+   sha256sum /opt/dusk-logs-staging/grafana-ingress.tar      # must equal the workstation digest
+   sudo tar -xf /opt/dusk-logs-staging/grafana-ingress.tar -C /opt/dusk-logs-staging --no-same-owner
+   cd /opt/dusk-logs-staging/ops/observability/ingress
+   sudo bash install.sh --preflight --owner-id=<id>
+   sudo bash install.sh --apply --owner-id=<id>
+   ```
+
+`--preflight` changes nothing: it checks secrets, DNS, that Grafana and the API are healthy, and validates both
+merged Compose projects and the combined Caddyfile. `--apply` copies the overlay to `/opt/dusk-logs-ingress`,
+creates the internal network, recreates **only Grafana, then only Caddy**, and checks the API (401 without a key,
+`/docs` 200) and the logs site (401 anonymous, 403 metrics) with real certificate verification. Any failure
+restores the base configuration automatically. Expect a few seconds of API and Grafana interruption. VictoriaLogs,
+Dusk, PostgreSQL and all volumes are untouched.
+
+## Acceptance after install (from a machine that is not the VPS)
+
+| Check | Expected |
+|---|---|
+| `curl -sI http://logs.duskhq.xyz/` | `308` to https |
+| `curl -s -o /dev/null -w '%{http_code}\n' https://logs.duskhq.xyz/api/user` | `401`, no certificate error |
+| `curl -s -o /dev/null -w '%{http_code}\n' -X POST https://logs.duskhq.xyz/login` | `403` |
+| Same for `https://logs.duskhq.xyz/metrics` and `/api/health` | `403` |
+| `Test-NetConnection 192.99.70.6 -Port 3000` (and `9428`) | fails |
+| Browser: **Sign in with GitHub** as the owner | dashboard loads, panels have data |
+| Browser: a different GitHub account, if one is available | refused |
+| `ssh -L 3000:127.0.0.1:3000 clash-ovh`, then `http://localhost:3000` as `admin` | signs in |
+| `node dusk-api-external-check.js --ip 192.99.70.6` ([API runbook](dusk-api-https-ingress.md)) | every line `PASS` |
+| On the VPS: `docker stats --no-stream`, `free -m` | Caddy under 96 MiB, Grafana under 512 MiB, 2 GiB or more available |
+
+Record the results in #2360.
+
+## Keeping it applied
+
+The overlay is added with extra `-f` files, so a plain `docker compose up` of either base project drops it. That
+fails closed (the site disappears or returns 502; the API keeps working). Re-run `install.sh --apply` after any
+change to `ops/ingress/`, the observability stack or this overlay.
+
+## Break-glass and rollback
+
+- **Close public access now** (tunnel keeps working): `docker network disconnect dusk-logs-edge clashcookies-grafana`.
+  Re-run `--apply` to restore.
+- **Lost GitHub access:** use the SSH tunnel and the local `admin` password
+  (`/etc/clashcookies/grafana-admin-password`, readable by an administrator). This login never depends on GitHub,
+  DNS, Caddy or certificates.
+- **Suspected account compromise:** close public access, revoke the OAuth app's client secret on GitHub, and end
+  sessions in Grafana over the tunnel (Administration → Users → the user → Force logout).
+- **Full rollback:** `sudo bash /opt/dusk-logs-ingress/install.sh --rollback`. It recreates Caddy and Grafana from
+  their base files and removes the network. Grafana data, the secrets, certificates and DNS stay; remove the `logs`
+  DNS record and the OAuth app by hand if abandoning the feature.
+
+## Validation in this repository
+
+- `tests/grafanaIngress.test.ts`: overlay contract, and the installer's preflight refusals, ordering, automatic
+  restore and rollback against stubbed `docker`, `curl` and `getent`.
+- `ops/observability/ingress/accept-disposable.sh` (CI, or any Docker host): the real overlays with pinned Caddy,
+  Grafana and VictoriaLogs and a stand-in GitHub. Unique names, no published ports, removed on exit.
+
+Not covered until activation: public DNS, the public certificate, real GitHub sign-in, and `install.sh` against the
+production containers.

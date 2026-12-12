@@ -1,0 +1,45 @@
+# Overlay for ops/observability/docker-compose.yml: owner-only GitHub sign-in for Grafana behind
+# the ingress. The loopback port, volumes, datasource and dashboards are those of the base file.
+services:
+  grafana:
+    environment:
+      GF_SERVER_ROOT_URL: https://logs.duskhq.xyz
+      GF_AUTH_GITHUB_ENABLED: "true"
+      GF_AUTH_GITHUB_CLIENT_ID__FILE: /run/secrets/grafana_github_client_id
+      GF_AUTH_GITHUB_CLIENT_SECRET__FILE: /run/secrets/grafana_github_client_secret
+      GF_AUTH_GITHUB_SCOPES: user:email,read:org
+      GF_AUTH_GITHUB_USE_PKCE: "true"
+      # "Sign up" creates the Grafana user for an accepted GitHub login. Only one numeric GitHub
+      # user ID yields a role; strict mapping rejects every other account before a user exists.
+      GF_AUTH_GITHUB_ALLOW_SIGN_UP: "true"
+      GF_AUTH_GITHUB_ROLE_ATTRIBUTE_PATH: "id == `${DUSK_LOGS_OWNER_GITHUB_ID:?set DUSK_LOGS_OWNER_GITHUB_ID}` && 'Editor'"
+      GF_AUTH_GITHUB_ROLE_ATTRIBUTE_STRICT: "true"
+      GF_AUTH_GITHUB_SKIP_ORG_ROLE_SYNC: "false"
+      GF_AUTH_GITHUB_ORG_MAPPING: ""
+      GF_AUTH_GITHUB_ALLOW_ASSIGN_GRAFANA_ADMIN: "false"
+      GF_AUTH_OAUTH_ALLOW_INSECURE_EMAIL_LOOKUP: "false"
+      GF_AUTH_LOGIN_MAXIMUM_INACTIVE_LIFETIME_DURATION: 24h
+      GF_AUTH_LOGIN_MAXIMUM_LIFETIME_DURATION: 7d
+      GF_USERS_ALLOW_ORG_CREATE: "false"
+      GF_SNAPSHOTS_ENABLED: "false"
+      GF_SNAPSHOTS_EXTERNAL_ENABLED: "false"
+      GF_PUBLIC_DASHBOARDS_ENABLED: "false"
+      GF_METRICS_ENABLED: "false"
+      GF_LIVE_MAX_CONNECTIONS: "0"
+    secrets:
+      - grafana_github_client_id
+      - grafana_github_client_secret
+    networks:
+      - default
+      - logs_edge
+
+networks:
+  logs_edge:
+    name: ${DUSK_LOGS_NETWORK:-dusk-logs-edge}
+    external: true
+
+secrets:
+  grafana_github_client_id:
+    file: ${DUSK_LOGS_CLIENT_ID_FILE:-/etc/clashcookies/grafana-github-client-id}
+  grafana_github_client_secret:
+    file: ${DUSK_LOGS_CLIENT_SECRET_FILE:-/etc/clashcookies/grafana-github-client-secret}

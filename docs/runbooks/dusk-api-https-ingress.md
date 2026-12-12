@@ -164,6 +164,9 @@ Requires explicit owner approval. The ingress itself (steps 5-7) touches no part
 9. **Credential handoff** (the maintainer of the website, never over chat, issues, or Discord in plaintext): the owner either sets the Vercel project variables themselves or sends the key once through an end-to-end-encrypted one-time share, then deletes it. The website sets `DUSK_API_URL=https://api.duskhq.xyz/api/v1` and `DUSK_API_KEY=<key>` as **server-side, sensitive** variables only (never `NEXT_PUBLIC_*`, never client code). Give each consumer its own key so one can be revoked alone (at most 4 keys). Record only the key's fingerprint in the issue.
 10. Record exact SHA, UTC times and the check output in #2292. Close nothing until the website demonstrates a real request through Vercel.
 
+**Logs site overlay:** if [the Grafana ingress](grafana-https-ingress.md) is installed, plain `docker compose up`
+here drops `logs.duskhq.xyz` (the API is unaffected). Re-run that installer afterwards.
+
 ## Key rotation and revocation
 
 `ops/ingress/dusk-api-keys.sh ENV_FILE status|generate|revoke FINGERPRINT` edits only the `DUSK_API_KEYS` line (atomic write, mode 0600, other lines byte-identical, never prints a stored key, refuses to remove the last key, refuses a file with duplicate or malformed keys). Key values are handled by shell builtins and pipes only, never as arguments of another process, so they are not visible in the process list. Because the file is applied only by an activation (see above), each change below takes effect at the next owner-approved activation of a new release SHA; edit before invoking the launcher, with the private recovery copy from step 2 of [Activation](#activation), and not at any other time.

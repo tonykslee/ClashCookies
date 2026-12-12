@@ -1,0 +1,19 @@
+# Overlay for ops/ingress/docker-compose.yml: adds the logs site to the existing Caddy.
+# Use with -f <ops/ingress/docker-compose.yml> -f <this file>. Paths here are absolute on purpose.
+services:
+  caddy:
+    environment:
+      DUSK_LOGS_SITE: logs.duskhq.xyz
+      DUSK_LOGS_UPSTREAM: clashcookies-grafana:3000
+    volumes:
+      - ${DUSK_LOGS_DIR:-/opt/dusk-logs-ingress}/Caddyfile.with-logs:/etc/caddy/Caddyfile:ro
+      - ${DUSK_LOGS_DIR:-/opt/dusk-logs-ingress}/logs.caddy:/etc/caddy/logs.caddy:ro
+      - ${DUSK_API_CADDYFILE:-/opt/dusk-ingress/ops/ingress/Caddyfile}:/etc/caddy/Caddyfile.api:ro
+    networks:
+      - logs_edge
+
+networks:
+  # Internal network holding only Caddy and Grafana. VictoriaLogs is never attached to it.
+  logs_edge:
+    name: ${DUSK_LOGS_NETWORK:-dusk-logs-edge}
+    external: true
