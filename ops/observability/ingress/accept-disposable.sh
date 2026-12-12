@@ -34,7 +34,11 @@ mkdir "$work/etc" "$work/bin"
 cp "$work/password" "$work/etc/grafana-admin-password"
 printf '#!/bin/sh\nexec docker exec -i "%s-grafana" curl "$@"\n' "$id" >"$work/bin/curl"
 chmod +x "$work/bin/curl"
-access() { PATH="$work/bin:$PATH" DUSK_LOGS_TEST=1 DUSK_LOGS_ETC="$work/etc" DUSK_LOGS_GRAFANA="$id-grafana" bash "$here/access.sh" "$@"; }
+access() {
+  # A change replaces the Grafana container, so keep its log for the redaction check.
+  docker logs "$id-grafana" >>"$work/grafana.log" 2>&1 || true
+  PATH="$work/bin:$PATH" DUSK_LOGS_TEST=1 DUSK_LOGS_ETC="$work/etc" DUSK_LOGS_GRAFANA="$id-grafana" bash "$here/access.sh" "$@"
+}
 access prepare 18295450 "$work/etc"
 
 auth_url=http://provider.invalid/authorize
@@ -181,7 +185,7 @@ docker exec "$id-driver" node /driver.js outage
 docker cp "$id-driver:/sentinels.txt" "$work/sentinels.txt"
 [ "$(wc -l <"$work/sentinels.txt")" -ge 8 ] || fail "too few sentinels to prove redaction"
 docker logs "$id-caddy" >"$work/caddy.log" 2>&1
-docker logs "$id-grafana" >"$work/grafana.log" 2>&1
+docker logs "$id-grafana" >>"$work/grafana.log" 2>&1
 grep -q '"status":502' "$work/caddy.log" || fail "expected the outage in the access log"
 for name in caddy grafana; do
   count="$(grep -c -F -f "$work/sentinels.txt" "$work/$name.log" || true)"
