@@ -464,6 +464,82 @@ function resolveManageableRole(
   return { ok: true, guild, role };
 }
 
+// ---- notification target ------------------------------------------------------------------------
+
+export type RepRoleNotificationTarget =
+  | { ok: true; roleId: string }
+  | { ok: false; reason: string; detail?: string };
+
+/**
+ * Purpose: decide whether a clan's configured rep role may be pinged right now (Phase 2 notification targeting).
+ * Reuses the Phase 1 gates: configured server only, role present there, still bound to exactly this clan, not owned by
+ * another purpose, still safe (no privileged permissions/channel overwrites) - plus a mention check so a ping that
+ * Discord would silently drop is reported instead of assumed. Read-only (no queue, no writes). Never falls back to
+ * any other role: callers send without a ping when `ok` is false.
+ */
+export async function resolveRepRoleNotificationTarget(
+  client: Client,
+  input: {
+    clanTag: string;
+    repRoleId: string | null | undefined;
+    /** Reminder's guild; must be the configured server. */
+    guildId?: string | null;
+    /** Destination channel; when given, mention rights are evaluated for this channel (effective overwrites). */
+    channel?: {
+      guildId?: string | null;
+      guild?: { id?: string | null } | null;
+      permissionsFor?: (member: unknown) => { has: (flag: bigint) => boolean } | null;
+    } | null;
+  },
+): Promise<RepRoleNotificationTarget> {
+  const roleId = String(input.repRoleId ?? "").trim();
+  if (!roleId) return { ok: false, reason: "rep_role_not_configured" };
+  const clanTag = normalizeClanTag(input.clanTag);
+  const guild = getConfiguredGuild(client);
+  if (!guild) return { ok: false, reason: "guild_not_configured" };
+  if (input.guildId && input.guildId !== guild.id) {
+    return { ok: false, reason: "destination_guild_mismatch", detail: "the reminder's server is not the configured server" };
+  }
+  if (input.channel) {
+    const channelGuildId = input.channel.guildId ?? input.channel.guild?.id ?? null;
+    if (channelGuildId !== guild.id) {
+      return { ok: false, reason: "destination_guild_mismatch", detail: "the destination channel is not in the configured server" };
+    }
+  }
+  const role = guild.roles.cache.get(roleId);
+  if (!role) return { ok: false, reason: "role_not_found" };
+
+  let bindings: RoleBinding[];
+  let conflicts: Map<string, string>;
+  try {
+    bindings = (await loadRoleBindings()).filter((b) => b.roleId === roleId);
+    conflicts = await findRoleOwnershipConflicts([roleId], guild.id);
+  } catch (error) {
+    return { ok: false, reason: "validation_read_failed", detail: formatError(error) };
+  }
+  if (bindings.length === 0 || bindings.some((b) => b.clanTag !== clanTag)) {
+    return {
+      ok: false,
+      reason: bindings.length === 0 ? "binding_changed" : "role_conflict",
+      detail: bindings.length === 0 ? "the clan no longer has this rep role configured" : "the role is bound to another clan",
+    };
+  }
+  const conflict = conflicts.get(roleId);
+  if (conflict) return { ok: false, reason: "role_conflict", detail: conflict };
+  const unsafe = assessRepRoleSafety(role as unknown as RoleLike, guild.id);
+  if (unsafe) return { ok: false, reason: `role_unsafe:${unsafe}`, detail: REP_ROLE_UNSAFE_MESSAGES[unsafe] };
+  let botCanMention = Boolean((role as { mentionable?: boolean }).mentionable);
+  if (!botCanMention) {
+    const me = guild.members.me;
+    const perms = input.channel?.permissionsFor ? input.channel.permissionsFor(me) : me?.permissions;
+    botCanMention = Boolean(me && perms?.has(PermissionFlagsBits.MentionEveryone));
+  }
+  if (!botCanMention) {
+    return { ok: false, reason: "role_not_mentionable", detail: "the role is not mentionable and the bot cannot mention all roles in the destination" };
+  }
+  return { ok: true, roleId };
+}
+
 // ---- full reconcile -----------------------------------------------------------------------------
 
 /**

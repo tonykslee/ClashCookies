@@ -21,7 +21,8 @@ export type FwaBasesChecklistReminderCandidate = {
   clanTag: string;
   clanName: string | null;
   clanShortName: string | null;
-  clanRoleId: string | null;
+  /** Configured clan rep role (TrackedClan.repRoleId); validated again at send time. Never the clan/lead role. */
+  repRoleId: string | null;
   matchType: "FWA" | "BL" | "MM" | "SKIP" | "UNKNOWN" | null;
   destinationChannelId: string | null;
   destinationChannelKind: ReminderDestinationKind | null;
@@ -48,7 +49,7 @@ type TrackedClanRow = {
   leaderChannelId: string | null;
   notifyChannelId: string | null;
   logChannelId: string | null;
-  clanRoleId: string | null;
+  repRoleId: string | null;
 };
 
 type CurrentWarGuildRow = {
@@ -110,10 +111,11 @@ function buildBasesChecklistReminderContent(input: {
   clanLabel: string;
   clanTag: string;
   timeLeftLabel: string;
-  clanRoleId?: string | null;
+  /** Validated rep role to ping; omit/null sends the reminder without any role mention. */
+  pingRoleId?: string | null;
 }): string {
-  const roleMention = String(input.clanRoleId ?? "").trim()
-    ? ` <@&${String(input.clanRoleId).trim()}>`
+  const roleMention = String(input.pingRoleId ?? "").trim()
+    ? ` <@&${String(input.pingRoleId).trim()}>`
     : "";
   return [
     `⚠️ Bases not checked for ${input.clanLabel}${roleMention}`,
@@ -145,7 +147,7 @@ export async function findPendingFwaBasesChecklistReminderCandidates(input: {
       leaderChannelId: true,
       notifyChannelId: true,
       logChannelId: true,
-      clanRoleId: true,
+      repRoleId: true,
     },
   })) as TrackedClanRow[];
   if (trackedClans.length === 0) return [];
@@ -373,7 +375,7 @@ export async function findPendingFwaBasesChecklistReminderCandidates(input: {
         clanTag,
         clanName: trackedClan.name ?? null,
         clanShortName: trackedClan.shortName ?? null,
-        clanRoleId: trackedClan.clanRoleId ?? null,
+        repRoleId: trackedClan.repRoleId ?? null,
         syncMessageId: currentSyncIdentity ?? null,
         syncIdentitySource: currentSyncIdentitySource,
         matchType: row.matchType ?? null,
@@ -413,7 +415,7 @@ export function buildFwaBasesChecklistReminderContentForTest(input: {
   clanLabel: string;
   clanTag: string;
   timeLeftLabel: string;
-  clanRoleId?: string | null;
+  pingRoleId?: string | null;
 }): string {
   return buildBasesChecklistReminderContent(input);
 }
@@ -423,7 +425,7 @@ export function buildFwaBasesChecklistReminderContent(input: {
   clanLabel: string;
   clanTag: string;
   timeLeftLabel: string;
-  clanRoleId?: string | null;
+  pingRoleId?: string | null;
 }): string {
   return buildBasesChecklistReminderContent(input);
 }
