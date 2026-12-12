@@ -27,6 +27,9 @@ import {
 import { requireGuildRoles } from "./ticketDiscordChecks";
 import { TicketConfigError, normalizeTicketKey } from "./ticketValidation";
 
+/** The one shortcut spelling that accepts a duration override. */
+export const DURATION_OVERRIDE_TRIGGER = "!ct";
+
 export type TicketCommandDb = Pick<typeof prisma, "ticketCommand" | "ticket" | "ticketType">;
 
 /** Fields left `undefined` are unchanged; `null` clears. */
@@ -171,8 +174,8 @@ export class TicketCommandService {
       where: { guildId_trigger: { guildId: guild.id, trigger } },
     });
     if (!command || isWelcomeTemplate(command)) return false;
-    // Only a delayed-close command takes an argument; any other spelling with one is not a shortcut.
-    if (args.length > 0 && command.closeAfterMinutes === null) return false;
+    // Only `!ct` takes a duration; every other shortcut with trailing text is not a shortcut, as before.
+    if (args.length > 0 && !(trigger === DURATION_OVERRIDE_TRIGGER && command.closeAfterMinutes !== null)) return false;
     // A soft-closed ticket takes only the delayed-close command (`!ct`); plain replies stay off until it is reopened.
     if (ticket.status === "SOFT_CLOSED" && command.closeAfterMinutes === null) return false;
 

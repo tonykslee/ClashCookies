@@ -585,6 +585,20 @@ describe("scheduled closure (!ct)", () => {
       expect(w.posted()).toEqual([]);
     });
 
+    it("limits overrides to !ct: another delayed-close shortcut ignores trailing text and keeps its own delay", async () => {
+      const w = await withCommand();
+      await w.commands.save(w.guild, "!later", { action: "delayed-close", closeAfterMinutes: 60 });
+      w.channel.send.mockClear();
+      await expect(w.type("!later 5m")).resolves.toBe(false);
+      expect(w.ticket.closeAt).toBeNull();
+      expect(w.posted()).toEqual([]);
+      await w.type("!later");
+      expect(deadline(w)).toBeGreaterThan(HOUR - 5000);
+      expect(deadline(w)).toBeLessThanOrEqual(HOUR);
+      const help = await w.commands.listAvailable(w.guild, STAFF, w.ticket);
+      expect(help.map((command: any) => command.trigger)).toContain("!later");
+    });
+
     it("does not accept arguments on a plain reply command", async () => {
       const w = await withCommand();
       await expect(w.type("!hi 5m")).resolves.toBe(false);
