@@ -211,3 +211,81 @@ describe("ticket players", () => {
     expect(db.tables.player).toHaveLength(0);
   });
 });
+
+describe("opening an archived transcript", () => {
+  const URL = "https://cdn.discordapp.com/attachments/1/2/ticket.html?ex=fresh";
+
+  /** Purpose: close the open ticket so a real archive message exists, with a signed attachment URL. */
+  async function archived() {
+    const base = await arrange();
+    await base.lifecycle.close(base.request());
+    const message = base.transcripts[0];
+    const file = message.attachments.first();
+    file.url = URL;
+    const search = new TicketSearchService(base.db, DEV);
+    return { ...base, search, message, file };
+  }
+
+  it("returns the current attachment link to transcript staff", async () => {
+    const { search, guild, ticket, file } = await archived();
+
+    await expect(search.resolveTranscriptLink(guild, STAFF, ticket.id)).resolves.toEqual({
+      number: 1,
+      url: URL,
+      name: file.name,
+    });
+  });
+
+  it("reads the attachment again each time, so an expired link is replaced", async () => {
+    const { search, guild, ticket, file } = await archived();
+    await search.resolveTranscriptLink(guild, STAFF, ticket.id);
+    file.url = "https://cdn.discordapp.com/attachments/1/2/ticket.html?ex=newer";
+
+    await expect(search.resolveTranscriptLink(guild, STAFF, ticket.id)).resolves.toMatchObject({ url: file.url });
+  });
+
+  it("allows administrators", async () => {
+    const { search, guild, ticket } = await archived();
+
+    await expect(search.resolveTranscriptLink(guild, ADMIN, ticket.id)).resolves.toMatchObject({ number: 1 });
+  });
+
+  it.each([
+    ["a stranger", STRANGER],
+    ["the applicant", OPENER],
+  ])("refuses %s with the same answer as a missing transcript", async (_name, userId) => {
+    const { search, guild, ticket } = await archived();
+    const denied = /not available to you, or no longer exists/;
+
+    await expect(search.resolveTranscriptLink(guild, userId, ticket.id)).rejects.toThrow(denied);
+    await expect(search.resolveTranscriptLink(guild, userId, "missing")).rejects.toThrow(denied);
+  });
+
+  it("revalidates roles on every press: a role removed after the archive loses access", async () => {
+    const { search, guild, ticket } = await archived();
+    ticket.transcriptViewerRoleIds = [OTHER_ROLE_ID];
+
+    await expect(search.resolveTranscriptLink(guild, STAFF, ticket.id)).rejects.toThrow(/not available/);
+  });
+
+  it("refuses when the archive message or its file is gone, or is not the bot's", async () => {
+    const { search, guild, ticket, message, file } = await archived();
+
+    file.name = "other.html";
+    await expect(search.resolveTranscriptLink(guild, STAFF, ticket.id)).rejects.toThrow(/not available/);
+    file.name = `ticket-${ticket.number}-${ticket.id}-${"a".repeat(32)}.html`;
+    message.author = { id: STAFF };
+    await expect(search.resolveTranscriptLink(guild, STAFF, ticket.id)).rejects.toThrow(/not available/);
+    ticket.transcriptMessageId = "999";
+    await expect(search.resolveTranscriptLink(guild, STAFF, ticket.id)).rejects.toThrow(/not available/);
+  });
+
+  it("refuses a ticket from another server and one that is not closed", async () => {
+    const { search, guild, ticket } = await archived();
+    const other = { ...guild, id: "999" };
+
+    await expect(search.resolveTranscriptLink(other as any, ADMIN, ticket.id)).rejects.toThrow(/not available/);
+    ticket.status = "CLOSING";
+    await expect(search.resolveTranscriptLink(guild, ADMIN, ticket.id)).rejects.toThrow(/not available/);
+  });
+});
