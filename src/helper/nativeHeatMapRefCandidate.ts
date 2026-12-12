@@ -25,7 +25,13 @@ import {
 } from "./nativeReferenceWeightAge";
 
 export const NATIVE_REFERENCE_PROFILE_ID = "fwa-native-composition-reference";
-export const NATIVE_REFERENCE_PROFILE_VERSION = "native-reference-v2";
+/**
+ * Current algorithm identity: epsilon-snapped largest-remainder rounding, aligned dynamic bands and labelled
+ * sparse-band estimates. Persisted generations carry it, so they are distinguishable from direct-only v2 ones.
+ */
+export const NATIVE_REFERENCE_PROFILE_VERSION = "native-reference-v3";
+/** Historical identity: seed/explicit bands, direct-only targets and the original floating-point rounding. */
+export const NATIVE_REFERENCE_LEGACY_PROFILE_VERSION = "native-reference-v2";
 export const NATIVE_REFERENCE_UNCERTAINTY_POLICY_VERSION = "resolved-weight-quality-v2";
 export const NATIVE_REFERENCE_SAMPLE_QUALITY_POLICY_VERSION = "anchor-sufficiency-v1";
 /** Provisional owner-approved policy: two direct anchors are the minimum for inferred reference evidence. */
@@ -675,6 +681,39 @@ function normalizeAverageCounts(input: {
   });
 }
 
+/** Purpose: the v2 rounding exactly as shipped, kept only to re-validate historical direct-only artifacts. */
+function normalizeAverageCountsLegacy(input: {
+  averages: Readonly<Record<string, number>>;
+  registry: readonly NativeReferenceBucketDefinition[];
+  targetTotal: number;
+}): { counts: Record<string, number>; invalidReason: string | null } {
+  const values = input.registry.map((bucket) => input.averages[bucket.id]);
+  if (
+    values.some((value) => !Number.isFinite(value) || value < 0) ||
+    Math.abs(values.reduce((sum, value) => sum + value, 0) - input.targetTotal) > 1e-8
+  ) {
+    return { counts: {}, invalidReason: "source bucket counts are incomplete or malformed" };
+  }
+  const floors = values.map((value) => Math.floor(value));
+  let remainder = input.targetTotal - floors.reduce((sum, value) => sum + value, 0);
+  const order = input.registry
+    .map((bucket, index) => ({ bucket, index, fraction: values[index]! - floors[index]! }))
+    .sort((left, right) => {
+      const fractionDelta = right.fraction - left.fraction;
+      return fractionDelta !== 0 ? fractionDelta : left.index - right.index;
+    });
+  const counts = Object.fromEntries(input.registry.map((bucket, index) => [bucket.id, floors[index]!])) as Record<string, number>;
+  for (const entry of order) {
+    if (remainder <= 0) break;
+    counts[entry.bucket.id] += 1;
+    remainder -= 1;
+  }
+  if (remainder !== 0 || Object.values(counts).some((count) => count < 0 || !Number.isInteger(count))) {
+    return { counts: {}, invalidReason: "source bucket counts could not be normalized" };
+  }
+  return { counts, invalidReason: null };
+}
+
 function countReasons(rows: readonly NativeReferenceExclusion[]): Record<string, number> {
   return rows.reduce<Record<string, number>>((counts, row) => {
     counts[row.reasonCode] = (counts[row.reasonCode] ?? 0) + 1;
@@ -1279,7 +1318,9 @@ function validateNativeReferenceCandidateArtifactInternal(
   const candidate = artifact;
   if (
     candidate.profileId !== NATIVE_REFERENCE_PROFILE_ID ||
-    candidate.profileVersion !== NATIVE_REFERENCE_PROFILE_VERSION ||
+    ![NATIVE_REFERENCE_PROFILE_VERSION, NATIVE_REFERENCE_LEGACY_PROFILE_VERSION].includes(String(candidate.profileVersion)) ||
+    // Historical v2 identity predates dynamic layouts and estimates and must not carry them.
+    (candidate.profileVersion === NATIVE_REFERENCE_LEGACY_PROFILE_VERSION && candidate.bandLayout !== undefined) ||
     !["SUPPORTED", "PARTIAL", "UNKNOWN"].includes(String(candidate.overallStatus)) ||
     ![NATIVE_REFERENCE_PERSISTED_SOURCE_CATEGORY, NATIVE_REFERENCE_RETAINED_OBSERVATION_SOURCE_CATEGORY, NATIVE_REFERENCE_SYNTHETIC_SOURCE_CATEGORY].includes(String(candidate.sourceCategory)) ||
     (candidate.sourceCategory === NATIVE_REFERENCE_PERSISTED_SOURCE_CATEGORY && candidate.evidenceTrust !== NATIVE_REFERENCE_PERSISTED_EVIDENCE_TRUST) ||
@@ -1469,7 +1510,7 @@ function validateNativeReferenceCandidateArtifactInternal(
       if (!isRecordValue(targetValue) || targetValue.bucketId !== registry[index]!.id) return false;
     }
     const normalized = diagnostic.qualifyingRosterCount > 0
-      ? normalizeAverageCounts({ averages: diagnostic.averageBucketCounts, registry, targetTotal: NATIVE_REFERENCE_TARGET_TOTAL })
+      ? (candidate.profileVersion === NATIVE_REFERENCE_LEGACY_PROFILE_VERSION ? normalizeAverageCountsLegacy : normalizeAverageCounts)({ averages: diagnostic.averageBucketCounts, registry, targetTotal: NATIVE_REFERENCE_TARGET_TOTAL })
       : { counts: {}, invalidReason: null };
     const expectedReasonCode: NativeReferenceBandDiagnostic["reasonCode"] = diagnostic.qualifyingRosterCount === 0
       ? diagnostic.observedCandidateCount === 0 ? "no_source" : "invalid_evidence"
@@ -1678,4 +1719,5 @@ export function validateNativeReferenceCandidateArtifact(
 }
 
 export const normalizeNativeReferenceAverageCountsForTest = normalizeAverageCounts;
+export const normalizeNativeReferenceAverageCountsLegacyForTest = normalizeAverageCountsLegacy;
 export const validateNativeReferenceRegistryForTest = validateRegistry;

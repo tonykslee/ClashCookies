@@ -24,6 +24,7 @@ vi.mock("../src/prisma", () => ({
   prisma: prismaMock,
 }));
 
+import { NativeHeatMapReferencePublicationService } from "../src/services/NativeHeatMapReferencePublicationService";
 import {
   CompoWarStateService,
   getCompoWarWeightBucketForTest,
@@ -315,6 +316,60 @@ describe("CompoWarStateService", () => {
       ["Alpha Clan", "8,106,000", "0", "50", "1", "?", "?", "?", "?", "?", "?"],
     ]);
     expect(result.contentLines.join("\n")).toContain("TH19=observed count");
+  });
+
+  it("marks estimated native comparisons in WAR rows, legend and summary but not direct ones", async () => {
+    (prismaMock as unknown as Record<string, unknown>).nativeHeatMapReferenceHead = {};
+    prismaMock.trackedClan.findMany.mockResolvedValue([
+      { tag: "#AAA111", name: "Alpha Clan-war" },
+      { tag: "#BBB222", name: "Bravo Clan-war" },
+    ]);
+    prismaMock.fwaTrackedClanWarRosterCurrent.findMany.mockResolvedValue([
+      makeParent({ clanTag: "#AAA111", clanName: "Alpha Clan-war", totalEffectiveWeight: 8_100_000 }),
+      makeParent({ clanTag: "#BBB222", clanName: "Bravo Clan-war", totalEffectiveWeight: 8_750_000 }),
+    ]);
+    prismaMock.fwaTrackedClanWarRosterMemberCurrent.findMany.mockResolvedValue([
+      ...makeWeightedMembers({ clanTag: "#AAA111", counts: { th18: 19, th17: 11, th16: 7, th15: 6, th14: 4, th13: 2, th12: 1 } }),
+      ...makeWeightedMembers({ clanTag: "#BBB222", counts: { th18: 50 } }),
+    ]);
+    prismaMock.heatMapRef.findMany.mockResolvedValue([makeHeatMapRef(), makeHeatMapRef({ weightMinInclusive: 8_700_001, weightMaxInclusive: 8_800_000 })]);
+    const bucketIds = ["TH19", "TH18", "TH17", "TH16", "TH15", "TH14", "TH13", "TH12", "TH11", "TH10_OR_LOWER"];
+    const counts = [0, 19, 11, 7, 6, 4, 2, 1, 0, 0];
+    const target = (bandOrdinal: number, estimated: boolean) => bucketIds.map((bucketId, index) => ({
+      bandOrdinal,
+      bucketId,
+      status: "SUPPORTED" as const,
+      targetCount: counts[index]!,
+      qualifyingClanCount: estimated ? 2 : 6,
+      sampleCount: estimated ? 2 : 6,
+      reasonCode: estimated ? "estimated_adjacent_band_interpolation" : null,
+    }));
+    vi.spyOn(NativeHeatMapReferencePublicationService.prototype, "readCurrent").mockResolvedValue({
+      status: "CURRENT",
+      informationalOnly: true,
+      reason: null,
+      generationId: "cmwuba01p0001104anu6a4d6u",
+      fenceToken: 1n,
+      profileVersion: "native-reference-v3",
+      weightScheme: { schemeId: "fwa-defensive-weight", version: "v1", bucketDefinitionVersion: "compo-war-buckets-v1", active: true },
+      policyVersion: "native-provisional-v1",
+      sampleThreshold: 5,
+      evaluationAt: new Date("2026-11-23T00:00:00.000Z"),
+      createdAt: new Date("2026-11-23T00:00:00.000Z"),
+      bands: [
+        { weightMinInclusive: 8_000_001, weightMaxInclusive: 8_100_000 },
+        { weightMinInclusive: 8_700_001, weightMaxInclusive: 8_800_000 },
+      ],
+      targets: [...target(0, true), ...target(1, false)],
+    });
+
+    const result = await new CompoWarStateService({ runTracked: vi.fn() } as any).readState();
+
+    delete (prismaMock as unknown as Record<string, unknown>).nativeHeatMapReferenceHead;
+    expect(result.stateRows?.map((row) => row[0])).toEqual(["Clan", "Alpha Clan ~", "Bravo Clan"]);
+    const text = result.contentLines.join("\n");
+    expect(text).toContain("~ = target estimated from adjacent HeatMapRef bands, not direct evidence (1 clan): Alpha Clan-war");
+    expect(text).toContain("2 supported (1 estimated) / 0 UNKNOWN");
   });
 
   it("classifies representative interior effective weights into the expected WAR compo buckets", () => {

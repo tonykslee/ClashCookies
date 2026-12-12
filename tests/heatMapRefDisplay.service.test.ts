@@ -323,6 +323,9 @@ describe("HeatMapRefDisplayService", () => {
     expect(result.rows.flat().join(" ")).not.toContain("Match%");
     expect(result.copyText).toContain("WeightMin,WeightMax,TH19,TH18");
     expect(result.copyText).toContain("7300001,7400000,?,0,1,1,1,1,1,1,1,1,5");
+    // A band with any unavailable target is UNKNOWN evidence, never DIRECT.
+    expect(result.copyText).toMatch(/7300001,7400000,[^\n]*,5,UNKNOWN/);
+    expect(result.copyText).toMatch(/7400001,7500000,[^\n]*,5,DIRECT/);
     expect(result.copyText).not.toContain("legacy");
     expect(result.referenceState.notice).toContain("generation cmwuba01p0001104anu6a4d6u");
     expect(result.referenceState.notice).toContain("supported bands 1/2");

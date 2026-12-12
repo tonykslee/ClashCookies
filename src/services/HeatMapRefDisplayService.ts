@@ -92,7 +92,8 @@ function buildNativeReferenceDisplay(native: NativeHeatMapReferenceRead): Native
       `${band.weightMaxInclusive}`,
       ...counts.map((count) => count.replace(/^~/, "")),
       qualifyingClanCount,
-      estimated ? "ESTIMATED" : "DIRECT",
+      // UNKNOWN: some target of the band is unavailable ("?"); never labelled DIRECT.
+      counts.includes("?") ? "UNKNOWN" : estimated ? "ESTIMATED" : "DIRECT",
     ]);
   }
   return {

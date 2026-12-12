@@ -3,11 +3,16 @@ import {
   generateNativeHeatMapRefCandidate,
   computeNativeReferenceCandidateContentFingerprint,
   validateNativeReferenceCandidateArtifact,
+  normalizeNativeReferenceAverageCountsForTest,
+  normalizeNativeReferenceAverageCountsLegacyForTest,
   NATIVE_REFERENCE_BUCKET_REGISTRY,
+  NATIVE_REFERENCE_LEGACY_PROFILE_VERSION,
+  NATIVE_REFERENCE_PROFILE_VERSION,
   type NativeReferenceCandidateArtifact,
   type NativeReferenceSourceRoster,
 } from "../src/helper/nativeHeatMapRefCandidate";
 import {
+  DEFAULT_NATIVE_REFERENCE_BAND_LAYOUT_POLICY,
   NATIVE_REFERENCE_ESTIMATE_REASON_CODE,
   NATIVE_REFERENCE_MAX_BAND_COUNT,
   bandForIndex,
@@ -18,6 +23,7 @@ import {
 } from "../src/helper/nativeHeatMapRefBands";
 import { evaluateSparseBandEstimators } from "../src/helper/nativeHeatMapRefSparseEvaluation";
 import {
+  buildCanonicalRevalidationInput,
   buildNativeHeatMapReferencePreview,
   validatePublishableCandidate,
 } from "../src/services/NativeHeatMapReferencePublicationService";
@@ -355,3 +361,125 @@ describe("held-out sparse estimator evaluation", () => {
     expect(report.scores).toEqual([]);
   });
 });
+
+describe("canonical layout revalidation", () => {
+  const evidence = [...cohort("L", LOW), ...cohort("M", MID_SPARSE), ...cohort("H", HIGH)];
+
+  it("never feeds candidate-supplied bands back into regeneration", () => {
+    const full = build(evidence, { sampleThreshold: 5 });
+    const input = buildCanonicalRevalidationInput(full) as Record<string, unknown>;
+    expect(input.bandDefinitions).toBeUndefined();
+    expect(input.bandLayoutPolicy).toEqual(DEFAULT_NATIVE_REFERENCE_BAND_LAYOUT_POLICY);
+  });
+
+  it("gives cropped and expanded aligned layouts valid fingerprints that differ from the canonical derivation", () => {
+    const canonical = build(evidence, { sampleThreshold: 5 });
+    const policy = DEFAULT_NATIVE_REFERENCE_BAND_LAYOUT_POLICY;
+    const cropped = build(evidence, { sampleThreshold: 5, bandDefinitions: canonical.bandDefinitions.slice(0, 2), bandLayoutPolicy: policy });
+    const expanded = build(evidence, {
+      sampleThreshold: 5,
+      bandDefinitions: [...canonical.bandDefinitions, bandForIndex(88, 100_000)],
+      bandLayoutPolicy: policy,
+    });
+    for (const variant of [cropped, expanded]) {
+      // Internally consistent and publishable-shaped, so only regeneration from evidence can expose them.
+      expect(validateNativeReferenceCandidateArtifact(variant)).toBe(true);
+      expect(variant.contentFingerprint).not.toBe(canonical.contentFingerprint);
+    }
+    expect(cropped.bandDefinitions).toHaveLength(2);
+    expect(expanded.bandDefinitions).toHaveLength(4);
+    // Regenerating canonically from the same evidence reproduces the canonical fingerprint exactly.
+    const regenerated = generateNativeHeatMapRefCandidate({
+      sourceRosters: evidence,
+      eraPolicy,
+      evaluationAt,
+      sampleThreshold: 5,
+      bandLayoutPolicy: policy,
+    });
+    expect(regenerated.contentFingerprint).toBe(canonical.contentFingerprint);
+  });
+});
+
+describe("historical algorithm identity", () => {
+  const WEIGHTS = { TH19: 181_000, TH18: 175_000, TH17: 165_000, TH16: 155_000 } as const;
+
+  /** Six clans whose bucket totals are 232/28/35/5: exact fraction ties that float noise resolves differently. */
+  function tieCohort() {
+    const a = [39, 39, 39, 39, 38, 38];
+    const b = [5, 5, 5, 5, 4, 4];
+    const d = [1, 1, 1, 1, 1, 0];
+    return a.map((th19, index) => {
+      const th18 = b[index]!;
+      const th16 = d[index]!;
+      const th17 = 50 - th19 - th18 - th16;
+      const clanTag = `#TIE${index}`;
+      const weights = [
+        ...Array(th19).fill(WEIGHTS.TH19),
+        ...Array(th18).fill(WEIGHTS.TH18),
+        ...Array(th17).fill(WEIGHTS.TH17),
+        ...Array(th16).fill(WEIGHTS.TH16),
+      ] as number[];
+      const roster = rosterWith(clanTag, 0);
+      const members = weights.map((weight, position) => ({
+        ...roster.members[position]!,
+        rawWeight: weight,
+        effectiveWeight: weight,
+      }));
+      const total = weights.reduce((sum, weight) => sum + weight, 0);
+      return { ...roster, members, totalRawWeight: total, totalEffectiveWeight: total };
+    });
+  }
+
+  const wideBand = [{ weightMinInclusive: 0, weightMaxInclusive: 20_000_000 }];
+
+  it("resolves the known rounding tie by registry order only under the current algorithm", () => {
+    const registryIds = NATIVE_REFERENCE_BUCKET_REGISTRY.map((bucket) => bucket.id);
+    const averages = Object.fromEntries(registryIds.map((id, index) => [id, ([232, 28, 35, 5][index] ?? 0) / 6]));
+    const legacy = normalizeNativeReferenceAverageCountsLegacyForTest({ averages, registry: NATIVE_REFERENCE_BUCKET_REGISTRY, targetTotal: 50 }).counts;
+    const current = normalizeNativeReferenceAverageCountsForTest({ averages, registry: NATIVE_REFERENCE_BUCKET_REGISTRY, targetTotal: 50 }).counts;
+    expect([legacy.TH19, legacy.TH18]).toEqual([38, 5]);
+    expect([current.TH19, current.TH18]).toEqual([39, 4]);
+    expect(Object.values(legacy).reduce((sum, value) => sum + value, 0)).toBe(50);
+    expect(Object.values(current).reduce((sum, value) => sum + value, 0)).toBe(50);
+  });
+
+  it("labels new artifacts v3, and validates historical v2 artifacts only under their original rounding and shape", () => {
+    expect(NATIVE_REFERENCE_PROFILE_VERSION).toBe("native-reference-v3");
+    expect(NATIVE_REFERENCE_LEGACY_PROFILE_VERSION).toBe("native-reference-v2");
+    const current = build(tieCohort(), { bandDefinitions: wideBand, sampleThreshold: 5 });
+    expect(current.profileVersion).toBe("native-reference-v3");
+    expect(validateNativeReferenceCandidateArtifact(current)).toBe(true);
+    const targetOf = (artifact: NativeReferenceCandidateArtifact, bucketId: string) =>
+      artifact.diagnostics[0]!.normalizedTargets.find((target) => target.bucketId === bucketId)!.targetCount;
+    expect([targetOf(current, "TH19"), targetOf(current, "TH18")]).toEqual([39, 4]);
+
+    const withTargets = (artifact: NativeReferenceCandidateArtifact, profileVersion: string, counts: Record<string, number>) => {
+      const rest = JSON.parse(JSON.stringify(artifact)) as Record<string, any>;
+      delete rest.contentFingerprint;
+      rest.profileVersion = profileVersion;
+      for (const target of rest.diagnostics[0].normalizedTargets) target.targetCount = counts[target.bucketId] ?? target.targetCount;
+      return { ...rest, contentFingerprint: computeNativeReferenceCandidateContentFingerprint(rest as never) } as unknown;
+    };
+    // A v2 artifact written by the original algorithm keeps validating.
+    expect(validateNativeReferenceCandidateArtifact(withTargets(current, "native-reference-v2", { TH19: 38, TH18: 5 }))).toBe(true);
+    // The rounding algorithms are not interchangeable across identities.
+    expect(validateNativeReferenceCandidateArtifact(withTargets(current, "native-reference-v3", { TH19: 38, TH18: 5 }))).toBe(false);
+    expect(validateNativeReferenceCandidateArtifact(withTargets(current, "native-reference-v2", { TH19: 39, TH18: 4 }))).toBe(false);
+    // Unknown identities and a v2 artifact carrying the dynamic layout are rejected.
+    expect(validateNativeReferenceCandidateArtifact(withTargets(current, "native-reference-v1", { TH19: 39, TH18: 4 }))).toBe(false);
+    const dynamic = build(evidenceForLayout(), { sampleThreshold: 5 });
+    const asV2 = JSON.parse(JSON.stringify(dynamic)) as Record<string, any>;
+    delete asV2.contentFingerprint;
+    asV2.profileVersion = "native-reference-v2";
+    expect(validateNativeReferenceCandidateArtifact({ ...asV2, contentFingerprint: computeNativeReferenceCandidateContentFingerprint(asV2 as never) })).toBe(false);
+  });
+
+  it("is not publishable under the historical identity", () => {
+    const dynamic = build(evidenceForLayout(), { sampleThreshold: 5 });
+    expect(validatePublishableCandidate({ ...dynamic, profileVersion: "native-reference-v2" })).toBe("publication_requires_canonical_profile");
+  });
+});
+
+function evidenceForLayout() {
+  return [...cohort("L", LOW), ...cohort("M", MID_SPARSE), ...cohort("H", HIGH)];
+}

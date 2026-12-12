@@ -466,18 +466,26 @@ export function validatePublishableCandidate(candidate: NativeReferenceCandidate
   return null;
 }
 
+/**
+ * Purpose: the regeneration input for publication revalidation. Candidate-supplied bands are never fed back: the
+ * canonical layout is re-derived from the retained evidence at the same cutoff, so a cropped or expanded aligned
+ * layout regenerates differently and fails the fingerprint comparison.
+ */
+export function buildCanonicalRevalidationInput(candidate: NativeReferenceCandidateArtifact) {
+  return {
+    evaluationAt: candidate.evaluationAtIso,
+    eraPolicy: candidate.eraPolicy,
+    sampleThreshold: candidate.sampleThreshold,
+    bandLayoutPolicy: DEFAULT_NATIVE_REFERENCE_BAND_LAYOUT_POLICY,
+    defermentScope: candidate.observationAggregation?.defermentScope ?? undefined,
+    recordedCatalogSyncedAtIso: candidate.observationAggregation?.population.catalogSyncedAtIso ?? undefined,
+  };
+}
+
 export class NativeHeatMapReferencePublicationService {
   constructor(
     private readonly db: PrismaClient = prisma,
-    private readonly revalidateCandidate: (candidate: NativeReferenceCandidateArtifact) => Promise<NativeReferenceCandidateArtifact> = async (candidate) => new NativeHeatMapRefObservationCandidateService(db).generate({
-      evaluationAt: candidate.evaluationAtIso,
-      eraPolicy: candidate.eraPolicy,
-      sampleThreshold: candidate.sampleThreshold,
-      bandDefinitions: candidate.bandDefinitions,
-      bandLayoutPolicy: candidate.bandLayout,
-      defermentScope: candidate.observationAggregation?.defermentScope ?? undefined,
-      recordedCatalogSyncedAtIso: candidate.observationAggregation?.population.catalogSyncedAtIso ?? undefined,
-    }),
+    private readonly revalidateCandidate: (candidate: NativeReferenceCandidateArtifact) => Promise<NativeReferenceCandidateArtifact> = async (candidate) => new NativeHeatMapRefObservationCandidateService(db).generate(buildCanonicalRevalidationInput(candidate)),
   ) {}
 
   private async recordRejectedPublication(
