@@ -15,6 +15,15 @@ import {
  * Clan rep roles are DB-only notification targets. Source of truth:
  * TrackedClanRep (clan -> player tags) + trusted PlayerLink (player tag -> Discord user).
  * No Clash API calls. Holders are only ever removed after complete source reads.
+ *
+ * Coordination: every Discord-mutating entry point (full reconcile, user reconcile, release) runs through
+ * one process-wide exclusive queue and reads its inputs *inside* the lock. Writers of rep state call
+ * `noteRepRoleStateChanged()` after they commit; a pass that started before that point stops writing
+ * (`superseded`) and the follow-up reconcile that the writer always runs re-derives membership from fresh
+ * state. So the last state change is always reconciled last and obsolete assignments are never applied.
+ *
+ * Server boundary: TrackedClan/PlayerLink are global, so all role reads/writes are limited to the single
+ * configured server (`GUILD_ID`); roles are looked up only there, never in "any cached guild".
  */
 
 export const REP_ROLE_RECONCILE_INTERVAL_MS = 60 * 60 * 1000;
@@ -34,11 +43,44 @@ const PRIVILEGED_PERMISSIONS: bigint[] = [
   PermissionFlagsBits.ViewAuditLog,
 ];
 
+// ---- configured-server boundary ---------------------------------------------------------------
+
+/** Purpose: the one server the bot's global clan/link settings belong to (`GUILD_ID`), or null when unset. */
+export function getConfiguredGuildId(env: NodeJS.ProcessEnv = process.env): string | null {
+  const id = String(env.GUILD_ID ?? "").trim();
+  return id.length > 0 ? id : null;
+}
+
+function getConfiguredGuild(client: Client): Guild | null {
+  const id = getConfiguredGuildId();
+  return id ? (client.guilds.cache.get(id) ?? null) : null;
+}
+
+// ---- coordination -------------------------------------------------------------------------------
+
+let queueTail: Promise<unknown> = Promise.resolve();
+let stateGeneration = 0;
+
+/** Purpose: run one Discord-mutating operation at a time, in submission order. */
+function runExclusive<T>(work: () => Promise<T>): Promise<T> {
+  const run = queueTail.then(work, work);
+  queueTail = run.catch(() => undefined);
+  return run;
+}
+
+/** Purpose: writers call this right after committing rep/binding/link changes so in-flight passes stop writing. */
+export function noteRepRoleStateChanged(): void {
+  stateGeneration += 1;
+}
+
+// ---- role safety --------------------------------------------------------------------------------
+
 export type RepRoleUnsafeReason =
   | "role_not_in_guild"
   | "everyone_role"
   | "managed_role"
   | "privileged_role"
+  | "channel_overwrite_role"
   | "bot_cannot_manage_role";
 
 export const REP_ROLE_UNSAFE_MESSAGES: Record<RepRoleUnsafeReason, string> = {
@@ -47,23 +89,150 @@ export const REP_ROLE_UNSAFE_MESSAGES: Record<RepRoleUnsafeReason, string> = {
   managed_role: "integration/bot-managed roles cannot be used as a rep role",
   privileged_role:
     "roles with administrative or moderation permissions cannot be used as a rep role (rep roles are notification targets only)",
+  channel_overwrite_role:
+    "that role is referenced by channel permission overwrites, so assigning it would change channel access (rep roles are notification targets only)",
   bot_cannot_manage_role:
     "the bot cannot manage that role (it needs Manage Roles and its highest role must be above the rep role)",
 };
 
-type RoleLike = Pick<Role, "id" | "managed" | "permissions" | "editable"> & { guild: { id: string } };
+type RoleLike = Pick<Role, "id" | "managed" | "permissions" | "editable"> & {
+  guild: { id: string; channels?: { cache?: { values(): Iterable<object> } } };
+};
 
-/** Purpose: decide whether a role is safe for the bot to own as a clan rep role. */
+/** Purpose: decide whether a role is safe for the bot to own as a clan rep role (base permissions AND channel overwrites). */
 export function assessRepRoleSafety(role: RoleLike, expectedGuildId: string): RepRoleUnsafeReason | null {
   if (role.guild.id !== expectedGuildId) return "role_not_in_guild";
   if (role.id === expectedGuildId) return "everyone_role";
   if (role.managed) return "managed_role";
   if (PRIVILEGED_PERMISSIONS.some((flag) => role.permissions.has(flag))) return "privileged_role";
+  for (const channel of role.guild.channels?.cache?.values() ?? []) {
+    const overwrites = (channel as { permissionOverwrites?: { cache?: { has(id: string): boolean } } }).permissionOverwrites;
+    if (overwrites?.cache?.has(role.id)) return "channel_overwrite_role";
+  }
   if (!role.editable) return "bot_cannot_manage_role";
   return null;
 }
 
-/** Purpose: find another configured purpose that already owns this role ID (shared/conflicting roles). */
+// ---- ownership conflicts ------------------------------------------------------------------------
+
+/**
+ * Purpose: find roles already owned by another purpose in current config owners (tracked clans, autorole, rosters,
+ * notify, tickets, command permissions). Returns roleId -> human reason. Queries are bounded (one per owner).
+ */
+export async function findRoleOwnershipConflicts(
+  roleIds: string[],
+  guildId: string,
+): Promise<Map<string, string>> {
+  const ids = [...new Set(roleIds.filter(Boolean))];
+  const conflicts = new Map<string, string>();
+  if (ids.length === 0) return conflicts;
+  const note = (roleId: string, reason: string) => {
+    if (!conflicts.has(roleId)) conflicts.set(roleId, reason);
+  };
+  const hit = (candidates: Array<string | null | undefined>, reason: string) => {
+    for (const candidate of candidates) {
+      if (candidate && ids.includes(candidate)) note(candidate, reason);
+    }
+  };
+
+  const [clans, autoroleConfigs, autoroleRules, autoroleExclusions, rosters, notifies, ticketGuilds, ticketTypes, ticketCommands, syncPosts, commandRoleSettings] =
+    await Promise.all([
+      prisma.trackedClan.findMany({
+        where: { OR: [{ clanRoleId: { in: ids } }, { leadRoleId: { in: ids } }, { notifyRole: { in: ids } }] },
+        select: { tag: true, clanRoleId: true, leadRoleId: true, notifyRole: true },
+      }),
+      prisma.autoRoleGuildConfig.findMany({
+        where: {
+          guildId,
+          OR: [
+            { verifiedRoleId: { in: ids } },
+            { familyRoleId: { in: ids } },
+            { cwlClanRoleId: { in: ids } },
+            { nonMemberRoleId: { in: ids } },
+            { delayedSignupRoleIds: { hasSome: ids } },
+            { nicknameExcludeRoleIds: { hasSome: ids } },
+          ],
+        },
+        select: {
+          verifiedRoleId: true,
+          familyRoleId: true,
+          cwlClanRoleId: true,
+          nonMemberRoleId: true,
+          delayedSignupRoleIds: true,
+          nicknameExcludeRoleIds: true,
+        },
+      }),
+      prisma.autoRoleRule.findMany({
+        where: { guildId, discordRoleId: { in: ids } },
+        select: { discordRoleId: true },
+      }),
+      prisma.autoRoleRoleExclusion.findMany({
+        where: { guildId, discordRoleId: { in: ids } },
+        select: { discordRoleId: true },
+      }),
+      prisma.roster.findMany({
+        where: { OR: [{ requiredSignupRoleId: { in: ids } }, { rosterRoleId: { in: ids } }] },
+        select: { requiredSignupRoleId: true, rosterRoleId: true },
+      }),
+      prisma.clanNotifyConfig.findMany({ where: { roleId: { in: ids } }, select: { roleId: true } }),
+      prisma.ticketGuildConfig.findMany({
+        where: { transcriptViewerRoleIds: { hasSome: ids } },
+        select: { transcriptViewerRoleIds: true },
+      }),
+      prisma.ticketType.findMany({
+        where: {
+          OR: [
+            { staffRoleIds: { hasSome: ids } },
+            { mentionRoleIds: { hasSome: ids } },
+            { transcriptViewerRoleIds: { hasSome: ids } },
+          ],
+        },
+        select: { staffRoleIds: true, mentionRoleIds: true, transcriptViewerRoleIds: true },
+      }),
+      prisma.ticketCommand.findMany({ where: { roleIds: { hasSome: ids } }, select: { roleIds: true } }),
+      prisma.scheduledSyncPost.findMany({ where: { roleId: { in: ids } }, select: { roleId: true } }),
+      prisma.$queryRaw<Array<{ key: string; value: string }>>`
+        SELECT "key", "value" FROM "BotSetting"
+        WHERE "key" LIKE 'command_roles%' OR "key" LIKE 'fwa_leader_role%'`,
+    ]);
+
+  for (const clan of clans) {
+    hit([clan.clanRoleId], `it is the clan role for ${clan.tag}`);
+    hit([clan.leadRoleId], `it is the lead role for ${clan.tag}`);
+    hit([clan.notifyRole], `it is the notify role for ${clan.tag}`);
+  }
+  for (const config of autoroleConfigs) {
+    hit(
+      [config.verifiedRoleId, config.familyRoleId, config.cwlClanRoleId, config.nonMemberRoleId],
+      "it is managed by autorole",
+    );
+    hit([...(config.delayedSignupRoleIds ?? []), ...(config.nicknameExcludeRoleIds ?? [])], "it is used by autorole");
+  }
+  hit(autoroleRules.map((r) => r.discordRoleId), "it is managed by an autorole rule");
+  hit(autoroleExclusions.map((r) => r.discordRoleId), "it is an autorole exclusion role");
+  for (const roster of rosters) hit([roster.requiredSignupRoleId, roster.rosterRoleId], "it is used by a roster");
+  hit(notifies.map((n) => n.roleId), "it is a clan notify role");
+  for (const g of ticketGuilds) hit(g.transcriptViewerRoleIds, "it is a ticket transcript role");
+  for (const t of ticketTypes) {
+    hit([...t.staffRoleIds, ...t.mentionRoleIds, ...t.transcriptViewerRoleIds], "it is a ticket staff/mention role");
+  }
+  for (const c of ticketCommands) hit(c.roleIds, "it is a ticket command role");
+  hit(syncPosts.map((p) => p.roleId), "it is a scheduled sync ping role");
+  for (const setting of commandRoleSettings) {
+    hit(String(setting.value ?? "").split(/[\s,]+/), "it is used by command permissions");
+  }
+  return conflicts;
+}
+
+/** Purpose: tag of another clan whose rep role is this role, if any. */
+async function findOtherClanBoundToRole(roleId: string, exceptClanTag?: string): Promise<string | null> {
+  const rows = await prisma.trackedClan.findMany({ where: { repRoleId: roleId }, select: { tag: true } });
+  const except = exceptClanTag ? normalizeClanTag(exceptClanTag) : null;
+  const other = rows.find((row) => normalizeClanTag(row.tag) !== except);
+  return other ? other.tag : null;
+}
+
+/** Purpose: configure-time check that a proposed rep role is not owned by any other purpose or clan. */
 export async function findRepRoleConflict(input: {
   roleId: string;
   guildId: string;
@@ -74,55 +243,29 @@ export async function findRepRoleConflict(input: {
   if ((input.pendingOtherRoleIds ?? []).some((id) => id && id === input.roleId)) {
     return "it is also being set as this clan's clan-role/lead-role in the same command";
   }
-  const clans = await prisma.trackedClan.findMany({
-    where: {
-      OR: [
-        { clanRoleId: input.roleId },
-        { leadRoleId: input.roleId },
-        { notifyRole: input.roleId },
-        { repRoleId: input.roleId },
-      ],
-    },
-    select: { tag: true, clanRoleId: true, leadRoleId: true, notifyRole: true, repRoleId: true },
-  });
-  for (const clan of clans) {
-    const sameClan = normalizeClanTag(clan.tag) === normalizeClanTag(input.clanTag);
-    if (clan.repRoleId === input.roleId && !sameClan) {
-      return `it is already the rep role for ${clan.tag}`;
-    }
-    if (clan.clanRoleId === input.roleId) return `it is already the clan role for ${clan.tag}`;
-    if (clan.leadRoleId === input.roleId) return `it is already the lead role for ${clan.tag}`;
-    if (clan.notifyRole === input.roleId) return `it is already the notify role for ${clan.tag}`;
-  }
-  const [autoroleConfig, autoroleRule] = await Promise.all([
-    prisma.autoRoleGuildConfig.findFirst({
-      where: {
-        guildId: input.guildId,
-        OR: [
-          { verifiedRoleId: input.roleId },
-          { familyRoleId: input.roleId },
-          { cwlClanRoleId: input.roleId },
-          { nonMemberRoleId: input.roleId },
-        ],
-      },
-      select: { guildId: true },
-    }),
-    prisma.autoRoleRule.findFirst({
-      where: { guildId: input.guildId, discordRoleId: input.roleId },
-      select: { id: true },
-    }),
-  ]);
-  if (autoroleConfig || autoroleRule) return "it is already managed by autorole";
-  return null;
+  const otherClan = await findOtherClanBoundToRole(input.roleId, input.clanTag);
+  if (otherClan) return `it is already the rep role for ${otherClan}`;
+  const conflicts = await findRoleOwnershipConflicts([input.roleId], input.guildId);
+  const reason = conflicts.get(input.roleId);
+  return reason ? `${reason}` : null;
 }
+
+/** Purpose: tag of a clan using this role as its rep role (so clan-role/lead-role cannot reuse it). */
+export async function findClanUsingRoleAsRepRole(roleId: string): Promise<string | null> {
+  return findOtherClanBoundToRole(roleId);
+}
+
+// ---- results ------------------------------------------------------------------------------------
 
 export type RepRoleReconcileStatus =
   | "synced"
   | "no_role_configured"
+  | "guild_not_configured"
   | "role_not_found"
   | "role_unsafe"
+  | "role_conflict"
   | "skipped_mirror"
-  | "holders_incomplete"
+  | "superseded"
   | "error";
 
 export type RepRoleReconcileResult = {
@@ -162,8 +305,11 @@ function emptyResult(clanTag: string, roleId: string | null, status: RepRoleReco
 export function formatRepRoleReconcileSummary(result: RepRoleReconcileResult): string {
   if (result.status === "no_role_configured") return "rep role: not set";
   if (result.status === "skipped_mirror") return "rep role sync skipped (mirror mode)";
-  if (result.status === "role_not_found") return "rep role sync skipped: role not found in a server the bot is in";
+  if (result.status === "guild_not_configured") return "rep role sync skipped: configured server (GUILD_ID) is unavailable";
+  if (result.status === "role_not_found") return "rep role sync skipped: role not found in the configured server";
   if (result.status === "role_unsafe") return `rep role sync skipped: ${result.detail ?? "role is not manageable"}`;
+  if (result.status === "role_conflict") return `rep role sync skipped (no roles changed): ${result.detail ?? "role is used for another purpose"}`;
+  if (result.status === "superseded") return "rep role sync superseded by a newer change (a follow-up sync will apply it)";
   if (result.status === "error") return `rep role sync failed (will retry): ${result.detail ?? "unknown error"}`;
   const parts = [
     `+${result.added.length} added`,
@@ -175,6 +321,20 @@ export function formatRepRoleReconcileSummary(result: RepRoleReconcileResult): s
   if (result.failedUserIds.length > 0) parts.push(`${result.failedUserIds.length} role write(s) failed (will retry)`);
   if (result.removalsSkipped) parts.push("removals skipped (member list incomplete)");
   return `rep role sync: ${parts.join(", ")}`;
+}
+
+/** Purpose: honest summary of an old-role release; anything not fully released names the operator action needed. */
+export function formatRepRoleReleaseSummary(result: RepRoleReconcileResult): string {
+  const role = result.roleId ? `<@&${result.roleId}>` : "the previous rep role";
+  if (result.status === "synced" && result.failedUserIds.length === 0) {
+    return `released ${role} from ${result.removed.length} former rep(s)`;
+  }
+  const holders = result.failedUserIds.slice(0, 10).map((id) => `<@${id}>`).join(", ");
+  const reason =
+    result.status === "synced"
+      ? `${result.failedUserIds.length} removal(s) failed: ${holders}`
+      : `${result.status}${result.detail ? ` (${result.detail})` : ""}`;
+  return `OPERATOR ACTION REQUIRED: ${role} was NOT fully released (${reason}); it is no longer managed automatically, remove it manually from former reps`;
 }
 
 type RepAssignmentRow = { clanTag: string; playerTag: string };
@@ -221,14 +381,6 @@ async function loadExpectedRepUsersByClan(clanTags: string[]): Promise<{
   return { usersByClan, unlinkedTagCountByClan };
 }
 
-/** Purpose: locate the guild containing a role from the gateway cache (no API call; role IDs are globally unique). */
-function findGuildForRole(client: Client, roleId: string): Guild | null {
-  for (const guild of client.guilds.cache.values()) {
-    if (guild.roles.cache.has(roleId)) return guild;
-  }
-  return null;
-}
-
 /** Purpose: return all guild members only when Discord's list is provably complete; otherwise null. */
 async function loadCompleteMembers(guild: Guild): Promise<Map<string, GuildMember> | null> {
   const cached = guild.members.cache;
@@ -268,71 +420,120 @@ async function loadRoleBindings(): Promise<RoleBinding[]> {
     .filter((row) => row.clanTag && row.roleId);
 }
 
+type ResolvedRole =
+  | { ok: true; guild: Guild; role: Role }
+  | { ok: false; status: RepRoleReconcileStatus; detail?: string };
+
+/** Purpose: shared gate before any write: configured server only, role present there, safe, and exclusively ours. */
+function resolveManageableRole(
+  client: Client,
+  roleId: string,
+  conflicts: Map<string, string>,
+  boundClanCount: number,
+): ResolvedRole {
+  const guild = getConfiguredGuild(client);
+  if (!guild) return { ok: false, status: "guild_not_configured" };
+  const role = guild.roles.cache.get(roleId);
+  if (!role) return { ok: false, status: "role_not_found" };
+  if (boundClanCount > 1) {
+    return { ok: false, status: "role_conflict", detail: "the role is configured as the rep role of more than one clan" };
+  }
+  const conflict = conflicts.get(roleId);
+  if (conflict) return { ok: false, status: "role_conflict", detail: `${conflict}; rep sync will not touch its holders` };
+  const unsafe = assessRepRoleSafety(role as unknown as RoleLike, guild.id);
+  if (unsafe) return { ok: false, status: "role_unsafe", detail: REP_ROLE_UNSAFE_MESSAGES[unsafe] };
+  return { ok: true, guild, role };
+}
+
+// ---- full reconcile -----------------------------------------------------------------------------
+
 /**
- * Purpose: reconcile the rep role for one clan, or (clanTag omitted) every configured clan.
+ * Purpose: reconcile the rep role for the requested clans (or every configured clan).
+ * Runs exclusively; reads fresh state inside the lock; stops writing if newer state is committed meanwhile.
  * Removals require complete DB reads and a complete guild member list; adds never do.
  */
-export async function reconcileRepRoles(
+export function reconcileRepRoles(
   client: Client,
-  options: { clanTags?: string[]; now?: () => number } = {},
+  options: { clanTags?: string[] } = {},
 ): Promise<RepRoleReconcileResult[]> {
-  if (isMirrorPollingMode(process.env)) {
-    return (options.clanTags ?? []).map((tag) => emptyResult(tag, null, "skipped_mirror"));
-  }
+  return runExclusive(() => reconcileRepRolesLocked(client, options));
+}
+
+async function reconcileRepRolesLocked(
+  client: Client,
+  options: { clanTags?: string[] },
+): Promise<RepRoleReconcileResult[]> {
   const requested = options.clanTags?.map((tag) => normalizeClanTag(tag)).filter(Boolean);
+  if (isMirrorPollingMode(process.env)) {
+    return (requested ?? []).map((tag) => emptyResult(tag, null, "skipped_mirror"));
+  }
+  const startGeneration = stateGeneration;
   let bindings: RoleBinding[];
+  let conflicts: Map<string, string>;
   let expected: Awaited<ReturnType<typeof loadExpectedRepUsersByClan>>;
+  const guild = getConfiguredGuild(client);
   try {
-    bindings = (await loadRoleBindings()).filter((b) => !requested || requested.includes(b.clanTag));
-    expected = await loadExpectedRepUsersByClan(bindings.map((b) => b.clanTag));
+    // Group over ALL bindings first so a duplicated role is detected even when only one clan is requested.
+    const all = await loadRoleBindings();
+    bindings = all;
+    conflicts = guild
+      ? await findRoleOwnershipConflicts([...new Set(all.map((b) => b.roleId))], guild.id)
+      : new Map();
+    expected = await loadExpectedRepUsersByClan(all.map((b) => b.clanTag));
   } catch (error) {
     dozzleLog.error(`[clan-rep-role] event=source_read_failed error=${formatError(error)}`);
     return (requested ?? []).map((tag) => emptyResult(tag, null, "error", "source read failed"));
   }
 
   const results: RepRoleReconcileResult[] = [];
-  const requestedWithoutRole = (requested ?? []).filter((tag) => !bindings.some((b) => b.clanTag === tag));
-  for (const tag of requestedWithoutRole) results.push(emptyResult(tag, null, "no_role_configured"));
+  for (const tag of (requested ?? []).filter((t) => !bindings.some((b) => b.clanTag === t))) {
+    results.push(emptyResult(tag, null, "no_role_configured"));
+  }
 
-  // Group by role so a (legacy/misconfigured) shared role keeps the union of every clan's reps.
   const bindingsByRole = new Map<string, RoleBinding[]>();
   for (const binding of bindings) {
     bindingsByRole.set(binding.roleId, [...(bindingsByRole.get(binding.roleId) ?? []), binding]);
   }
   const memberListByGuild = new Map<string, Map<string, GuildMember> | null>();
+  const superseded = () => stateGeneration !== startGeneration;
 
   for (const [roleId, roleBindings] of bindingsByRole) {
+    if (requested && !roleBindings.some((b) => requested.includes(b.clanTag))) continue;
+    const reportClans = roleBindings.filter((b) => !requested || requested.includes(b.clanTag));
     const wantedUserIds = new Set<string>();
     let unlinked = 0;
     for (const binding of roleBindings) {
       for (const userId of expected.usersByClan.get(binding.clanTag) ?? []) wantedUserIds.add(userId);
       unlinked += expected.unlinkedTagCountByClan.get(binding.clanTag) ?? 0;
     }
-    const guild = findGuildForRole(client, roleId);
-    const role = guild?.roles.cache.get(roleId) ?? null;
-    const base = (status: RepRoleReconcileStatus, detail?: string) => {
-      for (const binding of roleBindings) {
-        const result = emptyResult(binding.clanTag, roleId, status, detail);
-        result.expectedUserCount = wantedUserIds.size;
-        results.push(result);
-      }
+    const push = (result: RepRoleReconcileResult) => {
+      for (const binding of reportClans) results.push({ ...result, clanTag: binding.clanTag });
     };
-    if (!guild || !role) {
-      base("role_not_found");
+
+    const resolved = resolveManageableRole(client, roleId, conflicts, roleBindings.length);
+    if (!resolved.ok) {
+      const r = emptyResult(roleBindings[0]!.clanTag, roleId, resolved.status, resolved.detail);
+      r.expectedUserCount = wantedUserIds.size;
+      if (resolved.status === "role_conflict") {
+        dozzleLog.warn(
+          `[clan-rep-role] event=role_conflict role_id=${roleId} clans=${roleBindings.map((b) => b.clanTag).join(",")} detail=${resolved.detail}`,
+        );
+      }
+      push(r);
       continue;
     }
-    const unsafe = assessRepRoleSafety(role, guild.id);
-    if (unsafe) {
-      base("role_unsafe", REP_ROLE_UNSAFE_MESSAGES[unsafe]);
-      continue;
-    }
+    const { guild: roleGuild } = resolved;
 
     const result = emptyResult(roleBindings[0]!.clanTag, roleId, "synced");
     result.expectedUserCount = wantedUserIds.size;
     result.unlinkedRepTagCount = unlinked;
 
     for (const userId of wantedUserIds) {
-      const member = await fetchMemberOrNull(guild, userId);
+      if (superseded()) {
+        result.status = "superseded";
+        break;
+      }
+      const member = await fetchMemberOrNull(roleGuild, userId);
       if (member === "absent") {
         result.absentUserIds.push(userId);
         continue;
@@ -345,84 +546,113 @@ export async function reconcileRepRoles(
         result.alreadyCorrect += 1;
         continue;
       }
+      if (superseded()) {
+        result.status = "superseded";
+        break;
+      }
       try {
         await member.roles.add(roleId, "Clan rep role sync");
         result.added.push(userId);
       } catch (error) {
         result.failedUserIds.push(userId);
         dozzleLog.warn(
-          `[clan-rep-role] event=role_add_failed guild_id=${guild.id} role_id=${roleId} user_id=${userId} error=${formatError(error)}`,
+          `[clan-rep-role] event=role_add_failed guild_id=${roleGuild.id} role_id=${roleId} user_id=${userId} error=${formatError(error)}`,
         );
       }
     }
 
+    if (result.status === "superseded") {
+      push(result);
+      continue;
+    }
+
     // Removals: only when the expected set is certain (reads above did not throw) and the holder list is complete.
-    if (!memberListByGuild.has(guild.id)) memberListByGuild.set(guild.id, await loadCompleteMembers(guild));
-    const members = memberListByGuild.get(guild.id) ?? null;
+    if (!memberListByGuild.has(roleGuild.id)) memberListByGuild.set(roleGuild.id, await loadCompleteMembers(roleGuild));
+    const members = memberListByGuild.get(roleGuild.id) ?? null;
     if (!members) {
       result.removalsSkipped = true;
     } else {
       for (const member of members.values()) {
         if (!member.roles.cache.has(roleId) || wantedUserIds.has(member.id)) continue;
+        if (superseded()) {
+          result.status = "superseded";
+          break;
+        }
         try {
           await member.roles.remove(roleId, "Clan rep role sync");
           result.removed.push(member.id);
         } catch (error) {
           result.failedUserIds.push(member.id);
           dozzleLog.warn(
-            `[clan-rep-role] event=role_remove_failed guild_id=${guild.id} role_id=${roleId} user_id=${member.id} error=${formatError(error)}`,
+            `[clan-rep-role] event=role_remove_failed guild_id=${roleGuild.id} role_id=${roleId} user_id=${member.id} error=${formatError(error)}`,
           );
         }
       }
     }
-    for (const binding of roleBindings) {
-      results.push({ ...result, clanTag: binding.clanTag });
-    }
+    push(result);
   }
 
   return results;
 }
 
+// ---- user-scoped reconcile ----------------------------------------------------------------------
+
+export type RepRoleUserReconcileOutcome = { added: string[]; removed: string[]; failed: string[]; skipped: string[] };
+
 /**
- * Purpose: reconcile a single user across every rep role in one guild (link change, rep add/remove, member join).
- * Scoped to that user, so it never needs a full member list; removal is safe because DB reads either succeed or throw.
+ * Purpose: reconcile a single user across every rep role (link change, rep add/remove, member join).
+ * Scoped to that user so no full member list is needed; same lock, freshness and safety gates as the full pass.
  */
-export async function reconcileRepRolesForUser(
+export function reconcileRepRolesForUser(
   client: Client,
-  input: { discordUserId: string; guildId?: string },
-): Promise<{ added: string[]; removed: string[]; failed: string[] }> {
-  const outcome = { added: [] as string[], removed: [] as string[], failed: [] as string[] };
+  input: { discordUserId: string },
+): Promise<RepRoleUserReconcileOutcome> {
+  return runExclusive(() => reconcileRepRolesForUserLocked(client, input));
+}
+
+async function reconcileRepRolesForUserLocked(
+  client: Client,
+  input: { discordUserId: string },
+): Promise<RepRoleUserReconcileOutcome> {
+  const outcome: RepRoleUserReconcileOutcome = { added: [], removed: [], failed: [], skipped: [] };
   if (isMirrorPollingMode(process.env)) return outcome;
   const userId = normalizeDiscordUserId(input.discordUserId);
-  if (!userId) return outcome;
+  const guild = getConfiguredGuild(client);
+  if (!userId || !guild) return outcome;
+  const startGeneration = stateGeneration;
 
-  const bindings = (await loadRoleBindings()).filter((binding) => {
-    const guild = findGuildForRole(client, binding.roleId);
-    return guild && (!input.guildId || guild.id === input.guildId);
-  });
+  const bindings = await loadRoleBindings();
   if (bindings.length === 0) return outcome;
+  const roleIds = [...new Set(bindings.map((b) => b.roleId))];
+  const conflicts = await findRoleOwnershipConflicts(roleIds, guild.id);
   const expected = await loadExpectedRepUsersByClan(bindings.map((b) => b.clanTag));
 
   const wantedByRole = new Map<string, boolean>();
+  const bindingCountByRole = new Map<string, number>();
   for (const binding of bindings) {
     const wanted = expected.usersByClan.get(binding.clanTag)?.has(userId) ?? false;
     wantedByRole.set(binding.roleId, (wantedByRole.get(binding.roleId) ?? false) || wanted);
+    bindingCountByRole.set(binding.roleId, (bindingCountByRole.get(binding.roleId) ?? 0) + 1);
   }
 
-  const memberByGuild = new Map<string, GuildMember | "absent" | "error">();
+  let member: GuildMember | "absent" | "error" | null = null;
   for (const [roleId, wanted] of wantedByRole) {
-    const guild = findGuildForRole(client, roleId);
-    const role = guild?.roles.cache.get(roleId);
-    if (!guild || !role || assessRepRoleSafety(role, guild.id)) continue;
-    if (!memberByGuild.has(guild.id)) memberByGuild.set(guild.id, await fetchMemberOrNull(guild, userId));
-    const member = memberByGuild.get(guild.id)!;
+    const resolved = resolveManageableRole(client, roleId, conflicts, bindingCountByRole.get(roleId) ?? 1);
+    if (!resolved.ok) {
+      outcome.skipped.push(roleId);
+      continue;
+    }
+    if (member === null) member = await fetchMemberOrNull(guild, userId);
     if (member === "error") {
       outcome.failed.push(roleId);
       continue;
     }
     if (member === "absent") continue;
-    const has = member.roles.cache.has(roleId);
-    if (wanted === has) continue;
+    if (wanted === member.roles.cache.has(roleId)) continue;
+    if (stateGeneration !== startGeneration) {
+      outcome.skipped.push(roleId);
+      continue;
+    }
     try {
       if (wanted) await member.roles.add(roleId, "Clan rep role sync");
       else await member.roles.remove(roleId, "Clan rep role sync");
@@ -437,61 +667,12 @@ export async function reconcileRepRolesForUser(
   return outcome;
 }
 
-/**
- * Purpose: release a role that is no longer configured for a clan (replace/clear/clan removal).
- * Removes it only from users who currently qualify as that clan's reps and who no longer have another reason to hold it;
- * never sweeps other holders and never deletes the role.
- */
-export async function releaseRepRole(
-  client: Client,
-  input: { roleId: string; clanTag: string; userIds?: string[] },
-): Promise<RepRoleReconcileResult> {
-  const clanTag = normalizeClanTag(input.clanTag);
-  const result = emptyResult(clanTag, input.roleId, "synced");
-  if (isMirrorPollingMode(process.env)) return { ...result, status: "skipped_mirror" };
-  const guild = findGuildForRole(client, input.roleId);
-  const role = guild?.roles.cache.get(input.roleId);
-  if (!guild || !role) return { ...result, status: "role_not_found" };
-  const unsafe = assessRepRoleSafety(role, guild.id);
-  if (unsafe) return { ...result, status: "role_unsafe", detail: REP_ROLE_UNSAFE_MESSAGES[unsafe] };
-  let userIds: Set<string>;
-  try {
-    const stillBound = (await loadRoleBindings()).some(
-      (b) => b.roleId === input.roleId && b.clanTag !== clanTag,
-    );
-    if (stillBound) return { ...result, status: "role_unsafe", detail: "role is still used by another clan" };
-    if (input.userIds) {
-      userIds = new Set(input.userIds);
-    } else {
-      const expected = await loadExpectedRepUsersByClan([clanTag]);
-      userIds = expected.usersByClan.get(clanTag) ?? new Set();
-    }
-  } catch (error) {
-    return { ...result, status: "error", detail: formatError(error) };
-  }
-  result.expectedUserCount = userIds.size;
-  for (const userId of userIds) {
-    const member = await fetchMemberOrNull(guild, userId);
-    if (member === "absent") continue;
-    if (member === "error") {
-      result.failedUserIds.push(userId);
-      continue;
-    }
-    if (!member.roles.cache.has(input.roleId)) continue;
-    try {
-      await member.roles.remove(input.roleId, "Clan rep role released");
-      result.removed.push(userId);
-    } catch (error) {
-      result.failedUserIds.push(userId);
-      dozzleLog.warn(
-        `[clan-rep-role] event=role_release_failed guild_id=${guild.id} role_id=${input.roleId} user_id=${userId} error=${formatError(error)}`,
-      );
-    }
-  }
-  return result;
-}
+// ---- release of a no-longer-managed role --------------------------------------------------------
 
-/** Purpose: capture a clan's rep role and qualifying users before the clan row (and its rep rows) is deleted. */
+/**
+ * Purpose: capture a clan's current rep role binding and its qualifying users BEFORE the binding/reps change
+ * (replace, clear, clan removal). Throws on read failure so callers can refuse the change instead of losing evidence.
+ */
 export async function snapshotRepRoleForRelease(
   clanTagInput: string,
 ): Promise<{ roleId: string; userIds: string[] } | null> {
@@ -501,6 +682,85 @@ export async function snapshotRepRoleForRelease(
   if (!roleId) return null;
   const expected = await loadExpectedRepUsersByClan([clanTag]);
   return { roleId, userIds: [...(expected.usersByClan.get(clanTag) ?? [])] };
+}
+
+/**
+ * Purpose: remove a no-longer-managed rep role from the *previous* rep users (snapshot evidence). Never deletes the
+ * role, never sweeps other holders, refuses roles now owned by another purpose or clan, retries each failure once and
+ * reports anything left so the operator can finish manually.
+ */
+export function releaseRepRole(
+  client: Client,
+  input: { roleId: string; clanTag: string; userIds: string[] },
+): Promise<RepRoleReconcileResult> {
+  return runExclusive(() => releaseRepRoleLocked(client, input));
+}
+
+async function releaseRepRoleLocked(
+  client: Client,
+  input: { roleId: string; clanTag: string; userIds: string[] },
+): Promise<RepRoleReconcileResult> {
+  const clanTag = normalizeClanTag(input.clanTag);
+  const result = emptyResult(clanTag, input.roleId, "synced");
+  result.expectedUserCount = input.userIds.length;
+  if (isMirrorPollingMode(process.env)) return { ...result, status: "skipped_mirror" };
+  const guild = getConfiguredGuild(client);
+  if (!guild) return { ...result, status: "guild_not_configured", failedUserIds: [...input.userIds] };
+  const role = guild.roles.cache.get(input.roleId);
+  if (!role) return { ...result, status: "role_not_found", failedUserIds: [...input.userIds] };
+
+  let bound: RoleBinding[];
+  let conflicts: Map<string, string>;
+  try {
+    bound = (await loadRoleBindings()).filter((b) => b.roleId === input.roleId);
+    conflicts = await findRoleOwnershipConflicts([input.roleId], guild.id);
+  } catch (error) {
+    return { ...result, status: "error", detail: formatError(error), failedUserIds: [...input.userIds] };
+  }
+  if (bound.length > 0) {
+    return {
+      ...result,
+      status: "role_conflict",
+      detail: "the role is still configured as a rep role",
+      failedUserIds: [...input.userIds],
+    };
+  }
+  const conflict = conflicts.get(input.roleId);
+  if (conflict) {
+    return { ...result, status: "role_conflict", detail: conflict, failedUserIds: [...input.userIds] };
+  }
+  const unsafe = assessRepRoleSafety(role as unknown as RoleLike, guild.id);
+  if (unsafe) {
+    return { ...result, status: "role_unsafe", detail: REP_ROLE_UNSAFE_MESSAGES[unsafe], failedUserIds: [...input.userIds] };
+  }
+
+  const releaseOne = async (userId: string): Promise<"removed" | "skipped" | "failed"> => {
+    const member = await fetchMemberOrNull(guild, userId);
+    if (member === "absent") return "skipped";
+    if (member === "error") return "failed";
+    if (!member.roles.cache.has(input.roleId)) return "skipped";
+    try {
+      await member.roles.remove(input.roleId, "Clan rep role released");
+      return "removed";
+    } catch (error) {
+      dozzleLog.warn(
+        `[clan-rep-role] event=role_release_failed guild_id=${guild.id} role_id=${input.roleId} user_id=${userId} error=${formatError(error)}`,
+      );
+      return "failed";
+    }
+  };
+  const failedFirst: string[] = [];
+  for (const userId of new Set(input.userIds)) {
+    const outcome = await releaseOne(userId);
+    if (outcome === "removed") result.removed.push(userId);
+    else if (outcome === "failed") failedFirst.push(userId);
+  }
+  for (const userId of failedFirst) {
+    const outcome = await releaseOne(userId);
+    if (outcome === "removed") result.removed.push(userId);
+    else if (outcome === "failed") result.failedUserIds.push(userId);
+  }
+  return result;
 }
 
 /** Purpose: map a rep player tag to the Discord user(s) it is linked to, for scoped reconcile after rep add/remove. */
@@ -514,36 +774,36 @@ export async function listDiscordUserIdsForPlayerTags(playerTags: string[]): Pro
   return [...new Set(rows.map((r) => normalizeDiscordUserId(r.discordUserId)).filter((id): id is string => Boolean(id)))];
 }
 
-/** Purpose: process-wide runtime that serializes reconciles and wires link/join/startup triggers. */
+// ---- runtime wiring -----------------------------------------------------------------------------
+
+/** Purpose: process-wide runtime that wires link/join/startup/hourly triggers onto the shared locked paths. */
 export class TrackedClanRepRoleSyncRuntime {
-  private queue: Promise<unknown> = Promise.resolve();
   private timer: ReturnType<typeof setInterval> | null = null;
   private unsubscribe: (() => void) | null = null;
 
   constructor(private readonly client: Client) {}
 
-  private enqueue(label: string, work: () => Promise<unknown>): void {
-    this.queue = this.queue
-      .then(work)
-      .catch((error) => {
-        dozzleLog.error(`[clan-rep-role] event=reconcile_failed trigger=${label} error=${formatError(error)}`);
-      });
+  private fire(label: string, work: () => Promise<unknown>): void {
+    void work().catch((error) => {
+      dozzleLog.error(`[clan-rep-role] event=reconcile_failed trigger=${label} error=${formatError(error)}`);
+    });
   }
 
   /** Purpose: start startup + low-frequency DB-only reconcile (active polling mode only) and link-change listener. */
   start(): void {
     if (this.timer || isMirrorPollingMode(process.env)) return;
     this.unsubscribe = onPlayerLinkChanged((change) => {
+      noteRepRoleStateChanged();
       const userIds = (change.discordUserIds ?? []).map((id) => normalizeDiscordUserId(id)).filter(Boolean) as string[];
       const tags = (change.playerTags ?? []).filter(Boolean) as string[];
-      this.enqueue("link_change", async () => {
+      this.fire("link_change", async () => {
         const users = new Set(userIds);
         for (const id of await listDiscordUserIdsForPlayerTags(tags)) users.add(id);
         for (const userId of users) await reconcileRepRolesForUser(this.client, { discordUserId: userId });
       });
     });
     const runAll = (label: string) =>
-      this.enqueue(label, async () => {
+      this.fire(label, async () => {
         const results = await reconcileRepRoles(this.client);
         for (const r of results) {
           dozzleLog.info(
@@ -562,12 +822,11 @@ export class TrackedClanRepRoleSyncRuntime {
     this.unsubscribe = null;
   }
 
-  /** Purpose: reconcile a joining member (cheap, single-user scope). */
+  /** Purpose: reconcile a joining member of the configured server (cheap, single-user scope). */
   onMemberJoin(member: GuildMember): void {
     if (isMirrorPollingMode(process.env) || member.user?.bot) return;
-    this.enqueue("member_join", () =>
-      reconcileRepRolesForUser(this.client, { discordUserId: member.id, guildId: member.guild.id }),
-    );
+    if (member.guild.id !== getConfiguredGuildId()) return;
+    this.fire("member_join", () => reconcileRepRolesForUser(this.client, { discordUserId: member.id }));
   }
 }
 

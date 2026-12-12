@@ -42,7 +42,7 @@ model TrackedClan {
   chatChannelId         String?
   clanRoleId            String?
   leadRoleId            String?
-  repRoleId             String?
+  repRoleId             String?                  @unique
   clanBadge             String?
   shortName             String?
   mailConfig            Json?

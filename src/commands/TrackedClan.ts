@@ -91,9 +91,13 @@ import {
 import {
   REP_ROLE_UNSAFE_MESSAGES,
   assessRepRoleSafety,
+  findClanUsingRoleAsRepRole,
   findRepRoleConflict,
   formatRepRoleReconcileSummary,
+  formatRepRoleReleaseSummary,
+  getConfiguredGuildId,
   listDiscordUserIdsForPlayerTags,
+  noteRepRoleStateChanged,
   reconcileRepRoles,
   reconcileRepRolesForUser,
   releaseRepRole,
@@ -155,6 +159,7 @@ function paginateTextLines(lines: string[]): string[] {
 /** Purpose: re-evaluate rep role membership for the Discord user(s) linked to one rep account; never blocks the command. */
 async function syncRepRoleForPlayerTagBestEffort(client: Client, playerTag: string): Promise<void> {
   try {
+    noteRepRoleStateChanged();
     for (const discordUserId of await listDiscordUserIdsForPlayerTags([playerTag])) {
       await reconcileRepRolesForUser(client, { discordUserId });
     }
@@ -1615,14 +1620,13 @@ export const TrackedClan: Command = {
         },
         {
           name: "clan-rep",
-          description:
-            "Existing Discord role automatically assigned to this clan's reps (notification target; not a permission role)",
+          description: "Existing role auto-assigned to this clan's reps (notification target only)",
           type: ApplicationCommandOptionType.Role,
           required: false,
         },
         {
           name: "clear-clan-rep",
-          description: "Set true to stop managing this clan's rep role (the Discord role is not deleted)",
+          description: "Stop managing this clan's rep role (the Discord role is not deleted)",
           type: ApplicationCommandOptionType.Boolean,
           required: false,
         },
@@ -3641,6 +3645,26 @@ export const TrackedClan: Command = {
           });
           return;
         }
+        if (clanRep || clearClanRep) {
+          const configuredGuildId = getConfiguredGuildId();
+          if (!configuredGuildId || interaction.guildId !== configuredGuildId) {
+            await safeReply(interaction, {
+              ephemeral: true,
+              content: "Clan rep roles can only be configured or cleared in the configured server.",
+            });
+            return;
+          }
+        }
+        for (const [label, role] of [["clan-role", clanRole], ["lead-role", leadRole]] as const) {
+          const repOwner = role ? await findClanUsingRoleAsRepRole(role.id) : null;
+          if (role && repOwner) {
+            await safeReply(interaction, {
+              ephemeral: true,
+              content: `Cannot use <@&${role.id}> as ${label}: it is the rep role for ${repOwner}.`,
+            });
+            return;
+          }
+        }
         if (clanRep) {
           const guildId = interaction.guildId;
           const repRoleReject = !guildId
@@ -3694,10 +3718,30 @@ export const TrackedClan: Command = {
         const existing = await prisma.trackedClan.findUnique({
           where: { tag },
         });
+        // Capture the previous rep role binding AND its qualifying users before anything is persisted, so a role
+        // replace/clear can release exactly the former reps even when reps are replaced in the same command.
+        const repRoleChanging =
+          Boolean(existing?.repRoleId) && (clearClanRep || (clanRep !== null && clanRep.id !== existing?.repRoleId));
+        let repRoleReleaseEvidence: { roleId: string; userIds: string[] } | null = null;
+        if (repRoleChanging) {
+          try {
+            repRoleReleaseEvidence = await snapshotRepRoleForRelease(tag);
+          } catch (snapshotErr) {
+            console.error(`tracked-clan configure rep role snapshot failed for ${tag}: ${formatError(snapshotErr)}`);
+            await safeReply(interaction, {
+              ephemeral: true,
+              content:
+                "Could not read the current rep role membership, so the rep role was not changed (nothing was saved). Please retry.",
+            });
+            return;
+          }
+        }
         const createLoseStyle = loseStyle ?? "TRIPLE_TOP_30";
         const clan = await cocService.getClan(tag);
         const activityService = new ActivityService(cocService);
-        const saved = await prisma.$transaction(async (tx) => {
+        let saved: Awaited<ReturnType<typeof prisma.trackedClan.upsert>>;
+        try {
+          saved = await prisma.$transaction(async (tx) => {
           const row = await tx.trackedClan.upsert({
             where: { tag },
             create: {
@@ -3737,7 +3781,18 @@ export const TrackedClan: Command = {
           }
 
           return row;
-        });
+          });
+        } catch (saveErr) {
+          if ((saveErr as { code?: string } | null)?.code === "P2002" && clanRep) {
+            await safeReply(interaction, {
+              ephemeral: true,
+              content: `Cannot use <@&${clanRep.id}> as clan-rep: it is already the rep role of another clan.`,
+            });
+            return;
+          }
+          throw saveErr;
+        }
+        noteRepRoleStateChanged();
 
         if (!existing && interaction.guildId) {
           try {
@@ -3819,27 +3874,40 @@ export const TrackedClan: Command = {
         }
 
         // Rep role sync: persistence above is authoritative; Discord writes are best-effort and retried by the
-        // hourly reconcile. Replaced/cleared roles are released first so only the current role stays managed.
-        let repRoleSyncLine: string | null = null;
-        const previousRepRoleId = existing?.repRoleId ?? null;
-        try {
-          if (previousRepRoleId && previousRepRoleId !== saved.repRoleId) {
-            const released = await releaseRepRole(interaction.client, { roleId: previousRepRoleId, clanTag: tag });
-            repRoleSyncLine =
-              released.status === "synced"
-                ? `previous rep role released from ${released.removed.length} rep(s)${released.failedUserIds.length ? ` (${released.failedUserIds.length} failed)` : ""}`
-                : `previous rep role not released (${released.status})`;
-          }
-          if (saved.repRoleId && (clanRep || repsInput !== null)) {
-            const [synced] = await reconcileRepRoles(interaction.client, { clanTags: [tag] });
-            if (synced) {
-              repRoleSyncLine = [repRoleSyncLine, formatRepRoleReconcileSummary(synced)].filter(Boolean).join("; ");
+        // hourly reconcile. The replaced/cleared role is released from the PREVIOUS reps (captured before the save);
+        // anything not released is reported so no role is silently stranded.
+        const repRoleSyncLines: string[] = [];
+        if (repRoleChanging) {
+          if (!repRoleReleaseEvidence) {
+            repRoleSyncLines.push(
+              `OPERATOR ACTION REQUIRED: previous rep role <@&${existing?.repRoleId}> could not be released (membership evidence unavailable); remove it manually from former reps`,
+            );
+          } else {
+            try {
+              const released = await releaseRepRole(interaction.client, {
+                roleId: repRoleReleaseEvidence.roleId,
+                clanTag: tag,
+                userIds: repRoleReleaseEvidence.userIds,
+              });
+              repRoleSyncLines.push(formatRepRoleReleaseSummary(released));
+            } catch (releaseErr) {
+              console.error(`tracked-clan configure rep role release failed for ${tag}: ${formatError(releaseErr)}`);
+              repRoleSyncLines.push(
+                `OPERATOR ACTION REQUIRED: <@&${repRoleReleaseEvidence.roleId}> release failed unexpectedly; remove it manually from former reps`,
+              );
             }
           }
-        } catch (repRoleErr) {
-          repRoleSyncLine = "rep role sync failed (will retry automatically)";
-          console.error(`tracked-clan configure rep role sync failed for ${tag}: ${formatError(repRoleErr)}`);
         }
+        if (saved.repRoleId && (clanRep || repsInput !== null)) {
+          try {
+            const [synced] = await reconcileRepRoles(interaction.client, { clanTags: [tag] });
+            if (synced) repRoleSyncLines.push(formatRepRoleReconcileSummary(synced));
+          } catch (repRoleErr) {
+            repRoleSyncLines.push("rep role sync failed (will retry automatically)");
+            console.error(`tracked-clan configure rep role sync failed for ${tag}: ${formatError(repRoleErr)}`);
+          }
+        }
+        const repRoleSyncLine = repRoleSyncLines.length > 0 ? repRoleSyncLines.join("; ") : null;
 
         const repPlayerTags =
           repsInput === null
@@ -3884,10 +3952,21 @@ export const TrackedClan: Command = {
         }
         const requestedType =
           (interaction.options.getString("type", false) as TrackedClanRegistryType | null) ?? null;
-        const repRoleSnapshot =
-          requestedType === null || requestedType === "FWA"
-            ? await snapshotRepRoleForRelease(tag).catch(() => null)
-            : null;
+        // Capture rep role evidence before the clan (and its rep rows) disappear. If it cannot be read, refuse the
+        // removal rather than strand the role on former reps without any record of who held it.
+        let repRoleSnapshot: { roleId: string; userIds: string[] } | null = null;
+        if (requestedType === null || requestedType === "FWA") {
+          try {
+            repRoleSnapshot = await snapshotRepRoleForRelease(tag);
+          } catch (snapshotErr) {
+            console.error(`tracked-clan remove rep role snapshot failed for ${tag}: ${formatError(snapshotErr)}`);
+            await safeReply(interaction, {
+              ephemeral: true,
+              content: `Could not read ${tag}'s rep role membership, so the clan was not removed. Please retry.`,
+            });
+            return;
+          }
+        }
         const result = await removeTrackedClanTagFromRegistries({
           tag,
           type: requestedType,
@@ -3909,11 +3988,17 @@ export const TrackedClan: Command = {
           return;
         }
 
+        let repRoleReleaseNote = "";
         if (result.removedFrom === "FWA" && repRoleSnapshot) {
-          // Release (never delete) the rep role from the removed clan's reps; failures are logged, not fatal.
-          await releaseRepRole(interaction.client, { clanTag: tag, ...repRoleSnapshot }).catch((error) => {
-            console.error(`tracked-clan remove rep role release failed for ${tag}: ${formatError(error)}`);
-          });
+          // Release (never delete) the rep role from the removed clan's former reps; report anything left over.
+          noteRepRoleStateChanged();
+          try {
+            const released = await releaseRepRole(interaction.client, { clanTag: tag, ...repRoleSnapshot });
+            repRoleReleaseNote = ` Rep role: ${formatRepRoleReleaseSummary(released)}.`;
+          } catch (releaseErr) {
+            console.error(`tracked-clan remove rep role release failed for ${tag}: ${formatError(releaseErr)}`);
+            repRoleReleaseNote = ` Rep role: OPERATOR ACTION REQUIRED: <@&${repRoleSnapshot.roleId}> release failed unexpectedly; remove it manually from former reps.`;
+          }
         }
 
         if (result.removedFrom === "FWA" && interaction.guildId) {
@@ -3929,7 +4014,7 @@ export const TrackedClan: Command = {
           ephemeral: true,
           content:
             result.removedFrom === "FWA"
-              ? `Removed tracked clan ${tag} from FWA registry.`
+              ? `Removed tracked clan ${tag} from FWA registry.${repRoleReleaseNote}`
               : result.removedFrom === "CWL"
                 ? `Removed tracked clan ${tag} from CWL registry for season ${result.season}.`
                 : `Removed tracked clan ${tag} from RAIDS registry.`,

@@ -169,6 +169,7 @@ const repRoleSyncMock = vi.hoisted(() => ({
   releaseRepRole: vi.fn(),
   snapshotRepRoleForRelease: vi.fn(),
   listDiscordUserIdsForPlayerTags: vi.fn(),
+  findClanUsingRoleAsRepRole: vi.fn(),
 }));
 
 vi.mock("../src/services/TrackedClanRepRoleSyncService", async () => {
@@ -337,6 +338,7 @@ describe("/clan command behavior", () => {
     repRoleSyncMock.reconcileRepRolesForUser.mockResolvedValue({ added: [], removed: [], failed: [] });
     repRoleSyncMock.releaseRepRole.mockResolvedValue({ status: "synced", removed: [], failedUserIds: [] });
     repRoleSyncMock.snapshotRepRoleForRelease.mockResolvedValue(null);
+    repRoleSyncMock.findClanUsingRoleAsRepRole.mockResolvedValue(null);
     repRoleSyncMock.listDiscordUserIdsForPlayerTags.mockResolvedValue([]);
 
     prismaMock.trackedClan.findMany.mockResolvedValue([]);
@@ -3132,26 +3134,33 @@ describe("/clan command behavior", () => {
       getClan: vi.fn().mockResolvedValue({ name: "Alpha Clan" }),
       getCurrentWar: vi.fn().mockResolvedValue(null),
     });
+    const syncedResult = (over: Record<string, unknown> = {}) => ({
+      clanTag: "#2QG2C08UP",
+      roleId: "rep-role-1",
+      status: "synced",
+      added: [],
+      removed: [],
+      alreadyCorrect: 0,
+      unlinkedRepTagCount: 0,
+      absentUserIds: [],
+      failedUserIds: [],
+      removalsSkipped: false,
+      expectedUserCount: 0,
+      ...over,
+    });
+
+    beforeEach(() => {
+      vi.stubEnv("GUILD_ID", "guild-1");
+    });
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
 
     it("persists clan-rep, reconciles the clan and reports sync", async () => {
       prismaMock.trackedClan.findUnique.mockResolvedValueOnce(null);
       prismaMock.trackedClan.upsert.mockResolvedValueOnce(savedRow("rep-role-1"));
       prismaMock.currentWar.upsert.mockResolvedValue({});
-      repRoleSyncMock.reconcileRepRoles.mockResolvedValueOnce([
-        {
-          clanTag: "#2QG2C08UP",
-          roleId: "rep-role-1",
-          status: "synced",
-          added: ["u1"],
-          removed: [],
-          alreadyCorrect: 0,
-          unlinkedRepTagCount: 0,
-          absentUserIds: [],
-          failedUserIds: [],
-          removalsSkipped: false,
-          expectedUserCount: 1,
-        },
-      ]);
+      repRoleSyncMock.reconcileRepRoles.mockResolvedValueOnce([syncedResult({ added: ["u1"], expectedUserCount: 1 })]);
       const interaction = createInteraction({
         subcommand: "configure",
         strings: { tag: "#2QG2C08UP" },
@@ -3170,6 +3179,7 @@ describe("/clan command behavior", () => {
       expect(repRoleSyncMock.reconcileRepRoles).toHaveBeenCalledWith(expect.anything(), {
         clanTags: ["#2QG2C08UP"],
       });
+      expect(repRoleSyncMock.snapshotRepRoleForRelease).not.toHaveBeenCalled();
       expect(getReplyContent(interaction)).toContain("repRole: <@&rep-role-1>");
       expect(getReplyContent(interaction)).toContain("rep role sync: +1 added");
     });
@@ -3207,10 +3217,14 @@ describe("/clan command behavior", () => {
       expect(repRoleSyncMock.releaseRepRole).not.toHaveBeenCalled();
     });
 
-    it("clears the role with clear-clan-rep and releases the previous role without deleting it", async () => {
+    it("clears the role with clear-clan-rep and releases it from the PREVIOUS reps without deleting it", async () => {
       prismaMock.trackedClan.findUnique.mockResolvedValueOnce(savedRow("rep-role-1"));
+      repRoleSyncMock.snapshotRepRoleForRelease.mockResolvedValueOnce({ roleId: "rep-role-1", userIds: ["old-rep"] });
       prismaMock.trackedClan.upsert.mockResolvedValueOnce(savedRow(null));
       prismaMock.currentWar.upsert.mockResolvedValue({});
+      repRoleSyncMock.releaseRepRole.mockResolvedValueOnce(
+        syncedResult({ removed: ["old-rep"], failedUserIds: [] }),
+      );
       const interaction = createInteraction({
         subcommand: "configure",
         strings: { tag: "#2QG2C08UP" },
@@ -3224,9 +3238,90 @@ describe("/clan command behavior", () => {
       expect(repRoleSyncMock.releaseRepRole).toHaveBeenCalledWith(expect.anything(), {
         roleId: "rep-role-1",
         clanTag: "#2QG2C08UP",
+        userIds: ["old-rep"],
       });
       expect(repRoleSyncMock.reconcileRepRoles).not.toHaveBeenCalled();
       expect(getReplyContent(interaction)).toContain("repRole: not set");
+      expect(getReplyContent(interaction)).toContain("released <@&rep-role-1> from 1 former rep(s)");
+    });
+
+    it("captures previous role evidence BEFORE saving when role and reps are replaced together", async () => {
+      prismaMock.trackedClan.findUnique.mockResolvedValueOnce(savedRow("old-role"));
+      repRoleSyncMock.snapshotRepRoleForRelease.mockResolvedValueOnce({ roleId: "old-role", userIds: ["former-rep"] });
+      prismaMock.trackedClan.upsert.mockResolvedValueOnce(savedRow("rep-role-1"));
+      prismaMock.currentWar.upsert.mockResolvedValue({});
+      repRoleSyncMock.releaseRepRole.mockResolvedValueOnce(syncedResult({ roleId: "old-role", removed: ["former-rep"] }));
+      repRoleSyncMock.reconcileRepRoles.mockResolvedValueOnce([syncedResult()]);
+      const interaction = createInteraction({
+        subcommand: "configure",
+        strings: { tag: "#2QG2C08UP", reps: "#2RVGJYLC0" },
+        roles: { "clan-rep": { id: "rep-role-1" } },
+        guildRoles: { "rep-role-1": safeRole },
+      });
+
+      await TrackedClan.run({} as any, interaction as any, cocService() as any);
+
+      const snapshotOrder = repRoleSyncMock.snapshotRepRoleForRelease.mock.invocationCallOrder[0]!;
+      const upsertOrder = prismaMock.trackedClan.upsert.mock.invocationCallOrder[0]!;
+      const releaseOrder = repRoleSyncMock.releaseRepRole.mock.invocationCallOrder[0]!;
+      const reconcileOrder = repRoleSyncMock.reconcileRepRoles.mock.invocationCallOrder[0]!;
+      expect(snapshotOrder).toBeLessThan(upsertOrder);
+      expect(upsertOrder).toBeLessThan(releaseOrder);
+      expect(releaseOrder).toBeLessThan(reconcileOrder);
+      expect(repRoleSyncMock.releaseRepRole).toHaveBeenCalledWith(expect.anything(), {
+        roleId: "old-role",
+        clanTag: "#2QG2C08UP",
+        userIds: ["former-rep"],
+      });
+    });
+
+    it("refuses to change the rep role (nothing saved) when previous membership evidence cannot be read", async () => {
+      prismaMock.trackedClan.findUnique.mockResolvedValueOnce(savedRow("old-role"));
+      repRoleSyncMock.snapshotRepRoleForRelease.mockRejectedValueOnce(new Error("db down"));
+      const interaction = createInteraction({
+        subcommand: "configure",
+        strings: { tag: "#2QG2C08UP" },
+        roles: { "clan-rep": { id: "rep-role-1" } },
+        guildRoles: { "rep-role-1": safeRole },
+      });
+
+      await TrackedClan.run({} as any, interaction as any, cocService() as any);
+
+      expect(prismaMock.trackedClan.upsert).not.toHaveBeenCalled();
+      expect(getReplyContent(interaction)).toContain("nothing was saved");
+    });
+
+    it("reports failed old-role cleanup as requiring operator action", async () => {
+      prismaMock.trackedClan.findUnique.mockResolvedValueOnce(savedRow("old-role"));
+      repRoleSyncMock.snapshotRepRoleForRelease.mockResolvedValueOnce({ roleId: "old-role", userIds: ["former-rep"] });
+      prismaMock.trackedClan.upsert.mockResolvedValueOnce(savedRow(null));
+      prismaMock.currentWar.upsert.mockResolvedValue({});
+      repRoleSyncMock.releaseRepRole.mockResolvedValueOnce(
+        syncedResult({ roleId: "old-role", failedUserIds: ["former-rep"] }),
+      );
+      const interaction = createInteraction({
+        subcommand: "configure",
+        strings: { tag: "#2QG2C08UP" },
+        booleans: { "clear-clan-rep": true },
+      });
+
+      await TrackedClan.run({} as any, interaction as any, cocService() as any);
+
+      expect(getReplyContent(interaction)).toContain("OPERATOR ACTION REQUIRED");
+      expect(getReplyContent(interaction)).toContain("<@former-rep>");
+
+      // Unexpected exceptions are also surfaced, never swallowed.
+      prismaMock.trackedClan.findUnique.mockResolvedValueOnce(savedRow("old-role"));
+      repRoleSyncMock.snapshotRepRoleForRelease.mockResolvedValueOnce({ roleId: "old-role", userIds: ["former-rep"] });
+      prismaMock.trackedClan.upsert.mockResolvedValueOnce(savedRow(null));
+      repRoleSyncMock.releaseRepRole.mockRejectedValueOnce(new Error("boom"));
+      const second = createInteraction({
+        subcommand: "configure",
+        strings: { tag: "#2QG2C08UP" },
+        booleans: { "clear-clan-rep": true },
+      });
+      await TrackedClan.run({} as any, second as any, cocService() as any);
+      expect(getReplyContent(second)).toContain("OPERATOR ACTION REQUIRED");
     });
 
     it("rejects roles with privileged permissions before persisting", async () => {
@@ -3267,7 +3362,7 @@ describe("/clan command behavior", () => {
       await TrackedClan.run({} as any, crossGuild as any, cocService() as any);
       expect(getReplyContent(crossGuild)).toContain("does not belong to this server");
 
-      repRoleSyncMock.findRepRoleConflict.mockResolvedValueOnce("it is already the lead role for #PYLQ0289");
+      repRoleSyncMock.findRepRoleConflict.mockResolvedValueOnce("it is the lead role for #PYLQ0289");
       const conflict = createInteraction({
         subcommand: "configure",
         strings: { tag: "#2QG2C08UP" },
@@ -3275,8 +3370,54 @@ describe("/clan command behavior", () => {
         guildRoles: { "rep-role-1": safeRole },
       });
       await TrackedClan.run({} as any, conflict as any, cocService() as any);
-      expect(getReplyContent(conflict)).toContain("already the lead role");
+      expect(getReplyContent(conflict)).toContain("lead role");
       expect(prismaMock.trackedClan.upsert).not.toHaveBeenCalled();
+    });
+
+    it("rejects configure/clear of rep roles outside the configured server or when GUILD_ID is unset", async () => {
+      for (const env of ["guild-other", ""]) {
+        vi.stubEnv("GUILD_ID", env);
+        for (const input of [
+          { roles: { "clan-rep": { id: "rep-role-1" } }, guildRoles: { "rep-role-1": safeRole } },
+          { booleans: { "clear-clan-rep": true } },
+        ]) {
+          const interaction = createInteraction({
+            subcommand: "configure",
+            strings: { tag: "#2QG2C08UP" },
+            ...input,
+          } as any);
+          await TrackedClan.run({} as any, interaction as any, cocService() as any);
+          expect(getReplyContent(interaction)).toContain("configured server");
+        }
+      }
+      expect(prismaMock.trackedClan.upsert).not.toHaveBeenCalled();
+      expect(repRoleSyncMock.releaseRepRole).not.toHaveBeenCalled();
+    });
+
+    it("blocks clan-role/lead-role from reusing another clan's rep role", async () => {
+      repRoleSyncMock.findClanUsingRoleAsRepRole.mockResolvedValue("#PYLQ0289");
+      const interaction = createInteraction({
+        subcommand: "configure",
+        strings: { tag: "#2QG2C08UP" },
+        roles: { "lead-role": { id: "rep-role-1" } },
+      });
+      await TrackedClan.run({} as any, interaction as any, cocService() as any);
+      expect(prismaMock.trackedClan.upsert).not.toHaveBeenCalled();
+      expect(getReplyContent(interaction)).toContain("it is the rep role for #PYLQ0289");
+    });
+
+    it("reports a concurrent duplicate rep role (unique constraint) instead of failing", async () => {
+      prismaMock.trackedClan.findUnique.mockResolvedValueOnce(null);
+      prismaMock.trackedClan.upsert.mockRejectedValueOnce(Object.assign(new Error("dup"), { code: "P2002" }));
+      const interaction = createInteraction({
+        subcommand: "configure",
+        strings: { tag: "#2QG2C08UP" },
+        roles: { "clan-rep": { id: "rep-role-1" } },
+        guildRoles: { "rep-role-1": safeRole },
+      });
+      await TrackedClan.run({} as any, interaction as any, cocService() as any);
+      expect(getReplyContent(interaction)).toContain("already the rep role of another clan");
+      expect(repRoleSyncMock.reconcileRepRoles).not.toHaveBeenCalled();
     });
 
     it("rejects clan-rep combined with clear-clan-rep", async () => {
@@ -3294,9 +3435,10 @@ describe("/clan command behavior", () => {
       expect(getReplyContent(interaction)).toContain("not both");
     });
 
-    it("releases the rep role (without deleting it) when the FWA clan is removed", async () => {
+    it("releases the rep role (without deleting it) from the former reps when the FWA clan is removed", async () => {
       repRoleSyncMock.snapshotRepRoleForRelease.mockResolvedValueOnce({ roleId: "rep-role-1", userIds: ["u1"] });
       prismaMock.trackedClan.deleteMany.mockResolvedValue({ count: 1 });
+      repRoleSyncMock.releaseRepRole.mockResolvedValueOnce(syncedResult({ removed: ["u1"] }));
       const interaction = createInteraction({
         subcommand: "remove",
         strings: { tag: "#2QG2C08UP", type: "FWA" },
@@ -3309,6 +3451,23 @@ describe("/clan command behavior", () => {
         roleId: "rep-role-1",
         userIds: ["u1"],
       });
+      expect(getReplyContent(interaction)).toContain("released <@&rep-role-1> from 1 former rep(s)");
+    });
+
+    it("refuses clan removal when rep role evidence cannot be read, and reports failed release honestly", async () => {
+      repRoleSyncMock.snapshotRepRoleForRelease.mockRejectedValueOnce(new Error("db down"));
+      const refused = createInteraction({ subcommand: "remove", strings: { tag: "#2QG2C08UP", type: "FWA" } });
+      await TrackedClan.run({} as any, refused as any, {} as any);
+      expect(prismaMock.trackedClan.deleteMany).not.toHaveBeenCalled();
+      expect(getReplyContent(refused)).toContain("was not removed");
+
+      repRoleSyncMock.snapshotRepRoleForRelease.mockResolvedValueOnce({ roleId: "rep-role-1", userIds: ["u1"] });
+      prismaMock.trackedClan.deleteMany.mockResolvedValue({ count: 1 });
+      repRoleSyncMock.releaseRepRole.mockResolvedValueOnce(syncedResult({ failedUserIds: ["u1"] }));
+      const failed = createInteraction({ subcommand: "remove", strings: { tag: "#2QG2C08UP", type: "FWA" } });
+      await TrackedClan.run({} as any, failed as any, {} as any);
+      expect(getReplyContent(failed)).toContain("Removed tracked clan #2QG2C08UP from FWA registry.");
+      expect(getReplyContent(failed)).toContain("OPERATOR ACTION REQUIRED");
     });
   });
 
