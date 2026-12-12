@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install, or roll back, the owner-only Grafana ingress (issue #2360).
+# Install, or roll back, the allowlisted-GitHub-user Grafana ingress (issues #2360, #2378).
 # Recreates only the Grafana and Caddy containers. Never touches VictoriaLogs, Dusk, PostgreSQL,
 # volumes, the firewall or DNS, and never prints a secret.
 #
@@ -20,7 +20,7 @@ CADDY=dusk-ingress-caddy
 VICTORIA=clashcookies-victoria-logs
 API_HOST=api.duskhq.xyz
 LOGS_HOST=logs.duskhq.xyz
-FILES=(logs.caddy Caddyfile.with-logs docker-compose.ingress.yml docker-compose.grafana.yml install.sh)
+FILES=(logs.caddy Caddyfile.with-logs docker-compose.ingress.yml docker-compose.grafana.yml install.sh access.sh)
 TEST_MODE=0
 if [ -n "${DUSK_LOGS_DIR:-}" ] && [ "${DUSK_LOGS_TEST:-}" = 1 ]; then TEST_MODE=1; fi
 RETRIES="${DUSK_LOGS_RETRIES:-60}"
@@ -161,9 +161,8 @@ check_isolation() {
   fi
 }
 
-write_env() { # owner-id target
-  (umask 077; printf 'DUSK_LOGS_OWNER_GITHUB_ID=%s\n' "$1" >"$2")
-}
+# The allowlist and the role expression rendered from it have one owner: access.sh.
+access() { DUSK_LOGS_ETC="$ETC" bash "$HERE/access.sh" "$@"; }
 
 preflight() { # owner-id
   need_root
@@ -196,8 +195,8 @@ preflight() { # owner-id
 
   local tmp
   tmp="$(mktemp -d)"
-  write_env "$1" "$tmp/env"
-  ENV_FILE="$tmp/env" grafana_compose "$HERE" config -q || die "Grafana compose configuration is invalid"
+  access prepare "$1" "$tmp" || die "the access list cannot be used; see above"
+  ENV_FILE="$tmp/logs-ingress.env" grafana_compose "$HERE" config -q || die "Grafana compose configuration is invalid"
   DUSK_LOGS_DIR="$HERE" caddy_compose "$HERE" config -q || die "ingress compose configuration is invalid"
   local image
   image="$(docker inspect "$CADDY" --format '{{.Config.Image}}')"
@@ -235,7 +234,7 @@ apply() { # owner-id
   for f in "${FILES[@]}"; do
     if [ "$HERE/$f" != "$DEST/$f" ]; then install -m 0644 "$HERE/$f" "$DEST/$f"; fi
   done
-  write_env "$1" "$ENV_FILE"
+  access prepare "$1" "$ETC"
   printf 'BASE_GRAFANA=%q\nBASE_CADDY=%q\nGRAFANA_PROJECT=%q\nCADDY_PROJECT=%q\n' \
     "$BASE_GRAFANA" "$BASE_CADDY" "$GRAFANA_PROJECT" "$CADDY_PROJECT" >"$DEST/base.env"
   local before
@@ -244,6 +243,7 @@ apply() { # owner-id
 
   if grafana_compose "$DEST" up -d --no-deps --no-build grafana \
     && grafana_ready \
+    && access revoke-sessions \
     && caddy_compose "$DEST" up -d --no-deps caddy \
     && expect "$API_HOST" /api/v1/commands 401 \
     && expect "$API_HOST" /docs 200 \

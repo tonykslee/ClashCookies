@@ -3,6 +3,8 @@
 //   serve     stand-in identity provider (9000) and API upstream (8081)
 //   seed      write identifiable records into VictoriaLogs through the production record mapper
 //   test      outside client through Caddy, plus the tunnel view straight to Grafana
+//   promoted, demoted, revoked
+//             after access.sh grants Editor, lowers to Viewer and revokes a second account
 //   outage    requests while Grafana is stopped (log redaction of proxy errors)
 //   rollback  behavior after the overlays are removed
 // No dependencies.
@@ -12,6 +14,8 @@ const fs = require("node:fs");
 const assert = require("node:assert/strict");
 
 const OWNER = 18295450;
+const MAINTAINER = 5550001;
+const STATE = "/state.json";
 const SITE = "logs.duskhq.xyz";
 const MARKER = "acceptance-marker-7f3a";
 const DATASOURCE = { type: "victoriametrics-logs-datasource", uid: "clashcookies-victorialogs" };
@@ -288,8 +292,76 @@ async function test() {
   assert.equal((await edge("api.localhost", "/login")).status, 404);
   pass("API routes behave as before");
 
+  fs.writeFileSync(STATE, JSON.stringify({ owner: cookie }));
   sentinels.add(password);
   fs.writeFileSync("/sentinels.txt", `${[...sentinels].filter((v) => v && v.length > 7).join("\n")}\n`);
+}
+
+const rejected = async (cookie, what) => {
+  for (const path of ["/api/user", "/api/dashboards/uid/dusk-operations"]) {
+    assert.equal((await edge(SITE, path, { headers: { cookie } })).status, 401, `${what}: ${path}`);
+  }
+  const res = await edge(SITE, "/api/ds/query", { method: "POST", headers: { cookie, ...jsonFrom(`https://${SITE}`) }, body: "{}" });
+  assert.equal(res.status, 401, `${what}: query`);
+};
+
+async function signIn(id, role) {
+  const cookie = session(await oauth(id));
+  assert.ok(cookie, `${id} gets a session`);
+  const as = { headers: { cookie } };
+  assert.equal(JSON.parse((await edge(SITE, "/api/user", as)).text).isGrafanaAdmin, false);
+  assert.equal(JSON.parse((await edge(SITE, "/api/user/orgs", as)).text)[0].role, role, `${id} role`);
+  assert.equal((await edge(SITE, "/api/dashboards/uid/dusk-operations", as)).status, 200);
+  assert.equal((await edge(SITE, "/api/users", as)).status, 403, `${id} is not an administrator`);
+  return cookie;
+}
+
+// Sessions from before an access change must be dead. Returns the state saved by the last phase.
+async function afterChange() {
+  await ready(() => edge(SITE, "/login"));
+  const state = JSON.parse(fs.readFileSync(STATE, "utf8"));
+  for (const [who, cookie] of Object.entries(state)) await rejected(cookie, `${who} session from before the change`);
+  return state;
+}
+
+function save(state) {
+  fs.writeFileSync(STATE, JSON.stringify(state));
+  fs.appendFileSync("/sentinels.txt", `${[...sentinels].filter((v) => v && v.length > 7).join("\n")}\n`);
+}
+
+async function promoted() {
+  await afterChange();
+  save({ owner: await signIn(OWNER, "Editor"), maintainer: await signIn(MAINTAINER, "Editor") });
+  assert.equal(session(await oauth(4242)), undefined, "unlisted account still refused");
+  pass("a granted account signs in as Editor beside the owner; an unlisted one is refused");
+}
+
+async function demoted() {
+  await afterChange();
+  const maintainer = await signIn(MAINTAINER, "Viewer");
+  assert.ok((await query(maintainer, { expr: `"${MARKER}"`, queryType: "instant" })).length, "Viewer panels have data");
+  const saved = await edge(SITE, "/api/dashboards/db", {
+    method: "POST",
+    headers: { cookie: maintainer, ...jsonFrom(`https://${SITE}`) },
+    body: JSON.stringify({ dashboard: { title: "viewer-write" }, overwrite: false }),
+  });
+  assert.equal(saved.status, 403, "Viewer cannot save a dashboard");
+  save({ owner: await signIn(OWNER, "Editor"), maintainer });
+  pass("lowering to Viewer ends the Editor session; Viewer can read but not write");
+}
+
+async function revoked() {
+  await afterChange();
+  const users = async () => JSON.parse((await direct("/api/users", { headers: basic() })).text).map((u) => u.login).sort();
+  const before = await users();
+  assert.equal(session(await oauth(MAINTAINER)), undefined, "revoked account cannot sign in again");
+  assert.deepEqual(await users(), before);
+  await signIn(OWNER, "Editor");
+  const local = await direct("/login", { method: "POST", headers: jsonFrom("http://grafana:3000"), body: loginBody() });
+  assert.equal(local.status, 200, "tunnel admin login");
+  remember(cookiesOf(local));
+  save({});
+  pass("revocation ends the session and refuses a new one; owner and tunnel login keep working");
 }
 
 async function outage() {
@@ -318,7 +390,7 @@ async function rollback() {
 
 if (mode === "serve") serve();
 else
-  ({ seed, test, outage, rollback })[mode]().catch((error) => {
+  ({ seed, test, promoted, demoted, revoked, outage, rollback })[mode]().catch((error) => {
     console.error(`FAIL  ${error.message}`);
     process.exit(1);
   });

@@ -1,4 +1,4 @@
-# Owner-only Grafana site for the existing Dusk ingress (issue #2360). Loaded only through
+# Grafana site for the existing Dusk ingress, for allowlisted accounts only (issues #2360, #2378). Loaded only through
 # Caddyfile.with-logs; the API site is unchanged. See docs/runbooks/grafana-https-ingress.md.
 #
 # Grafana authenticates every request. This block additionally keeps password and token login,
