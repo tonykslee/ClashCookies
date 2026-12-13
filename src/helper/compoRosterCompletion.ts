@@ -186,6 +186,13 @@ export type CompoCompletionResult = Readonly<
 export type CompoRosterCompletionPlanner = Readonly<{
   /** `omitReplacements`: for a caller that simulates its own swaps of a full roster (#2163). */
   plan(input: CompoCompletionInput, options?: Readonly<{ omitReplacements?: boolean }>): CompoCompletionResult;
+  /** The same plan in bounded steps, for a caller that must yield while it is computed. */
+  planSteps(
+    input: CompoCompletionInput,
+    options?: Readonly<{ omitReplacements?: boolean }>,
+  ): Generator<void, CompoCompletionResult>;
+  /** The planner's scorer for one excluded clan, so a caller's own simulations share its evidence and memo. */
+  scorerFor(excludeClanTag: string | null | undefined): CompoRosterScorer;
 }>;
 
 type Member = Readonly<{ playerTag: string; weight: number }>;
@@ -204,26 +211,29 @@ const byWeight = (left: Member, right: Member): number =>
  */
 function matchByRank(shorter: readonly number[], longer: readonly number[]): number[] {
   const width = longer.length - shorter.length;
-  // cost[offset] is the best total so far when the latest value sits at index row + offset.
-  let cost = new Array<number>(width + 1).fill(0);
-  const from: number[][] = [];
+  // cost[offset] is the best total so far when the latest value sits at index row + offset. Updated in place: a row
+  // only reads offsets it has not overwritten yet, through the running minimum.
+  const cost = new Array<number>(width + 1).fill(0);
+  const from = new Int32Array(shorter.length * (width + 1));
   for (let row = 0; row < shorter.length; row += 1) {
-    const next = new Array<number>(width + 1);
-    const chosen = new Array<number>(width + 1);
     let best = 0;
+    let bestCost = cost[0]!;
     for (let offset = 0; offset <= width; offset += 1) {
-      if (cost[offset]! < cost[best]!) best = offset;
-      next[offset] = cost[best]! + Math.abs(shorter[row]! - longer[row + offset]!);
-      chosen[offset] = best;
+      const previous = cost[offset]!;
+      if (previous < bestCost) {
+        best = offset;
+        bestCost = previous;
+      }
+      cost[offset] = bestCost + Math.abs(shorter[row]! - longer[row + offset]!);
+      from[row * (width + 1) + offset] = best;
     }
-    cost = next;
-    from.push(chosen);
   }
-  let offset = cost.indexOf(Math.min(...cost));
+  let offset = 0;
+  for (let index = 1; index <= width; index += 1) if (cost[index]! < cost[offset]!) offset = index;
   const indexes = new Array<number>(shorter.length);
   for (let row = shorter.length - 1; row >= 0; row -= 1) {
     indexes[row] = row + offset;
-    offset = from[row]![offset]!;
+    offset = from[row * (width + 1) + offset]!;
   }
   return indexes;
 }
@@ -312,7 +322,10 @@ function prioritize(
     .map((entry) => entry.priority);
 }
 
-function planScenario(input: {
+/** Reference rosters processed between the points where a caller may yield. */
+const REFERENCES_PER_STEP = 10;
+
+function* planScenario(input: {
   kind: CompoCompletionScenario["kind"];
   basis: CompoCompletionBasis;
   typical: readonly number[];
@@ -321,11 +334,14 @@ function planScenario(input: {
   held: readonly Member[];
   returners: readonly Member[];
   references: readonly (readonly number[])[];
-}): CompoCompletionScenario {
+}): Generator<void, CompoCompletionScenario> {
   const held = input.held.map((member) => member.weight);
   const seen = new Set<string>();
   const scored: { key: string; distance: number; plan: CompoCompletionPlan }[] = [];
+  let processed = 0;
   for (const reference of input.references) {
+    processed += 1;
+    if (processed % REFERENCES_PER_STEP === 0) yield;
     const candidate = seedCandidate(held, input.returners, reference);
     const returnerPlayerTags = candidate.returners.map((member) => member.playerTag);
     const key = `${candidate.recruitWeights.join(",")}|${returnerPlayerTags.join(",")}`;
@@ -469,144 +485,176 @@ export function createCompoRosterCompletionPlanner(
   options: { policy?: CompoRosterScoringPolicy; scheme?: CompoWeightScheme } = {},
 ): CompoRosterCompletionPlanner {
   const scheme = options.scheme ?? ACTIVE_COMPO_WEIGHT_SCHEME;
-
-  return {
-    plan(input, planOptions = {}) {
-      const excluded = identity(input.clanTag);
-      const scorer = createCompoRosterScorer(population, { ...options, scheme, excludeClanTag: excluded });
-      const supported = (weight: number | null | undefined): weight is number =>
-        typeof weight === "number" && weight > 0 && classifyCompoWeight(scheme, weight) !== null;
-
-      const members = [...input.members];
-      const memberTags = members.map((member) => identity(member.playerTag));
-      const memberSet = new Set(memberTags);
-      const assumptions = normalizeWeightKeys(input.assumedWeights);
-      const fallbacks = normalizeWeightKeys(input.fallbackWeights);
-      const assumed = assumptions.weights;
-      const known = (weight: number | null | undefined): boolean => typeof weight === "number" && weight > 0;
-      const sourceOf = (member: CompoScoringMember): WeightSource => {
-        const tag = identity(member.playerTag);
-        if (assumed.has(tag)) return "assumed";
-        return !known(member.weight) && fallbacks.weights.has(tag) ? "fallback" : "evidence";
-      };
-      const planWeight = (member: CompoScoringMember): number | null => {
-        const source = sourceOf(member);
-        if (source === "evidence") return member.weight;
-        return (source === "assumed" ? assumed : fallbacks.weights).get(identity(member.playerTag))!;
-      };
-      const basisOf = (entries: readonly CompoScoringMember[]): CompoCompletionBasis =>
-        entries.every((member) => sourceOf(member) === "evidence") ? "evidence" : "conditional";
-      const returners = (input.returners ?? []).filter((member) => !memberSet.has(identity(member.playerTag)));
-      const returnerTags = returners.map((member) => identity(member.playerTag));
-      const usableReturners = returners
-        .flatMap((member) => {
-          const weight = planWeight(member);
-          return supported(weight) ? [{ playerTag: member.playerTag, weight }] : [];
-        })
-        .sort(byWeight);
-      const usableReturnerTags = new Set(usableReturners.map((member) => identity(member.playerTag)));
-
-      const confirmed = input.membership === "confirmed";
-      const facts: CompoCompletionFacts = {
-        membership: input.membership,
-        memberCount: members.length,
-        vacancyCount: confirmed ? Math.max(0, COMPO_ROSTER_SIZE - members.length) : null,
-        unknownWeightPlayerTags: members
-          .filter((member) => member.weight === null || member.weight <= 0)
-          .map((member) => member.playerTag),
-        assumedWeightPlayerTags: [...members, ...returners]
-          .filter((member) => sourceOf(member) === "assumed")
-          .map((member) => member.playerTag),
-        fallbackWeightPlayerTags: [...members, ...returners]
-          .filter((member) => sourceOf(member) === "fallback")
-          .map((member) => member.playerTag),
-        returnerPlayerTags: returners.map((member) => member.playerTag),
-        unusableReturnerPlayerTags: returners
-          .filter((member) => !usableReturnerTags.has(identity(member.playerTag)))
-          .map((member) => member.playerTag),
-      };
-      const base = {
-        policyVersion: COMPO_COMPLETION_POLICY.policyVersion,
-        reference: population.provenance,
-        facts,
-        current: confirmed && !population.provenance.expired ? scorer.evaluate(members) : null,
-      };
-      const unknown = (reason: CompoCompletionUnknownReason): CompoCompletionResult => ({
-        ...base,
-        status: "UNKNOWN",
-        reason,
-      });
-
-      // An empty roster reports only problems of the reference itself.
-      const probe = scorer.evaluate([]);
-      if (probe.status === "UNKNOWN" && probe.reason !== "roster_incomplete") {
-        return unknown(probe.reason as CompoCompletionUnknownReason);
-      }
-      if (population.provenance.expired) return unknown("reference_expired");
-      if (!confirmed) return unknown("membership_unconfirmed");
-      if ([...memberTags, ...returnerTags].some((tag) => !tag)) return unknown("invalid_player_identity");
-      if (memberSet.size !== members.length || new Set(returnerTags).size !== returners.length) {
-        return unknown("duplicate_player");
-      }
-      if (members.length > COMPO_ROSTER_SIZE) return unknown("roster_over_capacity");
-      if (assumptions.conflicting || fallbacks.conflicting) return unknown("conflicting_weight_keys");
-      if (members.some((member) => !known(planWeight(member)))) return unknown("unknown_weight");
-      if (members.some((member) => !supported(planWeight(member)))) return unknown("unsupported_weight");
-
-      const held = members
-        .map((member) => ({ playerTag: member.playerTag, weight: planWeight(member)! }))
-        .sort(byWeight);
+  // Per excluded clan and for this planner only: the same evidence is not prepared again for every plan.
+  const scorers = new Map<string, CompoRosterScorer>();
+  const cohorts = new Map<string, { references: number[][]; typical: number[] }>();
+  const scorerFor = (excludeClanTag: string | null | undefined): CompoRosterScorer => {
+    const excluded = identity(excludeClanTag);
+    let scorer = scorers.get(excluded);
+    if (!scorer) {
+      scorer = createCompoRosterScorer(population, { ...options, scheme, excludeClanTag: excluded });
+      scorers.set(excluded, scorer);
+    }
+    return scorer;
+  };
+  const cohortFor = (excluded: string) => {
+    let cohort = cohorts.get(excluded);
+    if (!cohort) {
       const references = population.rosters
         .filter((roster) => identity(roster.clanTag) !== excluded)
         .map((roster) => ({ clanTag: identity(roster.clanTag), weights: [...roster.weights].sort(heaviestFirst) }))
         .sort((left, right) => left.clanTag.localeCompare(right.clanTag))
         .map((roster) => roster.weights);
+      cohort = { references, typical: typicalRoster(references) };
+      cohorts.set(excluded, cohort);
+    }
+    return cohort;
+  };
 
-      const basis = basisOf(members);
-      const sources = new Map(members.map((member) => [member.playerTag, sourceOf(member)]));
-      const memberWeights = held.map((member) => ({ ...member, source: sources.get(member.playerTag)! }));
-      const typical = typicalRoster(references);
-      if (held.length === COMPO_ROSTER_SIZE) {
-        return {
-          ...base,
-          status: "PLANNED",
-          basis,
-          memberWeights,
-          replacementBaseline: scorer.evaluate(held),
-          scenarios: [],
-          replacements: planOptions.omitReplacements ? [] : planReplacements({
-            scorer,
-            scheme,
-            members: held,
-            references,
-            typical,
-            sourceOf: (playerTag) => sources.get(playerTag)!,
-          }),
-        };
-      }
-      const shared = { scorer, scheme, held, references, typical };
+  function* planSteps(
+    input: CompoCompletionInput,
+    planOptions: Readonly<{ omitReplacements?: boolean }> = {},
+  ): Generator<void, CompoCompletionResult> {
+    const excluded = identity(input.clanTag);
+    const scorer = scorerFor(excluded);
+    const supported = (weight: number | null | undefined): weight is number =>
+      typeof weight === "number" && weight > 0 && classifyCompoWeight(scheme, weight) !== null;
+
+    const members = [...input.members];
+    const memberTags = members.map((member) => identity(member.playerTag));
+    const memberSet = new Set(memberTags);
+    const assumptions = normalizeWeightKeys(input.assumedWeights);
+    const fallbacks = normalizeWeightKeys(input.fallbackWeights);
+    const assumed = assumptions.weights;
+    const known = (weight: number | null | undefined): boolean => typeof weight === "number" && weight > 0;
+    const sourceOf = (member: CompoScoringMember): WeightSource => {
+      const tag = identity(member.playerTag);
+      if (assumed.has(tag)) return "assumed";
+      return !known(member.weight) && fallbacks.weights.has(tag) ? "fallback" : "evidence";
+    };
+    const planWeight = (member: CompoScoringMember): number | null => {
+      const source = sourceOf(member);
+      if (source === "evidence") return member.weight;
+      return (source === "assumed" ? assumed : fallbacks.weights).get(identity(member.playerTag))!;
+    };
+    const basisOf = (entries: readonly CompoScoringMember[]): CompoCompletionBasis =>
+      entries.every((member) => sourceOf(member) === "evidence") ? "evidence" : "conditional";
+    const returners = (input.returners ?? []).filter((member) => !memberSet.has(identity(member.playerTag)));
+    const returnerTags = returners.map((member) => identity(member.playerTag));
+    const usableReturners = returners
+      .flatMap((member) => {
+        const weight = planWeight(member);
+        return supported(weight) ? [{ playerTag: member.playerTag, weight }] : [];
+      })
+      .sort(byWeight);
+    const usableReturnerTags = new Set(usableReturners.map((member) => identity(member.playerTag)));
+
+    const confirmed = input.membership === "confirmed";
+    const facts: CompoCompletionFacts = {
+      membership: input.membership,
+      memberCount: members.length,
+      vacancyCount: confirmed ? Math.max(0, COMPO_ROSTER_SIZE - members.length) : null,
+      unknownWeightPlayerTags: members
+        .filter((member) => member.weight === null || member.weight <= 0)
+        .map((member) => member.playerTag),
+      assumedWeightPlayerTags: [...members, ...returners]
+        .filter((member) => sourceOf(member) === "assumed")
+        .map((member) => member.playerTag),
+      fallbackWeightPlayerTags: [...members, ...returners]
+        .filter((member) => sourceOf(member) === "fallback")
+        .map((member) => member.playerTag),
+      returnerPlayerTags: returners.map((member) => member.playerTag),
+      unusableReturnerPlayerTags: returners
+        .filter((member) => !usableReturnerTags.has(identity(member.playerTag)))
+        .map((member) => member.playerTag),
+    };
+    const base = {
+      policyVersion: COMPO_COMPLETION_POLICY.policyVersion,
+      reference: population.provenance,
+      facts,
+      current: confirmed && !population.provenance.expired ? scorer.evaluate(members) : null,
+    };
+    const unknown = (reason: CompoCompletionUnknownReason): CompoCompletionResult => ({
+      ...base,
+      status: "UNKNOWN",
+      reason,
+    });
+
+    // An empty roster reports only problems of the reference itself.
+    const probe = scorer.evaluate([]);
+    if (probe.status === "UNKNOWN" && probe.reason !== "roster_incomplete") {
+      return unknown(probe.reason as CompoCompletionUnknownReason);
+    }
+    if (population.provenance.expired) return unknown("reference_expired");
+    if (!confirmed) return unknown("membership_unconfirmed");
+    if ([...memberTags, ...returnerTags].some((tag) => !tag)) return unknown("invalid_player_identity");
+    if (memberSet.size !== members.length || new Set(returnerTags).size !== returners.length) {
+      return unknown("duplicate_player");
+    }
+    if (members.length > COMPO_ROSTER_SIZE) return unknown("roster_over_capacity");
+    if (assumptions.conflicting || fallbacks.conflicting) return unknown("conflicting_weight_keys");
+    if (members.some((member) => !known(planWeight(member)))) return unknown("unknown_weight");
+    if (members.some((member) => !supported(planWeight(member)))) return unknown("unsupported_weight");
+
+    const held = members
+      .map((member) => ({ playerTag: member.playerTag, weight: planWeight(member)! }))
+      .sort(byWeight);
+    const { references, typical } = cohortFor(excluded);
+
+    const basis = basisOf(members);
+    const sources = new Map(members.map((member) => [member.playerTag, sourceOf(member)]));
+    const memberWeights = held.map((member) => ({ ...member, source: sources.get(member.playerTag)! }));
+    if (held.length === COMPO_ROSTER_SIZE) {
       return {
         ...base,
         status: "PLANNED",
         basis,
         memberWeights,
-        replacementBaseline: null,
-        scenarios: [
-          planScenario({ ...shared, kind: "confirmed_only", basis, returners: [] }),
-          ...(usableReturners.length > 0
-            ? [planScenario({
-                ...shared,
-                kind: "with_returners",
-                basis: basisOf([
-                  ...members,
-                  ...returners.filter((member) => usableReturnerTags.has(identity(member.playerTag))),
-                ]),
-                returners: usableReturners,
-              })]
-            : []),
-        ],
-        replacements: [],
+        replacementBaseline: scorer.evaluate(held),
+        scenarios: [],
+        replacements: planOptions.omitReplacements ? [] : planReplacements({
+          scorer,
+          scheme,
+          members: held,
+          references,
+          typical,
+          sourceOf: (playerTag) => sources.get(playerTag)!,
+        }),
       };
+    }
+    const shared = { scorer, scheme, held, references, typical };
+    return {
+      ...base,
+      status: "PLANNED",
+      basis,
+      memberWeights,
+      replacementBaseline: null,
+      scenarios: [
+        yield* planScenario({ ...shared, kind: "confirmed_only", basis, returners: [] }),
+        ...(usableReturners.length > 0
+          ? [yield* planScenario({
+              ...shared,
+              kind: "with_returners",
+              basis: basisOf([
+                ...members,
+                ...returners.filter((member) => usableReturnerTags.has(identity(member.playerTag))),
+              ]),
+              returners: usableReturners,
+            })]
+          : []),
+      ],
+      replacements: [],
+    };
+  }
+
+  return {
+    plan(input, planOptions) {
+      const steps = planSteps(input, planOptions);
+      let step = steps.next();
+      while (!step.done) step = steps.next();
+      return step.value;
     },
+    planSteps,
+    scorerFor,
   };
 }

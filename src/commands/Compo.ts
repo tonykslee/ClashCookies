@@ -49,6 +49,7 @@ import {
   isCompoFillPageButtonCustomId as isCompoFillPageButtonCustomIdFromService,
   parseCompoFillPageCustomId,
 } from "../services/CompoFillService";
+import { CompoFillBusyError } from "../services/compoFillRuntime";
 import {
   CompoPlaceService,
 } from "../services/CompoPlaceService";
@@ -2566,7 +2567,8 @@ export async function handleCompoRefreshButton(
         ? `compo refresh button failed mode=${acceptedRefreshMode} errorType=${getCompoRefreshErrorType(err)}`
         : `compo refresh button failed: ${formatError(err)}`,
     );
-    const failureMessage = getCompoRefreshFailureMessage(parsed);
+    const failureMessage =
+      err instanceof CompoFillBusyError ? err.message : getCompoRefreshFailureMessage(parsed);
     if (loadingUpdateApplied) {
       await interaction.editReply({
         components: buildCompoRefreshComponents({
@@ -2649,7 +2651,9 @@ export async function handleCompoFillPageButton(
     }
     try {
       const failureMessage =
-        "Failed to load compo fill page. Try again in a moment.";
+        error instanceof CompoFillBusyError
+          ? error.message
+          : "Failed to load compo fill page. Try again in a moment.";
       if (interaction.deferred || interaction.replied) {
         await interaction.followUp({
           ephemeral: true,
@@ -3612,7 +3616,9 @@ export const Compo: Command = {
           try {
             await interaction.editReply({
               content:
-                "Failed to build DB-backed compo fill recommendations. Try again in a moment.",
+                error instanceof CompoFillBusyError
+                  ? error.message
+                  : "Failed to build DB-backed compo fill recommendations. Try again in a moment.",
               embeds: [],
               components: [],
             });

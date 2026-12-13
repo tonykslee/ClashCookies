@@ -245,6 +245,37 @@ function applyChange(
   return [...remaining, ...(change.add ?? [])];
 }
 
+type PreparedCohort = Readonly<{
+  incompatible: boolean;
+  malformed: boolean;
+  /** Every reference, heaviest first, in clan tag order. */
+  references: ReadonlyArray<Readonly<{ clanTag: string; weights: readonly number[] }>>;
+}>;
+
+/**
+ * Validated and sorted references per population object and scheme, so one request does not redo it for every scorer.
+ * A population is never mutated, and the entry is collected with it.
+ */
+const preparedCohorts = new WeakMap<CompoReferencePopulation, WeakMap<CompoWeightScheme, PreparedCohort>>();
+
+function prepareCohort(population: CompoReferencePopulation, scheme: CompoWeightScheme): PreparedCohort {
+  let bySchemes = preparedCohorts.get(population);
+  if (!bySchemes) preparedCohorts.set(population, (bySchemes = new WeakMap()));
+  let prepared = bySchemes.get(scheme);
+  if (!prepared) {
+    const incompatible = population.schemeFingerprint !== computeCompoWeightSchemeFingerprint(scheme);
+    const malformed = !incompatible && !isValidPopulation(population.rosters, scheme);
+    const references = (incompatible || malformed ? [] : population.rosters)
+      .map((roster) => ({ clanTag: identity(roster.clanTag), weights: sortHeaviestFirst(roster.weights) }))
+      .sort((left, right) => left.clanTag.localeCompare(right.clanTag));
+    bySchemes.set(scheme, (prepared = { incompatible, malformed, references }));
+  }
+  return prepared;
+}
+
+/** Bounds the memory of one scorer's memo; a request normally stays far below it. */
+const MAX_MEMOIZED_ROSTERS = 20_000;
+
 /**
  * Purpose: a scorer bound to one reference generation, one policy and one excluded clan, so a request scores every
  * roster and simulation against the same evidence. A score needs a full 50-account roster of known weights: ranking
@@ -262,12 +293,9 @@ export function createCompoRosterScorer(
   const policy = options.policy ?? COMPO_SIMILAR_CORE_POLICY;
   const scheme = options.scheme ?? ACTIVE_COMPO_WEIGHT_SCHEME;
   const excluded = identity(options.excludeClanTag);
-  const incompatible = population.schemeFingerprint !== computeCompoWeightSchemeFingerprint(scheme);
-  const malformed = !incompatible && !isValidPopulation(population.rosters, scheme);
-  const references = (incompatible || malformed ? [] : population.rosters)
-    .filter((roster) => identity(roster.clanTag) !== excluded)
-    .map((roster) => ({ clanTag: identity(roster.clanTag), weights: sortHeaviestFirst(roster.weights) }))
-    .sort((left, right) => left.clanTag.localeCompare(right.clanTag));
+  const cohort = prepareCohort(population, scheme);
+  const { incompatible, malformed } = cohort;
+  const references = cohort.references.filter((roster) => roster.clanTag !== excluded);
   const blocked: CompoRosterUnknownReason | null = !isValidPolicy(policy)
     ? "invalid_scoring_policy"
     : incompatible
@@ -292,10 +320,49 @@ export function createCompoRosterScorer(
     memberCount,
   });
 
+  const identities = new Map<string, string>();
+  const identityOf = (playerTag: string): string => {
+    let value = identities.get(playerTag);
+    if (value === undefined) identities.set(playerTag, (value = identity(playerTag)));
+    return value;
+  };
+  // The compared ranks of every reference, packed: rosters are scored against all of them many times per request.
+  const width = blocked ? 0 : policy.toRank - policy.fromRank + 1;
+  const core = new Float64Array(blocked ? 0 : references.length * width);
+  if (!blocked) {
+    references.forEach((reference, row) => {
+      for (let column = 0; column < width; column += 1) {
+        core[row * width + column] = reference.weights[policy.fromRank - 1 + column]!;
+      }
+    });
+  }
+  const memo = new Map<string, { closeness: number; similarCount: number }>();
+  /** The score depends only on the compared ranks, so rosters sharing them are compared once. */
+  const compare = (weights: readonly number[]): { closeness: number; similarCount: number } => {
+    const from = policy.fromRank - 1;
+    const key = weights.slice(from, policy.toRank).join(",");
+    let result = memo.get(key);
+    if (result) return result;
+    let closeness = 0;
+    let similarCount = 0;
+    for (let row = 0, offset = 0; row < references.length; row += 1) {
+      let total = 0;
+      for (let column = 0; column < width; column += 1, offset += 1) {
+        total += Math.abs(weights[from + column]! - core[offset]!);
+      }
+      const distance = total / width;
+      if (distance <= policy.similarDistance) similarCount += 1;
+      closeness += Math.exp(-0.5 * (distance / policy.closenessScale) ** 2);
+    }
+    result = { closeness, similarCount };
+    if (memo.size < MAX_MEMOIZED_ROSTERS) memo.set(key, result);
+    return result;
+  };
+
   const evaluate = (members: readonly CompoScoringMember[]): CompoRosterScore => {
     const count = members.length;
     if (blocked) return unknown(blocked, count);
-    const players = members.map((member) => identity(member.playerTag));
+    const players = members.map((member) => identityOf(member.playerTag));
     if (players.some((player) => !player)) return unknown("invalid_player_identity", count);
     if (new Set(players).size !== count) return unknown("duplicate_player", count);
     if (count > COMPO_ROSTER_SIZE) return unknown("roster_over_capacity", count);
@@ -304,13 +371,7 @@ export function createCompoRosterScorer(
     if (members.some((member) => classifyCompoWeight(scheme, member.weight) === null)) return unknown("unsupported_weight", count);
 
     const weights = sortHeaviestFirst(members.map((member) => member.weight!));
-    let closeness = 0;
-    let similarCount = 0;
-    for (const reference of references) {
-      const distance = compoRankDistance(weights, reference.weights, policy.fromRank, policy.toRank);
-      if (distance <= policy.similarDistance) similarCount += 1;
-      closeness += Math.exp(-0.5 * (distance / policy.closenessScale) ** 2);
-    }
+    const { closeness, similarCount } = compare(weights);
     const totalWeight = sum(weights);
     const topTenMeanWeight = topEndMean(weights);
     return {

@@ -191,7 +191,13 @@ export const ACTIVE_COMPO_WEIGHT_SCHEME: CompoWeightScheme = COMPO_WEIGHT_SCHEME
 /** Classify one integer weight into a factual bucket id; anything unsupported is null (UNKNOWN). */
 export function classifyCompoWeight(scheme: CompoWeightScheme, weight: number | null | undefined): string | null {
   if (typeof weight !== "number" || !Number.isInteger(weight) || weight < 0) return null;
-  return scheme.bands.find((band) => weight >= band.minInclusive && weight <= band.maxInclusive)?.bucket ?? null;
+  // A plain loop: roster scoring classifies millions of weights.
+  const { bands } = scheme;
+  for (let index = 0; index < bands.length; index += 1) {
+    const band = bands[index]!;
+    if (weight >= band.minInclusive && weight <= band.maxInclusive) return band.bucket;
+  }
+  return null;
 }
 
 function uniqueInOrder<T>(values: readonly T[]): T[] {
