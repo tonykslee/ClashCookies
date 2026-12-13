@@ -6,7 +6,8 @@
 
 export const DISPOSABLE_DATABASE_MARKER = "clashcookies:disposable-test-database";
 
-const DATABASE_NAME = /^heatmapref_regen_test(_[a-z0-9]+)?$/;
+/** Suites name their own dedicated database: `<base>` or `<base>_<suffix>`. */
+export type DisposableDatabaseBase = "heatmapref_regen_test" | "autorole_replay";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
 export class UnsafeTestDatabaseError extends Error {
@@ -17,7 +18,7 @@ export class UnsafeTestDatabaseError extends Error {
 }
 
 /** Returns the database name of an acceptable URL. */
-export function assertDisposableDatabaseUrl(value: string): string {
+export function assertDisposableDatabaseUrl(value: string, base: DisposableDatabaseBase = "heatmapref_regen_test"): string {
   let url: URL;
   try {
     url = new URL(value);
@@ -30,7 +31,7 @@ export function assertDisposableDatabaseUrl(value: string): string {
   // Parameters such as host or schema can redirect the connection or the reset.
   if (url.search || url.hash) throw new UnsafeTestDatabaseError("URL parameters are not allowed");
   const name = url.pathname.slice(1);
-  if (!DATABASE_NAME.test(name)) throw new UnsafeTestDatabaseError("the database name must be heatmapref_regen_test or heatmapref_regen_test_<suffix>");
+  if (!new RegExp(`^${base}(_[a-z0-9]+)?$`).test(name)) throw new UnsafeTestDatabaseError(`the database name must be ${base} or ${base}_<suffix>`);
   return name;
 }
 
@@ -47,8 +48,13 @@ export type TransactionalRawClient = {
  * Empties the named tables of the public schema, only after the connection that will run the TRUNCATE reports
  * the database named in the URL, the public schema and the marker an operator put on a disposable database.
  */
-export async function resetDisposableDatabase(client: TransactionalRawClient, url: string, tables: readonly string[]): Promise<void> {
-  const name = assertDisposableDatabaseUrl(url);
+export async function resetDisposableDatabase(
+  client: TransactionalRawClient,
+  url: string,
+  tables: readonly string[],
+  base?: DisposableDatabaseBase,
+): Promise<void> {
+  const name = assertDisposableDatabaseUrl(url, base);
   await client.$transaction(async (tx) => {
     let rows: unknown;
     try {

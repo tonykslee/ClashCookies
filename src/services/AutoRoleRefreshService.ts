@@ -4,6 +4,11 @@ import { formatError } from "../helper/formatError";
 import { dozzleLog } from "../helper/dozzleLogger";
 import { prisma } from "../prisma";
 import { CoCService } from "./CoCService";
+import {
+  AUTOROLE_MEMBER_STATE_BATCH_SIZE,
+  writeAutoRoleMemberStates,
+  type AutoRoleMemberStateWrite,
+} from "./AutoRoleMemberStatePersistence";
 import { mapWithConcurrency } from "./fwa-feeds/concurrency";
 import { isMirrorPollingMode } from "./PollingModeService";
 import {
@@ -2771,42 +2776,23 @@ function summarizeResultCounts(results: AutoRoleMemberApplyResult[]): {
   };
 }
 
-async function persistAutoRoleMemberState(input: {
+function buildAutoRoleMemberStateWrite(input: {
   guildId: string;
   evaluation: AutoRoleMemberEvaluation;
   result: AutoRoleMemberApplyResult;
   now: Date;
-}): Promise<void> {
+}): AutoRoleMemberStateWrite {
   const applied = input.result.status === "applied" || input.result.rolesAdded.length > 0 || input.result.rolesRemoved.length > 0;
-  await prisma.autoRoleMemberState.upsert({
-    where: {
-      guildId_discordUserId: {
-        guildId: input.guildId,
-        discordUserId: input.evaluation.discordUserId,
-      },
-    },
-    create: {
-      guildId: input.guildId,
-      discordUserId: input.evaluation.discordUserId,
-      lastEvaluatedAt: input.now,
-      lastAppliedAt:
-        input.result.status === "applied" || input.result.rolesAdded.length > 0 || input.result.rolesRemoved.length > 0
-          ? input.now
-          : null,
-      lastResultHash: input.evaluation.resultHash,
-      lastError: input.result.failureReasons.length > 0
-        ? input.result.failureReasons.join(" | ")
-        : input.result.skipReason ?? null,
-    },
-    update: {
-      lastEvaluatedAt: input.now,
-      ...(applied ? { lastAppliedAt: input.now } : {}),
-      lastResultHash: input.evaluation.resultHash,
-      lastError: input.result.failureReasons.length > 0
-        ? input.result.failureReasons.join(" | ")
-        : input.result.skipReason ?? null,
-    },
-  });
+  return {
+    guildId: input.guildId,
+    discordUserId: input.evaluation.discordUserId,
+    lastEvaluatedAt: input.now,
+    lastAppliedAt: applied ? input.now : null,
+    lastResultHash: input.evaluation.resultHash,
+    lastError: input.result.failureReasons.length > 0
+      ? input.result.failureReasons.join(" | ")
+      : input.result.skipReason ?? null,
+  };
 }
 
 function buildExclusionIndexes(snapshot: AutoRoleGuildStateSnapshot): {
@@ -2906,119 +2892,145 @@ async function runRefreshPass(input: {
   const { excludedUserIds, excludedRoleIds } = buildExclusionIndexes(input.snapshot);
 
   const memberResults: AutoRoleMemberApplyResult[] = [];
-  for (const userId of normalizeMemberIds(candidateUserIds)) {
-      const member = input.membersById.get(userId) ?? null;
-      if (!member) {
-        dozzleLog.warn(`[autorole] event=member_missing guild_id=${input.guildId} user_id=${userId} scope=${input.scope.kind}`);
-        memberResults.push({
-          discordUserId: userId,
-          status: "failed",
-          skipReason: null,
-          rolesAdded: [],
-          rolesRemoved: [],
-          nicknameStatus: "skipped",
-          nicknameReason: "member missing from guild fetch",
-          failureReasons: ["member missing from guild fetch"],
-          resultHash: `missing:${input.guildId}:${userId}:${input.scope.kind}`,
-        });
-        continue;
-      }
+  const pendingMemberStates: AutoRoleMemberStateWrite[] = [];
+  const flushMemberStates = async (): Promise<void> => {
+    if (pendingMemberStates.length > 0) {
+      await writeAutoRoleMemberStates(pendingMemberStates.splice(0));
+    }
+  };
+  // Skipped/no-op members are written in batches; changes and failures are written at once.
+  const recordMemberState = async (
+    evaluation: AutoRoleMemberEvaluation,
+    result: AutoRoleMemberApplyResult,
+  ): Promise<void> => {
+    const write = buildAutoRoleMemberStateWrite({ guildId: input.guildId, evaluation, result, now });
+    if (result.status !== "skipped") {
+      await writeAutoRoleMemberStates([write]);
+      return;
+    }
+    pendingMemberStates.push(write);
+    if (pendingMemberStates.length >= AUTOROLE_MEMBER_STATE_BATCH_SIZE) {
+      await flushMemberStates();
+    }
+  };
 
-      const exclusionSkipReason = resolveExclusionSkipReason({
-        member,
-        excludedUserIds,
-        excludedRoleIds,
-      });
-      if (exclusionSkipReason) {
-        dozzleLog.debug(
-          `[autorole] event=skip guild_id=${input.guildId} scope=${input.scope.kind} user_id=${userId} skip_reason=${exclusionSkipReason}`,
-        );
-        const skippedResult: AutoRoleMemberApplyResult = {
-          discordUserId: userId,
-          status: "skipped",
-          skipReason: exclusionSkipReason,
-          rolesAdded: [],
-          rolesRemoved: [],
-          nicknameStatus: "skipped",
-          nicknameReason: "excluded from autorole",
-          failureReasons: [],
-          resultHash: `excluded:${input.guildId}:${userId}:${input.scope.kind}`,
-        };
-        memberResults.push(skippedResult);
-        await persistAutoRoleMemberState({
-          guildId: input.guildId,
-          evaluation: {
+  try {
+    for (const userId of normalizeMemberIds(candidateUserIds)) {
+        const member = input.membersById.get(userId) ?? null;
+        if (!member) {
+          dozzleLog.warn(`[autorole] event=member_missing guild_id=${input.guildId} user_id=${userId} scope=${input.scope.kind}`);
+          memberResults.push({
             discordUserId: userId,
-            skipReason: exclusionSkipReason,
-            desiredManagedRoleIds: [],
-            matchedRuleIds: [],
-            primaryPlayerTag: null,
-            primaryPlayerName: null,
-            resultHash: skippedResult.resultHash,
-          },
-          result: skippedResult,
-          now,
+            status: "failed",
+            skipReason: null,
+            rolesAdded: [],
+            rolesRemoved: [],
+            nicknameStatus: "skipped",
+            nicknameReason: "member missing from guild fetch",
+            failureReasons: ["member missing from guild fetch"],
+            resultHash: `missing:${input.guildId}:${userId}:${input.scope.kind}`,
+          });
+          continue;
+        }
+
+        const exclusionSkipReason = resolveExclusionSkipReason({
+          member,
+          excludedUserIds,
+          excludedRoleIds,
         });
-        continue;
-      }
+        if (exclusionSkipReason) {
+          dozzleLog.debug(
+            `[autorole] event=skip guild_id=${input.guildId} scope=${input.scope.kind} user_id=${userId} skip_reason=${exclusionSkipReason}`,
+          );
+          const skippedResult: AutoRoleMemberApplyResult = {
+            discordUserId: userId,
+            status: "skipped",
+            skipReason: exclusionSkipReason,
+            rolesAdded: [],
+            rolesRemoved: [],
+            nicknameStatus: "skipped",
+            nicknameReason: "excluded from autorole",
+            failureReasons: [],
+            resultHash: `excluded:${input.guildId}:${userId}:${input.scope.kind}`,
+          };
+          memberResults.push(skippedResult);
+          await recordMemberState(
+            {
+              discordUserId: userId,
+              skipReason: exclusionSkipReason,
+              desiredManagedRoleIds: [],
+              matchedRuleIds: [],
+              primaryPlayerTag: null,
+              primaryPlayerName: null,
+              resultHash: skippedResult.resultHash,
+            },
+            skippedResult,
+          );
+          continue;
+        }
 
-      const linkedAccounts = input.linkedAccountsByUserId.get(userId) ?? [];
-      const evaluation = autoRoleEvaluationService.evaluateMember({
-        config: input.snapshot.config,
-        rules: input.snapshot.rules,
-        managedRoleIds,
-        member,
-        linkedAccounts,
-        playerCurrentByTag: input.playerCurrentByTag,
-        clanMembershipByTag: input.clanMembershipIndex,
-        trackedClanScope: input.trackedMembershipScope,
-        trackedClans: input.trackedClans,
-        preferCurrentClanTagForClanRules: input.preferCurrentClanTagForClanRules ?? false,
-        trackedClanMembershipAuthoritative: input.trackedClanMembershipAuthoritative ?? false,
-        now: input.now,
-      });
-      dozzleLog.trace(
-        `[autorole] event=evaluate guild_id=${input.guildId} scope=${input.scope.kind} user_id=${userId} skip_reason=${evaluation.skipReason ?? "none"} desired_roles=${evaluation.desiredManagedRoleIds.join(",") || "none"} primary_player=${evaluation.primaryPlayerTag ?? "none"}`,
-      );
-
-      const memberSuppressedRoleIds = new Set([
-        ...suppressRemovalRoleIds,
-        ...collectUncertainLeagueRemovalSuppression({
-          snapshot: input.snapshot,
+        const linkedAccounts = input.linkedAccountsByUserId.get(userId) ?? [];
+        const evaluation = autoRoleEvaluationService.evaluateMember({
+          config: input.snapshot.config,
+          rules: input.snapshot.rules,
+          managedRoleIds,
+          member,
           linkedAccounts,
           playerCurrentByTag: input.playerCurrentByTag,
+          clanMembershipByTag: input.clanMembershipIndex,
+          trackedClanScope: input.trackedMembershipScope,
+          trackedClans: input.trackedClans,
+          preferCurrentClanTagForClanRules: input.preferCurrentClanTagForClanRules ?? false,
+          trackedClanMembershipAuthoritative: input.trackedClanMembershipAuthoritative ?? false,
           now: input.now,
-        }),
-      ]);
-      const result = await autoRoleApplyService.applyMember({
-        guildId: input.guildId,
-        config: input.snapshot.config,
-        managedRoleIds,
-        reconciledRoleIds: managedRoleIds,
-        rules: input.snapshot.rules,
-        member,
-        evaluation,
-        linkedAccounts,
-        playerCurrentByTag: input.playerCurrentByTag,
-        trackedClans: input.trackedClans,
-        clanRoleIds,
-        suppressRemovalRoleIds: memberSuppressedRoleIds,
-        suppressNicknameUpdate: input.suppressNicknameUpdate,
-        nicknameSuppressionReason: input.nicknameSuppressionReason,
-        trackedFwaMemberTags: input.trackedFwaMemberTags,
-        visitorRoleAvailable: input.visitorRoleAvailable,
-        visitorRoleAdditionsSuppressed: input.visitorRoleAdditionsSuppressed,
-        now: input.now,
-      });
+        });
+        dozzleLog.trace(
+          `[autorole] event=evaluate guild_id=${input.guildId} scope=${input.scope.kind} user_id=${userId} skip_reason=${evaluation.skipReason ?? "none"} desired_roles=${evaluation.desiredManagedRoleIds.join(",") || "none"} primary_player=${evaluation.primaryPlayerTag ?? "none"}`,
+        );
 
-      memberResults.push(result);
-      await persistAutoRoleMemberState({
-        guildId: input.guildId,
-        evaluation,
-        result,
-        now,
-      });
-    }
+        const memberSuppressedRoleIds = new Set([
+          ...suppressRemovalRoleIds,
+          ...collectUncertainLeagueRemovalSuppression({
+            snapshot: input.snapshot,
+            linkedAccounts,
+            playerCurrentByTag: input.playerCurrentByTag,
+            now: input.now,
+          }),
+        ]);
+        const result = await autoRoleApplyService.applyMember({
+          guildId: input.guildId,
+          config: input.snapshot.config,
+          managedRoleIds,
+          reconciledRoleIds: managedRoleIds,
+          rules: input.snapshot.rules,
+          member,
+          evaluation,
+          linkedAccounts,
+          playerCurrentByTag: input.playerCurrentByTag,
+          trackedClans: input.trackedClans,
+          clanRoleIds,
+          suppressRemovalRoleIds: memberSuppressedRoleIds,
+          suppressNicknameUpdate: input.suppressNicknameUpdate,
+          nicknameSuppressionReason: input.nicknameSuppressionReason,
+          trackedFwaMemberTags: input.trackedFwaMemberTags,
+          visitorRoleAvailable: input.visitorRoleAvailable,
+          visitorRoleAdditionsSuppressed: input.visitorRoleAdditionsSuppressed,
+          now: input.now,
+        });
+
+        memberResults.push(result);
+        await recordMemberState(evaluation, result);
+      }
+    await flushMemberStates();
+  } catch (error) {
+    // Keep what was already evaluated; the original error still fails the run.
+    await flushMemberStates().catch((flushError) => {
+      dozzleLog.warn(
+        `[autorole] event=member_state_flush_failed guild_id=${input.guildId} run_id=${input.runId} error=${formatError(flushError)}`,
+      );
+    });
+    throw error;
+  }
 
     const counts = summarizeResultCounts(memberResults);
     await prisma.autoRoleSyncRun.update({
@@ -3736,20 +3748,22 @@ export class AutoRoleRefreshService {
             refreshOutcome: userLinkedPlayerRefreshOutcome,
           });
           const counts = summarizeResultCounts([memberResult]);
-          await persistAutoRoleMemberState({
-            guildId: input.guildId,
-            evaluation: {
-              discordUserId: requestedUserId,
-              skipReason: null,
-              desiredManagedRoleIds: [],
-              matchedRuleIds: [],
-              primaryPlayerTag: null,
-              primaryPlayerName: null,
-              resultHash: memberResult.resultHash,
-            },
-            result: memberResult,
-            now: input.now,
-          });
+          await writeAutoRoleMemberStates([
+            buildAutoRoleMemberStateWrite({
+              guildId: input.guildId,
+              evaluation: {
+                discordUserId: requestedUserId,
+                skipReason: null,
+                desiredManagedRoleIds: [],
+                matchedRuleIds: [],
+                primaryPlayerTag: null,
+                primaryPlayerName: null,
+                resultHash: memberResult.resultHash,
+              },
+              result: memberResult,
+              now: input.now,
+            }),
+          ]);
           await prisma.autoRoleSyncRun.update({
             where: { id: run.id },
             data: {
