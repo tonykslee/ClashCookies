@@ -2,7 +2,9 @@ import { AutoRoleRuleType, type AutoRoleRule } from "@prisma/client";
 import type { AutoRoleGuildConfigSnapshot, AutoRoleEvaluationMemberLike, AutoRoleMemberEvaluation } from "./AutoRoleEvaluationService";
 import {
   autoRoleNicknameService,
+  buildAutoRoleNicknameTrackedClanIndex,
   cleanupTrackedClanNickname,
+  type AutoRoleNicknameTrackedClanIndex,
   type AutoRoleNicknameTrackedClanLike,
   normalizeNicknameTemplate,
 } from "./AutoRoleNicknameService";
@@ -43,6 +45,19 @@ export type AutoRoleApplyInput = {
   playerCurrentByTag: Map<string, PlayerCurrentLike>;
   trackedClans: AutoRoleNicknameTrackedClanLike[];
   now?: Date;
+  /** Built from the same config, rules, tracked clans and role sets; derived here when omitted. */
+  ruleIndex?: AutoRoleApplyRuleIndex;
+};
+
+export type AutoRoleApplyRuleIndex = {
+  rulesByRoleId: ReadonlyMap<string, AutoRoleRule[]>;
+  clanRulesByRoleId: ReadonlyMap<string, AutoRoleRule[]>;
+  clanRoleIds: ReadonlySet<string>;
+  reconciledRoleIds: ReadonlySet<string>;
+  memberRoleId: string;
+  visitorRoleId: string;
+  hasNicknameTemplate: boolean;
+  nicknameClans: AutoRoleNicknameTrackedClanIndex;
 };
 
 type AutoRoleApplyTrackedClanLike = AutoRoleNicknameTrackedClanLike & {
@@ -178,24 +193,49 @@ function pendingRemovalKey(roleId: string, ruleId: string): string {
   return `${roleId}:${ruleId}`;
 }
 
+/** Purpose: derive the member-independent lookups of one apply pass. */
+export function buildAutoRoleApplyRuleIndex(
+  input: Pick<
+    AutoRoleApplyInput,
+    "config" | "rules" | "trackedClans" | "managedRoleIds" | "clanRoleIds" | "reconciledRoleIds"
+  >,
+): AutoRoleApplyRuleIndex {
+  return {
+    rulesByRoleId: getEnabledRulesByRoleId(input.rules),
+    clanRulesByRoleId: getClanRulesByRoleId(input.rules),
+    clanRoleIds: collectClanRoleIds({
+      config: input.config,
+      rules: input.rules,
+      trackedClans: input.trackedClans as AutoRoleApplyTrackedClanLike[],
+      managedRoleIds: input.managedRoleIds,
+      clanRoleIds: input.clanRoleIds,
+    }),
+    reconciledRoleIds: normalizeRoleIds(input.reconciledRoleIds ?? input.managedRoleIds),
+    memberRoleId: String(input.config.familyRoleId ?? "").trim(),
+    visitorRoleId: String(input.config.nonMemberRoleId ?? "").trim(),
+    hasNicknameTemplate: Boolean(normalizeNicknameTemplate(input.config.nicknameTemplate)),
+    nicknameClans: buildAutoRoleNicknameTrackedClanIndex(input.trackedClans),
+  };
+}
+
 /** Purpose: apply the evaluated autorole state to one Discord member while respecting kill switch and stale-removal policy. */
 export class AutoRoleApplyService {
   async applyMember(input: AutoRoleApplyInput): Promise<AutoRoleMemberApplyResult> {
+    const ruleIndex = input.ruleIndex ?? buildAutoRoleApplyRuleIndex(input);
+    const { memberRoleId, visitorRoleId, clanRoleIds, rulesByRoleId, clanRulesByRoleId } = ruleIndex;
     const desiredManagedRoleIds = normalizeRoleIds(
       input.evaluation.desiredManagedRoleIds.filter(
         (roleId) =>
           input.managedRoleIds.has(roleId) &&
-          roleId !== String(input.config.nonMemberRoleId ?? "").trim() &&
-          roleId !== String(input.config.familyRoleId ?? "").trim(),
+          roleId !== visitorRoleId &&
+          roleId !== memberRoleId,
       ),
     );
     const suppressRemovalRoleIds = normalizeRoleIds(input.suppressRemovalRoleIds ?? new Set<string>());
-    const memberRoleId = String(input.config.familyRoleId ?? "").trim();
     const familyRoleDesiredDirectly =
       Boolean(memberRoleId) &&
       input.managedRoleIds.has(memberRoleId) &&
       input.evaluation.desiredManagedRoleIds.includes(memberRoleId);
-    const visitorRoleId = String(input.config.nonMemberRoleId ?? "").trim();
     const visitorRoleConfigured =
       Boolean(visitorRoleId) && input.config.nonMemberEnabled && input.managedRoleIds.has(visitorRoleId);
     const visitorRoleAvailable = input.visitorRoleAvailable ?? true;
@@ -212,13 +252,6 @@ export class AutoRoleApplyService {
     );
     const effectiveRoleIds = new Set(currentRoleIds);
     const currentManagedRoleIds = new Set([...currentRoleIds].filter((roleId) => input.managedRoleIds.has(roleId)));
-    const clanRoleIds = collectClanRoleIds({
-      config: input.config,
-      rules: input.rules,
-      trackedClans: input.trackedClans as AutoRoleApplyTrackedClanLike[],
-      managedRoleIds: input.managedRoleIds,
-      clanRoleIds: input.clanRoleIds,
-    });
 
     if (input.evaluation.skipReason) {
       return {
@@ -249,8 +282,6 @@ export class AutoRoleApplyService {
     }
 
     const now = input.now ?? new Date();
-    const rulesByRoleId = getEnabledRulesByRoleId(input.rules);
-    const clanRulesByRoleId = getClanRulesByRoleId(input.rules);
     const clanRoleRemovalDelayMinutes = normalizeClanRoleRemovalDelayMinutes(
       input.config.clanRoleRemovalDelayMinutes,
     );
@@ -386,7 +417,7 @@ export class AutoRoleApplyService {
         });
       }
     } else {
-      const reconciledRoleIds = normalizeRoleIds(input.reconciledRoleIds ?? input.managedRoleIds);
+      const { reconciledRoleIds } = ruleIndex;
       if (reconciledRoleIds.size > 0) {
         await prisma.autoRolePendingRemoval.deleteMany({
           where: {
@@ -463,7 +494,11 @@ export class AutoRoleApplyService {
         input.config.nicknameExcludeRoleIds?.find((roleId) => effectiveRoleIds.has(roleId)) ?? null;
       if (excludedNicknameRoleId) {
         nicknameReason = `nickname excluded by role ${excludedNicknameRoleId}`;
-        const cleanup = cleanupTrackedClanNickname(input.member.nickname ?? null, input.trackedClans);
+        const cleanup = cleanupTrackedClanNickname(
+          input.member.nickname ?? null,
+          input.trackedClans,
+          ruleIndex.nicknameClans,
+        );
         if (cleanup.removedSuffix) {
           try {
             if (typeof input.member.setNickname === "function") {
@@ -480,7 +515,7 @@ export class AutoRoleApplyService {
         }
       } else if (!input.config.applyNicknames) {
         nicknameReason = "nickname sync disabled";
-      } else if (!normalizeNicknameTemplate(input.config.nicknameTemplate)) {
+      } else if (!ruleIndex.hasNicknameTemplate) {
         nicknameReason = "nickname template not configured";
       } else {
         const nicknameResult = autoRoleNicknameService.renderNickname({
@@ -490,6 +525,7 @@ export class AutoRoleApplyService {
           linkedAccounts: input.linkedAccounts,
           playerCurrentByTag: input.playerCurrentByTag,
           trackedClans: input.trackedClans,
+          trackedClanIndex: ruleIndex.nicknameClans,
         });
 
         const renderedNickname = nicknameResult.renderedNickname;

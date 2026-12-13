@@ -2,6 +2,7 @@ import { Guild } from "discord.js";
 import { AutoRoleRunScope, AutoRoleRunTrigger, AutoRoleRuleType } from "@prisma/client";
 import { formatError } from "../helper/formatError";
 import { dozzleLog } from "../helper/dozzleLogger";
+import { redactLogText } from "../helper/logRedaction";
 import { prisma } from "../prisma";
 import { CoCService } from "./CoCService";
 import {
@@ -19,6 +20,7 @@ import {
 } from "./PlayerCurrentService";
 import {
   autoRoleApplyService,
+  buildAutoRoleApplyRuleIndex,
   type AutoRoleMemberApplyResult,
 } from "./AutoRoleApplyService";
 import {
@@ -27,6 +29,7 @@ import {
   type AutoRoleClanMembershipIndexRow,
   type AutoRoleMemberEvaluation,
   type AutoRoleTrackedClanLeadRole,
+  buildAutoRoleEvaluationRuleIndex,
 } from "./AutoRoleEvaluationService";
 import type { AutoRoleNicknameTrackedClanLike } from "./AutoRoleNicknameService";
 import { isKnownHomeVillageLeagueName, resolveHomeVillageLeagueObservation } from "./HomeVillageLeagueTaxonomy";
@@ -2629,10 +2632,14 @@ function collectPartialUserRefreshRemovalSuppression(input: {
 /** Purpose: preserve league roles when any eligible linked account lacks a known league observation. */
 function collectUncertainLeagueRemovalSuppression(input: {
   snapshot: AutoRoleGuildStateSnapshot;
+  leagueRoleIds: ReadonlySet<string>;
   linkedAccounts: PlayerLinkWithTrust[];
   playerCurrentByTag: Map<string, PlayerCurrentLike>;
   now: Date;
-}): Set<string> {
+}): ReadonlySet<string> {
+  if (input.leagueRoleIds.size === 0) {
+    return input.leagueRoleIds;
+  }
   const config = input.snapshot.config;
   const eligibleAccounts = input.linkedAccounts.filter((link) =>
     link.verificationStatus !== "REVOKED" &&
@@ -2653,12 +2660,103 @@ function collectUncertainLeagueRemovalSuppression(input: {
 
   // An unknown observation is not evidence that a managed league role became stale.
   // Keep other managed role families' normal removal semantics unchanged.
+  return input.leagueRoleIds;
+}
+
+function collectLeagueRoleIds(rules: AutoRoleRuleRecord[]): Set<string> {
   return new Set(
-    input.snapshot.rules
+    rules
       .filter((rule) => rule.enabled && rule.type === AutoRoleRuleType.LEAGUE)
       .map((rule) => String(rule.discordRoleId ?? "").trim())
       .filter(Boolean),
   );
+}
+
+const MAX_LOGGED_FAILURE_LENGTH = 200;
+const MAX_LOGGED_FAILURES_LENGTH = 600;
+// eslint-disable-next-line no-control-regex
+const LOG_LINE_BREAKS = /[\s\u0000-\u001F\u007F-\u009F]+/g;
+
+/**
+ * Purpose: render failure details as one quoted, redacted, bounded log field. Redaction runs on the
+ * full text before truncation so a cut cannot expose part of a secret, and again afterwards so a cut
+ * marker cannot make the logger's own redaction consume the closing quote.
+ */
+function formatFailureReasonField(failureReasons: string[]): string {
+  const bounded = (text: string, limit: number): string =>
+    text.length > limit ? `${text.slice(0, limit)}...` : text;
+  const joined = failureReasons
+    .map((reason) =>
+      bounded(
+        redactLogText(reason.replace(LOG_LINE_BREAKS, " ")).replace(/"/g, "'").replace(/\\/g, "/").trim(),
+        MAX_LOGGED_FAILURE_LENGTH,
+      ),
+    )
+    .join(" | ");
+  return `failure_reason="${redactLogText(bounded(joined, MAX_LOGGED_FAILURES_LENGTH))}"`;
+}
+
+/** Where a member pass is; `persist_batch` covers many members, so it names none. */
+type AutoRoleMemberPassStage = "evaluate" | "apply" | "persist" | "persist_batch";
+
+function formatMemberEvaluationLine(input: {
+  guildId: string;
+  scope: AutoRoleRefreshScope;
+  userId: string;
+  evaluation: AutoRoleMemberEvaluation | null;
+  detail: string;
+}): string {
+  const { evaluation } = input;
+  const evaluated = evaluation
+    ? ` skip_reason=${evaluation.skipReason ?? "none"} desired_roles=${evaluation.desiredManagedRoleIds.join(",") || "none"} primary_player=${evaluation.primaryPlayerTag ?? "none"}`
+    : "";
+  return `[autorole] event=evaluate guild_id=${input.guildId} scope=${input.scope.kind} user_id=${input.userId}${evaluated}${input.detail}`;
+}
+
+function formatMemberOutcomeFields(result: AutoRoleMemberApplyResult): string {
+  return ` roles_added=${result.rolesAdded.join(",") || "none"} roles_removed=${result.rolesRemoved.join(",") || "none"} nickname_status=${result.nicknameStatus}`;
+}
+
+type AutoRoleMemberPassTotals = {
+  stateWritten: number;
+  evaluated: number;
+  excluded: number;
+  missing: number;
+  evaluateMs: number;
+  applyMs: number;
+};
+
+/** Purpose: report one refresh pass's member outcomes in a single line, including aborted passes. */
+function formatMemberPassSummary(input: {
+  runId: string;
+  guildId: string;
+  scope: AutoRoleRefreshScope;
+  runTrigger: AutoRoleRunTrigger;
+  status: "completed" | "failed";
+  abortStage: AutoRoleMemberPassStage | null;
+  candidateCount: number;
+  results: AutoRoleMemberApplyResult[];
+  totals: AutoRoleMemberPassTotals;
+  durationMs: number;
+}): string {
+  const members = { applied: 0, unchanged: 0, failed: 0 };
+  const skipReasons = new Map<string, number>();
+  let rolesAdded = 0;
+  let rolesRemoved = 0;
+  let nicknamesChanged = 0;
+  for (const result of input.results) {
+    members[result.status === "skipped" ? "unchanged" : result.status] += 1;
+    rolesAdded += result.rolesAdded.length;
+    rolesRemoved += result.rolesRemoved.length;
+    if (result.nicknameStatus === "changed") nicknamesChanged += 1;
+    if (result.skipReason) {
+      const reason = result.skipReason.replace(/\s+/g, "_");
+      skipReasons.set(reason, (skipReasons.get(reason) ?? 0) + 1);
+    }
+  }
+  const skipSummary = [...skipReasons].sort().map(([reason, count]) => `${reason}:${count}`).join(",");
+  const { totals } = input;
+  return `[autorole] event=member_pass_summary run_id=${input.runId} guild_id=${input.guildId} scope=${input.scope.kind} run_trigger=${input.runTrigger} status=${input.status}${input.abortStage ? ` abort_stage=${input.abortStage}` : ""} candidate_count=${input.candidateCount} processed_count=${input.results.length} state_written_count=${totals.stateWritten} evaluated_count=${totals.evaluated} applied_count=${members.applied} unchanged_count=${members.unchanged} failed_count=${members.failed} excluded_count=${totals.excluded} missing_count=${totals.missing} roles_added=${rolesAdded} roles_removed=${rolesRemoved} nicknames_changed=${nicknamesChanged} skip_reasons=${skipSummary || "none"} duration_ms=${Math.round(input.durationMs)} evaluate_ms=${Math.round(totals.evaluateMs)} apply_ms=${Math.round(totals.applyMs)}`;
 }
 
 /** Purpose: build a failed user-refresh member result without running stale autorole evaluation. */
@@ -2890,14 +2988,52 @@ async function runRefreshPass(input: {
       managedRoleIds,
     });
   const { excludedUserIds, excludedRoleIds } = buildExclusionIndexes(input.snapshot);
-
+  // Member-independent lookups for this pass only; nothing is carried to another run.
+  const evaluationRuleIndex = buildAutoRoleEvaluationRuleIndex({
+    rules: input.snapshot.rules,
+    managedRoleIds,
+    trackedClans: input.trackedClans,
+  });
+  const applyRuleIndex = buildAutoRoleApplyRuleIndex({
+    config: input.snapshot.config,
+    rules: input.snapshot.rules,
+    trackedClans: input.trackedClans,
+    managedRoleIds,
+    clanRoleIds,
+    reconciledRoleIds: managedRoleIds,
+  });
+  const leagueRoleIds = collectLeagueRoleIds(input.snapshot.rules);
+  // Scheduled guild runs report unchanged and excluded members in the pass summary only.
+  const aggregateRoutineLogs =
+    input.scope.kind === "guild" && input.runTrigger === AutoRoleRunTrigger.SCHEDULED;
+  const orderedUserIds = normalizeMemberIds(candidateUserIds);
+  const totals: AutoRoleMemberPassTotals = {
+    stateWritten: 0,
+    evaluated: 0,
+    excluded: 0,
+    missing: 0,
+    evaluateMs: 0,
+    applyMs: 0,
+  };
+  const passStartedAt = performance.now();
   const memberResults: AutoRoleMemberApplyResult[] = [];
   const pendingMemberStates: AutoRoleMemberStateWrite[] = [];
+  // Counted only after a write resolves, so it can trail the processed members.
+  const writeMemberStates = async (writes: AutoRoleMemberStateWrite[]): Promise<void> => {
+    await writeAutoRoleMemberStates(writes);
+    totals.stateWritten += writes.length;
+  };
   const flushMemberStates = async (): Promise<void> => {
     if (pendingMemberStates.length > 0) {
-      await writeAutoRoleMemberStates(pendingMemberStates.splice(0));
+      await writeMemberStates(pendingMemberStates.splice(0));
     }
   };
+  let active: {
+    userId: string;
+    stage: AutoRoleMemberPassStage;
+    evaluation: AutoRoleMemberEvaluation | null;
+    result: AutoRoleMemberApplyResult | null;
+  } | null = null;
   // Skipped/no-op members are written in batches; changes and failures are written at once.
   const recordMemberState = async (
     evaluation: AutoRoleMemberEvaluation,
@@ -2905,19 +3041,43 @@ async function runRefreshPass(input: {
   ): Promise<void> => {
     const write = buildAutoRoleMemberStateWrite({ guildId: input.guildId, evaluation, result, now });
     if (result.status !== "skipped") {
-      await writeAutoRoleMemberStates([write]);
+      if (active) active.stage = "persist";
+      await writeMemberStates([write]);
       return;
     }
+    if (active) active.stage = "persist_batch";
     pendingMemberStates.push(write);
     if (pendingMemberStates.length >= AUTOROLE_MEMBER_STATE_BATCH_SIZE) {
       await flushMemberStates();
     }
   };
 
+  const logMemberPassSummary = (status: "completed" | "failed"): void => {
+    const line = formatMemberPassSummary({
+      runId: input.runId,
+      guildId: input.guildId,
+      scope: input.scope,
+      runTrigger: input.runTrigger,
+      status,
+      abortStage: status === "failed" ? (active?.stage ?? "persist_batch") : null,
+      candidateCount: orderedUserIds.length,
+      results: memberResults,
+      totals,
+      durationMs: performance.now() - passStartedAt,
+    });
+    if (status === "failed") {
+      dozzleLog.warn(line);
+    } else {
+      dozzleLog.info(line);
+    }
+  };
+
   try {
-    for (const userId of normalizeMemberIds(candidateUserIds)) {
+    for (const userId of orderedUserIds) {
+        active = { userId, stage: "evaluate", evaluation: null, result: null };
         const member = input.membersById.get(userId) ?? null;
         if (!member) {
+          totals.missing += 1;
           dozzleLog.warn(`[autorole] event=member_missing guild_id=${input.guildId} user_id=${userId} scope=${input.scope.kind}`);
           memberResults.push({
             discordUserId: userId,
@@ -2939,9 +3099,12 @@ async function runRefreshPass(input: {
           excludedRoleIds,
         });
         if (exclusionSkipReason) {
-          dozzleLog.debug(
-            `[autorole] event=skip guild_id=${input.guildId} scope=${input.scope.kind} user_id=${userId} skip_reason=${exclusionSkipReason}`,
-          );
+          totals.excluded += 1;
+          if (!aggregateRoutineLogs) {
+            dozzleLog.debug(
+              `[autorole] event=skip guild_id=${input.guildId} scope=${input.scope.kind} user_id=${userId} skip_reason=${exclusionSkipReason}`,
+            );
+          }
           const skippedResult: AutoRoleMemberApplyResult = {
             discordUserId: userId,
             status: "skipped",
@@ -2970,6 +3133,7 @@ async function runRefreshPass(input: {
         }
 
         const linkedAccounts = input.linkedAccountsByUserId.get(userId) ?? [];
+        const evaluateStartedAt = performance.now();
         const evaluation = autoRoleEvaluationService.evaluateMember({
           config: input.snapshot.config,
           rules: input.snapshot.rules,
@@ -2983,21 +3147,29 @@ async function runRefreshPass(input: {
           preferCurrentClanTagForClanRules: input.preferCurrentClanTagForClanRules ?? false,
           trackedClanMembershipAuthoritative: input.trackedClanMembershipAuthoritative ?? false,
           now: input.now,
+          ruleIndex: evaluationRuleIndex,
         });
-        dozzleLog.trace(
-          `[autorole] event=evaluate guild_id=${input.guildId} scope=${input.scope.kind} user_id=${userId} skip_reason=${evaluation.skipReason ?? "none"} desired_roles=${evaluation.desiredManagedRoleIds.join(",") || "none"} primary_player=${evaluation.primaryPlayerTag ?? "none"}`,
-        );
+        totals.evaluated += 1;
+        active.evaluation = evaluation;
+        if (!aggregateRoutineLogs) {
+          dozzleLog.trace(
+            formatMemberEvaluationLine({ guildId: input.guildId, scope: input.scope, userId, evaluation, detail: "" }),
+          );
+        }
+        const applyStartedAt = performance.now();
+        totals.evaluateMs += applyStartedAt - evaluateStartedAt;
 
-        const memberSuppressedRoleIds = new Set([
-          ...suppressRemovalRoleIds,
-          ...collectUncertainLeagueRemovalSuppression({
-            snapshot: input.snapshot,
-            linkedAccounts,
-            playerCurrentByTag: input.playerCurrentByTag,
-            now: input.now,
-          }),
-        ]);
-        const result = await autoRoleApplyService.applyMember({
+        const uncertainLeagueRoleIds = collectUncertainLeagueRemovalSuppression({
+          snapshot: input.snapshot,
+          leagueRoleIds,
+          linkedAccounts,
+          playerCurrentByTag: input.playerCurrentByTag,
+          now: input.now,
+        });
+        const memberSuppressedRoleIds = uncertainLeagueRoleIds.size === 0
+          ? suppressRemovalRoleIds
+          : new Set([...suppressRemovalRoleIds, ...uncertainLeagueRoleIds]);
+        const applyInput = {
           guildId: input.guildId,
           config: input.snapshot.config,
           managedRoleIds,
@@ -3016,19 +3188,52 @@ async function runRefreshPass(input: {
           visitorRoleAvailable: input.visitorRoleAvailable,
           visitorRoleAdditionsSuppressed: input.visitorRoleAdditionsSuppressed,
           now: input.now,
-        });
+          ruleIndex: applyRuleIndex,
+        };
+        active.stage = "apply";
+        const result = await autoRoleApplyService.applyMember(applyInput);
+        active.result = result;
+        totals.applyMs += performance.now() - applyStartedAt;
+        if (aggregateRoutineLogs && result.status !== "skipped") {
+          const failure = result.failureReasons.length > 0
+            ? ` ${formatFailureReasonField(result.failureReasons)}`
+            : "";
+          dozzleLog.trace(
+            formatMemberEvaluationLine({
+              guildId: input.guildId,
+              scope: input.scope,
+              userId,
+              evaluation,
+              detail: ` run_id=${input.runId} outcome=${result.status}${formatMemberOutcomeFields(result)}${failure}`,
+            }),
+          );
+        }
 
         memberResults.push(result);
         await recordMemberState(evaluation, result);
       }
+    active = null;
     await flushMemberStates();
+    logMemberPassSummary("completed");
   } catch (error) {
+    if (active && active.stage !== "persist_batch") {
+      dozzleLog.warn(
+        formatMemberEvaluationLine({
+          guildId: input.guildId,
+          scope: input.scope,
+          userId: active.userId,
+          evaluation: active.evaluation,
+          detail: ` run_id=${input.runId} outcome=error stage=${active.stage}${active.result ? formatMemberOutcomeFields(active.result) : ""} ${formatFailureReasonField([formatError(error)])}`,
+        }),
+      );
+    }
     // Keep what was already evaluated; the original error still fails the run.
     await flushMemberStates().catch((flushError) => {
       dozzleLog.warn(
         `[autorole] event=member_state_flush_failed guild_id=${input.guildId} run_id=${input.runId} error=${formatError(flushError)}`,
       );
     });
+    logMemberPassSummary("failed");
     throw error;
   }
 
