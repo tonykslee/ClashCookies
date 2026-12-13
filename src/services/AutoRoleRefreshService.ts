@@ -175,6 +175,90 @@ function formatDiscordMemberFetchRateLimitMessage(error: unknown): string {
     : "Discord rate-limited member fetching. Try again in about a minute.";
 }
 
+const GUILD_MEMBER_HYDRATION_IDLE_TIMEOUT_MS = 30_000;
+const GUILD_MEMBER_HYDRATION_MIN_INTERVAL_MS = 60_000;
+
+type GuildMemberHydrationState = {
+  inFlight: Promise<void> | null;
+  retryNotBeforeMs: number;
+};
+
+const guildMemberHydrationStates = new WeakMap<Guild, GuildMemberHydrationState>();
+
+/**
+ * Purpose: fill an incomplete guild-wide member cache with one bulk gateway request (opcode 8).
+ * Never throws: callers re-check cache coverage and keep the targeted fetch fallback.
+ * Concurrent callers share one request, and repeat requests wait out a cooldown.
+ */
+async function hydrateGuildMemberCacheForGuildRefresh(input: {
+  guild: Guild;
+  guildId: string;
+}): Promise<void> {
+  const initialCachedCount = getGuildCachedMembersMap(input.guild).size;
+  if (input.guild.memberCount <= initialCachedCount) {
+    return;
+  }
+
+  let state = guildMemberHydrationStates.get(input.guild);
+  if (!state) {
+    state = { inFlight: null, retryNotBeforeMs: 0 };
+    guildMemberHydrationStates.set(input.guild, state);
+  }
+
+  const startedAtMs = Date.now();
+  const log = (outcome: string, bulkRequestCount: 0 | 1, extra = ""): void => {
+    const cachedCount = getGuildCachedMembersMap(input.guild).size;
+    const coverageComplete = input.guild.memberCount <= cachedCount;
+    const message = `[autorole] event=member_hydration guild_id=${input.guildId} outcome=${outcome} duration_ms=${Date.now() - startedAtMs} bulk_request_count=${bulkRequestCount} guild_member_count=${input.guild.memberCount} initial_cached_count=${initialCachedCount} cached_count=${cachedCount} coverage_complete=${coverageComplete ? "true" : "false"}${extra}`;
+    if (coverageComplete) {
+      dozzleLog.info(message);
+      return;
+    }
+    dozzleLog.warn(message);
+  };
+
+  if (state.inFlight) {
+    await state.inFlight;
+    log("shared_in_flight", 0);
+    return;
+  }
+
+  if (startedAtMs < state.retryNotBeforeMs) {
+    log("skipped_cooldown", 0, ` retry_in_ms=${state.retryNotBeforeMs - startedAtMs}`);
+    return;
+  }
+
+  const activeState = state;
+  activeState.retryNotBeforeMs = startedAtMs + GUILD_MEMBER_HYDRATION_MIN_INTERVAL_MS;
+  activeState.inFlight = (async () => {
+    try {
+      const fetched = await input.guild.members.fetch({ time: GUILD_MEMBER_HYDRATION_IDLE_TIMEOUT_MS });
+      const fetchedCount = memberCollectionToMap(fetched as unknown as AutoRoleMemberCollectionLike).size;
+      log(
+        input.guild.memberCount <= getGuildCachedMembersMap(input.guild).size ? "complete" : "incomplete",
+        1,
+        ` fetched_count=${fetchedCount}`,
+      );
+    } catch (error) {
+      const retryAfterSeconds = Number((error as { data?: { retry_after?: unknown } } | null)?.data?.retry_after);
+      if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
+        activeState.retryNotBeforeMs = Math.max(
+          activeState.retryNotBeforeMs,
+          Date.now() + Math.ceil(retryAfterSeconds * 1000),
+        );
+      }
+      log(
+        isDiscordMemberFetchRateLimitError(error) ? "rate_limited" : "failed",
+        1,
+        ` error=${formatError(error)}`,
+      );
+    } finally {
+      activeState.inFlight = null;
+    }
+  })();
+  await activeState.inFlight;
+}
+
 async function loadGuildMembersByIds(input: {
   guild: Guild;
   userIds: Iterable<string>;
@@ -3451,6 +3535,7 @@ export class AutoRoleRefreshService {
           ]);
         }
 
+        await hydrateGuildMemberCacheForGuildRefresh({ guild: input.guild, guildId: input.guildId });
         const cachedMembersById = getGuildCachedMembersMap(input.guild);
         const cacheCoverageComplete = input.guild.memberCount <= cachedMembersById.size;
         const guildCandidateUserIds = cacheCoverageComplete
