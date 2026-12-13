@@ -51,6 +51,30 @@ class DeployProdTests(unittest.TestCase):
             patcher = patch.object(deploy_prod, name, side_effect=replacement)
             patcher.start()
             self.addCleanup(patcher.stop)
+        # An in-memory receiver release marker; the real commands have their own test.
+        self.real_release_slot = (deploy_prod._claim_release_slot, deploy_prod._release_release_slot, deploy_prod._record_release_mutation)
+        self.slot: list[str] = []
+        self.history: set[str] = set()
+
+        def claim(_config, operation_id, target_sha, _runner):
+            if self.slot:
+                raise deploy_prod.DeployProdError("another release is in flight or unresolved", deploy_prod.EXIT_RECONCILIATION)
+            if target_sha in self.history:
+                raise deploy_prod.DeployProdError("same-candidate deployment is not retryable", deploy_prod.EXIT_RECONCILIATION)
+            self.slot.append(operation_id)
+
+        def record(_config, operation_id, target_sha, _runner):
+            self.assertEqual(self.slot, [operation_id])
+            self.history.add(target_sha)
+
+        def free(_config, operation_id, _runner):
+            self.assertEqual(self.slot, [operation_id])
+            self.slot.clear()
+
+        for name, replacement in (("_claim_release_slot", claim), ("_release_release_slot", free), ("_record_release_mutation", record)):
+            patcher = patch.object(deploy_prod, name, side_effect=replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def _config(self, root: Path, *, activation_transport: str = "workflow") -> deploy_prod.DeployConfig:
         return deploy_prod.DeployConfig({"contract": deploy_prod.CONFIG_CONTRACT, "version": 1, "repository": "tonykslee/ClashCookies", "transport": {"delivery": "ssh", "activation": activation_transport, "workflow_name": "Deploy Production"}}, root / "config.json", root)
@@ -1119,7 +1143,7 @@ class DeployProdTests(unittest.TestCase):
             with self.assertRaisesRegex(deploy_prod.DeployProdError, "conflicts with preserved dispatch"):
                 deploy_prod._dispatch_workflow(config, "activate-conflict", target, runner, allow_dispatch=False, preserved_dispatch=preserved)
 
-    def _flow(self, directory: str, nonce: str, *, answers=None, migration_required: bool = False, dispatch_error: bool = False, verification_error: bool = False, expectation_error: Exception | None = None):
+    def _flow(self, directory: str, nonce: str, *, answers=None, migration_required: bool = False, dispatch_error: bool = False, verification_error: bool = False, expectation_error: Exception | None = None, automatic: bool = False):
         """Run the real orchestration with disposable receiver effects."""
         config, candidate, _ = self._fixture(Path(directory), nonce)
         identity = candidate["identity"]
@@ -1169,7 +1193,9 @@ class DeployProdTests(unittest.TestCase):
             code, failure = None, None
             with patch.object(deploy_prod, "resolve_candidate", return_value=candidate), patch.object(deploy_prod, "_verify_receiver_revision_policy", return_value=dict(PASSING_POLICY)), patch.object(deploy_prod, "_prepare_receiver_expectations", side_effect=expectation_error or effect("expectations", {"expected_identity": "/srv/e.json", "offline_expectation": "/srv/o.json"})), patch.object(deploy_prod.sender, "deliver_exact_artifact_over_ssh", side_effect=effect("delivery", delivery)), patch.object(deploy_prod, "_probe_binding", side_effect=binding_probe), patch.object(deploy_prod, "_publish_request", side_effect=effect("request", None)), patch.object(deploy_prod, "_dispatch_workflow", side_effect=dispatch), patch.object(deploy_prod, "_verify_final", side_effect=verify), contextlib.redirect_stderr(stderr):
                 try:
-                    code = deploy_prod.deploy(config, runner=runner, input_fn=answer)
+                    sha = candidate["targetSha"]
+                    with patch.object(deploy_prod, "_prepare_automatic_custody"), patch.object(deploy_prod, "_checkout_head_sha", return_value=sha), patch.object(deploy_prod, "_git_origin_main_sha", return_value=sha):
+                        code = deploy_prod.deploy(config, runner=runner, input_fn=answer, promoted_sha=sha if automatic else None)
                 except deploy_prod.DeployProdError as error:
                     failure = error
             return code, failure, stderr.getvalue()
@@ -1178,6 +1204,230 @@ class DeployProdTests(unittest.TestCase):
             return [json.loads(path.read_text(encoding="utf-8")) for path in sorted(config.custody_path("workspace").glob("activate-*/orchestration.json"))]
 
         return config, run, effects, prompts, manifests
+
+    def _automatic_flow(self, directory: str, nonce: str, **kwargs):
+        config, run, effects, prompts, manifests = self._flow(directory, nonce, automatic=True, answers=[], **kwargs)
+        config.receiver.update({"database_headroom_bytes": 1024, "host_headroom_bytes": 1024})
+        return config, run, effects, prompts, manifests
+
+    def test_automatic_release_never_prompts_and_frees_the_receiver_marker(self) -> None:
+        with TemporaryDirectory() as directory, patch.object(deploy_prod, "_assert_host_admission"), patch.object(deploy_prod, "_assert_backup_current", return_value={"finishedAt": "synthetic"}):
+            _config, run, effects, prompts, manifests = self._automatic_flow(directory, "auto")
+            code, failure, _stderr = run()
+            self.assertIsNone(failure)
+            self.assertEqual(code, deploy_prod.EXIT_OK)
+            self.assertEqual(prompts, [])
+            self.assertEqual(effects, ["expectations", "delivery", "request", "dispatch"])
+            self.assertEqual(self.slot, [])
+            self.assertEqual(manifests()[0]["releaseConfirmation"]["status"], "AUTOMATIC_GATES_PASSED")
+            self.assertEqual(manifests()[0]["invocationAuthorization"]["source"], "approved-main-promotion")
+
+    def test_automatic_gate_failures_change_nothing_on_the_receiver(self) -> None:
+        refusal = deploy_prod.DeployProdError("synthetic gate refusal", deploy_prod.EXIT_AUTHORIZATION)
+        added = {"inventorySha256": "c" * 64, "schemaSha256": "c" * 64, "migrationNames": ["20260101000000_base", "20261201000000_added"]}
+        for case in ("migration", "headroom", "admission", "backup", "dev-validation", "superseded-failure", "occupied"):
+            with self.subTest(case=case), TemporaryDirectory() as directory:
+                self.slot[:] = ["activate-held"] if case == "occupied" else []
+                self.candidate_migrations = added if case == "migration" else {"inventorySha256": "b" * 64, "schemaSha256": "b" * 64, "migrationNames": ["20260101000000_base"]}
+                validation = {**VALIDATION, "devPushRuns": {"Standard CI": "not-observed" if case == "dev-validation" else "success"}}
+                if case == "superseded-failure":
+                    validation["supersededFailures"] = [{"workflow": "ci.yml", "runId": 7, "sha": "e" * 40}]
+                with patch.object(deploy_prod, "_assert_release_current", return_value=validation), patch.object(deploy_prod, "_assert_host_admission", side_effect=refusal if case == "admission" else None), patch.object(deploy_prod, "_assert_backup_current", side_effect=refusal if case == "backup" else None, return_value={}):
+                    config, run, effects, prompts, manifests = self._automatic_flow(directory, case)
+                    if case == "headroom":
+                        config.receiver["host_headroom_bytes"] = 0
+                    _code, failure, _stderr = run()
+                self.assertIsNotNone(failure)
+                self.assertEqual((effects, prompts), ([], []))
+                self.assertEqual([item["mutationStarted"] for item in manifests()], [False])
+                self.assertEqual(self.slot, ["activate-held"] if case == "occupied" else [])
+
+    def test_uncertain_release_keeps_the_marker_and_blocks_a_fresh_runner(self) -> None:
+        with TemporaryDirectory() as directory, TemporaryDirectory() as fresh, patch.object(deploy_prod, "_assert_host_admission"), patch.object(deploy_prod, "_assert_backup_current", return_value={}):
+            _config, run, _effects, _prompts, _manifests = self._automatic_flow(directory, "uncertain", dispatch_error=True)
+            _code, failure, _stderr = run()
+            self.assertEqual(failure.code, deploy_prod.EXIT_RECONCILIATION)
+            held = list(self.slot)
+            self.assertEqual(len(held), 1)
+            # A new runner and the manual launcher have no local history of it.
+            for automatic in (True, False):
+                (Path(fresh) / str(automatic)).mkdir()
+                _config, run, effects, _prompts, _manifests = self._flow(str(Path(fresh) / str(automatic)), f"next-{automatic}", automatic=automatic)
+                _config.receiver.update({"database_headroom_bytes": 1, "host_headroom_bytes": 1})
+                _code, failure, _stderr = run()
+                self.assertIsNotNone(failure)
+                self.assertEqual(effects, [])
+                self.assertEqual(self.slot, held)
+
+    def test_mutated_sha_stays_refused_after_the_marker_is_cleared(self) -> None:
+        for first, second in ((False, True), (True, False)):
+            with self.subTest(first_automatic=first), TemporaryDirectory() as directory, patch.object(deploy_prod, "_assert_host_admission"), patch.object(deploy_prod, "_assert_backup_current", return_value={}):
+                self.slot.clear()
+                self.history.clear()
+
+                def attempt(name: str, nonce: str, automatic: bool, **kwargs):
+                    root = Path(directory) / name
+                    root.mkdir()
+                    config, run, effects, _prompts, _manifests = self._flow(str(root), nonce, automatic=automatic, **kwargs)
+                    config.receiver.update({"database_headroom_bytes": 1, "host_headroom_bytes": 1})
+                    return run()[1], effects
+
+                failure, _effects = attempt("first", "mutated", first, dispatch_error=True)
+                self.assertIsNotNone(failure)
+                self.slot.clear()  # reconciled and cleared by the owner
+                failure, effects = attempt("same", "mutated", second)
+                self.assertIn("not retryable", str(failure))
+                self.assertEqual((effects, self.slot), ([], []))
+                failure, effects = attempt("different", "fresh-revision", second)
+                self.assertIsNone(failure)
+                self.assertIn("dispatch", effects)
+
+    def test_automatic_release_refuses_a_superseded_promotion(self) -> None:
+        with TemporaryDirectory() as directory:
+            config = self._config(Path(directory))
+            sha, newer = "a" * 40, "b" * 40
+            for head, main_sha, promoted, message in ((sha, newer, sha, "superseded"), (newer, sha, sha, "checked-out revision"), (sha, sha, "", "GITHUB_SHA")):
+                with self.subTest(message=message), patch.object(deploy_prod, "_checkout_head_sha", return_value=head), patch.object(deploy_prod, "_git_origin_main_sha", return_value=main_sha), self.assertRaisesRegex(deploy_prod.DeployProdError, message):
+                    deploy_prod._assert_promoted_revision(config, promoted, deploy_prod._run)
+
+    def test_release_is_revalidated_after_taking_ownership(self) -> None:
+        refusal = deploy_prod.DeployProdError("origin/main moved after this release was selected", deploy_prod.EXIT_BLOCKED)
+        for case in ("moved-main", "incumbent"):
+            for automatic in (False, True):
+                with self.subTest(case=case, automatic=automatic), TemporaryDirectory() as directory, patch.object(deploy_prod, "_assert_host_admission") as admission, patch.object(deploy_prod, "_assert_backup_current", return_value={}):
+                    config, run, effects, _prompts, manifests = self._flow(directory, "stale", automatic=automatic)
+                    config.receiver.update({"database_headroom_bytes": 1, "host_headroom_bytes": 1})
+
+                    def release(*_args):
+                        if case == "moved-main" and self.slot:
+                            raise refusal
+                        return dict(VALIDATION)
+
+                    def incumbent(*_args):
+                        value = {**self.incumbent, "release": "f" * 64} if case == "incumbent" and self.slot else self.incumbent
+                        return {"status": "PASS", "checks": [], "incumbent": value}
+
+                    with patch.object(deploy_prod, "_assert_release_current", side_effect=release), patch.object(deploy_prod, "_inspect_incumbent", side_effect=incumbent):
+                        _code, failure, _stderr = run()
+                    self.assertIsNotNone(failure)
+                    self.assertEqual((effects, self.slot, self.history), ([], [], set()))
+                    self.assertEqual([item["mutationStarted"] for item in manifests()], [False])
+                    admission.assert_not_called()
+
+    def test_backup_gate_requires_a_recent_successful_run_and_its_off_host_object(self) -> None:
+        timer = "ActiveState=active\nUnitFileState=enabled\n"
+        service = "ActiveState=inactive\nResult=success\nExecMainStatus=0\nExecMainStartTimestamp=Sun 2026-12-13 02:18:17 UTC\nExecMainExitTimestamp=Sun 2026-12-13 02:18:35 UTC\n"
+        now = datetime(2026, 12, 13, 9, 0, tzinfo=timezone.utc)
+        with TemporaryDirectory() as directory:
+            config = self._config(Path(directory))
+            commands: list[list[str]] = []
+
+            def check(units: str, *, monitor_code: int = 0, when: datetime = now):
+                def runner(command, **_kwargs):
+                    if "backup-freshness-monitor.js" in " ".join(map(str, command)):
+                        commands.append(list(command))
+                        return deploy_prod.CommandResult(monitor_code, "", "[backup-freshness] failure code=stale_object\n" if monitor_code else "")
+                    return deploy_prod.CommandResult(0, units, "")
+                with patch.object(deploy_prod, "_ssh_args", return_value=["ssh"]):
+                    return deploy_prod._assert_backup_current(config, runner, now=when)
+
+            self.assertEqual(check(f"{timer}---\n{service}"), {"startedAt": "2026-12-13T02:18:17Z", "finishedAt": "2026-12-13T02:18:35Z"})
+            self.assertEqual(commands[-1][-3:], ["--captured-between", "2026-12-13T02:18:17Z", "2026-12-13T02:18:35Z"])
+            for units, kwargs in (
+                (f"{timer.replace('enabled', 'disabled')}---\n{service}", {}),
+                (f"{timer}---\n{service.replace('Result=success', 'Result=exit-code')}", {}),
+                (f"{timer}---\nActiveState=inactive\nResult=success\nExecMainStatus=0\nExecMainStartTimestamp=\nExecMainExitTimestamp=\n", {}),
+                (f"{timer}---\n{service}", {"when": now + timedelta(days=2)}),
+                (f"{timer}---\n{service}", {"monitor_code": 1}),
+            ):
+                with self.subTest(units=units, kwargs=kwargs), self.assertRaises(deploy_prod.DeployProdError):
+                    check(units, **kwargs)
+
+    def test_automatic_custody_requires_the_receivers_routine_key(self) -> None:
+        with TemporaryDirectory() as directory:
+            config, _candidate, _key = self._fixture(Path(directory))
+            answer = {"version": 2, "routineKeyId": config.local["signing_key_id"], "routineKeyFingerprint": config.local["signing_key_fingerprint"], "allowlist": base64.b64encode(b"receiver-allowlist").decode("ascii")}
+            for changed in ({"version": 1}, {"routineKeyId": "owner"}, {"routineKeyFingerprint": "0" * 64}):
+                with self.subTest(changed=changed), patch.object(deploy_prod, "_remote", return_value=deploy_prod.CommandResult(0, json.dumps({**answer, **changed}), "")), self.assertRaises(deploy_prod.DeployProdError):
+                    deploy_prod._prepare_automatic_custody(config, deploy_prod._run)
+            with patch.object(deploy_prod, "_remote", return_value=deploy_prod.CommandResult(0, json.dumps(answer), "")):
+                deploy_prod._prepare_automatic_custody(config, deploy_prod._run)
+            self.assertEqual(config.operator_path("allowlist").read_bytes(), b"receiver-allowlist")
+
+    def test_runner_configuration_is_built_from_secrets_and_scrubs_them(self) -> None:
+        with TemporaryDirectory() as directory:
+            fixture, _candidate, private_key = self._fixture(Path(directory))
+            environment = {"SSH_HOST": "host.invalid", "SSH_USER": "deploy", "SSH_PRIVATE_KEY": "synthetic-identity", "SSH_KNOWN_HOSTS": "synthetic-host-key", "SSH_PORT": "", "DEPLOY_ROUTINE_PRIVATE_KEY": Path(private_key).read_text(encoding="utf-8"), "DEPLOY_ROUTINE_KEY_ID": "routine-key", "DEPLOY_RECEIVER_CONFIG": json.dumps(fixture.receiver)}
+            path = deploy_prod.build_automatic_config(environment, Path(directory) / "runner", ROOT)
+            self.assertEqual(environment, {})
+            config = deploy_prod.load_config(path, ROOT)
+            self.assertEqual(config.local["ssh_port"], 22)
+            self.assertEqual(config.local["signing_key_id"], "routine-key")
+            self.assertRegex(config.local["signing_key_fingerprint"], r"^[0-9a-f]{64}$")
+            self.assertEqual(config.receiver, fixture.receiver)
+            with self.assertRaisesRegex(deploy_prod.DeployProdError, "DEPLOY_RECEIVER_CONFIG is not configured"):
+                deploy_prod.build_automatic_config({}, Path(directory) / "missing", ROOT)
+
+    def test_receiver_release_marker_commands_are_exclusive_and_owner_bound(self) -> None:
+        bash = shutil.which("bash") if os.name != "nt" else next((str(parent / "bin" / "bash.exe") for parent in Path(shutil.which("git") or "").parents if (parent / "bin" / "bash.exe").is_file()), None)
+        if not bash or not Path(bash).is_file():
+            self.skipTest("bash is required")
+        claim, free, record = self.real_release_slot
+        with TemporaryDirectory() as directory:
+            config = self._config(Path(directory))
+            # Receiver paths are POSIX; Git Bash names a Windows drive as /c/...
+            posix = Path(directory).as_posix()
+            config.receiver["activation_request_root"] = f"/{posix[0].lower()}{posix[2:]}" if os.name == "nt" else posix
+
+            def runner(command, **kwargs):
+                return deploy_prod._run([bash, "-c", command[-1]], **kwargs)
+
+            with patch.object(deploy_prod, "_ssh_args", return_value=["ssh"]):
+                claim(config, "activate-first", "a" * 40, runner)
+                with self.assertRaisesRegex(deploy_prod.DeployProdError, "activate-first " + "a" * 40):
+                    claim(config, "activate-second", "b" * 40, runner)
+                with self.assertRaises(deploy_prod.DeployProdError):
+                    free(config, "activate-second", runner)
+                free(config, "activate-first", runner)
+                claim(config, "activate-second", "b" * 40, runner)
+                record(config, "activate-second", "b" * 40, runner)
+                record(config, "activate-second", "b" * 40, runner)
+                with self.assertRaises(deploy_prod.DeployProdError):
+                    record(config, "activate-other", "b" * 40, runner)
+                free(config, "activate-second", runner)
+                with self.assertRaisesRegex(deploy_prod.DeployProdError, "not retryable.*activate-second"):
+                    claim(config, "activate-third", "b" * 40, runner)
+                self.assertFalse((Path(directory) / ".release-in-flight").exists())
+                # A crash mid-release leaves at worst an empty marker, which is reusable.
+                (Path(directory) / ".release-in-flight").mkdir()
+                claim(config, "activate-fourth", "c" * 40, runner)
+
+    def test_automatic_workflow_is_main_only_disabled_by_default_and_environment_scoped(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "auto-deploy-prod.yml").read_text(encoding="utf-8")
+        self.assertIn("on:\n  push:\n    branches: [main]\n\n", workflow)
+        self.assertIn("if: github.ref == 'refs/heads/main' && vars.AUTO_DEPLOY_ENABLED == 'true'", workflow)
+        self.assertIn("environment: production-deploy", workflow)
+        self.assertIn("group: auto-deploy-production", workflow)
+        self.assertIn("run: python3 scripts/deploy_prod.py --automatic", workflow)
+        self.assertNotIn("pull_request", workflow)
+        self.assertIn("environment: production-deploy", (ROOT / ".github" / "workflows" / "deploy-prod.yml").read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the host admission policy reads Linux /proc and cgroups")
+    def test_admission_probe_runs_the_wrapper_policy_without_taking_the_lock(self) -> None:
+        with TemporaryDirectory() as directory:
+            evidence = Path(directory) / "resources"
+            evidence.write_text("mem_available_mib=8192\nswap_total_mib=0\nswap_free_mib=0\nload_per_cpu_percent=0\nhost_pid_max=32768\nhost_pid_count=100\n", encoding="utf-8")
+            lock = Path(directory) / "lock"
+            environment = {"PATH": os.environ["PATH"], "HOME": directory, "CC_DEPLOY_ADMISSION_ONLY": "1", "DEPLOY_RESOURCE_ADMISSION_FILE": str(evidence), "DEPLOY_LOCK_FILE": str(lock)}
+            script = str(ROOT / "ops" / "deploy" / "deploy-prod.sh")
+            approved = subprocess.run(["bash", script], env=environment, capture_output=True, text=True, timeout=60)
+            self.assertEqual(approved.returncode, 0, approved.stderr)
+            self.assertIn("resource_admission=approved", approved.stdout + approved.stderr)
+            self.assertFalse(lock.exists())
+            evidence.write_text(evidence.read_text(encoding="utf-8").replace("mem_available_mib=8192", "mem_available_mib=512"), encoding="utf-8")
+            denied = subprocess.run(["bash", script], env=environment, capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertIn("resource_admission=denied reason=insufficient_memory", denied.stdout + denied.stderr)
 
     def test_declined_confirmation_changes_nothing_and_is_retryable(self) -> None:
         with TemporaryDirectory() as directory:
@@ -1209,6 +1459,8 @@ class DeployProdTests(unittest.TestCase):
     def test_unexpected_migration_requires_renewed_authorization(self) -> None:
         for answers, phase in ((["y", "n"], "reconciliation-required"), (["y", "y"], "verified")):
             with self.subTest(answers=answers), TemporaryDirectory() as directory:
+                self.slot.clear()  # each case is a separate receiver
+                self.history.clear()
                 _config, run, effects, prompts, manifests = self._flow(directory, "unexpected", answers=answers, migration_required=True)
                 run()
                 self.assertEqual(len(prompts), 2)
@@ -1219,6 +1471,8 @@ class DeployProdTests(unittest.TestCase):
     def test_unproven_activation_warns_and_is_never_redispatched(self) -> None:
         for case in ({"dispatch_error": True}, {"verification_error": True}):
             with self.subTest(case=case), TemporaryDirectory() as directory:
+                self.slot.clear()  # each case is a separate receiver
+                self.history.clear()
                 _config, run, effects, _prompts, manifests = self._flow(directory, "uncertain", **case)
                 _code, failure, stderr = run()
                 self.assertEqual(failure.code, deploy_prod.EXIT_RECONCILIATION)

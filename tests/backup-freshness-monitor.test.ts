@@ -110,6 +110,21 @@ describe("M7c backup freshness verifier", () => {
     })).rejects.toMatchObject({ code: "malformed_metadata" });
   });
 
+  it("ties a deployment check to the daily object of one capture window", async () => {
+    const api = fixtureApi({ "clashcookies-prod/daily/2026/11/01/": [file("daily")] });
+    const check = (start: string, end: string) =>
+      monitor.verifyFreshness(config, {
+        now: evaluationAt,
+        authorizeAccount: api.authorize,
+        listFiles: api.listFiles,
+        captureWindow: { start: new Date(start), end: new Date(end) },
+      });
+    await expect(check("2026-11-01T02:14:00Z", "2026-11-01T02:16:00Z")).resolves.toMatchObject({ date: "2026-11-01", classes: 1 });
+    await expect(check("2026-11-01T03:00:00Z", "2026-11-01T03:05:00Z")).rejects.toMatchObject({ code: "stale_object" });
+    expect(monitor.parseCaptureWindow([])).toBeNull();
+    expect(() => monitor.parseCaptureWindow(["--captured-between", "later", "2026-11-01T02:16:00Z"])).toThrow();
+  });
+
   it("rejects mismatched retention copies, malformed metadata, and weak retention", async () => {
     await expect(
       verify({

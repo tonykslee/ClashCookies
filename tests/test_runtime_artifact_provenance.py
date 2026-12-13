@@ -1252,6 +1252,33 @@ class RuntimeArtifactProvenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(provenance.ProvenanceError, "stale"):
             provenance.validate_independent_authorization(authorization, identity, revision_allowlist=authorization_allowlist(), now=datetime(2026, 11, 26, 12, tzinfo=timezone.utc))
 
+    def test_routine_key_authorizes_only_ordinary_forward_release(self) -> None:
+        identity = trusted_identity()
+        now = datetime(2026, 11, 25, 12, 30, tzinfo=timezone.utc)
+        forward = authorization_for(identity)
+        forward = replace(forward, signing_key_id="routine-key")
+        recovery = replace(authorization_for(identity, scope="recovery-release", recovery_context="operator-recovery", authorization_id="recovery-1"), signing_key_id="routine-key")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "owner").mkdir()
+            (root / "routine").mkdir()
+            _envelope, owner, _key = self._signed_envelope(root / "owner", authorization_for(identity))
+            envelope, routine, private_key = self._signed_envelope(root / "routine", forward)
+            trust = replace(owner, routine_public_key_path=routine.public_key_path, routine_key_id="routine-key", routine_public_key_sha256=routine.expected_public_key_sha256)
+            verified = provenance.verify_signed_authorization_record(envelope, trust, identity, authorization_allowlist(), now=now)
+            self.assertEqual(verified.signing_key_id, "routine-key")
+            self.assertTrue(provenance.routine_key_signed(envelope, trust))
+            # A receiver that has not provisioned the routine key refuses it.
+            with self.assertRaisesRegex(provenance.ProvenanceError, "independently trusted key"):
+                provenance.verify_signed_authorization_record(envelope, owner, identity, authorization_allowlist(), now=now)
+            record, signature = root / "recovery.json", root / "recovery.sig"
+            record.write_bytes(provenance.canonical_authorization_record(recovery))
+            subprocess.run([shutil.which("openssl"), "pkeyutl", "-sign", "-rawin", "-inkey", str(private_key), "-in", str(record), "-out", str(signature)], check=True, capture_output=True)
+            with self.assertRaisesRegex(provenance.ProvenanceError, "cannot authorize this scope"):
+                provenance.verify_signed_authorization_record(provenance.authorization_record_envelope(recovery, signature.read_bytes()), trust, identity, authorization_allowlist(), now=now)
+            with self.assertRaisesRegex(provenance.ProvenanceError, "must differ from the owner key"):
+                provenance.verify_signed_authorization_record(envelope, replace(trust, routine_public_key_sha256=owner.expected_public_key_sha256), identity, authorization_allowlist(), now=now)
+
     def test_recovery_authorization_is_signed_separately_and_not_forward_authority(self) -> None:
         identity = trusted_identity()
         recovery = authorization_for(identity, scope="recovery-release", recovery_context="operator-recovery-2026-11-25", authorization_id="recovery-1")

@@ -1166,10 +1166,12 @@ def _load_policy(path: Path, repository_root: Path, publication_root: Path, prep
     _private_file(path, "authorization policy")
     policy = _read_json(path, 256 * 1024, "authorization policy")
     fields = {"contract", "version", "repository", "destination", "artifact_class", "authorization_context", "public_key_path", "key_id", "key_fingerprint", "allowlist_path", "journal_path"}
-    _require(isinstance(policy, dict) and set(policy) == fields and policy["version"] == 1, "authorization policy is malformed")
+    _require(isinstance(policy, dict) and policy.get("version") in {1, 2}, "authorization policy is malformed")
+    routine = policy["version"] == 2
+    _require(set(policy) == (fields | provenance.ROUTINE_POLICY_FIELDS if routine else fields), "authorization policy is malformed")
     _require(policy["contract"] == "clashcookies.receiver-authorization-policy", "authorization policy contract is unsupported")
     _require(policy["repository"] == provenance.RELEASE_REPOSITORY and policy["destination"] == str(publication_root) and policy["artifact_class"] == provenance.PRODUCTION_CANDIDATE_ARTIFACT_CLASS and policy["authorization_context"] == provenance.OWNER_APPROVED_CANDIDATE_AUTHORIZATION_CONTEXT, "authorization policy is bound to the wrong domain")
-    paths = {key: Path(policy[key]) for key in ("public_key_path", "allowlist_path", "journal_path")}
+    paths = {key: Path(policy[key]) for key in ("public_key_path", "allowlist_path", "journal_path", *(("routine_public_key_path",) if routine else ()))}
     forbidden_roots = {
         "mutable checkout": repository_root,
         "retained-evidence root": publication_root,
@@ -1192,6 +1194,10 @@ def _load_policy(path: Path, repository_root: Path, publication_root: Path, prep
     _private_file(paths["public_key_path"], "authorization public key")
     _private_file(paths["allowlist_path"], "authorization revision allowlist")
     _private_dir(paths["journal_path"], "authorization replay journal")
+    if routine:
+        _private_file(paths["routine_public_key_path"], "routine authorization public key")
+        _require(bool(re.fullmatch(r"[A-Za-z0-9._:+@-]{1,128}", policy["routine_key_id"])), "routine authorization key ID is malformed")
+        _require(bool(SHA256_RE.fullmatch(policy["routine_key_fingerprint"])), "routine authorization key fingerprint is malformed")
     public_key_raw, _ = _stable_file(paths["public_key_path"], provenance.MAX_AUTHORIZATION_PUBLIC_KEY_BYTES, "authorization public key")
     _require(public_key_raw, "authorization public key is empty")
     allowlist_value = _read_json(paths["allowlist_path"], 256 * 1024, "authorization revision allowlist")
@@ -1202,7 +1208,7 @@ def _load_policy(path: Path, repository_root: Path, publication_root: Path, prep
         _fail(f"authorization revision allowlist is invalid: {error}")
     _require(bool(re.fullmatch(r"[A-Za-z0-9._:+@-]{1,128}", policy["key_id"])), "authorization key ID is malformed")
     _require(bool(SHA256_RE.fullmatch(policy["key_fingerprint"])), "authorization key fingerprint is malformed")
-    trust = provenance.AuthorizationTrustConfig(paths["public_key_path"], policy["key_id"], policy["key_fingerprint"], repository_root)
+    trust = provenance.AuthorizationTrustConfig(paths["public_key_path"], policy["key_id"], policy["key_fingerprint"], repository_root, paths.get("routine_public_key_path"), policy.get("routine_key_id"), policy.get("routine_key_fingerprint"))
     return trust, allowlist, paths["allowlist_path"], paths["journal_path"]
 
 
@@ -1676,7 +1682,7 @@ def prepare_immutable_runtime(*, publication_root: Path, prepared_root: Path, re
     # Protect the publication and verifier temporary files before retained
     # authority verification creates its bounded archive/trusted-root copies.
     _assert_preparation_retained_verification_storage(storage_paths, publication_root, identity, source_estimate, image_observation, legacy_image_observation, database_headroom_bytes, host_headroom_bytes)
-    store.verify_retained_offline(identity_sha256, trusted_root=trusted_root, trusted_root_version=trusted_root_version, authorization_public_key=trust.public_key_path, authorization_key_id=trust.expected_key_id, authorization_key_fingerprint=trust.expected_public_key_sha256, authorization_allowlist=allowlist_path)
+    store.verify_retained_offline(identity_sha256, trusted_root=trusted_root, trusted_root_version=trusted_root_version, authorization_public_key=trust.public_key_path, authorization_key_id=trust.expected_key_id, authorization_key_fingerprint=trust.expected_public_key_sha256, authorization_allowlist=allowlist_path, authorization_trust=trust)
     # The retained verifier has cleaned up before this second gate. Protect
     # the separate archive-measurement peak before creating its snapshots.
     _assert_preparation_measurement_storage(storage_paths, publication_root, identity, source_estimate, image_observation, legacy_image_observation, database_headroom_bytes, host_headroom_bytes)

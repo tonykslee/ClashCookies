@@ -2353,7 +2353,7 @@ class RetentionStore:
                 os.close(release_fd)
             os.close(parent_fd)
 
-    def verify_retained_offline(self, identity_sha256: str, *, trusted_root: Path, trusted_root_version: str, verifier_version: str | None = None, authorization_public_key: Path | None = None, authorization_key_id: str | None = None, authorization_key_fingerprint: str | None = None, authorization_allowlist: Path | None = None, excluded_roots: tuple[Path, ...] = (), assume_locked: bool = False) -> dict[str, Any]:
+    def verify_retained_offline(self, identity_sha256: str, *, trusted_root: Path, trusted_root_version: str, verifier_version: str | None = None, authorization_public_key: Path | None = None, authorization_key_id: str | None = None, authorization_key_fingerprint: str | None = None, authorization_allowlist: Path | None = None, excluded_roots: tuple[Path, ...] = (), assume_locked: bool = False, authorization_trust: Any | None = None) -> dict[str, Any]:
         """Re-verify retained evidence without reserving or consuming authority.
 
         Candidate authorization is checked against the owner-supplied key and
@@ -2418,6 +2418,10 @@ class RetentionStore:
                     )
                     provenance.validate_authorization_revision_allowlist(allowlist)
                     trust = provenance.AuthorizationTrustConfig(authorization_public_key, authorization_key_id, authorization_key_fingerprint, self.repository_root)
+                    if authorization_trust is not None:
+                        # Adds only the routine key; the owner key stays the one named above.
+                        _require((authorization_trust.public_key_path, authorization_trust.expected_key_id, authorization_trust.expected_public_key_sha256) == (authorization_public_key, authorization_key_id, authorization_key_fingerprint), "historical authorization trust is contradictory")
+                        trust = provenance.AuthorizationTrustConfig(authorization_public_key, authorization_key_id, authorization_key_fingerprint, self.repository_root, authorization_trust.routine_public_key_path, authorization_trust.routine_key_id, authorization_trust.routine_public_key_sha256)
                     historical_authorization = provenance.verify_signed_authorization_record(envelope, trust, candidate_identity, allowlist, historical=True)
                 except (TypeError, provenance.ProvenanceError) as error:
                     _fail(f"retained candidate authorization is invalid: {error}")

@@ -96,6 +96,15 @@ class DurableActivationBoundaryTests(unittest.TestCase):
         persisted = tx.store.begin_activation.call_args.kwargs["migration"]
         self.assertIn("compatibility", persisted)
 
+        # The machine key can never carry a migration into the database.
+        tx.trust = SimpleNamespace(routine_key_id="routine-key")
+        tx.store.begin_activation.reset_mock()
+        for delivery, activation_envelope in (({"signature": {"key_id": "routine-key"}}, {}), ({}, {"signature": {"key_id": "routine-key"}})):
+            tx.delivery_envelope = delivery
+            with self.assertRaisesRegex(Exception, "routine authorization key cannot activate a database migration"):
+                tx.begin(operation_id="operation", retry_key="retry", identity_sha256="a" * 64, preparation_metadata_sha256="b" * 64, envelope=activation_envelope, rollback_target=retention.LEGACY_BASELINE_ID, execution_mode="operational", migration=migration)
+        tx.store.begin_activation.assert_not_called()
+
     def test_advance_validates_forward_authority_before_delivery_consumption(self) -> None:
         tx = object.__new__(activation.ActivationTransaction)
         operation = {
