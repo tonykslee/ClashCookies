@@ -6,6 +6,7 @@ Read-only, server-to-server API served by the Dusk bot process. Tracking issue: 
 - Interactive documentation at `https://api.duskhq.xyz/docs` uses the same OpenAPI file
 - Synthetic examples for [commands](examples/commands.json), [FWA layouts](examples/fwa-layouts.json), and [member context](examples/member-context.json)
 - [Rising Dawn member integration](member-context.md) includes the Vercel adapter, ownership checks, and activation requirements
+- [Clans and rosters](clans-and-rosters.md) covers the directory and roster reads, their evidence rules and Vercel examples
 
 The hosted base URL is `https://api.duskhq.xyz/api/v1`. The listener is off by default. Member context requires its own credentials and authorized activation through the existing [HTTPS ingress runbook](../runbooks/dusk-api-https-ingress.md).
 
@@ -30,8 +31,11 @@ Keep credentials in server-side secrets. Authentication failures return `401`. T
 | `GET /api/v1/commands` | Slash command directory from the bot's registry and `/help` metadata |
 | `GET /api/v1/fwa/layouts?townhall=&type=&limit=` | Canonical FWA layouts with semantic freshness |
 | `GET /api/v1/members/me` | Signed-in Discord subject, RD membership, approved roles, canonical linked accounts and persisted profiles |
+| `GET /api/v1/clans?type=fwa\|cwl` | Tracked clan directory ([details](clans-and-rosters.md)) |
+| `GET /api/v1/clans/{tag}/members` | Member-restricted persisted clan roster |
+| `GET /api/v1/rosters`, `GET /api/v1/rosters/{id}` | Member-restricted published roster index and detail |
 
-Every request requires a scoped bearer key. Member context additionally requires a signed `Dusk-Identity` header.
+Every request requires a scoped bearer key. Member context and the member-restricted roster routes additionally require a signed `Dusk-Identity` header.
 
 ## Frontend integration
 
@@ -103,6 +107,7 @@ Handle these cases:
 | `DUSK_MEMBER_API_KEY` | unset | Dedicated bearer key for the member endpoint |
 | `DUSK_MEMBER_API_SIGNING_SECRET` | unset | Independent HS256 signing secret for Vercel's identity assertions |
 | `DUSK_MEMBER_API_ROLE_IDS` | unset | Comma-separated Discord role IDs approved for disclosure in the existing `GUILD_ID` |
+| `DUSK_API_ROSTER_ROLE_IDS` | unset | Comma-separated role IDs allowed to read rosters. Unset keeps those routes off |
 
 Generate a key:
 
@@ -132,4 +137,4 @@ Inside a container, the loopback default is reachable only from within that cont
 | URL / headers | 1024 characters / 8 KiB |
 | Request body | not accepted |
 
-Each request logs `[dusk-api] event=request` with request ID, route, status, code and duration. HTTP 5xx and partial source failures use `warn`. The `members_me` route can report `unavailable_sources` as a fixed list of `discord`, `links` or `profiles`. Partial failures count as failures in the existing `dusk_api` telemetry rollup even when the response includes useful evidence. Logs omit credentials, Discord and player identifiers, query values, addresses and payloads.
+Each request logs `[dusk-api] event=request` with request ID, route, status, code and duration. HTTP 5xx and partial source failures use `warn`. Routes are labeled `commands`, `fwa_layouts`, `clans`, `members_me`, `clan_members`, `rosters` or `roster_detail`, never with a tag or ID. The `members_me` route can report `unavailable_sources` as a fixed list of `discord`, `links` or `profiles`. Partial failures count as failures in the existing `dusk_api` telemetry rollup even when the response includes useful evidence. Logs omit credentials, Discord and player identifiers, query values, addresses and payloads.

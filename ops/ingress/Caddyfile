@@ -1,4 +1,4 @@
-# Dusk API HTTPS ingress. The three allowlisted GET routes authenticate in the bot.
+# Dusk API HTTPS ingress. The allowlisted GET routes authenticate in the bot.
 # Everything else is answered here and never reaches the bot. See docs/runbooks/dusk-api-https-ingress.md.
 #
 # DUSK_API_SITE      production: api.duskhq.xyz (Caddy obtains and renews the certificate itself)
@@ -50,7 +50,8 @@
 			}
 		}
 	}
-	log_append route {http.regexp.routes.1}
+	# Route labels are fixed names: clan tags and roster IDs in a path are never written.
+	log_append route {http.vars.route_label}
 
 	header {
 		-Server
@@ -66,9 +67,15 @@
 	}
 
 	# Case-sensitive exact match: no prefixes, no trailing slash, no case variants.
-	@routes path_regexp ^/api/v1/(commands|fwa/layouts|members/me)$
+	@routes path_regexp ^/api/v1/(commands|fwa/layouts|members/me|clans|rosters)$
+	@clanMembers path_regexp ^/api/v1/clans/[A-Za-z0-9]+/members$
+	@rosterDetail path_regexp ^/api/v1/rosters/[A-Za-z0-9_-]+$
+	vars @routes route_label {http.regexp.routes.1}
+	vars @clanMembers route_label clan_members
+	vars @rosterDetail route_label roster_detail
 
-	handle @routes {
+	@api path_regexp ^/api/v1/(commands|fwa/layouts|members/me|clans|rosters|clans/[A-Za-z0-9]+/members|rosters/[A-Za-z0-9_-]+)$
+	handle @api {
 		@notGet not method GET
 		handle @notGet {
 			header Allow GET

@@ -1,0 +1,59 @@
+{
+  "apiVersion": "v1",
+  "roster": {
+    "id": "synthetic-cwl-roster",
+    "type": "cwl",
+    "title": "Synthetic December CWL",
+    "clanTag": "#PQLG0289",
+    "lifecycleState": "OPEN",
+    "signupCount": 2,
+    "signupWindow": {
+      "open": true,
+      "visitorOpensAt": null,
+      "closesAt": "2026-12-31T00:00:00.000Z"
+    }
+  },
+  "groups": [
+    {
+      "id": "synthetic-group-confirmed",
+      "name": "Confirmed",
+      "signupCount": 1
+    },
+    {
+      "id": "synthetic-group-substitute",
+      "name": "Substitute",
+      "signupCount": 1
+    }
+  ],
+  "clanMembership": {
+    "status": "known",
+    "freshness": {
+      "status": "fresh",
+      "observedAt": "2026-12-12T17:00:00.000Z"
+    }
+  },
+  "cwl": {
+    "season": "2026-12",
+    "status": "observed",
+    "eventId": "synthetic-event",
+    "observedParticipantCount": 30,
+    "observedAt": "2026-12-12T16:00:00.000Z"
+  },
+  "signups": [
+    {
+      "playerTag": "#PYLQ0289",
+      "playerName": "Synthetic Archer",
+      "groupId": "synthetic-group-confirmed",
+      "currentClanMember": true,
+      "observedInCurrentCwlEvent": true
+    },
+    {
+      "playerTag": "#QGRJ0289",
+      "playerName": "Synthetic Builder",
+      "groupId": "synthetic-group-substitute",
+      "currentClanMember": false,
+      "observedInCurrentCwlEvent": false
+    }
+  ],
+  "nextCursor": null
+}

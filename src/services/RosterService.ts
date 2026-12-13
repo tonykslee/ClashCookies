@@ -6968,6 +6968,90 @@ export class RosterService {
     return rosterRows.map((row) => mapRosterSummaryRecord(row as RosterRecordLike & { _count: { groups: number; signups: number } }));
   }
 
+  /** Purpose: page one guild's published rosters, newest first, without hydrating their signups. */
+  async listPublishedGuildRosterPage(input: {
+    guildId: string;
+    rosterTypes: string[];
+    lifecycleStates: readonly RosterLifecycleState[];
+    take: number;
+    after?: { at: Date; key: string };
+  }) {
+    return prisma.roster.findMany({
+      where: {
+        guildId: input.guildId,
+        rosterType: { in: input.rosterTypes },
+        lifecycleState: { in: [...input.lifecycleStates] },
+        postedAt: { not: null },
+        ...(input.after
+          ? {
+              OR: [
+                { createdAt: { lt: input.after.at } },
+                { createdAt: input.after.at, id: { lt: input.after.key } },
+              ],
+            }
+          : {}),
+      },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: input.take,
+      select: {
+        id: true,
+        rosterType: true,
+        title: true,
+        clanTag: true,
+        lifecycleState: true,
+        endsAt: true,
+        visitorSignupOpensAt: true,
+        createdAt: true,
+        _count: { select: { signups: true } },
+      },
+    });
+  }
+
+  /**
+   * Purpose: read the groups, per-group counts and one signup page of a roster the caller has already
+   * scoped to its guild. Signup Discord identities are not selected.
+   */
+  async readRosterSignupPage(input: {
+    rosterId: string;
+    take: number;
+    after?: { at: Date; key: string };
+  }) {
+    const [groups, counts, signups] = await Promise.all([
+      prisma.rosterGroup.findMany({
+        where: { rosterId: input.rosterId },
+        orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
+        take: 50,
+        select: { id: true, key: true, name: true },
+      }),
+      prisma.rosterSignup.groupBy({
+        by: ["groupId"],
+        where: { rosterId: input.rosterId },
+        _count: { _all: true },
+      }),
+      prisma.rosterSignup.findMany({
+        where: {
+          rosterId: input.rosterId,
+          ...(input.after
+            ? {
+                OR: [
+                  { signedUpAt: { gt: input.after.at } },
+                  { signedUpAt: input.after.at, id: { gt: input.after.key } },
+                ],
+              }
+            : {}),
+        },
+        orderBy: [{ signedUpAt: "asc" }, { id: "asc" }],
+        take: input.take,
+        select: { id: true, playerTag: true, playerName: true, groupId: true, signedUpAt: true },
+      }),
+    ]);
+    return {
+      groups,
+      signups,
+      countByGroupId: new Map(counts.map((row) => [row.groupId, row._count._all])),
+    };
+  }
+
   async listRosterSignupsForDiscordUser(input: {
     guildId: string;
     discordUserId: string;

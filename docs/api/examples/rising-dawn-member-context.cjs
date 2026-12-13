@@ -6,8 +6,8 @@ const jwsHeader = Buffer.from('{"alg":"HS256","typ":"JWT"}').toString("base64url
 const snowflake = /^[1-9]\d{14,21}$/;
 const credential = /^[A-Za-z0-9_-]{43}$/;
 
-/** Sign one self-context request from the website's verified Discord session. */
-async function fetchOwnMemberContext(session, { cursor, signal = AbortSignal.timeout(6000) } = {}) {
+/** Sign one delegation for the website's verified Discord session and call one protected path. */
+async function signedRequest(session, { scope, path, query = {}, signal = AbortSignal.timeout(6000) }) {
   const sub = session?.id;
   const guild = process.env.DUSK_MEMBER_API_GUILD_ID;
   const key = process.env.DUSK_MEMBER_API_KEY;
@@ -23,19 +23,16 @@ async function fetchOwnMemberContext(session, { cursor, signal = AbortSignal.tim
       (url.protocol !== "https:" && !(url.protocol === "http:" && url.hostname === "127.0.0.1"))) {
     throw new Error("Dusk member context is unavailable.");
   }
-  url.pathname = "/api/v1/members/me";
-  if (cursor != null) {
-    if (typeof cursor !== "string" || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/.test(cursor) || cursor.length > 998) {
-      throw new Error("Invalid member cursor.");
-    }
-    url.searchParams.set("cursor", cursor);
+  url.pathname = `/api/v1${path}`;
+  for (const [name, value] of Object.entries(query)) {
+    if (value != null) url.searchParams.set(name, String(value));
   }
 
   const iat = Math.floor(Date.now() / 1000);
   const claims = {
     iss: "risingdawn-vercel",
     aud: "dusk-api",
-    scope: "members:read:self",
+    scope,
     guild,
     sub,
     iat,
@@ -55,12 +52,41 @@ async function fetchOwnMemberContext(session, { cursor, signal = AbortSignal.tim
     redirect: "error",
     signal,
   });
+  return { response, sub, guild };
+}
+
+/** Read the signed-in subject's own context. */
+async function fetchOwnMemberContext(session, { cursor, signal } = {}) {
+  if (cursor != null &&
+      (typeof cursor !== "string" || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/.test(cursor) || cursor.length > 998)) {
+    throw new Error("Invalid member cursor.");
+  }
+  const { response, sub, guild } = await signedRequest(session, {
+    scope: "members:read:self", path: "/members/me", query: { cursor }, signal,
+  });
   if (!response.ok) throw new Error("Dusk member context is unavailable.");
   const context = await response.json();
   if (context.apiVersion !== "v1" || context.discord?.userId !== sub || context.discord?.guildId !== guild) {
     throw new Error("Dusk member context is unavailable.");
   }
   return context;
+}
+
+/**
+ * Read member-restricted roster data: "/rosters", "/rosters/{id}" or "/clans/{tag}/members".
+ * Returns the HTTP status so the caller can tell "not allowed" (403) from an outage.
+ */
+async function fetchDuskRosterData(session, path, { type, limit, cursor, signal } = {}) {
+  if (!/^\/(rosters(\/[A-Za-z0-9_-]{1,64})?|clans\/[A-Za-z0-9]{1,15}\/members)$/.test(path)) {
+    throw new Error("Unsupported Dusk roster path.");
+  }
+  const { response } = await signedRequest(session, {
+    scope: "rosters:read:member", path, query: { type, limit, cursor }, signal,
+  });
+  if (!response.ok) return { status: response.status, data: null };
+  const data = await response.json();
+  if (data.apiVersion !== "v1") throw new Error("Dusk roster data is unavailable.");
+  return { status: 200, data };
 }
 
 /** Check one normalized signup tag with a shared deadline and a four-page request budget. */
@@ -87,4 +113,4 @@ async function checkOwnDuskAccount(session, tag) {
   return { status: "unknown" };
 }
 
-module.exports = { fetchOwnMemberContext, checkOwnDuskAccount };
+module.exports = { fetchOwnMemberContext, checkOwnDuskAccount, fetchDuskRosterData };

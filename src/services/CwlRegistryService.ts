@@ -339,6 +339,30 @@ export function resolveCurrentCwlSeasonKey(nowMs?: number): string {
   return `${year}-${month}`;
 }
 
+/** Purpose: page one season's CWL registry in creation order without rolling over or hydrating it. */
+export async function listCwlClanRegistryPage(input: {
+  season: string;
+  take: number;
+  after?: { at: Date; key: string };
+}) {
+  return prisma.cwlTrackedClan.findMany({
+    where: {
+      season: input.season,
+      ...(input.after
+        ? {
+            OR: [
+              { createdAt: { gt: input.after.at } },
+              { createdAt: input.after.at, tag: { gt: input.after.key } },
+            ],
+          }
+        : {}),
+    },
+    orderBy: [{ createdAt: "asc" }, { tag: "asc" }],
+    take: input.take,
+    select: { tag: true, name: true, leagueLabel: true, createdAt: true },
+  });
+}
+
 /** Purpose: parse one free-form CWL tags input string into normalized valid/invalid/duplicate buckets. */
 export function parseCwlClanTagsInput(rawInput: string): ParsedCwlTagInput {
   const trimmed = String(rawInput ?? "").trim();
