@@ -301,6 +301,11 @@ class AuthorizationTrustConfig:
     expected_key_id: str
     expected_public_key_sha256: str
     repository_root: Path
+    # Optional machine key for unattended releases. The verifier limits it to
+    # ROUTINE_AUTHORIZATION_SCOPES; recovery and host transition stay owner-only.
+    routine_public_key_path: Path | None = None
+    routine_key_id: str | None = None
+    routine_public_key_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1075,15 +1080,38 @@ def _require_external_path(path: Path, repository_root: Path, label: str) -> Non
     fail(f"{label} must be outside the mutable checkout")
 
 
+ROUTINE_AUTHORIZATION_SCOPES = frozenset({"forward-release", "activation-forward"})
+ROUTINE_POLICY_FIELDS = frozenset({"routine_public_key_path", "routine_key_id", "routine_key_fingerprint"})
+
+
+def routine_key_signed(envelope: Any, trust: AuthorizationTrustConfig) -> bool:
+    """Whether an envelope names the machine key. Verify the envelope first."""
+    signature = envelope.get("signature") if isinstance(envelope, dict) else None
+    return trust.routine_key_id is not None and isinstance(signature, dict) and signature.get("key_id") == trust.routine_key_id
+
+
 def _validate_trust_config(trust: AuthorizationTrustConfig) -> None:
     """Require complete external trust policy before inspecting any key material."""
     require(isinstance(trust, AuthorizationTrustConfig), "authorization trust configuration is required")
     _require_external_path(trust.public_key_path, trust.repository_root, "trusted public key")
     require_string(trust.expected_key_id, "authorization trust expected_key_id")
     require_digest(trust.expected_public_key_sha256, "authorization trust expected_public_key_sha256")
+    _validate_trusted_key_custody(trust.public_key_path)
+    routine = (trust.routine_public_key_path, trust.routine_key_id, trust.routine_public_key_sha256)
+    if all(value is None for value in routine):
+        return
+    require(all(value is not None for value in routine), "routine authorization trust is incomplete")
+    _require_external_path(trust.routine_public_key_path, trust.repository_root, "trusted routine public key")
+    require_string(trust.routine_key_id, "authorization trust routine_key_id")
+    require_digest(trust.routine_public_key_sha256, "authorization trust routine_public_key_sha256")
+    require(trust.routine_key_id != trust.expected_key_id and trust.routine_public_key_sha256 != trust.expected_public_key_sha256, "routine authorization key must differ from the owner key")
+    _validate_trusted_key_custody(trust.routine_public_key_path)
+
+
+def _validate_trusted_key_custody(public_key_path: Path) -> None:
     try:
-        key_metadata = os.lstat(trust.public_key_path)
-        parent_metadata = os.lstat(trust.public_key_path.parent)
+        key_metadata = os.lstat(public_key_path)
+        parent_metadata = os.lstat(public_key_path.parent)
     except OSError as error:
         fail(f"trusted public-key custody is unavailable: {error}")
     require(stat.S_ISREG(key_metadata.st_mode) and not stat.S_ISLNK(key_metadata.st_mode), "trusted public key must be a regular non-symlink file")
@@ -1201,13 +1229,16 @@ def verify_signed_authorization_record(
     """Verify an owner-signed Ed25519 record from one bounded trusted-key snapshot."""
     _validate_trust_config(trust)
     record, signature, key_id = _validate_authorization_envelope(envelope)
-    require(key_id == trust.expected_key_id, "authorization signing key is not the independently trusted key")
+    routine = trust.routine_key_id is not None and key_id == trust.routine_key_id
+    require(routine or key_id == trust.expected_key_id, "authorization signing key is not the independently trusted key")
+    public_key_path = trust.routine_public_key_path if routine else trust.public_key_path
+    expected_fingerprint = trust.routine_public_key_sha256 if routine else trust.expected_public_key_sha256
     canonical = _canonical_json(record)
     with tempfile.TemporaryDirectory(prefix="clashcookies-auth-verify-") as directory_name:
         directory = Path(directory_name)
-        snapshot = _private_snapshot(trust.public_key_path, directory, "trusted public key")
+        snapshot = _private_snapshot(public_key_path, directory, "trusted public key")
         key_fingerprint = _inspect_ed25519_key(snapshot, directory)
-        require(key_fingerprint == trust.expected_public_key_sha256, "trusted public-key fingerprint does not match policy")
+        require(key_fingerprint == expected_fingerprint, "trusted public-key fingerprint does not match policy")
         record_path = directory / "record.json"
         signature_path = directory / "record.sig"
         _write_private_bytes(record_path, canonical, "authorization record snapshot")
@@ -1228,6 +1259,7 @@ def verify_signed_authorization_record(
     if historical:
         validation_now = _parse_timestamp(authorization.issued_at, "authorization.issued_at")
     validate_independent_authorization(authorization, identity, revision_allowlist=revision_allowlist, now=validation_now)
+    require(not routine or authorization.scope in ROUTINE_AUTHORIZATION_SCOPES, "routine authorization key cannot authorize this scope")
     return authorization
 
 

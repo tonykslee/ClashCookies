@@ -383,12 +383,19 @@ async function verifyFreshness(config, options = {}) {
   const authorize = options.authorizeAccount ?? ((value, at, limit) => authorizeAccount(value, at, limit, options.request));
   const listFiles = options.listFiles ?? ((session, prefix, limit) => listFilesForPrefix(session, prefix, limit, options.request));
   const session = await authorize(config, now, deadline);
-  const classes = expectedClasses(now, config);
+  // A capture window asks whether one specific backup run produced a daily object.
+  const window = options.captureWindow;
+  const date = window ? window.start : now;
+  const classes = window ? ["daily"] : expectedClasses(date, config);
   const verified = [];
   for (const retentionClass of classes) {
-    verified.push({ retentionClass, candidates: await verifyClass(retentionClass, now, config, session, deadline, listFiles, now) });
+    verified.push({ retentionClass, candidates: await verifyClass(retentionClass, date, config, session, deadline, listFiles, now) });
   }
-  const daily = verified.find((item) => item.retentionClass === "daily").candidates;
+  let daily = verified.find((item) => item.retentionClass === "daily").candidates;
+  if (window) {
+    daily = daily.filter((item) => item.captureTimestamp >= window.start.getTime() && item.captureTimestamp < window.end.getTime() + 1000);
+    if (daily.length === 0) throw fail("stale_object");
+  }
   const latest = [...daily].sort((left, right) => right.captureTimestamp - left.captureTimestamp)[0];
   if (daily.filter((item) => item.captureTimestamp === latest.captureTimestamp && item.backupId !== latest.backupId).length > 0) {
     throw fail("ambiguous_object");
@@ -403,7 +410,7 @@ async function verifyFreshness(config, options = {}) {
     selected.push(matching[0]);
   }
   if (selected.some((item) => item.bytes !== latest.bytes || item.sha256 !== latest.sha256)) throw fail("mismatched_copy");
-  return { date: now.toISOString().slice(0, 10), classes: classes.length, objectCount: selected.length };
+  return { date: date.toISOString().slice(0, 10), classes: classes.length, objectCount: selected.length };
 }
 
 function healthcheckUrl(baseUrl, failure) {
@@ -444,9 +451,23 @@ async function runMonitor(options = {}) {
   return result;
 }
 
+function parseCaptureWindow(args) {
+  if (args.length === 0) return null;
+  const [flag, start, end] = args;
+  const window = { start: new Date(start), end: new Date(end) };
+  if (flag !== "--captured-between" || args.length !== 3 || Number.isNaN(window.start.getTime()) || Number.isNaN(window.end.getTime()) || window.end < window.start) {
+    throw fail("invalid_arguments");
+  }
+  return window;
+}
+
 async function main() {
   try {
-    const result = await runMonitor();
+    const captureWindow = parseCaptureWindow(process.argv.slice(2));
+    // A deployment check must not ping the scheduled monitor's dead-man switch.
+    const result = captureWindow
+      ? await verifyFreshness(loadConfig(process.env), { captureWindow })
+      : await runMonitor();
     console.log(`[backup-freshness] success date=${result.date} classes=${result.classes} objects=${result.objectCount}`);
   } catch (error) {
     const code = error instanceof FreshnessError && /^[a-z0-9_]+$/.test(error.code) ? error.code : "monitor_failed";
@@ -464,6 +485,7 @@ module.exports = {
   healthcheckUrl,
   listFilesForPrefix,
   loadConfig,
+  parseCaptureWindow,
   requestJson,
   requestStatus,
   runMonitor,

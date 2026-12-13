@@ -27,6 +27,8 @@ jobs:
     # authorization files are the authority; public inputs never carry paths,
     # commands, credentials, or authorization material.
     if: github.ref == 'refs/heads/main'
+    # Holds the SSH secrets once the owner creates it, restricted to main.
+    environment: production-deploy
     runs-on: ubuntu-latest
     env:
       IMMUTABLE_REQUEST_ID: ${{ inputs.request_id }}
@@ -71,7 +73,7 @@ jobs:
           envs: IMMUTABLE_REQUEST_ID,IMMUTABLE_APPROVED_MAIN_SHA,IMMUTABLE_WORKFLOW_REVISION,IMMUTABLE_GITHUB_REF
           script: |
             set -euo pipefail
-            export CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256=d48ca1152fa1de40032b7e29545ce7531f4133679514223b94d986e427920a91
+            export CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256=c9b85b8e9aeddc09b132e512fa9e1801e12744cfeb3125a89d340e60fede254e
             export CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256=f6b17cecd37bab6665dda94bc8e9dc1840dc490d3301450ee312347ec0dedb72
             export CC_IMMUTABLE_RUNTIME_APPROVED_DISPATCH_SHA256=50fd91a8de65a6b71125e6a133760ef564db84e2f7f4c098c94bd1fc155e4575
             check_parity() {

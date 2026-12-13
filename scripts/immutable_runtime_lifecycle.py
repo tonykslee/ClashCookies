@@ -1175,7 +1175,7 @@ class ImmutableRuntimeLifecycle:
         state = self.transaction.store.load()
         record = state["releases"].get(release_id)
         _require(isinstance(record, dict), "authenticated rollback target is not retained")
-        self.transaction.store.verify_retained_offline(release_id, trusted_root=self.transaction.trusted_root, trusted_root_version=self.transaction.trusted_root_version, authorization_public_key=self.transaction.trust.public_key_path, authorization_key_id=self.transaction.trust.expected_key_id, authorization_key_fingerprint=self.transaction.trust.expected_public_key_sha256, authorization_allowlist=self.transaction.authorization_allowlist_path, assume_locked=True)
+        self.transaction.store.verify_retained_offline(release_id, trusted_root=self.transaction.trusted_root, trusted_root_version=self.transaction.trusted_root_version, authorization_public_key=self.transaction.trust.public_key_path, authorization_key_id=self.transaction.trust.expected_key_id, authorization_key_fingerprint=self.transaction.trust.expected_public_key_sha256, authorization_allowlist=self.transaction.authorization_allowlist_path, assume_locked=True, authorization_trust=self.transaction.trust)
         operations = [item for item in state["operations"].values() if item.get("release_sha256") == release_id and item.get("kind") == "immutable-runtime-preparation" and item.get("phase") == "completed" and isinstance(item.get("metadata_sha256"), str)]
         _require(len(operations) == 1, "authenticated rollback preparation evidence is missing or ambiguous")
         identity, _, evidence, _ = self.transaction._read_prepared_candidate_evidence(release_id, operations[0]["metadata_sha256"])
