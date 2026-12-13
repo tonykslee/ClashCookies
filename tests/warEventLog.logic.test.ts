@@ -23,6 +23,8 @@ import {
   resolveSameWarPersistedMatchEvidenceForTest,
   getSuccessfulCurrentWarCycleSnapshot,
   isCurrentWarSnapshotCompatibleWithPersistedRow,
+  recordSuccessfulCurrentWarCycleSnapshot,
+  reserveCurrentWarSnapshotRequest,
   WarEventLogService,
 } from "../src/services/WarEventLogService";
 import { BotLogChannelService } from "../src/services/BotLogChannelService";
@@ -3262,6 +3264,19 @@ describe("WarEventLogService battle-day refresh content", () => {
       { ...observed, state: "notInWar" } as any,
       { ...persisted, state: "inWar" },
     )).toBe(false);
+  });
+
+  it("keeps the newer observation when overlapping requests complete out of order", () => {
+    const context = { currentWarSnapshotByClanTag: new Map() } as any;
+    const olderRequest = reserveCurrentWarSnapshotRequest(context);
+    const newerRequest = reserveCurrentWarSnapshotRequest(context);
+    const newerWar = { state: "inWar", marker: "newer" };
+    const olderWar = { state: "inWar", marker: "older" };
+
+    recordSuccessfulCurrentWarCycleSnapshot(context, testClanTag, newerWar as any, newerRequest);
+    recordSuccessfulCurrentWarCycleSnapshot(context, testClanTag, olderWar as any, olderRequest);
+
+    expect(getSuccessfulCurrentWarCycleSnapshot(context, testClanTag)?.war).toBe(newerWar);
   });
 
   it("preserves visible role mention with context-first order", () => {
