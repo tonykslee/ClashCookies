@@ -2,16 +2,33 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { AutoRoleRuleType } from "@prisma/client";
 import { prisma } from "../src/prisma";
 import { autoRoleRefreshService } from "../src/services/AutoRoleRefreshService";
+import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
 
 /**
  * 1,645-member autorole replay against real PostgreSQL, counting member-state statements. Skipped
- * unless AUTOROLE_PG_TEST_URL names a disposable database that already has the Prisma schema and was
- * started with shared_preload_libraries=pg_stat_statements:
+ * unless AUTOROLE_PG_TEST_URL is set. It EMPTIES autorole and PlayerLink tables, so it refuses anything but
+ * a loopback database named autorole_replay or autorole_replay_<suffix>, without URL parameters, that an
+ * operator marked as disposable. The server needs shared_preload_libraries=pg_stat_statements:
+ *   psql -d autorole_replay -c "COMMENT ON DATABASE autorole_replay IS 'clashcookies:disposable-test-database'"
  *   DATABASE_URL=<url> npx prisma db push --skip-generate
  *   AUTOROLE_PG_TEST_URL=<url> npx vitest run tests/autorole.memberState.postgres.test.ts
  */
 const databaseUrl = process.env.AUTOROLE_PG_TEST_URL;
-if (databaseUrl) process.env.DATABASE_URL = databaseUrl;
+if (databaseUrl) {
+  // Throws before Prisma is pointed anywhere, which fails the suite rather than skipping it.
+  assertDisposableDatabaseUrl(databaseUrl, "autorole_replay");
+  process.env.DATABASE_URL = databaseUrl;
+}
+
+const RESET_TABLES = [
+  "AutoRoleMemberState",
+  "AutoRoleSyncRun",
+  "AutoRolePendingRemoval",
+  "AutoRoleRoleExclusion",
+  "AutoRoleRule",
+  "AutoRoleGuildConfig",
+  "PlayerLink",
+];
 
 vi.mock("../src/helper/dozzleLogger", () => ({
   dozzleLog: { trace: vi.fn(), debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), fatal: vi.fn() },
@@ -94,15 +111,10 @@ const states = async (guildId = GUILD) =>
 
 describe.skipIf(!databaseUrl)("autorole member-state persistence against real PostgreSQL", () => {
   beforeEach(async () => {
+    // Must stay first: it verifies the connected database before anything changes it.
+    await resetDisposableDatabase(prisma, databaseUrl!, RESET_TABLES, "autorole_replay");
     await prisma.$executeRawUnsafe(`CREATE EXTENSION IF NOT EXISTS pg_stat_statements`);
     await prisma.$executeRawUnsafe(`DROP TRIGGER IF EXISTS autorole_replay_fail ON "AutoRoleMemberState"`);
-    await prisma.autoRoleMemberState.deleteMany({});
-    await prisma.autoRoleSyncRun.deleteMany({});
-    await prisma.autoRolePendingRemoval.deleteMany({});
-    await prisma.autoRoleRoleExclusion.deleteMany({});
-    await prisma.autoRoleRule.deleteMany({});
-    await prisma.autoRoleGuildConfig.deleteMany({});
-    await prisma.playerLink.deleteMany({});
     await prisma.autoRoleGuildConfig.create({
       data: { guildId: GUILD, enabled: true, applyNicknames: true, nicknameTemplate: "{player}" },
     });
