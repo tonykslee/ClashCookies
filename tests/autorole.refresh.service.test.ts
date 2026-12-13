@@ -5673,5 +5673,92 @@ describe("AutoRoleRefreshService", () => {
       await scenario.refresh();
       expect(bulkFetchCalls(scenario.guild)).toHaveLength(2);
     });
+
+    const expectUnverifiedCoverage = (
+      scenario: ReturnType<typeof makeHydrationScenario>,
+      result: Awaited<ReturnType<ReturnType<typeof makeHydrationScenario>["refresh"]>>,
+    ) => {
+      expect(scenario.guild.members.cache.size).toBe(scenario.guild.memberCount);
+      expect(scenario.visitor.roles.add).not.toHaveBeenCalledWith(HYDRATION_IDS.visitorRole);
+      expect(result.memberSourceSummary).toMatchObject({
+        cacheCoverageComplete: false,
+        visitorRoleAdditionsSuppressed: true,
+      });
+      expect(result.memberSourceSummary?.memberSourceMode).not.toBe("cache_complete");
+    };
+
+    it("rejects a partial response even when it brings the cache to memberCount", async () => {
+      const scenario: ReturnType<typeof makeHydrationScenario> = makeHydrationScenario({
+        bulk: async () => {
+          scenario.guild.members.cache.set(scenario.visitor.id, scenario.visitor);
+          return new Map([[scenario.visitor.id, scenario.visitor]]);
+        },
+      });
+      scenario.guild.members.cache.set(scenario.family.id, scenario.family);
+
+      const result = await scenario.refresh();
+
+      expectUnverifiedCoverage(scenario, result);
+      expect(hydrationLogs()).toEqual([
+        expect.stringMatching(/outcome=incomplete .*cached_count=2 coverage_complete=false fetched_count=1/),
+      ]);
+    });
+
+    it("stays unverified after a failed request filled the cache, until a later request succeeds", async () => {
+      const startMs = Date.parse("2026-05-01T12:00:00.000Z");
+      const clock = vi.spyOn(Date, "now").mockReturnValue(startMs);
+      let fail = true;
+      const scenario = makeHydrationScenario({
+        bulk: async (fill) => {
+          const all = fill();
+          if (fail) throw new Error("gateway chunk timeout");
+          return all;
+        },
+      });
+
+      expectUnverifiedCoverage(scenario, await scenario.refresh());
+      expectUnverifiedCoverage(scenario, await scenario.refresh());
+      expect(bulkFetchCalls(scenario.guild)).toHaveLength(1);
+
+      fail = false;
+      clock.mockReturnValue(startMs + 61_000);
+      const recovered = await scenario.refresh();
+      await scenario.refresh();
+
+      expect(bulkFetchCalls(scenario.guild)).toHaveLength(2);
+      expect(recovered.memberSourceSummary).toMatchObject({
+        memberSourceMode: "cache_complete",
+        visitorRoleAdditionsSuppressed: false,
+      });
+      expect(scenario.visitor.roles.add).toHaveBeenCalledWith(HYDRATION_IDS.visitorRole);
+    });
+
+    it("makes a refresh wait for the in-flight request even after the cache reaches memberCount", async () => {
+      let fail: () => void = () => undefined;
+      const gate = new Promise<void>((_resolve, reject) => {
+        fail = () => reject(new Error("gateway chunk timeout"));
+      });
+      const scenario = makeHydrationScenario({
+        bulk: async (fill) => {
+          fill();
+          return gate;
+        },
+      });
+
+      const first = scenario.refresh();
+      await vi.waitFor(() => expect(bulkFetchCalls(scenario.guild)).toHaveLength(1));
+      expect(scenario.guild.members.cache.size).toBe(scenario.guild.memberCount);
+      const second = scenario.refresh();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(prismaMock.autoRoleSyncRun.update).not.toHaveBeenCalled();
+      fail();
+      const results = await Promise.all([first, second]);
+
+      for (const result of results) expectUnverifiedCoverage(scenario, result);
+      expect(bulkFetchCalls(scenario.guild)).toHaveLength(1);
+      expect(hydrationLogs()).toEqual(
+        expect.arrayContaining([expect.stringContaining("shared_outcome=failed")]),
+      );
+    });
   });
 });
