@@ -1674,7 +1674,7 @@ describe("/fwa match response normalization", () => {
 
     const getCurrentWar = vi.fn();
     const currentWarSnapshotCycleContext = {
-      currentWarSnapshotByClanTag: new Map([["#HOME", {
+      currentWarSnapshotByClanTag: new Map([["#H0ME", {
         state: "inWar",
         startTime: "20260513T180000.000Z",
         preparationStartTime: "20260512T180000.000Z",
@@ -1682,7 +1682,18 @@ describe("/fwa match response normalization", () => {
         clan: { tag: "#HOME", name: "Home", stars: 0, attacks: 0 },
         opponent: { tag: "#OPP", name: "Opponent", stars: 0, attacks: 0 },
       }]]),
-      liveFetchedClanTags: new Set(["#HOME"]),
+      liveFetchedClanTags: new Set(["#H0ME"]),
+      latestSuccessfulWarByClanTag: new Map([["#H0ME", {
+        war: {
+          state: "inWar",
+          startTime: "20260513T180000.000Z",
+          preparationStartTime: "20260512T180000.000Z",
+          endTime: "20260514T180000.000Z",
+          clan: { tag: "#HOME", name: "Home", stars: 0, attacks: 0 },
+          opponent: { tag: "#OPP", name: "Latest Observation Opponent", stars: 0, attacks: 0 },
+        },
+        requestOrder: 2,
+      }]]),
     };
     const result = await buildWarMailEmbedForTagForTest(
       { getCurrentWar } as any,
@@ -1701,7 +1712,7 @@ describe("/fwa match response normalization", () => {
             preparationStartTime: "20260512T180000.000Z",
             endTime: "20260514T180000.000Z",
             clan: { tag: "#HOME", name: "Home", stars: 0, attacks: 0 },
-            opponent: { tag: "#OPP", name: "Opponent", stars: 0, attacks: 0 },
+            opponent: { tag: "#OPP", name: "Original Poll Opponent", stars: 0, attacks: 0 },
           } as any,
         },
         currentWarSnapshotCycleContext,
@@ -1710,6 +1721,7 @@ describe("/fwa match response normalization", () => {
 
     expect(getCurrentWar).not.toHaveBeenCalled();
     expect((currentWarSnapshotCycleContext as any).refreshSummary).toMatchObject({ mailReuse: 1, mailRefetchAttempts: 0 });
+    expect(JSON.stringify(result.embed.toJSON())).toContain("Latest Observation Opponent");
 
     expect(result.embed.toJSON().fields).toEqual(
       expect.arrayContaining([

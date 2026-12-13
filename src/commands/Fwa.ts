@@ -92,8 +92,14 @@ import {
 } from "../services/FwaPoliceTemplateCatalog";
 import {
   WarEventLogService,
+  canonicalCurrentWarSnapshotClanKey,
   getCurrentWarRefreshCycleSummary,
   getSuccessfulCurrentWarCycleSnapshot,
+  invalidateCurrentWarCycleSnapshot,
+  isCurrentWarSnapshotCompatibleWithPersistedRow,
+  recordSuccessfulCurrentWarCycleSnapshot,
+  reserveCurrentWarSnapshotRequest,
+  runWithTargetedWarReconciliation,
   type CurrentWarSnapshotCycleContext,
   getWarReconciliationCoordinatorState,
   waitForObservedWarReconciliation,
@@ -5621,6 +5627,21 @@ async function loadWarMailCurrentWarRenderRow(params: {
   });
 }
 
+function buildWarMailCurrentWarRevisionFingerprint(
+  row: WarMailCurrentWarRenderRow | null | undefined,
+): string | null {
+  if (!row) return null;
+  return JSON.stringify([
+    row.warId,
+    row.state,
+    row.startTime?.getTime() ?? null,
+    canonicalCurrentWarSnapshotClanKey(row.opponentTag ?? ""),
+    row.clanStars,
+    row.opponentStars,
+    row.updatedAt?.getTime() ?? null,
+  ]);
+}
+
 export const loadWarMailCurrentWarRenderRowForTest =
   loadWarMailCurrentWarRenderRow;
 
@@ -6464,6 +6485,7 @@ async function buildWarMailEmbedForTag(
   opponentTag: string | null;
   warStartMs: number | null;
   freezeRefresh: boolean;
+  currentWarRevisionFingerprint: string | null;
   /** The live war could not be read, so "no live war" in this render is not evidence. */
   liveWarUnavailable: boolean;
   unavailableReasons: string[];
@@ -6482,29 +6504,58 @@ async function buildWarMailEmbedForTag(
   const sourceSync = await getSourceOfTruthSync(settings, guildId);
 
   const refreshContext = options?.currentWarSnapshotCycleContext;
-  if (refreshContext) {
+  const cycleObservation = refreshContext
+    ? getSuccessfulCurrentWarCycleSnapshot(refreshContext, normalizedTag)
+    : null;
+  let usedCycleWarObservation = refreshContext
+    ? Boolean(cycleObservation)
+    : Boolean(options?.currentWarRefreshObservation);
+  const recordMailFetchAttempt = (identityMismatch = false): void => {
+    if (!refreshContext) return;
     const summary = getCurrentWarRefreshCycleSummary(refreshContext);
-    if (options?.currentWarRefreshObservation) summary.mailReuse += 1;
-    else {
-      summary.mailRefetchAttempts += 1;
-      const miss = refreshContext.unsuccessfulFetchByClanTag?.get(normalizeTag(tag));
-      if (miss?.observation.kind === "deferred") summary.mailRefetchReasons.previous_deferred += 1;
-      else if (miss) summary.mailRefetchReasons.previous_failure += 1;
-      else summary.mailRefetchReasons.missing_snapshot += 1;
-    }
-  }
-  const war = options?.currentWarRefreshObservation
-    ? options.currentWarRefreshObservation.war
-    : await cocService.getCurrentWar(`#${normalizedTag}`).catch(() => null);
-  if (
-    refreshContext &&
-    !options?.currentWarRefreshObservation &&
-    war
-  ) {
-    (refreshContext.refreshSuccessfulWarByClanTag ??= new Map()).set(
-      normalizeTag(tag),
-      war,
+    summary.mailRefetchAttempts += 1;
+    const miss = refreshContext.unsuccessfulFetchByClanTag?.get(
+      canonicalCurrentWarSnapshotClanKey(tag),
     );
+    if (identityMismatch) summary.mailRefetchReasons.identity_mismatch += 1;
+    else if (miss?.observation.kind === "deferred") summary.mailRefetchReasons.previous_deferred += 1;
+    else if (miss) summary.mailRefetchReasons.previous_failure += 1;
+    else summary.mailRefetchReasons.missing_snapshot += 1;
+  };
+  const fetchCurrentWar = async (identityMismatch = false) => {
+    recordMailFetchAttempt(identityMismatch);
+    const requestOrder = refreshContext
+      ? reserveCurrentWarSnapshotRequest(refreshContext)
+      : 0;
+    const liveWar = await cocService.getCurrentWar(`#${normalizedTag}`).catch(() => null);
+    if (refreshContext && liveWar) {
+      return recordSuccessfulCurrentWarCycleSnapshot(
+        refreshContext,
+        normalizedTag,
+        liveWar,
+        requestOrder,
+      )?.war ?? null;
+    }
+    return liveWar;
+  };
+  let war = refreshContext
+    ? cycleObservation?.war ?? null
+    : options?.currentWarRefreshObservation?.war ?? null;
+  if (!war) war = await fetchCurrentWar();
+  const initialCurrentWar = await loadWarMailCurrentWarRenderRow({
+    guildId,
+    normalizedTag,
+  });
+  if (
+    usedCycleWarObservation &&
+    !isCurrentWarSnapshotCompatibleWithPersistedRow(war, initialCurrentWar)
+  ) {
+    invalidateCurrentWarCycleSnapshot(refreshContext!, normalizedTag);
+    usedCycleWarObservation = false;
+    war = await fetchCurrentWar(true);
+  }
+  if (refreshContext && usedCycleWarObservation) {
+    getCurrentWarRefreshCycleSummary(refreshContext).mailReuse += 1;
   }
   const warState = deriveWarState(war?.state);
   const livePreparationStartTime = parseCocApiTime(
@@ -6517,11 +6568,6 @@ async function buildWarMailEmbedForTag(
     trackedConfig.name ??
     sanitizeClanName(String(war?.clan?.name ?? "")) ??
     `#${normalizedTag}`;
-
-  const initialCurrentWar = await loadWarMailCurrentWarRenderRow({
-    guildId,
-    normalizedTag,
-  });
 
   const syncIdentity = resolveCurrentWarSyncIdentity({
     clanTag: tag,
@@ -7288,6 +7334,7 @@ async function buildWarMailEmbedForTag(
     opponentTag: effectiveOpponentTagForRender || null,
     warStartMs: effectiveWarStartMs,
     freezeRefresh,
+    currentWarRevisionFingerprint: buildWarMailCurrentWarRevisionFingerprint(currentWarForRender ?? initialCurrentWar),
     liveWarUnavailable: war === null,
     unavailableReasons,
     matchType: mailMatchType,
@@ -9130,7 +9177,8 @@ export async function refreshWarMailPostByResolvedTargetForTest(params: {
       | "match_type_unknown"
       | "expected_outcome_unknown"
       | "render_unavailable"
-      | "live_war_unavailable",
+      | "live_war_unavailable"
+      | "current_war_revision_changed",
   ) => {
     const confirmedBaselineAvailable = Boolean(
       rendered.mailRevisionDecision.confirmedRevisionBaseline,
@@ -9244,7 +9292,10 @@ export async function refreshWarMailPostByResolvedTargetForTest(params: {
     expectedWarId: params.expectedWarId,
     expectedWarStartMs: params.expectedWarStartMs,
   });
-  if (identityDecision.action === "freeze") {
+  if (
+    identityDecision.action === "freeze" &&
+    !params.currentWarSnapshotCycleContext
+  ) {
     logIdentityDecision({
       action: "freeze",
       identityShifted: identityDecision.identityShifted,
@@ -9273,112 +9324,142 @@ export async function refreshWarMailPostByResolvedTargetForTest(params: {
     logSkippedRefresh("live_war_unavailable");
     return "skipped";
   }
-  const refreshAuthority = resolvePostedMailRefreshAuthority({
-    postedWarId,
-    postedOpponentTag,
-    renderedWarId: rendered.warId,
-    renderedWarStartMs: rendered.warStartMs,
-    renderedOpponentTag: rendered.opponentTag,
-    expectedWarId: params.expectedWarId,
-    expectedWarStartMs: params.expectedWarStartMs,
-    expectedOpponentTag: params.expectedOpponentTag,
-    renderResult: rendered.renderResult,
-  });
-  if (refreshAuthority.state === "temporarily_unavailable") {
-    logSkippedRefresh(refreshAuthority.reason);
-    return "skipped";
-  }
-  if (refreshAuthority.state === "different_physical_war") {
+  const applyRenderedMailRefresh = async (): Promise<
+    "refreshed" | "frozen" | "missing" | "skipped"
+  > => {
+    const refreshAuthority = resolvePostedMailRefreshAuthority({
+      postedWarId,
+      postedOpponentTag,
+      renderedWarId: rendered.warId,
+      renderedWarStartMs: rendered.warStartMs,
+      renderedOpponentTag: rendered.opponentTag,
+      expectedWarId: params.expectedWarId,
+      expectedWarStartMs: params.expectedWarStartMs,
+      expectedOpponentTag: params.expectedOpponentTag,
+      renderResult: rendered.renderResult,
+    });
+    if (refreshAuthority.state === "temporarily_unavailable") {
+      logSkippedRefresh(refreshAuthority.reason);
+      return "skipped";
+    }
+    if (refreshAuthority.state === "different_physical_war") {
+      logIdentityDecision({
+        action: "freeze",
+        identityShifted: true,
+        renderedWarId: rendered.warId,
+        renderedWarStartMs: rendered.warStartMs,
+        renderedOpponentTag: rendered.opponentTag,
+        postedWarId,
+        postedOpponentTag,
+      });
+      await message
+        .edit({
+          components: [],
+        })
+        .catch(() => undefined);
+      if (params.key) stopWarMailPolling(params.key);
+      return "frozen";
+    }
     logIdentityDecision({
-      action: "freeze",
-      identityShifted: true,
+      action: "edit",
+      identityShifted: false,
       renderedWarId: rendered.warId,
       renderedWarStartMs: rendered.warStartMs,
       renderedOpponentTag: rendered.opponentTag,
       postedWarId,
       postedOpponentTag,
     });
-    await message
-      .edit({
-        components: [],
-      })
-      .catch(() => undefined);
-    if (params.key) stopWarMailPolling(params.key);
-    return "frozen";
-  }
-  logIdentityDecision({
-    action: "edit",
-    identityShifted: false,
-    renderedWarId: rendered.warId,
-    renderedWarStartMs: rendered.warStartMs,
-    renderedOpponentTag: rendered.opponentTag,
-    postedWarId,
-    postedOpponentTag,
-  });
-  const nextWarIdText =
-    rendered.warId !== null &&
-    rendered.warId !== undefined &&
-    Number.isFinite(rendered.warId)
-      ? String(Math.trunc(rendered.warId))
-      : (params.expectedWarId ?? null);
-  const refreshKey =
-    params.key ??
-    buildWarMailPollKey(
-      params.guildId,
-      normalizedTag,
-      nextWarIdText && Number.isFinite(Number(nextWarIdText))
-        ? Number(nextWarIdText)
-        : null,
-      rendered.warStartMs,
+    const nextWarIdText =
+      rendered.warId !== null &&
+      rendered.warId !== undefined &&
+      Number.isFinite(rendered.warId)
+        ? String(Math.trunc(rendered.warId))
+        : (params.expectedWarId ?? null);
+    const refreshKey =
+      params.key ??
+      buildWarMailPollKey(
+        params.guildId,
+        normalizedTag,
+        nextWarIdText && Number.isFinite(Number(nextWarIdText))
+          ? Number(nextWarIdText)
+          : null,
+        rendered.warStartMs,
+      );
+    const refreshEditPayload = buildWarMailRefreshEditPayload(
+      String(message?.content ?? ""),
+      rendered.planText,
+      undefined,
+      {
+        includeNextRefresh: !rendered.freezeRefresh,
+        mentionRoleId: rendered.clanRoleId,
+      },
     );
-  const refreshEditPayload = buildWarMailRefreshEditPayload(
-    String(message?.content ?? ""),
-    rendered.planText,
-    undefined,
-    {
-      includeNextRefresh: !rendered.freezeRefresh,
-      mentionRoleId: rendered.clanRoleId,
-    },
-  );
-  await message.edit({
-    content: refreshEditPayload.content,
-    allowedMentions: refreshEditPayload.allowedMentions,
-    embeds: [rendered.embed],
-    components: rendered.freezeRefresh
-      ? []
-      : buildWarMailPostedComponents(refreshKey),
+    await message.edit({
+      content: refreshEditPayload.content,
+      allowedMentions: refreshEditPayload.allowedMentions,
+      embeds: [rendered.embed],
+      components: rendered.freezeRefresh
+        ? []
+        : buildWarMailPostedComponents(refreshKey),
+    });
+    const lifecycleWarIdText =
+      typeof params.expectedWarId === "string" && params.expectedWarId.trim()
+        ? params.expectedWarId.trim()
+        : nextWarIdText;
+    if (
+      messageVerifiedViaRest &&
+      lifecycleWarIdText &&
+      Number.isFinite(Number(lifecycleWarIdText)) &&
+      params.channelId &&
+      params.messageId
+    ) {
+      await warMailLifecycleService
+        .markPosted({
+          guildId: params.guildId,
+          clanTag: normalizedTag,
+          warId: Number(lifecycleWarIdText),
+          warStartTime:
+            typeof rendered.warStartMs === "number" &&
+            Number.isFinite(rendered.warStartMs)
+              ? new Date(Math.trunc(rendered.warStartMs))
+              : null,
+          opponentTag: rendered.opponentTag ?? null,
+          channelId: params.channelId,
+          messageId: params.messageId,
+        })
+        .catch(() => undefined);
+    }
+    if (rendered.freezeRefresh && params.key) {
+      stopWarMailPolling(params.key);
+    }
+    return rendered.freezeRefresh ? "frozen" : "refreshed";
+  };
+  if (!params.currentWarSnapshotCycleContext) return applyRenderedMailRefresh();
+  if (!rendered.currentWarRevisionFingerprint) {
+    logSkippedRefresh("current_war_revision_changed");
+    return "skipped";
+  }
+  const coordinated = await runWithTargetedWarReconciliation(async () => {
+    const latestRow = await loadWarMailCurrentWarRenderRow({
+      guildId: params.guildId,
+      normalizedTag,
+    });
+    if (
+      buildWarMailCurrentWarRevisionFingerprint(latestRow) !==
+      rendered.currentWarRevisionFingerprint
+    ) {
+      return { authorized: false as const };
+    }
+    return {
+      authorized: true as const,
+      result: await applyRenderedMailRefresh(),
+    };
   });
-  const lifecycleWarIdText =
-    typeof params.expectedWarId === "string" && params.expectedWarId.trim()
-      ? params.expectedWarId.trim()
-      : nextWarIdText;
-  if (
-    messageVerifiedViaRest &&
-    lifecycleWarIdText &&
-    Number.isFinite(Number(lifecycleWarIdText)) &&
-    params.channelId &&
-    params.messageId
-  ) {
-    await warMailLifecycleService
-      .markPosted({
-        guildId: params.guildId,
-        clanTag: normalizedTag,
-        warId: Number(lifecycleWarIdText),
-        warStartTime:
-          typeof rendered.warStartMs === "number" &&
-          Number.isFinite(rendered.warStartMs)
-            ? new Date(Math.trunc(rendered.warStartMs))
-            : null,
-        opponentTag: rendered.opponentTag ?? null,
-        channelId: params.channelId,
-        messageId: params.messageId,
-      })
-      .catch(() => undefined);
+  if (!coordinated.acquired || !coordinated.value.authorized) {
+    logSkippedRefresh("current_war_revision_changed");
+    return "skipped";
   }
-  if (rendered.freezeRefresh && params.key) {
-    stopWarMailPolling(params.key);
-  }
-  return rendered.freezeRefresh ? "frozen" : "refreshed";
+  return coordinated.value.result;
 }
 
 function extractWarMailTagFromMessage(
@@ -13149,7 +13230,7 @@ export async function refreshAllTrackedWarMailPosts(
       fetchReason: "mail_refresh",
       routine: true,
       lifecycleStatus: lifecycle.status,
-      currentWarRefreshObservation: cycleWar ? { war: cycleWar } : undefined,
+      currentWarRefreshObservation: cycleWar ? { war: cycleWar.war } : undefined,
       currentWarSnapshotCycleContext,
     }).catch(() => "missing" as const);
     if (refreshed === "refreshed") {

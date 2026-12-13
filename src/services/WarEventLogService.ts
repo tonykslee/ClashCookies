@@ -101,6 +101,11 @@ export {
 } from "./war-events/core";
 
 type CurrentWarSnapshot = Awaited<ReturnType<CoCService["getCurrentWar"]>>;
+type CurrentWarPayload = NonNullable<CurrentWarSnapshot>;
+export type CurrentWarCycleSnapshotObservation = {
+  war: CurrentWarPayload;
+  requestOrder: number;
+};
 export type CurrentWarSnapshotCycleContext = {
   /** A null entry has no usable war payload; a real "not in war" is a payload with that state. */
   currentWarSnapshotByClanTag: Map<string, CurrentWarSnapshot | null>;
@@ -110,8 +115,11 @@ export type CurrentWarSnapshotCycleContext = {
   unsuccessfulFetchByClanTag?: Map<string, UnsuccessfulWarFetch>;
   /** Clans whose outage state already advanced, so one shared fetch counts once. */
   outageStateByClanTag?: Map<string, CocWarOutageState>;
-  /** Successful refresh-only reads; kept separate so an earlier poll failure remains recorded. */
-  refreshSuccessfulWarByClanTag?: Map<string, CurrentWarSnapshot>;
+  /** Latest eligible successful live observation; failures remain in unsuccessfulFetchByClanTag. */
+  latestSuccessfulWarByClanTag?: Map<string, CurrentWarCycleSnapshotObservation>;
+  /** Successful snapshots invalidated by a newer persisted identity/revision. */
+  ineligibleWarSnapshotThroughRequestOrderByClanTag?: Map<string, number>;
+  nextWarSnapshotRequestOrder?: number;
   /** Bounded counts for the two scheduled refresh consumers in this cycle. */
   refreshSummary?: {
     battleDayReuse: number;
@@ -119,9 +127,14 @@ export type CurrentWarSnapshotCycleContext = {
     mailReuse: number;
     mailRefetchAttempts: number;
     battleDayRefetchReasons: { missing_snapshot: number; previous_failure: number; previous_deferred: number; identity_mismatch: number };
-    mailRefetchReasons: { missing_snapshot: number; previous_failure: number; previous_deferred: number };
+    mailRefetchReasons: { missing_snapshot: number; previous_failure: number; previous_deferred: number; identity_mismatch: number };
   };
 };
+
+/** Canonical cycle key: uppercase, leading #, and Clash's O/0 normalization. */
+export function canonicalCurrentWarSnapshotClanKey(clanTag: string): string {
+  return normalizeTag(clanTag);
+}
 
 export function getCurrentWarRefreshCycleSummary(
   context: CurrentWarSnapshotCycleContext,
@@ -141,6 +154,7 @@ export function getCurrentWarRefreshCycleSummary(
       missing_snapshot: 0,
       previous_failure: 0,
       previous_deferred: 0,
+      identity_mismatch: 0,
     },
   });
 }
@@ -149,13 +163,98 @@ export function getCurrentWarRefreshCycleSummary(
 export function getSuccessfulCurrentWarCycleSnapshot(
   context: CurrentWarSnapshotCycleContext,
   clanTag: string,
-): CurrentWarSnapshot | null {
-  const key = normalizeTag(clanTag);
+): CurrentWarCycleSnapshotObservation | null {
+  const key = canonicalCurrentWarSnapshotClanKey(clanTag);
+  const latest = context.latestSuccessfulWarByClanTag?.get(key);
+  if (latest) return latest;
+  if (context.ineligibleWarSnapshotThroughRequestOrderByClanTag?.has(key)) return null;
   if (context.liveFetchedClanTags?.has(key)) {
     const cycleWar = context.currentWarSnapshotByClanTag.get(key);
-    if (cycleWar) return cycleWar;
+    if (cycleWar) {
+      return { war: cycleWar, requestOrder: 0 };
+    }
   }
-  return context.refreshSuccessfulWarByClanTag?.get(key) ?? null;
+  return null;
+}
+
+export function recordSuccessfulCurrentWarCycleSnapshot(
+  context: CurrentWarSnapshotCycleContext,
+  clanTag: string,
+  war: CurrentWarPayload,
+  requestOrder = reserveCurrentWarSnapshotRequest(context),
+): CurrentWarCycleSnapshotObservation | null {
+  const key = canonicalCurrentWarSnapshotClanKey(clanTag);
+  const latestByTag = (context.latestSuccessfulWarByClanTag ??= new Map());
+  const latest = latestByTag.get(key);
+  const invalidatedThrough = context.ineligibleWarSnapshotThroughRequestOrderByClanTag?.get(key);
+  if (invalidatedThrough !== undefined && requestOrder <= invalidatedThrough) {
+    return latest ?? null;
+  }
+  if (!latest || requestOrder >= latest.requestOrder) {
+    const observation = {
+      war,
+      requestOrder,
+    };
+    latestByTag.set(key, observation);
+    context.ineligibleWarSnapshotThroughRequestOrderByClanTag?.delete(key);
+    return observation;
+  }
+  return latest;
+}
+
+export function reserveCurrentWarSnapshotRequest(
+  context: CurrentWarSnapshotCycleContext,
+): number {
+  context.nextWarSnapshotRequestOrder = (context.nextWarSnapshotRequestOrder ?? 0) + 1;
+  return context.nextWarSnapshotRequestOrder;
+}
+
+export function invalidateCurrentWarCycleSnapshot(
+  context: CurrentWarSnapshotCycleContext,
+  clanTag: string,
+): void {
+  const key = canonicalCurrentWarSnapshotClanKey(clanTag);
+  const latestOrder = context.latestSuccessfulWarByClanTag?.get(key)?.requestOrder ?? 0;
+  (context.ineligibleWarSnapshotThroughRequestOrderByClanTag ??= new Map()).set(
+    key,
+    Math.max(context.nextWarSnapshotRequestOrder ?? 0, latestOrder),
+  );
+  context.latestSuccessfulWarByClanTag?.delete(key);
+}
+
+/** Require a shared live observation to agree with the persisted war identity and visible revision. */
+export function isCurrentWarSnapshotCompatibleWithPersistedRow(
+  war: CurrentWarPayload | null,
+  row: {
+    state?: string | null;
+    startTime?: Date | null;
+    opponentTag?: string | null;
+    clanStars?: number | null;
+    opponentStars?: number | null;
+  } | null | undefined,
+): boolean {
+  if (!war || !row) return false;
+  const liveState = deriveState(String(war.state ?? ""));
+  const persistedState = deriveState(String(row.state ?? ""));
+  if (liveState !== persistedState) return false;
+  if (liveState === "notInWar") return true;
+
+  const liveStartMs = parseCocTime(war.startTime ?? null)?.getTime() ?? null;
+  const persistedStartMs = row.startTime?.getTime() ?? null;
+  if (liveStartMs === null || persistedStartMs === null || liveStartMs !== persistedStartMs) {
+    return false;
+  }
+  const liveOpponent = canonicalCurrentWarSnapshotClanKey(war.opponent?.tag ?? "");
+  const persistedOpponent = canonicalCurrentWarSnapshotClanKey(row.opponentTag ?? "");
+  if (!liveOpponent || liveOpponent !== persistedOpponent) return false;
+
+  const liveClanStars = Number(war.clan?.stars);
+  const persistedClanStars = Number(row.clanStars);
+  if (row.clanStars !== null && row.clanStars !== undefined && Number.isFinite(liveClanStars) && Number.isFinite(persistedClanStars) && liveClanStars !== persistedClanStars) return false;
+  const liveOpponentStars = Number(war.opponent?.stars);
+  const persistedOpponentStars = Number(row.opponentStars);
+  if (row.opponentStars !== null && row.opponentStars !== undefined && Number.isFinite(liveOpponentStars) && Number.isFinite(persistedOpponentStars) && liveOpponentStars !== persistedOpponentStars) return false;
+  return true;
 }
 
 const NOTIFY_WAR_REFRESH_PREFIX = "notify-war-refresh";
@@ -947,6 +1046,7 @@ type TargetedReconciliationResult<T> =
       acquired: false;
       observation: ReconciliationCoordinatorSnapshot;
     };
+export type TargetedWarReconciliationResult<T> = TargetedReconciliationResult<T>;
 type ReconciliationWaitResult =
   | {
       kind: "completed";
@@ -1134,6 +1234,13 @@ class WarReconciliationCoordinator {
 }
 
 const reconciliationCoordinator = new WarReconciliationCoordinator();
+
+/** Run a short refresh decision under the existing poll/reconciliation coordinator. */
+export function runWithTargetedWarReconciliation<T>(
+  work: () => Promise<T>,
+): Promise<TargetedWarReconciliationResult<T>> {
+  return reconciliationCoordinator.runTargeted(work);
+}
 
 /** Purpose: clear the module-scoped reconciliation coordinator between isolated tests. */
 export const resetWarReconciliationCoordinatorForTest = (): void => {
@@ -4268,7 +4375,7 @@ export class WarEventLogService {
     fetchedLive: boolean;
   }> {
     const context = currentWarSnapshotCycleContext;
-    const normalizedClanTag = normalizeTag(clanTag);
+    const normalizedClanTag = canonicalCurrentWarSnapshotClanKey(clanTag);
     const missed = (unsuccessful: UnsuccessfulWarFetch) => ({
       war: null,
       ...unsuccessful,
@@ -4290,12 +4397,21 @@ export class WarEventLogService {
     }
 
     let unsuccessful: UnsuccessfulWarFetch;
+    const requestOrder = context
+      ? reserveCurrentWarSnapshotRequest(context)
+      : 0;
     try {
       const war = await this.coc.getCurrentWar(normalizedClanTag || clanTag);
       if (war) {
         if (context) {
           (context.liveFetchedClanTags ??= new Set()).add(normalizedClanTag);
           context.currentWarSnapshotByClanTag.set(normalizedClanTag, war);
+          recordSuccessfulCurrentWarCycleSnapshot(
+            context,
+            normalizedClanTag,
+            war,
+            requestOrder,
+          );
         }
         return { war, observation: { kind: "success" }, error: null, fetchedLive: true };
       }
@@ -9051,26 +9167,17 @@ export class WarEventLogService {
       return "missing";
     }
 
-    let cycleWar = currentWarSnapshotCycleContext
+    let cycleObservation = currentWarSnapshotCycleContext
       ? getSuccessfulCurrentWarCycleSnapshot(currentWarSnapshotCycleContext, sub.clanTag)
       : null;
+    let cycleWar = cycleObservation?.war ?? null;
     let cycleIdentityMismatch = false;
     if (cycleWar) {
-      const observedState = deriveState(String(cycleWar.state ?? ""));
-      const persistedState = deriveState(String(sub.state ?? ""));
-      const observedStart = parseCocTime(cycleWar.startTime ?? null)?.getTime() ?? null;
-      const persistedStart = sub.startTime?.getTime() ?? null;
-      const observedOpponent = normalizeTag(cycleWar.opponent?.tag ?? "");
-      const persistedOpponent = normalizeTag(sub.opponentTag ?? "");
-      const identityChanged =
-        (observedState === "inWar" &&
-          ((observedStart !== null && persistedStart !== null && observedStart !== persistedStart) ||
-            (observedOpponent && persistedOpponent && observedOpponent !== persistedOpponent))) ||
-        (observedState !== "inWar" && persistedState === "inWar");
-      // A subscription revision newer than the cycle snapshot needs later live revalidation.
-      if (identityChanged) {
+      if (!isCurrentWarSnapshotCompatibleWithPersistedRow(cycleWar, sub)) {
         cycleWar = null;
+        cycleObservation = null;
         cycleIdentityMismatch = true;
+        invalidateCurrentWarCycleSnapshot(currentWarSnapshotCycleContext!, sub.clanTag);
       }
     }
     if (currentWarSnapshotCycleContext) {
@@ -9078,23 +9185,49 @@ export class WarEventLogService {
       if (cycleWar) summary.battleDayReuse += 1;
       else {
         summary.battleDayRefetchAttempts += 1;
-        const miss = currentWarSnapshotCycleContext.unsuccessfulFetchByClanTag?.get(normalizeTag(sub.clanTag));
+        const miss = currentWarSnapshotCycleContext.unsuccessfulFetchByClanTag?.get(canonicalCurrentWarSnapshotClanKey(sub.clanTag));
         if (cycleIdentityMismatch) summary.battleDayRefetchReasons.identity_mismatch += 1;
         else if (miss?.observation.kind === "deferred") summary.battleDayRefetchReasons.previous_deferred += 1;
         else if (miss) summary.battleDayRefetchReasons.previous_failure += 1;
         else summary.battleDayRefetchReasons.missing_snapshot += 1;
       }
     }
-    const war = cycleWar ?? await this.coc.getCurrentWar(sub.clanTag).catch(() => null);
+    let war = cycleWar;
+    if (!cycleWar) {
+      const requestOrder = currentWarSnapshotCycleContext
+        ? reserveCurrentWarSnapshotRequest(currentWarSnapshotCycleContext)
+        : 0;
+      war = await this.coc.getCurrentWar(sub.clanTag).catch(() => null);
+      if (war && currentWarSnapshotCycleContext) {
+        const latest = recordSuccessfulCurrentWarCycleSnapshot(
+          currentWarSnapshotCycleContext,
+          sub.clanTag,
+          war,
+          requestOrder,
+        );
+        war = latest?.war ?? null;
+      }
+    }
     // Only an observed war state may freeze the post.
     if (!war) return "unavailable";
-    if (currentWarSnapshotCycleContext && !cycleWar) {
-      (currentWarSnapshotCycleContext.refreshSuccessfulWarByClanTag ??= new Map()).set(
-        normalizeTag(sub.clanTag),
-        war,
-      );
+    const warObservationToApply = war;
+    const applyWarObservation = async (): Promise<"refreshed" | "frozen" | "missing" | "unavailable"> => {
+    if (currentWarSnapshotCycleContext) {
+      const latestSub = await this.findSubscriptionByGuildAndTag(guildId, clanTag);
+      if (!latestSub || latestSub.updatedAt.getTime() !== sub.updatedAt.getTime()) {
+        return "unavailable";
+      }
+      if (cycleObservation && !isCurrentWarSnapshotCompatibleWithPersistedRow(warObservationToApply, latestSub)) {
+        invalidateCurrentWarCycleSnapshot(currentWarSnapshotCycleContext, sub.clanTag);
+        return "unavailable";
+      }
     }
+    war = warObservationToApply;
     if (deriveState(String(war.state ?? "")) !== "inWar") {
+      if (currentWarSnapshotCycleContext) {
+        const latestSub = await this.findSubscriptionByGuildAndTag(guildId, clanTag);
+        if (!latestSub || latestSub.updatedAt.getTime() !== sub.updatedAt.getTime()) return "unavailable";
+      }
       await message.edit({
         content: undefined,
         embeds: message.embeds.map((embed: any) => EmbedBuilder.from(embed)),
@@ -9167,7 +9300,10 @@ export class WarEventLogService {
           data: currentWarUpdateData,
         });
         // A newer poll/observation won while this API request was in flight.
-        if (updateResult.count !== 1) return "unavailable";
+        if (updateResult.count !== 1) {
+          invalidateCurrentWarCycleSnapshot(currentWarSnapshotCycleContext, sub.clanTag);
+          return "unavailable";
+        }
       } else {
         await prisma.currentWar.update({
           where: currentWarUpdateWhere,
@@ -9279,6 +9415,13 @@ export class WarEventLogService {
       guildId,
       embed,
     );
+    if (currentWarSnapshotCycleContext) {
+      const latestSub = await this.findSubscriptionByGuildAndTag(guildId, clanTag);
+      if (!latestSub || latestSub.updatedAt.getTime() !== refreshedSub.updatedAt.getTime()) {
+        invalidateCurrentWarCycleSnapshot(currentWarSnapshotCycleContext, sub.clanTag);
+        return "unavailable";
+      }
+    }
     const refreshEditPayload = buildBattleDayRefreshEditPayload(
       String(message.content ?? ""),
       payload.opponentName,
@@ -9304,6 +9447,10 @@ export class WarEventLogService {
       ],
     });
     return "refreshed";
+    };
+    if (!currentWarSnapshotCycleContext) return applyWarObservation();
+    const coordinated = await runWithTargetedWarReconciliation(applyWarObservation);
+    return coordinated.acquired ? coordinated.value : "unavailable";
   }
 
   private async resolveNotifyEventSyncNumber(input: {

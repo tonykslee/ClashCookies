@@ -22,6 +22,7 @@ import {
   shouldPreserveWarIdentityDuringOutageRecoveryForTest,
   resolveSameWarPersistedMatchEvidenceForTest,
   getSuccessfulCurrentWarCycleSnapshot,
+  isCurrentWarSnapshotCompatibleWithPersistedRow,
   WarEventLogService,
 } from "../src/services/WarEventLogService";
 import { BotLogChannelService } from "../src/services/BotLogChannelService";
@@ -3192,6 +3193,7 @@ describe("WarEventLogService battle-day refresh content", () => {
       where: expect.objectContaining({ updatedAt: expect.any(Date), guildId: testGuildId }),
       data: expect.objectContaining({ startTime: new Date("2026-03-11T13:00:00Z"), opponentTag: "#NEW0PP" }),
     }));
+    expect(getSuccessfulCurrentWarCycleSnapshot(context as any, testClanTag)).toBeNull();
     expect(message.edit).not.toHaveBeenCalled();
     expect((context as any).refreshSummary).toMatchObject({
       battleDayReuse: 0,
@@ -3213,8 +3215,11 @@ describe("WarEventLogService battle-day refresh content", () => {
     expect(getSuccessfulCurrentWarCycleSnapshot(deferred as any, testClanTag)).toBeNull();
     expect(getSuccessfulCurrentWarCycleSnapshot({ currentWarSnapshotByClanTag: new Map() }, testClanTag)).toBeNull();
     const recoveredWar = { state: "inWar", startTime: "20260311T120000.000Z" };
-    failed.refreshSuccessfulWarByClanTag = new Map([[`#${testClanTag}`, recoveredWar]]);
-    expect(getSuccessfulCurrentWarCycleSnapshot(failed as any, testClanTag)).toEqual(recoveredWar);
+    failed.latestSuccessfulWarByClanTag = new Map([[`#${testClanTag}`, {
+      war: recoveredWar,
+      requestOrder: 1,
+    }]]);
+    expect(getSuccessfulCurrentWarCycleSnapshot(failed as any, testClanTag)?.war).toEqual(recoveredWar);
     expect(failed.unsuccessfulFetchByClanTag.get(`#${testClanTag}`)?.observation).toEqual({
       kind: "failure",
       statusCode: 503,
@@ -3223,7 +3228,40 @@ describe("WarEventLogService battle-day refresh content", () => {
     expect(getSuccessfulCurrentWarCycleSnapshot({
       currentWarSnapshotByClanTag: new Map([[`#${testClanTag}`, transition]]),
       liveFetchedClanTags: new Set([`#${testClanTag}`]),
-    }, testClanTag)).toEqual(transition);
+    }, testClanTag)?.war).toEqual(transition);
+    const canonicalContext = {
+      latestSuccessfulWarByClanTag: new Map([["#2Q02008UP", {
+        war: transition,
+        requestOrder: 3,
+      }]]),
+    };
+    expect(getSuccessfulCurrentWarCycleSnapshot(canonicalContext as any, "2QO2O08UP")?.war).toEqual(transition);
+  });
+
+  it("rejects a same-war observation when persisted battle progress is newer", () => {
+    const observed = {
+      state: "inWar",
+      startTime: "20260311T120000.000Z",
+      clan: { tag: `#${testClanTag}`, stars: 1 },
+      opponent: { tag: "#OPP", stars: 0 },
+    };
+    const persisted = {
+      state: "inWar",
+      startTime: new Date("2026-03-11T12:00:00Z"),
+      opponentTag: "OPP",
+      clanStars: 2,
+      opponentStars: 0,
+    };
+
+    expect(isCurrentWarSnapshotCompatibleWithPersistedRow(observed as any, persisted)).toBe(false);
+    expect(isCurrentWarSnapshotCompatibleWithPersistedRow({
+      ...observed,
+      clan: { ...observed.clan, stars: 2 },
+    } as any, persisted)).toBe(true);
+    expect(isCurrentWarSnapshotCompatibleWithPersistedRow(
+      { ...observed, state: "notInWar" } as any,
+      { ...persisted, state: "inWar" },
+    )).toBe(false);
   });
 
   it("preserves visible role mention with context-first order", () => {
