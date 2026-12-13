@@ -306,8 +306,13 @@ function sourceQualityIsEligible(evidence: RetainedEvidence): string | null {
   return disqualifyingReasons.find((reason) => reasons.has(reason)) ?? null;
 }
 
-/** Purpose: check stored member structure before size, so a wrong size is only reported when nothing else is wrong. */
-function validateMembers(observation: RetainedObservation): { members: RetainedMember[]; reasonCode: string | null } {
+/**
+ * Purpose: check stored member structure before size, so a wrong size is only reported when nothing else is wrong.
+ * Shared with readers that rebuild a generation's rosters.
+ */
+export function validateRetainedObservationMembers(
+  observation: Pick<RetainedObservation, "id" | "clanTag" | "members">,
+): { members: RetainedMember[]; reasonCode: string | null } {
   const clanTag = normalizeFwaTag(observation.clanTag);
   if (!clanTag) return { members: [], reasonCode: "member_roster_mismatch" };
   const members = [...observation.members].sort((left, right) =>
@@ -346,7 +351,7 @@ function evaluateObservation(observation: RetainedObservation, evaluationAt: Dat
     ? evidenceCandidates.filter((evidence) => parseDate(evidence.observedAt)!.getTime() === parseDate(newestEvidence.observedAt)!.getTime()).length > 1
     : false;
   const evidence = evidenceAmbiguous ? null : newestEvidence;
-  const memberValidation = validateMembers(observation);
+  const memberValidation = validateRetainedObservationMembers(observation);
   const qualityReason = evidence ? sourceQualityIsEligible(evidence) : "quality_evidence_unavailable";
   const versionReason = observation.observationSchemaVersion !== FWA_WAR_MEMBERS_OBSERVATION_SCHEMA_VERSION
     ? "observation_schema_version"

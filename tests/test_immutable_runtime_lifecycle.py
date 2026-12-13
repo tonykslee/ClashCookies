@@ -478,6 +478,7 @@ class ImmutableRuntimeLifecycleTests(unittest.TestCase):
     # values used to prove that diagnostics never echo environment or labels.
     SECRET = "sentinel-secret-value"
     GRAFANA_COMPOSE_FILE = "/opt/clashcookies-observability-52dc2f08/ops/observability/docker-compose.yml"
+    GRAFANA_INGRESS_COMPOSE_FILES = GRAFANA_COMPOSE_FILE + ",/opt/dusk-logs-ingress/docker-compose.grafana.yml"
 
     def _production_inventory(self, root: Path):
         observation = {
@@ -564,6 +565,13 @@ class ImmutableRuntimeLifecycleTests(unittest.TestCase):
             self.assertIn("same-name", lifecycle._application_signals(containers["app"]))
             self._inventory_singleton(lifecycle, containers, observation)
 
+    def test_ovh_grafana_base_and_approved_ingress_overlay_is_a_verified_service(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            lifecycle, containers, observation = self._production_inventory(Path(directory))
+            containers["grafana"]["Config"]["Labels"]["com.docker.compose.project.config_files"] = self.GRAFANA_INGRESS_COMPOSE_FILES
+            self.assertEqual(lifecycle._application_signals(containers["grafana"]), ())
+            self._inventory_singleton(lifecycle, containers, observation)
+
     def test_api_ingress_container_is_not_an_application_occupant_and_is_not_excluded_by_name(self) -> None:
         """The Caddy ingress (ops/ingress) shares the host and the production network. The current singleton
         classification must neither count it as an application runtime nor need an exclusion for it."""
@@ -595,6 +603,9 @@ class ImmutableRuntimeLifecycleTests(unittest.TestCase):
             "wrong-service": lambda c: labels(c, **{"com.docker.compose.service": "app"}),
             "wrong-config-file": lambda c: labels(c, **{"com.docker.compose.project.config_files": "/home/tilo/apps/clashcookies-prod/docker-compose.yml"}),
             "multiple-config-files": lambda c: labels(c, **{"com.docker.compose.project.config_files": self.GRAFANA_COMPOSE_FILE + ",/tmp/override.yml"}),
+            "unknown-overlay": lambda c: labels(c, **{"com.docker.compose.project.config_files": self.GRAFANA_COMPOSE_FILE + ",/opt/dusk-logs-ingress/docker-compose.yml"}),
+            "reordered-approved-files": lambda c: labels(c, **{"com.docker.compose.project.config_files": "/opt/dusk-logs-ingress/docker-compose.grafana.yml," + self.GRAFANA_COMPOSE_FILE}),
+            "approved-file-with-extra-overlay": lambda c: labels(c, **{"com.docker.compose.project.config_files": self.GRAFANA_INGRESS_COMPOSE_FILES + ",/tmp/override.yml"}),
             "oneoff": lambda c: labels(c, **{"com.docker.compose.oneoff": "True"}),
             "runtime-label": lambda c: labels(c, **{"com.clashcookies.runtime": "immutable"}),
             "renamed": lambda c: c.update(Name="/clashcookies-grafana-copy"),

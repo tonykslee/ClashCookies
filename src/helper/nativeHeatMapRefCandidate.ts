@@ -721,7 +721,8 @@ function countReasons(rows: readonly NativeReferenceExclusion[]): Record<string,
   }, {});
 }
 
-function hasSufficientReferenceWeightAnchors(input: {
+/** Purpose: the one anchor rule, shared by candidate qualification and by readers rebuilding its cohort. */
+export function hasSufficientReferenceWeightAnchors(input: {
   raw: number;
   deferred: number;
   estimated: number;
