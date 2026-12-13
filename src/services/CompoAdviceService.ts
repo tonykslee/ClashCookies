@@ -1,5 +1,6 @@
 import { Prisma } from "@prisma/client";
 import { summarizeCompoWeights, type CompoAdviceRoster, type CompoAdviceReference } from "../helper/compoAdviceRender";
+import { isCompoReferenceBandSupported } from "../helper/compoAdviceComparison";
 import { buildCompoActualCompletionInput } from "../helper/compoActualCompletionInput";
 import {
   compoTypicalBucketWeights,
@@ -68,7 +69,7 @@ export type CompoAdviceReadyResult = {
 /** A leader-chosen total-weight band, named by its upper bound so the choice survives a republished reference. */
 export type CompoAdviceTarget = {
   bandMax: number;
-  /** Null when the current reference has no such band. */
+  /** Null when the current reference has no such band or no longer supports it. */
   band: CompoReferenceBand | null;
   /** Null when there is no roster it could be planned from. */
   plan: CompoTargetBandPlan | null;
@@ -195,7 +196,11 @@ async function planTarget(
   clanTag: string,
   bandMax: number,
 ): Promise<CompoAdviceTarget> {
-  const band = (population.bands ?? []).find((entry) => entry.weightMaxInclusive === bandMax) ?? null;
+  // Checked against the reference loaded now: a chosen band can lose its support when a new one is published.
+  const band =
+    (population.bands ?? []).find(
+      (entry) => entry.weightMaxInclusive === bandMax && isCompoReferenceBandSupported(entry),
+    ) ?? null;
   if (!band || completion?.status !== "PLANNED") return { bandMax, band, plan: null };
   const own = normalizeFwaTag(clanTag);
   const references = population.rosters

@@ -187,7 +187,8 @@ export function compoBandLabel(band: Pick<CompoReferenceBand, "weightMinInclusiv
 }
 
 function share(count: number, of: number): string {
-  return `${of > 0 ? Math.round((count / of) * 100) : 0}%`;
+  // One decimal, rounded down, so a share below a health threshold never reads as having reached it.
+  return `${(of > 0 ? Math.floor((count * 1000) / of) / 10 : 0).toFixed(1)}%`;
 }
 
 function similarTo(result: { similarCount: number; referenceCount: number }): string {
@@ -278,16 +279,25 @@ function projectedWeights(view: CompoAdviceView): number[] | null {
 function comparisonField(view: CompoAdviceView): CompoAdviceField {
   const projected = projectedWeights(view);
   const bands = view.reference.status === "ELIGIBLE" ? view.reference.bands : [];
-  // A total is only placed in a band when it is the total of 50 weighted accounts.
-  const full =
-    view.memberWeights.length === COMPO_ROSTER_SIZE && view.memberWeights.every((weight) => weight !== null);
+  // Scored or planned means one verified roster: confirmed, unique players and every weight usable.
+  const verified =
+    view.mode === "war"
+      ? view.warSnapshotConsistent && view.warScore?.status === "SCORED"
+      : view.completion?.status === "PLANNED" && view.completion.memberWeights.length === COMPO_ROSTER_SIZE;
+  const conditional =
+    view.mode === "war"
+      ? view.roster.estimatedWeightCount > 0
+      : view.completion?.status === "PLANNED" && view.completion.basis === "conditional";
   const projectedTotal = projected?.reduce((total, weight) => total + weight, 0) ?? null;
-  const band =
-    view.target?.band ?? findCompoReferenceBand(bands, projectedTotal ?? (full ? view.roster.resolvedWeight : null));
+  // A total is only placed in a band when it is the total of a verified or completed roster.
+  const band = view.target
+    ? view.target.band
+    : findCompoReferenceBand(bands, projectedTotal ?? (verified ? view.roster.resolvedWeight : null));
   const rows = buildCompoComparisonRows({
     scheme: ACTIVE_COMPO_WEIGHT_SCHEME,
     current: view.memberWeights,
     projected,
+    currentVerified: verified,
     band,
   });
   const cell = (value: number | null, width: number, sign = false) =>
@@ -303,7 +313,7 @@ function comparisonField(view: CompoAdviceView): CompoAdviceField {
     ...(unweighted > 0 ? [line("?", cell(unweighted, 4), "", "", "")] : []),
   ];
   return {
-    name: band ? `Composition vs ${compoBandLabel(band)} reference` : "Composition",
+    name: `${band ? `Composition vs ${compoBandLabel(band)} reference` : "Composition"}${conditional ? " · conditional" : ""}`,
     value: limited([
       ...(projectedTotal === null
         ? []
@@ -312,7 +322,8 @@ function comparisonField(view: CompoAdviceView): CompoAdviceField {
       ...table,
       "```",
       ...(band?.estimated ? ["* Reference row estimated from adjacent weight bands."] : []),
-      ...(!band && view.reference.status === "ELIGIBLE"
+      ...(band && !verified && !projected ? ["No Diff: this roster is not complete and verified."] : []),
+      ...(!band && !view.target && view.reference.status === "ELIGIBLE"
         ? ["No reference row: the total is unknown or outside the reference bands."]
         : []),
     ]),
@@ -367,9 +378,13 @@ function replacementField(view: CompoAdviceView, completion: Extract<CompoComple
 function targetField(view: CompoAdviceView, completion: CompoCompletionResult | null): CompoAdviceField {
   const target = view.target!;
   if (!target.band) {
-    return { name: "Target band", value: "That band is no longer in the reference. Choose another or Automatic." };
+    return {
+      name: "Target band",
+      value: "The current reference no longer supports that band. Choose another or Automatic.",
+    };
   }
-  const name = `Target ${compoBandLabel(target.band)}`;
+  const conditional = completion?.status === "PLANNED" && completion.basis === "conditional" ? " · conditional" : "";
+  const name = `Target ${compoBandLabel(target.band)}${conditional}`;
   const plan = target.plan;
   if (!plan || completion?.status !== "PLANNED") {
     return { name, value: "Cannot be planned until the roster can be scored." };
@@ -389,7 +404,7 @@ function targetField(view: CompoAdviceView, completion: CompoCompletionResult | 
         ? `-${compact(from - target.band.weightMaxInclusive)} or more`
         : "none, already inside this band";
   return {
-    name: `${name}${completion.basis === "conditional" ? " · conditional" : ""}`,
+    name,
     value: limited([
       `Weight change needed: ${needed}`,
       ...(plan.recruitWeights.length > 0 ? [`Recruit: **${accounts(plan.recruitWeights)}**`] : []),
@@ -580,7 +595,10 @@ function planDetails(view: CompoAdviceView): CompoAdviceField[] {
       ]),
     });
   }
-  return fields;
+  // Anything resting on assumed weights says so on its own heading, as the default view does.
+  return completion.basis === "conditional"
+    ? fields.map((field) => ({ ...field, name: `${field.name} · conditional` }))
+    : fields;
 }
 
 /** Purpose: the More Details embed: what the default view leaves out, for the requester only. */
@@ -589,9 +607,14 @@ export function buildCompoAdviceDetailFields(view: CompoAdviceView): CompoAdvice
   const unusable = completion?.facts.unknownWeightPlayerTags ?? [];
   const fallbackTags = completion?.facts.fallbackWeightPlayerTags ?? [];
   const scores = scoreDetails(view);
-  const fields: CompoAdviceField[] = [
-    ...(scores.length > 0 ? [{ name: "Scores", value: limited(scores) }] : []),
-    ...planDetails(view),
+  const warnings = warningLines(view);
+  // The evidence the answer rests on is repeated here and is never what gets cut for length.
+  const evidence: CompoAdviceField[] = [
+    { name: "Composition health", value: limited([membershipLine(view), healthLine(view)]) },
+    ...(reference.status === "UNAVAILABLE" ? [{ name: "Advice unavailable", value: referenceProblem(reference) }] : []),
+    ...(warnings.length > 0 ? [{ name: "Check before acting", value: limited(warnings) }] : []),
+  ];
+  const supporting: CompoAdviceField[] = [
     {
       name: "Roster evidence",
       value: limited([
@@ -617,6 +640,11 @@ export function buildCompoAdviceDetailFields(view: CompoAdviceView): CompoAdvice
         }]
       : []),
   ];
-  let length = 0;
-  return fields.filter((field) => (length += field.name.length + field.value.length) <= EMBED_FIELDS_LIMIT);
+  const size = (field: CompoAdviceField) => field.name.length + field.value.length;
+  let length = [...evidence, ...supporting].reduce((total, field) => total + size(field), 0);
+  const optional = [
+    ...(scores.length > 0 ? [{ name: "Scores", value: limited(scores) }] : []),
+    ...planDetails(view),
+  ].filter((field) => (length += size(field)) <= EMBED_FIELDS_LIMIT);
+  return [...evidence, ...optional, ...supporting];
 }

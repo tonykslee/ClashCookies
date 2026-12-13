@@ -25,7 +25,7 @@ Demo Clan (#PYLQ) - ACTUAL
 
 Composition health
 Members 50/50 · total 8.53M
-**Comfortable** — similar to **95** of 393 reference clans (24%)
+**Comfortable** — similar to **95** of 393 reference clans (24.1%)
 
 Composition vs 8.50–8.60M reference
 Bucket Now  Ref Diff
@@ -38,8 +38,8 @@ TH14     3    2   +1
 <=TH13   0    0    0
 
 Replacements
-• **1× TH19 → TH12**: 107 similar (27%), total 8.46M
-• **2× TH19 → TH12**: 119 similar (30%), total 8.38M
+• **1× TH19 → TH12**: 107 similar (27.2%), total 8.46M
+• **2× TH19 → TH12**: 119 similar (30.2%), total 8.38M
 Each line is the complete set of swaps, not an extra one.
 Weight buckets. Simulated with specific accounts; others in a bucket can differ.
 
@@ -51,6 +51,10 @@ More Details (private to the requester):
 
 ```text
 Demo Clan (#PYLQ) - ACTUAL - Details
+
+Composition health
+Members 50/50 · total 8.53M
+**Comfortable** — similar to **95** of 393 reference clans (24.1%)
 
 Scores
 Current roster: relative score 0.243 · total 8.526m (+539k vs typical) · top-10 average 181.8k (+4.2k)
@@ -84,7 +88,7 @@ Demo Clan (#PYLQ) - ACTUAL
 
 Composition health
 Members 44/50 (6 open) · total 7.23M
-**Strong** once filled (projected) — similar to **143** of 393 reference clans (36%)
+**Strong** once filled (projected) — similar to **143** of 393 reference clans (36.3%)
 
 Composition vs 7.90–8.00M reference
 Now 7.23M → projected 7.97M
@@ -98,7 +102,7 @@ TH14     1    1    4   -3
 
 Recruit 6
 **4× TH13 · 2× TH12**
-Projected total 7.97M, similar to **143** of 393 reference clans (36%)
+Projected total 7.97M, similar to **143** of 393 reference clans (36.3%)
 Weight buckets, not town halls. Refresh after anyone joins.
 
 Reference data: Dec 10, 2026 · 3 day(s) old · valid for 14 days
@@ -114,7 +118,7 @@ Demo Clan (#PYLQ) - ACTUAL
 
 Composition health
 Members 50/50 · total 8.53M
-**Comfortable** — similar to **95** of 393 reference clans (24%)
+**Comfortable** — similar to **95** of 393 reference clans (24.1%)
 
 Composition vs 8.30–8.40M reference
 Now 8.53M → projected 8.39M
@@ -130,7 +134,7 @@ TH14     3    3    4   -1
 Target 8.30–8.40M
 Weight change needed: -126k or more
 Replace (all together): **1× TH19 → TH15 · 1× TH19 → TH10**
-Result: 8.39M, similar to **119** of 393 reference clans (30%) — Strong
+Result: 8.39M, similar to **119** of 393 reference clans (30.2%) — Strong
 
 Reference data: Dec 10, 2026 · 3 day(s) old · valid for 14 days
 393 clans · 7.017–8.719M · not a matchmaking probability
@@ -145,9 +149,9 @@ Demo Clan (#PYLQ) - ACTUAL
 
 Composition health
 Members 50/50 · total 8.53M
-**Comfortable** (conditional) — similar to **95** of 393 reference clans (24%)
+**Comfortable** (conditional) — similar to **95** of 393 reference clans (24.1%)
 
-Composition vs 8.50–8.60M reference
+Composition vs 8.50–8.60M reference · conditional
 Bucket Now  Ref Diff
 TH19     3    0   +3
 TH18    29   34   -5
@@ -158,8 +162,8 @@ TH14     3    2   +1
 <=TH13   0    0    0
 
 Replacements · conditional
-• **1× TH19 → TH12**: 107 similar (27%), total 8.46M
-• **2× TH19 → TH12**: 119 similar (30%), total 8.38M
+• **1× TH19 → TH12**: 107 similar (27.2%), total 8.46M
+• **2× TH19 → TH12**: 119 similar (30.2%), total 8.38M
 Each line is the complete set of swaps, not an extra one.
 Weight buckets. Simulated with specific accounts; others in a bucket can differ.
 
@@ -199,7 +203,7 @@ Demo Clan (#PYLQ) - WAR
 
 Composition health
 War positions 50/50 · total 8.00M
-**Strong** — similar to **143** of 393 reference clans (36%)
+**Strong** — similar to **143** of 393 reference clans (36.3%)
 
 Composition vs 7.90–8.00M reference
 Bucket Now  Ref Diff

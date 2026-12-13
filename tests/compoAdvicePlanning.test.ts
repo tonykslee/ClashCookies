@@ -154,11 +154,23 @@ describe("bucket comparison", () => {
       scheme: ACTIVE_COMPO_WEIGHT_SCHEME,
       current: [...heavyTop.slice(0, 49), null],
       projected: null,
+      currentVerified: true,
       band,
     });
     expect(rows.every((row) => row.delta === null)).toBe(true);
     expect(rows.reduce((sum, row) => sum + row.current, 0)).toBe(49);
     expect(rows.reduce((sum, row) => sum + (row.reference ?? 0), 0)).toBe(50);
+  });
+
+  it("states a difference only for a whole, verified roster or a completed projection", () => {
+    const deltas = (current: number[], projected: number[] | null, currentVerified: boolean) =>
+      buildCompoComparisonRows({ scheme: ACTIVE_COMPO_WEIGHT_SCHEME, current, projected, currentVerified, band }).map(
+        (row) => row.delta,
+      );
+    expect(deltas(heavyTop.slice(0, 44), null, true).every((delta) => delta === null)).toBe(true);
+    expect(deltas(heavyTop, null, false).every((delta) => delta === null)).toBe(true);
+    expect(deltas(heavyTop, null, true).every((delta) => delta !== null)).toBe(true);
+    expect(deltas(heavyTop.slice(0, 44), heavyTop, false).every((delta) => delta !== null)).toBe(true);
   });
 
   it("keeps an unsupported target unknown and follows a new scheme's buckets", () => {
@@ -175,14 +187,15 @@ describe("bucket comparison", () => {
     });
     const rows = buildCompoComparisonRows({
       scheme: future,
-      current: [195_000, 185_000, 100_000],
+      current: [195_000, 185_000, ...Array<number>(48).fill(100_000)],
       projected: null,
+      currentVerified: true,
       band: { ...band, targets: { TH19: 1, TH8_OR_LOWER: null } },
     });
     expect(rows).toEqual([
       { label: "TH20", current: 1, projected: null, reference: null, delta: null },
       { label: "TH19", current: 1, projected: null, reference: 1, delta: 0 },
-      { label: "TH8_OR_LOWER", current: 1, projected: null, reference: null, delta: null },
+      { label: "TH8_OR_LOWER", current: 48, projected: null, reference: null, delta: null },
     ]);
     expect(findCompoReferenceBand(population.bands!, null)).toBeNull();
     expect(findCompoReferenceBand(population.bands!, 1)).toBeNull();

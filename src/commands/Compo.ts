@@ -48,6 +48,8 @@ import {
   CompoAdviceService,
   type CompoAdviceReadResult,
 } from "../services/CompoAdviceService";
+import { CommandPermissionService } from "../services/CommandPermissionService";
+import { isCompoReferenceBandSupported } from "../helper/compoAdviceComparison";
 import { CompoActualStateService } from "../services/CompoActualStateService";
 import {
   CompoFillService,
@@ -1316,10 +1318,12 @@ const COMPO_AUTOMATIC_BAND_VALUE = "auto";
 /** Bands a leader can plan toward: those with a reference composition, within Discord's option limit. */
 function buildCompoAdviceBandChoices(advice: CompoAdviceReadResult): CompoAdviceBandChoice[] {
   if (advice.kind !== "ready" || advice.mode !== "actual" || advice.reference.status !== "ELIGIBLE") return [];
-  const supported = advice.reference.bands.filter((band) => Object.values(band.targets).some((count) => count !== null));
+  const supported = advice.reference.bands.filter(isCompoReferenceBandSupported);
   const total = advice.roster.resolvedWeight;
+  // The chosen band stays listed however far the roster total has moved from it.
+  const distance = (max: number) => (max === advice.target?.bandMax ? -1 : Math.abs(max - total));
   return [...supported]
-    .sort((left, right) => Math.abs(left.weightMaxInclusive - total) - Math.abs(right.weightMaxInclusive - total))
+    .sort((left, right) => distance(left.weightMaxInclusive) - distance(right.weightMaxInclusive))
     .slice(0, 24)
     .sort((left, right) => left.weightMaxInclusive - right.weightMaxInclusive)
     .map((band) => ({
@@ -1345,12 +1349,18 @@ function buildCompoAdviceTargetSelectRow(input: {
         targetTag: normalizeTag(input.targetTag),
       }),
     )
-    .setPlaceholder(selected ? `Target band: ${selected.label}` : "Target band: automatic best fit")
+    .setPlaceholder(
+      selected
+        ? `Target band: ${selected.label}`
+        : input.targetBandMax === undefined
+          ? "Target band: automatic best fit"
+          : "Target band: no longer supported",
+    )
     .setMinValues(1)
     .setMaxValues(1)
     .setDisabled(input.loading ?? false)
     .addOptions([
-      { label: "Automatic best fit", value: COMPO_AUTOMATIC_BAND_VALUE, default: !selected },
+      { label: "Automatic best fit", value: COMPO_AUTOMATIC_BAND_VALUE, default: input.targetBandMax === undefined },
       ...input.choices.map((choice) => ({
         label: choice.label,
         value: String(choice.max),
@@ -2429,6 +2439,11 @@ export async function handleCompoRefreshButton(
   if (parsed.kind === "advice-details") {
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     try {
+      // Details name players, so access to the command is checked again rather than inherited from the message.
+      if (!(await new CommandPermissionService().canUseAnyTarget(["compo:advice", "compo"], interaction))) {
+        await interaction.editReply({ content: "You do not have permission to use /compo advice." });
+        return;
+      }
       const advice = await new CompoAdviceService().readAdvice({
         guildId: interaction.guildId ?? null,
         targetTag: parsed.targetTag,
@@ -3211,6 +3226,8 @@ export async function handleCompoAdviceClanSelectMenuInteraction(
           targetTag: selectedTargetTag,
         };
 
+  // Kept as sent, so a failed selection leaves the controls matching the results still on screen.
+  const originalComponents = interaction.message.components.map((row) => row.toJSON());
   await interaction.update({
     components: buildCompoRefreshComponents({
       refreshPayload: adviceRefreshPayload,
@@ -3249,16 +3266,7 @@ export async function handleCompoAdviceClanSelectMenuInteraction(
     });
   } catch (err) {
     console.error(`compo advice selector failed: ${formatError(err)}`);
-    await interaction.editReply({
-      components: buildCompoRefreshComponents({
-        refreshPayload: adviceRefreshPayload,
-        loading: false,
-        adviceClanChoices,
-        selectedAdviceClanTag: selectedTargetTag,
-        adviceBandChoices,
-        supplementalRows,
-      }),
-    });
+    await interaction.editReply({ components: originalComponents });
     await interaction.followUp({
       ephemeral: true,
       content: getCompoRefreshFailureMessage(adviceRefreshPayload),

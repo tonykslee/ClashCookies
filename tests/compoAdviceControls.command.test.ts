@@ -7,6 +7,7 @@ import {
   isCompoAdviceClanSelectMenuCustomId,
   parseCompoRefreshCustomIdForTest,
 } from "../src/commands/Compo";
+import { CommandPermissionService } from "../src/services/CommandPermissionService";
 import { CompoAdviceService } from "../src/services/CompoAdviceService";
 import { readyAdvice } from "./helpers/compoAdviceResultFixture";
 import { referencePopulation, syntheticRosters } from "./helpers/compoCompletionFixture";
@@ -53,8 +54,11 @@ function interaction(customId: string, values: string[] = [], userId = "user-1")
 
 const sent = (target: any) => JSON.stringify(target.editReply.mock.calls.at(-1)?.[0]?.components ?? []);
 
+let permission: ReturnType<typeof vi.spyOn>;
+
 beforeEach(() => {
   vi.restoreAllMocks();
+  permission = vi.spyOn(CommandPermissionService.prototype, "canUseAnyTarget").mockResolvedValue(true);
 });
 
 describe("More Details", () => {
@@ -74,6 +78,38 @@ describe("More Details", () => {
     expect(read).toHaveBeenCalledWith({ guildId: "guild-1", targetTag: "AAA111", mode: "actual", targetBandMax: chosen });
     expect(refresh).not.toHaveBeenCalled();
     expect(owner.editReply.mock.calls[0][0].embeds[0].data.title).toContain("- Details");
+    // No components, so no button can repost a reply that names players.
+    expect(owner.editReply.mock.calls[0][0].components).toBeUndefined();
+  });
+
+  it("checks command access again before naming anyone", async () => {
+    permission.mockResolvedValue(false);
+    const read = vi.spyOn(CompoAdviceService.prototype, "readAdvice");
+    const owner = interaction("compo-refresh:advice-details:user-1:actual:AAA111:0");
+
+    await handleCompoRefreshButton(owner, {} as never);
+
+    expect(permission).toHaveBeenCalledWith(["compo:advice", "compo"], owner);
+    expect(owner.editReply).toHaveBeenCalledWith({ content: "You do not have permission to use /compo advice." });
+    expect(read).not.toHaveBeenCalled();
+  });
+});
+
+describe("a failed selection", () => {
+  it.each([
+    ["clan", "compo-refresh:advice-clan:user-1:actual:AAA111:auto:0:0", "BBB222", "refreshAdvice"],
+    ["target band", "compo-refresh:advice-target:user-1:AAA111", String(chosen), "readAdvice"],
+  ] as const)("keeps the shown results and their controls: %s", async (_label, customId, value, method) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(CompoAdviceService.prototype, method).mockRejectedValue(new Error("offline"));
+    const owner = interaction(customId, [value]);
+    const original = owner.message.components.map((row: any) => row.toJSON());
+
+    await handleCompoAdviceClanSelectMenuInteraction(owner);
+
+    expect(owner.editReply).toHaveBeenCalledTimes(1);
+    expect(owner.editReply).toHaveBeenCalledWith({ components: original });
+    expect(owner.followUp).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
   });
 });
 
@@ -104,6 +140,20 @@ describe("target band select", () => {
     expect(sent(owner)).toContain(`compo-refresh:advice:user-1:actual:auto:AAA111:0:0:${chosen}`);
     expect(sent(owner)).toContain(`compo-refresh:advice-details:user-1:actual:AAA111:${chosen}`);
     expect(sent(owner)).toContain("Automatic best fit");
+  });
+
+  it("lets a band that lost its support be replaced by Automatic", async () => {
+    vi.spyOn(CompoAdviceService.prototype, "readAdvice").mockResolvedValue({
+      ...advice,
+      target: { bandMax: 100_000, band: null, plan: null },
+    });
+    const owner = interaction(id, ["100000"]);
+
+    await handleCompoAdviceClanSelectMenuInteraction(owner);
+
+    const menu = owner.editReply.mock.calls.at(-1)[0].components.at(-1).toJSON().components[0];
+    expect(menu.placeholder).toBe("Target band: no longer supported");
+    expect(menu.options.some((option: { default?: boolean }) => option.default)).toBe(false);
   });
 
   it("returns to automatic planning", async () => {
