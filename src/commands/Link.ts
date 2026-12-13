@@ -2208,7 +2208,7 @@ export const Link: Command = {
     },
     {
       name: "verify",
-      description: "Verify ownership of one of your linked player tags",
+      description: "Verify, create, or recover ownership of a player tag",
       type: ApplicationCommandOptionType.Subcommand,
       options: [
         {
@@ -2374,7 +2374,7 @@ export const Link: Command = {
       return;
     }
 
-    await interaction.deferReply();
+    await interaction.deferReply({ ephemeral: subcommand === "verify" });
 
     if (subcommand === "create") {
       const rawTag = interaction.options.getString("player-tag", true);
@@ -2503,11 +2503,12 @@ export const Link: Command = {
         playerTag: rawTag,
         discordUserId: interaction.user.id,
         token,
+        discordUsername: interaction.user.username,
       });
 
       if (result.outcome === "verified") {
         await interaction.editReply(
-          `verified: ${result.playerTag} now has verified ownership state.`,
+          `verified: ${result.playerTag} is linked to you with verified ownership.`,
         );
         return;
       }
@@ -2523,16 +2524,8 @@ export const Link: Command = {
         );
         return;
       }
-      if (result.outcome === "not_found") {
-        await interaction.editReply(
-          `not_found: no active link for ${result.playerTag}.`,
-        );
-        return;
-      }
-      if (result.outcome === "not_owner") {
-        await interaction.editReply(
-          `not_owner: ${result.playerTag} is linked to another Discord user.`,
-        );
+      if (result.outcome === "concurrent_change") {
+        await interaction.editReply(`ownership_changed: ${result.playerTag} changed during verification. Run /link verify again to confirm the current owner.`);
         return;
       }
       if (result.outcome === "service_error") {

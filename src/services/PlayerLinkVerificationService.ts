@@ -1,11 +1,18 @@
 import { prisma } from "../prisma";
 import { CoCService } from "./CoCService";
 import {
-  markPlayerLinkVerified,
+  commitVerifiedPlayerLinkOwnership,
   normalizeDiscordUserId,
   normalizePlayerTag,
-  type PlayerLinkVerificationOutcome,
 } from "./PlayerLinkService";
+
+export type PlayerLinkVerificationOutcome =
+  | "verified"
+  | "invalid_tag"
+  | "invalid_user"
+  | "invalid_token"
+  | "service_error"
+  | "concurrent_change";
 
 export type PlayerLinkVerificationResult = {
   outcome: PlayerLinkVerificationOutcome;
@@ -18,79 +25,49 @@ export class PlayerLinkVerificationService {
   /** Purpose: initialize service dependencies. */
   constructor(private readonly cocService = new CoCService()) {}
 
-  /** Purpose: verify an owned player link via token. */
+  /** Purpose: validate ownership with CoC before creating or conditionally transferring a link. */
   async verifyPlayerToken(input: {
     playerTag: string;
     discordUserId: string;
     token: string;
+    discordUsername?: string | null;
   }): Promise<PlayerLinkVerificationResult> {
+    let normalizedTag = "";
+    let normalizedUserId: string | null = null;
     try {
-      const normalizedTag = normalizePlayerTag(input.playerTag);
+      normalizedTag = normalizePlayerTag(input.playerTag);
       if (!normalizedTag) {
         return { outcome: "invalid_tag", playerTag: "", discordUserId: null };
       }
 
-      const normalizedUserId = normalizeDiscordUserId(input.discordUserId);
+      normalizedUserId = normalizeDiscordUserId(input.discordUserId);
       if (!normalizedUserId) {
         return { outcome: "invalid_user", playerTag: normalizedTag, discordUserId: null };
       }
 
       const existing = await prisma.playerLink.findUnique({
         where: { playerTag: normalizedTag },
-        select: { discordUserId: true },
+        select: { discordUserId: true, updatedAt: true },
       });
-      if (!existing?.discordUserId) {
-        return { outcome: "not_found", playerTag: normalizedTag, discordUserId: null };
-      }
-      if (existing.discordUserId !== normalizedUserId) {
-        return {
-          outcome: "not_owner",
-          playerTag: normalizedTag,
-          discordUserId: normalizedUserId,
-        };
-      }
-
       const verification = await this.cocService.verifyPlayerToken(
         normalizedTag,
         input.token,
       );
-      if (!verification) {
-        const verificationFailureReason = "player API token did not validate.";
-        await prisma.playerLink.updateMany({
-          where: { playerTag: normalizedTag },
-          data: { verificationFailureReason },
-        });
-        return {
-          outcome: "invalid_token",
-          playerTag: normalizedTag,
-          discordUserId: normalizedUserId,
-          verificationFailureReason,
-        };
-      }
+      if (!verification) return { outcome: "invalid_token", playerTag: normalizedTag, discordUserId: normalizedUserId };
       const returnedTag = normalizePlayerTag(String(verification?.tag ?? ""));
-      if (returnedTag && returnedTag !== normalizedTag) {
-        const verificationFailureReason =
-          "token verification returned a different player tag.";
-        await prisma.playerLink.updateMany({
-          where: { playerTag: normalizedTag },
-          data: { verificationFailureReason },
-        });
-        return {
-          outcome: "invalid_token",
-          playerTag: normalizedTag,
-          discordUserId: normalizedUserId,
-          verificationFailureReason,
-        };
-      }
+      if (!returnedTag || returnedTag !== normalizedTag) return { outcome: "invalid_token", playerTag: normalizedTag, discordUserId: normalizedUserId };
 
-      const updated = await markPlayerLinkVerified({
+      const verifiedAt = new Date();
+      const changed = await commitVerifiedPlayerLinkOwnership({
         playerTag: normalizedTag,
-        verifiedByDiscordUserId: normalizedUserId,
-        verificationMethod: "PLAYER_API_TOKEN",
+        expectedLinkExists: Boolean(existing),
+        expectedDiscordUserId: existing?.discordUserId ?? null,
+        expectedUpdatedAt: existing?.updatedAt ?? null,
+        discordUserId: normalizedUserId,
+        discordUsername: input.discordUsername,
+        verifiedAt,
       });
-      if (!updated) {
-        return { outcome: "not_found", playerTag: normalizedTag, discordUserId: null };
-      }
+      if (!changed) return { outcome: "concurrent_change", playerTag: normalizedTag, discordUserId: normalizedUserId };
 
       return {
         outcome: "verified",
@@ -98,19 +75,11 @@ export class PlayerLinkVerificationService {
         discordUserId: normalizedUserId,
       };
     } catch {
-      const normalizedTag = normalizePlayerTag(input.playerTag);
-      const normalizedUserId = normalizeDiscordUserId(input.discordUserId);
       if (normalizedTag) {
-        const verificationFailureReason = "player verification service unavailable.";
-        await prisma.playerLink.updateMany({
-          where: { playerTag: normalizedTag },
-          data: { verificationFailureReason },
-        });
         return {
           outcome: "service_error",
           playerTag: normalizedTag,
           discordUserId: normalizedUserId,
-          verificationFailureReason,
         };
       }
       return { outcome: "service_error", playerTag: "", discordUserId: null };

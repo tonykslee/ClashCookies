@@ -300,6 +300,56 @@ export async function markPlayerLinkVerified(input: {
   return updateResult.count > 0;
 }
 
+/** Purpose: commit token-proven ownership against the previously observed owner and notify both sides. */
+export async function commitVerifiedPlayerLinkOwnership(input: {
+  playerTag: string;
+  expectedLinkExists: boolean;
+  expectedDiscordUserId: string | null;
+  expectedUpdatedAt: Date | null;
+  discordUserId: string;
+  discordUsername?: string | null;
+  verifiedAt: Date;
+}): Promise<boolean> {
+  const normalizedTag = normalizePlayerTag(input.playerTag);
+  const targetUserId = normalizeDiscordUserId(input.discordUserId);
+  if (!normalizedTag || !targetUserId) return false;
+  const data = {
+    discordUserId: targetUserId,
+    discordUsername: sanitizeDiscordUsernameForPersistence(input.discordUsername),
+    linkSource: "SELF_SERVICE" as const,
+    verificationStatus: "VERIFIED" as const,
+    verificationMethod: "PLAYER_API_TOKEN" as const,
+    verifiedAt: input.verifiedAt,
+    verifiedByDiscordUserId: targetUserId,
+    lastVerifiedAt: input.verifiedAt,
+    verificationFailureReason: null,
+    importBatchKey: null,
+  };
+  let changed = false;
+  if (!input.expectedLinkExists) {
+    try {
+      await prisma.playerLink.create({ data: { playerTag: normalizedTag, ...data } });
+      changed = true;
+    } catch (error) {
+      if ((error as { code?: string } | null)?.code !== "P2002") throw error;
+    }
+  } else {
+    if (!input.expectedUpdatedAt) return false;
+    const updated = await prisma.playerLink.updateMany({
+      where: { playerTag: normalizedTag, discordUserId: input.expectedDiscordUserId, updatedAt: input.expectedUpdatedAt },
+      data,
+    });
+    changed = updated.count === 1;
+  }
+  if (changed) {
+    notifyPlayerLinkChanged({
+      discordUserIds: [input.expectedDiscordUserId, targetUserId],
+      playerTags: [normalizedTag],
+    });
+  }
+  return changed;
+}
+
 export async function revokePlayerLinkVerification(input: {
   playerTag: string;
 }): Promise<boolean> {

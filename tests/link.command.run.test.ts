@@ -625,6 +625,7 @@ describe("/link run", () => {
   it("verifies an owned link with a player API token", async () => {
     prismaMock.playerLink.findUnique.mockResolvedValue({
       discordUserId: "111111111111111111",
+      updatedAt: new Date("2026-12-12T00:00:00.000Z"),
     });
     prismaMock.playerLink.updateMany.mockResolvedValue({ count: 1 });
     const verifyPlayerToken = vi.fn().mockResolvedValue({
@@ -642,24 +643,27 @@ describe("/link run", () => {
       verifyPlayerToken,
     } as any);
 
+    expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
     expect(verifyPlayerToken).toHaveBeenCalledWith("#PYL0289", "TOKEN-123");
     expect(prismaMock.playerLink.updateMany).toHaveBeenCalledWith({
-      where: { playerTag: "#PYL0289" },
-      data: {
+      where: { playerTag: "#PYL0289", discordUserId: "111111111111111111", updatedAt: new Date("2026-12-12T00:00:00.000Z") },
+      data: expect.objectContaining({
+        discordUserId: "111111111111111111",
+        linkSource: "SELF_SERVICE",
         verificationStatus: "VERIFIED",
         verificationMethod: "PLAYER_API_TOKEN",
         verifiedAt: expect.any(Date),
         verifiedByDiscordUserId: "111111111111111111",
         lastVerifiedAt: expect.any(Date),
         verificationFailureReason: null,
-      },
+      }),
     });
     expect(interaction.editReply).toHaveBeenCalledWith(
-      "verified: #PYL0289 now has verified ownership state.",
+      "verified: #PYL0289 is linked to you with verified ownership.",
     );
   });
 
-  it("rejects verify when the linked tag belongs to another Discord user", async () => {
+  it("does not transfer a conflicting tag when API verification fails", async () => {
     prismaMock.playerLink.findUnique.mockResolvedValue({
       discordUserId: "222222222222222222",
     });
@@ -675,8 +679,9 @@ describe("/link run", () => {
     } as any);
 
     expect(interaction.editReply).toHaveBeenCalledWith(
-      "not_owner: #PYL0289 is linked to another Discord user.",
+      "invalid_token: #PYL0289 could not be verified.",
     );
+    expect(prismaMock.playerLink.updateMany).not.toHaveBeenCalled();
   });
 
   it("shows trust state for a selected linked player tag", async () => {
