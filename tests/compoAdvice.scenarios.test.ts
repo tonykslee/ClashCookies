@@ -315,6 +315,19 @@ describe("WAR mode", () => {
     expect(text).toContain("its member rows disagree");
   });
 
+  it.each([
+    ["a repeated position", 49],
+    ["a position above 50", 51],
+    ["a position below 1", 0],
+  ])("scores nothing for a full roster with %s", async (_label, position) => {
+    war(50);
+    const rows = await mocks.prisma.fwaTrackedClanWarRosterMemberCurrent.findMany();
+    rows[49].position = position;
+    const { names, text } = await render(eligible, "war");
+    expect(names).toEqual(["Roster facts", "War roster score", "Reference"]);
+    expect(text).toContain("War positions with data: 50 / 50");
+  });
+
   it("reads the summary and members in one repeatable-read snapshot", async () => {
     war(50);
     await render(eligible, "war");

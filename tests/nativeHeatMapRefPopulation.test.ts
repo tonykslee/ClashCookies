@@ -47,7 +47,12 @@ async function publish(
     targets: [...targets],
     lineage: lineage.map((row) => ({ ...row })),
   };
-  const findHead = vi.fn(async () => ({ generationId: "gen-1" as string | null, fenceToken: 2n }));
+  const findHead = vi.fn(async () => ({
+    generationId: "gen-1" as string | null,
+    generationProfileId: NATIVE_REFERENCE_PROFILE_ID as string,
+    generationPolicyVersion: NATIVE_REFERENCE_POLICY_VERSION as string,
+    fenceToken: 2n,
+  }));
   const db = {
     nativeHeatMapReferenceHead: { findUnique: findHead },
     nativeHeatMapReferenceGeneration: { findUnique: vi.fn(async () => generation) },
@@ -93,18 +98,11 @@ describe("reference population behind the current generation", () => {
     const published = await publish(cohort());
     const reference = new CompoOperationalReferenceService({
       settings: { get: async () => "enabled", set: async () => undefined },
-      head: {
-        findUnique: async () => ({
-          generationId: "gen-1",
-          generationProfileId: NATIVE_REFERENCE_PROFILE_ID,
-          generationPolicyVersion: NATIVE_REFERENCE_POLICY_VERSION,
-          fenceToken: 2n,
-        }),
-      },
       populations: published.service,
       now: () => evaluationAt,
     });
     expect((await reference.load()).status).toBe("ELIGIBLE");
+    expect(published.findHead).toHaveBeenCalledTimes(1);
 
     // The fake serves these member objects by reference, so this is a stored weight changing after a good load.
     published.rows[0]!.members[0]!.rawWeight = 140_000;
@@ -124,6 +122,15 @@ describe("reference population behind the current generation", () => {
     const { service, findHead } = await publish(cohort());
     findHead.mockResolvedValue({ generationId: null, fenceToken: 3n });
     expect(await service.loadCurrent()).toEqual({ status: "UNKNOWN", reason: "native_head_unavailable" });
+  });
+
+  it.each([
+    ["profile", { generationProfileId: "another-profile" }],
+    ["policy", { generationPolicyVersion: "another-policy" }],
+  ])("is UNKNOWN when the head names another %s", async (_label, mismatch) => {
+    const { service, findHead } = await publish(cohort());
+    findHead.mockResolvedValue({ ...(await findHead()), ...mismatch });
+    expect(await service.loadCurrent()).toEqual({ status: "UNKNOWN", reason: "native_head_profile_policy_mismatch" });
   });
 
   it("is UNKNOWN when the stored generation fails integrity validation", async () => {

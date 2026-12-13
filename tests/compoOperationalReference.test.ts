@@ -12,13 +12,12 @@ import { referencePopulation, syntheticRosters } from "./helpers/compoCompletion
 const NOW = new Date("2026-12-12T12:00:00.000Z");
 const rosters = syntheticRosters(20, 3);
 
-/** A head plus loader pair whose generation can be moved, as publication and rollback move it. */
+/** A loader whose generation can be moved, as publication and rollback move it. */
 function setup(options: { activation?: string | null; population?: CompoReferencePopulation } = {}) {
   const state = {
     activation: options.activation === undefined ? "enabled" : options.activation,
     generationId: "gen-1" as string | null,
     fenceToken: 2n,
-    profileId: "native-reference",
     loadError: null as string | null,
     population: options.population ?? referencePopulation(rosters),
     now: NOW,
@@ -28,14 +27,6 @@ function setup(options: { activation?: string | null; population?: CompoReferenc
     set: vi.fn(async (_key: string, value: string) => {
       state.activation = value;
     }),
-  };
-  const head = {
-    findUnique: vi.fn(async (args: any) => ({
-      generationId: state.generationId,
-      generationProfileId: state.profileId === "native-reference" ? args.where.profileId_policyVersion.profileId : state.profileId,
-      generationPolicyVersion: args.where.profileId_policyVersion.policyVersion,
-      fenceToken: state.fenceToken,
-    })),
   };
   const loadCurrent = vi.fn(async () =>
     state.loadError
@@ -54,11 +45,10 @@ function setup(options: { activation?: string | null; population?: CompoReferenc
   );
   const service = new CompoOperationalReferenceService({
     settings,
-    head,
     populations: { loadCurrent },
     now: () => state.now,
   });
-  return { state, settings, head, loadCurrent, service };
+  return { state, settings, loadCurrent, service };
 }
 
 const reasonOf = async (service: CompoOperationalReferenceService) => {
@@ -68,11 +58,10 @@ const reasonOf = async (service: CompoOperationalReferenceService) => {
 
 describe("activation", () => {
   it.each([null, "", "disabled", "true", "ENABLED", "1"])("treats %j as disabled and reads nothing else", async (value) => {
-    const { service, head, loadCurrent, settings } = setup({ activation: value });
+    const { service, loadCurrent, settings } = setup({ activation: value });
     expect(parseCompoReferenceActivation(value)).toBe("disabled");
     expect(await reasonOf(service)).toBe("not_activated");
     expect(settings.get).toHaveBeenCalledWith(COMPO_REFERENCE_ACTIVATION_KEY);
-    expect(head.findUnique).not.toHaveBeenCalled();
     expect(loadCurrent).not.toHaveBeenCalled();
   });
 
@@ -114,6 +103,8 @@ describe("eligibility", () => {
   });
 
   it.each([
+    "native_head_unavailable",
+    "native_head_profile_policy_mismatch",
     "native_generation_unverified",
     "native_generation_integrity_mismatch",
     "reference_lineage_evidence_mismatch",
@@ -123,14 +114,6 @@ describe("eligibility", () => {
     const { service, state } = setup();
     state.loadError = reason;
     expect(await reasonOf(service)).toBe(reason);
-  });
-
-  it("is unavailable without a head, or with a head of another profile", async () => {
-    const { service, state } = setup();
-    state.profileId = "something-else";
-    expect(await reasonOf(service)).toBe("native_head_profile_policy_mismatch");
-    state.generationId = null;
-    expect(await reasonOf(service)).toBe("native_head_unavailable");
   });
 
   it("rejects a generation built with another weight scheme", async () => {
@@ -155,8 +138,8 @@ describe("eligibility", () => {
   });
 
   it("never throws when the reference cannot be read", async () => {
-    const { service, head } = setup();
-    head.findUnique.mockRejectedValueOnce(new Error("database offline"));
+    const { service, loadCurrent } = setup();
+    loadCurrent.mockRejectedValueOnce(new Error("database offline"));
     expect(await reasonOf(service)).toBe("reference_load_failed");
   });
 });

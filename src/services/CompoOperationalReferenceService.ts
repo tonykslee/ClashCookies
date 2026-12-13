@@ -6,15 +6,12 @@
  * the caller keeps that population for the whole response, so one response never mixes generations and nothing is
  * trusted from an earlier request. Readiness checks run the same verification.
  */
-import { prisma } from "../prisma";
 import { COMPO_SCORING_MIN_REFERENCE_ROSTERS, type CompoReferencePopulation } from "../helper/compoRosterScoring";
 import { ACTIVE_COMPO_WEIGHT_SCHEME, computeCompoWeightSchemeFingerprint } from "../helper/compoWeightScheme";
 import { logDozzle } from "../helper/dozzleLogger";
 import { formatError } from "../helper/formatError";
-import { NATIVE_REFERENCE_PROFILE_ID } from "../helper/nativeHeatMapRefCandidate";
 import { isNativeReferenceExpired, nativeReferenceAgeDays } from "../helper/nativeHeatMapRefExpiry";
 import { NativeHeatMapRefPopulationService } from "./NativeHeatMapRefPopulationService";
-import { NATIVE_REFERENCE_POLICY_VERSION } from "./NativeHeatMapReferencePublicationService";
 import { SettingsService } from "./SettingsService";
 
 export const COMPO_REFERENCE_ACTIVATION_KEY = "compo_operational_reference_activation";
@@ -40,18 +37,8 @@ export type CompoOperationalReference =
       ageDays: number | null;
     };
 
-type HeadReader = {
-  findUnique(args: unknown): Promise<{
-    generationId: string | null;
-    generationProfileId: string | null;
-    generationPolicyVersion: string | null;
-    fenceToken: bigint;
-  } | null>;
-};
-
 type Deps = {
   settings?: Pick<SettingsService, "get" | "set">;
-  head?: HeadReader;
   populations?: Pick<NativeHeatMapRefPopulationService, "loadCurrent">;
   now?: () => Date;
 };
@@ -84,23 +71,6 @@ export class CompoOperationalReferenceService {
   /** Purpose: the same checks without the switch, so an operator can see readiness before enabling. */
   async evaluate(): Promise<CompoOperationalReference> {
     const now = this.deps.now?.() ?? new Date();
-    const headReader = this.deps.head ?? (prisma.nativeHeatMapReferenceHead as unknown as HeadReader);
-    const head = await headReader.findUnique({
-      where: {
-        profileId_policyVersion: {
-          profileId: NATIVE_REFERENCE_PROFILE_ID,
-          policyVersion: NATIVE_REFERENCE_POLICY_VERSION,
-        },
-      },
-    });
-    if (!head?.generationId) return unavailable("native_head_unavailable");
-    if (
-      head.generationProfileId !== NATIVE_REFERENCE_PROFILE_ID ||
-      head.generationPolicyVersion !== NATIVE_REFERENCE_POLICY_VERSION
-    ) {
-      return unavailable("native_head_profile_policy_mismatch");
-    }
-
     const loaded = await (this.deps.populations ?? new NativeHeatMapRefPopulationService()).loadCurrent({ now });
     if (loaded.status !== "AVAILABLE") return unavailable(loaded.reason);
     const population = loaded.population;

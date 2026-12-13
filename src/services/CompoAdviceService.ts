@@ -134,9 +134,17 @@ function toReference(reference: CompoOperationalReference, clanTag: string): Com
 /** The war roster writer stores a summary row and its members together; a disagreement means neither can be scored. */
 function isWarSnapshotConsistent(
   parent: { rosterSize: number; hasUnresolvedWeights: boolean; totalEffectiveWeight: number | null },
-  rows: ReadonlyArray<{ effectiveWeight: number | null; effectiveWeightStatus: string }>,
+  rows: ReadonlyArray<{ position: number; effectiveWeight: number | null; effectiveWeightStatus: string }>,
 ): boolean {
   if (parent.rosterSize !== rows.length) return false;
+  // A full roster is scored, so it must be exactly the war positions 1 to 50.
+  if (
+    rows.length === COMPO_ROSTER_SIZE &&
+    (new Set(rows.map((row) => row.position)).size !== COMPO_ROSTER_SIZE ||
+      !rows.every((row) => Number.isInteger(row.position) && row.position >= 1 && row.position <= COMPO_ROSTER_SIZE))
+  ) {
+    return false;
+  }
   const unresolved = rows.some((row) => row.effectiveWeightStatus === "UNRESOLVED_TRAILING_ZERO");
   if (parent.hasUnresolvedWeights !== unresolved) return false;
   if (rows.length !== COMPO_ROSTER_SIZE || unresolved) return true;
