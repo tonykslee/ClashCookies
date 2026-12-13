@@ -69,6 +69,31 @@ describe("disposable test database guard", () => {
     expect(execute).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["a remote host", url("db.example.com", "autorole_replay")],
+    ["an application database", url("127.0.0.1", "clashcookies")],
+    ["another suite's database", url("127.0.0.1", "heatmapref_regen_test")],
+    ["a schema override", url("127.0.0.1", "autorole_replay", "?schema=live")],
+  ])("rejects %s for the autorole replay", async (_label, target) => {
+    const { client, execute } = fakeClient(identity({ database: "autorole_replay" }));
+    const error = await failureOf(() => resetDisposableDatabase(client, target, ["PlayerLink"], "autorole_replay"));
+    expect(error).toBeInstanceOf(UnsafeTestDatabaseError);
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("requires the autorole replay connection to match the URL and carry the marker", async () => {
+    const target = url("127.0.0.1", "autorole_replay");
+    for (const reported of [identity(), identity({ database: "autorole_replay", marker: null })]) {
+      const { client, execute } = fakeClient(reported);
+      const error = await failureOf(() => resetDisposableDatabase(client, target, ["PlayerLink"], "autorole_replay"));
+      expect(error).toBeInstanceOf(UnsafeTestDatabaseError);
+      expect(execute).not.toHaveBeenCalled();
+    }
+    const { client, execute } = fakeClient(identity({ database: "autorole_replay" }));
+    await resetDisposableDatabase(client, target, ["PlayerLink"], "autorole_replay");
+    expect(execute).toHaveBeenCalledTimes(1);
+  });
+
   it("resets only schema-qualified tables of a verified disposable database", async () => {
     const { client, execute } = fakeClient(identity());
     await resetDisposableDatabase(client, SAFE, ["BotSetting", "TrackedMessage"]);
