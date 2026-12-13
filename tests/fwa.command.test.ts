@@ -1672,17 +1672,20 @@ describe("/fwa match response normalization", () => {
     prismaMock.clanPointsSync.findFirst.mockResolvedValue(syncRow);
     prismaMock.trackedClan.findUnique.mockResolvedValue({ mailConfig: null });
 
+    const getCurrentWar = vi.fn();
+    const currentWarSnapshotCycleContext = {
+      currentWarSnapshotByClanTag: new Map([["#HOME", {
+        state: "inWar",
+        startTime: "20260513T180000.000Z",
+        preparationStartTime: "20260512T180000.000Z",
+        endTime: "20260514T180000.000Z",
+        clan: { tag: "#HOME", name: "Home", stars: 0, attacks: 0 },
+        opponent: { tag: "#OPP", name: "Opponent", stars: 0, attacks: 0 },
+      }]]),
+      liveFetchedClanTags: new Set(["#HOME"]),
+    };
     const result = await buildWarMailEmbedForTagForTest(
-      {
-        getCurrentWar: vi.fn().mockResolvedValue({
-          state: "inWar",
-          startTime: "20260513T180000.000Z",
-          preparationStartTime: "20260512T180000.000Z",
-          endTime: "20260514T180000.000Z",
-          clan: { tag: "#HOME", name: "Home", stars: 0, attacks: 0 },
-          opponent: { tag: "#OPP", name: "Opponent", stars: 0, attacks: 0 },
-        }),
-      } as any,
+      { getCurrentWar } as any,
       "guild-1",
       "#HOME",
       {
@@ -1691,8 +1694,22 @@ describe("/fwa match response normalization", () => {
         pointsEstimateResolver: makeSafeFwaPointsResolver({
           syncNumber: 102,
         }) as any,
+        currentWarRefreshObservation: {
+          war: {
+            state: "inWar",
+            startTime: "20260513T180000.000Z",
+            preparationStartTime: "20260512T180000.000Z",
+            endTime: "20260514T180000.000Z",
+            clan: { tag: "#HOME", name: "Home", stars: 0, attacks: 0 },
+            opponent: { tag: "#OPP", name: "Opponent", stars: 0, attacks: 0 },
+          } as any,
+        },
+        currentWarSnapshotCycleContext,
       },
     );
+
+    expect(getCurrentWar).not.toHaveBeenCalled();
+    expect((currentWarSnapshotCycleContext as any).refreshSummary).toMatchObject({ mailReuse: 1, mailRefetchAttempts: 0 });
 
     expect(result.embed.toJSON().fields).toEqual(
       expect.arrayContaining([

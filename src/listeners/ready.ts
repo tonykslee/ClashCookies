@@ -1610,7 +1610,7 @@ export default (client: Client, cocService: CoCService): void => {
               }
 
               try {
-                await warEventLogService.refreshBattleDayPosts();
+                await warEventLogService.refreshBattleDayPosts(currentWarSnapshotCycleContext);
               } catch (err) {
                 if (isCoCQueueSkippedError(err)) {
                   console.warn(`[war-events] poll_skipped reason=${err.message}`);
@@ -1621,7 +1621,7 @@ export default (client: Client, cocService: CoCService): void => {
               }
 
               try {
-                await refreshAllTrackedWarMailPosts(client);
+                await refreshAllTrackedWarMailPosts(client, currentWarSnapshotCycleContext);
               } catch (err) {
                 if (isCoCQueueSkippedError(err)) {
                   console.warn(`[war-events] poll_skipped reason=${err.message}`);
@@ -1629,6 +1629,13 @@ export default (client: Client, cocService: CoCService): void => {
                 } else {
                   recordCycleFailure("war_mail_posts", err);
                 }
+              }
+
+              const refreshSummary = currentWarSnapshotCycleContext.refreshSummary;
+              if (refreshSummary) {
+                console.info(
+                  `[war-events] event=current_war_refresh_cycle_summary battle_day_reused=${refreshSummary.battleDayReuse} battle_day_refetch_attempts=${refreshSummary.battleDayRefetchAttempts} battle_day_missing_snapshot=${refreshSummary.battleDayRefetchReasons.missing_snapshot} battle_day_previous_failure=${refreshSummary.battleDayRefetchReasons.previous_failure} battle_day_previous_deferred=${refreshSummary.battleDayRefetchReasons.previous_deferred} battle_day_identity_mismatch=${refreshSummary.battleDayRefetchReasons.identity_mismatch} mail_reused=${refreshSummary.mailReuse} mail_refetch_attempts=${refreshSummary.mailRefetchAttempts} mail_missing_snapshot=${refreshSummary.mailRefetchReasons.missing_snapshot} mail_previous_failure=${refreshSummary.mailRefetchReasons.previous_failure} mail_previous_deferred=${refreshSummary.mailRefetchReasons.previous_deferred}`,
+                );
               }
 
               let cwlStateRefreshSucceeded = false;

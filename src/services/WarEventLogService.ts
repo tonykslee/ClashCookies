@@ -102,7 +102,7 @@ export {
 
 type CurrentWarSnapshot = Awaited<ReturnType<CoCService["getCurrentWar"]>>;
 export type CurrentWarSnapshotCycleContext = {
-  /** A null entry means no war was read. A real "not in war" is a payload with that state. */
+  /** A null entry has no usable war payload; a real "not in war" is a payload with that state. */
   currentWarSnapshotByClanTag: Map<string, CurrentWarSnapshot | null>;
   /** Clans whose cached entry came from a successful fetch in this cycle. */
   liveFetchedClanTags?: Set<string>;
@@ -110,7 +110,53 @@ export type CurrentWarSnapshotCycleContext = {
   unsuccessfulFetchByClanTag?: Map<string, UnsuccessfulWarFetch>;
   /** Clans whose outage state already advanced, so one shared fetch counts once. */
   outageStateByClanTag?: Map<string, CocWarOutageState>;
+  /** Successful refresh-only reads; kept separate so an earlier poll failure remains recorded. */
+  refreshSuccessfulWarByClanTag?: Map<string, CurrentWarSnapshot>;
+  /** Bounded counts for the two scheduled refresh consumers in this cycle. */
+  refreshSummary?: {
+    battleDayReuse: number;
+    battleDayRefetchAttempts: number;
+    mailReuse: number;
+    mailRefetchAttempts: number;
+    battleDayRefetchReasons: { missing_snapshot: number; previous_failure: number; previous_deferred: number; identity_mismatch: number };
+    mailRefetchReasons: { missing_snapshot: number; previous_failure: number; previous_deferred: number };
+  };
 };
+
+export function getCurrentWarRefreshCycleSummary(
+  context: CurrentWarSnapshotCycleContext,
+): NonNullable<CurrentWarSnapshotCycleContext["refreshSummary"]> {
+  return (context.refreshSummary ??= {
+    battleDayReuse: 0,
+    battleDayRefetchAttempts: 0,
+    mailReuse: 0,
+    mailRefetchAttempts: 0,
+    battleDayRefetchReasons: {
+      missing_snapshot: 0,
+      previous_failure: 0,
+      previous_deferred: 0,
+      identity_mismatch: 0,
+    },
+    mailRefetchReasons: {
+      missing_snapshot: 0,
+      previous_failure: 0,
+      previous_deferred: 0,
+    },
+  });
+}
+
+/** Return only a successful live observation from this cycle; failures stay owned by the caller. */
+export function getSuccessfulCurrentWarCycleSnapshot(
+  context: CurrentWarSnapshotCycleContext,
+  clanTag: string,
+): CurrentWarSnapshot | null {
+  const key = normalizeTag(clanTag);
+  if (context.liveFetchedClanTags?.has(key)) {
+    const cycleWar = context.currentWarSnapshotByClanTag.get(key);
+    if (cycleWar) return cycleWar;
+  }
+  return context.refreshSuccessfulWarByClanTag?.get(key) ?? null;
+}
 
 const NOTIFY_WAR_REFRESH_PREFIX = "notify-war-refresh";
 const NOTIFY_WAR_ENDED_VIEW_PREFIX = "notify-war-end";
@@ -8624,7 +8670,9 @@ export class WarEventLogService {
     }
   }
 
-  async refreshBattleDayPosts(): Promise<void> {
+  async refreshBattleDayPosts(
+    currentWarSnapshotCycleContext?: CurrentWarSnapshotCycleContext,
+  ): Promise<void> {
     const storedPosts = await prisma.clanPostedMessage.findMany({
       where: {
         type: "notify",
@@ -8648,7 +8696,7 @@ export class WarEventLogService {
     }
     const keys = [...battleDayPostByGuildTag.keys()];
     for (const key of keys) {
-      await this.refreshBattleDayPostByKey(key).catch((err) => {
+      await this.refreshBattleDayPostByKey(key, currentWarSnapshotCycleContext).catch((err) => {
         console.error(
           `[war-events] battle-day refresh failed key=${key} error=${formatError(err)}`,
         );
@@ -8972,6 +9020,7 @@ export class WarEventLogService {
 
   private async refreshBattleDayPostByKey(
     key: string,
+    currentWarSnapshotCycleContext?: CurrentWarSnapshotCycleContext,
   ): Promise<"refreshed" | "frozen" | "missing" | "unavailable"> {
     const tracked = battleDayPostByGuildTag.get(key);
     if (!tracked) return "missing";
@@ -9002,9 +9051,49 @@ export class WarEventLogService {
       return "missing";
     }
 
-    const war = await this.coc.getCurrentWar(sub.clanTag).catch(() => null);
+    let cycleWar = currentWarSnapshotCycleContext
+      ? getSuccessfulCurrentWarCycleSnapshot(currentWarSnapshotCycleContext, sub.clanTag)
+      : null;
+    let cycleIdentityMismatch = false;
+    if (cycleWar) {
+      const observedState = deriveState(String(cycleWar.state ?? ""));
+      const persistedState = deriveState(String(sub.state ?? ""));
+      const observedStart = parseCocTime(cycleWar.startTime ?? null)?.getTime() ?? null;
+      const persistedStart = sub.startTime?.getTime() ?? null;
+      const observedOpponent = normalizeTag(cycleWar.opponent?.tag ?? "");
+      const persistedOpponent = normalizeTag(sub.opponentTag ?? "");
+      const identityChanged =
+        (observedState === "inWar" &&
+          ((observedStart !== null && persistedStart !== null && observedStart !== persistedStart) ||
+            (observedOpponent && persistedOpponent && observedOpponent !== persistedOpponent))) ||
+        (observedState !== "inWar" && persistedState === "inWar");
+      // A subscription revision newer than the cycle snapshot needs later live revalidation.
+      if (identityChanged) {
+        cycleWar = null;
+        cycleIdentityMismatch = true;
+      }
+    }
+    if (currentWarSnapshotCycleContext) {
+      const summary = getCurrentWarRefreshCycleSummary(currentWarSnapshotCycleContext);
+      if (cycleWar) summary.battleDayReuse += 1;
+      else {
+        summary.battleDayRefetchAttempts += 1;
+        const miss = currentWarSnapshotCycleContext.unsuccessfulFetchByClanTag?.get(normalizeTag(sub.clanTag));
+        if (cycleIdentityMismatch) summary.battleDayRefetchReasons.identity_mismatch += 1;
+        else if (miss?.observation.kind === "deferred") summary.battleDayRefetchReasons.previous_deferred += 1;
+        else if (miss) summary.battleDayRefetchReasons.previous_failure += 1;
+        else summary.battleDayRefetchReasons.missing_snapshot += 1;
+      }
+    }
+    const war = cycleWar ?? await this.coc.getCurrentWar(sub.clanTag).catch(() => null);
     // Only an observed war state may freeze the post.
     if (!war) return "unavailable";
+    if (currentWarSnapshotCycleContext && !cycleWar) {
+      (currentWarSnapshotCycleContext.refreshSuccessfulWarByClanTag ??= new Map()).set(
+        normalizeTag(sub.clanTag),
+        war,
+      );
+    }
     if (deriveState(String(war.state ?? "")) !== "inWar") {
       await message.edit({
         content: undefined,
@@ -9047,14 +9136,13 @@ export class WarEventLogService {
       warStartTime,
       currentState: "inWar",
     });
-    await prisma.currentWar.update({
-      where: {
-        clanTag_guildId: {
-          guildId: sub.guildId,
-          clanTag: sub.clanTag,
-        },
+    const currentWarUpdateWhere = {
+      clanTag_guildId: {
+        guildId: sub.guildId,
+        clanTag: sub.clanTag,
       },
-      data: {
+    };
+    const currentWarUpdateData = {
         warId: resolvedWarId,
         state: "inWar",
         prepStartTime,
@@ -9067,8 +9155,26 @@ export class WarEventLogService {
         opponentStars: nextOpponentStars,
         teamSize: nextTeamSize,
         updatedAt: new Date(),
-      },
-    });
+    };
+    if (!cycleWar) {
+      if (currentWarSnapshotCycleContext) {
+        const updateResult = await prisma.currentWar.updateMany({
+          where: {
+            guildId: sub.guildId,
+            clanTag: sub.clanTag,
+            updatedAt: sub.updatedAt,
+          },
+          data: currentWarUpdateData,
+        });
+        // A newer poll/observation won while this API request was in flight.
+        if (updateResult.count !== 1) return "unavailable";
+      } else {
+        await prisma.currentWar.update({
+          where: currentWarUpdateWhere,
+          data: currentWarUpdateData,
+        });
+      }
+    }
 
     const refreshedSub = await this.findSubscriptionByGuildAndTag(
       guildId,

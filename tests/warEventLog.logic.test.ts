@@ -21,6 +21,7 @@ import {
   sanitizeWarPlanForEmbedForTest,
   shouldPreserveWarIdentityDuringOutageRecoveryForTest,
   resolveSameWarPersistedMatchEvidenceForTest,
+  getSuccessfulCurrentWarCycleSnapshot,
   WarEventLogService,
 } from "../src/services/WarEventLogService";
 import { BotLogChannelService } from "../src/services/BotLogChannelService";
@@ -52,6 +53,8 @@ const prismaMock = vi.hoisted(() => ({
     findFirst: vi.fn(),
     findMany: vi.fn(),
     upsert: vi.fn(),
+    update: vi.fn(),
+    updateMany: vi.fn(),
   },
   reminder: {
     findMany: vi.fn(),
@@ -134,6 +137,8 @@ beforeEach(() => {
   prismaMock.currentWar.findFirst.mockResolvedValue(null);
   prismaMock.currentWar.findMany.mockResolvedValue([]);
   prismaMock.currentWar.upsert.mockResolvedValue({});
+  prismaMock.currentWar.update.mockResolvedValue({});
+  prismaMock.currentWar.updateMany.mockResolvedValue({ count: 1 });
   prismaMock.reminder.findMany.mockResolvedValue([]);
   prismaMock.reminderFireLog.findUnique.mockResolvedValue(null);
   prismaMock.reminderFireLog.create.mockResolvedValue({ id: "fire-1" });
@@ -3101,6 +3106,126 @@ describe("WarEventLogService notify event posted content", () => {
 });
 
 describe("WarEventLogService battle-day refresh content", () => {
+  it("reuses a successful scheduled snapshot and leaves CurrentWar persistence to the poller", async () => {
+    const war = {
+      state: "inWar",
+      startTime: "20260311T120000.000Z",
+      endTime: "20260311T140000.000Z",
+      clan: { tag: `#${testClanTag}`, name: "Clan", stars: 0, attacks: 0 },
+      opponent: { tag: "#OPP", name: "Opponent", stars: 0, attacks: 0 },
+    };
+    const getCurrentWar = vi.fn();
+    const message = { content: "War started against Opponent", embeds: [], edit: vi.fn() };
+    const service = new WarEventLogService(
+      { channels: { fetch: vi.fn().mockResolvedValue({ isTextBased: () => true, messages: { fetch: vi.fn().mockResolvedValue(message) } }) } } as any,
+      { getCurrentWar } as any,
+    );
+    vi.spyOn(service as any, "findSubscriptionByGuildAndTag").mockResolvedValue({
+      guildId: testGuildId, clanTag: testClanTag, notify: true, updatedAt: new Date(),
+      state: "inWar", warId: 7, startTime: new Date("2026-03-11T12:00:00Z"),
+      prepStartTime: null, opponentTag: "OPP", opponentName: "Opponent", clanName: "Clan",
+      clanStars: 0, opponentStars: 0, teamSize: 5, matchType: "FWA", inferredMatchType: false,
+      pointsNeedsValidation: false, notifyRole: null, pingRole: false, fwaPoints: null,
+      opponentFwaPoints: null, outcome: null, warStartFwaPoints: null, warEndFwaPoints: null,
+    });
+    vi.spyOn(service as any, "ensureCurrentWarId").mockResolvedValue(7);
+    vi.spyOn(service as any, "resolveNotifyEventSyncNumber").mockResolvedValue(1);
+    vi.spyOn(service as any, "buildBattleDayRefreshEmbed").mockResolvedValue({ toJSON: () => ({}) });
+    vi.spyOn(service.postedMessages, "findExistingMessage").mockResolvedValue(null as any);
+    prismaMock.clanPostedMessage.findMany.mockResolvedValue([{
+      guildId: testGuildId, clanTag: testClanTag, channelId: "channel-1", messageId: "message-1",
+    }] as any);
+    const context = {
+      currentWarSnapshotByClanTag: new Map([[`#${testClanTag}`, war]]),
+      liveFetchedClanTags: new Set([`#${testClanTag}`]),
+    };
+
+    await service.refreshBattleDayPosts(context);
+
+    expect(getCurrentWar).not.toHaveBeenCalled();
+    expect(prismaMock.currentWar.update).not.toHaveBeenCalled();
+    expect(message.edit).toHaveBeenCalledTimes(1);
+    expect((context as any).refreshSummary).toMatchObject({ battleDayReuse: 1, battleDayRefetchAttempts: 0 });
+  });
+
+  it("refetches when a newer persisted war identity is visible after the cycle snapshot", async () => {
+    const newerWar = {
+      state: "inWar",
+      startTime: "20260311T130000.000Z",
+      endTime: "20260311T150000.000Z",
+      clan: { tag: `#${testClanTag}`, name: "Clan", stars: 0, attacks: 0 },
+      opponent: { tag: "#NEWOPP", name: "New Opponent", stars: 0, attacks: 0 },
+    };
+    const oldCycleWar = { ...newerWar, startTime: "20260311T120000.000Z", opponent: { tag: "#OLDOPP", name: "Old Opponent" } };
+    const getCurrentWar = vi.fn().mockResolvedValue(newerWar);
+    const message = { content: "War started against New Opponent", embeds: [], edit: vi.fn() };
+    const service = new WarEventLogService(
+      { channels: { fetch: vi.fn().mockResolvedValue({ isTextBased: () => true, messages: { fetch: vi.fn().mockResolvedValue(message) } }) } } as any,
+      { getCurrentWar } as any,
+    );
+    vi.spyOn(service as any, "findSubscriptionByGuildAndTag").mockResolvedValue({
+      guildId: testGuildId, clanTag: testClanTag, notify: true, updatedAt: new Date(),
+      state: "inWar", warId: 8, startTime: new Date("2026-03-11T13:00:00Z"),
+      prepStartTime: null, opponentTag: "NEWOPP", opponentName: "New Opponent", clanName: "Clan",
+      clanStars: 0, opponentStars: 0, teamSize: 5, matchType: "FWA", inferredMatchType: false,
+      pointsNeedsValidation: false, notifyRole: null, pingRole: false, fwaPoints: null,
+      opponentFwaPoints: null, outcome: null, warStartFwaPoints: null, warEndFwaPoints: null,
+    });
+    vi.spyOn(service as any, "ensureCurrentWarId").mockResolvedValue(8);
+    vi.spyOn(service as any, "resolveNotifyEventSyncNumber").mockResolvedValue(1);
+    vi.spyOn(service as any, "buildBattleDayRefreshEmbed").mockResolvedValue({ toJSON: () => ({}) });
+    vi.spyOn(service.postedMessages, "findExistingMessage").mockResolvedValue(null as any);
+    prismaMock.clanPostedMessage.findMany.mockResolvedValue([{
+      guildId: testGuildId, clanTag: testClanTag, channelId: "channel-1", messageId: "message-1",
+    }] as any);
+    const context = {
+      currentWarSnapshotByClanTag: new Map([[`#${testClanTag}`, oldCycleWar]]),
+      liveFetchedClanTags: new Set([`#${testClanTag}`]),
+    };
+
+    // Simulate a concurrent poll advancing the persisted row after this read.
+    prismaMock.currentWar.updateMany.mockResolvedValueOnce({ count: 0 });
+    await service.refreshBattleDayPosts(context);
+
+    expect(getCurrentWar).toHaveBeenCalledTimes(1);
+    expect(prismaMock.currentWar.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ updatedAt: expect.any(Date), guildId: testGuildId }),
+      data: expect.objectContaining({ startTime: new Date("2026-03-11T13:00:00Z"), opponentTag: "#NEW0PP" }),
+    }));
+    expect(message.edit).not.toHaveBeenCalled();
+    expect((context as any).refreshSummary).toMatchObject({
+      battleDayReuse: 0,
+      battleDayRefetchAttempts: 1,
+      battleDayRefetchReasons: { identity_mismatch: 1 },
+    });
+  });
+
+  it("does not treat failed, deferred, or absent snapshots as successful reusable evidence", () => {
+    const failed = {
+      currentWarSnapshotByClanTag: new Map([[`#${testClanTag}`, null]]),
+      unsuccessfulFetchByClanTag: new Map([[`#${testClanTag}`, { observation: { kind: "failure", statusCode: 503 }, error: null }]]),
+    };
+    const deferred = {
+      currentWarSnapshotByClanTag: new Map([[`#${testClanTag}`, null]]),
+      unsuccessfulFetchByClanTag: new Map([[`#${testClanTag}`, { observation: { kind: "deferred" }, error: null }]]),
+    };
+    expect(getSuccessfulCurrentWarCycleSnapshot(failed as any, testClanTag)).toBeNull();
+    expect(getSuccessfulCurrentWarCycleSnapshot(deferred as any, testClanTag)).toBeNull();
+    expect(getSuccessfulCurrentWarCycleSnapshot({ currentWarSnapshotByClanTag: new Map() }, testClanTag)).toBeNull();
+    const recoveredWar = { state: "inWar", startTime: "20260311T120000.000Z" };
+    failed.refreshSuccessfulWarByClanTag = new Map([[`#${testClanTag}`, recoveredWar]]);
+    expect(getSuccessfulCurrentWarCycleSnapshot(failed as any, testClanTag)).toEqual(recoveredWar);
+    expect(failed.unsuccessfulFetchByClanTag.get(`#${testClanTag}`)?.observation).toEqual({
+      kind: "failure",
+      statusCode: 503,
+    });
+    const transition = { state: "notInWar" };
+    expect(getSuccessfulCurrentWarCycleSnapshot({
+      currentWarSnapshotByClanTag: new Map([[`#${testClanTag}`, transition]]),
+      liveFetchedClanTags: new Set([`#${testClanTag}`]),
+    }, testClanTag)).toEqual(transition);
+  });
+
   it("preserves visible role mention with context-first order", () => {
     const payload = buildBattleDayRefreshEditPayloadForTest(
       "War started against Enemy Clan\n<@&123456789>\nNext refresh <t:999:R>",

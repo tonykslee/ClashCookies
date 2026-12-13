@@ -92,6 +92,9 @@ import {
 } from "../services/FwaPoliceTemplateCatalog";
 import {
   WarEventLogService,
+  getCurrentWarRefreshCycleSummary,
+  getSuccessfulCurrentWarCycleSnapshot,
+  type CurrentWarSnapshotCycleContext,
   getWarReconciliationCoordinatorState,
   waitForObservedWarReconciliation,
 } from "../services/WarEventLogService";
@@ -6446,6 +6449,10 @@ async function buildWarMailEmbedForTag(
       PointsEstimateResolverService,
       "resolveMatchup"
     >;
+    currentWarRefreshObservation?: {
+      war: Awaited<ReturnType<CoCService["getCurrentWar"]>>;
+    };
+    currentWarSnapshotCycleContext?: CurrentWarSnapshotCycleContext;
   },
 ): Promise<{
   embed: EmbedBuilder;
@@ -6474,9 +6481,31 @@ async function buildWarMailEmbedForTag(
   const settings = new SettingsService();
   const sourceSync = await getSourceOfTruthSync(settings, guildId);
 
-  const war = await cocService
-    .getCurrentWar(`#${normalizedTag}`)
-    .catch(() => null);
+  const refreshContext = options?.currentWarSnapshotCycleContext;
+  if (refreshContext) {
+    const summary = getCurrentWarRefreshCycleSummary(refreshContext);
+    if (options?.currentWarRefreshObservation) summary.mailReuse += 1;
+    else {
+      summary.mailRefetchAttempts += 1;
+      const miss = refreshContext.unsuccessfulFetchByClanTag?.get(normalizeTag(tag));
+      if (miss?.observation.kind === "deferred") summary.mailRefetchReasons.previous_deferred += 1;
+      else if (miss) summary.mailRefetchReasons.previous_failure += 1;
+      else summary.mailRefetchReasons.missing_snapshot += 1;
+    }
+  }
+  const war = options?.currentWarRefreshObservation
+    ? options.currentWarRefreshObservation.war
+    : await cocService.getCurrentWar(`#${normalizedTag}`).catch(() => null);
+  if (
+    refreshContext &&
+    !options?.currentWarRefreshObservation &&
+    war
+  ) {
+    (refreshContext.refreshSuccessfulWarByClanTag ??= new Map()).set(
+      normalizeTag(tag),
+      war,
+    );
+  }
   const warState = deriveWarState(war?.state);
   const livePreparationStartTime = parseCocApiTime(
     war?.preparationStartTime ?? null,
@@ -7299,6 +7328,10 @@ type FwaMailRefreshRenderer = (
     routine?: boolean;
     activeCycleSyncNumber?: number | null;
     activeCycleConflict?: boolean;
+    currentWarRefreshObservation?: {
+      war: Awaited<ReturnType<CoCService["getCurrentWar"]>>;
+    };
+    currentWarSnapshotCycleContext?: CurrentWarSnapshotCycleContext;
   },
 ) => ReturnType<typeof buildWarMailEmbedForTag>;
 
@@ -9035,6 +9068,8 @@ export async function refreshWarMailPostByResolvedTargetForTest(params: {
   fetchReason?: PointsApiFetchReason;
   routine?: boolean;
   lifecycleStatus?: "POSTED" | "NOT_POSTED" | "DELETED" | null;
+  currentWarRefreshObservation?: { war: Awaited<ReturnType<CoCService["getCurrentWar"]>> };
+  currentWarSnapshotCycleContext?: CurrentWarSnapshotCycleContext;
 }): Promise<"refreshed" | "frozen" | "missing" | "skipped"> {
   const normalizedTag = normalizeTag(params.tag);
   if (!normalizedTag) return "missing";
@@ -9230,6 +9265,8 @@ export async function refreshWarMailPostByResolvedTargetForTest(params: {
     {
       fetchReason: params.fetchReason,
       routine: params.routine,
+      currentWarRefreshObservation: params.currentWarRefreshObservation,
+      currentWarSnapshotCycleContext: params.currentWarSnapshotCycleContext,
     },
   );
   if (rendered.liveWarUnavailable) {
@@ -13043,12 +13080,15 @@ async function refreshWarMailPostByResolvedTarget(params: {
   fetchReason?: PointsApiFetchReason;
   routine?: boolean;
   lifecycleStatus?: "POSTED" | "NOT_POSTED" | "DELETED" | null;
+  currentWarRefreshObservation?: { war: Awaited<ReturnType<CoCService["getCurrentWar"]>> };
+  currentWarSnapshotCycleContext?: CurrentWarSnapshotCycleContext;
 }): Promise<"refreshed" | "frozen" | "missing" | "skipped"> {
   return refreshWarMailPostByResolvedTargetForTest(params);
 }
 
 export async function refreshAllTrackedWarMailPosts(
   client: Client,
+  currentWarSnapshotCycleContext?: CurrentWarSnapshotCycleContext,
 ): Promise<void> {
   const rows = await prisma.currentWar.findMany({
     select: {
@@ -13093,6 +13133,9 @@ export async function refreshAllTrackedWarMailPosts(
       warIdNumber,
       row.startTime ? row.startTime.getTime() : null,
     );
+    const cycleWar = currentWarSnapshotCycleContext
+      ? getSuccessfulCurrentWarCycleSnapshot(currentWarSnapshotCycleContext, row.clanTag)
+      : null;
     const refreshed = await refreshWarMailPostByResolvedTarget({
       client,
       guildId,
@@ -13106,6 +13149,8 @@ export async function refreshAllTrackedWarMailPosts(
       fetchReason: "mail_refresh",
       routine: true,
       lifecycleStatus: lifecycle.status,
+      currentWarRefreshObservation: cycleWar ? { war: cycleWar } : undefined,
+      currentWarSnapshotCycleContext,
     }).catch(() => "missing" as const);
     if (refreshed === "refreshed") {
       startWarMailPolling(client, pollKey);
