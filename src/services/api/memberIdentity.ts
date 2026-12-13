@@ -7,6 +7,7 @@ export const MEMBER_IDENTITY_HEADER = "Dusk-Identity";
 export const MEMBER_IDENTITY_ISSUER = "risingdawn-vercel";
 export const MEMBER_IDENTITY_AUDIENCE = "dusk-api";
 export const MEMBER_IDENTITY_SCOPE = "members:read:self";
+export const ROSTER_IDENTITY_SCOPE = "rosters:read:member";
 
 const TOKEN_LIFETIME_SECONDS = 30;
 const FUTURE_SKEW_SECONDS = 5;
@@ -87,12 +88,28 @@ export function resolveMemberApiConfig(
   return { key, signingSecret, guildId, roleIds };
 }
 
+/**
+ * Purpose: read the separate role allowlist that enables member-restricted roster reads. Unset keeps
+ * them off; a bad value disables them without affecting self context.
+ */
+export function resolveRosterRoleIds(
+  env: NodeJS.ProcessEnv,
+  guildId: string,
+): readonly string[] | "invalid_config" | null {
+  const raw = env.DUSK_API_ROSTER_ROLE_IDS;
+  if (raw === undefined || !raw.trim()) return null;
+  const roleIds = [...new Set(raw.split(",").map((id) => id.trim()))];
+  return roleIds.length <= 32 && roleIds.every((id) => id !== guildId && SNOWFLAKE.test(id))
+    ? roleIds
+    : "invalid_config";
+}
+
 /** Purpose: validate the consumer's short-lived, single-use delegation and return its sole lookup subject. */
 export function createMemberIdentityVerifier(config: MemberApiConfig) {
   const liveNonces = new Map<string, number>();
 
   /** Purpose: consume one verified assertion before scheduling any protected work. */
-  return (token: string | undefined, now: Date): string | null => {
+  return (token: string | undefined, now: Date, requiredScope = MEMBER_IDENTITY_SCOPE): string | null => {
     if (!token || token.length > 768) return null;
     const [header, payload, signature, extra] = token.split(".");
     if (
@@ -120,7 +137,7 @@ export function createMemberIdentityVerifier(config: MemberApiConfig) {
     if (
       Object.keys(claims).length !== 8 ||
       iss !== MEMBER_IDENTITY_ISSUER || aud !== MEMBER_IDENTITY_AUDIENCE ||
-      scope !== MEMBER_IDENTITY_SCOPE || guild !== config.guildId ||
+      scope !== requiredScope || guild !== config.guildId ||
       typeof sub !== "string" || !SNOWFLAKE.test(sub) ||
       typeof iat !== "number" || !Number.isSafeInteger(iat) || iat > nowSeconds + FUTURE_SKEW_SECONDS ||
       typeof exp !== "number" || !Number.isSafeInteger(exp) ||

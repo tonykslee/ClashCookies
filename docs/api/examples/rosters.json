@@ -1,0 +1,28 @@
+{
+  "apiVersion": "v1",
+  "rosters": [
+    {
+      "id": "synthetic-cwl-roster",
+      "type": "cwl",
+      "title": "Synthetic December CWL",
+      "clanTag": "#PQLG0289",
+      "lifecycleState": "OPEN",
+      "signupCount": 2,
+      "signupWindow": {
+        "open": true,
+        "visitorOpensAt": null,
+        "closesAt": "2026-12-31T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "synthetic-fwa-roster",
+      "type": "fwa",
+      "title": null,
+      "clanTag": "#QGRJ0289",
+      "lifecycleState": "ACTIVE",
+      "signupCount": 40,
+      "signupWindow": null
+    }
+  ],
+  "nextCursor": null
+}
