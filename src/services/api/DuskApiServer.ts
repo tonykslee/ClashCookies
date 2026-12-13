@@ -14,13 +14,21 @@ import {
   FwaLayoutsReader,
   parseFwaLayoutsQuery,
 } from "./fwaLayoutsResource";
-import { buildMemberContextResponse, type MemberContextDependencies } from "./memberContextResource";
+import {
+  buildMemberContextResponse,
+  readMembership,
+  type MemberContextDependencies,
+} from "./memberContextResource";
+import { buildClanDirectoryResponse, parseClanDirectoryQuery } from "./clanResource";
+import { matchRosterRoute, type RosterRoute } from "./rosterRoutes";
 import {
   createMemberCursor,
   createMemberIdentityVerifier,
   MEMBER_CONTEXT_PATH,
   MEMBER_IDENTITY_HEADER,
   resolveMemberApiConfig,
+  resolveRosterRoleIds,
+  ROSTER_IDENTITY_SCOPE,
   type MemberApiConfig,
 } from "./memberIdentity";
 
@@ -57,7 +65,9 @@ export const DUSK_API_DEFAULT_LIMITS: DuskApiLimits = {
 
 export type DuskApiRequestLog = {
   requestId: string;
-  route: "commands" | "fwa_layouts" | "members_me" | "unmatched";
+  route:
+    | "commands" | "fwa_layouts" | "clans" | "members_me"
+    | "clan_members" | "rosters" | "roster_detail" | "unmatched";
   status: number;
   code: ApiErrorCode | "ok";
   durationMs: number;
@@ -70,7 +80,12 @@ export type DuskApiDependencies = {
   commands: readonly Command[];
   limits?: Partial<DuskApiLimits>;
   layoutsReader?: FwaLayoutsReader;
-  memberContext?: { config: MemberApiConfig; readers: MemberContextDependencies };
+  /** Member-restricted roster routes exist only when `rosterRoleIds` is configured. */
+  memberContext?: {
+    config: MemberApiConfig;
+    readers: MemberContextDependencies;
+    rosterRoleIds?: readonly string[];
+  };
   now?: () => Date;
   recordRequest?: (entry: DuskApiRequestLog) => void;
 };
@@ -190,6 +205,19 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
         return loadCommands;
       },
     },
+    "/api/v1/clans": {
+      name: "clans" as const,
+      /** Purpose: validate filters before any database work is scheduled. */
+      prepare(params: URLSearchParams): () => Promise<unknown> {
+        const at = now();
+        const query = parseClanDirectoryQuery(params, at);
+        return () => readOrUnavailable(
+          "clans_read_failed",
+          "Clan data is temporarily unavailable.",
+          () => buildClanDirectoryResponse(query, at),
+        );
+      },
+    },
     "/api/v1/fwa/layouts": {
       name: "fwa_layouts" as const,
       /** Purpose: validate filters before any database work is scheduled. */
@@ -208,6 +236,37 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
       },
     },
   };
+
+  /** Purpose: run a database read, reporting failure by error class only. */
+  async function readOrUnavailable<T>(event: string, message: string, read: () => Promise<T>): Promise<T> {
+    try {
+      return await read();
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      // Database messages can include connection details.
+      const kind = (error as { code?: string })?.code ?? (error as Error)?.name ?? "unknown";
+      dozzleLog.error(`[dusk-api] event=${event} error=${kind}`);
+      throw new ApiError(503, "data_unavailable", message);
+    }
+  }
+
+  /** Purpose: serve a roster route only after a fresh check of an approved guild role. */
+  async function readForApprovedMember(route: RosterRoute, params: URLSearchParams, userId: string) {
+    const { config, readers, rosterRoleIds = [] } = memberContext!;
+    const read = route.prepare(params, config.guildId);
+    return runBounded(async () => {
+      const membership = await readMembership(readers.client, {
+        guildId: config.guildId, userId, roleIds: rosterRoleIds, now,
+      }).catch(() => null);
+      if (!membership || membership.status === "unavailable") {
+        throw new ApiError(503, "data_unavailable", "Membership could not be verified.");
+      }
+      if (membership.status !== "member" || membership.roles.length === 0) {
+        throw new ApiError(403, "forbidden", "This member may not read rosters.");
+      }
+      return readOrUnavailable("roster_read_failed", "Roster data is temporarily unavailable.", () => read(now()));
+    });
+  }
 
   /** Purpose: cap rejected authentications without sharing the valid caller's allowance. */
   function rejectAuthentication(): never {
@@ -305,30 +364,42 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
         response.setHeader("Connection", "close");
         throw new ApiError(413, "payload_too_large", "Request bodies are not accepted.");
       }
-      const isMemberRoute = target.split("?")[0] === MEMBER_CONTEXT_PATH;
+      const pathname = target.split("?")[0];
+      const isMemberRoute = pathname === MEMBER_CONTEXT_PATH;
+      const rosterRoute = memberContext?.rosterRoleIds?.length ? matchRosterRoute(pathname) : null;
       if (isMemberRoute) route = "members_me";
-      authorize(request, isMemberRoute);
-      if (isMemberRoute && memberContext && memberAuthorization) {
+      if (rosterRoute) route = rosterRoute.name;
+      authorize(request, isMemberRoute || rosterRoute !== null);
+      if ((isMemberRoute || rosterRoute) && memberContext && memberAuthorization) {
         if (request.method !== "GET") {
           throw new ApiError(405, "method_not_allowed", "Only GET is supported.", { Allow: "GET" });
         }
         const tokens = request.headersDistinct[MEMBER_IDENTITY_HEADER.toLowerCase()];
-        const userId = memberAuthorization.verifyIdentity(tokens?.length === 1 ? tokens[0] : undefined, now());
+        const userId = memberAuthorization.verifyIdentity(
+          tokens?.length === 1 ? tokens[0] : undefined,
+          now(),
+          rosterRoute ? ROSTER_IDENTITY_SCOPE : undefined,
+        );
         if (!userId) rejectAuthentication();
-        const cursor = createMemberCursor(memberContext.config, userId);
-        const after = cursor.decode(target);
-        const result = await runBounded(() => buildMemberContextResponse({
-          guildId: memberContext.config.guildId,
-          roleIds: memberContext.config.roleIds,
-          userId,
-          now,
-          after,
-          encodeCursor: cursor.encode,
-        }, memberContext.readers));
-        if (result.discord.status === "unavailable") unavailableSources.push("discord");
-        if (result.links.status === "unavailable") unavailableSources.push("links");
-        else if (result.links.profilesStatus === "unavailable") unavailableSources.push("profiles");
-        body = `${JSON.stringify(result)}\n`;
+        if (rosterRoute) {
+          const params = new URLSearchParams(target.slice(pathname.length));
+          body = `${JSON.stringify(await readForApprovedMember(rosterRoute, params, userId))}\n`;
+        } else {
+          const cursor = createMemberCursor(memberContext.config, userId);
+          const after = cursor.decode(target);
+          const result = await runBounded(() => buildMemberContextResponse({
+            guildId: memberContext.config.guildId,
+            roleIds: memberContext.config.roleIds,
+            userId,
+            now,
+            after,
+            encodeCursor: cursor.encode,
+          }, memberContext.readers));
+          if (result.discord.status === "unavailable") unavailableSources.push("discord");
+          if (result.links.status === "unavailable") unavailableSources.push("links");
+          else if (result.links.profilesStatus === "unavailable") unavailableSources.push("profiles");
+          body = `${JSON.stringify(result)}\n`;
+        }
       } else {
         if (!target.startsWith("/")) {
           throw new ApiError(400, "invalid_request", "The request target must be a path.");
@@ -429,8 +500,18 @@ export function startDuskApiServer(
   if (memberConfig === "invalid_config" || (memberConfig && !client)) {
     dozzleLog.warn("[dusk-api] event=member_context_disabled reason=invalid_config");
   }
+  const rosterRoleIds = memberConfig && memberConfig !== "invalid_config"
+    ? resolveRosterRoleIds(env, memberConfig.guildId)
+    : null;
+  if (rosterRoleIds === "invalid_config") {
+    dozzleLog.warn("[dusk-api] event=roster_access_disabled reason=invalid_config");
+  }
   const memberContext = memberConfig && memberConfig !== "invalid_config" && client
-    ? { config: memberConfig, readers: { client } }
+    ? {
+        config: memberConfig,
+        readers: { client },
+        rosterRoleIds: rosterRoleIds && rosterRoleIds !== "invalid_config" ? rosterRoleIds : undefined,
+      }
     : undefined;
   const server = createDuskApiServer({ keys: config.keys, commands, memberContext });
   server.on("error", (error: NodeJS.ErrnoException) => {

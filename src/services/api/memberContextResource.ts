@@ -2,13 +2,13 @@ import type { Client } from "discord.js";
 import { normalizeClashTagWithHash } from "../../helper/clashTag";
 import { fetchGuildMember } from "../../helper/discordGuildMember";
 import { buildAccountsRows, type AccountRow } from "../AccountRowsService";
-import { PLAYER_CURRENT_SIGNUP_MAX_AGE_MS } from "../PlayerCurrentFreshness";
 import {
   getPlayerLinksForDiscordUserPage,
   getPlayerLinkTrustTier,
   type DiscordUserLinkPosition,
   type PlayerLinkWithTrust,
 } from "../PlayerLinkService";
+import { observationFreshness as freshness } from "./freshness";
 
 const MAX_ACCOUNT_LINKS = 20;
 
@@ -23,7 +23,7 @@ export type MemberContextDependencies = {
 };
 
 /** Purpose: get current membership and only the configured role IDs from Discord's guild state. */
-async function readMembership(
+export async function readMembership(
   client: MemberContextDependencies["client"],
   input: { guildId: string; userId: string; roleIds: readonly string[]; now: () => Date },
 ): Promise<Membership> {
@@ -47,18 +47,6 @@ async function readMembership(
     return role && id !== guild.id ? [{ id, name: role.name }] : [];
   });
   return { status: "member", checkedAt, roles };
-}
-
-/** Purpose: classify the selected observation without inventing evidence from unrelated row updates. */
-function freshness(observedAt: Date | null | undefined, now: Date) {
-  const timestamp = observedAt?.getTime() ?? NaN;
-  if (!observedAt || !Number.isFinite(timestamp) || timestamp > now.getTime()) {
-    return { status: "unknown" as const, observedAt: null };
-  }
-  return {
-    status: now.getTime() - timestamp >= PLAYER_CURRENT_SIGNUP_MAX_AGE_MS ? "stale" as const : "fresh" as const,
-    observedAt: observedAt.toISOString(),
-  };
 }
 
 /** Purpose: expose only the account display fields and the evidence for their freshness. */

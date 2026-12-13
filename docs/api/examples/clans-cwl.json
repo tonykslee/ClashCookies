@@ -1,0 +1,44 @@
+{
+  "apiVersion": "v1",
+  "type": "cwl",
+  "season": "2026-12",
+  "clans": [
+    {
+      "tag": "#PQLG0289",
+      "name": "Synthetic Dawn",
+      "shortName": null,
+      "badge": null,
+      "leagueLabel": "Champion League III",
+      "currentMembers": {
+        "count": 46,
+        "freshness": {
+          "status": "fresh",
+          "observedAt": "2026-12-12T17:00:00.000Z"
+        }
+      },
+      "observedCwlParticipants": {
+        "count": 30,
+        "observedAt": "2026-12-12T16:00:00.000Z"
+      }
+    },
+    {
+      "tag": "#QGRJ0289",
+      "name": "Synthetic Dusk",
+      "shortName": null,
+      "badge": null,
+      "leagueLabel": "Master League I",
+      "currentMembers": {
+        "count": 46,
+        "freshness": {
+          "status": "fresh",
+          "observedAt": "2026-12-12T17:00:00.000Z"
+        }
+      },
+      "observedCwlParticipants": {
+        "count": null,
+        "observedAt": null
+      }
+    }
+  ],
+  "nextCursor": null
+}

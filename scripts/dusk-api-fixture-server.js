@@ -14,6 +14,16 @@ const ROUTES = {
   "/api/v1/commands": "commands.json",
   "/api/v1/fwa/layouts": "fwa-layouts.json",
 };
+const PROTECTED_ROUTES = [
+  [/^\/api\/v1\/clans\/[A-Za-z0-9]+\/members$/, "clan-members.json"],
+  [/^\/api\/v1\/rosters$/, "rosters.json"],
+  [/^\/api\/v1\/rosters\/[A-Za-z0-9_-]+$/, "roster-detail.json"],
+];
+
+/** Purpose: read one synthetic example. */
+function readFixture(file) {
+  return fs.readFileSync(path.join(__dirname, "..", "docs", "api", "examples", file));
+}
 
 /** Purpose: send one JSON response in the documented shape. */
 function send(response, status, body) {
@@ -42,13 +52,25 @@ http
       // Loopback synthetic data only. The real HTTP integration tests exercise signature verification.
       return send(response, 200, JSON.stringify(memberExamples[memberCase]));
     }
+    const [pathname, search] = String(request.url).split("?");
+    const restricted = PROTECTED_ROUTES.find(([pattern]) => pattern.test(pathname));
+    if (restricted) {
+      if (request.headers.authorization !== `Bearer ${MEMBER_KEY}` || !request.headers["dusk-identity"]) {
+        return send(response, 401, errorBody("unauthorized", "Valid credentials for this endpoint are required."));
+      }
+      return send(response, 200, readFixture(restricted[1]));
+    }
     if (request.headers.authorization !== `Bearer ${KEY}`) {
       return send(response, 401, errorBody("unauthorized", "A valid service credential is required."));
     }
-    const file = ROUTES[String(request.url).split("?")[0]];
+    if (pathname === "/api/v1/clans") {
+      const type = new URLSearchParams(search).get("type");
+      if (type !== "fwa" && type !== "cwl") return send(response, 400, errorBody("invalid_request", "type must be fwa or cwl."));
+      return send(response, 200, readFixture(`clans-${type}.json`));
+    }
+    const file = ROUTES[pathname];
     if (!file) return send(response, 404, errorBody("not_found", "Unknown API route."));
-    const fixture = path.join(__dirname, "..", "docs", "api", "examples", file);
-    return send(response, 200, fs.readFileSync(fixture));
+    return send(response, 200, readFixture(file));
   })
   .listen(PORT, "127.0.0.1", () => {
     console.log(`Dusk API fixtures: http://127.0.0.1:${PORT}/api/v1  (key: ${KEY})`);
