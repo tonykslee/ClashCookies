@@ -12,7 +12,6 @@ const prismaMock = vi.hoisted(() => ({
   },
   autoRoleMemberState: {
     findMany: vi.fn(),
-    upsert: vi.fn(),
   },
   playerCurrent: {
     findMany: vi.fn(),
@@ -80,6 +79,13 @@ const dozzleLogMock = vi.hoisted(() => ({
   warn: vi.fn(),
   error: vi.fn(),
   fatal: vi.fn(),
+}));
+
+const writeMemberStatesMock = vi.hoisted(() => vi.fn());
+
+vi.mock("../src/services/AutoRoleMemberStatePersistence", () => ({
+  AUTOROLE_MEMBER_STATE_BATCH_SIZE: 200,
+  writeAutoRoleMemberStates: writeMemberStatesMock,
 }));
 
 vi.mock("../src/prisma", () => ({
@@ -359,6 +365,10 @@ function filterPlayerCurrentRows(rows: any[], where: any): any[] {
   return filtered;
 }
 
+function persistedStates(): any[] {
+  return writeMemberStatesMock.mock.calls.flatMap((args: unknown[]) => args[0] as any[]);
+}
+
 function bulkFetchCalls(guild: any): unknown[][] {
   return guild.members.fetch.mock.calls.filter((args: unknown[]) => typeof args[0] !== "string");
 }
@@ -546,7 +556,7 @@ async function assertMalformedTrackedRoleRefreshAborts(input: {
 
   expect(cocService.getClan).toHaveBeenCalledWith(clanTag);
   expect(member.roles.remove).not.toHaveBeenCalled();
-  expect(prismaMock.autoRoleMemberState.upsert).not.toHaveBeenCalled();
+  expect(writeMemberStatesMock).not.toHaveBeenCalled();
   expect(dozzleLogMock.warn).toHaveBeenCalledWith(
     expect.stringContaining("reason=roster_missing"),
   );
@@ -583,7 +593,7 @@ async function assertMalformedTrackedGuildRosterAborts(input: {
       }),
     ],
   })).rejects.toThrow("Tracked clan fetch failed");
-  expect(prismaMock.autoRoleMemberState.upsert).not.toHaveBeenCalled();
+  expect(writeMemberStatesMock).not.toHaveBeenCalled();
   expect(dozzleLogMock.warn).toHaveBeenCalledWith(
     expect.stringContaining(`reason=${input.reason}`),
   );
@@ -599,7 +609,7 @@ describe("AutoRoleRefreshService", () => {
     prismaMock.autoRoleSyncRun.create.mockResolvedValue({ id: "run-1" });
     prismaMock.autoRoleSyncRun.update.mockResolvedValue({});
     prismaMock.autoRoleMemberState.findMany.mockResolvedValue([]);
-    prismaMock.autoRoleMemberState.upsert.mockResolvedValue({});
+    writeMemberStatesMock.mockReset().mockResolvedValue(undefined);
     prismaMock.playerCurrent.findMany.mockResolvedValue([]);
     prismaMock.playerLink.findMany.mockResolvedValue([]);
     prismaMock.trackedClan.findMany.mockResolvedValue([]);
@@ -784,7 +794,7 @@ describe("AutoRoleRefreshService", () => {
         }),
       }),
     );
-    expect(prismaMock.autoRoleMemberState.upsert).toHaveBeenCalledTimes(1);
+    expect(persistedStates()).toHaveLength(1);
   });
 
   it("refreshes only the requested user when unrelated cached and linked users exist", async () => {
@@ -1728,28 +1738,16 @@ describe("AutoRoleRefreshService", () => {
     expect(member.roles.remove).not.toHaveBeenCalled();
     expect(member.roles.add).not.toHaveBeenCalled();
     expect(member.setNickname).not.toHaveBeenCalled();
-    expect(prismaMock.autoRoleMemberState.upsert).toHaveBeenCalledWith(
+    expect(persistedStates()).toEqual([
       expect.objectContaining({
-        where: {
-          guildId_discordUserId: {
-            guildId: "111111111111111111",
-            discordUserId: userId,
-          },
-        },
-        create: expect.objectContaining({
-          guildId: "111111111111111111",
-          discordUserId: userId,
-          lastEvaluatedAt: now,
-          lastResultHash: expect.any(String),
-          lastError: expect.stringContaining("linked player data could not be refreshed"),
-        }),
-        update: expect.objectContaining({
-          lastEvaluatedAt: now,
-          lastResultHash: expect.any(String),
-          lastError: expect.stringContaining("linked player data could not be refreshed"),
-        }),
+        guildId: "111111111111111111",
+        discordUserId: userId,
+        lastEvaluatedAt: now,
+        lastAppliedAt: null,
+        lastResultHash: expect.any(String),
+        lastError: expect.stringContaining("linked player data could not be refreshed"),
       }),
-    );
+    ]);
     expect(result).toMatchObject({
       addedCount: 0,
       removedCount: 0,
@@ -2192,7 +2190,7 @@ describe("AutoRoleRefreshService", () => {
     expect(playerCurrentService.refreshCurrentPlayersFromLiveTags).not.toHaveBeenCalled();
     expect(staleHolder.roles.remove).not.toHaveBeenCalled();
     expect(qualifyingMember.roles.add).not.toHaveBeenCalled();
-    expect(prismaMock.autoRoleMemberState.upsert).not.toHaveBeenCalled();
+    expect(writeMemberStatesMock).not.toHaveBeenCalled();
     expect(prismaMock.autoRoleSyncRun.update).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { id: "run-1" },
@@ -2445,7 +2443,7 @@ describe("AutoRoleRefreshService", () => {
     expect(guild.members.fetch.mock.calls.filter((args: unknown[]) => args.length === 0)).toHaveLength(1);
     expect(cocService.getPlayerRaw).not.toHaveBeenCalled();
     expect(staleHolder.roles.remove).not.toHaveBeenCalled();
-    expect(prismaMock.autoRoleMemberState.upsert).not.toHaveBeenCalled();
+    expect(writeMemberStatesMock).not.toHaveBeenCalled();
     expect(prismaMock.autoRoleSyncRun.update).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { id: "run-1" },
@@ -2707,7 +2705,7 @@ describe("AutoRoleRefreshService", () => {
     expect(cocService.getClan).not.toHaveBeenCalled();
     expect(guild.members.fetch.mock.calls.filter((args: unknown[]) => args.length === 0)).toHaveLength(1);
     expect(prismaMock.autoRolePendingRemoval.upsert).not.toHaveBeenCalled();
-    expect(prismaMock.autoRoleMemberState.upsert).not.toHaveBeenCalled();
+    expect(writeMemberStatesMock).not.toHaveBeenCalled();
     expect(guild.members.fetch).not.toHaveBeenCalledWith("111111111111111111");
   });
 
@@ -2755,7 +2753,7 @@ describe("AutoRoleRefreshService", () => {
     expect(guild.members.fetch.mock.calls.filter((args: unknown[]) => args.length === 0)).toHaveLength(1);
     expect(staleHolder.roles.remove).not.toHaveBeenCalled();
     expect(prismaMock.autoRolePendingRemoval.upsert).not.toHaveBeenCalled();
-    expect(prismaMock.autoRoleMemberState.upsert).not.toHaveBeenCalled();
+    expect(writeMemberStatesMock).not.toHaveBeenCalled();
   });
 
   it("refreshes a tracked-clan lead role from the owning clan profile without player fanout", async () => {
@@ -3063,7 +3061,7 @@ describe("AutoRoleRefreshService", () => {
     expect(playerCurrentService.resolveCurrentPlayersForTags).not.toHaveBeenCalled();
     expect(playerCurrentService.refreshCurrentPlayersFromLiveTags).not.toHaveBeenCalled();
     expect(currentHolder.roles.remove).not.toHaveBeenCalled();
-    expect(prismaMock.autoRoleMemberState.upsert).not.toHaveBeenCalled();
+    expect(writeMemberStatesMock).not.toHaveBeenCalled();
     expect(prismaMock.autoRoleSyncRun.update).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { id: "run-1" },
@@ -3495,7 +3493,7 @@ describe("AutoRoleRefreshService", () => {
       ],
       liveMembers: [],
     })).rejects.toThrow("Tracked clan fetch failed");
-    expect(prismaMock.autoRoleMemberState.upsert).not.toHaveBeenCalled();
+    expect(writeMemberStatesMock).not.toHaveBeenCalled();
   });
 
   it("aborts a guild tracked-clan refresh when the returned roster is missing", async () => {
@@ -3524,7 +3522,7 @@ describe("AutoRoleRefreshService", () => {
       ],
       liveMembers: [],
     })).rejects.toThrow("Tracked clan fetch failed");
-    expect(prismaMock.autoRoleMemberState.upsert).not.toHaveBeenCalled();
+    expect(writeMemberStatesMock).not.toHaveBeenCalled();
     expect(dozzleLogMock.warn).toHaveBeenCalledWith(
       expect.stringContaining("reason=roster_missing"),
     );
@@ -4054,7 +4052,7 @@ describe("AutoRoleRefreshService", () => {
       targetedFetchSucceededCount: 1,
       targetedFetchFailedCount: 1,
     });
-    expect(prismaMock.autoRoleMemberState.upsert).toHaveBeenCalledTimes(2);
+    expect(persistedStates()).toHaveLength(2);
     expect(result).toMatchObject({
       evaluatedCount: 2,
       addedCount: 1,
@@ -5185,7 +5183,7 @@ describe("AutoRoleRefreshService", () => {
 
     expect(holder.roles.add).not.toHaveBeenCalled();
     expect(holder.roles.remove).not.toHaveBeenCalled();
-    expect(prismaMock.autoRoleMemberState.upsert).not.toHaveBeenCalled();
+    expect(writeMemberStatesMock).not.toHaveBeenCalled();
     expect(dozzleLogMock.warn).toHaveBeenCalledWith(
       expect.stringContaining("event=cwl_role_roster_failure"),
     );
@@ -5213,7 +5211,7 @@ describe("AutoRoleRefreshService", () => {
     })).rejects.toThrow("Tracked clan fetch failed");
 
     expect(holder.roles.remove).not.toHaveBeenCalled();
-    expect(prismaMock.autoRoleMemberState.upsert).not.toHaveBeenCalled();
+    expect(writeMemberStatesMock).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -5246,7 +5244,7 @@ describe("AutoRoleRefreshService", () => {
 
     expect(holder.roles.add).not.toHaveBeenCalled();
     expect(holder.roles.remove).not.toHaveBeenCalled();
-    expect(prismaMock.autoRoleMemberState.upsert).not.toHaveBeenCalled();
+    expect(writeMemberStatesMock).not.toHaveBeenCalled();
   });
 
   it("keeps a stale CWL role when removal is disabled while still adding live eligible users", async () => {
@@ -5485,7 +5483,7 @@ describe("AutoRoleRefreshService", () => {
         }),
       ], where);
     });
-    prismaMock.autoRoleMemberState.upsert.mockRejectedValueOnce(new Error("member state boom"));
+    writeMemberStatesMock.mockRejectedValueOnce(new Error("member state boom"));
     vi.spyOn(autoRoleService, "getGuildStateSnapshot").mockResolvedValue({
       config: makeConfig({ removeStaleManagedRoles: false }),
       rules: [
@@ -5758,6 +5756,77 @@ describe("AutoRoleRefreshService", () => {
       expect(bulkFetchCalls(scenario.guild)).toHaveLength(1);
       expect(hydrationLogs()).toEqual(
         expect.arrayContaining([expect.stringContaining("shared_outcome=failed")]),
+      );
+    });
+  });
+
+  describe("member state batching", () => {
+    const verifiedRoleId = "222222222222222222";
+    const excludedRoleId = "999999999999999999";
+    const userId = (index: number) => String(200000000000000000 + index).slice(0, 8) + String(index).padStart(10, "0");
+
+    /** `noOp` members already hold the verified role; `changed` members receive it in this run. */
+    function makeBatchScenario(input: { noOp: number; changed?: number; excluded?: number }) {
+      const changed = input.changed ?? 0;
+      const excluded = input.excluded ?? 0;
+      const members = new Map<string, GuildMemberLike>();
+      const links: ReturnType<typeof makeLinkedAccount>[] = [];
+      for (let index = 0; index < input.noOp + changed + excluded; index += 1) {
+        const id = userId(index);
+        const roles =
+          index >= input.noOp + changed ? [excludedRoleId] : index >= input.noOp ? [] : [verifiedRoleId];
+        members.set(id, makeMember(id, roles));
+        links.push(makeLinkedAccount({ playerTag: `#P${index}`, discordUserId: id, playerName: `P${index}` }));
+      }
+      prismaMock.playerLink.findMany.mockImplementation(async ({ where }: any) => filterPlayerLinkRows(links, where));
+      vi.spyOn(autoRoleService, "getGuildStateSnapshot").mockResolvedValue({
+        config: makeConfig({ applyNicknames: false }),
+        rules: [makeRule({ discordRoleId: verifiedRoleId })],
+        exclusions: { users: [], roles: [{ discordRoleId: excludedRoleId }] },
+      } as any);
+      const guild = makeGuild(members, [verifiedRoleId, excludedRoleId]);
+      const refresh = () => autoRoleRefreshService.refreshGuild({ guild, guildId: "111111111111111111" });
+      return { guild, members, refresh };
+    }
+
+    const batchSizes = () => writeMemberStatesMock.mock.calls.map((args: unknown[]) => (args[0] as unknown[]).length);
+
+    it("batches skipped members, writes changes at once and flushes before completion", async () => {
+      const scenario = makeBatchScenario({ noOp: 450, changed: 2, excluded: 3 });
+
+      const result = await scenario.refresh();
+
+      expect(result).toMatchObject({ evaluatedCount: 455, addedCount: 2, skippedCount: 453 });
+      expect(batchSizes()).toEqual([200, 200, 1, 1, 53]);
+      expect(persistedStates().filter((row) => row.lastAppliedAt !== null)).toHaveLength(2);
+      expect(persistedStates().filter((row) => row.lastError?.startsWith("excluded role"))).toHaveLength(3);
+      expect(new Set(persistedStates().map((row) => row.discordUserId)).size).toBe(455);
+      const lastWriteOrder = Math.max(...writeMemberStatesMock.mock.invocationCallOrder);
+      expect(lastWriteOrder).toBeLessThan(prismaMock.autoRoleSyncRun.update.mock.invocationCallOrder[0]!);
+    });
+
+    it("flushes pending rows and keeps the original error when a later member fails", async () => {
+      const scenario = makeBatchScenario({ noOp: 3, changed: 1 });
+      writeMemberStatesMock.mockRejectedValueOnce(new Error("member state boom"));
+
+      await expect(scenario.refresh()).rejects.toThrow("member state boom");
+
+      expect(batchSizes()).toEqual([1, 3]);
+      expect(prismaMock.autoRoleSyncRun.update).toHaveBeenCalledTimes(1);
+      expect(prismaMock.autoRoleSyncRun.update).toHaveBeenCalledWith(
+        expect.objectContaining({ data: expect.objectContaining({ status: "FAILED", error: "member state boom" }) }),
+      );
+    });
+
+    it("fails the run when a batch write fails and does not retry that batch", async () => {
+      const scenario = makeBatchScenario({ noOp: 250 });
+      writeMemberStatesMock.mockRejectedValueOnce(new Error("batch boom"));
+
+      await expect(scenario.refresh()).rejects.toThrow("batch boom");
+
+      expect(batchSizes()).toEqual([200]);
+      expect(prismaMock.autoRoleSyncRun.update).toHaveBeenCalledWith(
+        expect.objectContaining({ data: expect.objectContaining({ status: "FAILED" }) }),
       );
     });
   });
