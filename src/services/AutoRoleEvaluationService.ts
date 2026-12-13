@@ -97,7 +97,39 @@ export type AutoRoleEvaluationInput = {
   preferCurrentClanTagForClanRules?: boolean;
   trackedClanMembershipAuthoritative?: boolean;
   now?: Date;
+  /** Built from the same rules, managed roles and tracked clans; derived here when omitted. */
+  ruleIndex?: AutoRoleEvaluationRuleIndex;
 };
+
+export type AutoRoleEvaluationRuleIndex = {
+  /** Enabled rules whose role is managed, in configured order. */
+  rules: ReadonlyArray<{ rule: AutoRoleRule; clanTag: string; townHall: number }>;
+  trackedClans: ReadonlyArray<{ clanTag: string; clanRoleId: string; leadRoleId: string }>;
+};
+
+/** Purpose: derive the member-independent rule and tracked-clan inputs of one evaluation pass. */
+export function buildAutoRoleEvaluationRuleIndex(input: {
+  rules: AutoRoleRule[];
+  managedRoleIds: Set<string>;
+  trackedClans?: AutoRoleTrackedClanLeadRole[];
+}): AutoRoleEvaluationRuleIndex {
+  return {
+    rules: input.rules
+      .filter((rule) => rule.enabled && input.managedRoleIds.has(rule.discordRoleId))
+      .map((rule) => ({
+        rule,
+        clanTag: rule.type === AutoRoleRuleType.CLAN ? normalizeClanTag(rule.targetValue) : "",
+        townHall: rule.type === AutoRoleRuleType.TOWN_HALL ? Number(rule.targetValue) : 0,
+      })),
+    trackedClans: (input.trackedClans ?? [])
+      .map((clan) => ({
+        clanTag: normalizeClanTag(clan.tag),
+        clanRoleId: String(clan.clanRoleId ?? "").trim(),
+        leadRoleId: String(clan.leadRoleId ?? "").trim(),
+      }))
+      .filter((clan) => Boolean(clan.clanTag)),
+  };
+}
 
 type RankedLinkedAccount = PlayerLinkWithTrust & {
   playerCurrent: PlayerCurrentLike | null;
@@ -176,11 +208,10 @@ function clanMembershipForTargetHasPlayer(
 
 function isLinkedAccountLeaderInTrackedClan(
   linkedAccount: RankedLinkedAccount,
-  targetClanTag: string,
+  normalizedTarget: string,
   clanMembership: AutoRoleClanMembershipIndexRow | null,
   trackedClanMembershipAuthoritative: boolean,
 ): boolean {
-  const normalizedTarget = normalizeClanTag(targetClanTag);
   if (!normalizedTarget) return false;
 
   if (
@@ -205,11 +236,10 @@ function isLeaderRankTarget(targetValue: string): boolean {
 
 function isLinkedAccountInClanTarget(
   linkedAccount: RankedLinkedAccount,
-  targetClanTag: string,
+  normalizedTarget: string,
   clanMembership: AutoRoleClanMembershipIndexRow | null,
   preferCurrentClanTagForClanRules: boolean,
 ): boolean {
-  const normalizedTarget = normalizeClanTag(targetClanTag);
   if (!normalizedTarget) return false;
 
   const currentClanTag = resolveMemberSourceCurrentClanTag(linkedAccount);
@@ -279,7 +309,6 @@ export class AutoRoleEvaluationService {
 
   /** Purpose: evaluate one member's autorole desired managed-role set and stable result hash. */
   evaluateMember(input: AutoRoleEvaluationInput): AutoRoleMemberEvaluation {
-    const trackedClans = input.trackedClans ?? [];
     const linkedAccounts = [...input.linkedAccounts]
       .map((account) => ({
         ...account,
@@ -309,27 +338,24 @@ export class AutoRoleEvaluationService {
     }
 
     // A Discord identity may own multiple THs; only the highest configured matching TH role wins.
-    const highestMatchingTownHall = input.rules.reduce((highest, rule) => {
-      if (!rule.enabled || rule.type !== AutoRoleRuleType.TOWN_HALL || !input.managedRoleIds.has(rule.discordRoleId)) {
-        return highest;
-      }
-      const level = Number(rule.targetValue);
-      return Number.isSafeInteger(level) &&
-        linkedAccounts.some((account) => account.playerCurrent?.townHall === level)
-        ? Math.max(highest, level)
+    const ruleIndex = input.ruleIndex ?? buildAutoRoleEvaluationRuleIndex(input);
+    const highestMatchingTownHall = ruleIndex.rules.reduce((highest, { rule, townHall }) => {
+      if (rule.type !== AutoRoleRuleType.TOWN_HALL) return highest;
+      return Number.isSafeInteger(townHall) &&
+        linkedAccounts.some((account) => account.playerCurrent?.townHall === townHall)
+        ? Math.max(highest, townHall)
         : highest;
     }, 0);
 
     const desiredManagedRoleIds = new Set<string>();
     const matchedRuleIds = new Set<string>();
-    for (const rule of input.rules) {
-      if (!rule.enabled) continue;
-      if (!input.managedRoleIds.has(rule.discordRoleId)) continue;
-      if (rule.type === AutoRoleRuleType.TOWN_HALL && Number(rule.targetValue) !== highestMatchingTownHall) continue;
+    for (const { rule, clanTag, townHall } of ruleIndex.rules) {
+      if (rule.type === AutoRoleRuleType.TOWN_HALL && townHall !== highestMatchingTownHall) continue;
 
       if (
         this.isRuleMatched(
           rule,
+          clanTag,
           linkedAccounts,
           input.clanMembershipByTag,
           input.trackedClanScope,
@@ -363,14 +389,7 @@ export class AutoRoleEvaluationService {
       desiredManagedRoleIds.add(input.config.cwlClanRoleId);
     }
 
-    for (const trackedClan of trackedClans) {
-      const clanRoleId = String(trackedClan.clanRoleId ?? "").trim();
-      const leadRoleId = String(trackedClan.leadRoleId ?? "").trim();
-      const clanTag = normalizeClanTag(trackedClan.tag);
-      if (!clanTag) {
-        continue;
-      }
-
+    for (const { clanTag, clanRoleId, leadRoleId } of ruleIndex.trackedClans) {
       if (clanRoleId && input.managedRoleIds.has(clanRoleId) && linkedAccounts.some((account) => {
         if (input.trackedClanMembershipAuthoritative) {
           const clanMembership = input.clanMembershipByTag.get(clanTag) ?? null;
@@ -432,6 +451,7 @@ export class AutoRoleEvaluationService {
 
   private isRuleMatched(
     rule: AutoRoleRule,
+    normalizedClanTag: string,
     linkedAccounts: RankedLinkedAccount[],
     clanMembershipByTag: AutoRoleClanMembershipIndex,
     trackedClanScope: AutoRoleTrackedClanScope,
@@ -447,7 +467,7 @@ export class AutoRoleEvaluationService {
         return linkedAccounts.some((account) =>
           isLinkedAccountInClanTarget(
             account,
-            rule.targetValue,
+            normalizedClanTag,
             clanMembershipByTag.get(rule.targetValue) ?? null,
             preferCurrentClanTagForClanRules,
           ),
