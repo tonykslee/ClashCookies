@@ -359,6 +359,104 @@ function filterPlayerCurrentRows(rows: any[], where: any): any[] {
   return filtered;
 }
 
+function bulkFetchCalls(guild: any): unknown[][] {
+  return guild.members.fetch.mock.calls.filter((args: unknown[]) => typeof args[0] !== "string");
+}
+
+function targetedFetchCalls(guild: any): unknown[][] {
+  return guild.members.fetch.mock.calls.filter((args: unknown[]) => typeof args[0] === "string");
+}
+
+function hydrationLogs(): string[] {
+  return [...dozzleLogMock.info.mock.calls, ...dozzleLogMock.warn.mock.calls]
+    .map((args: unknown[]) => String(args[0]))
+    .filter((message) => message.includes("event=member_hydration"));
+}
+
+const HYDRATION_IDS = {
+  guild: "111111111111111111",
+  family: "111111111111111112",
+  visitor: "444444444444444444",
+  verifiedRole: "222222222222222222",
+  visitorRole: "333333333333333333",
+  staleClanRole: "555555555555555555",
+};
+
+/** A guild whose bulk fetch result is chosen per test; a full result fills the cache like discord.js does. */
+function makeHydrationScenario(input: {
+  warm?: boolean;
+  bulk?: (fill: () => Map<string, GuildMemberLike>) => Promise<unknown>;
+} = {}) {
+  const family = makeMember(HYDRATION_IDS.family, [HYDRATION_IDS.visitorRole, HYDRATION_IDS.staleClanRole]);
+  const visitor = makeMember(HYDRATION_IDS.visitor);
+  const all = new Map<string, GuildMemberLike>([
+    [family.id, family],
+    [visitor.id, visitor],
+  ]);
+  const cache = new Map<string, GuildMemberLike>(input.warm ? all : []);
+  const guild = makeGuild(
+    cache,
+    [HYDRATION_IDS.verifiedRole, HYDRATION_IDS.visitorRole, HYDRATION_IDS.staleClanRole],
+    all.size,
+  );
+  const fill = () => {
+    for (const [id, member] of all) cache.set(id, member);
+    return new Map(all);
+  };
+  guild.members.fetch = vi.fn(async (arg?: unknown) => {
+    if (typeof arg === "string") return all.get(arg) ?? null;
+    return input.bulk ? input.bulk(fill) : fill();
+  });
+
+  prismaMock.playerLink.findMany.mockImplementation(async ({ where }: any) =>
+    filterPlayerLinkRows(
+      [
+        makeLinkedAccount({ playerTag: "#2QG2C08UP", discordUserId: family.id, playerName: "Family Member" }),
+        makeLinkedAccount({
+          playerTag: "#QGRJ2222",
+          discordUserId: visitor.id,
+          playerName: "Visitor Member",
+          verified: false,
+        }),
+      ],
+      where,
+    ),
+  );
+  prismaMock.trackedClan.findMany.mockResolvedValue([
+    { tag: "#2QG2C08UP", name: "Tracked Clan", shortName: "TC" },
+  ]);
+  prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
+    { clanTag: "#2QG2C08UP", playerTag: "#2QG2C08UP" },
+  ]);
+  vi.spyOn(autoRoleService, "getGuildStateSnapshot").mockResolvedValue({
+    config: makeConfig({
+      nonMemberRoleId: HYDRATION_IDS.visitorRole,
+      nonMemberEnabled: true,
+      removeStaleManagedRoles: true,
+      clanRoleRemovalDelayMinutes: 1440,
+    }),
+    rules: [
+      makeRule({ discordRoleId: HYDRATION_IDS.verifiedRole }),
+      makeRule({
+        id: "rule-2",
+        type: AutoRoleRuleType.CLAN,
+        targetValue: "#PYLQ0289",
+        discordRoleId: HYDRATION_IDS.staleClanRole,
+      }),
+    ],
+    exclusions: { users: [], roles: [] },
+  } as any);
+
+  const refresh = () => autoRoleRefreshService.refreshGuild({ guild, guildId: HYDRATION_IDS.guild });
+  const mutations = () =>
+    [family, visitor].map((member) => ({
+      add: member.roles.add.mock.calls,
+      remove: member.roles.remove.mock.calls,
+      nickname: member.setNickname.mock.calls,
+    }));
+  return { guild, family, visitor, refresh, mutations };
+}
+
 async function refreshTrackedLeadGuildScenario(input: {
   linkedAccounts: any[];
   persistedPlayerCurrent: any[];
@@ -3965,18 +4063,21 @@ describe("AutoRoleRefreshService", () => {
     });
   });
 
-  it("refreshes a guild from incomplete cache without opcode 8 and grants legacy Legend League from persisted Legend III", async () => {
+  it("falls back to targeted fetches when bulk hydration is rate limited and grants Legend League from persisted Legend III", async () => {
     const leagueRoleId = "222222222222222222";
     const cachedMemberId = "111111111111111111";
     const legendUserId = "444444444444444444";
     const cachedMember = makeMember(cachedMemberId);
     const legendUser = makeMember(legendUserId);
     const guild = makeGuild(new Map([[cachedMemberId, cachedMember]]), [leagueRoleId], 2);
-    guild.members.fetch = vi.fn(async (discordUserId?: string) => {
-      if (discordUserId === legendUserId) {
+    guild.members.fetch = vi.fn(async (arg?: unknown) => {
+      if (typeof arg !== "string") {
+        throw new Error("Request with opcode 8 was rate limited. Retry after 20 seconds.");
+      }
+      if (arg === legendUserId) {
         return legendUser;
       }
-      return guild.members.cache.get(String(discordUserId ?? "")) ?? null;
+      return guild.members.cache.get(arg) ?? null;
     });
 
     prismaMock.playerLink.findMany.mockImplementation(async ({ where }: any) => {
@@ -4025,7 +4126,7 @@ describe("AutoRoleRefreshService", () => {
       guildId: "111111111111111111",
     });
 
-    expect(guild.members.fetch.mock.calls.some((args: unknown[]) => args.length === 0)).toBe(false);
+    expect(bulkFetchCalls(guild)).toHaveLength(1);
     expect(guild.members.fetch).toHaveBeenCalledWith(legendUserId);
     expect(playerCurrentService.resolveCurrentPlayersForTags).not.toHaveBeenCalled();
     expect(legendUser.roles.add).toHaveBeenCalledWith(leagueRoleId);
@@ -5470,5 +5571,194 @@ describe("AutoRoleRefreshService", () => {
       expect.stringContaining("event=autorole_run_failed"),
     );
     expect(guild.members.fetch).not.toHaveBeenCalled();
+  });
+
+  describe("guild-wide member hydration", () => {
+    it("hydrates a cold cache with one bounded bulk request and matches a warm-cache refresh", async () => {
+      const warm = makeHydrationScenario({ warm: true });
+      const warmResult = await warm.refresh();
+      expect(warm.guild.members.fetch).not.toHaveBeenCalled();
+      expect(hydrationLogs()).toHaveLength(0);
+      const warmPendingRemovals = prismaMock.autoRolePendingRemoval.upsert.mock.calls.length;
+
+      prismaMock.autoRolePendingRemoval.upsert.mockClear();
+      const cold = makeHydrationScenario();
+      const coldResult = await cold.refresh();
+
+      expect(cold.guild.members.fetch.mock.calls).toEqual([[{ time: 30_000 }]]);
+      expect(cold.mutations()).toEqual(warm.mutations());
+      expect(cold.visitor.roles.add).toHaveBeenCalledWith(HYDRATION_IDS.visitorRole);
+      // The clan removal delay still holds the stale role after hydration.
+      expect(cold.family.roles.remove).not.toHaveBeenCalledWith(HYDRATION_IDS.staleClanRole);
+      expect(warmPendingRemovals).toBe(1);
+      expect(prismaMock.autoRolePendingRemoval.upsert).toHaveBeenCalledTimes(1);
+      expect(coldResult.memberSourceSummary).toEqual(warmResult.memberSourceSummary);
+      expect(coldResult.memberSourceSummary).toMatchObject({
+        memberSourceMode: "cache_complete",
+        targetedFetchRequestedCount: 0,
+        visitorRoleAdditionsSuppressed: false,
+      });
+      expect(hydrationLogs()).toEqual([
+        expect.stringMatching(
+          /outcome=complete duration_ms=\d+ bulk_request_count=1 guild_member_count=2 initial_cached_count=0 cached_count=2 coverage_complete=true fetched_count=2/,
+        ),
+      ]);
+    });
+
+    it.each([
+      ["failed", async () => { throw new Error("gateway unavailable"); }],
+      ["rate_limited", async () => { throw new Error("Request with opcode 8 was rate limited. Retry after 20 seconds."); }],
+      ["incomplete", async () => new Map()],
+    ])("keeps the targeted fallback and visitor suppression when hydration is %s", async (outcome, bulk) => {
+      const scenario = makeHydrationScenario({ bulk: bulk as () => Promise<unknown> });
+
+      const result = await scenario.refresh();
+
+      expect(bulkFetchCalls(scenario.guild)).toHaveLength(1);
+      expect(targetedFetchCalls(scenario.guild)).toHaveLength(2);
+      expect(scenario.visitor.roles.add).not.toHaveBeenCalledWith(HYDRATION_IDS.visitorRole);
+      expect(result.memberSourceSummary).toMatchObject({
+        cacheCoverageComplete: false,
+        visitorRoleAdditionsSuppressed: true,
+        memberSourceMode: "partial_candidates",
+        targetedFetchRequestedCount: 2,
+      });
+      expect(hydrationLogs()).toEqual([expect.stringContaining(`outcome=${outcome} `)]);
+    });
+
+    it("shares one bulk request between overlapping refreshes", async () => {
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const scenario = makeHydrationScenario({
+        bulk: async (fill) => {
+          await gate;
+          return fill();
+        },
+      });
+
+      const first = scenario.refresh();
+      const second = scenario.refresh();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      release();
+      await Promise.all([first, second]);
+
+      expect(bulkFetchCalls(scenario.guild)).toHaveLength(1);
+      expect(targetedFetchCalls(scenario.guild)).toHaveLength(0);
+      expect(hydrationLogs()).toEqual(
+        expect.arrayContaining([expect.stringContaining("outcome=shared_in_flight duration_ms=")]),
+      );
+    });
+
+    it("does not repeat a failed bulk request until the cooldown and Discord retry delay pass", async () => {
+      const startMs = Date.parse("2026-05-01T12:00:00.000Z");
+      const clock = vi.spyOn(Date, "now").mockReturnValue(startMs);
+      const scenario = makeHydrationScenario({
+        bulk: async () => {
+          throw Object.assign(new Error("Request with opcode 8 was rate limited."), {
+            data: { retry_after: 120 },
+          });
+        },
+      });
+
+      await scenario.refresh();
+      clock.mockReturnValue(startMs + 61_000);
+      await scenario.refresh();
+      expect(bulkFetchCalls(scenario.guild)).toHaveLength(1);
+      expect(targetedFetchCalls(scenario.guild)).toHaveLength(4);
+      expect(hydrationLogs()).toEqual(
+        expect.arrayContaining([expect.stringContaining("outcome=skipped_cooldown")]),
+      );
+
+      clock.mockReturnValue(startMs + 121_000);
+      await scenario.refresh();
+      expect(bulkFetchCalls(scenario.guild)).toHaveLength(2);
+    });
+
+    const expectUnverifiedCoverage = (
+      scenario: ReturnType<typeof makeHydrationScenario>,
+      result: Awaited<ReturnType<ReturnType<typeof makeHydrationScenario>["refresh"]>>,
+    ) => {
+      expect(scenario.guild.members.cache.size).toBe(scenario.guild.memberCount);
+      expect(scenario.visitor.roles.add).not.toHaveBeenCalledWith(HYDRATION_IDS.visitorRole);
+      expect(result.memberSourceSummary).toMatchObject({
+        cacheCoverageComplete: false,
+        visitorRoleAdditionsSuppressed: true,
+      });
+      expect(result.memberSourceSummary?.memberSourceMode).not.toBe("cache_complete");
+    };
+
+    it("rejects a partial response even when it brings the cache to memberCount", async () => {
+      const scenario: ReturnType<typeof makeHydrationScenario> = makeHydrationScenario({
+        bulk: async () => {
+          scenario.guild.members.cache.set(scenario.visitor.id, scenario.visitor);
+          return new Map([[scenario.visitor.id, scenario.visitor]]);
+        },
+      });
+      scenario.guild.members.cache.set(scenario.family.id, scenario.family);
+
+      const result = await scenario.refresh();
+
+      expectUnverifiedCoverage(scenario, result);
+      expect(hydrationLogs()).toEqual([
+        expect.stringMatching(/outcome=incomplete .*cached_count=2 coverage_complete=false fetched_count=1/),
+      ]);
+    });
+
+    it("stays unverified after a failed request filled the cache, until a later request succeeds", async () => {
+      const startMs = Date.parse("2026-05-01T12:00:00.000Z");
+      const clock = vi.spyOn(Date, "now").mockReturnValue(startMs);
+      let fail = true;
+      const scenario = makeHydrationScenario({
+        bulk: async (fill) => {
+          const all = fill();
+          if (fail) throw new Error("gateway chunk timeout");
+          return all;
+        },
+      });
+
+      expectUnverifiedCoverage(scenario, await scenario.refresh());
+      expectUnverifiedCoverage(scenario, await scenario.refresh());
+      expect(bulkFetchCalls(scenario.guild)).toHaveLength(1);
+
+      fail = false;
+      clock.mockReturnValue(startMs + 61_000);
+      const recovered = await scenario.refresh();
+      await scenario.refresh();
+
+      expect(bulkFetchCalls(scenario.guild)).toHaveLength(2);
+      expect(recovered.memberSourceSummary).toMatchObject({
+        memberSourceMode: "cache_complete",
+        visitorRoleAdditionsSuppressed: false,
+      });
+      expect(scenario.visitor.roles.add).toHaveBeenCalledWith(HYDRATION_IDS.visitorRole);
+    });
+
+    it("makes a refresh wait for the in-flight request even after the cache reaches memberCount", async () => {
+      let fail: () => void = () => undefined;
+      const gate = new Promise<void>((_resolve, reject) => {
+        fail = () => reject(new Error("gateway chunk timeout"));
+      });
+      const scenario = makeHydrationScenario({
+        bulk: async (fill) => {
+          fill();
+          return gate;
+        },
+      });
+
+      const first = scenario.refresh();
+      await vi.waitFor(() => expect(bulkFetchCalls(scenario.guild)).toHaveLength(1));
+      expect(scenario.guild.members.cache.size).toBe(scenario.guild.memberCount);
+      const second = scenario.refresh();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(prismaMock.autoRoleSyncRun.update).not.toHaveBeenCalled();
+      fail();
+      const results = await Promise.all([first, second]);
+
+      for (const result of results) expectUnverifiedCoverage(scenario, result);
+      expect(bulkFetchCalls(scenario.guild)).toHaveLength(1);
+      expect(hydrationLogs()).toEqual(
+        expect.arrayContaining([expect.stringContaining("shared_outcome=failed")]),
+      );
+    });
   });
 });
