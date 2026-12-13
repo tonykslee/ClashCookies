@@ -84,7 +84,9 @@ function vacancyLine(clan: CompoPlacementClan, label: string): string {
 function replacementLine(clan: CompoPlacementClan, label: string): string {
   if (clan.verdict === "unknown" || !clan.baseline) return label;
   const [best] = clan.swaps;
-  if (!best?.beneficial) return `**${label}** — full; no single swap improves it`;
+  if (!best?.beneficial) {
+    return `**${label}** — full; no single swap improves it${clan.basis === "conditional" ? " · conditional" : ""}`;
+  }
   const { baseline } = clan;
   return [
     `**${label}** — replace one ${compact(best.removeWeight)}${best.removeWeightSource === "evidence" ? "" : " (assumed)"} account`,

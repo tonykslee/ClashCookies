@@ -6,9 +6,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   compoPlacementConfidence,
   createCompoPlacementEvaluator,
+  summarizeCompoPlacementOutcome,
   toApplicantCompoPlacement,
   type CompoPlacementClan,
 } from "../src/helper/compoPlacement";
+import { buildCompoPlaceFields, buildCompoPlaceVerdict } from "../src/helper/compoPlaceRender";
 import { createCompoWeightScheme, COMPO_WEIGHT_SCHEME_V1 } from "../src/helper/compoWeightScheme";
 import { CompoOperationalReferenceService } from "../src/services/CompoOperationalReferenceService";
 import { CompoPlacementService } from "../src/services/CompoPlacementService";
@@ -320,6 +322,82 @@ describe("returner evidence and fit confidence", () => {
       back(1, { ...fit, basis: "conditional" }),
     ]) {
       expect(compoPlacementConfidence(clan(returners))).toBe("conditional");
+    }
+  });
+});
+
+describe("conditional rejections", () => {
+  const insufficient = (result: Awaited<ReturnType<CompoPlacementService["evaluate"]>>) => {
+    // The confirmed-roster verdict stays; only the alliance-wide claim is withheld.
+    expect(byTag(result, "#QUV").verdict).toBe("does_not_fit");
+    expect(result.outcome).toBe("insufficient_evidence");
+    expect(buildCompoPlaceVerdict(result)).toContain("Not enough evidence");
+    expect(toApplicantCompoPlacement(result)).toEqual({ outcome: "insufficient_evidence", options: [] });
+  };
+
+  it("does not rule out a full clan on fallback weights, and says it is conditional", async () => {
+    const clan = fixtureClan("#QUV", "Fallback", [...LADDER.slice(0, 49), { weight: 131_000, source: "current" }]);
+    const result = await evaluate([clan], 60_000);
+
+    insufficient(result);
+    const fields = buildCompoPlaceFields({ result, observations: [], labels: new Map() });
+    expect(fields.find((field) => field.name === "Replacements — full clans")?.value).toContain(
+      "no single swap improves it · conditional",
+    );
+  });
+
+  it.each([
+    ["the returner lookup fails", () => prismaMock.clanHomeMembershipPeriod.findMany.mockRejectedValue(new Error("x"))],
+    [
+      "an absent home member is unverified",
+      () =>
+        prismaMock.clanHomeMembershipPeriod.findMany.mockResolvedValue([
+          { clanTag: "#QUV", playerTag: fixtureTag(700) },
+        ]),
+    ],
+  ])("does not rule out an open slot when %s", async (_label, arrange) => {
+    arrange();
+    // Another top-weight account makes an already top-heavy roster much harder to complete.
+    insufficient(await evaluate([fixtureClan("#QUV", "Top Heavy", Array<number>(39).fill(180_000))], 180_000));
+  });
+
+  it("still rules out an open slot when returners were fully checked", async () => {
+    const result = await evaluate([fixtureClan("#QUV", "Top Heavy", Array<number>(39).fill(180_000))], 180_000);
+    expect(result.outcome).toBe("no_suitable_clan");
+    expect(toApplicantCompoPlacement(result)).toEqual({ outcome: "no_suitable_clan", options: [] });
+  });
+
+  it("rules a clan out only when no uncertainty is left", () => {
+    const rejected = (extra: object) =>
+      summarizeCompoPlacementOutcome([
+        {
+          verdict: "does_not_fit",
+          basis: "evidence",
+          availability: "vacancy",
+          unverifiedAbsentees: 0,
+          returners: null,
+          ...extra,
+        } as CompoPlacementClan,
+      ]);
+    const fit = { fits: false, basis: "evidence" };
+    const back = (openSlotsAfterReturn: number, value: unknown) => ({
+      returners: { count: 2, openSlotsAfterReturn, fit: value },
+    });
+
+    expect(rejected({})).toBe("no_suitable_clan");
+    expect(rejected(back(1, fit))).toBe("no_suitable_clan");
+    expect(rejected({ availability: "replacement", unverifiedAbsentees: null })).toBe("no_suitable_clan");
+    for (const uncertain of [
+      { basis: "conditional" },
+      { availability: "replacement", basis: "conditional" },
+      { unverifiedAbsentees: null },
+      { unverifiedAbsentees: 1 },
+      back(0, null),
+      back(1, null),
+      back(1, { ...fit, fits: true }),
+      back(1, { ...fit, basis: "conditional" }),
+    ]) {
+      expect(rejected(uncertain)).toBe("insufficient_evidence");
     }
   });
 });

@@ -349,10 +349,23 @@ export function rankCompoPlacementClans(clans: readonly CompoPlacementClan[]): C
   );
 }
 
-/** Purpose: a clan that could not be evaluated prevents claiming that none suits the account. */
+/**
+ * Purpose: whether a weaker fit rules the clan out. Fallback weights cannot, nor can an open slot whose CWL picture is
+ * incomplete or where returners, all or some of them, might make the account fit.
+ */
+function isDefinitiveCompoRejection(clan: CompoPlacementClan): boolean {
+  if (clan.verdict !== "does_not_fit" || clan.basis === "conditional") return false;
+  if (clan.availability !== "vacancy") return true;
+  if (clan.unverifiedAbsentees !== 0) return false;
+  if (!clan.returners) return true;
+  const { openSlotsAfterReturn, fit } = clan.returners;
+  return openSlotsAfterReturn > 0 && fit?.fits === false && fit.basis === "evidence";
+}
+
+/** Purpose: claim that no clan suits the account only when every candidate is definitively ruled out. */
 export function summarizeCompoPlacementOutcome(clans: readonly CompoPlacementClan[]): CompoPlacementOutcome {
   if (clans.some((clan) => clan.verdict === "fits")) return "eligible";
-  return clans.some((clan) => clan.verdict === "unknown") ? "insufficient_evidence" : "no_suitable_clan";
+  return clans.every(isDefinitiveCompoRejection) ? "no_suitable_clan" : "insufficient_evidence";
 }
 
 export function toApplicantCompoPlacement(input: {
