@@ -10,14 +10,23 @@ import {
 } from "../TrackedClanListService";
 import { ApiError } from "./apiError";
 import { observationFreshness } from "./freshness";
-import { assertQueryParams, parseKeysetCursor, parsePageLimit, toPage, type KeysetPosition } from "./pagination";
+import {
+  assertQueryParams,
+  encodeKeysetCursor,
+  parseKeysetCursor,
+  parsePageLimit,
+  toPage,
+  type KeysetPosition,
+} from "./pagination";
 import { toPublicText } from "./publicLayoutPresentation";
 
 const CLAN_PAGE_DEFAULT_LIMIT = 25;
 const CLAN_PAGE_MAX_LIMIT = 50;
 /** A clan holds at most 50 members, so one response is always the whole roster. */
 const CLAN_MEMBER_CAPACITY = 50;
-const CUSTOM_EMOJI_PATTERN = /[<>:]|\d{15,}/;
+/** One emoji: a pictograph or ZWJ sequence, a regional-indicator flag, or a keycap. */
+const UNICODE_EMOJI_PATTERN =
+  /^(?:\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?)*|\p{Regional_Indicator}{2}|[#*0-9]\uFE0F\u20E3)$/u;
 
 export type ClanDirectoryQuery = {
   type: "fwa" | "cwl";
@@ -46,10 +55,13 @@ export function parseClanDirectoryQuery(params: URLSearchParams, now: Date): Cla
   };
 }
 
-/** Purpose: publish a unicode badge only; custom emoji are Discord configuration. */
+/**
+ * Purpose: publish a single unicode emoji only. The stored badge can be any text the command
+ * accepted, and custom emoji are Discord configuration.
+ */
 function toPublicBadge(badge: string | null): string | null {
   const value = badge?.trim() ?? "";
-  return value && value.length <= 16 && !CUSTOM_EMOJI_PATTERN.test(value) ? value : null;
+  return value.length <= 16 && UNICODE_EMOJI_PATTERN.test(value) ? value : null;
 }
 
 /** Purpose: report the persisted member count without turning missing evidence into zero. */
@@ -75,10 +87,8 @@ export async function buildClanDirectoryResponse(query: ClanDirectoryQuery, now:
         clanBadge: null,
       }))
     : (await listFwaClanDirectoryPage(page)).map((row) => ({ ...row, leagueLabel: null }));
-  const { items, nextCursor } = toPage(rows, query.limit, query.scope, (row) => ({
-    at: row.createdAt,
-    key: row.tag,
-  }));
+  const { items, nextCursor } = toPage(rows, query.limit, (row) =>
+    encodeKeysetCursor(query.scope, { at: row.createdAt, key: row.tag }));
   const tags = items.map((row) => normalizeClanTag(row.tag));
   const [members, observed] = await Promise.all([
     readPersistedClanRosterEvidence(tags),

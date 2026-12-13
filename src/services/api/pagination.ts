@@ -34,6 +34,33 @@ export function parsePageLimit(params: URLSearchParams, fallback: number, max: n
   return value;
 }
 
+/** Purpose: build the one error for every unusable cursor. */
+function invalidCursor(): ApiError {
+  return new ApiError(400, "invalid_request", "The cursor is not valid for this list. Start again without it.");
+}
+
+/** Purpose: check a decoded tie-breaker is a bounded non-empty string. */
+function isCursorKey(key: unknown): key is string {
+  return typeof key === "string" && key.length > 0 && key.length <= 64;
+}
+
+/** Purpose: decode the values of a cursor issued for this list, without interpreting them. */
+function decodeCursor(params: URLSearchParams, scope: string, size: number): unknown[] | undefined {
+  const raw = params.get("cursor");
+  if (raw === null) return undefined;
+  if (CURSOR_PATTERN.test(raw)) {
+    try {
+      const decoded: unknown = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
+      if (Array.isArray(decoded) && decoded.length === size + 1 && decoded[0] === scope) {
+        return decoded.slice(1);
+      }
+    } catch {
+      // Falls through to the stable error.
+    }
+  }
+  throw invalidCursor();
+}
+
 /** Purpose: encode a continuation that is only valid for the list named by `scope`. */
 export function encodeKeysetCursor(scope: string, position: KeysetPosition): string {
   return Buffer.from(JSON.stringify([scope, position.at.getTime(), position.key])).toString("base64url");
@@ -41,36 +68,40 @@ export function encodeKeysetCursor(scope: string, position: KeysetPosition): str
 
 /** Purpose: accept only a well-formed continuation for this list; a cursor grants no access. */
 export function parseKeysetCursor(params: URLSearchParams, scope: string): KeysetPosition | undefined {
-  const raw = params.get("cursor");
-  if (raw === null) return undefined;
-  if (CURSOR_PATTERN.test(raw)) {
-    try {
-      const decoded: unknown = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
-      if (Array.isArray(decoded) && decoded.length === 3) {
-        const [cursorScope, time, key] = decoded;
-        if (cursorScope === scope && Number.isSafeInteger(time) && typeof key === "string" && key.length <= 64) {
-          const at = new Date(time);
-          if (Number.isFinite(at.getTime())) return { at, key };
-        }
-      }
-    } catch {
-      // Falls through to the stable error.
-    }
+  const values = decodeCursor(params, scope, 2);
+  if (!values) return undefined;
+  const [time, key] = values;
+  if (Number.isSafeInteger(time) && isCursorKey(key)) {
+    const at = new Date(time as number);
+    if (Number.isFinite(at.getTime())) return { at, key };
   }
-  throw new ApiError(400, "invalid_request", "The cursor is not valid for this list. Start again without it.");
+  throw invalidCursor();
+}
+
+/** Purpose: encode a continuation that carries only a stable key, never a timestamp. */
+export function encodeKeyCursor(scope: string, key: string): string {
+  return Buffer.from(JSON.stringify([scope, key])).toString("base64url");
+}
+
+/** Purpose: accept only a well-formed key continuation for this list; a cursor grants no access. */
+export function parseKeyCursor(params: URLSearchParams, scope: string): string | undefined {
+  const values = decodeCursor(params, scope, 1);
+  if (!values) return undefined;
+  const [key] = values;
+  if (isCursorKey(key)) return key;
+  throw invalidCursor();
 }
 
 /** Purpose: split a lookahead read into one page and the continuation for the next. */
 export function toPage<T>(
   rows: readonly T[],
   limit: number,
-  scope: string,
-  positionOf: (row: T) => KeysetPosition,
+  cursorOf: (row: T) => string,
 ): { items: T[]; nextCursor: string | null } {
   const items = rows.slice(0, limit);
   const last = items[items.length - 1];
   return {
     items,
-    nextCursor: rows.length > limit && last ? encodeKeysetCursor(scope, positionOf(last)) : null,
+    nextCursor: rows.length > limit && last ? cursorOf(last) : null,
   };
 }

@@ -6968,13 +6968,13 @@ export class RosterService {
     return rosterRows.map((row) => mapRosterSummaryRecord(row as RosterRecordLike & { _count: { groups: number; signups: number } }));
   }
 
-  /** Purpose: page one guild's published rosters, newest first, without hydrating their signups. */
+  /** Purpose: page one guild's published rosters in stable ID order, without hydrating their signups. */
   async listPublishedGuildRosterPage(input: {
     guildId: string;
     rosterTypes: string[];
     lifecycleStates: readonly RosterLifecycleState[];
     take: number;
-    after?: { at: Date; key: string };
+    after?: string;
   }) {
     return prisma.roster.findMany({
       where: {
@@ -6982,16 +6982,9 @@ export class RosterService {
         rosterType: { in: input.rosterTypes },
         lifecycleState: { in: [...input.lifecycleStates] },
         postedAt: { not: null },
-        ...(input.after
-          ? {
-              OR: [
-                { createdAt: { lt: input.after.at } },
-                { createdAt: input.after.at, id: { lt: input.after.key } },
-              ],
-            }
-          : {}),
+        ...(input.after ? { id: { lt: input.after } } : {}),
       },
-      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      orderBy: { id: "desc" },
       take: input.take,
       select: {
         id: true,
@@ -7001,52 +6994,52 @@ export class RosterService {
         lifecycleState: true,
         endsAt: true,
         visitorSignupOpensAt: true,
-        createdAt: true,
         _count: { select: { signups: true } },
       },
     });
   }
 
   /**
-   * Purpose: read the groups, per-group counts and one signup page of a roster the caller has already
-   * scoped to its guild. Signup Discord identities are not selected.
+   * Purpose: read a bounded group list, the signup total, per-group counts and one signup page of a
+   * roster the caller has already scoped to its guild. Signup Discord identities are not selected.
    */
   async readRosterSignupPage(input: {
     rosterId: string;
     take: number;
-    after?: { at: Date; key: string };
+    groupTake: number;
+    after?: string;
   }) {
-    const [groups, counts, signups] = await Promise.all([
+    const [groupRows, signupCount, signups] = await Promise.all([
       prisma.rosterGroup.findMany({
         where: { rosterId: input.rosterId },
         orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
-        take: 50,
+        take: input.groupTake + 1,
         select: { id: true, key: true, name: true },
       }),
-      prisma.rosterSignup.groupBy({
-        by: ["groupId"],
-        where: { rosterId: input.rosterId },
-        _count: { _all: true },
-      }),
+      prisma.rosterSignup.count({ where: { rosterId: input.rosterId } }),
       prisma.rosterSignup.findMany({
         where: {
           rosterId: input.rosterId,
-          ...(input.after
-            ? {
-                OR: [
-                  { signedUpAt: { gt: input.after.at } },
-                  { signedUpAt: input.after.at, id: { gt: input.after.key } },
-                ],
-              }
-            : {}),
+          ...(input.after ? { playerTag: { gt: input.after } } : {}),
         },
-        orderBy: [{ signedUpAt: "asc" }, { id: "asc" }],
+        orderBy: { playerTag: "asc" },
         take: input.take,
-        select: { id: true, playerTag: true, playerName: true, groupId: true, signedUpAt: true },
+        select: { playerTag: true, playerName: true, groupId: true },
       }),
     ]);
+    const groups = groupRows.slice(0, input.groupTake);
+    // Counts are read only for the listed groups, so their number stays bounded too.
+    const counts = groups.length === 0
+      ? []
+      : await prisma.rosterSignup.groupBy({
+          by: ["groupId"],
+          where: { rosterId: input.rosterId, groupId: { in: groups.map((group) => group.id) } },
+          _count: { _all: true },
+        });
     return {
       groups,
+      groupsTruncated: groupRows.length > input.groupTake,
+      signupCount,
       signups,
       countByGroupId: new Map(counts.map((row) => [row.groupId, row._count._all])),
     };

@@ -1051,7 +1051,7 @@
       "get": {
         "operationId": "listRosters",
         "summary": "Published roster index",
-        "description": "Server-to-server only, and disabled until the operator approves a roster role allowlist. Requires the dedicated member bearer credential and a fresh Dusk-Identity delegation with scope rosters:read:member. Dusk reads the subject's membership on every request. See docs/api/clans-and-rosters.md. Published, non-archived rosters of the configured guild, newest first.",
+        "description": "Server-to-server only, and disabled until the operator approves a roster role allowlist. Requires the dedicated member bearer credential and a fresh Dusk-Identity delegation with scope rosters:read:member. Dusk reads the subject's membership on every request. See docs/api/clans-and-rosters.md. Published, non-archived rosters of the configured guild, in stable descending ID order, which is not guaranteed to be chronological.",
         "security": [
           {
             "memberServiceKey": [],
@@ -1207,7 +1207,7 @@
       "get": {
         "operationId": "getRoster",
         "summary": "One roster with a page of signups",
-        "description": "Server-to-server only, and disabled until the operator approves a roster role allowlist. Requires the dedicated member bearer credential and a fresh Dusk-Identity delegation with scope rosters:read:member. Dusk reads the subject's membership on every request. See docs/api/clans-and-rosters.md. Keeps roster signup, persisted game membership and observed CWL participation as separate fields. Signups are in signup order.",
+        "description": "Server-to-server only, and disabled until the operator approves a roster role allowlist. Requires the dedicated member bearer credential and a fresh Dusk-Identity delegation with scope rosters:read:member. Dusk reads the subject's membership on every request. See docs/api/clans-and-rosters.md. Keeps roster signup, persisted game membership and observed CWL participation as separate fields. Signups are ordered by player tag, not by signup time.",
         "security": [
           {
             "memberServiceKey": [],
@@ -1260,6 +1260,7 @@
                       "signupCount": 1
                     }
                   ],
+                  "groupsTruncated": false,
                   "clanMembership": {
                     "status": "known",
                     "freshness": {
@@ -2503,7 +2504,7 @@
               "string",
               "null"
             ],
-            "description": "Unicode badge only. Custom Discord emoji are not published."
+            "description": "A single unicode emoji, or null. Custom Discord emoji and other stored text are not published."
           },
           "leagueLabel": {
             "type": [
@@ -2792,6 +2793,7 @@
           "apiVersion",
           "roster",
           "groups",
+          "groupsTruncated",
           "clanMembership",
           "cwl",
           "signups",
@@ -2823,14 +2825,20 @@
                   "type": [
                     "string",
                     "null"
-                  ]
+                  ],
+                  "description": "FWA rosters publish only the literal built-in names Confirmed and Substitute, otherwise null."
                 },
                 "signupCount": {
                   "type": "integer",
                   "minimum": 0
                 }
               }
-            }
+            },
+            "maxItems": 50
+          },
+          "groupsTruncated": {
+            "type": "boolean",
+            "description": "True when the roster has more than 50 groups. `groups` is then partial, and a signup's `groupId` may not be listed in it."
           },
           "clanMembership": {
             "type": [
@@ -2869,7 +2877,7 @@
               "observedParticipantCount",
               "observedAt"
             ],
-            "description": "The roster clan's current CWL event. A roster records no season of its own, so compare `season` before presenting these as belonging to it. Null for FWA or clanless rosters.",
+            "description": "Context from the roster clan's current CWL event, or null for FWA and clanless rosters. A roster records no season, so this does not establish that the roster belongs to `season`.",
             "properties": {
               "season": {
                 "type": "string"

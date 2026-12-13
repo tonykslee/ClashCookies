@@ -201,6 +201,7 @@ beforeEach(() => {
     methods.findFirst.mockImplementation(async (args: Row) => query(data[model], args)[0] ?? null);
     methods.findUnique.mockImplementation(async (args: Row) => query(data[model], args)[0] ?? null);
     methods.groupBy.mockImplementation(async (args: Row) => group(data[model], args));
+    methods.count.mockImplementation(async (args: Row) => query(data[model], { where: args.where }).length);
   }
   // The roster index asks Prisma for a signup count on each row.
   db.roster.findMany.mockImplementation(async (args: Row) =>
@@ -421,6 +422,23 @@ describe("clan directory", () => {
   });
 });
 
+describe("public clan badges", () => {
+  it.each(["🌅", "⚔️", "👍🏽", "👨‍👩‍👧", "🇺🇸", "1️⃣"])("publishes the single emoji %s", async (badge) => {
+    data.trackedClan = [{ ...data.trackedClan[0], clanBadge: ` ${badge} ` }];
+    const reply = await (await serve()).open("/api/v1/clans?type=fwa");
+    expect(reply.body.clans[0].badge).toBe(badge);
+  });
+
+  it.each(["9pm", "RD", "Sync 21", "🌅 21h", "🌅🌅", "1", "#", `<:badge:${PRIVATE}>`, ":badge:", "🏴\u{E0067}\u{E007F}", ""])(
+    "withholds %j",
+    async (badge) => {
+      data.trackedClan = [{ ...data.trackedClan[0], clanBadge: badge }];
+      const reply = await (await serve()).open("/api/v1/clans?type=fwa");
+      expect(reply.body.clans[0].badge).toBeNull();
+    },
+  );
+});
+
 describe("member-restricted roster reads", () => {
   it("serves the persisted game roster of a tracked clan only", async () => {
     const api = await serve();
@@ -509,6 +527,55 @@ describe("member-restricted roster reads", () => {
     expect([first.body.signups[0].playerTag, second.body.signups[0].playerTag]).toEqual([PLAYER_A, PLAYER_B]);
     expect(second.body.nextCursor).toBeNull();
     expect((await api.signed(`/api/v1/rosters/roster-fwa?cursor=${first.body.nextCursor}`)).status).toBe(400);
+  });
+
+  it("publishes literal default names for built-in FWA groups, whatever is stored", async () => {
+    data.rosterGroup = [
+      { id: "g3", rosterId: "roster-fwa", key: "confirmed", name: "Sync Friday 21:00 UTC", sortOrder: 0 },
+      { id: "g4", rosterId: "roster-fwa", key: "substitute", name: "9pm", sortOrder: 1 },
+    ];
+    const reply = await (await serve()).signed("/api/v1/rosters/roster-fwa");
+    expect(reply.body.groups.map((row: Row) => row.name)).toEqual(["Confirmed", "Substitute"]);
+    expect(reply.text).not.toMatch(/Friday|21:00|9pm/i);
+  });
+
+  it.each([[50, false], [51, true]])("lists at most 50 of %i groups and says when it is partial", async (size, truncated) => {
+    data.rosterGroup = Array.from({ length: size }, (_, index) => ({
+      id: `group-${index}`, rosterId: "roster-cwl", key: `key-${index}`, name: `Group ${index}`, sortOrder: index,
+    }));
+    data.rosterSignup = [
+      { id: "s1", rosterId: "roster-cwl", groupId: `group-${size - 1}`, playerTag: PLAYER_A, playerName: null, signedUpAt: STALE },
+    ];
+    const reply = await (await serve()).signed("/api/v1/rosters/roster-cwl");
+    expectSchema(reply, "RosterDetailResponse");
+    expect(reply.body.groups).toHaveLength(50);
+    expect(reply.body.groupsTruncated).toBe(truncated);
+    expect(reply.body.roster.signupCount).toBe(1);
+    expect(db.rosterGroup.findMany).toHaveBeenCalledWith(expect.objectContaining({ take: 51 }));
+    expect(db.rosterSignup.groupBy.mock.calls[0][0].where.groupId.in).toHaveLength(50);
+  });
+
+  it("continues by roster ID and player tag without putting timestamps in cursors", async () => {
+    // Signup time order is the reverse of tag order.
+    data.rosterSignup = [
+      { id: "s1", rosterId: "roster-fwa", groupId: "g3", playerTag: PLAYER_B, playerName: null, signedUpAt: STALE },
+      { id: "s2", rosterId: "roster-fwa", groupId: "g3", playerTag: PLAYER_A, playerName: null, signedUpAt: FRESH },
+    ];
+    const api = await serve();
+    const decode = (cursor: string) => JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+
+    const index = await api.signed("/api/v1/rosters?type=fwa&limit=1");
+    expect(index.body.nextCursor).toBeNull();
+    const all = await api.signed("/api/v1/rosters?limit=1");
+    expect(decode(all.body.nextCursor)).toEqual([`rosters:${GUILD}:all`, "roster-fwa"]);
+
+    const first = await api.signed("/api/v1/rosters/roster-fwa?limit=1");
+    expect(decode(first.body.nextCursor)).toEqual(["signups:roster-fwa", PLAYER_A]);
+    const second = await api.signed(`/api/v1/rosters/roster-fwa?limit=1&cursor=${first.body.nextCursor}`);
+    expect([first.body.signups[0].playerTag, second.body.signups[0].playerTag]).toEqual([PLAYER_A, PLAYER_B]);
+
+    const timed = Buffer.from(JSON.stringify(["signups:roster-fwa", STALE.getTime(), "s1"])).toString("base64url");
+    expect((await api.signed(`/api/v1/rosters/roster-fwa?cursor=${timed}`)).status).toBe(400);
   });
 
   it("publishes no FWA timing or member-authored FWA text", async () => {

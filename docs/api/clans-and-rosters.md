@@ -26,16 +26,19 @@ Do not derive one from another. `observedInCurrentCwlEvent: false` means not obs
 - A null count, `status: "unknown"` or null flag means Dusk has no evidence. Show it as unknown, never as zero or "not in clan".
 - `freshness.status: "stale"` is six hours or older. CWL clans that are not also FWA clans are synced only when someone refreshes the CWL list in Discord, so their member data can be old or unknown.
 - A CWL directory with no clans means the current season is not registered yet. Dusk never substitutes last month's clans.
-- A roster does not record a CWL season. The `cwl` block describes the roster clan's current event, so compare its `season` with the roster before presenting them together.
+- A roster does not record a CWL season. The `cwl` block and `observedInCurrentCwlEvent` are context from the roster clan's current event. They do not show that the roster was made for that season, and Dusk has no field that would. Label them as current event data.
+- `groupsTruncated: true` means the roster has more than 50 groups. The `groups` list is partial and a signup's `groupId` may be missing from it. `signupCount` still covers every signup.
 - `503` means Dusk could not answer. Keep the last good copy of the directory and show protected data as unavailable.
 
 ## Paging
 
-Lists take `limit` and `cursor` (clans and rosters: default 25, max 50; signups: default 50, max 100). Pass `nextCursor` back unchanged with the same filters. A cursor from another list, another roster or an earlier CWL season returns `400`; start again without it. Clan members are never paged, because a clan holds at most 50.
+Lists take `limit` and `cursor` (clans and rosters: default 25, max 50; signups: default 50, max 100). Pass `nextCursor` back unchanged with the same filters. Rosters are ordered by descending ID and signups by player tag, so neither order is chronological and roster cursors hold no timestamp. A cursor from another list, another roster or an earlier CWL season returns `400`; start again without it. Clan members are never paged, because a clan holds at most 50.
 
 ## What is never published
 
-Discord user IDs and names, player links, weights, channel, message and role IDs, rep or leadership accounts, eligibility settings and notes. Custom emoji badges are returned as null. FWA rosters have no title, no custom group names and no timing of any kind, so this API cannot disclose an upcoming sync.
+Discord user IDs and names, player links, weights, channel, message and role IDs, rep or leadership accounts, eligibility settings and notes. A badge is returned only when it is a single unicode emoji.
+
+FWA rosters publish no stored title or group name (built-in groups show the literal names Confirmed and Substitute), and no roster timestamp or signup window. Clan member `freshness` still says when Dusk last synced that clan. These are field-level exclusions, not a general guarantee of FWA compliance: player and clan names are game text, CWL titles and group names are filtered free text, and database IDs are opaque but not designed to hide when a record was created.
 
 ## Who may read rosters
 

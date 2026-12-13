@@ -25,6 +25,7 @@
       "signupCount": 1
     }
   ],
+  "groupsTruncated": false,
   "clanMembership": {
     "status": "known",
     "freshness": {

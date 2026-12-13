@@ -13,7 +13,7 @@ import {
 } from "../TrackedClanListService";
 import { ApiError } from "./apiError";
 import { observationFreshness } from "./freshness";
-import { assertQueryParams, parseKeysetCursor, parsePageLimit, toPage, type KeysetPosition } from "./pagination";
+import { assertQueryParams, encodeKeyCursor, parseKeyCursor, parsePageLimit, toPage } from "./pagination";
 import { toPublicText } from "./publicLayoutPresentation";
 
 const ROSTER_PAGE_DEFAULT_LIMIT = 25;
@@ -22,13 +22,15 @@ const SIGNUP_PAGE_DEFAULT_LIMIT = 50;
 const SIGNUP_PAGE_MAX_LIMIT = 100;
 const VISIBLE_LIFECYCLE_STATES: readonly RosterLifecycleState[] = ["OPEN", "ACTIVE", "CLOSED"];
 const VISIBLE_ROSTER_TYPES = ["CWL", "FWA"];
+/** Most groups one detail response lists; a longer list is reported as truncated. */
+const ROSTER_GROUP_MAX_ROWS = 50;
 
 export type RosterDirectoryQuery = {
   guildId: string;
   types: string[];
   scope: string;
   limit: number;
-  after: KeysetPosition | undefined;
+  after: string | undefined;
 };
 
 /** Purpose: validate the index filters before any database work is scheduled. */
@@ -44,7 +46,7 @@ export function parseRosterDirectoryQuery(params: URLSearchParams, guildId: stri
     types: type ? [type.toUpperCase()] : VISIBLE_ROSTER_TYPES,
     scope,
     limit: parsePageLimit(params, ROSTER_PAGE_DEFAULT_LIMIT, ROSTER_PAGE_MAX_LIMIT),
-    after: parseKeysetCursor(params, scope),
+    after: parseKeyCursor(params, scope),
   };
 }
 
@@ -59,8 +61,8 @@ type RosterSummarySource = {
 };
 
 /**
- * Purpose: publish one roster's allowlisted fields. FWA rosters carry no timing or member-authored
- * text, so they cannot disclose an upcoming sync.
+ * Purpose: publish one roster's allowlisted fields. FWA rosters carry no timestamps and no stored
+ * title, so neither can pass a sync schedule through.
  */
 function toRosterSummary(roster: RosterSummarySource, signupCount: number, now: Date) {
   const cwl = roster.rosterType === "CWL";
@@ -93,10 +95,7 @@ export async function buildRosterDirectoryResponse(query: RosterDirectoryQuery, 
     after: query.after,
     take: query.limit + 1,
   });
-  const { items, nextCursor } = toPage(rows, query.limit, query.scope, (row) => ({
-    at: row.createdAt,
-    key: row.id,
-  }));
+  const { items, nextCursor } = toPage(rows, query.limit, (row) => encodeKeyCursor(query.scope, row.id));
   return {
     apiVersion: "v1" as const,
     rosters: items.map((row) => toRosterSummary(row, row._count.signups, now)),
@@ -109,7 +108,7 @@ export type RosterDetailQuery = {
   rosterId: string;
   scope: string;
   limit: number;
-  after: KeysetPosition | undefined;
+  after: string | undefined;
 };
 
 /** Purpose: validate signup continuation for one roster. */
@@ -125,7 +124,7 @@ export function parseRosterDetailQuery(
     rosterId,
     scope,
     limit: parsePageLimit(params, SIGNUP_PAGE_DEFAULT_LIMIT, SIGNUP_PAGE_MAX_LIMIT),
-    after: parseKeysetCursor(params, scope),
+    after: parseKeyCursor(params, scope),
   };
 }
 
@@ -150,11 +149,10 @@ export async function buildRosterDetailResponse(query: RosterDetailQuery, now: D
     rosterId: roster.id,
     after: query.after,
     take: query.limit + 1,
+    groupTake: ROSTER_GROUP_MAX_ROWS,
   });
-  const { items, nextCursor } = toPage(data.signups, query.limit, query.scope, (row) => ({
-    at: row.signedUpAt,
-    key: row.id,
-  }));
+  const { items, nextCursor } = toPage(data.signups, query.limit, (row) =>
+    encodeKeyCursor(query.scope, row.playerTag));
   const playerTags = items.map((row) => row.playerTag);
   const season = resolveCurrentCwlSeasonKey(now.getTime());
   const [evidence, memberTags, participants] = await Promise.all([
@@ -164,24 +162,25 @@ export async function buildRosterDetailResponse(query: RosterDetailQuery, now: D
   ]);
   const membership = clanTag ? evidence?.get(clanTag) : undefined;
   const membershipKnown = (membership?.count ?? null) !== null;
-  const signupCount = [...data.countByGroupId.values()].reduce((sum, count) => sum + count, 0);
-  const defaultGroupKeys = new Set<string>(ROSTER_DEFAULT_GROUPS.map((group) => group.key));
+  const canonicalNames = new Map<string, string>(ROSTER_DEFAULT_GROUPS.map((group) => [group.key, group.name]));
 
   return {
     apiVersion: "v1" as const,
-    roster: toRosterSummary(roster, signupCount, now),
+    roster: toRosterSummary(roster, data.signupCount, now),
     groups: data.groups.map((group) => ({
       id: group.id,
-      // A custom group name is member-authored text, so FWA rosters publish only the built-in names.
-      name: cwl || defaultGroupKeys.has(group.key) ? toPublicText(group.name, 80) : null,
+      // A built-in key can be stored with any name, so FWA rosters publish the literal canonical one.
+      name: cwl ? toPublicText(group.name, 80) : canonicalNames.get(group.key) ?? null,
       signupCount: data.countByGroupId.get(group.id) ?? 0,
     })),
+    groupsTruncated: data.groupsTruncated,
     clanMembership: clanTag
       ? {
           status: membershipKnown ? ("known" as const) : ("unknown" as const),
           freshness: observationFreshness(membershipKnown ? membership?.observedAt : null, now),
         }
       : null,
+    // Current event context for the roster clan. A roster records no season, so this binds none to it.
     cwl: cwl && clanTag
       ? {
           season,
