@@ -11,6 +11,7 @@ import { installLegacyHeatMapRefBucketTargetMock } from "./heatMapRefTestHelpers
 import { computeClanMembersSnapshotHash, toPersistedClanMembersSnapshotRow } from "../src/services/fwa-feeds/clanMembersSnapshot";
 
 const prismaMock = vi.hoisted(() => ({
+  $transaction: vi.fn((queries: Promise<unknown>[]) => Promise.all(queries)),
   trackedClan: {
     findMany: vi.fn(),
   },

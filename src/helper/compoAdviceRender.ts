@@ -10,6 +10,7 @@ import type {
   CompoCompletionScenario,
 } from "./compoRosterCompletion";
 import { COMPO_ROSTER_SIZE, type CompoRosterScore } from "./compoRosterScoring";
+import { classifyCompoWeight, deriveSchemeDisplayColumns, type CompoWeightScheme } from "./compoWeightScheme";
 import { NATIVE_REFERENCE_PROVISIONAL_MAX_AGE_DAYS } from "./nativeHeatMapRefExpiry";
 
 export type CompoAdviceRoster = {
@@ -18,8 +19,12 @@ export type CompoAdviceRoster = {
   memberCount: number;
   /** Sum of the weights that are known, fallbacks and estimates included. */
   resolvedWeight: number;
-  bucketCounts: Array<{ bucket: string; count: number }>;
+  /** Per display group of the weight scheme; optional groups only when observed. */
+  weightGroups: Array<{ label: string; count: number }>;
+  /** No weight at all. */
   unknownWeightCount: number;
+  /** A weight that no supported range contains. */
+  unclassifiedWeightCount: number;
   fallbackWeightCount: number;
   deferredWeightCount: number;
   estimatedWeightCount: number;
@@ -27,7 +32,13 @@ export type CompoAdviceRoster = {
 };
 
 export type CompoAdviceReference =
-  | { status: "ELIGIBLE"; ageDays: number; rosterCount: number }
+  | {
+      status: "ELIGIBLE";
+      ageDays: number;
+      /** Other clans' rosters available to compare against. */
+      rosterCount: number;
+      totalWeightRange: { min: number; max: number } | null;
+    }
   | { status: "UNAVAILABLE"; ageDays: number | null; reason: string };
 
 export type CompoAdviceView = {
@@ -36,7 +47,10 @@ export type CompoAdviceView = {
   reference: CompoAdviceReference;
   completion: CompoCompletionResult | null;
   warScore: CompoRosterScore | null;
+  warSnapshotConsistent: boolean;
   playerNames: Record<string, string>;
+  /** False for any response others can read: players are then counted, never named. */
+  includePlayerNames: boolean;
   fwaStatsUrl: string | null;
 };
 
@@ -44,6 +58,25 @@ export type CompoAdviceField = { name: string; value: string };
 
 const FIELD_LIMIT = 1024;
 const NAMES_SHOWN = 6;
+
+export function summarizeCompoWeights(
+  scheme: CompoWeightScheme,
+  weights: readonly (number | null)[],
+): Pick<CompoAdviceRoster, "weightGroups" | "unknownWeightCount" | "unclassifiedWeightCount"> {
+  const buckets = weights.flatMap((weight) => (weight === null ? [] : [classifyCompoWeight(scheme, weight)]));
+  return {
+    weightGroups: deriveSchemeDisplayColumns(scheme)
+      .map((column) => ({
+        label: column.id,
+        count: buckets.filter((bucket) => bucket !== null && column.sourceBuckets.includes(bucket)).length,
+        optional: column.optional,
+      }))
+      .filter((group) => !group.optional || group.count > 0)
+      .map(({ label, count }) => ({ label, count })),
+    unknownWeightCount: weights.length - buckets.length,
+    unclassifiedWeightCount: buckets.filter((bucket) => bucket === null).length,
+  };
+}
 
 function compact(weight: number): string {
   if (Math.abs(weight) >= 1_000_000) return `${Number((weight / 1_000_000).toFixed(3))}m`;
@@ -61,7 +94,7 @@ function range(min: number, max: number): string {
 
 /** A weight bucket is a weight range, not a town hall, so it is always worded as a weight. */
 function bucketName(bucket: string): string {
-  return bucket === "TH8_OR_LOWER" ? "TH8-or-lower" : bucket;
+  return bucket.replace(/_OR_LOWER$/, "-or-lower");
 }
 
 function limited(lines: readonly string[]): string {
@@ -69,8 +102,9 @@ function limited(lines: readonly string[]): string {
   return text.length <= FIELD_LIMIT ? text : `${text.slice(0, FIELD_LIMIT - 1)}…`;
 }
 
-function names(tags: readonly string[], playerNames: Record<string, string>): string {
-  const shown = tags.slice(0, NAMES_SHOWN).map((tag) => playerNames[tag] ?? tag);
+function names(tags: readonly string[], view: CompoAdviceView): string {
+  if (!view.includePlayerNames) return `${tags.length} member(s)`;
+  const shown = tags.slice(0, NAMES_SHOWN).map((tag) => view.playerNames[tag] ?? tag);
   return tags.length > NAMES_SHOWN ? `${shown.join(", ")} +${tags.length - NAMES_SHOWN} more` : shown.join(", ");
 }
 
@@ -100,14 +134,9 @@ function referenceProblem(reference: Extract<CompoAdviceReference, { status: "UN
 function rosterField(view: CompoAdviceView): CompoAdviceField {
   const { roster } = view;
   const vacancies = Math.max(0, COMPO_ROSTER_SIZE - roster.memberCount);
-  const count = (bucket: string) => roster.bucketCounts.find((entry) => entry.bucket === bucket)?.count ?? 0;
-  const high = ["TH19", "TH18", "TH17", "TH16", "TH15", "TH14"];
-  const bands = [
-    ...high.filter((bucket) => bucket !== "TH19" || count(bucket) > 0).map((bucket) => `${bucket} ${count(bucket)}`),
-    `<=TH13 ${roster.bucketCounts.filter((entry) => !high.includes(entry.bucket)).reduce((sum, entry) => sum + entry.count, 0)}`,
-  ];
   const caveats = [
-    `unknown ${roster.unknownWeightCount}`,
+    `unresolved ${roster.unknownWeightCount}`,
+    `outside supported ranges ${roster.unclassifiedWeightCount}`,
     ...(roster.mode === "actual"
       ? [`fallback ${roster.fallbackWeightCount}`, `deferred ${roster.deferredWeightCount}`]
       : [`estimated ${roster.estimatedWeightCount}`]),
@@ -120,9 +149,9 @@ function rosterField(view: CompoAdviceView): CompoAdviceField {
         : roster.membership === "confirmed"
           ? `Members: ${roster.memberCount} / ${COMPO_ROSTER_SIZE}${vacancies > 0 ? ` (${vacancies} vacancies)` : ""}`
           : `Members on record: ${roster.memberCount} (member list ${roster.membership})`,
-      `Known weight total: ${roster.resolvedWeight.toLocaleString("en-US")}`,
-      `Weight bands: ${bands.join(" · ")}`,
-      `Weights: ${caveats.join(" · ")}${roster.unknownWeightCount > 0 && view.fwaStatsUrl ? ` · [FWA Stats](${view.fwaStatsUrl})` : ""}`,
+      `${roster.mode === "war" ? "War positions" : "Roster"} weight total (known weights): ${roster.resolvedWeight.toLocaleString("en-US")}`,
+      `Weight bands: ${roster.weightGroups.map((group) => `${group.label} ${group.count}`).join(" · ")}`,
+      `Weights: ${caveats.join(" · ")}${roster.unknownWeightCount + roster.unclassifiedWeightCount > 0 && view.fwaStatsUrl ? ` · [FWA Stats](${view.fwaStatsUrl})` : ""}`,
       ...(roster.rushedCount === null ? [] : [`Rushed: ${roster.rushedCount}`]),
     ]),
   };
@@ -145,7 +174,7 @@ function unscoredReason(view: CompoAdviceView, reason: string): string {
     case "unknown_weight":
       return `${roster.unknownWeightCount + roster.fallbackWeightCount} weight(s) are not confirmed.`;
     case "unsupported_weight":
-      return "A weight is outside every supported weight range.";
+      return `${roster.unclassifiedWeightCount} weight(s) are outside every supported weight range.`;
     case "duplicate_player":
     case "invalid_player_identity":
       return "The persisted roster has duplicate or invalid player tags.";
@@ -195,8 +224,10 @@ function recruitmentFields(scenario: CompoCompletionScenario, conditional: strin
       name: `Projected completion (hypothetical)${conditional}`,
       value: limited([
         `Add ${recruitText(best)}`,
-        `Would be ${similarity(best)}`,
-        ...alternatives.map((plan) => `Or ${recruitText(plan)} — similar to ${plan.similarCount}`),
+        `Would total ${compact(best.totalWeight)} and be ${similarity(best)}`,
+        ...alternatives.map(
+          (plan) => `Or ${recruitText(plan)} — total ${compact(plan.totalWeight)}, similar to ${plan.similarCount}`,
+        ),
       ]),
     },
   ];
@@ -209,13 +240,13 @@ function returnerField(view: CompoAdviceView, scenario: CompoCompletionScenario,
     value: limited([
       ...(best
         ? [
-            `Returning: ${names(best.returnerPlayerTags, view.playerNames)}`,
+            `Returning: ${names(best.returnerPlayerTags, view)}`,
             `Still to add: ${recruitText(best)}`,
-            `Would be ${similarity(best)}`,
+            `Would total ${compact(best.totalWeight)} and be ${similarity(best)}`,
           ]
         : ["No tested completion with returners could be scored."]),
-      ...(unusable.length > 0 ? [`Left out, no usable weight: ${names(unusable, view.playerNames)}`] : []),
-      "Based on home members now in a CWL clan; they may not return.",
+      ...(unusable.length > 0 ? [`Left out, no usable weight: ${names(unusable, view)}`] : []),
+      "Based on home members seen in a CWL clan within the last 6 hours; they may not return.",
     ]),
   };
 }
@@ -234,7 +265,7 @@ function actualFields(view: CompoAdviceView, completion: CompoCompletionResult):
       value: limited([
         unscoredReason(view, completion.reason),
         ...(completion.facts.unknownWeightPlayerTags.length > 0 && completion.reason === "unknown_weight"
-          ? [`No usable weight: ${names(completion.facts.unknownWeightPlayerTags, view.playerNames)}`]
+          ? [`No usable weight: ${names(completion.facts.unknownWeightPlayerTags, view)}`]
           : []),
       ]),
     });
@@ -246,7 +277,7 @@ function actualFields(view: CompoAdviceView, completion: CompoCompletionResult):
     fields.push({
       name: "Conditional weights",
       value: limited([
-        `Lower-confidence fallback weights are assumed for: ${names(fallbackTags, view.playerNames)}`,
+        `Lower-confidence fallback weights are assumed for: ${names(fallbackTags, view)}`,
         "Anything marked conditional depends on them being right.",
       ]),
     });
@@ -278,7 +309,7 @@ function actualFields(view: CompoAdviceView, completion: CompoCompletionResult):
         ? ["No tested single swap raises the score."]
         : completion.replacements.map(
             (swap) =>
-              `• Replace **${view.playerNames[swap.removePlayerTag] ?? swap.removePlayerTag}** (${compact(swap.removeWeight)}${swap.removeWeightSource === "evidence" ? "" : ", assumed"}) with a ${bucketName(swap.addBucket)}-weight account (~${compact(swap.addWeight)}): similar ${baseline.similarCount} → ${baseline.similarCount + swap.similarCountDelta}, score ${baseline.score.toFixed(3)} → ${swap.score.toFixed(3)}`,
+              `• Replace ${view.includePlayerNames ? `**${view.playerNames[swap.removePlayerTag] ?? swap.removePlayerTag}**` : "one member"} (${compact(swap.removeWeight)}${swap.removeWeightSource === "evidence" ? "" : ", assumed"}) with a ${bucketName(swap.addBucket)}-weight account (~${compact(swap.addWeight)}): total ${compact(baseline.context.totalWeight - swap.removeWeight + swap.addWeight)}, similar ${baseline.similarCount} → ${baseline.similarCount + swap.similarCountDelta}, score ${baseline.score.toFixed(3)} → ${swap.score.toFixed(3)}`,
           )),
       ...(completion.replacements.length > 0
         ? ["Each swap is tested on its own, not combined. Ranked by score; the similar count can move differently."]
@@ -313,11 +344,18 @@ export function buildCompoAdviceFields(view: CompoAdviceView): CompoAdviceField[
     return fields;
   }
   if (view.completion) fields.push(...actualFields(view, view.completion));
+  if (!view.warSnapshotConsistent) {
+    fields.push({
+      name: "War roster score",
+      value: "Not scored. The war roster summary and its member rows disagree. Refresh the data first.",
+    });
+  }
   if (view.warScore) fields.push(...warFields(view, view.warScore));
   fields.push({
     name: "Reference",
     value: [
-      `Age ${view.reference.ageDays} day(s) of ${NATIVE_REFERENCE_PROVISIONAL_MAX_AGE_DAYS} · ${view.reference.rosterCount} real reference rosters`,
+      `Age ${view.reference.ageDays} day(s), limit ${NATIVE_REFERENCE_PROVISIONAL_MAX_AGE_DAYS}`,
+      `Coverage: ${view.reference.rosterCount} real rosters from other clans${view.reference.totalWeightRange ? `, totals ${range(view.reference.totalWeightRange.min, view.reference.totalWeightRange.max)}` : ""}`,
       "Provisional relative similarity. Not a matchmaking probability or a restriction.",
     ].join("\n"),
   });

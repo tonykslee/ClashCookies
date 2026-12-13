@@ -767,6 +767,8 @@ export async function handleClanHealthNavigationButtonInteraction(
         await buildCompoAdviceResponsePayload({
           advice,
           client: interaction.client,
+          // This button always answers ephemerally.
+          includePlayerNames: true,
         }),
       );
     } else if (parsed.action === "violations") {

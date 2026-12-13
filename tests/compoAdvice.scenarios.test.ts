@@ -4,14 +4,16 @@
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { buildCompoAdviceResponsePayload } from "../src/commands/Compo";
-import { CompoAdviceService } from "../src/services/CompoAdviceService";
+import { summarizeCompoWeights } from "../src/helper/compoAdviceRender";
+import { CompoAdviceService, countRushedCompoMembers } from "../src/services/CompoAdviceService";
 import type { CompoOperationalReference } from "../src/services/CompoOperationalReferenceService";
-import { classifyCompoWeight, ACTIVE_COMPO_WEIGHT_SCHEME } from "../src/helper/compoWeightScheme";
+import { classifyCompoWeight, createCompoWeightScheme, ACTIVE_COMPO_WEIGHT_SCHEME } from "../src/helper/compoWeightScheme";
 import { referencePopulation, seededRandom, syntheticRoster, syntheticRosters } from "./helpers/compoCompletionFixture";
 
 const mocks = vi.hoisted(() => ({
   loadActual: vi.fn(),
   prisma: {
+    $transaction: vi.fn(),
     trackedClan: { findMany: vi.fn() },
     fwaTrackedClanWarRosterCurrent: { findMany: vi.fn() },
     fwaTrackedClanWarRosterMemberCurrent: { findMany: vi.fn() },
@@ -49,6 +51,10 @@ function member(index: number, weight: number | null, source: Source = "member")
   };
 }
 
+function seen(playerTag: string, playerName: string, currentClanTag: string, currentWeight: number | null) {
+  return { playerTag, playerName, currentClanTag, currentWeight, lastSource: "activity_observe", lastFetchedAt: new Date() };
+}
+
 function actualContext(members: ReturnType<typeof member>[], coverage = "complete") {
   const bucketCounts: Record<string, number> = {};
   for (const row of members) {
@@ -70,10 +76,11 @@ function actualContext(members: ReturnType<typeof member>[], coverage = "complet
 async function render(
   reference: CompoOperationalReference,
   mode: "actual" | "war" = "actual",
+  includePlayerNames = true,
 ): Promise<{ names: string[]; text: string }> {
   const service = new CompoAdviceService({ load: async () => reference });
   const advice = await service.readAdvice({ guildId: "guild-1", targetTag: "#PYLQ", mode });
-  const payload = await buildCompoAdviceResponsePayload({ advice, client: {} as never });
+  const payload = await buildCompoAdviceResponsePayload({ advice, client: {} as never, includePlayerNames });
   const embed = payload.embeds![0] as any;
   const fields: Array<{ name: string; value: string }> = embed.data.fields ?? [];
   for (const field of fields) expect(field.value.length).toBeLessThanOrEqual(1024);
@@ -85,7 +92,10 @@ async function render(
 
 beforeEach(() => {
   vi.clearAllMocks();
-  for (const table of Object.values(mocks.prisma)) table.findMany.mockResolvedValue([]);
+  for (const table of Object.values(mocks.prisma)) {
+    if ("findMany" in table) table.findMany.mockResolvedValue([]);
+  }
+  mocks.prisma.$transaction.mockImplementation((queries: Promise<unknown>[]) => Promise.all(queries));
 });
 
 describe("normal recruitment advice", () => {
@@ -105,8 +115,9 @@ describe("normal recruitment advice", () => {
     expect(text).toContain("Members: 44 / 50 (6 vacancies)");
     expect(text).toContain("The roster has 6 vacancies, so it has no score of its own yet.");
     expect(text).toMatch(/1\. \*\*TH\S+ weight\*\*/);
-    expect(text).toMatch(/Would be similar to \d+ of 120 reference rosters/);
-    expect(text).toContain("Age 2 day(s) of 14 · 120 real reference rosters");
+    expect(text).toContain("Age 2 day(s), limit 14");
+    expect(text).toMatch(/Coverage: 120 real rosters from other clans, totals \S+-\S+/);
+    expect(text).toMatch(/Would total \d\.\d+m and be similar to/);
     expect(text).toContain("Not a matchmaking probability");
     expect(text).not.toMatch(/\d%|match ?rate|Replacement/i);
   });
@@ -115,8 +126,8 @@ describe("normal recruitment advice", () => {
     mocks.prisma.clanHomeMembershipPeriod.findMany.mockResolvedValue([{ playerTag: "#AWAY" }, { playerTag: "#P0" }, { playerTag: "#GONE" }]);
     mocks.prisma.cwlTrackedClan.findMany.mockResolvedValue([{ tag: "#CWL" }]);
     mocks.prisma.playerCurrent.findMany.mockResolvedValue([
-      { playerTag: "#AWAY", playerName: "Away Demo", currentClanTag: "#CWL", currentWeight: null },
-      { playerTag: "#GONE", playerName: "Gone Demo", currentClanTag: "#ELSEWHERE", currentWeight: 150_000 },
+      seen("#AWAY", "Away Demo", "#CWL", null),
+      seen("#GONE", "Gone Demo", "#ELSEWHERE", 150_000),
     ]);
     mocks.prisma.fwaPlayerCatalog.findMany.mockResolvedValue([{ playerTag: "#AWAY", latestKnownWeight: 165_000 }]);
 
@@ -126,6 +137,32 @@ describe("normal recruitment advice", () => {
     expect(text).toContain("Returning: Away Demo");
     expect(text).not.toContain("Gone Demo");
     expect(text).toContain("they may not return");
+  });
+
+  it.each([
+    ["an old observation", { lastFetchedAt: new Date(Date.now() - 7 * 60 * 60 * 1000) }],
+    ["no observation time", { lastFetchedAt: null }],
+    ["derived player state", { lastSource: "todo_snapshot" }],
+  ])("does not present CWL membership from %s as current", async (_label, stale) => {
+    mocks.prisma.clanHomeMembershipPeriod.findMany.mockResolvedValue([{ playerTag: "#AWAY" }]);
+    mocks.prisma.cwlTrackedClan.findMany.mockResolvedValue([{ tag: "#CWL" }]);
+    mocks.prisma.playerCurrent.findMany.mockResolvedValue([{ ...seen("#AWAY", "Away Demo", "#CWL", 165_000), ...stale }]);
+
+    const { text } = await render(eligible);
+
+    expect(text).not.toContain("CWL returners");
+    expect(text).not.toContain("Away Demo");
+  });
+
+  it("counts returners without naming them where others can read", async () => {
+    mocks.prisma.clanHomeMembershipPeriod.findMany.mockResolvedValue([{ playerTag: "#AWAY" }]);
+    mocks.prisma.cwlTrackedClan.findMany.mockResolvedValue([{ tag: "#CWL" }]);
+    mocks.prisma.playerCurrent.findMany.mockResolvedValue([seen("#AWAY", "Away Demo", "#CWL", 165_000)]);
+
+    const { text } = await render(eligible, "actual", false);
+
+    expect(text).toContain("Returning: 1 member(s)");
+    expect(text).not.toMatch(/Away Demo|#AWAY/);
   });
 
   it("still advises when the returner lookup fails", async () => {
@@ -146,6 +183,16 @@ describe("full roster replacement advice", () => {
     expect(text).toMatch(/• Replace \*\*Demo \d+\*\* \(\S+\) with a TH\S+-weight account/);
     expect(text).toMatch(/similar \d+ → \d+, score \d\.\d{3} → \d\.\d{3}/);
     expect(mocks.prisma.clanHomeMembershipPeriod.findMany).not.toHaveBeenCalled();
+  });
+
+  it("names no replacement candidate where others can read", async () => {
+    const weights = typical.map((weight, index) => (index >= 20 && index < 26 ? 90_000 : weight));
+    mocks.loadActual.mockResolvedValue(actualContext(weights.map((weight, i) => member(i, weight))));
+
+    const { text } = await render(eligible, "actual", false);
+
+    expect(text).toMatch(/• Replace one member \(\S+\) with a TH\S+-weight account \(~\S+\): total \S+, similar/);
+    expect(text).not.toMatch(/Demo \d+/);
   });
 
   it("classifies a TH19 weight as its own band", async () => {
@@ -185,6 +232,7 @@ describe("unavailable and conditional evidence", () => {
     ]);
     expect(text).toContain("Not scored. 1 weight(s) are not confirmed.");
     expect(text).toContain("assumed for: Demo 4");
+    expect((await render(eligible, "actual", false)).text).not.toMatch(/Demo \d+/);
     expect(text).toContain("With those weights assumed");
   });
 
@@ -195,6 +243,16 @@ describe("unavailable and conditional evidence", () => {
     const { names, text } = await render(eligible);
     expect(names).toEqual(["Roster facts", "Current score", "Advice withheld", "Reference"]);
     expect(text).toContain("No usable weight: Demo 4");
+  });
+
+  it("tells an unresolved weight from one outside every supported range and from a fallback", async () => {
+    mocks.loadActual.mockResolvedValue(
+      actualContext(
+        typical.map((weight, i) => member(i, i === 3 ? null : i === 4 ? 200_000 : weight, i === 5 ? "current" : "member")),
+      ),
+    );
+    const { text } = await render(eligible);
+    expect(text).toContain("unresolved 1 · outside supported ranges 1 · fallback 1");
   });
 
   it("does not plan around an unproven member list", async () => {
@@ -209,10 +267,21 @@ describe("unavailable and conditional evidence", () => {
 });
 
 describe("WAR mode", () => {
-  function war(count: number, status = "RAW") {
+  function war(count: number, status = "RAW", parent: Record<string, unknown> = {}) {
+    const statuses = Array.from({ length: count }, (_, index) => (index === 0 ? status : "RAW"));
+    const unresolved = statuses.includes("UNRESOLVED_TRAILING_ZERO");
     mocks.prisma.trackedClan.findMany.mockResolvedValue([{ tag: "#PYLQ", name: "Demo Clan" }]);
     mocks.prisma.fwaTrackedClanWarRosterCurrent.findMany.mockResolvedValue([
-      { clanTag: "#PYLQ", clanName: "Demo Clan", sourceUpdatedAt: new Date("2026-12-12T00:00:00.000Z") },
+      {
+        clanTag: "#PYLQ",
+        clanName: "Demo Clan",
+        sourceUpdatedAt: new Date("2026-12-12T00:00:00.000Z"),
+        rosterSize: count,
+        hasUnresolvedWeights: unresolved,
+        totalEffectiveWeight:
+          count === 50 && !unresolved ? typical.reduce((sum, weight) => sum + weight, 0) : null,
+        ...parent,
+      },
     ]);
     mocks.prisma.fwaTrackedClanWarRosterMemberCurrent.findMany.mockResolvedValue(
       typical.slice(0, count).map((weight, index) => ({
@@ -234,6 +303,24 @@ describe("WAR mode", () => {
     expect(mocks.loadActual).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["member count", { rosterSize: 49 }],
+    ["unresolved flag", { hasUnresolvedWeights: true }],
+    ["total weight", { totalEffectiveWeight: 1 }],
+  ])("scores nothing when the summary disagrees with its members: %s", async (_label, parent) => {
+    war(50, "RAW", parent);
+    const { names, text } = await render(eligible, "war");
+    expect(names).toEqual(["Roster facts", "War roster score", "Reference"]);
+    expect(text).toContain("War positions with data: 50 / 50");
+    expect(text).toContain("its member rows disagree");
+  });
+
+  it("reads the summary and members in one repeatable-read snapshot", async () => {
+    war(50);
+    await render(eligible, "war");
+    expect(mocks.prisma.$transaction).toHaveBeenCalledWith(expect.any(Array), { isolationLevel: "RepeatableRead" });
+  });
+
   it("never calls missing war positions clan vacancies", async () => {
     war(47);
     const { text } = await render(eligible, "war");
@@ -247,5 +334,35 @@ describe("WAR mode", () => {
     expect((await render(eligible, "war")).names).toContain("War roster score (conditional)");
     war(50, "UNRESOLVED_TRAILING_ZERO");
     expect((await render(eligible, "war")).text).toContain("Not scored. 1 weight(s) are not confirmed.");
+  });
+});
+
+describe("shared weight scheme", () => {
+  const future = createCompoWeightScheme({
+    schemeId: "future",
+    version: "future-v2",
+    bucketDefinitionVersion: "future-v2",
+    bands: [
+      { bucket: "TH20", minInclusive: 191_000, maxInclusive: 200_000 },
+      { bucket: "TH19", minInclusive: 181_000, maxInclusive: 190_000, displayGroupId: "<=TH19" },
+      { bucket: "TH8_OR_LOWER", minInclusive: 0, maxInclusive: 100_000, displayGroupId: "<=TH19" },
+    ],
+    optionalDisplayGroupIds: ["TH20"],
+  });
+
+  it("derives display groups, keeping unclassified apart from unresolved", () => {
+    expect(summarizeCompoWeights(future, [195_000, 185_000, 90_000, 150_000, null])).toEqual({
+      weightGroups: [{ label: "TH20", count: 1 }, { label: "<=TH19", count: 2 }],
+      unknownWeightCount: 1,
+      unclassifiedWeightCount: 1,
+    });
+  });
+
+  it("derives rushed members from the scheme's buckets", () => {
+    const rushed = (resolvedBucket: string, townHall: number) =>
+      countRushedCompoMembers([{ resolvedBucket, townHall } as never], future);
+    expect(rushed("TH19", 20)).toBe(1);
+    expect(rushed("TH20", 20)).toBe(0);
+    expect(rushed("TH17", 20)).toBe(0);
   });
 });

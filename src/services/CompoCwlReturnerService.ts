@@ -2,10 +2,12 @@
  * Purpose: the persisted CWL absentees of one clan, offered to the completion planner as hypothetical returners
  * (#2162). Read-only and bounded to the clan's own home members.
  *
- * A returner is an active home member of the clan who is not on its current roster and whom the persisted player state
- * currently places in a CWL clan of this season. That never proves they will come back.
+ * A returner is an active home member of the clan who is not on its current roster and whom a recent live player
+ * observation places in a CWL clan of this season. Older or derived player state is not current evidence and is left
+ * out. Even current evidence never proves they will come back.
  */
 import { prisma } from "../prisma";
+import { isAuthoritativeLivePlayerCurrentSource, isPlayerCurrentStaleForSignup } from "./PlayerCurrentFreshness";
 import type { CompoScoringMember } from "../helper/compoRosterScoring";
 import { resolveCurrentCwlSeasonKey } from "./CwlRegistryService";
 
@@ -36,17 +38,30 @@ export async function loadCompoCwlReturners(input: {
   const absent = [...new Set(home.map((row) => bare(row.playerTag)))].filter((tag) => tag && !onRoster.has(tag)).sort();
   if (absent.length === 0) return NONE;
 
-  const season = resolveCurrentCwlSeasonKey((input.now ?? new Date()).getTime());
+  const now = input.now ?? new Date();
+  const season = resolveCurrentCwlSeasonKey(now.getTime());
   const [cwlClans, players] = await Promise.all([
     prisma.cwlTrackedClan.findMany({ where: { season }, select: { tag: true } }),
     prisma.playerCurrent.findMany({
       where: { playerTag: { in: spellings(absent) } },
-      select: { playerTag: true, playerName: true, currentClanTag: true, currentWeight: true },
+      select: {
+        playerTag: true,
+        playerName: true,
+        currentClanTag: true,
+        currentWeight: true,
+        lastSource: true,
+        lastFetchedAt: true,
+      },
     }),
   ]);
   const cwlTags = new Set(cwlClans.map((row) => bare(row.tag)));
   cwlTags.delete(bare(input.clanTag));
-  const away = players.filter((row) => cwlTags.has(bare(row.currentClanTag)));
+  const away = players.filter(
+    (row) =>
+      cwlTags.has(bare(row.currentClanTag)) &&
+      isAuthoritativeLivePlayerCurrentSource(row.lastSource) &&
+      !isPlayerCurrentStaleForSignup(row, now),
+  );
   if (away.length === 0) return NONE;
 
   const catalog = await prisma.fwaPlayerCatalog.findMany({

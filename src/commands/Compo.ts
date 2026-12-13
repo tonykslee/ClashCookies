@@ -126,7 +126,9 @@ function readVisibilitySafe(
   }
 }
 
-function isEphemeralCompoMessage(interaction: ButtonInteraction): boolean {
+function isEphemeralCompoMessage(
+  interaction: ButtonInteraction | StringSelectMenuInteraction,
+): boolean {
   const flags = interaction.message?.flags as
     | { has?: (flag: number) => boolean }
     | number
@@ -1595,6 +1597,7 @@ async function renderCompoAdviceEmojiShortcodes(client: Client, text: string): P
 async function buildCompoAdviceEmbed(input: {
   advice: CompoAdviceReadResult;
   client: Client;
+  includePlayerNames: boolean;
 }): Promise<EmbedBuilder> {
   const { advice } = input;
   const title = advice.clanTag
@@ -1606,6 +1609,7 @@ async function buildCompoAdviceEmbed(input: {
   const fields = buildCompoAdviceFields({
     ...advice,
     fwaStatsUrl: buildFwaWeightPageUrl(advice.clanTag),
+    includePlayerNames: input.includePlayerNames,
   });
   return embed.addFields(
     await Promise.all(
@@ -1622,10 +1626,18 @@ async function buildCompoAdviceEmbed(input: {
 export async function buildCompoAdviceResponsePayload(input: {
   advice: CompoAdviceReadResult;
   client: Client;
+  /** Only for a response no one but the requester can read; anything else names no player. */
+  includePlayerNames?: boolean;
 }): Promise<CompoRenderPayload> {
   return {
     content: input.advice.refreshLine ?? undefined,
-    embeds: [await buildCompoAdviceEmbed({ advice: input.advice, client: input.client })],
+    embeds: [
+      await buildCompoAdviceEmbed({
+        advice: input.advice,
+        client: input.client,
+        includePlayerNames: input.includePlayerNames === true,
+      }),
+    ],
   };
 }
 
@@ -2417,6 +2429,7 @@ export async function handleCompoRefreshButton(
         ...(await buildCompoAdviceResponsePayload({
           advice,
           client: interaction.client,
+          includePlayerNames: isEphemeralCompoMessage(interaction),
         })),
         components: buildCompoRefreshComponents({
           refreshPayload: adviceRefreshPayload,
@@ -3006,7 +3019,11 @@ export async function handleCompoAdviceClanSelectMenuInteraction(
       mode: parsed.mode,
     });
     await interaction.editReply({
-      ...(await buildCompoAdviceResponsePayload({ advice, client: interaction.client })),
+      ...(await buildCompoAdviceResponsePayload({
+        advice,
+        client: interaction.client,
+        includePlayerNames: isEphemeralCompoMessage(interaction),
+      })),
       components: buildCompoRefreshComponents({
         refreshPayload: adviceRefreshPayload,
         loading: false,
@@ -3243,7 +3260,11 @@ export const Compo: Command = {
                 targetTag,
               };
         await interaction.editReply({
-          ...(await buildCompoAdviceResponsePayload({ advice, client: interaction.client })),
+          ...(await buildCompoAdviceResponsePayload({
+            advice,
+            client: interaction.client,
+            includePlayerNames: !isPublic,
+          })),
           components: buildCompoRefreshComponents({
             refreshPayload: adviceRefreshPayload,
             loading: false,

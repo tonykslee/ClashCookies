@@ -1,4 +1,5 @@
-import type { CompoAdviceRoster, CompoAdviceReference } from "../helper/compoAdviceRender";
+import { Prisma } from "@prisma/client";
+import { summarizeCompoWeights, type CompoAdviceRoster, type CompoAdviceReference } from "../helper/compoAdviceRender";
 import { buildCompoActualCompletionInput } from "../helper/compoActualCompletionInput";
 import {
   createCompoRosterCompletionPlanner,
@@ -6,11 +7,16 @@ import {
   type CompoCompletionResult,
 } from "../helper/compoRosterCompletion";
 import {
+  COMPO_ROSTER_SIZE,
   createCompoRosterScorer,
   type CompoRosterScore,
   type CompoScoringMember,
 } from "../helper/compoRosterScoring";
-import { ACTIVE_COMPO_WEIGHT_SCHEME, classifyCompoWeight } from "../helper/compoWeightScheme";
+import {
+  ACTIVE_COMPO_WEIGHT_SCHEME,
+  getSchemeImpliedTownHall,
+  type CompoWeightScheme,
+} from "../helper/compoWeightScheme";
 import { formatError } from "../helper/formatError";
 import { logDozzle } from "../helper/dozzleLogger";
 import { prisma } from "../prisma";
@@ -44,6 +50,8 @@ export type CompoAdviceReadyResult = {
   completion: CompoCompletionResult | null;
   /** WAR with an eligible reference only: the persisted war roster as it is. */
   warScore: CompoRosterScore | null;
+  /** WAR only: false when the persisted summary and member rows disagree, so nothing is scored. */
+  warSnapshotConsistent: boolean;
   playerNames: Record<string, string>;
   refreshLine: string | null;
 };
@@ -90,57 +98,49 @@ function buildNoTargetMessage(input: {
   return lines.join("\n");
 }
 
-const IMPLIES_TOWN_HALL_BY_BUCKET: Record<string, number> = {
-  TH18: 18,
-  TH17: 17,
-  TH16: 16,
-  TH15: 15,
-  TH14: 14,
-  TH13: 13,
-  TH12: 12,
-  TH11: 11,
-  TH10: 10,
-  TH9: 9,
-  TH8_OR_LOWER: 8,
-};
-
-/** Purpose: count rushed ACTUAL members from persisted member rows using the resolved bucket implied Town Hall. */
+/** Purpose: count rushed ACTUAL members: town hall above the one their scheme weight bucket is named for. */
 export function countRushedCompoMembers(
   members: readonly CompoActualStateMemberContext[],
+  scheme: CompoWeightScheme = ACTIVE_COMPO_WEIGHT_SCHEME,
 ): number {
-  let rushed = 0;
-  for (const member of members) {
-    if (member.townHall === null || member.resolvedBucket === null) {
-      continue;
-    }
-    const impliedTownHall =
-      IMPLIES_TOWN_HALL_BY_BUCKET[member.resolvedBucket] ?? null;
-    if (impliedTownHall === null) {
-      continue;
-    }
-    if (member.townHall > impliedTownHall) {
-      rushed += 1;
-    }
-  }
-  return rushed;
-}
-
-function countBuckets(weights: readonly (number | null)[]): CompoAdviceRoster["bucketCounts"] {
-  const buckets = weights.map((weight) => (weight === null ? null : classifyCompoWeight(ACTIVE_COMPO_WEIGHT_SCHEME, weight)));
-  return ACTIVE_COMPO_WEIGHT_SCHEME.bands.map((band) => ({
-    bucket: band.bucket,
-    count: buckets.filter((bucket) => bucket === band.bucket).length,
-  }));
+  return members.filter((member) => {
+    if (member.townHall === null || member.resolvedBucket === null) return false;
+    const impliedTownHall = getSchemeImpliedTownHall(scheme, member.resolvedBucket);
+    return impliedTownHall !== null && member.townHall > impliedTownHall;
+  }).length;
 }
 
 function sumKnown(weights: readonly (number | null)[]): number {
   return weights.reduce<number>((total, weight) => total + (weight ?? 0), 0);
 }
 
-function toReference(reference: CompoOperationalReference): CompoAdviceReference {
-  return reference.status === "ELIGIBLE"
-    ? { status: "ELIGIBLE", ageDays: reference.ageDays, rosterCount: reference.population.rosters.length }
-    : { status: "UNAVAILABLE", ageDays: reference.ageDays, reason: reference.reason };
+/** Coverage is what the comparison really has: the other clans' rosters and the totals they span. */
+function toReference(reference: CompoOperationalReference, clanTag: string): CompoAdviceReference {
+  if (reference.status !== "ELIGIBLE") {
+    return { status: "UNAVAILABLE", ageDays: reference.ageDays, reason: reference.reason };
+  }
+  const own = normalizeFwaTag(clanTag);
+  const totals = reference.population.rosters
+    .filter((roster) => normalizeFwaTag(roster.clanTag) !== own)
+    .map((roster) => sumKnown(roster.weights));
+  return {
+    status: "ELIGIBLE",
+    ageDays: reference.ageDays,
+    rosterCount: totals.length,
+    totalWeightRange: totals.length > 0 ? { min: Math.min(...totals), max: Math.max(...totals) } : null,
+  };
+}
+
+/** The war roster writer stores a summary row and its members together; a disagreement means neither can be scored. */
+function isWarSnapshotConsistent(
+  parent: { rosterSize: number; hasUnresolvedWeights: boolean; totalEffectiveWeight: number | null },
+  rows: ReadonlyArray<{ effectiveWeight: number | null; effectiveWeightStatus: string }>,
+): boolean {
+  if (parent.rosterSize !== rows.length) return false;
+  const unresolved = rows.some((row) => row.effectiveWeightStatus === "UNRESOLVED_TRAILING_ZERO");
+  if (parent.hasUnresolvedWeights !== unresolved) return false;
+  if (rows.length !== COMPO_ROSTER_SIZE || unresolved) return true;
+  return parent.totalEffectiveWeight === sumKnown(rows.map((row) => row.effectiveWeight));
 }
 
 function buildActualRoster(clan: CompoActualStateClanContext, input: CompoCompletionInput): CompoAdviceRoster {
@@ -150,8 +150,7 @@ function buildActualRoster(clan: CompoActualStateClanContext, input: CompoComple
     membership: input.membership,
     memberCount: clan.members.length,
     resolvedWeight: sumKnown(weights),
-    bucketCounts: countBuckets(weights),
-    unknownWeightCount: weights.filter((weight) => weight === null).length,
+    ...summarizeCompoWeights(ACTIVE_COMPO_WEIGHT_SCHEME, weights),
     fallbackWeightCount: Object.keys(input.fallbackWeights ?? {}).length,
     deferredWeightCount: clan.members.filter((member) => member.resolvedWeightSource === "defer").length,
     estimatedWeightCount: 0,
@@ -254,9 +253,10 @@ export class CompoAdviceService {
       clanTag: clan.clanTag,
       clanName: clan.clanName,
       roster: buildActualRoster(clan, completionInput),
-      reference: toReference(reference),
+      reference: toReference(reference, clan.clanTag),
       completion,
       warScore: null,
+      warSnapshotConsistent: true,
       playerNames,
       refreshLine,
     };
@@ -279,13 +279,17 @@ export class CompoAdviceService {
     if (trackedClanTags.length === 0) {
       return empty({ message: buildNoTrackedClansMessage({ mode: "war" }) });
     }
-    const [parents, members] = await Promise.all([
-      prisma.fwaTrackedClanWarRosterCurrent.findMany({ where: { clanTag: { in: trackedClanTags } } }),
-      prisma.fwaTrackedClanWarRosterMemberCurrent.findMany({
-        where: { clanTag: targetTag },
-        orderBy: [{ position: "asc" }],
-      }),
-    ]);
+    // One snapshot for both tables, so a roster rebuild cannot land between the summary and its members.
+    const [parents, members] = await prisma.$transaction(
+      [
+        prisma.fwaTrackedClanWarRosterCurrent.findMany({ where: { clanTag: { in: trackedClanTags } } }),
+        prisma.fwaTrackedClanWarRosterMemberCurrent.findMany({
+          where: { clanTag: targetTag },
+          orderBy: [{ position: "asc" }],
+        }),
+      ],
+      { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+    );
     const parentByTag = new Map(parents.map((row) => [row.clanTag, row]));
     const trackedClanChoices = clans.map((clan) => ({
       tag: clan.tag,
@@ -317,8 +321,10 @@ export class CompoAdviceService {
     }));
     const weights = scoring.map((member) => member.weight);
     const reference = await this.references.load();
+    const consistent = isWarSnapshotConsistent(parent, rows);
+    if (!consistent) logDozzle("warn", `[compo-advice] event=war_snapshot_inconsistent clan=${choice.tag}`);
     const warScore =
-      reference.status === "ELIGIBLE"
+      consistent && reference.status === "ELIGIBLE"
         ? createCompoRosterScorer(reference.population, { excludeClanTag: targetTag }).evaluate(scoring)
         : null;
 
@@ -334,16 +340,16 @@ export class CompoAdviceService {
         membership: "confirmed",
         memberCount: rows.length,
         resolvedWeight: sumKnown(weights),
-        bucketCounts: countBuckets(weights),
-        unknownWeightCount: weights.filter((weight) => weight === null).length,
+        ...summarizeCompoWeights(ACTIVE_COMPO_WEIGHT_SCHEME, weights),
         fallbackWeightCount: 0,
         deferredWeightCount: 0,
         estimatedWeightCount: rows.filter((row) => row.effectiveWeightStatus === "FILLED_FROM_LOWER_BLOCK").length,
         rushedCount: null,
       },
-      reference: toReference(reference),
+      reference: toReference(reference, choice.tag),
       completion: null,
       warScore,
+      warSnapshotConsistent: consistent,
       playerNames: Object.fromEntries(rows.map((row) => [row.playerTag, row.playerName])),
       refreshLine,
     };

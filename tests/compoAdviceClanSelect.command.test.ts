@@ -69,6 +69,33 @@ describe("handleCompoAdviceClanSelectMenuInteraction", () => {
     expect(customIds).not.toContain("advice-band");
   });
 
+  it.each([
+    ["private", 64, true],
+    ["public", 0, false],
+    ["unknown visibility", undefined, false],
+  ])("names players after a clan switch only on a %s message", async (_label, flags, named) => {
+    vi.spyOn(CompoAdviceService.prototype, "refreshAdvice").mockResolvedValue(
+      readyAdvice({
+        reference: { status: "ELIGIBLE", ageDays: 2, rosterCount: 120, totalWeightRange: null },
+        completion: {
+          status: "UNKNOWN",
+          reason: "unknown_weight",
+          current: null,
+          facts: { unknownWeightPlayerTags: ["#P1"], fallbackWeightPlayerTags: [] },
+        } as never,
+        playerNames: { "#P1": "Demo Member" },
+      }),
+    );
+    const interaction = makeInteraction();
+    interaction.message.flags = flags;
+
+    await handleCompoAdviceClanSelectMenuInteraction(interaction);
+
+    const embed = JSON.stringify(interaction.editReply.mock.calls[0]?.[0]?.embeds);
+    expect(embed.includes("Demo Member")).toBe(named);
+    expect(embed.includes("1 member(s)")).toBe(!named);
+  });
+
   it("rejects clan switching when the requester does not match", async () => {
     const interaction = makeInteraction({ userId: "user-2" });
 

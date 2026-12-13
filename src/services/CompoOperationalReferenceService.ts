@@ -2,8 +2,9 @@
  * Purpose: the one place that decides whether the current native reference may be used operationally (#2162). Advice,
  * and later placement, replacement and fill, must load their reference here rather than gate it themselves.
  *
- * Disabled unless an operator explicitly enabled it. Each request reads the switch and the head once and keeps the
- * population it gets, so one response never mixes generations; the next request follows an eligible head change.
+ * Disabled unless an operator explicitly enabled it. Each request rebuilds and verifies the current generation once and
+ * the caller keeps that population for the whole response, so one response never mixes generations and nothing is
+ * trusted from an earlier request. Readiness checks run the same verification.
  */
 import { prisma } from "../prisma";
 import { COMPO_SCORING_MIN_REFERENCE_ROSTERS, type CompoReferencePopulation } from "../helper/compoRosterScoring";
@@ -55,16 +56,6 @@ type Deps = {
   now?: () => Date;
 };
 
-/**
- * Generations, their lineage and the observations they name are immutable, and every publication or rollback moves the
- * fence, so a rebuilt population stays valid for exactly one (generation, fence). Age is recomputed per request.
- */
-let lastPopulation: CompoReferencePopulation | null = null;
-
-export function resetCompoOperationalReferenceCacheForTest(): void {
-  lastPopulation = null;
-}
-
 export class CompoOperationalReferenceService {
   constructor(private readonly deps: Deps = {}) {}
 
@@ -110,17 +101,9 @@ export class CompoOperationalReferenceService {
       return unavailable("native_head_profile_policy_mismatch");
     }
 
-    let population = lastPopulation;
-    if (
-      !population ||
-      population.provenance.generationId !== head.generationId ||
-      population.provenance.fenceToken !== head.fenceToken.toString()
-    ) {
-      const loaded = await (this.deps.populations ?? new NativeHeatMapRefPopulationService()).loadCurrent({ now });
-      if (loaded.status !== "AVAILABLE") return unavailable(loaded.reason);
-      population = loaded.population;
-      lastPopulation = population;
-    }
+    const loaded = await (this.deps.populations ?? new NativeHeatMapRefPopulationService()).loadCurrent({ now });
+    if (loaded.status !== "AVAILABLE") return unavailable(loaded.reason);
+    const population = loaded.population;
 
     const producedAt = new Date(population.provenance.evaluationAtIso);
     const ageDays = nativeReferenceAgeDays(producedAt, now);
@@ -131,12 +114,7 @@ export class CompoOperationalReferenceService {
     if (population.rosters.length < COMPO_SCORING_MIN_REFERENCE_ROSTERS) {
       return unavailable("insufficient_reference", ageDays);
     }
-    // The cached copy may carry an older expiry flag; this request just established it is not expired.
-    return {
-      status: "ELIGIBLE",
-      population: { ...population, provenance: { ...population.provenance, expired: false } },
-      ageDays,
-    };
+    return { status: "ELIGIBLE", population, ageDays };
   }
 
   private report(result: CompoOperationalReference): CompoOperationalReference {

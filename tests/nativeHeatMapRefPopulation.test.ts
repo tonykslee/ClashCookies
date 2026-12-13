@@ -1,3 +1,6 @@
+import { CompoOperationalReferenceService } from "../src/services/CompoOperationalReferenceService";
+import { NATIVE_REFERENCE_PROFILE_ID } from "../src/helper/nativeHeatMapRefCandidate";
+import { NATIVE_REFERENCE_POLICY_VERSION } from "../src/services/NativeHeatMapReferencePublicationService";
 import { describe, expect, it, vi } from "vitest";
 import { createCompoRosterScorer } from "../src/helper/compoRosterScoring";
 import { fwaWarMembersFixtureDefaults } from "./helpers/nativePopulationFixture";
@@ -84,6 +87,31 @@ describe("reference population behind the current generation", () => {
       similarCount: 6,
       score: 1,
     });
+  });
+
+  it("catches retained evidence altered under an unchanged head, for readiness and requests alike", async () => {
+    const published = await publish(cohort());
+    const reference = new CompoOperationalReferenceService({
+      settings: { get: async () => "enabled", set: async () => undefined },
+      head: {
+        findUnique: async () => ({
+          generationId: "gen-1",
+          generationProfileId: NATIVE_REFERENCE_PROFILE_ID,
+          generationPolicyVersion: NATIVE_REFERENCE_POLICY_VERSION,
+          fenceToken: 2n,
+        }),
+      },
+      populations: published.service,
+      now: () => evaluationAt,
+    });
+    expect((await reference.load()).status).toBe("ELIGIBLE");
+
+    // The fake serves these member objects by reference, so this is a stored weight changing after a good load.
+    published.rows[0]!.members[0]!.rawWeight = 140_000;
+
+    for (const result of [await reference.load(), await reference.evaluate()]) {
+      expect(result).toMatchObject({ status: "UNAVAILABLE", reason: "reference_lineage_evidence_mismatch" });
+    }
   });
 
   it("marks an old generation expired without hiding it", async () => {

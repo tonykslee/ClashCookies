@@ -1,11 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createCompoWeightScheme } from "../src/helper/compoWeightScheme";
 import type { CompoReferencePopulation } from "../src/helper/compoRosterScoring";
 import {
   COMPO_REFERENCE_ACTIVATION_KEY,
   CompoOperationalReferenceService,
   parseCompoReferenceActivation,
-  resetCompoOperationalReferenceCacheForTest,
 } from "../src/services/CompoOperationalReferenceService";
 import { parseArgs } from "../src/scripts/nativeHeatMapReference";
 import { referencePopulation, syntheticRosters } from "./helpers/compoCompletionFixture";
@@ -67,10 +66,6 @@ const reasonOf = async (service: CompoOperationalReferenceService) => {
   return result.status === "UNAVAILABLE" ? result.reason : null;
 };
 
-beforeEach(() => {
-  resetCompoOperationalReferenceCacheForTest();
-});
-
 describe("activation", () => {
   it.each([null, "", "disabled", "true", "ENABLED", "1"])("treats %j as disabled and reads nothing else", async (value) => {
     const { service, head, loadCurrent, settings } = setup({ activation: value });
@@ -110,7 +105,7 @@ describe("eligibility", () => {
     if (result.status === "ELIGIBLE") expect(result.population.rosters).toHaveLength(20);
   });
 
-  it("expires a generation after the provisional maximum age, including a cached one", async () => {
+  it("expires a generation after the provisional maximum age, on a later request", async () => {
     const { service, state } = setup();
     state.now = new Date("2026-12-24T23:00:00.000Z");
     expect((await service.load()).status).toBe("ELIGIBLE");
@@ -167,7 +162,7 @@ describe("eligibility", () => {
 });
 
 describe("generation pinning", () => {
-  it("rebuilds only when the head moves, and follows publication and rollback without re-pinning", async () => {
+  it("verifies the generation on every request, and follows publication and rollback without re-pinning", async () => {
     const { service, state, loadCurrent } = setup();
     const generationOf = async () => {
       const result = await service.load();
@@ -176,7 +171,7 @@ describe("generation pinning", () => {
 
     expect(await generationOf()).toBe("gen-1");
     expect(await generationOf()).toBe("gen-1");
-    expect(loadCurrent).toHaveBeenCalledTimes(1);
+    expect(loadCurrent).toHaveBeenCalledTimes(2);
 
     state.generationId = "gen-2";
     state.fenceToken = 3n;
@@ -186,13 +181,15 @@ describe("generation pinning", () => {
     state.generationId = "gen-1";
     state.fenceToken = 4n;
     expect(await generationOf()).toBe("gen-1");
-    expect(loadCurrent).toHaveBeenCalledTimes(3);
+    expect(loadCurrent).toHaveBeenCalledTimes(4);
   });
 
-  it("does not remember a failed load", async () => {
+  it("trusts nothing from an earlier request, in either direction, without a head change", async () => {
     const { service, state } = setup();
-    state.loadError = "reference_population_mismatch";
-    expect(await reasonOf(service)).toBe("reference_population_mismatch");
+    expect((await service.load()).status).toBe("ELIGIBLE");
+    state.loadError = "reference_lineage_evidence_mismatch";
+    expect(await reasonOf(service)).toBe("reference_lineage_evidence_mismatch");
+    expect((await service.evaluate()).status).toBe("UNAVAILABLE");
     state.loadError = null;
     expect((await service.load()).status).toBe("ELIGIBLE");
   });
