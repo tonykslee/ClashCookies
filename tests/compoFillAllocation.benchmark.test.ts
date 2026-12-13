@@ -39,12 +39,12 @@ function alliance(input: { clans: number; vacancies: number; fillers: number; tr
 
 /** `vacancies: 0` means a random 1 to 15 per clan. */
 const CASES = [
-  { label: "8 clans, 1 vacancy each", clans: 8, vacancies: 1, fillers: 20, tracked: 5, references: 100 },
-  { label: "8 clans, 1-15 vacancies", clans: 8, vacancies: 0, fillers: 60, tracked: 16, references: 100 },
-  { label: "8 clans, 15 vacancies each", clans: 8, vacancies: 15, fillers: 130, tracked: 20, references: 100 },
-  { label: "15 clans, 1-15 vacancies", clans: 15, vacancies: 0, fillers: 120, tracked: 40, references: 100 },
-  { label: "8 clans, insufficient fillers", clans: 8, vacancies: 15, fillers: 30, tracked: 10, references: 100 },
-  { label: "8 clans, 1-15, 250 references", clans: 8, vacancies: 0, fillers: 60, tracked: 16, references: 250 },
+  { label: "8 clans, 1 vacancy each", clans: 8, vacancies: 1, fillers: 20, tracked: 5, references: 400 },
+  { label: "8 clans, 1-15 vacancies", clans: 8, vacancies: 0, fillers: 60, tracked: 16, references: 400 },
+  { label: "8 clans, 15 vacancies each", clans: 8, vacancies: 15, fillers: 130, tracked: 20, references: 400 },
+  { label: "15 clans, 1-15 vacancies", clans: 15, vacancies: 0, fillers: 120, tracked: 40, references: 400 },
+  { label: "8 clans, insufficient fillers", clans: 8, vacancies: 15, fillers: 30, tracked: 10, references: 400 },
+  { label: "8 clans, 1-15, 100 references", clans: 8, vacancies: 0, fillers: 60, tracked: 16, references: 100 },
 ];
 
 describe.runIf(Boolean(process.env.COMPO_FILL_BENCHMARK))("compo fill allocation benchmark", () => {

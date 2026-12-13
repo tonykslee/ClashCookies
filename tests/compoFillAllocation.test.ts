@@ -245,7 +245,7 @@ describe("compo fill allocation: evidence", () => {
   it("counts each account once and excludes unusable weights", async () => {
     const result = await allocate(
       [clan("A", without(175_000, 165_000))],
-      [filler("P1", 175_000), filler("p1", 165_000), filler("NONE", null), filler("HUGE", 999_000)],
+      [filler("P1", 175_000), filler("p1", 175_000), filler("NONE", null), filler("HUGE", 999_000)],
     );
     expect(result.moves).toHaveLength(1);
     expect(result.excluded.map((entry) => entry.reason).sort()).toEqual([
@@ -253,6 +253,39 @@ describe("compo fill allocation: evidence", () => {
       "missing_weight",
       "unsupported_weight",
     ]);
+  });
+
+  it("rejects an account recorded as clanless while also naming a clan", async () => {
+    const result = await allocate(
+      [clan("A", without(175_000))],
+      [filler("TAGGED", 175_000, { clanTag: "#ELSEWHERE" }), filler("NAMED", 175_000, { clanName: "Elsewhere" })],
+    );
+    expect(result.moves).toEqual([]);
+    expect(reasons(result)).toEqual({ "#TAGGED": "membership_inconsistent", "#NAMED": "membership_inconsistent" });
+  });
+
+  it("rejects every copy of an account whose records disagree, in any order", async () => {
+    const copies = [filler("P1", 175_000), filler("p1", 165_000)];
+    for (const fillers of [copies, [...copies].reverse()]) {
+      const result = await allocate([clan("A", without(175_000, 165_000))], fillers);
+      expect(result.moves).toEqual([]);
+      expect(result.unused).toEqual([]);
+      expect(result.excluded.map((entry) => entry.reason)).toEqual(["conflicting_records"]);
+    }
+    const same = await allocate([clan("A", without(175_000))], [filler("P1", 175_000), filler("p1", 175_000)]);
+    expect(same.moves).toHaveLength(1);
+    expect(same.excluded.map((entry) => entry.reason)).toEqual(["duplicate_account"]);
+  });
+
+  it("never transfers into a clan that is only comparable on fallback weights", async () => {
+    const src = clan("SRC", [...without(145_000), 175_000]);
+    const weights = without(175_000);
+    const dst = clan("DST", weights.map((weight, index) => (index === 0 ? null : weight)), {
+      fallback: { "#DST-0": weights[0]! },
+    });
+    const result = await allocate([src, dst], [trackedFiller(src, 175_000), filler("BACK", 145_000)]);
+    expect(moveList(result)).toEqual(["#BACK>#DST"]);
+    expect(result.moves.every((move) => move.sourceClanTag === null)).toBe(true);
   });
 
   it("reports CWL returners beside the confirmed vacancies without counting them", async () => {
@@ -306,6 +339,46 @@ describe("compo fill allocation: weight schemes", () => {
     });
     expect(summary(result, "#A")).toMatchObject({ remainingSlots: 0, afterScore: 1 });
   });
+});
+
+describe("compo fill allocation: recomputed validation", () => {
+  /** Outside fillers plus transferable accounts of every clan, so transfers and retargets all have options. */
+  function generated(seed: number) {
+    const random = seededRandom(seed);
+    const reference = referencePopulation(syntheticRosters(5 + (seed % 4), seed));
+    const clans = Array.from({ length: 2 + (seed % 5) }, (_, index) =>
+      clan(`C${index}`, syntheticRoster(random).slice(0, 45 + Math.floor(random() * 6))),
+    );
+    const outside = Array.from({ length: 4 + (seed % 11) }, (_, index) =>
+      filler(`F${index}`, syntheticRoster(random)[Math.floor(random() * 50)]!),
+    );
+    const tracked = clans.flatMap((source) =>
+      [0, 10, 20, 30, 40].map((index) => {
+        const member = source.completion.members[index]!;
+        return trackedFiller(source, member.weight!, { playerTag: member.playerTag });
+      }),
+    );
+    return { reference, clans, outside, tracked };
+  }
+
+  // Seeds 89 and 224 broke the floor and the minimum gain when retargeting was only checked against projections.
+  it.each([1, 7, 89, 224])("keeps every transfer clearly beneficial and above the floor (seed %i)", async (seed) => {
+    const { reference, clans, outside, tracked } = generated(seed);
+    // The same request without transferable accounts is the plan every transfer has to improve on.
+    const base = await allocateCompoFill({ population: reference, clans, fillers: outside });
+    const result = await allocateCompoFill({ population: reference, clans, fillers: [...outside, ...tracked] });
+    const size = reference.rosters.length;
+    let gain = 0;
+    for (const entry of result.clans) {
+      const before = summary(base, entry.clanTag);
+      expect(entry.plannedMemberCount).toBe(before.plannedMemberCount);
+      if (before.afterScore === null) continue;
+      expect(entry.afterScore!).toBeGreaterThanOrEqual(before.afterScore * 0.9 - 1e-9);
+      gain += ((entry.afterScore! - before.afterScore) * size) / (before.afterScore * size + 1);
+    }
+    if (result.moves.some((move) => move.coordination)) expect(gain).toBeGreaterThanOrEqual(0.01);
+    else expect(moveList(result)).toEqual(moveList(base));
+  }, 60_000);
 });
 
 describe("compo fill allocation: conservation over generated alliances", () => {

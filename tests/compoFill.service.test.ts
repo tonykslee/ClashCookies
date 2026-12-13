@@ -171,6 +171,37 @@ describe("/compo fill service", () => {
     expect(text).toContain("1 absent home member(s) with unknown whereabouts");
   });
 
+  it("keeps return and whereabouts warnings when recommended fills reach 50", async () => {
+    vi.spyOn(returnerService, "loadCompoCwlReturnersByClan").mockResolvedValue(
+      new Map([["#AAA111", { returners: [{ playerTag: "#AWAY", weight: null }], fallbackWeights: {}, playerNames: {}, unverifiedCount: 2 }]]),
+    );
+    const { service } = setup({
+      clans: [fixtureClan("#AAA111", "Alpha", without(175_000))],
+      fillers: [fillerRow("#P1", 175_000)],
+    });
+    const text = textOf(await service.readFill("guild-1", { userId: "user-1" }));
+    expect(text).toContain("→ 50/50 after moves");
+    expect(text).toContain("⚠️ 1 CWL returner(s) may come back (hypothetical), 1 more than the plan leaves room for");
+    expect(text).toContain("⚠️ 2 absent home member(s) with unknown whereabouts");
+    expect(text).not.toContain("Remaining Open Slots");
+  });
+
+  it("lists fallback-weight fills apart from evidence-backed recommendations", async () => {
+    const { service } = setup({
+      clans: [fixtureClan("#AAA111", "Alpha", without(175_000, 165_000))],
+      fillers: [fillerRow("#SURE", 175_000), fillerRow("#MAYBE", 165_000, { weightSource: "PlayerCurrent" })],
+    });
+    const result = await service.readFill("guild-1", { userId: "user-1" });
+    const fields = embedOf(result).fields as Array<{ name: string; value: string }>;
+    const valueOf = (name: string) => fields.filter((field) => field.name.startsWith(name)).map((f) => f.value).join("\n");
+    expect(embedOf(result).description).toContain("Recommended moves: 1 | Conditional fills: 1");
+    expect(valueOf("Recommended Moves")).toContain("(`#SURE`)");
+    expect(valueOf("Recommended Moves")).not.toContain("(`#MAYBE`)");
+    expect(valueOf("Conditional Fills")).toContain("(`#MAYBE`)");
+    expect(valueOf("Conditional Fills")).toContain("conditional (fallback weight)");
+    expect(result.plannedMoveCount).toBe(2);
+  });
+
   it("paginates large output within Discord budgets and keeps every move", async () => {
     const clans = Array.from({ length: 12 }, (_, clanIndex) =>
       fixtureClan(

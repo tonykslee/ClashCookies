@@ -333,6 +333,7 @@ const EXCLUSION_REASONS: Record<CompoFillAllocation["excluded"][number]["reason"
   missing_weight: "no weight",
   unsupported_weight: "weight outside every supported range",
   duplicate_account: "duplicate account",
+  conflicting_records: "conflicting records for one account",
 };
 
 function countByReason<T extends string>(
@@ -396,10 +397,14 @@ function formatStillNeeded(clan: CompoFillClanResult): string | null {
 
 function returnerNotes(clan: CompoFillClanResult): string[] {
   const returning = clan.returnerPlayerTags.length;
+  const slots = clan.remainingSlots ?? 0;
+  const over = returning - slots;
   return [
     ...(returning > 0
       ? [
-          `${returning} CWL returner(s) may come back (hypothetical), leaving ${Math.max(0, (clan.remainingSlots ?? 0) - returning)} slot(s)`,
+          `${returning} CWL returner(s) may come back (hypothetical), ${
+            over > 0 ? `${over} more than the plan leaves room for` : `leaving ${slots - returning} slot(s)`
+          }`,
         ]
       : []),
     ...(clan.unverifiedAbsentees
@@ -411,6 +416,13 @@ function returnerNotes(clan: CompoFillClanResult): string[] {
 function formatScore(value: number): string {
   return value.toFixed(3);
 }
+
+/** A move rests on a fallback weight: its own, or that of a member already in the clan it joins. */
+function isConditionalMove(move: CompoFillMove, destination: CompoFillClanResult | undefined): boolean {
+  return move.weightBasis === "fallback" || destination?.rosterUsesFallback === true;
+}
+
+const CONDITIONAL_MOVES_SECTION = "Conditional Fills (fallback weights, confirm first)";
 
 function formatOutcomeLine(clan: CompoFillClanResult): string {
   const score =
@@ -450,33 +462,40 @@ function buildFillSectionSources(input: {
     return clan?.shortName?.trim() || (clan ? formatClanName(clan.clanName) : clanTag);
   };
 
-  for (const clan of allocation.clans) {
-    const incoming = allocation.moves.filter((move) => move.destinationClanTag === clan.clanTag);
-    if (incoming.length === 0) continue;
-    const headerContext = input.clanHeadersByTag.get(normalizeLinkTag(clan.clanTag)) ?? {
-      clanTag: clan.clanTag,
-      clanName: clan.clanName,
-      currentMemberCount: clan.memberCount,
-      clanBadge: null,
-    };
-    sections.push({
-      sectionName: "Recommended Moves",
-      lines: [
-        formatRecommendedMovesClanHeader(headerContext),
-        formatOutcomeLine(clan),
-        ...incoming.map((move) => {
-          const partner = move.coordination ? moveBySequence.get(move.coordination.partnerSequence) ?? null : null;
-          return formatMoveLine({
-            move,
-            partner,
-            partnerDestinationLabel: partner ? shortLabel(partner.destinationClanTag) : "",
-            sourceClanName: move.sourceClanTag ? clanByTag.get(move.sourceClanTag)?.clanName ?? null : null,
-            linkedDiscordUserId:
-              input.fillerAccountsByTag.get(normalizeLinkTag(move.playerTag))?.discordUserId ?? null,
-          });
-        }),
-      ],
-    });
+  for (const conditional of [false, true]) {
+    for (const clan of allocation.clans) {
+      const incoming = allocation.moves.filter((move) => move.destinationClanTag === clan.clanTag);
+      const listed = incoming.filter((move) => isConditionalMove(move, clan) === conditional);
+      if (listed.length === 0) continue;
+      const headerContext = input.clanHeadersByTag.get(normalizeLinkTag(clan.clanTag)) ?? {
+        clanTag: clan.clanTag,
+        clanName: clan.clanName,
+        currentMemberCount: clan.memberCount,
+        clanBadge: null,
+      };
+      // A clan the plan completes has no Remaining Open Slots line, so its return warnings are shown here, once.
+      const warnings =
+        clan.remainingSlots === 0 && listed.includes(incoming[0]!) ? returnerNotes(clan) : [];
+      sections.push({
+        sectionName: conditional ? CONDITIONAL_MOVES_SECTION : "Recommended Moves",
+        lines: [
+          formatRecommendedMovesClanHeader(headerContext),
+          formatOutcomeLine(clan),
+          ...warnings.map((warning) => `⚠️ ${warning}`),
+          ...listed.map((move) => {
+            const partner = move.coordination ? moveBySequence.get(move.coordination.partnerSequence) ?? null : null;
+            return formatMoveLine({
+              move,
+              partner,
+              partnerDestinationLabel: partner ? shortLabel(partner.destinationClanTag) : "",
+              sourceClanName: move.sourceClanTag ? clanByTag.get(move.sourceClanTag)?.clanName ?? null : null,
+              linkedDiscordUserId:
+                input.fillerAccountsByTag.get(normalizeLinkTag(move.playerTag))?.discordUserId ?? null,
+            });
+          }),
+        ],
+      });
+    }
   }
 
   const open = allocation.clans.filter((clan) => clan.remainingSlots === null || clan.remainingSlots > 0);
@@ -680,11 +699,15 @@ function buildSummaryDescription(allocation: CompoFillAllocation): string {
   const vacancies = allocation.clans.reduce((sum, clan) => sum + (clan.vacancyCount ?? 0), 0);
   const left = allocation.clans.reduce((sum, clan) => sum + (clan.remainingSlots ?? 0), 0);
   const unconfirmed = allocation.clans.filter((clan) => clan.vacancyCount === null).length;
+  const conditional = allocation.moves.filter((move) =>
+    isConditionalMove(move, allocation.clans.find((clan) => clan.clanTag === move.destinationClanTag)),
+  ).length;
   return [
     `Clans under 50: ${allocation.clans.filter((clan) => (clan.vacancyCount ?? 0) > 0).length}`,
     `Open slots: ${vacancies}`,
     `Available fillers: ${allocation.moves.length + allocation.unused.length}`,
-    `Recommended moves: ${allocation.moves.length}`,
+    `Recommended moves: ${allocation.moves.length - conditional}`,
+    ...(conditional > 0 ? [`Conditional fills: ${conditional}`] : []),
     `Left open after moves: ${left}`,
     ...(unconfirmed > 0 ? [`Member list unproven: ${unconfirmed} clan(s), vacancies not counted`] : []),
   ].join(" | ");

@@ -6,8 +6,11 @@
  * then as few transfers as possible. The strategy is bounded and deterministic, not exhaustive:
  * 1. a filler only joins a clan that keeps the largest possible number of clans able to reach 50;
  * 2. fillers are assigned one at a time, the best fit first and, among equal fits, the one with fewest alternatives;
- * 3. a bounded pass exchanges assigned and unused fillers while that raises the projected scores;
+ * 3. a bounded pass exchanges assigned and unused fillers while that raises the recomputed scores;
  * 4. a tracked clan's account moves only together with a backfill, and only when the pair is a clear net gain.
+ *
+ * Projections only choose what to try: an exchange, a pair or a retargeted pair is kept only when the recomputed
+ * completion plans confirm it.
  *
  * A clan is never moved into unless its roster is proven current and can be scored. Uncertain weights may fill a proven
  * vacancy, labelled conditional, but never justify taking an account out of a clan.
@@ -36,6 +39,8 @@ export const COMPO_FILL_POLICY = Object.freeze({
   /** Smallest summed relative gain that justifies moving a tracked account and backfilling it. Not owner-approved. */
   minTransferGain: 0.01,
   maxExchangePasses: 2,
+  /** Candidate pairs recomputed per transfer step before the step is given up. */
+  maxTransferValidations: 5,
 });
 
 /** A smaller gain is floating-point noise between equivalent rosters. */
@@ -64,7 +69,11 @@ export type CompoFillerInput = Readonly<{
   clanName: string | null;
 }>;
 
-export type CompoFillExclusionReason = "missing_weight" | "unsupported_weight" | "duplicate_account";
+export type CompoFillExclusionReason =
+  | "missing_weight"
+  | "unsupported_weight"
+  | "duplicate_account"
+  | "conflicting_records";
 
 export type CompoFillUnavailableReason =
   | "membership_unknown"
@@ -105,6 +114,8 @@ export type CompoFillClanResult = Readonly<{
   notComparableReason: CompoFillClanReason | null;
   /** `conditional`: at least one weight used is a lower-confidence fallback. */
   basis: CompoFillWeightBasis | "conditional";
+  /** Whether a current member's weight, before any move, is only a fallback; every fill of this clan then relies on it. */
+  rosterUsesFallback: boolean;
   /** Best projected score before and after the planned moves; null when not comparable. */
   beforeScore: number | null;
   afterScore: number | null;
@@ -136,6 +147,7 @@ type ClanState = {
   /** Null while the clan cannot be scored. */
   members: Member[] | null;
   reason: CompoFillClanReason | null;
+  rosterUsesFallback: boolean;
   scorer: CompoRosterScorer | null;
   referenceCount: number;
   /** Open-slot weights of the acceptable completions of the current members; empty for a full roster. */
@@ -281,6 +293,7 @@ function buildClanState(
     vacancyCount: confirmed ? Math.max(0, COMPO_ROSTER_SIZE - completion.members.length) : null,
     members: null,
     reason: null,
+    rosterUsesFallback: false,
     scorer: null,
     referenceCount: 0,
     templates: [],
@@ -304,6 +317,7 @@ function buildClanState(
     weight: member.weight,
     basis: member.source === "evidence" ? "evidence" : "fallback",
   }));
+  clan.rosterUsesFallback = !evidenceOnly(clan);
   clan.scorer = createCompoRosterScorer(population, { scheme, excludeClanTag: input.clanTag });
   adopt(clan, probe);
   if (clan.members) clan.beforeScore = clan.score;
@@ -338,15 +352,27 @@ function resolveFillers(
   const usable: Filler[] = [];
   const unavailable: (CompoFillerInput & { reason: CompoFillUnavailableReason })[] = [];
   const excluded: (CompoFillerInput & { reason: CompoFillExclusionReason })[] = [];
-  const seen = new Set<string>();
-  const ordered = [...inputs].sort((left, right) => bare(left.playerTag).localeCompare(bare(right.playerTag)));
-  for (const input of ordered) {
+  const records = new Map<string, CompoFillerInput[]>();
+  for (const input of inputs) {
     const key = bare(input.playerTag);
-    if (!key || seen.has(key)) {
-      excluded.push({ ...input, reason: "duplicate_account" });
+    records.set(key, [...(records.get(key) ?? []), input]);
+  }
+  /** What must agree between two records of one account; the name is only a label. */
+  const facts = (input: CompoFillerInput) =>
+    JSON.stringify([input.weight, input.weightBasis, input.clanState, bare(input.clanTag)]);
+  for (const [key, copies] of [...records].sort(([left], [right]) => left.localeCompare(right))) {
+    const [input, ...rest] = [...copies].sort(
+      (left, right) => facts(left).localeCompare(facts(right)) || left.playerName.localeCompare(right.playerName),
+    ) as [CompoFillerInput, ...CompoFillerInput[]];
+    if (!key) {
+      excluded.push(...copies.map((copy) => ({ ...copy, reason: "duplicate_account" as const })));
       continue;
     }
-    seen.add(key);
+    if (rest.some((copy) => facts(copy) !== facts(input))) {
+      excluded.push({ ...input, reason: "conflicting_records" });
+      continue;
+    }
+    excluded.push(...rest.map((copy) => ({ ...copy, reason: "duplicate_account" as const })));
     const { weight } = input;
     if (weight === null || !Number.isFinite(weight) || weight <= 0) {
       excluded.push({ ...input, reason: "missing_weight" });
@@ -359,7 +385,9 @@ function resolveFillers(
     const listed = rosters.get(key) ?? [];
     const stated = bare(input.clanTag);
     const reject = (reason: CompoFillUnavailableReason) => unavailable.push({ ...input, reason });
-    if (listed.length > 1) {
+    if (input.clanState === "no_clan" && (stated || input.clanName?.trim())) {
+      reject("membership_inconsistent");
+    } else if (listed.length > 1) {
       reject("membership_inconsistent");
     } else if (listed.length === 1) {
       const [{ clan, weight: rosterWeight }] = listed as [{ clan: CompoFillClanInput; weight: number | null }];
@@ -440,6 +468,30 @@ async function assignFillers(
   }
 }
 
+/** Relative gain of each clan's recomputed score over an earlier copy of it; -Infinity once one cannot be scored. */
+function recomputedGain(before: readonly ClanState[], after: readonly ClanState[]): number {
+  return before.reduce((total, earlier, index) => {
+    const clan = after[index]!;
+    return clan.members ? total + gainOf(earlier, clan.score)! : -Infinity;
+  }, 0);
+}
+
+/** Purpose: change members, recompute the affected plans, and undo everything unless `accept` approves the result. */
+function attempt(
+  planner: CompoRosterCompletionPlanner,
+  affected: readonly ClanState[],
+  change: () => void,
+  accept: (before: readonly ClanState[]) => boolean,
+): boolean {
+  // Member lists, templates and caches are replaced rather than mutated, so a shallow copy restores a clan.
+  const before = affected.map((clan) => ({ ...clan }));
+  change();
+  for (const clan of affected) replan(planner, clan);
+  if (affected.every((clan) => clan.members) && accept(before)) return true;
+  affected.forEach((clan, index) => Object.assign(clan, before[index]));
+  return false;
+}
+
 /** Purpose: bounded repair of the one-at-a-time choice: exchange assigned or unused fillers while scores rise. */
 async function exchangeFillers(
   planner: CompoRosterCompletionPlanner,
@@ -447,35 +499,33 @@ async function exchangeFillers(
   pool: Filler[],
   pause: () => Promise<void>,
 ): Promise<void> {
-  const changed = new Set<ClanState>();
   const gain = (clan: ClanState, out: Filler, incoming: Filler): number =>
     out.weight === incoming.weight ? 0 : (gainOf(clan, project(clan, out.weight, incoming.weight)) ?? -Infinity);
-  const apply = (clan: ClanState, out: Filler, incoming: Filler) => {
-    const projected = project(clan, out.weight, incoming.weight)!;
-    swapMember(clan, out.playerTag, incoming);
-    clan.score = projected;
-    changed.add(clan);
-  };
+  const improves = (affected: ClanState[]) => (before: readonly ClanState[]) =>
+    recomputedGain(before, affected) > MIN_GAIN;
   for (let pass = 0; pass < COMPO_FILL_POLICY.maxExchangePasses; pass += 1) {
     let improved = false;
     for (const assignment of assignments) {
       await pause();
+      const clan = assignment.destination;
       for (const spare of representatives(pool)) {
-        if (gain(assignment.destination, assignment.filler, spare) <= MIN_GAIN) continue;
-        apply(assignment.destination, assignment.filler, spare);
-        pool.splice(pool.indexOf(spare), 1, assignment.filler);
+        const out = assignment.filler;
+        if (gain(clan, out, spare) <= MIN_GAIN) continue;
+        if (!attempt(planner, [clan], () => swapMember(clan, out.playerTag, spare), improves([clan]))) continue;
+        pool.splice(pool.indexOf(spare), 1, out);
         assignment.filler = spare;
         improved = true;
       }
       for (const other of assignments) {
-        if (other.destination === assignment.destination || other.filler.weight === assignment.filler.weight) continue;
-        const total =
-          gain(assignment.destination, assignment.filler, other.filler) +
-          gain(other.destination, other.filler, assignment.filler);
-        if (total <= MIN_GAIN) continue;
         const [mine, theirs] = [assignment.filler, other.filler];
-        apply(assignment.destination, mine, theirs);
-        apply(other.destination, theirs, mine);
+        if (other.destination === clan || theirs.weight === mine.weight) continue;
+        if (gain(clan, mine, theirs) + gain(other.destination, theirs, mine) <= MIN_GAIN) continue;
+        const affected = [clan, other.destination];
+        const kept = attempt(planner, affected, () => {
+          swapMember(clan, mine.playerTag, theirs);
+          swapMember(other.destination, theirs.playerTag, mine);
+        }, improves(affected));
+        if (!kept) continue;
         assignment.filler = theirs;
         other.filler = mine;
         improved = true;
@@ -483,7 +533,6 @@ async function exchangeFillers(
     }
     if (!improved) break;
   }
-  for (const clan of changed) replan(planner, clan);
 }
 
 type Pair = { transfer: Filler; destination: ClanState; source: ClanState; backfill: Filler };
@@ -492,30 +541,58 @@ const evidenceOnly = (clan: ClanState): boolean =>
   clan.members?.every((member) => member.basis === "evidence") === true;
 
 /**
- * Purpose: a transferred account and a planned filler may trade destinations when both clans then score higher in sum.
- * The source and its backfill are untouched, so the pair stays valid.
+ * Purpose: what a whole transfer step must still satisfy, measured on recomputed plans: every clan it touched keeps
+ * its share of the score it had before any transfer, and the step is a clear net gain over the plan without it.
  */
-function retargetTransfers(
+function isSoundStep(
+  touched: ReadonlyMap<ClanState, ClanState>,
+  floors: ReadonlyMap<ClanState, number>,
+): boolean {
+  const clans = [...touched.keys()];
+  return (
+    clans.every((clan) => clan.members && clan.score >= floors.get(clan)!) &&
+    recomputedGain([...touched.values()], clans) >= COMPO_FILL_POLICY.minTransferGain
+  );
+}
+
+/**
+ * Purpose: the newest transferred account and a planned filler may trade destinations when both clans then score higher
+ * in sum and the step stays sound. The source and its backfill are untouched, so the pair stays valid.
+ */
+async function retargetTransfer(
   planner: CompoRosterCompletionPlanner,
-  pairs: readonly Pair[],
+  pair: Pair,
   assignments: readonly Assignment[],
-): void {
-  for (const pair of pairs) {
-    for (const assignment of assignments) {
-      const [mine, theirs] = [pair.destination, assignment.destination];
-      const other = assignment.filler;
-      if (theirs === mine || theirs === pair.source || other.weight === pair.transfer.weight) continue;
-      if (other.weightBasis !== "evidence" || !evidenceOnly(mine) || !evidenceOnly(theirs)) continue;
-      const mineGain = gainOf(mine, project(mine, pair.transfer.weight, other.weight));
-      const theirGain = gainOf(theirs, project(theirs, other.weight, pair.transfer.weight));
-      if (mineGain === null || theirGain === null || mineGain + theirGain <= MIN_GAIN) continue;
-      swapMember(mine, pair.transfer.playerTag, other);
-      swapMember(theirs, other.playerTag, pair.transfer);
-      replan(planner, mine);
-      replan(planner, theirs);
-      pair.destination = theirs;
-      assignment.destination = mine;
+  touched: Map<ClanState, ClanState>,
+  floors: ReadonlyMap<ClanState, number>,
+  pause: () => Promise<void>,
+): Promise<void> {
+  for (const assignment of assignments) {
+    const [mine, theirs] = [pair.destination, assignment.destination];
+    const other = assignment.filler;
+    if (theirs === mine || theirs === pair.source || other.weight === pair.transfer.weight) continue;
+    if (other.weightBasis !== "evidence" || !evidenceOnly(mine) || !evidenceOnly(theirs)) continue;
+    const mineGain = gainOf(mine, project(mine, pair.transfer.weight, other.weight));
+    const theirGain = gainOf(theirs, project(theirs, other.weight, pair.transfer.weight));
+    if (mineGain === null || theirGain === null || mineGain + theirGain <= MIN_GAIN) continue;
+    await pause();
+    const added = !touched.has(theirs);
+    if (added) touched.set(theirs, { ...theirs });
+    const kept = attempt(
+      planner,
+      [mine, theirs],
+      () => {
+        swapMember(mine, pair.transfer.playerTag, other);
+        swapMember(theirs, other.playerTag, pair.transfer);
+      },
+      (before) => recomputedGain(before, [mine, theirs]) > MIN_GAIN && isSoundStep(touched, floors),
+    );
+    if (!kept) {
+      if (added) touched.delete(theirs);
+      continue;
     }
+    pair.destination = theirs;
+    assignment.destination = mine;
   }
 }
 
@@ -532,11 +609,16 @@ async function planTransfers(
   pause: () => Promise<void>,
 ): Promise<Pair[]> {
   const pairs: Pair[] = [];
+  // Fixed before the first transfer, so successive steps cannot wear a clan down a little at a time.
+  const floors = new Map(
+    [...clans.values()].map((clan) => [clan, clan.score * COMPO_COMPLETION_POLICY.acceptableScoreRatio] as const),
+  );
   for (;;) {
     await pause();
-    let best: (Pair & { gain: number; replaced: Assignment }) | null = null;
+    const candidates: (Pair & { gain: number; replaced: Assignment })[] = [];
     const movable = representatives(tracked.filter((filler) => filler.weightBasis === "evidence"));
     for (const transfer of movable) {
+      await pause();
       const source = clans.get(transfer.sourceKey!)!;
       if (!evidenceOnly(source)) continue;
       // Planned fillers of one weight in one clan are interchangeable, so each is tried once.
@@ -552,24 +634,43 @@ async function planTransfers(
         const backfills = representatives([replaced.filler, ...pool]).filter((filler) => filler.weightBasis === "evidence");
         for (const backfill of backfills) {
           const sourceScore = project(source, transfer.weight, backfill.weight);
-          if (sourceScore === null || sourceScore < source.score * COMPO_COMPLETION_POLICY.acceptableScoreRatio) continue;
+          if (sourceScore === null || sourceScore < floors.get(source)!) continue;
           const gain = destinationGain + gainOf(source, sourceScore)!;
-          if (gain < COMPO_FILL_POLICY.minTransferGain || (best && gain <= best.gain + MIN_GAIN)) continue;
-          best = { transfer, destination, source, backfill, gain, replaced };
+          if (gain < COMPO_FILL_POLICY.minTransferGain) continue;
+          candidates.push({ transfer, destination, source, backfill, gain, replaced });
         }
       }
     }
-    if (!best) return pairs;
-    const { transfer, destination, source, backfill, replaced } = best;
-    swapMember(destination, replaced.filler.playerTag, transfer);
-    swapMember(source, transfer.playerTag, backfill);
-    if (backfill !== replaced.filler) pool.splice(pool.indexOf(backfill), 1, replaced.filler);
-    assignments.splice(assignments.indexOf(replaced), 1);
-    tracked.splice(tracked.indexOf(transfer), 1);
-    replan(planner, destination);
-    replan(planner, source);
-    pairs.push({ transfer, destination, source, backfill });
-    retargetTransfers(planner, pairs, assignments);
+    // Stable: equal projected gains keep the order the candidates were found in.
+    candidates.sort((left, right) => (Math.abs(left.gain - right.gain) <= MIN_GAIN ? 0 : right.gain - left.gain));
+
+    let accepted = false;
+    for (const { transfer, destination, source, backfill, replaced } of candidates.slice(
+      0,
+      COMPO_FILL_POLICY.maxTransferValidations,
+    )) {
+      await pause();
+      const touched = new Map([destination, source].map((clan) => [clan, { ...clan }] as const));
+      const kept = attempt(
+        planner,
+        [destination, source],
+        () => {
+          swapMember(destination, replaced.filler.playerTag, transfer);
+          swapMember(source, transfer.playerTag, backfill);
+        },
+        () => isSoundStep(touched, floors),
+      );
+      if (!kept) continue;
+      if (backfill !== replaced.filler) pool.splice(pool.indexOf(backfill), 1, replaced.filler);
+      assignments.splice(assignments.indexOf(replaced), 1);
+      tracked.splice(tracked.indexOf(transfer), 1);
+      const pair = { transfer, destination, source, backfill };
+      pairs.push(pair);
+      await retargetTransfer(planner, pair, assignments, touched, floors, pause);
+      accepted = true;
+      break;
+    }
+    if (!accepted) return pairs;
   }
 }
 
@@ -676,6 +777,7 @@ export async function allocateCompoFill(input: {
         basis: clan.members?.some((member) => member.basis === "fallback") ? "conditional" : "evidence",
         beforeScore: clan.members ? clan.beforeScore : null,
         afterScore: clan.members ? clan.score : null,
+        rosterUsesFallback: clan.rosterUsesFallback,
         stillNeeded: clan.members ? clan.stillNeeded : [],
         // An account planned elsewhere is not also expected back.
         returnerPlayerTags: (clan.input.returnerPlayerTags ?? []).filter((tag) => !assigned.has(bare(tag))),

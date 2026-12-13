@@ -80,15 +80,18 @@ Unavailable Fillers: 2
 ## Allocation benchmark
 
 `COMPO_FILL_BENCHMARK=1 npx vitest run tests/compoFillAllocation.benchmark.test.ts` measures the pure allocation on
-synthetic alliances (no database or Discord). One developer-workstation run, 2026-12-12; timings are machine-dependent.
+synthetic alliances (no database or Discord). One developer-workstation run, 2026-12-13; timings are machine-dependent.
 
-| Case (100 reference rosters unless noted) | Total | Longest uninterrupted step | Moves / pairs |
+| Case (400 reference rosters unless noted) | Total | Longest uninterrupted step | Moves / pairs |
 | --- | --- | --- | --- |
-| 8 clans, 1 vacancy each, 20 fillers | 0.12 s | 29 ms | 8 / 0 |
-| 8 clans, 1-15 vacancies, 60 fillers | 0.86 s | 51 ms | 48 / 4 |
-| 8 clans, 15 vacancies each, 130 fillers | 2.2 s | 67 ms | 112 / 2 |
-| 15 clans, 1-15 vacancies, 120 fillers | 1.9 s | 122 ms | 85 / 5 |
-| 8 clans, 15 vacancies, 30 fillers | 0.47 s | 39 ms | 22 / 2 |
-| 8 clans, 1-15 vacancies, 250 references | 1.9 s | 137 ms | 47 / 3 |
+| 8 clans, 1 vacancy each, 20 fillers | 0.39 s | 60 ms | 8 / 0 |
+| 8 clans, 1-15 vacancies, 60 fillers | 4.1 s | 246 ms | 47 / 3 |
+| 8 clans, 15 vacancies each, 130 fillers | 12.2 s | 301 ms | 115 / 5 |
+| 15 clans, 1-15 vacancies, 120 fillers | 11.3 s | 542 ms | 96 / 16 |
+| 8 clans, 15 vacancies, 30 fillers | 3.3 s | 272 ms | 22 / 2 |
+| 8 clans, 1-15 vacancies, 100 references | 1.2 s | 68 ms | 48 / 4 |
+
+Cost grows mostly with the reference size. The largest cases take seconds and can hold the event loop for about half a
+second at a time.
 
 Every page change recomputes the plan from current data, so paging costs the same as the first response.
