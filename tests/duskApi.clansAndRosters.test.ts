@@ -17,7 +17,7 @@ const db = vi.hoisted(() => {
     "create", "createMany", "update", "updateMany", "upsert", "delete", "deleteMany",
   ];
   const models = [
-    "trackedClan", "cwlTrackedClan", "cwlEventClan", "cwlPlayerClanSeason", "fwaClanMemberCurrent",
+    "trackedClan", "fwaClanCatalog", "cwlTrackedClan", "cwlEventClan", "cwlPlayerClanSeason", "fwaClanMemberCurrent",
     "fwaFeedSyncState", "roster", "rosterGroup", "rosterSignup", "playerLink",
   ];
   const fns: Record<string, Record<string, any>> = {};
@@ -30,6 +30,7 @@ const db = vi.hoisted(() => {
 vi.mock("../src/prisma", () => ({ prisma: db }));
 
 const { fetchDuskRosterData } = require("../docs/api/examples/rising-dawn-member-context.cjs");
+const { fetchDuskFwaWeightHealth } = require("../docs/api/examples/rising-dawn-member-context.cjs");
 const { fetchDuskClans } = require("../docs/api/examples/rising-dawn-clans.cjs");
 const openapi = JSON.parse(readFileSync(join(process.cwd(), "docs/api/openapi.json"), "utf8"));
 const example = (name: string) =>
@@ -54,6 +55,7 @@ const config = {
 const CLAN_A = "#PQLG0289";
 const CLAN_B = "#QGRJ0289";
 const CLAN_C = "#CUPJ0289";
+const CLAN_D = "#LQ0GJ2PP";
 const PLAYER_A = "#PYLQ0289";
 const PLAYER_B = "#QGRJ2222";
 
@@ -142,6 +144,11 @@ function seed(): void {
     trackedClan: [
       { tag: CLAN_A, name: "Synthetic Dawn", shortName: "SD", clanBadge: "🌅", createdAt: STALE, leaderChannelId: PRIVATE },
       { tag: CLAN_B, name: "Synthetic Dusk", shortName: null, clanBadge: `<:badge:${PRIVATE}>`, createdAt: STALE, leadRoleId: PRIVATE },
+    ],
+    fwaClanCatalog: [
+      { clanTag: CLAN_A, weightSubmitDate: new Date(NOW.getTime() - 7 * 86400000) },
+      { clanTag: CLAN_B, weightSubmitDate: new Date(NOW.getTime() - 30 * 86400000) },
+      { clanTag: CLAN_C, weightSubmitDate: new Date(NOW.getTime() - 42 * 86400000) },
     ],
     cwlTrackedClan: [
       { season: "2026-11", tag: CLAN_B, name: "November only", leagueLabel: "Master League I", createdAt: STALE },
@@ -247,7 +254,7 @@ async function listenOnFetchablePort(server: http.Server): Promise<void> {
 }
 
 /** Purpose: run the real listener with a controlled Discord boundary. */
-async function serve(options: { rosterRoleIds?: string[] | undefined } = { rosterRoleIds: [ROLE] }) {
+async function serve(options: { rosterRoleIds?: string[] | undefined; weightHealthRoleIds?: string[] | undefined } = { rosterRoleIds: [ROLE], weightHealthRoleIds: [ROLE] }) {
   const member: Row = {
     id: USER, pending: false,
     roles: { cache: new Map([[ROLE, { id: ROLE, name: "Member" }]]) },
@@ -263,7 +270,7 @@ async function serve(options: { rosterRoleIds?: string[] | undefined } = { roste
   const server = createDuskApiServer({
     keys: [GENERAL_KEY],
     commands: [],
-    memberContext: { config, readers: { client }, rosterRoleIds: options.rosterRoleIds },
+    memberContext: { config, readers: { client }, rosterRoleIds: options.rosterRoleIds, weightHealthRoleIds: options.weightHealthRoleIds },
     now: () => NOW,
     recordRequest: (entry) => logs.push(entry),
   });
@@ -291,6 +298,14 @@ async function serve(options: { rosterRoleIds?: string[] | undefined } = { roste
   const signed = (path: string, token = identity()) =>
     call(path, { Authorization: `Bearer ${config.key}`, "Dusk-Identity": token });
   return { base, call, open, signed, logs, guild, member };
+}
+
+/** Purpose: add extra deterministic FWA directory rows used only by weight-health pagination cases. */
+function seedWeightHealthClans(): void {
+  data.trackedClan.push(
+    { tag: CLAN_C, name: "Synthetic Night", createdAt: new Date("2026-12-11T13:00:00.000Z") },
+    { tag: CLAN_D, name: "Synthetic Unknown", createdAt: new Date("2026-12-11T14:00:00.000Z") },
+  );
 }
 
 /** Purpose: check a payload against the JSON Schema subset used by openapi.json. */
@@ -675,6 +690,73 @@ describe("member-restricted roster reads", () => {
   });
 });
 
+describe("member-restricted FWA weight health", () => {
+  const PATH = "/api/v1/fwa/weight-health";
+  it("returns shared classifications, unknown dates and page-scoped summaries", async () => {
+    seedWeightHealthClans();
+    const api = await serve();
+    const reply = await api.signed(`${PATH}?limit=4`, identity("fwa-weight-health:read:member"));
+    expectSchema(reply, "FwaWeightHealthResponse");
+    expect(reply.body.clans.map((row: Row) => [row.healthState, row.submissionZone])).toEqual([
+      ["recent", "current"], ["severely_outdated", "yellow"], ["severely_outdated", "red"], ["unknown", "unknown"],
+    ]);
+    expect(reply.body.summary).toMatchObject({ scope: "page", count: 4, healthStateCounts: { recent: 1, severely_outdated: 2, unknown: 1 } });
+    expect(reply.body.clans[3].sourceObservedAt).toBeNull();
+    expect(reply.body.asOf).toBe(NOW.toISOString());
+    expect(db.fwaClanCatalog.findMany).toHaveBeenCalledTimes(1);
+    expect(db.fwaClanCatalog.findMany.mock.calls[0][0].where.clanTag.in).toEqual([CLAN_A, CLAN_B, CLAN_C, CLAN_D]);
+    expectReadOnly();
+  });
+
+  it("uses the Vercel example's dedicated scope against the real HTTP listener", async () => {
+    const api = await serve();
+    vi.spyOn(Date, "now").mockReturnValue(NOW.getTime());
+    vi.stubEnv("DUSK_API_URL", `${api.base}/api/v1`);
+    vi.stubEnv("DUSK_MEMBER_API_KEY", config.key);
+    vi.stubEnv("DUSK_MEMBER_API_SIGNING_SECRET", config.signingSecret);
+    vi.stubEnv("DUSK_MEMBER_API_GUILD_ID", config.guildId);
+    const result = await fetchDuskFwaWeightHealth({ id: USER }, { limit: 1 });
+    expect(result).toMatchObject({ status: 200, data: { apiVersion: "v1", clans: [{ tag: CLAN_A }], summary: { scope: "page", count: 1 } } });
+  });
+
+  it("paginates deterministically, scopes cursors, and returns 404 for untracked tags", async () => {
+    seedWeightHealthClans();
+    const api = await serve();
+    const first = await api.signed(`${PATH}?limit=2`, identity("fwa-weight-health:read:member"));
+    expect(first.body.clans).toHaveLength(2);
+    expect(first.body.summary.count).toBe(2);
+    expect(first.body.nextCursor).toBeTruthy();
+    const second = await api.signed(`${PATH}?limit=2&cursor=${first.body.nextCursor}`, identity("fwa-weight-health:read:member"));
+    expect(second.body.clans.map((row: Row) => row.tag)).toEqual([CLAN_C, CLAN_D]);
+    expect(second.body.nextCursor).toBeNull();
+    expect((await api.signed(`${PATH}?tag=%23${CLAN_A.slice(1)}&limit=1`, identity("fwa-weight-health:read:member"))).body.clans).toHaveLength(1);
+    const unknown = await api.signed(`${PATH}?tag=%23PQLG0288`, identity("fwa-weight-health:read:member"));
+    expect(unknown.body).toMatchObject({ error: { code: "not_found" } });
+    expect((await api.signed(`${PATH}?tag=%23${CLAN_A.slice(1)}&cursor=${first.body.nextCursor}`, identity("fwa-weight-health:read:member"))).status).toBe(400);
+  });
+
+  it.each([new Date(Number.NaN), new Date(NOW.getTime() + 1)])(
+    "classifies invalid or future persisted dates as unknown (%s)", async (weightSubmitDate) => {
+      data.fwaClanCatalog = [{ clanTag: CLAN_A, weightSubmitDate }];
+      const reply = await (await serve()).signed(PATH, identity("fwa-weight-health:read:member"));
+      expect(reply.body.clans[0]).toMatchObject({
+        tag: CLAN_A, weightSubmitDate: null, ageDays: null, healthState: "unknown", submissionZone: "unknown",
+      });
+    },
+  );
+
+  it("requires its own scope, fresh approved role and default-off allowlist", async () => {
+    const api = await serve();
+    expect((await api.open(PATH, config.key)).status).toBe(401);
+    expect((await api.signed(PATH, identity("rosters:read:member"))).status).toBe(401);
+    expect((await api.signed(PATH, identity("fwa-weight-health:read:member"))).status).toBe(200);
+    api.member.roles.cache = new Map();
+    expect((await api.signed(PATH, identity("fwa-weight-health:read:member"))).status).toBe(403);
+    const disabled = await serve({ weightHealthRoleIds: undefined });
+    expect((await disabled.open(PATH)).status).toBe(404);
+  });
+});
+
 describe("roster disclosure configuration", () => {
   it.each([
     [undefined, null],
@@ -688,6 +770,19 @@ describe("roster disclosure configuration", () => {
   });
 });
 
+describe("FWA weight-health disclosure configuration", () => {
+  it.each([
+    [undefined, null],
+    ["  ", null],
+    [`${ROLE}, ${ROLE}`, [ROLE]],
+    [GUILD, "invalid_config"],
+    ["Member", "invalid_config"],
+    [`${ROLE},`, "invalid_config"],
+  ])("reads %j", (value, expected) => {
+    expect(resolveDisclosureRoleIds({ DUSK_API_WEIGHT_HEALTH_ROLE_IDS: value }, "DUSK_API_WEIGHT_HEALTH_ROLE_IDS", GUILD)).toEqual(expected);
+  });
+});
+
 describe("Vercel examples and synthetic responses", () => {
   it.each([
     ["clans-fwa.json", "ClanDirectoryResponse"],
@@ -695,6 +790,7 @@ describe("Vercel examples and synthetic responses", () => {
     ["clan-members.json", "ClanMembersResponse"],
     ["rosters.json", "RosterDirectoryResponse"],
     ["roster-detail.json", "RosterDetailResponse"],
+    ["fwa-weight-health.json", "FwaWeightHealthResponse"],
   ])("%s matches the OpenAPI schema", (file, schema) => {
     expect(schemaErrors(example(file), openapi.components.schemas[schema])).toEqual([]);
   });

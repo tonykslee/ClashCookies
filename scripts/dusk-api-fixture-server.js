@@ -21,6 +21,7 @@ const PROTECTED_ROUTES = [
   [/^\/api\/v1\/cwl\/clans\/[A-Za-z0-9]+\/rotation$/, "cwl-rotation.json"],
   [/^\/api\/v1\/cwl\/clans\/[A-Za-z0-9]+\/round$/, "cwl-round.json"],
   [/^\/api\/v1\/cwl\/clans\/[A-Za-z0-9]+\/participants$/, "cwl-participants.json"],
+  [/^\/api\/v1\/fwa\/weight-health$/, "fwa-weight-health.json"],
 ];
 
 /** Purpose: read one synthetic example. */
