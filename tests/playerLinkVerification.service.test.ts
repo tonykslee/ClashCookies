@@ -74,7 +74,7 @@ describe("PlayerLinkVerificationService", () => {
   it("creates a verified link after successful token validation", async () => {
     prismaMock.playerLink.findUnique.mockResolvedValue(null);
     prismaMock.playerLink.create.mockResolvedValue({});
-    const cocService = { verifyPlayerToken: vi.fn().mockResolvedValue({ tag: "#PYL0289" }) };
+    const cocService = { verifyPlayerToken: vi.fn().mockResolvedValue({ tag: "#PYL0289", status: "ok" }) };
     const result = await new PlayerLinkVerificationService(cocService as any).verifyPlayerToken({
       playerTag: "#PYL0289", discordUserId: "111111111111111111", token: "TOKEN-123",
     });
@@ -88,7 +88,7 @@ describe("PlayerLinkVerificationService", () => {
   it("transfers even a previously verified link only after token validation", async () => {
     prismaMock.playerLink.findUnique.mockResolvedValue({ discordUserId: "222222222222222222", verificationStatus: "VERIFIED", verificationMethod: "PLAYER_API_TOKEN", updatedAt: UPDATED_AT });
     prismaMock.playerLink.updateMany.mockResolvedValue({ count: 1 });
-    const cocService = { verifyPlayerToken: vi.fn().mockResolvedValue({ tag: "#PYL0289" }) };
+    const cocService = { verifyPlayerToken: vi.fn().mockResolvedValue({ tag: "#PYL0289", status: "ok" }) };
     let notified: unknown;
     const unsubscribe = onPlayerLinkChanged((change) => { notified = change; });
     const result = await new PlayerLinkVerificationService(cocService as any).verifyPlayerToken({
@@ -123,11 +123,35 @@ describe("PlayerLinkVerificationService", () => {
       playerTag: "#PYL0289",
       discordUserId: "111111111111111111",
     });
-    cocService.verifyPlayerToken.mockResolvedValue({ tag: "#OTHER" });
+    cocService.verifyPlayerToken.mockResolvedValue({ tag: "#OTHER", status: "ok" });
     const mismatch = await service.verifyPlayerToken({ playerTag: "#PYL0289", discordUserId: "111111111111111111", token: "TOKEN-123" });
     expect(mismatch.outcome).toBe("invalid_token");
     expect(prismaMock.playerLink.updateMany).not.toHaveBeenCalled();
   });
+
+  it.each([undefined, null, "", "error", "pending", "OK", "unknown"])(
+    "rejects a matching-tag response with missing or non-ok status %s without writes or notifications",
+    async (status) => {
+      prismaMock.playerLink.findUnique.mockResolvedValue({
+        discordUserId: "222222222222222222",
+        updatedAt: UPDATED_AT,
+      });
+      const cocService = {
+        verifyPlayerToken: vi.fn().mockResolvedValue({ tag: "#PYL0289", status }),
+      };
+      const notified: unknown[] = [];
+      const unsubscribe = onPlayerLinkChanged((change) => notified.push(change));
+      const result = await new PlayerLinkVerificationService(cocService as any).verifyPlayerToken({
+        playerTag: "#PYL0289", discordUserId: "111111111111111111", token: "TOKEN-123",
+      });
+      unsubscribe();
+
+      expect(result.outcome).toBe("invalid_token");
+      expect(prismaMock.playerLink.updateMany).not.toHaveBeenCalled();
+      expect(prismaMock.playerLink.create).not.toHaveBeenCalled();
+      expect(notified).toEqual([]);
+    },
+  );
 
   it("leaves existing links unchanged when the CoC API fails", async () => {
     prismaMock.playerLink.findUnique.mockResolvedValue({ discordUserId: "222222222222222222", updatedAt: UPDATED_AT });
@@ -146,7 +170,7 @@ describe("PlayerLinkVerificationService", () => {
       updatedAt: UPDATED_AT,
     });
     const cocService = {
-      verifyPlayerToken: vi.fn().mockResolvedValue({ tag: "#PYL0289" }),
+      verifyPlayerToken: vi.fn().mockResolvedValue({ tag: "#PYL0289", status: "ok" }),
     };
     prismaMock.playerLink.updateMany.mockResolvedValue({ count: 0 });
 

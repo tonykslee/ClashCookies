@@ -298,6 +298,7 @@ function buildLinkDeleteSummaryLines(input: {
   notLinked: string[];
   invalid: string[];
   unauthorized: string[];
+  ownershipChanged: string[];
 }): string[] {
   const lines: string[] = [];
   if (input.deleted.length > 0) {
@@ -311,6 +312,9 @@ function buildLinkDeleteSummaryLines(input: {
   }
   if (input.unauthorized.length > 0) {
     lines.push(`unauthorized: ${input.unauthorized.join(", ")}.`);
+  }
+  if (input.ownershipChanged.length > 0) {
+    lines.push(`ownership changed; retry: ${input.ownershipChanged.join(", ")}.`);
   }
   if (lines.length === 0) {
     lines.push("invalid_tag: use Clash tags with characters `PYLQGRJCUV0289`.");
@@ -2461,6 +2465,7 @@ export const Link: Command = {
       const deleted: string[] = [];
       const notLinked: string[] = [];
       const unauthorized: string[] = [];
+      const ownershipChanged: string[] = [];
 
       for (const playerTag of validTags) {
         const result = await deletePlayerLink({
@@ -2481,6 +2486,10 @@ export const Link: Command = {
           unauthorized.push(result.playerTag);
           continue;
         }
+        if (result.outcome === "concurrent_change") {
+          ownershipChanged.push(result.playerTag);
+          continue;
+        }
         invalidTags.push(result.playerTag);
       }
 
@@ -2490,6 +2499,7 @@ export const Link: Command = {
           notLinked,
           invalid: invalidTags,
           unauthorized,
+          ownershipChanged,
         }).join("\n"),
       );
       return;

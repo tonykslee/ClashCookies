@@ -5,6 +5,8 @@ const prismaMock = vi.hoisted(() => ({
     findUnique: vi.fn(),
     create: vi.fn(),
     update: vi.fn(),
+    delete: vi.fn(),
+    deleteMany: vi.fn(),
     findMany: vi.fn(),
     updateMany: vi.fn(),
   },
@@ -20,6 +22,7 @@ vi.mock("../src/prisma", () => ({
 import {
   createPlayerLink,
   createPlayerLinkFromEmbed,
+  deletePlayerLink,
   backfillMissingDiscordUsernamesForClanMembers,
   getPlayerLinkTrustTier,
   getPlayerLinksForDiscordUserWithTrust,
@@ -34,6 +37,7 @@ import {
   normalizePersistedDiscordUsername,
   normalizePersistedPlayerName,
 } from "../src/services/PlayerLinkService";
+import { onPlayerLinkChanged } from "../src/services/playerLinkChangeNotifier";
 
 describe("PlayerLinkService link identity", () => {
   beforeEach(() => {
@@ -41,6 +45,8 @@ describe("PlayerLinkService link identity", () => {
     prismaMock.playerLink.findUnique.mockReset();
     prismaMock.playerLink.create.mockReset();
     prismaMock.playerLink.update.mockReset();
+    prismaMock.playerLink.delete.mockReset();
+    prismaMock.playerLink.deleteMany.mockReset();
     prismaMock.playerLink.findMany.mockReset();
     prismaMock.playerLink.updateMany.mockReset();
     prismaMock.fwaClanMemberCurrent.findMany.mockReset();
@@ -57,6 +63,55 @@ describe("PlayerLinkService link identity", () => {
     expect(normalizePersistedPlayerName("  a   b  ")).toBe("a b");
     expect(normalizePersistedPlayerName("\n\t")).toBeNull();
     expect(normalizePersistedPlayerName(null)).toBeNull();
+  });
+
+  it("deletes an owner's link with an owner and version conditional", async () => {
+    const observedAt = new Date("2026-12-12T00:00:00.000Z");
+    prismaMock.playerLink.findUnique.mockResolvedValue({
+      discordUserId: "111111111111111111",
+      updatedAt: observedAt,
+    });
+    prismaMock.playerLink.deleteMany.mockResolvedValue({ count: 1 });
+
+    const result = await deletePlayerLink({
+      playerTag: "#PYLQ0289",
+      requestingDiscordUserId: "111111111111111111",
+      allowAdminDelete: false,
+    });
+
+    expect(prismaMock.playerLink.deleteMany).toHaveBeenCalledWith({
+      where: { playerTag: "#PYLQ0289", discordUserId: "111111111111111111", updatedAt: observedAt },
+    });
+    expect(prismaMock.playerLink.delete).not.toHaveBeenCalled();
+    expect(result.outcome).toBe("deleted");
+  });
+
+  it("does not delete or notify after a concurrent ownership transfer", async () => {
+    const observedAt = new Date("2026-12-12T00:00:00.000Z");
+    const transferredAt = new Date("2026-12-13T00:00:00.000Z");
+    const currentRow = { discordUserId: "111111111111111111", updatedAt: observedAt };
+    prismaMock.playerLink.findUnique.mockResolvedValue(currentRow);
+    prismaMock.playerLink.deleteMany.mockImplementation(async ({ where }: any) => {
+      // Model another verified transfer committing after authorization read but before the delete.
+      currentRow.discordUserId = "222222222222222222";
+      currentRow.updatedAt = transferredAt;
+      return currentRow.discordUserId === where.discordUserId && currentRow.updatedAt.getTime() === where.updatedAt.getTime()
+        ? { count: 1 }
+        : { count: 0 };
+    });
+    let notified = false;
+    const unsubscribe = onPlayerLinkChanged(() => { notified = true; });
+
+    const result = await deletePlayerLink({
+      playerTag: "#PYLQ0289",
+      requestingDiscordUserId: "111111111111111111",
+      allowAdminDelete: false,
+    });
+    unsubscribe();
+
+    expect(result).toMatchObject({ outcome: "concurrent_change", playerTag: "#PYLQ0289" });
+    expect(currentRow.discordUserId).toBe("222222222222222222");
+    expect(notified).toBe(false);
   });
 
   it("returns user-scoped links with linkedName from persisted playerName", async () => {

@@ -15,7 +15,7 @@ export type PlayerLinkCreateOutcome =
   | "invalid_tag"
   | "invalid_user";
 
-export type PlayerLinkDeleteOutcome = "deleted" | "not_found" | "not_owner" | "invalid_tag";
+export type PlayerLinkDeleteOutcome = "deleted" | "not_found" | "not_owner" | "concurrent_change" | "invalid_tag";
 
 export type PlayerLinkCreateResult = {
   outcome: PlayerLinkCreateOutcome;
@@ -659,7 +659,7 @@ export async function deletePlayerLink(input: {
 
   const existing = await prisma.playerLink.findUnique({
     where: { playerTag: normalizedTag },
-    select: { discordUserId: true },
+    select: { discordUserId: true, updatedAt: true },
   });
   if (!existing?.discordUserId) {
     return { outcome: "not_found", playerTag: normalizedTag };
@@ -674,9 +674,24 @@ export async function deletePlayerLink(input: {
     };
   }
 
-  await prisma.playerLink.delete({
-    where: { playerTag: normalizedTag },
-  });
+  if (input.allowAdminDelete && !isOwner) {
+    await prisma.playerLink.delete({ where: { playerTag: normalizedTag } });
+  } else {
+    const deleted = await prisma.playerLink.deleteMany({
+      where: {
+        playerTag: normalizedTag,
+        discordUserId: requester,
+        updatedAt: existing.updatedAt,
+      },
+    });
+    if (deleted.count === 0) {
+      return {
+        outcome: "concurrent_change",
+        playerTag: normalizedTag,
+        existingDiscordUserId: existing.discordUserId,
+      };
+    }
+  }
   notifyPlayerLinkChanged({ discordUserIds: [existing.discordUserId], playerTags: [normalizedTag] });
   return {
     outcome: "deleted",

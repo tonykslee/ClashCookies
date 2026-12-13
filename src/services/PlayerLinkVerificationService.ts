@@ -53,7 +53,9 @@ export class PlayerLinkVerificationService {
         normalizedTag,
         input.token,
       );
-      if (!verification) return { outcome: "invalid_token", playerTag: normalizedTag, discordUserId: normalizedUserId };
+      if (!verification || verification.status !== "ok") {
+        return { outcome: "invalid_token", playerTag: normalizedTag, discordUserId: normalizedUserId };
+      }
       const returnedTag = normalizePlayerTag(String(verification?.tag ?? ""));
       if (!returnedTag || returnedTag !== normalizedTag) return { outcome: "invalid_token", playerTag: normalizedTag, discordUserId: normalizedUserId };
 
