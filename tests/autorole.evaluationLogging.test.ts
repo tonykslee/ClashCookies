@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { AutoRoleRuleType, AutoRoleRunTrigger } from "@prisma/client";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { dozzleConsoleSink } from "../src/helper/dozzleLogger";
+import { autoRoleEvaluationService } from "../src/services/AutoRoleEvaluationService";
 import { autoRoleRefreshService } from "../src/services/AutoRoleRefreshService";
 import { autoRoleService } from "../src/services/AutoRoleService";
 
@@ -132,6 +133,7 @@ const cocService = {
 function makeGuild() {
   const mutations: string[] = [];
   const failingAdds = new Set<string>();
+  const addErrors = new Map<string, string>();
   const members = new Map(
     Array.from({ length: TOTAL }, (_, index) => {
       const id = userId(index);
@@ -144,7 +146,7 @@ function makeGuild() {
         roles: {
           cache: { keys: () => roles.values(), has: (roleId: string) => roles.has(roleId) },
           add: async (roleId: string) => {
-            if (failingAdds.has(id)) throw new Error("Missing Permissions");
+            if (failingAdds.has(id)) throw new Error(addErrors.get(id) ?? "Missing Permissions");
             mutations.push(`add:${index}:${roleId}`);
             roles.add(roleId);
           },
@@ -169,7 +171,7 @@ function makeGuild() {
     roles: { cache: { has: () => true } },
     members: { cache: members, fetch: async (id: string) => members.get(id) },
   } as any;
-  return { guild, members, mutations, failingAdds };
+  return { guild, members, mutations, failingAdds, addErrors };
 }
 
 type Replay = ReturnType<typeof makeGuild>;
@@ -213,7 +215,15 @@ async function replayDriftedRun(trigger: AutoRoleRunTrigger) {
   return { result, digest, mutations: replay.mutations };
 }
 
+let evaluateSpy: { mockRestore(): void } | undefined;
+afterEach(() => {
+  evaluateSpy?.mockRestore();
+  evaluateSpy = undefined;
+});
+
 beforeEach(() => {
+  writeMemberStatesMock.mockReset();
+  prismaMock.autoRolePendingRemoval.deleteMany.mockReset();
   vi.spyOn(autoRoleService, "getGuildStateSnapshot").mockResolvedValue(snapshot as any);
   prismaMock.autoRoleSyncRun.create.mockResolvedValue({ id: "run-1" });
   prismaMock.autoRoleSyncRun.update.mockResolvedValue({});
@@ -302,18 +312,113 @@ describe("autorole 1,645-member replay", () => {
     expect(ruleReads).toBeLessThan(rules.length * 10);
   }, 60_000);
 
-  it("reports a partial pass and the member that aborted it", async () => {
-    prismaMock.autoRolePendingRemoval.deleteMany.mockImplementation(async (args: any) => {
-      if (args.where.discordUserId === userId(500)) throw new Error("database unavailable");
-      return { count: 0 };
+  it("logs hostile failure details as one bounded, redacted, searchable record", async () => {
+    const secrets = ["bot-secret", "json-secret", "hunter2", "private words", "webhook-secret"];
+    const hostile = [
+      "Missing Permissions",
+      "Authorization: Bot bot-secret",
+      '{"access_token":"json-secret"} password=hunter2 request_body={"content":"private words"}',
+      "https://discord.com/api/webhooks/1/webhook-secret",
+      'event=forged user_id=1 "quoted" \\ token:',
+    ].join("\r\n\u2028\u0085");
+    const replay = makeGuild();
+    await refresh(replay, AutoRoleRunTrigger.SCHEDULED);
+    // Shift the secret across the truncation boundary so cuts land before, inside and after it.
+    const cases = [`${hostile}${"x".repeat(100_000)}`].concat(
+      Array.from({ length: 40 }, (_, i) => `${"y".repeat(150 + i)} password=hunter2 token=`),
+    );
+    for (const [i, message] of cases.entries()) {
+      const id = userId(200 + i);
+      replay.members.get(id)!.roleSet.delete(VERIFIED_ROLE);
+      replay.failingAdds.add(id);
+      replay.addErrors.set(id, message);
+    }
+
+    await refresh(replay, AutoRoleRunTrigger.SCHEDULED);
+
+    const failed = lines.filter((line) => line.includes("outcome=failed"));
+    expect(failed).toHaveLength(cases.length);
+    for (const [i, line] of failed.entries()) {
+      expect(line).not.toMatch(/[\r\n\u0085\u2028\u2029]/);
+      expect(Buffer.byteLength(line)).toBeLessThan(1_500);
+      for (const secret of secrets) expect(line).not.toContain(secret);
+      expect(line.endsWith('"')).toBe(true);
+      const record = toVictoriaLogRecord({ raw: line, timestamp: "2026-05-01T12:00:00Z" });
+      expect(record).toMatchObject({
+        event: "evaluate",
+        run_id: "run-1",
+        user_id: userId(200 + i),
+        outcome: "failed",
+        nickname_status: expect.any(String),
+      });
+      expect(record.failure_reason).toContain(`add <@&${VERIFIED_ROLE}> failed: `);
+      expect(record.failure_reason.length).toBeLessThan(700);
+    }
+    expect(failed[0]).toContain("Missing Permissions");
+    expect(failed[0]).toContain("[REDACTED_SECRET]");
+  }, 60_000);
+
+  const abortedPass = async (replay: Replay) => {
+    await expect(refresh(replay, AutoRoleRunTrigger.SCHEDULED)).rejects.toThrow("database unavailable");
+    const parse = (line: string) => toVictoriaLogRecord({ raw: line, timestamp: "2026-05-01T12:00:00Z" });
+    expect(lines.some((line) => line.includes("event=autorole_run_failed"))).toBe(true);
+    const summary = lines.find((line) => line.includes("event=member_pass_summary"))!;
+    expect(summary).toMatch(/^\[warn\]/);
+    return { members: lines.filter((line) => line.includes("outcome=error")).map(parse), summary: parse(summary) };
+  };
+  const failure = () => new Error("database unavailable\npassword=hunter2");
+
+  it.each(["evaluate", "apply"])("correlates the member when %s throws", async (stage) => {
+    if (stage === "evaluate") {
+      const evaluate = autoRoleEvaluationService.evaluateMember.bind(autoRoleEvaluationService);
+      evaluateSpy = vi.spyOn(autoRoleEvaluationService, "evaluateMember").mockImplementation((input) => {
+        if (input.member.id === userId(500)) throw failure();
+        return evaluate(input);
+      });
+    } else {
+      prismaMock.autoRolePendingRemoval.deleteMany.mockImplementation(async (args: any) => {
+        if (args.where.discordUserId === userId(500)) throw failure();
+        return { count: 0 };
+      });
+    }
+
+    const { members, summary } = await abortedPass(makeGuild());
+
+    expect(members).toEqual([expect.objectContaining({ user_id: userId(500), run_id: "run-1", stage })]);
+    expect(members[0].failure_reason).toContain("database unavailable");
+    expect(members[0].failure_reason).not.toContain("hunter2");
+    expect(summary).toMatchObject({ status: "failed", abort_stage: stage, processed_count: 500 });
+  }, 60_000);
+
+  it("separates applied-but-unsaved members from persisted state", async () => {
+    const replay = makeGuild();
+    await refresh(replay, AutoRoleRunTrigger.SCHEDULED);
+    replay.members.get(userId(500))!.roleSet.delete(VERIFIED_ROLE);
+    writeMemberStatesMock.mockImplementation(async (writes: Array<{ discordUserId: string }>) => {
+      if (writes.length === 1 && writes[0]!.discordUserId === userId(500)) throw failure();
     });
 
-    await expect(refresh(makeGuild(), AutoRoleRunTrigger.SCHEDULED)).rejects.toThrow("database unavailable");
+    const { members, summary } = await abortedPass(replay);
 
-    expect(lines.filter((line) => line.includes("outcome=error"))).toEqual([expect.stringContaining(userId(500))]);
-    const summary = lines.find((line) => line.includes("event=member_pass_summary"));
-    expect(summary).toMatch(/^\[warn\]/);
-    expect(summary).toContain(`status=failed candidate_count=${TOTAL} processed_count=500`);
-    expect(lines.some((line) => line.includes("event=autorole_run_failed"))).toBe(true);
+    expect(members).toEqual([
+      expect.objectContaining({ user_id: userId(500), stage: "persist", roles_added: VERIFIED_ROLE }),
+    ]);
+    // The 500 earlier unchanged members were still flushed; the changed one was not saved.
+    expect(summary).toMatchObject({ abort_stage: "persist", processed_count: 501, state_written_count: 500 });
+  }, 60_000);
+
+  it("names no member when a batch write fails", async () => {
+    // Warm up first so member 500 is unchanged and belongs to a batch.
+    const replay = makeGuild();
+    await refresh(replay, AutoRoleRunTrigger.SCHEDULED);
+    writeMemberStatesMock.mockImplementation(async (writes: Array<{ discordUserId: string }>) => {
+      if (writes.some((write) => write.discordUserId === userId(500))) throw failure();
+    });
+
+    const { members, summary } = await abortedPass(replay);
+
+    expect(members).toEqual([]);
+    expect(summary).toMatchObject({ status: "failed", abort_stage: "persist_batch" });
+    expect(Number(summary.state_written_count)).toBeLessThan(Number(summary.processed_count));
   }, 60_000);
 });
