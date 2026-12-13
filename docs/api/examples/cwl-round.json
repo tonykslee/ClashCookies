@@ -21,6 +21,10 @@
       "status": "fresh",
       "observedAt": "2026-12-05T17:00:00.000Z"
     },
+    "lineupFreshness": {
+      "status": "fresh",
+      "observedAt": "2026-12-05T17:00:00.000Z"
+    },
     "teamSize": 2,
     "lineupComplete": true,
     "attacksUsed": 1,
@@ -58,6 +62,10 @@
     "startsAt": "2026-12-06T06:00:00.000Z",
     "endsAt": "2026-12-07T06:00:00.000Z",
     "freshness": {
+      "status": "fresh",
+      "observedAt": "2026-12-05T17:00:00.000Z"
+    },
+    "lineupFreshness": {
       "status": "fresh",
       "observedAt": "2026-12-05T17:00:00.000Z"
     },

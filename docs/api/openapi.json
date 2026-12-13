@@ -3363,7 +3363,7 @@
               "null"
             ],
             "minimum": 0,
-            "description": "Total attack allowance for the war, not what is left."
+            "description": "Total attack allowance for the war, not what is left. Null when it disagrees with the stored round allowance."
           },
           "attacksRemaining": {
             "type": [
@@ -3371,7 +3371,7 @@
               "null"
             ],
             "minimum": 0,
-            "description": "Only inside an observed battle day that has not reached its end time."
+            "description": "Only when the stored start and end times are valid, the observation was made between them and the end has not passed."
           }
         }
       },
@@ -3388,6 +3388,7 @@
           "startsAt",
           "endsAt",
           "freshness",
+          "lineupFreshness",
           "teamSize",
           "lineupComplete",
           "attacksUsed",
@@ -3453,7 +3454,12 @@
             "format": "date-time"
           },
           "freshness": {
-            "$ref": "#/components/schemas/ObservationFreshness"
+            "$ref": "#/components/schemas/ObservationFreshness",
+            "description": "Age of the stored round header."
+          },
+          "lineupFreshness": {
+            "$ref": "#/components/schemas/ObservationFreshness",
+            "description": "Age of the lineup and attack counts. Always unknown for a completed round, whose members carry no observation timestamp."
           },
           "teamSize": {
             "type": [

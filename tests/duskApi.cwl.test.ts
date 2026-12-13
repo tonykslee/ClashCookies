@@ -6,6 +6,7 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDuskApiServer, type DuskApiRequestLog } from "../src/services/api/DuskApiServer";
+import { cwlStateService } from "../src/services/CwlStateService";
 import type { MemberContextDependencies } from "../src/services/api/memberContextResource";
 import { resolveDisclosureRoleIds } from "../src/services/api/memberIdentity";
 
@@ -31,7 +32,13 @@ const store = vi.hoisted(() => {
   }
   return { tx, $transaction: vi.fn() };
 });
-vi.mock("../src/prisma", () => ({ prisma: { $transaction: store.$transaction } }));
+/** Global delegates stay off for API reads; a test enables them for the command's own reader. */
+const globalClient = vi.hoisted(() => ({ enabled: false }));
+vi.mock("../src/prisma", () => ({
+  prisma: new Proxy({ $transaction: store.$transaction } as Record<string, unknown>, {
+    get: (target, name: string) => target[name] ?? (globalClient.enabled ? store.tx[name] : undefined),
+  }),
+}));
 
 const { fetchDuskCwlData } = require("../docs/api/examples/rising-dawn-member-context.cjs");
 const openapi = JSON.parse(readFileSync(join(process.cwd(), "docs/api/openapi.json"), "utf8"));
@@ -187,6 +194,7 @@ const servers: http.Server[] = [];
 
 beforeEach(() => {
   vi.resetAllMocks();
+  globalClient.enabled = false;
   seed();
   store.$transaction.mockImplementation(async (work: (tx: unknown) => unknown) => work(store.tx));
   for (const [model, methods] of Object.entries(store.tx)) {
@@ -590,11 +598,46 @@ describe("current round and remaining attacks", () => {
     expect(body.round.lineup.map((row: Row) => row.attacksRemaining)).toEqual([null, null]);
   });
 
-  it("labels an old observation stale", async () => {
-    data.currentCwlRound = [round(3, "inWar", { sourceUpdatedAt: STALE })];
+  it("labels an old observation from this battle day stale", async () => {
+    const observed = new Date("2026-12-05T07:00:00.000Z");
+    data.currentCwlRound = [round(3, "inWar", { sourceUpdatedAt: observed })];
     const body = await readRound();
-    expect(body.round.freshness).toEqual({ status: "stale", observedAt: STALE.toISOString() });
+    expect(body.round.freshness).toEqual({ status: "stale", observedAt: observed.toISOString() });
+    expect(body.round.lineupFreshness).toEqual(body.round.freshness);
     expect(body.round.attacksRemaining).toBe(1);
+  });
+
+  it.each([
+    ["a missing end time", { endTime: null }],
+    ["a missing start time", { startTime: null }],
+    ["an end before its start", { endTime: new Date("2026-12-05T05:00:00.000Z") }],
+    ["an empty interval", { endTime: START }],
+    ["a start still ahead", { startTime: new Date("2026-12-05T19:00:00.000Z") }],
+    ["an observation made before the battle day", { sourceUpdatedAt: STALE }],
+    ["an observation from the future", { sourceUpdatedAt: new Date("2026-12-05T19:00:00.000Z") }],
+    ["an invalid observation time", { sourceUpdatedAt: new Date(NaN) }],
+  ])("keeps last-known usage but no remaining attacks with %s", async (_name, stored) => {
+    data.currentCwlRound = [round(3, "inWar", stored)];
+    const body = await readRound();
+    expect(body.round).toMatchObject({ attacksUsed: 1, attacksAvailable: 2, attacksRemaining: null });
+    expect(body.round.lineup.map((row: Row) => row.attacksRemaining)).toEqual([null, null]);
+  });
+
+  it("drops an allowance that disagrees with the stored round", async () => {
+    data.cwlRoundMemberCurrent = [member(3, A, 0, { attacksAvailable: 2 }), member(3, B, 1)];
+    const body = await readRound();
+    expect(body.round.lineup[0]).toMatchObject({ attacksUsed: null, attacksAvailable: null, attacksRemaining: null });
+    expect([body.round.attacksUsed, body.round.attacksAvailable, body.round.attacksRemaining])
+      .toEqual([null, null, null]);
+  });
+
+  it.each([0, -1, null])("publishes no totals for a team size of %s", async (teamSize) => {
+    data.currentCwlRound = [round(3, "inWar", { teamSize })];
+    data.cwlRoundMemberCurrent = [];
+    const body = await readRound();
+    expect(body.round).toMatchObject({
+      teamSize: null, lineupComplete: null, attacksUsed: null, attacksAvailable: null, attacksRemaining: null,
+    });
   });
 
   it("rejects a current round stored for another season", async () => {
@@ -614,6 +657,70 @@ describe("current round and remaining attacks", () => {
     expect(body.status).toBe("ended");
     expect(body.round).toMatchObject({ roundDay: 7, attacksUsed: 1, attacksAvailable: 2, attacksRemaining: null });
     expect(body.nextPreparation).toBeNull();
+  });
+});
+
+describe("completed round evidence", () => {
+  const UNDATED = { status: "unknown", observedAt: null };
+
+  /** Purpose: read one selected day through the rotation endpoint. */
+  async function readDay(day: number) {
+    const reply = await (await serve()).signed(`${BASE}/rotation?day=${day}`);
+    expectSchema(reply, "CwlRotationResponse");
+    return reply.body.observed;
+  }
+
+  /** Purpose: store a finished event whose only header is day 7. */
+  function finishEvent(members: Row[]) {
+    data.currentCwlRound = [];
+    data.currentCwlPrepSnapshot = [];
+    data.cwlRoundHistory = [round(7, "warEnded")];
+    data.cwlRoundMemberHistory = members;
+  }
+
+  it("dates a completed header without dating its stored members", async () => {
+    data.cwlRoundHistory[1].sourceUpdatedAt = FRESH;
+    const observed = await readDay(2);
+    expect(observed.round.freshness).toEqual({ status: "fresh", observedAt: FRESH.toISOString() });
+    expect(observed.round.lineupFreshness).toEqual(UNDATED);
+    expect(observed.round.attacksUsed).toBe(1);
+  });
+
+  it("leaves out another season's members on a selected day", async () => {
+    data.cwlRoundMemberHistory = [member(2, A, 1), member(2, C, 0, { season: "2026-11" })];
+    const observed = await readDay(2);
+    expect(tags(observed.round.lineup)).toEqual([A]);
+    expect(observed.round).toMatchObject({ lineupComplete: false, attacksUsed: null });
+  });
+
+  it("reports a day with only another season's members as unobserved", async () => {
+    data.cwlRoundMemberHistory = [member(2, A, 1, { season: "2026-11" })];
+    expect(await readDay(2)).toMatchObject({ status: "unknown", round: null });
+  });
+
+  it("leaves out another season's members on the final day", async () => {
+    finishEvent([member(7, A, 1), member(7, B, 0, { season: "2026-11" })]);
+    const reply = await (await serve()).signed(`${BASE}/round`);
+    expectSchema(reply, "CwlRoundResponse");
+    expect(tags(reply.body.round.lineup)).toEqual([A]);
+    expect(reply.body.round).toMatchObject({ lineupComplete: false, attacksUsed: null, lineupFreshness: UNDATED });
+  });
+
+  it("claims nothing for a final header committed before its members", async () => {
+    finishEvent([]);
+    const reply = await (await serve()).signed(`${BASE}/round`);
+    expect(reply.body.round).toMatchObject({
+      lineup: [], lineupComplete: false, attacksUsed: null, lineupFreshness: UNDATED,
+    });
+  });
+
+  it("keeps the command's lineup reader unfiltered by member season", async () => {
+    data.cwlRoundMemberHistory = [member(2, A, 1), member(2, C, 0, { season: "2026-11" })];
+    globalClient.enabled = true;
+    const lineup = await cwlStateService.getActualLineupForDay({
+      clanTag: CLAN, season: "2026-12", roundDay: 2, eventInstanceId: "event-december",
+    });
+    expect(lineup?.members.map((row) => row.playerTag)).toEqual([A, C]);
   });
 });
 

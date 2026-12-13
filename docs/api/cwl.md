@@ -38,12 +38,21 @@ Do not derive one from another. `assignment: "substitute"` means the player is i
 ## Attacks and missing data
 
 - `attacksAvailable` is the total allowance for the war. `attacksRemaining` is what is left.
-- `attacksRemaining` is a number only during an observed battle day whose end time has not passed. `0` means the attacks were used.
+- `attacksRemaining` is a number only when the stored start and end times are both present and ordered, the observation was made between them, and the end has not passed. `0` means the attacks were used.
+- A member allowance that disagrees with the round's stored attacks per member is dropped, and a missing or non-positive team size gives no totals.
 - Preparation days have `null` attack fields. Completed days keep used and available counts and have no remaining count.
 - `null` means Dusk has no evidence. Never show it as zero, missed or complete.
-- Totals are `null` unless the stored lineup matches the team size and every entry has valid counts. `lineupComplete: false` marks a partial lineup.
+- Totals are `null` unless the stored lineup matches a positive team size and every entry has valid counts. `lineupComplete: false` marks a partial lineup.
 - `freshness.status: "stale"` means the observation is six hours or older, or its phase has already passed. Show the stored values as of `observedAt`, and do not run a countdown from a stale or `null` time.
 - `observedLineupDays: 0` means the player has not been seen in a lineup so far.
+
+## Completed rounds: what is not proven
+
+`freshness` dates the round header. `lineupFreshness` dates the lineup and attack counts. They match for the current round and for preparation snapshots, which the polling runtime writes together with their lineups. A mirrored (non-polling) database does not give that guarantee: the mirror sync reads each source table separately. For a completed round (`source: "completed_round"`, or `status: "ended"`), `lineupFreshness` is always `unknown`.
+
+Dusk writes completed round headers and their members in separate transactions, and member rows keep no observation timestamp. A request can see a new header with the members stored by an earlier refresh. One consistent database snapshot does not prevent that. Treat completed lineups and counts as the last stored values, not as confirmed final results. Dusk cannot currently prove they are final.
+
+Member rows stored for another season are left out, which makes the lineup partial or unobserved.
 
 ## Paging and errors
 

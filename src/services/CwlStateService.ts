@@ -340,7 +340,11 @@ type CwlPrepSnapshotOwner = CwlActualLineupOwner & {
 
 type CwlDayOwnerResolution =
   | {
-      owner: CwlActualLineupOwner & { teamSize: number | null; sourceUpdatedAt: Date };
+      owner: CwlActualLineupOwner & {
+        teamSize: number | null;
+        attacksPerMember: number;
+        sourceUpdatedAt: Date;
+      };
       source: "current" | "history";
     }
   | {
@@ -835,6 +839,8 @@ function historyMemberRowsMatch(
 async function loadPersistedCwlActualLineup(input: {
   owner: CwlActualLineupOwner;
   memberSource: "current" | "history";
+  /** When set, member rows stored for any other season are left out. */
+  memberSeason?: string;
   db?: Prisma.TransactionClient;
 }): Promise<CwlActualLineup> {
   const db = input.db ?? prisma;
@@ -845,6 +851,7 @@ async function loadPersistedCwlActualLineup(input: {
             eventInstanceId: input.owner.eventInstanceId,
             clanTag: input.owner.clanTag,
             roundDay: input.owner.roundDay,
+            ...(input.memberSeason ? { season: input.memberSeason } : {}),
           },
           orderBy: [{ mapPosition: "asc" }, { playerName: "asc" }, { playerTag: "asc" }],
         })
@@ -853,6 +860,7 @@ async function loadPersistedCwlActualLineup(input: {
             eventInstanceId: input.owner.eventInstanceId,
             clanTag: input.owner.clanTag,
             roundDay: input.owner.roundDay,
+            ...(input.memberSeason ? { season: input.memberSeason } : {}),
           },
           orderBy: [{ mapPosition: "asc" }, { playerName: "asc" }, { playerTag: "asc" }],
         });
@@ -2621,6 +2629,7 @@ export class CwlStateService {
     season?: string;
     roundDay: number;
     eventInstanceId?: string | null;
+    memberSeason?: string;
     db?: Prisma.TransactionClient;
   }) {
     const season = input.season ?? resolveCurrentCwlSeasonKey();
@@ -2647,6 +2656,7 @@ export class CwlStateService {
       lineup: await loadPersistedCwlActualLineup({
         owner: resolvedOwner.owner,
         memberSource: resolvedOwner.source,
+        memberSeason: input.memberSeason,
         db: input.db,
       }),
     };

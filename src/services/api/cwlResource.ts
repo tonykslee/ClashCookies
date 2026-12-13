@@ -77,6 +77,7 @@ type ObservedRound = {
   endTime: Date | null;
   sourceUpdatedAt: Date;
   teamSize?: number | null;
+  attacksPerMember?: number;
 };
 
 type ObservedMember = {
@@ -89,22 +90,40 @@ type ObservedMember = {
   subbedIn: boolean;
 };
 
-/** Purpose: accept attack counts only when they are possible for an observed war. */
-function validAttackCounts(member: ObservedMember): { used: number; available: number } | null {
+/** Purpose: accept attack counts only when they are possible under the round's stored allowance. */
+function validAttackCounts(
+  member: ObservedMember,
+  allowance: number | undefined,
+): { used: number; available: number } | null {
   const used = member.attacksUsed;
   const available = member.attacksAvailable;
   return Number.isInteger(used) && Number.isInteger(available) &&
-    used! >= 0 && available! >= 1 && used! <= available!
+    used! >= 0 && available! >= 1 && used! <= available! &&
+    (allowance === undefined || available === allowance)
     ? { used: used!, available: available! }
     : null;
+}
+
+/** Purpose: require an observation made inside a battle day that is still running. */
+function isOpenBattleDay(round: ObservedRound, observedAt: string | null, now: Date): boolean {
+  const start = round.startTime?.getTime() ?? NaN;
+  const end = round.endTime?.getTime() ?? NaN;
+  // Comparisons with a missing or invalid time are false. An unusable observation has no timestamp.
+  return observedAt !== null && start < end && now.getTime() < end &&
+    start <= Date.parse(observedAt) && start <= now.getTime();
 }
 
 /**
  * Purpose: publish one observed round. Preparation placeholders never become attack counts,
  * remaining attacks exist only inside an open battle day, and incomplete or contradictory lineups
- * publish no totals.
+ * publish no totals. `lineupDated` is false when the header timestamp does not cover the members.
  */
-function presentRound(round: ObservedRound, members: readonly ObservedMember[], now: Date) {
+function presentRound(
+  round: ObservedRound,
+  members: readonly ObservedMember[],
+  now: Date,
+  lineupDated = true,
+) {
   const phase = toPhase(round.roundState);
   const boundary = resolveCwlBattleDayBoundary(round);
   const boundaryAt = boundary.battleDayStartsAt ?? boundary.battleDayEndsAt;
@@ -112,8 +131,12 @@ function presentRound(round: ObservedRound, members: readonly ObservedMember[], 
   const overdue = boundaryAt !== null && boundaryAt.getTime() <= now.getTime();
   const freshness = observationFreshness(round.sourceUpdatedAt, now);
   const counted = phase === "battle_day" || phase === "ended";
+  const open = phase === "battle_day" && isOpenBattleDay(round, freshness.observedAt, now);
+  const roundFreshness = overdue && freshness.status === "fresh"
+    ? { ...freshness, status: "stale" as const }
+    : freshness;
   const lineup = members.filter((member) => member.subbedIn).map((member) => {
-    const counts = counted ? validAttackCounts(member) : null;
+    const counts = counted ? validAttackCounts(member, round.attacksPerMember) : null;
     return {
       tag: member.playerTag,
       name: member.playerName.slice(0, 100),
@@ -121,10 +144,10 @@ function presentRound(round: ObservedRound, members: readonly ObservedMember[], 
       mapPosition: member.mapPosition,
       attacksUsed: counts?.used ?? null,
       attacksAvailable: counts?.available ?? null,
-      attacksRemaining: counts && phase === "battle_day" && !overdue ? counts.available - counts.used : null,
+      attacksRemaining: counts && open ? counts.available - counts.used : null,
     };
   });
-  const teamSize = round.teamSize ?? null;
+  const teamSize = Number.isInteger(round.teamSize) && round.teamSize! > 0 ? round.teamSize! : null;
   const complete = teamSize === null ? null : lineup.length === teamSize;
   const totalled = counted && complete === true;
   /** Purpose: add one attack column only when every lineup entry has evidence. */
@@ -143,7 +166,8 @@ function presentRound(round: ObservedRound, members: readonly ObservedMember[], 
     preparationStartsAt: round.preparationStartTime?.toISOString() ?? null,
     startsAt: round.startTime?.toISOString() ?? null,
     endsAt: round.endTime?.toISOString() ?? null,
-    freshness: overdue && freshness.status === "fresh" ? { ...freshness, status: "stale" as const } : freshness,
+    freshness: roundFreshness,
+    lineupFreshness: lineupDated ? roundFreshness : { status: "unknown" as const, observedAt: null },
     teamSize,
     lineupComplete: complete,
     attacksUsed: total("attacksUsed"),
@@ -201,6 +225,7 @@ async function readObservedDay(scope: CwlScope, eventInstanceId: string, roundDa
     season: scope.season,
     eventInstanceId,
     roundDay,
+    memberSeason: scope.season,
     db: scope.db,
   });
   // Another season's row, or a header whose members are not stored, is not a lineup.
@@ -216,7 +241,8 @@ async function readObservedDay(scope: CwlScope, eventInstanceId: string, roundDa
     roundDay,
     status: "observed" as const,
     source: sources[observation.source],
-    round: presentRound(observation.owner, observation.lineup.members, now),
+    // Completed headers and their members are written separately, so only the header is dated.
+    round: presentRound(observation.owner, observation.lineup.members, now, observation.source !== "history"),
   };
 }
 
@@ -257,12 +283,14 @@ export async function buildCwlRoundResponse(tag: string, now: Date) {
 
     const current = await cwlStateService.getCurrentRoundForClan(input);
     if (!current || current.season !== scope.season) {
-      const final = await cwlStateService.getDayObservation({ ...input, roundDay: LAST_ROUND_DAY });
+      const final = await cwlStateService.getDayObservation({
+        ...input, roundDay: LAST_ROUND_DAY, memberSeason: scope.season,
+      });
       if (
         final?.source !== "history" || final.owner.season !== scope.season ||
         toPhase(final.owner.roundState) !== "ended"
       ) return { ...empty, status: "unknown" as const };
-      const round = presentRound(final.owner, final.lineup.members, now);
+      const round = presentRound(final.owner, final.lineup.members, now, false);
       return { ...empty, status: round.phase, round };
     }
 
