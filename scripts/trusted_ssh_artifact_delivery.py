@@ -1105,19 +1105,25 @@ def _load_receiver_authorization_policy(path: Path, repository_root: Path, recei
     policy = _read_json_file(path, MAX_HEADER_BYTES, "receiver-side authorization policy")
     _require(raw == provenance._canonical_json(policy), "receiver-side authorization policy is not canonical")
     fields = {"contract", "version", "repository", "destination", "artifact_class", "authorization_context", "public_key_path", "key_id", "key_fingerprint", "allowlist_path", "journal_path"}
-    _require(isinstance(policy, dict) and set(policy) == fields and policy.get("contract") == "clashcookies.receiver-authorization-policy" and policy.get("version") == 1, "receiver-side authorization policy is malformed")
+    _require(isinstance(policy, dict) and policy.get("version") in {1, 2}, "receiver-side authorization policy is malformed")
+    routine = policy["version"] == 2
+    _require(set(policy) == (fields | provenance.ROUTINE_POLICY_FIELDS if routine else fields) and policy.get("contract") == "clashcookies.receiver-authorization-policy", "receiver-side authorization policy is malformed")
     _require(policy["repository"] == expected_identity.repository and policy["destination"] == str(publication_root) and policy["artifact_class"] == provenance.PRODUCTION_CANDIDATE_ARTIFACT_CLASS and policy["authorization_context"] == provenance.OWNER_APPROVED_CANDIDATE_AUTHORIZATION_CONTEXT, "receiver-side authorization policy is bound to the wrong delivery domain")
     _require(re.fullmatch(r"[A-Za-z0-9._:+@-]{1,128}", policy["key_id"] or "") is not None, "receiver-side authorization key ID is not shell-safe")
     _require(provenance.SHA256_RE.fullmatch(policy["key_fingerprint"] or "") is not None, "receiver-side authorization key fingerprint is malformed")
-    paths = {name: Path(policy[name]) for name in ("public_key_path", "allowlist_path", "journal_path")}
+    paths = {name: Path(policy[name]) for name in ("public_key_path", "allowlist_path", "journal_path", *(("routine_public_key_path",) if routine else ()))}
     for name, candidate in paths.items():
         _require(candidate.is_absolute(), f"receiver-side authorization {name} must be absolute")
         _assert_non_overlapping([(candidate, f"receiver-side authorization {name}"), (repository_root, "mutable checkout"), (receiving_root, "receiving workspace"), (publication_root, "publication directory"), (path, "receiver-side authorization policy")])
     _assert_private_input(paths["public_key_path"], repository_root, "receiver-side authorization public key", provenance.MAX_AUTHORIZATION_PUBLIC_KEY_BYTES)
     _assert_private_input(paths["allowlist_path"], repository_root, "receiver-side authorization revision allowlist", MAX_HEADER_BYTES)
     _assert_external_directory(paths["journal_path"], repository_root, "receiver-side authorization replay journal")
+    if routine:
+        _assert_private_input(paths["routine_public_key_path"], repository_root, "receiver-side routine authorization public key", provenance.MAX_AUTHORIZATION_PUBLIC_KEY_BYTES)
+        _require(re.fullmatch(r"[A-Za-z0-9._:+@-]{1,128}", policy["routine_key_id"] or "") is not None, "receiver-side routine authorization key ID is not shell-safe")
+        _require(provenance.SHA256_RE.fullmatch(policy["routine_key_fingerprint"] or "") is not None, "receiver-side routine authorization key fingerprint is malformed")
     allowlist = _candidate_revision_allowlist(paths["allowlist_path"], repository_root)
-    trust = provenance.AuthorizationTrustConfig(paths["public_key_path"], policy["key_id"], policy["key_fingerprint"], repository_root)
+    trust = provenance.AuthorizationTrustConfig(paths["public_key_path"], policy["key_id"], policy["key_fingerprint"], repository_root, paths.get("routine_public_key_path"), policy.get("routine_key_id"), policy.get("routine_key_fingerprint"))
     return trust, allowlist, paths["journal_path"]
 
 

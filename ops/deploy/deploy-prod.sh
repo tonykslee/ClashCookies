@@ -317,7 +317,7 @@ assert_host_resource_admission() {
     is_nonnegative_integer "$cgroup_memory_current" || fatal "resource_admission=denied reason=invalid_cgroup_memory_current"
     if [ "$cgroup_memory_max" != max ]; then
       [ "$cgroup_memory_current" -le "$cgroup_memory_max" ] || fatal "resource_admission=denied reason=contradictory_cgroup_memory_measurements"
-      [ "$cgroup_memory_max" - $cgroup_memory_current -lt "$required_mib" ] && fatal "resource_admission=denied reason=insufficient_cgroup_memory available_mib=$((cgroup_memory_max - cgroup_memory_current)) required_mib=${required_mib}"
+      [ $((cgroup_memory_max - cgroup_memory_current)) -lt "$required_mib" ] && fatal "resource_admission=denied reason=insufficient_cgroup_memory available_mib=$((cgroup_memory_max - cgroup_memory_current)) required_mib=${required_mib}"
     fi
   fi
 
@@ -1492,6 +1492,15 @@ if [ "${DEPLOY_PROD_ARTIFACT_TEST_MODE:-0}" = "1" ]; then
   copy_artifacts_to_volumes "$@"
   verify_artifact_volumes "$3" "$4" "$5"
   log "artifact_test=success revision=$5"
+  exit 0
+fi
+
+# Read-only probe for unattended releases: run the host admission policy above
+# against the live host, then exit before any lock, checkout or container work.
+if [ "${CC_DEPLOY_ADMISSION_ONLY:-}" = "1" ]; then
+  [ -z "${CC_IMMUTABLE_RUNTIME_MODE:-}" ] || fatal "admission_probe_cannot_run_an_immutable_mode"
+  validate_resource_configuration
+  assert_host_resource_admission
   exit 0
 fi
 

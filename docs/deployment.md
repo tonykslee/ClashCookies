@@ -12,6 +12,76 @@ The mirror schema gate is intentionally strict for FB-002 P2: the production sou
 
 Production and staging *when provisioned* use droplet-hosted containers with health-gated promotion.
 
+## Automatic production deployment (#2373)
+
+`Automatic Production Deployment` (`.github/workflows/auto-deploy-prod.yml`)
+runs on a push to `main`, only when the repository variable
+`AUTO_DEPLOY_ENABLED` is exactly `true`. **It is disabled by default.** Once
+enabled, the owner-approved `dev` → `main` merge is the authorization for that
+ordinary release, including the standing waiver of the decommissioned staging
+gate. It runs `deploy_prod.py --automatic`, which is the Windows launcher with
+the confirmation replaced by gates that fail closed before any receiver change:
+
+- the run's `GITHUB_SHA` equals its checkout and current `main`; a superseded
+  run refuses instead of releasing newer code;
+- the signing key is the receiver's routine key (policy version 2);
+- exact-`main` CI, artifact attestation, receiver parity and incumbent checks,
+  successful `dev` push runs for the promoted revision, and no earlier failed
+  `dev` run among the unreleased commits (even one later superseded by success:
+  only the manual confirmation can disposition it);
+- no expected database migration;
+- `receiver.database_headroom_bytes` and `receiver.host_headroom_bytes` set, so
+  preparation enforces disk headroom;
+- the installed wrapper's own host resource admission;
+- `clashcookies-backup.timer` enabled and active, its last run successful within
+  26 hours, and one verified off-host daily object captured during that run.
+  This is backup freshness evidence, not a restore test.
+
+The receiver limits the routine key to forward delivery and forward activation:
+it cannot authorize recovery, rollback custody, host transition, or a
+migration. A failed activation can still leave the bot down until manual
+recovery (#2270).
+
+### Receiver release marker
+
+After taking the marker, both paths recheck `main`, the incumbent and the
+receiver policy, and the automatic path runs its host and backup gates. Before
+its first receiver change a release also writes `.release-history/<sha>`. That
+record is never cleared: a SHA that changed the receiver cannot be released
+again by either path, on any machine.
+
+Manual and automatic releases both create `.release-in-flight` under
+`receiver.activation_request_root` before the first receiver change and remove
+it only after verified success or a stop that changed nothing. While it exists,
+no release starts. After reconciling an unresolved release with
+[runbook section 9](runbooks/production-immutable-first-release.md), clear it:
+
+```cmd
+scripts\deploy-prod.cmd --clear-in-flight <operation-id> --resolution-evidence <absolute-file>
+```
+
+### Owner setup, in order
+
+1. Install the receiver modules and wrapper from the approved `main` revision
+   (the normal parity requirement).
+2. Generate an Ed25519 routine key; put its public key in receiver custody and
+   change the receiver authorization policy to version 2 by adding
+   `routine_public_key_path`, `routine_key_id` and `routine_key_fingerprint`
+   (SHA-256 of the DER public key). Set both headroom values in the
+   receiver configuration.
+3. Create the `production-deploy` environment, restricted to the `main` branch,
+   with secrets `SSH_HOST`, `SSH_USER`, `SSH_PORT`, `SSH_PRIVATE_KEY`,
+   `SSH_HOST_FINGERPRINT`, `SSH_KNOWN_HOSTS`, `DEPLOY_ROUTINE_PRIVATE_KEY`,
+   `DEPLOY_ROUTINE_KEY_ID` and `DEPLOY_RECEIVER_CONFIG` (the `receiver` object
+   of `deploy-main.json` as JSON). Then delete the repository-wide `SSH_*`
+   secrets. The backup monitor's list-only B2 secrets stay repository-wide
+   because its schedule runs from `dev`.
+4. Release this change once with the manual launcher.
+5. Confirm that `clashcookies-backup.service` on the production host backs up
+   the production database and that a restore from it has been verified. The
+   automatic gate checks freshness only.
+6. Set `AUTO_DEPLOY_ENABLED=true`. Unsetting it stops later automatic releases.
+
 ## Owner-operated Windows entry point (#2235)
 
 After an independently approved `dev` → `main` promotion, the owner runs this
@@ -123,7 +193,8 @@ SHA. The same applies to any other unresolved receiver mutation.
 Removing the backup question for ordinary releases is future work that depends
 on #2151; migrations will keep one confirmation. The staging gate or waiver is
 currently part of that question, so a zero-prompt release also needs an explicit
-standing staging decision from the owner.
+standing staging decision from the owner. [Automatic deployment](#automatic-production-deployment-2373)
+is that decision for ordinary releases when the owner enables it.
 
 ### Waiting, preflight, and refusals
 
