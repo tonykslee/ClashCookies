@@ -622,16 +622,19 @@ describe("/accounts command", () => {
         playerTag: "#PYLQ0289",
         latestTownHall: 17,
         latestKnownWeight: 145000,
+        lastSyncedAt: new Date("2026-03-10T00:00:00.000Z"),
       },
       {
         playerTag: "#QGRJ2222",
         latestTownHall: 18,
         latestKnownWeight: 145000,
+        lastSyncedAt: new Date("2026-03-10T00:00:00.000Z"),
       },
       {
         playerTag: "#LQ9P8R2",
         latestTownHall: 16,
         latestKnownWeight: null,
+        lastSyncedAt: new Date("2026-03-10T00:00:00.000Z"),
       },
     ]);
     const interaction = makeInteraction();
@@ -667,6 +670,7 @@ describe("/accounts command", () => {
       select: {
         latestKnownWeight: true,
         latestTownHall: true,
+        lastSyncedAt: true,
         playerTag: true,
       },
     });

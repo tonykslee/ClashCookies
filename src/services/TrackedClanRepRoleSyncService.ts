@@ -1,6 +1,7 @@
 import { Client, Guild, GuildMember, PermissionFlagsBits, Role } from "discord.js";
 import { prisma } from "../prisma";
 import { dozzleLog } from "../helper/dozzleLogger";
+import { fetchGuildMember } from "../helper/discordGuildMember";
 import { formatError } from "../helper/formatError";
 import { onPlayerLinkChanged } from "./playerLinkChangeNotifier";
 import { isMirrorPollingMode } from "./PollingModeService";
@@ -417,15 +418,6 @@ async function loadCompleteMembers(guild: Guild): Promise<Map<string, GuildMembe
   }
 }
 
-async function fetchMemberOrNull(guild: Guild, userId: string): Promise<GuildMember | "absent" | "error"> {
-  try {
-    return await guild.members.fetch(userId);
-  } catch (error) {
-    const code = (error as { code?: number } | null)?.code;
-    return code === 10007 || code === 10013 ? "absent" : "error";
-  }
-}
-
 type RoleBinding = { clanTag: string; roleId: string };
 
 async function loadRoleBindings(): Promise<RoleBinding[]> {
@@ -628,7 +620,7 @@ async function reconcileRepRolesLocked(
         result.status = "superseded";
         break;
       }
-      const member = await fetchMemberOrNull(roleGuild, userId);
+      const member = await fetchGuildMember(roleGuild, userId);
       if (member === "absent") {
         result.absentUserIds.push(userId);
         continue;
@@ -737,7 +729,7 @@ async function reconcileRepRolesForUserLocked(
       outcome.skipped.push(roleId);
       continue;
     }
-    if (member === null) member = await fetchMemberOrNull(guild, userId);
+    if (member === null) member = await fetchGuildMember(guild, userId);
     if (member === "error") {
       outcome.failed.push(roleId);
       continue;
@@ -825,7 +817,7 @@ async function releaseRepRoleLocked(
 
   type ReleaseOutcome = "removed" | "skipped" | "failed" | { blocked: { status: RepRoleReconcileStatus; detail: string } };
   const releaseOne = async (userId: string): Promise<ReleaseOutcome> => {
-    const member = await fetchMemberOrNull(guild, userId);
+    const member = await fetchGuildMember(guild, userId);
     if (member === "absent") return "skipped";
     if (member === "error") return "failed";
     if (!member.roles.cache.has(input.roleId)) return "skipped";

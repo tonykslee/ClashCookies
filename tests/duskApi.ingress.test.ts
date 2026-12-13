@@ -5,9 +5,10 @@ import http from "node:http";
 import { AddressInfo, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
+import { runInNewContext } from "node:vm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Commands } from "../src/Commands";
-import { createDuskApiServer } from "../src/services/api/DuskApiServer";
+import { createDuskApiServer, type DuskApiDependencies } from "../src/services/api/DuskApiServer";
 import { FwaLayoutService } from "../src/services/FwaLayoutService";
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -43,8 +44,8 @@ describe("ingress configuration contract", () => {
   const caddyfile = read("ops/ingress/Caddyfile");
   const compose = read("ops/ingress/docker-compose.yml");
 
-  it("exposes exactly the two read-only routes and answers everything else itself", () => {
-    expect(caddyfile).toContain("@routes path_regexp ^/api/v1/(commands|fwa/layouts)$");
+  it("forwards exactly the three read-only routes and answers everything else itself", () => {
+    expect(caddyfile).toContain("@routes path_regexp ^/api/v1/(commands|fwa/layouts|members/me)$");
     expect(caddyfile.match(/reverse_proxy/g)).toHaveLength(1);
     expect(caddyfile).toMatch(/handle \{\s+error "not found" 404/);
     expect(caddyfile).not.toMatch(/healthz|metrics|8080|2019:|5432/);
@@ -105,7 +106,7 @@ describe("interactive API documentation contract", () => {
     expect(caddyfile.match(/file_server/g)).toHaveLength(3);
     expect(caddyfile).not.toMatch(/browse|file_server\s+\{|root \* \/(?!srv)/);
     // The API route allow-list and its single upstream are untouched by the documentation routes.
-    expect(caddyfile).toContain("@routes path_regexp ^/api/v1/(commands|fwa/layouts)$");
+    expect(caddyfile).toContain("@routes path_regexp ^/api/v1/(commands|fwa/layouts|members/me)$");
     expect(caddyfile.match(/reverse_proxy/g)).toHaveLength(1);
   });
 
@@ -146,6 +147,25 @@ describe("interactive API documentation contract", () => {
     expect(html.match(/(?:src|href)="([^"]+)"/g)?.every((attribute) => /="\/docs\//.test(attribute))).toBe(true);
     // Only the bundled Swagger UI release's own text mentions other hosts; the bundle makes none by default.
     expect(relative(ROOT, docsDir)).toBe("ops/ingress/docs");
+  });
+
+  it("documents member context without exposing a browser credential prompt or Try it out", async () => {
+    const spec = JSON.parse(read("docs/api/openapi.json"));
+    const swagger = vi.fn();
+    runInNewContext(read("ops/ingress/docs/init.js"), {
+      document: { getElementById: () => ({ textContent: "" }) },
+      window: { SwaggerUIBundle: Object.assign(swagger, { presets: { apis: {} } }), location: { origin: "https://site.invalid" } },
+      fetch: async () => ({ ok: true, json: async () => spec }),
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(swagger).toHaveBeenCalledTimes(1);
+    const settings = swagger.mock.calls[0][0];
+    expect(settings.spec.paths["/api/v1/members/me"].get.summary).toContain("linked accounts");
+    expect(Object.keys(settings.spec.components.securitySchemes)).toEqual(["serviceKey"]);
+    const allow = settings.plugins[0]().statePlugins.spec.wrapSelectors.allowTryItOutFor(() => true);
+    expect(allow("/api/v1/members/me", "get")).toBe(false);
+    expect(allow("/api/v1/commands", "get")).toBe(true);
+    expect(allow("/api/v1/fwa/layouts", "get")).toBe(true);
   });
 });
 
@@ -354,7 +374,11 @@ describe("real API with hostile stored data, checked through the external script
   });
 
   /** Purpose: serve the real API handler over the same stored-row shapes the database returns. */
-  async function serveApi(options: { persistent?: boolean; rows?: ReturnType<typeof hostileRows> } = {}) {
+  async function serveApi(options: {
+    persistent?: boolean;
+    rows?: ReturnType<typeof hostileRows>;
+    memberContext?: DuskApiDependencies["memberContext"];
+  } = {}) {
     const rows = options.rows ?? hostileRows();
     type Where = { Townhall?: number; Type?: string };
     const matching = (where: Where = {}) => rows.filter((row) => (where.Townhall === undefined || row.Townhall === where.Townhall) && (where.Type === undefined || row.Type === where.Type));
@@ -365,7 +389,10 @@ describe("real API with hostile stored data, checked through the external script
       },
     };
     const service = new FwaLayoutService({ db: db as never });
-    const server = createDuskApiServer({ keys: [KEY], commands: Commands, layoutsReader: service, now: () => NOW, recordRequest: () => { upstreamHits += 1; } });
+    const server = createDuskApiServer({
+      keys: [KEY], commands: Commands, layoutsReader: service, memberContext: options.memberContext,
+      now: () => NOW, recordRequest: () => { upstreamHits += 1; },
+    });
     (options.persistent ? persistent : servers).push(server);
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     return (server.address() as AddressInfo).port;
@@ -497,11 +524,13 @@ describe("real API with hostile stored data, checked through the external script
     let front = 0;
     let apiPort = 0;
     const log: string[] = [];
+    const memberConfig = { key: "m".repeat(43), signingSecret: "s".repeat(43), guildId: ID, roleIds: [] };
 
     /** Purpose: start Caddy with the production Caddyfile, pointed at a local stand-in site and upstream. */
     async function startCaddy(upstreamPort: number): Promise<number> {
       const port = await freePort();
       caddy = spawn(caddyBin as string, ["run", "--config", join(ROOT, "ops/ingress/Caddyfile"), "--adapter", "caddyfile"], {
+        cwd: tmpdir(),
         env: { PATH: process.env.PATH ?? "", HOME: tmpdir(), DUSK_API_SITE: `http://127.0.0.1:${port}`, DUSK_API_UPSTREAM: `127.0.0.1:${upstreamPort}`, DUSK_API_DOCS_DIR: join(ROOT, "ops/ingress/docs"), DUSK_API_SPEC_DIR: join(ROOT, "docs/api") },
         stdio: ["ignore", "pipe", "pipe"],
       });
@@ -543,7 +572,16 @@ describe("real API with hostile stored data, checked through the external script
     }
 
     beforeAll(async () => {
-      apiPort = await serveApi({ persistent: true });
+      apiPort = await serveApi({
+        persistent: true,
+        memberContext: {
+          config: memberConfig,
+          readers: {
+            client: { isReady: () => false, guilds: { cache: new Map() } } as never,
+            listLinks: async () => ({ links: [], next: null }),
+          },
+        },
+      });
       front = await startCaddy(apiPort);
     }, 30_000);
     afterAll(() => {
@@ -559,12 +597,37 @@ describe("real API with hostile stored data, checked through the external script
       expect(results.filter((r: { ok: boolean }) => !r.ok)).toEqual([]);
     });
 
-    it("forwards the two routes, including the API's own authentication and validation", async () => {
+    it("forwards the allowlisted routes, including the API's own authentication and validation", async () => {
       expect((await ingress("/api/v1/commands")).status).toBe(200);
       expect((await ingress("/api/v1/fwa/layouts?townhall=18&limit=1")).status).toBe(200);
       expect((await ingress("/api/v1/commands", { key: null })).status).toBe(401);
       expect((await ingress("/api/v1/commands", { key: "x".repeat(40) })).status).toBe(401);
       expect((await ingress("/api/v1/fwa/layouts?bogus=1")).status).toBe(400);
+      const before = upstreamHits;
+      const member = await ingress("/api/v1/members/me");
+      expect(member.status).toBe(401);
+      expect(member.headers["cache-control"]).toBe("no-store");
+      expect(upstreamHits).toBe(before + 1);
+    });
+
+    it("passes the signed member request through Caddy without caching or logging identity", async () => {
+      const stamp = vi.spyOn(Date, "now").mockReturnValue(NOW.getTime());
+      const { fetchOwnMemberContext } = require("../docs/api/examples/rising-dawn-member-context.cjs");
+      vi.stubEnv("DUSK_API_URL", `http://127.0.0.1:${front}/api/v1`);
+      vi.stubEnv("DUSK_MEMBER_API_KEY", memberConfig.key);
+      vi.stubEnv("DUSK_MEMBER_API_SIGNING_SECRET", memberConfig.signingSecret);
+      vi.stubEnv("DUSK_MEMBER_API_GUILD_ID", memberConfig.guildId);
+      const subject = "100000000000000099";
+      try {
+        expect(await fetchOwnMemberContext({ id: subject })).toMatchObject({
+          discord: { userId: subject, status: "unavailable", roles: [] },
+          links: { status: "available", accounts: [] },
+        });
+      } finally {
+        stamp.mockRestore();
+        vi.unstubAllEnvs();
+      }
+      expect(log.join("")).not.toMatch(new RegExp(`Dusk-Identity|${subject}|${memberConfig.key}`, "i"));
     });
 
     it.each(["/healthz", "/metrics", "/api/v1", "/api/v1/", "/api/v1/commands/", "/API/V1/commands", "/api/v1/commands/../healthz", "/api/v1/commandsx", "/api/v2/commands", "/%2e%2e/healthz", "/api/v1/fwa"])(

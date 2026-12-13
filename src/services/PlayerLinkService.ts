@@ -323,12 +323,39 @@ export async function revokePlayerLinkVerification(input: {
 export async function getPlayerLinksForDiscordUserWithTrust(input: {
   discordUserId: string;
 }): Promise<PlayerLinkWithTrust[]> {
-  const normalizedUserId = normalizeDiscordUserId(input.discordUserId);
-  if (!normalizedUserId) return [];
+  return (await readDiscordUserLinks(input.discordUserId)).links;
+}
 
+export type DiscordUserLinkPosition = { createdAt: Date; playerTag: string };
+
+/** Purpose: read one stable keyset page and advance past malformed stored rows as well. */
+export async function getPlayerLinksForDiscordUserPage(input: {
+  discordUserId: string;
+  limit: number;
+  after?: DiscordUserLinkPosition;
+}): Promise<{ links: PlayerLinkWithTrust[]; next: DiscordUserLinkPosition | null }> {
+  return readDiscordUserLinks(input.discordUserId, input);
+}
+
+/** Purpose: select canonical trust evidence for exactly one Discord subject in stable order. */
+async function readDiscordUserLinks(
+  discordUserId: string,
+  page?: { limit: number; after?: DiscordUserLinkPosition },
+): Promise<{ links: PlayerLinkWithTrust[]; next: DiscordUserLinkPosition | null }> {
+  const normalizedUserId = normalizeDiscordUserId(discordUserId);
+  if (!normalizedUserId) return { links: [], next: null };
+
+  const after = page?.after;
   const rows = await prisma.playerLink.findMany({
-    where: { discordUserId: normalizedUserId },
+    where: {
+      discordUserId: normalizedUserId,
+      ...(after ? { OR: [
+        { createdAt: { gt: after.createdAt } },
+        { createdAt: after.createdAt, playerTag: { gt: after.playerTag } },
+      ] } : {}),
+    },
     orderBy: [{ createdAt: "asc" }, { playerTag: "asc" }],
+    ...(page ? { take: page.limit + 1 } : {}),
     select: {
       playerTag: true,
       discordUserId: true,
@@ -347,9 +374,11 @@ export async function getPlayerLinksForDiscordUserWithTrust(input: {
     },
   });
 
-  return rows
-    .map((row) => normalizePlayerLinkTrustRecord(row))
-    .filter((row) => row.playerTag.length > 0);
+  const last = page && rows.length > page.limit ? rows[page.limit - 1] : null;
+  return {
+    links: rows.slice(0, page?.limit).map(normalizePlayerLinkTrustRecord).filter((row) => row.playerTag.length > 0),
+    next: last ? { createdAt: last.createdAt, playerTag: last.playerTag } : null,
+  };
 }
 
 /** Purpose: render a linked timestamp in deterministic UTC format. */

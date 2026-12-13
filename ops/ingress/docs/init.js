@@ -17,6 +17,13 @@
     .then(function (spec) {
       // The specification lists every place the API can run; this page can only reach its own origin.
       spec.servers = [{ url: window.location.origin, description: "This server" }];
+      var privatePath = "/api/v1/members/me";
+      // Keep the private operation visible without collecting its server-side credentials.
+      if (spec.paths[privatePath]) {
+        spec.paths[privatePath].get.security = [];
+        delete spec.components.securitySchemes.memberServiceKey;
+        delete spec.components.securitySchemes.memberIdentity;
+      }
       window.ui = window.SwaggerUIBundle({
         spec: spec,
         dom_id: "#swagger-ui",
@@ -26,6 +33,21 @@
         persistAuthorization: false,
         // No third-party validator badge request.
         validatorUrl: null,
+        plugins: [function () {
+          return {
+            statePlugins: {
+              spec: {
+                wrapSelectors: {
+                  allowTryItOutFor: function (original) {
+                    return function (path, method) {
+                      return path !== privatePath && original(path, method);
+                    };
+                  },
+                },
+              },
+            },
+          };
+        }],
         supportedSubmitMethods: ["get"],
         requestInterceptor: function (request) {
           request.credentials = "omit";

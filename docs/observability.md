@@ -44,7 +44,7 @@ Configured by environment:
 - `HEALTHCHECK_LIVE_PATH`
 - `HEALTHCHECK_READY_PATH`
 
-The optional [Dusk REST API](api/README.md#limits-and-telemetry) logs one `[dusk-api] event=request` line per request and records API timing under namespace `dusk_api`. It is not part of health or readiness.
+The optional [Dusk REST API](api/README.md#limits-and-telemetry) logs one `[dusk-api] event=request` line per request and records API timing under namespace `dusk_api`. The protected `members_me` operation also rolls up unavailable Discord, link or profile sources on partial responses. Request IDs and fixed source labels allow correlation without recording member identifiers, credentials or payloads. API telemetry is independent of health and readiness.
 
 Internal telemetry surfaces:
 

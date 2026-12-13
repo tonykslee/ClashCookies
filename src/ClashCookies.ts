@@ -74,7 +74,7 @@ startHealthcheckServer({
 });
 
 // Read-only REST API on its own listener. Does nothing unless DUSK_API_ENABLED is set.
-startDuskApiServer(process.env, Commands);
+startDuskApiServer(process.env, Commands, client);
 
 // Register listeners once before login attempts.
 interactionCreate(client, cocService);
