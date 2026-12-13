@@ -19,11 +19,7 @@ import { Command } from "../Command";
 import { normalizeClashTagBareInput } from "../helper/clashTag";
 import type { HeatMapRef } from "@prisma/client";
 import {
-  COMPO_ADVICE_VIEW_LABELS,
   COMPO_ADVICE_VIEWS,
-  buildCompoActualDeltaLines,
-  getAdjacentHeatMapRefs,
-  stepCompoAdviceCustomBandIndexByCount,
   type CompoAdviceView,
 } from "../helper/compoAdviceEngine";
 import {
@@ -34,10 +30,9 @@ import {
   BLACKLIST_HEAT_MAP_REF_LIMITATIONS_NOTE,
   buildHeatMapRefDisplayRows,
 } from "../helper/heatMapRefDisplay";
-import { formatHeatMapRefBandLabel } from "../helper/compoHeatMap";
+import { buildCompoAdviceFields } from "../helper/compoAdviceRender";
 import { formatError } from "../helper/formatError";
 import { getCompoWarDisplayBucket } from "../helper/compoWarWeightBuckets";
-import type { CompoWarDisplayBucket } from "../helper/compoWarWeightBuckets";
 import { normalizeCompoClanDisplayName } from "../helper/compoDisplay";
 import { DISCORD_CONTENT_LIMIT } from "../helper/discordContent";
 import { emojiResolverService } from "../services/emoji/EmojiResolverService";
@@ -131,7 +126,9 @@ function readVisibilitySafe(
   }
 }
 
-function isEphemeralCompoMessage(interaction: ButtonInteraction): boolean {
+function isEphemeralCompoMessage(
+  interaction: ButtonInteraction | StringSelectMenuInteraction,
+): boolean {
   const flags = interaction.message?.flags as
     | { has?: (flag: number) => boolean }
     | number
@@ -764,7 +761,7 @@ const COMPO_REPLACEMENT_TYPE_ORDER: readonly CompoReplacementTypeFilter[] = [
   "filler",
   "inactive",
   "unlinked",
-  "surplus",
+  "improves",
   "violations",
 ];
 const COMPO_REPLACEMENT_THRESHOLD_OPTIONS = [0, 1, 2, 3, 5] as const;
@@ -772,7 +769,7 @@ const COMPO_REPLACEMENT_TYPE_MASK: Record<CompoReplacementTypeFilter, number> = 
   filler: 1,
   inactive: 2,
   unlinked: 4,
-  surplus: 8,
+  improves: 8,
   violations: 16,
 };
 
@@ -1046,7 +1043,7 @@ const COMPO_REPLACEMENT_TYPE_LABELS: Record<CompoReplacementTypeFilter, string> 
   filler: "🧍 Filler",
   inactive: "😴 Inactive",
   unlinked: "📵 Unlinked",
-  surplus: "📈 Surplus bucket",
+  improves: "📈 Improves fit",
   violations: "⚠ Violations",
 };
 
@@ -1313,82 +1310,6 @@ function extractCompoAdviceClanChoicesFromMessage(
     .filter((choice) => Boolean(choice.tag));
 }
 
-function buildCompoAdviceViewActionRow(input: {
-  userId: string;
-  targetTag: string;
-  selectedView: CompoAdviceView;
-  customBandIndex: number | null;
-  customBandCount: number;
-  loading?: boolean;
-}): ActionRowBuilder<ButtonBuilder> {
-  const loading = input.loading ?? false;
-  return new ActionRowBuilder<ButtonBuilder>().addComponents(
-    COMPO_ADVICE_VIEWS.map((view) =>
-      new ButtonBuilder()
-        .setCustomId(
-          buildCompoRefreshCustomId({
-            kind: "view",
-            userId: input.userId,
-            target: "advice",
-            adviceView: view,
-            targetTag: input.targetTag,
-            customBandIndex: input.customBandIndex,
-            customBandCount: input.customBandCount,
-          }),
-        )
-        .setLabel(COMPO_ADVICE_VIEW_LABELS[view])
-        .setStyle(
-          input.selectedView === view
-            ? ButtonStyle.Primary
-            : ButtonStyle.Secondary,
-        )
-        .setDisabled(loading),
-    ),
-  );
-}
-
-function buildCompoAdviceBandActionRow(input: {
-  userId: string;
-  targetTag: string;
-  customBandIndex: number;
-  customBandCount: number;
-  loading?: boolean;
-}): ActionRowBuilder<ButtonBuilder> {
-  const loading = input.loading ?? false;
-  const canStepPrev = input.customBandIndex > 0;
-  const canStepNext = input.customBandIndex < input.customBandCount - 1;
-  return new ActionRowBuilder<ButtonBuilder>().addComponents(
-    new ButtonBuilder()
-      .setCustomId(
-        buildCompoRefreshCustomId({
-          kind: "advice-band",
-          userId: input.userId,
-          targetTag: input.targetTag,
-          customBandCount: input.customBandCount,
-          customBandIndex: input.customBandIndex,
-          direction: "prev",
-        }),
-      )
-      .setLabel("-")
-      .setStyle(ButtonStyle.Secondary)
-      .setDisabled(loading || !canStepPrev),
-    new ButtonBuilder()
-      .setCustomId(
-        buildCompoRefreshCustomId({
-          kind: "advice-band",
-          userId: input.userId,
-          targetTag: input.targetTag,
-          customBandCount: input.customBandCount,
-          customBandIndex: input.customBandIndex,
-          direction: "next",
-        }),
-      )
-      .setLabel("+")
-      .setStyle(ButtonStyle.Secondary)
-      .setDisabled(loading || !canStepNext),
-  );
-}
-
 function extractSupplementalRowsFromMessage(
   interaction: ButtonInteraction | StringSelectMenuInteraction,
 ): Array<APIActionRowComponent<APIComponentInMessageActionRow>> {
@@ -1646,44 +1567,6 @@ function buildCompoHeatMapRefPayloadFromRows(input: {
   };
 }
 
-function formatSignedValue(value: number | null): string {
-  if (value === null) {
-    return "n/a";
-  }
-  return value > 0 ? `+${value}` : `${value}`;
-}
-
-function formatCompoAdviceDeltaLines(input: {
-  deltaByBucket: Record<CompoWarDisplayBucket, number | null>;
-}): string {
-  const lines = [
-    `TH18: ${formatSignedValue(input.deltaByBucket.TH18)}`,
-    `TH17: ${formatSignedValue(input.deltaByBucket.TH17)}`,
-    `TH16: ${formatSignedValue(input.deltaByBucket.TH16)}`,
-    `TH15: ${formatSignedValue(input.deltaByBucket.TH15)}`,
-    `TH14: ${formatSignedValue(input.deltaByBucket.TH14)}`,
-    `<=TH13: ${formatSignedValue(input.deltaByBucket["<=TH13"])}`,
-  ];
-  if (input.deltaByBucket.TH19 === null) {
-    lines.unshift("TH19: n/a (historical target unavailable)");
-  }
-  return lines.join("\n");
-}
-
-function formatAdviceScore(value: number | null): string {
-  if (value === null) {
-    return "n/a";
-  }
-  return Number.isInteger(value) ? `${value}` : value.toFixed(1);
-}
-
-function formatCompoAdviceFullWeight(value: number | null): string {
-  if (value === null || !Number.isFinite(value)) {
-    return "unknown";
-  }
-  return Math.trunc(value).toLocaleString("en-US");
-}
-
 function formatCompoAdviceCompactWeight(value: number | null): string {
   if (value === null || !Number.isFinite(value)) {
     return "unknown";
@@ -1707,39 +1590,6 @@ function formatCompoAdviceCompactWeight(value: number | null): string {
   return `${magnitude}`;
 }
 
-function formatCompoAdviceSignedDistance(value: number | null): string {
-  if (value === null || !Number.isFinite(value)) {
-    return "unknown";
-  }
-
-  const normalized = Math.trunc(value);
-  const sign = normalized >= 0 ? "+" : "-";
-  return `${sign}${formatCompoAdviceCompactWeight(Math.abs(normalized))}`;
-}
-
-function formatCompoAdviceBandMidpointLine(input: {
-  currentWeight: number | null;
-  targetBandMidpoint: number | null;
-  selectedHeatMapRef: Pick<HeatMapRef, "weightMinInclusive" | "weightMaxInclusive"> | null;
-}): string {
-  const { currentWeight, targetBandMidpoint, selectedHeatMapRef } = input;
-  if (
-    currentWeight === null ||
-    targetBandMidpoint === null ||
-    selectedHeatMapRef === null ||
-    !Number.isFinite(currentWeight) ||
-    !Number.isFinite(targetBandMidpoint)
-  ) {
-    return "unknown";
-  }
-
-  const withinDisplayedBand =
-    currentWeight >= selectedHeatMapRef.weightMinInclusive &&
-    currentWeight <= selectedHeatMapRef.weightMaxInclusive;
-  const warning = withinDisplayedBand ? "" : ":warning: ";
-  return `${warning}${formatCompoAdviceSignedDistance(targetBandMidpoint - currentWeight)}`;
-}
-
 async function renderCompoAdviceEmojiShortcodes(client: Client, text: string): Promise<string> {
   return emojiResolverService.replaceShortcodes(client, text).catch(() => text);
 }
@@ -1747,250 +1597,47 @@ async function renderCompoAdviceEmojiShortcodes(client: Client, text: string): P
 async function buildCompoAdviceEmbed(input: {
   advice: CompoAdviceReadResult;
   client: Client;
+  includePlayerNames: boolean;
 }): Promise<EmbedBuilder> {
-  const title = input.advice.clanTag
-    ? `${normalizeCompoClanDisplayName(input.advice.clanName ?? input.advice.clanTag)} (${input.advice.clanTag}) - ${input.advice.mode.toUpperCase()}`
-    : `Compo Advice - ${input.advice.mode.toUpperCase()}`;
+  const { advice } = input;
+  const title = advice.clanTag
+    ? `${normalizeCompoClanDisplayName(advice.clanName ?? advice.clanTag)} (${advice.clanTag}) - ${advice.mode.toUpperCase()}`
+    : `Compo Advice - ${advice.mode.toUpperCase()}`;
+  const embed = new EmbedBuilder().setTitle(title);
+  if (advice.kind !== "ready") return embed.setDescription(advice.message);
 
-  if (input.advice.kind === "ready") {
-    const summary = input.advice.summary;
-    const embed = new EmbedBuilder().setTitle(title);
-    const adjacentBands = getAdjacentHeatMapRefs({
-      heatMapRefs: summary.heatMapRefs,
-      selectedHeatMapRef: summary.targetHeatMapRef,
-    });
-    const deltaFieldName =
-      summary.view === "custom" ? "Deltas vs Target Band" : "Current Deltas";
-    const deltaFieldValue = formatCompoAdviceDeltaLines({
-      deltaByBucket:
-        summary.view === "custom"
-          ? summary.targetDeltaByBucket
-          : summary.currentProjection.deltaByBucket,
-    });
-    const projectedDeltas = summary.projectedProjection
-      ? [
-          `TH18: ${formatSignedValue(summary.projectedProjection.deltaByBucket.TH18)}`,
-          `TH17: ${formatSignedValue(summary.projectedProjection.deltaByBucket.TH17)}`,
-          `TH16: ${formatSignedValue(summary.projectedProjection.deltaByBucket.TH16)}`,
-          `TH15: ${formatSignedValue(summary.projectedProjection.deltaByBucket.TH15)}`,
-          `TH14: ${formatSignedValue(summary.projectedProjection.deltaByBucket.TH14)}`,
-          `<=TH13: ${formatSignedValue(summary.projectedProjection.deltaByBucket["<=TH13"])}`,
-        ].join("\n")
-      : null;
-    const underfilledActualRaw =
-      summary.mode === "actual" &&
-      summary.view === "raw" &&
-      summary.currentProjection.memberCount < 50;
-    const rawDeficitLines = underfilledActualRaw
-      ? buildCompoActualDeltaLines({
-          deltaByBucket: summary.currentProjection.deltaByBucket,
-        })
-      : [];
-
-    const overviewValue = await renderCompoAdviceEmojiShortcodes(
-      input.client,
-      [
-        `Mode: **${input.advice.mode.toUpperCase()}**`,
-        `Advice View: **${COMPO_ADVICE_VIEW_LABELS[input.advice.selectedView]}**`,
-        `Members: ${summary.currentProjection.memberCount} / 50`,
-        `Resolved roster weight: ${formatCompoAdviceFullWeight(summary.resolvedRosterWeight)}`,
-        ...(summary.currentProjection.view !== "raw" ||
-        summary.currentWeight !== summary.resolvedRosterWeight
-          ? [
-              `Projected 50-player weight: ${formatCompoAdviceFullWeight(summary.currentWeight)}`,
-            ]
-          : []),
-        `Scoring basis: ${
-          summary.currentProjection.view === "raw"
-            ? "resolved roster"
-            : "projected 50-player roster"
-        }`,
-        `Unresolved weights: ${summary.currentProjection.unresolvedWeightCount}`,
-        `Missing-to-50 fills: ${summary.currentProjection.missingTo50Count}`,
-        `Displayed missing weights: ${summary.currentProjection.missingWeights}${
-          summary.currentProjection.missingWeights > 0 && input.advice.clanTag
-            ? ` [FWA Stats](${buildFwaWeightPageUrl(input.advice.clanTag)})`
-            : ""
-        }`,
-        `Rushed: ${input.advice.rushedCount}`,
-        ...((summary.currentProjection.displayCounts?.TH19 ?? 0) > 0
-          ? [`Observed TH19: ${summary.currentProjection.displayCounts?.TH19}`]
-          : []),
-      ].join("\n"),
-    );
-    const currentValue = await renderCompoAdviceEmojiShortcodes(
-      input.client,
-      [
-        `Resolved roster weight: ${formatCompoAdviceFullWeight(summary.resolvedRosterWeight)}`,
-        ...(summary.currentProjection.view !== "raw" ||
-        summary.currentWeight !== summary.resolvedRosterWeight
-          ? [
-              `Projected 50-player weight: ${formatCompoAdviceFullWeight(summary.currentWeight)}`,
-            ]
-          : []),
-        `Scoring basis: ${
-          summary.currentProjection.view === "raw"
-            ? "resolved roster"
-            : "projected 50-player roster"
-        }`,
-        `Deferred: ${summary.currentProjection.deferredWeightCount}`,
-        `Current Deviation Score: **${formatAdviceScore(summary.currentScore)}**`,
-      ].join("\n"),
-    );
-    const targetValue = await renderCompoAdviceEmojiShortcodes(
-      input.client,
-      [
-        `Target Band: **${summary.targetBandLabel}**`,
-        `Target band source: ${
-          summary.view === "custom"
-            ? "custom-selected band"
-            : summary.currentProjection.view === "raw"
-              ? "resolved roster total"
-              : "projected total"
-        }`,
-        `Band midpoint: ${formatCompoAdviceBandMidpointLine({
-          currentWeight: summary.currentWeight,
-          targetBandMidpoint: summary.targetBandMidpoint,
-          selectedHeatMapRef: summary.targetHeatMapRef,
-        })}`,
-      ].join("\n"),
-    );
-    const projectedValue = summary.projectedProjection
-      ? await renderCompoAdviceEmojiShortcodes(
-          input.client,
-          [
-            `Projected 50-player weight: ${formatCompoAdviceFullWeight(
-              summary.projectedProjection.totalWeight,
-            )}`,
-            `Projected planning band: **${
-              summary.projectedProjection.selectedHeatMapRef
-                ? formatHeatMapRefBandLabel(summary.projectedProjection.selectedHeatMapRef)
-                : "(no band)"
-            }**`,
-            `Projected planning source: projected 50-player roster`,
-            `Projected Deltas:\n${projectedDeltas}`,
-          ].join("\n"),
-        )
-      : null;
-    const recommendationValue = await renderCompoAdviceEmojiShortcodes(
-      input.client,
-      (underfilledActualRaw
-        ? [
-            "Raw roster deficits:",
-            ...rawDeficitLines,
-            summary.projectedProjection
-              ? "Projected planning is shown separately below."
-              : null,
-          ]
-        : [
-            `:arrow_arrow: __${summary.recommendationText}__`,
-            summary.statusText ?? null,
-          ])
-        .filter((line): line is string => line !== null)
-        .join("\n"),
-    );
-    const resultValue = await renderCompoAdviceEmojiShortcodes(
-      input.client,
-      [
-        `Deviation Score: **${formatAdviceScore(summary.resultingScore)}**`,
-      ].join("\n"),
-    );
-    const adjacentBandsValue = await renderCompoAdviceEmojiShortcodes(
-      input.client,
-      [
-        `Lower band: ${
-          adjacentBands.lower ? `**${formatHeatMapRefBandLabel(adjacentBands.lower)}**` : "N/A"
-        }`,
-        `Higher band: ${
-          adjacentBands.higher ? `**${formatHeatMapRefBandLabel(adjacentBands.higher)}**` : "N/A"
-        }`,
-      ].join("\n"),
-    );
-
-    embed.addFields(
-      {
-        name: "Overview",
-        value: overviewValue,
+  const fields = buildCompoAdviceFields({
+    ...advice,
+    fwaStatsUrl: buildFwaWeightPageUrl(advice.clanTag),
+    includePlayerNames: input.includePlayerNames,
+  });
+  return embed.addFields(
+    await Promise.all(
+      fields.map(async (field) => ({
+        name: field.name,
+        value: await renderCompoAdviceEmojiShortcodes(input.client, field.value),
         inline: false,
-      },
-      {
-        name: "Current",
-        value: currentValue,
-        inline: false,
-      },
-      {
-        name: "Target",
-        value: targetValue,
-        inline: false,
-      },
-      ...(projectedValue
-        ? [
-            {
-              name: "Projected",
-              value: projectedValue,
-              inline: false,
-            },
-          ]
-        : []),
-      {
-        name: "Recommendation",
-        value: recommendationValue,
-        inline: false,
-      },
-      {
-        name: "Result",
-        value: resultValue,
-        inline: false,
-      },
-      {
-        name: deltaFieldName,
-        value: deltaFieldValue,
-        inline: false,
-      },
-      {
-        name: "Adjacent Bands",
-        value: adjacentBandsValue,
-        inline: false,
-      },
-    );
-    return embed;
-  }
-
-  const embed = new EmbedBuilder()
-    .setTitle(title)
-    .setDescription(
-      [
-        `Advice View: **${COMPO_ADVICE_VIEW_LABELS[input.advice.selectedView]}**`,
-        input.advice.message,
-      ].join("\n"),
-    );
-
-  return embed;
+      })),
+    ),
+  );
 }
 
 /** Purpose: render the canonical ACTUAL/WAR advice response payload for any interaction surface. */
 export async function buildCompoAdviceResponsePayload(input: {
   advice: CompoAdviceReadResult;
   client: Client;
+  /** Only for a response no one but the requester can read; anything else names no player. */
+  includePlayerNames?: boolean;
 }): Promise<CompoRenderPayload> {
   return {
     content: input.advice.refreshLine ?? undefined,
-    embeds: [await buildCompoAdviceEmbed({ advice: input.advice, client: input.client })],
-  };
-}
-
-/** Purpose: carry the service-resolved Custom band selection into the next rendered component payload. */
-function resolveCompoAdviceRefreshPayloadFromResult(
-  payload: Extract<CompoRefreshPayload, { kind: "advice" }>,
-  advice: CompoAdviceReadResult,
-): Extract<CompoRefreshPayload, { kind: "advice" }> {
-  if (payload.mode !== "actual" || advice.kind !== "ready") {
-    return payload;
-  }
-  return {
-    ...payload,
-    customBandIndex: advice.summary.selectedCustomBandIndex,
-    customBandCount: advice.summary.customBandCount,
+    embeds: [
+      await buildCompoAdviceEmbed({
+        advice: input.advice,
+        client: input.client,
+        includePlayerNames: input.includePlayerNames === true,
+      }),
+    ],
   };
 }
 
@@ -2287,31 +1934,6 @@ function buildCompoRefreshComponents(input: {
     if (clanRow) {
       components.push(clanRow);
     }
-    components.push(
-      buildCompoAdviceViewActionRow({
-        userId: input.refreshPayload.userId,
-        targetTag: input.refreshPayload.targetTag,
-        selectedView: input.refreshPayload.adviceView,
-        customBandIndex: input.refreshPayload.customBandIndex,
-        customBandCount: input.refreshPayload.customBandCount,
-        loading: input.loading,
-      }),
-    );
-    if (
-      input.refreshPayload.adviceView === "custom" &&
-      input.refreshPayload.customBandIndex !== null &&
-      input.refreshPayload.customBandCount > 0
-    ) {
-      components.push(
-        buildCompoAdviceBandActionRow({
-          userId: input.refreshPayload.userId,
-          targetTag: input.refreshPayload.targetTag,
-          customBandIndex: input.refreshPayload.customBandIndex,
-          customBandCount: input.refreshPayload.customBandCount,
-          loading: input.loading,
-        }),
-      );
-    }
   }
   if (input.refreshPayload.kind === "advice" && input.refreshPayload.mode === "war") {
     const clanRow = buildCompoAdviceClanSelectRow({
@@ -2373,6 +1995,7 @@ function buildCompoReplacementSignalLabels(candidate: CompoReplacementCandidate)
     }
     labels.push(`😴 ${parts.length > 0 ? parts.join(", ") : candidate.inactiveLabel ? `inactive ${candidate.inactiveLabel}` : "inactive"}`);
   }
+  if (candidate.rushed) labels.push("🐢 rushed");
   if (candidate.violationCount30d > 0) {
     labels.push(
       `⚠ ${candidate.violationCount30d} violation${candidate.violationCount30d === 1 ? "" : "s"} (30d)`,
@@ -2383,10 +2006,21 @@ function buildCompoReplacementSignalLabels(candidate: CompoReplacementCandidate)
 
 /** Composition effect only; it never changes the leadership signals or their order. */
 function buildCompoReplacementCompositionLabel(candidate: CompoReplacementCandidate): string | null {
-  return candidate.reasons.surplus && candidate.surplusDelta !== null
-    ? `📈 surplus ${candidate.resolvedBucket} (+${candidate.surplusDelta})`
-    : null;
+  const effect = candidate.compositionEffect;
+  if (!effect) return null;
+  const similar = effect.similarCountDelta === 0
+    ? ""
+    : ` (similar rosters ${effect.similarCountDelta > 0 ? "+" : ""}${effect.similarCountDelta})`;
+  const label = candidate.reasons.improves
+    ? `📈 replacing improves fit${similar}`
+    : effect.gain < 0
+      ? `📉 replacing weakens fit${similar}`
+      : "➖ replacing does not improve fit";
+  return effect.conditional ? `${label}, conditional` : label;
 }
+
+const COMPO_REPLACEMENT_LEGEND =
+  "Legend: signals = 🧍 filler · 📵 unlinked · 😴 last seen / missed wars · 🐢 rushed · ⚠ 30d violations. composition = simulated effect of putting the incoming account in that place. The two are independent.";
 
 function formatCompoReplacementDetailRow(candidate: CompoReplacementCandidate): string {
   const signals = buildCompoReplacementSignalLabels(candidate);
@@ -2422,7 +2056,7 @@ function buildCompoReplacementDetailPages(input: {
   showingSummary: string;
 }): string[] {
   const pages: string[] = [];
-  const legend = "Legend: signals = 🧍 filler · 📵 unlinked · 😴 last seen / missed wars · ⚠ 30d violations. composition = 📈 surplus bucket. The two are independent.";
+  const legend = COMPO_REPLACEMENT_LEGEND;
   const headerLines = [legend, input.filterSummary, input.showingSummary, ""];
   const filteredByClan = new Map<string, CompoReplacementCandidate[]>();
   for (const candidate of input.filteredCandidates) {
@@ -2508,7 +2142,7 @@ function buildCompoReplacementEmptyFilterPage(input: {
   showingSummary: string;
 }): string {
   return [
-    "Legend: signals = 🧍 filler · 📵 unlinked · 😴 last seen / missed wars · ⚠ 30d violations. composition = 📈 surplus bucket. The two are independent.",
+    COMPO_REPLACEMENT_LEGEND,
     input.filterSummary,
     input.showingSummary,
     "",
@@ -2525,7 +2159,9 @@ function buildCompoReplacementUnavailableMessage(
   if (resolution.evaluation?.status === "partial") {
     return "Replacement evaluation is partially unavailable for some tracked clans; no target-derived recommendation is shown for those clans.";
   }
-  return "No replacement candidates found from current stored data.";
+  return (resolution.evaluation?.vacancyClanTags?.length ?? 0) > 0 && resolution.evaluation.eligibleClanTags.length === 0
+    ? "No replacement candidates: the clans that could be evaluated have open slots. Add the account there instead."
+    : "No replacement candidates found from current stored data.";
 }
 
 function buildCompoReplacementShowingSummary(input: {
@@ -2538,7 +2174,9 @@ function buildCompoReplacementShowingSummary(input: {
     : input.resolution.evaluation?.status === "unavailable"
       ? " · evaluation UNKNOWN"
       : "";
-  return `Showing ${input.filteredCount} of ${input.totalCount} candidates${availabilityNote}`;
+  const vacancies = input.resolution.evaluation?.vacancyClanTags?.length ?? 0;
+  const vacancyNote = vacancies > 0 ? ` · ${vacancies} clan(s) with open slots not listed` : "";
+  return `Showing ${input.filteredCount} of ${input.totalCount} candidates${availabilityNote}${vacancyNote}`;
 }
 
 function buildCompoReplacementDetailComponents(input: {
@@ -2675,35 +2313,23 @@ export async function handleCompoRefreshButton(
     }
     supplementalRows = extractSupplementalRowsFromMessage(interaction);
     adviceClanChoices = extractCompoAdviceClanChoicesFromMessage(interaction);
-    if (parsed.kind === "view" && parsed.target === "advice") {
+    if ((parsed.kind === "view" && parsed.target === "advice") || parsed.kind === "advice-band") {
+      // Buttons on messages sent while advice had selectable views: refresh the same clan's single view.
       adviceRefreshPayload = {
         kind: "advice",
         userId: parsed.userId,
         mode: "actual",
-        adviceView: parsed.adviceView,
+        adviceView: "auto",
         targetTag: parsed.targetTag,
-        customBandIndex: parsed.customBandIndex ?? 0,
-        customBandCount: parsed.customBandCount,
-      };
-      loadingRefreshPayload = adviceRefreshPayload;
-    } else if (parsed.kind === "advice-band") {
-      const nextBandIndex = stepCompoAdviceCustomBandIndexByCount({
-        currentBandIndex: parsed.customBandIndex,
-        bandCount: parsed.customBandCount,
-        direction: parsed.direction,
-      });
-      adviceRefreshPayload = {
-        kind: "advice",
-        userId: parsed.userId,
-        mode: "actual",
-        adviceView: "custom",
-        targetTag: parsed.targetTag,
-        customBandIndex: nextBandIndex,
-        customBandCount: parsed.customBandCount,
+        customBandIndex: null,
+        customBandCount: 0,
       };
       loadingRefreshPayload = adviceRefreshPayload;
     } else if (parsed.kind === "advice") {
-      adviceRefreshPayload = parsed;
+      adviceRefreshPayload =
+        parsed.mode === "actual"
+          ? { ...parsed, adviceView: "auto", customBandIndex: null, customBandCount: 0 }
+          : parsed;
       loadingRefreshPayload = parsed;
     } else if (parsed.kind === "advice-clan") {
       adviceRefreshPayload =
@@ -2712,10 +2338,10 @@ export async function handleCompoRefreshButton(
               kind: "advice",
               userId: parsed.userId,
               mode: "actual",
-              adviceView: parsed.adviceView ?? "auto",
+              adviceView: "auto",
               targetTag: parsed.targetTag,
-              customBandIndex: parsed.customBandIndex ?? 0,
-              customBandCount: parsed.customBandCount ?? 0,
+              customBandIndex: null,
+              customBandCount: 0,
             }
           : {
               kind: "advice",
@@ -2814,24 +2440,15 @@ export async function handleCompoRefreshButton(
         guildId: interaction.guildId ?? null,
         targetTag: adviceRefreshPayload.targetTag,
         mode: adviceRefreshPayload.mode,
-        view:
-          adviceRefreshPayload.mode === "actual"
-            ? adviceRefreshPayload.adviceView
-            : "raw",
-        customBandIndex:
-          adviceRefreshPayload.mode === "actual"
-            ? adviceRefreshPayload.customBandIndex
-            : null,
       });
-      const resolvedAdviceRefreshPayload =
-        resolveCompoAdviceRefreshPayloadFromResult(adviceRefreshPayload, advice);
       await interaction.editReply({
         ...(await buildCompoAdviceResponsePayload({
           advice,
           client: interaction.client,
+          includePlayerNames: isEphemeralCompoMessage(interaction),
         })),
         components: buildCompoRefreshComponents({
-          refreshPayload: resolvedAdviceRefreshPayload,
+          refreshPayload: adviceRefreshPayload,
           loading: false,
           adviceClanChoices: advice.trackedClanChoices,
           selectedAdviceClanTag: advice.clanTag,
@@ -3389,10 +3006,10 @@ export async function handleCompoAdviceClanSelectMenuInteraction(
           kind: "advice",
           userId: parsed.userId,
           mode: "actual",
-          adviceView: parsed.adviceView ?? "auto",
+          adviceView: "auto",
           targetTag: selectedTargetTag,
-          customBandIndex: parsed.customBandIndex ?? 0,
-          customBandCount: parsed.customBandCount ?? 0,
+          customBandIndex: null,
+          customBandCount: 0,
         }
       : {
           kind: "advice",
@@ -3416,16 +3033,15 @@ export async function handleCompoAdviceClanSelectMenuInteraction(
       guildId: interaction.guildId ?? null,
       targetTag: selectedTargetTag,
       mode: parsed.mode,
-      view: parsed.mode === "actual" ? parsed.adviceView ?? "auto" : "raw",
-      customBandIndex:
-        parsed.mode === "actual" ? parsed.customBandIndex ?? 0 : null,
     });
-    const resolvedAdviceRefreshPayload =
-      resolveCompoAdviceRefreshPayloadFromResult(adviceRefreshPayload, advice);
     await interaction.editReply({
-      ...(await buildCompoAdviceResponsePayload({ advice, client: interaction.client })),
+      ...(await buildCompoAdviceResponsePayload({
+        advice,
+        client: interaction.client,
+        includePlayerNames: isEphemeralCompoMessage(interaction),
+      })),
       components: buildCompoRefreshComponents({
-        refreshPayload: resolvedAdviceRefreshPayload,
+        refreshPayload: adviceRefreshPayload,
         loading: false,
         adviceClanChoices: advice.trackedClanChoices,
         selectedAdviceClanTag: advice.clanTag ?? selectedTargetTag,
@@ -3648,14 +3264,10 @@ export const Compo: Command = {
                 kind: "advice" as const,
                 userId: interaction.user.id,
                 mode: "actual" as const,
-                adviceView: advice.selectedView,
+                adviceView: "auto" as const,
                 targetTag,
-                customBandIndex:
-                  advice.kind === "ready"
-                    ? advice.summary.selectedCustomBandIndex
-                    : null,
-                customBandCount:
-                  advice.kind === "ready" ? advice.summary.customBandCount : 0,
+                customBandIndex: null,
+                customBandCount: 0,
               }
             : {
                 kind: "advice" as const,
@@ -3664,7 +3276,11 @@ export const Compo: Command = {
                 targetTag,
               };
         await interaction.editReply({
-          ...(await buildCompoAdviceResponsePayload({ advice, client: interaction.client })),
+          ...(await buildCompoAdviceResponsePayload({
+            advice,
+            client: interaction.client,
+            includePlayerNames: !isPublic,
+          })),
           components: buildCompoRefreshComponents({
             refreshPayload: adviceRefreshPayload,
             loading: false,

@@ -3,12 +3,15 @@ import { GoogleSheetsService } from "../src/services/GoogleSheetsService";
 import {
   CompoAdviceService,
   countRushedCompoMembers,
+  type CompoAdviceReadResult,
+  type CompoAdviceReadyResult,
 } from "../src/services/CompoAdviceService";
 import { computeHeatMapRefContentHash } from "../src/helper/heatMapRefRebuild";
 import { installLegacyHeatMapRefBucketTargetMock } from "./heatMapRefTestHelpers";
 import { computeClanMembersSnapshotHash, toPersistedClanMembersSnapshotRow } from "../src/services/fwa-feeds/clanMembersSnapshot";
 
 const prismaMock = vi.hoisted(() => ({
+  $transaction: vi.fn((queries: Promise<unknown>[]) => Promise.all(queries)),
   trackedClan: {
     findMany: vi.fn(),
   },
@@ -125,17 +128,6 @@ function makePlayerCurrent(input: { playerTag: string; currentWeight: number }) 
   };
 }
 
-function makeValidPlayerTag(index: number) {
-  const alphabet = "PYLQGRJCUV0289";
-  let value = index + 1;
-  let encoded = "";
-  do {
-    encoded = alphabet[value % alphabet.length] + encoded;
-    value = Math.floor(value / alphabet.length) - 1;
-  } while (value >= 0);
-  return `#${encoded}`;
-}
-
 function makeWarParent(input: {
   clanTag: string;
   clanName: string;
@@ -184,6 +176,17 @@ function makeWarMember(input: {
     createdAt: new Date("2026-04-12T00:00:00.000Z"),
     updatedAt: new Date("2026-04-12T00:00:00.000Z"),
   };
+}
+
+/** No operator has enabled a reference, which is the default. */
+const service = () =>
+  new CompoAdviceService({
+    load: async () => ({ status: "UNAVAILABLE", reason: "not_activated", ageDays: null }),
+  });
+
+function ready(result: CompoAdviceReadResult): CompoAdviceReadyResult {
+  if (result.kind !== "ready") throw new Error(result.message);
+  return result;
 }
 
 describe("CompoAdviceService", () => {
@@ -333,20 +336,19 @@ describe("CompoAdviceService", () => {
       }),
     ]);
 
-    const result = await new CompoAdviceService().readAdvice({
+    const result = await service().readAdvice({
       guildId: "guild-1",
       targetTag: "#AAA111",
       mode: "actual",
-      view: "raw",
     });
 
-    expect(result.kind).toBe("ready");
-    expect(result.summary.resolvedRosterWeight).toBe(798000);
-    expect(result.summary.currentWeight).toBe(798000);
-    expect(result.summary.currentProjection.totalWeight).toBe(798000);
-    expect(result.summary.currentProjection.deferredWeightCount).toBe(1);
-    // missingWeights includes unresolved weights plus WAR fallback-only resolved members.
-    expect(result.summary.currentProjection.missingWeights).toBe(2);
+    expect(ready(result).roster).toMatchObject({
+      memberCount: 6,
+      resolvedWeight: 798000,
+      deferredWeightCount: 1,
+      fallbackWeightCount: 2,
+      unknownWeightCount: 1,
+    });
   });
 
   it("loads ACTUAL advice from DB-backed state, defaults to Auto-Detect Band, and computes rushed members without sheet reads", async () => {
@@ -356,7 +358,7 @@ describe("CompoAdviceService", () => {
     prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
       makeCurrentMember({
         clanTag: "#AAA111",
-        playerTag: "#P000001",
+        playerTag: "#P000008",
         playerName: "Rusher",
         townHall: 15,
         weight: 135000,
@@ -395,7 +397,7 @@ describe("CompoAdviceService", () => {
       "readCompoLinkedValues",
     );
 
-    const result = await new CompoAdviceService().readAdvice({
+    const result = await service().readAdvice({
       guildId: "guild-1",
       targetTag: "#AAA111",
       mode: "actual",
@@ -403,218 +405,10 @@ describe("CompoAdviceService", () => {
 
     expect(getCompoLinkedSheetSpy).not.toHaveBeenCalled();
     expect(readCompoLinkedValuesSpy).not.toHaveBeenCalled();
-    expect(result.kind).toBe("ready");
-    expect(result.selectedView).toBe("auto");
-    expect(result.summary.viewLabel).toBe("Auto-Detect Band");
-    expect(result.summary.resolvedRosterWeight).toBeGreaterThan(0);
-    expect(result.summary.currentWeight).toBe(result.summary.resolvedRosterWeight);
-    expect(result.trackedClanChoices).toEqual([
-      { tag: "#AAA111", name: "Alpha Clan-actual" },
-    ]);
-  });
-
-  it("keeps ACTUAL auto advice projected band selection while showing resolved-count deltas", async () => {
-    prismaMock.trackedClan.findMany.mockResolvedValue([
-      makeTrackedClan("#AAA111", "Alpha Clan-actual"),
-    ]);
-    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue(
-      Array.from({ length: 47 }, (_, index) =>
-        makeCurrentMember({
-          clanTag: "#AAA111",
-          playerTag: makeValidPlayerTag(index),
-          playerName: `Player ${index + 1}`,
-          townHall: 14,
-          weight: 135000,
-        }),
-      ),
-    );
-    prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([]);
-    prismaMock.playerCurrent.findMany.mockResolvedValue([]);
-    prismaMock.weightInputDeferment.findMany.mockResolvedValue([]);
-    prismaMock.fwaTrackedClanWarRosterMemberCurrent.findMany.mockResolvedValue([]);
-    prismaMock.heatMapRef.findMany.mockResolvedValue([
-      makeHeatMapRef({
-        weightMinInclusive: 0,
-        weightMaxInclusive: 10_000_000,
-        th18Count: 3,
-        th14Count: 47,
-      }),
-    ]);
-    const result = await new CompoAdviceService().readAdvice({
-      guildId: "guild-1",
-      targetTag: "#AAA111",
-      mode: "actual",
-    });
-
-    expect(result.kind).toBe("ready");
-    expect(result.selectedView).toBe("auto");
-    expect(result.summary.currentProjection.totalWeight).toBe(6870000);
-    expect(result.summary.currentProjection.deltaByBucket.TH18).toBe(-3);
-    expect(result.summary.currentProjection.deltaByBucket.TH14).toBe(0);
-    expect(JSON.stringify(result.summary)).not.toMatch(/matchrate/i);
-  });
-
-  it("logs a narrow Rocky Road ACTUAL diagnostics line for advice when the selected HeatMapRef band is missing", async () => {
-    prismaMock.trackedClan.findMany.mockResolvedValue([
-      makeTrackedClan("#2RYGLU2UY", "Rocky Road"),
-    ]);
-    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
-      makeCurrentMember({
-        clanTag: "#2RYGLU2UY",
-        playerTag: "#P000001",
-        playerName: "Member",
-        townHall: 15,
-        weight: 100,
-      }),
-    ]);
-    prismaMock.weightInputDeferment.findMany.mockResolvedValue([]);
-    prismaMock.fwaTrackedClanWarRosterMemberCurrent.findMany.mockResolvedValue([]);
-    prismaMock.heatMapRef.findMany.mockResolvedValue([
-      makeHeatMapRef({
-        weightMinInclusive: 200,
-        weightMaxInclusive: 300,
-      }),
-    ]);
-    prismaMock.fwaClanCatalog.findMany.mockResolvedValue([{ clanTag: "#2RYGLU2UY" }]);
-    prismaMock.fwaClanMatchStatsCurrent.findMany.mockResolvedValue([]);
-    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
-
-    const result = await new CompoAdviceService().readAdvice({
-      guildId: "guild-1",
-      targetTag: "#2RYGLU2UY",
-      mode: "actual",
-    });
-
-    expect(result.kind).toBe("ready");
-    expect(logSpy).toHaveBeenCalledTimes(1);
-    expect(String(logSpy.mock.calls[0]?.[0] ?? "")).toContain(
-      "[compo-actual-debug]",
-    );
-    expect(String(logSpy.mock.calls[0]?.[0] ?? "")).toContain("surface=advice");
-    expect(String(logSpy.mock.calls[0]?.[0] ?? "")).toContain(
-      "selectedHeatMapRefBandKey=null",
-    );
-    expect(String(logSpy.mock.calls[0]?.[0] ?? "")).toContain(
-      "coverageReason=out_of_range_low",
-    );
-  });
-
-  it("keeps ACTUAL custom advice on a manually selected target band", async () => {
-    prismaMock.trackedClan.findMany.mockResolvedValue([
-      makeTrackedClan("#AAA111", "Alpha Clan-actual"),
-    ]);
-    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
-      makeCurrentMember({
-        clanTag: "#AAA111",
-        playerTag: "#P000001",
-        playerName: "P1",
-        townHall: 15,
-        weight: 135000,
-      }),
-      makeCurrentMember({
-        clanTag: "#AAA111",
-        playerTag: "#P000002",
-        playerName: "P2",
-        townHall: 15,
-        weight: 135000,
-      }),
-    ]);
-    prismaMock.weightInputDeferment.findMany.mockResolvedValue([]);
-    prismaMock.fwaTrackedClanWarRosterMemberCurrent.findMany.mockResolvedValue([]);
-    prismaMock.heatMapRef.findMany.mockResolvedValue([
-      makeHeatMapRef({
-        weightMinInclusive: 1_000_000,
-        weightMaxInclusive: 1_499_999,
-        th14Count: 2,
-      }),
-      makeHeatMapRef({
-        weightMinInclusive: 1_500_000,
-        weightMaxInclusive: 1_999_999,
-        th15Count: 2,
-      }),
-    ]);
-
-    const result = await new CompoAdviceService().readAdvice({
-      guildId: "guild-1",
-      targetTag: "#AAA111",
-      mode: "actual",
-      view: "custom",
-      customBandIndex: 1,
-    });
-
-    expect(result.kind).toBe("ready");
-    expect(result.selectedView).toBe("custom");
-    expect(result.summary.viewLabel).toBe("Custom");
-    expect(result.summary.resolvedRosterWeight).toBeGreaterThan(0);
-    expect(result.summary.selectedCustomBandIndex).toBe(1);
-    expect(result.summary.currentBandLabel).toBe("(no band)");
-    expect(result.summary.targetBandLabel).toContain("1,500,000");
-    expect(result.summary.currentScore).toBeNull();
-    expect(result.summary.projectedProjection).toBeNull();
-    expect(result.trackedClanChoices).toEqual([
-      { tag: "#AAA111", name: "Alpha Clan-actual" },
-    ]);
-  });
-
-  it("keeps Custom current score populated while shifting the target band", async () => {
-    prismaMock.trackedClan.findMany.mockResolvedValue([
-      makeTrackedClan("#AAA111", "Alpha Clan-actual"),
-    ]);
-    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
-      makeCurrentMember({
-        clanTag: "#AAA111",
-        playerTag: "#P000001",
-        playerName: "P1",
-        townHall: 15,
-        weight: 175000,
-      }),
-      makeCurrentMember({
-        clanTag: "#AAA111",
-        playerTag: "#P000002",
-        playerName: "P2",
-        townHall: 15,
-        weight: 175000,
-      }),
-    ]);
-    prismaMock.weightInputDeferment.findMany.mockResolvedValue([]);
-    prismaMock.fwaTrackedClanWarRosterMemberCurrent.findMany.mockResolvedValue([]);
-    prismaMock.heatMapRef.findMany.mockResolvedValue([
-      makeHeatMapRef({
-        weightMinInclusive: 0,
-        weightMaxInclusive: 299_999,
-        th14Count: 50,
-      }),
-      makeHeatMapRef({
-        weightMinInclusive: 300_000,
-        weightMaxInclusive: 599_999,
-        th15Count: 50,
-      }),
-    ]);
-    const first = await new CompoAdviceService().readAdvice({
-      guildId: "guild-1",
-      targetTag: "#AAA111",
-      mode: "actual",
-      view: "custom",
-      customBandIndex: 0,
-    });
-    const second = await new CompoAdviceService().readAdvice({
-      guildId: "guild-1",
-      targetTag: "#AAA111",
-      mode: "actual",
-      view: "custom",
-      customBandIndex: 1,
-    });
-
-    expect(first.kind).toBe("ready");
-    expect(second.kind).toBe("ready");
-    expect(first.summary.viewLabel).toBe("Custom");
-    expect(second.summary.viewLabel).toBe("Custom");
-    expect(first.summary.currentBandLabel).not.toBe("(no band)");
-    expect(first.summary.currentBandLabel).toBe(second.summary.currentBandLabel);
-    expect(first.summary.currentScore).not.toBeNull();
-    expect(first.summary.currentScore).toBe(second.summary.currentScore);
-    expect(first.summary.targetBandLabel).not.toBe(second.summary.targetBandLabel);
-    expect(first.summary.targetDeltaByBucket).not.toEqual(second.summary.targetDeltaByBucket);
+    expect(ready(result).roster).toMatchObject({ memberCount: 2, rushedCount: 1 });
+    expect(ready(result).trackedClanChoices).toEqual([{ tag: "#AAA111", name: "Alpha Clan-actual" }]);
+    expect(ready(result).reference).toMatchObject({ status: "UNAVAILABLE", reason: "not_activated" });
+    expect(ready(result).completion).toBeNull();
   });
 
   it("loads WAR advice from DB-backed tracked war state without sheet reads", async () => {
@@ -662,18 +456,16 @@ describe("CompoAdviceService", () => {
       "readCompoLinkedValues",
     );
 
-    const result = await new CompoAdviceService().readAdvice({
+    const result = await service().readAdvice({
       targetTag: "#AAA111",
       mode: "war",
     });
 
     expect(getCompoLinkedSheetSpy).not.toHaveBeenCalled();
     expect(readCompoLinkedValuesSpy).not.toHaveBeenCalled();
-    expect(result.kind).toBe("ready");
-    expect(result.selectedView).toBe("raw");
-    expect(result.summary.viewLabel).toBe("Raw Data");
-    expect(result.summary.currentScore).toBe(0);
-    expect(result.trackedClanChoices).toEqual([
+    expect(ready(result).roster).toMatchObject({ memberCount: 50, resolvedWeight: 7_250_000, rushedCount: null });
+    expect(ready(result).warScore).toBeNull();
+    expect(ready(result).trackedClanChoices).toEqual([
       { tag: "#AAA111", name: "Alpha Clan-war" },
     ]);
   });

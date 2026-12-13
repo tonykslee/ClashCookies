@@ -39,6 +39,19 @@ function resolveNextWarAt(input: {
   return new Date(input.battleDayEndsAt.getTime() + 24 * 60 * 60 * 1000);
 }
 
+/** Purpose: name the battle-day boundary a stored round state is waiting on. */
+export function resolveCwlBattleDayBoundary(input: {
+  roundState: string | null;
+  startTime: Date | null;
+  endTime: Date | null;
+}): { battleDayStartsAt: Date | null; battleDayEndsAt: Date | null } {
+  const state = String(input.roundState ?? "").toLowerCase();
+  return {
+    battleDayStartsAt: state.includes("preparation") ? input.startTime : null,
+    battleDayEndsAt: state.includes("inwar") ? input.endTime : null,
+  };
+}
+
 function mapCurrentRound(input: {
   clanTag: string;
   clanName: string | null;
@@ -48,12 +61,11 @@ function mapCurrentRound(input: {
   endTime: Date | null;
 }): RemainingCwlClanView {
   const roundState = normalizeRoundState(input.roundState);
-  const battleDayStartsAt = roundState?.toLowerCase().includes("preparation")
-    ? input.startTime
-    : null;
-  const battleDayEndsAt = roundState?.toLowerCase().includes("inwar")
-    ? input.endTime
-    : null;
+  const { battleDayStartsAt, battleDayEndsAt } = resolveCwlBattleDayBoundary({
+    roundState,
+    startTime: input.startTime,
+    endTime: input.endTime,
+  });
   return {
     clanTag: normalizeClanTag(input.clanTag),
     clanName: input.clanName,

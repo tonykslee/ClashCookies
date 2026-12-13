@@ -547,6 +547,1182 @@
           }
         ]
       }
+    },
+    "/api/v1/members/me": {
+      "get": {
+        "operationId": "getOwnMemberContext",
+        "summary": "Own Discord membership and linked accounts",
+        "description": "Server-to-server only. Requires the dedicated member bearer credential AND one short-lived signed Dusk-Identity delegation from the Rising Dawn Vercel server. Accepts no body. Omit the cursor for the first page. Each page has a maximum of 20 link rows and requires a new signed delegation. The signed subject is the sole lookup key. Guests may read their own links. Membership, link and profile sources can degrade independently. See docs/api/member-context.md for the signing contract and Vercel adapter.",
+        "security": [
+          {
+            "memberServiceKey": [],
+            "memberIdentity": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Self context, including partial source availability. Never cache.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemberContextResponse"
+                },
+                "examples": {
+                  "member": {
+                    "summary": "Member with verified and tag-only links",
+                    "value": {
+                      "apiVersion": "v1",
+                      "discord": {
+                        "userId": "100000000000000001",
+                        "guildId": "100000000000000002",
+                        "status": "member",
+                        "checkedAt": "2026-12-12T18:00:00.000Z",
+                        "roles": [
+                          {
+                            "id": "100000000000000003",
+                            "name": "Member"
+                          }
+                        ]
+                      },
+                      "links": {
+                        "status": "available",
+                        "nextCursor": null,
+                        "profilesStatus": "available",
+                        "accounts": [
+                          {
+                            "tag": "#PYLQ0289",
+                            "linkedAt": "2026-12-10T18:00:00.000Z",
+                            "trustTier": "verified",
+                            "verificationStatus": "VERIFIED",
+                            "ownershipVerified": true,
+                            "verifiedAt": "2026-12-11T18:00:00.000Z",
+                            "profile": {
+                              "name": "Synthetic Archer",
+                              "townHall": 17,
+                              "clan": {
+                                "status": "known",
+                                "tag": "#PQLG0289",
+                                "name": "Synthetic Dawn",
+                                "freshness": {
+                                  "status": "unknown",
+                                  "observedAt": null
+                                }
+                              },
+                              "effectiveWeight": 172000,
+                              "weightFreshness": {
+                                "status": "stale",
+                                "observedAt": "2026-12-11T18:00:00.000Z"
+                              },
+                              "townHallFreshness": {
+                                "status": "unknown",
+                                "observedAt": null
+                              }
+                            }
+                          },
+                          {
+                            "tag": "#QGRJ0289",
+                            "linkedAt": "2026-12-11T18:00:00.000Z",
+                            "trustTier": "untrusted",
+                            "verificationStatus": "UNVERIFIED",
+                            "ownershipVerified": false,
+                            "verifiedAt": null,
+                            "profile": {
+                              "name": "Synthetic Builder",
+                              "townHall": 14,
+                              "clan": {
+                                "status": "no_clan",
+                                "tag": null,
+                                "name": null,
+                                "freshness": {
+                                  "status": "unknown",
+                                  "observedAt": null
+                                }
+                              },
+                              "effectiveWeight": null,
+                              "weightFreshness": {
+                                "status": "withheld",
+                                "observedAt": null
+                              },
+                              "townHallFreshness": {
+                                "status": "unknown",
+                                "observedAt": null
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  "guest": {
+                    "summary": "Nonmember with no links",
+                    "value": {
+                      "apiVersion": "v1",
+                      "discord": {
+                        "userId": "100000000000000001",
+                        "guildId": "100000000000000002",
+                        "status": "nonmember",
+                        "checkedAt": "2026-12-12T18:00:00.000Z",
+                        "roles": []
+                      },
+                      "links": {
+                        "status": "available",
+                        "nextCursor": null,
+                        "profilesStatus": "available",
+                        "accounts": []
+                      }
+                    }
+                  },
+                  "unavailable": {
+                    "summary": "Discord and DB read failures",
+                    "value": {
+                      "apiVersion": "v1",
+                      "discord": {
+                        "userId": "100000000000000001",
+                        "guildId": "100000000000000002",
+                        "status": "unavailable",
+                        "checkedAt": null,
+                        "roles": []
+                      },
+                      "links": {
+                        "status": "unavailable",
+                        "nextCursor": null,
+                        "profilesStatus": "unavailable",
+                        "accounts": []
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "description": "Missing, invalid or revoked member key, or missing, invalid, expired or reused identity delegation.",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string",
+                  "const": "Bearer"
+                }
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "414": {
+            "$ref": "#/components/responses/UriTooLong"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "431": {
+            "$ref": "#/components/responses/HeadersTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          }
+        },
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "Opaque links.nextCursor from a successful response for the same signed subject and guild. Invalid, altered and cross-subject cursors return 400.",
+            "schema": {
+              "type": "string",
+              "maxLength": 998,
+              "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]{43}$"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/clans": {
+      "get": {
+        "operationId": "listClans",
+        "summary": "Tracked FWA or CWL clan directory",
+        "description": "Persisted tracked clans in creation order with persisted member counts. No upstream refresh.",
+        "responses": {
+          "200": {
+            "description": "One page.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClanDirectoryResponse"
+                },
+                "example": {
+                  "apiVersion": "v1",
+                  "type": "cwl",
+                  "season": "2026-12",
+                  "clans": [
+                    {
+                      "tag": "#PQLG0289",
+                      "name": "Synthetic Dawn",
+                      "shortName": null,
+                      "badge": null,
+                      "leagueLabel": "Champion League III",
+                      "currentMembers": {
+                        "count": 46,
+                        "freshness": {
+                          "status": "fresh",
+                          "observedAt": "2026-12-12T17:00:00.000Z"
+                        }
+                      },
+                      "observedCwlParticipants": {
+                        "count": 30,
+                        "observedAt": "2026-12-12T16:00:00.000Z"
+                      }
+                    },
+                    {
+                      "tag": "#QGRJ0289",
+                      "name": "Synthetic Dusk",
+                      "shortName": null,
+                      "badge": null,
+                      "leagueLabel": "Master League I",
+                      "currentMembers": {
+                        "count": 46,
+                        "freshness": {
+                          "status": "fresh",
+                          "observedAt": "2026-12-12T17:00:00.000Z"
+                        }
+                      },
+                      "observedCwlParticipants": {
+                        "count": null,
+                        "observedAt": null
+                      }
+                    }
+                  ],
+                  "nextCursor": null
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "414": {
+            "$ref": "#/components/responses/UriTooLong"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "431": {
+            "$ref": "#/components/responses/HeadersTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          }
+        },
+        "parameters": [
+          {
+            "name": "type",
+            "in": "query",
+            "required": true,
+            "description": "Registry to list.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "fwa",
+                "cwl"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Rows per page.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "default": 25
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "Opaque nextCursor from the same list. Anything else returns 400.",
+            "schema": {
+              "type": "string",
+              "maxLength": 512,
+              "pattern": "^[A-Za-z0-9_-]+$"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/clans/{tag}/members": {
+      "get": {
+        "operationId": "listClanMembers",
+        "summary": "Persisted game roster of one tracked clan",
+        "description": "Server-to-server only, and disabled until the operator approves a roster role allowlist. Requires the dedicated member bearer credential and a fresh Dusk-Identity delegation with scope rosters:read:member. Dusk reads the subject's membership on every request. See docs/api/clans-and-rosters.md. Returns the last persisted game roster of a tracked FWA clan or a current-season CWL clan, at most 50 accounts.",
+        "security": [
+          {
+            "memberServiceKey": [],
+            "rosterIdentity": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClanMembersResponse"
+                },
+                "example": {
+                  "apiVersion": "v1",
+                  "clan": {
+                    "tag": "#PQLG0289",
+                    "name": "Synthetic Dawn"
+                  },
+                  "currentMembers": {
+                    "status": "known",
+                    "freshness": {
+                      "status": "fresh",
+                      "observedAt": "2026-12-12T17:00:00.000Z"
+                    },
+                    "truncated": false,
+                    "accounts": [
+                      {
+                        "tag": "#PYLQ0289",
+                        "name": "Synthetic Archer",
+                        "townHall": 17
+                      },
+                      {
+                        "tag": "#CUPJ0289",
+                        "name": "Synthetic Giant",
+                        "townHall": null
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "description": "Missing, invalid or revoked member key, or missing, invalid, expired or reused identity delegation.",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string",
+                  "const": "Bearer"
+                }
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "414": {
+            "$ref": "#/components/responses/UriTooLong"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "431": {
+            "$ref": "#/components/responses/HeadersTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          }
+        },
+        "parameters": [
+          {
+            "name": "tag",
+            "in": "path",
+            "required": true,
+            "description": "Clan tag without the leading #.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9]{1,15}$"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/rosters": {
+      "get": {
+        "operationId": "listRosters",
+        "summary": "Published roster index",
+        "description": "Server-to-server only, and disabled until the operator approves a roster role allowlist. Requires the dedicated member bearer credential and a fresh Dusk-Identity delegation with scope rosters:read:member. Dusk reads the subject's membership on every request. See docs/api/clans-and-rosters.md. Published, non-archived rosters of the configured guild, in stable descending ID order, which is not guaranteed to be chronological.",
+        "security": [
+          {
+            "memberServiceKey": [],
+            "rosterIdentity": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RosterDirectoryResponse"
+                },
+                "example": {
+                  "apiVersion": "v1",
+                  "rosters": [
+                    {
+                      "id": "synthetic-cwl-roster",
+                      "type": "cwl",
+                      "title": "Synthetic December CWL",
+                      "clanTag": "#PQLG0289",
+                      "lifecycleState": "OPEN",
+                      "signupCount": 2,
+                      "signupWindow": {
+                        "open": true,
+                        "visitorOpensAt": null,
+                        "closesAt": "2026-12-31T00:00:00.000Z"
+                      }
+                    },
+                    {
+                      "id": "synthetic-fwa-roster",
+                      "type": "fwa",
+                      "title": null,
+                      "clanTag": "#QGRJ0289",
+                      "lifecycleState": "ACTIVE",
+                      "signupCount": 40,
+                      "signupWindow": null
+                    }
+                  ],
+                  "nextCursor": null
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "description": "Missing, invalid or revoked member key, or missing, invalid, expired or reused identity delegation.",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string",
+                  "const": "Bearer"
+                }
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "414": {
+            "$ref": "#/components/responses/UriTooLong"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "431": {
+            "$ref": "#/components/responses/HeadersTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          }
+        },
+        "parameters": [
+          {
+            "name": "type",
+            "in": "query",
+            "required": false,
+            "description": "Roster type. Omit for both.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cwl",
+                "fwa"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Rows per page.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "default": 25
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "Opaque nextCursor from the same list. Anything else returns 400.",
+            "schema": {
+              "type": "string",
+              "maxLength": 512,
+              "pattern": "^[A-Za-z0-9_-]+$"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/rosters/{id}": {
+      "get": {
+        "operationId": "getRoster",
+        "summary": "One roster with a page of signups",
+        "description": "Server-to-server only, and disabled until the operator approves a roster role allowlist. Requires the dedicated member bearer credential and a fresh Dusk-Identity delegation with scope rosters:read:member. Dusk reads the subject's membership on every request. See docs/api/clans-and-rosters.md. Keeps roster signup, persisted game membership and observed CWL participation as separate fields. Signups are ordered by player tag, not by signup time.",
+        "security": [
+          {
+            "memberServiceKey": [],
+            "rosterIdentity": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RosterDetailResponse"
+                },
+                "example": {
+                  "apiVersion": "v1",
+                  "roster": {
+                    "id": "synthetic-cwl-roster",
+                    "type": "cwl",
+                    "title": "Synthetic December CWL",
+                    "clanTag": "#PQLG0289",
+                    "lifecycleState": "OPEN",
+                    "signupCount": 2,
+                    "signupWindow": {
+                      "open": true,
+                      "visitorOpensAt": null,
+                      "closesAt": "2026-12-31T00:00:00.000Z"
+                    }
+                  },
+                  "groups": [
+                    {
+                      "id": "synthetic-group-confirmed",
+                      "name": "Confirmed",
+                      "signupCount": 1
+                    },
+                    {
+                      "id": "synthetic-group-substitute",
+                      "name": "Substitute",
+                      "signupCount": 1
+                    }
+                  ],
+                  "groupsTruncated": false,
+                  "clanMembership": {
+                    "status": "known",
+                    "freshness": {
+                      "status": "fresh",
+                      "observedAt": "2026-12-12T17:00:00.000Z"
+                    }
+                  },
+                  "cwl": {
+                    "season": "2026-12",
+                    "status": "observed",
+                    "eventId": "synthetic-event",
+                    "observedParticipantCount": 30,
+                    "observedAt": "2026-12-12T16:00:00.000Z"
+                  },
+                  "signups": [
+                    {
+                      "playerTag": "#PYLQ0289",
+                      "playerName": "Synthetic Archer",
+                      "groupId": "synthetic-group-confirmed",
+                      "currentClanMember": true,
+                      "observedInCurrentCwlEvent": true
+                    },
+                    {
+                      "playerTag": "#QGRJ0289",
+                      "playerName": "Synthetic Builder",
+                      "groupId": "synthetic-group-substitute",
+                      "currentClanMember": false,
+                      "observedInCurrentCwlEvent": false
+                    }
+                  ],
+                  "nextCursor": null
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "description": "Missing, invalid or revoked member key, or missing, invalid, expired or reused identity delegation.",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string",
+                  "const": "Bearer"
+                }
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "414": {
+            "$ref": "#/components/responses/UriTooLong"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "431": {
+            "$ref": "#/components/responses/HeadersTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Roster ID from the index.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Rows per page.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "Opaque nextCursor from the same list. Anything else returns 400.",
+            "schema": {
+              "type": "string",
+              "maxLength": 512,
+              "pattern": "^[A-Za-z0-9_-]+$"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/cwl/clans/{tag}/rotation": {
+      "get": {
+        "operationId": "getCwlRotation",
+        "summary": "Active CWL rotation plan",
+        "description": "Planned lineups of the current event. With `day`, also what was observed that day. Requires the member key and a `rosters:read:member` delegation from a member holding a role approved for CWL data. The route answers 404 until that allowlist is configured.",
+        "security": [
+          {
+            "memberServiceKey": [],
+            "rosterIdentity": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Active CWL rotation plan",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CwlRotationResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "description": "Missing, invalid or revoked member key, or missing, invalid, expired or reused identity delegation.",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string",
+                  "const": "Bearer"
+                }
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "414": {
+            "$ref": "#/components/responses/UriTooLong"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "431": {
+            "$ref": "#/components/responses/HeadersTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          }
+        },
+        "parameters": [
+          {
+            "name": "tag",
+            "in": "path",
+            "required": true,
+            "description": "Tracked CWL clan tag without `#`.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9]{1,15}$"
+            }
+          },
+          {
+            "name": "day",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 7
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/cwl/clans/{tag}/round": {
+      "get": {
+        "operationId": "getCwlRound",
+        "summary": "Observed current CWL round",
+        "description": "Stored current round, attack usage and the overlapping next preparation. Requires the member key and a `rosters:read:member` delegation from a member holding a role approved for CWL data. The route answers 404 until that allowlist is configured.",
+        "security": [
+          {
+            "memberServiceKey": [],
+            "rosterIdentity": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Observed current CWL round",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CwlRoundResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "description": "Missing, invalid or revoked member key, or missing, invalid, expired or reused identity delegation.",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string",
+                  "const": "Bearer"
+                }
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "414": {
+            "$ref": "#/components/responses/UriTooLong"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "431": {
+            "$ref": "#/components/responses/HeadersTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          }
+        },
+        "parameters": [
+          {
+            "name": "tag",
+            "in": "path",
+            "required": true,
+            "description": "Tracked CWL clan tag without `#`.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9]{1,15}$"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/cwl/clans/{tag}/participants": {
+      "get": {
+        "operationId": "getCwlParticipants",
+        "summary": "Observed CWL season roster",
+        "description": "Players observed in the current event's season roster, signed up or not. Requires the member key and a `rosters:read:member` delegation from a member holding a role approved for CWL data. The route answers 404 until that allowlist is configured.",
+        "security": [
+          {
+            "memberServiceKey": [],
+            "rosterIdentity": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Observed CWL season roster",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CwlParticipantsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "description": "Missing, invalid or revoked member key, or missing, invalid, expired or reused identity delegation.",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string",
+                  "const": "Bearer"
+                }
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "414": {
+            "$ref": "#/components/responses/UriTooLong"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "431": {
+            "$ref": "#/components/responses/HeadersTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          }
+        },
+        "parameters": [
+          {
+            "name": "tag",
+            "in": "path",
+            "required": true,
+            "description": "Tracked CWL clan tag without `#`.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9]{1,15}$"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 512
+            }
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -555,6 +1731,23 @@
         "type": "http",
         "scheme": "bearer",
         "description": "Server-side service key issued by the Dusk operator."
+      },
+      "memberServiceKey": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Dedicated member credential. Keep it on the Vercel server. General Dusk API keys are refused."
+      },
+      "memberIdentity": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "Dusk-Identity",
+        "description": "HS256 JWS with a maximum lifetime of 30 seconds, bound to the trusted issuer, audience, self-read scope and configured RD guild. Sign a new one per request on the Vercel server."
+      },
+      "rosterIdentity": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "Dusk-Identity",
+        "description": "The same signed delegation as member context, with scope `rosters:read:member`. Sign a new one per request on the Vercel server."
       }
     },
     "headers": {
@@ -827,6 +2020,21 @@
                 "message": "The request took too long.",
                 "requestId": "00000000-0000-4000-8000-000000000000"
               }
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "The signed subject is not a current RD member holding an approved roster role.",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/RequestId"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
             }
           }
         }
@@ -1221,6 +2429,7 @@
                 "enum": [
                   "invalid_request",
                   "unauthorized",
+                  "forbidden",
                   "not_found",
                   "method_not_allowed",
                   "payload_too_large",
@@ -1242,6 +2451,1355 @@
                 "description": "Same value as the X-Request-Id header."
               }
             }
+          }
+        }
+      },
+      "MemberObservation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "observedAt"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "fresh",
+              "stale",
+              "unknown"
+            ]
+          },
+          "observedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "MemberPlayerProfile": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "townHall",
+          "clan",
+          "effectiveWeight",
+          "weightFreshness",
+          "townHallFreshness"
+        ],
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 100
+          },
+          "townHall": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "clan": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "status",
+              "tag",
+              "name",
+              "freshness"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "known",
+                  "no_clan",
+                  "unknown"
+                ]
+              },
+              "tag": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^#[PYLQGRJCUV0289]{4,15}$"
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 100
+              },
+              "freshness": {
+                "$ref": "#/components/schemas/MemberObservation"
+              }
+            }
+          },
+          "effectiveWeight": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "AccountRows effective weight, only when the subject has verified ownership."
+          },
+          "weightFreshness": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "status",
+              "observedAt"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "fresh",
+                  "stale",
+                  "unknown",
+                  "withheld"
+                ]
+              },
+              "observedAt": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              }
+            }
+          },
+          "townHallFreshness": {
+            "$ref": "#/components/schemas/MemberObservation"
+          }
+        }
+      },
+      "MemberAccount": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "tag",
+          "linkedAt",
+          "trustTier",
+          "verificationStatus",
+          "ownershipVerified",
+          "verifiedAt",
+          "profile"
+        ],
+        "properties": {
+          "tag": {
+            "type": "string",
+            "pattern": "^#[PYLQGRJCUV0289]{4,15}$"
+          },
+          "linkedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "trustTier": {
+            "type": "string",
+            "enum": [
+              "verified",
+              "trusted",
+              "legacy",
+              "untrusted",
+              "revoked"
+            ]
+          },
+          "verificationStatus": {
+            "type": "string",
+            "enum": [
+              "VERIFIED",
+              "UNVERIFIED",
+              "REVOKED"
+            ]
+          },
+          "ownershipVerified": {
+            "type": "boolean",
+            "description": "Token verification recorded for this Discord subject. Use this and verifiedAt together for ownership checks."
+          },
+          "verifiedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "profile": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MemberPlayerProfile"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "MemberContextResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "apiVersion",
+          "discord",
+          "links"
+        ],
+        "properties": {
+          "apiVersion": {
+            "type": "string",
+            "const": "v1"
+          },
+          "discord": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "userId",
+              "guildId",
+              "status",
+              "checkedAt",
+              "roles"
+            ],
+            "properties": {
+              "userId": {
+                "type": "string",
+                "pattern": "^[1-9][0-9]{14,21}$"
+              },
+              "guildId": {
+                "type": "string",
+                "pattern": "^[1-9][0-9]{14,21}$"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "member",
+                  "pending",
+                  "nonmember",
+                  "unavailable"
+                ]
+              },
+              "checkedAt": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              },
+              "roles": {
+                "type": "array",
+                "description": "Approved role IDs assigned at checkedAt. Empty when membership is pending, absent or unavailable. Names are for display.",
+                "maxItems": 32,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "id",
+                    "name"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]{14,21}$"
+                    },
+                    "name": {
+                      "type": "string",
+                      "maxLength": 100
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "links": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "status",
+              "nextCursor",
+              "profilesStatus",
+              "accounts"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "available",
+                  "unavailable"
+                ]
+              },
+              "nextCursor": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Continuation for this signed subject and guild. On an available page, null marks the end. An unavailable page supplies no continuation or absence evidence.",
+                "maxLength": 998,
+                "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]{43}$"
+              },
+              "profilesStatus": {
+                "type": "string",
+                "enum": [
+                  "available",
+                  "unavailable"
+                ]
+              },
+              "accounts": {
+                "type": "array",
+                "maxItems": 20,
+                "items": {
+                  "$ref": "#/components/schemas/MemberAccount"
+                }
+              }
+            }
+          }
+        }
+      },
+      "ObservationFreshness": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "observedAt"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "fresh",
+              "stale",
+              "unknown"
+            ],
+            "description": "`stale` is six hours or older."
+          },
+          "observedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "ClanMemberCount": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "count",
+          "freshness"
+        ],
+        "properties": {
+          "count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Null means no persisted evidence. It is not zero."
+          },
+          "freshness": {
+            "$ref": "#/components/schemas/ObservationFreshness"
+          }
+        }
+      },
+      "ClanDirectoryEntry": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "tag",
+          "name",
+          "shortName",
+          "badge",
+          "leagueLabel",
+          "currentMembers",
+          "observedCwlParticipants"
+        ],
+        "properties": {
+          "tag": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "shortName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "badge": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A single unicode emoji, or null. Custom Discord emoji and other stored text are not published."
+          },
+          "leagueLabel": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "currentMembers": {
+            "$ref": "#/components/schemas/ClanMemberCount"
+          },
+          "observedCwlParticipants": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "required": [
+              "count",
+              "observedAt"
+            ],
+            "description": "Null for FWA. For CWL, players observed in the clan's current event of `season`; a null count means nothing observed.",
+            "properties": {
+              "count": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "observedAt": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              }
+            }
+          }
+        }
+      },
+      "ClanDirectoryResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "apiVersion",
+          "type",
+          "season",
+          "clans",
+          "nextCursor"
+        ],
+        "properties": {
+          "apiVersion": {
+            "type": "string",
+            "const": "v1"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "fwa",
+              "cwl"
+            ]
+          },
+          "season": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Current CWL season (UTC `YYYY-MM`) for type cwl, otherwise null. An unregistered season returns no clans; earlier seasons are never substituted."
+          },
+          "clans": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ClanDirectoryEntry"
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass unchanged as `cursor` for the next page. Null marks the end."
+          }
+        }
+      },
+      "ClanMembersResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "apiVersion",
+          "clan",
+          "currentMembers"
+        ],
+        "properties": {
+          "apiVersion": {
+            "type": "string",
+            "const": "v1"
+          },
+          "clan": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "tag",
+              "name"
+            ],
+            "properties": {
+              "tag": {
+                "type": "string"
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "currentMembers": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "status",
+              "freshness",
+              "truncated",
+              "accounts"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "known",
+                  "unknown"
+                ],
+                "description": "`unknown` means an empty `accounts` list is missing evidence, not an empty clan."
+              },
+              "freshness": {
+                "$ref": "#/components/schemas/ObservationFreshness"
+              },
+              "truncated": {
+                "type": "boolean"
+              },
+              "accounts": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "tag",
+                    "name",
+                    "townHall"
+                  ],
+                  "properties": {
+                    "tag": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "townHall": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "RosterSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "type",
+          "title",
+          "clanTag",
+          "lifecycleState",
+          "signupCount",
+          "signupWindow"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "cwl",
+              "fwa"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Always null for FWA rosters."
+          },
+          "clanTag": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lifecycleState": {
+            "type": "string",
+            "enum": [
+              "OPEN",
+              "ACTIVE",
+              "CLOSED"
+            ]
+          },
+          "signupCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "signupWindow": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "required": [
+              "open",
+              "visitorOpensAt",
+              "closesAt"
+            ],
+            "description": "CWL only. FWA rosters publish no timing.",
+            "properties": {
+              "open": {
+                "type": "boolean"
+              },
+              "visitorOpensAt": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              },
+              "closesAt": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              }
+            }
+          }
+        }
+      },
+      "RosterDirectoryResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "apiVersion",
+          "rosters",
+          "nextCursor"
+        ],
+        "properties": {
+          "apiVersion": {
+            "type": "string",
+            "const": "v1"
+          },
+          "rosters": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RosterSummary"
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass unchanged as `cursor` for the next page. Null marks the end."
+          }
+        }
+      },
+      "RosterDetailResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "apiVersion",
+          "roster",
+          "groups",
+          "groupsTruncated",
+          "clanMembership",
+          "cwl",
+          "signups",
+          "nextCursor"
+        ],
+        "properties": {
+          "apiVersion": {
+            "type": "string",
+            "const": "v1"
+          },
+          "roster": {
+            "$ref": "#/components/schemas/RosterSummary"
+          },
+          "groups": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "name",
+                "signupCount"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "FWA rosters publish only the literal built-in names Confirmed and Substitute, otherwise null."
+                },
+                "signupCount": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "maxItems": 50
+          },
+          "groupsTruncated": {
+            "type": "boolean",
+            "description": "True when the roster has more than 50 groups. `groups` is then partial, and a signup's `groupId` may not be listed in it."
+          },
+          "clanMembership": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "required": [
+              "status",
+              "freshness"
+            ],
+            "description": "Evidence behind `currentClanMember`. Null when the roster has no clan.",
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "known",
+                  "unknown"
+                ]
+              },
+              "freshness": {
+                "$ref": "#/components/schemas/ObservationFreshness"
+              }
+            }
+          },
+          "cwl": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "required": [
+              "season",
+              "status",
+              "eventId",
+              "observedParticipantCount",
+              "observedAt"
+            ],
+            "description": "Context from the roster clan's current CWL event, or null for FWA and clanless rosters. A roster records no season, so this does not establish that the roster belongs to `season`.",
+            "properties": {
+              "season": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "observed",
+                  "unknown"
+                ]
+              },
+              "eventId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "observedParticipantCount": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "observedAt": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              }
+            }
+          },
+          "signups": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "playerTag",
+                "playerName",
+                "groupId",
+                "currentClanMember",
+                "observedInCurrentCwlEvent"
+              ],
+              "properties": {
+                "playerTag": {
+                  "type": "string"
+                },
+                "playerName": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "groupId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "currentClanMember": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ],
+                  "description": "In the persisted game roster of the roster clan. Null when unknown."
+                },
+                "observedInCurrentCwlEvent": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ],
+                  "description": "Observed in the event named by `cwl`. False means not observed so far, not that the player did not play. Null when unknown."
+                }
+              }
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass unchanged as `cursor` for the next page. Null marks the end."
+          }
+        }
+      },
+      "CwlClan": {
+        "type": "object",
+        "required": [
+          "tag",
+          "name"
+        ],
+        "properties": {
+          "tag": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "CwlLineupEntry": {
+        "type": "object",
+        "required": [
+          "tag",
+          "name",
+          "townHall",
+          "mapPosition",
+          "attacksUsed",
+          "attacksAvailable",
+          "attacksRemaining"
+        ],
+        "properties": {
+          "tag": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "townHall": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "mapPosition": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "attacksUsed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Null during preparation or when the stored counts are impossible."
+          },
+          "attacksAvailable": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Total attack allowance for the war, not what is left. Null when it disagrees with the stored round allowance."
+          },
+          "attacksRemaining": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Only when the stored start and end times are valid, the observation was made between them and the end has not passed."
+          }
+        }
+      },
+      "CwlRound": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "required": [
+          "roundDay",
+          "phase",
+          "opponent",
+          "preparationStartsAt",
+          "startsAt",
+          "endsAt",
+          "freshness",
+          "lineupFreshness",
+          "teamSize",
+          "lineupComplete",
+          "attacksUsed",
+          "attacksAvailable",
+          "attacksRemaining",
+          "lineup"
+        ],
+        "properties": {
+          "roundDay": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 7
+          },
+          "phase": {
+            "type": "string",
+            "enum": [
+              "preparation",
+              "battle_day",
+              "ended",
+              "unknown"
+            ]
+          },
+          "opponent": {
+            "type": "object",
+            "required": [
+              "tag",
+              "name"
+            ],
+            "properties": {
+              "tag": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "preparationStartsAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "startsAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "endsAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "freshness": {
+            "$ref": "#/components/schemas/ObservationFreshness",
+            "description": "Age of the stored round header."
+          },
+          "lineupFreshness": {
+            "$ref": "#/components/schemas/ObservationFreshness",
+            "description": "Age of the lineup and attack counts. Always unknown for a completed round, whose members carry no observation timestamp."
+          },
+          "teamSize": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "lineupComplete": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "False when the stored lineup does not match the team size; null when the team size is not stored."
+          },
+          "attacksUsed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Total, only for a complete lineup with valid counts."
+          },
+          "attacksAvailable": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Total allowance, under the same rule."
+          },
+          "attacksRemaining": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Total left, only inside an open battle day."
+          },
+          "lineup": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CwlLineupEntry"
+            }
+          }
+        }
+      },
+      "CwlPlanDay": {
+        "type": "object",
+        "required": [
+          "roundDay",
+          "lineupSize",
+          "planned"
+        ],
+        "properties": {
+          "roundDay": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 7
+          },
+          "lineupSize": {
+            "type": "integer"
+          },
+          "planned": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "tag",
+                "name",
+                "assignment"
+              ],
+              "properties": {
+                "tag": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "assignment": {
+                  "type": "string",
+                  "enum": [
+                    "starting",
+                    "substitute"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "CwlRotationResponse": {
+        "type": "object",
+        "required": [
+          "apiVersion",
+          "season",
+          "clan",
+          "eventInstanceId",
+          "status",
+          "plan",
+          "days",
+          "observed"
+        ],
+        "properties": {
+          "apiVersion": {
+            "const": "v1"
+          },
+          "season": {
+            "type": "string",
+            "description": "Current CWL season, YYYY-MM (UTC)."
+          },
+          "clan": {
+            "$ref": "#/components/schemas/CwlClan"
+          },
+          "eventInstanceId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The clan's current event for this season, or null."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "no_event",
+              "no_plan",
+              "planned"
+            ]
+          },
+          "plan": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "version",
+              "createdAt"
+            ],
+            "properties": {
+              "version": {
+                "type": "integer"
+              },
+              "createdAt": {
+                "type": "string",
+                "format": "date-time"
+              }
+            }
+          },
+          "days": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CwlPlanDay"
+            },
+            "maxItems": 7
+          },
+          "observed": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "roundDay",
+              "status",
+              "source",
+              "round"
+            ],
+            "properties": {
+              "roundDay": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 7
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "observed",
+                  "unknown"
+                ]
+              },
+              "source": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "current_round",
+                  "completed_round",
+                  "preparation_snapshot",
+                  null
+                ]
+              },
+              "round": {
+                "$ref": "#/components/schemas/CwlRound"
+              }
+            }
+          }
+        }
+      },
+      "CwlRoundResponse": {
+        "type": "object",
+        "required": [
+          "apiVersion",
+          "season",
+          "clan",
+          "eventInstanceId",
+          "status",
+          "round",
+          "nextPreparation"
+        ],
+        "properties": {
+          "apiVersion": {
+            "const": "v1"
+          },
+          "season": {
+            "type": "string",
+            "description": "Current CWL season, YYYY-MM (UTC)."
+          },
+          "clan": {
+            "$ref": "#/components/schemas/CwlClan"
+          },
+          "eventInstanceId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The clan's current event for this season, or null."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "no_event",
+              "unknown",
+              "preparation",
+              "battle_day",
+              "ended"
+            ]
+          },
+          "round": {
+            "$ref": "#/components/schemas/CwlRound"
+          },
+          "nextPreparation": {
+            "$ref": "#/components/schemas/CwlRound"
+          }
+        }
+      },
+      "CwlParticipantsResponse": {
+        "type": "object",
+        "required": [
+          "apiVersion",
+          "season",
+          "clan",
+          "eventInstanceId",
+          "status",
+          "freshness",
+          "participantCount",
+          "participants",
+          "nextCursor"
+        ],
+        "properties": {
+          "apiVersion": {
+            "const": "v1"
+          },
+          "season": {
+            "type": "string",
+            "description": "Current CWL season, YYYY-MM (UTC)."
+          },
+          "clan": {
+            "$ref": "#/components/schemas/CwlClan"
+          },
+          "eventInstanceId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The clan's current event for this season, or null."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "no_event",
+              "unknown",
+              "observed"
+            ]
+          },
+          "freshness": {
+            "$ref": "#/components/schemas/ObservationFreshness"
+          },
+          "participantCount": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "participants": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "tag",
+                "name",
+                "townHall",
+                "observedLineupDays",
+                "lastObservedRoundDay"
+              ],
+              "properties": {
+                "tag": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "townHall": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "observedLineupDays": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Days observed in a lineup so far."
+                },
+                "lastObservedRoundDay": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                }
+              }
+            },
+            "maxItems": 100
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       }

@@ -5,6 +5,7 @@ import {
   parseCompoRefreshCustomIdForTest,
 } from "../src/commands/Compo";
 import { CompoAdviceService } from "../src/services/CompoAdviceService";
+import { readyAdvice } from "./helpers/compoAdviceResultFixture";
 
 function makeMessageComponents() {
   const select = new StringSelectMenuBuilder()
@@ -40,13 +41,9 @@ function makeInteraction(input?: { userId?: string; selected?: string }) {
 }
 
 describe("handleCompoAdviceClanSelectMenuInteraction", () => {
-  it("switches clans while preserving actual custom band state", async () => {
-    const refreshAdviceSpy = vi
-      .spyOn(CompoAdviceService.prototype, "refreshAdvice")
-      .mockResolvedValue({
-        kind: "ready",
-        mode: "actual",
-        selectedView: "custom",
+  it("switches clans from a message that still carries old view state", async () => {
+    const refreshAdviceSpy = vi.spyOn(CompoAdviceService.prototype, "refreshAdvice").mockResolvedValue(
+      readyAdvice({
         trackedClanTags: ["#AAA111", "#BBB222"],
         trackedClanChoices: [
           { tag: "#AAA111", name: "Alpha Clan" },
@@ -54,50 +51,8 @@ describe("handleCompoAdviceClanSelectMenuInteraction", () => {
         ],
         clanTag: "#BBB222",
         clanName: "Beta Clan",
-        memberCount: 50,
-        rushedCount: 0,
-        refreshLine: null,
-        summary: {
-          mode: "actual",
-          view: "custom",
-          viewLabel: "Custom",
-          heatMapRefs: [
-            { weightMinInclusive: 0, weightMaxInclusive: 9_999_999 },
-          ],
-          currentProjection: {
-            memberCount: 50,
-            selectedHeatMapRef: {
-              weightMinInclusive: 0,
-              weightMaxInclusive: 9_999_999,
-            },
-            deltaByBucket: {
-              TH18: 0,
-              TH17: 0,
-              TH16: 0,
-              TH15: 0,
-              TH14: 0,
-              "<=TH13": 0,
-            },
-          } as any,
-          targetDeltaByBucket: {
-            TH18: 0,
-            TH17: 0,
-            TH16: 0,
-            TH15: 0,
-            TH14: 0,
-            "<=TH13": 0,
-          },
-          currentScore: 0,
-          currentBandLabel: "1,000,000 - 2,000,000",
-          recommendationText: "Add TH17",
-          resultingScore: 0,
-          resultingBandLabel: "1,000,000 - 2,000,000",
-          alternateTexts: [],
-          statusText: null,
-          selectedCustomBandIndex: 1,
-          customBandCount: 3,
-        } as any,
-      } as never);
+      }),
+    );
     const interaction = makeInteraction();
 
     await handleCompoAdviceClanSelectMenuInteraction(interaction);
@@ -106,19 +61,39 @@ describe("handleCompoAdviceClanSelectMenuInteraction", () => {
       guildId: "guild-1",
       targetTag: "BBB222",
       mode: "actual",
-      view: "custom",
-      customBandIndex: 1,
     });
     expect(interaction.update).toHaveBeenCalled();
-    expect(interaction.editReply).toHaveBeenCalled();
     const payload = interaction.editReply.mock.calls[0]?.[0];
     const customIds = JSON.stringify(payload?.components ?? []);
-    expect(customIds).toContain(
-      "compo-refresh:advice-clan:user-1:actual:BBB222:custom:3:1",
+    expect(customIds).toContain("compo-refresh:advice-clan:user-1:actual:BBB222:auto:0:0");
+    expect(customIds).not.toContain("advice-band");
+  });
+
+  it.each([
+    ["private", 64, true],
+    ["public", 0, false],
+    ["unknown visibility", undefined, false],
+  ])("names players after a clan switch only on a %s message", async (_label, flags, named) => {
+    vi.spyOn(CompoAdviceService.prototype, "refreshAdvice").mockResolvedValue(
+      readyAdvice({
+        reference: { status: "ELIGIBLE", ageDays: 2, rosterCount: 120, totalWeightRange: null },
+        completion: {
+          status: "UNKNOWN",
+          reason: "unknown_weight",
+          current: null,
+          facts: { unknownWeightPlayerTags: ["#P1"], fallbackWeightPlayerTags: [] },
+        } as never,
+        playerNames: { "#P1": "Demo Member" },
+      }),
     );
-    expect(customIds).toContain(
-      "compo-refresh:advice-band:user-1:BBB222:3:1:prev",
-    );
+    const interaction = makeInteraction();
+    interaction.message.flags = flags;
+
+    await handleCompoAdviceClanSelectMenuInteraction(interaction);
+
+    const embed = JSON.stringify(interaction.editReply.mock.calls[0]?.[0]?.embeds);
+    expect(embed.includes("Demo Member")).toBe(named);
+    expect(embed.includes("1 member(s)")).toBe(!named);
   });
 
   it("rejects clan switching when the requester does not match", async () => {

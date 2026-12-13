@@ -861,8 +861,9 @@ function normalizeCwlRotationLineupSize(input: unknown): CwlRotationSupportedExp
 async function loadActivePlan(input: {
   eventInstanceId: string;
   clanTag: string;
+  db?: Prisma.TransactionClient;
 }) {
-  return prisma.cwlRotationPlan.findFirst({
+  return (input.db ?? prisma).cwlRotationPlan.findFirst({
     where: {
       eventInstanceId: input.eventInstanceId,
       clanTag: input.clanTag,
@@ -2941,6 +2942,45 @@ export class CwlRotationService {
   }
 
   /** Purpose: expose one active plan with ordered day/member assignments for command rendering. */
+  /**
+   * Purpose: read the active plan of one already resolved event without weights, warnings or
+   * metadata. Version selection is the same as every other plan reader.
+   */
+  async readActivePlanAssignments(input: {
+    clanTag: string;
+    season: string;
+    eventInstanceId: string;
+    db?: Prisma.TransactionClient;
+  }) {
+    const db = input.db ?? prisma;
+    const plan = await loadActivePlan({
+      eventInstanceId: input.eventInstanceId,
+      clanTag: input.clanTag,
+      db,
+    });
+    if (!plan || plan.season !== input.season) return null;
+    const days = await db.cwlRotationPlanDay.findMany({
+      where: { planId: plan.id, roundDay: { gte: 1, lte: 7 } },
+      orderBy: { roundDay: "asc" },
+      take: 7,
+      select: {
+        roundDay: true,
+        lineupSize: true,
+        members: {
+          orderBy: [{ assignmentOrder: "asc" }, { playerName: "asc" }, { playerTag: "asc" }],
+          take: 50,
+          select: { playerTag: true, playerName: true, assignmentOrder: true },
+        },
+      },
+    });
+    return {
+      version: plan.version,
+      createdAt: plan.createdAt,
+      excludedPlayerTags: plan.excludedPlayerTags,
+      days,
+    };
+  }
+
   async getActivePlanView(input: {
     clanTag: string;
     season?: string;

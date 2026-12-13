@@ -2,6 +2,7 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import http, { IncomingMessage, ServerResponse } from "node:http";
 import { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
+import type { Client } from "discord.js";
 import type { Command } from "../../Command";
 import { dozzleLog } from "../../helper/dozzleLogger";
 import { isMirrorPollingMode } from "../PollingModeService";
@@ -13,6 +14,24 @@ import {
   FwaLayoutsReader,
   parseFwaLayoutsQuery,
 } from "./fwaLayoutsResource";
+import {
+  buildMemberContextResponse,
+  readMembership,
+  type MemberContextDependencies,
+} from "./memberContextResource";
+import { buildClanDirectoryResponse, parseClanDirectoryQuery } from "./clanResource";
+import { matchCwlRoute } from "./cwlRoutes";
+import { matchRosterRoute, type MemberRestrictedRoute } from "./rosterRoutes";
+import {
+  createMemberCursor,
+  createMemberIdentityVerifier,
+  MEMBER_CONTEXT_PATH,
+  MEMBER_IDENTITY_HEADER,
+  resolveMemberApiConfig,
+  resolveDisclosureRoleIds,
+  ROSTER_IDENTITY_SCOPE,
+  type MemberApiConfig,
+} from "./memberIdentity";
 
 const MIN_KEY_LENGTH = 32;
 const MAX_KEYS = 4;
@@ -47,10 +66,14 @@ export const DUSK_API_DEFAULT_LIMITS: DuskApiLimits = {
 
 export type DuskApiRequestLog = {
   requestId: string;
-  route: "commands" | "fwa_layouts" | "unmatched";
+  route:
+    | "commands" | "fwa_layouts" | "clans" | "members_me"
+    | "clan_members" | "rosters" | "roster_detail"
+    | "cwl_rotation" | "cwl_round" | "cwl_participants" | "unmatched";
   status: number;
   code: ApiErrorCode | "ok";
   durationMs: number;
+  unavailableSources?: ("discord" | "links" | "profiles")[];
 };
 
 export type DuskApiDependencies = {
@@ -59,6 +82,13 @@ export type DuskApiDependencies = {
   commands: readonly Command[];
   limits?: Partial<DuskApiLimits>;
   layoutsReader?: FwaLayoutsReader;
+  /** Member-restricted roster and CWL routes exist only when their own allowlist is configured. */
+  memberContext?: {
+    config: MemberApiConfig;
+    readers: MemberContextDependencies;
+    rosterRoleIds?: readonly string[];
+    cwlRoleIds?: readonly string[];
+  };
   now?: () => Date;
   recordRequest?: (entry: DuskApiRequestLog) => void;
 };
@@ -119,15 +149,17 @@ function createWindowCounter(limit: number, now: () => Date) {
 
 /** Purpose: emit one privacy-safe record per request: no credential, query, address or payload. */
 function recordRequestTelemetry(entry: DuskApiRequestLog): void {
-  const line = `[dusk-api] event=request request_id=${entry.requestId} route=${entry.route} status=${entry.status} code=${entry.code} duration_ms=${entry.durationMs}`;
-  if (entry.status >= 500) dozzleLog.warn(line);
+  const unavailable = entry.unavailableSources?.join(",");
+  const line = `[dusk-api] event=request request_id=${entry.requestId} route=${entry.route} status=${entry.status} code=${entry.code} duration_ms=${entry.durationMs}` +
+    (unavailable ? ` unavailable_sources=${unavailable}` : "");
+  if (entry.status >= 500 || unavailable) dozzleLog.warn(line);
   else dozzleLog.debug(line);
   TelemetryIngestService.getInstance().recordApiTiming({
     namespace: "dusk_api",
     operation: entry.route,
     source: "api",
-    status: entry.status < 400 ? "success" : "failure",
-    errorCode: entry.code === "ok" ? null : entry.code,
+    status: entry.status < 400 && !unavailable ? "success" : "failure",
+    errorCode: entry.code === "ok" ? unavailable ?? null : entry.code,
     timeout: entry.code === "timeout",
     durationMs: entry.durationMs,
   });
@@ -146,6 +178,12 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
   const keyDigests = dependencies.keys.map(digest);
   const keyCounters = keyDigests.map(() => createWindowCounter(limits.requestsPerMinute, now));
   const failedAuthCounter = createWindowCounter(limits.failedAuthPerMinute, now);
+  const memberContext = dependencies.memberContext;
+  const memberAuthorization = memberContext && !dependencies.keys.includes(memberContext.config.key) ? {
+    keyDigest: digest(memberContext.config.key),
+    rateLimit: createWindowCounter(limits.requestsPerMinute, now),
+    verifyIdentity: createMemberIdentityVerifier(memberContext.config),
+  } : undefined;
   let inFlight = 0;
 
   // The registry is fixed for the life of the process, so the directory is built once.
@@ -170,6 +208,19 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
         return loadCommands;
       },
     },
+    "/api/v1/clans": {
+      name: "clans" as const,
+      /** Purpose: validate filters before any database work is scheduled. */
+      prepare(params: URLSearchParams): () => Promise<unknown> {
+        const at = now();
+        const query = parseClanDirectoryQuery(params, at);
+        return () => readOrUnavailable(
+          "clans_read_failed",
+          "Clan data is temporarily unavailable.",
+          () => buildClanDirectoryResponse(query, at),
+        );
+      },
+    },
     "/api/v1/fwa/layouts": {
       name: "fwa_layouts" as const,
       /** Purpose: validate filters before any database work is scheduled. */
@@ -189,26 +240,52 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
     },
   };
 
-  /** Purpose: reject a missing or unrecognized bearer credential and apply per-credential limits. */
-  function authorize(request: IncomingMessage): void {
-    const match = /^Bearer ([\x21-\x7e]+)$/i.exec(request.headers.authorization ?? "");
-    const presented = match ? digest(match[1]) : null;
-    const keyIndex = presented
-      ? keyDigests.findIndex((expected) => timingSafeEqual(expected, presented))
-      : -1;
-    if (keyIndex < 0) {
-      // A separate bucket, so bad credentials cannot exhaust a valid caller's allowance.
-      const retryAfter = failedAuthCounter();
-      if (retryAfter !== null) {
-        throw new ApiError(429, "rate_limited", "Too many requests.", {
-          "Retry-After": String(retryAfter),
-        });
-      }
-      throw new ApiError(401, "unauthorized", "A valid service credential is required.", {
-        "WWW-Authenticate": "Bearer",
-      });
+  /** Purpose: run a database read, reporting failure by error class only. */
+  async function readOrUnavailable<T>(event: string, message: string, read: () => Promise<T>): Promise<T> {
+    try {
+      return await read();
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      // Database messages can include connection details.
+      const kind = (error as { code?: string })?.code ?? (error as Error)?.name ?? "unknown";
+      dozzleLog.error(`[dusk-api] event=${event} error=${kind}`);
+      throw new ApiError(503, "data_unavailable", message);
     }
-    const retryAfter = keyCounters[keyIndex]();
+  }
+
+  /** Purpose: serve a restricted route only after a fresh check of a role approved for that data. */
+  async function readForApprovedMember(route: MemberRestrictedRoute, params: URLSearchParams, userId: string) {
+    const { config, readers, rosterRoleIds = [], cwlRoleIds = [] } = memberContext!;
+    const cwl = route.disclosure === "cwl";
+    const read = route.prepare(params, config.guildId);
+    return runBounded(async () => {
+      const membership = await readMembership(readers.client, {
+        guildId: config.guildId, userId, roleIds: cwl ? cwlRoleIds : rosterRoleIds, now,
+      }).catch(() => null);
+      if (!membership || membership.status === "unavailable") {
+        throw new ApiError(503, "data_unavailable", "Membership could not be verified.");
+      }
+      if (membership.status !== "member" || membership.roles.length === 0) {
+        throw new ApiError(403, "forbidden", `This member may not read ${cwl ? "CWL data" : "rosters"}.`);
+      }
+      return readOrUnavailable(
+        cwl ? "cwl_read_failed" : "roster_read_failed",
+        `${cwl ? "CWL" : "Roster"} data is temporarily unavailable.`,
+        () => read(now()),
+      );
+    });
+  }
+
+  /** Purpose: cap rejected authentications without sharing the valid caller's allowance. */
+  function rejectAuthentication(): never {
+    enforceRateLimit(failedAuthCounter());
+    throw new ApiError(401, "unauthorized", "Valid credentials for this endpoint are required.", {
+      "WWW-Authenticate": "Bearer",
+    });
+  }
+
+  /** Purpose: apply the caller's fixed-window allowance. */
+  function enforceRateLimit(retryAfter: number | null): void {
     if (retryAfter !== null) {
       throw new ApiError(429, "rate_limited", "Too many requests.", {
         "Retry-After": String(retryAfter),
@@ -216,8 +293,34 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
     }
   }
 
+  /** Purpose: enforce that general and member credentials are accepted only for their own routes. */
+  function authorize(request: IncomingMessage, isMemberRoute: boolean): void {
+    const match = /^Bearer ([\x21-\x7e]+)$/i.exec(request.headers.authorization ?? "");
+    const presented = match ? digest(match[1]) : null;
+    if (isMemberRoute && memberAuthorization) {
+      if (
+        request.headersDistinct.authorization?.length !== 1 ||
+        !presented || !timingSafeEqual(memberAuthorization.keyDigest, presented)
+      ) rejectAuthentication();
+      enforceRateLimit(memberAuthorization.rateLimit());
+      return;
+    }
+
+    const keyIndex = presented
+      ? keyDigests.findIndex((expected) => timingSafeEqual(expected, presented))
+      : -1;
+    if (keyIndex < 0) {
+      // A separate bucket, so bad credentials cannot exhaust a valid caller's allowance.
+      enforceRateLimit(failedAuthCounter());
+      throw new ApiError(401, "unauthorized", "A valid service credential is required.", {
+        "WWW-Authenticate": "Bearer",
+      });
+    }
+    enforceRateLimit(keyCounters[keyIndex]());
+  }
+
   /** Purpose: run one read under the concurrency cap and response deadline. */
-  async function runBounded(work: () => Promise<unknown>): Promise<unknown> {
+  async function runBounded<T>(work: () => Promise<T>): Promise<T> {
     if (inFlight >= limits.maxConcurrent) {
       throw new ApiError(503, "overloaded", "The API is busy. Retry shortly.", {
         "Retry-After": "1",
@@ -225,7 +328,7 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
     }
     inFlight += 1;
     // The slot is held until the work settles, even after a timeout, so slow reads cannot pile up.
-    const running = work().finally(() => {
+    const running = Promise.resolve().then(work).finally(() => {
       inFlight -= 1;
     });
     let timer: NodeJS.Timeout | undefined;
@@ -250,6 +353,7 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
     let route: DuskApiRequestLog["route"] = "unmatched";
     let status = 200;
     let code: DuskApiRequestLog["code"] = "ok";
+    const unavailableSources: NonNullable<DuskApiRequestLog["unavailableSources"]> = [];
     let body: string;
     response.setHeader("Content-Type", "application/json; charset=utf-8");
     response.setHeader("Cache-Control", "no-store");
@@ -268,29 +372,66 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
         response.setHeader("Connection", "close");
         throw new ApiError(413, "payload_too_large", "Request bodies are not accepted.");
       }
-      authorize(request);
-      if (!target.startsWith("/")) {
-        throw new ApiError(400, "invalid_request", "The request target must be a path.");
+      const pathname = target.split("?")[0];
+      const isMemberRoute = pathname === MEMBER_CONTEXT_PATH;
+      const restrictedRoute =
+        (memberContext?.rosterRoleIds?.length ? matchRosterRoute(pathname) : null) ??
+        (memberContext?.cwlRoleIds?.length ? matchCwlRoute(pathname) : null);
+      if (isMemberRoute) route = "members_me";
+      if (restrictedRoute) route = restrictedRoute.name;
+      authorize(request, isMemberRoute || restrictedRoute !== null);
+      if ((isMemberRoute || restrictedRoute) && memberContext && memberAuthorization) {
+        if (request.method !== "GET") {
+          throw new ApiError(405, "method_not_allowed", "Only GET is supported.", { Allow: "GET" });
+        }
+        const tokens = request.headersDistinct[MEMBER_IDENTITY_HEADER.toLowerCase()];
+        const userId = memberAuthorization.verifyIdentity(
+          tokens?.length === 1 ? tokens[0] : undefined,
+          now(),
+          restrictedRoute ? ROSTER_IDENTITY_SCOPE : undefined,
+        );
+        if (!userId) rejectAuthentication();
+        if (restrictedRoute) {
+          const params = new URLSearchParams(target.slice(pathname.length));
+          body = `${JSON.stringify(await readForApprovedMember(restrictedRoute, params, userId))}\n`;
+        } else {
+          const cursor = createMemberCursor(memberContext.config, userId);
+          const after = cursor.decode(target);
+          const result = await runBounded(() => buildMemberContextResponse({
+            guildId: memberContext.config.guildId,
+            roleIds: memberContext.config.roleIds,
+            userId,
+            now,
+            after,
+            encodeCursor: cursor.encode,
+          }, memberContext.readers));
+          if (result.discord.status === "unavailable") unavailableSources.push("discord");
+          if (result.links.status === "unavailable") unavailableSources.push("links");
+          else if (result.links.profilesStatus === "unavailable") unavailableSources.push("profiles");
+          body = `${JSON.stringify(result)}\n`;
+        }
+      } else {
+        if (!target.startsWith("/")) {
+          throw new ApiError(400, "invalid_request", "The request target must be a path.");
+        }
+        const url = new URL(`http://localhost${target}`);
+        const matched = Object.prototype.hasOwnProperty.call(routes, url.pathname)
+          ? routes[url.pathname as keyof typeof routes]
+          : null;
+        if (!matched) throw new ApiError(404, "not_found", "Unknown API route.");
+        route = matched.name;
+        if (request.method !== "GET") {
+          throw new ApiError(405, "method_not_allowed", "Only GET is supported.", { Allow: "GET" });
+        }
+        body = `${JSON.stringify(await runBounded(matched.prepare(url.searchParams)))}\n`;
       }
-      const url = new URL(`http://localhost${target}`);
-      const matched = Object.prototype.hasOwnProperty.call(routes, url.pathname)
-        ? routes[url.pathname as keyof typeof routes]
-        : null;
-      if (!matched) throw new ApiError(404, "not_found", "Unknown API route.");
-      route = matched.name;
-      if (request.method !== "GET") {
-        throw new ApiError(405, "method_not_allowed", "Only GET is supported.", { Allow: "GET" });
-      }
-      body = `${JSON.stringify(await runBounded(matched.prepare(url.searchParams)))}\n`;
     } catch (error) {
       const failure =
         error instanceof ApiError
           ? error
           : new ApiError(500, "internal_error", "The request could not be completed.");
       if (!(error instanceof ApiError)) {
-        dozzleLog.error(
-          `[dusk-api] event=request_failed request_id=${requestId} error=${(error as Error)?.name ?? "unknown"}`,
-        );
+        dozzleLog.error(`[dusk-api] event=request_failed request_id=${requestId} route=${route}`);
       }
       status = failure.status;
       code = failure.code;
@@ -301,7 +442,10 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
     response.statusCode = status;
     response.end(body);
     try {
-      record({ requestId, route, status, code, durationMs: Date.now() - startedAt });
+      record({
+        requestId, route, status, code, durationMs: Date.now() - startedAt,
+        ...(unavailableSources.length > 0 ? { unavailableSources } : {}),
+      });
     } catch {
       // Telemetry must never affect a response.
     }
@@ -323,7 +467,7 @@ function handleClientError(error: NodeJS.ErrnoException, socket: Duplex): void {
   const requestId = randomUUID();
   const body = errorBody(code, message, requestId);
   socket.end(
-    `HTTP/1.1 ${statusLine}\r\nContent-Type: application/json; charset=utf-8\r\nX-Request-Id: ${requestId}\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+    `HTTP/1.1 ${statusLine}\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nX-Request-Id: ${requestId}\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
   );
 }
 
@@ -349,6 +493,7 @@ export function createDuskApiServer(dependencies: DuskApiDependencies): http.Ser
 export function startDuskApiServer(
   env: NodeJS.ProcessEnv,
   commands: readonly Command[],
+  client?: Client,
 ): http.Server | null {
   const config = resolveDuskApiConfigFromEnv(env);
   if (!config.enabled) return null;
@@ -361,7 +506,30 @@ export function startDuskApiServer(
     return null;
   }
 
-  const server = createDuskApiServer({ keys: config.keys, commands });
+  const memberConfig = resolveMemberApiConfig(env, config.keys);
+  if (memberConfig === "invalid_config" || (memberConfig && !client)) {
+    dozzleLog.warn("[dusk-api] event=member_context_disabled reason=invalid_config");
+  }
+  /** Purpose: read one disclosure allowlist, reporting a bad value without its content. */
+  const roleIdsFor = (
+    name: "DUSK_API_ROSTER_ROLE_IDS" | "DUSK_API_CWL_ROLE_IDS",
+    disabledEvent: "roster_access_disabled" | "cwl_access_disabled",
+    guildId: string,
+  ): readonly string[] | undefined => {
+    const roleIds = resolveDisclosureRoleIds(env, name, guildId);
+    if (roleIds !== "invalid_config") return roleIds ?? undefined;
+    dozzleLog.warn(`[dusk-api] event=${disabledEvent} reason=invalid_config`);
+    return undefined;
+  };
+  const memberContext = memberConfig && memberConfig !== "invalid_config" && client
+    ? {
+        config: memberConfig,
+        readers: { client },
+        rosterRoleIds: roleIdsFor("DUSK_API_ROSTER_ROLE_IDS", "roster_access_disabled", memberConfig.guildId),
+        cwlRoleIds: roleIdsFor("DUSK_API_CWL_ROLE_IDS", "cwl_access_disabled", memberConfig.guildId),
+      }
+    : undefined;
+  const server = createDuskApiServer({ keys: config.keys, commands, memberContext });
   server.on("error", (error: NodeJS.ErrnoException) => {
     dozzleLog.error(`[dusk-api] event=listener_error code=${error.code ?? "unknown"}`);
   });

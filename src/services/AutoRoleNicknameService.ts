@@ -33,6 +33,14 @@ export type AutoRoleNicknameRenderInput = {
   linkedAccounts: PlayerLinkWithTrust[];
   playerCurrentByTag: Map<string, PlayerCurrentLike>;
   trackedClans: AutoRoleNicknameTrackedClanLike[];
+  /** Built from the same tracked clans; derived here when omitted. */
+  trackedClanIndex?: AutoRoleNicknameTrackedClanIndex;
+};
+
+export type AutoRoleNicknameTrackedClanIndex = {
+  byTag: ReadonlyMap<string, NormalizedTrackedClan>;
+  /** Lower-cased labels that may be stripped from the end of a nickname. */
+  stripLabels: ReadonlySet<string>;
 };
 
 export type AutoRoleNicknameRenderResult = {
@@ -202,17 +210,10 @@ type TrackedClanSuffixRange = {
 
 function findTrailingTrackedClanSuffixRange(
   input: string,
-  trackedClanLabels: string[],
+  trackedLabelSet: ReadonlySet<string>,
 ): TrackedClanSuffixRange | null {
   const normalizedInput = String(input ?? "");
-  if (normalizedInput.trim().length === 0 || trackedClanLabels.length === 0) {
-    return null;
-  }
-
-  const trackedLabelSet = new Set(
-    trackedClanLabels.map((label) => normalizeTrackedClanLabel(label)).filter(Boolean),
-  );
-  if (trackedLabelSet.size === 0) {
+  if (normalizedInput.trim().length === 0 || trackedLabelSet.size === 0) {
     return null;
   }
 
@@ -274,13 +275,13 @@ function findTrailingTrackedClanSuffixRange(
   };
 }
 
-function stripTrailingTrackedClanLabels(input: string, trackedClanLabels: string[]): string {
+function stripTrailingTrackedClanLabels(input: string, stripLabels: ReadonlySet<string>): string {
   const normalized = normalizeText(input) ?? "";
-  if (!normalized || trackedClanLabels.length === 0) {
+  if (!normalized || stripLabels.size === 0) {
     return normalized;
   }
 
-  const suffixRange = findTrailingTrackedClanSuffixRange(normalized, trackedClanLabels);
+  const suffixRange = findTrailingTrackedClanSuffixRange(normalized, stripLabels);
   if (!suffixRange) {
     return normalized;
   }
@@ -309,6 +310,7 @@ function canonicalizeTrackedClanPrefix(input: string): string {
 export function cleanupTrackedClanNickname(
   nickname: string | null | undefined,
   trackedClans: AutoRoleNicknameTrackedClanLike[],
+  trackedClanIndex?: AutoRoleNicknameTrackedClanIndex,
 ): AutoRoleNicknameCleanupResult {
   const trimmedNickname = String(nickname ?? "").trim();
   if (!trimmedNickname) {
@@ -320,7 +322,7 @@ export function cleanupTrackedClanNickname(
 
   const suffixRange = findTrailingTrackedClanSuffixRange(
     trimmedNickname,
-    buildConfiguredTrackedClanStripLabels(trackedClans),
+    (trackedClanIndex ?? buildAutoRoleNicknameTrackedClanIndex(trackedClans)).stripLabels,
   );
   if (!suffixRange) {
     return {
@@ -358,10 +360,25 @@ function buildTrackedClanIndex(trackedClans: AutoRoleNicknameTrackedClanLike[]):
   return index;
 }
 
+/** Purpose: derive the member-independent tracked-clan lookups used to render and clean nicknames. */
+export function buildAutoRoleNicknameTrackedClanIndex(
+  trackedClans: AutoRoleNicknameTrackedClanLike[],
+): AutoRoleNicknameTrackedClanIndex {
+  return {
+    byTag: buildTrackedClanIndex(trackedClans),
+    stripLabels: new Set(
+      buildConfiguredTrackedClanStripLabels(trackedClans)
+        .map((label) => normalizeTrackedClanLabel(label))
+        .filter(Boolean),
+    ),
+  };
+}
+
 /** Purpose: render autorole nickname templates from persisted linked-account and clan context without mutating Discord nicknames yet. */
 export class AutoRoleNicknameService {
   renderNickname(input: AutoRoleNicknameRenderInput): AutoRoleNicknameRenderResult {
-    const trackedClanIndex = buildTrackedClanIndex(input.trackedClans);
+    const index = input.trackedClanIndex ?? buildAutoRoleNicknameTrackedClanIndex(input.trackedClans);
+    const trackedClanIndex = index.byTag;
     const eligibleAccounts = [...input.linkedAccounts]
       .map((account) => ({
         ...account,
@@ -396,9 +413,8 @@ export class AutoRoleNicknameService {
     const primaryClanShort = normalizeText(primaryClan?.shortName) ?? null;
     const template = normalizeNicknameTemplate(input.template) ?? "";
     const discordDisplayName = normalizeText(input.member.displayName ?? input.member.nickname ?? null) ?? "";
-    const configuredTrackedClanStripLabels = buildConfiguredTrackedClanStripLabels(input.trackedClans);
     const discordToken = templateUsesDiscordTrackedClans(template)
-      ? stripTrailingTrackedClanLabels(discordDisplayName, configuredTrackedClanStripLabels)
+      ? stripTrailingTrackedClanLabels(discordDisplayName, index.stripLabels)
       : discordDisplayName;
 
     const tokens: AutoRoleNicknameTokens = {
@@ -475,7 +491,7 @@ export class AutoRoleNicknameService {
 
   private buildTrackedClanLabels(input: {
     accounts: RankedNicknameAccount[];
-    trackedClanIndex: Map<string, NormalizedTrackedClan>;
+    trackedClanIndex: ReadonlyMap<string, NormalizedTrackedClan>;
     primaryClanTag: string | null;
   }): string[] {
     const tags = new Set<string>();

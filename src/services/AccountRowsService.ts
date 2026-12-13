@@ -25,6 +25,11 @@ export type AccountRow = {
   clanState: "known" | "no_clan" | "unknown";
   isTrackedFwaClan: boolean;
   trackedClanSortOrder: number | null;
+  observedAt?: {
+    townHall: Date | null;
+    clan: Date | null;
+    weight: Date | null;
+  };
 };
 
 type PlayerCurrentSnapshot = Awaited<
@@ -45,6 +50,7 @@ type FwaPlayerCatalogRow = {
   playerTag: string;
   latestTownHall: number | null;
   latestKnownWeight: number | null;
+  lastSyncedAt: Date;
 };
 
 type ExternalPlayerWeightCurrentRow = {
@@ -62,11 +68,11 @@ type AccountWeightContext = {
   clanTag: string | null;
   clanName: string | null;
   clanState: "known" | "no_clan" | "unknown";
+  clanObservedAt: Date | null;
   preferredMemberRow: FwaClanMemberCurrentRow | null;
   fwaCatalogRow: FwaPlayerCatalogRow | null;
   playerCurrentWeight: number | null;
-  externalWeight: number | null;
-  deferredWeight: number | null;
+  externalWeightRow: ExternalPlayerWeightCurrentRow | undefined;
   isTrackedFwaClan: boolean;
   trackedClanSortOrder: number | null;
 };
@@ -125,6 +131,7 @@ export async function buildAccountsRows(input: {
   guildId: string;
   linkedNameByTag: Map<string, string>;
   tags: string[];
+  includeObservations?: boolean;
 }): Promise<AccountRow[]> {
   const [playerCurrentByTag, activity, fwaMemberRows, fwaCatalogRows, externalWeightRows] =
     await Promise.all([
@@ -149,6 +156,7 @@ export async function buildAccountsRows(input: {
           playerTag: true,
           latestTownHall: true,
           latestKnownWeight: true,
+          lastSyncedAt: true,
         },
       }),
       prisma.externalPlayerWeightCurrent.findMany({
@@ -186,6 +194,7 @@ export async function buildAccountsRows(input: {
       playerTag,
       latestTownHall: normalizePositiveInteger(row.latestTownHall),
       latestKnownWeight: normalizePositiveInteger(row.latestKnownWeight),
+      lastSyncedAt: row.lastSyncedAt,
     });
   }
 
@@ -279,11 +288,13 @@ export async function buildAccountsRows(input: {
       clanTag: clanState === "known" ? clanTag : null,
       clanName: clanState === "known" ? clanName : null,
       clanState,
+      // PlayerCurrent can combine fields from different observations. Activity's
+      // lastSeenAt describes activity, so neither supplies clan observation time.
+      clanObservedAt: preferredTrackedMemberRow?.sourceSyncedAt ?? null,
       preferredMemberRow,
       fwaCatalogRow,
       playerCurrentWeight: normalizePositiveInteger(playerCurrent?.currentWeight),
-      externalWeight: externalWeightByTag.get(tag)?.weight ?? null,
-      deferredWeight: null,
+      externalWeightRow: externalWeightByTag.get(tag),
       isTrackedFwaClan,
       trackedClanSortOrder,
     };
@@ -302,8 +313,8 @@ export async function buildAccountsRows(input: {
     const deferredWeight = normalizePositiveInteger(
       deferredWeightByClanAndPlayerTag.get(clanKey)?.get(context.tag) ?? null,
     );
-    const townHall =
-      normalizePositiveInteger(context.playerCurrent?.townHall) ??
+    const currentTownHall = normalizePositiveInteger(context.playerCurrent?.townHall);
+    const townHall = currentTownHall ??
       context.preferredMemberRow?.townHall ??
       context.fwaCatalogRow?.latestTownHall ??
       null;
@@ -313,11 +324,27 @@ export async function buildAccountsRows(input: {
         { source: "FwaPlayerCatalog", weight: context.fwaCatalogRow?.latestKnownWeight },
       ],
       overrideCandidates: [
-        { source: "ExternalPlayerWeightCurrent", weight: context.externalWeight },
+        { source: "ExternalPlayerWeightCurrent", weight: context.externalWeightRow?.weight },
         { source: "WeightInputDeferment", weight: deferredWeight },
       ],
       fallbackCandidates: [{ source: "PlayerCurrent", weight: context.playerCurrentWeight }],
     });
+
+    const weightObservations: Partial<Record<NonNullable<AccountRow["weightSource"]>, Date | null>> = {
+      FwaPlayerCatalog: context.fwaCatalogRow?.lastSyncedAt,
+      ExternalPlayerWeightCurrent: context.externalWeightRow?.measuredAt,
+    };
+    const observedAt = input.includeObservations ? {
+      townHall: currentTownHall !== null
+        ? null
+        : context.preferredMemberRow?.townHall != null
+          ? context.preferredMemberRow.sourceSyncedAt
+          : context.fwaCatalogRow?.lastSyncedAt ?? null,
+      clan: context.clanObservedAt,
+      // Clan roster refreshes can retain weight and PlayerCurrent hydrates its
+      // weight and measurement time independently.
+      weight: weight.resolvedWeightSource ? weightObservations[weight.resolvedWeightSource] ?? null : null,
+    } : undefined;
 
     return {
       tag: context.tag,
@@ -335,6 +362,7 @@ export async function buildAccountsRows(input: {
       clanState: context.clanState,
       isTrackedFwaClan: context.isTrackedFwaClan,
       trackedClanSortOrder: context.trackedClanSortOrder,
+      ...(observedAt ? { observedAt } : {}),
     };
   });
 }

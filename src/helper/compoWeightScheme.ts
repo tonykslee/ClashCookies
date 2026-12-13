@@ -219,6 +219,16 @@ export function deriveSchemeDisplayColumns(scheme: CompoWeightScheme): readonly 
   });
 }
 
+/**
+ * The town hall a factual bucket is named for, used only to spot a member whose town hall is above it. Null when the
+ * scheme does not define the bucket or its id names no town hall.
+ */
+export function getSchemeImpliedTownHall(scheme: CompoWeightScheme, bucket: string): number | null {
+  if (!scheme.bands.some((band) => band.bucket === bucket)) return null;
+  const match = /^TH(\d+)(?:_OR_LOWER)?$/.exec(bucket);
+  return match ? Number(match[1]) : null;
+}
+
 /** Collapse a factual bucket id to its compact display group, or null when the scheme does not define it. */
 export function getSchemeDisplayGroup(scheme: CompoWeightScheme, bucket: string): string | null {
   return scheme.bands.find((band) => band.bucket === bucket)?.displayGroupId ?? null;

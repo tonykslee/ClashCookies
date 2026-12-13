@@ -57,6 +57,9 @@ export class NativeHeatMapRefPopulationService {
       where: { profileId_policyVersion: { profileId, policyVersion } },
     });
     if (!head?.generationId) return unknown("native_head_unavailable");
+    if (head.generationProfileId !== profileId || head.generationPolicyVersion !== policyVersion) {
+      return unknown("native_head_profile_policy_mismatch");
+    }
     // Generations, their lineage and observations are immutable, so these reads stay consistent with the head read.
     const generation = await this.db.nativeHeatMapReferenceGeneration.findUnique({
       where: { generationId: head.generationId },

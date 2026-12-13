@@ -5,6 +5,8 @@ import { CompoPlaceService } from "../src/services/CompoPlaceService";
 import { CompoReplacementService } from "../src/services/CompoReplacementService";
 import { CompoFillService } from "../src/services/CompoFillService";
 import { InactiveWarService } from "../src/services/InactiveWarService";
+import { CompoOperationalReferenceService } from "../src/services/CompoOperationalReferenceService";
+import { ladderReference } from "./helpers/compoPlacementFixture";
 import { installLegacyHeatMapRefBucketTargetMock } from "./heatMapRefTestHelpers";
 
 const prismaMock = vi.hoisted(() => ({
@@ -398,7 +400,9 @@ describe("CompoActualStateService", () => {
       resolvedWeightSource: "member",
     });
 
+    vi.spyOn(CompoOperationalReferenceService.prototype, "load").mockResolvedValue(ladderReference());
     const placement = await new CompoPlaceService().readPlace(145000, "TH15", "guild-1");
+    expect(placement.vacancyCount).toBe(1);
     expect(placement.eligibleClanTags).toEqual(["#AAA111"]);
     expect(placement.embeds[0]?.toJSON().fields?.some((field) =>
       field.name === "Factual observations" && String(field.value).includes("observed 1 TH15"),
@@ -410,8 +414,11 @@ describe("CompoActualStateService", () => {
       bucket: "TH15",
       context,
     });
-    expect(replacement.evaluation.eligibleClanTags).toEqual(["#AAA111"]);
+    // An incomplete clan is offered through its open slots, never through replacing a member.
+    expect(replacement.evaluation.vacancyClanTags).toEqual(["#AAA111"]);
+    expect(replacement.evaluation.eligibleClanTags).toEqual([]);
     expect(replacement.evaluation.status).not.toBe("unavailable");
+    expect(replacement.candidates).toEqual([]);
 
     const fill = await new CompoFillService().readFill("guild-1");
     expect(fill.trackedClanTags).toEqual(["#AAA111"]);

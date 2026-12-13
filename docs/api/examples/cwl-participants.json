@@ -1,0 +1,39 @@
+{
+  "apiVersion": "v1",
+  "season": "2026-12",
+  "clan": {
+    "tag": "#PQLG0289",
+    "name": "Synthetic Dawn"
+  },
+  "eventInstanceId": "synthetic-event-december",
+  "status": "observed",
+  "freshness": {
+    "status": "fresh",
+    "observedAt": "2026-12-05T17:00:00.000Z"
+  },
+  "participantCount": 3,
+  "participants": [
+    {
+      "tag": "#PYLQ0289",
+      "name": "Synthetic Archer",
+      "townHall": 17,
+      "observedLineupDays": 3,
+      "lastObservedRoundDay": 3
+    },
+    {
+      "tag": "#QGRJ2222",
+      "name": "Synthetic Builder",
+      "townHall": 17,
+      "observedLineupDays": 2,
+      "lastObservedRoundDay": 3
+    },
+    {
+      "tag": "#VVVV2222",
+      "name": "Synthetic Cleaner",
+      "townHall": 17,
+      "observedLineupDays": 0,
+      "lastObservedRoundDay": null
+    }
+  ],
+  "nextCursor": null
+}

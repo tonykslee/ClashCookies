@@ -727,6 +727,157 @@ export async function listFwaClanMemberCountsForTags(tags: string[]): Promise<Ma
   return counts;
 }
 
+type ClanDirectoryPosition = { at: Date; key: string };
+
+/** Purpose: page tracked FWA clans in creation order with directory fields only. */
+export async function listFwaClanDirectoryPage(input: {
+  take: number;
+  after?: ClanDirectoryPosition;
+}) {
+  return prisma.trackedClan.findMany({
+    where: input.after
+      ? {
+          OR: [
+            { createdAt: { gt: input.after.at } },
+            { createdAt: input.after.at, tag: { gt: input.after.key } },
+          ],
+        }
+      : {},
+    orderBy: [{ createdAt: "asc" }, { tag: "asc" }],
+    take: input.take,
+    select: { tag: true, name: true, shortName: true, clanBadge: true, createdAt: true },
+  });
+}
+
+export type PersistedClanRosterEvidence = {
+  /** Null when no persisted evidence exists; zero only after a successful sync recorded no members. */
+  count: number | null;
+  observedAt: Date | null;
+};
+
+/** Purpose: read persisted member counts and their last successful sync in two bulk queries. */
+export async function readPersistedClanRosterEvidence(
+  clanTags: string[],
+): Promise<Map<string, PersistedClanRosterEvidence>> {
+  if (clanTags.length === 0) return new Map();
+  const [counts, states] = await Promise.all([
+    listFwaClanMemberCountsForTags(clanTags),
+    prisma.fwaFeedSyncState.findMany({
+      where: { feedType: "CLAN_MEMBERS", scopeType: "CLAN_TAG", scopeKey: { in: clanTags } },
+      select: { scopeKey: true, lastSuccessAt: true, lastRowCount: true },
+    }),
+  ]);
+  const stateByTag = new Map(states.map((state) => [state.scopeKey, state]));
+  return new Map(
+    clanTags.map((tag) => {
+      const state = stateByTag.get(tag);
+      const synced = state?.lastSuccessAt ?? null;
+      return [
+        tag,
+        {
+          count: counts.get(tag) ?? (synced && state?.lastRowCount === 0 ? 0 : null),
+          observedAt: synced,
+        },
+      ];
+    }),
+  );
+}
+
+/** Purpose: resolve a tag only when it is a tracked FWA clan or in the given CWL season registry. */
+export async function findTrackedClanIdentity(input: {
+  tag: string;
+  season: string;
+}): Promise<{ name: string | null } | null> {
+  const fwa = await prisma.trackedClan.findUnique({
+    where: { tag: input.tag },
+    select: { name: true },
+  });
+  if (fwa) return fwa;
+  return prisma.cwlTrackedClan.findUnique({
+    where: { season_tag: { season: input.season, tag: input.tag } },
+    select: { name: true },
+  });
+}
+
+/** Purpose: read one clan's persisted game roster with public game fields only. */
+export async function listPersistedClanMembers(input: { clanTag: string; take: number }) {
+  return prisma.fwaClanMemberCurrent.findMany({
+    where: { clanTag: input.clanTag },
+    orderBy: { playerTag: "asc" },
+    take: input.take,
+    select: { playerTag: true, playerName: true, townHall: true },
+  });
+}
+
+/** Purpose: check which of a bounded set of players are in one clan's persisted game roster. */
+export async function listPersistedClanMemberTags(input: {
+  clanTag: string;
+  playerTags: string[];
+}): Promise<Set<string>> {
+  if (input.playerTags.length === 0) return new Set();
+  const rows = await prisma.fwaClanMemberCurrent.findMany({
+    where: { clanTag: input.clanTag, playerTag: { in: input.playerTags } },
+    select: { playerTag: true },
+  });
+  return new Set(rows.map((row) => row.playerTag));
+}
+
+/**
+ * Purpose: count observed CWL participants in each clan's current event of one season. A clan without
+ * an event or observations is absent, because nothing observed is not an empty roster.
+ */
+export async function readObservedCwlCountsForClanTags(input: {
+  clanTags: string[];
+  season: string;
+}): Promise<Map<string, { eventId: string; count: number; observedAt: Date }>> {
+  const events = await cwlEventResolutionService.resolveCurrentCwlEventSummariesForClanTags(input);
+  if (events.size === 0) return new Map();
+  const groups = await prisma.cwlPlayerClanSeason.groupBy({
+    by: ["eventInstanceId", "cwlClanTag"],
+    where: {
+      eventInstanceId: { in: [...new Set([...events.values()].map((event) => event.id))] },
+      cwlClanTag: { in: [...events.keys()] },
+    },
+    _count: { playerTag: true },
+  });
+  const result = new Map<string, { eventId: string; count: number; observedAt: Date }>();
+  for (const group of groups) {
+    const event = events.get(group.cwlClanTag);
+    if (!event || event.id !== group.eventInstanceId) continue;
+    result.set(group.cwlClanTag, {
+      eventId: event.id,
+      count: group._count.playerTag,
+      observedAt: event.lastObservedAt,
+    });
+  }
+  return result;
+}
+
+/** Purpose: add which of a bounded set of players were observed in one clan's current CWL event. */
+export async function readObservedCwlParticipants(input: {
+  clanTag: string;
+  season: string;
+  playerTags: string[];
+}): Promise<{ eventId: string; count: number; observedAt: Date; observedTags: Set<string> } | null> {
+  const counts = await readObservedCwlCountsForClanTags({
+    clanTags: [input.clanTag],
+    season: input.season,
+  });
+  const observed = counts.get(input.clanTag);
+  if (!observed) return null;
+  const rows = input.playerTags.length === 0
+    ? []
+    : await prisma.cwlPlayerClanSeason.findMany({
+        where: {
+          eventInstanceId: observed.eventId,
+          cwlClanTag: input.clanTag,
+          playerTag: { in: input.playerTags },
+        },
+        select: { playerTag: true },
+      });
+  return { ...observed, observedTags: new Set(rows.map((row) => row.playerTag)) };
+}
+
 /** Purpose: load the minimal FWA tracked-clan list state from persisted clan and member-count rows. */
 export async function loadFwaTrackedClanMinimalListState(): Promise<FwaTrackedClanMinimalListState> {
   const trackedClans = await listFwaTrackedClansForDisplay();

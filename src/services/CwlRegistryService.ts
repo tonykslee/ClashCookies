@@ -339,6 +339,42 @@ export function resolveCurrentCwlSeasonKey(nowMs?: number): string {
   return `${year}-${month}`;
 }
 
+/** Purpose: resolve one exact season registry entry without rolling over or hydrating it. */
+export async function findCwlTrackedClan(input: {
+  season: string;
+  clanTag: string;
+  db?: Prisma.TransactionClient;
+}): Promise<{ name: string | null } | null> {
+  return (input.db ?? prisma).cwlTrackedClan.findUnique({
+    where: { season_tag: { season: input.season, tag: input.clanTag } },
+    select: { name: true },
+  });
+}
+
+/** Purpose: page one season's CWL registry in creation order without rolling over or hydrating it. */
+export async function listCwlClanRegistryPage(input: {
+  season: string;
+  take: number;
+  after?: { at: Date; key: string };
+}) {
+  return prisma.cwlTrackedClan.findMany({
+    where: {
+      season: input.season,
+      ...(input.after
+        ? {
+            OR: [
+              { createdAt: { gt: input.after.at } },
+              { createdAt: input.after.at, tag: { gt: input.after.key } },
+            ],
+          }
+        : {}),
+    },
+    orderBy: [{ createdAt: "asc" }, { tag: "asc" }],
+    take: input.take,
+    select: { tag: true, name: true, leagueLabel: true, createdAt: true },
+  });
+}
+
 /** Purpose: parse one free-form CWL tags input string into normalized valid/invalid/duplicate buckets. */
 export function parseCwlClanTagsInput(rawInput: string): ParsedCwlTagInput {
   const trimmed = String(rawInput ?? "").trim();

@@ -762,12 +762,13 @@ export async function handleClanHealthNavigationButtonInteraction(
         guildId: interaction.guildId,
         targetTag: `#${parsed.clanTag}`,
         mode: "actual",
-        view: "auto",
       });
       await interaction.editReply(
         await buildCompoAdviceResponsePayload({
           advice,
           client: interaction.client,
+          // This button always answers ephemerally.
+          includePlayerNames: true,
         }),
       );
     } else if (parsed.action === "violations") {

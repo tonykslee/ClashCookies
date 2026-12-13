@@ -340,7 +340,11 @@ type CwlPrepSnapshotOwner = CwlActualLineupOwner & {
 
 type CwlDayOwnerResolution =
   | {
-      owner: CwlActualLineupOwner;
+      owner: CwlActualLineupOwner & {
+        teamSize: number | null;
+        attacksPerMember: number;
+        sourceUpdatedAt: Date;
+      };
       source: "current" | "history";
     }
   | {
@@ -835,22 +839,28 @@ function historyMemberRowsMatch(
 async function loadPersistedCwlActualLineup(input: {
   owner: CwlActualLineupOwner;
   memberSource: "current" | "history";
+  /** When set, member rows stored for any other season are left out. */
+  memberSeason?: string;
+  db?: Prisma.TransactionClient;
 }): Promise<CwlActualLineup> {
+  const db = input.db ?? prisma;
   const members =
     input.memberSource === "current"
-      ? await prisma.cwlRoundMemberCurrent.findMany({
+      ? await db.cwlRoundMemberCurrent.findMany({
           where: {
             eventInstanceId: input.owner.eventInstanceId,
             clanTag: input.owner.clanTag,
             roundDay: input.owner.roundDay,
+            ...(input.memberSeason ? { season: input.memberSeason } : {}),
           },
           orderBy: [{ mapPosition: "asc" }, { playerName: "asc" }, { playerTag: "asc" }],
         })
-      : await prisma.cwlRoundMemberHistory.findMany({
+      : await db.cwlRoundMemberHistory.findMany({
           where: {
             eventInstanceId: input.owner.eventInstanceId,
             clanTag: input.owner.clanTag,
             roundDay: input.owner.roundDay,
+            ...(input.memberSeason ? { season: input.memberSeason } : {}),
           },
           orderBy: [{ mapPosition: "asc" }, { playerName: "asc" }, { playerTag: "asc" }],
         });
@@ -908,7 +918,9 @@ async function loadPersistedCwlDayOwner(input: {
   season: string;
   roundDay: number;
   eventInstanceId?: string | null;
+  db?: Prisma.TransactionClient;
 }): Promise<CwlDayOwnerResolution | null> {
+  const db = input.db ?? prisma;
   const eventInstanceId =
     input.eventInstanceId ?? (await cwlEventResolutionService.resolveCurrentCwlEventForClan({
       clanTag: input.clanTag,
@@ -917,14 +929,14 @@ async function loadPersistedCwlDayOwner(input: {
     return null;
   }
 
-  const currentRound = await prisma.currentCwlRound.findUnique({
+  const currentRound = await db.currentCwlRound.findUnique({
     where: { eventInstanceId_clanTag: { eventInstanceId, clanTag: input.clanTag } },
   });
   if (currentRound && currentRound.roundDay === input.roundDay) {
     return { owner: currentRound, source: "current" };
   }
 
-  const historyRound = await prisma.cwlRoundHistory.findUnique({
+  const historyRound = await db.cwlRoundHistory.findUnique({
     where: {
       eventInstanceId_clanTag_roundDay: {
         eventInstanceId,
@@ -937,7 +949,7 @@ async function loadPersistedCwlDayOwner(input: {
     return { owner: historyRound, source: "history" };
   }
 
-  const preparationSnapshot = await prisma.currentCwlPrepSnapshot.findUnique({
+  const preparationSnapshot = await db.currentCwlPrepSnapshot.findUnique({
     where: {
       eventInstanceId_clanTag: { eventInstanceId, clanTag: input.clanTag },
     },
@@ -2445,7 +2457,10 @@ export class CwlStateService {
     clanTag: string;
     season?: string;
     eventInstanceId?: string | null;
+    /** Lets a caller read several owners from one database snapshot. */
+    db?: Prisma.TransactionClient;
   }): Promise<CwlCurrentRoundRecord | null> {
+    const db = input.db ?? prisma;
     const season = input.season ?? resolveCurrentCwlSeasonKey();
     const clanTag = normalizeClanTag(input.clanTag);
     if (!clanTag) return null;
@@ -2455,7 +2470,7 @@ export class CwlStateService {
     });
     if (!eventInstanceId) return null;
 
-    const round = await prisma.currentCwlRound.findUnique({
+    const round = await db.currentCwlRound.findUnique({
       where: {
         eventInstanceId_clanTag: {
           eventInstanceId,
@@ -2465,7 +2480,7 @@ export class CwlStateService {
     });
     if (!round) return null;
 
-    const members = await prisma.cwlRoundMemberCurrent.findMany({
+    const members = await db.cwlRoundMemberCurrent.findMany({
       where: { eventInstanceId, clanTag },
       orderBy: [{ mapPosition: "asc" }, { playerName: "asc" }, { playerTag: "asc" }],
     });
@@ -2507,7 +2522,9 @@ export class CwlStateService {
     clanTag: string;
     season?: string;
     eventInstanceId?: string | null;
+    db?: Prisma.TransactionClient;
   }): Promise<CwlPreparationSnapshotRecord | null> {
+    const db = input.db ?? prisma;
     const season = input.season ?? resolveCurrentCwlSeasonKey();
     const clanTag = normalizeClanTag(input.clanTag);
     if (!clanTag) return null;
@@ -2517,7 +2534,7 @@ export class CwlStateService {
     });
     if (!eventInstanceId) return null;
 
-    const snapshot = await prisma.currentCwlPrepSnapshot.findUnique({
+    const snapshot = await db.currentCwlPrepSnapshot.findUnique({
       where: {
         eventInstanceId_clanTag: {
           eventInstanceId,
@@ -2603,6 +2620,18 @@ export class CwlStateService {
     roundDay: number;
     eventInstanceId?: string | null;
   }): Promise<CwlActualLineup | null> {
+    return (await this.getDayObservation(input))?.lineup ?? null;
+  }
+
+  /** Purpose: load one day's lineup with the persisted owner it came from, applying owner precedence. */
+  async getDayObservation(input: {
+    clanTag: string;
+    season?: string;
+    roundDay: number;
+    eventInstanceId?: string | null;
+    memberSeason?: string;
+    db?: Prisma.TransactionClient;
+  }) {
     const season = input.season ?? resolveCurrentCwlSeasonKey();
     const clanTag = normalizeClanTag(input.clanTag);
     const roundDay = Math.max(1, Math.trunc(Number(input.roundDay) || 0));
@@ -2613,18 +2642,62 @@ export class CwlStateService {
       season,
       roundDay,
       eventInstanceId: input.eventInstanceId,
+      db: input.db,
     });
     if (!resolvedOwner) {
       return null;
     }
 
     if (resolvedOwner.source === "prep") {
-      return mapPreparationSnapshotToActualLineup(resolvedOwner.owner);
+      return { ...resolvedOwner, lineup: mapPreparationSnapshotToActualLineup(resolvedOwner.owner) };
     }
-    return loadPersistedCwlActualLineup({
-      owner: resolvedOwner.owner,
-      memberSource: resolvedOwner.source,
+    return {
+      ...resolvedOwner,
+      lineup: await loadPersistedCwlActualLineup({
+        owner: resolvedOwner.owner,
+        memberSource: resolvedOwner.source,
+        memberSeason: input.memberSeason,
+        db: input.db,
+      }),
+    };
+  }
+
+  /** Purpose: page one event's observed season roster with public game fields only. */
+  async readSeasonParticipantPage(input: {
+    clanTag: string;
+    season: string;
+    eventInstanceId: string;
+    after?: string;
+    take: number;
+    db?: Prisma.TransactionClient;
+  }) {
+    const db = input.db ?? prisma;
+    const scope = {
+      eventInstanceId: input.eventInstanceId,
+      season: input.season,
+      cwlClanTag: input.clanTag,
+    };
+    const state = await db.cwlSeasonRosterState.findUnique({
+      where: {
+        eventInstanceId_clanTag: { eventInstanceId: input.eventInstanceId, clanTag: input.clanTag },
+      },
+      select: { season: true, reconciledAt: true },
     });
+    if (!state || state.season !== input.season) return null;
+    const count = await db.cwlPlayerClanSeason.count({ where: scope });
+    const rows = await db.cwlPlayerClanSeason.findMany({
+      where: { ...scope, ...(input.after ? { playerTag: { gt: input.after } } : {}) },
+      orderBy: { playerTag: "asc" },
+      take: input.take,
+      select: {
+        playerTag: true,
+        playerName: true,
+        townHall: true,
+        daysParticipated: true,
+        lastRoundDay: true,
+      },
+    });
+    return { reconciledAt: state.reconciledAt, count, rows };
   }
 
   /** Purpose: load the persisted battle-day start timestamp for one requested CWL day. */
