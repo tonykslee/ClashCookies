@@ -1,0 +1,38 @@
+{
+  "apiVersion": "v1",
+  "type": "fwa",
+  "season": null,
+  "clans": [
+    {
+      "tag": "#PQLG0289",
+      "name": "Synthetic Dawn",
+      "shortName": "SD",
+      "badge": "🌅",
+      "leagueLabel": null,
+      "currentMembers": {
+        "count": 46,
+        "freshness": {
+          "status": "fresh",
+          "observedAt": "2026-12-12T17:00:00.000Z"
+        }
+      },
+      "observedCwlParticipants": null
+    },
+    {
+      "tag": "#QGRJ0289",
+      "name": "Synthetic Dusk",
+      "shortName": null,
+      "badge": null,
+      "leagueLabel": null,
+      "currentMembers": {
+        "count": null,
+        "freshness": {
+          "status": "unknown",
+          "observedAt": null
+        }
+      },
+      "observedCwlParticipants": null
+    }
+  ],
+  "nextCursor": null
+}

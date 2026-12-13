@@ -6968,6 +6968,83 @@ export class RosterService {
     return rosterRows.map((row) => mapRosterSummaryRecord(row as RosterRecordLike & { _count: { groups: number; signups: number } }));
   }
 
+  /** Purpose: page one guild's published rosters in stable ID order, without hydrating their signups. */
+  async listPublishedGuildRosterPage(input: {
+    guildId: string;
+    rosterTypes: string[];
+    lifecycleStates: readonly RosterLifecycleState[];
+    take: number;
+    after?: string;
+  }) {
+    return prisma.roster.findMany({
+      where: {
+        guildId: input.guildId,
+        rosterType: { in: input.rosterTypes },
+        lifecycleState: { in: [...input.lifecycleStates] },
+        postedAt: { not: null },
+        ...(input.after ? { id: { lt: input.after } } : {}),
+      },
+      orderBy: { id: "desc" },
+      take: input.take,
+      select: {
+        id: true,
+        rosterType: true,
+        title: true,
+        clanTag: true,
+        lifecycleState: true,
+        endsAt: true,
+        visitorSignupOpensAt: true,
+        _count: { select: { signups: true } },
+      },
+    });
+  }
+
+  /**
+   * Purpose: read a bounded group list, the signup total, per-group counts and one signup page of a
+   * roster the caller has already scoped to its guild. Signup Discord identities are not selected.
+   */
+  async readRosterSignupPage(input: {
+    rosterId: string;
+    take: number;
+    groupTake: number;
+    after?: string;
+  }) {
+    const [groupRows, signupCount, signups] = await Promise.all([
+      prisma.rosterGroup.findMany({
+        where: { rosterId: input.rosterId },
+        orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
+        take: input.groupTake + 1,
+        select: { id: true, key: true, name: true },
+      }),
+      prisma.rosterSignup.count({ where: { rosterId: input.rosterId } }),
+      prisma.rosterSignup.findMany({
+        where: {
+          rosterId: input.rosterId,
+          ...(input.after ? { playerTag: { gt: input.after } } : {}),
+        },
+        orderBy: { playerTag: "asc" },
+        take: input.take,
+        select: { playerTag: true, playerName: true, groupId: true },
+      }),
+    ]);
+    const groups = groupRows.slice(0, input.groupTake);
+    // Counts are read only for the listed groups, so their number stays bounded too.
+    const counts = groups.length === 0
+      ? []
+      : await prisma.rosterSignup.groupBy({
+          by: ["groupId"],
+          where: { rosterId: input.rosterId, groupId: { in: groups.map((group) => group.id) } },
+          _count: { _all: true },
+        });
+    return {
+      groups,
+      groupsTruncated: groupRows.length > input.groupTake,
+      signupCount,
+      signups,
+      countByGroupId: new Map(counts.map((row) => [row.groupId, row._count._all])),
+    };
+  }
+
   async listRosterSignupsForDiscordUser(input: {
     guildId: string;
     discordUserId: string;

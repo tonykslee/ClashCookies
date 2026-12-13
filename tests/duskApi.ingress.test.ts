@@ -44,8 +44,10 @@ describe("ingress configuration contract", () => {
   const caddyfile = read("ops/ingress/Caddyfile");
   const compose = read("ops/ingress/docker-compose.yml");
 
-  it("forwards exactly the three read-only routes and answers everything else itself", () => {
-    expect(caddyfile).toContain("@routes path_regexp ^/api/v1/(commands|fwa/layouts|members/me)$");
+  it("forwards exactly the allowlisted read-only routes and answers everything else itself", () => {
+    expect(caddyfile).toContain(
+      "@api path_regexp ^/api/v1/(commands|fwa/layouts|members/me|clans|rosters|clans/[A-Za-z0-9]+/members|rosters/[A-Za-z0-9_-]+)$",
+    );
     expect(caddyfile.match(/reverse_proxy/g)).toHaveLength(1);
     expect(caddyfile).toMatch(/handle \{\s+error "not found" 404/);
     expect(caddyfile).not.toMatch(/healthz|metrics|8080|2019:|5432/);
@@ -55,7 +57,10 @@ describe("ingress configuration contract", () => {
 
   it("drops the whole request object from both the access log and the default (error) logger", () => {
     expect(caddyfile.match(/^\s+request delete$/gm)).toHaveLength(2);
-    expect(caddyfile).toContain("log_append route {http.regexp.routes.1}");
+    expect(caddyfile).toContain("log_append route {http.vars.route_label}");
+    // Paths carrying a tag or ID are labeled with a constant, never with a captured value.
+    expect(caddyfile).toContain("vars @clanMembers route_label clan_members");
+    expect(caddyfile).toContain("vars @rosterDetail route_label roster_detail");
     expect(caddyfile).not.toMatch(/request>/);
   });
 
@@ -106,7 +111,7 @@ describe("interactive API documentation contract", () => {
     expect(caddyfile.match(/file_server/g)).toHaveLength(3);
     expect(caddyfile).not.toMatch(/browse|file_server\s+\{|root \* \/(?!srv)/);
     // The API route allow-list and its single upstream are untouched by the documentation routes.
-    expect(caddyfile).toContain("@routes path_regexp ^/api/v1/(commands|fwa/layouts|members/me)$");
+    expect(caddyfile).toContain("@routes path_regexp ^/api/v1/(commands|fwa/layouts|members/me|clans|rosters)$");
     expect(caddyfile.match(/reverse_proxy/g)).toHaveLength(1);
   });
 
@@ -163,6 +168,11 @@ describe("interactive API documentation contract", () => {
     expect(settings.spec.paths["/api/v1/members/me"].get.summary).toContain("linked accounts");
     expect(Object.keys(settings.spec.components.securitySchemes)).toEqual(["serviceKey"]);
     const allow = settings.plugins[0]().statePlugins.spec.wrapSelectors.allowTryItOutFor(() => true);
+    for (const path of ["/api/v1/clans/{tag}/members", "/api/v1/rosters", "/api/v1/rosters/{id}"]) {
+      expect(settings.spec.paths[path].get.security).toEqual([]);
+      expect(allow(path, "get")).toBe(false);
+    }
+    expect(allow("/api/v1/clans", "get")).toBe(true);
     expect(allow("/api/v1/members/me", "get")).toBe(false);
     expect(allow("/api/v1/commands", "get")).toBe(true);
     expect(allow("/api/v1/fwa/layouts", "get")).toBe(true);
@@ -580,6 +590,7 @@ describe("real API with hostile stored data, checked through the external script
             client: { isReady: () => false, guilds: { cache: new Map() } } as never,
             listLinks: async () => ({ links: [], next: null }),
           },
+          rosterRoleIds: ["100000000000000003"],
         },
       });
       front = await startCaddy(apiPort);
@@ -608,6 +619,29 @@ describe("real API with hostile stored data, checked through the external script
       expect(member.status).toBe(401);
       expect(member.headers["cache-control"]).toBe("no-store");
       expect(upstreamHits).toBe(before + 1);
+    });
+
+    it("forwards the clan and roster routes and logs fixed route names, never a tag or roster ID", async () => {
+      log.length = 0;
+      const before = upstreamHits;
+      // Each request stops before any database read: a bad filter, or no member credential.
+      expect((await ingress("/api/v1/clans?type=SENT_TYPE")).status).toBe(400);
+      for (const path of ["/api/v1/rosters", "/api/v1/rosters/SENTROSTERID", "/api/v1/clans/SENTCLANTAG/members"]) {
+        const reply = await ingress(path);
+        expect(reply.status, path).toBe(401);
+        expect(reply.headers["cache-control"]).toBe("no-store");
+      }
+      expect(upstreamHits).toBe(before + 4);
+      for (const path of ["/api/v1/rosters/", "/api/v1/clans/SENTCLANTAG", "/api/v1/clans/%23ABC/members", "/api/v1/rosters/a/b", "/api/v1/Rosters"]) {
+        expect((await ingress(path)).status, path).toBe(404);
+      }
+      expect(upstreamHits).toBe(before + 4);
+      await new Promise((r) => setTimeout(r, 300));
+      const output = log.join("");
+      expect(output).not.toMatch(/SENT/);
+      const routes = output.split("\n").filter((line) => line.includes("handled request")).map((line) => JSON.parse(line).route ?? null);
+      expect(routes.filter(Boolean)).toEqual(["clans", "rosters", "roster_detail", "clan_members"]);
+      expect(routes.slice(4)).toEqual([null, null, null, null, null]);
     });
 
     it("passes the signed member request through Caddy without caching or logging identity", async () => {
