@@ -762,7 +762,6 @@ export async function handleClanHealthNavigationButtonInteraction(
         guildId: interaction.guildId,
         targetTag: `#${parsed.clanTag}`,
         mode: "actual",
-        view: "auto",
       });
       await interaction.editReply(
         await buildCompoAdviceResponsePayload({

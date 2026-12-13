@@ -695,7 +695,6 @@ describe("Clan Health navigation", () => {
       guildId: "guild-1",
       targetTag: "#AAA111",
       mode: "actual",
-      view: "auto",
     });
 
     await handleClanHealthNavigationButtonInteraction(
