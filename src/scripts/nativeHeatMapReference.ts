@@ -4,14 +4,17 @@ import { validateNativeReferenceCandidateArtifact, type NativeReferenceCandidate
 import { prisma } from "../prisma";
 import { nativeRegenReviewId, parseNativeRegenMode } from "../helper/nativeHeatMapRefLifecycle";
 import { NativeHeatMapRefRegenerationService } from "../services/NativeHeatMapRefRegenerationService";
+import { CompoOperationalReferenceService, parseCompoReferenceActivation } from "../services/CompoOperationalReferenceService";
 
 type Args = Record<string, string | boolean>;
-const VALUE_FLAGS = new Set(["candidate", "request-key", "expected-generation-id", "expected-fence-token", "actor", "mode", "cycle-id", "review-id"]);
+const VALUE_FLAGS = new Set(["candidate", "request-key", "expected-generation-id", "expected-fence-token", "actor", "mode", "cycle-id", "review-id", "state"]);
 const COMMAND_FLAGS: Record<string, ReadonlySet<string>> = {
   preview: new Set(["candidate", "request-key"]),
   publish: new Set(["candidate", "request-key", "expected-generation-id", "expected-fence-token", "actor", "confirm"]),
   verify: new Set(),
   rollback: new Set(["expected-generation-id", "expected-fence-token", "actor", "confirm"]),
+  "advice-status": new Set(),
+  "advice-activation": new Set(["state", "confirm"]),
   "regen-status": new Set(),
   "regen-mode": new Set(["mode", "confirm"]),
   "regen-approve-hold": new Set(["cycle-id", "review-id", "actor", "confirm"]),
@@ -80,11 +83,13 @@ function usage(): string {
     "  native-reference publish --candidate <json> --request-key <key> --expected-generation-id <id|none> --expected-fence-token <n> --confirm",
     "  native-reference verify",
     "  native-reference rollback --expected-generation-id <id> --expected-fence-token <n> --confirm",
+    "  native-reference advice-status",
+    "  native-reference advice-activation --state <enabled|disabled> --confirm",
     "  native-reference regen-status",
     "  native-reference regen-mode --mode <disabled|evaluate_only|publish> --confirm",
     "  native-reference regen-approve-hold --cycle-id <id> --review-id <id> [--actor <discord user id>] --confirm",
     "",
-    "Publication is provisional and informational only. No command activates operational recommendations.",
+    "Publication is provisional and informational only. Only advice-activation lets commands use a published reference.",
   ].join("\n");
 }
 
@@ -127,6 +132,27 @@ export async function main(): Promise<void> {
     });
     console.log(jsonSafe(result));
     if (!result.rolledBack) process.exitCode = 2;
+    return;
+  }
+  if (command === "advice-status") {
+    const advice = new CompoOperationalReferenceService();
+    // Readiness is evaluated whether or not the switch is on, so it can be checked before enabling.
+    const reference = await advice.evaluate();
+    console.log(jsonSafe({
+      activation: await advice.getActivation(),
+      readiness: reference.status === "ELIGIBLE"
+        ? { status: reference.status, ageDays: reference.ageDays, rosters: reference.population.rosters.length, generationId: reference.population.provenance.generationId, fenceToken: reference.population.provenance.fenceToken }
+        : reference,
+    }));
+    return;
+  }
+  if (command === "advice-activation") {
+    if (!args.confirm) throw new Error("advice-activation requires explicit --confirm");
+    const requested = required(args, "state");
+    const state = parseCompoReferenceActivation(requested);
+    if (state !== requested) throw new Error("--state must be enabled or disabled");
+    await new CompoOperationalReferenceService().setActivation(state);
+    console.log(jsonSafe({ activation: state }));
     return;
   }
   if (command === "regen-status") {

@@ -1,45 +1,64 @@
+import { Prisma } from "@prisma/client";
+import { summarizeCompoWeights, type CompoAdviceRoster, type CompoAdviceReference } from "../helper/compoAdviceRender";
+import { buildCompoActualCompletionInput } from "../helper/compoActualCompletionInput";
 import {
-  COMPO_ADVICE_VIEW_LABELS,
-  buildActualAdviceSummary,
-  buildCustomAdviceSummary,
-  buildWarAdviceSummary,
-  type CompoAdviceMode,
-  type CompoAdviceSummary,
-  type CompoAdviceView,
-} from "../helper/compoAdviceEngine";
+  createCompoRosterCompletionPlanner,
+  type CompoCompletionInput,
+  type CompoCompletionResult,
+} from "../helper/compoRosterCompletion";
 import {
-  type CompoActualStateView,
-} from "../helper/compoActualStateView";
+  COMPO_ROSTER_SIZE,
+  createCompoRosterScorer,
+  type CompoRosterScore,
+  type CompoScoringMember,
+} from "../helper/compoRosterScoring";
+import {
+  ACTIVE_COMPO_WEIGHT_SCHEME,
+  getSchemeImpliedTownHall,
+  type CompoWeightScheme,
+} from "../helper/compoWeightScheme";
+import { formatError } from "../helper/formatError";
+import { logDozzle } from "../helper/dozzleLogger";
+import { prisma } from "../prisma";
 import { normalizeTag } from "./war-events/core";
 import {
   CompoActualStateService,
-  maybeLogCompoActualDiagnostics,
   loadCompoActualStateContext,
+  type CompoActualStateClanContext,
   type CompoActualStateMemberContext,
 } from "./CompoActualStateService";
+import { CompoWarStateService } from "./CompoWarStateService";
+import { loadCompoCwlReturners } from "./CompoCwlReturnerService";
 import {
-  CompoWarStateService,
-  loadCompoWarStateContext,
-} from "./CompoWarStateService";
+  CompoOperationalReferenceService,
+  type CompoOperationalReference,
+} from "./CompoOperationalReferenceService";
+import { normalizeFwaTag } from "./fwa-feeds/normalize";
+
+export type CompoAdviceMode = "actual" | "war";
 
 export type CompoAdviceReadyResult = {
   kind: "ready";
   mode: CompoAdviceMode;
-  selectedView: CompoAdviceView;
   trackedClanTags: string[];
   trackedClanChoices: Array<{ tag: string; name: string }>;
   clanTag: string;
   clanName: string;
-  summary: CompoAdviceSummary;
-  memberCount: number;
-  rushedCount: number;
+  roster: CompoAdviceRoster;
+  reference: CompoAdviceReference;
+  /** ACTUAL with an eligible reference only. */
+  completion: CompoCompletionResult | null;
+  /** WAR with an eligible reference only: the persisted war roster as it is. */
+  warScore: CompoRosterScore | null;
+  /** WAR only: false when the persisted summary and member rows disagree, so nothing is scored. */
+  warSnapshotConsistent: boolean;
+  playerNames: Record<string, string>;
   refreshLine: string | null;
 };
 
 export type CompoAdviceEmptyResult = {
   kind: "empty";
   mode: CompoAdviceMode;
-  selectedView: CompoAdviceView;
   trackedClanTags: string[];
   trackedClanChoices: Array<{ tag: string; name: string }>;
   clanTag: string | null;
@@ -57,35 +76,20 @@ function buildPersistedRefreshLine(latestSourceSyncedAt: Date | null): string {
   return `RAW Data last refreshed: <t:${Math.floor(latestSourceSyncedAt.getTime() / 1000)}:F>`;
 }
 
-function buildTrackedClanChoices(input: {
-  clans: Array<{ clanTag: string; clanName: string }>;
-}): Array<{ tag: string; name: string }> {
-  return input.clans.map((clan) => ({
-    tag: clan.clanTag,
-    name: clan.clanName,
-  }));
-}
-
-function buildNoTrackedClansMessage(input: {
-  mode: CompoAdviceMode;
-  view: CompoAdviceView;
-}): string {
+function buildNoTrackedClansMessage(input: { mode: CompoAdviceMode }): string {
   return [
     `Mode: **${input.mode.toUpperCase()}**`,
-    `Advice View: **${COMPO_ADVICE_VIEW_LABELS[input.view]}**`,
     `No tracked clans are configured for DB-backed ${input.mode.toUpperCase()} advice.`,
   ].join("\n");
 }
 
 function buildNoTargetMessage(input: {
   mode: CompoAdviceMode;
-  view: CompoAdviceView;
   targetTag: string;
   knownTags: string[];
 }): string {
   const lines = [
     `Mode: **${input.mode.toUpperCase()}**`,
-    `Advice View: **${COMPO_ADVICE_VIEW_LABELS[input.view]}**`,
     `No tracked clan matched tag \`#${input.targetTag}\`.`,
   ];
   if (input.knownTags.length > 0) {
@@ -94,283 +98,278 @@ function buildNoTargetMessage(input: {
   return lines.join("\n");
 }
 
-const IMPLIES_TOWN_HALL_BY_BUCKET: Record<string, number> = {
-  TH18: 18,
-  TH17: 17,
-  TH16: 16,
-  TH15: 15,
-  TH14: 14,
-  TH13: 13,
-  TH12: 12,
-  TH11: 11,
-  TH10: 10,
-  TH9: 9,
-  TH8_OR_LOWER: 8,
-};
-
-function getActualRefreshView(view: CompoAdviceView): CompoActualStateView {
-  if (view === "best") {
-    return "best";
-  }
-  if (view === "raw" || view === "custom") {
-    return "raw";
-  }
-  return "auto";
-}
-
-/** Purpose: count rushed ACTUAL members from persisted member rows using the resolved bucket implied Town Hall. */
+/** Purpose: count rushed ACTUAL members: town hall above the one their scheme weight bucket is named for. */
 export function countRushedCompoMembers(
   members: readonly CompoActualStateMemberContext[],
+  scheme: CompoWeightScheme = ACTIVE_COMPO_WEIGHT_SCHEME,
 ): number {
-  let rushed = 0;
-  for (const member of members) {
-    if (member.townHall === null || member.resolvedBucket === null) {
-      continue;
-    }
-    const impliedTownHall =
-      IMPLIES_TOWN_HALL_BY_BUCKET[member.resolvedBucket] ?? null;
-    if (impliedTownHall === null) {
-      continue;
-    }
-    if (member.townHall > impliedTownHall) {
-      rushed += 1;
-    }
+  return members.filter((member) => {
+    if (member.townHall === null || member.resolvedBucket === null) return false;
+    const impliedTownHall = getSchemeImpliedTownHall(scheme, member.resolvedBucket);
+    return impliedTownHall !== null && member.townHall > impliedTownHall;
+  }).length;
+}
+
+function sumKnown(weights: readonly (number | null)[]): number {
+  return weights.reduce<number>((total, weight) => total + (weight ?? 0), 0);
+}
+
+/** Coverage is what the comparison really has: the other clans' rosters and the totals they span. */
+function toReference(reference: CompoOperationalReference, clanTag: string): CompoAdviceReference {
+  if (reference.status !== "ELIGIBLE") {
+    return { status: "UNAVAILABLE", ageDays: reference.ageDays, reason: reference.reason };
   }
-  return rushed;
-}
-
-function buildReadyResult(input: {
-  mode: CompoAdviceMode;
-  selectedView: CompoAdviceView;
-  trackedClanTags: string[];
-  trackedClanChoices: Array<{ tag: string; name: string }>;
-  clanTag: string;
-  clanName: string;
-  summary: CompoAdviceSummary;
-  members: readonly CompoActualStateMemberContext[];
-  refreshLine: string | null;
-}): CompoAdviceReadyResult {
+  const own = normalizeFwaTag(clanTag);
+  const totals = reference.population.rosters
+    .filter((roster) => normalizeFwaTag(roster.clanTag) !== own)
+    .map((roster) => sumKnown(roster.weights));
   return {
-    kind: "ready",
-    mode: input.mode,
-    selectedView: input.selectedView,
-    trackedClanTags: input.trackedClanTags,
-    trackedClanChoices: input.trackedClanChoices,
-    clanTag: input.clanTag,
-    clanName: input.clanName,
-    summary: input.summary,
-    memberCount: input.summary.currentProjection.memberCount,
-    rushedCount: countRushedCompoMembers(input.members),
-    refreshLine: input.refreshLine,
+    status: "ELIGIBLE",
+    ageDays: reference.ageDays,
+    rosterCount: totals.length,
+    totalWeightRange: totals.length > 0 ? { min: Math.min(...totals), max: Math.max(...totals) } : null,
   };
 }
 
-function buildEmptyResult(input: {
-  mode: CompoAdviceMode;
-  selectedView: CompoAdviceView;
-  trackedClanTags: string[];
-  trackedClanChoices: Array<{ tag: string; name: string }>;
-  clanTag: string | null;
-  clanName: string | null;
-  message: string;
-  refreshLine: string | null;
-}): CompoAdviceEmptyResult {
+/** The war roster writer stores a summary row and its members together; a disagreement means neither can be scored. */
+function isWarSnapshotConsistent(
+  parent: { rosterSize: number; hasUnresolvedWeights: boolean; totalEffectiveWeight: number | null },
+  rows: ReadonlyArray<{ position: number; effectiveWeight: number | null; effectiveWeightStatus: string }>,
+): boolean {
+  if (parent.rosterSize !== rows.length) return false;
+  // A full roster is scored, so it must be exactly the war positions 1 to 50.
+  if (
+    rows.length === COMPO_ROSTER_SIZE &&
+    (new Set(rows.map((row) => row.position)).size !== COMPO_ROSTER_SIZE ||
+      !rows.every((row) => Number.isInteger(row.position) && row.position >= 1 && row.position <= COMPO_ROSTER_SIZE))
+  ) {
+    return false;
+  }
+  const unresolved = rows.some((row) => row.effectiveWeightStatus === "UNRESOLVED_TRAILING_ZERO");
+  if (parent.hasUnresolvedWeights !== unresolved) return false;
+  if (rows.length !== COMPO_ROSTER_SIZE || unresolved) return true;
+  return parent.totalEffectiveWeight === sumKnown(rows.map((row) => row.effectiveWeight));
+}
+
+function buildActualRoster(clan: CompoActualStateClanContext, input: CompoCompletionInput): CompoAdviceRoster {
+  const weights = clan.members.map((member) => member.resolvedWeight);
   return {
-    kind: "empty",
-    mode: input.mode,
-    selectedView: input.selectedView,
-    trackedClanTags: input.trackedClanTags,
-    trackedClanChoices: input.trackedClanChoices,
-    clanTag: input.clanTag,
-    clanName: input.clanName,
-    message: input.message,
-    refreshLine: input.refreshLine,
+    mode: "actual",
+    membership: input.membership,
+    memberCount: clan.members.length,
+    resolvedWeight: sumKnown(weights),
+    ...summarizeCompoWeights(ACTIVE_COMPO_WEIGHT_SCHEME, weights),
+    fallbackWeightCount: Object.keys(input.fallbackWeights ?? {}).length,
+    deferredWeightCount: clan.members.filter((member) => member.resolvedWeightSource === "defer").length,
+    estimatedWeightCount: 0,
+    rushedCount: countRushedCompoMembers(clan.members),
   };
 }
 
-/** Purpose: build DB-backed composition advice from persisted ACTUAL and WAR state snapshots only. */
+/**
+ * Purpose: composition advice from persisted ACTUAL and WAR snapshots, scored against the one operational reference.
+ * Facts are always shown; anything that needs a reference is withheld while none is eligible.
+ */
 export class CompoAdviceService {
   private readonly actualStateService = new CompoActualStateService();
   private readonly warStateService = new CompoWarStateService();
+
+  constructor(private readonly references: Pick<CompoOperationalReferenceService, "load"> = new CompoOperationalReferenceService()) {}
 
   async readAdvice(input: {
     guildId?: string | null;
     targetTag: string;
     mode: CompoAdviceMode;
-    view?: CompoAdviceView;
-    customBandIndex?: number | null;
   }): Promise<CompoAdviceReadResult> {
     const targetTag = normalizeTag(input.targetTag);
-    const view =
-      input.mode === "actual" ? input.view ?? "auto" : "raw";
+    const empty = (
+      values: Partial<Omit<CompoAdviceEmptyResult, "kind" | "mode">> & { message: string },
+    ): CompoAdviceEmptyResult => ({
+      kind: "empty",
+      mode: input.mode,
+      trackedClanTags: [],
+      trackedClanChoices: [],
+      clanTag: null,
+      clanName: null,
+      refreshLine: buildPersistedRefreshLine(null),
+      ...values,
+    });
 
     if (!targetTag) {
-      return buildEmptyResult({
-        mode: input.mode,
-        selectedView: view,
-        trackedClanTags: [],
-        trackedClanChoices: [],
-        clanTag: null,
-        clanName: null,
-        message: buildNoTargetMessage({
-          mode: input.mode,
-          view,
-          targetTag: "",
-          knownTags: [],
-        }),
-        refreshLine: buildPersistedRefreshLine(null),
-      });
+      return empty({ message: buildNoTargetMessage({ mode: input.mode, targetTag: "", knownTags: [] }) });
     }
+    return input.mode === "actual"
+      ? this.readActual(input.guildId ?? null, targetTag, empty)
+      : this.readWar(targetTag, empty);
+  }
 
-    if (input.mode === "actual") {
-      const context = await loadCompoActualStateContext(input.guildId ?? null);
-      const actualView =
-        view === "best" ? "best" : view === "raw" || view === "custom" ? "raw" : "auto";
-      const trackedClanChoices = buildTrackedClanChoices({
-        clans: context.clans,
-      });
-      if (context.trackedClanTags.length === 0) {
-        return buildEmptyResult({
-          mode: input.mode,
-          selectedView: view,
-          trackedClanTags: [],
-          trackedClanChoices: [],
-          clanTag: null,
-          clanName: null,
-          message: buildNoTrackedClansMessage({
-            mode: input.mode,
-            view,
-          }),
-          refreshLine: buildPersistedRefreshLine(null),
-        });
-      }
-
-      const clan = context.clans.find((row) => row.clanTag === targetTag);
-      if (!clan) {
-        return buildEmptyResult({
-          mode: input.mode,
-          selectedView: view,
-          trackedClanTags: context.trackedClanTags,
-          trackedClanChoices,
-          clanTag: null,
-          clanName: null,
-          message: buildNoTargetMessage({
-            mode: input.mode,
-            view,
-            targetTag,
-            knownTags: context.trackedClanTags,
-          }),
-          refreshLine: buildPersistedRefreshLine(context.latestSourceSyncedAt),
-        });
-      }
-      const summary =
-        view === "custom"
-          ? buildCustomAdviceSummary({
-              base: clan.base,
-              heatMapRefs: context.heatMapRefs,
-              customBandIndex: input.customBandIndex,
-            })
-          : buildActualAdviceSummary({
-              base: clan.base,
-              heatMapRefs: context.heatMapRefs,
-              view,
-            });
-      maybeLogCompoActualDiagnostics({
-        surface: "advice",
-        clanTag: clan.clanTag,
-        clanName: clan.clanName,
-        view: actualView,
-        base: clan.base,
-        projection: summary.currentProjection,
-        heatMapRefs: context.heatMapRefs,
-      });
-      return buildReadyResult({
-        mode: input.mode,
-        selectedView: view,
-        trackedClanTags: context.trackedClanTags,
-        trackedClanChoices,
-        clanTag: clan.clanTag,
-        clanName: clan.clanName,
-        summary,
-        members: clan.members,
-        refreshLine: buildPersistedRefreshLine(context.latestSourceSyncedAt),
-      });
-    }
-
-    const context = await loadCompoWarStateContext(input.guildId ?? null);
-    const trackedClanChoices = buildTrackedClanChoices({
-      clans: context.clans,
-    });
+  private async readActual(
+    guildId: string | null,
+    targetTag: string,
+    empty: (values: Partial<Omit<CompoAdviceEmptyResult, "kind" | "mode">> & { message: string }) => CompoAdviceEmptyResult,
+  ): Promise<CompoAdviceReadResult> {
+    const context = await loadCompoActualStateContext(guildId);
+    const trackedClanChoices = context.clans.map((clan) => ({ tag: clan.clanTag, name: clan.clanName }));
     if (context.trackedClanTags.length === 0) {
-      return buildEmptyResult({
-        mode: input.mode,
-        selectedView: view,
-        trackedClanTags: [],
-        trackedClanChoices: [],
-        clanTag: null,
-        clanName: null,
-        message: buildNoTrackedClansMessage({
-          mode: input.mode,
-          view,
-        }),
-        refreshLine: buildPersistedRefreshLine(null),
+      return empty({ message: buildNoTrackedClansMessage({ mode: "actual" }) });
+    }
+    const clan = context.clans.find((row) => row.clanTag === targetTag);
+    const refreshLine = buildPersistedRefreshLine(context.latestSourceSyncedAt);
+    if (!clan) {
+      return empty({
+        trackedClanTags: context.trackedClanTags,
+        trackedClanChoices,
+        message: buildNoTargetMessage({ mode: "actual", targetTag, knownTags: context.trackedClanTags }),
+        refreshLine,
       });
     }
 
-    const clan = context.clans.find((row) => row.clanTag === targetTag);
-    if (!clan) {
-      return buildEmptyResult({
-        mode: input.mode,
-        selectedView: view,
-        trackedClanTags: context.trackedClanTags,
-        trackedClanChoices,
-        clanTag: null,
-        clanName: null,
-        message: buildNoTargetMessage({
-          mode: input.mode,
-          view,
-          targetTag,
-          knownTags: context.trackedClanTags,
-        }),
-        refreshLine: buildPersistedRefreshLine(context.latestRefreshAt),
-      });
+    const completionInput = buildCompoActualCompletionInput(clan);
+    const playerNames: Record<string, string> = Object.fromEntries(
+      clan.members.map((member) => [member.playerTag, member.playerName]),
+    );
+    const reference = await this.references.load();
+    let completion: CompoCompletionResult | null = null;
+    if (reference.status === "ELIGIBLE") {
+      let planned = completionInput;
+      if (completionInput.membership === "confirmed" && clan.members.length < 50) {
+        try {
+          const cwl = await loadCompoCwlReturners({
+            guildId,
+            clanTag: clan.clanTag,
+            memberTags: clan.members.map((member) => member.playerTag),
+          });
+          Object.assign(playerNames, cwl.playerNames);
+          planned = {
+            ...completionInput,
+            returners: cwl.returners,
+            fallbackWeights: { ...completionInput.fallbackWeights, ...cwl.fallbackWeights },
+          };
+        } catch (error) {
+          // Returners are an optional what-if; advice for the confirmed roster does not depend on them.
+          logDozzle("warn", `[compo-advice] event=cwl_returners_unavailable error=${formatError(error)}`);
+        }
+      }
+      completion = createCompoRosterCompletionPlanner(reference.population).plan(planned);
     }
-    const summary = buildWarAdviceSummary({
-      base: {
-        resolvedTotalWeight: clan.totalEffectiveWeight,
-        unresolvedWeightCount: clan.missingWeights,
-        memberCount: clan.rosterSize,
-        bucketCounts: clan.bucketCounts,
-      },
-      heatMapRefs: context.heatMapRefs,
-    });
-    return buildReadyResult({
-      mode: input.mode,
-      selectedView: view,
+
+    return {
+      kind: "ready",
+      mode: "actual",
       trackedClanTags: context.trackedClanTags,
       trackedClanChoices,
       clanTag: clan.clanTag,
       clanName: clan.clanName,
-      summary,
-      members: [],
-      refreshLine: buildPersistedRefreshLine(context.latestRefreshAt),
+      roster: buildActualRoster(clan, completionInput),
+      reference: toReference(reference, clan.clanTag),
+      completion,
+      warScore: null,
+      warSnapshotConsistent: true,
+      playerNames,
+      refreshLine,
+    };
+  }
+
+  /** WAR reads the persisted war roster only: a position without a row is missing data, never a clan vacancy. */
+  private async readWar(
+    targetTag: string,
+    empty: (values: Partial<Omit<CompoAdviceEmptyResult, "kind" | "mode">> & { message: string }) => CompoAdviceEmptyResult,
+  ): Promise<CompoAdviceReadResult> {
+    const tracked = await prisma.trackedClan.findMany({
+      orderBy: { createdAt: "asc" },
+      select: { tag: true, name: true },
     });
+    const clans = tracked.flatMap((row) => {
+      const tag = normalizeFwaTag(row.tag);
+      return tag ? [{ tag, name: row.name?.trim() || tag }] : [];
+    });
+    const trackedClanTags = clans.map((clan) => clan.tag);
+    if (trackedClanTags.length === 0) {
+      return empty({ message: buildNoTrackedClansMessage({ mode: "war" }) });
+    }
+    // One snapshot for both tables, so a roster rebuild cannot land between the summary and its members.
+    const [parents, members] = await prisma.$transaction(
+      [
+        prisma.fwaTrackedClanWarRosterCurrent.findMany({ where: { clanTag: { in: trackedClanTags } } }),
+        prisma.fwaTrackedClanWarRosterMemberCurrent.findMany({
+          where: { clanTag: targetTag },
+          orderBy: [{ position: "asc" }],
+        }),
+      ],
+      { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+    );
+    const parentByTag = new Map(parents.map((row) => [row.clanTag, row]));
+    const trackedClanChoices = clans.map((clan) => ({
+      tag: clan.tag,
+      name: parentByTag.get(clan.tag)?.clanName?.trim() || clan.name,
+    }));
+    const choice = trackedClanChoices.find((clan) => clan.tag === targetTag);
+    const parent = parentByTag.get(targetTag);
+    const refreshLine = buildPersistedRefreshLine(parent?.sourceUpdatedAt ?? parent?.observedAt ?? null);
+    if (!choice || !parent) {
+      return empty({
+        trackedClanTags,
+        trackedClanChoices,
+        clanTag: choice?.tag ?? null,
+        clanName: choice?.name ?? null,
+        message: choice
+          ? [`Mode: **WAR**`, "No persisted war roster for this clan. Refresh to check for one."].join("\n")
+          : buildNoTargetMessage({ mode: "war", targetTag, knownTags: trackedClanTags }),
+        refreshLine,
+      });
+    }
+
+    const rows = members.filter((row) => row.clanTag === targetTag);
+    const scoring: CompoScoringMember[] = rows.map((row) => ({
+      playerTag: row.playerTag,
+      weight:
+        row.effectiveWeightStatus !== "UNRESOLVED_TRAILING_ZERO" && (row.effectiveWeight ?? 0) > 0
+          ? row.effectiveWeight
+          : null,
+    }));
+    const weights = scoring.map((member) => member.weight);
+    const reference = await this.references.load();
+    const consistent = isWarSnapshotConsistent(parent, rows);
+    if (!consistent) logDozzle("warn", `[compo-advice] event=war_snapshot_inconsistent clan=${choice.tag}`);
+    const warScore =
+      consistent && reference.status === "ELIGIBLE"
+        ? createCompoRosterScorer(reference.population, { excludeClanTag: targetTag }).evaluate(scoring)
+        : null;
+
+    return {
+      kind: "ready",
+      mode: "war",
+      trackedClanTags,
+      trackedClanChoices,
+      clanTag: choice.tag,
+      clanName: choice.name,
+      roster: {
+        mode: "war",
+        membership: "confirmed",
+        memberCount: rows.length,
+        resolvedWeight: sumKnown(weights),
+        ...summarizeCompoWeights(ACTIVE_COMPO_WEIGHT_SCHEME, weights),
+        fallbackWeightCount: 0,
+        deferredWeightCount: 0,
+        estimatedWeightCount: rows.filter((row) => row.effectiveWeightStatus === "FILLED_FROM_LOWER_BLOCK").length,
+        rushedCount: null,
+      },
+      reference: toReference(reference, choice.tag),
+      completion: null,
+      warScore,
+      warSnapshotConsistent: consistent,
+      playerNames: Object.fromEntries(rows.map((row) => [row.playerTag, row.playerName])),
+      refreshLine,
+    };
   }
 
   async refreshAdvice(input: {
     guildId?: string | null;
     targetTag: string;
     mode: CompoAdviceMode;
-    view?: CompoAdviceView;
-    customBandIndex?: number | null;
   }): Promise<CompoAdviceReadResult> {
-    const view =
-      input.mode === "actual" ? input.view ?? "auto" : "raw";
-
     if (input.mode === "actual") {
-      await this.actualStateService.refreshState(input.guildId ?? null, {
-        view: getActualRefreshView(view),
-      });
+      await this.actualStateService.refreshState(input.guildId ?? null, { view: "auto" });
     } else {
       await this.warStateService.refreshState(input.guildId ?? null);
     }

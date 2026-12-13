@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Compo } from "../src/commands/Compo";
 import { CompoAdviceService } from "../src/services/CompoAdviceService";
 import { GoogleSheetsService } from "../src/services/GoogleSheetsService";
+import { readyAdvice } from "./helpers/compoAdviceResultFixture";
 
 function makeInteraction(params: {
   subcommand: "advice";
@@ -65,65 +66,7 @@ describe("/compo advice command", () => {
   it("uses the DB-backed advice service and renders an embed without sheet access", async () => {
     const readAdviceSpy = vi
       .spyOn(CompoAdviceService.prototype, "readAdvice")
-      .mockResolvedValue({
-        kind: "ready",
-        mode: "actual",
-        selectedView: "auto",
-        trackedClanTags: ["#AAA111"],
-        trackedClanChoices: [{ tag: "#AAA111", name: "Alpha Clan-actual" }],
-        clanTag: "#AAA111",
-        clanName: "Alpha Clan-actual",
-        memberCount: 50,
-        rushedCount: 1,
-        refreshLine: "RAW Data last refreshed: <t:1709900000:F>",
-        summary: {
-          mode: "actual",
-          view: "auto",
-          viewLabel: "Auto-Detect Band",
-          heatMapRefs: [
-            { weightMinInclusive: 0, weightMaxInclusive: 999_999 },
-            { weightMinInclusive: 1_000_000, weightMaxInclusive: 2_000_000 },
-            { weightMinInclusive: 2_000_001, weightMaxInclusive: 3_000_000 },
-          ],
-          currentProjection: {
-            view: "auto",
-            totalWeight: 1_500_000,
-            memberCount: 50,
-            missingWeights: 2,
-            unresolvedWeightCount: 1,
-            missingTo50Count: 1,
-            selectedHeatMapRef: {
-              weightMinInclusive: 1_000_000,
-              weightMaxInclusive: 2_000_000,
-            },
-            deltaByBucket: {
-              TH18: 0,
-              TH17: 0,
-              TH16: 0,
-              TH15: 0,
-              TH14: 0,
-              "<=TH13": 0,
-            },
-          } as any,
-          currentWeight: 1_500_000,
-          resolvedRosterWeight: 1_250_000,
-          targetBandMidpoint: 1_500_000,
-          currentScore: 0,
-          currentBandLabel: "1,000,000 - 2,000,000",
-          targetBandLabel: "1,000,000 - 2,000,000",
-          targetHeatMapRef: {
-            weightMinInclusive: 1_000_000,
-            weightMaxInclusive: 2_000_000,
-          },
-          recommendationText: "Add TH17",
-          resultingScore: 0,
-          resultingBandLabel: "1,000,000 - 2,000,000",
-          alternateTexts: [],
-          statusText: null,
-          selectedCustomBandIndex: 0,
-          customBandCount: 1,
-        } as any,
-      });
+      .mockResolvedValue(readyAdvice({ clanName: "Alpha Clan-actual" }));
     const getCompoLinkedSheetSpy = vi.spyOn(
       GoogleSheetsService.prototype,
       "getCompoLinkedSheet",
@@ -152,234 +95,25 @@ describe("/compo advice command", () => {
     expect(String(payload?.content ?? "")).toBe("RAW Data last refreshed: <t:1709900000:F>");
     expect(Array.isArray(payload?.embeds)).toBe(true);
     const embed = payload?.embeds?.[0]?.data ?? {};
-    expect(String(embed?.description ?? "")).toBe("");
-    expect(
-      (embed?.fields ?? []).map((field: { name?: unknown }) => String(field.name ?? "")),
-    ).toEqual([
-      "Overview",
-      "Current",
-      "Target",
-      "Recommendation",
-      "Result",
-      "Current Deltas",
-      "Adjacent Bands",
+    expect(String(embed?.title ?? "")).toBe("Alpha Clan (#AAA111) - ACTUAL");
+    expect((embed?.fields ?? []).map((field: { name?: unknown }) => String(field.name ?? ""))).toEqual([
+      "Roster facts",
+      "Advice unavailable",
     ]);
-    expect(JSON.stringify(embed?.fields ?? [])).toContain("Mode: **ACTUAL**");
     expect(JSON.stringify(embed?.fields ?? [])).toContain(
-      "Advice View: **Auto-Detect Band**",
-    );
-    expect(JSON.stringify(embed?.fields ?? [])).toContain(
-      "Resolved roster weight: 1,250,000",
-    );
-    expect(JSON.stringify(embed?.fields ?? [])).toContain(
-      "Projected 50-player weight: 1,500,000",
-    );
-    expect(JSON.stringify(embed?.fields ?? [])).toContain(
-      "Scoring basis: projected 50-player roster",
-    );
-    expect(JSON.stringify(embed?.fields ?? [])).toContain("Current Deviation Score: **0**");
-    expect(JSON.stringify(embed?.fields ?? [])).toContain(
-      "Displayed missing weights: 2 [FWA Stats](https://fwastats.com/Clan/AAA111/Weight)",
-    );
-    expect(JSON.stringify(embed?.fields ?? [])).toContain("Unresolved weights: 1");
-    expect(JSON.stringify(embed?.fields ?? [])).toContain("Missing-to-50 fills: 1");
-    expect(JSON.stringify(embed?.fields ?? [])).toContain("Band midpoint: +0");
-    expect(JSON.stringify(embed?.fields ?? [])).toContain(
-      "Target band source: projected total",
-    );
-    expect(String(embed?.title ?? "")).toContain("Alpha Clan (#AAA111)");
-    expect(JSON.stringify(embed?.fields ?? [])).not.toContain("Alternates");
-    expect(JSON.stringify(embed?.fields ?? [])).not.toContain("Snapshot");
-    expect(JSON.stringify(embed?.fields ?? [])).toContain(
-      ":arrow_arrow: __Add TH17__",
-    );
-    expect(JSON.stringify(embed?.fields ?? [])).toContain("Deviation Score: **0**");
-    expect(JSON.stringify(embed?.fields ?? [])).toContain("Lower band: **0 - 999,999**");
-    expect(JSON.stringify(embed?.fields ?? [])).toContain(
-      "Higher band: **2,000,001 - 3,000,000**",
+      "[FWA Stats](https://fwastats.com/Clan/AAA111/Weight)",
     );
     expect(embed?.footer).toBeUndefined();
-    expect(getComponentCustomIds(payload)).toEqual(
-      expect.arrayContaining([
-        "compo-refresh:advice:user-1:actual:auto:LQQ99UV8:1:0",
-        "compo-refresh:advice-clan:user-1:actual:AAA111:auto:1:0",
-        "compo-refresh:view:user-1:advice:raw:LQQ99UV8:1:0",
-        "compo-refresh:view:user-1:advice:auto:LQQ99UV8:1:0",
-        "compo-refresh:view:user-1:advice:best:LQQ99UV8:1:0",
-        "compo-refresh:view:user-1:advice:custom:LQQ99UV8:1:0",
-      ]),
-    );
-  });
-
-  it("renders ACTUAL underfilled advice with raw roster deficits before projected planning", async () => {
-    vi.spyOn(CompoAdviceService.prototype, "readAdvice").mockResolvedValue({
-      kind: "ready",
-      mode: "actual",
-      selectedView: "raw",
-      trackedClanTags: ["#2QVGPQP0U"],
-      trackedClanChoices: [{ tag: "#2QVGPQP0U", name: "Rocky Road" }],
-      clanTag: "#2QVGPQP0U",
-      clanName: "Rocky Road",
-      memberCount: 33,
-      rushedCount: 0,
-      refreshLine: "RAW Data last refreshed: <t:1709900000:F>",
-      summary: {
-        mode: "actual",
-        view: "raw",
-        viewLabel: "Raw Data",
-        heatMapRefs: [
-          {
-            weightMinInclusive: 0,
-            weightMaxInclusive: 7_200_000,
-          },
-        ],
-        currentProjection: {
-          view: "raw",
-          totalWeight: 2_439_000,
-          memberCount: 33,
-          missingWeights: 16,
-          unresolvedWeightCount: 16,
-          missingTo50Count: 17,
-          selectedHeatMapRef: {
-            weightMinInclusive: 0,
-            weightMaxInclusive: 7_200_000,
-          },
-          deltaByBucket: {
-            TH18: -3,
-            TH17: -4,
-            TH16: -4,
-            TH15: -5,
-            TH14: -6,
-            "<=TH13": -11,
-          },
-        } as any,
-        projectedProjection: {
-          view: "auto",
-          totalWeight: 6_986_085,
-          memberCount: 33,
-          missingWeights: 33,
-          unresolvedWeightCount: 16,
-          missingTo50Count: 17,
-          selectedHeatMapRef: {
-            weightMinInclusive: 0,
-            weightMaxInclusive: 7_200_000,
-          },
-          deltaByBucket: {
-            TH18: 0,
-            TH17: 0,
-            TH16: 0,
-            TH15: 0,
-            TH14: 0,
-            "<=TH13": 0,
-          },
-        } as any,
-        currentWeight: 2_439_000,
-        resolvedRosterWeight: 2_439_000,
-        targetBandMidpoint: 3_600_000,
-        currentScore: 17.5,
-        currentBandLabel: "0 - 7,200,000",
-        targetBandLabel: "0 - 7,200,000",
-        targetHeatMapRef: {
-          weightMinInclusive: 0,
-          weightMaxInclusive: 7_200_000,
-        },
-        recommendationText: "No improvement found.",
-        resultingScore: 0,
-        resultingBandLabel: "0 - 7,200,000",
-        alternateTexts: [],
-        statusText: null,
-        selectedCustomBandIndex: 0,
-        customBandCount: 1,
-      } as any,
-    });
-
-    const interaction = makeInteraction({
-      subcommand: "advice",
-      tag: "#2QVGPQP0U",
-    });
-    await Compo.run({} as any, interaction as any, {} as any);
-
-    expect(interaction.deferReply).toHaveBeenCalledTimes(1);
-    const payload = interaction.editReply.mock.calls.at(-1)?.[0];
-    const embed = payload?.embeds?.[0]?.data ?? {};
-    expect(JSON.stringify(embed?.fields ?? [])).toContain("Raw roster deficits:");
-    expect(JSON.stringify(embed?.fields ?? [])).toContain("TH18: -3");
-    expect(JSON.stringify(embed?.fields ?? [])).toContain("TH17: -4");
-    expect(JSON.stringify(embed?.fields ?? [])).toContain("TH16: -4");
-    expect(JSON.stringify(embed?.fields ?? [])).toContain("TH15: -5");
-    expect(JSON.stringify(embed?.fields ?? [])).toContain("TH14: -6");
-    expect(JSON.stringify(embed?.fields ?? [])).toContain("<=TH13: -11");
-    expect(JSON.stringify(embed?.fields ?? [])).toContain(
-      "Projected planning is shown separately below.",
-    );
-    expect(JSON.stringify(embed?.fields ?? [])).toContain(
-      "Projected planning band: **0 - 7,200,000**",
-    );
-    expect(JSON.stringify(embed?.fields ?? [])).toContain(
-      "Projected planning source: projected 50-player roster",
-    );
-    expect(JSON.stringify(embed?.fields ?? [])).toContain("Projected Deltas:");
-    expect(JSON.stringify(embed?.fields ?? [])).not.toContain("No improvement found.");
+    expect(getComponentCustomIds(payload)).toEqual([
+      "compo-refresh:advice:user-1:actual:auto:LQQ99UV8:0:0",
+      "compo-refresh:advice-clan:user-1:actual:AAA111:auto:0:0",
+    ]);
   });
 
   it("renders WAR advice with only a refresh button", async () => {
-    vi.spyOn(CompoAdviceService.prototype, "readAdvice").mockResolvedValue({
-      kind: "ready",
-      mode: "war",
-      selectedView: "raw",
-      trackedClanTags: ["#AAA111"],
-      trackedClanChoices: [{ tag: "#AAA111", name: "Alpha Clan-war" }],
-      clanTag: "#AAA111",
-      clanName: "Alpha Clan-war",
-      memberCount: 50,
-      rushedCount: 0,
-      refreshLine: "RAW Data last refreshed: <t:1709900000:F>",
-      summary: {
-        mode: "war",
-        view: "raw",
-        viewLabel: "Raw Data",
-        heatMapRefs: [
-          { weightMinInclusive: 0, weightMaxInclusive: 9_999_999 },
-        ],
-          currentProjection: {
-            view: "raw",
-            totalWeight: 1_500_000,
-            memberCount: 50,
-            missingWeights: 0,
-            unresolvedWeightCount: 0,
-            missingTo50Count: 0,
-            selectedHeatMapRef: {
-              weightMinInclusive: 0,
-              weightMaxInclusive: 9_999_999,
-            },
-          deltaByBucket: {
-            TH18: 0,
-            TH17: 0,
-            TH16: 0,
-            TH15: 0,
-            TH14: 0,
-            "<=TH13": 0,
-          },
-        } as any,
-        currentWeight: 1_500_000,
-        resolvedRosterWeight: 1_500_000,
-        targetBandMidpoint: 1_500_000,
-        currentScore: 0,
-        currentBandLabel: "0 - 9999999",
-        targetBandLabel: "0 - 9999999",
-        targetHeatMapRef: {
-          weightMinInclusive: 0,
-          weightMaxInclusive: 9_999_999,
-        },
-        recommendationText: "No improvement found.",
-        resultingScore: null,
-        resultingBandLabel: "(no band)",
-        alternateTexts: [],
-        statusText: "No improvement found.",
-        selectedCustomBandIndex: 0,
-        customBandCount: 1,
-      } as any,
-    });
+    vi.spyOn(CompoAdviceService.prototype, "readAdvice").mockResolvedValue(
+      readyAdvice({ mode: "war", clanName: "Alpha Clan-war" }),
+    );
 
     const interaction = makeInteraction({
       subcommand: "advice",
@@ -388,16 +122,8 @@ describe("/compo advice command", () => {
     });
     await Compo.run({} as any, interaction as any, {} as any);
 
-    expect(interaction.deferReply).toHaveBeenCalledTimes(1);
     const payload = interaction.editReply.mock.calls.at(-1)?.[0];
     expect(String(payload?.content ?? "")).toBe("RAW Data last refreshed: <t:1709900000:F>");
-    expect(JSON.stringify(payload?.embeds?.[0]?.data?.fields ?? [])).toContain(
-      "Advice View: **Raw Data**",
-    );
-    expect(JSON.stringify(payload?.embeds?.[0]?.data?.fields ?? [])).toContain(
-      "Scoring basis: resolved roster",
-    );
-    expect(payload?.embeds?.[0]?.data?.footer).toBeUndefined();
     expect(getComponentCustomIds(payload)).toEqual([
       "compo-refresh:advice:user-1:war:LQQ99UV8",
       "compo-refresh:advice-clan:user-1:war:AAA111",
