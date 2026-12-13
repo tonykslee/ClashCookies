@@ -1,5 +1,6 @@
 import { buildClanMembersResponse } from "./clanResource";
 import { assertQueryParams } from "./pagination";
+import { buildFwaWeightHealthResponse, parseFwaWeightHealthQuery } from "./fwaWeightHealthResource";
 import {
   buildRosterDetailResponse,
   buildRosterDirectoryResponse,
@@ -12,9 +13,9 @@ const ROSTERS_PATH = "/api/v1/rosters";
 const ROSTER_DETAIL_PATH = /^\/api\/v1\/rosters\/([A-Za-z0-9_-]{1,64})$/;
 
 export type MemberRestrictedRoute = {
-  name: "clan_members" | "rosters" | "roster_detail" | "cwl_rotation" | "cwl_round" | "cwl_participants";
+  name: "clan_members" | "rosters" | "roster_detail" | "cwl_rotation" | "cwl_round" | "cwl_participants" | "fwa_weight_health";
   /** Which owner-approved role allowlist opens this route. */
-  disclosure: "roster" | "cwl";
+  disclosure: "roster" | "cwl" | "fwa_weight_health";
   /** Purpose: validate the query and return the deferred read for one authorized member. */
   prepare(params: URLSearchParams, guildId: string): (now: Date) => Promise<unknown>;
 };
@@ -54,4 +55,17 @@ export function matchRosterRoute(pathname: string): MemberRestrictedRoute | null
     };
   }
   return null;
+}
+
+/** Purpose: match the separately allowlisted FWA weight-health resource. */
+export function matchFwaWeightHealthRoute(pathname: string): MemberRestrictedRoute | null {
+  if (pathname !== "/api/v1/fwa/weight-health") return null;
+  return {
+    name: "fwa_weight_health",
+    disclosure: "fwa_weight_health",
+    prepare(params) {
+      const query = parseFwaWeightHealthQuery(params);
+      return (now) => buildFwaWeightHealthResponse(query, now);
+    },
+  };
 }

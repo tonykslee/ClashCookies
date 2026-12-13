@@ -4,7 +4,8 @@ Read-only, server-to-server API served by the Dusk bot process. Tracking issue: 
 
 - Contract: [openapi.json](openapi.json) (OpenAPI 3.1: schemas, parameters, errors)
 - Interactive documentation at `https://api.duskhq.xyz/docs` uses the same OpenAPI file
-- Synthetic examples for [commands](examples/commands.json), [FWA layouts](examples/fwa-layouts.json), and [member context](examples/member-context.json)
+- Synthetic examples for [commands](examples/commands.json), [FWA layouts](examples/fwa-layouts.json), [member context](examples/member-context.json), and [weight health](examples/fwa-weight-health.json)
+- [FWA weight health and submission zones](fwa-weight-health.md) is a separately approved, member-restricted read.
 - [Rising Dawn member integration](member-context.md) includes the Vercel adapter, ownership checks, and activation requirements
 - [Clans and rosters](clans-and-rosters.md) covers the directory and roster reads, their evidence rules and Vercel examples
 - [CWL](cwl.md) covers rotation, current round and participant reads, their separate approval and Vercel example
@@ -31,6 +32,7 @@ Keep credentials in server-side secrets. Authentication failures return `401`. T
 | --- | --- |
 | `GET /api/v1/commands` | Slash command directory from the bot's registry and `/help` metadata |
 | `GET /api/v1/fwa/layouts?townhall=&type=&limit=` | Canonical FWA layouts with semantic freshness |
+| `GET /api/v1/fwa/weight-health?tag=&limit=&cursor=` | Member-restricted tracked FWA weight health and submission zones |
 | `GET /api/v1/members/me` | Signed-in Discord subject, RD membership, approved roles, canonical linked accounts and persisted profiles |
 | `GET /api/v1/clans?type=fwa\|cwl` | Tracked clan directory ([details](clans-and-rosters.md)) |
 | `GET /api/v1/clans/{tag}/members` | Member-restricted persisted clan roster |
@@ -111,6 +113,7 @@ Handle these cases:
 | `DUSK_MEMBER_API_ROLE_IDS` | unset | Comma-separated Discord role IDs approved for disclosure in the existing `GUILD_ID` |
 | `DUSK_API_ROSTER_ROLE_IDS` | unset | Comma-separated role IDs allowed to read rosters. Unset keeps those routes off |
 | `DUSK_API_CWL_ROLE_IDS` | unset | Comma-separated role IDs allowed to read CWL data. Unset keeps those routes off |
+| `DUSK_API_WEIGHT_HEALTH_ROLE_IDS` | unset | Separate comma-separated role IDs allowed to read FWA weight-health data. Unset keeps the route off |
 
 Generate a key:
 

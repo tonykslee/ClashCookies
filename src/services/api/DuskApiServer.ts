@@ -21,7 +21,7 @@ import {
 } from "./memberContextResource";
 import { buildClanDirectoryResponse, parseClanDirectoryQuery } from "./clanResource";
 import { matchCwlRoute } from "./cwlRoutes";
-import { matchRosterRoute, type MemberRestrictedRoute } from "./rosterRoutes";
+import { matchFwaWeightHealthRoute, matchRosterRoute, type MemberRestrictedRoute } from "./rosterRoutes";
 import {
   createMemberCursor,
   createMemberIdentityVerifier,
@@ -30,6 +30,7 @@ import {
   resolveMemberApiConfig,
   resolveDisclosureRoleIds,
   ROSTER_IDENTITY_SCOPE,
+  FWA_WEIGHT_HEALTH_IDENTITY_SCOPE,
   type MemberApiConfig,
 } from "./memberIdentity";
 
@@ -69,7 +70,7 @@ export type DuskApiRequestLog = {
   route:
     | "commands" | "fwa_layouts" | "clans" | "members_me"
     | "clan_members" | "rosters" | "roster_detail"
-    | "cwl_rotation" | "cwl_round" | "cwl_participants" | "unmatched";
+    | "cwl_rotation" | "cwl_round" | "cwl_participants" | "fwa_weight_health" | "unmatched";
   status: number;
   code: ApiErrorCode | "ok";
   durationMs: number;
@@ -88,6 +89,7 @@ export type DuskApiDependencies = {
     readers: MemberContextDependencies;
     rosterRoleIds?: readonly string[];
     cwlRoleIds?: readonly string[];
+    weightHealthRoleIds?: readonly string[];
   };
   now?: () => Date;
   recordRequest?: (entry: DuskApiRequestLog) => void;
@@ -255,22 +257,24 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
 
   /** Purpose: serve a restricted route only after a fresh check of a role approved for that data. */
   async function readForApprovedMember(route: MemberRestrictedRoute, params: URLSearchParams, userId: string) {
-    const { config, readers, rosterRoleIds = [], cwlRoleIds = [] } = memberContext!;
+    const { config, readers, rosterRoleIds = [], cwlRoleIds = [], weightHealthRoleIds = [] } = memberContext!;
     const cwl = route.disclosure === "cwl";
+    const roleIds = route.disclosure === "cwl" ? cwlRoleIds
+      : route.disclosure === "fwa_weight_health" ? weightHealthRoleIds : rosterRoleIds;
     const read = route.prepare(params, config.guildId);
     return runBounded(async () => {
       const membership = await readMembership(readers.client, {
-        guildId: config.guildId, userId, roleIds: cwl ? cwlRoleIds : rosterRoleIds, now,
+        guildId: config.guildId, userId, roleIds, now,
       }).catch(() => null);
       if (!membership || membership.status === "unavailable") {
         throw new ApiError(503, "data_unavailable", "Membership could not be verified.");
       }
       if (membership.status !== "member" || membership.roles.length === 0) {
-        throw new ApiError(403, "forbidden", `This member may not read ${cwl ? "CWL data" : "rosters"}.`);
+        throw new ApiError(403, "forbidden", `This member may not read ${cwl ? "CWL data" : route.disclosure === "fwa_weight_health" ? "FWA weight health" : "rosters"}.`);
       }
       return readOrUnavailable(
-        cwl ? "cwl_read_failed" : "roster_read_failed",
-        `${cwl ? "CWL" : "Roster"} data is temporarily unavailable.`,
+        cwl ? "cwl_read_failed" : route.disclosure === "fwa_weight_health" ? "weight_health_read_failed" : "roster_read_failed",
+        `${cwl ? "CWL" : route.disclosure === "fwa_weight_health" ? "FWA weight health" : "Roster"} data is temporarily unavailable.`,
         () => read(now()),
       );
     });
@@ -376,7 +380,8 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
       const isMemberRoute = pathname === MEMBER_CONTEXT_PATH;
       const restrictedRoute =
         (memberContext?.rosterRoleIds?.length ? matchRosterRoute(pathname) : null) ??
-        (memberContext?.cwlRoleIds?.length ? matchCwlRoute(pathname) : null);
+        (memberContext?.cwlRoleIds?.length ? matchCwlRoute(pathname) : null) ??
+        (memberContext?.weightHealthRoleIds?.length ? matchFwaWeightHealthRoute(pathname) : null);
       if (isMemberRoute) route = "members_me";
       if (restrictedRoute) route = restrictedRoute.name;
       authorize(request, isMemberRoute || restrictedRoute !== null);
@@ -388,7 +393,7 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
         const userId = memberAuthorization.verifyIdentity(
           tokens?.length === 1 ? tokens[0] : undefined,
           now(),
-          restrictedRoute ? ROSTER_IDENTITY_SCOPE : undefined,
+          restrictedRoute?.disclosure === "fwa_weight_health" ? FWA_WEIGHT_HEALTH_IDENTITY_SCOPE : restrictedRoute ? ROSTER_IDENTITY_SCOPE : undefined,
         );
         if (!userId) rejectAuthentication();
         if (restrictedRoute) {
@@ -512,8 +517,8 @@ export function startDuskApiServer(
   }
   /** Purpose: read one disclosure allowlist, reporting a bad value without its content. */
   const roleIdsFor = (
-    name: "DUSK_API_ROSTER_ROLE_IDS" | "DUSK_API_CWL_ROLE_IDS",
-    disabledEvent: "roster_access_disabled" | "cwl_access_disabled",
+    name: "DUSK_API_ROSTER_ROLE_IDS" | "DUSK_API_CWL_ROLE_IDS" | "DUSK_API_WEIGHT_HEALTH_ROLE_IDS",
+    disabledEvent: "roster_access_disabled" | "cwl_access_disabled" | "weight_health_access_disabled",
     guildId: string,
   ): readonly string[] | undefined => {
     const roleIds = resolveDisclosureRoleIds(env, name, guildId);
@@ -527,6 +532,7 @@ export function startDuskApiServer(
         readers: { client },
         rosterRoleIds: roleIdsFor("DUSK_API_ROSTER_ROLE_IDS", "roster_access_disabled", memberConfig.guildId),
         cwlRoleIds: roleIdsFor("DUSK_API_CWL_ROLE_IDS", "cwl_access_disabled", memberConfig.guildId),
+        weightHealthRoleIds: roleIdsFor("DUSK_API_WEIGHT_HEALTH_ROLE_IDS", "weight_health_access_disabled", memberConfig.guildId),
       }
     : undefined;
   const server = createDuskApiServer({ keys: config.keys, commands, memberContext });

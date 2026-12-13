@@ -1,0 +1,51 @@
+{
+  "apiVersion": "v1",
+  "asOf": "2026-12-12T17:00:00.000Z",
+  "thresholds": {
+    "health": {
+      "recentThroughDays": 7,
+      "outdatedAboveDays": 7,
+      "severeFromDays": 30,
+      "outdatedBelowDays": 30
+    },
+    "submissionZones": {
+      "currentBelowDays": 28,
+      "yellowFromDays": 28,
+      "redFromDays": 42,
+      "yellowBelowDays": 42
+    }
+  },
+  "summary": {
+    "scope": "page",
+    "count": 2,
+    "healthStateCounts": {
+      "recent": 1,
+      "outdated": 0,
+      "severely_outdated": 0,
+      "unknown": 1
+    }
+  },
+  "clans": [
+    {
+      "tag": "#PQLG0289",
+      "name": "Synthetic Dawn",
+      "weightSubmitDate": "2026-12-11T17:00:00.000Z",
+      "sourceObservedAt": null,
+      "ageDays": 1,
+      "healthState": "recent",
+      "submissionZone": "current",
+      "weightPageUrl": "https://fwastats.com/Clan/PQLG0289/Weight"
+    },
+    {
+      "tag": "#QGRJ0289",
+      "name": "Synthetic Dusk",
+      "weightSubmitDate": null,
+      "sourceObservedAt": null,
+      "ageDays": null,
+      "healthState": "unknown",
+      "submissionZone": "unknown",
+      "weightPageUrl": "https://fwastats.com/Clan/QGRJ0289/Weight"
+    }
+  ],
+  "nextCursor": null
+}

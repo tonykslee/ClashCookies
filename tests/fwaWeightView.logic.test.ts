@@ -16,8 +16,10 @@ const NOW = new Date("2026-08-09T12:00:00.000Z");
 
 describe("weight view helpers", () => {
   it("preserves the 7-day and 30-day health boundaries", () => {
+    expect(getWeightHealthState(7 - 0.001)).toBe("recent");
     expect(getWeightHealthState(7)).toBe("recent");
     expect(getWeightHealthState(7.001)).toBe("outdated");
+    expect(getWeightHealthState(30 - 0.001)).toBe("outdated");
     expect(getWeightHealthState(30)).toBe("severely_outdated");
     expect(getWeightHealthState(null)).toBe("unknown");
   });

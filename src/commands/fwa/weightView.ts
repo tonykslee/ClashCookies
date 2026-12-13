@@ -1,34 +1,19 @@
 import { type FwaCatalogWeightAge } from "../../services/FwaWeightCatalogService";
-
-export const WEIGHT_STALE_DAYS = 7;
-export const WEIGHT_SEVERE_STALE_DAYS = 30;
-export const FWA_WEIGHT_YELLOW_DAYS = 28;
-export const FWA_WEIGHT_RED_DAYS = 42;
-
-export type WeightHealthState = "recent" | "outdated" | "severely_outdated" | "unknown";
-export type WeightSubmissionZone = "current" | "yellow" | "red" | "unknown";
-
-/** Purpose: map numeric age values into health-state buckets for leadership display. */
-export function getWeightHealthState(
-  ageDays: number | null,
-  staleThresholdDays = WEIGHT_STALE_DAYS,
-  severeThresholdDays = WEIGHT_SEVERE_STALE_DAYS,
-): WeightHealthState {
-  if (ageDays === null || !Number.isFinite(ageDays)) return "unknown";
-  if (ageDays >= severeThresholdDays) return "severely_outdated";
-  if (ageDays > staleThresholdDays) return "outdated";
-  return "recent";
-}
-
-/** Purpose: map a persisted weight age into the FWA submission timing zones. */
-export function getWeightSubmissionZone(
-  ageDays: number | null,
-): WeightSubmissionZone {
-  if (ageDays === null || !Number.isFinite(ageDays)) return "unknown";
-  if (ageDays >= FWA_WEIGHT_RED_DAYS) return "red";
-  if (ageDays >= FWA_WEIGHT_YELLOW_DAYS) return "yellow";
-  return "current";
-}
+import {
+  getWeightHealthState,
+  getWeightSubmissionZone,
+  WEIGHT_SEVERE_STALE_DAYS,
+  WEIGHT_STALE_DAYS,
+} from "../../services/fwaWeightClassification";
+export {
+  FWA_WEIGHT_RED_DAYS,
+  FWA_WEIGHT_YELLOW_DAYS,
+  getWeightHealthState,
+  getWeightSubmissionZone,
+  WEIGHT_SEVERE_STALE_DAYS,
+  WEIGHT_STALE_DAYS,
+} from "../../services/fwaWeightClassification";
+export type { WeightHealthState, WeightSubmissionZone } from "../../services/fwaWeightClassification";
 
 /** Purpose: render one persisted-catalog row for `/fwa weight-health` output. */
 export function formatWeightHealthLine(input: {
