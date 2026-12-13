@@ -2,13 +2,18 @@ import { Prisma } from "@prisma/client";
 import { summarizeCompoWeights, type CompoAdviceRoster, type CompoAdviceReference } from "../helper/compoAdviceRender";
 import { buildCompoActualCompletionInput } from "../helper/compoActualCompletionInput";
 import {
+  compoTypicalBucketWeights,
   createCompoRosterCompletionPlanner,
   type CompoCompletionInput,
   type CompoCompletionResult,
+  type CompoRosterCompletionPlanner,
 } from "../helper/compoRosterCompletion";
+import { planCompoTargetBandSteps, type CompoTargetBandPlan } from "../helper/compoTargetBandPlan";
 import {
   COMPO_ROSTER_SIZE,
   createCompoRosterScorer,
+  type CompoReferenceBand,
+  type CompoReferencePopulation,
   type CompoRosterScore,
   type CompoScoringMember,
 } from "../helper/compoRosterScoring";
@@ -54,6 +59,19 @@ export type CompoAdviceReadyResult = {
   warSnapshotConsistent: boolean;
   playerNames: Record<string, string>;
   refreshLine: string | null;
+  /** One entry per member or war position, for the weight-bucket table; null is unknown. */
+  memberWeights: Array<number | null>;
+  /** Null for automatic planning. */
+  target: CompoAdviceTarget | null;
+};
+
+/** A leader-chosen total-weight band, named by its upper bound so the choice survives a republished reference. */
+export type CompoAdviceTarget = {
+  bandMax: number;
+  /** Null when the current reference has no such band. */
+  band: CompoReferenceBand | null;
+  /** Null when there is no roster it could be planned from. */
+  plan: CompoTargetBandPlan | null;
 };
 
 export type CompoAdviceEmptyResult = {
@@ -71,9 +89,9 @@ export type CompoAdviceReadResult = CompoAdviceReadyResult | CompoAdviceEmptyRes
 
 function buildPersistedRefreshLine(latestSourceSyncedAt: Date | null): string {
   if (!latestSourceSyncedAt) {
-    return "RAW Data last refreshed: (not available)";
+    return "Roster data refreshed: (not available)";
   }
-  return `RAW Data last refreshed: <t:${Math.floor(latestSourceSyncedAt.getTime() / 1000)}:F>`;
+  return `Roster data refreshed: <t:${Math.floor(latestSourceSyncedAt.getTime() / 1000)}:F>`;
 }
 
 function buildNoTrackedClansMessage(input: { mode: CompoAdviceMode }): string {
@@ -126,6 +144,9 @@ function toReference(reference: CompoOperationalReference, clanTag: string): Com
   return {
     status: "ELIGIBLE",
     ageDays: reference.ageDays,
+    dataDateIso: reference.population.provenance.evaluationAtIso,
+    publishedAtIso: reference.population.provenance.publishedAtIso ?? null,
+    bands: reference.population.bands ?? [],
     rosterCount: totals.length,
     totalWeightRange: totals.length > 0 ? { min: Math.min(...totals), max: Math.max(...totals) } : null,
   };
@@ -166,6 +187,36 @@ function buildActualRoster(clan: CompoActualStateClanContext, input: CompoComple
   };
 }
 
+/** Purpose: search the chosen band, letting other events run between steps. */
+async function planTarget(
+  planner: CompoRosterCompletionPlanner,
+  population: CompoReferencePopulation,
+  completion: CompoCompletionResult | null,
+  clanTag: string,
+  bandMax: number,
+): Promise<CompoAdviceTarget> {
+  const band = (population.bands ?? []).find((entry) => entry.weightMaxInclusive === bandMax) ?? null;
+  if (!band || completion?.status !== "PLANNED") return { bandMax, band, plan: null };
+  const own = normalizeFwaTag(clanTag);
+  const references = population.rosters
+    .filter((roster) => normalizeFwaTag(roster.clanTag) !== own)
+    .map((roster) => [...roster.weights]);
+  const steps = planCompoTargetBandSteps({
+    scorer: planner.scorerFor(clanTag),
+    band,
+    incoming: compoTypicalBucketWeights(references, ACTIVE_COMPO_WEIGHT_SCHEME),
+    members: completion.memberWeights,
+    startingRecruits:
+      completion.scenarios.find((scenario) => scenario.kind === "confirmed_only")?.plans.map((plan) => plan.recruitWeights) ?? [],
+  });
+  let step = steps.next();
+  while (!step.done) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    step = steps.next();
+  }
+  return { bandMax, band, plan: step.value };
+}
+
 /**
  * Purpose: composition advice from persisted ACTUAL and WAR snapshots, scored against the one operational reference.
  * Facts are always shown; anything that needs a reference is withheld while none is eligible.
@@ -180,6 +231,8 @@ export class CompoAdviceService {
     guildId?: string | null;
     targetTag: string;
     mode: CompoAdviceMode;
+    /** ACTUAL only: plan into this band instead of the best-fit one. */
+    targetBandMax?: number | null;
   }): Promise<CompoAdviceReadResult> {
     const targetTag = normalizeTag(input.targetTag);
     const empty = (
@@ -199,13 +252,14 @@ export class CompoAdviceService {
       return empty({ message: buildNoTargetMessage({ mode: input.mode, targetTag: "", knownTags: [] }) });
     }
     return input.mode === "actual"
-      ? this.readActual(input.guildId ?? null, targetTag, empty)
+      ? this.readActual(input.guildId ?? null, targetTag, input.targetBandMax ?? null, empty)
       : this.readWar(targetTag, empty);
   }
 
   private async readActual(
     guildId: string | null,
     targetTag: string,
+    targetBandMax: number | null,
     empty: (values: Partial<Omit<CompoAdviceEmptyResult, "kind" | "mode">> & { message: string }) => CompoAdviceEmptyResult,
   ): Promise<CompoAdviceReadResult> {
     const context = await loadCompoActualStateContext(guildId);
@@ -230,6 +284,7 @@ export class CompoAdviceService {
     );
     const reference = await this.references.load();
     let completion: CompoCompletionResult | null = null;
+    let target: CompoAdviceTarget | null = null;
     if (reference.status === "ELIGIBLE") {
       let planned = completionInput;
       if (completionInput.membership === "confirmed" && clan.members.length < 50) {
@@ -250,7 +305,11 @@ export class CompoAdviceService {
           logDozzle("warn", `[compo-advice] event=cwl_returners_unavailable error=${formatError(error)}`);
         }
       }
-      completion = createCompoRosterCompletionPlanner(reference.population).plan(planned);
+      const planner = createCompoRosterCompletionPlanner(reference.population);
+      completion = planner.plan(planned);
+      if (targetBandMax !== null) {
+        target = await planTarget(planner, reference.population, completion, clan.clanTag, targetBandMax);
+      }
     }
 
     return {
@@ -267,6 +326,8 @@ export class CompoAdviceService {
       warSnapshotConsistent: true,
       playerNames,
       refreshLine,
+      memberWeights: clan.members.map((member) => member.resolvedWeight),
+      target,
     };
   }
 
@@ -360,6 +421,8 @@ export class CompoAdviceService {
       warSnapshotConsistent: consistent,
       playerNames: Object.fromEntries(rows.map((row) => [row.playerTag, row.playerName])),
       refreshLine,
+      memberWeights: weights,
+      target: null,
     };
   }
 
@@ -367,6 +430,7 @@ export class CompoAdviceService {
     guildId?: string | null;
     targetTag: string;
     mode: CompoAdviceMode;
+    targetBandMax?: number | null;
   }): Promise<CompoAdviceReadResult> {
     if (input.mode === "actual") {
       await this.actualStateService.refreshState(input.guildId ?? null, { view: "auto" });

@@ -94,6 +94,19 @@ describe("reference population behind the current generation", () => {
     });
   });
 
+  it("carries the same generation's band targets for the comparison table", async () => {
+    const { service, generation } = await publish(cohort());
+    const result = await service.loadCurrent({ now: evaluationAt });
+    if (result.status !== "AVAILABLE") throw new Error(result.reason);
+    const bands = result.population.bands!;
+    expect(bands).toHaveLength(generation.bands.length);
+    const supported = bands.find((band) => band.targets.TH17 !== null)!;
+    expect(supported.targets.TH17).toBe(50);
+    expect(supported.estimated).toBe(false);
+    expect(8_250_000).toBeGreaterThanOrEqual(supported.weightMinInclusive);
+    expect(8_250_000).toBeLessThanOrEqual(supported.weightMaxInclusive);
+  });
+
   it("catches retained evidence altered under an unchanged head, for readiness and requests alike", async () => {
     const published = await publish(cohort());
     const reference = new CompoOperationalReferenceService({

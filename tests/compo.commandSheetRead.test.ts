@@ -97,8 +97,10 @@ describe("/compo advice command", () => {
     const embed = payload?.embeds?.[0]?.data ?? {};
     expect(String(embed?.title ?? "")).toBe("Alpha Clan (#AAA111) - ACTUAL");
     expect((embed?.fields ?? []).map((field: { name?: unknown }) => String(field.name ?? ""))).toEqual([
-      "Roster facts",
+      "Composition health",
+      "Composition",
       "Advice unavailable",
+      "Check before acting",
     ]);
     expect(JSON.stringify(embed?.fields ?? [])).toContain(
       "[FWA Stats](https://fwastats.com/Clan/AAA111/Weight)",
@@ -106,6 +108,7 @@ describe("/compo advice command", () => {
     expect(embed?.footer).toBeUndefined();
     expect(getComponentCustomIds(payload)).toEqual([
       "compo-refresh:advice:user-1:actual:auto:LQQ99UV8:0:0",
+      "compo-refresh:advice-details:user-1:actual:LQQ99UV8:0",
       "compo-refresh:advice-clan:user-1:actual:AAA111:auto:0:0",
     ]);
   });
@@ -126,6 +129,7 @@ describe("/compo advice command", () => {
     expect(String(payload?.content ?? "")).toBe("RAW Data last refreshed: <t:1709900000:F>");
     expect(getComponentCustomIds(payload)).toEqual([
       "compo-refresh:advice:user-1:war:LQQ99UV8",
+      "compo-refresh:advice-details:user-1:war:LQQ99UV8:0",
       "compo-refresh:advice-clan:user-1:war:AAA111",
     ]);
   });

@@ -63,6 +63,18 @@ export type CompoReferenceProvenance = Readonly<{
   evaluationAtIso: string;
   /** Past the provisional maximum age; consumers must not use it operationally. */
   expired: boolean;
+  /** When the generation was published; `evaluationAtIso` is the date of its data. */
+  publishedAtIso?: string;
+}>;
+
+/** One total-weight band of the generation: the composition its qualifying rosters averaged. */
+export type CompoReferenceBand = Readonly<{
+  weightMinInclusive: number;
+  weightMaxInclusive: number;
+  /** Targets interpolated from adjacent bands rather than the band's own rosters. */
+  estimated: boolean;
+  /** Accounts per native bucket id; null where the band has no supported target. */
+  targets: Readonly<Record<string, number | null>>;
 }>;
 
 export type CompoReferencePopulation = Readonly<{
@@ -70,6 +82,8 @@ export type CompoReferencePopulation = Readonly<{
   /** Fingerprint of the weight scheme that produced the generation. */
   schemeFingerprint: string;
   rosters: readonly CompoReferenceRoster[];
+  /** Band targets of the same generation, in weight order. Descriptive only; scoring never reads them. */
+  bands?: readonly CompoReferenceBand[];
 }>;
 
 /** `weight` is the caller's resolved defensive weight; null means unknown and is never treated as zero. */

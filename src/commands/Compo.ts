@@ -30,7 +30,12 @@ import {
   BLACKLIST_HEAT_MAP_REF_LIMITATIONS_NOTE,
   buildHeatMapRefDisplayRows,
 } from "../helper/heatMapRefDisplay";
-import { buildCompoAdviceFields } from "../helper/compoAdviceRender";
+import {
+  buildCompoAdviceDetailFields,
+  buildCompoAdviceFields,
+  buildCompoAdviceFooter,
+  compoBandLabel,
+} from "../helper/compoAdviceRender";
 import { formatError } from "../helper/formatError";
 import { getCompoWarDisplayBucket } from "../helper/compoWarWeightBuckets";
 import { normalizeCompoClanDisplayName } from "../helper/compoDisplay";
@@ -428,6 +433,20 @@ type CompoRefreshPayload =
       targetTag: string;
       customBandIndex: number | null;
       customBandCount: number;
+      /** Upper bound of a leader-chosen total-weight band; absent for automatic planning. */
+      targetBandMax?: number;
+  }
+  | {
+      kind: "advice-details";
+      userId: string;
+      mode: "war" | "actual";
+      targetTag: string;
+      targetBandMax?: number;
+  }
+  | {
+      kind: "advice-target";
+      userId: string;
+      targetTag: string;
   }
   | {
       kind: "advice-clan";
@@ -483,11 +502,18 @@ function buildCompoRefreshCustomId(payload: CompoRefreshPayload): string {
   if (payload.kind === "advice") {
     if (payload.mode === "actual") {
       const base = `${COMPO_REFRESH_PREFIX}:advice:${payload.userId}:actual:${payload.adviceView}:${payload.targetTag}:${Math.trunc(payload.customBandCount)}`;
-      return payload.customBandIndex === null || payload.customBandIndex === undefined
+      const encoded = payload.customBandIndex === null || payload.customBandIndex === undefined
         ? `${base}:0`
         : `${base}:${Math.trunc(payload.customBandIndex)}`;
+      return payload.targetBandMax === undefined ? encoded : `${encoded}:${Math.trunc(payload.targetBandMax)}`;
     }
     return `${COMPO_REFRESH_PREFIX}:advice:${payload.userId}:war:${payload.targetTag}`;
+  }
+  if (payload.kind === "advice-details") {
+    return `${COMPO_REFRESH_PREFIX}:advice-details:${payload.userId}:${payload.mode}:${payload.targetTag}:${Math.trunc(payload.targetBandMax ?? 0)}`;
+  }
+  if (payload.kind === "advice-target") {
+    return `${COMPO_REFRESH_PREFIX}:advice-target:${payload.userId}:${payload.targetTag}`;
   }
   if (payload.kind === "advice-clan") {
     if (payload.mode === "actual") {
@@ -559,22 +585,21 @@ function parseCompoRefreshCustomId(
         targetTag,
       };
     }
-    if (
-      mode === "actual" &&
-      (parts.length === 6 || parts.length === 7 || parts.length === 8)
-    ) {
+    if (mode === "actual" && parts.length >= 6 && parts.length <= 9) {
+      const targetBandMax = parts.length === 9 ? Number(parts[8]) : undefined;
+      if (targetBandMax !== undefined && (!Number.isSafeInteger(targetBandMax) || targetBandMax <= 0)) return null;
       const adviceView = parts[4];
       const targetTag = normalizeTag(parts[5] ?? "");
       const customBandCount =
         parts.length >= 7 ? Number(parts[6]) : 0;
       const customBandIndexRaw =
-        parts.length === 8 ? Number(parts[7]) : null;
+        parts.length >= 8 ? Number(parts[7]) : null;
       if (
         !targetTag ||
         !COMPO_ADVICE_VIEWS.includes(adviceView as CompoAdviceView) ||
         (parts.length >= 7 &&
           (!Number.isFinite(customBandCount) || customBandCount < 0)) ||
-        (parts.length === 8 &&
+        (parts.length >= 8 &&
           (typeof customBandIndexRaw !== "number" ||
             !Number.isFinite(customBandIndexRaw) ||
             customBandIndexRaw < 0))
@@ -582,6 +607,7 @@ function parseCompoRefreshCustomId(
         return null;
       }
       return {
+        ...(targetBandMax === undefined ? {} : { targetBandMax }),
         kind: "advice",
         userId,
         mode,
@@ -595,6 +621,19 @@ function parseCompoRefreshCustomId(
       };
     }
     return null;
+  }
+  if (kind === "advice-details" && parts.length === 6) {
+    const mode = parts[3];
+    const targetTag = normalizeTag(parts[4] ?? "");
+    const targetBandMax = Number(parts[5]);
+    if ((mode !== "war" && mode !== "actual") || !targetTag || !Number.isSafeInteger(targetBandMax) || targetBandMax < 0) {
+      return null;
+    }
+    return { kind, userId, mode, targetTag, ...(targetBandMax > 0 ? { targetBandMax } : {}) };
+  }
+  if (kind === "advice-target" && parts.length === 4) {
+    const targetTag = normalizeTag(parts[3] ?? "");
+    return targetTag ? { kind, userId, targetTag } : null;
   }
   if (kind === "advice-clan") {
     const mode = parts[3];
@@ -966,7 +1005,7 @@ export function isCompoReplacementButtonCustomId(customId: string): boolean {
 
 export function isCompoAdviceClanSelectMenuCustomId(customId: string): boolean {
   const parsed = parseCompoRefreshCustomId(customId);
-  return parsed?.kind === "advice-clan";
+  return parsed?.kind === "advice-clan" || parsed?.kind === "advice-target";
 }
 
 function buildCompoRefreshActionRow(
@@ -1270,6 +1309,77 @@ function buildCompoAdviceClanSelectRow(input: {
   return new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(menu);
 }
 
+type CompoAdviceBandChoice = { max: number; label: string };
+
+const COMPO_AUTOMATIC_BAND_VALUE = "auto";
+
+/** Bands a leader can plan toward: those with a reference composition, within Discord's option limit. */
+function buildCompoAdviceBandChoices(advice: CompoAdviceReadResult): CompoAdviceBandChoice[] {
+  if (advice.kind !== "ready" || advice.mode !== "actual" || advice.reference.status !== "ELIGIBLE") return [];
+  const supported = advice.reference.bands.filter((band) => Object.values(band.targets).some((count) => count !== null));
+  const total = advice.roster.resolvedWeight;
+  return [...supported]
+    .sort((left, right) => Math.abs(left.weightMaxInclusive - total) - Math.abs(right.weightMaxInclusive - total))
+    .slice(0, 24)
+    .sort((left, right) => left.weightMaxInclusive - right.weightMaxInclusive)
+    .map((band) => ({
+      max: band.weightMaxInclusive,
+      label: `${compoBandLabel(band)}${band.estimated ? " (estimated)" : ""}`,
+    }));
+}
+
+function buildCompoAdviceTargetSelectRow(input: {
+  userId: string;
+  targetTag: string;
+  targetBandMax?: number;
+  choices: readonly CompoAdviceBandChoice[];
+  loading?: boolean;
+}): ActionRowBuilder<StringSelectMenuBuilder> | null {
+  if (input.choices.length === 0) return null;
+  const selected = input.choices.find((choice) => choice.max === input.targetBandMax);
+  const menu = new StringSelectMenuBuilder()
+    .setCustomId(
+      buildCompoRefreshCustomId({
+        kind: "advice-target",
+        userId: input.userId,
+        targetTag: normalizeTag(input.targetTag),
+      }),
+    )
+    .setPlaceholder(selected ? `Target band: ${selected.label}` : "Target band: automatic best fit")
+    .setMinValues(1)
+    .setMaxValues(1)
+    .setDisabled(input.loading ?? false)
+    .addOptions([
+      { label: "Automatic best fit", value: COMPO_AUTOMATIC_BAND_VALUE, default: !selected },
+      ...input.choices.map((choice) => ({
+        label: choice.label,
+        value: String(choice.max),
+        default: choice.max === selected?.max,
+      })),
+    ]);
+  return new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(menu);
+}
+
+function extractCompoAdviceBandChoicesFromMessage(
+  interaction: ButtonInteraction | StringSelectMenuInteraction,
+): CompoAdviceBandChoice[] {
+  for (const row of interaction.message.components) {
+    const json = row.toJSON() as APIActionRowComponent<APIComponentInMessageActionRow>;
+    for (const component of json.components) {
+      if (
+        component.type === ComponentType.StringSelect &&
+        component.custom_id.startsWith(`${COMPO_REFRESH_PREFIX}:advice-target:`)
+      ) {
+        return component.options.flatMap((option) => {
+          const max = Number(option.value);
+          return Number.isSafeInteger(max) && max > 0 ? [{ max, label: option.label }] : [];
+        });
+      }
+    }
+  }
+  return [];
+}
+
 function extractCompoAdviceClanChoicesFromMessage(
   interaction: ButtonInteraction | StringSelectMenuInteraction,
 ): CompoAdviceClanChoice[] {
@@ -1335,7 +1445,8 @@ function extractSupplementalRowsFromMessage(
           (component) =>
             "custom_id" in component &&
             typeof component.custom_id === "string" &&
-            component.custom_id.startsWith(`${COMPO_REFRESH_PREFIX}:advice-clan:`),
+            (component.custom_id.startsWith(`${COMPO_REFRESH_PREFIX}:advice-clan:`) ||
+              component.custom_id.startsWith(`${COMPO_REFRESH_PREFIX}:advice-target:`)),
         ),
     );
 }
@@ -1599,19 +1710,23 @@ async function buildCompoAdviceEmbed(input: {
   advice: CompoAdviceReadResult;
   client: Client;
   includePlayerNames: boolean;
+  details?: boolean;
 }): Promise<EmbedBuilder> {
   const { advice } = input;
   const title = advice.clanTag
     ? `${normalizeCompoClanDisplayName(advice.clanName ?? advice.clanTag)} (${advice.clanTag}) - ${advice.mode.toUpperCase()}`
     : `Compo Advice - ${advice.mode.toUpperCase()}`;
-  const embed = new EmbedBuilder().setTitle(title);
+  const embed = new EmbedBuilder().setTitle(input.details ? `${title} - Details` : title);
   if (advice.kind !== "ready") return embed.setDescription(advice.message);
 
-  const fields = buildCompoAdviceFields({
+  const view = {
     ...advice,
     fwaStatsUrl: buildFwaWeightPageUrl(advice.clanTag),
     includePlayerNames: input.includePlayerNames,
-  });
+  };
+  const fields = input.details ? buildCompoAdviceDetailFields(view) : buildCompoAdviceFields(view);
+  const footer = input.details ? null : buildCompoAdviceFooter(advice.reference);
+  if (footer) embed.setFooter({ text: footer });
   return embed.addFields(
     await Promise.all(
       fields.map(async (field) => ({
@@ -1629,6 +1744,8 @@ export async function buildCompoAdviceResponsePayload(input: {
   client: Client;
   /** Only for a response no one but the requester can read; anything else names no player. */
   includePlayerNames?: boolean;
+  /** The More Details view, only ever sent privately. */
+  details?: boolean;
 }): Promise<CompoRenderPayload> {
   return {
     content: input.advice.refreshLine ?? undefined,
@@ -1637,6 +1754,7 @@ export async function buildCompoAdviceResponsePayload(input: {
         advice: input.advice,
         client: input.client,
         includePlayerNames: input.includePlayerNames === true,
+        details: input.details,
       }),
     ],
   };
@@ -1885,6 +2003,7 @@ function buildCompoRefreshComponents(input: {
   placePage?: { page: number; totalPages: number };
   adviceClanChoices?: readonly CompoAdviceClanChoice[];
   selectedAdviceClanTag?: string | null;
+  adviceBandChoices?: readonly CompoAdviceBandChoice[];
   supplementalRows?: Array<
     APIActionRowComponent<APIComponentInMessageActionRow>
   >;
@@ -1908,7 +2027,22 @@ function buildCompoRefreshComponents(input: {
               weight: input.refreshPayload.weight,
               loading: input.loading,
             })
-          : null,
+          : input.refreshPayload.kind === "advice"
+            ? new ButtonBuilder()
+                .setCustomId(
+                  buildCompoRefreshCustomId({
+                    kind: "advice-details",
+                    userId: input.refreshPayload.userId,
+                    mode: input.refreshPayload.mode,
+                    targetTag: input.refreshPayload.targetTag,
+                    targetBandMax:
+                      input.refreshPayload.mode === "actual" ? input.refreshPayload.targetBandMax : undefined,
+                  }),
+                )
+                .setLabel("More Details")
+                .setStyle(ButtonStyle.Secondary)
+                .setDisabled(input.loading)
+            : null,
     }),
   ];
   if (input.refreshPayload.kind === "state" && input.refreshPayload.mode === "actual") {
@@ -1934,6 +2068,16 @@ function buildCompoRefreshComponents(input: {
     });
     if (clanRow) {
       components.push(clanRow);
+    }
+    const targetRow = buildCompoAdviceTargetSelectRow({
+      userId: input.refreshPayload.userId,
+      targetTag: input.selectedAdviceClanTag ?? input.refreshPayload.targetTag,
+      targetBandMax: input.refreshPayload.targetBandMax,
+      choices: input.adviceBandChoices ?? [],
+      loading: input.loading,
+    });
+    if (targetRow) {
+      components.push(targetRow);
     }
   }
   if (input.refreshPayload.kind === "advice" && input.refreshPayload.mode === "war") {
@@ -2260,7 +2404,8 @@ export async function handleCompoRefreshButton(
   refreshGuard: CompoRefreshGuard = compoRefreshGuard,
 ): Promise<void> {
   const parsed = parseCompoRefreshCustomId(interaction.customId);
-  if (!parsed) {
+  // The target-band select shares the prefix but is never a button.
+  if (!parsed || parsed.kind === "advice-target") {
     if (!interaction.replied && !interaction.deferred) {
       await interaction.reply({
         ephemeral: true,
@@ -2281,9 +2426,35 @@ export async function handleCompoRefreshButton(
     return;
   }
 
+  if (parsed.kind === "advice-details") {
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    try {
+      const advice = await new CompoAdviceService().readAdvice({
+        guildId: interaction.guildId ?? null,
+        targetTag: parsed.targetTag,
+        mode: parsed.mode,
+        targetBandMax: parsed.targetBandMax ?? null,
+      });
+      await interaction.editReply(
+        await buildCompoAdviceResponsePayload({
+          advice,
+          client: interaction.client,
+          // Only the requester can press this, and the answer is private to them.
+          includePlayerNames: true,
+          details: true,
+        }),
+      );
+    } catch (err) {
+      console.error(`compo advice details failed: ${formatError(err)}`);
+      await interaction.editReply({ content: mapCompoAdviceErrorToMessage("load") });
+    }
+    return;
+  }
+
   let acceptedRefreshMode: CompoRefreshMode | null = null;
   let supplementalRows: Array<APIActionRowComponent<APIComponentInMessageActionRow>> = [];
   let adviceClanChoices: CompoAdviceClanChoice[] = [];
+  let adviceBandChoices: CompoAdviceBandChoice[] = [];
   let adviceRefreshPayload: Extract<CompoRefreshPayload, { kind: "advice" }> | null = null;
   let loadingRefreshPayload: Extract<
     CompoRefreshPayload,
@@ -2314,6 +2485,7 @@ export async function handleCompoRefreshButton(
     }
     supplementalRows = extractSupplementalRowsFromMessage(interaction);
     adviceClanChoices = extractCompoAdviceClanChoicesFromMessage(interaction);
+    adviceBandChoices = extractCompoAdviceBandChoicesFromMessage(interaction);
     if ((parsed.kind === "view" && parsed.target === "advice") || parsed.kind === "advice-band") {
       // Buttons on messages sent while advice had selectable views: refresh the same clan's single view.
       adviceRefreshPayload = {
@@ -2375,6 +2547,7 @@ export async function handleCompoRefreshButton(
         selectedAdviceClanTag:
           adviceRefreshPayload?.targetTag ??
           (parsed.kind === "advice-clan" ? parsed.targetTag : null),
+        adviceBandChoices,
         supplementalRows,
       }),
     };
@@ -2441,6 +2614,9 @@ export async function handleCompoRefreshButton(
         guildId: interaction.guildId ?? null,
         targetTag: adviceRefreshPayload.targetTag,
         mode: adviceRefreshPayload.mode,
+        ...(adviceRefreshPayload.mode === "actual" && adviceRefreshPayload.targetBandMax !== undefined
+          ? { targetBandMax: adviceRefreshPayload.targetBandMax }
+          : {}),
       });
       await interaction.editReply({
         ...(await buildCompoAdviceResponsePayload({
@@ -2453,6 +2629,7 @@ export async function handleCompoRefreshButton(
           loading: false,
           adviceClanChoices: advice.trackedClanChoices,
           selectedAdviceClanTag: advice.clanTag,
+          adviceBandChoices: buildCompoAdviceBandChoices(advice),
           supplementalRows,
         }),
       });
@@ -2576,6 +2753,7 @@ export async function handleCompoRefreshButton(
           loading: false,
           adviceClanChoices,
           selectedAdviceClanTag: adviceRefreshPayload?.targetTag ?? null,
+          adviceBandChoices,
           supplementalRows,
         }),
       });
@@ -2976,7 +3154,7 @@ export async function handleCompoAdviceClanSelectMenuInteraction(
   interaction: StringSelectMenuInteraction,
 ): Promise<void> {
   const parsed = parseCompoRefreshCustomId(interaction.customId);
-  if (!parsed || parsed.kind !== "advice-clan") {
+  if (!parsed || (parsed.kind !== "advice-clan" && parsed.kind !== "advice-target")) {
     if (!interaction.replied && !interaction.deferred) {
       await interaction.reply({
         ephemeral: true,
@@ -2988,24 +3166,34 @@ export async function handleCompoAdviceClanSelectMenuInteraction(
   if (interaction.user.id !== parsed.userId) {
     await interaction.reply({
       ephemeral: true,
-      content: "Only the command requester can use this clan selector.",
+      content:
+        parsed.kind === "advice-clan"
+          ? "Only the command requester can use this clan selector."
+          : "Only the command requester can use this target band selector.",
     });
     return;
   }
 
-  const selectedTargetTag = normalizeTag(interaction.values[0] ?? "");
-  if (!selectedTargetTag) {
+  const selected = interaction.values[0] ?? "";
+  // Another clan starts over with automatic planning; a band choice keeps the clan.
+  const targetBandMax =
+    parsed.kind === "advice-target" && selected !== COMPO_AUTOMATIC_BAND_VALUE ? Number(selected) : undefined;
+  const selectedTargetTag = parsed.kind === "advice-target" ? parsed.targetTag : normalizeTag(selected);
+  if (!selectedTargetTag || (targetBandMax !== undefined && !(Number.isSafeInteger(targetBandMax) && targetBandMax > 0))) {
     await interaction.reply({
       ephemeral: true,
-      content: "Invalid clan selection.",
+      content: parsed.kind === "advice-clan" ? "Invalid clan selection." : "Invalid target band selection.",
     });
     return;
   }
+  const mode = parsed.kind === "advice-target" ? "actual" : parsed.mode;
 
   const supplementalRows = extractSupplementalRowsFromMessage(interaction);
   const adviceClanChoices = extractCompoAdviceClanChoicesFromMessage(interaction);
+  const adviceBandChoices =
+    parsed.kind === "advice-target" ? extractCompoAdviceBandChoicesFromMessage(interaction) : [];
   const adviceRefreshPayload: Extract<CompoRefreshPayload, { kind: "advice" }> =
-    parsed.mode === "actual"
+    mode === "actual"
       ? {
           kind: "advice",
           userId: parsed.userId,
@@ -3014,6 +3202,7 @@ export async function handleCompoAdviceClanSelectMenuInteraction(
           targetTag: selectedTargetTag,
           customBandIndex: null,
           customBandCount: 0,
+          ...(targetBandMax === undefined ? {} : { targetBandMax }),
         }
       : {
           kind: "advice",
@@ -3028,16 +3217,21 @@ export async function handleCompoAdviceClanSelectMenuInteraction(
       loading: true,
       adviceClanChoices,
       selectedAdviceClanTag: selectedTargetTag,
+      adviceBandChoices,
       supplementalRows,
     }),
   });
 
   try {
-    const advice = await new CompoAdviceService().refreshAdvice({
+    const service = new CompoAdviceService();
+    const request = {
       guildId: interaction.guildId ?? null,
       targetTag: selectedTargetTag,
-      mode: parsed.mode,
-    });
+      mode,
+      ...(targetBandMax === undefined ? {} : { targetBandMax }),
+    };
+    // A band choice re-plans from saved data; only switching clans refreshes from the game.
+    const advice = parsed.kind === "advice-target" ? await service.readAdvice(request) : await service.refreshAdvice(request);
     await interaction.editReply({
       ...(await buildCompoAdviceResponsePayload({
         advice,
@@ -3049,17 +3243,19 @@ export async function handleCompoAdviceClanSelectMenuInteraction(
         loading: false,
         adviceClanChoices: advice.trackedClanChoices,
         selectedAdviceClanTag: advice.clanTag ?? selectedTargetTag,
+        adviceBandChoices: buildCompoAdviceBandChoices(advice),
         supplementalRows,
       }),
     });
   } catch (err) {
-    console.error(`compo advice clan selector failed: ${formatError(err)}`);
+    console.error(`compo advice selector failed: ${formatError(err)}`);
     await interaction.editReply({
       components: buildCompoRefreshComponents({
         refreshPayload: adviceRefreshPayload,
         loading: false,
         adviceClanChoices,
         selectedAdviceClanTag: selectedTargetTag,
+        adviceBandChoices,
         supplementalRows,
       }),
     });
@@ -3290,6 +3486,7 @@ export const Compo: Command = {
             loading: false,
             adviceClanChoices: advice.trackedClanChoices,
             selectedAdviceClanTag: advice.clanTag,
+            adviceBandChoices: buildCompoAdviceBandChoices(advice),
           }),
         });
         logCompoStage(interaction, "response_sent", {

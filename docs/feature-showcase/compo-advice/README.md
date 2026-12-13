@@ -1,111 +1,218 @@
 # `/compo advice`
 
-- **Audience / permissions:** unchanged `/compo` permissions; refresh and clan selector are requester-only.
-- **Issue:** [#2162](https://github.com/tonykslee/ClashCookies/issues/2162) Phase 4A.
-- **Status:** implemented, not production verified, advice disabled by default. **Spotlight:** draft.
+- **Audience / permissions:** unchanged `/compo` permissions; Refresh, More Details, the clan selector and the target-band
+  selector are requester-only.
+- **Issue:** [#2162](https://github.com/tonykslee/ClashCookies/issues/2162) Phase 4D.
+- **Status:** implemented, not production verified or accepted in Discord. **Spotlight:** draft.
 - **Invocation:** `/compo advice tag:<tracked-clan> [mode:actual|war]`
 
 ## Screenshot plan
 
 No captures exist yet and `/example` is not implemented. The text below is **SYNTHETIC** output of the real renderer for
-invented rosters and a 120-roster invented reference (`tests/compoAdvice.scenarios.test.ts` reproduces the scenarios).
-It is not a Discord capture and says nothing about real matchmaking. Capture real images only after activation is
-separately approved, and crop or replace player names.
+invented rosters and a 393-roster invented reference. It is not a Discord capture and says nothing about real
+matchmaking. Capture real images in Discord (desktop and mobile, to check the table width) and crop or replace player
+names.
 
-### 1. Normal recruitment advice
+Controls under the reply: `Refresh Data` and `More Details`, the clan selector, the target-band selector (ACTUAL with a
+usable reference) and `Post to Channel`.
 
-Caption: what to recruit next, and what the finished roster could look like.
+### 1. Full roster with near-identical replacement candidates
+
+Caption: three similar heavy accounts read as one bucket swap, with the combined second step.
 
 ```text
 Demo Clan (#PYLQ) - ACTUAL
 
-Roster facts
-Members: 44 / 50 (6 vacancies)
-Roster weight total (known weights): 7,228,000
-Weight bands: TH18 16 · TH17 14 · TH16 9 · TH15 4 · TH14 1 · <=TH13 0
-Weights: unresolved 0 · outside supported ranges 0 · fallback 0 · deferred 0
-Rushed: 14
+Composition health
+Members 50/50 · total 8.53M
+**Comfortable** — similar to **95** of 393 reference clans (24%)
 
-Current score
-Not scored. The roster has 6 vacancies, so it has no score of its own yet.
+Composition vs 8.50–8.60M reference
+Bucket Now  Ref Diff
+TH19     3    0   +3
+TH18    29   34   -5
+TH17     8    6   +2
+TH16     3    4   -1
+TH15     4    4    0
+TH14     3    2   +1
+<=TH13   0    0    0
 
-Recruitment priorities (6 to add)
-1. **TH13 weight** 121k-130k — 3 in the best plan (0-5 across tested ones)
-2. **TH12 weight** 111k-120k — 3 in the best plan (0-4 across tested ones)
-Other acceptable mixes also use: TH18 weight, TH14 weight, TH11 weight, TH10 weight
-From tested combinations only; refresh after anyone joins.
+Replacements
+• **1× TH19 → TH12**: 107 similar (27%), total 8.46M
+• **2× TH19 → TH12**: 119 similar (30%), total 8.38M
+Each line is the complete set of swaps, not an extra one.
+Weight buckets. Simulated with specific accounts; others in a bucket can differ.
 
-Projected completion (hypothetical)
-Add 3× TH13 weight (126k-129k), 3× TH12 weight (115k-119k)
-Would total 7.964m and be similar to 44 of 120 reference rosters (relative score 0.358)
-Or 1× TH14 weight (131k), 2× TH13 weight (126k-130k), 3× TH12 weight (115k-119k) — total 7.966m, similar to 44
-Or 1× TH14 weight (134k), 3× TH13 weight (121k-127k), 2× TH12 weight (114k-119k) — total 7.967m, similar to 44
-Or 5× TH13 weight (121k-130k), 1× TH12 weight (115k) — total 7.969m, similar to 44
-
-Reference
-Age 2 day(s), limit 14
-Coverage: 120 real rosters from other clans, totals 7.055m-8.662m
-Provisional relative similarity. Not a matchmaking probability or a restriction.
+Reference data: Dec 10, 2026 · 3 day(s) old · valid for 14 days
+393 clans · 7.017–8.719M · not a matchmaking probability
 ```
 
-With home members recently seen in a CWL clan, an additional `If CWL returners come back (hypothetical)` field shows
-what would still be needed.
-
-### 2. Full roster replacement advice
-
-Caption: which single swaps would move a full roster closer to real reference rosters. Private response:
+More Details (private to the requester):
 
 ```text
-Current score (factual)
-Similar to 34 of 120 reference rosters (relative score 0.290)
-Total 7.527m (-467.5k vs typical) · top-10 average 172.9k (-5k)
+Demo Clan (#PYLQ) - ACTUAL - Details
 
-Replacement options
-• Replace **Demo 26** (90k) with a TH18-weight account (~177k): total 7.614m, similar 34 → 37, score 0.290 → 0.321
-• Replace **Demo 50** (122k) with a TH18-weight account (~177k): total 7.582m, similar 34 → 37, score 0.290 → 0.321
-• Replace **Demo 49** (127k) with a TH18-weight account (~177k): total 7.577m, similar 34 → 37, score 0.290 → 0.321
-Each swap is tested on its own, not combined. Ranked by score; the similar count can move differently.
+Scores
+Current roster: relative score 0.243 · total 8.526m (+539k vs typical) · top-10 average 181.8k (+4.2k)
 
-Reference
-Age 2 day(s), limit 14
-Coverage: 120 real rosters from other clans, totals 7.055m-8.662m
-Provisional relative similarity. Not a matchmaking probability or a restriction.
+Recommended swaps, exact
+1. **Demo 1** (187k) → ~116k — 107 similar, score 0.264
+2. **Demo 2** (186k) → ~116k — 119 similar, score 0.287
+
+Other tested single swaps (each alone)
+• **Demo 1** (187k) → ~116k — 107 similar, score 0.264
+• **Demo 10** (180k) → ~116k — 107 similar, score 0.264
+• **Demo 2** (186k) → ~126k — 107 similar, score 0.264
+
+Roster evidence
+Unknown 0 · outside supported ranges 0 · fallback 0 · deferred 0
+Rushed: 4
+[FWA Stats](https://fwastats.com/Clan/PYLQ/Weight)
+
+Reference and health guide
+Data date Dec 10, 2026 · published Dec 10, 2026
+Health by similar share: Strong ≥30% · Comfortable ≥17% · Caution ≥8% · Concern below that
+Exploratory and relative to other reference clans; not a mismatch probability or a rule.
 ```
 
-The same swaps in a `visibility:public` response name no player:
+### 2. Incomplete clan with an automatic projected band
+
+Caption: what to recruit, and how the finished roster compares with its projected weight band.
 
 ```text
-Replacement options
-• Replace one member (90k) with a TH18-weight account (~177k): total 7.614m, similar 34 → 37, score 0.290 → 0.321
-• Replace one member (122k) with a TH18-weight account (~177k): total 7.582m, similar 34 → 37, score 0.290 → 0.321
-• Replace one member (127k) with a TH18-weight account (~177k): total 7.577m, similar 34 → 37, score 0.290 → 0.321
-Each swap is tested on its own, not combined. Ranked by score; the similar count can move differently.
+Demo Clan (#PYLQ) - ACTUAL
+
+Composition health
+Members 44/50 (6 open) · total 7.23M
+**Strong** once filled (projected) — similar to **143** of 393 reference clans (36%)
+
+Composition vs 7.90–8.00M reference
+Now 7.23M → projected 7.97M
+Bucket Now Proj  Ref Diff
+TH18    16   16   17   -1
+TH17    14   14   13   +1
+TH16     9    9    6   +3
+TH15     4    4    5   -1
+TH14     1    1    4   -3
+<=TH13   0    6    5   +1
+
+Recruit 6
+**4× TH13 · 2× TH12**
+Projected total 7.97M, similar to **143** of 393 reference clans (36%)
+Weight buckets, not town halls. Refresh after anyone joins.
+
+Reference data: Dec 10, 2026 · 3 day(s) old · valid for 14 days
+393 clans · 7.017–8.719M · not a matchmaking probability
 ```
 
-### 3. Unavailable and conditional evidence
+### 3. Manual target band
 
-Caption: advice says when it cannot speak, and when it rests on a weaker weight.
+Caption: plan into a lighter band on purpose.
 
 ```text
+Demo Clan (#PYLQ) - ACTUAL
+
+Composition health
+Members 50/50 · total 8.53M
+**Comfortable** — similar to **95** of 393 reference clans (24%)
+
+Composition vs 8.30–8.40M reference
+Now 8.53M → projected 8.39M
+Bucket Now Proj  Ref Diff
+TH19     3    1    0   +1
+TH18    29   29   29    0
+TH17     8    8    7   +1
+TH16     3    3    5   -2
+TH15     4    5    3   +2
+TH14     3    3    4   -1
+<=TH13   0    1    2   -1
+
+Target 8.30–8.40M
+Weight change needed: -126k or more
+Replace (all together): **1× TH19 → TH15 · 1× TH19 → TH10**
+Result: 8.39M, similar to **119** of 393 reference clans (30%) — Strong
+
+Reference data: Dec 10, 2026 · 3 day(s) old · valid for 14 days
+393 clans · 7.017–8.719M · not a matchmaking probability
+```
+
+### 4. Conditional or unavailable evidence
+
+Caption: advice says when it rests on a weaker weight, and when it cannot speak.
+
+```text
+Demo Clan (#PYLQ) - ACTUAL
+
+Composition health
+Members 50/50 · total 8.53M
+**Comfortable** (conditional) — similar to **95** of 393 reference clans (24%)
+
+Composition vs 8.50–8.60M reference
+Bucket Now  Ref Diff
+TH19     3    0   +3
+TH18    29   34   -5
+TH17     8    6   +2
+TH16     3    4   -1
+TH15     4    4    0
+TH14     3    2   +1
+<=TH13   0    0    0
+
+Replacements · conditional
+• **1× TH19 → TH12**: 107 similar (27%), total 8.46M
+• **2× TH19 → TH12**: 119 similar (30%), total 8.38M
+Each line is the complete set of swaps, not an extra one.
+Weight buckets. Simulated with specific accounts; others in a bucket can differ.
+
+Check before acting
+1 lower-confidence fallback weight(s); advice using them is conditional.
+
+Reference data: Dec 10, 2026 · 3 day(s) old · valid for 14 days
+393 clans · 7.017–8.719M · not a matchmaking probability
+```
+
+```text
+Demo Clan (#PYLQ) - ACTUAL
+
+Composition health
+Members 50/50 · total 8.00M
+**UNKNOWN** — no usable reference.
+
+Composition
+Bucket Now  Ref Diff
+TH18    16    ?    ?
+TH17    14    ?    ?
+TH16     9    ?    ?
+TH15     4    ?    ?
+TH14     3    ?    ?
+<=TH13   4    ?    ?
+
 Advice unavailable
 Composition advice has not been enabled by an operator.
 ```
 
+### 5. WAR mode
+
+Caption: the persisted war roster against its band; no recruitment or swaps.
+
 ```text
-Current score
-Not scored. 1 weight(s) are not confirmed.
+Demo Clan (#PYLQ) - WAR
 
-Conditional weights
-Lower-confidence fallback weights are assumed for: Demo 4
-Anything marked conditional depends on them being right.
+Composition health
+War positions 50/50 · total 8.00M
+**Strong** — similar to **143** of 393 reference clans (36%)
 
-Replacement options · conditional
-With those weights assumed, the roster would be similar to 44 of 120 reference rosters (relative score 0.358)
-• Replace **Demo 32** (160k) with a TH12-weight account (~116k): total 7.954m, similar 44 → 42, score 0.358 → 0.366
-• Replace **Demo 34** (159k) with a TH12-weight account (~116k): total 7.955m, similar 44 → 42, score 0.358 → 0.366
-• Replace **Demo 30** (162k) with a TH12-weight account (~116k): total 7.952m, similar 44 → 43, score 0.358 → 0.365
-Each swap is tested on its own, not combined. Ranked by score; the similar count can move differently.
+Composition vs 7.90–8.00M reference
+Bucket Now  Ref Diff
+TH18    16   17   -1
+TH17    14   13   +1
+TH16     9    6   +3
+TH15     4    5   -1
+TH14     3    4   -1
+<=TH13   4    5   -1
+
+Planning
+Recruitment and replacement advice is in ACTUAL mode.
+
+Reference data: Dec 10, 2026 · 3 day(s) old · valid for 14 days
+393 clans · 7.017–8.719M · not a matchmaking probability
 ```
-
-A WAR roster whose summary and member rows disagree shows its facts and `Not scored. The war roster summary and its
-member rows disagree. Refresh the data first.`
