@@ -600,6 +600,7 @@ describe("real API with hostile stored data, checked through the external script
           },
           rosterRoleIds: ["100000000000000003"],
           cwlRoleIds: ["100000000000000003"],
+          weightHealthRoleIds: ["100000000000000003"],
         },
       });
       front = await startCaddy(apiPort);
@@ -774,9 +775,11 @@ describe("real API with hostile stored data, checked through the external script
     });
 
     it.each(["POST", "PUT", "DELETE", "PATCH", "OPTIONS"])("rejects %s on a real route with 405 and Allow: GET", async (method) => {
-      const reply = await ingress("/api/v1/commands", { method });
-      expect(reply.status).toBe(405);
-      expect(reply.headers.allow).toBe("GET");
+      for (const path of ["/api/v1/commands", "/api/v1/fwa/weight-health"]) {
+        const reply = await ingress(path, { method });
+        expect(reply.status).toBe(405);
+        expect(reply.headers.allow).toBe("GET");
+      }
     });
 
     it("rejects a request body", async () => {

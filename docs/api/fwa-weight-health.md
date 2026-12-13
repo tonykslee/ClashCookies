@@ -10,6 +10,6 @@ Health uses recent through 7 days, outdated above 7 and below 30, severe from 30
 
 The route requires the dedicated member bearer key and a fresh signed identity with `scope: "fwa-weight-health:read:member"`, followed by a fresh Discord membership check. It has a separate default-off `DUSK_API_WEIGHT_HEALTH_ROLE_IDS` allowlist. Roster and CWL roles do not grant access, and the general service key is refused. Access is disabled until the separate allowlist is configured. A bad allowlist disables this route only.
 
-The [Vercel example](examples/rising-dawn-fwa-weight-health.cjs) uses the shared member adapter. Return `Cache-Control: no-store`; on `403`, `404`, `503` or `504`, show unavailable/access-denied state rather than treating the response as empty data. The [synthetic response](examples/fwa-weight-health.json) and local fixture server contain no live clan data.
+Use `fetchDuskFwaWeightHealth` from the existing [Rising Dawn member adapter](examples/rising-dawn-member-context.cjs), which returns the HTTP status separately from the response data. Return `Cache-Control: no-store`; on `403`, `404`, `503` or `504`, show unavailable/access-denied state rather than treating the response as empty data. The [synthetic response](examples/fwa-weight-health.json) and local fixture server contain no live clan data.
 
 The endpoint makes bounded directory and bulk catalog reads only. It has no schema change, polling, external API call or domain write. Request telemetry uses the fixed `fwa_weight_health` route label and does not include the tag or response fields.

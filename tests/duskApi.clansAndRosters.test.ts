@@ -708,6 +708,25 @@ describe("member-restricted FWA weight health", () => {
     expectReadOnly();
   });
 
+  it("covers exact and fractional HTTP boundaries at 7, 28, 30 and 42 days plus a missing date", async () => {
+    const ages: Array<number | null> = [6.999, 7, 7.001, 27.999, 28, 29.999, 30, 41.999, 42, null];
+    const tags = [CLAN_A, CLAN_B, CLAN_C, CLAN_D, "#PYLQ0289", "#QGRJ2222", "#CUPJ2222", "#LQ0GJ22P", "#Y0CUV9LJ", "#2Y0PQLP9"];
+    data.trackedClan = tags.map((tag, index) => ({ tag, name: `Boundary ${index}`, createdAt: new Date(NOW.getTime() + index) }));
+    data.fwaClanCatalog = ages.flatMap((ageDays, index) => ageDays === null ? [] : [{
+      clanTag: tags[index], weightSubmitDate: new Date(NOW.getTime() - ageDays * 24 * 60 * 60 * 1000),
+    }]);
+
+    const reply = await (await serve()).signed(`${PATH}?limit=50`, identity("fwa-weight-health:read:member"));
+    expect(reply.status).toBe(200);
+    expect(reply.body.clans.map((row: Row) => [row.healthState, row.submissionZone])).toEqual([
+      ["recent", "current"], ["recent", "current"], ["outdated", "current"],
+      ["outdated", "current"], ["outdated", "yellow"], ["outdated", "yellow"],
+      ["severely_outdated", "yellow"], ["severely_outdated", "yellow"],
+      ["severely_outdated", "red"], ["unknown", "unknown"],
+    ]);
+    expect(reply.body.clans[9]).toMatchObject({ weightSubmitDate: null, ageDays: null });
+  });
+
   it("uses the Vercel example's dedicated scope against the real HTTP listener", async () => {
     const api = await serve();
     vi.spyOn(Date, "now").mockReturnValue(NOW.getTime());

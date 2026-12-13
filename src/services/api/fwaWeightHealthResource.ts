@@ -7,7 +7,7 @@ import {
   getWeightSubmissionZone,
   WEIGHT_SEVERE_STALE_DAYS,
   WEIGHT_STALE_DAYS,
-} from "../../commands/fwa/weightView";
+} from "../fwaWeightClassification";
 import { listFwaClanDirectoryPage } from "../TrackedClanListService";
 import { ApiError } from "./apiError";
 import { assertQueryParams, encodeKeysetCursor, parseKeysetCursor, parsePageLimit, toPage } from "./pagination";
