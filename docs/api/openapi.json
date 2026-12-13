@@ -547,6 +547,231 @@
           }
         ]
       }
+    },
+    "/api/v1/members/me": {
+      "get": {
+        "operationId": "getOwnMemberContext",
+        "summary": "Own Discord membership and linked accounts",
+        "description": "Server-to-server only. Requires the dedicated member bearer credential AND one short-lived signed Dusk-Identity delegation from the Rising Dawn Vercel server. Accepts no body. Omit the cursor for the first page. Each page has a maximum of 20 link rows and requires a new signed delegation. The signed subject is the sole lookup key. Guests may read their own links. Membership, link and profile sources can degrade independently. See docs/api/member-context.md for the signing contract and Vercel adapter.",
+        "security": [
+          {
+            "memberServiceKey": [],
+            "memberIdentity": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Self context, including partial source availability. Never cache.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemberContextResponse"
+                },
+                "examples": {
+                  "member": {
+                    "summary": "Member with verified and tag-only links",
+                    "value": {
+                      "apiVersion": "v1",
+                      "discord": {
+                        "userId": "100000000000000001",
+                        "guildId": "100000000000000002",
+                        "status": "member",
+                        "checkedAt": "2026-12-12T18:00:00.000Z",
+                        "roles": [
+                          {
+                            "id": "100000000000000003",
+                            "name": "Member"
+                          }
+                        ]
+                      },
+                      "links": {
+                        "status": "available",
+                        "nextCursor": null,
+                        "profilesStatus": "available",
+                        "accounts": [
+                          {
+                            "tag": "#PYLQ0289",
+                            "linkedAt": "2026-12-10T18:00:00.000Z",
+                            "trustTier": "verified",
+                            "verificationStatus": "VERIFIED",
+                            "ownershipVerified": true,
+                            "verifiedAt": "2026-12-11T18:00:00.000Z",
+                            "profile": {
+                              "name": "Synthetic Archer",
+                              "townHall": 17,
+                              "clan": {
+                                "status": "known",
+                                "tag": "#PQLG0289",
+                                "name": "Synthetic Dawn",
+                                "freshness": {
+                                  "status": "unknown",
+                                  "observedAt": null
+                                }
+                              },
+                              "effectiveWeight": 172000,
+                              "weightFreshness": {
+                                "status": "stale",
+                                "observedAt": "2026-12-11T18:00:00.000Z"
+                              },
+                              "townHallFreshness": {
+                                "status": "unknown",
+                                "observedAt": null
+                              }
+                            }
+                          },
+                          {
+                            "tag": "#QGRJ0289",
+                            "linkedAt": "2026-12-11T18:00:00.000Z",
+                            "trustTier": "untrusted",
+                            "verificationStatus": "UNVERIFIED",
+                            "ownershipVerified": false,
+                            "verifiedAt": null,
+                            "profile": {
+                              "name": "Synthetic Builder",
+                              "townHall": 14,
+                              "clan": {
+                                "status": "no_clan",
+                                "tag": null,
+                                "name": null,
+                                "freshness": {
+                                  "status": "unknown",
+                                  "observedAt": null
+                                }
+                              },
+                              "effectiveWeight": null,
+                              "weightFreshness": {
+                                "status": "withheld",
+                                "observedAt": null
+                              },
+                              "townHallFreshness": {
+                                "status": "unknown",
+                                "observedAt": null
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  "guest": {
+                    "summary": "Nonmember with no links",
+                    "value": {
+                      "apiVersion": "v1",
+                      "discord": {
+                        "userId": "100000000000000001",
+                        "guildId": "100000000000000002",
+                        "status": "nonmember",
+                        "checkedAt": "2026-12-12T18:00:00.000Z",
+                        "roles": []
+                      },
+                      "links": {
+                        "status": "available",
+                        "nextCursor": null,
+                        "profilesStatus": "available",
+                        "accounts": []
+                      }
+                    }
+                  },
+                  "unavailable": {
+                    "summary": "Discord and DB read failures",
+                    "value": {
+                      "apiVersion": "v1",
+                      "discord": {
+                        "userId": "100000000000000001",
+                        "guildId": "100000000000000002",
+                        "status": "unavailable",
+                        "checkedAt": null,
+                        "roles": []
+                      },
+                      "links": {
+                        "status": "unavailable",
+                        "nextCursor": null,
+                        "profilesStatus": "unavailable",
+                        "accounts": []
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "description": "Missing, invalid or revoked member key, or missing, invalid, expired or reused identity delegation.",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string",
+                  "const": "Bearer"
+                }
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "414": {
+            "$ref": "#/components/responses/UriTooLong"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "431": {
+            "$ref": "#/components/responses/HeadersTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          }
+        },
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "Opaque links.nextCursor from a successful response for the same signed subject and guild. Invalid, altered and cross-subject cursors return 400.",
+            "schema": {
+              "type": "string",
+              "maxLength": 998,
+              "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]{43}$"
+            }
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -555,6 +780,17 @@
         "type": "http",
         "scheme": "bearer",
         "description": "Server-side service key issued by the Dusk operator."
+      },
+      "memberServiceKey": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Dedicated member credential. Keep it on the Vercel server. General Dusk API keys are refused."
+      },
+      "memberIdentity": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "Dusk-Identity",
+        "description": "HS256 JWS with a maximum lifetime of 30 seconds, bound to the trusted issuer, audience, self-read scope and configured RD guild. Sign a new one per request on the Vercel server."
       }
     },
     "headers": {
@@ -1240,6 +1476,312 @@
               "requestId": {
                 "type": "string",
                 "description": "Same value as the X-Request-Id header."
+              }
+            }
+          }
+        }
+      },
+      "MemberObservation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "observedAt"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "fresh",
+              "stale",
+              "unknown"
+            ]
+          },
+          "observedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "MemberPlayerProfile": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "townHall",
+          "clan",
+          "effectiveWeight",
+          "weightFreshness",
+          "townHallFreshness"
+        ],
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 100
+          },
+          "townHall": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "clan": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "status",
+              "tag",
+              "name",
+              "freshness"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "known",
+                  "no_clan",
+                  "unknown"
+                ]
+              },
+              "tag": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^#[PYLQGRJCUV0289]{4,15}$"
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 100
+              },
+              "freshness": {
+                "$ref": "#/components/schemas/MemberObservation"
+              }
+            }
+          },
+          "effectiveWeight": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "AccountRows effective weight, only when the subject has verified ownership."
+          },
+          "weightFreshness": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "status",
+              "observedAt"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "fresh",
+                  "stale",
+                  "unknown",
+                  "withheld"
+                ]
+              },
+              "observedAt": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              }
+            }
+          },
+          "townHallFreshness": {
+            "$ref": "#/components/schemas/MemberObservation"
+          }
+        }
+      },
+      "MemberAccount": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "tag",
+          "linkedAt",
+          "trustTier",
+          "verificationStatus",
+          "ownershipVerified",
+          "verifiedAt",
+          "profile"
+        ],
+        "properties": {
+          "tag": {
+            "type": "string",
+            "pattern": "^#[PYLQGRJCUV0289]{4,15}$"
+          },
+          "linkedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "trustTier": {
+            "type": "string",
+            "enum": [
+              "verified",
+              "trusted",
+              "legacy",
+              "untrusted",
+              "revoked"
+            ]
+          },
+          "verificationStatus": {
+            "type": "string",
+            "enum": [
+              "VERIFIED",
+              "UNVERIFIED",
+              "REVOKED"
+            ]
+          },
+          "ownershipVerified": {
+            "type": "boolean",
+            "description": "Token verification recorded for this Discord subject. Use this and verifiedAt together for ownership checks."
+          },
+          "verifiedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "profile": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MemberPlayerProfile"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "MemberContextResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "apiVersion",
+          "discord",
+          "links"
+        ],
+        "properties": {
+          "apiVersion": {
+            "type": "string",
+            "const": "v1"
+          },
+          "discord": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "userId",
+              "guildId",
+              "status",
+              "checkedAt",
+              "roles"
+            ],
+            "properties": {
+              "userId": {
+                "type": "string",
+                "pattern": "^[1-9][0-9]{14,21}$"
+              },
+              "guildId": {
+                "type": "string",
+                "pattern": "^[1-9][0-9]{14,21}$"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "member",
+                  "pending",
+                  "nonmember",
+                  "unavailable"
+                ]
+              },
+              "checkedAt": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              },
+              "roles": {
+                "type": "array",
+                "description": "Approved role IDs assigned at checkedAt. Empty when membership is pending, absent or unavailable. Names are for display.",
+                "maxItems": 32,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "id",
+                    "name"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]{14,21}$"
+                    },
+                    "name": {
+                      "type": "string",
+                      "maxLength": 100
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "links": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "status",
+              "nextCursor",
+              "profilesStatus",
+              "accounts"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "available",
+                  "unavailable"
+                ]
+              },
+              "nextCursor": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Continuation for this signed subject and guild. On an available page, null marks the end. An unavailable page supplies no continuation or absence evidence.",
+                "maxLength": 998,
+                "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]{43}$"
+              },
+              "profilesStatus": {
+                "type": "string",
+                "enum": [
+                  "available",
+                  "unavailable"
+                ]
+              },
+              "accounts": {
+                "type": "array",
+                "maxItems": 20,
+                "items": {
+                  "$ref": "#/components/schemas/MemberAccount"
+                }
               }
             }
           }

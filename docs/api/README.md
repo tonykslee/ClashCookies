@@ -3,24 +3,25 @@
 Read-only, server-to-server API served by the Dusk bot process. Tracking issue: [#2292](https://github.com/tonykslee/ClashCookies/issues/2292).
 
 - Contract: [openapi.json](openapi.json) (OpenAPI 3.1: schemas, parameters, errors)
-- Interactive documentation: `https://api.duskhq.xyz/docs` (Swagger UI with Try it out and Bearer **Authorize**), built from that same file, once the ingress is active
-- Synthetic examples: [commands.json](examples/commands.json), [fwa-layouts.json](examples/fwa-layouts.json)
+- Interactive documentation at `https://api.duskhq.xyz/docs` uses the same OpenAPI file
+- Synthetic examples for [commands](examples/commands.json), [FWA layouts](examples/fwa-layouts.json), and [member context](examples/member-context.json)
+- [Rising Dawn member integration](member-context.md) includes the Vercel adapter, ownership checks, and activation requirements
 
-**Status:** implemented and disabled by default. The hosted base URL will be `https://api.duskhq.xyz/api/v1`. HTTPS ingress is prepared in the repository ([runbook](../runbooks/dusk-api-https-ingress.md)) but not yet active; production activation needs the owner's approval, so the URL does not answer until it is announced in [#2292](https://github.com/tonykslee/ClashCookies/issues/2292).
+The hosted base URL is `https://api.duskhq.xyz/api/v1`. The listener is off by default. Member context requires its own credentials and authorized activation through the existing [HTTPS ingress runbook](../runbooks/dusk-api-https-ingress.md).
 
 ## Use the hosted API
 
-Consumers need only the base URL and a service key issued by the owner. No ClashCookies checkout, install or fixture server is required.
+For commands and layouts, consumers need the base URL and a general service key issued by the owner. For protected member context, use the [Vercel adapter](member-context.md) and its dedicated credentials. Neither integration requires a ClashCookies checkout.
 
 ```
 curl -H "Authorization: Bearer $DUSK_API_KEY" "https://api.duskhq.xyz/api/v1/fwa/layouts?townhall=18"
 ```
 
-Keep the key in a server-side secret (a Vercel environment variable, never `NEXT_PUBLIC_*` and never browser code). Without a valid key every route returns `401`. Only `GET /api/v1/commands` and `GET /api/v1/fwa/layouts` exist; anything else is `404` (`405` for other methods). If Dusk is restarting or unavailable the response is `503` with the standard error envelope; keep serving your last good copy.
+Keep credentials in server-side secrets. Authentication failures return `401`. The ingress admits only the paths below and accepts GET. During an outage a command or layout proxy may serve its last good copy. Member context always requires a new request and uses `Cache-Control: no-store`.
 
 ## Interactive documentation
 
-`https://api.duskhq.xyz/docs` renders [openapi.json](openapi.json) with Swagger UI. Click **Authorize**, paste a service key, then **Try it out** on `GET /api/v1/commands` or `GET /api/v1/fwa/layouts`. The key stays in the open page only (not stored, not logged, sent only to this API); close or reload the tab to forget it. Use a key you are allowed to expose to your own browser, never paste one into a shared screen. The page is served by the ingress itself, stays available while the bot restarts, and lists only the two read-only endpoints.
+`https://api.duskhq.xyz/docs` renders [openapi.json](openapi.json) with Swagger UI. Click **Authorize**, paste a general service key, then **Try it out** on commands or FWA layouts. The key stays in the open page's memory and goes only to this API. The member operation is documentation-only in Swagger. Its credentials stay in Vercel.
 
 ## Endpoints
 
@@ -28,8 +29,9 @@ Keep the key in a server-side secret (a Vercel environment variable, never `NEXT
 | --- | --- |
 | `GET /api/v1/commands` | Slash command directory from the bot's registry and `/help` metadata |
 | `GET /api/v1/fwa/layouts?townhall=&type=&limit=` | Canonical FWA layouts with semantic freshness |
+| `GET /api/v1/members/me` | Signed-in Discord subject, RD membership, approved roles, canonical linked accounts and persisted profiles |
 
-Every request needs `Authorization: Bearer <service key>`.
+Every request requires a scoped bearer key. Member context additionally requires a signed `Dusk-Identity` header.
 
 ## Frontend integration
 
@@ -51,6 +53,8 @@ DUSK_API_KEY=local-fixture-key
 ```
 
 For the hosted API use `DUSK_API_URL=https://api.duskhq.xyz/api/v1` and the key you were given.
+
+The loopback member fixture uses a separate bearer key of 43 lowercase `m` characters and accepts a nonempty `Dusk-Identity` header without checking its signature. Set `DUSK_FIXTURE_MEMBER_CASE` to `member`, `guest`, or `unavailable` before starting the fixture. Responses always use the synthetic IDs in the examples. For the copyable client, use that synthetic subject and guild, and any distinct synthetic 43-character signing value. The real HTTP tests exercise credential and signature verification.
 
 ### Command directory
 
@@ -96,6 +100,9 @@ Handle these cases:
 | `DUSK_API_KEYS` | none | 1–4 comma-separated service keys, each at least 32 characters |
 | `DUSK_API_HOST` | `127.0.0.1` | Bind address. Behind the ingress, production uses `0.0.0.0` *inside the container*; the port is never published to the host |
 | `DUSK_API_PORT` | `8081` | Port; must differ from `HEALTHCHECK_PORT` |
+| `DUSK_MEMBER_API_KEY` | unset | Dedicated bearer key for the member endpoint |
+| `DUSK_MEMBER_API_SIGNING_SECRET` | unset | Independent HS256 signing secret for Vercel's identity assertions |
+| `DUSK_MEMBER_API_ROLE_IDS` | unset | Comma-separated Discord role IDs approved for disclosure in the existing `GUILD_ID` |
 
 Generate a key:
 
@@ -107,7 +114,7 @@ Better: `bash ops/ingress/dusk-api-keys.sh ENV_FILE generate` writes a new key t
 
 **Rotate:** add the new key to `DUSK_API_KEYS` in an approved activation, switch the website, remove the old key in the next one. **Revoke:** stop the ingress for an immediate cut-off, then remove the key at the next activation. In production the file is applied only by an activation, not by a restart. Details: [HTTPS ingress runbook](../runbooks/dusk-api-https-ingress.md).
 
-If the API is enabled without a usable key, or the port is taken, it logs `[dusk-api] event=not_started` or `event=listener_error` and the bot keeps running. The listener is separate from the healthcheck; it only reads the local database and never polls upstream services.
+If the API is enabled without a usable key, or the port is taken, it logs `[dusk-api] event=not_started` or `event=listener_error` and the bot keeps running. Bad member configuration disables member context while the general routes remain available. Generate the member pair separately from the general keys and follow the [member activation and rotation instructions](member-context.md#legacy-coexistence-and-activation).
 
 It runs in the active runtime only. With `POLLING_MODE=mirror` it does not start (`event=not_started reason=mirror_mode`), because the layout tables are not mirrored.
 
@@ -125,4 +132,4 @@ Inside a container, the loopback default is reachable only from within that cont
 | URL / headers | 1024 characters / 8 KiB |
 | Request body | not accepted |
 
-Each request logs `[dusk-api] event=request` with request ID, route, status, code and duration (`debug`, or `warn` for 5xx) and adds to the existing API telemetry rollups under namespace `dusk_api`. Keys, query values, addresses and payloads are not logged.
+Each request logs `[dusk-api] event=request` with request ID, route, status, code and duration. HTTP 5xx and partial source failures use `warn`. The `members_me` route can report `unavailable_sources` as a fixed list of `discord`, `links` or `profiles`. Partial failures count as failures in the existing `dusk_api` telemetry rollup even when the response includes useful evidence. Logs omit credentials, Discord and player identifiers, query values, addresses and payloads.
