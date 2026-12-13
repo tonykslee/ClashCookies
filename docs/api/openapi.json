@@ -1723,6 +1723,132 @@
           }
         ]
       }
+    },
+    "/api/v1/fwa/weight-health": {
+      "get": {
+        "operationId": "getFwaWeightHealth",
+        "summary": "FWA weight health and submission zones",
+        "description": "Member-restricted, read-only view of persisted FwaClanCatalog weight submission dates. Access requires a fresh signed member identity and the separate DUSK_API_WEIGHT_HEALTH_ROLE_IDS allowlist. A null sourceObservedAt explicitly means the catalog sync timestamp is not used as observation evidence.",
+        "parameters": [
+          {
+            "name": "tag",
+            "in": "query",
+            "required": false,
+            "description": "Optional tracked FWA clan tag; untracked tags return 404.",
+            "schema": {
+              "type": "string",
+              "pattern": "^#?[A-Za-z0-9]{1,15}$"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "default": 25
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "Opaque continuation for this list and filter.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page; summary counts apply only to this page.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FwaWeightHealthResponse"
+                },
+                "example": {
+                  "apiVersion": "v1",
+                  "asOf": "2026-12-12T17:00:00.000Z",
+                  "thresholds": {
+                    "health": {
+                      "recentThroughDays": 7,
+                      "outdatedAboveDays": 7,
+                      "severeFromDays": 30,
+                      "outdatedBelowDays": 30
+                    },
+                    "submissionZones": {
+                      "currentBelowDays": 28,
+                      "yellowFromDays": 28,
+                      "redFromDays": 42,
+                      "yellowBelowDays": 42
+                    }
+                  },
+                  "summary": {
+                    "scope": "page",
+                    "count": 2,
+                    "healthStateCounts": {
+                      "recent": 1,
+                      "outdated": 0,
+                      "severely_outdated": 0,
+                      "unknown": 1
+                    }
+                  },
+                  "clans": [
+                    {
+                      "tag": "#PQLG0289",
+                      "name": "Synthetic Dawn",
+                      "weightSubmitDate": "2026-12-11T17:00:00.000Z",
+                      "sourceObservedAt": null,
+                      "ageDays": 1,
+                      "healthState": "recent",
+                      "submissionZone": "current",
+                      "weightPageUrl": "https://fwastats.com/Clan/PQLG0289/Weight"
+                    },
+                    {
+                      "tag": "#QGRJ0289",
+                      "name": "Synthetic Dusk",
+                      "weightSubmitDate": null,
+                      "sourceObservedAt": null,
+                      "ageDays": null,
+                      "healthState": "unknown",
+                      "submissionZone": "unknown",
+                      "weightPageUrl": "https://fwastats.com/Clan/QGRJ0289/Weight"
+                    }
+                  ],
+                  "nextCursor": null
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          }
+        },
+        "security": [
+          {
+            "memberServiceKey": [],
+            "weightHealthIdentity": []
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -1748,6 +1874,12 @@
         "in": "header",
         "name": "Dusk-Identity",
         "description": "The same signed delegation as member context, with scope `rosters:read:member`. Sign a new one per request on the Vercel server."
+      },
+      "weightHealthIdentity": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "Dusk-Identity",
+        "description": "Fresh signed delegation with scope `fwa-weight-health:read:member`; the independent weight-health role allowlist is checked on every request."
       }
     },
     "headers": {
@@ -3794,6 +3926,193 @@
               }
             },
             "maxItems": 100
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "FwaWeightHealthResponse": {
+        "type": "object",
+        "required": [
+          "apiVersion",
+          "asOf",
+          "thresholds",
+          "summary",
+          "clans",
+          "nextCursor"
+        ],
+        "properties": {
+          "apiVersion": {
+            "const": "v1"
+          },
+          "asOf": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "thresholds": {
+            "type": "object",
+            "required": [
+              "health",
+              "submissionZones"
+            ],
+            "properties": {
+              "health": {
+                "type": "object",
+                "required": [
+                  "recentThroughDays",
+                  "outdatedAboveDays",
+                  "severeFromDays",
+                  "outdatedBelowDays"
+                ],
+                "properties": {
+                  "recentThroughDays": {
+                    "type": "number"
+                  },
+                  "outdatedAboveDays": {
+                    "type": "number"
+                  },
+                  "severeFromDays": {
+                    "type": "number"
+                  },
+                  "outdatedBelowDays": {
+                    "type": "number"
+                  }
+                }
+              },
+              "submissionZones": {
+                "type": "object",
+                "required": [
+                  "currentBelowDays",
+                  "yellowFromDays",
+                  "redFromDays",
+                  "yellowBelowDays"
+                ],
+                "properties": {
+                  "currentBelowDays": {
+                    "type": "number"
+                  },
+                  "yellowFromDays": {
+                    "type": "number"
+                  },
+                  "redFromDays": {
+                    "type": "number"
+                  },
+                  "yellowBelowDays": {
+                    "type": "number"
+                  }
+                }
+              }
+            }
+          },
+          "summary": {
+            "type": "object",
+            "required": [
+              "scope",
+              "count",
+              "healthStateCounts"
+            ],
+            "properties": {
+              "scope": {
+                "const": "page"
+              },
+              "count": {
+                "type": "integer"
+              },
+              "healthStateCounts": {
+                "type": "object",
+                "required": [
+                  "recent",
+                  "outdated",
+                  "severely_outdated",
+                  "unknown"
+                ],
+                "properties": {
+                  "recent": {
+                    "type": "integer"
+                  },
+                  "outdated": {
+                    "type": "integer"
+                  },
+                  "severely_outdated": {
+                    "type": "integer"
+                  },
+                  "unknown": {
+                    "type": "integer"
+                  }
+                }
+              }
+            }
+          },
+          "clans": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "tag",
+                "name",
+                "weightSubmitDate",
+                "sourceObservedAt",
+                "ageDays",
+                "healthState",
+                "submissionZone",
+                "weightPageUrl"
+              ],
+              "properties": {
+                "tag": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "weightSubmitDate": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "sourceObservedAt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "ageDays": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "healthState": {
+                  "type": "string",
+                  "enum": [
+                    "recent",
+                    "outdated",
+                    "severely_outdated",
+                    "unknown"
+                  ]
+                },
+                "submissionZone": {
+                  "type": "string",
+                  "enum": [
+                    "current",
+                    "yellow",
+                    "red",
+                    "unknown"
+                  ]
+                },
+                "weightPageUrl": {
+                  "type": "string",
+                  "format": "uri"
+                }
+              }
+            }
           },
           "nextCursor": {
             "type": [

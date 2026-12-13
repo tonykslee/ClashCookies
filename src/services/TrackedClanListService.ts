@@ -733,16 +733,18 @@ type ClanDirectoryPosition = { at: Date; key: string };
 export async function listFwaClanDirectoryPage(input: {
   take: number;
   after?: ClanDirectoryPosition;
+  tag?: string;
 }) {
   return prisma.trackedClan.findMany({
-    where: input.after
-      ? {
-          OR: [
-            { createdAt: { gt: input.after.at } },
-            { createdAt: input.after.at, tag: { gt: input.after.key } },
-          ],
-        }
-      : {},
+    where: {
+      ...(input.tag ? { tag: input.tag } : {}),
+      ...(input.after ? {
+        OR: [
+          { createdAt: { gt: input.after.at } },
+          { createdAt: input.after.at, tag: { gt: input.after.key } },
+        ],
+      } : {}),
+    },
     orderBy: [{ createdAt: "asc" }, { tag: "asc" }],
     take: input.take,
     select: { tag: true, name: true, shortName: true, clanBadge: true, createdAt: true },
