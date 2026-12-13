@@ -8,6 +8,7 @@ export const MEMBER_IDENTITY_ISSUER = "risingdawn-vercel";
 export const MEMBER_IDENTITY_AUDIENCE = "dusk-api";
 export const MEMBER_IDENTITY_SCOPE = "members:read:self";
 export const ROSTER_IDENTITY_SCOPE = "rosters:read:member";
+export const FWA_WEIGHT_HEALTH_IDENTITY_SCOPE = "fwa-weight-health:read:member";
 
 const TOKEN_LIFETIME_SECONDS = 30;
 const FUTURE_SKEW_SECONDS = 5;
@@ -94,7 +95,7 @@ export function resolveMemberApiConfig(
  */
 export function resolveDisclosureRoleIds(
   env: NodeJS.ProcessEnv,
-  name: "DUSK_API_ROSTER_ROLE_IDS" | "DUSK_API_CWL_ROLE_IDS",
+  name: "DUSK_API_ROSTER_ROLE_IDS" | "DUSK_API_CWL_ROLE_IDS" | "DUSK_API_WEIGHT_HEALTH_ROLE_IDS",
   guildId: string,
 ): readonly string[] | "invalid_config" | null {
   const raw = env[name];

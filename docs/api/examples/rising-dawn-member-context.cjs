@@ -130,4 +130,18 @@ async function fetchDuskCwlData(session, tag, resource, { day, limit, cursor, si
   return { status: 200, data };
 }
 
-module.exports = { fetchOwnMemberContext, checkOwnDuskAccount, fetchDuskRosterData, fetchDuskCwlData };
+/** Read one page of FWA weight health using its independent identity scope. */
+async function fetchDuskFwaWeightHealth(session, { tag, limit = 50, cursor, signal } = {}) {
+  const { response } = await signedRequest(session, {
+    scope: "fwa-weight-health:read:member",
+    path: "/fwa/weight-health",
+    query: { tag, limit, cursor },
+    signal,
+  });
+  if (!response.ok) return { status: response.status, data: null };
+  const data = await response.json();
+  if (data.apiVersion !== "v1" || !Array.isArray(data.clans)) throw new Error("Dusk FWA weight health is unavailable.");
+  return { status: 200, data };
+}
+
+module.exports = { signedRequest, fetchOwnMemberContext, checkOwnDuskAccount, fetchDuskRosterData, fetchDuskCwlData, fetchDuskFwaWeightHealth };

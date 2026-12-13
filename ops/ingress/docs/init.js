@@ -25,6 +25,7 @@
         "/api/v1/cwl/clans/{tag}/rotation",
         "/api/v1/cwl/clans/{tag}/round",
         "/api/v1/cwl/clans/{tag}/participants",
+        "/api/v1/fwa/weight-health",
       ];
       // Keep the private operations visible without collecting their server-side credentials.
       privatePaths.forEach(function (path) {
@@ -33,6 +34,7 @@
       delete spec.components.securitySchemes.memberServiceKey;
       delete spec.components.securitySchemes.memberIdentity;
       delete spec.components.securitySchemes.rosterIdentity;
+      delete spec.components.securitySchemes.weightHealthIdentity;
       window.ui = window.SwaggerUIBundle({
         spec: spec,
         dom_id: "#swagger-ui",
