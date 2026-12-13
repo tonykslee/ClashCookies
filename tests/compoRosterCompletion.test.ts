@@ -56,10 +56,10 @@ describe("incomplete roster", () => {
   });
 
   it("reports how firmly the acceptable completions agree, firmest first", () => {
-    const required = scenario!.priorities.map((priority) => priority.requiredCount);
-    expect(required).toEqual([...required].sort((left, right) => right - left));
+    const minimums = scenario!.priorities.map((priority) => priority.minCount);
+    expect(minimums).toEqual([...minimums].sort((left, right) => right - left));
     for (const priority of scenario!.priorities) {
-      expect(priority.requiredCount).toBeLessThanOrEqual(priority.bestCount);
+      expect(priority.minCount).toBeLessThanOrEqual(priority.bestCount);
       expect(priority.bestCount).toBeLessThanOrEqual(priority.maxCount);
       expect(priority.minWeight).toBeLessThanOrEqual(priority.maxWeight);
     }
@@ -164,6 +164,58 @@ describe("fail closed", () => {
     expect(reasonOf(planner.plan(clan([{ playerTag: "#HUGE", weight: 250_000 }])))).toBe("unsupported_weight");
   });
 
+  it("plans with fallback weights only as labeled conditional results", () => {
+    const unknown = members.map((member, index) => (index === 3 ? { ...member, weight: null } : member));
+    const result = planned(planner.plan(clan(unknown, { fallbackWeights: { "#P3": 170_000 } })));
+    expect(result.basis).toBe("conditional");
+    expect(result.scenarios[0]!.basis).toBe("conditional");
+    expect(result.facts).toMatchObject({ unknownWeightPlayerTags: ["#P3"], fallbackWeightPlayerTags: ["#P3"] });
+    expect(result.current).toMatchObject({ status: "UNKNOWN" });
+  });
+
+  it("does not fill a weight no source provides, or override a known one with a fallback", () => {
+    const unknown = members.map((member, index) => (index < 2 ? { ...member, weight: null } : member));
+    expect(reasonOf(planner.plan(clan(unknown, { fallbackWeights: { "#P0": 170_000 } })))).toBe("unknown_weight");
+    const known = planned(planner.plan(clan(members, { fallbackWeights: { "#P3": 60_000 } })));
+    expect(known.basis).toBe("evidence");
+    expect(known.scenarios).toEqual(planned(planner.plan(clan(members))).scenarios);
+  });
+
+  it("labels only the scenario that depends on a returner's fallback weight", () => {
+    const result = planned(planner.plan(clan(members, {
+      returners: [{ playerTag: "#GONE", weight: null }],
+      fallbackWeights: { "#GONE": 160_000 },
+    })));
+    expect(result.basis).toBe("evidence");
+    expect(result.scenarios.map((entry) => entry.basis)).toEqual(["evidence", "conditional"]);
+  });
+
+  it("rejects two different weights for one normalized tag", () => {
+    for (const key of ["assumedWeights", "fallbackWeights"] as const) {
+      expect(reasonOf(planner.plan(clan(members, { [key]: { "#P3": 170_000, p3: 160_000 } })))).toBe(
+        "conflicting_weight_keys",
+      );
+      expect(planner.plan(clan(members, { [key]: { "#P3": 170_000, p3: 170_000 } })).status).toBe("PLANNED");
+    }
+  });
+
+  it("measures swaps against a hypothetical baseline, apart from the factual score", () => {
+    const unknown = roster.map((member, index) => (index >= 20 && index < 24 ? { ...member, weight: null } : member));
+    const fallbackWeights = Object.fromEntries([20, 21, 22, 23].map((index) => [`#P${index}`, 60_000]));
+    const result = planned(planner.plan(clan(unknown, { fallbackWeights })));
+    expect(result.current).toMatchObject({ status: "UNKNOWN", reason: "unknown_weight" });
+    expect(result.basis).toBe("conditional");
+    expect(result.replacementBaseline).toMatchObject({ status: "SCORED" });
+    expect(result.replacements.some((swap) => swap.removeWeightSource === "fallback")).toBe(true);
+  });
+
+  it("reports no score at all from an expired reference", () => {
+    const expired = createCompoRosterCompletionPlanner(referencePopulation(references, { expired: true }));
+    const result = expired.plan(clan(roster));
+    expect(reasonOf(result)).toBe("reference_expired");
+    expect(result.current).toBeNull();
+  });
+
   it("refuses unavailable, expired or incompatible references", () => {
     const planWith = (population: Parameters<typeof createCompoRosterCompletionPlanner>[0]) =>
       reasonOf(createCompoRosterCompletionPlanner(population).plan(clan(members)));
@@ -171,6 +223,51 @@ describe("fail closed", () => {
     expect(planWith(referencePopulation(references, { expired: true }))).toBe("reference_expired");
     expect(planWith({ ...referencePopulation(references), schemeFingerprint: "other" })).toBe("reference_scheme_incompatible");
     expect(planWith(referencePopulation([...references, references[0]!]))).toBe("invalid_reference_population");
+  });
+});
+
+describe("equal scores", () => {
+  /** References alike in the compared ranks and differing only in the ten lightest accounts. */
+  const withBottoms = (bottoms: readonly number[]) =>
+    createCompoRosterCompletionPlanner(
+      referencePopulation(
+        bottoms.map((bottom, index) => ({
+          clanTag: `#TIE${index}`,
+          weights: [...Array<number>(40).fill(165_000), ...Array<number>(10).fill(bottom)],
+        })),
+      ),
+    );
+  const core = Array.from({ length: 40 }, (_, index) => ({ playerTag: `#T${index}`, weight: 165_000 }));
+  const best = (bottoms: readonly number[]) =>
+    planned(withBottoms(bottoms).plan(clan(core))).scenarios[0]!.plans;
+
+  it("prefers the roster most like real ones over the lighter one", () => {
+    const plans = best([60_000, 130_000, 135_000, 135_000, 140_000]);
+    expect(plans[0]!.recruitWeights).toEqual(Array<number>(10).fill(135_000));
+    expect(plans.every((plan) => plan.score === plans[0]!.score)).toBe(true);
+  });
+
+  it("breaks an equal-gain swap toward the more typical incoming account", () => {
+    const shaped = (top: number) => [
+      ...Array<number>(10).fill(top),
+      ...Array<number>(30).fill(165_000),
+      ...Array<number>(10).fill(135_000),
+    ];
+    const tied = createCompoRosterCompletionPlanner(
+      referencePopulation([178_000, 178_000, 178_000, 178_000, 185_000].map((top, index) => ({
+        clanTag: `#SWAP${index}`,
+        weights: shaped(top),
+      }))),
+    );
+    const weights = [...shaped(165_000).slice(0, 39), ...Array<number>(10).fill(135_000), 60_000];
+    const result = planned(tied.plan(clan(weights.map((weight, index) => ({ playerTag: `#S${index}`, weight })))));
+    // Any incoming account at or above the current top ten shifts the core the same way: 165k, 178k or 185k.
+    expect(result.replacements[0]).toMatchObject({ addWeight: 178_000 });
+  });
+
+  it("does not take the lighter of two equally typical completions", () => {
+    expect(best([130_000, 135_000, 135_000, 140_000, 140_000, 145_000])[0]!.recruitWeights[0]).toBe(140_000);
+    expect(best([100_000, 100_000, 140_000, 140_000, 120_000])[0]!.recruitWeights[0]).toBe(120_000);
   });
 });
 
@@ -223,20 +320,40 @@ describe("ACTUAL evidence adapter", () => {
   });
 
   it("passes proven rosters through as confirmed", () => {
-    const { input, fallbackWeights } = buildCompoActualCompletionInput(context());
-    expect(input).toMatchObject({ clanTag: "#MINE", membership: "confirmed" });
+    const input = buildCompoActualCompletionInput(context());
+    expect(input).toMatchObject({ clanTag: "#MINE", membership: "confirmed", fallbackWeights: {} });
     expect(input.members.map((member) => member.weight)).toEqual([175_000, 165_000]);
-    expect(fallbackWeights).toEqual({});
   });
 
-  it("keeps fallback weights unknown and offers them only as assumptions", () => {
-    const { input, fallbackWeights } = buildCompoActualCompletionInput(context({}, "war"));
+  it("keeps fallback weights unknown and passes them beside the members", () => {
+    const input = buildCompoActualCompletionInput(context({}, "war"));
     expect(input.members[1]!.weight).toBeNull();
-    expect(fallbackWeights).toEqual({ "#B": 165_000 });
+    expect(input.fallbackWeights).toEqual({ "#B": 165_000 });
+    expect(planned(planner.plan(input)).basis).toBe("conditional");
   });
 
   it("keeps stale coverage and count mismatches unconfirmed", () => {
-    expect(buildCompoActualCompletionInput(context({ rosterCoverage: "stale" })).input.membership).toBe("stale");
-    expect(buildCompoActualCompletionInput(context({ memberCount: 3 })).input.membership).toBe("contradictory");
+    expect(buildCompoActualCompletionInput(context({ rosterCoverage: "stale" })).membership).toBe("stale");
+    expect(buildCompoActualCompletionInput(context({ memberCount: 3 })).membership).toBe("contradictory");
+  });
+
+  it("does not let a missing weight hide contradictory roster evidence", () => {
+    const missing = () => {
+      const clanContext = context({ unresolvedWeightCount: 1 });
+      clanContext.members[1] = { ...clanContext.members[1]!, resolvedWeight: null, resolvedBucket: null, resolvedWeightSource: null };
+      clanContext.base.bucketCounts.TH17 = 0;
+      return clanContext;
+    };
+    expect(buildCompoActualCompletionInput(missing()).membership).toBe("confirmed");
+
+    const wrongBuckets = missing();
+    wrongBuckets.base.bucketCounts.TH16 = 1;
+    const duplicate = missing();
+    duplicate.members[1] = { ...duplicate.members[1]!, playerTag: "a" };
+    const blank = missing();
+    blank.members[1] = { ...blank.members[1]!, playerTag: " " };
+    for (const broken of [wrongBuckets, duplicate, blank]) {
+      expect(buildCompoActualCompletionInput(broken).membership).toBe("contradictory");
+    }
   });
 });

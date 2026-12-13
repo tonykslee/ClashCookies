@@ -1,17 +1,13 @@
 /**
- * Purpose: turn one persisted ACTUAL clan context into planner input using the existing roster evidence assessment.
- * Pure. PlayerCurrent and WAR fallback weights stay unknown, as that assessment does not accept them for advice; they
- * are returned separately so a caller can plan with them as explicit assumptions.
+ * Purpose: turn one persisted ACTUAL clan context into planner input using the existing roster evidence rules. Pure.
+ * PlayerCurrent and WAR fallback weights are not evidence for advice, so the member weight stays unknown and the
+ * fallback is passed beside it, only ever producing a plan labeled conditional.
  */
 import type { CompoActualStateClanContext } from "../services/CompoActualStateService";
-import { assessCompoActualRosterEvidence } from "./compoActualRosterEvidence";
+import { isCompoActualRosterCoherent } from "./compoActualRosterEvidence";
 import type { CompoCompletionInput } from "./compoRosterCompletion";
 
-export function buildCompoActualCompletionInput(clan: CompoActualStateClanContext): {
-  input: CompoCompletionInput;
-  fallbackWeights: Readonly<Record<string, number>>;
-} {
-  const assessment = assessCompoActualRosterEvidence({ clan });
+export function buildCompoActualCompletionInput(clan: CompoActualStateClanContext): CompoCompletionInput {
   const fallbackWeights: Record<string, number> = {};
   const members = clan.members.map((member) => {
     const fallback = member.resolvedWeightSource === "current" || member.resolvedWeightSource === "war";
@@ -22,17 +18,11 @@ export function buildCompoActualCompletionInput(clan: CompoActualStateClanContex
     };
   });
   const coverage = clan.base.rosterCoverage ?? "unavailable";
-  // Proven coverage with every weight usable can only be inconsistent because the rows and counts disagree.
-  const contradictory =
-    clan.members.length !== clan.base.memberCount ||
-    (assessment === "actual_roster_inconsistent" && members.every((member) => member.weight !== null));
 
   return {
-    input: {
-      clanTag: clan.clanTag,
-      membership: coverage === "complete" ? (contradictory ? "contradictory" : "confirmed") : coverage,
-      members,
-    },
+    clanTag: clan.clanTag,
+    membership: coverage !== "complete" ? coverage : isCompoActualRosterCoherent(clan) ? "confirmed" : "contradictory",
+    members,
     fallbackWeights,
   };
 }

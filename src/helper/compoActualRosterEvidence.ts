@@ -92,6 +92,28 @@ export function assessCompoActualRosterEvidence(input: {
   return "complete";
 }
 
+/**
+ * Whether the persisted rows, counts and bucket totals describe one roster. It does not depend on every weight being
+ * known or trusted, so a missing weight cannot hide a contradiction.
+ */
+export function isCompoActualRosterCoherent(clan: CompoActualStateClanContext): boolean {
+  const { base, members } = clan;
+  const tags = members.map((member) => String(member.playerTag ?? "").trim().toUpperCase().replace(/^#/, ""));
+  if (members.length !== base.memberCount || tags.some((tag) => !tag) || new Set(tags).size !== tags.length) {
+    return false;
+  }
+  const counts: Record<string, number> = {};
+  for (const member of members) {
+    const bucket = getCompoWarWeightBucket(member.resolvedWeight);
+    if (member.resolvedBucket !== bucket) return false;
+    if (bucket) counts[bucket] = (counts[bucket] ?? 0) + 1;
+  }
+  const buckets = new Set([...Object.keys(base.bucketCounts), ...Object.keys(counts)]);
+  return [...buckets].every(
+    (bucket) => ((base.bucketCounts as Record<string, number>)[bucket] ?? 0) === (counts[bucket] ?? 0),
+  );
+}
+
 export function hasCompoActualRosterCountEvidence(
   clan: CompoActualStateClanContext,
 ): boolean {
