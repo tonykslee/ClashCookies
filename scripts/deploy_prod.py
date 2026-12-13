@@ -75,6 +75,9 @@ RECOVERY_PROCEDURE = "docs/runbooks/production-immutable-first-release.md sectio
 # One receiver-side marker serializes manual and automatic releases and keeps an
 # unresolved one visible to a runner that has no local history.
 RELEASE_SLOT_NAME = ".release-in-flight"
+# Per-SHA evidence of a receiver mutation. Never removed, so clearing the marker
+# cannot make a mutated revision releasable again.
+RELEASE_HISTORY_NAME = ".release-history"
 RELEASE_SLOT_HOLDER_RE = re.compile(r"[A-Za-z0-9._-]{1,64} [0-9a-f]{40}")
 BACKUP_MAX_AGE_SECONDS = 26 * 3600
 AUTOMATIC_ROOT_ENV = "CC_AUTO_DEPLOY_ROOT"
@@ -2038,15 +2041,36 @@ def _release_slot(config: DeployConfig) -> str:
     return shlex.quote(f"{str(config.receiver_path('activation_request_root')).rstrip('/')}/{RELEASE_SLOT_NAME}")
 
 
+def _release_history(config: DeployConfig, target_sha: str) -> tuple[str, str]:
+    _require(GIT_SHA_RE.fullmatch(target_sha) is not None, "release SHA is malformed", EXIT_RECONCILIATION)
+    directory = f"{str(config.receiver_path('activation_request_root')).rstrip('/')}/{RELEASE_HISTORY_NAME}"
+    return shlex.quote(directory), shlex.quote(f"{directory}/{target_sha}")
+
+
 def _claim_release_slot(config: DeployConfig, operation_id: str, target_sha: str, runner: Runner) -> None:
+    """Take exclusive release ownership, unless this SHA already mutated the receiver."""
     slot = _release_slot(config)
-    command = f"set -eu; umask 077; if ! mkdir -- {slot} 2>/dev/null; then cat -- {slot}/operation 2>/dev/null || true; exit 3; fi; printf '%s %s\\n' {shlex.quote(operation_id)} {shlex.quote(target_sha)} > {slot}/operation"
+    claim = shlex.quote(f"{str(config.receiver_path('activation_request_root')).rstrip('/')}/.release-claim.XXXXXX")
+    _directory, record = _release_history(config, target_sha)
+    owner = f"printf '%s %s\\n' {shlex.quote(operation_id)} {shlex.quote(target_sha)}"
+    # The marker appears atomically with its owner: a crash leaves no unowned marker.
+    command = f'set -eu; umask 077; claim=$(mktemp -d -- {claim}); {owner} > "$claim/operation"; if ! mv -T -- "$claim" {slot} 2>/dev/null; then rm -- "$claim/operation"; rmdir -- "$claim"; cat -- {slot}/operation 2>/dev/null || true; exit 3; fi; if [ -e {record} ]; then cat -- {record}; rm -- {slot}/operation; rmdir -- {slot}; exit 4; fi'
     result = runner([*_ssh_args(config), command], cwd=config.repository_root, timeout=60, input_text="")
-    if result.returncode == 3:
+    if result.returncode in {3, 4}:
         holder = result.stdout.strip()
         holder = holder if RELEASE_SLOT_HOLDER_RE.fullmatch(holder) else "unreadable"
+        if result.returncode == 4:
+            _fail(f"same-candidate deployment is not retryable after receiver mutation (operation and SHA: {holder}); promote a new revision", EXIT_RECONCILIATION)
         _fail(f"another release is in flight or unresolved on the receiver (operation and SHA: {holder}); reconcile it, then clear it with --clear-in-flight", EXIT_RECONCILIATION)
     _require(result.returncode == 0, _safe_failure("receiver release marker", result), EXIT_RECONCILIATION)
+
+
+def _record_release_mutation(config: DeployConfig, operation_id: str, target_sha: str, runner: Runner) -> None:
+    """Durably note, before the first receiver change, that this SHA was used."""
+    directory, record = _release_history(config, target_sha)
+    owner = shlex.quote(f"{operation_id} {target_sha}")
+    command = f"set -eu; umask 077; mkdir -p -- {directory}; if ! (set -C; printf '%s\\n' {owner} > {record}) 2>/dev/null; then test \"$(cat -- {record})\" = {owner}; fi; sync"
+    _remote_shell(config, command, runner, timeout=60, label="receiver release history")
 
 
 def _release_release_slot(config: DeployConfig, operation_id: str, runner: Runner) -> None:
@@ -2131,6 +2155,9 @@ def _await_dev_validation(config: DeployConfig, candidate: dict[str, Any], relea
         validation = _assert_release_current(config, candidate, released_sha, runner)
     incomplete = sorted(label for label, state in validation["devPushRuns"].items() if state != "success")
     _require(not incomplete, "dev push validation of the promoted revision has not succeeded: " + ", ".join(incomplete))
+    # A later success does not disposition an earlier failure; only the owner does.
+    failed = ", ".join(str(item.get("runId")) for item in validation["supersededFailures"])
+    _require(not failed, f"earlier dev validation runs failed and automatic release cannot disposition them (run IDs: {failed}); use the manual release path")
     return validation
 
 
@@ -2191,11 +2218,24 @@ def build_automatic_config(environment: Any, root: Path, repository_root: Path, 
     return path
 
 
+def _checkout_head_sha(config: DeployConfig, runner: Runner) -> str:
+    result = runner([str(config.local.get("git_executable", "git")), "rev-parse", "--verify", "HEAD"], cwd=config.repository_root, timeout=30)
+    _require(result.returncode == 0, _safe_failure("checkout revision", result))
+    return result.stdout.strip()
+
+
+def _assert_promoted_revision(config: DeployConfig, promoted_sha: str, runner: Runner) -> None:
+    """An unattended run releases only the push it was started for, with that code."""
+    _require(GIT_SHA_RE.fullmatch(promoted_sha) is not None, "GITHUB_SHA of the promotion push is required for automatic release")
+    _require(_checkout_head_sha(config, runner) == promoted_sha, "the checked-out revision is not the promoted GITHUB_SHA")
+    _require(_git_origin_main_sha(config, runner) == promoted_sha, "this run was superseded: origin/main is no longer its GITHUB_SHA")
+
+
 def _new_operation_id() -> str:
     return f"activate-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
 
 
-def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Callable[[str], str] = input, automatic: bool = False) -> int:
+def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Callable[[str], str] = input, promoted_sha: str | None = None) -> int:
     blockers = _validate_config(config)
     if blockers:
         _fail("configuration refused: " + "; ".join(blockers))
@@ -2216,7 +2256,7 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
     _write_manifest(workspace, manifest)
     timings = _Timings()
     try:
-        return _release_locked(config, workspace_root, workspace, manifest, timings, runner=runner, input_fn=input_fn, automatic=automatic)
+        return _release_locked(config, workspace_root, workspace, manifest, timings, runner=runner, input_fn=input_fn, promoted_sha=promoted_sha)
     finally:
         if manifest.get("releaseSlot") == "claimed" and manifest.get("mutationStarted") is False:
             try:
@@ -2226,10 +2266,22 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
         timings.report(workspace)
 
 
-def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path, manifest: dict[str, Any], timings: _Timings, *, runner: Runner, input_fn: Callable[[str], str], automatic: bool = False) -> int:
+def _receiver_policy_preflight(config: DeployConfig, candidate: dict[str, Any], runner: Runner) -> dict[str, Any]:
+    policy_evidence = _verify_receiver_revision_policy(config, candidate, runner)
+    if policy_evidence.get("status") is None and policy_evidence.get("allowlistReady") is True:
+        policy_evidence["status"] = "PASS"
+    mechanical_status = policy_evidence.get("status", "UNKNOWN")
+    mechanical_code = policy_evidence.get("code", "operational-preflight")
+    if mechanical_status != "PASS" and not (mechanical_status == "BLOCKED" and mechanical_code == "missing-exact-revision"):
+        _fail(f"receiver preflight is {mechanical_status}: {policy_evidence.get('message', 'fresh actionable evidence is required')}", EXIT_AUTHORIZATION)
+    return policy_evidence
+
+
+def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path, manifest: dict[str, Any], timings: _Timings, *, runner: Runner, input_fn: Callable[[str], str], promoted_sha: str | None = None) -> int:
     operation_id = manifest["operationId"]
     retry_key = manifest["retryKey"]
     mutation_started = False
+    automatic = promoted_sha is not None
 
     def approve(prompt: str, reason: str) -> None:
         if _confirm(prompt, input_fn):
@@ -2238,8 +2290,11 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
         _fail(reason, EXIT_RECONCILIATION if mutation_started else EXIT_DECLINED)
 
     try:
+        if promoted_sha is not None:
+            _assert_promoted_revision(config, promoted_sha, runner)
         resolve_started = time.perf_counter()
         candidate = resolve_candidate(config, workspace, runner)
+        _require(promoted_sha is None or candidate["targetSha"] == promoted_sha, "this run was superseded: the selected release is not its GITHUB_SHA")
         ci_wait = float(candidate.get("ciWaitSeconds", 0.0))
         timings.add("ciWait", ci_wait)
         timings.add("verification", time.perf_counter() - resolve_started - ci_wait)
@@ -2262,13 +2317,7 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
         timings.start("preflight")
         incumbent_evidence = _inspect_incumbent(config, candidate, runner)
         dev_validation = _assert_release_current(config, candidate, incumbent_evidence["incumbent"]["sourceSha"], runner)
-        policy_evidence = _verify_receiver_revision_policy(config, candidate, runner)
-        if policy_evidence.get("status") is None and policy_evidence.get("allowlistReady") is True:
-            policy_evidence["status"] = "PASS"
-        mechanical_status = policy_evidence.get("status", "UNKNOWN")
-        mechanical_code = policy_evidence.get("code", "operational-preflight")
-        if mechanical_status != "PASS" and not (mechanical_status == "BLOCKED" and mechanical_code == "missing-exact-revision"):
-            _fail(f"receiver preflight is {mechanical_status}: {policy_evidence.get('message', 'fresh actionable evidence is required')}", EXIT_AUTHORIZATION)
+        policy_evidence = _receiver_policy_preflight(config, candidate, runner)
         policy_evidence["exactRevisionUpdatePlan"] = {"producerRevision": identity.producer_revision, "signerRevision": identity.signer_revision, "missing": policy_evidence.get("missing", []), "local": allowlist_plan, "receiver": {"policySha256": policy_evidence.get("policySha256"), "allowlistSha256": policy_evidence.get("allowlistSha256")}}
         incumbent = incumbent_evidence["incumbent"]
         expectation = _migration_expectation(candidate, incumbent)
@@ -2277,17 +2326,23 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
         _write_manifest(workspace, manifest)
         if automatic:
             dev_validation = _await_dev_validation(config, candidate, incumbent["sourceSha"], dev_validation, runner)
-            manifest["releaseConfirmation"] = {"status": "AUTOMATIC_GATES_PASSED", "dispositionedFailures": dev_validation["supersededFailures"], **_automatic_gates(config, candidate, expectation, runner), "confirmedAt": _now_stamp()}
         else:
             timings.stop()
             approve(_release_confirmation_prompt(candidate["targetSha"], expectation, dev_validation), "owner declined the release confirmation; nothing was changed on the receiver")
             manifest["releaseConfirmation"] = {"status": "OWNER_CONFIRMED", "independentlyVerified": False, "dispositionedFailures": dev_validation["supersededFailures"], "scope": ["recent-recoverable-backup", "staging-gate-or-waiver", "host-memory-and-disk-headroom", "activation-failure-risk", *(["database-migration"] if expectation["expected"] else [])], "confirmedAt": _now_stamp()}
             timings.start("preflight")
         _write_manifest(workspace, manifest)
-        _assert_release_current_with_retries(config, candidate, dev_validation, runner)
         _claim_release_slot(config, operation_id, candidate["targetSha"], runner)
         manifest["releaseSlot"] = "claimed"
         _write_manifest(workspace, manifest)
+        # Everything read before ownership may be stale: read it again under it.
+        _assert_release_current_with_retries(config, candidate, dev_validation, runner)
+        _require(_inspect_incumbent(config, candidate, runner)["incumbent"] == incumbent, "the incumbent changed before this release took ownership; start again")
+        owned_policy = _receiver_policy_preflight(config, candidate, runner)
+        policy_evidence = {**owned_policy, "exactRevisionUpdatePlan": policy_evidence["exactRevisionUpdatePlan"]}
+        if automatic:
+            manifest["releaseConfirmation"] = {"status": "AUTOMATIC_GATES_PASSED", **_automatic_gates(config, candidate, expectation, runner), "confirmedAt": _now_stamp()}
+            _write_manifest(workspace, manifest)
     except (DeployProdError, OSError, ValueError, KeyError) as error:
         if manifest.get("phase") != "declined":
             _record_stop(workspace, manifest, uncertain=False, reason=f"preflight refused before receiver mutation: {error}")
@@ -2296,6 +2351,11 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
     receiver_allowlist_update = None
     if policy_evidence.get("status") == "BLOCKED":
         _require(policy_evidence.get("code") == "missing-exact-revision", "receiver preflight is blocked: " + str(policy_evidence.get("message", "actionable prerequisite is missing")), EXIT_AUTHORIZATION)
+        try:
+            _record_release_mutation(config, operation_id, candidate["targetSha"], runner)
+        except DeployProdError:
+            _record_stop(workspace, manifest, uncertain=False, reason="receiver release history could not be written before the first mutation")
+            raise
         mutation_started = True
         manifest.update({"phase": "receiver-allowlist-update-started", "mutationStarted": True})
         _write_manifest(workspace, manifest)
@@ -2325,6 +2385,11 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
         raise
     manifest.update({"phase": "delivery-authorized", "deliveryAuthorization": str(delivery_envelope)})
     _write_manifest(workspace, manifest)
+    try:
+        _record_release_mutation(config, operation_id, candidate["targetSha"], runner)
+    except DeployProdError:
+        _record_stop(workspace, manifest, uncertain=mutation_started, reason="receiver release history could not be written before expectation publication")
+        raise
     mutation_started = True
     manifest.update({"phase": "receiver-expectations-started", "mutationStarted": True})
     _write_manifest(workspace, manifest)
@@ -2444,7 +2509,7 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
     return EXIT_OK
 
 
-def deploy(config: DeployConfig, *, runner: Runner = _run, input_fn: Callable[[str], str] = input, automatic: bool = False) -> int:
+def deploy(config: DeployConfig, *, runner: Runner = _run, input_fn: Callable[[str], str] = input, promoted_sha: str | None = None) -> int:
     blockers = _validate_config(config)
     if blockers:
         _fail("configuration refused: " + "; ".join(blockers))
@@ -2453,9 +2518,9 @@ def deploy(config: DeployConfig, *, runner: Runner = _run, input_fn: Callable[[s
     workspace_root.mkdir(parents=True, exist_ok=True)
     with _local_orchestration_lock(workspace_root):
         try:
-            if automatic:
+            if promoted_sha is not None:
                 _prepare_automatic_custody(config, runner)
-            return _deploy_locked(config, runner=runner, input_fn=input_fn, automatic=automatic)
+            return _deploy_locked(config, runner=runner, input_fn=input_fn, promoted_sha=promoted_sha)
         except KeyboardInterrupt:
             _record_interrupted_operation(workspace_root)
             raise
@@ -2511,7 +2576,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             root = _absolute(os.environ.get(AUTOMATIC_ROOT_ENV), AUTOMATIC_ROOT_ENV)
             config = load_config(build_automatic_config(os.environ, root, repository_root), repository_root)
             # An unattended run must never wait for, or assume, an answer.
-            return deploy(config, input_fn=lambda _prompt: "", automatic=True)
+            return deploy(config, input_fn=lambda _prompt: "", promoted_sha=os.environ.get("GITHUB_SHA", ""))
         config = load_config(_absolute(args.config, "--config") if args.config else default_config_path(), repository_root)
         if args.status:
             return status(config)

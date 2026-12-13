@@ -22,9 +22,13 @@ ordinary release, including the standing waiver of the decommissioned staging
 gate. It runs `deploy_prod.py --automatic`, which is the Windows launcher with
 the confirmation replaced by gates that fail closed before any receiver change:
 
+- the run's `GITHUB_SHA` equals its checkout and current `main`; a superseded
+  run refuses instead of releasing newer code;
 - the signing key is the receiver's routine key (policy version 2);
 - exact-`main` CI, artifact attestation, receiver parity and incumbent checks,
-  and successful `dev` push runs for the promoted revision;
+  successful `dev` push runs for the promoted revision, and no earlier failed
+  `dev` run among the unreleased commits (even one later superseded by success:
+  only the manual confirmation can disposition it);
 - no expected database migration;
 - `receiver.database_headroom_bytes` and `receiver.host_headroom_bytes` set, so
   preparation enforces disk headroom;
@@ -39,6 +43,12 @@ migration. A failed activation can still leave the bot down until manual
 recovery (#2270).
 
 ### Receiver release marker
+
+After taking the marker, both paths recheck `main`, the incumbent and the
+receiver policy, and the automatic path runs its host and backup gates. Before
+its first receiver change a release also writes `.release-history/<sha>`. That
+record is never cleared: a SHA that changed the receiver cannot be released
+again by either path, on any machine.
 
 Manual and automatic releases both create `.release-in-flight` under
 `receiver.activation_request_root` before the first receiver change and remove
@@ -67,7 +77,10 @@ scripts\deploy-prod.cmd --clear-in-flight <operation-id> --resolution-evidence <
    secrets. The backup monitor's list-only B2 secrets stay repository-wide
    because its schedule runs from `dev`.
 4. Release this change once with the manual launcher.
-5. Set `AUTO_DEPLOY_ENABLED=true`. Unsetting it stops later automatic releases.
+5. Confirm that `clashcookies-backup.service` on the production host backs up
+   the production database and that a restore from it has been verified. The
+   automatic gate checks freshness only.
+6. Set `AUTO_DEPLOY_ENABLED=true`. Unsetting it stops later automatic releases.
 
 ## Owner-operated Windows entry point (#2235)
 
