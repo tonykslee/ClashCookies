@@ -1,0 +1,599 @@
+/**
+ * Purpose: plan how an existing roster can reach 50 accounts, and which single swaps help a full one (#2162, direction
+ * in #2113). Pure: it never reads the database, never changes anything and owns no score of its own.
+ *
+ * Every completion is seeded by one real reference roster: confirmed members are matched rank for rank into it and the
+ * positions left over are the weights still needed. Each seed is then re-sorted and scored by `compoRosterScoring`.
+ * The result is hypothetical and is never the score of the current roster.
+ *
+ * Recruit weights, ranges and priorities summarize the combinations that were tested. Weights inside a range are not
+ * interchangeable and buckets cannot be mixed freely: an actual incoming account has to be scored by planning again.
+ */
+import {
+  COMPO_ROSTER_SIZE,
+  createCompoRosterScorer,
+  rankCompoRosterSimulations,
+  type CompoReferencePopulation,
+  type CompoReferenceProvenance,
+  type CompoRosterScore,
+  type CompoRosterScorer,
+  type CompoRosterScoringPolicy,
+  type CompoRosterUnknownReason,
+  type CompoScoringMember,
+} from "./compoRosterScoring";
+import { ACTIVE_COMPO_WEIGHT_SCHEME, classifyCompoWeight, type CompoWeightScheme } from "./compoWeightScheme";
+
+export const COMPO_COMPLETION_POLICY = Object.freeze({
+  policyVersion: "completion-v1-provisional",
+  /** A completion is acceptable when it scores at least this share of the best one. Not owner-approved. */
+  acceptableScoreRatio: 0.9,
+  maxAlternatives: 3,
+  maxReplacements: 3,
+});
+
+/** Whether the member list is proven current; anything but `confirmed` cannot be planned around. */
+export type CompoCompletionMembership = "confirmed" | "stale" | "partial" | "contradictory" | "unavailable";
+
+export type CompoCompletionInput = Readonly<{
+  clanTag?: string | null;
+  membership: CompoCompletionMembership;
+  members: readonly CompoScoringMember[];
+  /** Hypothetical returners, for example CWL absentees. Planned as a separate scenario, never as members. */
+  returners?: readonly CompoScoringMember[];
+  /**
+   * What-if weights by player tag, for a member whose weight is unknown or about to be upgraded. They only shape the
+   * hypothetical plans; the current score never uses them.
+   */
+  assumedWeights?: Readonly<Record<string, number>>;
+  /**
+   * Lower-confidence weights by player tag, used only where the member's weight is unknown and nothing is assumed.
+   * Whatever relies on one is labeled conditional.
+   */
+  fallbackWeights?: Readonly<Record<string, number>>;
+}>;
+
+/** `conditional`: at least one weight used is a fallback or an assumption. */
+export type CompoCompletionBasis = "evidence" | "conditional";
+
+export type CompoCompletionUnknownReason =
+  | Extract<
+      CompoRosterUnknownReason,
+      | "invalid_scoring_policy"
+      | "reference_scheme_incompatible"
+      | "invalid_reference_population"
+      | "insufficient_reference"
+      | "invalid_player_identity"
+      | "duplicate_player"
+      | "roster_over_capacity"
+      | "unknown_weight"
+      | "unsupported_weight"
+    >
+  | "membership_unconfirmed"
+  | "conflicting_weight_keys"
+  | "reference_expired";
+
+/** Accounts of one weight bucket in one tested completion, with the weights it simulated. */
+export type CompoCompletionRecruit = Readonly<{
+  bucket: string;
+  count: number;
+  minWeight: number;
+  maxWeight: number;
+}>;
+
+export type CompoCompletionPlan = Readonly<{
+  /** Relative similar-core score of the hypothetical 50-account roster. */
+  score: number;
+  similarCount: number;
+  similarShare: number;
+  referenceCount: number;
+  totalWeight: number;
+  recruits: readonly CompoCompletionRecruit[];
+  /** Heaviest first; one entry per account still to recruit. */
+  recruitWeights: readonly number[];
+  returnerPlayerTags: readonly string[];
+}>;
+
+/**
+ * How much the tested acceptable completions agree on one bucket, listed highest priority first. An observation about
+ * those combinations, not a guarantee about any other.
+ */
+export type CompoCompletionPriority = Readonly<{
+  bucket: string;
+  /** Fewest of this bucket in any tested acceptable completion. */
+  minCount: number;
+  /** How many the best completion uses. */
+  bestCount: number;
+  /** Most of this bucket in any tested acceptable completion. */
+  maxCount: number;
+  minWeight: number;
+  maxWeight: number;
+}>;
+
+export type CompoCompletionScenario = Readonly<{
+  kind: "confirmed_only" | "with_returners";
+  basis: CompoCompletionBasis;
+  recruitCount: number;
+  /** Best first; the rest are acceptable alternatives with a different bucket mix. */
+  plans: readonly CompoCompletionPlan[];
+  priorities: readonly CompoCompletionPriority[];
+}>;
+
+/** One swap for a full roster that raises its score. */
+export type CompoCompletionReplacement = Readonly<{
+  removePlayerTag: string;
+  removeWeight: number;
+  removeWeightSource: "evidence" | "fallback" | "assumed";
+  addBucket: string;
+  addWeight: number;
+  score: number;
+  similarCountDelta: number;
+  proportionalGain: number;
+}>;
+
+export type CompoCompletionFacts = Readonly<{
+  membership: CompoCompletionMembership;
+  memberCount: number;
+  /** Null when the member list is not proven current. */
+  vacancyCount: number | null;
+  unknownWeightPlayerTags: readonly string[];
+  /** Tags whose plan weight is a what-if value rather than evidence. */
+  assumedWeightPlayerTags: readonly string[];
+  /** Tags whose plan weight is a lower-confidence fallback. */
+  fallbackWeightPlayerTags: readonly string[];
+  returnerPlayerTags: readonly string[];
+  /** Returners left out of the scenario because their weight is unknown or unsupported. */
+  unusableReturnerPlayerTags: readonly string[];
+}>;
+
+export type CompoCompletionResult = Readonly<
+  {
+    policyVersion: string;
+    reference: CompoReferenceProvenance;
+    facts: CompoCompletionFacts;
+    /**
+     * Factual score of the roster as it is now; UNKNOWN while it has vacancies or unknown weights. Null when membership
+     * is unproven or the reference is expired.
+     */
+    current: CompoRosterScore | null;
+  } & (
+    | {
+        status: "PLANNED";
+        /** Whether the members' plan weights are all evidence. */
+        basis: CompoCompletionBasis;
+        /**
+         * Hypothetical score of a full roster with its plan weights, which `replacements` are measured against; null
+         * while there are vacancies.
+         */
+        replacementBaseline: CompoRosterScore | null;
+        /** Empty when the roster is full. */
+        scenarios: readonly CompoCompletionScenario[];
+        /** Only for a full roster: vacancies are always filled before anyone is replaced. */
+        replacements: readonly CompoCompletionReplacement[];
+      }
+    | { status: "UNKNOWN"; reason: CompoCompletionUnknownReason }
+  )
+>;
+
+export type CompoRosterCompletionPlanner = Readonly<{
+  plan(input: CompoCompletionInput): CompoCompletionResult;
+}>;
+
+type Member = Readonly<{ playerTag: string; weight: number }>;
+type WeightSource = CompoCompletionReplacement["removeWeightSource"];
+type Candidate = { recruitWeights: number[]; returners: Member[] };
+
+const identity = (playerTag: unknown): string =>
+  typeof playerTag === "string" ? playerTag.trim().toUpperCase().replace(/^#/, "") : "";
+const heaviestFirst = (left: number, right: number): number => right - left;
+const byWeight = (left: Member, right: Member): number =>
+  right.weight - left.weight || identity(left.playerTag).localeCompare(identity(right.playerTag));
+
+/**
+ * Purpose: pair every value of the shorter heaviest-first list with a distinct value of the longer one, in order, at the
+ * least total weight difference. Returns the chosen indexes of the longer list.
+ */
+function matchByRank(shorter: readonly number[], longer: readonly number[]): number[] {
+  const width = longer.length - shorter.length;
+  // cost[offset] is the best total so far when the latest value sits at index row + offset.
+  let cost = new Array<number>(width + 1).fill(0);
+  const from: number[][] = [];
+  for (let row = 0; row < shorter.length; row += 1) {
+    const next = new Array<number>(width + 1);
+    const chosen = new Array<number>(width + 1);
+    let best = 0;
+    for (let offset = 0; offset <= width; offset += 1) {
+      if (cost[offset]! < cost[best]!) best = offset;
+      next[offset] = cost[best]! + Math.abs(shorter[row]! - longer[row + offset]!);
+      chosen[offset] = best;
+    }
+    cost = next;
+    from.push(chosen);
+  }
+  let offset = cost.indexOf(Math.min(...cost));
+  const indexes = new Array<number>(shorter.length);
+  for (let row = shorter.length - 1; row >= 0; row -= 1) {
+    indexes[row] = row + offset;
+    offset = from[row]![offset]!;
+  }
+  return indexes;
+}
+
+function without(values: readonly number[], indexes: readonly number[]): number[] {
+  const used = new Set(indexes);
+  return values.filter((_, index) => !used.has(index));
+}
+
+/** Purpose: the weights and returners one reference roster suggests for the open slots. */
+function seedCandidate(
+  held: readonly number[],
+  returners: readonly Member[],
+  reference: readonly number[],
+): Candidate {
+  const open = without(reference, matchByRank(held, reference));
+  const returnerWeights = returners.map((member) => member.weight);
+  if (returners.length <= open.length) {
+    return { recruitWeights: without(open, matchByRank(returnerWeights, open)), returners: [...returners] };
+  }
+  // More returners than open slots: keep the ones closest to what this roster needs, never exceeding capacity.
+  return { recruitWeights: [], returners: matchByRank(open, returnerWeights).map((index) => returners[index]!) };
+}
+
+/** Purpose: the median real weight at each rank, the shape of a typical roster. */
+function typicalRoster(references: readonly (readonly number[])[]): number[] {
+  return Array.from({ length: COMPO_ROSTER_SIZE }, (_, rank) => {
+    const weights = references.map((reference) => reference[rank]!).sort(heaviestFirst);
+    // Both middle values, so an even population does not lean toward the lighter one.
+    return (weights[Math.floor((weights.length - 1) / 2)]! + weights[Math.floor(weights.length / 2)]!) / 2;
+  });
+}
+
+/**
+ * Purpose: how far a whole roster is from the typical one. It separates completions the score cannot, which differ only
+ * outside the compared ranks, by resemblance to real rosters rather than by being lighter or heavier.
+ */
+function atypicality(weights: readonly number[], typical: readonly number[]): number {
+  return [...weights].sort(heaviestFirst).reduce((total, weight, rank) => total + Math.abs(weight - typical[rank]!), 0);
+}
+
+/** Purpose: last resort between equally typical rosters; the one without the lighter low end comes first. */
+function compareLightestFirst(left: readonly number[], right: readonly number[]): number {
+  for (let index = left.length - 1; index >= 0; index -= 1) {
+    if (left[index] !== right[index]) return right[index]! - left[index]!;
+  }
+  return 0;
+}
+
+function groupRecruits(weights: readonly number[], scheme: CompoWeightScheme): CompoCompletionRecruit[] {
+  return scheme.bands.flatMap((band) => {
+    const inBand = weights.filter((weight) => classifyCompoWeight(scheme, weight) === band.bucket);
+    return inBand.length === 0
+      ? []
+      : [{ bucket: band.bucket, count: inBand.length, minWeight: Math.min(...inBand), maxWeight: Math.max(...inBand) }];
+  });
+}
+
+function prioritize(
+  plans: readonly CompoCompletionPlan[],
+  scheme: CompoWeightScheme,
+): CompoCompletionPriority[] {
+  return scheme.bands
+    .flatMap((band, order) => {
+      const entries = plans.map((plan) => plan.recruits.find((recruit) => recruit.bucket === band.bucket));
+      const present = entries.filter((entry): entry is CompoCompletionRecruit => Boolean(entry));
+      if (present.length === 0) return [];
+      return [{
+        order,
+        priority: {
+          bucket: band.bucket,
+          minCount: Math.min(...entries.map((entry) => entry?.count ?? 0)),
+          bestCount: entries[0]?.count ?? 0,
+          maxCount: Math.max(...present.map((entry) => entry.count)),
+          minWeight: Math.min(...present.map((entry) => entry.minWeight)),
+          maxWeight: Math.max(...present.map((entry) => entry.maxWeight)),
+        },
+      }];
+    })
+    .sort(
+      (left, right) =>
+        right.priority.minCount - left.priority.minCount ||
+        right.priority.bestCount - left.priority.bestCount ||
+        left.order - right.order,
+    )
+    .map((entry) => entry.priority);
+}
+
+function planScenario(input: {
+  kind: CompoCompletionScenario["kind"];
+  basis: CompoCompletionBasis;
+  typical: readonly number[];
+  scorer: CompoRosterScorer;
+  scheme: CompoWeightScheme;
+  held: readonly Member[];
+  returners: readonly Member[];
+  references: readonly (readonly number[])[];
+}): CompoCompletionScenario {
+  const held = input.held.map((member) => member.weight);
+  const seen = new Set<string>();
+  const scored: { key: string; distance: number; plan: CompoCompletionPlan }[] = [];
+  for (const reference of input.references) {
+    const candidate = seedCandidate(held, input.returners, reference);
+    const returnerPlayerTags = candidate.returners.map((member) => member.playerTag);
+    const key = `${candidate.recruitWeights.join(",")}|${returnerPlayerTags.join(",")}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const result = input.scorer.evaluate([
+      ...input.held,
+      ...candidate.returners,
+      ...candidate.recruitWeights.map((weight, index) => ({ playerTag: `#RECRUIT-${index}`, weight })),
+    ]);
+    if (result.status !== "SCORED") continue;
+    scored.push({
+      key,
+      distance: atypicality(
+        [...held, ...candidate.returners.map((member) => member.weight), ...candidate.recruitWeights],
+        input.typical,
+      ),
+      plan: {
+        score: result.score,
+        similarCount: result.similarCount,
+        similarShare: result.similarShare,
+        referenceCount: result.referenceCount,
+        totalWeight: result.context.totalWeight,
+        recruits: groupRecruits(candidate.recruitWeights, input.scheme),
+        recruitWeights: candidate.recruitWeights,
+        returnerPlayerTags,
+      },
+    });
+  }
+  // Equal scores are common when only accounts outside the compared ranks differ: prefer the more typical roster.
+  scored.sort(
+    (left, right) =>
+      right.plan.score - left.plan.score ||
+      left.distance - right.distance ||
+      compareLightestFirst(left.plan.recruitWeights, right.plan.recruitWeights) ||
+      left.key.localeCompare(right.key),
+  );
+  const floor = (scored[0]?.plan.score ?? 0) * COMPO_COMPLETION_POLICY.acceptableScoreRatio;
+  const acceptable = scored.map((entry) => entry.plan).filter((plan) => plan.score >= floor);
+  const mixes = new Set<string>();
+  const plans = acceptable.filter((plan) => {
+    const mix = plan.recruits.map((recruit) => `${recruit.bucket}:${recruit.count}`).join(",");
+    if (mixes.has(mix) || mixes.size > COMPO_COMPLETION_POLICY.maxAlternatives) return false;
+    mixes.add(mix);
+    return true;
+  });
+  return {
+    kind: input.kind,
+    basis: input.basis,
+    recruitCount: plans[0]?.recruitWeights.length ?? 0,
+    plans,
+    priorities: prioritize(acceptable, input.scheme),
+  };
+}
+
+/** Purpose: the typical real weight of each bucket, used as the incoming account of a simulated swap. */
+function replacementWeights(references: readonly (readonly number[])[], scheme: CompoWeightScheme): number[] {
+  const all = references.flat().sort(heaviestFirst);
+  return scheme.bands.flatMap((band) => {
+    const inBand = all.filter((weight) => classifyCompoWeight(scheme, weight) === band.bucket);
+    return inBand.length === 0 ? [] : [inBand[Math.floor(inBand.length / 2)]!];
+  });
+}
+
+function planReplacements(input: {
+  scorer: CompoRosterScorer;
+  scheme: CompoWeightScheme;
+  members: readonly Member[];
+  references: readonly (readonly number[])[];
+  typical: readonly number[];
+  sourceOf: (playerTag: string) => WeightSource;
+}): CompoCompletionReplacement[] {
+  const roster = input.scorer.forRoster(input.members);
+  const incoming = replacementWeights(input.references, input.scheme);
+  // Members of equal weight are interchangeable to the score, so each weight is simulated once.
+  const outgoing = [...new Map(input.members.map((member) => [member.weight, member])).values()];
+  const simulations = outgoing.flatMap((member) =>
+    incoming
+      .filter((weight) => weight !== member.weight)
+      .map((weight) => ({
+        // Ranking falls back to the key on equal gain, so the more typical resulting roster sorts first.
+        // Doubled so a half-weight median still gives a whole number that sorts as text.
+        key: `${String(
+          2 *
+            atypicality(
+              input.members.map((other) => (other === member ? weight : other.weight)),
+              input.typical,
+            ),
+        ).padStart(10, "0")}:${identity(member.playerTag)}:${String(1_000_000 - weight)}`,
+        member,
+        weight,
+        simulation: roster.simulate({
+          removePlayerTags: [member.playerTag],
+          add: [{ playerTag: "#REPLACEMENT", weight }],
+        }),
+      })),
+  );
+  const removed = new Set<string>();
+  const replacements: CompoCompletionReplacement[] = [];
+  for (const entry of rankCompoRosterSimulations(simulations)) {
+    const { after, proportionalGain, similarCountDelta } = entry.simulation;
+    if (after.status !== "SCORED" || proportionalGain === null || proportionalGain <= 0) continue;
+    if (removed.has(entry.member.playerTag)) continue;
+    removed.add(entry.member.playerTag);
+    replacements.push({
+      removePlayerTag: entry.member.playerTag,
+      removeWeight: entry.member.weight,
+      removeWeightSource: input.sourceOf(entry.member.playerTag),
+      addBucket: classifyCompoWeight(input.scheme, entry.weight)!,
+      addWeight: entry.weight,
+      score: after.score,
+      similarCountDelta: similarCountDelta!,
+      proportionalGain,
+    });
+    if (replacements.length === COMPO_COMPLETION_POLICY.maxReplacements) break;
+  }
+  return replacements;
+}
+
+/** Purpose: weights keyed by canonical tag; two spellings of one tag with different values are a conflict. */
+function normalizeWeightKeys(weights: Readonly<Record<string, number>> | undefined): {
+  weights: Map<string, number>;
+  conflicting: boolean;
+} {
+  const normalized = new Map<string, number>();
+  let conflicting = false;
+  for (const [tag, weight] of Object.entries(weights ?? {})) {
+    const key = identity(tag);
+    if (normalized.has(key) && !Object.is(normalized.get(key), weight)) conflicting = true;
+    normalized.set(key, weight);
+  }
+  return { weights: normalized, conflicting };
+}
+
+/**
+ * Purpose: a planner bound to one loaded reference population, so every clan, scenario and recomputation of a request
+ * uses the same evidence. Plans are derived from the input alone, so recovery is followed by planning again.
+ */
+export function createCompoRosterCompletionPlanner(
+  population: CompoReferencePopulation,
+  options: { policy?: CompoRosterScoringPolicy; scheme?: CompoWeightScheme } = {},
+): CompoRosterCompletionPlanner {
+  const scheme = options.scheme ?? ACTIVE_COMPO_WEIGHT_SCHEME;
+
+  return {
+    plan(input) {
+      const excluded = identity(input.clanTag);
+      const scorer = createCompoRosterScorer(population, { ...options, scheme, excludeClanTag: excluded });
+      const supported = (weight: number | null | undefined): weight is number =>
+        typeof weight === "number" && weight > 0 && classifyCompoWeight(scheme, weight) !== null;
+
+      const members = [...input.members];
+      const memberTags = members.map((member) => identity(member.playerTag));
+      const memberSet = new Set(memberTags);
+      const assumptions = normalizeWeightKeys(input.assumedWeights);
+      const fallbacks = normalizeWeightKeys(input.fallbackWeights);
+      const assumed = assumptions.weights;
+      const known = (weight: number | null | undefined): boolean => typeof weight === "number" && weight > 0;
+      const sourceOf = (member: CompoScoringMember): WeightSource => {
+        const tag = identity(member.playerTag);
+        if (assumed.has(tag)) return "assumed";
+        return !known(member.weight) && fallbacks.weights.has(tag) ? "fallback" : "evidence";
+      };
+      const planWeight = (member: CompoScoringMember): number | null => {
+        const source = sourceOf(member);
+        if (source === "evidence") return member.weight;
+        return (source === "assumed" ? assumed : fallbacks.weights).get(identity(member.playerTag))!;
+      };
+      const basisOf = (entries: readonly CompoScoringMember[]): CompoCompletionBasis =>
+        entries.every((member) => sourceOf(member) === "evidence") ? "evidence" : "conditional";
+      const returners = (input.returners ?? []).filter((member) => !memberSet.has(identity(member.playerTag)));
+      const returnerTags = returners.map((member) => identity(member.playerTag));
+      const usableReturners = returners
+        .flatMap((member) => {
+          const weight = planWeight(member);
+          return supported(weight) ? [{ playerTag: member.playerTag, weight }] : [];
+        })
+        .sort(byWeight);
+      const usableReturnerTags = new Set(usableReturners.map((member) => identity(member.playerTag)));
+
+      const confirmed = input.membership === "confirmed";
+      const facts: CompoCompletionFacts = {
+        membership: input.membership,
+        memberCount: members.length,
+        vacancyCount: confirmed ? Math.max(0, COMPO_ROSTER_SIZE - members.length) : null,
+        unknownWeightPlayerTags: members
+          .filter((member) => member.weight === null || member.weight <= 0)
+          .map((member) => member.playerTag),
+        assumedWeightPlayerTags: [...members, ...returners]
+          .filter((member) => sourceOf(member) === "assumed")
+          .map((member) => member.playerTag),
+        fallbackWeightPlayerTags: [...members, ...returners]
+          .filter((member) => sourceOf(member) === "fallback")
+          .map((member) => member.playerTag),
+        returnerPlayerTags: returners.map((member) => member.playerTag),
+        unusableReturnerPlayerTags: returners
+          .filter((member) => !usableReturnerTags.has(identity(member.playerTag)))
+          .map((member) => member.playerTag),
+      };
+      const base = {
+        policyVersion: COMPO_COMPLETION_POLICY.policyVersion,
+        reference: population.provenance,
+        facts,
+        current: confirmed && !population.provenance.expired ? scorer.evaluate(members) : null,
+      };
+      const unknown = (reason: CompoCompletionUnknownReason): CompoCompletionResult => ({
+        ...base,
+        status: "UNKNOWN",
+        reason,
+      });
+
+      // An empty roster reports only problems of the reference itself.
+      const probe = scorer.evaluate([]);
+      if (probe.status === "UNKNOWN" && probe.reason !== "roster_incomplete") {
+        return unknown(probe.reason as CompoCompletionUnknownReason);
+      }
+      if (population.provenance.expired) return unknown("reference_expired");
+      if (!confirmed) return unknown("membership_unconfirmed");
+      if ([...memberTags, ...returnerTags].some((tag) => !tag)) return unknown("invalid_player_identity");
+      if (memberSet.size !== members.length || new Set(returnerTags).size !== returners.length) {
+        return unknown("duplicate_player");
+      }
+      if (members.length > COMPO_ROSTER_SIZE) return unknown("roster_over_capacity");
+      if (assumptions.conflicting || fallbacks.conflicting) return unknown("conflicting_weight_keys");
+      if (members.some((member) => !known(planWeight(member)))) return unknown("unknown_weight");
+      if (members.some((member) => !supported(planWeight(member)))) return unknown("unsupported_weight");
+
+      const held = members
+        .map((member) => ({ playerTag: member.playerTag, weight: planWeight(member)! }))
+        .sort(byWeight);
+      const references = population.rosters
+        .filter((roster) => identity(roster.clanTag) !== excluded)
+        .map((roster) => ({ clanTag: identity(roster.clanTag), weights: [...roster.weights].sort(heaviestFirst) }))
+        .sort((left, right) => left.clanTag.localeCompare(right.clanTag))
+        .map((roster) => roster.weights);
+
+      const basis = basisOf(members);
+      const typical = typicalRoster(references);
+      if (held.length === COMPO_ROSTER_SIZE) {
+        const sources = new Map(members.map((member) => [member.playerTag, sourceOf(member)]));
+        return {
+          ...base,
+          status: "PLANNED",
+          basis,
+          replacementBaseline: scorer.evaluate(held),
+          scenarios: [],
+          replacements: planReplacements({
+            scorer,
+            scheme,
+            members: held,
+            references,
+            typical,
+            sourceOf: (playerTag) => sources.get(playerTag)!,
+          }),
+        };
+      }
+      const shared = { scorer, scheme, held, references, typical };
+      return {
+        ...base,
+        status: "PLANNED",
+        basis,
+        replacementBaseline: null,
+        scenarios: [
+          planScenario({ ...shared, kind: "confirmed_only", basis, returners: [] }),
+          ...(usableReturners.length > 0
+            ? [planScenario({
+                ...shared,
+                kind: "with_returners",
+                basis: basisOf([
+                  ...members,
+                  ...returners.filter((member) => usableReturnerTags.has(identity(member.playerTag))),
+                ]),
+                returners: usableReturners,
+              })]
+            : []),
+        ],
+        replacements: [],
+      };
+    },
+  };
+}
