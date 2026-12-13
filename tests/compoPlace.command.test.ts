@@ -286,7 +286,7 @@ describe("/compo place command", () => {
             fillerCount: 2,
             inactiveCount: 2,
             unlinkedCount: 1,
-            surplusCount: 2,
+            improvesCount: 2,
           },
           {
             clanTag: "#RD22",
@@ -309,8 +309,8 @@ describe("/compo place command", () => {
             discordMention: "<@123>",
             inactiveLabel: null,
             violationCount30d: 3,
-            surplusDelta: 3,
-            reasons: { filler: true, inactive: false, unlinked: false, surplus: true },
+            compositionEffect: { gain: 0.3, similarCountDelta: 3, conditional: false },
+            reasons: { filler: true, inactive: false, unlinked: false, improves: true },
           },
           {
             clanTag: "#RR22",
@@ -351,8 +351,8 @@ describe("/compo place command", () => {
             discordMention: "<@789>",
             inactiveLabel: null,
             violationCount30d: 0,
-            surplusDelta: 2,
-            reasons: { filler: false, inactive: false, unlinked: false, surplus: true },
+            compositionEffect: { gain: 0.2, similarCountDelta: 2, conditional: true },
+            reasons: { filler: false, inactive: false, unlinked: false, improves: true },
           },
         ],
       } as any);
@@ -401,11 +401,11 @@ describe("/compo place command", () => {
     expect(detailPayload?.content ?? "").toBe("");
     expect(Array.isArray(detailPayload?.embeds)).toBe(true);
     const embed = getEmbedJSON(detailPayload);
-    expect(String(embed?.description ?? "")).toContain("Legend: signals = 🧍 filler · 📵 unlinked · 😴 last seen / missed wars · ⚠ 30d violations. composition = 📈 surplus bucket. The two are independent.");
+    expect(String(embed?.description ?? "")).toContain("Legend: signals = 🧍 filler · 📵 unlinked · 😴 last seen / missed wars · 🐢 rushed · ⚠ 30d violations. composition = simulated effect of putting the incoming account in that place. The two are independent.");
     expect(String(embed?.description ?? "")).toContain("Filters: All clans · Priority · Violations: Any");
     expect(String(embed?.description ?? "")).toContain("Showing 3 of 4 candidates");
     expect(String(embed?.description ?? "")).toContain("**RR**");
-    expect(String(embed?.description ?? "")).toContain("<@123> Alice — 145k — signals: 🧍 filler · ⚠ 3 violations (30d) | composition: 📈 surplus TH15 (+3)");
+    expect(String(embed?.description ?? "")).toContain("<@123> Alice — 145k — signals: 🧍 filler · ⚠ 3 violations (30d) | composition: 📈 replacing improves fit (similar rosters +3)");
     expect(String(embed?.description ?? "")).toContain("<@456> Bob — 145k — signals: 😴 not seen 9d, 2 missed wars");
     expect(String(embed?.description ?? "")).not.toContain("Drew");
     expect(String(embed?.description ?? "")).not.toContain("<@123> Alice — 145k — 📵 unlinked");
@@ -417,7 +417,7 @@ describe("/compo place command", () => {
     expect(typeSelectId).toBe("compo-replacements:s:t:user-1:145000:0:-:p:0:0");
     const typeInteraction: any = {
       customId: typeSelectId,
-      values: ["surplus"],
+      values: ["improves"],
       guildId: "guild-1",
       user: { id: "user-1" },
       deferred: false,
@@ -433,7 +433,7 @@ describe("/compo place command", () => {
     expect(typeInteraction.deferUpdate).toHaveBeenCalledTimes(1);
     const filteredPayload = typeInteraction.editReply.mock.calls.at(-1)?.[0];
     const filteredEmbed = getEmbedJSON(filteredPayload);
-    expect(String(filteredEmbed?.description ?? "")).toContain("Filters: All clans · Surplus bucket · Violations: Any");
+    expect(String(filteredEmbed?.description ?? "")).toContain("Filters: All clans · Improves fit · Violations: Any");
     expect(String(filteredEmbed?.description ?? "")).toContain("Showing 2 of 4 candidates");
     expect(String(filteredEmbed?.description ?? "")).toContain("Drew");
     expect(getComponentCustomIds(filteredPayload)).toContain(
@@ -449,7 +449,7 @@ describe("/compo place command", () => {
           page: 4,
           clanTag: "RR22",
           view: "all",
-          types: ["surplus"],
+          types: ["improves"],
           minimumViolations: 3,
         },
         view: "priority",
@@ -654,13 +654,13 @@ describe("/compo place command", () => {
             bucket: "TH15",
             summaryByClan: [{
               clanTag: "#RR", clanName: "Rocky Road", uniqueCandidateCount: 1,
-              fillerCount: 1, inactiveCount: 0, unlinkedCount: 0, surplusCount: 0,
+              fillerCount: 1, inactiveCount: 0, unlinkedCount: 0, improvesCount: 0,
             }],
             candidates: [{
               clanTag: "#RR", clanName: "Rocky Road", playerTag: "#P1", playerName: "Candidate",
               resolvedWeight: 145000, resolvedBucket: "TH15", discordUserId: "123",
-              discordMention: "<@123>", inactiveLabel: null, surplusDelta: null, violationCount30d: 0,
-              reasons: { filler: true, inactive: false, unlinked: false, surplus: false },
+              discordMention: "<@123>", inactiveLabel: null, compositionEffect: null, violationCount30d: 0,
+              reasons: { filler: true, inactive: false, unlinked: false, improves: false },
             }],
             evaluation: {
               status: "evaluated_with_candidates", reasonCode: null,
@@ -672,7 +672,7 @@ describe("/compo place command", () => {
             bucket: "TH15",
             summaryByClan: [{
               clanTag: "#RR", clanName: "Rocky Road", uniqueCandidateCount: 0,
-              fillerCount: 0, inactiveCount: 0, unlinkedCount: 0, surplusCount: 0,
+              fillerCount: 0, inactiveCount: 0, unlinkedCount: 0, improvesCount: 0,
               evaluationStatus: "unavailable",
             }],
             candidates: [],
@@ -747,7 +747,7 @@ describe("/compo place command", () => {
         fillerCount: 0,
         inactiveCount: 0,
         unlinkedCount: 0,
-        surplusCount: 1,
+        improvesCount: 1,
       }],
       candidates: [{
         clanTag: "#RR",
@@ -759,9 +759,9 @@ describe("/compo place command", () => {
         discordUserId: "789",
         discordMention: "<@789>",
         inactiveLabel: null,
-        surplusDelta: 1,
+        compositionEffect: { gain: 0.1, similarCountDelta: 1, conditional: false },
         violationCount30d: 0,
-        reasons: { filler: false, inactive: false, unlinked: false, surplus: true },
+        reasons: { filler: false, inactive: false, unlinked: false, improves: true },
       }],
     } as any);
     const interaction: any = {
@@ -1027,7 +1027,7 @@ describe("/compo place command", () => {
       page: 42,
       clanTag: "RR1234",
       view: "all" as const,
-      types: ["filler", "inactive", "unlinked", "surplus", "violations"] as const,
+      types: ["filler", "inactive", "unlinked", "improves", "violations"] as const,
       minimumViolations: 5,
     };
     const pageId = buildCompoReplacementCustomIdForTest({

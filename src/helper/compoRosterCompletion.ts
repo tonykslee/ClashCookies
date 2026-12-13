@@ -175,7 +175,8 @@ export type CompoCompletionResult = Readonly<
 >;
 
 export type CompoRosterCompletionPlanner = Readonly<{
-  plan(input: CompoCompletionInput): CompoCompletionResult;
+  /** `omitReplacements`: for a caller that simulates its own swaps of a full roster (#2163). */
+  plan(input: CompoCompletionInput, options?: Readonly<{ omitReplacements?: boolean }>): CompoCompletionResult;
 }>;
 
 type Member = Readonly<{ playerTag: string; weight: number }>;
@@ -461,7 +462,7 @@ export function createCompoRosterCompletionPlanner(
   const scheme = options.scheme ?? ACTIVE_COMPO_WEIGHT_SCHEME;
 
   return {
-    plan(input) {
+    plan(input, planOptions = {}) {
       const excluded = identity(input.clanTag);
       const scorer = createCompoRosterScorer(population, { ...options, scheme, excludeClanTag: excluded });
       const supported = (weight: number | null | undefined): weight is number =>
@@ -562,7 +563,7 @@ export function createCompoRosterCompletionPlanner(
           basis,
           replacementBaseline: scorer.evaluate(held),
           scenarios: [],
-          replacements: planReplacements({
+          replacements: planOptions.omitReplacements ? [] : planReplacements({
             scorer,
             scheme,
             members: held,

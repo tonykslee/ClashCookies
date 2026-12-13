@@ -123,7 +123,7 @@ describe("normal recruitment advice", () => {
   });
 
   it("shows home members away in CWL as a separate hypothetical scenario", async () => {
-    mocks.prisma.clanHomeMembershipPeriod.findMany.mockResolvedValue([{ playerTag: "#AWAY" }, { playerTag: "#P0" }, { playerTag: "#GONE" }]);
+    mocks.prisma.clanHomeMembershipPeriod.findMany.mockResolvedValue([{ clanTag: "#PYLQ", playerTag: "#AWAY" }, { clanTag: "#PYLQ", playerTag: "#P0" }, { clanTag: "#PYLQ", playerTag: "#GONE" }]);
     mocks.prisma.cwlTrackedClan.findMany.mockResolvedValue([{ tag: "#CWL" }]);
     mocks.prisma.playerCurrent.findMany.mockResolvedValue([
       seen("#AWAY", "Away Demo", "#CWL", null),
@@ -144,7 +144,7 @@ describe("normal recruitment advice", () => {
     ["no observation time", { lastFetchedAt: null }],
     ["derived player state", { lastSource: "todo_snapshot" }],
   ])("does not present CWL membership from %s as current", async (_label, stale) => {
-    mocks.prisma.clanHomeMembershipPeriod.findMany.mockResolvedValue([{ playerTag: "#AWAY" }]);
+    mocks.prisma.clanHomeMembershipPeriod.findMany.mockResolvedValue([{ clanTag: "#PYLQ", playerTag: "#AWAY" }]);
     mocks.prisma.cwlTrackedClan.findMany.mockResolvedValue([{ tag: "#CWL" }]);
     mocks.prisma.playerCurrent.findMany.mockResolvedValue([{ ...seen("#AWAY", "Away Demo", "#CWL", 165_000), ...stale }]);
 
@@ -155,7 +155,7 @@ describe("normal recruitment advice", () => {
   });
 
   it("counts returners without naming them where others can read", async () => {
-    mocks.prisma.clanHomeMembershipPeriod.findMany.mockResolvedValue([{ playerTag: "#AWAY" }]);
+    mocks.prisma.clanHomeMembershipPeriod.findMany.mockResolvedValue([{ clanTag: "#PYLQ", playerTag: "#AWAY" }]);
     mocks.prisma.cwlTrackedClan.findMany.mockResolvedValue([{ tag: "#CWL" }]);
     mocks.prisma.playerCurrent.findMany.mockResolvedValue([seen("#AWAY", "Away Demo", "#CWL", 165_000)]);
 
