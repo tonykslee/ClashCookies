@@ -37,6 +37,8 @@ export type NativeReferencePopulationResult =
 
 type Provenance = { RAW: number; DEFERRED: number; ESTIMATED: number; UNRESOLVED: number };
 
+const OBSERVATIONS_PER_STEP = 10;
+
 function matchesProvenance(value: unknown, counts: Provenance): boolean {
   const persisted = (value ?? {}) as Partial<Provenance>;
   return (Object.keys(counts) as (keyof Provenance)[]).every((key) => persisted[key] === counts[key]);
@@ -100,7 +102,9 @@ export class NativeHeatMapRefPopulationService {
         },
       });
       const byId = new Map(observations.map((row) => [row.id, row]));
-      for (const row of batch) {
+      for (const [index, row] of batch.entries()) {
+        // Verifying a batch is CPU work; let other events in between small groups of rosters.
+        if (index % OBSERVATIONS_PER_STEP === 0) await new Promise<void>((resolve) => setImmediate(resolve));
         const observation = byId.get(row.observationId);
         // The stored fingerprint only counts if the stored members still produce it.
         if (

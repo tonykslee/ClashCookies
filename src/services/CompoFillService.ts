@@ -1,32 +1,41 @@
-import type { HeatMapRef } from "@prisma/client";
+/**
+ * Purpose: `/compo fill` (#2164): read persisted rosters and guild filler accounts, load the operational reference once,
+ * let the shared fill allocation decide, and word the result. Read-only: nothing is assigned, reserved or moved.
+ */
+import { createHash } from "node:crypto";
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder } from "discord.js";
 import { formatClanBadgeEmoji } from "../helper/clanBadgeEmoji";
+import { buildCompoActualCompletionInput } from "../helper/compoActualCompletionInput";
+import { referenceProblem } from "../helper/compoAdviceRender";
 import { normalizeCompoClanDisplayName } from "../helper/compoDisplay";
-import { formatError } from "../helper/formatError";
-import { type CompoWarBucketCounts } from "../helper/compoWarBucketCounts";
-import { assessCompoActualRosterEvidence } from "../helper/compoActualRosterEvidence";
 import {
-  getCompoActualStateTargetBucketCounts,
-  projectCompoActualStateView,
-} from "../helper/compoActualStateView";
-import { LEGACY_COMPO_CALCULATION_PROFILE } from "../helper/compoCalculationProfile";
-import type { CompoActualStateContext } from "./CompoActualStateService";
+  allocateCompoFill,
+  createCompoFillPause,
+  type CompoFillAllocation,
+  type CompoFillClanInput,
+  type CompoFillClanReason,
+  type CompoFillClanResult,
+  type CompoFillerInput,
+  type CompoFillMove,
+  type CompoFillUnavailableReason,
+} from "../helper/compoFillAllocation";
+import { COMPO_ROSTER_SIZE } from "../helper/compoRosterScoring";
+import { ACTIVE_COMPO_WEIGHT_SCHEME, type CompoWeightScheme } from "../helper/compoWeightScheme";
+import { formatError } from "../helper/formatError";
+import { NATIVE_REFERENCE_PROVISIONAL_MAX_AGE_DAYS } from "../helper/nativeHeatMapRefExpiry";
+import { prisma } from "../prisma";
+import { loadCompoActualStateContext, type CompoActualStateContext } from "./CompoActualStateService";
+import { loadCompoCwlReturnersByClan } from "./CompoCwlReturnerService";
+import {
+  CompoOperationalReferenceService,
+  type CompoOperationalReference,
+} from "./CompoOperationalReferenceService";
+import { CoCService } from "./CoCService";
+import { createCompoFillRuntime, type CompoFillRuntime } from "./compoFillRuntime";
 import {
   listFillerAccountsForGuild,
   type FillerAccountViewRow,
 } from "./FillerAccountService";
-import { CoCService } from "./CoCService";
-import {
-  buildCompoFillPlan,
-  type CompoFillAvailableFiller,
-  type CompoFillPlanResult,
-  type CompoFillTrackedClanState,
-  type CompoFillDestinationPlan,
-  type CompoFillRemainingSlot,
-  type CompoFillPlannedMove,
-} from "./CompoFillPlanner";
-import { loadCompoActualStateContext } from "./CompoActualStateService";
-import { prisma } from "../prisma";
 import { FwaClanMembersSyncService } from "./fwa-feeds/FwaClanMembersSyncService";
 import { playerCurrentService } from "./PlayerCurrentService";
 
@@ -60,6 +69,28 @@ export type CompoFillReadResult = {
   pageCount: number;
 };
 
+/** The requester-independent rendering of one calculation; small enough to retain for paging. */
+type CompoFillRendering = {
+  description: string;
+  pages: Array<{ fields: FillEmbedField[] }>;
+  destinationClanCount: number;
+  plannedMoveCount: number;
+  availableFillerCount: number;
+};
+
+/** `evidence` digests the records read; `reference` digests the verified population and the age shown. */
+export type CompoFillCachedResult = { evidence: string; reference: string; rendering: CompoFillRendering };
+
+/** One admitted turn's result, shared by the callers that were waiting for it. */
+type CompoFillEvaluation = {
+  trackedClanTags: string[];
+  /** Null without tracked clans. */
+  result: (Omit<CompoFillCachedResult, "reference"> & { reference: string | null }) | null;
+};
+
+/** Shared by every command and button in this process. */
+const sharedCompoFillRuntime = createCompoFillRuntime<CompoFillCachedResult>();
+
 export type CompoFillRefreshResult = CompoFillReadResult & {
   warningText: string | null;
   failedTrackedClanTags: string[];
@@ -76,6 +107,8 @@ const FILL_REFRESH_LOADING_LABEL = "Refreshing...";
 const COMPO_FILL_PAGE_PREFIX = "compo-fill-page";
 
 type FillStageDetail = Record<string, string | number | boolean | null | undefined>;
+
+const digest = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
 function logFillStage(stage: string, detail: FillStageDetail = {}): void {
   const serialized = Object.entries({ stage, ...detail })
@@ -204,11 +237,11 @@ function formatRecommendedMovesClanHeader(input: FillClanHeaderContext): string 
   )} \`${clanTag || "?"}\` ${Math.trunc(input.currentMemberCount)}/50**`;
 }
 
-function formatSlotHeader(slot: CompoFillRemainingSlot): string {
-  const clanName = formatClanName(String(slot.clanName ?? "").trim());
-  const clanTag = String(slot.clanTag ?? "").trim();
-  const headerLabel = clanName || clanTag || "Unknown Clan";
-  return `${formatDiscordMarkdownLink(headerLabel, buildInGameClanProfileUrl(clanTag))} \`${clanTag || "?"}\` ${slot.currentMemberCount}/50`;
+function formatSlotHeader(clan: CompoFillClanResult): string {
+  const clanName = formatClanName(clan.clanName);
+  const headerLabel = clanName || clan.clanTag || "Unknown Clan";
+  const count = clan.vacancyCount === null ? "member total UNKNOWN" : `${clan.memberCount}/${COMPO_ROSTER_SIZE}`;
+  return `${formatDiscordMarkdownLink(headerLabel, buildInGameClanProfileUrl(clan.clanTag))} \`${clan.clanTag || "?"}\` ${count}`;
 }
 
 function formatSourceLabel(sourceClanTag: string | null, sourceClanName: string | null): string {
@@ -239,35 +272,38 @@ function formatFillerLabel(input: {
 }
 
 /** Short, line-local label so a partner is identifiable even when its line is on another group or page. */
-function formatPairPartnerLabel(partner: CompoFillPlannedMove | null | undefined): string {
+function formatPairPartnerLabel(
+  partner: CompoFillMove | null | undefined,
+  destinationLabel: string,
+): string {
   if (!partner) return "";
-  const player = String(partner.filler.playerName ?? "").trim() || String(partner.filler.playerTag ?? "").trim();
-  const clan = String(partner.destinationShortName ?? "").trim() || String(partner.destinationClanName ?? "").trim() || partner.destinationClanTag;
-  return ` ${truncateForDiscord(player, 24)} → ${truncateForDiscord(clan, 24)}`;
+  const player = partner.playerName.trim() || partner.playerTag;
+  return ` ${truncateForDiscord(player, 24)} → ${truncateForDiscord(destinationLabel, 24)}`;
 }
 
 function formatMoveLine(input: {
-  move: CompoFillPlannedMove;
+  move: CompoFillMove;
   linkedDiscordUserId: string | null;
-  partner?: CompoFillPlannedMove | null;
+  sourceClanName: string | null;
+  partner?: CompoFillMove | null;
+  partnerDestinationLabel?: string;
 }): string {
-  const sourceLabel = formatSourceLabel(input.move.sourceClanTag, input.move.sourceClanName);
+  const { move } = input;
   return [
     formatFillerLabel({
-      playerTag: input.move.filler.playerTag,
-      playerName: input.move.filler.playerName,
+      playerTag: move.playerTag,
+      playerName: move.playerName,
       discordUserId: input.linkedDiscordUserId,
     }),
-    formatShortWeight(input.move.filler.resolvedWeight),
-    `⚜️ ${sourceLabel}`,
-    ...(input.move.coordination
+    formatShortWeight(move.weight),
+    `⚜️ ${formatSourceLabel(move.sourceClanTag, input.sourceClanName)}`,
+    ...(move.weightBasis === "fallback" ? ["conditional (fallback weight)"] : []),
+    ...(move.coordination
       ? [
-          // Pair id = the lower move sequence, shared by both halves; partner details repeat on each line.
-          `↔ Pair #${Math.min(input.move.sequence, input.move.coordination.partnerSequence)} ${
-            input.move.coordination.role === "transfer"
-              ? "opens a slot, backfill:"
-              : "backfills transfer:"
-          }${formatPairPartnerLabel(input.partner) || " partner unavailable"}`,
+          // Pair id = the transfer's sequence, shared by both halves; partner details repeat on each line.
+          `↔ Pair #${Math.min(move.sequence, move.coordination.partnerSequence)} ${
+            move.coordination.role === "transfer" ? "step 1, opens a slot, then:" : "step 2, backfills:"
+          }${formatPairPartnerLabel(input.partner, input.partnerDestinationLabel ?? "") || " partner unavailable"}`,
         ]
       : []),
   ].join(" | ");
@@ -309,90 +345,227 @@ function estimateFillEmbedTextLength(input: {
   );
 }
 
-function buildFillerSummaryField(input: {
-  unusedAvailableFillers: number;
-  unavailableFillers: number;
-  excludedFillers: number;
-}): FillEmbedField | null {
-  const lines: string[] = [];
-  if (input.unusedAvailableFillers > 0) {
-    lines.push(`Unused Available Fillers: ${input.unusedAvailableFillers}`);
+const UNAVAILABLE_REASONS: Record<CompoFillUnavailableReason, string> = {
+  membership_unknown: "clan membership unknown",
+  membership_inconsistent: "clan membership records disagree",
+  source_roster_unconfirmed: "their clan's member list is not proven current",
+  weight_evidence_mismatch: "weight differs from their clan's roster record",
+  source_not_comparable: "their clan cannot be compared",
+  fallback_weight_no_transfer: "fallback weights cannot justify a transfer",
+  transfer_needs_backfill: "tracked account with no backfill available",
+  transfer_not_beneficial: "tracked account with no clearly beneficial transfer",
+};
+
+const EXCLUSION_REASONS: Record<CompoFillAllocation["excluded"][number]["reason"], string> = {
+  missing_weight: "no weight",
+  unsupported_weight: "weight outside every supported range",
+  duplicate_account: "duplicate account",
+  conflicting_records: "conflicting records for one account",
+};
+
+function countByReason<T extends string>(
+  entries: readonly { reason: T }[],
+  words: Record<T, string>,
+): string[] {
+  return (Object.keys(words) as T[]).flatMap((reason) => {
+    const count = entries.filter((entry) => entry.reason === reason).length;
+    return count > 0 ? [`• ${count} × ${words[reason]}`] : [];
+  });
+}
+
+function buildFillerSummaryLines(allocation: CompoFillAllocation): string[] {
+  return [
+    ...(allocation.unused.length > 0 ? [`Unused Available Fillers: ${allocation.unused.length}`] : []),
+    ...(allocation.unavailable.length > 0
+      ? [
+          `Unavailable Fillers: ${allocation.unavailable.length}`,
+          ...countByReason(allocation.unavailable, UNAVAILABLE_REASONS),
+        ]
+      : []),
+    ...(allocation.excluded.length > 0
+      ? [`Excluded Fillers: ${allocation.excluded.length}`, ...countByReason(allocation.excluded, EXCLUSION_REASONS)]
+      : []),
+  ];
+}
+
+function notComparableText(reason: CompoFillClanReason): string {
+  switch (reason) {
+    case "reference_unavailable":
+      return "not compared (no usable reference)";
+    case "membership_unconfirmed":
+      return "member list not proven current";
+    case "unknown_weight":
+      return "not compared: a member has no confirmed weight";
+    case "unsupported_weight":
+      return "not compared: a member weight is outside every supported range";
+    case "duplicate_player":
+    case "invalid_player_identity":
+      return "not compared: duplicate or invalid player tags";
+    case "roster_over_capacity":
+      return `not compared: more than ${COMPO_ROSTER_SIZE} members on record`;
+    case "insufficient_reference":
+      return "not compared: too few other clans in the reference";
+    default:
+      return `not compared (\`${reason}\`)`;
   }
-  if (input.unavailableFillers > 0) {
-    lines.push(`Unavailable Fillers: ${input.unavailableFillers}`);
-  }
-  if (input.excludedFillers > 0) {
-    lines.push(`Excluded / Missing Weight: ${input.excludedFillers}`);
-  }
-  if (lines.length === 0) {
-    return null;
-  }
-  return {
-    name: "Filler Summary",
-    value: lines.join("\n"),
-    inline: false,
-  };
+}
+
+/** A weight band is a weight range, not a town hall. */
+function formatStillNeeded(clan: CompoFillClanResult): string | null {
+  if (clan.stillNeeded.length === 0) return null;
+  const parts = clan.stillNeeded.map((recruit) => {
+    const low = formatShortWeight(recruit.minWeight);
+    const high = formatShortWeight(recruit.maxWeight);
+    const range = low === high ? `about ${low}` : `${low}–${high}`;
+    return `${recruit.count} × ${recruit.bucket.replace(/_OR_LOWER$/, "-or-lower")}-weight (${range})`;
+  });
+  return `still needs ${parts.join(", ")}`;
+}
+
+/** Absence of returners is only stated when the lookup succeeded; a failed one is unknown, never zero. */
+function returnerWarnings(clan: CompoFillClanResult): string[] {
+  return [
+    ...(clan.returnerLookup === "failed" ? ["CWL returners unknown (lookup failed)"] : []),
+    ...returnerNotes(clan),
+  ];
+}
+
+function returnerNotes(clan: CompoFillClanResult): string[] {
+  const returning = clan.returnerPlayerTags.length;
+  const slots = clan.remainingSlots ?? 0;
+  const over = returning - slots;
+  return [
+    ...(returning > 0
+      ? [
+          `${returning} CWL returner(s) may come back (hypothetical), ${
+            over > 0 ? `${over} more than the plan leaves room for` : `leaving ${slots - returning} slot(s)`
+          }`,
+        ]
+      : []),
+    ...(clan.unverifiedAbsentees
+      ? [`${clan.unverifiedAbsentees} absent home member(s) with unknown whereabouts`]
+      : []),
+  ];
+}
+
+function formatScore(value: number): string {
+  return value.toFixed(3);
+}
+
+/** A move rests on a fallback weight: its own, or that of a member already in the clan it joins. */
+function isConditionalMove(move: CompoFillMove, destination: CompoFillClanResult | undefined): boolean {
+  return move.weightBasis === "fallback" || destination?.rosterUsesFallback === true;
+}
+
+const CONDITIONAL_MOVES_SECTION = "Conditional Fills (fallback weights, confirm first)";
+
+function formatOutcomeLine(clan: CompoFillClanResult): string {
+  const score =
+    clan.beforeScore === null || clan.afterScore === null
+      ? []
+      : [`best projected score ${formatScore(clan.beforeScore)} → ${formatScore(clan.afterScore)}`];
+  return [
+    `→ ${clan.plannedMemberCount}/${COMPO_ROSTER_SIZE} after moves`,
+    ...score,
+    ...(clan.basis === "conditional" ? ["conditional"] : []),
+  ].join(" · ");
 }
 
 function buildFillSectionSources(input: {
-  result: CompoFillPlanResult;
+  allocation: CompoFillAllocation;
+  reference: CompoOperationalReference | null;
   fillerAccountsByTag: Map<string, FillerAccountViewRow>;
   clanHeadersByTag: Map<string, FillClanHeaderContext>;
 }): FillSectionSource[] {
+  const { allocation, reference } = input;
   const sections: FillSectionSource[] = [];
-  const moveBySequence = new Map<number, CompoFillPlannedMove>();
-  for (const plan of input.result.destinationPlans) {
-    for (const move of plan.plannedMoves) moveBySequence.set(move.sequence, move);
-  }
-
-  for (const plan of input.result.destinationPlans) {
-    if (plan.plannedMoves.length === 0) {
-      continue;
-    }
-    const headerContext =
-      input.clanHeadersByTag.get(normalizeLinkTag(String(plan.clanTag ?? ""))) ??
-      input.clanHeadersByTag.get(String(plan.clanTag ?? "").trim()) ??
-      {
-        clanTag: plan.clanTag,
-        clanName: plan.clanName,
-        currentMemberCount: plan.initialMemberCount,
-        clanBadge: null,
-      };
-    const lines = plan.plannedMoves.map((move) =>
-      formatMoveLine({
-        move,
-        partner: move.coordination ? moveBySequence.get(move.coordination.partnerSequence) ?? null : null,
-        linkedDiscordUserId:
-          input.fillerAccountsByTag.get(
-            normalizeLinkTag(String(move.filler.playerTag ?? "")),
-          )?.discordUserId ?? null,
-      }),
-    );
+  if (reference?.status === "UNAVAILABLE") {
     sections.push({
-      sectionName: "Recommended Moves",
-      lines: [formatRecommendedMovesClanHeader(headerContext), ...lines],
+      sectionName: "Recommendations unavailable",
+      lines: [
+        reference.reason === "not_activated"
+          ? "Composition recommendations have not been enabled by an operator."
+          : referenceProblem(reference),
+      ],
     });
   }
 
-  if (input.result.remainingUnfilledClanSlots.length > 0) {
+  const clanByTag = new Map(allocation.clans.map((clan) => [clan.clanTag, clan] as const));
+  const moveBySequence = new Map(allocation.moves.map((move) => [move.sequence, move] as const));
+  const shortLabel = (clanTag: string) => {
+    const clan = clanByTag.get(clanTag);
+    return clan?.shortName?.trim() || (clan ? formatClanName(clan.clanName) : clanTag);
+  };
+
+  for (const conditional of [false, true]) {
+    for (const clan of allocation.clans) {
+      const incoming = allocation.moves.filter((move) => move.destinationClanTag === clan.clanTag);
+      const listed = incoming.filter((move) => isConditionalMove(move, clan) === conditional);
+      if (listed.length === 0) continue;
+      const headerContext = input.clanHeadersByTag.get(normalizeLinkTag(clan.clanTag)) ?? {
+        clanTag: clan.clanTag,
+        clanName: clan.clanName,
+        currentMemberCount: clan.memberCount,
+        clanBadge: null,
+      };
+      // A clan the plan completes has no Remaining Open Slots line, so its return warnings are shown here, once.
+      const warnings =
+        clan.remainingSlots === 0 && listed.includes(incoming[0]!) ? returnerWarnings(clan) : [];
+      sections.push({
+        sectionName: conditional ? CONDITIONAL_MOVES_SECTION : "Recommended Moves",
+        lines: [
+          formatRecommendedMovesClanHeader(headerContext),
+          formatOutcomeLine(clan),
+          ...warnings.map((warning) => `⚠️ ${warning}`),
+          ...listed.map((move) => {
+            const partner = move.coordination ? moveBySequence.get(move.coordination.partnerSequence) ?? null : null;
+            return formatMoveLine({
+              move,
+              partner,
+              partnerDestinationLabel: partner ? shortLabel(partner.destinationClanTag) : "",
+              sourceClanName: move.sourceClanTag ? clanByTag.get(move.sourceClanTag)?.clanName ?? null : null,
+              linkedDiscordUserId:
+                input.fillerAccountsByTag.get(normalizeLinkTag(move.playerTag))?.discordUserId ?? null,
+            });
+          }),
+        ],
+      });
+    }
+  }
+
+  const open = allocation.clans.filter((clan) => clan.remainingSlots === null || clan.remainingSlots > 0);
+  if (open.length > 0) {
     sections.push({
       sectionName: "Remaining Open Slots",
-      lines: input.result.remainingUnfilledClanSlots.map(
-        (slot) =>
-          `${formatSlotHeader(slot)} | ${slot.remainingSlots} open slot${slot.remainingSlots === 1 ? "" : "s"} | ${slot.currentMemberCount}/${slot.targetMemberCount}`,
+      lines: open.map((clan) =>
+        [
+          formatSlotHeader(clan),
+          ...(clan.remainingSlots === null
+            ? []
+            : [`${clan.remainingSlots} open slot${clan.remainingSlots === 1 ? "" : "s"}`]),
+          ...(clan.plannedMemberCount === clan.memberCount ? [] : [`${clan.plannedMemberCount}/${COMPO_ROSTER_SIZE} after moves`]),
+          // The unavailable-reference section already says why nothing was compared.
+          ...(clan.notComparableReason && clan.notComparableReason !== "reference_unavailable"
+            ? [notComparableText(clan.notComparableReason)]
+            : []),
+          ...[formatStillNeeded(clan)].filter((text): text is string => Boolean(text)),
+          ...(clan.returnerLookup === "ok" && clan.detectedReturnerCount === 0 ? ["no CWL returners detected"] : []),
+          ...returnerWarnings(clan),
+        ].join(" | "),
       ),
     });
   }
 
-  const summaryField = buildFillerSummaryField({
-    unusedAvailableFillers: input.result.unusedAvailableFillers.length,
-    unavailableFillers: input.result.unavailableFillers.length,
-    excludedFillers: input.result.excludedFillers.length,
-  });
-  if (summaryField) {
+  const summary = buildFillerSummaryLines(allocation);
+  if (summary.length > 0) sections.push({ sectionName: "Filler Summary", lines: summary });
+
+  if (reference?.status === "ELIGIBLE") {
     sections.push({
-      sectionName: summaryField.name,
-      lines: summaryField.value.split("\n"),
+      sectionName: "Reference",
+      lines: [
+        `Age ${reference.ageDays} day(s), limit ${NATIVE_REFERENCE_PROVISIONAL_MAX_AGE_DAYS}. Scores are provisional relative similarity, not a matchmaking probability; weight ranges are a guide, not a restriction.`,
+        "Nothing is moved automatically. Refresh after real moves so the plan is recalculated.",
+      ],
     });
   }
 
@@ -546,113 +719,33 @@ export function isCompoFillPageButtonCustomId(customId: string): boolean {
   return String(customId ?? "").startsWith(`${COMPO_FILL_PAGE_PREFIX}:`);
 }
 
-function cloneBucketCounts(counts: CompoWarBucketCounts): CompoWarBucketCounts {
-  return {
-    ...counts,
-  };
-}
-
-function buildTrackedClanState(input: {
-  clan: CompoActualStateContext["clans"][number];
-  heatMapRefs: readonly HeatMapRef[];
-  referenceValidated?: boolean;
-}): CompoFillTrackedClanState {
-  const projection = projectCompoActualStateView({
-    view: "auto",
-    base: input.clan.base,
-    heatMapRefs: input.heatMapRefs,
-  });
-  const hasUnsupportedTarget = LEGACY_COMPO_CALCULATION_PROFILE.unsupportedFactualBucketIds.some(
-    (bucketId) => (input.clan.base.bucketCounts[bucketId as keyof typeof input.clan.base.bucketCounts] ?? 0) > 0,
-  );
-  const referenceValidated = input.referenceValidated === true;
-  const actualRosterEvidence = assessCompoActualRosterEvidence({ clan: input.clan });
-  const hasValidatedTarget =
-    referenceValidated &&
-    !hasUnsupportedTarget &&
-    actualRosterEvidence === "complete" &&
-    projection.selectedHeatMapRef !== null;
-  const targetEvidenceReason = hasValidatedTarget
-    ? undefined
-    : !referenceValidated
-      ? "reference_unavailable"
-      : hasUnsupportedTarget
-        ? "th19_integrity"
-        : actualRosterEvidence !== "complete"
-          ? actualRosterEvidence
-          : "no_selected_reference";
-
-  return {
-    clanTag: input.clan.clanTag,
-    clanName: input.clan.clanName,
-    shortName: input.clan.shortName,
-    memberCount: input.clan.base.memberCount,
-    currentBucketCounts: cloneBucketCounts(input.clan.base.bucketCounts),
-    targetBucketCounts: hasValidatedTarget
-      ? getCompoActualStateTargetBucketCounts(projection.selectedHeatMapRef)
-      : null,
-    targetEvidence: hasValidatedTarget ? "validated" : "unavailable",
-    targetEvidenceReason,
-    memberEvidence: input.clan.members.map((member) => ({
-      playerTag: member.playerTag,
-      resolvedWeight: member.resolvedWeight,
-      resolvedWeightBucket: member.resolvedBucket,
-    })),
-  };
-}
-
-function buildFillerCandidate(row: FillerAccountViewRow): {
-  playerTag: string;
-  playerName: string;
-  resolvedWeight: number | null;
-  currentClanTag: string | null;
-  currentClanName: string | null;
-  clanState: "known" | "no_clan" | "unknown";
-} {
+function buildFillerCandidate(row: FillerAccountViewRow): CompoFillerInput {
   return {
     playerTag: row.tag,
     playerName: row.name,
-    resolvedWeight: row.weight,
-    currentClanTag: row.clanTag,
-    currentClanName: row.clanName,
+    weight: row.weight,
+    weightBasis: row.weightSource === "PlayerCurrent" ? "fallback" : "evidence",
+    clanTag: row.clanTag,
+    clanName: row.clanName,
     clanState: row.clanState,
   };
 }
 
-function buildSummaryDescription(input: {
-  destinationPlans: CompoFillDestinationPlan[];
-  remainingUnfilledClanSlots: CompoFillRemainingSlot[];
-  unusedAvailableFillers: CompoFillAvailableFiller[];
-  plannedMoveCount: number;
-  underfilledClanCount: number;
-  unsupportedTh19ClanNames?: readonly string[];
-  unknownTargetClanNames?: readonly string[];
-  referenceAvailabilityWarning?: string | null;
-}): string {
-  const totalOpenSlots = input.remainingUnfilledClanSlots.reduce(
-    (sum, slot) => sum + slot.remainingSlots,
-    0,
-  );
-  const availableFillerCount =
-    input.plannedMoveCount + input.unusedAvailableFillers.length;
+function buildSummaryDescription(allocation: CompoFillAllocation): string {
+  const vacancies = allocation.clans.reduce((sum, clan) => sum + (clan.vacancyCount ?? 0), 0);
+  const left = allocation.clans.reduce((sum, clan) => sum + (clan.remainingSlots ?? 0), 0);
+  const unconfirmed = allocation.clans.filter((clan) => clan.vacancyCount === null).length;
+  const conditional = allocation.moves.filter((move) =>
+    isConditionalMove(move, allocation.clans.find((clan) => clan.clanTag === move.destinationClanTag)),
+  ).length;
   return [
-    `Clans under 50: ${input.underfilledClanCount}`,
-    `Open slots: ${totalOpenSlots}`,
-    `Available fillers: ${availableFillerCount}`,
-    `Recommended moves: ${input.plannedMoveCount}`,
-    ...(input.referenceAvailabilityWarning
-      ? [`Reference integrity: ${input.referenceAvailabilityWarning}`]
-      : []),
-    ...(input.unknownTargetClanNames && input.unknownTargetClanNames.length > 0
-      ? [
-          `Target comparison: UNKNOWN for ${input.unknownTargetClanNames.join(", ")}; no target-dependent moves are planned for those clans.`,
-        ]
-      : []),
-    ...(input.unsupportedTh19ClanNames && input.unsupportedTh19ClanNames.length > 0
-      ? [
-          `TH19 target comparison: UNKNOWN for ${input.unsupportedTh19ClanNames.join(", ")}; no fill moves are planned for those clans.`,
-        ]
-      : []),
+    `Clans under 50: ${allocation.clans.filter((clan) => (clan.vacancyCount ?? 0) > 0).length}`,
+    `Open slots: ${vacancies}`,
+    `Available fillers: ${allocation.moves.length + allocation.unused.length}`,
+    `Recommended moves: ${allocation.moves.length - conditional}`,
+    ...(conditional > 0 ? [`Conditional fills: ${conditional}`] : []),
+    `Left open after moves: ${left}`,
+    ...(unconfirmed > 0 ? [`Member list unproven: ${unconfirmed} clan(s), vacancies not counted`] : []),
   ].join(" | ");
 }
 
@@ -734,56 +827,31 @@ function buildCompoFillRefreshWarning(input: {
 
 /** Purpose: read and render DB-backed compo fill recommendations without any live CoC API calls. */
 export class CompoFillService {
+  constructor(
+    private readonly references: Pick<CompoOperationalReferenceService, "load"> = new CompoOperationalReferenceService(),
+    private readonly scheme: CompoWeightScheme = ACTIVE_COMPO_WEIGHT_SCHEME,
+    private readonly runtime: CompoFillRuntime<CompoFillCachedResult> = sharedCompoFillRuntime,
+  ) {}
+
   async readFill(
     guildId?: string | null,
     options?: { userId?: string | null; pageIndex?: number | null },
   ): Promise<CompoFillReadResult> {
     const userId = options?.userId ?? null;
     const guild = guildId ?? null;
-    const context = await measureFillStage({
-      stage: "load_context",
-      startDetail: {
-        guildId: guild ?? "DM",
-      },
-      work: () => loadCompoActualStateContext(guild),
-      completeDetail: (loadedContext) => ({
-        trackedClanTags: loadedContext.trackedClanTags.length,
-        contextClans: loadedContext.clans.length,
-        heatMapRefs: loadedContext.heatMapRefs.length,
-      }),
-    });
+    const owner = userId ? `${guild ?? "DM"}:${userId}` : null;
+    const paging = Boolean(owner) && typeof options?.pageIndex === "number";
+    // Records are read only once a turn is granted, so a queued request never plans from what it saw on arrival.
+    const { trackedClanTags, result } = await this.runtime.run(
+      paging ? `page:${owner}` : `guild:${guild ?? "DM"}`,
+      () => this.evaluate(guild, paging ? owner : null),
+    );
 
-    if (context.trackedClanTags.length === 0) {
-      const emptyRender = await measureFillStage({
-        stage: "build_render",
-        startDetail: {
-          trackedClanTags: 0,
-          contextClans: context.clans.length,
-          heatMapRefs: context.heatMapRefs.length,
-          fillerRows: 0,
-          destinationPlans: 0,
-          plannedMoveCount: 0,
-        },
-        work: async () => ({
-          content: "No tracked FWA clans are configured for DB-backed compo fill recommendations.",
-          embeds: [] as EmbedBuilder[],
-          components: buildFillRefreshComponents({ userId }),
-        }),
-        completeDetail: (render) => ({
-          trackedClanTags: 0,
-          contextClans: context.clans.length,
-          heatMapRefs: context.heatMapRefs.length,
-          fillerRows: 0,
-          destinationPlans: 0,
-          plannedMoveCount: 0,
-          embedCount: render.embeds.length,
-          pageCount: 1,
-        }),
-      });
+    if (!result) {
       return {
-        content: emptyRender.content,
-        embeds: emptyRender.embeds,
-        components: emptyRender.components,
+        content: "No tracked FWA clans are configured for DB-backed compo fill recommendations.",
+        embeds: [],
+        components: buildFillRefreshComponents({ userId }),
         trackedClanTags: [],
         destinationClanCount: 0,
         plannedMoveCount: 0,
@@ -793,267 +861,195 @@ export class CompoFillService {
       };
     }
 
-    const fillers = await measureFillStage({
-      stage: "list_fillers",
-      startDetail: {
-        trackedClanTags: context.trackedClanTags.length,
-        contextClans: context.clans.length,
-        heatMapRefs: context.heatMapRefs.length,
-      },
-      work: async () =>
-        guild && guild.trim().length > 0
-          ? listFillerAccountsForGuild({ guildId: guild })
-          : [],
-      completeDetail: (fillerRows) => ({
-        trackedClanTags: context.trackedClanTags.length,
-        contextClans: context.clans.length,
-        heatMapRefs: context.heatMapRefs.length,
-        fillerRows: fillerRows.length,
-      }),
-    });
-
-    const referenceValidated = context.referenceAvailability?.status === "validated";
-    const trackedClans = await measureFillStage({
-      stage: "build_tracked_clans",
-      startDetail: {
-        trackedClanTags: context.trackedClanTags.length,
-        contextClans: context.clans.length,
-        heatMapRefs: context.heatMapRefs.length,
-        fillerRows: fillers.length,
-      },
-      work: async () =>
-        context.clans.map((clan) =>
-          buildTrackedClanState({
-            clan,
-            heatMapRefs: context.heatMapRefs,
-            referenceValidated,
-          }),
-        ),
-      completeDetail: (plannedClans) => ({
-        trackedClanTags: context.trackedClanTags.length,
-        contextClans: context.clans.length,
-        heatMapRefs: context.heatMapRefs.length,
-        fillerRows: fillers.length,
-        trackedClans: plannedClans.length,
-      }),
-    });
-
-    const clanHeaderRows = await measureFillStage({
-      stage: "load_clan_badges",
-      startDetail: {
-        trackedClanTags: context.trackedClanTags.length,
-        contextClans: context.clans.length,
-        heatMapRefs: context.heatMapRefs.length,
-        fillerRows: fillers.length,
-        trackedClans: trackedClans.length,
-      },
-      work: async () =>
-        context.trackedClanTags.length > 0
-          ? prisma.trackedClan.findMany({
-              where: {
-                tag: {
-                  in: context.trackedClanTags,
-                },
-              },
-              select: {
-                tag: true,
-                clanBadge: true,
-              },
-            })
-          : [],
-      completeDetail: (rows) => ({
-        trackedClanTags: context.trackedClanTags.length,
-        contextClans: context.clans.length,
-        heatMapRefs: context.heatMapRefs.length,
-        fillerRows: fillers.length,
-        trackedClans: trackedClans.length,
-        badgeRows: rows.length,
-      }),
-    });
-    const clanHeadersByTag = new Map<string, FillClanHeaderContext>();
-    for (const clan of trackedClans) {
-      clanHeadersByTag.set(normalizeLinkTag(clan.clanTag), {
-        clanTag: clan.clanTag,
-        clanName: clan.clanName,
-        currentMemberCount: clan.memberCount,
-        clanBadge: null,
-      });
-    }
-    for (const row of clanHeaderRows as Array<{ tag: string; clanBadge: string | null }>) {
-      const clanTag = normalizeLinkTag(String(row.tag ?? ""));
-      if (!clanTag) continue;
-      const current = clanHeadersByTag.get(clanTag);
-      if (current) {
-        current.clanBadge = formatClanBadgeEmoji(row.clanBadge);
-      }
+    const { rendering, evidence, reference } = result;
+    if (owner) {
+      if (reference) this.runtime.remember(owner, { evidence, reference, rendering });
+      else this.runtime.forget(owner);
     }
 
-    const result = await measureFillStage({
-      stage: "build_plan",
-      startDetail: {
-        trackedClanTags: context.trackedClanTags.length,
-        contextClans: context.clans.length,
-        heatMapRefs: context.heatMapRefs.length,
-        fillerRows: fillers.length,
-        trackedClans: trackedClans.length,
-      },
-      work: async () =>
-        buildCompoFillPlan({
-          trackedClans,
-          trackedClanTags: context.trackedClanTags,
-          fillers: fillers.map(buildFillerCandidate),
-        }),
-      completeDetail: (planResult) => {
-        const plannedMoveCount = planResult.destinationPlans.reduce(
-          (sum, plan) => sum + plan.plannedMoves.length,
-          0,
-        );
-        return {
-          trackedClanTags: context.trackedClanTags.length,
-          contextClans: context.clans.length,
-          heatMapRefs: context.heatMapRefs.length,
-          fillerRows: fillers.length,
-          destinationPlans: planResult.destinationPlans.length,
-          plannedMoveCount,
-        };
-      },
-    });
-
-    const renderResult = referenceValidated
-      ? result
-      : {
-          ...result,
-          remainingUnfilledClanSlots: context.clans
-            .filter((clan) => clan.base.memberCount < 50)
-            .map((clan) => ({
-              clanTag: clan.clanTag,
-              clanName: clan.clanName,
-              shortName: clan.shortName,
-              remainingSlots: Math.max(0, 50 - clan.base.memberCount),
-              currentMemberCount: clan.base.memberCount,
-              targetMemberCount: 50,
-            })),
-        };
-
-    const plannedMoveCount = renderResult.destinationPlans.reduce(
-      (sum, plan) => sum + plan.plannedMoves.length,
-      0,
-    );
-    const availableFillerCount =
-      plannedMoveCount + renderResult.unusedAvailableFillers.length;
-
-    const render = await measureFillStage({
-      stage: "build_render",
-      startDetail: {
-        trackedClanTags: context.trackedClanTags.length,
-        contextClans: context.clans.length,
-        heatMapRefs: context.heatMapRefs.length,
-        fillerRows: fillers.length,
-        destinationPlans: renderResult.destinationPlans.length,
-        plannedMoveCount,
-      },
-      work: async () => {
-        const underfilledClanCount = context.clans.filter(
-          (clan) => Number.isFinite(clan.base.memberCount) && clan.base.memberCount < 50,
-        ).length;
-        const summaryDescription = buildSummaryDescription({
-          destinationPlans: renderResult.destinationPlans,
-          remainingUnfilledClanSlots: renderResult.remainingUnfilledClanSlots,
-          unusedAvailableFillers: renderResult.unusedAvailableFillers,
-          plannedMoveCount,
-          underfilledClanCount,
-          referenceAvailabilityWarning: referenceValidated
-            ? null
-            : context.referenceAvailability?.warning ??
-              "Reference validation is unavailable; no target-dependent fill moves are planned.",
-          unknownTargetClanNames: trackedClans
-            .filter(
-              (clan) =>
-                clan.targetEvidenceReason === "no_selected_reference" ||
-                clan.targetEvidenceReason === "actual_roster_incomplete" ||
-                clan.targetEvidenceReason === "actual_roster_inconsistent",
-            )
-            .map((clan) => clan.clanName),
-          unsupportedTh19ClanNames: context.clans
-            .filter((clan) => LEGACY_COMPO_CALCULATION_PROFILE.unsupportedFactualBucketIds.some(
-              (bucketId) => (clan.base.bucketCounts[bucketId as keyof typeof clan.base.bucketCounts] ?? 0) > 0,
-            ))
-            .map((clan) => clan.clanName),
-        });
-        const sectionSources = buildFillSectionSources({
-          result: renderResult,
-          fillerAccountsByTag: new Map(
-            fillers.map((filler) => [
-              normalizeLinkTag(String(filler.tag ?? "")),
-              filler,
-            ] as const),
-          ),
-          clanHeadersByTag,
-        });
-        const pages = buildFillPageEmbeds({
-          summaryDescription,
-          sections: sectionSources,
-        });
-        const requestedPageIndex = Math.max(
-          0,
-          Math.trunc(options?.pageIndex ?? 0),
-        );
-        const pageIndex = Math.min(
-          pages.pages.length - 1,
-          requestedPageIndex,
-        );
-        const embedPage = pages.pages[pageIndex] ?? { fields: [] };
-        const embed = new EmbedBuilder()
-          .setTitle(truncateForDiscord(FILL_EMBED_TITLE, 256))
-          .setColor(0x57f287)
-          .setDescription(pages.description)
-          .setFooter({
-            text: `Page ${pageIndex + 1}/${Math.max(1, pages.pages.length)}`,
-          });
-        for (const field of embedPage.fields.slice(0, FILL_PAGE_FIELD_LIMIT)) {
-          embed.addFields(field);
-        }
-        const embeds = [embed];
-        const components = buildFillRefreshComponents({
-          userId,
-          pageIndex,
-          pageCount: pages.pages.length,
-        });
-        return {
-          content: "",
-          embeds,
-          components,
-          pageIndex,
-          pageCount: pages.pages.length,
-        };
-      },
-      completeDetail: (rendered) => ({
-        trackedClanTags: context.trackedClanTags.length,
-        contextClans: context.clans.length,
-        heatMapRefs: context.heatMapRefs.length,
-        fillerRows: fillers.length,
-        destinationPlans: renderResult.destinationPlans.length,
-        plannedMoveCount,
-        embedCount: rendered.embeds.length,
-        componentRows: rendered.components.length,
-        pageCount: rendered.pageCount,
-      }),
-    });
+    const pageCount = Math.max(1, rendering.pages.length);
+    const pageIndex = Math.min(pageCount - 1, Math.max(0, Math.trunc(options?.pageIndex ?? 0)));
+    const embed = new EmbedBuilder()
+      .setTitle(FILL_EMBED_TITLE)
+      .setColor(0x57f287)
+      .setDescription(rendering.description)
+      .setFooter({ text: `Page ${pageIndex + 1}/${pageCount}` });
+    for (const field of (rendering.pages[pageIndex]?.fields ?? []).slice(0, FILL_PAGE_FIELD_LIMIT)) {
+      embed.addFields({ ...field });
+    }
 
     return {
-      content: render.content,
-      embeds: render.embeds,
-      components: render.components,
-      trackedClanTags: context.trackedClanTags,
-      destinationClanCount:
-        context.clans.filter(
-          (clan) => Number.isFinite(clan.base.memberCount) && clan.base.memberCount < 50,
-        ).length,
-      plannedMoveCount,
-      availableFillerCount,
-      pageIndex: render.pageIndex,
-      pageCount: render.pageCount,
+      content: "",
+      embeds: [embed],
+      components: buildFillRefreshComponents({ userId, pageIndex, pageCount }),
+      trackedClanTags,
+      destinationClanCount: rendering.destinationClanCount,
+      plannedMoveCount: rendering.plannedMoveCount,
+      availableFillerCount: rendering.availableFillerCount,
+      pageIndex,
+      pageCount,
     };
+  }
+
+  /**
+   * Purpose: read the current records and verify the reference once, then reuse the requester's retained rendering
+   * only when both are what produced it; otherwise calculate from exactly what was just read and verified.
+   */
+  private async evaluate(guild: string | null, pagingOwner: string | null): Promise<CompoFillEvaluation> {
+    const context = await measureFillStage({
+      stage: "load_context",
+      startDetail: { guildId: guild ?? "DM" },
+      work: () => loadCompoActualStateContext(guild),
+      completeDetail: (loaded) => ({
+        trackedClanTags: loaded.trackedClanTags.length,
+        contextClans: loaded.clans.length,
+      }),
+    });
+    const { trackedClanTags } = context;
+    if (trackedClanTags.length === 0) return { trackedClanTags: [], result: null };
+
+    const fillers = await measureFillStage({
+      stage: "list_fillers",
+      work: async () =>
+        guild && guild.trim().length > 0 ? listFillerAccountsForGuild({ guildId: guild }) : [],
+      completeDetail: (rows) => ({ fillerRows: rows.length }),
+    });
+
+    const clanBadgeRows: Array<{ tag: string; clanBadge: string | null }> = await prisma.trackedClan.findMany({
+      where: { tag: { in: trackedClanTags } },
+      select: { tag: true, clanBadge: true },
+    });
+    const badges = new Map(
+      clanBadgeRows.map((row) => [normalizeLinkTag(String(row.tag ?? "")), row.clanBadge] as const),
+    );
+    const clans = await this.buildClanInputs(guild, context);
+    const evidence = digest([
+      this.scheme.version,
+      trackedClanTags,
+      clans,
+      fillers.map((row) => [row.tag, row.name, row.weight, row.weightSource, row.clanState, row.clanTag, row.clanName, row.discordUserId]),
+      [...badges],
+    ]);
+
+    // Loaded once and only when a proven vacancy exists; the same population serves every clan and step.
+    const hasVacancy = clans.some(
+      (clan) => clan.completion.membership === "confirmed" && clan.completion.members.length < COMPO_ROSTER_SIZE,
+    );
+    // A full load verifies the retained evidence, so damage that leaves the generation and fence alone is caught too.
+    const loaded = hasVacancy ? await this.references.load() : null;
+    const reference =
+      loaded?.status === "ELIGIBLE"
+        ? digest([loaded.population.provenance, loaded.population.schemeFingerprint, loaded.population.rosters, loaded.ageDays])
+        : null;
+
+    const cached = pagingOwner && reference ? this.runtime.recall(pagingOwner) : null;
+    if (cached && cached.evidence === evidence && cached.reference === reference) {
+      logFillStage("page_reused", { guildId: guild ?? "DM" });
+      return { trackedClanTags, result: cached };
+    }
+    const rendering = await this.calculate({ trackedClanTags, clans, fillers, badges, reference: loaded });
+    return { trackedClanTags, result: { evidence, reference, rendering } };
+  }
+
+  private async calculate(input: {
+    trackedClanTags: string[];
+    clans: CompoFillClanInput[];
+    fillers: FillerAccountViewRow[];
+    badges: Map<string, string | null>;
+    reference: CompoOperationalReference | null;
+  }): Promise<CompoFillRendering> {
+    const { clans, fillers, badges, reference } = input;
+    const clanHeadersByTag = new Map(
+      clans.map((clan) => [
+        normalizeLinkTag(clan.clanTag),
+        {
+          clanTag: clan.clanTag,
+          clanName: clan.clanName,
+          currentMemberCount: clan.completion.members.length,
+          clanBadge: formatClanBadgeEmoji(badges.get(normalizeLinkTag(clan.clanTag)) ?? null),
+        },
+      ] as const),
+    );
+    const allocation = await measureFillStage({
+      stage: "build_plan",
+      startDetail: { contextClans: clans.length, fillerRows: fillers.length },
+      work: () =>
+        allocateCompoFill({
+          population: reference?.status === "ELIGIBLE" ? reference.population : null,
+          clans,
+          trackedClanTags: input.trackedClanTags,
+          fillers: fillers.map(buildFillerCandidate),
+          scheme: this.scheme,
+          pause: createCompoFillPause(),
+        }),
+      completeDetail: (result) => ({
+        policy: result.policyVersion,
+        plannedMoveCount: result.moves.length,
+        unused: result.unused.length,
+        unavailable: result.unavailable.length,
+        excluded: result.excluded.length,
+      }),
+    });
+
+    const pages = buildFillPageEmbeds({
+      summaryDescription: buildSummaryDescription(allocation),
+      sections: buildFillSectionSources({
+        allocation,
+        reference,
+        fillerAccountsByTag: new Map(
+          fillers.map((filler) => [normalizeLinkTag(String(filler.tag ?? "")), filler] as const),
+        ),
+        clanHeadersByTag,
+      }),
+    });
+    return {
+      description: pages.description,
+      pages: pages.pages,
+      destinationClanCount: allocation.clans.filter((clan) => (clan.vacancyCount ?? 0) > 0).length,
+      plannedMoveCount: allocation.moves.length,
+      availableFillerCount: allocation.moves.length + allocation.unused.length,
+    };
+  }
+
+  private async buildClanInputs(
+    guildId: string | null,
+    context: CompoActualStateContext,
+  ): Promise<CompoFillClanInput[]> {
+    const clans = context.clans.map((clan) => ({
+      clanTag: clan.clanTag,
+      clanName: normalizeCompoClanDisplayName(clan.clanName).trim().replace(/-war$/, "").trim(),
+      shortName: clan.shortName?.trim() || null,
+      completion: buildCompoActualCompletionInput(clan),
+    }));
+    const incomplete = clans.filter(
+      (clan) => clan.completion.membership === "confirmed" && clan.completion.members.length < COMPO_ROSTER_SIZE,
+    );
+    // A failed lookup never blocks the confirmed-roster plan; returners are then simply not reported.
+    const returners = guildId
+      ? await loadCompoCwlReturnersByClan({
+          guildId,
+          clans: incomplete.map((clan) => ({
+            clanTag: clan.clanTag,
+            memberTags: clan.completion.members.map((member) => member.playerTag),
+          })),
+        }).catch((error) => {
+          console.warn(`[compo-fill] cwl returners unavailable error=${formatError(error)}`);
+          return null;
+        })
+      : null;
+    const lookedUp = new Set(incomplete.map((clan) => clan.clanTag));
+    return clans.map((clan) => {
+      if (!lookedUp.has(clan.clanTag)) return clan;
+      if (!returners) return { ...clan, returnerLookup: "failed" as const };
+      // A successful lookup without an entry detected nobody.
+      const found = returners.get(clan.clanTag);
+      return {
+        ...clan,
+        returnerLookup: "ok" as const,
+        returnerPlayerTags: found?.returners.map((member) => member.playerTag) ?? [],
+        unverifiedAbsentees: found?.unverifiedCount ?? 0,
+      };
+    });
   }
 
   async refreshFill(
@@ -1076,13 +1072,16 @@ export class CompoFillService {
 
     const clanSync = new FwaClanMembersSyncService();
     const trackedClanTags = context.trackedClanTags;
+    // Concurrent refreshes of one guild join the running sync rather than repeating its live calls.
     const clanRefreshPromise =
       trackedClanTags.length > 0
-        ? clanSync.refreshCurrentClanMembersForClanTags(trackedClanTags, {
-            cocService: cocService ?? undefined,
-            concurrency: Math.max(1, Math.trunc(options?.clanConcurrency ?? 4)),
-            now: options?.now,
-          })
+        ? this.runtime.share(`clans:${guild ?? "DM"}`, () =>
+            clanSync.refreshCurrentClanMembersForClanTags(trackedClanTags, {
+              cocService: cocService ?? undefined,
+              concurrency: Math.max(1, Math.trunc(options?.clanConcurrency ?? 4)),
+              now: options?.now,
+            }),
+          )
         : Promise.resolve({
             clanCount: 0,
             rowCount: 0,
@@ -1099,13 +1098,15 @@ export class CompoFillService {
     ];
     const fillerRefreshPromise =
       fillerTags.length > 0
-        ? playerCurrentService.refreshCurrentPlayersFromLiveTags({
-            playerTags: fillerTags,
-            cocService,
-            concurrency: Math.max(1, Math.trunc(options?.fillerConcurrency ?? 4)),
-            source: "live_refresh",
-            now: options?.now,
-          })
+        ? this.runtime.share(`fillers:${guild ?? "DM"}`, () =>
+            playerCurrentService.refreshCurrentPlayersFromLiveTags({
+              playerTags: fillerTags,
+              cocService,
+              concurrency: Math.max(1, Math.trunc(options?.fillerConcurrency ?? 4)),
+              source: "live_refresh",
+              now: options?.now,
+            }),
+          )
         : Promise.resolve({
             playerCount: 0,
             successCount: 0,
@@ -1134,10 +1135,8 @@ export class CompoFillService {
       );
     }
 
-    const render = await this.readFill(guild, {
-      userId: options?.userId ?? null,
-      pageIndex: 0,
-    });
+    // No page index: a refresh always recalculates.
+    const render = await this.readFill(guild, { userId: options?.userId ?? null });
 
     return {
       ...render,
