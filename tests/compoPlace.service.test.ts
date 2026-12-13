@@ -383,6 +383,68 @@ describe("CompoPlaceService", () => {
     }
   });
 
+  it("counts observations in the incoming account's own band, not its grouped column", async () => {
+    prismaMock.trackedClan.findMany.mockResolvedValue([makeTrackedClan("#AAA111", "Alpha Clan")]);
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue(
+      ladderMembers("#AAA111", 1, [125000, 115000, 100000, 65000]),
+    );
+
+    const result = await new CompoPlaceService().readPlace(125000, "<=TH13", "guild-1");
+
+    expect(field(result, "Factual observations")).toContain("observed 1 TH13-weight");
+  });
+
+  it("pages a large alliance with recommendations without exceeding a message limit or dropping a clan", async () => {
+    const tracked = Array.from({ length: 300 }, (_, index) => ({
+      tag: `#C${String(index).padStart(7, "0")}`,
+      name: `Clan ${index} with a deliberately long representative display name`,
+      shortName: null,
+    }));
+    prismaMock.trackedClan.findMany.mockResolvedValue(tracked);
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue(
+      tracked.flatMap((clan, index) => ladderMembers(clan.tag, index + 1, [175000])),
+    );
+    // Scoring cost is covered elsewhere; every clan here carries a recommendation line.
+    const clans = tracked.map((clan) => ({
+      clanTag: clan.tag,
+      clanName: clan.name,
+      shortName: null,
+      membership: "confirmed" as const,
+      memberCount: 1,
+      vacancyCount: 49,
+      availability: "vacancy" as const,
+      basis: "evidence" as const,
+      unverifiedAbsentees: null,
+      verdict: "fits" as const,
+      vacancy: { beforeScore: 1, afterScore: 1, retainedShare: 1 },
+      returners: null,
+      baseline: null,
+      swaps: [],
+    }));
+    const placement = {
+      evaluate: async () => ({
+        incomingWeight: 175000,
+        incomingBucket: "TH18",
+        reference: { status: "ELIGIBLE" as const, ageDays: 2, rosterCount: 10 },
+        outcome: "eligible" as const,
+        clans,
+      }),
+    };
+
+    const result = await new CompoPlaceService(placement).readPlace(175000, "TH18", "guild-1");
+    const pages = result.embeds.map((embed) => embed.toJSON());
+
+    expect(pages.length).toBeGreaterThan(10);
+    expect(pages.every((page) => serializedDiscordEmbedCharacterCount(page) <= 6000)).toBe(true);
+    expect(pages.every((page) => (page.fields?.length ?? 0) <= 25)).toBe(true);
+    const lines = pages.flatMap((page) => page.fields ?? []).flatMap((entry) => entry.value.split("\n"));
+    for (const clan of tracked) {
+      // Once as a factual observation and once as a recommendation.
+      expect(lines.filter((line) => line.startsWith(`${clan.name} — `))).toHaveLength(1);
+      expect(lines.filter((line) => line.includes(`**${clan.name}**`))).toHaveLength(1);
+    }
+  });
+
   it("ranks persisted clans from one shared result without any sheet service", async () => {
     prismaMock.trackedClan.findMany.mockResolvedValue([
       makeTrackedClan("#AAA111", "Alpha Clan-actual"),

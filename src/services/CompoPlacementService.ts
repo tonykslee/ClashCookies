@@ -92,7 +92,7 @@ export class CompoPlacementService {
       evaluated = clans.map((clan) => unknownCompoPlacementClan(clan, "reference_unavailable"));
     } else {
       const evaluate = createCompoPlacementEvaluator(loaded.population, request.weight, this.scheme);
-      const returners = request.fullRostersOnly ? new Map() : await this.loadReturners(request.guildId, clans);
+      const returners = request.fullRostersOnly ? null : await this.loadReturners(request.guildId, clans);
       evaluated = [];
       for (const clan of clans) {
         if (request.fullRostersOnly && clan.completion.members.length < COMPO_ROSTER_SIZE) {
@@ -101,20 +101,19 @@ export class CompoPlacementService {
         }
         // Scoring is CPU work; let gateway and command traffic run between clans.
         await yieldToEventLoop();
-        const away = returners.get(clan.clanTag);
+        const away = returners?.get(clan.clanTag);
         evaluated.push(
-          evaluate(
-            away
+          evaluate({
+            ...clan,
+            unverifiedAbsentees: returners ? (away?.unverifiedCount ?? 0) : null,
+            completion: away
               ? {
-                  ...clan,
-                  completion: {
-                    ...clan.completion,
-                    returners: away.returners,
-                    fallbackWeights: { ...clan.completion.fallbackWeights, ...away.fallbackWeights },
-                  },
+                  ...clan.completion,
+                  returners: away.returners,
+                  fallbackWeights: { ...clan.completion.fallbackWeights, ...away.fallbackWeights },
                 }
-              : clan,
-          ),
+              : clan.completion,
+          }),
         );
       }
     }
@@ -138,11 +137,13 @@ export class CompoPlacementService {
     };
   }
 
-  /** Returners only shape a labelled what-if, so a failed lookup never blocks the confirmed-roster result. */
+  /** A failed lookup never blocks the confirmed-roster result, but null keeps its open slots conditional. */
   private async loadReturners(
     guildId: string | null | undefined,
     clans: readonly CompoPlacementClanInput[],
-  ): Promise<Map<string, CompoCwlReturners>> {
+  ): Promise<Map<string, CompoCwlReturners> | null> {
+    // Home members are recorded per guild; without one nothing can be looked up.
+    if (!guildId) return null;
     const incomplete = clans.filter(
       (clan) => clan.completion.membership === "confirmed" && clan.completion.members.length < COMPO_ROSTER_SIZE,
     );
@@ -156,7 +157,7 @@ export class CompoPlacementService {
       });
     } catch (error) {
       logDozzle("warn", `[compo-placement] event=cwl_returners_unavailable error=${formatError(error)}`);
-      return new Map();
+      return null;
     }
   }
 }

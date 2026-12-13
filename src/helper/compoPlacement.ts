@@ -10,6 +10,7 @@ import {
   createCompoRosterCompletionPlanner,
   COMPO_COMPLETION_POLICY,
   type CompoCompletionInput,
+  type CompoCompletionMemberWeight,
   type CompoCompletionMembership,
   type CompoCompletionResult,
   type CompoCompletionUnknownReason,
@@ -33,6 +34,11 @@ export type CompoPlacementClanInput = Readonly<{
   clanName: string;
   shortName: string | null;
   completion: CompoCompletionInput;
+  /**
+   * Absent home members whose CWL whereabouts are unknown. Null or omitted: returners could not be looked up at all,
+   * which is never the same as having none.
+   */
+  unverifiedAbsentees?: number | null;
 }>;
 
 /** `conditional`: at least one weight used is a lower-confidence fallback. */
@@ -44,6 +50,7 @@ export type CompoPlacementUnknownReason =
   | "reference_unavailable"
   | "unsupported_incoming_weight"
   | "no_scorable_completion"
+  | "simulation_unavailable"
   | "not_evaluated";
 
 export type CompoPlacementVacancy = Readonly<{
@@ -67,7 +74,7 @@ export type CompoPlacementReturners = Readonly<{
 export type CompoPlacementSwap = Readonly<{
   removePlayerTag: string;
   removeWeight: number;
-  removeWeightSource: "evidence" | "fallback";
+  removeWeightSource: "evidence" | "fallback" | "assumed";
   score: number;
   similarCountDelta: number;
   proportionalGain: number;
@@ -85,6 +92,8 @@ export type CompoPlacementClan = Readonly<{
   /** `vacancy`: room without removing anyone. `replacement`: the roster is full. Null when neither is proven. */
   availability: "vacancy" | "replacement" | null;
   basis: CompoPlacementBasis;
+  /** See `CompoPlacementClanInput`; 0 for a full roster, which no returner can change. */
+  unverifiedAbsentees: number | null;
 }> &
   (
     | Readonly<{ verdict: "unknown"; reason: CompoPlacementUnknownReason }>
@@ -131,6 +140,7 @@ function factsOf(clan: CompoPlacementClanInput): Omit<CompoPlacementClan & { ver
     vacancyCount,
     availability: vacancyCount === null ? null : vacancyCount > 0 ? "vacancy" : "replacement",
     basis: "evidence",
+    unverifiedAbsentees: vacancyCount === 0 ? 0 : (clan.unverifiedAbsentees ?? null),
   };
 }
 
@@ -171,10 +181,14 @@ function evaluateVacancy(
   before: CompoCompletionResult,
   incomingWeight: number,
 ): CompoPlacementClan {
-  const after = planner.plan({
-    ...clan.completion,
-    members: [...clan.completion.members, { playerTag: INCOMING_PLAYER_TAG, weight: incomingWeight }],
-  });
+  // The 50th member makes a full roster, whose swaps this caller never reads.
+  const after = planner.plan(
+    {
+      ...clan.completion,
+      members: [...clan.completion.members, { playerTag: INCOMING_PLAYER_TAG, weight: incomingWeight }],
+    },
+    { omitReplacements: true },
+  );
   const beforeBest = bestScore(before, "confirmed_only");
   const afterBest = bestScore(after, "confirmed_only");
   if (!beforeBest || !afterBest) {
@@ -216,16 +230,10 @@ function evaluateReplacement(
   clan: CompoPlacementClanInput,
   baseline: CompoRosterScore | null,
   basis: CompoPlacementBasis,
+  members: readonly CompoCompletionMemberWeight[],
   incomingWeight: number,
 ): CompoPlacementClan {
   if (baseline?.status !== "SCORED") return unknownCompoPlacementClan(clan, "no_scorable_completion");
-  const fallbacks = clan.completion.fallbackWeights ?? {};
-  // The planner accepted the roster, so every member has a supported plan weight.
-  const members = clan.completion.members.map((member) => ({
-    playerTag: member.playerTag,
-    weight: member.weight ?? fallbacks[member.playerTag]!,
-    source: member.weight === null ? ("fallback" as const) : ("evidence" as const),
-  }));
   const roster = createCompoRosterScorer(population, { scheme, excludeClanTag: clan.clanTag }).forRoster(members);
   // Members of equal weight are interchangeable to the score, so each weight is simulated once.
   const byWeight = new Map(
@@ -253,10 +261,14 @@ function evaluateReplacement(
     }];
   });
 
+  const fits = swaps.some((swap) => swap.beneficial);
+  // "No swap helps" is only known when every swap could actually be simulated.
+  if (!fits && swaps.length < members.length) return unknownCompoPlacementClan(clan, "simulation_unavailable");
+
   return {
     ...factsOf(clan),
     basis,
-    verdict: swaps.some((swap) => swap.beneficial) ? "fits" : "does_not_fit",
+    verdict: fits ? "fits" : "does_not_fit",
     vacancy: null,
     returners: null,
     baseline: {
@@ -283,14 +295,31 @@ export function createCompoPlacementEvaluator(
     if (before.status === "UNKNOWN") return unknownCompoPlacementClan(clan, before.reason);
     return clan.completion.members.length < COMPO_ROSTER_SIZE
       ? evaluateVacancy(planner, clan, before, incomingWeight)
-      : evaluateReplacement(population, scheme, clan, before.replacementBaseline, before.basis, incomingWeight);
+      : evaluateReplacement(
+          population,
+          scheme,
+          clan,
+          before.replacementBaseline,
+          before.basis,
+          before.memberWeights,
+          incomingWeight,
+        );
   };
 }
 
-/** True when the open slot survives every possible CWL return. */
-export function hasLastingCompoVacancy(clan: CompoPlacementClan): boolean {
-  if (clan.availability !== "vacancy") return false;
-  return clan.verdict === "unknown" || clan.returners === null || clan.returners.openSlotsAfterReturn > 0;
+export type CompoPlacementConfidence = "supported" | "conditional";
+
+/**
+ * Purpose: how far a fit can be relied on, shared by staff and applicant output. `supported` needs evidence weights and,
+ * for an open slot, proof that no CWL return takes it or makes the account a weaker fit.
+ */
+export function compoPlacementConfidence(clan: CompoPlacementClan): CompoPlacementConfidence {
+  if (clan.verdict === "unknown" || clan.basis === "conditional") return "conditional";
+  if (clan.availability !== "vacancy") return "supported";
+  if (clan.unverifiedAbsentees !== 0) return "conditional";
+  if (!clan.returners) return "supported";
+  const { openSlotsAfterReturn, fit } = clan.returners;
+  return openSlotsAfterReturn > 0 && fit?.fits === true && fit.basis === "evidence" ? "supported" : "conditional";
 }
 
 const basisRank = (clan: CompoPlacementClan): number => (clan.basis === "evidence" ? 0 : 1);
@@ -302,7 +331,8 @@ const retained = (clan: CompoPlacementClan): number =>
 
 function group(clan: CompoPlacementClan): number {
   const verdict = clan.verdict === "fits" ? 0 : clan.verdict === "does_not_fit" ? 1 : 2;
-  return verdict * 3 + (clan.availability === "vacancy" ? (hasLastingCompoVacancy(clan) ? 0 : 1) : 2);
+  const slot = clan.availability !== "vacancy" ? 2 : compoPlacementConfidence(clan) === "supported" ? 0 : 1;
+  return verdict * 3 + slot;
 }
 
 /** Purpose: deterministic best-first order: suitable vacancies, then suitable replacements, then the rest. */
@@ -338,10 +368,7 @@ export function toApplicantCompoPlacement(input: {
             clanTag: clan.clanTag,
             clanName: clan.clanName,
             availability: clan.availability,
-            fit:
-              clan.basis === "conditional" || (clan.availability === "vacancy" && !hasLastingCompoVacancy(clan))
-                ? ("conditional" as const)
-                : ("supported" as const),
+            fit: compoPlacementConfidence(clan),
           }],
     ),
   };

@@ -118,6 +118,13 @@ export type CompoCompletionScenario = Readonly<{
   priorities: readonly CompoCompletionPriority[];
 }>;
 
+/** The weight the plan used for one current member, and where it came from. */
+export type CompoCompletionMemberWeight = Readonly<{
+  playerTag: string;
+  weight: number;
+  source: "evidence" | "fallback" | "assumed";
+}>;
+
 /** One swap for a full roster that raises its score. */
 export type CompoCompletionReplacement = Readonly<{
   removePlayerTag: string;
@@ -160,6 +167,8 @@ export type CompoCompletionResult = Readonly<
         status: "PLANNED";
         /** Whether the members' plan weights are all evidence. */
         basis: CompoCompletionBasis;
+        /** Every member's plan weight, heaviest first, for a caller that simulates its own changes. */
+        memberWeights: readonly CompoCompletionMemberWeight[];
         /**
          * Hypothetical score of a full roster with its plan weights, which `replacements` are measured against; null
          * while there are vacancies.
@@ -554,13 +563,15 @@ export function createCompoRosterCompletionPlanner(
         .map((roster) => roster.weights);
 
       const basis = basisOf(members);
+      const sources = new Map(members.map((member) => [member.playerTag, sourceOf(member)]));
+      const memberWeights = held.map((member) => ({ ...member, source: sources.get(member.playerTag)! }));
       const typical = typicalRoster(references);
       if (held.length === COMPO_ROSTER_SIZE) {
-        const sources = new Map(members.map((member) => [member.playerTag, sourceOf(member)]));
         return {
           ...base,
           status: "PLANNED",
           basis,
+          memberWeights,
           replacementBaseline: scorer.evaluate(held),
           scenarios: [],
           replacements: planOptions.omitReplacements ? [] : planReplacements({
@@ -578,6 +589,7 @@ export function createCompoRosterCompletionPlanner(
         ...base,
         status: "PLANNED",
         basis,
+        memberWeights,
         replacementBaseline: null,
         scenarios: [
           planScenario({ ...shared, kind: "confirmed_only", basis, returners: [] }),

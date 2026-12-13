@@ -3,7 +3,12 @@
  * reference gate. All names and weights are invented.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { toApplicantCompoPlacement } from "../src/helper/compoPlacement";
+import {
+  compoPlacementConfidence,
+  createCompoPlacementEvaluator,
+  toApplicantCompoPlacement,
+  type CompoPlacementClan,
+} from "../src/helper/compoPlacement";
 import { createCompoWeightScheme, COMPO_WEIGHT_SCHEME_V1 } from "../src/helper/compoWeightScheme";
 import { CompoOperationalReferenceService } from "../src/services/CompoOperationalReferenceService";
 import { CompoPlacementService } from "../src/services/CompoPlacementService";
@@ -18,6 +23,26 @@ const prismaMock = vi.hoisted(() => ({
 }));
 
 vi.mock("../src/prisma", () => ({ prisma: prismaMock }));
+
+const swapSimulations = vi.hoisted(() => ({ rosters: 0 }));
+
+// Counts how often a roster is prepared for swap simulation, without changing any score.
+vi.mock("../src/helper/compoRosterScoring", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/helper/compoRosterScoring")>();
+  return {
+    ...actual,
+    createCompoRosterScorer: (...args: Parameters<typeof actual.createCompoRosterScorer>) => {
+      const scorer = actual.createCompoRosterScorer(...args);
+      return {
+        ...scorer,
+        forRoster: (members: Parameters<typeof scorer.forRoster>[0]) => {
+          swapSimulations.rosters += 1;
+          return scorer.forRoster(members);
+        },
+      };
+    },
+  };
+});
 
 const load = vi.fn();
 const service = new CompoPlacementService({ load });
@@ -248,6 +273,93 @@ describe("CWL recovery", () => {
     await evaluate([recovering(5), other, full("#GRJ", "Settled")]);
     expect(prismaMock.clanHomeMembershipPeriod.findMany).toHaveBeenCalledTimes(1);
     expect(prismaMock.playerCurrent.findMany).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("returner evidence and fit confidence", () => {
+  const applicantFit = (result: Awaited<ReturnType<CompoPlacementService["evaluate"]>>) =>
+    toApplicantCompoPlacement(result).options.map((option) => option.fit);
+
+  it("never claims a lasting fit when returners could not be looked up", async () => {
+    prismaMock.clanHomeMembershipPeriod.findMany.mockRejectedValue(new Error("offline"));
+    const failed = await evaluate([oneShort("#QUV", "One Short")]);
+    const noGuild = await service.evaluate({ weight: 155_000, context: fixtureContext([oneShort("#QUV", "One Short")]) });
+
+    for (const result of [failed, noGuild]) {
+      expect(byTag(result, "#QUV")).toMatchObject({ verdict: "fits", unverifiedAbsentees: null });
+      expect(applicantFit(result)).toEqual(["conditional"]);
+    }
+  });
+
+  it("stays conditional while an absent home member's whereabouts are unknown", async () => {
+    prismaMock.clanHomeMembershipPeriod.findMany.mockResolvedValue([{ clanTag: "#QUV", playerTag: fixtureTag(700) }]);
+    const result = await evaluate([oneShort("#QUV", "One Short")]);
+
+    expect(byTag(result, "#QUV")).toMatchObject({ unverifiedAbsentees: 1, returners: null });
+    expect(applicantFit(result)).toEqual(["conditional"]);
+  });
+
+  it("is supported only when the simulated fit after returners holds on evidence weights", () => {
+    const fit = { beforeScore: 1, afterScore: 1, retainedShare: 1, fits: true, basis: "evidence" } as const;
+    const clan = (returners: unknown) =>
+      ({
+        verdict: "fits",
+        basis: "evidence",
+        availability: "vacancy",
+        unverifiedAbsentees: 0,
+        returners,
+      }) as CompoPlacementClan;
+    const back = (openSlotsAfterReturn: number, value: unknown) => ({ count: 2, openSlotsAfterReturn, fit: value });
+
+    expect(compoPlacementConfidence(clan(null))).toBe("supported");
+    expect(compoPlacementConfidence(clan(back(1, fit)))).toBe("supported");
+    for (const returners of [
+      back(0, null),
+      back(1, null),
+      back(1, { ...fit, fits: false }),
+      back(1, { ...fit, basis: "conditional" }),
+    ]) {
+      expect(compoPlacementConfidence(clan(returners))).toBe("conditional");
+    }
+  });
+});
+
+describe("replacement simulations", () => {
+  const evidence = ladderReference();
+  if (evidence.status !== "ELIGIBLE") throw new Error("fixture");
+  const run = (completion: object, weight = 155_000) =>
+    createCompoPlacementEvaluator(evidence.population, weight)({
+      clanTag: "#QUV",
+      clanName: "Full",
+      shortName: null,
+      completion: { clanTag: "#QUV", membership: "confirmed", ...completion } as never,
+    }) as any;
+  const members = (first: { playerTag?: string; weight?: number | null } = {}) =>
+    LADDER.map((weight, rank) => ({ playerTag: fixtureTag(rank), weight, ...(rank === 25 ? first : {}) }));
+
+  it.each(["fallbackWeights", "assumedWeights"])("uses the planner's normalized %s", (key) => {
+    const bare = fixtureTag(25).slice(1).toLowerCase();
+    const clan = run({ members: members({ weight: 0 }), [key]: { [bare]: 100_000 } });
+
+    expect(clan).toMatchObject({ verdict: "fits", basis: "conditional" });
+    expect(clan.swaps[0]).toMatchObject({
+      removePlayerTag: fixtureTag(25),
+      removeWeight: 100_000,
+      removeWeightSource: key === "assumedWeights" ? "assumed" : "fallback",
+    });
+  });
+
+  it("reports unknown, not no fit, when a swap cannot be simulated", () => {
+    // A member carrying the simulation's reserved tag makes every other swap impossible.
+    const clan = run({ members: members({ playerTag: "#INCOMING" }) }, 60_000);
+
+    expect(clan).toMatchObject({ verdict: "unknown", reason: "simulation_unavailable" });
+  });
+
+  it("does not simulate swaps while filling the fiftieth slot", async () => {
+    swapSimulations.rosters = 0;
+    await evaluate([oneShort("#QUV", "One Short")]);
+    expect(swapSimulations.rosters).toBe(0);
   });
 });
 

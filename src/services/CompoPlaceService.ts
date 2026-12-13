@@ -6,7 +6,10 @@ import {
   type CompoPlaceField,
   type CompoPlaceObservation,
 } from "../helper/compoPlaceRender";
-import { getCompoWarDisplayBucket, type CompoWarDisplayBucket } from "../helper/compoWarWeightBuckets";
+import {
+  getCompoWarWeightBucket,
+  type CompoWarDisplayBucket,
+} from "../helper/compoWarWeightBuckets";
 import { prisma } from "../prisma";
 import {
   loadCompoActualStateContext,
@@ -70,8 +73,9 @@ function abbreviateClan(value: string): string {
 }
 
 const COMPO_PLACE_FIELD_VALUE_LIMIT = 1024;
-const COMPO_PLACE_EMBED_TOTAL_LIMIT = 5800;
-const COMPO_PLACE_MAX_EMBEDS = 10;
+/** Discord's aggregate limit for all embeds of one message. */
+const COMPO_PLACE_MESSAGE_EMBED_LIMIT = 6000;
+const COMPO_PLACE_TITLE = "Compo Placement Suggestions";
 
 function splitCompoPlaceFieldValue(value: string): string[] {
   const lines = value.split("\n");
@@ -93,7 +97,10 @@ function splitCompoPlaceFieldValue(value: string): string[] {
   return chunks;
 }
 
-/** Purpose: keep every placement fact/status while respecting Discord field/embed limits. */
+/**
+ * Purpose: keep every placement fact/status while respecting Discord field/embed limits. Each embed is one page and is
+ * delivered alone in its message, so overflow adds pages (bounded by the tracked clans) and never drops a clan.
+ */
 function buildBoundedCompoPlaceEmbeds(
   description: string,
   sourceFields: CompoPlaceField[],
@@ -111,34 +118,28 @@ function buildBoundedCompoPlaceEmbeds(
 
   const embeds: EmbedBuilder[] = [];
   let fields: CompoPlaceField[] = [];
-  let estimatedSize = description.length + 64;
+  const baseSize = COMPO_PLACE_TITLE.length + description.length;
+  let size = baseSize;
   const flush = () => {
     if (fields.length === 0) return;
     embeds.push(
       new EmbedBuilder()
-        .setTitle("Compo Placement Suggestions")
+        .setTitle(COMPO_PLACE_TITLE)
         .setDescription(description)
         .addFields(fields),
     );
     fields = [];
-    estimatedSize = description.length + 64;
+    size = baseSize;
   };
   for (const field of boundedFields) {
-    const fieldSize = field.name.length + field.value.length + 16;
-    if (
-      fields.length >= 25 ||
-      (fields.length > 0 && estimatedSize + fieldSize > COMPO_PLACE_EMBED_TOTAL_LIMIT)
-    ) {
+    const fieldSize = field.name.length + field.value.length;
+    if (fields.length >= 25 || (fields.length > 0 && size + fieldSize > COMPO_PLACE_MESSAGE_EMBED_LIMIT)) {
       flush();
     }
     fields.push(field);
-    estimatedSize += fieldSize;
+    size += fieldSize;
   }
   flush();
-
-  if (embeds.length > COMPO_PLACE_MAX_EMBEDS) {
-    throw new Error("Placement result exceeds Discord embed limits; use a smaller tracked-clan cohort.");
-  }
   return embeds;
 }
 
@@ -157,9 +158,10 @@ function buildObservations(
   context: CompoActualStateContext,
   placement: CompoPlacementResult,
 ): CompoPlaceObservation[] {
-  const incomingBand = getCompoWarDisplayBucket(placement.incomingWeight);
+  const incomingBand = placement.incomingBucket;
   return context.clans.map((clan) => {
-    const bands = clan.members.map((member) => getCompoWarDisplayBucket(member.resolvedWeight));
+    // Granular bands: the line names one band, so it must not count its whole display column.
+    const bands = clan.members.map((member) => getCompoWarWeightBucket(member.resolvedWeight));
     return {
       label: clanLabel(clan),
       membership: placement.clans.find((entry) => entry.clanTag === clan.clanTag)?.membership ?? "unavailable",

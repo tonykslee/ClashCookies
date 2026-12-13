@@ -3,8 +3,12 @@
  * nothing. It names no player, facts and what-ifs are labelled apart, and a score is only relative similarity to real
  * reference rosters, never a matchmaking chance.
  */
-import type { CompoPlacementClan, CompoPlacementUnknownReason } from "./compoPlacement";
-import { hasLastingCompoVacancy } from "./compoPlacement";
+import type {
+  CompoPlacementClan,
+  CompoPlacementReturners,
+  CompoPlacementUnknownReason,
+} from "./compoPlacement";
+import { compoPlacementConfidence } from "./compoPlacement";
 import { referenceProblem } from "./compoAdviceRender";
 import { COMPO_ROSTER_SIZE } from "./compoRosterScoring";
 import { NATIVE_REFERENCE_PROVISIONAL_MAX_AGE_DAYS } from "./nativeHeatMapRefExpiry";
@@ -14,7 +18,7 @@ export type CompoPlaceObservation = {
   label: string;
   membership: string;
   memberCount: number;
-  /** Members whose weight is in the incoming account's weight band. */
+  /** Members whose weight is in exactly the incoming account's weight band, not its grouped display column. */
   sameBandCount: number;
   unknownWeightCount: number;
   unclassifiedWeightCount: number;
@@ -46,8 +50,19 @@ function observationLine(observation: CompoPlaceObservation, bucket: string | nu
 }
 
 function returnerNote(clan: CompoPlacementClan): string[] {
-  if (clan.verdict === "unknown" || !clan.returners) return [];
-  const { count, openSlotsAfterReturn, fit } = clan.returners;
+  if (clan.verdict === "unknown") return [];
+  const unverified =
+    clan.unverifiedAbsentees === null
+      ? ["CWL returners could not be checked"]
+      : clan.unverifiedAbsentees > 0
+        ? [`${clan.unverifiedAbsentees} absent home member(s) with unknown whereabouts`]
+        : [];
+  if (!clan.returners) return unverified;
+  return [...knownReturnerNote(clan.returners), ...unverified];
+}
+
+function knownReturnerNote(returners: CompoPlacementReturners): string[] {
+  const { count, openSlotsAfterReturn, fit } = returners;
   const who = `${count} CWL returner(s)`;
   if (openSlotsAfterReturn === 0) return [`no slot left if all ${who} come back`];
   if (!fit) return [`${openSlotsAfterReturn} slot(s) stay open after ${who}, fit then not comparable`];
@@ -97,6 +112,8 @@ function unknownReason(clan: CompoPlacementClan, reason: CompoPlacementUnknownRe
       return "too few other clans in the reference";
     case "no_scorable_completion":
       return "no comparable completion could be built";
+    case "simulation_unavailable":
+      return "not every swap could be simulated";
     default:
       return `cannot be compared (\`${reason}\`)`;
   }
@@ -148,13 +165,13 @@ export function buildCompoPlaceFields(input: {
   const full = result.clans.filter((clan) => clan.availability === "replacement");
   add(
     "Open slots — nobody has to leave",
-    vacancies.filter((clan) => clan.verdict === "fits" && hasLastingCompoVacancy(clan)).map(
+    vacancies.filter((clan) => clan.verdict === "fits" && compoPlacementConfidence(clan) === "supported").map(
       (clan, index) => `${index + 1}. ${vacancyLine(clan, label(clan))}`,
     ),
   );
   add(
-    "Open until CWL returners come back (conditional)",
-    vacancies.filter((clan) => clan.verdict === "fits" && !hasLastingCompoVacancy(clan)).map((clan) =>
+    "Open slots — conditional",
+    vacancies.filter((clan) => clan.verdict === "fits" && compoPlacementConfidence(clan) === "conditional").map((clan) =>
       vacancyLine(clan, label(clan)),
     ),
   );

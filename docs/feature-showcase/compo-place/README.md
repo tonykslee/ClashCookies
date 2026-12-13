@@ -60,4 +60,5 @@ Composition recommendations have not been enabled by an operator.
   completion without it (the shared `completion-v1-provisional` ratio). The score compares ranks 11-40, so an account that
   lands below that core changes little and can still fit.
 - A full clan "fits" only when at least one single swap raises its score.
-- CWL-returner slots are shown as conditional and listed after slots that stay open once everyone is back.
+- An open slot is shown under `Open slots — conditional` when CWL returners could not be checked, an absent home member has no
+  current live observation, returners would take the slot or make the account a weaker fit, or a weight is a fallback.
