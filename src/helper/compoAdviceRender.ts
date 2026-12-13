@@ -112,7 +112,7 @@ function similarity(result: { similarCount: number; referenceCount: number; scor
   return `similar to ${result.similarCount} of ${result.referenceCount} reference rosters (relative score ${result.score.toFixed(3)})`;
 }
 
-function referenceProblem(reference: Extract<CompoAdviceReference, { status: "UNAVAILABLE" }>): string {
+export function referenceProblem(reference: Extract<CompoAdviceReference, { status: "UNAVAILABLE" }>): string {
   switch (reference.reason) {
     case "not_activated":
       return "Composition advice has not been enabled by an operator.";

@@ -1,21 +1,25 @@
+/**
+ * Purpose: the accounts an incoming account could replace (#2163). Composition effect comes only from the shared
+ * placement simulation of full rosters; leadership signals are read separately and never change it. A clan with open
+ * slots has no replacements: its vacancies come first.
+ */
 import { prisma } from "../prisma";
 import { getCompoWarDisplayBucket, type CompoWarDisplayBucket } from "../helper/compoWarWeightBuckets";
 import {
   loadCompoActualStateContext,
   type CompoActualStateContext,
 } from "./CompoActualStateService";
+import { countRushedCompoMembers } from "./CompoAdviceService";
+import { CompoPlacementService, type CompoPlacementResult } from "./CompoPlacementService";
 import { InactiveWarService } from "./InactiveWarService";
 import { normalizePlayerTag } from "./PlayerLinkService";
-import { projectCompoActualStateView } from "../helper/compoActualStateView";
 import { WarPlanViolationHistoryService } from "./WarPlanViolationHistoryService";
-import { assessCompoActualRosterEvidence } from "../helper/compoActualRosterEvidence";
-import { LEGACY_COMPO_CALCULATION_PROFILE } from "../helper/compoCalculationProfile";
 
 export type CompoReplacementTypeFilter =
   | "filler"
   | "inactive"
   | "unlinked"
-  | "surplus"
+  | "improves"
   | "violations";
 
 export type CompoReplacementViewMode = "priority" | "all";
@@ -31,7 +35,8 @@ export type CompoReplacementReasonFlags = {
   filler: boolean;
   inactive: boolean;
   unlinked: boolean;
-  surplus: boolean;
+  /** Replacing this account with the incoming one raises the clan's score. */
+  improves: boolean;
 };
 
 export type CompoReplacementCandidate = {
@@ -48,10 +53,19 @@ export type CompoReplacementCandidate = {
   lastSeenDays: number | null;
   /** Leadership signal: missed wars in the recent inactive-war window. */
   missedWars: number | null;
+  /** Leadership signal: town hall above the one its weight bucket is named for. */
+  rushed: boolean;
   /** Composition effect only; never mixed into the leadership signals above. */
-  surplusDelta: number | null;
+  compositionEffect: CompoReplacementCompositionEffect | null;
   violationCount30d: number;
   reasons: CompoReplacementReasonFlags;
+};
+
+/** Simulated effect of replacing one account with the incoming one. */
+export type CompoReplacementCompositionEffect = {
+  gain: number;
+  similarCountDelta: number;
+  conditional: boolean;
 };
 
 export type CompoReplacementClanSummary = {
@@ -61,7 +75,7 @@ export type CompoReplacementClanSummary = {
   fillerCount: number;
   inactiveCount: number;
   unlinkedCount: number;
-  surplusCount: number;
+  improvesCount: number;
   evaluationStatus?: "evaluated" | "unavailable";
 };
 
@@ -74,6 +88,8 @@ export type CompoReplacementEvaluation = {
   reasonCode: string | null;
   eligibleClanTags: string[];
   unavailableClanTags: string[];
+  /** Clans left out because they have open slots. */
+  vacancyClanTags?: string[];
 };
 
 export type CompoReplacementResolution = {
@@ -101,7 +117,8 @@ type ReplacementCandidateSeed = {
   inactiveLabel: string | null;
   lastSeenDays: number | null;
   missedWars: number | null;
-  surplusDelta: number | null;
+  rushed: boolean;
+  compositionEffect: CompoReplacementCompositionEffect | null;
   reasons: CompoReplacementReasonFlags;
 };
 
@@ -115,20 +132,6 @@ function isPositiveWeight(value: number | null | undefined): value is number {
 
 function buildDiscordMention(discordUserId: string | null): string | null {
   return discordUserId ? `<@${discordUserId}>` : null;
-}
-
-function buildReasonFlags(input: {
-  filler: boolean;
-  inactive: boolean;
-  unlinked: boolean;
-  surplus: boolean;
-}): CompoReplacementReasonFlags {
-  return {
-    filler: input.filler,
-    inactive: input.inactive,
-    unlinked: input.unlinked,
-    surplus: input.surplus,
-  };
 }
 
 function sortCandidatesForDisplay(
@@ -161,13 +164,13 @@ function summarizeCandidatesByClan(
         fillerCount: 0,
         inactiveCount: 0,
         unlinkedCount: 0,
-        surplusCount: 0,
+        improvesCount: 0,
       };
     existing.uniqueCandidateCount += 1;
     if (candidate.reasons.filler) existing.fillerCount += 1;
     if (candidate.reasons.inactive) existing.inactiveCount += 1;
     if (candidate.reasons.unlinked) existing.unlinkedCount += 1;
-    if (candidate.reasons.surplus) existing.surplusCount += 1;
+    if (candidate.reasons.improves) existing.improvesCount += 1;
     summaryByClan.set(candidate.clanTag, existing);
   }
 
@@ -191,7 +194,7 @@ function hasReplacementType(
   if (type === "filler") return candidate.reasons.filler;
   if (type === "inactive") return candidate.reasons.inactive;
   if (type === "unlinked") return candidate.reasons.unlinked;
-  if (type === "surplus") return candidate.reasons.surplus;
+  if (type === "improves") return candidate.reasons.improves;
   return candidate.violationCount30d > 0;
 }
 
@@ -217,20 +220,17 @@ export function compareCompoReplacementCandidates(
     return left.reasons.unlinked ? -1 : 1;
   }
 
-  const leftSurplusOnly =
-    left.reasons.surplus &&
-    !left.reasons.filler &&
-    !left.reasons.inactive &&
-    !left.reasons.unlinked &&
-    left.violationCount30d <= 0;
-  const rightSurplusOnly =
-    right.reasons.surplus &&
-    !right.reasons.filler &&
-    !right.reasons.inactive &&
-    !right.reasons.unlinked &&
-    right.violationCount30d <= 0;
-  if (leftSurplusOnly !== rightSurplusOnly) {
-    return leftSurplusOnly ? 1 : -1;
+  const compositionOnly = (candidate: CompoReplacementCandidate) =>
+    candidate.reasons.improves &&
+    !candidate.reasons.filler &&
+    !candidate.reasons.inactive &&
+    !candidate.reasons.unlinked &&
+    candidate.violationCount30d <= 0;
+  const leftOnly = compositionOnly(left);
+  if (leftOnly !== compositionOnly(right)) return leftOnly ? 1 : -1;
+  if (leftOnly) {
+    const gain = (right.compositionEffect?.gain ?? 0) - (left.compositionEffect?.gain ?? 0);
+    if (gain !== 0) return gain;
   }
 
   const nameCompare = left.playerName.toLowerCase().localeCompare(right.playerName.toLowerCase());
@@ -272,11 +272,12 @@ export function filterAndSortCompoReplacementCandidates(input: {
   };
 }
 
-/** Purpose: resolve DB-backed replacement candidates for one compo placement bucket without changing `/compo place` rendering yet. */
+/** Purpose: resolve DB-backed replacement candidates for one incoming weight without changing anything. */
 export class CompoReplacementService {
   constructor(
     private readonly inactiveWarService = new InactiveWarService(),
     private readonly violationHistoryService = new WarPlanViolationHistoryService(),
+    private readonly placementService: Pick<CompoPlacementService, "evaluate"> = new CompoPlacementService(),
   ) {}
 
   async resolveReplacementCandidates(input: {
@@ -284,102 +285,71 @@ export class CompoReplacementService {
     weight: number;
     bucket?: CompoWarDisplayBucket | null;
     context?: CompoActualStateContext | null;
+    /** The request's existing placement result, so the reference is not loaded twice. */
+    placement?: CompoPlacementResult | null;
     includeViolationCounts?: boolean;
   }): Promise<CompoReplacementResolution> {
     const bucket = input.bucket ?? getCompoWarDisplayBucket(input.weight);
     const context =
       input.context ?? (await loadCompoActualStateContext(input.guildId ?? null));
-    const clanOrder = new Map(
-      context.clans.map((clan, index) => [clan.clanTag, index] as const),
-    );
-    const buildUnavailable = (
-      reasonCode: string,
-      unavailableClanTags = context.clans.map((clan) => clan.clanTag),
-    ): CompoReplacementResolution => ({
+    const emptySummary = (clan: { clanTag: string; clanName: string }): CompoReplacementClanSummary => ({
+      clanTag: clan.clanTag,
+      clanName: clan.clanName,
+      uniqueCandidateCount: 0,
+      fillerCount: 0,
+      inactiveCount: 0,
+      unlinkedCount: 0,
+      improvesCount: 0,
+    });
+    const buildUnavailable = (reasonCode: string): CompoReplacementResolution => ({
       inputWeight: input.weight,
       bucket,
-      summaryByClan: context.clans
-        .map((clan) => ({
-          clanTag: clan.clanTag,
-          clanName: clan.clanName,
-          uniqueCandidateCount: 0,
-          fillerCount: 0,
-          inactiveCount: 0,
-          unlinkedCount: 0,
-          surplusCount: 0,
-          evaluationStatus: unavailableClanTags.includes(clan.clanTag)
-            ? "unavailable" as const
-            : "evaluated" as const,
-        }))
-        .sort((left, right) => (clanOrder.get(left.clanTag) ?? 0) - (clanOrder.get(right.clanTag) ?? 0)),
+      summaryByClan: context.clans.map((clan) => ({ ...emptySummary(clan), evaluationStatus: "unavailable" })),
       candidates: [],
       evaluation: {
-        status: unavailableClanTags.length === context.clans.length
-          ? "unavailable"
-          : "partial",
+        status: "unavailable",
         reasonCode,
-        eligibleClanTags: context.clans
-          .map((clan) => clan.clanTag)
-          .filter((tag) => !unavailableClanTags.includes(tag)),
-        unavailableClanTags,
+        eligibleClanTags: [],
+        unavailableClanTags: context.clans.map((clan) => clan.clanTag),
+        vacancyClanTags: [],
       },
     });
-    if (!bucket) {
-      return buildUnavailable("invalid_weight_bucket");
-    }
-    if (!LEGACY_COMPO_CALCULATION_PROFILE.buckets.some((definition) => definition.id === bucket)) {
-      return buildUnavailable("th19_target_unavailable");
-    }
-    if (context.clans.length === 0) {
-      return buildUnavailable("roster_context_empty", []);
-    }
-    if (context.referenceAvailability?.status !== "validated") {
-      return buildUnavailable("reference_unavailable");
-    }
+    if (!bucket) return buildUnavailable("invalid_weight_bucket");
+    if (context.clans.length === 0) return buildUnavailable("roster_context_empty");
 
-    const eligibleClanTags: string[] = [];
-    const unavailableClanTags: string[] = [];
-    for (const clan of context.clans) {
-      const evidence = assessCompoActualRosterEvidence({ clan });
-      const projection = projectCompoActualStateView({
-        view: "auto",
-        base: clan.base,
-        heatMapRefs: context.heatMapRefs,
-      });
-      if (
-        evidence === "complete" &&
-        !LEGACY_COMPO_CALCULATION_PROFILE.unsupportedFactualBucketIds.some(
-          (bucketId) => (clan.base.bucketCounts[bucketId as keyof typeof clan.base.bucketCounts] ?? 0) > 0,
-        ) &&
-        projection.selectedHeatMapRef !== null
-      ) {
-        eligibleClanTags.push(clan.clanTag);
-      } else {
-        unavailableClanTags.push(clan.clanTag);
-      }
-    }
-    if (eligibleClanTags.length === 0) {
-      return buildUnavailable("actual_roster_evidence_unavailable", unavailableClanTags);
-    }
-    const memberSeeds: Array<ReplacementCandidateSeed & { key: string }> = [];
+    const placement =
+      input.placement ??
+      (await this.placementService.evaluate({
+        guildId: input.guildId ?? null,
+        weight: input.weight,
+        context,
+        fullRostersOnly: true,
+      }));
+    if (placement.reference?.status !== "ELIGIBLE") return buildUnavailable("reference_unavailable");
 
+    const vacancyClanTags = placement.clans.filter((clan) => clan.availability === "vacancy").map((clan) => clan.clanTag);
+    const evaluated = placement.clans.filter((clan) => clan.availability === "replacement" && clan.verdict !== "unknown");
+    const eligibleClanTags = evaluated.map((clan) => clan.clanTag);
+    const unavailableClanTags = placement.clans
+      .filter((clan) => clan.availability !== "vacancy" && clan.verdict === "unknown")
+      .map((clan) => clan.clanTag);
+    // Placement order is best first, so the clans with the most useful swap lead the drill-down.
+    const clanOrder = new Map(placement.clans.map((clan, index) => [clan.clanTag, index] as const));
+
+    const rosters = context.clans.filter((clan) => eligibleClanTags.includes(clan.clanTag));
     const allPlayerTags = [...new Set(
-      context.clans
-        .filter((clan) => eligibleClanTags.includes(clan.clanTag))
-        .flatMap((clan) =>
-        clan.members.map((member) => normalizeTagLike(member.playerTag)).filter(Boolean),
-        ),
+      rosters.flatMap((clan) => clan.members.map((member) => normalizeTagLike(member.playerTag)).filter(Boolean)),
     )];
+    const guildId = allPlayerTags.length > 0 ? input.guildId : null;
 
-    const fillerRows = input.guildId
-      ? await prisma.fillerAccount.findMany({
-          where: { guildId: input.guildId },
-          orderBy: [{ createdAt: "asc" }, { playerTag: "asc" }],
-          select: { playerTag: true },
-        })
-      : [];
-
-    const [playerLinks, playerActivityRows, inactiveWarRows] = await Promise.all([
+    const [fillerRows, playerLinks, playerActivityRows, inactiveWarRows] = await Promise.all([
+      guildId
+        ? prisma.fillerAccount.findMany({
+            where: { guildId },
+            orderBy: [{ createdAt: "asc" }, { playerTag: "asc" }],
+            select: { playerTag: true },
+          })
+        : Promise.resolve([] as Array<{ playerTag: string }>),
       allPlayerTags.length > 0
         ? prisma.playerLink.findMany({
             where: { playerTag: { in: allPlayerTags } },
@@ -389,10 +359,10 @@ export class CompoReplacementService {
             },
           })
         : Promise.resolve([] as Array<{ playerTag: string; discordUserId: string | null }>),
-      input.guildId && allPlayerTags.length > 0
+      guildId
         ? prisma.playerActivity.findMany({
             where: {
-              guildId: input.guildId,
+              guildId,
               tag: { in: allPlayerTags },
             },
             select: {
@@ -401,9 +371,9 @@ export class CompoReplacementService {
             },
           })
         : Promise.resolve([] as Array<{ tag: string; lastSeenAt: Date | null }>),
-      input.guildId
+      guildId
         ? this.inactiveWarService.listInactiveWarPlayers({
-            guildId: input.guildId,
+            guildId,
             wars: 3,
           })
         : Promise.resolve({ results: [] as Array<{ playerTag: string; missedWars: number }> } as Awaited<
@@ -426,91 +396,54 @@ export class CompoReplacementService {
       }
     }
 
-    const inactiveByDaysTagSet = new Set<string>();
-    const inactiveLabelByPlayerTag = new Map<string, string>();
     const lastSeenDaysByPlayerTag = new Map<string, number>();
     const missedWarsByPlayerTag = new Map<string, number>();
     const inactiveCutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
     for (const row of playerActivityRows) {
       const playerTag = normalizeTagLike(row.tag);
-      if (!playerTag || !row.lastSeenAt) continue;
+      if (!playerTag || !row.lastSeenAt || lastSeenDaysByPlayerTag.has(playerTag)) continue;
       if (row.lastSeenAt.getTime() < inactiveCutoff.getTime()) {
-        inactiveByDaysTagSet.add(playerTag);
-        const daysInactive = Math.max(
-          1,
-          Math.floor((Date.now() - row.lastSeenAt.getTime()) / (24 * 60 * 60 * 1000)),
+        lastSeenDaysByPlayerTag.set(
+          playerTag,
+          Math.max(1, Math.floor((Date.now() - row.lastSeenAt.getTime()) / (24 * 60 * 60 * 1000))),
         );
-        if (!inactiveLabelByPlayerTag.has(playerTag)) {
-          inactiveLabelByPlayerTag.set(playerTag, `${daysInactive}d`);
-        }
-        if (!lastSeenDaysByPlayerTag.has(playerTag)) lastSeenDaysByPlayerTag.set(playerTag, daysInactive);
       }
     }
-
-    const inactiveByWarsTagSet = new Set<string>();
     for (const row of inactiveWarRows.results ?? []) {
       const playerTag = normalizeTagLike(row.playerTag);
-      if (!playerTag) continue;
-      if ((row.missedWars ?? 0) > 0) {
-        inactiveByWarsTagSet.add(playerTag);
-        missedWarsByPlayerTag.set(playerTag, Math.max(1, Math.trunc(row.missedWars ?? 0)));
-        if (!inactiveLabelByPlayerTag.has(playerTag)) {
-          inactiveLabelByPlayerTag.set(playerTag, `${Math.max(1, Math.trunc(row.missedWars ?? 0))}WAR`);
-        }
-      }
+      if (!playerTag || (row.missedWars ?? 0) <= 0) continue;
+      missedWarsByPlayerTag.set(playerTag, Math.max(1, Math.trunc(row.missedWars ?? 0)));
     }
 
-    for (const clan of context.clans) {
-      if (!eligibleClanTags.includes(clan.clanTag)) {
-        continue;
-      }
-      const projection = projectCompoActualStateView({
-        view: "auto",
-        base: clan.base,
-        heatMapRefs: context.heatMapRefs,
-      });
-      const surplusDeltaByBucket = new Map<CompoWarDisplayBucket, number>();
-      if (projection.selectedHeatMapRef) {
-        for (const displayBucket of [
-          ...LEGACY_COMPO_CALCULATION_PROFILE.buckets.map(
-            (definition) => definition.id as CompoWarDisplayBucket,
-          ),
-        ]) {
-          const delta = projection.deltaByBucket[displayBucket];
-          if (delta !== null && delta > 0) {
-            surplusDeltaByBucket.set(displayBucket, delta);
-          }
-        }
-      }
-
+    const uniqueByKey = new Map<string, ReplacementCandidateSeed>();
+    for (const clan of rosters) {
+      const result = evaluated.find((entry) => entry.clanTag === clan.clanTag)!;
+      const swaps = new Map(
+        (result.verdict === "unknown" ? [] : result.swaps).map((swap) => [normalizeTagLike(swap.removePlayerTag), swap]),
+      );
       for (const member of clan.members) {
         const playerTag = normalizeTagLike(member.playerTag);
         if (!playerTag || !isPositiveWeight(member.resolvedWeight)) continue;
 
         const resolvedBucket = getCompoWarDisplayBucket(member.resolvedWeight);
         if (!resolvedBucket) continue;
-        const isSameBucket = resolvedBucket === bucket;
-        const surplusDelta = surplusDeltaByBucket.get(resolvedBucket) ?? null;
-        const hasSurplusReason = surplusDelta !== null;
+        const swap = swaps.get(playerTag);
         const discordUserId = linkedUserIdByPlayerTag.get(playerTag) ?? null;
-        const isFiller = fillerTagSet.has(playerTag);
-        const isInactive =
-          inactiveByDaysTagSet.has(playerTag) || inactiveByWarsTagSet.has(playerTag);
-        const isUnlinked = discordUserId === null;
-        const qualifiesByExistingRule =
-          isSameBucket && (isFiller || isInactive || isUnlinked);
-        const qualifiesBySurplus = hasSurplusReason;
-        if (!qualifiesByExistingRule && !qualifiesBySurplus) continue;
+        const lastSeenDays = lastSeenDaysByPlayerTag.get(playerTag) ?? null;
+        const missedWars = missedWarsByPlayerTag.get(playerTag) ?? null;
+        const reasons: CompoReplacementReasonFlags = {
+          filler: fillerTagSet.has(playerTag),
+          inactive: lastSeenDays !== null || missedWars !== null,
+          unlinked: discordUserId === null,
+          improves: swap?.beneficial === true,
+        };
+        const qualifiesBySignal =
+          resolvedBucket === bucket && (reasons.filler || reasons.inactive || reasons.unlinked);
+        if (!qualifiesBySignal && !reasons.improves) continue;
 
-        const reasons = buildReasonFlags({
-          filler: isFiller,
-          inactive: isInactive,
-          unlinked: isUnlinked,
-          surplus: hasSurplusReason,
-        });
-
-        memberSeeds.push({
-          key: `${clan.clanTag}|${playerTag}`,
+        const key = `${clan.clanTag}|${playerTag}`;
+        if (uniqueByKey.has(key)) continue;
+        uniqueByKey.set(key, {
           clanTag: clan.clanTag,
           clanName: clan.clanName,
           playerTag,
@@ -518,19 +451,19 @@ export class CompoReplacementService {
           resolvedWeight: member.resolvedWeight,
           resolvedBucket,
           discordUserId,
-          inactiveLabel: inactiveLabelByPlayerTag.get(playerTag) ?? null,
-          lastSeenDays: lastSeenDaysByPlayerTag.get(playerTag) ?? null,
-          missedWars: missedWarsByPlayerTag.get(playerTag) ?? null,
-          surplusDelta,
+          inactiveLabel: lastSeenDays !== null ? `${lastSeenDays}d` : missedWars !== null ? `${missedWars}WAR` : null,
+          lastSeenDays,
+          missedWars,
+          rushed: countRushedCompoMembers([member]) > 0,
+          compositionEffect: swap
+            ? {
+                gain: swap.proportionalGain,
+                similarCountDelta: swap.similarCountDelta,
+                conditional: result.basis === "conditional",
+              }
+            : null,
           reasons,
         });
-      }
-    }
-
-    const uniqueByKey = new Map<string, ReplacementCandidateSeed>();
-    for (const seed of memberSeeds) {
-      if (!uniqueByKey.has(seed.key)) {
-        uniqueByKey.set(seed.key, seed);
       }
     }
 
@@ -565,40 +498,25 @@ export class CompoReplacementService {
     const candidates = [...uniqueByKey.values()]
       .sort((left, right) => sortCandidatesForDisplay(left, right, clanOrder))
       .map((seed) => ({
-        clanTag: seed.clanTag,
-        clanName: seed.clanName,
-        playerTag: seed.playerTag,
-        playerName: seed.playerName,
-        resolvedWeight: seed.resolvedWeight,
-        resolvedBucket: seed.resolvedBucket,
-        discordUserId: seed.discordUserId,
+        ...seed,
         discordMention: buildDiscordMention(seed.discordUserId),
-        inactiveLabel: seed.inactiveLabel,
-        lastSeenDays: seed.lastSeenDays,
-        missedWars: seed.missedWars,
-        surplusDelta: seed.surplusDelta,
         violationCount30d:
           violationCountByCandidateKey.get(`${seed.clanTag}|${seed.playerTag}`) ?? 0,
-        reasons: seed.reasons,
       }));
 
     const candidateSummaryByClan = summarizeCandidatesByClan(candidates, clanOrder);
-    const summaryByClan = context.clans.map((clan) => {
-      const existing = candidateSummaryByClan.find((summary) => summary.clanTag === clan.clanTag);
-      if (existing) return existing;
-      return {
-        clanTag: clan.clanTag,
-        clanName: clan.clanName,
-        uniqueCandidateCount: 0,
-        fillerCount: 0,
-        inactiveCount: 0,
-        unlinkedCount: 0,
-        surplusCount: 0,
-        ...(unavailableClanTags.includes(clan.clanTag)
-          ? { evaluationStatus: "unavailable" as const }
-          : {}),
-      };
-    });
+    const summaryByClan = [...context.clans]
+      .sort((left, right) => (clanOrder.get(left.clanTag) ?? 0) - (clanOrder.get(right.clanTag) ?? 0))
+      .map((clan) => {
+        const existing = candidateSummaryByClan.find((summary) => summary.clanTag === clan.clanTag);
+        if (existing) return existing;
+        return {
+          ...emptySummary(clan),
+          ...(unavailableClanTags.includes(clan.clanTag)
+            ? { evaluationStatus: "unavailable" as const }
+            : {}),
+        };
+      });
 
     return {
       inputWeight: input.weight,
@@ -616,15 +534,8 @@ export class CompoReplacementService {
         reasonCode: unavailableClanTags.length > 0 ? "partial_clan_eligibility" : null,
         eligibleClanTags,
         unavailableClanTags,
+        vacancyClanTags,
       },
     };
   }
 }
-
-export const resolveCompoReplacementCandidatesForTest = async (input: {
-  guildId?: string | null;
-  weight: number;
-  bucket?: CompoWarDisplayBucket | null;
-  context?: CompoActualStateContext | null;
-  includeViolationCounts?: boolean;
-}) => new CompoReplacementService().resolveReplacementCandidates(input);

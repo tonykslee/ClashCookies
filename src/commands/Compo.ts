@@ -761,7 +761,7 @@ const COMPO_REPLACEMENT_TYPE_ORDER: readonly CompoReplacementTypeFilter[] = [
   "filler",
   "inactive",
   "unlinked",
-  "surplus",
+  "improves",
   "violations",
 ];
 const COMPO_REPLACEMENT_THRESHOLD_OPTIONS = [0, 1, 2, 3, 5] as const;
@@ -769,7 +769,7 @@ const COMPO_REPLACEMENT_TYPE_MASK: Record<CompoReplacementTypeFilter, number> = 
   filler: 1,
   inactive: 2,
   unlinked: 4,
-  surplus: 8,
+  improves: 8,
   violations: 16,
 };
 
@@ -1043,7 +1043,7 @@ const COMPO_REPLACEMENT_TYPE_LABELS: Record<CompoReplacementTypeFilter, string> 
   filler: "🧍 Filler",
   inactive: "😴 Inactive",
   unlinked: "📵 Unlinked",
-  surplus: "📈 Surplus bucket",
+  improves: "📈 Improves fit",
   violations: "⚠ Violations",
 };
 
@@ -1995,6 +1995,7 @@ function buildCompoReplacementSignalLabels(candidate: CompoReplacementCandidate)
     }
     labels.push(`😴 ${parts.length > 0 ? parts.join(", ") : candidate.inactiveLabel ? `inactive ${candidate.inactiveLabel}` : "inactive"}`);
   }
+  if (candidate.rushed) labels.push("🐢 rushed");
   if (candidate.violationCount30d > 0) {
     labels.push(
       `⚠ ${candidate.violationCount30d} violation${candidate.violationCount30d === 1 ? "" : "s"} (30d)`,
@@ -2005,10 +2006,21 @@ function buildCompoReplacementSignalLabels(candidate: CompoReplacementCandidate)
 
 /** Composition effect only; it never changes the leadership signals or their order. */
 function buildCompoReplacementCompositionLabel(candidate: CompoReplacementCandidate): string | null {
-  return candidate.reasons.surplus && candidate.surplusDelta !== null
-    ? `📈 surplus ${candidate.resolvedBucket} (+${candidate.surplusDelta})`
-    : null;
+  const effect = candidate.compositionEffect;
+  if (!effect) return null;
+  const similar = effect.similarCountDelta === 0
+    ? ""
+    : ` (similar rosters ${effect.similarCountDelta > 0 ? "+" : ""}${effect.similarCountDelta})`;
+  const label = candidate.reasons.improves
+    ? `📈 replacing improves fit${similar}`
+    : effect.gain < 0
+      ? `📉 replacing weakens fit${similar}`
+      : "➖ replacing does not improve fit";
+  return effect.conditional ? `${label}, conditional` : label;
 }
+
+const COMPO_REPLACEMENT_LEGEND =
+  "Legend: signals = 🧍 filler · 📵 unlinked · 😴 last seen / missed wars · 🐢 rushed · ⚠ 30d violations. composition = simulated effect of putting the incoming account in that place. The two are independent.";
 
 function formatCompoReplacementDetailRow(candidate: CompoReplacementCandidate): string {
   const signals = buildCompoReplacementSignalLabels(candidate);
@@ -2044,7 +2056,7 @@ function buildCompoReplacementDetailPages(input: {
   showingSummary: string;
 }): string[] {
   const pages: string[] = [];
-  const legend = "Legend: signals = 🧍 filler · 📵 unlinked · 😴 last seen / missed wars · ⚠ 30d violations. composition = 📈 surplus bucket. The two are independent.";
+  const legend = COMPO_REPLACEMENT_LEGEND;
   const headerLines = [legend, input.filterSummary, input.showingSummary, ""];
   const filteredByClan = new Map<string, CompoReplacementCandidate[]>();
   for (const candidate of input.filteredCandidates) {
@@ -2130,7 +2142,7 @@ function buildCompoReplacementEmptyFilterPage(input: {
   showingSummary: string;
 }): string {
   return [
-    "Legend: signals = 🧍 filler · 📵 unlinked · 😴 last seen / missed wars · ⚠ 30d violations. composition = 📈 surplus bucket. The two are independent.",
+    COMPO_REPLACEMENT_LEGEND,
     input.filterSummary,
     input.showingSummary,
     "",
@@ -2147,7 +2159,9 @@ function buildCompoReplacementUnavailableMessage(
   if (resolution.evaluation?.status === "partial") {
     return "Replacement evaluation is partially unavailable for some tracked clans; no target-derived recommendation is shown for those clans.";
   }
-  return "No replacement candidates found from current stored data.";
+  return (resolution.evaluation?.vacancyClanTags?.length ?? 0) > 0 && resolution.evaluation.eligibleClanTags.length === 0
+    ? "No replacement candidates: the clans that could be evaluated have open slots. Add the account there instead."
+    : "No replacement candidates found from current stored data.";
 }
 
 function buildCompoReplacementShowingSummary(input: {
@@ -2160,7 +2174,9 @@ function buildCompoReplacementShowingSummary(input: {
     : input.resolution.evaluation?.status === "unavailable"
       ? " · evaluation UNKNOWN"
       : "";
-  return `Showing ${input.filteredCount} of ${input.totalCount} candidates${availabilityNote}`;
+  const vacancies = input.resolution.evaluation?.vacancyClanTags?.length ?? 0;
+  const vacancyNote = vacancies > 0 ? ` · ${vacancies} clan(s) with open slots not listed` : "";
+  return `Showing ${input.filteredCount} of ${input.totalCount} candidates${availabilityNote}${vacancyNote}`;
 }
 
 function buildCompoReplacementDetailComponents(input: {

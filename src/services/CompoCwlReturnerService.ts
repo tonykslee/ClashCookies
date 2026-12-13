@@ -16,27 +16,38 @@ export type CompoCwlReturners = {
   /** Lower-confidence weights, only for returners without a catalog weight. */
   fallbackWeights: Record<string, number>;
   playerNames: Record<string, string>;
+  /** Absent home members with no current live observation, so whether they are away in CWL is unknown. */
+  unverifiedCount: number;
 };
 
-const NONE: CompoCwlReturners = { returners: [], fallbackWeights: {}, playerNames: {} };
+const NONE: CompoCwlReturners = { returners: [], fallbackWeights: {}, playerNames: {}, unverifiedCount: 0 };
 
 const bare = (tag: string | null | undefined): string => String(tag ?? "").trim().toUpperCase().replace(/^#/, "");
 const spellings = (tags: readonly string[]): string[] => tags.flatMap((tag) => [`#${bare(tag)}`, bare(tag)]);
 
-export async function loadCompoCwlReturners(input: {
+/** Purpose: the returners of several clans from one bounded set of reads, keyed by the given clan tag. */
+export async function loadCompoCwlReturnersByClan(input: {
   guildId: string | null | undefined;
-  clanTag: string;
-  memberTags: readonly string[];
+  clans: ReadonlyArray<{ clanTag: string; memberTags: readonly string[] }>;
   now?: Date;
-}): Promise<CompoCwlReturners> {
-  if (!input.guildId) return NONE;
+}): Promise<Map<string, CompoCwlReturners>> {
+  const results = new Map<string, CompoCwlReturners>();
+  if (!input.guildId || input.clans.length === 0) return results;
   const home = await prisma.clanHomeMembershipPeriod.findMany({
-    where: { guildId: input.guildId, clanTag: { in: spellings([input.clanTag]) }, endedAtSyncTime: null },
-    select: { playerTag: true },
+    where: {
+      guildId: input.guildId,
+      clanTag: { in: spellings(input.clans.map((clan) => clan.clanTag)) },
+      endedAtSyncTime: null,
+    },
+    select: { clanTag: true, playerTag: true },
   });
-  const onRoster = new Set(input.memberTags.map(bare));
-  const absent = [...new Set(home.map((row) => bare(row.playerTag)))].filter((tag) => tag && !onRoster.has(tag)).sort();
-  if (absent.length === 0) return NONE;
+  const absentByClan = input.clans.map((clan) => {
+    const onRoster = new Set(clan.memberTags.map(bare));
+    const members = home.filter((row) => bare(row.clanTag) === bare(clan.clanTag)).map((row) => bare(row.playerTag));
+    return { clanTag: clan.clanTag, absent: [...new Set(members)].filter((tag) => tag && !onRoster.has(tag)).sort() };
+  });
+  const absent = [...new Set(absentByClan.flatMap((clan) => clan.absent))].sort();
+  if (absent.length === 0) return results;
 
   const now = input.now ?? new Date();
   const season = resolveCurrentCwlSeasonKey(now.getTime());
@@ -55,30 +66,64 @@ export async function loadCompoCwlReturners(input: {
     }),
   ]);
   const cwlTags = new Set(cwlClans.map((row) => bare(row.tag)));
-  cwlTags.delete(bare(input.clanTag));
-  const away = players.filter(
-    (row) =>
-      cwlTags.has(bare(row.currentClanTag)) &&
-      isAuthoritativeLivePlayerCurrentSource(row.lastSource) &&
-      !isPlayerCurrentStaleForSignup(row, now),
+  const observed = players.filter(
+    (row) => isAuthoritativeLivePlayerCurrentSource(row.lastSource) && !isPlayerCurrentStaleForSignup(row, now),
   );
-  if (away.length === 0) return NONE;
-
-  const catalog = await prisma.fwaPlayerCatalog.findMany({
-    where: { playerTag: { in: spellings(away.map((row) => row.playerTag)) } },
-    select: { playerTag: true, latestKnownWeight: true },
+  const observedTags = new Set(observed.map((row) => bare(row.playerTag)));
+  const current = observed.filter((row) => cwlTags.has(bare(row.currentClanTag)));
+  const awayByClan = absentByClan.map((clan) => {
+    const expected = new Set(clan.absent);
+    return {
+      clanTag: clan.clanTag,
+      unverifiedCount: clan.absent.filter((tag) => !observedTags.has(tag)).length,
+      // Being in the clan itself is not being away, even when it is also a CWL clan.
+      away: current.filter(
+        (row) => expected.has(bare(row.playerTag)) && bare(row.currentClanTag) !== bare(clan.clanTag),
+      ),
+    };
   });
+  const awayTags = [...new Set(awayByClan.flatMap((clan) => clan.away.map((row) => row.playerTag)))];
+  const catalog =
+    awayTags.length === 0
+      ? []
+      : await prisma.fwaPlayerCatalog.findMany({
+          where: { playerTag: { in: spellings(awayTags) } },
+          select: { playerTag: true, latestKnownWeight: true },
+        });
   const catalogWeight = new Map(
     catalog.filter((row) => (row.latestKnownWeight ?? 0) > 0).map((row) => [bare(row.playerTag), row.latestKnownWeight!]),
   );
 
-  const result: CompoCwlReturners = { returners: [], fallbackWeights: {}, playerNames: {} };
-  for (const player of [...away].sort((left, right) => bare(left.playerTag).localeCompare(bare(right.playerTag)))) {
-    const playerTag = `#${bare(player.playerTag)}`;
-    const weight = catalogWeight.get(bare(playerTag)) ?? null;
-    result.returners.push({ playerTag, weight });
-    if (weight === null && (player.currentWeight ?? 0) > 0) result.fallbackWeights[playerTag] = player.currentWeight!;
-    result.playerNames[playerTag] = player.playerName?.trim() || playerTag;
+  for (const clan of awayByClan) {
+    if (clan.away.length === 0 && clan.unverifiedCount === 0) continue;
+    const result: CompoCwlReturners = {
+      returners: [],
+      fallbackWeights: {},
+      playerNames: {},
+      unverifiedCount: clan.unverifiedCount,
+    };
+    for (const player of [...clan.away].sort((left, right) => bare(left.playerTag).localeCompare(bare(right.playerTag)))) {
+      const playerTag = `#${bare(player.playerTag)}`;
+      const weight = catalogWeight.get(bare(playerTag)) ?? null;
+      result.returners.push({ playerTag, weight });
+      if (weight === null && (player.currentWeight ?? 0) > 0) result.fallbackWeights[playerTag] = player.currentWeight!;
+      result.playerNames[playerTag] = player.playerName?.trim() || playerTag;
+    }
+    results.set(clan.clanTag, result);
   }
-  return result;
+  return results;
+}
+
+export async function loadCompoCwlReturners(input: {
+  guildId: string | null | undefined;
+  clanTag: string;
+  memberTags: readonly string[];
+  now?: Date;
+}): Promise<CompoCwlReturners> {
+  const results = await loadCompoCwlReturnersByClan({
+    guildId: input.guildId,
+    clans: [{ clanTag: input.clanTag, memberTags: input.memberTags }],
+    now: input.now,
+  });
+  return results.get(input.clanTag) ?? NONE;
 }
