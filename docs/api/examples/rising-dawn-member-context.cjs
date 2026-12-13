@@ -113,4 +113,21 @@ async function checkOwnDuskAccount(session, tag) {
   return { status: "unknown" };
 }
 
-module.exports = { fetchOwnMemberContext, checkOwnDuskAccount, fetchDuskRosterData };
+/**
+ * Read CWL data for one tracked clan: "rotation" (optional day 1-7), "round" or "participants".
+ * CWL has its own role approval, so 403 here does not imply that rosters are refused.
+ */
+async function fetchDuskCwlData(session, tag, resource, { day, limit, cursor, signal } = {}) {
+  if (!/^[A-Za-z0-9]{1,15}$/.test(tag) || !/^(rotation|round|participants)$/.test(resource)) {
+    throw new Error("Unsupported Dusk CWL path.");
+  }
+  const { response } = await signedRequest(session, {
+    scope: "rosters:read:member", path: `/cwl/clans/${tag}/${resource}`, query: { day, limit, cursor }, signal,
+  });
+  if (!response.ok) return { status: response.status, data: null };
+  const data = await response.json();
+  if (data.apiVersion !== "v1") throw new Error("Dusk CWL data is unavailable.");
+  return { status: 200, data };
+}
+
+module.exports = { fetchOwnMemberContext, checkOwnDuskAccount, fetchDuskRosterData, fetchDuskCwlData };

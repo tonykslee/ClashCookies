@@ -70,11 +70,13 @@
 	@routes path_regexp ^/api/v1/(commands|fwa/layouts|members/me|clans|rosters)$
 	@clanMembers path_regexp ^/api/v1/clans/[A-Za-z0-9]+/members$
 	@rosterDetail path_regexp ^/api/v1/rosters/[A-Za-z0-9_-]+$
+	@cwlClan path_regexp ^/api/v1/cwl/clans/[A-Za-z0-9]+/(rotation|round|participants)$
 	vars @routes route_label {http.regexp.routes.1}
+	vars @cwlClan route_label cwl_{http.regexp.cwlClan.1}
 	vars @clanMembers route_label clan_members
 	vars @rosterDetail route_label roster_detail
 
-	@api path_regexp ^/api/v1/(commands|fwa/layouts|members/me|clans|rosters|clans/[A-Za-z0-9]+/members|rosters/[A-Za-z0-9_-]+)$
+	@api path_regexp ^/api/v1/(commands|fwa/layouts|members/me|clans|rosters|clans/[A-Za-z0-9]+/members|rosters/[A-Za-z0-9_-]+|cwl/clans/[A-Za-z0-9]+/(rotation|round|participants))$
 	handle @api {
 		@notGet not method GET
 		handle @notGet {

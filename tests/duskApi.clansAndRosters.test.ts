@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { dozzleLog } from "../src/helper/dozzleLogger";
 import { createDuskApiServer, type DuskApiRequestLog } from "../src/services/api/DuskApiServer";
 import type { MemberContextDependencies } from "../src/services/api/memberContextResource";
-import { resolveRosterRoleIds } from "../src/services/api/memberIdentity";
+import { resolveDisclosureRoleIds } from "../src/services/api/memberIdentity";
 
 /** Every delegate method the API could reach, including writes that must never be called. */
 const db = vi.hoisted(() => {
@@ -684,7 +684,7 @@ describe("roster disclosure configuration", () => {
     ["Member", "invalid_config"],
     [`${ROLE},`, "invalid_config"],
   ])("reads %j", (value, expected) => {
-    expect(resolveRosterRoleIds({ DUSK_API_ROSTER_ROLE_IDS: value }, GUILD)).toEqual(expected);
+    expect(resolveDisclosureRoleIds({ DUSK_API_ROSTER_ROLE_IDS: value }, "DUSK_API_ROSTER_ROLE_IDS", GUILD)).toEqual(expected);
   });
 });
 
