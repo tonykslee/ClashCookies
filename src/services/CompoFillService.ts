@@ -2,6 +2,7 @@
  * Purpose: `/compo fill` (#2164): read persisted rosters and guild filler accounts, load the operational reference once,
  * let the shared fill allocation decide, and word the result. Read-only: nothing is assigned, reserved or moved.
  */
+import { createHash } from "node:crypto";
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder } from "discord.js";
 import { formatClanBadgeEmoji } from "../helper/clanBadgeEmoji";
 import { buildCompoActualCompletionInput } from "../helper/compoActualCompletionInput";
@@ -9,6 +10,7 @@ import { referenceProblem } from "../helper/compoAdviceRender";
 import { normalizeCompoClanDisplayName } from "../helper/compoDisplay";
 import {
   allocateCompoFill,
+  createCompoFillPause,
   type CompoFillAllocation,
   type CompoFillClanInput,
   type CompoFillClanReason,
@@ -20,7 +22,11 @@ import {
 import { COMPO_ROSTER_SIZE } from "../helper/compoRosterScoring";
 import { ACTIVE_COMPO_WEIGHT_SCHEME, type CompoWeightScheme } from "../helper/compoWeightScheme";
 import { formatError } from "../helper/formatError";
-import { NATIVE_REFERENCE_PROVISIONAL_MAX_AGE_DAYS } from "../helper/nativeHeatMapRefExpiry";
+import {
+  isNativeReferenceExpired,
+  NATIVE_REFERENCE_PROVISIONAL_MAX_AGE_DAYS,
+  nativeReferenceAgeDays,
+} from "../helper/nativeHeatMapRefExpiry";
 import { prisma } from "../prisma";
 import { loadCompoActualStateContext, type CompoActualStateContext } from "./CompoActualStateService";
 import { loadCompoCwlReturnersByClan } from "./CompoCwlReturnerService";
@@ -29,6 +35,7 @@ import {
   type CompoOperationalReference,
 } from "./CompoOperationalReferenceService";
 import { CoCService } from "./CoCService";
+import { createCompoFillRuntime, type CompoFillRuntime } from "./compoFillRuntime";
 import {
   listFillerAccountsForGuild,
   type FillerAccountViewRow,
@@ -65,6 +72,22 @@ export type CompoFillReadResult = {
   pageIndex: number;
   pageCount: number;
 };
+
+/** The requester-independent rendering of one calculation; small enough to retain for paging. */
+type CompoFillRendering = {
+  description: string;
+  pages: Array<{ fields: FillEmbedField[] }>;
+  destinationClanCount: number;
+  plannedMoveCount: number;
+  availableFillerCount: number;
+  /** What the reference was, when one was used. */
+  reference: { identity: string; producedAt: string; ageDays: number } | null;
+};
+
+export type CompoFillCachedResult = { evidence: string; rendering: CompoFillRendering };
+
+/** Shared by every command and button in this process. */
+const sharedCompoFillRuntime = createCompoFillRuntime<CompoFillCachedResult>();
 
 export type CompoFillRefreshResult = CompoFillReadResult & {
   warningText: string | null;
@@ -395,6 +418,14 @@ function formatStillNeeded(clan: CompoFillClanResult): string | null {
   return `still needs ${parts.join(", ")}`;
 }
 
+/** Absence of returners is only stated when the lookup succeeded; a failed one is unknown, never zero. */
+function returnerWarnings(clan: CompoFillClanResult): string[] {
+  return [
+    ...(clan.returnerLookup === "failed" ? ["CWL returners unknown (lookup failed)"] : []),
+    ...returnerNotes(clan),
+  ];
+}
+
 function returnerNotes(clan: CompoFillClanResult): string[] {
   const returning = clan.returnerPlayerTags.length;
   const slots = clan.remainingSlots ?? 0;
@@ -475,7 +506,7 @@ function buildFillSectionSources(input: {
       };
       // A clan the plan completes has no Remaining Open Slots line, so its return warnings are shown here, once.
       const warnings =
-        clan.remainingSlots === 0 && listed.includes(incoming[0]!) ? returnerNotes(clan) : [];
+        clan.remainingSlots === 0 && listed.includes(incoming[0]!) ? returnerWarnings(clan) : [];
       sections.push({
         sectionName: conditional ? CONDITIONAL_MOVES_SECTION : "Recommended Moves",
         lines: [
@@ -514,7 +545,8 @@ function buildFillSectionSources(input: {
             ? [notComparableText(clan.notComparableReason)]
             : []),
           ...[formatStillNeeded(clan)].filter((text): text is string => Boolean(text)),
-          ...returnerNotes(clan),
+          ...(clan.returnerLookup === "ok" && clan.detectedReturnerCount === 0 ? ["no CWL returners detected"] : []),
+          ...returnerWarnings(clan),
         ].join(" | "),
       ),
     });
@@ -789,13 +821,13 @@ function buildCompoFillRefreshWarning(input: {
   return `Refresh warning: ${parts.join(" and ")} failed to update.`;
 }
 
-const yieldToEventLoop = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
-
 /** Purpose: read and render DB-backed compo fill recommendations without any live CoC API calls. */
 export class CompoFillService {
   constructor(
-    private readonly references: Pick<CompoOperationalReferenceService, "load"> = new CompoOperationalReferenceService(),
+    private readonly references: Pick<CompoOperationalReferenceService, "load"> &
+      Partial<Pick<CompoOperationalReferenceService, "identity">> = new CompoOperationalReferenceService(),
     private readonly scheme: CompoWeightScheme = ACTIVE_COMPO_WEIGHT_SCHEME,
+    private readonly runtime: CompoFillRuntime<CompoFillCachedResult> = sharedCompoFillRuntime,
   ) {}
 
   async readFill(
@@ -843,6 +875,87 @@ export class CompoFillService {
       clanBadgeRows.map((row) => [normalizeLinkTag(String(row.tag ?? "")), row.clanBadge] as const),
     );
     const clans = await this.buildClanInputs(guild, context);
+    const evidence = createHash("sha256")
+      .update(
+        JSON.stringify([
+          this.scheme.version,
+          context.trackedClanTags,
+          clans,
+          fillers.map((row) => [row.tag, row.name, row.weight, row.weightSource, row.clanState, row.clanTag, row.clanName, row.discordUserId]),
+          [...badges],
+        ]),
+      )
+      .digest("hex");
+    const owner = userId ? `${guild ?? "DM"}:${userId}` : null;
+
+    // Only a page change may reuse a result, and only while the evidence and the reference are unchanged.
+    let rendering =
+      owner && typeof options?.pageIndex === "number" ? await this.recallRendering(owner, evidence) : null;
+    if (!rendering) {
+      // Loaded once and only when a proven vacancy exists; the same population serves every clan and step.
+      const hasVacancy = clans.some(
+        (clan) => clan.completion.membership === "confirmed" && clan.completion.members.length < COMPO_ROSTER_SIZE,
+      );
+      const calculate = () =>
+        this.calculate({ trackedClanTags: context.trackedClanTags, clans, fillers, badges, hasVacancy });
+      if (hasVacancy) {
+        const identity = (await this.references.identity?.()) ?? null;
+        rendering = await this.runtime.run(identity ? `${guild ?? "DM"}:${identity}:${evidence}` : null, calculate);
+      } else {
+        rendering = await calculate();
+      }
+      if (owner) {
+        if (rendering.reference) this.runtime.remember(owner, { evidence, rendering });
+        else this.runtime.forget(owner);
+      }
+    } else {
+      logFillStage("page_reused", { guildId: guild ?? "DM" });
+    }
+
+    const pageCount = Math.max(1, rendering.pages.length);
+    const pageIndex = Math.min(pageCount - 1, Math.max(0, Math.trunc(options?.pageIndex ?? 0)));
+    const embed = new EmbedBuilder()
+      .setTitle(FILL_EMBED_TITLE)
+      .setColor(0x57f287)
+      .setDescription(rendering.description)
+      .setFooter({ text: `Page ${pageIndex + 1}/${pageCount}` });
+    for (const field of (rendering.pages[pageIndex]?.fields ?? []).slice(0, FILL_PAGE_FIELD_LIMIT)) {
+      embed.addFields({ ...field });
+    }
+
+    return {
+      content: "",
+      embeds: [embed],
+      components: buildFillRefreshComponents({ userId, pageIndex, pageCount }),
+      trackedClanTags: context.trackedClanTags,
+      destinationClanCount: rendering.destinationClanCount,
+      plannedMoveCount: rendering.plannedMoveCount,
+      availableFillerCount: rendering.availableFillerCount,
+      pageIndex,
+      pageCount,
+    };
+  }
+
+  /** Purpose: the requester's retained rendering, only if a recalculation would read the same evidence. */
+  private async recallRendering(owner: string, evidence: string): Promise<CompoFillRendering | null> {
+    const cached = this.runtime.recall(owner);
+    const used = cached?.rendering.reference;
+    if (!cached || !used || cached.evidence !== evidence) return null;
+    const producedAt = new Date(used.producedAt);
+    const now = new Date();
+    if (isNativeReferenceExpired(producedAt, now) || nativeReferenceAgeDays(producedAt, now) !== used.ageDays) return null;
+    // Disablement, rollback and withdrawal all change or remove the identity.
+    return (await this.references.identity?.()) === used.identity ? cached.rendering : null;
+  }
+
+  private async calculate(input: {
+    trackedClanTags: string[];
+    clans: CompoFillClanInput[];
+    fillers: FillerAccountViewRow[];
+    badges: Map<string, string | null>;
+    hasVacancy: boolean;
+  }): Promise<CompoFillRendering> {
+    const { clans, fillers, badges } = input;
     const clanHeadersByTag = new Map(
       clans.map((clan) => [
         normalizeLinkTag(clan.clanTag),
@@ -854,12 +967,7 @@ export class CompoFillService {
         },
       ] as const),
     );
-
-    // Loaded once and only when a proven vacancy exists; the same population serves every clan and step.
-    const hasVacancy = clans.some(
-      (clan) => clan.completion.membership === "confirmed" && clan.completion.members.length < COMPO_ROSTER_SIZE,
-    );
-    const reference = hasVacancy ? await this.references.load() : null;
+    const reference = input.hasVacancy ? await this.references.load() : null;
 
     const allocation = await measureFillStage({
       stage: "build_plan",
@@ -868,10 +976,10 @@ export class CompoFillService {
         allocateCompoFill({
           population: reference?.status === "ELIGIBLE" ? reference.population : null,
           clans,
-          trackedClanTags: context.trackedClanTags,
+          trackedClanTags: input.trackedClanTags,
           fillers: fillers.map(buildFillerCandidate),
           scheme: this.scheme,
-          pause: yieldToEventLoop,
+          pause: createCompoFillPause(),
         }),
       completeDetail: (result) => ({
         policy: result.policyVersion,
@@ -893,26 +1001,21 @@ export class CompoFillService {
         clanHeadersByTag,
       }),
     });
-    const pageIndex = Math.min(pages.pages.length - 1, Math.max(0, Math.trunc(options?.pageIndex ?? 0)));
-    const embed = new EmbedBuilder()
-      .setTitle(FILL_EMBED_TITLE)
-      .setColor(0x57f287)
-      .setDescription(pages.description)
-      .setFooter({ text: `Page ${pageIndex + 1}/${Math.max(1, pages.pages.length)}` });
-    for (const field of (pages.pages[pageIndex]?.fields ?? []).slice(0, FILL_PAGE_FIELD_LIMIT)) {
-      embed.addFields(field);
-    }
-
+    const provenance = reference?.status === "ELIGIBLE" ? reference.population.provenance : null;
     return {
-      content: "",
-      embeds: [embed],
-      components: buildFillRefreshComponents({ userId, pageIndex, pageCount: pages.pages.length }),
-      trackedClanTags: context.trackedClanTags,
+      description: pages.description,
+      pages: pages.pages,
       destinationClanCount: allocation.clans.filter((clan) => (clan.vacancyCount ?? 0) > 0).length,
       plannedMoveCount: allocation.moves.length,
       availableFillerCount: allocation.moves.length + allocation.unused.length,
-      pageIndex,
-      pageCount: pages.pages.length,
+      reference:
+        provenance && reference?.status === "ELIGIBLE"
+          ? {
+              identity: `${provenance.generationId}:${provenance.fenceToken}`,
+              producedAt: provenance.evaluationAtIso,
+              ageDays: reference.ageDays,
+            }
+          : null,
     };
   }
 
@@ -942,11 +1045,19 @@ export class CompoFillService {
           return null;
         })
       : null;
-    return clans.map((clan) => ({
-      ...clan,
-      returnerPlayerTags: returners?.get(clan.clanTag)?.returners.map((member) => member.playerTag) ?? [],
-      unverifiedAbsentees: returners?.get(clan.clanTag)?.unverifiedCount ?? null,
-    }));
+    const lookedUp = new Set(incomplete.map((clan) => clan.clanTag));
+    return clans.map((clan) => {
+      if (!lookedUp.has(clan.clanTag)) return clan;
+      if (!returners) return { ...clan, returnerLookup: "failed" as const };
+      // A successful lookup without an entry detected nobody.
+      const found = returners.get(clan.clanTag);
+      return {
+        ...clan,
+        returnerLookup: "ok" as const,
+        returnerPlayerTags: found?.returners.map((member) => member.playerTag) ?? [],
+        unverifiedAbsentees: found?.unverifiedCount ?? 0,
+      };
+    });
   }
 
   async refreshFill(
@@ -969,13 +1080,16 @@ export class CompoFillService {
 
     const clanSync = new FwaClanMembersSyncService();
     const trackedClanTags = context.trackedClanTags;
+    // Concurrent refreshes of one guild join the running sync rather than repeating its live calls.
     const clanRefreshPromise =
       trackedClanTags.length > 0
-        ? clanSync.refreshCurrentClanMembersForClanTags(trackedClanTags, {
-            cocService: cocService ?? undefined,
-            concurrency: Math.max(1, Math.trunc(options?.clanConcurrency ?? 4)),
-            now: options?.now,
-          })
+        ? this.runtime.share(`clans:${guild ?? "DM"}`, () =>
+            clanSync.refreshCurrentClanMembersForClanTags(trackedClanTags, {
+              cocService: cocService ?? undefined,
+              concurrency: Math.max(1, Math.trunc(options?.clanConcurrency ?? 4)),
+              now: options?.now,
+            }),
+          )
         : Promise.resolve({
             clanCount: 0,
             rowCount: 0,
@@ -992,13 +1106,15 @@ export class CompoFillService {
     ];
     const fillerRefreshPromise =
       fillerTags.length > 0
-        ? playerCurrentService.refreshCurrentPlayersFromLiveTags({
-            playerTags: fillerTags,
-            cocService,
-            concurrency: Math.max(1, Math.trunc(options?.fillerConcurrency ?? 4)),
-            source: "live_refresh",
-            now: options?.now,
-          })
+        ? this.runtime.share(`fillers:${guild ?? "DM"}`, () =>
+            playerCurrentService.refreshCurrentPlayersFromLiveTags({
+              playerTags: fillerTags,
+              cocService,
+              concurrency: Math.max(1, Math.trunc(options?.fillerConcurrency ?? 4)),
+              source: "live_refresh",
+              now: options?.now,
+            }),
+          )
         : Promise.resolve({
             playerCount: 0,
             successCount: 0,
@@ -1027,10 +1143,8 @@ export class CompoFillService {
       );
     }
 
-    const render = await this.readFill(guild, {
-      userId: options?.userId ?? null,
-      pageIndex: 0,
-    });
+    // No page index: a refresh always recalculates.
+    const render = await this.readFill(guild, { userId: options?.userId ?? null });
 
     return {
       ...render,

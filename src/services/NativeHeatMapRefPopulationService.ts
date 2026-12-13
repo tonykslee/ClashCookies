@@ -37,6 +37,8 @@ export type NativeReferencePopulationResult =
 
 type Provenance = { RAW: number; DEFERRED: number; ESTIMATED: number; UNRESOLVED: number };
 
+const OBSERVATIONS_PER_STEP = 10;
+
 function matchesProvenance(value: unknown, counts: Provenance): boolean {
   const persisted = (value ?? {}) as Partial<Provenance>;
   return (Object.keys(counts) as (keyof Provenance)[]).every((key) => persisted[key] === counts[key]);
@@ -44,6 +46,16 @@ function matchesProvenance(value: unknown, counts: Provenance): boolean {
 
 export class NativeHeatMapRefPopulationService {
   constructor(private readonly db: PopulationDb = prisma) {}
+
+  /** Purpose: `generationId:fenceToken` of the current head, or null without one. One indexed read. */
+  async readHeadIdentity(): Promise<string | null> {
+    const head = await this.db.nativeHeatMapReferenceHead.findUnique({
+      where: {
+        profileId_policyVersion: { profileId: NATIVE_REFERENCE_PROFILE_ID, policyVersion: NATIVE_REFERENCE_POLICY_VERSION },
+      },
+    });
+    return head?.generationId ? `${head.generationId}:${head.fenceToken}` : null;
+  }
 
   /**
    * Purpose: load the population once per request. Any difference between the retained evidence and what the generation
@@ -100,7 +112,9 @@ export class NativeHeatMapRefPopulationService {
         },
       });
       const byId = new Map(observations.map((row) => [row.id, row]));
-      for (const row of batch) {
+      for (const [index, row] of batch.entries()) {
+        // Verifying a batch is CPU work; let other events in between small groups of rosters.
+        if (index % OBSERVATIONS_PER_STEP === 0) await new Promise<void>((resolve) => setImmediate(resolve));
         const observation = byId.get(row.observationId);
         // The stored fingerprint only counts if the stored members still produce it.
         if (
