@@ -77,6 +77,7 @@ function compareCurrentEventSummaries(
 async function resolveCurrentCwlEventSummariesForClanTags(input: {
   clanTags: string[];
   season?: string | null;
+  db?: Pick<Prisma.TransactionClient, "cwlEventClan">;
 }): Promise<Map<string, CwlCurrentEventSummary>> {
   const clanTags = [
     ...new Set(
@@ -89,7 +90,7 @@ async function resolveCurrentCwlEventSummariesForClanTags(input: {
 
   const requestedSeason = String(input.season ?? "").trim() || null;
 
-  const rows = await prisma.cwlEventClan.findMany({
+  const rows = await (input.db ?? prisma).cwlEventClan.findMany({
     where: {
       clanTag: { in: clanTags },
       isCurrent: true,
@@ -403,11 +404,13 @@ async function resolveCwlEventForClan(input: {
 /** Purpose: resolve the current CWL event for one clan from the authoritative current pointer. */
 async function resolveCurrentCwlEventForClan(input: {
   clanTag: string;
+  db?: Pick<Prisma.TransactionClient, "cwlEventClan">;
 }) {
   const clanTag = normalizeClanTag(input.clanTag);
   if (!clanTag) return null;
   const currentEvents = await resolveCurrentCwlEventSummariesForClanTags({
     clanTags: [clanTag],
+    db: input.db,
   });
   return currentEvents.get(clanTag) ?? null;
 }
