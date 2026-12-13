@@ -1387,6 +1387,342 @@
           }
         ]
       }
+    },
+    "/api/v1/cwl/clans/{tag}/rotation": {
+      "get": {
+        "operationId": "getCwlRotation",
+        "summary": "Active CWL rotation plan",
+        "description": "Planned lineups of the current event. With `day`, also what was observed that day. Requires the member key and a `rosters:read:member` delegation from a member holding a role approved for CWL data. The route answers 404 until that allowlist is configured.",
+        "security": [
+          {
+            "memberServiceKey": [],
+            "rosterIdentity": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Active CWL rotation plan",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CwlRotationResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "description": "Missing, invalid or revoked member key, or missing, invalid, expired or reused identity delegation.",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string",
+                  "const": "Bearer"
+                }
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "414": {
+            "$ref": "#/components/responses/UriTooLong"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "431": {
+            "$ref": "#/components/responses/HeadersTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          }
+        },
+        "parameters": [
+          {
+            "name": "tag",
+            "in": "path",
+            "required": true,
+            "description": "Tracked CWL clan tag without `#`.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9]{1,15}$"
+            }
+          },
+          {
+            "name": "day",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 7
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/cwl/clans/{tag}/round": {
+      "get": {
+        "operationId": "getCwlRound",
+        "summary": "Observed current CWL round",
+        "description": "Stored current round, attack usage and the overlapping next preparation. Requires the member key and a `rosters:read:member` delegation from a member holding a role approved for CWL data. The route answers 404 until that allowlist is configured.",
+        "security": [
+          {
+            "memberServiceKey": [],
+            "rosterIdentity": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Observed current CWL round",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CwlRoundResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "description": "Missing, invalid or revoked member key, or missing, invalid, expired or reused identity delegation.",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string",
+                  "const": "Bearer"
+                }
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "414": {
+            "$ref": "#/components/responses/UriTooLong"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "431": {
+            "$ref": "#/components/responses/HeadersTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          }
+        },
+        "parameters": [
+          {
+            "name": "tag",
+            "in": "path",
+            "required": true,
+            "description": "Tracked CWL clan tag without `#`.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9]{1,15}$"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/cwl/clans/{tag}/participants": {
+      "get": {
+        "operationId": "getCwlParticipants",
+        "summary": "Observed CWL season roster",
+        "description": "Players observed in the current event's season roster, signed up or not. Requires the member key and a `rosters:read:member` delegation from a member holding a role approved for CWL data. The route answers 404 until that allowlist is configured.",
+        "security": [
+          {
+            "memberServiceKey": [],
+            "rosterIdentity": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Observed CWL season roster",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CwlParticipantsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "description": "Missing, invalid or revoked member key, or missing, invalid, expired or reused identity delegation.",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string",
+                  "const": "Bearer"
+                }
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "414": {
+            "$ref": "#/components/responses/UriTooLong"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "431": {
+            "$ref": "#/components/responses/HeadersTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          }
+        },
+        "parameters": [
+          {
+            "name": "tag",
+            "in": "path",
+            "required": true,
+            "description": "Tracked CWL clan tag without `#`.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9]{1,15}$"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 512
+            }
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -2962,6 +3298,508 @@
               "null"
             ],
             "description": "Pass unchanged as `cursor` for the next page. Null marks the end."
+          }
+        }
+      },
+      "CwlClan": {
+        "type": "object",
+        "required": [
+          "tag",
+          "name"
+        ],
+        "properties": {
+          "tag": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "CwlLineupEntry": {
+        "type": "object",
+        "required": [
+          "tag",
+          "name",
+          "townHall",
+          "mapPosition",
+          "attacksUsed",
+          "attacksAvailable",
+          "attacksRemaining"
+        ],
+        "properties": {
+          "tag": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "townHall": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "mapPosition": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "attacksUsed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Null during preparation or when the stored counts are impossible."
+          },
+          "attacksAvailable": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Total attack allowance for the war, not what is left. Null when it disagrees with the stored round allowance."
+          },
+          "attacksRemaining": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Only when the stored start and end times are valid, the observation was made between them and the end has not passed."
+          }
+        }
+      },
+      "CwlRound": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "required": [
+          "roundDay",
+          "phase",
+          "opponent",
+          "preparationStartsAt",
+          "startsAt",
+          "endsAt",
+          "freshness",
+          "lineupFreshness",
+          "teamSize",
+          "lineupComplete",
+          "attacksUsed",
+          "attacksAvailable",
+          "attacksRemaining",
+          "lineup"
+        ],
+        "properties": {
+          "roundDay": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 7
+          },
+          "phase": {
+            "type": "string",
+            "enum": [
+              "preparation",
+              "battle_day",
+              "ended",
+              "unknown"
+            ]
+          },
+          "opponent": {
+            "type": "object",
+            "required": [
+              "tag",
+              "name"
+            ],
+            "properties": {
+              "tag": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "preparationStartsAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "startsAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "endsAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "freshness": {
+            "$ref": "#/components/schemas/ObservationFreshness",
+            "description": "Age of the stored round header."
+          },
+          "lineupFreshness": {
+            "$ref": "#/components/schemas/ObservationFreshness",
+            "description": "Age of the lineup and attack counts. Always unknown for a completed round, whose members carry no observation timestamp."
+          },
+          "teamSize": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "lineupComplete": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "False when the stored lineup does not match the team size; null when the team size is not stored."
+          },
+          "attacksUsed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Total, only for a complete lineup with valid counts."
+          },
+          "attacksAvailable": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Total allowance, under the same rule."
+          },
+          "attacksRemaining": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Total left, only inside an open battle day."
+          },
+          "lineup": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CwlLineupEntry"
+            }
+          }
+        }
+      },
+      "CwlPlanDay": {
+        "type": "object",
+        "required": [
+          "roundDay",
+          "lineupSize",
+          "planned"
+        ],
+        "properties": {
+          "roundDay": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 7
+          },
+          "lineupSize": {
+            "type": "integer"
+          },
+          "planned": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "tag",
+                "name",
+                "assignment"
+              ],
+              "properties": {
+                "tag": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "assignment": {
+                  "type": "string",
+                  "enum": [
+                    "starting",
+                    "substitute"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "CwlRotationResponse": {
+        "type": "object",
+        "required": [
+          "apiVersion",
+          "season",
+          "clan",
+          "eventInstanceId",
+          "status",
+          "plan",
+          "days",
+          "observed"
+        ],
+        "properties": {
+          "apiVersion": {
+            "const": "v1"
+          },
+          "season": {
+            "type": "string",
+            "description": "Current CWL season, YYYY-MM (UTC)."
+          },
+          "clan": {
+            "$ref": "#/components/schemas/CwlClan"
+          },
+          "eventInstanceId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The clan's current event for this season, or null."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "no_event",
+              "no_plan",
+              "planned"
+            ]
+          },
+          "plan": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "version",
+              "createdAt"
+            ],
+            "properties": {
+              "version": {
+                "type": "integer"
+              },
+              "createdAt": {
+                "type": "string",
+                "format": "date-time"
+              }
+            }
+          },
+          "days": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CwlPlanDay"
+            },
+            "maxItems": 7
+          },
+          "observed": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "roundDay",
+              "status",
+              "source",
+              "round"
+            ],
+            "properties": {
+              "roundDay": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 7
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "observed",
+                  "unknown"
+                ]
+              },
+              "source": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "current_round",
+                  "completed_round",
+                  "preparation_snapshot",
+                  null
+                ]
+              },
+              "round": {
+                "$ref": "#/components/schemas/CwlRound"
+              }
+            }
+          }
+        }
+      },
+      "CwlRoundResponse": {
+        "type": "object",
+        "required": [
+          "apiVersion",
+          "season",
+          "clan",
+          "eventInstanceId",
+          "status",
+          "round",
+          "nextPreparation"
+        ],
+        "properties": {
+          "apiVersion": {
+            "const": "v1"
+          },
+          "season": {
+            "type": "string",
+            "description": "Current CWL season, YYYY-MM (UTC)."
+          },
+          "clan": {
+            "$ref": "#/components/schemas/CwlClan"
+          },
+          "eventInstanceId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The clan's current event for this season, or null."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "no_event",
+              "unknown",
+              "preparation",
+              "battle_day",
+              "ended"
+            ]
+          },
+          "round": {
+            "$ref": "#/components/schemas/CwlRound"
+          },
+          "nextPreparation": {
+            "$ref": "#/components/schemas/CwlRound"
+          }
+        }
+      },
+      "CwlParticipantsResponse": {
+        "type": "object",
+        "required": [
+          "apiVersion",
+          "season",
+          "clan",
+          "eventInstanceId",
+          "status",
+          "freshness",
+          "participantCount",
+          "participants",
+          "nextCursor"
+        ],
+        "properties": {
+          "apiVersion": {
+            "const": "v1"
+          },
+          "season": {
+            "type": "string",
+            "description": "Current CWL season, YYYY-MM (UTC)."
+          },
+          "clan": {
+            "$ref": "#/components/schemas/CwlClan"
+          },
+          "eventInstanceId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The clan's current event for this season, or null."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "no_event",
+              "unknown",
+              "observed"
+            ]
+          },
+          "freshness": {
+            "$ref": "#/components/schemas/ObservationFreshness"
+          },
+          "participantCount": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "participants": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "tag",
+                "name",
+                "townHall",
+                "observedLineupDays",
+                "lastObservedRoundDay"
+              ],
+              "properties": {
+                "tag": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "townHall": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "observedLineupDays": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Days observed in a lineup so far."
+                },
+                "lastObservedRoundDay": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                }
+              }
+            },
+            "maxItems": 100
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       }

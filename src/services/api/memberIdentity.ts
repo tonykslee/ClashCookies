@@ -89,14 +89,15 @@ export function resolveMemberApiConfig(
 }
 
 /**
- * Purpose: read the separate role allowlist that enables member-restricted roster reads. Unset keeps
- * them off; a bad value disables them without affecting self context.
+ * Purpose: read one explicit disclosure allowlist. Roster and CWL reads are approved separately.
+ * Unset keeps those routes off; a bad value disables them without affecting other routes.
  */
-export function resolveRosterRoleIds(
+export function resolveDisclosureRoleIds(
   env: NodeJS.ProcessEnv,
+  name: "DUSK_API_ROSTER_ROLE_IDS" | "DUSK_API_CWL_ROLE_IDS",
   guildId: string,
 ): readonly string[] | "invalid_config" | null {
-  const raw = env.DUSK_API_ROSTER_ROLE_IDS;
+  const raw = env[name];
   if (raw === undefined || !raw.trim()) return null;
   const roleIds = [...new Set(raw.split(",").map((id) => id.trim()))];
   return roleIds.length <= 32 && roleIds.every((id) => id !== guildId && SNOWFLAKE.test(id))

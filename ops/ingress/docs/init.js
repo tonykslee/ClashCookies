@@ -22,6 +22,9 @@
         "/api/v1/clans/{tag}/members",
         "/api/v1/rosters",
         "/api/v1/rosters/{id}",
+        "/api/v1/cwl/clans/{tag}/rotation",
+        "/api/v1/cwl/clans/{tag}/round",
+        "/api/v1/cwl/clans/{tag}/participants",
       ];
       // Keep the private operations visible without collecting their server-side credentials.
       privatePaths.forEach(function (path) {

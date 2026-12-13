@@ -7,6 +7,7 @@ Read-only, server-to-server API served by the Dusk bot process. Tracking issue: 
 - Synthetic examples for [commands](examples/commands.json), [FWA layouts](examples/fwa-layouts.json), and [member context](examples/member-context.json)
 - [Rising Dawn member integration](member-context.md) includes the Vercel adapter, ownership checks, and activation requirements
 - [Clans and rosters](clans-and-rosters.md) covers the directory and roster reads, their evidence rules and Vercel examples
+- [CWL](cwl.md) covers rotation, current round and participant reads, their separate approval and Vercel example
 
 The hosted base URL is `https://api.duskhq.xyz/api/v1`. The listener is off by default. Member context requires its own credentials and authorized activation through the existing [HTTPS ingress runbook](../runbooks/dusk-api-https-ingress.md).
 
@@ -34,8 +35,9 @@ Keep credentials in server-side secrets. Authentication failures return `401`. T
 | `GET /api/v1/clans?type=fwa\|cwl` | Tracked clan directory ([details](clans-and-rosters.md)) |
 | `GET /api/v1/clans/{tag}/members` | Member-restricted persisted clan roster |
 | `GET /api/v1/rosters`, `GET /api/v1/rosters/{id}` | Member-restricted published roster index and detail |
+| `GET /api/v1/cwl/clans/{tag}/rotation\|round\|participants` | Member-restricted CWL plan, observed round and season roster ([details](cwl.md)) |
 
-Every request requires a scoped bearer key. Member context and the member-restricted roster routes additionally require a signed `Dusk-Identity` header.
+Every request requires a scoped bearer key. Member context and the member-restricted roster and CWL routes additionally require a signed `Dusk-Identity` header.
 
 ## Frontend integration
 
@@ -108,6 +110,7 @@ Handle these cases:
 | `DUSK_MEMBER_API_SIGNING_SECRET` | unset | Independent HS256 signing secret for Vercel's identity assertions |
 | `DUSK_MEMBER_API_ROLE_IDS` | unset | Comma-separated Discord role IDs approved for disclosure in the existing `GUILD_ID` |
 | `DUSK_API_ROSTER_ROLE_IDS` | unset | Comma-separated role IDs allowed to read rosters. Unset keeps those routes off |
+| `DUSK_API_CWL_ROLE_IDS` | unset | Comma-separated role IDs allowed to read CWL data. Unset keeps those routes off |
 
 Generate a key:
 
@@ -137,4 +140,4 @@ Inside a container, the loopback default is reachable only from within that cont
 | URL / headers | 1024 characters / 8 KiB |
 | Request body | not accepted |
 
-Each request logs `[dusk-api] event=request` with request ID, route, status, code and duration. HTTP 5xx and partial source failures use `warn`. Routes are labeled `commands`, `fwa_layouts`, `clans`, `members_me`, `clan_members`, `rosters` or `roster_detail`, never with a tag or ID. The `members_me` route can report `unavailable_sources` as a fixed list of `discord`, `links` or `profiles`. Partial failures count as failures in the existing `dusk_api` telemetry rollup even when the response includes useful evidence. Logs omit credentials, Discord and player identifiers, query values, addresses and payloads.
+Each request logs `[dusk-api] event=request` with request ID, route, status, code and duration. HTTP 5xx and partial source failures use `warn`. Routes are labeled `commands`, `fwa_layouts`, `clans`, `members_me`, `clan_members`, `rosters`, `roster_detail`, `cwl_rotation`, `cwl_round` or `cwl_participants`, never with a tag or ID. The `members_me` route can report `unavailable_sources` as a fixed list of `discord`, `links` or `profiles`. Partial failures count as failures in the existing `dusk_api` telemetry rollup even when the response includes useful evidence. Logs omit credentials, Discord and player identifiers, query values, addresses and payloads.

@@ -20,14 +20,15 @@ import {
   type MemberContextDependencies,
 } from "./memberContextResource";
 import { buildClanDirectoryResponse, parseClanDirectoryQuery } from "./clanResource";
-import { matchRosterRoute, type RosterRoute } from "./rosterRoutes";
+import { matchCwlRoute } from "./cwlRoutes";
+import { matchRosterRoute, type MemberRestrictedRoute } from "./rosterRoutes";
 import {
   createMemberCursor,
   createMemberIdentityVerifier,
   MEMBER_CONTEXT_PATH,
   MEMBER_IDENTITY_HEADER,
   resolveMemberApiConfig,
-  resolveRosterRoleIds,
+  resolveDisclosureRoleIds,
   ROSTER_IDENTITY_SCOPE,
   type MemberApiConfig,
 } from "./memberIdentity";
@@ -67,7 +68,8 @@ export type DuskApiRequestLog = {
   requestId: string;
   route:
     | "commands" | "fwa_layouts" | "clans" | "members_me"
-    | "clan_members" | "rosters" | "roster_detail" | "unmatched";
+    | "clan_members" | "rosters" | "roster_detail"
+    | "cwl_rotation" | "cwl_round" | "cwl_participants" | "unmatched";
   status: number;
   code: ApiErrorCode | "ok";
   durationMs: number;
@@ -80,11 +82,12 @@ export type DuskApiDependencies = {
   commands: readonly Command[];
   limits?: Partial<DuskApiLimits>;
   layoutsReader?: FwaLayoutsReader;
-  /** Member-restricted roster routes exist only when `rosterRoleIds` is configured. */
+  /** Member-restricted roster and CWL routes exist only when their own allowlist is configured. */
   memberContext?: {
     config: MemberApiConfig;
     readers: MemberContextDependencies;
     rosterRoleIds?: readonly string[];
+    cwlRoleIds?: readonly string[];
   };
   now?: () => Date;
   recordRequest?: (entry: DuskApiRequestLog) => void;
@@ -250,21 +253,26 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
     }
   }
 
-  /** Purpose: serve a roster route only after a fresh check of an approved guild role. */
-  async function readForApprovedMember(route: RosterRoute, params: URLSearchParams, userId: string) {
-    const { config, readers, rosterRoleIds = [] } = memberContext!;
+  /** Purpose: serve a restricted route only after a fresh check of a role approved for that data. */
+  async function readForApprovedMember(route: MemberRestrictedRoute, params: URLSearchParams, userId: string) {
+    const { config, readers, rosterRoleIds = [], cwlRoleIds = [] } = memberContext!;
+    const cwl = route.disclosure === "cwl";
     const read = route.prepare(params, config.guildId);
     return runBounded(async () => {
       const membership = await readMembership(readers.client, {
-        guildId: config.guildId, userId, roleIds: rosterRoleIds, now,
+        guildId: config.guildId, userId, roleIds: cwl ? cwlRoleIds : rosterRoleIds, now,
       }).catch(() => null);
       if (!membership || membership.status === "unavailable") {
         throw new ApiError(503, "data_unavailable", "Membership could not be verified.");
       }
       if (membership.status !== "member" || membership.roles.length === 0) {
-        throw new ApiError(403, "forbidden", "This member may not read rosters.");
+        throw new ApiError(403, "forbidden", `This member may not read ${cwl ? "CWL data" : "rosters"}.`);
       }
-      return readOrUnavailable("roster_read_failed", "Roster data is temporarily unavailable.", () => read(now()));
+      return readOrUnavailable(
+        cwl ? "cwl_read_failed" : "roster_read_failed",
+        `${cwl ? "CWL" : "Roster"} data is temporarily unavailable.`,
+        () => read(now()),
+      );
     });
   }
 
@@ -366,11 +374,13 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
       }
       const pathname = target.split("?")[0];
       const isMemberRoute = pathname === MEMBER_CONTEXT_PATH;
-      const rosterRoute = memberContext?.rosterRoleIds?.length ? matchRosterRoute(pathname) : null;
+      const restrictedRoute =
+        (memberContext?.rosterRoleIds?.length ? matchRosterRoute(pathname) : null) ??
+        (memberContext?.cwlRoleIds?.length ? matchCwlRoute(pathname) : null);
       if (isMemberRoute) route = "members_me";
-      if (rosterRoute) route = rosterRoute.name;
-      authorize(request, isMemberRoute || rosterRoute !== null);
-      if ((isMemberRoute || rosterRoute) && memberContext && memberAuthorization) {
+      if (restrictedRoute) route = restrictedRoute.name;
+      authorize(request, isMemberRoute || restrictedRoute !== null);
+      if ((isMemberRoute || restrictedRoute) && memberContext && memberAuthorization) {
         if (request.method !== "GET") {
           throw new ApiError(405, "method_not_allowed", "Only GET is supported.", { Allow: "GET" });
         }
@@ -378,12 +388,12 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
         const userId = memberAuthorization.verifyIdentity(
           tokens?.length === 1 ? tokens[0] : undefined,
           now(),
-          rosterRoute ? ROSTER_IDENTITY_SCOPE : undefined,
+          restrictedRoute ? ROSTER_IDENTITY_SCOPE : undefined,
         );
         if (!userId) rejectAuthentication();
-        if (rosterRoute) {
+        if (restrictedRoute) {
           const params = new URLSearchParams(target.slice(pathname.length));
-          body = `${JSON.stringify(await readForApprovedMember(rosterRoute, params, userId))}\n`;
+          body = `${JSON.stringify(await readForApprovedMember(restrictedRoute, params, userId))}\n`;
         } else {
           const cursor = createMemberCursor(memberContext.config, userId);
           const after = cursor.decode(target);
@@ -500,17 +510,23 @@ export function startDuskApiServer(
   if (memberConfig === "invalid_config" || (memberConfig && !client)) {
     dozzleLog.warn("[dusk-api] event=member_context_disabled reason=invalid_config");
   }
-  const rosterRoleIds = memberConfig && memberConfig !== "invalid_config"
-    ? resolveRosterRoleIds(env, memberConfig.guildId)
-    : null;
-  if (rosterRoleIds === "invalid_config") {
-    dozzleLog.warn("[dusk-api] event=roster_access_disabled reason=invalid_config");
-  }
+  /** Purpose: read one disclosure allowlist, reporting a bad value without its content. */
+  const roleIdsFor = (
+    name: "DUSK_API_ROSTER_ROLE_IDS" | "DUSK_API_CWL_ROLE_IDS",
+    disabledEvent: "roster_access_disabled" | "cwl_access_disabled",
+    guildId: string,
+  ): readonly string[] | undefined => {
+    const roleIds = resolveDisclosureRoleIds(env, name, guildId);
+    if (roleIds !== "invalid_config") return roleIds ?? undefined;
+    dozzleLog.warn(`[dusk-api] event=${disabledEvent} reason=invalid_config`);
+    return undefined;
+  };
   const memberContext = memberConfig && memberConfig !== "invalid_config" && client
     ? {
         config: memberConfig,
         readers: { client },
-        rosterRoleIds: rosterRoleIds && rosterRoleIds !== "invalid_config" ? rosterRoleIds : undefined,
+        rosterRoleIds: roleIdsFor("DUSK_API_ROSTER_ROLE_IDS", "roster_access_disabled", memberConfig.guildId),
+        cwlRoleIds: roleIdsFor("DUSK_API_CWL_ROLE_IDS", "cwl_access_disabled", memberConfig.guildId),
       }
     : undefined;
   const server = createDuskApiServer({ keys: config.keys, commands, memberContext });

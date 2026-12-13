@@ -1,0 +1,98 @@
+{
+  "apiVersion": "v1",
+  "season": "2026-12",
+  "clan": {
+    "tag": "#PQLG0289",
+    "name": "Synthetic Dawn"
+  },
+  "eventInstanceId": "synthetic-event-december",
+  "status": "battle_day",
+  "round": {
+    "roundDay": 3,
+    "phase": "battle_day",
+    "opponent": {
+      "tag": "#QGRJ0289",
+      "name": "Synthetic Rival"
+    },
+    "preparationStartsAt": "2026-12-04T06:00:00.000Z",
+    "startsAt": "2026-12-05T06:00:00.000Z",
+    "endsAt": "2026-12-06T06:00:00.000Z",
+    "freshness": {
+      "status": "fresh",
+      "observedAt": "2026-12-05T17:00:00.000Z"
+    },
+    "lineupFreshness": {
+      "status": "fresh",
+      "observedAt": "2026-12-05T17:00:00.000Z"
+    },
+    "teamSize": 2,
+    "lineupComplete": true,
+    "attacksUsed": 1,
+    "attacksAvailable": 2,
+    "attacksRemaining": 1,
+    "lineup": [
+      {
+        "tag": "#PYLQ0289",
+        "name": "Synthetic Archer",
+        "townHall": 17,
+        "mapPosition": 1,
+        "attacksUsed": 0,
+        "attacksAvailable": 1,
+        "attacksRemaining": 1
+      },
+      {
+        "tag": "#QGRJ2222",
+        "name": "Synthetic Builder",
+        "townHall": 17,
+        "mapPosition": 2,
+        "attacksUsed": 1,
+        "attacksAvailable": 1,
+        "attacksRemaining": 0
+      }
+    ]
+  },
+  "nextPreparation": {
+    "roundDay": 4,
+    "phase": "preparation",
+    "opponent": {
+      "tag": "#QGRJ0289",
+      "name": "Synthetic Rival"
+    },
+    "preparationStartsAt": "2026-12-05T06:00:00.000Z",
+    "startsAt": "2026-12-06T06:00:00.000Z",
+    "endsAt": "2026-12-07T06:00:00.000Z",
+    "freshness": {
+      "status": "fresh",
+      "observedAt": "2026-12-05T17:00:00.000Z"
+    },
+    "lineupFreshness": {
+      "status": "fresh",
+      "observedAt": "2026-12-05T17:00:00.000Z"
+    },
+    "teamSize": null,
+    "lineupComplete": null,
+    "attacksUsed": null,
+    "attacksAvailable": null,
+    "attacksRemaining": null,
+    "lineup": [
+      {
+        "tag": "#QGRJ2222",
+        "name": "Synthetic Builder",
+        "townHall": 17,
+        "mapPosition": 1,
+        "attacksUsed": null,
+        "attacksAvailable": null,
+        "attacksRemaining": null
+      },
+      {
+        "tag": "#VVVV2222",
+        "name": "Synthetic Cleaner",
+        "townHall": 17,
+        "mapPosition": 2,
+        "attacksUsed": null,
+        "attacksAvailable": null,
+        "attacksRemaining": null
+      }
+    ]
+  }
+}
