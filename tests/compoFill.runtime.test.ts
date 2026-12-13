@@ -5,7 +5,10 @@ import * as actualStateService from "../src/services/CompoActualStateService";
 import * as returnerService from "../src/services/CompoCwlReturnerService";
 import { CompoFillService, type CompoFillCachedResult } from "../src/services/CompoFillService";
 import { CompoFillBusyError, createCompoFillRuntime } from "../src/services/compoFillRuntime";
-import type { CompoOperationalReference } from "../src/services/CompoOperationalReferenceService";
+import {
+  CompoOperationalReferenceService,
+  type CompoOperationalReference,
+} from "../src/services/CompoOperationalReferenceService";
 import * as fillerAccountService from "../src/services/FillerAccountService";
 import { prisma } from "../src/prisma";
 import { referencePopulation, syntheticRosters, syntheticRoster, seededRandom } from "./helpers/compoCompletionFixture";
@@ -58,16 +61,15 @@ function currentReference(): CompoOperationalReference {
 }
 
 function setup() {
-  const state = { ...alliance(), identity: "gen-1:2" as string | null, reference: currentReference() };
+  const state = { ...alliance(), reference: currentReference() };
   vi.spyOn(actualStateService, "loadCompoActualStateContext").mockImplementation(async () => fixtureContext(state.clans));
   vi.spyOn(fillerAccountService, "listFillerAccountsForGuild").mockImplementation(async () => state.fillers as any);
   const load = vi.fn(async () => state.reference);
-  const identity = vi.fn(async () => state.identity);
   let clock = 0;
   const runtime = createCompoFillRuntime<CompoFillCachedResult>({ now: () => clock });
-  const service = new CompoFillService({ load, identity }, undefined, runtime);
+  const service = new CompoFillService({ load }, undefined, runtime);
   const page = (pageIndex?: number, userId = "user-1") => service.readFill("guild-1", { userId, pageIndex });
-  return { state, service, load, page, advance: (ms: number) => (clock += ms) };
+  return { state, service, runtime, load, page, advance: (ms: number) => (clock += ms) };
 }
 
 describe("/compo fill paging", () => {
@@ -78,12 +80,16 @@ describe("/compo fill paging", () => {
     vi.spyOn(returnerService, "loadCompoCwlReturnersByClan").mockResolvedValue(new Map());
   });
 
-  it("serves another page without recalculating while nothing changed", async () => {
+  const calculations = () =>
+    vi.mocked(console.log).mock.calls.filter(([line]) => String(line).includes("stage=build_plan_start")).length;
+
+  it("verifies the reference and serves another page without recalculating while nothing changed", async () => {
     const { load, page } = setup();
     const first = await page();
     expect(first.pageCount).toBeGreaterThan(1);
     const second = await page(1);
-    expect(load).toHaveBeenCalledTimes(1);
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(calculations()).toBe(1);
     expect(second.pageIndex).toBe(1);
     expect(second.plannedMoveCount).toBe(first.plannedMoveCount);
     expect(second.embeds[0]!.toJSON().fields).not.toEqual(first.embeds[0]!.toJSON().fields);
@@ -95,44 +101,105 @@ describe("/compo fill paging", () => {
     const { load, page, advance } = setup();
     await page();
     await page();
-    expect(load).toHaveBeenCalledTimes(2);
+    expect(calculations()).toBe(2);
     await page(1, "user-2");
-    expect(load).toHaveBeenCalledTimes(3);
+    expect(calculations()).toBe(3);
     advance(10 * 60 * 1000);
     await page(1);
+    expect(calculations()).toBe(4);
     expect(load).toHaveBeenCalledTimes(4);
   });
 
-  it.each([1, 20])("recalculates once the reference has aged %i more day(s)", async (days) => {
-    const { load, page } = setup();
-    await page();
-    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + days * DAY });
-    try {
-      await page(1);
-    } finally {
-      vi.useRealTimers();
-    }
-    expect(load).toHaveBeenCalledTimes(2);
+  it.each(["rollback", "disablement", "altered reference", "age", "rosters", "fillers", "returners"])(
+    "recalculates after %s, loading the reference only once",
+    async (change) => {
+      const { state, load, page } = setup();
+      await page();
+      const reference = state.reference;
+      if (reference.status !== "ELIGIBLE") throw new Error("fixture reference must be eligible");
+      const { population } = reference;
+      if (change === "rollback") {
+        state.reference = {
+          ...reference,
+          population: { ...population, provenance: { ...population.provenance, generationId: "gen-0", fenceToken: "3" } },
+        };
+      }
+      if (change === "disablement") state.reference = { status: "UNAVAILABLE", reason: "not_activated", ageDays: null };
+      // Same generation and fence, different rosters.
+      if (change === "altered reference") {
+        state.reference = { ...reference, population: { ...population, rosters: population.rosters.slice(1) } };
+      }
+      if (change === "age") state.reference = { ...reference, ageDays: reference.ageDays + 1 };
+      if (change === "rosters") state.clans = alliance(9).clans;
+      if (change === "fillers") state.fillers = state.fillers.slice(1);
+      if (change === "returners") {
+        vi.spyOn(returnerService, "loadCompoCwlReturnersByClan").mockRejectedValue(new Error("down"));
+        vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      }
+      const next = await page(1);
+      expect(calculations()).toBe(2);
+      expect(load).toHaveBeenCalledTimes(2);
+      if (change === "disablement") expect(next.plannedMoveCount).toBe(0);
+    },
+  );
+
+  it("does not serve a cached page once verification fails without a generation or fence change", async () => {
+    const { state } = setup();
+    vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const eligible = state.reference;
+    if (eligible.status !== "ELIGIBLE") throw new Error("fixture reference must be eligible");
+    const loadCurrent = vi.fn(async () => ({ status: "AVAILABLE" as const, population: eligible.population }));
+    const references = new CompoOperationalReferenceService({
+      settings: { get: async () => "enabled", set: async () => {} },
+      populations: { loadCurrent: loadCurrent as any },
+    });
+    const service = new CompoFillService(references, undefined, createCompoFillRuntime<CompoFillCachedResult>());
+    const request = { userId: "user-9", pageIndex: undefined as number | undefined };
+    const first = await service.readFill("guild-1", request);
+    expect(first.plannedMoveCount).toBeGreaterThan(0);
+
+    loadCurrent.mockResolvedValue({ status: "UNKNOWN", reason: "reference_lineage_evidence_mismatch" } as any);
+    const next = await service.readFill("guild-1", { ...request, pageIndex: 1 });
+    expect(next.plannedMoveCount).toBe(0);
+    expect(JSON.stringify(next.embeds[0]!.toJSON())).toContain("Recommendations unavailable");
+    expect(loadCurrent).toHaveBeenCalledTimes(2);
   });
 
-  it.each(["rollback", "disablement", "rosters", "fillers", "returners"])("drops the retained result after %s", async (change) => {
+  it("reads records when a queued calculation is admitted, not when it was requested", async () => {
+    const { state, runtime, load, page } = setup();
+    let release!: () => void;
+    const busy = runtime.run("other", () => new Promise<any>((resolve) => (release = () => resolve(null))));
+    const queued = [page(undefined, "user-1"), page(undefined, "user-2")];
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(actualStateService.loadCompoActualStateContext).not.toHaveBeenCalled();
+    expect(fillerAccountService.listFillerAccountsForGuild).not.toHaveBeenCalled();
+
+    state.fillers = state.fillers.slice(0, 1);
+    release();
+    await busy;
+    const results = await Promise.all(queued);
+    for (const result of results) expect(result.plannedMoveCount).toBe(1);
+    // Both waited for the same guild, so they share one reading and one calculation.
+    expect(actualStateService.loadCompoActualStateContext).toHaveBeenCalledTimes(1);
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not hand a calculation that already started to a later request", async () => {
     const { state, load, page } = setup();
-    await page();
-    if (change === "rollback") state.identity = "gen-0:3";
-    if (change === "disablement") {
-      state.identity = null;
-      state.reference = { status: "UNAVAILABLE", reason: "not_activated", ageDays: null };
-    }
-    if (change === "rosters") state.clans = alliance(9).clans;
-    if (change === "fillers") state.fillers = state.fillers.slice(1);
-    if (change === "returners") {
-      vi.spyOn(returnerService, "loadCompoCwlReturnersByClan").mockRejectedValue(new Error("down"));
-      vi.spyOn(console, "warn").mockImplementation(() => undefined);
-    }
-    const next = await page(1);
-    // An unchanged page would have been reused (see above), so this load is the invalidation.
-    expect(load).toHaveBeenCalledTimes(2);
-    if (change === "disablement") expect(next.plannedMoveCount).toBe(0);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const reference = state.reference;
+    load.mockImplementationOnce(async () => {
+      await gate;
+      return reference;
+    });
+    const first = page();
+    await vi.waitFor(() => expect(load).toHaveBeenCalledTimes(1));
+    state.fillers = state.fillers.slice(0, 1);
+    const second = page();
+    release();
+    expect((await first).plannedMoveCount).toBeGreaterThan(1);
+    expect((await second).plannedMoveCount).toBe(1);
   });
 });
 
@@ -179,7 +246,7 @@ describe("/compo fill runtime", () => {
     return { promise, release };
   };
 
-  it("runs one calculation at a time, shares identical ones and rejects beyond the queue", async () => {
+  it("runs one calculation at a time, shares waiting ones and rejects beyond the queue", async () => {
     const runtime = createCompoFillRuntime<number>({ maxWaiting: 2 });
     const gate = deferred();
     const started: string[] = [];
@@ -189,12 +256,13 @@ describe("/compo fill runtime", () => {
         await gate.promise;
         return key;
       });
-    const results = [run("a"), run("a"), run("b"), run("c")];
-    await expect(run("d")).rejects.toBeInstanceOf(CompoFillBusyError);
+    // The second "a" arrives after the first started, so it waits for its own turn; the third joins the second.
+    const results = [run("a"), run("a"), run("a"), run("b")];
+    await expect(run("c")).rejects.toBeInstanceOf(CompoFillBusyError);
     expect(started).toEqual(["a"]);
     gate.release();
-    expect(await Promise.all(results)).toEqual(["a", "a", "b", "c"]);
-    expect(started).toEqual(["a", "b", "c"]);
+    expect(await Promise.all(results)).toEqual(["a", "a", "a", "b"]);
+    expect(started).toEqual(["a", "a", "b"]);
     expect(await run("d")).toBe("d");
   });
 

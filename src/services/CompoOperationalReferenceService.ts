@@ -39,8 +39,7 @@ export type CompoOperationalReference =
 
 type Deps = {
   settings?: Pick<SettingsService, "get" | "set">;
-  populations?: Pick<NativeHeatMapRefPopulationService, "loadCurrent"> &
-    Partial<Pick<NativeHeatMapRefPopulationService, "readHeadIdentity">>;
+  populations?: Pick<NativeHeatMapRefPopulationService, "loadCurrent">;
   now?: () => Date;
 };
 
@@ -56,21 +55,6 @@ export class CompoOperationalReferenceService {
     const settings = this.deps.settings ?? new SettingsService();
     await settings.set(COMPO_REFERENCE_ACTIVATION_KEY, state);
     logDozzle("info", `[compo-reference] event=activation_changed state=${state}`);
-  }
-
-  /**
-   * Purpose: which generation a request would be given now, without loading it; null when none may be used. It lets a
-   * retained result be dropped after disablement, rollback or withdrawal. Never throws.
-   */
-  async identity(): Promise<string | null> {
-    try {
-      if ((await this.getActivation()) !== "enabled") return null;
-      const populations = this.deps.populations ?? new NativeHeatMapRefPopulationService();
-      return (await populations.readHeadIdentity?.()) ?? null;
-    } catch (error) {
-      logDozzle("warn", `[compo-reference] event=identity_unavailable error=${formatError(error)}`);
-      return null;
-    }
   }
 
   /** Purpose: the eligible reference for one request, or why there is none. Never throws. */

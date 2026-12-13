@@ -47,16 +47,6 @@ function matchesProvenance(value: unknown, counts: Provenance): boolean {
 export class NativeHeatMapRefPopulationService {
   constructor(private readonly db: PopulationDb = prisma) {}
 
-  /** Purpose: `generationId:fenceToken` of the current head, or null without one. One indexed read. */
-  async readHeadIdentity(): Promise<string | null> {
-    const head = await this.db.nativeHeatMapReferenceHead.findUnique({
-      where: {
-        profileId_policyVersion: { profileId: NATIVE_REFERENCE_PROFILE_ID, policyVersion: NATIVE_REFERENCE_POLICY_VERSION },
-      },
-    });
-    return head?.generationId ? `${head.generationId}:${head.fenceToken}` : null;
-  }
-
   /**
    * Purpose: load the population once per request. Any difference between the retained evidence and what the generation
    * recorded makes the whole population UNKNOWN rather than scoring against a partial or altered one.

@@ -92,5 +92,6 @@ timings are machine-dependent. "Longest block" is the longest gap between event-
 | 8 clans, 15 vacancies, 30 fillers | 1.6 s | 22 ms | 22 / 2 |
 | 8 clans, 1-15 vacancies, 100 references | 0.4 s | 22 ms | 48 / 4 |
 
-Loading and verifying the reference from the database is not part of these figures. A page change does not recalculate
-while the records and reference are unchanged; a new command or `Refresh Data` always does.
+Loading and verifying the reference from the database is not part of these figures. A page change loads and verifies it
+again but does not recalculate while the records and reference are unchanged; a new command or `Refresh Data` always
+does.

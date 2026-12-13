@@ -22,11 +22,7 @@ import {
 import { COMPO_ROSTER_SIZE } from "../helper/compoRosterScoring";
 import { ACTIVE_COMPO_WEIGHT_SCHEME, type CompoWeightScheme } from "../helper/compoWeightScheme";
 import { formatError } from "../helper/formatError";
-import {
-  isNativeReferenceExpired,
-  NATIVE_REFERENCE_PROVISIONAL_MAX_AGE_DAYS,
-  nativeReferenceAgeDays,
-} from "../helper/nativeHeatMapRefExpiry";
+import { NATIVE_REFERENCE_PROVISIONAL_MAX_AGE_DAYS } from "../helper/nativeHeatMapRefExpiry";
 import { prisma } from "../prisma";
 import { loadCompoActualStateContext, type CompoActualStateContext } from "./CompoActualStateService";
 import { loadCompoCwlReturnersByClan } from "./CompoCwlReturnerService";
@@ -80,11 +76,17 @@ type CompoFillRendering = {
   destinationClanCount: number;
   plannedMoveCount: number;
   availableFillerCount: number;
-  /** What the reference was, when one was used. */
-  reference: { identity: string; producedAt: string; ageDays: number } | null;
 };
 
-export type CompoFillCachedResult = { evidence: string; rendering: CompoFillRendering };
+/** `evidence` digests the records read; `reference` digests the verified population and the age shown. */
+export type CompoFillCachedResult = { evidence: string; reference: string; rendering: CompoFillRendering };
+
+/** One admitted turn's result, shared by the callers that were waiting for it. */
+type CompoFillEvaluation = {
+  trackedClanTags: string[];
+  /** Null without tracked clans. */
+  result: (Omit<CompoFillCachedResult, "reference"> & { reference: string | null }) | null;
+};
 
 /** Shared by every command and button in this process. */
 const sharedCompoFillRuntime = createCompoFillRuntime<CompoFillCachedResult>();
@@ -105,6 +107,8 @@ const FILL_REFRESH_LOADING_LABEL = "Refreshing...";
 const COMPO_FILL_PAGE_PREFIX = "compo-fill-page";
 
 type FillStageDetail = Record<string, string | number | boolean | null | undefined>;
+
+const digest = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
 function logFillStage(stage: string, detail: FillStageDetail = {}): void {
   const serialized = Object.entries({ stage, ...detail })
@@ -824,8 +828,7 @@ function buildCompoFillRefreshWarning(input: {
 /** Purpose: read and render DB-backed compo fill recommendations without any live CoC API calls. */
 export class CompoFillService {
   constructor(
-    private readonly references: Pick<CompoOperationalReferenceService, "load"> &
-      Partial<Pick<CompoOperationalReferenceService, "identity">> = new CompoOperationalReferenceService(),
+    private readonly references: Pick<CompoOperationalReferenceService, "load"> = new CompoOperationalReferenceService(),
     private readonly scheme: CompoWeightScheme = ACTIVE_COMPO_WEIGHT_SCHEME,
     private readonly runtime: CompoFillRuntime<CompoFillCachedResult> = sharedCompoFillRuntime,
   ) {}
@@ -836,17 +839,15 @@ export class CompoFillService {
   ): Promise<CompoFillReadResult> {
     const userId = options?.userId ?? null;
     const guild = guildId ?? null;
-    const context = await measureFillStage({
-      stage: "load_context",
-      startDetail: { guildId: guild ?? "DM" },
-      work: () => loadCompoActualStateContext(guild),
-      completeDetail: (loaded) => ({
-        trackedClanTags: loaded.trackedClanTags.length,
-        contextClans: loaded.clans.length,
-      }),
-    });
+    const owner = userId ? `${guild ?? "DM"}:${userId}` : null;
+    const paging = Boolean(owner) && typeof options?.pageIndex === "number";
+    // Records are read only once a turn is granted, so a queued request never plans from what it saw on arrival.
+    const { trackedClanTags, result } = await this.runtime.run(
+      paging ? `page:${owner}` : `guild:${guild ?? "DM"}`,
+      () => this.evaluate(guild, paging ? owner : null),
+    );
 
-    if (context.trackedClanTags.length === 0) {
+    if (!result) {
       return {
         content: "No tracked FWA clans are configured for DB-backed compo fill recommendations.",
         embeds: [],
@@ -860,56 +861,10 @@ export class CompoFillService {
       };
     }
 
-    const fillers = await measureFillStage({
-      stage: "list_fillers",
-      work: async () =>
-        guild && guild.trim().length > 0 ? listFillerAccountsForGuild({ guildId: guild }) : [],
-      completeDetail: (rows) => ({ fillerRows: rows.length }),
-    });
-
-    const clanBadgeRows: Array<{ tag: string; clanBadge: string | null }> = await prisma.trackedClan.findMany({
-      where: { tag: { in: context.trackedClanTags } },
-      select: { tag: true, clanBadge: true },
-    });
-    const badges = new Map(
-      clanBadgeRows.map((row) => [normalizeLinkTag(String(row.tag ?? "")), row.clanBadge] as const),
-    );
-    const clans = await this.buildClanInputs(guild, context);
-    const evidence = createHash("sha256")
-      .update(
-        JSON.stringify([
-          this.scheme.version,
-          context.trackedClanTags,
-          clans,
-          fillers.map((row) => [row.tag, row.name, row.weight, row.weightSource, row.clanState, row.clanTag, row.clanName, row.discordUserId]),
-          [...badges],
-        ]),
-      )
-      .digest("hex");
-    const owner = userId ? `${guild ?? "DM"}:${userId}` : null;
-
-    // Only a page change may reuse a result, and only while the evidence and the reference are unchanged.
-    let rendering =
-      owner && typeof options?.pageIndex === "number" ? await this.recallRendering(owner, evidence) : null;
-    if (!rendering) {
-      // Loaded once and only when a proven vacancy exists; the same population serves every clan and step.
-      const hasVacancy = clans.some(
-        (clan) => clan.completion.membership === "confirmed" && clan.completion.members.length < COMPO_ROSTER_SIZE,
-      );
-      const calculate = () =>
-        this.calculate({ trackedClanTags: context.trackedClanTags, clans, fillers, badges, hasVacancy });
-      if (hasVacancy) {
-        const identity = (await this.references.identity?.()) ?? null;
-        rendering = await this.runtime.run(identity ? `${guild ?? "DM"}:${identity}:${evidence}` : null, calculate);
-      } else {
-        rendering = await calculate();
-      }
-      if (owner) {
-        if (rendering.reference) this.runtime.remember(owner, { evidence, rendering });
-        else this.runtime.forget(owner);
-      }
-    } else {
-      logFillStage("page_reused", { guildId: guild ?? "DM" });
+    const { rendering, evidence, reference } = result;
+    if (owner) {
+      if (reference) this.runtime.remember(owner, { evidence, reference, rendering });
+      else this.runtime.forget(owner);
     }
 
     const pageCount = Math.max(1, rendering.pages.length);
@@ -927,7 +882,7 @@ export class CompoFillService {
       content: "",
       embeds: [embed],
       components: buildFillRefreshComponents({ userId, pageIndex, pageCount }),
-      trackedClanTags: context.trackedClanTags,
+      trackedClanTags,
       destinationClanCount: rendering.destinationClanCount,
       plannedMoveCount: rendering.plannedMoveCount,
       availableFillerCount: rendering.availableFillerCount,
@@ -936,16 +891,64 @@ export class CompoFillService {
     };
   }
 
-  /** Purpose: the requester's retained rendering, only if a recalculation would read the same evidence. */
-  private async recallRendering(owner: string, evidence: string): Promise<CompoFillRendering | null> {
-    const cached = this.runtime.recall(owner);
-    const used = cached?.rendering.reference;
-    if (!cached || !used || cached.evidence !== evidence) return null;
-    const producedAt = new Date(used.producedAt);
-    const now = new Date();
-    if (isNativeReferenceExpired(producedAt, now) || nativeReferenceAgeDays(producedAt, now) !== used.ageDays) return null;
-    // Disablement, rollback and withdrawal all change or remove the identity.
-    return (await this.references.identity?.()) === used.identity ? cached.rendering : null;
+  /**
+   * Purpose: read the current records and verify the reference once, then reuse the requester's retained rendering
+   * only when both are what produced it; otherwise calculate from exactly what was just read and verified.
+   */
+  private async evaluate(guild: string | null, pagingOwner: string | null): Promise<CompoFillEvaluation> {
+    const context = await measureFillStage({
+      stage: "load_context",
+      startDetail: { guildId: guild ?? "DM" },
+      work: () => loadCompoActualStateContext(guild),
+      completeDetail: (loaded) => ({
+        trackedClanTags: loaded.trackedClanTags.length,
+        contextClans: loaded.clans.length,
+      }),
+    });
+    const { trackedClanTags } = context;
+    if (trackedClanTags.length === 0) return { trackedClanTags: [], result: null };
+
+    const fillers = await measureFillStage({
+      stage: "list_fillers",
+      work: async () =>
+        guild && guild.trim().length > 0 ? listFillerAccountsForGuild({ guildId: guild }) : [],
+      completeDetail: (rows) => ({ fillerRows: rows.length }),
+    });
+
+    const clanBadgeRows: Array<{ tag: string; clanBadge: string | null }> = await prisma.trackedClan.findMany({
+      where: { tag: { in: trackedClanTags } },
+      select: { tag: true, clanBadge: true },
+    });
+    const badges = new Map(
+      clanBadgeRows.map((row) => [normalizeLinkTag(String(row.tag ?? "")), row.clanBadge] as const),
+    );
+    const clans = await this.buildClanInputs(guild, context);
+    const evidence = digest([
+      this.scheme.version,
+      trackedClanTags,
+      clans,
+      fillers.map((row) => [row.tag, row.name, row.weight, row.weightSource, row.clanState, row.clanTag, row.clanName, row.discordUserId]),
+      [...badges],
+    ]);
+
+    // Loaded once and only when a proven vacancy exists; the same population serves every clan and step.
+    const hasVacancy = clans.some(
+      (clan) => clan.completion.membership === "confirmed" && clan.completion.members.length < COMPO_ROSTER_SIZE,
+    );
+    // A full load verifies the retained evidence, so damage that leaves the generation and fence alone is caught too.
+    const loaded = hasVacancy ? await this.references.load() : null;
+    const reference =
+      loaded?.status === "ELIGIBLE"
+        ? digest([loaded.population.provenance, loaded.population.schemeFingerprint, loaded.population.rosters, loaded.ageDays])
+        : null;
+
+    const cached = pagingOwner && reference ? this.runtime.recall(pagingOwner) : null;
+    if (cached && cached.evidence === evidence && cached.reference === reference) {
+      logFillStage("page_reused", { guildId: guild ?? "DM" });
+      return { trackedClanTags, result: cached };
+    }
+    const rendering = await this.calculate({ trackedClanTags, clans, fillers, badges, reference: loaded });
+    return { trackedClanTags, result: { evidence, reference, rendering } };
   }
 
   private async calculate(input: {
@@ -953,9 +956,9 @@ export class CompoFillService {
     clans: CompoFillClanInput[];
     fillers: FillerAccountViewRow[];
     badges: Map<string, string | null>;
-    hasVacancy: boolean;
+    reference: CompoOperationalReference | null;
   }): Promise<CompoFillRendering> {
-    const { clans, fillers, badges } = input;
+    const { clans, fillers, badges, reference } = input;
     const clanHeadersByTag = new Map(
       clans.map((clan) => [
         normalizeLinkTag(clan.clanTag),
@@ -967,8 +970,6 @@ export class CompoFillService {
         },
       ] as const),
     );
-    const reference = input.hasVacancy ? await this.references.load() : null;
-
     const allocation = await measureFillStage({
       stage: "build_plan",
       startDetail: { contextClans: clans.length, fillerRows: fillers.length },
@@ -1001,21 +1002,12 @@ export class CompoFillService {
         clanHeadersByTag,
       }),
     });
-    const provenance = reference?.status === "ELIGIBLE" ? reference.population.provenance : null;
     return {
       description: pages.description,
       pages: pages.pages,
       destinationClanCount: allocation.clans.filter((clan) => (clan.vacancyCount ?? 0) > 0).length,
       plannedMoveCount: allocation.moves.length,
       availableFillerCount: allocation.moves.length + allocation.unused.length,
-      reference:
-        provenance && reference?.status === "ELIGIBLE"
-          ? {
-              identity: `${provenance.generationId}:${provenance.fenceToken}`,
-              producedAt: provenance.evaluationAtIso,
-              ageDays: reference.ageDays,
-            }
-          : null,
     };
   }
 

@@ -18,8 +18,11 @@ export class CompoFillBusyError extends Error {
 }
 
 export type CompoFillRuntime<T> = Readonly<{
-  /** Runs an expensive calculation in turn; callers with the same key while it is pending share its result. */
-  run<R>(key: string | null, work: () => Promise<R>): Promise<R>;
+  /**
+   * Runs an expensive calculation in turn. Callers with the same key share it only while it is still waiting: once
+   * started it may have read records that a later caller must not be given.
+   */
+  run<R>(key: string, work: () => Promise<R>): Promise<R>;
   /** Joins an identical operation that is already running instead of starting another. Not queued. */
   share<R>(key: string, work: () => Promise<R>): Promise<R>;
   /** The retained result of one requester, or null once it is missing or too old. */
@@ -36,6 +39,8 @@ export function createCompoFillRuntime<T>(
   const pending = new Map<string, Promise<unknown>>();
   /** Insertion order is age order: the first entry is evicted first. */
   const retained = new Map<string, { value: T; storedAt: number }>();
+  /** Calculations admitted to the queue but not yet started. */
+  const queued = new Map<string, Promise<unknown>>();
   const waiting: Array<() => void> = [];
   let active = 0;
 
@@ -64,9 +69,26 @@ export function createCompoFillRuntime<T>(
     }
   };
 
+  const run = <R>(key: string, work: () => Promise<R>): Promise<R> => {
+    const joinable = queued.get(key) as Promise<R> | undefined;
+    if (joinable) return joinable;
+    let started = false;
+    const result = inTurn(() => {
+      started = true;
+      queued.delete(key);
+      return work();
+    });
+    // A free slot starts at once, and a full queue rejects at once: neither can be joined.
+    if (!started && waiting.length > 0) {
+      queued.set(key, result);
+      result.catch(() => queued.delete(key));
+    }
+    return result;
+  };
+
   return {
-    run: (key, work) => (key === null ? inTurn(work) : share(`run:${key}`, () => inTurn(work))),
-    share: (key, work) => share(`share:${key}`, work),
+    run,
+    share,
     recall(owner) {
       const entry = retained.get(owner);
       if (!entry) return null;
