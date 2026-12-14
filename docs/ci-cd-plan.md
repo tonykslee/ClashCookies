@@ -68,6 +68,32 @@ Reuse actual entrypoints (`scripts/start-feature.sh`, `scripts/commit-feature.sh
 
 Acceptance: test current/stale/dirty branch, unavailable origin, wrong remote, protected branch, conflict, partial publish, multiline metadata, repeated publish, linked-worktree metadata paths and simultaneous T1/T2/T3 work. Use isolated local test repos for destructive/failure scenarios; one real workflow MR for end-to-end proof. If remote verification or backup cannot be established, stop the affected mutation and report exact blocker. Do not bypass hooks using `--no-verify` as standard procedure.
 
+### Verification-driven development supplement (issue #2; documentation only)
+
+This supplement aligns task and completion evidence with the existing workflow; it does not change CI triggers, selected checks, runner behavior or deployment. The canonical rules are in [the AI development workflow](ai-development-workflow.md#3-verification-and-completion).
+
+#### Existing safeguard inventory
+
+| Area | Existing evidence in this repository |
+|---|---|
+| Branch/worktree safety | `scripts/start-feature.sh`, tracked Git hooks, `tests/commit-feature.test.ts` and `scripts/test-git-hooks.sh` cover clean/fresh branch creation, protected branches and publication refusal/retry scenarios. |
+| Runtime readiness | `tests/botStartupStatus.service.test.ts`, `scripts/runtime-boot-smoke.sh` and `tests/deploy-prod-readiness.test.ts` exercise startup/readiness boundaries and deployment gate behavior. `docs/ai-development-details.md` preserves live operational checks as release-time evidence. |
+| Idempotency and duplicate side effects | Deterministic replay/restart/concurrency cases exist, including `tests/clanHomeMembership.service.test.ts`, `tests/blacklistClan.postgres.test.ts` and reminder delivery tests. |
+| Database migration safety | `scripts/migration_compatibility.py`, `tests/test_migration_compatibility.py` and migration-specific tests enforce compatibility contracts; existing-schema and recovery evidence remain required for applicable high-risk changes. |
+| Authorization, commands and help | `tests/commandCoverage.test.ts` checks registered-command permission/help/documentation coverage; command-specific permission tests exercise denial paths. |
+| Database/API efficiency and performance | CI selection tracks persistence dependencies in `scripts/ci-test-selection.cjs` with `tests/ci-test-selection.test.cjs`; bounded-query regressions exist, for example `tests/clanHomeMembership.service.test.ts`. Synthetic performance benchmarks exist, such as `tests/compoFillAllocation.benchmark.test.ts`, and are opt-in. |
+| Deployment verification | `tests/deploy-prod-readiness.test.ts`, `tests/deploy-prod-worktree.integration.test.ts`, `tests/deploy-prod-docker.integration.test.ts` and the artifact/provenance test suite cover isolated deployment and recovery behavior. Live production evidence remains separately authorized and cannot be inferred from these tests. |
+
+#### Highest-value confirmed gaps
+
+| Priority | Confirmed gap and evidence | Recommended enforcement | Benefit | Complexity |
+|---|---|---|---|---|
+| 1 | The open workflow recovery issue [#1](https://gitlab.com/tilo4/ClashCookies/-/work_items/1) still has the real-slot `start-feature.sh` → commit/push/MR acceptance unchecked. Isolated tests exist, but the final owner workstation workflow has not been marked verified. | Complete the existing acceptance scenario in #1, record slot and exact published SHA, and add a targeted isolated regression case for any gap it exposes. Do not duplicate its scope here. | Confirms the safeguards work together in the owner's actual development path and reduces manual recovery. | Medium; one normal workflow run, then a focused test only if needed. |
+| 2 | Critical feature acceptance criteria are not systematically linked to named consumer-facing verification scenarios across the task/MR record. The suite contains many command, interaction, persistence and integration tests, while the workflow currently asks to verify acceptance scenarios without requiring this link. | On each critical feature, record the acceptance criterion beside the existing scenario/test name in the issue or MR evidence. Extend an existing scenario when none demonstrates the consumer outcome; do not build a catalog. | Makes evidence discoverable, reveals untested acceptance early and avoids duplicate broad testing. | Low; task/MR documentation, with targeted test work only when a real gap is found. |
+| 3 | Consequential bug work is not consistently required to show that its regression test detects the original defective behavior; current guidance says reproduce material defects where feasible but does not call out the failing-before/passing-after evidence. | For consequential fixes, record the original reproduction or explain why it is impractical; retain a deterministic regression test and, where feasible, demonstrate it fails on the defective revision and passes on the fix. | Reduces false confidence from tests that pass without exercising the reported defect. | Low to medium; generally a focused test/reproduction, with no new infrastructure. |
+
+This is a targeted gap list, not a repository-wide audit. Reassess it when the linked acceptance work completes or new failure evidence changes the priority.
+
 ## 5. Phase 2 — CI architecture
 
 ### Trigger policy

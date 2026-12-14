@@ -12,6 +12,7 @@ Read [ranked priorities](docs/core-priorities.md) and [canonical development wor
 - Preserve one authoritative state owner; active runtime owns polling/writes, mirror only guarded snapshot sync. Preserve existing behavior, deterministic/idempotent delivery, DB-first hot paths and bounded queries/polling. Unknown or conflicting evidence stays UNKNOWN.
 - Do not silently expand scope, redesign architecture, weaken tests, bypass hooks, expose secrets or private Discord data, or perform unauthorized production, currency, migration, backup or deployment operations. Surface material conflicts.
 - Distinguish proposed, agreed, implemented, tested, merged, deployed and production-verified. CI alone is not acceptance.
+- Define observable acceptance criteria before implementation; call work verified only with evidence that the intended consumer behavior works. Prefer deterministic checks for recurring failures and state pending or blocked verification explicitly. See the canonical [verification workflow](docs/ai-development-workflow.md#3-verification-and-completion).
 
 ## Context routing (load affected sections and dependencies)
 
