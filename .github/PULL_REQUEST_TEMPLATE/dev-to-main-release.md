@@ -19,13 +19,7 @@
   - `None` or describe
 
 ## Post-Merge Steps
-- [ ] Sync `dev` to `main` to keep branch history aligned:
-  1. `git fetch origin`
-  2. `git switch dev`
-  3. `git merge --ff-only origin/main`
-  4. `git push origin dev`
-- [ ] Verify alignment:
-  - `git rev-list --left-right --count origin/main...origin/dev`
-  - Expected: `0    0`
-- [ ] Create GitHub release tag with same notes
-
+- [ ] Check the validation pipeline for the new `main` commit.
+- [ ] Open an MR from `main` to `dev` to synchronize history. If `dev` advanced, create an owner-coordinated synchronization branch from verified `origin/main` and merge current `origin/dev` into it, then publish an MR targeting `dev`.
+- [ ] Review current-head CI and confirm `main` is an ancestor of `dev` after the synchronization MR merges.
+- [ ] Record release notes and any separately authorized release actions.

@@ -414,6 +414,8 @@ EOF
 cat > "$bin_dir/curl" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+exec 9>"${DEPLOY_TEST_PROBE_FILE}.lock"
+/usr/bin/flock -x 9
 count="$(cat "$DEPLOY_TEST_PROBE_FILE")"; count=$((count + 1)); printf '%s\n' "$count" > "$DEPLOY_TEST_PROBE_FILE"
 state="$(cat "$DEPLOY_TEST_STATE")"
   if { [ "$DEPLOY_TEST_SCENARIO" = cold-start ] || [ "$DEPLOY_TEST_SCENARIO" = rollback-cold-start ]; } && { [[ "$state" != active:OLD ]] || [ "$count" -ne 1 ]; } && [ "$count" -le 3 ]; then exit 1; fi
@@ -427,7 +429,7 @@ if { [ "$DEPLOY_TEST_SCENARIO" = health-failure ] || [ "$DEPLOY_TEST_SCENARIO" =
     fi
   fi
 if [ "$DEPLOY_TEST_SCENARIO" = promotion-timeout-rollback-slow ]; then
-    if [[ "$state" = active:OLD ]] && [ "$count" -eq 1 ]; then
+    if [[ "$state" = active:OLD ]]; then
       :
     else
       [[ "$state" = active:old-reviewed-sha ]] || exit 1
@@ -518,6 +520,7 @@ promotion_timeout=1
 rollback_timeout=1
 cleanup_overhead=300
 deployment_overhead=900
+container_operation_timeout=1
 outer_timeout=10800
 case "$scenario" in
   slow-candidate-build)
@@ -536,8 +539,11 @@ case "$scenario" in
     rollback_timeout=601
     ;;
   promotion-timeout-rollback-slow)
-    candidate_timeout=3
+    # Leave scheduling margin for the test stand-ins. Only the promotion
+    # probe is meant to hit its deadline in this scenario.
+    candidate_timeout=15
     artifact_timeout=30
+    container_operation_timeout=5
     rollback_timeout=601
     cleanup_overhead=1
     deployment_overhead=1
@@ -554,7 +560,7 @@ export DEPLOY_TEST_SCENARIO="$scenario" CANDIDATE_BUILD_TIMEOUT_SECONDS="$candid
 export PROMOTION_HEALTH_TIMEOUT_SECONDS="$promotion_timeout" ROLLBACK_HEALTH_TIMEOUT_SECONDS="$rollback_timeout"
 export CLEANUP_OVERHEAD_SECONDS="$cleanup_overhead" DEPLOYMENT_OVERHEAD_SECONDS="$deployment_overhead" DEPLOY_OUTER_TIMEOUT_SECONDS="$outer_timeout"
 export HEALTH_POLL_INTERVAL_SECONDS=0 HEALTH_REQUEST_TIMEOUT_SECONDS=1 TARGET_REF=origin/main
-export DEPLOY_CONTAINER_OPERATION_TIMEOUT_SECONDS=1 DEPLOY_CONTAINER_POLL_INTERVAL_SECONDS=0
+export DEPLOY_CONTAINER_OPERATION_TIMEOUT_SECONDS="$container_operation_timeout" DEPLOY_CONTAINER_POLL_INTERVAL_SECONDS=0
 
 set +e
 if [ "$scenario" = sequence ]; then

@@ -1,0 +1,38 @@
+workflow:
+  auto_cancel:
+    on_new_commit: interruptible
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "dev"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "main" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME == "dev" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID'
+    - if: '$CI_PIPELINE_SOURCE == "push" && ($CI_COMMIT_BRANCH == "dev" || $CI_COMMIT_BRANCH == "main")'
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && ($CI_COMMIT_BRANCH == "dev" || $CI_COMMIT_BRANCH == "main")'
+    - when: never
+
+variables:
+  GIT_DEPTH: "0"
+
+.verify:
+  interruptible: true
+  timeout: 40m
+  script:
+    - bash scripts/gitlab-verify.sh
+  cache:
+    when: always
+    key:
+      files:
+        - yarn.lock
+      prefix: "yarn1-node20-linux-amd64-$CI_JOB_NAME"
+    paths:
+      - .ci-yarn-mirror/
+
+verify-review:
+  extends: .verify
+  tags: [clashcookies-review]
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+
+verify-protected:
+  extends: .verify
+  tags: [clashcookies-protected]
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "schedule"'
