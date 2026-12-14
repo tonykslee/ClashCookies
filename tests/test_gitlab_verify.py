@@ -123,7 +123,7 @@ class GitLabRepositoryTests(unittest.TestCase):
         env = dict(
             os.environ, CI_PIPELINE_SOURCE="merge_request_event", CI_COMMIT_SHA=head,
             CI_MERGE_REQUEST_TARGET_BRANCH_NAME="dev", CI_PROJECT_ID="123",
-            CI_MERGE_REQUEST_TARGET_PROJECT_ID="123", CI_MERGE_REQUEST_EVENT_TYPE="detached",
+            CI_MERGE_REQUEST_PROJECT_ID="123", CI_MERGE_REQUEST_EVENT_TYPE="detached",
         )
         command = ["bash", "scripts/gitlab-verify.sh"]
         for body, code in (("exit 0", 0), ("exit 7", 7), ("git update-ref refs/heads/dev HEAD", 1)):
@@ -131,6 +131,13 @@ class GitLabRepositoryTests(unittest.TestCase):
                 stub.write_bytes((body + "\n").encode())
                 result = subprocess.run(command, cwd=self.root, env=env, capture_output=True, text=True)
                 self.assertEqual(result.returncode, code, result.stderr)
+
+        wrong_project = subprocess.run(
+            command, cwd=self.root, env=dict(env, CI_MERGE_REQUEST_PROJECT_ID="456"),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(wrong_project.returncode, 1)
+        self.assertNotIn("From", wrong_project.stderr)
 
         self.git("switch", "-q", "dev")
         self.commit("docs/new-target.md")

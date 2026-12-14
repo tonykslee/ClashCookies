@@ -17,7 +17,7 @@ case "${CI_PIPELINE_SOURCE:?}" in
         ;;
       *) exit 1 ;;
     esac
-    test "${CI_MERGE_REQUEST_TARGET_PROJECT_ID:?}" = "${CI_PROJECT_ID:?}"
+    test "${CI_MERGE_REQUEST_PROJECT_ID:?}" = "${CI_PROJECT_ID:?}"
     git fetch --no-tags origin "refs/heads/$target"
     base="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
     case "${CI_MERGE_REQUEST_EVENT_TYPE:?}" in
