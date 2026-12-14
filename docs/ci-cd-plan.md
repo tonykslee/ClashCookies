@@ -203,3 +203,31 @@ The Windows Node 22 application build completed in 33 seconds and full lint in 6
 The historical 89 aggregate runner-minutes per cycle and 116 of 128 full-matrix selections remain estimates. The CI configuration now schedules one job per admitted event. Linux wall time, sum of job durations, cancellation behavior and required merge enforcement will be measured after runner commissioning. The 60–90 second warm routine application target is unverified.
 
 The broader Windows Vitest run encountered checkout-line-ending and POSIX-specific failures in the existing prefix-command and ingress tests. Keep those checks enabled on Linux. A frozen offline install with fresh expanded cache passed in 43 seconds after the optional resolutions were completed.
+
+## 13. Phase 2B workstation commissioning (2026-12-14)
+
+### GitLab controls
+
+GitLab saved semi-linear merges and **Pipelines must succeed**. Automatic rebase before merge and **Skipped pipelines are considered successful** are off. The existing protected `dev` and `main` rules stayed in place. Maintainers may merge, direct pushes are disabled and force pushes are off. Merge request pipelines are denied access to protected variables and runners. The project-locked registrations are `clashcookies-review` and `clashcookies-protected`. Only the second is protected. Both accept tagged jobs only.
+
+### Workstation isolation and startup
+
+Windows 10 Home build 19045 already had the Windows Hypervisor Platform enabled. The project uses QEMU 11.1.4 with WHPX and a verified Debian 12 cloud image. The Windows GitLab Runner manager runs with `concurrent = 1`. Its custom executor creates a fresh guest overlay for each job and selects the lane outside the guest from the runner registration. Each lane has its own SSH host identity and persistent cache disk. Cache disks use `nodev,nosuid,noexec`, and the trusted template is a read-only backing image during jobs. Repository installs and build outputs land on the disposable overlay. Review jobs cannot mount the protected cache or reach its SSH endpoint.
+
+Only loopback SSH ports are exposed on Windows. There are no Windows shared folders, device passthrough, SSH agent forwarding or host Docker sockets in the guest. QEMU's restricted user network denies direct outbound connections. A reverse SSH tunnel exposes an allowlisted HTTPS CONNECT proxy within each guest for GitLab and dependency registries. The proxy validates public destination addresses. Linux Docker and passwordless sudo belong to the disposable guest. The manager credentials and SSH identities stay in the Windows user-restricted manager directory. The guest has no runner registration token or personal credentials.
+
+The guest provides Node 20.20.2, Yarn 1.22.22, PostgreSQL 15 with contrib, Docker, Compose, Python with PyYAML, OpenSSL, Git, curl and jq. The host controls and configuration live under `%LOCALAPPDATA%\ClashCookies-CI`. From PowerShell under the provisioning account:
+
+```powershell
+$ciRoot = Join-Path $env:LOCALAPPDATA 'ClashCookies-CI'
+python (Join-Path $ciRoot 'runner_control.py') status
+python (Join-Path $ciRoot 'runner_control.py') start
+```
+
+Run `stop` only after the active job has finished. After a reboot or logoff, run `start` again. Sleep or interaction with other workstation workloads can stall a job. While the manager is unavailable, GitLab queues jobs and the merge gate blocks. If a job was interrupted, confirm the manager and proxy are running, inspect the failed stage and retry that job on the current MR head. Keep both project runners paused while modifying isolation or rebuilding the guest template. If a guest overlay survives a crash, identify its lane and job number in the manager directory and stop its verified VM before cleaning up that specific overlay. Keep the lane cache disks and the template out of crash cleanup.
+
+### Commissioning evidence
+
+Both registrations were verified by GitLab Runner 19.6.2 and went online. Local review and protected probes launched fresh guests in roughly 15 seconds. They could use the permitted registry proxy and could not reach Windows loopback services through either direct networking or a proxy tunnel. Review cache data survived a fresh review guest and was absent in the protected guest. GitLab showed zero project and inherited group CI variables before the lanes were resumed.
+
+The original [MR !3 pipeline](https://gitlab.com/tilo4/ClashCookies/-/pipelines/3195268826) picked up the `verify-review` job. It took 16 seconds and failed during Prepare environment, before repository checks. GitLab displayed the failed pipeline and **Pipeline must succeed** as a merge blocker. The job driver now invokes a non-login Bash with explicit proxy settings. A fresh review guest passed the replacement shell and registry reachability probe. The next exact-head pipeline is the outstanding Linux regression and Docker validation.
