@@ -69,6 +69,26 @@ function section(output: string, name: string): string {
   return start < 0 || end < 0 ? "" : output.slice(start + startMarker.length, end);
 }
 
+function expectScenarioOutput(scenario: Scenario, verify: (output: string) => void): void {
+  let output: string;
+  try {
+    output = runScenario(scenario);
+  } catch (error) {
+    const details = error as { stdout?: string | Buffer; stderr?: string | Buffer; message?: string };
+    output = [details.stdout, details.stderr]
+      .map((part) => (Buffer.isBuffer(part) ? part.toString("utf8") : String(part ?? "")))
+      .filter(Boolean)
+      .join("\n");
+    throw new Error(`Scenario ${scenario} process failed: ${details.message ?? String(error)}\n\nComplete scenario output:\n${output}`);
+  }
+  try {
+    verify(output);
+  } catch (error) {
+    const failure = error instanceof Error ? error.stack ?? error.message : String(error);
+    throw new Error(`Scenario ${scenario} assertion failed: ${failure}\n\nComplete scenario output:\n${output}`);
+  }
+}
+
 describe("version-controlled production deployment readiness", () => {
   it("keeps all immutable parity pins exact to tracked file bytes", () => {
     const workflow = readFileSync(join(process.cwd(), ".github", "workflows", "deploy-prod.yml"), "utf8");
@@ -228,11 +248,15 @@ describe("version-controlled production deployment readiness", () => {
   });
 
   it("allows rollback to exceed the old 600-second budget", () => {
-    const output = runScenario("rollback-cold-start");
-    expect(output).toContain("STATUS=1");
-    expect(output).toContain("rollback_readiness_budget_seconds=601");
-    expect(output).toContain("health_result=rollback status=200 probes=4");
-    expect(output).toContain("rollback_result=success");
+    expectScenarioOutput("rollback-cold-start", (output) => {
+      const log = section(output, "LOG");
+      expect(output).toContain("STATUS=1");
+      expect(output).toContain("rollback_readiness_budget_seconds=601");
+      expect(output).toContain("health_result=rollback status=200 probes=4");
+      expect(log).toContain("PROBE state=active:old-reviewed-sha count=1");
+      expect(log).toContain("PROBE state=active:old-reviewed-sha count=4");
+      expect(output).toContain("rollback_result=success");
+    });
   });
 
   it("captures promotion diagnostics and successfully rolls back", () => {

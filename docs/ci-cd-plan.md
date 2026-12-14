@@ -296,6 +296,12 @@ The owner asked to resume [MR !1](https://gitlab.com/tilo4/ClashCookies/-/merge_
 
 At published review-fix head `b0b0d390eeb00e9e3a027934bd18b914d0f7a18d`, the corrected reminder implementation passed `tests/reminderScheduler.service.test.ts`, `tests/reminderDispatch.service.test.ts`, and `tests/runtimeHardening.test.ts`: 82 passed, 1 POSIX-only signal-delivery test skipped on Windows. `npx tsc --noEmit`, `npx prisma validate`, `git diff --check`, and ESLint on changed TypeScript files passed; ESLint retained one existing unused `intervalMs` warning. The Prisma schema matches `origin/dev` exactly, and the branch-only migration was removed. The new recovery tests cover acquisition timestamps despite a stale scheduler snapshot, active claims, crash recovery, exact-marker concurrency, stale sender outcomes, and shutdown interruption.
 
+### Separate deployment-readiness recurrence correction
+
+The repeated `rollback-cold-start` failure was caused by fixture state leaking between distinct runtime health checks: the mock `curl` shared one cumulative probe counter across the original active runtime, candidate health monitoring, and rollback. An earlier lock made increments atomic but did not isolate those readiness sequences; background monitoring therefore changed how many rollback probes were needed. The harness now records and synchronizes attempts per active revision, without wall-clock waits or changes to production timeout budgets. The rollback regression checks the complete scenario output on assertion failure and requires the rollback revision's own probe sequence to start at 1 and reach 4 before success.
+
+The complete `tests/deploy-prod-readiness.test.ts` suite passed on Windows: 51/51. ESLint on the changed test, TypeScript compilation, Bash syntax validation of the fixture, and `git diff --check` passed. This is a separate test-harness correction on MR !1; it does not change the deployment engine or runtime-hardening implementation. CI for the eventual published head remains pending and was not monitored.
+
 ### Pending
 
 - [ ] Green MR pipeline on the current head, including the POSIX `SIGTERM` delivery test and the Docker suites.
