@@ -99,6 +99,15 @@ class GitLabRepositoryTests(unittest.TestCase):
         self.git("commit", "-qm", path)
         return self.git("rev-parse", "HEAD")
 
+    def commit_paths(self, *paths):
+        for index, path in enumerate(paths):
+            file = self.root / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(f"mixed fixture {index}\n", encoding="utf-8")
+            self.git("add", "--", path)
+        self.git("commit", "-qm", "mixed fixture")
+        return self.git("rev-parse", "HEAD")
+
     def test_profiles(self):
         docs = self.commit("docs/Unicode é.md")
         self.assertEqual(verification_profile(self.root, "feature", self.base, docs), "docs")
@@ -106,8 +115,16 @@ class GitLabRepositoryTests(unittest.TestCase):
         self.assertEqual(verification_profile(self.root, "feature", docs, executable_docs), "application")
         app = self.commit("src/commands/normal.ts")
         self.assertEqual(verification_profile(self.root, "integration", executable_docs, app), "application")
+        deployment = self.commit("tests/fixtures/deploy-prod-readiness-harness.sh")
+        self.assertEqual(verification_profile(self.root, "feature", app, deployment), "deployment")
+        database = self.commit_paths("tests/fixtures/deploy-prod-readiness-harness.sh", "tests/test_migration_compatibility.py")
+        self.assertEqual(verification_profile(self.root, "feature", deployment, database), "full")
+        observability = self.commit("ops/observability/acceptance.md")
+        self.assertEqual(verification_profile(self.root, "feature", database, observability), "full")
+        mixed = self.commit_paths("ops/observability/acceptance.md", "src/commands/another.ts")
+        self.assertEqual(verification_profile(self.root, "feature", observability, mixed), "full")
         lock = self.commit("yarn.lock")
-        self.assertEqual(verification_profile(self.root, "feature", app, lock), "full")
+        self.assertEqual(verification_profile(self.root, "feature", mixed, lock), "full")
         self.assertEqual(verification_profile(self.root, "feature", "0" * 40, app), "full")
         self.assertEqual(verification_profile(self.root, "feature", app, app), "full")
         self.assertEqual(verification_profile(self.root, "feature", lock, app), "full")

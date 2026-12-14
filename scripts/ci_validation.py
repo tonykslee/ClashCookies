@@ -194,6 +194,8 @@ _OBSERVABILITY_INPUTS = {
     "tests/victorialogsObservability.test.ts",
     "tests/interactionCreate.test.ts",
 }
+_DEPLOYMENT_FIXTURE = "tests/fixtures/deploy-prod-readiness-harness.sh"
+_DATABASE_PATH = re.compile(r"^(?:prisma/|src/.*(?:database|prisma|migration|schema)|tests/.*(?:postgres|migration|database))")
 _VERIFY_CONTEXTS = ("feature", "integration", "promotion", "release", "scheduled")
 
 
@@ -213,7 +215,30 @@ def verification_profile(root: Path, context: str, base: str, head: str) -> str:
         entries = _changed_entries(root, base, head)
         if not entries:
             return "full"
-        if any(path in _OBSERVABILITY_INPUTS for _status, paths in entries for path in paths):
+        paths = [path for _status, changed_paths in entries for path in changed_paths]
+        if any(status[0] not in {"A", "M"} for status, _paths in entries):
+            return "full"
+        scopes = set()
+        for path in paths:
+            if path == _DEPLOYMENT_FIXTURE:
+                scopes.add("deployment")
+            elif path in _OBSERVABILITY_INPUTS or path.startswith(("ops/observability/", "ops/ingress/")):
+                scopes.add("observability")
+            elif _DATABASE_PATH.search(path):
+                scopes.add("database")
+            elif _DOC.fullmatch(path) and path in _DOCUMENTATION_INPUTS:
+                scopes.add("application")
+            elif _DOC.fullmatch(path) and path not in _DOCUMENTATION_INPUTS:
+                continue
+            elif _is_ordinary_path(path):
+                scopes.add("application")
+            else:
+                return "full"
+        if scopes and scopes <= {"deployment", "application", "database", "observability"}:
+            if scopes == {"deployment"}:
+                return "deployment"
+            if scopes == {"application"}:
+                return "application"
             return "full"
         classification, _ = _path_classification(entries)
         if classification not in {"docs-only", "ordinary"}:
