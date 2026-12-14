@@ -280,10 +280,11 @@ The owner asked to resume [MR !1](https://gitlab.com/tilo4/ClashCookies/-/merge_
 
 ### Corrected in review
 
-- **Container signal delivery.** `container-start.sh` ran `start:runtime` through npm. That script is `prisma migrate deploy && node dist/ClashCookies.js`, and bash 5.2.15 (checked with the Git Bash build) keeps a shell in place for the command after `&&`, so `SIGTERM` would not reach Node. The wrapper now runs the migration and then execs Node.
+- **Container signal delivery.** The entrypoint now runs `prisma migrate deploy` and then replaces itself with Node via `exec`. This makes Node the container's runtime process after migrations; the earlier categorical claim that the npm shell prevented `SIGTERM` delivery was not established and has been removed.
 - **Shutdown budget.** A 7 second drain plus three 1 second cleanup steps exceeded the 9.5 second hard deadline. The drain is now 6 seconds.
-- **Reminder send cut off by shutdown.** A send that failed because the client was being destroyed was recorded `FAILED` and never retried. It now stays `CLAIMED`.
-- **Superseded sender.** A late failure could overwrite a `SENT` row. Failure writes now exclude `SENT`.
+- **Reminder claims without schema changes.** Claim ownership now uses a unique marker and acquisition timestamp in the existing `FAILED/errorMessage` fields. The `CLAIMED` enum member, claim columns, and branch-only migration were removed. Acquisition uses `Date.now()` at the claim operation, not the scheduler cycle's earlier snapshot. Recovery and finalization compare the exact marker, so concurrent senders cannot replace a live claim and stale senders cannot alter a newer claim or `SENT` row. The existing 24h retry lock stays in `errorMessage` and retains its compare-and-swap lease.
+- **Interrupted send and delivery boundary.** A send cut off during shutdown keeps its marker for recovery after two minutes. Delivery remains at-least-once across the Discord/SQL boundary because an accepted send can outlive the `SENT` commit; Discord nonce deduplication is time-limited.
+- **Rollback.** The database schema is unchanged, so the previous application client can read the rows. It sees an in-flight marker as `FAILED` and does not retry it; rollback can therefore leave a crash-before-send reminder undelivered until the corrected application is restored. No migration rollback is needed. A crash after Discord accepted the send but before `SENT` persists can duplicate after recovery, including after rollback and restoration.
 
 ### Evidence (Windows workstation)
 
@@ -295,11 +296,14 @@ The owner asked to resume [MR !1](https://gitlab.com/tilo4/ClashCookies/-/merge_
 
 - [ ] Green MR pipeline on the current head, including the POSIX `SIGTERM` delivery test and the Docker suites.
 - [ ] Process-level rehearsal on nonproduction infrastructure: `docker stop` of the built image while work is in flight, and `/healthz` through a real gateway disconnect and recovery.
-- [ ] Owner review and approval to merge. The change adds migration `20261218000000_add_reminder_fire_log_claim`.
+- [ ] Owner review and approval to merge. No reminder-related migration or schema change is included.
 
 ### Remaining risks and follow-ups
 
 - Reminder delivery is at-least-once. The Discord nonce suppresses a repeat only for a few minutes.
+- Rolling back to the previous application is schema-compatible, but that version does not recognize or recover private reminder claim markers. Restore the corrected application to resume recovery of those rows.
+- This workstation run reuses the Phase 2 evidence above for unchanged readiness, shutdown lifecycle, and container-entrypoint behavior; the reminder claim/schema corrections were verified with the tests listed below.
+- The MR pipeline and a nonproduction process-level container stop rehearsal remain release requirements. No production access, merge, deployment, or CI polling was performed for this publication.
 - A claim abandoned shortly before its event ends, or superseded by a later reminder offset, is not resent.
 - A definite send failure outside shutdown stays terminal, as before.
 - User activity reminders (`/remindme`) record `SKIPPED` before sending, so a process death still loses them. Not changed here.

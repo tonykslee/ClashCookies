@@ -1559,8 +1559,8 @@ function installReminderFireLogStore() {
     const record: SchedulerFireLogRecord = {
       id: `fire-${nextId++}`,
       dedupeKey,
-      dispatchStatus: ReminderDispatchStatus.FAILED,
-      errorMessage: null,
+      dispatchStatus: data?.dispatchStatus ?? ReminderDispatchStatus.FAILED,
+      errorMessage: data?.errorMessage ?? null,
       messageId: null,
       dispatchedAt: new Date(),
     };
@@ -1586,15 +1586,14 @@ function installReminderFireLogStore() {
     }
     if (
       !record ||
-      String(where?.dedupeKey ?? "") !== record.dedupeKey ||
-      String(where?.dispatchStatus ?? "") !== record.dispatchStatus ||
-      String(where?.errorMessage ?? "") !== String(record.errorMessage ?? "")
+      (where?.dedupeKey != null && String(where.dedupeKey) !== record.dedupeKey) ||
+      (where?.dispatchStatus != null && String(where.dispatchStatus) !== record.dispatchStatus) ||
+      (Object.prototype.hasOwnProperty.call(where ?? {}, "errorMessage") &&
+        String(where.errorMessage ?? "") !== String(record.errorMessage ?? ""))
     ) {
       return { count: 0 };
     }
-    if (Object.prototype.hasOwnProperty.call(data ?? {}, "errorMessage")) {
-      record.errorMessage = data.errorMessage ?? null;
-    }
+    Object.assign(record, data);
     return { count: 1 };
   });
   prismaMock.reminderFireLog.update.mockImplementation(async ({ where, data }: any) => {
@@ -1727,7 +1726,7 @@ describe("ReminderSchedulerService retryable 24h WAR reminder dispatch", () => {
     });
     expect(dispatch.dispatchReminder).toHaveBeenCalledTimes(2);
     expect(prismaMock.reminderFireLog.create).toHaveBeenCalledTimes(1);
-    expect(prismaMock.reminderFireLog.updateMany).toHaveBeenCalledTimes(2);
+    expect(prismaMock.reminderFireLog.updateMany).toHaveBeenCalledTimes(3);
     expect(fireLogs.byDedupeKey.size).toBe(1);
     expect(fireLogs.byId.values().next().value).toMatchObject({
       dispatchStatus: ReminderDispatchStatus.SENT,
@@ -2810,7 +2809,9 @@ describe("ReminderSchedulerService recovery after a process dies before dispatch
   const rows = new Map<string, any>();
 
   beforeEach(() => {
+    vi.restoreAllMocks();
     vi.clearAllMocks();
+    vi.spyOn(Date, "now").mockReturnValue(nowMs);
     rows.clear();
     prismaMock.reminder.findMany.mockResolvedValue([
       {
@@ -2854,7 +2855,7 @@ describe("ReminderSchedulerService recovery after a process dies before dispatch
       const row = [...rows.values()].find((entry) => entry.id === where.id);
       const matches = where.dispatchStatus?.not
         ? row?.dispatchStatus !== where.dispatchStatus.not
-        : row?.dispatchStatus === where.dispatchStatus && row?.claimToken === where.claimToken;
+        : row?.dispatchStatus === where.dispatchStatus && row?.errorMessage === where.errorMessage;
       if (!row || !matches) {
         return { count: 0 };
       }
@@ -2885,13 +2886,27 @@ describe("ReminderSchedulerService recovery after a process dies before dispatch
   const onlyRow = () => [...rows.values()][0];
   const sent = () => vi.fn().mockResolvedValue({ status: "sent", messageId: "msg-1" });
 
-  it("leaves an unconfirmed send claimed rather than sent", async () => {
+  it("leaves an unconfirmed send marked in FAILED rather than sent", async () => {
     await dieDuringDispatch();
-    expect(onlyRow()).toMatchObject({ dispatchStatus: ReminderDispatchStatus.CLAIMED });
+    expect(onlyRow()).toMatchObject({ dispatchStatus: ReminderDispatchStatus.FAILED });
+    expect(onlyRow().errorMessage).toMatch(new RegExp(`^reminder_claim\\|[^|]+\\|acquired_at_ms=${nowMs}$`));
   });
 
   it("does not resend while the claim lease is still live", async () => {
     await dieDuringDispatch();
+    const dispatch = sent();
+    await expect(cycle(dispatch, nowMs + REMINDER_DISPATCH_CLAIM_LEASE_MS - 1)).resolves.toMatchObject({
+      fired: 0,
+      deduped: 1,
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("timestamps acquisition after a slow scheduler cycle snapshot", async () => {
+    const hung = vi.fn(() => new Promise<never>(() => undefined));
+    void cycle(hung, nowMs - 10 * 60_000);
+    await vi.waitFor(() => expect(hung).toHaveBeenCalledTimes(1));
+
     const dispatch = sent();
     await expect(cycle(dispatch, nowMs + REMINDER_DISPATCH_CLAIM_LEASE_MS - 1)).resolves.toMatchObject({
       fired: 0,
@@ -2906,12 +2921,7 @@ describe("ReminderSchedulerService recovery after a process dies before dispatch
     await expect(cycle(dispatch, nowMs + REMINDER_DISPATCH_CLAIM_LEASE_MS)).resolves.toMatchObject({
       fired: 1,
     });
-    expect(onlyRow()).toMatchObject({
-      dispatchStatus: ReminderDispatchStatus.SENT,
-      messageId: "msg-1",
-      claimToken: null,
-      claimedAt: null,
-    });
+    expect(onlyRow()).toMatchObject({ dispatchStatus: ReminderDispatchStatus.SENT, messageId: "msg-1", errorMessage: null });
     await cycle(dispatch, nowMs + 3 * REMINDER_DISPATCH_CLAIM_LEASE_MS);
     expect(dispatch).toHaveBeenCalledTimes(1);
   });
@@ -2925,7 +2935,7 @@ describe("ReminderSchedulerService recovery after a process dies before dispatch
         return { status: "failed", errorMessage: "Expected token to be set for this request" };
       });
       await cycle(interrupted, nowMs);
-      expect(onlyRow()).toMatchObject({ dispatchStatus: ReminderDispatchStatus.CLAIMED });
+      expect(onlyRow()).toMatchObject({ dispatchStatus: ReminderDispatchStatus.FAILED });
     } finally {
       shuttingDown.mockRestore();
     }
@@ -2948,6 +2958,33 @@ describe("ReminderSchedulerService recovery after a process dies before dispatch
     failLate();
     await first;
     expect(onlyRow()).toMatchObject({ dispatchStatus: ReminderDispatchStatus.SENT, errorMessage: null });
+  });
+
+  it("keeps a newer claim when a stale sender fails", async () => {
+    let failOld!: () => void;
+    const oldSender = vi.fn(() => new Promise((resolve) => {
+      failOld = () => resolve({ status: "failed", errorMessage: "request timed out" });
+    }));
+    const oldAttempt = cycle(oldSender, nowMs);
+    await vi.waitFor(() => expect(oldSender).toHaveBeenCalledTimes(1));
+    const oldMarker = onlyRow().errorMessage;
+
+    let confirmNew!: () => void;
+    const newSender = vi.fn(() => new Promise((resolve) => {
+      confirmNew = () => resolve({ status: "sent", messageId: "msg-new" });
+    }));
+    const newAttempt = cycle(newSender, nowMs + REMINDER_DISPATCH_CLAIM_LEASE_MS);
+    await vi.waitFor(() => expect(newSender).toHaveBeenCalledTimes(1));
+    const newMarker = onlyRow().errorMessage;
+    expect(newMarker).not.toBe(oldMarker);
+
+    failOld();
+    await oldAttempt;
+    expect(onlyRow()).toMatchObject({ dispatchStatus: ReminderDispatchStatus.FAILED, errorMessage: newMarker });
+
+    confirmNew();
+    await newAttempt;
+    expect(onlyRow()).toMatchObject({ dispatchStatus: ReminderDispatchStatus.SENT, messageId: "msg-new" });
   });
 
   it("lets only one caller win an expired claim", async () => {

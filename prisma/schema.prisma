@@ -618,7 +618,6 @@ enum ReminderTargetClanType {
 enum ReminderDispatchStatus {
   SENT
   FAILED
-  CLAIMED
 }
 
 enum UserActivityReminderType {
@@ -695,8 +694,6 @@ model ReminderFireLog {
   dedupeKey      String                 @unique
   channelId      String
   dispatchStatus ReminderDispatchStatus @default(SENT)
-  claimToken     String?
-  claimedAt      DateTime?
   messageId      String?
   errorMessage   String?
   dispatchedAt   DateTime               @default(now())

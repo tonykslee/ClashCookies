@@ -38,7 +38,7 @@ Readiness returns HTTP `200` only when:
 - the database probe succeeds within 2 seconds
 - the process is not shutting down (`reason: "shutting_down"`)
 
-On `SIGTERM` or `SIGINT` the process fails readiness, stops taking Discord events and Dusk API requests, clears scheduler timers, waits up to 6 seconds for running work, then closes the Discord and database clients and exits `0`. A 9.5 second hard deadline exits `1`. `[runtime] event=shutdown_drain_timeout` reports abandoned work. A reminder send that fails during shutdown stays claimed and logs `[reminders] event=send_interrupted`; the next process retries it after the claim lease.
+When the Node process receives `SIGTERM` or `SIGINT`, it fails readiness, stops taking Discord events and Dusk API requests, clears scheduler timers, waits up to 6 seconds for running work, then closes the Discord and database clients and exits `0`. The container entrypoint runs migrations before replacing itself with Node using `exec`; this ensures the runtime process receives the container stop signal. A 9.5 second hard deadline exits `1`. `[runtime] event=shutdown_drain_timeout` reports abandoned work. A reminder send that fails during shutdown leaves its exact `FAILED/errorMessage` claim marker intact and logs `[reminders] event=send_interrupted`; the corrected application retries it after the 2 minute claim lease. A rollback to the previous application version can read the unchanged schema but treats this marker as a terminal failure and will not retry it; restore the corrected version to resume delivery. A crash after Discord accepts the message but before `SENT` persists can still produce a duplicate after Discord's short nonce-dedupe window.
 
 Configured by environment:
 

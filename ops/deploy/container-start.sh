@@ -15,7 +15,6 @@ else
   npm run build
 fi
 
-# Same steps as the start:runtime script, run without npm: `a && b` under `npm run` leaves a shell
-# between the container's SIGTERM and Node, so exec Node directly from this script.
+# Run the schema step first, then make Node the container's runtime process so it owns shutdown.
 ./node_modules/.bin/prisma migrate deploy
 exec node dist/ClashCookies.js
