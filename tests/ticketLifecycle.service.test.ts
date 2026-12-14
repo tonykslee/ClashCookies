@@ -88,7 +88,12 @@ async function arrange() {
       id,
       type: ChannelType.GuildText,
       guildId: GUILD_ID,
+      name: options.name,
       topic: options.topic,
+      setName: vi.fn(async (name: string) => {
+        channel.name = name;
+        return channel;
+      }),
       options,
       history: messages,
       permissionOverwrites: {
@@ -184,6 +189,7 @@ describe("ticket opening", () => {
     expect(guild.channels.create).toHaveBeenCalledTimes(1);
     const { options } = created[0];
     expect(options).toMatchObject({ name: "1-support-alice", parent: CATEGORY_ID, type: ChannelType.GuildText });
+    expect(created[0].setName).not.toHaveBeenCalled();
     const overwrites = options.permissionOverwrites;
     expect(overwrites.map((entry: any) => entry.id)).toEqual([GUILD_ID, ALICE, STAFF_ROLE_ID, BOT_ID]);
     expect(overwrites[0]).toEqual({
@@ -234,6 +240,56 @@ describe("ticket opening", () => {
       custom_id: `ticket:close:${tickets[0].id}`,
       label: "Close",
     });
+  });
+
+  it("renames a created channel once when Discord alters the configured Unicode separator", async () => {
+    const { config, guild, lifecycle, request, created, tickets } = await arrange();
+    const template = "{number}︱{type}-{username}";
+    const requestedName = "1︱support-alice";
+    await config.updateType(guild, "support", { nameTemplate: template });
+    const discordCreate = guild.channels.create;
+    guild.channels.create = vi.fn(async (options: any) => {
+      const channel = await discordCreate(options);
+      channel.name = options.name.replace("︱", "--");
+      return channel;
+    });
+
+    const result = await lifecycle.open(request());
+
+    expect(guild.channels.create).toHaveBeenCalledTimes(1);
+    expect(created[0].options.name).toBe(requestedName);
+    expect(created[0].setName).toHaveBeenCalledTimes(1);
+    expect(created[0].setName).toHaveBeenCalledWith(requestedName, expect.any(String));
+    expect(created[0].name).toBe(requestedName);
+    expect(result).toMatchObject({ outcome: "opened", channelId: created[0].id });
+    expect(tickets[0].status).toBe("OPEN");
+    expect(created[0].options.permissionOverwrites.map((entry: any) => entry.id)).toEqual([
+      GUILD_ID,
+      ALICE,
+      STAFF_ROLE_ID,
+      BOT_ID,
+    ]);
+  });
+
+  it("keeps the created ticket when its targeted rename fails and does not retry or duplicate it", async () => {
+    const { config, guild, lifecycle, request, created, tickets } = await arrange();
+    await config.updateType(guild, "support", { nameTemplate: "{number}︱{type}-{username}" });
+    const discordCreate = guild.channels.create;
+    guild.channels.create = vi.fn(async (options: any) => {
+      const channel = await discordCreate(options);
+      channel.name = options.name.replace("︱", "--");
+      channel.setName.mockRejectedValueOnce(refused(50013, 403));
+      return channel;
+    });
+
+    const result = await lifecycle.open(request());
+    const repeated = await lifecycle.open(request());
+
+    expect(result).toMatchObject({ outcome: "opened", channelId: created[0].id });
+    expect(repeated).toMatchObject({ outcome: "existing", channelId: created[0].id });
+    expect(created[0].setName).toHaveBeenCalledTimes(1);
+    expect(guild.channels.create).toHaveBeenCalledTimes(1);
+    expect(tickets[0].status).toBe("OPEN");
   });
 
   it("posts the configured intro embeds, in order, as the whole intro in one message", async () => {

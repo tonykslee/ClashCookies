@@ -1858,6 +1858,7 @@ export class TicketLifecycleService {
       if (found[0]) {
         await hold({ channelId: found[0].id, channelRequestedAt: null });
         dozzleLog.info(`[ticket] event=channel_recovered ticket=${ticket.id} channel=${found[0].id}`);
+        await this.correctChannelName(found[0], ticket, type);
         return;
       }
       if (this.now().getTime() - ticket.channelRequestedAt.getTime() < CREATE_SETTLE_MS) return;
@@ -1895,15 +1896,16 @@ export class TicketLifecycleService {
     const botUserId = guild.client.user?.id;
     if (!botUserId) throw new TicketConfigError(MISCONFIGURED_TEXT);
 
+    const requestedName = renderTicketChannelName(type.nameTemplate, {
+      number: ticket.number,
+      type: type.key,
+      username: ticket.openerUsername,
+    });
     await hold({ channelRequestedAt: this.now() });
     let channel: TextChannel;
     try {
       channel = await guild.channels.create({
-        name: renderTicketChannelName(type.nameTemplate, {
-          number: ticket.number,
-          type: type.key,
-          username: ticket.openerUsername,
-        }),
+        name: requestedName,
         type: ChannelType.GuildText,
         parent: type.categoryId,
         topic: ticketChannelTopic(ticket.id),
@@ -1930,6 +1932,35 @@ export class TicketLifecycleService {
       );
     }
     await hold({ channelId: channel.id, channelRequestedAt: null });
+    await this.correctChannelName(channel, ticket, type, requestedName);
+  }
+
+  /** Purpose: repair a Discord create-name normalization once, without retrying channel creation. */
+  private async correctChannelName(
+    channel: TextChannel,
+    ticket: Ticket,
+    type: TicketType,
+    requestedName = renderTicketChannelName(type.nameTemplate, {
+      number: ticket.number,
+      type: type.key,
+      username: ticket.openerUsername,
+    }),
+  ): Promise<void> {
+    if (channel.name === requestedName) return;
+    try {
+      const renamed = await channel.setName(requestedName, `Ticket #${ticket.number}: apply configured channel name`);
+      if (renamed.name !== requestedName) {
+        dozzleLog.warn(
+          `[ticket] event=channel_rename_unverified ticket=${ticket.id} channel=${channel.id}`,
+        );
+        return;
+      }
+      dozzleLog.info(`[ticket] event=channel_renamed ticket=${ticket.id} channel=${channel.id}`);
+    } catch (error) {
+      dozzleLog.warn(
+        `[ticket] event=channel_rename_failed ticket=${ticket.id} channel=${channel.id} ${describeTicketError(error)}`,
+      );
+    }
   }
 
   /** Purpose: refuse to use a channel that is not provably this ticket's private channel. */
