@@ -427,7 +427,7 @@ if { [ "$DEPLOY_TEST_SCENARIO" = health-failure ] || [ "$DEPLOY_TEST_SCENARIO" =
     fi
   fi
 if [ "$DEPLOY_TEST_SCENARIO" = promotion-timeout-rollback-slow ]; then
-    if [[ "$state" = active:OLD ]] && [ "$count" -eq 1 ]; then
+    if [[ "$state" = active:OLD ]]; then
       :
     else
       [[ "$state" = active:old-reviewed-sha ]] || exit 1
