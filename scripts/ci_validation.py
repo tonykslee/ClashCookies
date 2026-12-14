@@ -71,20 +71,29 @@ def _is_ordinary_path(path: str) -> bool:
 
 
 def _changed_entries(root: Path, base: str, head: str) -> list[tuple[str, list[str]]]:
-    raw = _git(root, "diff", "--name-status", "--find-renames", "--find-copies", base, head)
-    entries: list[tuple[str, list[str]]] = []
-    for line in raw.splitlines():
-        if not line:
-            continue
-        fields = line.split("\t")
-        if len(fields) < 2:
-            raise ValueError("git diff returned an ambiguous change entry")
-        entries.append((fields[0], fields[1:]))
+    # NUL delimiters preserve spaces, tabs, Unicode and newlines in Git paths.
+    raw = subprocess.run(
+        ["git", "diff", "--name-status", "-z", "--find-renames", "--find-copies", base, head],
+        cwd=root, check=True, capture_output=True,
+    ).stdout
+    if not raw:
+        return []
+    if not raw.endswith(b"\0"):
+        raise ValueError("unterminated git diff output")
+    fields = iter(raw[:-1].decode("utf-8").split("\0"))
+    entries = []
+    for status in fields:
+        if not re.fullmatch(r"(?:[AMDTUXB](?:[0-9]{1,3})?|[RC][0-9]{1,3})", status):
+            raise ValueError("ambiguous git diff status")
+        paths = [next(fields, "") for _ in range(2 if status[0] in "RC" else 1)]
+        if not all(paths):
+            raise ValueError("missing git diff path")
+        entries.append((status, paths))
     return entries
 
 
 def _path_classification(entries: list[tuple[str, list[str]]]) -> tuple[str, str]:
-    files = [path.replace("\\", "/") for _status, paths in entries for path in paths]
+    files = [path for _status, paths in entries for path in paths]
     if any(status[0] not in {"M", "A"} for status, _paths in entries):
         return "high-risk", "deletions, renames, copies or type changes require full validation"
     if all(_DOC.fullmatch(path) for path in files):
@@ -154,7 +163,7 @@ def classify_changes(
         entries = _changed_entries(root, base, head)
         if not entries:
             raise ValueError("empty change range is ambiguous")
-        result["changedFiles"] = [path.replace("\\", "/") for _status, paths in entries for path in paths]
+        result["changedFiles"] = [path for _status, paths in entries for path in paths]
         classification, reason = _path_classification(entries)
         result["classification"] = classification
         result["reasons"] = [reason]
@@ -177,9 +186,62 @@ def classify_changes(
         return result
 
 
+# Markdown read by tests is an executable validation input.
+_DOCUMENTATION_INPUTS = {"docs/ticket-shortcuts-and-search.md"}
+_OBSERVABILITY_INPUTS = {
+    "src/helper/logRedaction.ts",
+    "src/listeners/interactionCreate.ts",
+    "tests/victorialogsObservability.test.ts",
+    "tests/interactionCreate.test.ts",
+}
+_VERIFY_CONTEXTS = ("feature", "integration", "promotion", "release", "scheduled")
+
+
+def verification_profile(root: Path, context: str, base: str, head: str) -> str:
+    """Select GitLab coverage without changing the historical GitHub contract."""
+    if context not in _VERIFY_CONTEXTS:
+        raise ValueError("unknown validation context")
+    if not _SHA.fullmatch(head):
+        raise ValueError("head must be an immutable commit")
+    _git(root, "rev-parse", "--verify", f"{head}^{{commit}}")
+    if context in {"promotion", "release", "scheduled"}:
+        return "full"
+    try:
+        if not _SHA.fullmatch(base) or base == "0" * 40:
+            return "full"
+        _git(root, "merge-base", "--is-ancestor", base, head)
+        entries = _changed_entries(root, base, head)
+        if not entries:
+            return "full"
+        if any(path in _OBSERVABILITY_INPUTS for _status, paths in entries for path in paths):
+            return "full"
+        classification, _ = _path_classification(entries)
+        if classification not in {"docs-only", "ordinary"}:
+            return "full"
+        paths = [paths[0] for _status, paths in entries]
+        if any(any(ord(char) < 32 for char in path) for path in paths):
+            return "full"
+        tree = _git(root, "--literal-pathspecs", "ls-tree", "-r", "-z", head, "--", *paths)
+        blobs = tree.split("\0")[:-1]
+        if len(blobs) != len(paths) or any(
+            not entry.startswith(("100644 blob ", "100755 blob ")) for entry in blobs
+        ):
+            return "full"
+        if (
+            classification == "docs-only"
+            and all(entry.startswith("100644 blob ") for entry in blobs)
+            and all(path.endswith(".md") and path not in _DOCUMENTATION_INPUTS for path in paths)
+        ):
+            return "docs"
+        return "application"
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        return "full"
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("classify",))
+    parser.add_argument("command", choices=("classify", "verify-profile"))
+    parser.add_argument("--context", choices=_VERIFY_CONTEXTS)
     parser.add_argument("--base")
     parser.add_argument("--head")
     parser.add_argument("--event")
@@ -191,6 +253,9 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--repository")
     parser.add_argument("--root", default=".")
     args = parser.parse_args(argv)
+    if args.command == "verify-profile":
+        print(verification_profile(Path(args.root).resolve(), args.context, args.base or "", args.head or ""))
+        return 0
     value = classify_changes(
         root=Path(args.root).resolve(),
         base=args.base,

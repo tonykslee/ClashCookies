@@ -1,0 +1,144 @@
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+
+from scripts.ci_validation import verification_profile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def selected(rules, variables):
+    for rule in rules:
+        if "if" not in rule:
+            return rule.get("when") != "never"
+        expression = rule["if"]
+        # This test evaluates only the equality and boolean grammar used by this file.
+        tokens = re.findall(r'\$[A-Z_]+|"[a-z_]+"|==|&&|\|\||[()]', expression)
+        if "".join(tokens) != expression.replace(" ", ""):
+            raise AssertionError(f"Unexpected GitLab rule grammar: {expression}")
+        operators = {"&&": "and", "||": "or"}
+        operands = [
+            repr(variables.get(token[1:], "")) if token.startswith("$") else operators.get(token, token)
+            for token in tokens
+        ]
+        if eval(" ".join(operands), {"__builtins__": {}}, {}):
+            return rule.get("when") != "never"
+    return False
+
+
+class GitLabTriggerTests(unittest.TestCase):
+    def test_actual_workflow_and_job_rules(self):
+        config = yaml.safe_load((ROOT / ".gitlab-ci.yml").read_text())
+        self.assertEqual(config["workflow"]["auto_cancel"]["on_new_commit"], "interruptible")
+        self.assertIs(config[".verify"]["interruptible"], True)
+        self.assertNotIn("allow_failure", config[".verify"])
+        self.assertEqual(
+            set(config) - {"workflow", "variables", ".verify"}, {"verify-review", "verify-protected"},
+        )
+        for source, branch, target, origin, project, open_mrs, expected in (
+            ("push", "feature", "", "", "", "", None),
+            ("push", "feature", "", "", "", "1", None),
+            ("merge_request_event", "", "dev", "feature", "123", "", "review"),
+            ("merge_request_event", "", "main", "dev", "123", "", "review"),
+            ("merge_request_event", "", "main", "dev", "456", "", None),
+            ("merge_request_event", "", "main", "feature", "123", "", None),
+            ("merge_request_event", "", "other", "feature", "123", "", None),
+            ("push", "dev", "", "", "", "1", "protected"),
+            ("push", "main", "", "", "", "", "protected"),
+            ("schedule", "dev", "", "", "", "1", "protected"),
+            ("schedule", "main", "", "", "", "", "protected"),
+            ("schedule", "feature", "", "", "", "", None),
+            ("push", "", "", "", "", "", None),
+            ("web", "main", "", "", "", "", None),
+        ):
+            with self.subTest(source=source, branch=branch, target=target, origin=origin, open_mrs=open_mrs):
+                variables = dict(
+                    CI_PIPELINE_SOURCE=source,
+                    CI_COMMIT_BRANCH=branch,
+                    CI_MERGE_REQUEST_TARGET_BRANCH_NAME=target,
+                    CI_MERGE_REQUEST_SOURCE_BRANCH_NAME=origin,
+                    CI_MERGE_REQUEST_SOURCE_PROJECT_ID=project,
+                    CI_PROJECT_ID="123",
+                    CI_OPEN_MERGE_REQUESTS=open_mrs,
+                )
+                jobs = [
+                    job for job in ("review", "protected")
+                    if selected(config["workflow"]["rules"], variables)
+                    and selected(config[f"verify-{job}"]["rules"], variables)
+                ]
+                self.assertEqual(jobs, [expected] if expected else [])
+
+
+class GitLabRepositoryTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.git("init", "-qb", "dev")
+        self.git("config", "user.name", "CI regression")
+        self.git("config", "user.email", "ci@example.invalid")
+        self.base = self.commit("README.md")
+        # Advertise the target as a normal remote branch even while HEAD is on a feature.
+        self.git("remote", "add", "origin", ".")
+        self.git("switch", "-qc", "feature")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.root, text=True).strip()
+
+    def commit(self, path):
+        file = self.root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("fixture\n", encoding="utf-8")
+        self.git("add", "--", path)
+        self.git("commit", "-qm", path)
+        return self.git("rev-parse", "HEAD")
+
+    def test_profiles(self):
+        docs = self.commit("docs/Unicode é.md")
+        self.assertEqual(verification_profile(self.root, "feature", self.base, docs), "docs")
+        executable_docs = self.commit("docs/ticket-shortcuts-and-search.md")
+        self.assertEqual(verification_profile(self.root, "feature", docs, executable_docs), "application")
+        app = self.commit("src/commands/normal.ts")
+        self.assertEqual(verification_profile(self.root, "integration", executable_docs, app), "application")
+        lock = self.commit("yarn.lock")
+        self.assertEqual(verification_profile(self.root, "feature", app, lock), "full")
+        self.assertEqual(verification_profile(self.root, "feature", "0" * 40, app), "full")
+        self.assertEqual(verification_profile(self.root, "feature", app, app), "full")
+        self.assertEqual(verification_profile(self.root, "feature", lock, app), "full")
+        for context in ("promotion", "release", "scheduled"):
+            self.assertEqual(verification_profile(self.root, context, self.base, docs), "full")
+
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash")
+    def test_required_failure_and_target_movement_block_mr(self):
+        head = self.commit("docs/change.md")
+        stub = self.root / "scripts" / "verify-ci.sh"
+        stub.parent.mkdir()
+        (stub.parent / "gitlab-verify.sh").write_bytes((ROOT / "scripts/gitlab-verify.sh").read_bytes())
+        env = dict(
+            os.environ, CI_PIPELINE_SOURCE="merge_request_event", CI_COMMIT_SHA=head,
+            CI_MERGE_REQUEST_TARGET_BRANCH_NAME="dev", CI_PROJECT_ID="123",
+            CI_MERGE_REQUEST_TARGET_PROJECT_ID="123", CI_MERGE_REQUEST_EVENT_TYPE="detached",
+        )
+        command = ["bash", "scripts/gitlab-verify.sh"]
+        for body, code in (("exit 0", 0), ("exit 7", 7), ("git update-ref refs/heads/dev HEAD", 1)):
+            with self.subTest(body=body):
+                stub.write_bytes((body + "\n").encode())
+                result = subprocess.run(command, cwd=self.root, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, code, result.stderr)
+
+        self.git("switch", "-q", "dev")
+        self.commit("docs/new-target.md")
+        self.git("switch", "-q", "feature")
+        result = subprocess.run(command, cwd=self.root, env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Target advanced", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
