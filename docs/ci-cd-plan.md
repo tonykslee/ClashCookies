@@ -171,3 +171,6 @@ The text above is the plan as supplied. This section records what the Phase 1 im
 - "GitLab CI absent" (section 2) is confirmed: there is no `.gitlab-ci.yml`.
 
 **Still GitHub-bound, for later phases:** `.github/workflows/`, the deployment scripts and artifact provenance.
+
+**Live verification:** the migration change was published as [MR !2](https://gitlab.com/tilo4/ClashCookies/-/merge_requests/2) by one push from the new script, and a rerun with nothing new created no commit. This paragraph was added by a follow-up push to the same MR. The MR title and description must be confirmed in the GitLab UI.
+
