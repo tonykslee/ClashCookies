@@ -378,7 +378,7 @@ case "${1:-}" in
     [ -f "$(container_meta "$id")" ] && managed_container=1
     rm -f "$(container_meta "$id")"
     if [ "$id" = clashcookies-app ] || { [[ "$id" == container-* ]] && [ "$managed_container" -eq 0 ]; }; then printf '%s\n' none > "$DEPLOY_TEST_STATE"; : > "$DEPLOY_TEST_MOUNTS"; fi
-    : > "$DEPLOY_TEST_PROBE_FILE" ;;
+    ;;
   inspect)
     name="${@: -1}"
     if [ "$DEPLOY_TEST_SCENARIO" = docker-inspection-failure ] && [[ "$*" == *"Config.Labels"* || "$*" == *"HostConfig"* || "$*" == *"State.Running"* ]]; then
@@ -414,10 +414,16 @@ EOF
 cat > "$bin_dir/curl" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-exec 9>"${DEPLOY_TEST_PROBE_FILE}.lock"
-/usr/bin/flock -x 9
-count="$(cat "$DEPLOY_TEST_PROBE_FILE")"; count=$((count + 1)); printf '%s\n' "$count" > "$DEPLOY_TEST_PROBE_FILE"
+probe_lock_dir="${DEPLOY_TEST_PROBE_FILE}.lockdir"
+until mkdir "$probe_lock_dir" 2>/dev/null; do :; done
+trap 'rmdir "$probe_lock_dir" >/dev/null 2>&1 || true' EXIT
 state="$(cat "$DEPLOY_TEST_STATE")"
+state_key="$(printf '%s' "$state" | tr -cs '[:alnum:]' '_')"
+probe_state_file="${DEPLOY_TEST_PROBE_FILE}.${state_key}"
+count="$(cat "$probe_state_file" 2>/dev/null || printf '0')"
+count=$((count + 1))
+printf '%s\n' "$count" > "$probe_state_file"
+printf 'PROBE state=%s count=%s\n' "$state" "$count" >> "$DEPLOY_TEST_LOG"
   if { [ "$DEPLOY_TEST_SCENARIO" = cold-start ] || [ "$DEPLOY_TEST_SCENARIO" = rollback-cold-start ]; } && { [[ "$state" != active:OLD ]] || [ "$count" -ne 1 ]; } && [ "$count" -le 3 ]; then exit 1; fi
 if [ "$DEPLOY_TEST_SCENARIO" = sequence ] && [ "${DEPLOY_TEST_PASS:-1}" = 3 ] && [[ "$state" != active:release-b ]]; then exit 1; fi
 if { [ "$DEPLOY_TEST_SCENARIO" = health-failure ] || [ "$DEPLOY_TEST_SCENARIO" = legacy-rollback ]; } && [[ "$state" != active:OLD ]] && [[ "$state" != active:old-reviewed-sha ]]; then exit 1; fi

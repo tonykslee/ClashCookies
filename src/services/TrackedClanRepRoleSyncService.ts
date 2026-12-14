@@ -1,3 +1,4 @@
+import { runtimeLifecycle } from "./RuntimeLifecycle";
 import { Client, Guild, GuildMember, PermissionFlagsBits, Role } from "discord.js";
 import { prisma } from "../prisma";
 import { dozzleLog } from "../helper/dozzleLogger";
@@ -875,7 +876,7 @@ export class TrackedClanRepRoleSyncRuntime {
   constructor(private readonly client: Client) {}
 
   private fire(label: string, work: () => Promise<unknown>): void {
-    void work().catch((error) => {
+    void runtimeLifecycle.run(work).catch((error) => {
       dozzleLog.error(`[clan-rep-role] event=reconcile_failed trigger=${label} error=${formatError(error)}`);
     });
   }
@@ -903,7 +904,7 @@ export class TrackedClanRepRoleSyncRuntime {
         }
       });
     runAll("startup");
-    this.timer = setInterval(() => runAll("interval"), REP_ROLE_RECONCILE_INTERVAL_MS);
+    this.timer = runtimeLifecycle.setInterval(() => runAll("interval"), REP_ROLE_RECONCILE_INTERVAL_MS);
   }
 
   stop(): void {

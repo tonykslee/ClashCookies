@@ -750,6 +750,8 @@ describe("ReminderDispatchService roster rendering", () => {
       allowedMentions: {
         parse: ["users"],
       },
+      nonce: expect.stringMatching(/^[0-9a-f]{24}$/),
+      enforceNonce: true,
     });
     expect(send.mock.calls[0][0]).not.toHaveProperty("embeds");
   });

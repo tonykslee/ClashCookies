@@ -1,3 +1,4 @@
+import { runtimeLifecycle } from "../RuntimeLifecycle";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import http, { IncomingMessage, ServerResponse } from "node:http";
 import { AddressInfo } from "node:net";
@@ -457,6 +458,15 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
   };
 }
 
+/** Purpose: stop accepting connections and resolve once requests already in progress finish. */
+export function closeDuskApiServer(server: http.Server): Promise<void> {
+  return new Promise((resolve) => {
+    // The callback's only error is "not listening", which is already the wanted state.
+    server.close(() => resolve());
+    server.closeIdleConnections();
+  });
+}
+
 /** Purpose: answer requests Node rejects before routing with the same JSON error envelope. */
 function handleClientError(error: NodeJS.ErrnoException, socket: Duplex): void {
   if (error.code === "ECONNRESET" || !socket.writable) {
@@ -539,6 +549,7 @@ export function startDuskApiServer(
   server.on("error", (error: NodeJS.ErrnoException) => {
     dozzleLog.error(`[dusk-api] event=listener_error code=${error.code ?? "unknown"}`);
   });
+  runtimeLifecycle.onIntakeClose("dusk_api", () => closeDuskApiServer(server));
   server.listen(config.port, config.host, () => {
     const address = server.address() as AddressInfo;
     dozzleLog.info(

@@ -273,3 +273,49 @@ The [next review job](https://gitlab.com/tilo4/ClashCookies/-/jobs/18959267550) 
 The observability runtime fixture accepts the workstation's disposable CI guest when the launcher provisions its root-owned marker and sets `CLASHCOOKIES_DISPOSABLE_CI=1`. Its original GitHub Linux preflight is still supported. The two acceptance fixtures build the pinned Grafana image through the guest's loopback proxy using a fixture-specific Compose override. Grafana's plugin build uses curl for HTTPS proxy support and verifies the same pinned VictoriaLogs plugin checksum. Python's journal-capacity fixture now uses a real POSIX stat result with a synthetic device ID for the constrained filesystem.
 
 In fresh review guests, ingress acceptance passed and runtime acceptance passed in 138 seconds. Guest provisioning creates `/usr/local/libexec` for the runtime fixture. The targeted Python journal-capacity regression also passed.
+
+## 14. Phase 3 record (2026-12-14)
+
+The owner asked to resume [MR !1](https://gitlab.com/tilo4/ClashCookies/-/merge_requests/1). The existing implementation at `9ab7ab3d39605bce4674622556ff9137554f964d` was kept. `origin/dev` at `1c2fc748` was merged into the branch with no conflicts.
+
+### Corrected in review
+
+- **Container signal delivery.** The entrypoint now runs `prisma migrate deploy` and then replaces itself with Node via `exec`. This makes Node the container's runtime process after migrations; the earlier categorical claim that the npm shell prevented `SIGTERM` delivery was not established and has been removed.
+- **Shutdown budget.** A 7 second drain plus three 1 second cleanup steps exceeded the 9.5 second hard deadline. The drain is now 6 seconds.
+- **Reminder claims without schema changes.** Claim ownership now uses a unique marker and acquisition timestamp in the existing `FAILED/errorMessage` fields. The `CLAIMED` enum member, claim columns, and branch-only migration were removed. Acquisition uses `Date.now()` at the claim operation, not the scheduler cycle's earlier snapshot. Recovery and finalization compare the exact marker, so concurrent senders cannot replace a live claim and stale senders cannot alter a newer claim or `SENT` row. The existing 24h retry lock stays in `errorMessage` and retains its compare-and-swap lease.
+- **Interrupted send and delivery boundary.** A send cut off during shutdown keeps its marker for recovery after two minutes. Delivery remains at-least-once across the Discord/SQL boundary because an accepted send can outlive the `SENT` commit; Discord nonce deduplication is time-limited.
+- **Rollback.** The database schema is unchanged, so the previous application client can read the rows. It sees an in-flight marker as `FAILED` and does not retry it; rollback can therefore leave a crash-before-send reminder undelivered until the corrected application is restored. No migration rollback is needed. A crash after Discord accepted the send but before `SENT` persists can duplicate after recovery, including after rollback and restoration.
+
+### Evidence (Windows workstation)
+
+- TypeScript compile passed. ESLint on changed files reported no errors and one existing warning. The three targeted files passed 80 tests with 1 POSIX-only test skipped.
+- Against the `9ab7ab3d` sources, the new tests for the four corrections failed. Against the `dev` sources, the reminder recovery, readiness and container-start tests failed. A separate check confirmed that the original readiness code answers `ok` with a disconnected shard. `dev` has no `SIGTERM` or `SIGINT` handler for the bot, so the shutdown module has no earlier behavior to compare.
+- A wider run of 58 affected files passed 1,350 tests with 58 skipped and 33 failed. The failures are 29 in `tests/deploy-prod-readiness.test.ts` and 4 in `tests/duskApi.ingress.test.ts`. Their harness inputs are unchanged from `dev`. They are attributed to the Windows environment (`python3` resolves to the Store stub); Linux CI has to confirm that.
+
+### Final runtime-hardening correction evidence
+
+At published review-fix head `b0b0d390eeb00e9e3a027934bd18b914d0f7a18d`, the corrected reminder implementation passed `tests/reminderScheduler.service.test.ts`, `tests/reminderDispatch.service.test.ts`, and `tests/runtimeHardening.test.ts`: 82 passed, 1 POSIX-only signal-delivery test skipped on Windows. `npx tsc --noEmit`, `npx prisma validate`, `git diff --check`, and ESLint on changed TypeScript files passed; ESLint retained one existing unused `intervalMs` warning. The Prisma schema matches `origin/dev` exactly, and the branch-only migration was removed. The new recovery tests cover acquisition timestamps despite a stale scheduler snapshot, active claims, crash recovery, exact-marker concurrency, stale sender outcomes, and shutdown interruption.
+
+### Separate deployment-readiness recurrence correction
+
+The repeated `rollback-cold-start` failure was caused by fixture state leaking between distinct runtime health checks: the mock `curl` shared one cumulative probe counter across the original active runtime, candidate health monitoring, and rollback. An earlier lock made increments atomic but did not isolate those readiness sequences; background monitoring therefore changed how many rollback probes were needed. The harness now records and synchronizes attempts per active revision, without wall-clock waits or changes to production timeout budgets. The rollback regression checks the complete scenario output on assertion failure and requires the rollback revision's own probe sequence to start at 1 and reach 4 before success.
+
+The complete `tests/deploy-prod-readiness.test.ts` suite passed on Windows: 51/51. ESLint on the changed test, TypeScript compilation, Bash syntax validation of the fixture, and `git diff --check` passed. This is a separate test-harness correction on MR !1; it does not change the deployment engine or runtime-hardening implementation. CI for the eventual published head remains pending and was not monitored.
+
+### Pending
+
+- [ ] Green MR pipeline on the current head, including the POSIX `SIGTERM` delivery test and the Docker suites.
+- [ ] Process-level rehearsal on nonproduction infrastructure: `docker stop` of the built image while work is in flight, and `/healthz` through a real gateway disconnect and recovery.
+- [ ] Owner review and approval to merge. No reminder-related migration or schema change is included.
+
+### Remaining risks and follow-ups
+
+- Reminder delivery is at-least-once. The Discord nonce suppresses a repeat only for a few minutes.
+- Rolling back to the previous application is schema-compatible, but that version does not recognize or recover private reminder claim markers. Restore the corrected application to resume recovery of those rows.
+- This workstation run reuses the Phase 2 evidence above for unchanged readiness, shutdown lifecycle, and container-entrypoint behavior; the reminder claim/schema corrections were verified with the tests listed below.
+- The MR pipeline and a nonproduction process-level container stop rehearsal remain release requirements. No production access, merge, deployment, or CI polling was performed for this publication.
+- A claim abandoned shortly before its event ends, or superseded by a later reminder offset, is not resent.
+- A definite send failure outside shutdown stays terminal, as before.
+- User activity reminders (`/remindme`) record `SKIPPED` before sending, so a process death still loses them. Not changed here.
+- The inline rollback start path in the hash-pinned `ops/deploy/deploy-prod.sh` still runs npm and does not forward `SIGTERM`. The owner chose to leave it.
+- Code older than this change cannot read `CLAIMED` rows, which matters for a rollback.
