@@ -1154,8 +1154,14 @@ async function finalizeReminderFireLogFailure(input: {
   errorMessage: string;
   nowMs: number;
 }): Promise<void> {
-  await prisma.reminderFireLog.update({
-    where: { id: input.fireLogId },
+  // A send cut off by shutdown proves nothing; keep the claim so the next process retries it.
+  if (runtimeLifecycle.isShuttingDown()) {
+    dozzleLog.warn(`[reminders] event=send_interrupted fire_log_id=${input.fireLogId}`);
+    return;
+  }
+  await prisma.reminderFireLog.updateMany({
+    // A late failure from a superseded sender must not overwrite a confirmed delivery.
+    where: { id: input.fireLogId, dispatchStatus: { not: ReminderDispatchStatus.SENT } },
     data: {
       dispatchStatus: ReminderDispatchStatus.FAILED,
       errorMessage: input.errorMessage,

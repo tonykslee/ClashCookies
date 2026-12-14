@@ -2,7 +2,7 @@ import { dozzleLog } from "../helper/dozzleLogger";
 import { formatError } from "../helper/formatError";
 
 /** Leaves room for cleanup inside Docker's default 10s stop grace period. */
-export const SHUTDOWN_DRAIN_TIMEOUT_MS = 7_000;
+export const SHUTDOWN_DRAIN_TIMEOUT_MS = 6_000;
 export const SHUTDOWN_CLEANUP_STEP_TIMEOUT_MS = 1_000;
 export const SHUTDOWN_HARD_DEADLINE_MS = 9_500;
 

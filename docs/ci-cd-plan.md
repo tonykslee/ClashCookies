@@ -273,3 +273,35 @@ The [next review job](https://gitlab.com/tilo4/ClashCookies/-/jobs/18959267550) 
 The observability runtime fixture accepts the workstation's disposable CI guest when the launcher provisions its root-owned marker and sets `CLASHCOOKIES_DISPOSABLE_CI=1`. Its original GitHub Linux preflight is still supported. The two acceptance fixtures build the pinned Grafana image through the guest's loopback proxy using a fixture-specific Compose override. Grafana's plugin build uses curl for HTTPS proxy support and verifies the same pinned VictoriaLogs plugin checksum. Python's journal-capacity fixture now uses a real POSIX stat result with a synthetic device ID for the constrained filesystem.
 
 In fresh review guests, ingress acceptance passed and runtime acceptance passed in 138 seconds. Guest provisioning creates `/usr/local/libexec` for the runtime fixture. The targeted Python journal-capacity regression also passed.
+
+## 14. Phase 3 record (2026-12-14)
+
+The owner asked to resume [MR !1](https://gitlab.com/tilo4/ClashCookies/-/merge_requests/1). The existing implementation at `9ab7ab3d39605bce4674622556ff9137554f964d` was kept. `origin/dev` at `1c2fc748` was merged into the branch with no conflicts.
+
+### Corrected in review
+
+- **Container signal delivery.** `container-start.sh` ran `start:runtime` through npm. That script is `prisma migrate deploy && node dist/ClashCookies.js`, and bash 5.2.15 (checked with the Git Bash build) keeps a shell in place for the command after `&&`, so `SIGTERM` would not reach Node. The wrapper now runs the migration and then execs Node.
+- **Shutdown budget.** A 7 second drain plus three 1 second cleanup steps exceeded the 9.5 second hard deadline. The drain is now 6 seconds.
+- **Reminder send cut off by shutdown.** A send that failed because the client was being destroyed was recorded `FAILED` and never retried. It now stays `CLAIMED`.
+- **Superseded sender.** A late failure could overwrite a `SENT` row. Failure writes now exclude `SENT`.
+
+### Evidence (Windows workstation)
+
+- TypeScript compile passed. ESLint on changed files reported no errors and one existing warning. The three targeted files passed 80 tests with 1 POSIX-only test skipped.
+- Against the `9ab7ab3d` sources, the new tests for the four corrections failed. Against the `dev` sources, the reminder recovery, readiness and container-start tests failed. A separate check confirmed that the original readiness code answers `ok` with a disconnected shard. `dev` has no `SIGTERM` or `SIGINT` handler for the bot, so the shutdown module has no earlier behavior to compare.
+- A wider run of 58 affected files passed 1,350 tests with 58 skipped and 33 failed. The failures are 29 in `tests/deploy-prod-readiness.test.ts` and 4 in `tests/duskApi.ingress.test.ts`. Their harness inputs are unchanged from `dev`. They are attributed to the Windows environment (`python3` resolves to the Store stub); Linux CI has to confirm that.
+
+### Pending
+
+- [ ] Green MR pipeline on the current head, including the POSIX `SIGTERM` delivery test and the Docker suites.
+- [ ] Process-level rehearsal on nonproduction infrastructure: `docker stop` of the built image while work is in flight, and `/healthz` through a real gateway disconnect and recovery.
+- [ ] Owner review and approval to merge. The change adds migration `20261218000000_add_reminder_fire_log_claim`.
+
+### Remaining risks and follow-ups
+
+- Reminder delivery is at-least-once. The Discord nonce suppresses a repeat only for a few minutes.
+- A claim abandoned shortly before its event ends, or superseded by a later reminder offset, is not resent.
+- A definite send failure outside shutdown stays terminal, as before.
+- User activity reminders (`/remindme`) record `SKIPPED` before sending, so a process death still loses them. Not changed here.
+- The inline rollback start path in the hash-pinned `ops/deploy/deploy-prod.sh` still runs npm and does not forward `SIGTERM`. The owner chose to leave it.
+- Code older than this change cannot read `CLAIMED` rows, which matters for a rollback.

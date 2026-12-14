@@ -10,9 +10,12 @@ if [ "${CLASHCOOKIES_PREBUILT:-0}" = "1" ]; then
     exit 1
   fi
   echo "[deploy:start] action=skip-build reason=prebuilt build_sha=${BUILD_SHA:-unknown}"
-  # exec keeps Node reachable by the container's SIGTERM; bash as PID 1 would not forward it.
-  exec npm run start:runtime --script-shell=bash
 else
   ./ops/deploy/ensure-yarn-deps.sh
-  exec npm run start --script-shell=bash
+  npm run build
 fi
+
+# Same steps as the start:runtime script, run without npm: `a && b` under `npm run` leaves a shell
+# between the container's SIGTERM and Node, so exec Node directly from this script.
+./node_modules/.bin/prisma migrate deploy
+exec node dist/ClashCookies.js

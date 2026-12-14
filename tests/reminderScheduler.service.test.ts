@@ -1,3 +1,4 @@
+import { runtimeLifecycle } from "../src/services/RuntimeLifecycle";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ReminderDispatchStatus, ReminderTargetClanType, ReminderType } from "@prisma/client";
 
@@ -1578,6 +1579,11 @@ function installReminderFireLogStore() {
   });
   prismaMock.reminderFireLog.updateMany.mockImplementation(async ({ where, data }: any) => {
     const record = byId.get(String(where?.id ?? ""));
+    if (record && where?.dispatchStatus?.not) {
+      if (record.dispatchStatus === where.dispatchStatus.not) return { count: 0 };
+      Object.assign(record, data);
+      return { count: 1 };
+    }
     if (
       !record ||
       String(where?.dedupeKey ?? "") !== record.dedupeKey ||
@@ -1721,7 +1727,7 @@ describe("ReminderSchedulerService retryable 24h WAR reminder dispatch", () => {
     });
     expect(dispatch.dispatchReminder).toHaveBeenCalledTimes(2);
     expect(prismaMock.reminderFireLog.create).toHaveBeenCalledTimes(1);
-    expect(prismaMock.reminderFireLog.updateMany).toHaveBeenCalledTimes(1);
+    expect(prismaMock.reminderFireLog.updateMany).toHaveBeenCalledTimes(2);
     expect(fireLogs.byDedupeKey.size).toBe(1);
     expect(fireLogs.byId.values().next().value).toMatchObject({
       dispatchStatus: ReminderDispatchStatus.SENT,
@@ -2846,7 +2852,10 @@ describe("ReminderSchedulerService recovery after a process dies before dispatch
     });
     prismaMock.reminderFireLog.updateMany.mockImplementation(async ({ where, data }: any) => {
       const row = [...rows.values()].find((entry) => entry.id === where.id);
-      if (!row || row.dispatchStatus !== where.dispatchStatus || row.claimToken !== where.claimToken) {
+      const matches = where.dispatchStatus?.not
+        ? row?.dispatchStatus !== where.dispatchStatus.not
+        : row?.dispatchStatus === where.dispatchStatus && row?.claimToken === where.claimToken;
+      if (!row || !matches) {
         return { count: 0 };
       }
       Object.assign(row, data);
@@ -2905,6 +2914,40 @@ describe("ReminderSchedulerService recovery after a process dies before dispatch
     });
     await cycle(dispatch, nowMs + 3 * REMINDER_DISPATCH_CLAIM_LEASE_MS);
     expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries after restart a send that shutdown cut off", async () => {
+    const shuttingDown = vi.spyOn(runtimeLifecycle, "isShuttingDown").mockReturnValue(false);
+    try {
+      // client.destroy() makes an in-flight send fail although nothing was rejected by Discord.
+      const interrupted = vi.fn(async () => {
+        shuttingDown.mockReturnValue(true);
+        return { status: "failed", errorMessage: "Expected token to be set for this request" };
+      });
+      await cycle(interrupted, nowMs);
+      expect(onlyRow()).toMatchObject({ dispatchStatus: ReminderDispatchStatus.CLAIMED });
+    } finally {
+      shuttingDown.mockRestore();
+    }
+    const dispatch = sent();
+    await expect(cycle(dispatch, nowMs + REMINDER_DISPATCH_CLAIM_LEASE_MS)).resolves.toMatchObject({ fired: 1 });
+    expect(onlyRow()).toMatchObject({ dispatchStatus: ReminderDispatchStatus.SENT });
+  });
+
+  it("keeps a confirmed delivery when a superseded sender fails late", async () => {
+    let failLate!: () => void;
+    const slow = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          failLate = () => resolve({ status: "failed", errorMessage: "request timed out" });
+        }),
+    );
+    const first = cycle(slow, nowMs);
+    await vi.waitFor(() => expect(slow).toHaveBeenCalledTimes(1));
+    await cycle(sent(), nowMs + REMINDER_DISPATCH_CLAIM_LEASE_MS);
+    failLate();
+    await first;
+    expect(onlyRow()).toMatchObject({ dispatchStatus: ReminderDispatchStatus.SENT, errorMessage: null });
   });
 
   it("lets only one caller win an expired claim", async () => {

@@ -1,4 +1,8 @@
+import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import http from "node:http";
 import { AddressInfo } from "node:net";
 import { Status } from "discord.js";
@@ -116,7 +120,7 @@ describe("bounded graceful shutdown", () => {
   });
 
   it("keeps the worst case inside Docker's default 10s grace period", () => {
-    expect(SHUTDOWN_DRAIN_TIMEOUT_MS + 2 * SHUTDOWN_CLEANUP_STEP_TIMEOUT_MS).toBeLessThan(SHUTDOWN_HARD_DEADLINE_MS);
+    expect(SHUTDOWN_DRAIN_TIMEOUT_MS + 3 * SHUTDOWN_CLEANUP_STEP_TIMEOUT_MS).toBeLessThan(SHUTDOWN_HARD_DEADLINE_MS);
     expect(SHUTDOWN_HARD_DEADLINE_MS).toBeLessThan(10_000);
   });
 
@@ -169,6 +173,31 @@ describe("bounded graceful shutdown", () => {
     expect(disconnect).toHaveBeenCalledTimes(1);
   });
 
+  it("reaches every cleanup step and exits 0 when the drain and all earlier steps hang", async () => {
+    vi.useFakeTimers();
+    const lifecycle = new RuntimeLifecycle();
+    void lifecycle.run(() => new Promise<never>(() => undefined));
+    const signals = new EventEmitter();
+    const exit = vi.fn();
+    const hang = () => new Promise<never>(() => undefined);
+    const disconnect = vi.fn(hang);
+    installShutdownSignalHandlers({
+      lifecycle,
+      // The same number of steps the bot registers.
+      cleanup: [
+        { name: "telemetry_flush", run: hang },
+        { name: "discord_client", run: hang },
+        { name: "prisma", run: disconnect },
+      ],
+      signals: signals as any,
+      exit,
+    });
+    signals.emit("SIGTERM");
+    await vi.advanceTimersByTimeAsync(SHUTDOWN_HARD_DEADLINE_MS);
+    expect(disconnect).toHaveBeenCalledTimes(1);
+    expect(exit.mock.calls).toEqual([[0]]);
+  });
+
   it("exits 0 exactly once for repeated signals", async () => {
     const signals = new EventEmitter();
     const exit = vi.fn();
@@ -201,6 +230,53 @@ describe("bounded graceful shutdown", () => {
     release();
     await expect(inProgress).resolves.toBe("done");
     await closing;
+  });
+});
+
+describe("container start signal delivery", () => {
+  const script = readFileSync("ops/deploy/container-start.sh", "utf8");
+
+  it("execs Node as the last step, with no npm process in between", () => {
+    const commands = script.split(/\r?\n/).filter((line) => line.trim() && !line.trim().startsWith("#"));
+    expect(commands.slice(-2)).toEqual([
+      "./node_modules/.bin/prisma migrate deploy",
+      "exec node dist/ClashCookies.js",
+    ]);
+    const startRuntime = JSON.parse(readFileSync("package.json", "utf8")).scripts["start:runtime"];
+    expect(startRuntime).toBe("prisma migrate deploy && node dist/ClashCookies.js");
+  });
+
+  it.skipIf(process.platform === "win32")("delivers SIGTERM to the bot process", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cc-start-"));
+    try {
+      mkdirSync(join(root, "dist"));
+      mkdirSync(join(root, "node_modules/.bin"), { recursive: true });
+      writeFileSync(join(root, "node_modules/.bin/prisma"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      for (const dir of ["dist", "node_modules"]) {
+        writeFileSync(join(root, dir, ".clashcookies-artifact"), "revision=test\n");
+      }
+      writeFileSync(
+        join(root, "dist/ClashCookies.js"),
+        'process.on("SIGTERM", () => process.exit(42)); setInterval(() => {}, 1000); console.log("up");',
+      );
+      writeFileSync(join(root, "start.sh"), script);
+      const child = spawn("bash", ["start.sh"], {
+        cwd: root,
+        env: { ...process.env, CLASHCOOKIES_PREBUILT: "1", BUILD_SHA: "test" },
+      });
+      try {
+        await new Promise<void>((resolve) => child.stdout.on("data", (data) => {
+          if (String(data).includes("up")) resolve();
+        }));
+        child.kill("SIGTERM");
+        // 42 only if the handler inside Node ran and its status reached the container's process.
+        await expect(new Promise((resolve) => child.on("exit", resolve))).resolves.toBe(42);
+      } finally {
+        child.kill("SIGKILL");
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
