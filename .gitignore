@@ -152,3 +152,6 @@ ops/backup/.pgpass
 
 # Temporary PostgreSQL clusters created by migration tests
 .tmp-migration-pg/
+
+# Downloaded Yarn tarballs for CI
+.ci-yarn-mirror/
