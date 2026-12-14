@@ -420,14 +420,19 @@ class TrustedSshDeliveryTests(unittest.TestCase):
             journal = root / "journal"
             for path in (receiving, publication, journal):
                 path.mkdir(mode=0o700)
+            journal_path = journal.resolve()
             real_stat = delivery.retention.os.stat
-            real_statvfs = delivery.retention.os.statvfs
 
             def fake_stat(path: object, *args: object, **kwargs: object) -> object:
-                return SimpleNamespace(st_dev=2 if Path(path).resolve() == journal.resolve() else 1)
+                actual = real_stat(path, *args, **kwargs)
+                if isinstance(path, (str, os.PathLike)) and Path(path) == journal_path:
+                    fields = list(actual)
+                    fields[stat.ST_DEV] = actual.st_dev + 1
+                    return os.stat_result(fields)
+                return actual
 
             def fake_statvfs(path: object) -> object:
-                constrained = Path(path).resolve() == journal.resolve()
+                constrained = Path(path) == journal_path
                 return SimpleNamespace(f_bavail=0 if constrained else 10**9, f_frsize=1, f_favail=0 if constrained else 10**9)
 
             with patch.object(delivery.shutil, "disk_usage", return_value=SimpleNamespace(free=10**18)), patch.object(delivery.retention.os, "stat", side_effect=fake_stat), patch.object(delivery.retention.os, "statvfs", side_effect=fake_statvfs):
