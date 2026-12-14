@@ -292,6 +292,10 @@ The owner asked to resume [MR !1](https://gitlab.com/tilo4/ClashCookies/-/merge_
 - Against the `9ab7ab3d` sources, the new tests for the four corrections failed. Against the `dev` sources, the reminder recovery, readiness and container-start tests failed. A separate check confirmed that the original readiness code answers `ok` with a disconnected shard. `dev` has no `SIGTERM` or `SIGINT` handler for the bot, so the shutdown module has no earlier behavior to compare.
 - A wider run of 58 affected files passed 1,350 tests with 58 skipped and 33 failed. The failures are 29 in `tests/deploy-prod-readiness.test.ts` and 4 in `tests/duskApi.ingress.test.ts`. Their harness inputs are unchanged from `dev`. They are attributed to the Windows environment (`python3` resolves to the Store stub); Linux CI has to confirm that.
 
+### Final runtime-hardening correction evidence
+
+At published review-fix head `b0b0d390eeb00e9e3a027934bd18b914d0f7a18d`, the corrected reminder implementation passed `tests/reminderScheduler.service.test.ts`, `tests/reminderDispatch.service.test.ts`, and `tests/runtimeHardening.test.ts`: 82 passed, 1 POSIX-only signal-delivery test skipped on Windows. `npx tsc --noEmit`, `npx prisma validate`, `git diff --check`, and ESLint on changed TypeScript files passed; ESLint retained one existing unused `intervalMs` warning. The Prisma schema matches `origin/dev` exactly, and the branch-only migration was removed. The new recovery tests cover acquisition timestamps despite a stale scheduler snapshot, active claims, crash recovery, exact-marker concurrency, stale sender outcomes, and shutdown interruption.
+
 ### Pending
 
 - [ ] Green MR pipeline on the current head, including the POSIX `SIGTERM` delivery test and the Docker suites.
