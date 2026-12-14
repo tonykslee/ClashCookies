@@ -22,7 +22,16 @@ printf 'Verification context=%s base=%s head=%s profile=%s\n' "$context" "$base"
 python3 -m unittest tests.test_gitlab_verify
 case "$profile" in
   docs) exit 0 ;;
-  application|full) ;;
+  deployment)
+    test "$(yarn --version)" = 1.22.22
+    scratch="$(mktemp -d)"
+    trap 'rm -rf -- "$scratch"' EXIT
+    printf 'yarn-offline-mirror "%s"\n' "${CI_YARN_MIRROR_DIR:-$PWD/.ci-yarn-mirror}" > "$scratch/yarnrc"
+    yarn install --frozen-lockfile --non-interactive --use-yarnrc "$scratch/yarnrc" --cache-folder "$scratch/yarn"
+    yarn vitest run tests/deploy-prod-readiness.test.ts -t "slow rollback"
+    exit
+    ;;
+  application|database|observability|application+database|application+deployment|application+observability|database+deployment|database+observability|deployment+observability|application+database+deployment|application+database+observability|application+deployment+observability|database+deployment+observability|application+database+deployment+observability|full) ;;
   *) exit 1 ;;
 esac
 

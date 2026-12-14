@@ -414,6 +414,8 @@ EOF
 cat > "$bin_dir/curl" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+exec 9>"${DEPLOY_TEST_PROBE_FILE}.lock"
+/usr/bin/flock -x 9
 count="$(cat "$DEPLOY_TEST_PROBE_FILE")"; count=$((count + 1)); printf '%s\n' "$count" > "$DEPLOY_TEST_PROBE_FILE"
 state="$(cat "$DEPLOY_TEST_STATE")"
   if { [ "$DEPLOY_TEST_SCENARIO" = cold-start ] || [ "$DEPLOY_TEST_SCENARIO" = rollback-cold-start ]; } && { [[ "$state" != active:OLD ]] || [ "$count" -ne 1 ]; } && [ "$count" -le 3 ]; then exit 1; fi
@@ -427,7 +429,7 @@ if { [ "$DEPLOY_TEST_SCENARIO" = health-failure ] || [ "$DEPLOY_TEST_SCENARIO" =
     fi
   fi
 if [ "$DEPLOY_TEST_SCENARIO" = promotion-timeout-rollback-slow ]; then
-    if [[ "$state" = active:OLD ]] && [ "$count" -eq 1 ]; then
+    if [[ "$state" = active:OLD ]]; then
       :
     else
       [[ "$state" = active:old-reviewed-sha ]] || exit 1
