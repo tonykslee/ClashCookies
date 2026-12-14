@@ -2,6 +2,8 @@
 
 # Deployment and Install Links
 
+> **GitLab migration (2026-12-14):** the GitHub Actions workflows and attestation steps described below cannot run from GitLab. Merging to `main` currently deploys nothing through them. Replacement is planned in [CI/CD plan](ci-cd-plan.md) Phases 4 and 5.
+
 ## Deployment Model
 
 > **Moving production to a new host:** use only the one-time [host transition runbook](runbooks/production-host-transition.md). Copied custody is not valid on another machine without its signed binding.

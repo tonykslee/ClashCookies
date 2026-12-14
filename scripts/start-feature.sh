@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Create feature/<slug> at the exact current origin/dev in an available slot.
 set -euo pipefail
 
 if [ "$#" -lt 1 ]; then
@@ -19,17 +20,33 @@ script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 
 bash "$script_dir/install-git-hooks.sh"
 
-git fetch origin
-git switch dev
-git pull --ff-only origin dev
-
-latest_dev="$(git rev-parse --verify origin/dev)"
-dev_head="$(git rev-parse --verify dev)"
-if [ "$dev_head" != "$latest_dev" ]; then
-  echo "Refusing to create $branch: local dev is not exactly origin/dev."
+# A slot is available only when nothing in it could be left behind.
+if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+  echo "Refusing to create $branch: this checkout has uncommitted or untracked files."
+  exit 1
+fi
+if [ -n "$(git rev-list --max-count=1 HEAD --not --remotes=origin)" ]; then
+  echo "Refusing to create $branch: the current checkout has commits that are not on origin."
   exit 1
 fi
 
-git switch -c "$branch"
+if ! git fetch origin dev; then
+  echo "Refusing to create $branch: could not fetch origin/dev."
+  exit 1
+fi
+latest_dev="$(git rev-parse --verify 'origin/dev^{commit}')"
 
-echo "Created and switched to $branch"
+if git show-ref --verify --quiet "refs/heads/$branch" || git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+  echo "Refusing to create $branch: that branch already exists. Choose another description."
+  exit 1
+fi
+
+git switch --no-track -c "$branch" "$latest_dev"
+
+# Publication text from an earlier task must not reach this one.
+for name in AI_COMMIT_MSG AI_PR_BODY_CUSTOM.md; do
+  file="$(git rev-parse --git-path "$name")"
+  [ ! -f "$file" ] || mv -f "$file" "$file.previous"
+done
+
+echo "Created and switched to $branch at $latest_dev"
