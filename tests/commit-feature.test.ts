@@ -296,6 +296,17 @@ describe("scripts/commit-feature.sh", () => {
     );
   });
 
+  it("does not claim to send a description edited without a new commit", () => {
+    stageChange();
+    expect(publish().status).toBe(0);
+    writeFileSync(gitPath("AI_PR_BODY_CUSTOM.md"), "Corrected text\n");
+
+    const result = publish();
+
+    expect(result.output).toContain("description was NOT sent");
+    expect(existsSync(gitPath("AI_PR_BODY_CUSTOM.md"))).toBe(true);
+  });
+
   it("retries a rejected push without creating a second commit", () => {
     hook("pre-receive", "exit 1");
     stageChange();

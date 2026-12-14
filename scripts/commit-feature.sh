@@ -75,7 +75,7 @@ finish() {
   [ -z "$title" ] || git config "branch.$branch.ccMrTitle" "$title"
   # Keep the last published text for reference without leaking it into the next change.
   [ ! -f "$commit_msg_file" ] || mv -f "$commit_msg_file" "$commit_msg_file.published"
-  [ ! -f "$custom_body_file" ] || mv -f "$custom_body_file" "$custom_body_file.published"
+  [ -z "$custom_body_file" ] || [ ! -f "$custom_body_file" ] || mv -f "$custom_body_file" "$custom_body_file.published"
   echo "Published $branch at $head_sha (target origin/$base_branch@$target)."
 }
 
@@ -97,6 +97,12 @@ if printf '%s\n' "$remote_refs" | grep -Eq "^$head_sha[[:space:]]+refs/heads/$br
   # merge request cannot be recreated by pushing again.
   if printf '%s\n' "$remote_refs" | grep -Eq "^$head_sha[[:space:]]+refs/(merge-requests|pull)/"; then
     echo "origin already has this commit and its merge request."
+    # Push options travel only with a new commit, so keep unsent text in place.
+    if [ -n "$published_title" ] && [ -f "$custom_body_file" ]; then
+      echo "WARNING: the description was NOT sent by this run. Edit the merge request in GitLab, or publish it with the next commit."
+      echo "It remains in $custom_body_file"
+      custom_body_file=""
+    fi
     finish
     exit 0
   fi
