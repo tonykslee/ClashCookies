@@ -1,3 +1,4 @@
+import { runtimeLifecycle } from "../RuntimeLifecycle";
 import {
   isRebuiltSinceReconciliation,
   warStartupReconciliationGate,
@@ -20,6 +21,8 @@ import { deriveState } from "../war-events/core";
 
 const DEFAULT_REMINDER_SCHEDULER_INTERVAL_MS = 60 * 1000;
 const DEFAULT_REMINDER_SCHEDULER_CATCH_UP_GRACE_MS = 2 * 60 * 1000;
+/** How long a send claim stays exclusive before another cycle may recover it. */
+export const REMINDER_DISPATCH_CLAIM_LEASE_MS = 2 * 60 * 1000;
 const RETRYABLE_WAR_24H_OFFSET_SECONDS = 24 * 60 * 60;
 const RETRYABLE_WAR_24H_RETRY_WINDOW_MS = 15 * 60 * 1000;
 const RETRYABLE_WAR_24H_ERROR_MESSAGE = "attack_window_not_active";
@@ -102,11 +105,11 @@ export class ReminderSchedulerService {
       );
       return { started: false, reason: "already_started" };
     }
-    void this.runCycle().catch((err) => {
+    void runtimeLifecycle.run(() => this.runCycle()).catch((err) => {
       dozzleLog.error(`[reminders] scheduler immediate_cycle_failed error=${formatError(err)}`);
     });
-    this.timer = setInterval(() => {
-      void this.runCycle().catch((err) => {
+    this.timer = runtimeLifecycle.setInterval(() => {
+      void runtimeLifecycle.run(() => this.runCycle()).catch((err) => {
         dozzleLog.error(`[reminders] scheduler interval_cycle_failed error=${formatError(err)}`);
       });
     }, this.intervalMs);
@@ -370,9 +373,11 @@ export async function runReminderSchedulerCycle(input: {
           id: true,
           dispatchStatus: true,
           errorMessage: true,
+          claimToken: true,
+          claimedAt: true,
         },
       });
-      if (fireLog) {
+      if (fireLog && !isAbandonedReminderClaim(fireLog, nowMs)) {
         deduped += 1;
         dozzleLog.info(
           `[reminders] catchup_skip reason=already_fired reminder_id=${reminder.id} clan=${context.clanTag} offset_s=${latestDueOffsetSeconds} identity=${context.eventIdentity} outcome=deduped`,
@@ -380,12 +385,17 @@ export async function runReminderSchedulerCycle(input: {
         continue;
       }
 
-      const createdFireLog = await createReminderFireLogIfFirst({
-        dedupeKey,
-        reminder,
-        context,
-        offsetSeconds: latestDueOffsetSeconds,
-      });
+      // Claim nothing new once shutting down; the next process will send it.
+      if (runtimeLifecycle.isShuttingDown()) break;
+      const createdFireLog = fireLog
+        ? await reclaimAbandonedReminderFireLog({ fireLog, nowMs })
+        : await createReminderFireLogIfFirst({
+            dedupeKey,
+            reminder,
+            context,
+            offsetSeconds: latestDueOffsetSeconds,
+            nowMs,
+          });
       if (!createdFireLog.created) {
         deduped += 1;
         dozzleLog.info(
@@ -529,6 +539,7 @@ export async function fireBattleDayTransitionWar24hRemindersForClan(input: {
   let failed = 0;
 
   for (const reminder of eligibleReminders) {
+    if (runtimeLifecycle.isShuttingDown()) break;
     evaluated += 1;
     dozzleLog.info(
       `[reminders] event=transition_triggered reminder_id=${reminder.id} guild=${input.guildId} clan=${clanTag} offset_s=${RETRYABLE_WAR_24H_OFFSET_SECONDS} identity=${eventIdentity} trigger=${input.triggerSource ?? "battle_day_transition"}`,
@@ -547,9 +558,15 @@ export async function fireBattleDayTransitionWar24hRemindersForClan(input: {
         id: true,
         dispatchStatus: true,
         errorMessage: true,
+        claimToken: true,
+        claimedAt: true,
       },
     });
-    if (fireLog?.dispatchStatus === ReminderDispatchStatus.SENT) {
+    const abandonedClaim = fireLog && isAbandonedReminderClaim(fireLog, nowMs) ? fireLog : null;
+    if (
+      fireLog?.dispatchStatus === ReminderDispatchStatus.SENT ||
+      (fireLog?.dispatchStatus === ReminderDispatchStatus.CLAIMED && !abandonedClaim)
+    ) {
       deduped += 1;
       dozzleLog.info(
         `[reminders] event=deduped reminder_id=${reminder.id} clan=${clanTag} offset_s=${RETRYABLE_WAR_24H_OFFSET_SECONDS} identity=${eventIdentity} status=${fireLog.dispatchStatus}`,
@@ -590,6 +607,7 @@ export async function fireBattleDayTransitionWar24hRemindersForClan(input: {
             eventLabel: "war end",
           },
           offsetSeconds: RETRYABLE_WAR_24H_OFFSET_SECONDS,
+          nowMs,
         });
         if (created.created) {
           await finalizeReminderFireLogFailure({
@@ -628,6 +646,7 @@ export async function fireBattleDayTransitionWar24hRemindersForClan(input: {
           eventLabel: "war end",
         },
         offsetSeconds: RETRYABLE_WAR_24H_OFFSET_SECONDS,
+        nowMs,
       });
       if (!created.created) {
         const existing = await prisma.reminderFireLog.findUnique({
@@ -674,6 +693,14 @@ export async function fireBattleDayTransitionWar24hRemindersForClan(input: {
         `[reminders] event=failed reminder_id=${reminder.id} clan=${clanTag} offset_s=${RETRYABLE_WAR_24H_OFFSET_SECONDS} identity=${eventIdentity} reason=non_retryable_firelog status=${fireLog.dispatchStatus} error=${fireLog.errorMessage ?? "unknown"}`,
       );
       continue;
+    }
+
+    if (abandonedClaim) {
+      const reclaimed = await reclaimAbandonedReminderFireLog({ fireLog: abandonedClaim, nowMs });
+      if (!reclaimed.created) {
+        deduped += 1;
+        continue;
+      }
     }
 
     if (retryableFireLog) {
@@ -879,6 +906,7 @@ async function createReminderFireLogIfFirst(input: {
   reminder: ReminderSchedulerRow;
   context: ReminderEventContext;
   offsetSeconds: number;
+  nowMs: number;
 }): Promise<{ created: true; id: string } | { created: false }> {
   try {
     const created = await prisma.reminderFireLog.create({
@@ -891,6 +919,10 @@ async function createReminderFireLogIfFirst(input: {
         eventIdentity: input.context.eventIdentity,
         dedupeKey: input.dedupeKey,
         channelId: input.reminder.channelId,
+        // Never rely on the SENT column default: nothing has been delivered yet.
+        dispatchStatus: ReminderDispatchStatus.CLAIMED,
+        claimToken: randomUUID(),
+        claimedAt: new Date(input.nowMs),
       },
       select: { id: true },
     });
@@ -903,6 +935,33 @@ async function createReminderFireLogIfFirst(input: {
     dozzleLog.error(`[reminders] firelog_create_failed error=${formatError(error)}`);
     return { created: false };
   }
+}
+
+/** Purpose: detect a claim whose owner stopped before recording the Discord outcome. */
+function isAbandonedReminderClaim(
+  fireLog: { dispatchStatus: ReminderDispatchStatus; claimedAt: Date | null },
+  nowMs: number,
+): boolean {
+  if (fireLog.dispatchStatus !== ReminderDispatchStatus.CLAIMED) return false;
+  return !fireLog.claimedAt || nowMs - fireLog.claimedAt.getTime() >= REMINDER_DISPATCH_CLAIM_LEASE_MS;
+}
+
+/** Purpose: compare-and-swap an abandoned claim so only one cycle resends it. */
+async function reclaimAbandonedReminderFireLog(input: {
+  fireLog: { id: string; claimToken: string | null };
+  nowMs: number;
+}): Promise<{ created: true; id: string } | { created: false }> {
+  const reclaimed = await prisma.reminderFireLog.updateMany({
+    where: {
+      id: input.fireLog.id,
+      dispatchStatus: ReminderDispatchStatus.CLAIMED,
+      claimToken: input.fireLog.claimToken,
+    },
+    data: { claimToken: randomUUID(), claimedAt: new Date(input.nowMs) },
+  });
+  if (reclaimed.count <= 0) return { created: false };
+  dozzleLog.warn(`[reminders] event=claim_recovered fire_log_id=${input.fireLog.id}`);
+  return { created: true, id: input.fireLog.id };
 }
 
 /** Purpose: fetch one previously failed 24h WAR reminder fire log that may retry while battle day is still becoming active. */
@@ -1082,6 +1141,8 @@ async function finalizeReminderFireLogSuccess(input: {
       dispatchStatus: ReminderDispatchStatus.SENT,
       messageId: input.messageId,
       errorMessage: null,
+      claimToken: null,
+      claimedAt: null,
       dispatchedAt: new Date(input.nowMs),
     },
   });
@@ -1098,6 +1159,8 @@ async function finalizeReminderFireLogFailure(input: {
     data: {
       dispatchStatus: ReminderDispatchStatus.FAILED,
       errorMessage: input.errorMessage,
+      claimToken: null,
+      claimedAt: null,
       dispatchedAt: new Date(input.nowMs),
     },
   });

@@ -42,6 +42,7 @@ vi.mock("../src/services/CwlRegistryService", () => ({
 }));
 
 import {
+  REMINDER_DISPATCH_CLAIM_LEASE_MS,
   ReminderSchedulerService,
   fireBattleDayTransitionWar24hRemindersForClan,
   runReminderSchedulerCycle,
@@ -2795,5 +2796,122 @@ describe("ReminderSchedulerService startup fence", () => {
     await runCycle(dispatch);
     expect(dispatch.dispatchReminder).toHaveBeenCalledTimes(1);
     expect(fireLogs.byId.size).toBe(1);
+  });
+});
+
+describe("ReminderSchedulerService recovery after a process dies before dispatch", () => {
+  const nowMs = Date.parse("2026-04-05T00:00:00.000Z");
+  const rows = new Map<string, any>();
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    rows.clear();
+    prismaMock.reminder.findMany.mockResolvedValue([
+      {
+        id: "rem-crash",
+        guildId: "guild-1",
+        channelId: "channel-1",
+        type: ReminderType.WAR_CWL,
+        isEnabled: true,
+        times: [{ offsetSeconds: 60 * 60 }],
+        targetClans: [{ clanTag: "#PYLQ0289", clanType: "FWA" }],
+      },
+    ]);
+    prismaMock.currentWar.findMany.mockResolvedValue([
+      {
+        clanTag: "#PYLQ0289",
+        clanName: "War Clan",
+        warId: 901,
+        state: "inWar",
+        startTime: new Date(nowMs - 23 * 60 * 60 * 1000),
+        endTime: new Date(nowMs + 30 * 60 * 1000),
+        updatedAt: new Date(nowMs),
+      },
+    ]);
+    prismaMock.trackedClan.findMany.mockResolvedValue([]);
+    prismaMock.raidTrackedClan.findMany.mockResolvedValue([]);
+    prismaMock.cwlTrackedClan.findMany.mockResolvedValue([]);
+    setTodoSnapshotRows({});
+
+    prismaMock.reminderFireLog.create.mockImplementation(async ({ data }: any) => {
+      if (rows.has(data.dedupeKey)) throw { code: "P2002" };
+      // Mirrors the column default, so omitting the status would read as delivered.
+      const row = { id: "fire-1", dispatchStatus: ReminderDispatchStatus.SENT, errorMessage: null, ...data };
+      rows.set(data.dedupeKey, row);
+      return { id: row.id };
+    });
+    prismaMock.reminderFireLog.findUnique.mockImplementation(async ({ where }: any) => {
+      const row = rows.get(where.dedupeKey);
+      return row ? { ...row } : null;
+    });
+    prismaMock.reminderFireLog.updateMany.mockImplementation(async ({ where, data }: any) => {
+      const row = [...rows.values()].find((entry) => entry.id === where.id);
+      if (!row || row.dispatchStatus !== where.dispatchStatus || row.claimToken !== where.claimToken) {
+        return { count: 0 };
+      }
+      Object.assign(row, data);
+      return { count: 1 };
+    });
+    prismaMock.reminderFireLog.update.mockImplementation(async ({ where, data }: any) => {
+      Object.assign([...rows.values()].find((entry) => entry.id === where.id), data);
+      return {};
+    });
+  });
+
+  const cycle = (dispatchReminder: ReturnType<typeof vi.fn>, atMs: number) =>
+    runReminderSchedulerCycle({
+      client: {} as any,
+      dispatch: { dispatchReminder } as any,
+      nowMs: atMs,
+      intervalMs: 60_000,
+    });
+
+  /** Claim a row, then never return from Discord, as a killed process would. */
+  async function dieDuringDispatch(): Promise<void> {
+    const hung = vi.fn(() => new Promise<never>(() => undefined));
+    void cycle(hung, nowMs);
+    await vi.waitFor(() => expect(hung).toHaveBeenCalledTimes(1));
+  }
+
+  const onlyRow = () => [...rows.values()][0];
+  const sent = () => vi.fn().mockResolvedValue({ status: "sent", messageId: "msg-1" });
+
+  it("leaves an unconfirmed send claimed rather than sent", async () => {
+    await dieDuringDispatch();
+    expect(onlyRow()).toMatchObject({ dispatchStatus: ReminderDispatchStatus.CLAIMED });
+  });
+
+  it("does not resend while the claim lease is still live", async () => {
+    await dieDuringDispatch();
+    const dispatch = sent();
+    await expect(cycle(dispatch, nowMs + REMINDER_DISPATCH_CLAIM_LEASE_MS - 1)).resolves.toMatchObject({
+      fired: 0,
+      deduped: 1,
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("recovers and sends once after the lease expires, then never again", async () => {
+    await dieDuringDispatch();
+    const dispatch = sent();
+    await expect(cycle(dispatch, nowMs + REMINDER_DISPATCH_CLAIM_LEASE_MS)).resolves.toMatchObject({
+      fired: 1,
+    });
+    expect(onlyRow()).toMatchObject({
+      dispatchStatus: ReminderDispatchStatus.SENT,
+      messageId: "msg-1",
+      claimToken: null,
+      claimedAt: null,
+    });
+    await cycle(dispatch, nowMs + 3 * REMINDER_DISPATCH_CLAIM_LEASE_MS);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets only one caller win an expired claim", async () => {
+    await dieDuringDispatch();
+    prismaMock.reminderFireLog.updateMany.mockResolvedValueOnce({ count: 0 });
+    const dispatch = sent();
+    await cycle(dispatch, nowMs + REMINDER_DISPATCH_CLAIM_LEASE_MS);
+    expect(dispatch).not.toHaveBeenCalled();
   });
 });

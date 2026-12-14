@@ -1,3 +1,4 @@
+import { runtimeLifecycle } from "./RuntimeLifecycle";
 import { type Client } from "discord.js";
 import { formatError } from "../helper/formatError";
 import { dozzleLog } from "../helper/dozzleLogger";
@@ -118,11 +119,11 @@ export class ScheduledSyncPostSchedulerService {
       return { started: false, reason: "already_started" };
     }
 
-    void this.runCycle().catch((err) => {
+    void runtimeLifecycle.run(() => this.runCycle()).catch((err) => {
       dozzleLog.error(`[scheduled-readiness-post] immediate_cycle_failed error=${formatError(err)}`);
     });
-    this.timer = setInterval(() => {
-      void this.runCycle().catch((err) => {
+    this.timer = runtimeLifecycle.setInterval(() => {
+      void runtimeLifecycle.run(() => this.runCycle()).catch((err) => {
         dozzleLog.error(`[scheduled-readiness-post] interval_cycle_failed error=${formatError(err)}`);
       });
     }, this.intervalMs);

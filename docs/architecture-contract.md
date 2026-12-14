@@ -359,7 +359,7 @@ Rules:
 - Current `/cwl rotations` commands resolve the clan's authoritative event through `CwlEventClan.isCurrent` and only read or write plans for that exact event.
 - Historical CWL rotation plans remain stored on their original event instance and must not block, render in, overwrite, validate against, import into, or export from a newer same-month event.
 - `CwlRotationPlanDay` and `CwlRotationPlanMember` inherit event ownership through `planId`.
-- Guild and personal reminder schedulers select the clan owner appropriate to the reminder type and must not emit or inherit every clan identity present on one snapshot row. Guild reminder ownership lives in `Reminder`, `ReminderTimeOffset`, `ReminderTargetClan`, and `ReminderFireLog`.
+- Guild and personal reminder schedulers select the clan owner appropriate to the reminder type and must not emit or inherit every clan identity present on one snapshot row. Guild reminder ownership lives in `Reminder`, `ReminderTimeOffset`, `ReminderTargetClan`, and `ReminderFireLog`. A `ReminderFireLog` row is `CLAIMED` until Discord confirms the send; a claim left for 2 minutes is reclaimed by compare-and-swap and sent again while the reminder is still due. Delivery is therefore at-least-once: a process that dies after Discord accepts a message but before `SENT` commits can repeat it once Discord's short nonce-dedupe window has passed.
 - Personal reminder ownership lives in `UserActivityReminderRule` and `UserActivityReminderDelivery`.
 - Do not rebuild broad multi-source player state synchronously in command handlers when a maintained snapshot already exists.
 

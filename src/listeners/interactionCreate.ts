@@ -1,3 +1,4 @@
+import { runtimeLifecycle } from "../services/RuntimeLifecycle";
 import { isCwlPreviewCustomId } from "../commands/fwa/baseSwapCwlPreview";
 import {
   ActionRowBuilder,
@@ -654,7 +655,7 @@ export default (client: Client, cocService: CoCService): void => {
 
   registeredClients.add(client);
 
-  client.on("interactionCreate", async (interaction: Interaction) => {
+  client.on("interactionCreate", runtimeLifecycle.intake("interactionCreate", async (interaction: Interaction) => {
     if (interaction.isAutocomplete()) {
       await runWithInteractiveQueueContext(
         `autocomplete:${interaction.commandName}`,
@@ -725,7 +726,7 @@ export default (client: Client, cocService: CoCService): void => {
       `slash:${interaction.commandName}:${getInteractionSubcommandPath(interaction) || "root"}`,
       () => handleSlashCommand(client, interaction, cocService),
     );
-  });
+  }));
 };
 
 const handleSelectMenuInteraction = async (

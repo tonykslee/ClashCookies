@@ -33,8 +33,12 @@ Built-in health endpoints:
 
 Readiness returns HTTP `200` only when:
 
-- the Discord client is ready
-- the database probe succeeds
+- every expected Discord shard is `Ready` (not only `client.isReady()`, which stays true after a fatal shard close)
+- process startup in `ready.ts` has finished (otherwise `reason: "starting"`)
+- the database probe succeeds within 2 seconds
+- the process is not shutting down (`reason: "shutting_down"`)
+
+On `SIGTERM` or `SIGINT` the process fails readiness, stops taking Discord events and Dusk API requests, clears scheduler timers, waits up to 7 seconds for running work, then closes the Discord and database clients and exits `0`. A 9.5 second hard deadline exits `1`. `[runtime] event=shutdown_drain_timeout` reports abandoned work.
 
 Configured by environment:
 
