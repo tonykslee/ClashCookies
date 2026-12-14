@@ -17,6 +17,7 @@ variables:
   script:
     - bash scripts/gitlab-verify.sh
   cache:
+    when: always
     key:
       files:
         - yarn.lock

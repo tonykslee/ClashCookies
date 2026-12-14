@@ -82,11 +82,16 @@ else
   for tool in initdb pg_ctl postgres createdb psql; do command -v "$tool" >/dev/null; done
   port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
   initdb -D "$scratch/db" --auth=trust --username=postgres --no-locale > /dev/null
-  pg_ctl -D "$scratch/db" -l "$scratch/postgres.log" -o "-h 127.0.0.1 -p $port -c timezone=UTC -c shared_preload_libraries=pg_stat_statements" -w start
+  if ! pg_ctl -D "$scratch/db" -l "$scratch/postgres.log" \
+      -o "-h 127.0.0.1 -p $port -c unix_socket_directories= -c timezone=UTC -c shared_preload_libraries=pg_stat_statements" -w start; then
+    tail -n 20 "$scratch/postgres.log"
+    exit 1
+  fi
   create_fixture() {
     local db="$1" variable="$2" url="postgresql://postgres@127.0.0.1:$port/$1"
     createdb -h 127.0.0.1 -p "$port" -U postgres "$db"
-    psql -X -h 127.0.0.1 -p "$port" -U postgres -d "$db" -v ON_ERROR_STOP=1       -c "COMMENT ON DATABASE $db IS 'clashcookies:disposable-test-database'"
+    psql -X -h 127.0.0.1 -p "$port" -U postgres -d "$db" -v ON_ERROR_STOP=1 \
+      -c "COMMENT ON DATABASE $db IS 'clashcookies:disposable-test-database'"
     DATABASE_URL="$url" yarn prisma db push --skip-generate
     export "$variable=$url"
   }
