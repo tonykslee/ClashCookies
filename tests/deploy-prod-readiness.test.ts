@@ -206,6 +206,7 @@ describe("version-controlled production deployment readiness", () => {
   it("keeps the outer deadline safe through promotion timeout and slow rollback", () => {
     const output = runScenario("promotion-timeout-rollback-slow");
     expect(output).toContain("STATUS=1");
+    expect(output).toContain("health_result=promotion status=timeout");
     expect(output).toContain("health_result=rollback status=200 probes=4");
     expect(output).toContain("rollback_result=success final_state=old_sha:old-reviewed-sha");
     expect(output).toContain("STATE=active:old-reviewed-sha");
