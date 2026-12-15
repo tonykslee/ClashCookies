@@ -1896,8 +1896,16 @@ class RetentionStore:
                 else:
                     _require(target in state["releases"], "rollback target release is unknown")
                     state["active_release"] = target
-                    fallback = old_previous
-                    state["previous_known_good_release"] = fallback if fallback not in {None, target, candidate_id} else LEGACY_BASELINE_ID
+                    # The live previous pointer names the incumbent after a
+                    # successful forward activation.  When rolling that
+                    # activation back, restore the operation's pre-activation
+                    # previous pointer instead of dropping one release from
+                    # the retained history.
+                    fallback = operation.get("previous_known_good_release")
+                    if fallback in {None, target, candidate_id}:
+                        fallback = LEGACY_BASELINE_ID
+                    _require(fallback == LEGACY_BASELINE_ID or fallback in state["releases"], "rollback previous-known-good release is unknown")
+                    state["previous_known_good_release"] = fallback
                 candidate["roles"] = ["retired"]
                 candidate["retired_at"] = _now()
         else:

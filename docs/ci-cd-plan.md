@@ -304,9 +304,18 @@ The complete `tests/deploy-prod-readiness.test.ts` suite passed on Windows: 51/5
 
 ### Pending
 
-- [ ] Green MR pipeline on the current head, including the POSIX `SIGTERM` delivery test and the Docker suites.
+- [x] Green MR pipeline on the current head, including the POSIX `SIGTERM` delivery test and Docker suites (owner-reported; not independently inspected in this task).
 - [ ] Process-level rehearsal on nonproduction infrastructure: `docker stop` of the built image while work is in flight, and `/healthz` through a real gateway disconnect and recovery.
 - [ ] Owner review and approval to merge. No reminder-related migration or schema change is included.
+
+### Final nonproduction runtime verification (2026-12-14)
+
+At the start of this verification, the latest published MR !1 revision was `377acef0902ee1c663cb2b4e7056692003fc90c1`. The owner reported that CI had passed. Neither acceptance rehearsal could be run safely in this environment:
+
+- **Application container shutdown:** blocked because the workstation has no `docker` executable. No actual application image was built or run here; consequently no `docker stop` signal delivery, shutdown elapsed time, exit code, or database disconnect was observed.
+- **Discord gateway disconnect and recovery:** blocked because no authorized nonproduction bot and isolated database endpoint/credentials were provided or confirmed. No Discord login, gateway connection, or readiness change was attempted.
+
+The existing [deployment-state caveat](deployment.md#deployment-model) says staging containers, database volumes, and checkout were decommissioned. No replacement resources were created and no stand-in results are claimed as acceptance evidence. Both runtime acceptance criteria remain **pending**; Phase 3 is not fully verified. CI was not polled or triggered during this verification.
 
 ### Remaining risks and follow-ups
 
@@ -319,3 +328,26 @@ The complete `tests/deploy-prod-readiness.test.ts` suite passed on Windows: 51/5
 - User activity reminders (`/remindme`) record `SKIPPED` before sending, so a process death still loses them. Not changed here.
 - The inline rollback start path in the hash-pinned `ops/deploy/deploy-prod.sh` still runs npm and does not forward `SIGTERM`. The owner chose to leave it.
 - Code older than this change cannot read `CLAIMED` rows, which matters for a rollback.
+
+## 15. Phase 4A record (2026-12-14)
+
+Phase 4A is limited to correctness hardening in the existing immutable runtime lifecycle; it does not enable production activation or add a provider release adapter.
+
+### Approved Phase 3 verification boundary
+
+The owner approved moving the full application-container shutdown rehearsal and real Discord gateway disconnect/recovery rehearsal to **mandatory Phase 5 release gates**. Neither was performed or waived. They remain pending and must be demonstrated before Phase 5 commissioning; no staging environment was recreated. Phase 3 runtime acceptance remains unverified until those gates pass.
+
+### Confirmed rollback-pointer defect
+
+When rolling a successfully activated release back to its authenticated incumbent, pointer commit derived the new previous-known-good release from the live `previous_known_good_release`. That live pointer names the incumbent after forward activation, so when it equals the rollback target, the code discarded the release that was previous before activation and substituted the legacy baseline. The activation journal already records the pre-activation pointer. The fix restores that recorded pointer and fails closed if a non-legacy fallback is no longer retained.
+
+Regression: `DurableActivationBoundaryTests.test_post_activation_rollback_restores_prior_previous_known_good_pointer` failed against the original implementation (expected the recorded prior release; observed `legacy-runtime-baseline`) and passed after the fix.
+
+### Existing lifecycle safeguards and pending evidence
+
+- Current code persists activation and rollback intent before lifecycle boundaries, retains unresolved release material, validates the exact pointer generation and database identity, and reconciles exact journal authority. `ImmutableRuntimeLifecycleTests.test_activate_resumes_observed_recovery_through_dedicated_boundary` and the Linux-only `test_real_coordinator_reconciliation_and_interrupted_rollback` cover recovery behavior.
+- Rollback checks the actual database identity and validates target migration history through `_assert_rollback_migration_compatibility`; `test_real_public_lifecycle_incompatible_rollback_reaches_migration_boundary` is the Docker/PostgreSQL integration scenario. These integration tests are Linux-fixture gated and did not run on this Windows workstation.
+- `test_durable_activation_transaction_integration.py` skipped its coordinator class because the required Linux 3b/3c fixture was unavailable. The lifecycle unit suite ran 26 tests with two Linux-only tests skipped; one unrelated Windows permission-mode case failed because Windows does not enforce POSIX mode bits. This failure is not treated as deployment-lifecycle evidence.
+- Full container stop and real gateway readiness recovery are Phase 5 gates. No CI was monitored, production state was accessed, or VPS operation performed in this Phase 4A work.
+
+Remaining Phase 4 work includes the GitLab immutable artifact/package and provider adapter, offline end-to-end rehearsal with the exact built artifact and disposable database/bot, host-restart recovery evidence in the required Linux fixture, and a broader review of registry/provenance parity. Phase 4A does not commission deployment; Phase 5 remains separately authorized.
