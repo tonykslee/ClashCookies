@@ -208,6 +208,8 @@ _DEPLOYMENT_LIFECYCLE_PATHS = {
     "scripts/ci_validation.py",
     "scripts/prepare-deployment-lifecycle-fixture.py",
     "scripts/verify-deployment-lifecycle.sh",
+    "scripts/gitlab-lifecycle-verify.sh",
+    "scripts/verify_runtime_build_dependencies.py",
     "scripts/verify-ci.sh",
     "scripts/run_required_unittest.py",
     ".gitlab-ci.yml",
@@ -218,6 +220,7 @@ _DEPLOYMENT_LIFECYCLE_PATHS = {
     "tests/test_migration_compatibility.py",
     "tests/test_production_wrapper_immutable_runtime.py",
     "tests/test_host_transition_integration.py",
+    "tests/test_runtime_build_dependencies.py",
 }
 
 

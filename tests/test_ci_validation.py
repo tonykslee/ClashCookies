@@ -587,6 +587,8 @@ class AggregateWorkflowDecisionTests(unittest.TestCase):
             "scripts/deploy_prod.py",
             "tests/test_durable_activation_transaction_integration.py",
             "tests/test_durable_artifact_retention.py",
+            "scripts/verify_runtime_build_dependencies.py",
+            "tests/test_runtime_build_dependencies.py",
         ):
             value = classify_entries([("M", [path])])
             self.assertEqual(value["integrationProfile"], ci_validation.FULL_INTEGRATION_PROFILE, path)
@@ -617,12 +619,21 @@ class AggregateWorkflowDecisionTests(unittest.TestCase):
         self.assertIn("CC_REAL_RUNTIME_LIFECYCLE=1", lifecycle)
         self.assertIn("CC_REAL_MIGRATION_REHEARSAL=1", lifecycle)
         self.assertIn("run_required_unittest.py", lifecycle)
+        self.assertIn("yarn check --integrity", lifecycle)
+        self.assertIn("verify_runtime_build_dependencies.py", lifecycle)
 
         builder = (ROOT / "scripts/build-runtime-artifact.sh").read_text(encoding="utf-8")
-        for option in ("--corepack-bundle", "--yarn-offline-mirror", "--offline"):
+        for option in ("--prepared-node-modules", "--node-modules-abi", "--network none"):
             self.assertIn(option, builder)
-        self.assertIn("corepack pack", lifecycle)
-        self.assertIn("yarn-offline-mirror", lifecycle)
+        self.assertIn("schema-engine-debian-openssl-3.0.x", builder)
+        self.assertIn("libquery_engine-debian-openssl-3.0.x.so.node", builder)
+
+        direct = (ROOT / "scripts/gitlab-lifecycle-verify.sh").read_text(encoding="utf-8")
+        self.assertIn("CC_DEPLOYMENT_LIFECYCLE_ONLY", direct)
+        self.assertIn("verify-deployment-lifecycle.sh", direct)
+        gitlab_ci = (ROOT / ".gitlab-ci.yml").read_text(encoding="utf-8")
+        self.assertIn("verify-lifecycle-targeted", gitlab_ci)
+        self.assertIn("$CC_DEPLOYMENT_LIFECYCLE_ONLY == \"1\"", gitlab_ci)
 
     def test_deployment_lifecycle_selection_is_risk_scoped(self):
         with tempfile.TemporaryDirectory() as directory:

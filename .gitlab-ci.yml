@@ -2,6 +2,7 @@ workflow:
   auto_cancel:
     on_new_commit: interruptible
   rules:
+    - if: '($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api") && $CC_DEPLOYMENT_LIFECYCLE_ONLY == "1" && $CI_COMMIT_BRANCH =~ /^feature\//'
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "dev"'
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "main" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME == "dev" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID'
     - if: '$CI_PIPELINE_SOURCE == "push" && ($CI_COMMIT_BRANCH == "dev" || $CI_COMMIT_BRANCH == "main")'
@@ -30,6 +31,22 @@ verify-review:
   tags: [clashcookies-review]
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+
+verify-lifecycle-targeted:
+  extends: .verify
+  tags: [clashcookies-review]
+  cache:
+    when: always
+    key:
+      files:
+        - yarn.lock
+      prefix: "yarn1-node20-linux-amd64-verify-review"
+    paths:
+      - .ci-yarn-mirror/
+  script:
+    - bash scripts/gitlab-lifecycle-verify.sh
+  rules:
+    - if: '($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api") && $CC_DEPLOYMENT_LIFECYCLE_ONLY == "1" && $CI_COMMIT_BRANCH =~ /^feature\//'
 
 verify-protected:
   extends: .verify
