@@ -1896,7 +1896,14 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                 shutil.copy2(extracted_runtime / "yarn.lock", legacy_app / "yarn.lock")
                 startup_destination = legacy_app / "ops" / "deploy" / "container-start.sh"
                 startup_destination.parent.mkdir(parents=True)
-                shutil.copy2(checkout / "ops" / "deploy" / "container-start.sh", startup_destination)
+                # This receiver-custody case needs a live incumbent to test
+                # storage-admission refusal. Real container-start.sh migration
+                # behavior is exercised by the downstream wrapper lifecycle
+                # scenarios; keep this incumbent fixture migration-free.
+                startup_destination.write_text(
+                    "#!/usr/bin/env bash\nset -euo pipefail\nexec node dist/ClashCookies.js\n",
+                    encoding="utf-8",
+                )
                 subprocess.run(["git", "-C", str(legacy_app), "init", "--quiet"], check=True, capture_output=True)
                 subprocess.run(["git", "-C", str(legacy_app), "config", "user.email", "fixture@example.invalid"], check=True)
                 subprocess.run(["git", "-C", str(legacy_app), "config", "user.name", "fixture"], check=True)
@@ -1906,10 +1913,7 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                 dist_overlay = root / "legacy-dist-overlay"
                 node_overlay = root / "legacy-node-overlay"
                 shutil.copytree(extracted_runtime / "dist", dist_overlay, symlinks=True)
-                # The production startup wrapper now invokes dist/ClashCookies.js
-                # directly after migrations. Keep this isolated incumbent alive
-                # without a Discord login, while still exercising the real Prisma
-                # migration command against the disposable integration database.
+                # Keep this isolated incumbent alive without a Discord login.
                 (dist_overlay / "ClashCookies.js").write_text(
                     "require('http').createServer((_req,res)=>res.end('legacy-runtime')).listen(0,'0.0.0.0');\n",
                     encoding="utf-8",
