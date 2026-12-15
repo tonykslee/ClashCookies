@@ -197,6 +197,33 @@ _OBSERVABILITY_INPUTS = {
 _DEPLOYMENT_FIXTURE = "tests/fixtures/deploy-prod-readiness-harness.sh"
 _DATABASE_PATH = re.compile(r"^(?:prisma/|src/.*(?:database|prisma|migration|schema)|tests/.*(?:postgres|migration|database))")
 _VERIFY_CONTEXTS = ("feature", "integration", "promotion", "release", "scheduled")
+_DEPLOYMENT_LIFECYCLE_PATHS = {
+    "scripts/deploy_prod.py",
+    "scripts/durable_activation_transaction.py",
+    "scripts/durable_artifact_retention.py",
+    "scripts/immutable_runtime_lifecycle.py",
+    "scripts/production_wrapper_immutable_runtime.py",
+    "scripts/migration_compatibility.py",
+    "scripts/build-runtime-artifact.sh",
+    "scripts/ci_validation.py",
+    "scripts/prepare-deployment-lifecycle-fixture.py",
+    "scripts/verify-deployment-lifecycle.sh",
+    "scripts/verify-ci.sh",
+    "scripts/run_required_unittest.py",
+    ".gitlab-ci.yml",
+    "tests/test_durable_activation_transaction.py",
+    "tests/test_durable_activation_transaction_integration.py",
+    "tests/test_durable_artifact_retention.py",
+    "tests/test_immutable_runtime_lifecycle.py",
+    "tests/test_migration_compatibility.py",
+    "tests/test_production_wrapper_immutable_runtime.py",
+    "tests/test_host_transition_integration.py",
+}
+
+
+def deployment_lifecycle_path(path: str) -> bool:
+    """Return whether a changed path requires named deployment scenarios."""
+    return path in _DEPLOYMENT_LIFECYCLE_PATHS
 
 
 def verification_profile(root: Path, context: str, base: str, head: str) -> str:
@@ -263,9 +290,26 @@ def verification_profile(root: Path, context: str, base: str, head: str) -> str:
         return "full"
 
 
+def requires_deployment_lifecycle_integration(root: Path, base: str, head: str) -> bool:
+    """Select named Linux deployment scenarios only for lifecycle-sensitive changes."""
+    if not _SHA.fullmatch(head) or not _SHA.fullmatch(base) or base == "0" * 40:
+        return True
+    try:
+        _git(root, "merge-base", "--is-ancestor", base, head)
+        entries = _changed_entries(root, base, head)
+        if not entries:
+            return True
+        if any(status[0] not in {"A", "M"} for status, _ in entries):
+            return True
+        return any(path in _DEPLOYMENT_LIFECYCLE_PATHS for _status, paths in entries for path in paths)
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        # An unknown range must not silently omit the mandatory lifecycle gate.
+        return True
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("classify", "verify-profile"))
+    parser.add_argument("command", choices=("classify", "verify-profile", "requires-deployment-lifecycle"))
     parser.add_argument("--context", choices=_VERIFY_CONTEXTS)
     parser.add_argument("--base")
     parser.add_argument("--head")
@@ -280,6 +324,9 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     if args.command == "verify-profile":
         print(verification_profile(Path(args.root).resolve(), args.context, args.base or "", args.head or ""))
+        return 0
+    if args.command == "requires-deployment-lifecycle":
+        print(str(requires_deployment_lifecycle_integration(Path(args.root).resolve(), args.base or "", args.head or "")).lower())
         return 0
     value = classify_changes(
         root=Path(args.root).resolve(),

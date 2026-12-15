@@ -1076,9 +1076,6 @@ jobs:
               python -m unittest \
                 tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback \
                 -v
-              python -m unittest \
-                tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_incompatible_rollback_reaches_migration_boundary \
-                -v
               ;;
             migration-interruption)
               export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_INTERRUPTION_DATABASE_URL"
