@@ -133,9 +133,9 @@ if [[ "$profile" == full ]]; then
   docker info >/dev/null
   REQUIRE_DOCKER_LIFECYCLE=1 CI_VITEST_EXCLUDE= yarn test tests/deploy-prod-docker.integration.test.ts tests/deploy-prod-worktree.integration.test.ts
   python3 -m unittest discover -s tests -p 'test_*.py'
-  if [[ "$deployment_lifecycle_required" == true ]]; then
-    bash scripts/verify-deployment-lifecycle.sh "$head_sha" "$scratch/deployment-lifecycle"
-  fi
+  # Deployment lifecycle is enforced by the named GitLab lifecycle jobs. Keep
+  # standard validation independent so a slow Docker rehearsal can be retried
+  # without repeating this suite.
   bash ops/observability/scripts/accept-disposable-runtime.sh
   bash ops/observability/ingress/accept-disposable.sh
 fi

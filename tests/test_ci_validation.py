@@ -596,9 +596,9 @@ class AggregateWorkflowDecisionTests(unittest.TestCase):
         self.assertFalse(ci_validation.deployment_lifecycle_path("src/helper/clashTag.ts"))
 
         verifier = (ROOT / "scripts/verify-ci.sh").read_text(encoding="utf-8")
-        self.assertIn("requires-deployment-lifecycle", verifier)
-        self.assertIn('if [[ "$deployment_lifecycle_required" == true ]]', verifier)
-        self.assertIn("scripts/verify-deployment-lifecycle.sh", verifier)
+        selector = (ROOT / "scripts/gitlab-lifecycle-select.sh").read_text(encoding="utf-8")
+        self.assertIn("requires-deployment-lifecycle", selector)
+        self.assertIn("CC_DEPLOYMENT_LIFECYCLE_ONLY", selector)
         lifecycle = (ROOT / "scripts/verify-deployment-lifecycle.sh").read_text(encoding="utf-8")
         for name in (
             "test_post_activation_rollback_restores_prior_previous_known_good_pointer",
@@ -619,8 +619,8 @@ class AggregateWorkflowDecisionTests(unittest.TestCase):
         self.assertIn("CC_REAL_RUNTIME_LIFECYCLE=1", lifecycle)
         self.assertIn("CC_REAL_MIGRATION_REHEARSAL=1", lifecycle)
         self.assertIn("run_required_unittest.py", lifecycle)
-        self.assertIn("verify_runtime_build_dependencies.py", lifecycle)
-        self.assertIn("verify_runtime_build_dependencies.py", lifecycle)
+        artifact_job = (ROOT / "scripts/gitlab-lifecycle-artifact.sh").read_text(encoding="utf-8")
+        self.assertIn("verify_runtime_build_dependencies.py", artifact_job)
 
         builder = (ROOT / "scripts/build-runtime-artifact.sh").read_text(encoding="utf-8")
         for option in ("--prepared-node-modules", "--node-modules-abi", "--network none"):
@@ -631,8 +631,8 @@ class AggregateWorkflowDecisionTests(unittest.TestCase):
         direct = (ROOT / "scripts/gitlab-lifecycle-verify.sh").read_text(encoding="utf-8")
         self.assertIn("CC_DEPLOYMENT_LIFECYCLE_ONLY", direct)
         self.assertIn("verify-deployment-lifecycle.sh", direct)
+        self.assertIn("gitlab-lifecycle-select.sh", (ROOT / ".gitlab-ci.yml").read_text(encoding="utf-8"))
         gitlab_ci = (ROOT / ".gitlab-ci.yml").read_text(encoding="utf-8")
-        self.assertIn("verify-lifecycle-targeted", gitlab_ci)
         self.assertIn("$CC_DEPLOYMENT_LIFECYCLE_ONLY == \"1\"", gitlab_ci)
 
     def test_deployment_lifecycle_selection_is_risk_scoped(self):
@@ -687,6 +687,11 @@ class AggregateWorkflowDecisionTests(unittest.TestCase):
             self.assertEqual(identity["source_sha"], source_sha)
             self.assertEqual(identity["archive_sha256"], digest)
             self.assertEqual(identity["artifact_class"], "development-runtime-evidence")
+            extracted = helper.verify_and_extract(service_zip, identity_path, root / "reused", source_sha)
+            self.assertEqual(extracted.read_bytes(), archive.read_bytes())
+            with self.assertRaisesRegex(ValueError, "fixture service ZIP does not match its identity"):
+                identity_path.write_text(json.dumps({**identity, "artifact_service_zip_sha256": "0" * 64}), encoding="utf-8")
+                helper.verify_and_extract(service_zip, identity_path, root / "rejected", source_sha)
 
 
 LIFECYCLE_PREFIX = "tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests."

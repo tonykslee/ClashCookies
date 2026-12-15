@@ -3,13 +3,14 @@ set -euo pipefail
 
 head_sha="${1:?exact checked-out SHA}"
 scratch="${2:?isolated scratch directory}"
+group="${3:-all}"
 runtime_image="node:20-bookworm@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5"
 runtime_platform="linux/amd64"
 namespace="cc-lifecycle-${CI_JOB_ID:-local}-$$"
 network="${namespace}-network"
 postgres="${namespace}-postgres"
 artifact_root="$scratch/runtime-artifact"
-fixture_root="$scratch/source-fixture"
+fixture_root="${CC_LIFECYCLE_ARTIFACT_ROOT:-$scratch/runtime-artifact}/fixture"
 runtime_root="$scratch/migration-runtime"
 
 mkdir -m 700 -p "$scratch"
@@ -25,16 +26,18 @@ cleanup() {
 trap cleanup EXIT
 
 test "$(git rev-parse HEAD)" = "$head_sha"
-test "$(node -p 'process.platform + "-" + process.arch')" = linux-x64
-python3 scripts/verify_runtime_build_dependencies.py --root "$PWD"
-node_modules_abi="$(node -p 'process.versions.modules')"
-docker pull --platform "$runtime_platform" "$runtime_image"
-bash scripts/build-runtime-artifact.sh \
-  --output "$artifact_root" --image "$runtime_image" --platform "$runtime_platform" \
-  --expected-sha "$head_sha" --prepared-node-modules "$PWD/node_modules" --node-modules-abi "$node_modules_abi"
+test -f "$fixture_root/lifecycle-test-artifact-service.zip"
+test -f "$fixture_root/lifecycle-test-identity.json"
 python3 scripts/prepare-deployment-lifecycle-fixture.py \
-  --artifact-root "$artifact_root" --output-root "$fixture_root" --expected-sha "$head_sha"
+  --service-zip "$fixture_root/lifecycle-test-artifact-service.zip" \
+  --identity "$fixture_root/lifecycle-test-identity.json" \
+  --output-root "$artifact_root" --expected-sha "$head_sha"
 archive="$artifact_root/clashcookies-runtime-${head_sha}.tar.gz"
+if [[ ! -f "$archive" ]]; then
+  echo "exact-head lifecycle runtime artifact missing: $archive" >&2
+  exit 1
+fi
+(cd "$artifact_root" && sha256sum --check --status "$(basename "$archive").sha256")
 mkdir -m 700 "$runtime_root"
 tar -xzf "$archive" -C "$runtime_root"
 
@@ -120,40 +123,36 @@ run_required() {
   done
 }
 
-echo "Required lifecycle scenario: rollback pointer regression"
-run_required tests.test_durable_activation_transaction.DurableActivationBoundaryTests.test_post_activation_rollback_restores_prior_previous_known_good_pointer
-
-echo "Required retention scenarios: unknown artifact preservation and missing-state refusal"
-run_required \
-  tests.test_durable_artifact_retention.DurableRetentionTests.test_unknown_or_conflicting_material_is_retained \
-  tests.test_durable_artifact_retention.DurableRetentionTests.test_missing_state_requires_explicit_initialization_and_existing_material_is_not_adopted
-
 export CC_PREPARED_CANDIDATE_DATABASE_URL="$template_url"
-echo "Required lifecycle scenarios: coordinator journal recovery, repeated recovery, and pointer history"
-run_required \
-  tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_reconciliation_and_interrupted_rollback \
-  tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_subprocess_termination_at_journal_boundaries \
-  tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_failed_rollback_recovers_with_same_authority \
-  tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_three_successive_activations_and_subsequent_rollback
-
-echo "Required lifecycle scenarios: pinned runtime identity and readiness"
-run_required \
-  tests.test_immutable_runtime_lifecycle.ImmutableRuntimeLifecycleTests.test_real_pinned_image_prebuilt_start_and_fresh_identity_health \
-  tests.test_immutable_runtime_lifecycle.ImmutableRuntimeLifecycleTests.test_real_pinned_legacy_custody_anchor_uses_inherited_entrypoint
-
-echo "Required migration scenarios: existing schema baseline, repeat deployment, and historical failure recovery"
-run_required \
-  tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_real_existing_schema_baseline_and_repeated_deployment \
-  tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_real_docker_historical_failure_and_rename_idempotence
-
-export CC_PREPARED_CANDIDATE_DATABASE_URL="postgresql://postgres:artifact-test-password@${postgres}:5432/lifecycle_incompatible?schema=public"
-echo "Required lifecycle scenario: incompatible rollback is refused at migration compatibility"
-run_required tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_incompatible_rollback_reaches_migration_boundary
-
-export CC_PREPARED_CANDIDATE_DATABASE_URL="postgresql://postgres:artifact-test-password@${postgres}:5432/lifecycle_interruption?schema=public"
-echo "Required lifecycle scenario: interrupted migration reconciles safely"
-run_required tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_migration_interruption_reconciles
-
-export CC_PREPARED_CANDIDATE_DATABASE_URL="postgresql://postgres:artifact-test-password@${postgres}:5432/lifecycle_activation?schema=public"
-echo "Required lifecycle scenario: migration activation, readiness, repeated restart, and rollback"
-run_required tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback
+case "$group" in
+  state-runtime)
+    echo "Required group: rollback pointer, retained artifacts, pinned runtime readiness"
+    run_required tests.test_durable_activation_transaction.DurableActivationBoundaryTests.test_post_activation_rollback_restores_prior_previous_known_good_pointer \
+      tests.test_durable_artifact_retention.DurableRetentionTests.test_unknown_or_conflicting_material_is_retained \
+      tests.test_durable_artifact_retention.DurableRetentionTests.test_missing_state_requires_explicit_initialization_and_existing_material_is_not_adopted \
+      tests.test_immutable_runtime_lifecycle.ImmutableRuntimeLifecycleTests.test_real_pinned_image_prebuilt_start_and_fresh_identity_health \
+      tests.test_immutable_runtime_lifecycle.ImmutableRuntimeLifecycleTests.test_real_pinned_legacy_custody_anchor_uses_inherited_entrypoint ;;
+  coordinator)
+    echo "Required group: coordinator journal recovery and rollback pointer history"
+    export CC_PREPARED_CANDIDATE_DATABASE_URL="$template_url"
+    run_required tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_reconciliation_and_interrupted_rollback \
+      tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_subprocess_termination_at_journal_boundaries \
+      tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_failed_rollback_recovers_with_same_authority \
+      tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_coordinator_three_successive_activations_and_subsequent_rollback ;;
+  migration-baseline)
+    echo "Required group: existing schema baseline and historical migration recovery"
+    run_required tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_real_existing_schema_baseline_and_repeated_deployment \
+      tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_real_docker_historical_failure_and_rename_idempotence ;;
+  migration-rollback)
+    echo "Required group: incompatible rollback refusal and interrupted migration recovery"
+    export CC_PREPARED_CANDIDATE_DATABASE_URL="postgresql://postgres:artifact-test-password@${postgres}:5432/lifecycle_incompatible?schema=public"
+    run_required tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_incompatible_rollback_reaches_migration_boundary
+    export CC_PREPARED_CANDIDATE_DATABASE_URL="postgresql://postgres:artifact-test-password@${postgres}:5432/lifecycle_interruption?schema=public"
+    run_required tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_migration_interruption_reconciles ;;
+  migration-activation)
+    echo "Required group: migration activation, readiness, restart, and rollback"
+    export CC_PREPARED_CANDIDATE_DATABASE_URL="postgresql://postgres:artifact-test-password@${postgres}:5432/lifecycle_activation?schema=public"
+    run_required tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback ;;
+  all) echo "Use one named lifecycle group per GitLab job" >&2; exit 2 ;;
+  *) echo "unknown required lifecycle group: $group" >&2; exit 2 ;;
+esac

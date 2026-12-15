@@ -39,7 +39,14 @@ class GitLabTriggerTests(unittest.TestCase):
         self.assertIs(config[".verify"]["interruptible"], True)
         self.assertNotIn("allow_failure", config[".verify"])
         self.assertEqual(
-            set(config) - {"workflow", "variables", ".verify"}, {"verify-review", "verify-protected"},
+            set(config) - {"workflow", "variables", "stages", ".verify", ".gitlab-lifecycle-group"},
+            {
+                "verify-review", "verify-protected",
+                "gitlab-lifecycle-select", "gitlab-lifecycle-artifact",
+                "gitlab-lifecycle-state-runtime", "gitlab-lifecycle-coordinator",
+                "gitlab-lifecycle-migration-baseline", "gitlab-lifecycle-migration-rollback",
+                "gitlab-lifecycle-migration-activation",
+            },
         )
         for source, branch, target, origin, project, open_mrs, expected in (
             ("push", "feature", "", "", "", "", None),
@@ -73,6 +80,42 @@ class GitLabTriggerTests(unittest.TestCase):
                     and selected(config[f"verify-{job}"]["rules"], variables)
                 ]
                 self.assertEqual(jobs, [expected] if expected else [])
+
+    def test_lifecycle_segments_reuse_one_exact_head_artifact_and_are_independently_retryable(self):
+        config = yaml.safe_load((ROOT / ".gitlab-ci.yml").read_text())
+        self.assertEqual(config["stages"], ["standard", "lifecycle-artifact", "lifecycle"])
+        selector = config["gitlab-lifecycle-select"]
+        builder = config["gitlab-lifecycle-artifact"]
+        self.assertEqual(selector["artifacts"]["reports"]["dotenv"], "lifecycle.env")
+        self.assertEqual(builder["needs"], [{"job": "gitlab-lifecycle-select", "artifacts": True}])
+        self.assertEqual(builder["artifacts"]["expire_in"], "2 days")
+        groups = (
+            "gitlab-lifecycle-state-runtime", "gitlab-lifecycle-coordinator",
+            "gitlab-lifecycle-migration-baseline", "gitlab-lifecycle-migration-rollback",
+            "gitlab-lifecycle-migration-activation",
+        )
+        def resolved_job(name):
+            job = config[name]
+            parents = job.get("extends", [])
+            if isinstance(parents, str):
+                parents = [parents]
+            inherited = {}
+            for parent in parents:
+                inherited.update(config[parent])
+            return {**inherited, **job}
+
+        for name in groups:
+            job = resolved_job(name)
+            self.assertEqual(job["stage"], "lifecycle")
+            self.assertEqual(job["timeout"], "40m")
+            self.assertEqual(job["needs"], [{"job": "gitlab-lifecycle-artifact", "artifacts": True}])
+            self.assertNotIn("allow_failure", job)
+        artifact_script = (ROOT / "scripts/gitlab-lifecycle-artifact.sh").read_text()
+        lifecycle_script = (ROOT / "scripts/verify-deployment-lifecycle.sh").read_text()
+        self.assertIn('test "$(git rev-parse HEAD)" = "$head_sha"', artifact_script)
+        self.assertIn('--expected-sha "$head_sha"', artifact_script)
+        self.assertIn('CC_LIFECYCLE_ARTIFACT_ROOT', lifecycle_script)
+        self.assertIn('run_required tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback', lifecycle_script)
 
 
 class GitLabRepositoryTests(unittest.TestCase):

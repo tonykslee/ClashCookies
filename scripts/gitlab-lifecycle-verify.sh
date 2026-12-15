@@ -16,9 +16,11 @@ export PYTHONDONTWRITEBYTECODE=1
 export CI=true
 yarn_version="$(yarn --version)"
 test "$yarn_version" = 1.22.22
-scratch="$(mktemp -d)"
-cleanup() { rm -rf -- "$scratch"; }
-trap cleanup EXIT
-printf 'yarn-offline-mirror "%s"\n' "${CI_YARN_MIRROR_DIR:-$PWD/.ci-yarn-mirror}" > "$scratch/yarnrc"
-yarn install --frozen-lockfile --non-interactive --use-yarnrc "$scratch/yarnrc" --cache-folder "$scratch/yarn"
-bash scripts/verify-deployment-lifecycle.sh "$head_sha" "$scratch/deployment-lifecycle"
+export CC_LIFECYCLE_REQUIRED=true
+bash scripts/gitlab-lifecycle-artifact.sh
+export CC_LIFECYCLE_ARTIFACT_ROOT="$PWD/lifecycle-artifact"
+for group in state-runtime coordinator migration-baseline migration-rollback migration-activation; do
+  scratch="$(mktemp -d)"
+  bash scripts/verify-deployment-lifecycle.sh "$head_sha" "$scratch/deployment-lifecycle" "$group"
+  rm -rf -- "$scratch"
+done
