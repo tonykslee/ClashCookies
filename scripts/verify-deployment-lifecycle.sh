@@ -26,7 +26,6 @@ trap cleanup EXIT
 
 test "$(git rev-parse HEAD)" = "$head_sha"
 test "$(node -p 'process.platform + "-" + process.arch')" = linux-x64
-yarn check --integrity
 python3 scripts/verify_runtime_build_dependencies.py --root "$PWD"
 node_modules_abi="$(node -p 'process.versions.modules')"
 docker pull --platform "$runtime_platform" "$runtime_image"

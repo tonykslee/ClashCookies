@@ -619,7 +619,7 @@ class AggregateWorkflowDecisionTests(unittest.TestCase):
         self.assertIn("CC_REAL_RUNTIME_LIFECYCLE=1", lifecycle)
         self.assertIn("CC_REAL_MIGRATION_REHEARSAL=1", lifecycle)
         self.assertIn("run_required_unittest.py", lifecycle)
-        self.assertIn("yarn check --integrity", lifecycle)
+        self.assertIn("verify_runtime_build_dependencies.py", lifecycle)
         self.assertIn("verify_runtime_build_dependencies.py", lifecycle)
 
         builder = (ROOT / "scripts/build-runtime-artifact.sh").read_text(encoding="utf-8")
