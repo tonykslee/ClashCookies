@@ -33,9 +33,9 @@ Minimum next release path: review PR #2412's exact diff and require passing GitH
 
 ## Cutover steps
 
-1. Keep the existing GitLab `origin`, refs, and runner configuration untouched until GitHub validation and one production release are verified.
+1. Keep GitLab fetchable as a recovery source. Do not delete its server refs or change its runner configuration until a GitHub production release is verified.
 2. Completed: pushed `codex/github-restoration` to GitHub and opened PR #2412 against `dev`. This did not trigger GitLab CI because GitLab rules accept only protected branch events and merge requests.
 3. Review and merge only after GitHub head checks pass. Do not merge this restoration branch directly into `main`.
-4. For each clone, retain a fetch-only `gitlab` remote, set GitHub as `origin`, fetch GitHub `dev`, and set the local publication provider to GitHub only if autodetection is unavailable. Preserve local branches and worktrees; do not reset or force-push them.
+4. After GitHub `dev` is validated, migrate each clone individually: inventory its local and unpublished commits; retain GitLab as a fetch-only `gitlab` remote; set GitHub as `origin`; fetch GitHub `dev`; then update branch upstreams only when commit ancestry is confirmed. Preserve local branches and worktrees; do not reset or force-push them.
 5. Require exact-head GitHub validation for the `dev` integration and promotion PR. Before `main` merge, verify the enabled automatic deployment path and its exact-head result handling.
 6. Treat the approved `main` merge as release authorization. Activate through the configured GitHub workflow, then verify production behavior. Keep GitLab intact until this evidence is recorded.
