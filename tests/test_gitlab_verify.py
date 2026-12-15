@@ -63,6 +63,7 @@ class GitLabTriggerTests(unittest.TestCase):
             ("schedule", "feature", "", "", "", "", None),
             ("push", "", "", "", "", "", None),
             ("web", "main", "", "", "", "", None),
+            ("api", "feature", "", "", "", "", None),
         ):
             with self.subTest(source=source, branch=branch, target=target, origin=origin, open_mrs=open_mrs):
                 variables = dict(
@@ -125,11 +126,11 @@ class GitLabTriggerTests(unittest.TestCase):
             self.assertTrue(selected(resolved_job(name)["rules"], mr_variables), name)
         api_variables = {
             "CI_PIPELINE_SOURCE": "api",
-            "CC_DEPLOYMENT_LIFECYCLE_ONLY": "1",
             "CI_COMMIT_BRANCH": "feature/phase-4a-deployment-lifecycle",
         }
+        self.assertFalse(selected(config["workflow"]["rules"], api_variables))
         self.assertFalse(selected(config["verify-review"]["rules"], api_variables))
-        self.assertTrue(any("CI_PIPELINE_SOURCE == \"api\"" in rule.get("if", "") for rule in config["gitlab-lifecycle-select"]["rules"]))
+        self.assertNotIn("CC_DEPLOYMENT_LIFECYCLE_ONLY", (ROOT / ".gitlab-ci.yml").read_text())
         artifact_script = (ROOT / "scripts/gitlab-lifecycle-artifact.sh").read_text()
         lifecycle_script = (ROOT / "scripts/verify-deployment-lifecycle.sh").read_text()
         self.assertIn('test "$(git rev-parse HEAD)" = "$head_sha"', artifact_script)

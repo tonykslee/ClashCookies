@@ -2,7 +2,6 @@ workflow:
   auto_cancel:
     on_new_commit: interruptible
   rules:
-    - if: '($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api") && $CC_DEPLOYMENT_LIFECYCLE_ONLY == "1" && $CI_COMMIT_BRANCH =~ /^feature\//'
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "dev"'
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "main" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME == "dev" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID'
     - if: '$CI_PIPELINE_SOURCE == "push" && ($CI_COMMIT_BRANCH == "dev" || $CI_COMMIT_BRANCH == "main")'
@@ -49,7 +48,6 @@ gitlab-lifecycle-select:
       variables:
         CC_LIFECYCLE_RUNNER_TAG: clashcookies-protected
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-    - if: '($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api") && $CC_DEPLOYMENT_LIFECYCLE_ONLY == "1" && $CI_COMMIT_BRANCH =~ /^feature\//'
   script:
     - bash scripts/gitlab-lifecycle-select.sh
   artifacts:
@@ -79,7 +77,6 @@ gitlab-lifecycle-artifact:
         CC_LIFECYCLE_RUNNER_TAG: clashcookies-protected
         CC_LIFECYCLE_CACHE_PROFILE: verify-protected
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-    - if: '($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api") && $CC_DEPLOYMENT_LIFECYCLE_ONLY == "1" && $CI_COMMIT_BRANCH =~ /^feature\//'
   needs:
     - job: gitlab-lifecycle-select
       artifacts: true
@@ -108,7 +105,6 @@ gitlab-lifecycle-artifact:
       variables:
         CC_LIFECYCLE_RUNNER_TAG: clashcookies-protected
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-    - if: '($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api") && $CC_DEPLOYMENT_LIFECYCLE_ONLY == "1" && $CI_COMMIT_BRANCH =~ /^feature\//'
   needs:
     - job: gitlab-lifecycle-artifact
       artifacts: true

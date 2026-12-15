@@ -4,7 +4,6 @@ head_sha="${CI_COMMIT_SHA:?}"
 test "$(git rev-parse HEAD)" = "$head_sha"
 required=true
 case "${CI_PIPELINE_SOURCE:?}" in
-  web|api) test "${CC_DEPLOYMENT_LIFECYCLE_ONLY:-}" = 1 ;;
   merge_request_event)
     target="${CI_MERGE_REQUEST_TARGET_BRANCH_NAME:?}"
     git fetch --no-tags origin "refs/heads/$target"
@@ -31,7 +30,7 @@ case "${CI_PIPELINE_SOURCE:?}" in
     fi
     ;;
   schedule) required=true ;;
-  *) echo "unsupported lifecycle selection context" >&2; exit 1 ;;
+  *) echo "lifecycle selection runs only in merge request or protected pipelines" >&2; exit 1 ;;
 esac
 case "$required" in true|false) ;; *) exit 1 ;; esac
 printf 'CC_LIFECYCLE_REQUIRED=%s\n' "$required" > lifecycle.env

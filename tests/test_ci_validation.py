@@ -599,7 +599,7 @@ class AggregateWorkflowDecisionTests(unittest.TestCase):
         verifier = (ROOT / "scripts/verify-ci.sh").read_text(encoding="utf-8")
         selector = (ROOT / "scripts/gitlab-lifecycle-select.sh").read_text(encoding="utf-8")
         self.assertIn("requires-deployment-lifecycle", selector)
-        self.assertIn("CC_DEPLOYMENT_LIFECYCLE_ONLY", selector)
+        self.assertNotIn("CC_DEPLOYMENT_LIFECYCLE_ONLY", selector)
         lifecycle = (ROOT / "scripts/verify-deployment-lifecycle.sh").read_text(encoding="utf-8")
         for name in (
             "test_post_activation_rollback_restores_prior_previous_known_good_pointer",
@@ -629,12 +629,9 @@ class AggregateWorkflowDecisionTests(unittest.TestCase):
         self.assertIn("schema-engine-debian-openssl-3.0.x", builder)
         self.assertIn("libquery_engine-debian-openssl-3.0.x.so.node", builder)
 
-        direct = (ROOT / "scripts/gitlab-lifecycle-verify.sh").read_text(encoding="utf-8")
-        self.assertIn("CC_DEPLOYMENT_LIFECYCLE_ONLY", direct)
-        self.assertIn("verify-deployment-lifecycle.sh", direct)
-        self.assertIn("gitlab-lifecycle-select.sh", (ROOT / ".gitlab-ci.yml").read_text(encoding="utf-8"))
         gitlab_ci = (ROOT / ".gitlab-ci.yml").read_text(encoding="utf-8")
-        self.assertIn("$CC_DEPLOYMENT_LIFECYCLE_ONLY == \"1\"", gitlab_ci)
+        self.assertIn("gitlab-lifecycle-select.sh", gitlab_ci)
+        self.assertNotIn("CC_DEPLOYMENT_LIFECYCLE_ONLY", gitlab_ci)
 
     def test_deployment_lifecycle_selection_is_risk_scoped(self):
         with tempfile.TemporaryDirectory() as directory:
