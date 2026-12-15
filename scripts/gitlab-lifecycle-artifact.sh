@@ -9,11 +9,11 @@ if [[ "${CC_LIFECYCLE_REQUIRED:?}" != true ]]; then
 fi
 test "$(node -p 'process.platform + "-" + process.arch')" = linux-x64
 test "$(yarn --version)" = 1.22.22
-python3 scripts/verify_runtime_build_dependencies.py --root "$PWD"
 scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT
 printf 'yarn-offline-mirror "%s"\n' "${CI_YARN_MIRROR_DIR:-$PWD/.ci-yarn-mirror}" > "$scratch/yarnrc"
 yarn install --frozen-lockfile --non-interactive --use-yarnrc "$scratch/yarnrc" --cache-folder "$scratch/yarn"
+python3 scripts/verify_runtime_build_dependencies.py --root "$PWD"
 node_modules_abi="$(node -p 'process.versions.modules')"
 runtime_image="node:20-bookworm@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5"
 docker pull --platform linux/amd64 "$runtime_image"
