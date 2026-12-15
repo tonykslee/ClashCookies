@@ -6,6 +6,7 @@ scratch="${2:?isolated scratch directory}"
 group="${3:-all}"
 runtime_image="node:20-bookworm@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5"
 runtime_platform="linux/amd64"
+postgres_image="postgres:17-alpine"
 namespace="cc-lifecycle-${CI_JOB_ID:-local}-$$"
 network="${namespace}-network"
 postgres="${namespace}-postgres"
@@ -41,11 +42,14 @@ fi
 mkdir -m 700 "$runtime_root"
 tar -xzf "$archive" -C "$runtime_root"
 
+# Each custom-executor guest starts with a clean Docker daemon. Re-pull both
+# runtime inputs in this guest; the artifact-build job's daemon is separate.
+bash scripts/prepare-lifecycle-test-images.sh "$runtime_platform" "$runtime_image" "$postgres_image"
 docker network create "$network" >/dev/null
 docker run --detach --name "$postgres" --network "$network" \
   --label "clashcookies.ci.lifecycle-job=${CI_JOB_ID:-local}" \
   --env POSTGRES_PASSWORD=artifact-test-password \
-  --env POSTGRES_DB=artifact_probe postgres:17-alpine >/dev/null
+  --env POSTGRES_DB=artifact_probe "$postgres_image" >/dev/null
 ready=false
 for attempt in $(seq 1 45); do
   if docker exec -e PGPASSWORD=artifact-test-password "$postgres" pg_isready -h 127.0.0.1 -p 5432 -U postgres -d artifact_probe >/dev/null 2>&1; then

@@ -45,6 +45,12 @@ class RuntimeBuildDependencyTests(unittest.TestCase):
             preflight = script.index("python3 scripts/verify_runtime_build_dependencies.py")
             self.assertLess(install, preflight, "a disposable guest must provision dependencies before validating them")
 
+            lifecycle = (Path(__file__).resolve().parents[1] / "scripts/verify-deployment-lifecycle.sh").read_text(encoding="utf-8")
+            image_setup = 'bash scripts/prepare-lifecycle-test-images.sh "$runtime_platform" "$runtime_image" "$postgres_image"'
+            self.assertIn("node:20-bookworm@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5", lifecycle)
+            self.assertLess(lifecycle.index(image_setup), lifecycle.index('docker network create "$network"'))
+            self.assertLess(lifecycle.index(image_setup), lifecycle.index('docker run --detach --name "$postgres"'))
+
     @unittest.skipIf(os.name == "nt", "the clean disposable Linux guest is exercised in GitLab")
     def test_artifact_bootstrap_executes_from_empty_node_modules(self) -> None:
         bash = shutil.which("bash")
@@ -130,6 +136,50 @@ exit 2
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(events.read_text(encoding="utf-8").splitlines(), ["install", "preflight", "fixture"])
+
+    @unittest.skipIf(os.name == "nt", "the clean disposable Linux guest is exercised in GitLab")
+    def test_lifecycle_guest_pulls_images_before_runtime_from_empty_daemon(self) -> None:
+        bash = shutil.which("bash")
+        self.assertIsNotNone(bash)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stubs = root / "stubs"
+            stubs.mkdir()
+            calls = root / "docker-calls"
+            docker = stubs / "docker"
+            docker.write_text(
+                f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> '{calls.as_posix()}'\n",
+                encoding="utf-8",
+            )
+            docker.chmod(0o755)
+            helper = Path(__file__).resolve().parents[1] / "scripts/prepare-lifecycle-test-images.sh"
+            environment = dict(os.environ, PATH=f"{stubs}{os.pathsep}{os.environ['PATH']}")
+            result = subprocess.run(
+                [bash, str(helper), "linux/amd64", "node:20-bookworm@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5", "postgres:17-alpine"],
+                cwd=root,
+                env=environment,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(calls.read_text(encoding="utf-8").splitlines(), [
+                "pull --platform linux/amd64 node:20-bookworm@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5",
+                "pull --platform linux/amd64 postgres:17-alpine",
+            ])
+            rejected = subprocess.run(
+                [bash, str(helper), "linux/amd64", "node:20-bookworm", "postgres:17-alpine"],
+                cwd=root,
+                env=environment,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("must remain digest-pinned", rejected.stderr)
+            self.assertEqual(len(calls.read_text(encoding="utf-8").splitlines()), 2)
 
     def test_rejects_missing_or_empty_platform_engine(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

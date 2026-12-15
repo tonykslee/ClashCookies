@@ -208,6 +208,7 @@ _DEPLOYMENT_LIFECYCLE_PATHS = {
     "scripts/ci_validation.py",
     "scripts/prepare-deployment-lifecycle-fixture.py",
     "scripts/verify-deployment-lifecycle.sh",
+    "scripts/prepare-lifecycle-test-images.sh",
     "scripts/gitlab-lifecycle-verify.sh",
     "scripts/gitlab-lifecycle-select.sh",
     "scripts/gitlab-lifecycle-artifact.sh",
