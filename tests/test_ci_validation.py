@@ -618,6 +618,12 @@ class AggregateWorkflowDecisionTests(unittest.TestCase):
         self.assertIn("CC_REAL_MIGRATION_REHEARSAL=1", lifecycle)
         self.assertIn("run_required_unittest.py", lifecycle)
 
+        builder = (ROOT / "scripts/build-runtime-artifact.sh").read_text(encoding="utf-8")
+        for option in ("--corepack-bundle", "--yarn-offline-mirror", "--offline"):
+            self.assertIn(option, builder)
+        self.assertIn("corepack pack", lifecycle)
+        self.assertIn("yarn-offline-mirror", lifecycle)
+
     def test_deployment_lifecycle_selection_is_risk_scoped(self):
         with tempfile.TemporaryDirectory() as directory:
             root, run, commit = git_repository(directory)

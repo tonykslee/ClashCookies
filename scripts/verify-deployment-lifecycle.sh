@@ -26,7 +26,16 @@ trap cleanup EXIT
 
 test "$(git rev-parse HEAD)" = "$head_sha"
 docker pull --platform "$runtime_platform" "$runtime_image"
-bash scripts/build-runtime-artifact.sh --output "$artifact_root" --image "$runtime_image" --platform "$runtime_platform" --expected-sha "$head_sha"
+yarn_version="$(yarn --version)"
+test "$yarn_version" = 1.22.22
+yarn_mirror="${CI_YARN_MIRROR_DIR:-$PWD/.ci-yarn-mirror}"
+test -d "$yarn_mirror"
+corepack_bundle="$scratch/corepack-yarn-${yarn_version}.tgz"
+corepack pack "yarn@${yarn_version}" --output "$corepack_bundle"
+test -s "$corepack_bundle"
+bash scripts/build-runtime-artifact.sh \
+  --output "$artifact_root" --image "$runtime_image" --platform "$runtime_platform" \
+  --expected-sha "$head_sha" --corepack-bundle "$corepack_bundle" --yarn-offline-mirror "$yarn_mirror"
 python3 scripts/prepare-deployment-lifecycle-fixture.py \
   --artifact-root "$artifact_root" --output-root "$fixture_root" --expected-sha "$head_sha"
 archive="$artifact_root/clashcookies-runtime-${head_sha}.tar.gz"
