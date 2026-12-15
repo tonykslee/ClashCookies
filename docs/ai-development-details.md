@@ -1,6 +1,6 @@
 # ClashCookies — Task-specific workflow details
 
-> Use GitLab for current source, issues, merge requests and CI. Existing GitHub release workflows document the legacy artifact and provenance contracts.
+> GitHub is the restored source, pull request and Actions host. GitLab remains a recovery source until the GitHub restoration is verified.
 
 Binding procedural detail supporting [canonical workflow](ai-development-workflow.md). Read the relevant sections before performing their actions; not mandatory general startup. Dated operator observations and historical proposals are evidence only, not current readiness or authority.
 
@@ -35,8 +35,8 @@ Routine issue changes do not advance `dev`.
 - Recheck at the merge boundary: if `dev` moved after publication, rerun the script.
 - Publication is retryable. After a failed commit, fetch or push, fix the cause and rerun; no second commit is made. The first successful publication sets the MR title; later runs keep it, and change the description only when a new `AI_PR_BODY_CUSTOM.md` exists. Message files are renamed to `*.published` after success.
 - If the push succeeded but the MR was not created, the script prints a prefilled "new merge request" link. Git sends push options only when a ref moves, so pushing again cannot create it.
-- `scripts/lib/provider.sh` holds all host-specific behavior. GitLab uses push options (no API token). `origin` on GitHub is refused unless `clashcookies.provider=github` is set deliberately.
-- Existing clones: `git remote rename origin github`, `git remote rename gitlab origin`, `git remote set-url --push github DISABLED`, `git config remote.pushDefault origin`, `git fetch origin`, then point `dev` and `main` at `origin`.
+- `scripts/lib/provider.sh` holds host-specific publication behavior. GitHub is selected automatically when `origin` points to GitHub and uses the authenticated `gh` CLI. GitLab remains selected automatically for GitLab URLs while recovery access is retained.
+- Existing clones must be migrated individually after their local and unpublished work is inventoried: keep GitLab as a fetch-only `gitlab` remote, set GitHub as `origin`, fetch GitHub `dev`, and update branch upstreams only after confirming their commits are preserved. Do not reset or force-push branches during provider cutover. GitHub is auto-detected from `origin`; no provider override is needed.
 
 ## 2A. Codex execution autonomy **within the owner's handoff boundaries**
 

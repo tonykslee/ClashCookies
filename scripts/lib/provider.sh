@@ -6,23 +6,16 @@
 #   mr refs:  the ls-remote pattern that lists merge request heads
 #   new URL:  where the owner can open a merge request by hand
 
-# gitlab.com is detected from the URL. Any other host must be chosen explicitly
-# with `git config --local clashcookies.provider <gitlab|github>`.
+# GitLab and GitHub are detected from the push URL. An explicit local setting
+# can override detection for an intentional provider-specific remote.
 provider_name() {
   local configured url
   configured="$(git config --get clashcookies.provider || true)"
   url="$(git remote get-url --push origin)" || return 1
-  case "$url" in
-    *github.com*)
-      if [ "$configured" != github ]; then
-        echo "origin points to GitHub, which is not the publish target. Point origin at GitLab (see docs/ai-development-details.md)." >&2
-        return 1
-      fi
-      ;;
-  esac
   if [ -z "$configured" ]; then
     case "$url" in
       https://gitlab.com/*|git@gitlab.com:*|ssh://git@gitlab.com/*) configured=gitlab ;;
+      https://github.com/*|git@github.com:*|ssh://git@github.com/*) configured=github ;;
     esac
   fi
   case "$configured" in

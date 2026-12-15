@@ -387,15 +387,17 @@ describe("scripts/commit-feature.sh", () => {
     expect(result.output).toContain("Publish from a feature branch");
   });
 
-  it("never publishes to a GitHub origin unless it is explicitly selected", () => {
+  it("detects GitHub as the publication provider from origin", () => {
     git("config", "--unset", "clashcookies.provider");
     git("remote", "set-url", "origin", "https://github.com/example/repo.git");
-    stageChange();
 
-    const result = publish();
+    const result = execFileSync("bash", ["-c", ". scripts/lib/provider.sh; provider_name"], {
+      cwd: repo,
+      env,
+      encoding: "utf8",
+    });
 
-    expect(result.status).toBe(1);
-    expect(result.output).toContain("not the publish target");
+    expect(result.trim()).toBe("github");
     expect(commitCount()).toBe(0);
   });
 
