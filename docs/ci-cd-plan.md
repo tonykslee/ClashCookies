@@ -351,3 +351,13 @@ Regression: `DurableActivationBoundaryTests.test_post_activation_rollback_restor
 - Full container stop and real gateway readiness recovery are Phase 5 gates. No CI was monitored, production state was accessed, or VPS operation performed in this Phase 4A work.
 
 Remaining Phase 4 work includes the GitLab immutable artifact/package and provider adapter, offline end-to-end rehearsal with the exact built artifact and disposable database/bot, host-restart recovery evidence in the required Linux fixture, and a broader review of registry/provenance parity. Phase 4A does not commission deployment; Phase 5 remains separately authorized.
+
+### Follow-up Linux lifecycle evidence (2026-12-14)
+
+The owner identified GitLab pipeline #3199426766 as passed for `6fd7fa57b8ebfc5fb3c6558db99ebb9c46f25e69`. Its `verify-review` job used the `full` profile and its Python summary reported 409 tests with 14 skips. That summary does not name skipped tests, so it does not establish the real coordinator or runtime-lifecycle scenarios.
+
+Cause: GitLab's `verify-review` calls `scripts/verify-ci.sh`, whose full profile runs `unittest discover` but does not prepare the genuine receiver, authenticated runtime artifact, isolated Docker/PostgreSQL services, or set `CC_REAL_RECEIVER` and `CC_REAL_RUNTIME_LIFECYCLE`. The gated classes can therefore be skipped while the broad job succeeds. The existing isolated Linux preparation and named scenario runners are in `.github/workflows/runtime-artifact.yml`; lifecycle changes already select its `full` integration profile, while ordinary application changes retain the lighter profile.
+
+The runtime-artifact workflow now explicitly includes `test_real_public_lifecycle_incompatible_rollback_reaches_migration_boundary` alongside its existing migration activation and interruption scenarios. CI-selection tests pin lifecycle-sensitive paths to the full Linux integration profile and require the named coordinator/recovery coverage to remain wired. Canonical methodology requires exact-head, named results from the runtime-artifact Linux workflow for deployment lifecycle changes; a Python suite with gated skips is pending evidence. Browser interaction remains opt-in only after explicit owner authorization.
+
+Execution of the newly identified Linux scenarios is pending: the current GitLab-only source branch is absent from GitHub, and this checkout deliberately disables GitHub push. The exact-head GitHub Linux workflow has not been started. No new runner, permanent staging, production access, container-shutdown rehearsal, or Discord gateway test was performed. Full application shutdown and real gateway recovery remain Phase 5 release gates.

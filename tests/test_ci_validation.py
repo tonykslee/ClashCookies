@@ -575,8 +575,28 @@ class AggregateWorkflowDecisionTests(unittest.TestCase):
         self.assertIn("test_partial_interruption_is_classified_uncertain", runtime)
         self.assertIn("test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback", runtime)
         self.assertIn("test_real_public_lifecycle_migration_interruption_reconciles", runtime)
+        self.assertIn("test_real_public_lifecycle_incompatible_rollback_reaches_migration_boundary", runtime)
         self.assertIn("test_real_public_lifecycle_activate_and_restart_with_signed_fixture", runtime)
         self.assertIn("test_real_public_lifecycle_historical_raid_noop_restart_and_legacy_rollback", runtime)
+
+    def test_deployment_lifecycle_changes_select_full_linux_integration(self):
+        for path in (
+            "scripts/durable_artifact_retention.py",
+            "scripts/durable_activation_transaction.py",
+            "scripts/immutable_runtime_lifecycle.py",
+            "scripts/deploy_prod.py",
+            "tests/test_durable_activation_transaction_integration.py",
+        ):
+            value = classify_entries([("M", [path])])
+            self.assertEqual(value["integrationProfile"], ci_validation.FULL_INTEGRATION_PROFILE, path)
+
+        runtime = (ROOT / ".github/workflows/runtime-artifact.yml").read_text(encoding="utf-8")
+        self.assertIn("name: Public lifecycle integration", runtime)
+        self.assertIn("name: Coordinator integration group", runtime)
+        self.assertIn('test "$CC_REAL_RECEIVER" = 1', runtime)
+        self.assertIn("export CC_REAL_RUNTIME_LIFECYCLE=1", runtime)
+        self.assertIn("test_real_coordinator_reconciliation_and_interrupted_rollback", runtime)
+        self.assertIn("test_real_coordinator_three_successive_activations_and_subsequent_rollback", runtime)
         self.assertLess(runtime.index("CC_PUBLIC_LIFECYCLE_DATABASE_URL"), runtime.index("CC_RAID_NOOP_DATABASE_URL"))
         self.assertIn("CC_PUBLIC_LIFECYCLE_DATABASE_URL", runtime)
         self.assertIn("CC_RAID_NOOP_DATABASE_URL", runtime)
