@@ -19,6 +19,14 @@ fi
 
 profile="$(python3 scripts/ci_validation.py verify-profile --context "$context" --base "$base" --head "$head_sha")"
 printf 'Verification context=%s base=%s head=%s profile=%s\n' "$context" "$base" "$head_sha" "$profile"
+deployment_lifecycle_required=false
+if [[ "$profile" == full ]]; then
+  deployment_lifecycle_required="$(python3 scripts/ci_validation.py requires-deployment-lifecycle --base "$base" --head "$head_sha")"
+fi
+case "$deployment_lifecycle_required" in
+  true|false) ;;
+  *) echo "deployment lifecycle verification selection is invalid" >&2; exit 1 ;;
+esac
 python3 -m unittest tests.test_gitlab_verify
 case "$profile" in
   docs) exit 0 ;;
@@ -125,6 +133,9 @@ if [[ "$profile" == full ]]; then
   docker info >/dev/null
   REQUIRE_DOCKER_LIFECYCLE=1 CI_VITEST_EXCLUDE= yarn test tests/deploy-prod-docker.integration.test.ts tests/deploy-prod-worktree.integration.test.ts
   python3 -m unittest discover -s tests -p 'test_*.py'
+  # Deployment lifecycle is enforced by the named GitLab lifecycle jobs. Keep
+  # standard validation independent so a slow Docker rehearsal can be retried
+  # without repeating this suite.
   bash ops/observability/scripts/accept-disposable-runtime.sh
   bash ops/observability/ingress/accept-disposable.sh
 fi

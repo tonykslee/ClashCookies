@@ -281,6 +281,74 @@ class DurableActivationBoundaryTests(unittest.TestCase):
         self.assertEqual(persisted["activation_operations"][operation_id]["rollback_progress"]["phase"], "complete")
         self.assertEqual(result["rollback_progress"]["phase"], "complete")
 
+    def test_post_activation_rollback_restores_prior_previous_known_good_pointer(self) -> None:
+        operation_id = "rollback-three-release-history"
+        candidate_release = "a" * 64
+        incumbent_release = "b" * 64
+        prior_previous_release = "c" * 64
+        preparation_metadata = "d" * 64
+        record_sha = "e" * 64
+        state = {
+            "pointer_generation": 8,
+            "active_release": candidate_release,
+            "previous_known_good_release": incumbent_release,
+            "releases": {
+                candidate_release: {"roles": [], "retired_at": None},
+                incumbent_release: {"roles": [], "retired_at": None},
+                prior_previous_release: {"roles": ["retired"], "retired_at": "2026-01-01T00:00:00Z"},
+            },
+            "activation_operations": {
+                operation_id: {
+                    "operation_id": operation_id,
+                    "candidate_release": candidate_release,
+                    "preparation_metadata_sha256": preparation_metadata,
+                    "phase": "rollback-observed",
+                    "intent": {},
+                    "rollback_kind": "post-activation",
+                    "rollback_target": incumbent_release,
+                    "incumbent_release": incumbent_release,
+                    "previous_known_good_release": prior_previous_release,
+                    "expected_pointer_generation": 7,
+                    "rollback_expected_pointer_generation": 8,
+                    "authorization_record_sha256": "f" * 64,
+                    "authorization_id": "forward-authorization",
+                    "retry_key": "forward-retry",
+                    "rollback_authorization_record_sha256": record_sha,
+                    "rollback_authorization_id": "rollback-authorization",
+                    "rollback_retry_key": "rollback-retry",
+                    "rollback_consumption": {"state": "consumed"},
+                    "observations": {"rollback-observed": {"outcome": "healthy"}},
+                    "rollback_progress": {
+                        "phase": "health-verified",
+                        "expected_pointer_generation": 8,
+                        "container_id": "rollback-container",
+                        "image_id": "sha256:" + "f" * 64,
+                    },
+                }
+            },
+        }
+        store = object.__new__(retention.RetentionStore)
+        store.load = lambda: state  # type: ignore[method-assign]
+        store._save = lambda value: None  # type: ignore[method-assign]
+        authority = retention._ActivationAuthority(
+            operation_id, candidate_release, preparation_metadata, record_sha,
+            "rollback-authorization", "rollback-retry", "activation-recovery",
+            "consumed", 8, "2026-01-01T00:00:00Z", retention._AUTHORITY_TOKEN,
+        )
+
+        store.transition_activation(
+            operation_id,
+            phase="successful-rollback",
+            authority=authority,
+            assume_locked=True,
+            complete_rollback_progress=True,
+        )
+
+        self.assertEqual(state["active_release"], incumbent_release)
+        self.assertEqual(state["previous_known_good_release"], prior_previous_release)
+        self.assertEqual(state["releases"][prior_previous_release]["roles"], [])
+        self.assertEqual(state["releases"][candidate_release]["roles"], ["retired"])
+
 
 if __name__ == "__main__":
     unittest.main()
