@@ -1904,6 +1904,7 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                     "#!/usr/bin/env bash\nset -euo pipefail\nexec node dist/ClashCookies.js\n",
                     encoding="utf-8",
                 )
+                startup_destination.chmod(0o755)
                 subprocess.run(["git", "-C", str(legacy_app), "init", "--quiet"], check=True, capture_output=True)
                 subprocess.run(["git", "-C", str(legacy_app), "config", "user.email", "fixture@example.invalid"], check=True)
                 subprocess.run(["git", "-C", str(legacy_app), "config", "user.name", "fixture"], check=True)
