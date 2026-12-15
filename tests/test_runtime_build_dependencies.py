@@ -89,8 +89,8 @@ test "$1" = install
 mkdir -p node_modules/.prisma/client node_modules/@prisma/engines
 printf '{{"lockfileEntries":{{}}}}\\n' > node_modules/.yarn-integrity
 for package in prisma @prisma/client @prisma/engines; do mkdir -p "node_modules/$package"; printf '{{"version":"5.22.0"}}\\n' > "node_modules/$package/package.json"; done
-: > node_modules/.prisma/client/libquery_engine-debian-openssl-3.0.x.so.node
-: > node_modules/@prisma/engines/schema-engine-debian-openssl-3.0.x
+printf 'verified Prisma query engine fixture' > node_modules/.prisma/client/libquery_engine-debian-openssl-3.0.x.so.node
+printf 'verified Prisma schema engine fixture' > node_modules/@prisma/engines/schema-engine-debian-openssl-3.0.x
 printf 'install\\n' >> '{events.as_posix()}'
 """,
                 encoding="utf-8",
