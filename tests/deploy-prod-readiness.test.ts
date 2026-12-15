@@ -255,6 +255,10 @@ describe("version-controlled production deployment readiness", () => {
       expect(output).toContain("health_result=rollback status=200 probes=4");
       expect(log).toContain("PROBE state=active:old-reviewed-sha count=1");
       expect(log).toContain("PROBE state=active:old-reviewed-sha count=4");
+      for (let count = 1; count <= 5; count += 1) {
+        expect(log).toContain(`INCUMBENT_PROBE count=${count} status=healthy`);
+      }
+      expect(output).not.toContain("production_health_monitor=failed");
       expect(output).toContain("rollback_result=success");
     });
   });

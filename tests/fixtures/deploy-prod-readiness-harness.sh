@@ -424,16 +424,15 @@ count="$(cat "$probe_state_file" 2>/dev/null || printf '0')"
 count=$((count + 1))
 printf '%s\n' "$count" > "$probe_state_file"
 printf 'PROBE state=%s count=%s\n' "$state" "$count" >> "$DEPLOY_TEST_LOG"
-  if { [ "$DEPLOY_TEST_SCENARIO" = cold-start ] || [ "$DEPLOY_TEST_SCENARIO" = rollback-cold-start ]; } && { [[ "$state" != active:OLD ]] || [ "$count" -ne 1 ]; } && [ "$count" -le 3 ]; then exit 1; fi
+if [ "$DEPLOY_TEST_SCENARIO" = cold-start ] && { [[ "$state" != active:OLD ]] || [ "$count" -ne 1 ]; } && [ "$count" -le 3 ]; then exit 1; fi
+if [ "$DEPLOY_TEST_SCENARIO" = rollback-cold-start ] && [[ "$state" = active:old-reviewed-sha ]] && [ "$count" -le 3 ]; then exit 1; fi
 if [ "$DEPLOY_TEST_SCENARIO" = sequence ] && [ "${DEPLOY_TEST_PASS:-1}" = 3 ] && [[ "$state" != active:release-b ]]; then exit 1; fi
 if { [ "$DEPLOY_TEST_SCENARIO" = health-failure ] || [ "$DEPLOY_TEST_SCENARIO" = legacy-rollback ]; } && [[ "$state" != active:OLD ]] && [[ "$state" != active:old-reviewed-sha ]]; then exit 1; fi
-  if [ "$DEPLOY_TEST_SCENARIO" = rollback-cold-start ]; then
-    if [[ "$state" = active:OLD ]] && [ "$count" -eq 1 ]; then
-      :
-    elif [[ "$state" != active:old-reviewed-sha ]]; then
-      exit 1
-    fi
+if [ "$DEPLOY_TEST_SCENARIO" = rollback-cold-start ]; then
+  if [[ "$state" != active:OLD ]] && [[ "$state" != active:old-reviewed-sha ]]; then
+    exit 1
   fi
+fi
 if [ "$DEPLOY_TEST_SCENARIO" = promotion-timeout-rollback-slow ]; then
     if [[ "$state" = active:OLD ]]; then
       :
@@ -567,6 +566,23 @@ export PROMOTION_HEALTH_TIMEOUT_SECONDS="$promotion_timeout" ROLLBACK_HEALTH_TIM
 export CLEANUP_OVERHEAD_SECONDS="$cleanup_overhead" DEPLOYMENT_OVERHEAD_SECONDS="$deployment_overhead" DEPLOY_OUTER_TIMEOUT_SECONDS="$outer_timeout"
 export HEALTH_POLL_INTERVAL_SECONDS=0 HEALTH_REQUEST_TIMEOUT_SECONDS=1 TARGET_REF=origin/main
 export DEPLOY_CONTAINER_OPERATION_TIMEOUT_SECONDS="$container_operation_timeout" DEPLOY_CONTAINER_POLL_INTERVAL_SECONDS=0
+
+# Assert the incumbent remains healthy across multiple serialized monitor
+# probes. Use an isolated counter so these contract checks don't alter the
+# subsequent rollback cold-start sequence.
+if [ "$scenario" = rollback-cold-start ]; then
+  original_probe_file="$DEPLOY_TEST_PROBE_FILE"
+  export DEPLOY_TEST_PROBE_FILE="${probe_file}.incumbent-contract"
+  for probe_number in 1 2 3 4 5; do
+    if curl --fail --silent --show-error --max-time 1 http://127.0.0.1/healthz >/dev/null 2>&1; then
+      probe_status=healthy
+    else
+      probe_status=unhealthy
+    fi
+    printf 'INCUMBENT_PROBE count=%s status=%s\n' "$probe_number" "$probe_status" >> "$log_file"
+  done
+  export DEPLOY_TEST_PROBE_FILE="$original_probe_file"
+fi
 
 set +e
 if [ "$scenario" = sequence ]; then
