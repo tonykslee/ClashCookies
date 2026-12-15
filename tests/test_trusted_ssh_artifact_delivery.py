@@ -2041,11 +2041,17 @@ module.prepare_immutable_runtime(**args)
                 protected_image = retry["legacy"]["identity"]["image_observation"]["protected_image_ref"]
                 # The incumbent used a minimal launcher above, but this probe
                 # specifically validates the real prebuilt production wrapper.
+                # Its migration command is a success stub here because the
+                # dedicated lifecycle jobs separately rehearse real migrations
+                # against the verified existing-schema baseline.
                 legacy_startup_probe = legacy_runtime / "ops" / "deploy" / "container-start.sh"
                 legacy_startup_probe.write_bytes((checkout / "ops" / "deploy" / "container-start.sh").read_bytes())
                 legacy_startup_probe.chmod(0o755)
+                migration_stub = root / "prisma-migrate-deploy-success"
+                migration_stub.write_text("#!/usr/bin/env bash\nset -euo pipefail\nexit 0\n", encoding="utf-8")
+                migration_stub.chmod(0o755)
                 legacy_probe_command = "set +e; timeout 5 bash ./ops/deploy/container-start.sh; status=$?; set -e; test $status -eq 124"
-                legacy_probe = subprocess.run(["docker", "run", "--rm", "--platform", "linux/amd64", "--network", candidate_docker_network, "--env", f"DATABASE_URL={candidate_database_url}", "--env", f"BUILD_SHA={legacy_revision}", "--env", "CLASHCOOKIES_PREBUILT=1", "--workdir", "/app", "--volume", f"{legacy_runtime}:/app:ro", protected_image, "bash", "-euo", "pipefail", "-c", f"node --check /app/dist/ClashCookies.js && node -e \"const {{PrismaClient}}=require('/app/node_modules/@prisma/client'); const prisma=new PrismaClient(); prisma.\\$queryRawUnsafe('SELECT 1').then(rows=>{{if(!Array.isArray(rows)||rows.length!==1) process.exit(1)}}).catch(error=>{{console.error(error);process.exit(1)}}).finally(()=>prisma.\\$disconnect())\" && {legacy_probe_command}"], check=False, capture_output=True, text=True, timeout=60)
+                legacy_probe = subprocess.run(["docker", "run", "--rm", "--platform", "linux/amd64", "--network", candidate_docker_network, "--env", f"DATABASE_URL={candidate_database_url}", "--env", f"BUILD_SHA={legacy_revision}", "--env", "CLASHCOOKIES_PREBUILT=1", "--workdir", "/app", "--volume", f"{legacy_runtime}:/app:ro", "--volume", f"{migration_stub}:/app/node_modules/.bin/prisma:ro", protected_image, "bash", "-euo", "pipefail", "-c", f"node --check /app/dist/ClashCookies.js && node -e \"const {{PrismaClient}}=require('/app/node_modules/@prisma/client'); const prisma=new PrismaClient(); prisma.\\$queryRawUnsafe('SELECT 1').then(rows=>{{if(!Array.isArray(rows)||rows.length!==1) process.exit(1)}}).catch(error=>{{console.error(error);process.exit(1)}}).finally(()=>prisma.\\$disconnect())\" && {legacy_probe_command}"], check=False, capture_output=True, text=True, timeout=60)
                 self.assertEqual(legacy_probe.returncode, 0, legacy_probe.stderr)
                 self.assertIn("action=skip-build", legacy_probe.stdout)
                 shutil.rmtree(candidate_runtime.parent)
