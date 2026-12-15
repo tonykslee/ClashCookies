@@ -56,6 +56,7 @@ new_case() {
   # Model a fresh clone after this change has been published: tracked hooks
   # are present before start-feature.sh installs the relative hook path.
   cp -R "$hook_path" "$repo/.githooks"
+  printf '%s\n' '.githooks/' >> "$repo/.git/info/exclude"
   configure_repo "$repo"
   git_in "$repo" switch -q -c feature/test
 }
@@ -83,7 +84,7 @@ expect_commit_blocked() {
     echo "Expected commit to be blocked in $case_name" >&2
     exit 1
   fi
-  if ! grep -Eq '❌|origin/dev|upstream|history' "$output"; then
+  if ! grep -q '❌' "$output"; then
     cat "$output"
     echo "Blocked commit did not show tracked pre-commit guard output in $case_name" >&2
     exit 1
@@ -103,7 +104,7 @@ if git_in "$repo" commit -q -m 'not conventional' >"$case_root/commit.log" 2>&1;
   echo 'Git did not execute the tracked hooks: invalid commit unexpectedly succeeded' >&2
   exit 1
 fi
-if ! grep -q 'Branch is based on the latest origin/dev.' "$case_root/commit.log" || \
+if ! grep -q 'Local commit guards passed.' "$case_root/commit.log" || \
    ! grep -q 'Commit message must follow Conventional Commit format.' "$case_root/commit.log"; then
   cat "$case_root/commit.log"
   echo 'Git did not execute both tracked hooks' >&2
@@ -125,77 +126,46 @@ if [ "$(git_in "$repo" branch --show-current)" != 'feature/fresh-exact' ] || \
   exit 1
 fi
 
-case_name='outdated-new-branch-blocked'
+case_name='stale-branch-local-commit-allowed'
 new_case "$case_name"
 printf '%s\n' 'application change' > "$seed/src-app.ts"
 push_seed_commit 'feat(test): advance application'
-stage_local_change
-expect_commit_blocked
-
-case_name='backlog-only-stale-branch-allowed'
-new_case "$case_name"
-printf '%s\n' 'backlog-only change' >> "$seed/docs/feature-backlog.md"
-push_seed_commit 'docs(backlog): update feature backlog'
+git_in "$repo" fetch -q origin dev
 stage_local_change
 expect_commit_allowed
 
-case_name='application-change-stale-branch-blocked'
-new_case "$case_name"
-printf '%s\n' 'application change' > "$seed/src-app.ts"
-push_seed_commit 'feat(test): advance application'
-stage_local_change
-expect_commit_blocked
-
-case_name='mixed-backlog-and-code-blocked'
-new_case "$case_name"
-printf '%s\n' 'backlog change' >> "$seed/docs/feature-backlog.md"
-push_seed_commit 'docs(backlog): update feature backlog'
-printf '%s\n' 'application change' > "$seed/src-app.ts"
-push_seed_commit 'fix(test): advance application'
-stage_local_change
-expect_commit_blocked
-
-case_name='reverted-code-change-blocked'
-new_case "$case_name"
-printf '%s\n' 'application change' > "$seed/src-app.ts"
-push_seed_commit 'feat(test): add application change'
-git_in "$seed" revert --no-edit HEAD >/dev/null
-git_in "$seed" push -q origin dev
-stage_local_change
-expect_commit_blocked
-
-case_name='merge-commit-application-change-blocked'
-new_case "$case_name"
-git_in "$seed" switch -q -c upstream-side
-printf '%s\n' 'application change from merged branch' > "$seed/src-app.ts"
-git_in "$seed" add src-app.ts
-git_in "$seed" commit -q -m 'feat(test): change application on side branch'
-git_in "$seed" switch -q dev
-git_in "$seed" merge -q --no-ff --no-edit upstream-side
-git_in "$seed" push -q origin dev
-stage_local_change
-expect_commit_blocked
-
-case_name='older-merged-side-branch-code-revert-blocked'
-new_case "$case_name"
-initial_sha="$(git_in "$seed" rev-parse dev)"
-printf '%s\n' 'backlog change before older side branch merge' >> "$seed/docs/feature-backlog.md"
-push_seed_commit 'docs(backlog): advance feature backlog before side branch'
-git_in "$seed" switch -q -c older-side "$initial_sha"
-printf '%s\n' 'older application change' > "$seed/src-app.ts"
-git_in "$seed" add src-app.ts
-git_in "$seed" commit -q -m 'feat(test): add older side branch application change'
-git_in "$seed" revert --no-edit HEAD >/dev/null
-git_in "$seed" switch -q dev
-git_in "$seed" merge -q --no-ff --no-edit older-side
-git_in "$seed" push -q origin dev
-stage_local_change
-expect_commit_blocked
-
-case_name='unverifiable-history-blocked'
+case_name='offline-local-commit-allowed'
 new_case "$case_name"
 git_in "$repo" remote set-url origin "$case_root/missing-origin.git"
 stage_local_change
+expect_commit_allowed
+
+case_name='direct-commit-to-dev-blocked'
+new_case "$case_name"
+git_in "$repo" switch -q dev
+stage_local_change
+expect_commit_blocked
+
+case_name='direct-commit-to-main-blocked'
+new_case "$case_name"
+git_in "$repo" switch -q -c main
+stage_local_change
+expect_commit_blocked
+
+case_name='detached-head-blocked'
+new_case "$case_name"
+git_in "$repo" switch -q --detach
+stage_local_change
+expect_commit_blocked
+
+case_name='unrelated-merge-blocked'
+new_case "$case_name"
+git_in "$repo" switch -q -c other
+printf '%s\n' other > "$repo/other.txt"
+git_in "$repo" add other.txt
+git_in "$repo" commit -q -m 'feat(test): other work'
+git_in "$repo" switch -q feature/test
+git_in "$repo" merge -q --no-ff --no-commit other >/dev/null 2>&1
 expect_commit_blocked
 
 case_name='custom-hooks-path-preserved'

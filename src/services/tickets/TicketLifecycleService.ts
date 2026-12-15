@@ -4,6 +4,7 @@
  * resumed or reconciled rather than repeated. A channel is deleted only while its recorded transcript
  * is verifiably intact, restricted and complete.
  */
+import { runtimeLifecycle } from "../RuntimeLifecycle";
 import { randomUUID } from "node:crypto";
 import type { Prisma, Ticket, TicketStatus, TicketType } from "@prisma/client";
 import {
@@ -1277,10 +1278,10 @@ export class TicketLifecycleService {
   startRecovery(client: Client): void {
     if (this.recoveryTimer) return;
     const run = () =>
-      this.recoverPending(client).catch((error) =>
+      runtimeLifecycle.run(() => this.recoverPending(client)).catch((error) =>
         dozzleLog.error(`[ticket] event=recovery_cycle_failed ${describeTicketError(error)}`),
       );
-    this.recoveryTimer = setInterval(run, RECOVERY_INTERVAL_MS);
+    this.recoveryTimer = runtimeLifecycle.setInterval(run, RECOVERY_INTERVAL_MS);
     void run();
   }
 

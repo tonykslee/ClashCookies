@@ -1,3 +1,4 @@
+import { runtimeLifecycle } from "../RuntimeLifecycle";
 import {
   isRebuiltSinceReconciliation,
   warStartupReconciliationGate,
@@ -99,11 +100,11 @@ export class UserActivityReminderSchedulerService {
   /** Purpose: start immediate + periodic scheduler evaluation for user-scoped reminder rules. */
   start(): void {
     if (this.timer) return;
-    void this.runCycle().catch((err) => {
+    void runtimeLifecycle.run(() => this.runCycle()).catch((err) => {
       logAutomaticCycleFailure("startup", err);
     });
-    this.timer = setInterval(() => {
-      void this.runCycle().catch((err) => {
+    this.timer = runtimeLifecycle.setInterval(() => {
+      void runtimeLifecycle.run(() => this.runCycle()).catch((err) => {
         logAutomaticCycleFailure("interval", err);
       });
     }, this.intervalMs);

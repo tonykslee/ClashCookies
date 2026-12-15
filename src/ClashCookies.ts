@@ -19,7 +19,9 @@ import {
   runWithTransientRetry,
   shouldEmitStartupRetrySummary,
 } from "./services/StartupCommandRegistrationService";
-import { startHealthcheckServer } from "./services/HealthcheckServer";
+import { isDiscordGatewayReady, startHealthcheckServer } from "./services/HealthcheckServer";
+import { installShutdownSignalHandlers, runtimeLifecycle } from "./services/RuntimeLifecycle";
+import { TelemetryIngestService } from "./services/telemetry/ingest";
 import { startDuskApiServer } from "./services/api/DuskApiServer";
 import { Commands } from "./Commands";
 import { prisma } from "./prisma";
@@ -70,7 +72,31 @@ startHealthcheckServer({
   checkDatabase: async () => {
     await prisma.$queryRaw`SELECT 1`;
   },
-  isDiscordReady: () => client.isReady(),
+  isDiscordReady: () => isDiscordGatewayReady(client),
+  isShuttingDown: () => runtimeLifecycle.isShuttingDown(),
+  isStartupComplete: () => runtimeLifecycle.isStartupComplete(),
+});
+
+// Also removes the listeners that message component collectors attach.
+runtimeLifecycle.onIntakeClose("discord_events", () => {
+  for (const event of [
+    "interactionCreate",
+    "messageCreate",
+    "messageDelete",
+    "messageReactionAdd",
+    "messageReactionRemove",
+    "guildMemberAdd",
+  ]) {
+    client.removeAllListeners(event);
+  }
+});
+installShutdownSignalHandlers({
+  lifecycle: runtimeLifecycle,
+  cleanup: [
+    { name: "telemetry_flush", run: () => TelemetryIngestService.getInstance().flush() },
+    { name: "discord_client", run: () => client.destroy() },
+    { name: "prisma", run: () => prisma.$disconnect() },
+  ],
 });
 
 // Read-only REST API on its own listener. Does nothing unless DUSK_API_ENABLED is set.
@@ -174,6 +200,8 @@ async function loginWithRetry(): Promise<void> {
 }
 
 void loginWithRetry().catch((error) => {
+  // Destroying the client mid-login is part of shutdown, which owns the exit code.
+  if (runtimeLifecycle.isShuttingDown()) return;
   const errorMessage = error instanceof Error ? error.message : String(error);
   dozzleLog.fatal(`[startup:login] fatal_non_transient error=${errorMessage}`);
   process.exit(1);

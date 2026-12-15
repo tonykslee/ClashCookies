@@ -420,14 +420,19 @@ class TrustedSshDeliveryTests(unittest.TestCase):
             journal = root / "journal"
             for path in (receiving, publication, journal):
                 path.mkdir(mode=0o700)
+            journal_path = journal.resolve()
             real_stat = delivery.retention.os.stat
-            real_statvfs = delivery.retention.os.statvfs
 
             def fake_stat(path: object, *args: object, **kwargs: object) -> object:
-                return SimpleNamespace(st_dev=2 if Path(path).resolve() == journal.resolve() else 1)
+                actual = real_stat(path, *args, **kwargs)
+                if isinstance(path, (str, os.PathLike)) and Path(path) == journal_path:
+                    fields = list(actual)
+                    fields[stat.ST_DEV] = actual.st_dev + 1
+                    return os.stat_result(fields)
+                return actual
 
             def fake_statvfs(path: object) -> object:
-                constrained = Path(path).resolve() == journal.resolve()
+                constrained = Path(path) == journal_path
                 return SimpleNamespace(f_bavail=0 if constrained else 10**9, f_frsize=1, f_favail=0 if constrained else 10**9)
 
             with patch.object(delivery.shutil, "disk_usage", return_value=SimpleNamespace(free=10**18)), patch.object(delivery.retention.os, "stat", side_effect=fake_stat), patch.object(delivery.retention.os, "statvfs", side_effect=fake_statvfs):
@@ -1891,10 +1896,15 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                 shutil.copy2(extracted_runtime / "yarn.lock", legacy_app / "yarn.lock")
                 startup_destination = legacy_app / "ops" / "deploy" / "container-start.sh"
                 startup_destination.parent.mkdir(parents=True)
-                shutil.copy2(checkout / "ops" / "deploy" / "container-start.sh", startup_destination)
-                package = json.loads((legacy_app / "package.json").read_text(encoding="utf-8"))
-                package.setdefault("scripts", {})["start:runtime"] = "node -e \"require('http').createServer((_req,res)=>res.end('legacy-runtime')).listen(0,'127.0.0.1')\""
-                (legacy_app / "package.json").write_bytes(delivery.provenance._canonical_json(package) + b"\n")
+                # This receiver-custody case needs a live incumbent to test
+                # storage-admission refusal. Real container-start.sh migration
+                # behavior is exercised by the downstream wrapper lifecycle
+                # scenarios; keep this incumbent fixture migration-free.
+                startup_destination.write_text(
+                    "#!/usr/bin/env bash\nset -euo pipefail\nexec node dist/ClashCookies.js\n",
+                    encoding="utf-8",
+                )
+                startup_destination.chmod(0o755)
                 subprocess.run(["git", "-C", str(legacy_app), "init", "--quiet"], check=True, capture_output=True)
                 subprocess.run(["git", "-C", str(legacy_app), "config", "user.email", "fixture@example.invalid"], check=True)
                 subprocess.run(["git", "-C", str(legacy_app), "config", "user.name", "fixture"], check=True)
@@ -1904,6 +1914,11 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                 dist_overlay = root / "legacy-dist-overlay"
                 node_overlay = root / "legacy-node-overlay"
                 shutil.copytree(extracted_runtime / "dist", dist_overlay, symlinks=True)
+                # Keep this isolated incumbent alive without a Discord login.
+                (dist_overlay / "ClashCookies.js").write_text(
+                    "require('http').createServer((_req,res)=>res.end('legacy-runtime')).listen(0,'0.0.0.0');\n",
+                    encoding="utf-8",
+                )
                 shutil.copytree(extracted_runtime / "node_modules", node_overlay, symlinks=True)
                 dist_volume = f"clashcookies-preparation-legacy-dist-{os.getpid()}"
                 node_volume = f"clashcookies-preparation-legacy-node-{os.getpid()}"
@@ -1917,7 +1932,7 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                 node_options = subprocess.run(["docker", "volume", "inspect", "--format", "{{json .Options}}", node_volume], check=True, capture_output=True, text=True).stdout.strip()
                 self.assertEqual(node_options, "null", "legacy regression must use an ordinary named volume with default options")
                 subprocess.run(["docker", "run", "--rm", "--pull=never", "--network", "none", "--volume", f"{node_overlay}:/seed:ro", "--volume", f"{node_volume}:/target", "--entrypoint", "bash", image, "-euo", "pipefail", "-c", "cp -a /seed/. /target/"], check=True, capture_output=True, text=True)
-                container_id = subprocess.run(["docker", "run", "--detach", "--name", container_name, "--platform", "linux/amd64", "--network", "none", "--env", f"BUILD_SHA={legacy_revision}", "--env", "CLASHCOOKIES_PREBUILT=1", "--workdir", "/app", "--volume", f"{legacy_app}:/app", "--volume", f"{dist_volume}:/app/dist", "--volume", f"{node_volume}:/app/node_modules", image, "bash", "./ops/deploy/container-start.sh"], check=True, capture_output=True, text=True).stdout.strip()
+                container_id = subprocess.run(["docker", "run", "--detach", "--name", container_name, "--platform", "linux/amd64", "--network", candidate_docker_network, "--env", f"BUILD_SHA={legacy_revision}", "--env", "CLASHCOOKIES_PREBUILT=1", "--env", f"DATABASE_URL={candidate_database_url}", "--workdir", "/app", "--volume", f"{legacy_app}:/app", "--volume", f"{dist_volume}:/app/dist", "--volume", f"{node_volume}:/app/node_modules", image, "bash", "./ops/deploy/container-start.sh"], check=True, capture_output=True, text=True).stdout.strip()
                 source_path = root / "legacy-source.json"
                 legacy_source = {"contract": preparation.LEGACY_SOURCE_CONTRACT, "version": preparation.LEGACY_SOURCE_VERSION, "container_id": container_id, "checkout_path": str(legacy_app), "checkout_revision": legacy_revision, "image": image, "image_digest": candidate_identity.image_digest, "platform": candidate_identity.platform, "startup": {"entrypoint": "ops/deploy/container-start.sh", "prebuilt": True, "migrations": "deferred"}, "components": {"dist": str(dist_overlay), "node_modules": str(node_mountpoint), "prisma": str(legacy_app / "prisma"), "package.json": str(legacy_app / "package.json"), "yarn.lock": str(legacy_app / "yarn.lock"), "ops/deploy/container-start.sh": str(startup_destination)}, "mount_destinations": {"dist": {"type": "volume", "name": dist_volume, "source": str(dist_overlay), "destination": "/app/dist"}, "node_modules": {"type": "volume", "name": node_volume, "source": str(node_mountpoint), "destination": "/app/node_modules"}, "prisma": {"type": "bind", "source": str(legacy_app / "prisma"), "destination": "/app"}, "package.json": {"type": "bind", "source": str(legacy_app / "package.json"), "destination": "/app"}, "yarn.lock": {"type": "bind", "source": str(legacy_app / "yarn.lock"), "destination": "/app"}, "ops/deploy/container-start.sh": {"type": "bind", "source": str(startup_destination), "destination": "/app"}}}
                 source_path.write_bytes(delivery.provenance._canonical_json(legacy_source) + b"\n")
@@ -2024,8 +2039,19 @@ module.prepare_immutable_runtime(**args)
                     self.assertEqual(probe.returncode, 0, probe.stderr)
                 legacy_runtime = prepared_root / "legacy-runtime-baseline"
                 protected_image = retry["legacy"]["identity"]["image_observation"]["protected_image_ref"]
+                # The incumbent used a minimal launcher above, but this probe
+                # specifically validates the real prebuilt production wrapper.
+                # Its migration command is a success stub here because the
+                # dedicated lifecycle jobs separately rehearse real migrations
+                # against the verified existing-schema baseline.
+                legacy_startup_probe = legacy_runtime / "ops" / "deploy" / "container-start.sh"
+                legacy_startup_probe.write_bytes((checkout / "ops" / "deploy" / "container-start.sh").read_bytes())
+                legacy_startup_probe.chmod(0o755)
+                migration_stub = root / "prisma-migrate-deploy-success"
+                migration_stub.write_text("#!/usr/bin/env bash\nset -euo pipefail\nexit 0\n", encoding="utf-8")
+                migration_stub.chmod(0o755)
                 legacy_probe_command = "set +e; timeout 5 bash ./ops/deploy/container-start.sh; status=$?; set -e; test $status -eq 124"
-                legacy_probe = subprocess.run(["docker", "run", "--rm", "--platform", "linux/amd64", "--network", candidate_docker_network, "--env", f"DATABASE_URL={candidate_database_url}", "--env", f"BUILD_SHA={legacy_revision}", "--env", "CLASHCOOKIES_PREBUILT=1", "--workdir", "/app", "--volume", f"{legacy_runtime}:/app:ro", protected_image, "bash", "-euo", "pipefail", "-c", f"node --check /app/dist/ClashCookies.js && node -e \"const {{PrismaClient}}=require('/app/node_modules/@prisma/client'); const prisma=new PrismaClient(); prisma.\\$queryRawUnsafe('SELECT 1').then(rows=>{{if(!Array.isArray(rows)||rows.length!==1) process.exit(1)}}).catch(error=>{{console.error(error);process.exit(1)}}).finally(()=>prisma.\\$disconnect())\" && {legacy_probe_command}"], check=False, capture_output=True, text=True, timeout=60)
+                legacy_probe = subprocess.run(["docker", "run", "--rm", "--platform", "linux/amd64", "--network", candidate_docker_network, "--env", f"DATABASE_URL={candidate_database_url}", "--env", f"BUILD_SHA={legacy_revision}", "--env", "CLASHCOOKIES_PREBUILT=1", "--workdir", "/app", "--volume", f"{legacy_runtime}:/app:ro", "--volume", f"{migration_stub}:/app/node_modules/.bin/prisma:ro", protected_image, "bash", "-euo", "pipefail", "-c", f"node --check /app/dist/ClashCookies.js && node -e \"const {{PrismaClient}}=require('/app/node_modules/@prisma/client'); const prisma=new PrismaClient(); prisma.\\$queryRawUnsafe('SELECT 1').then(rows=>{{if(!Array.isArray(rows)||rows.length!==1) process.exit(1)}}).catch(error=>{{console.error(error);process.exit(1)}}).finally(()=>prisma.\\$disconnect())\" && {legacy_probe_command}"], check=False, capture_output=True, text=True, timeout=60)
                 self.assertEqual(legacy_probe.returncode, 0, legacy_probe.stderr)
                 self.assertIn("action=skip-build", legacy_probe.stdout)
                 shutil.rmtree(candidate_runtime.parent)

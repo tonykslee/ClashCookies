@@ -3,6 +3,7 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+source "$repo_root/ops/observability/scripts/disposable-ci-guest.sh"
 compose_file="$repo_root/ops/observability/docker-compose.yml"
 forwarder="$repo_root/ops/observability/scripts/stream-docker-logs.js"
 forwarder_path="/usr/local/libexec/clashcookies-stream-docker-logs.js"
@@ -66,8 +67,11 @@ node_path="$(command -v node)"
 [[ -x "$node_path" ]] || { echo "resolved Node executable is not runnable: $node_path" >&2; exit 2; }
 echo "acceptance: preflight commands available"
 
-if [[ "${GITHUB_ACTIONS:-}" != "true" || "${RUNNER_OS:-}" != "Linux" ]]; then
-  echo "refusing runtime acceptance outside a GitHub-hosted Linux runner" >&2
+ci_build=()
+if is_clashcookies_ci_guest; then
+  ci_build=(-f "$repo_root/ops/observability/scripts/compose.disposable-ci-build.yml")
+elif [[ "${GITHUB_ACTIONS:-}" != "true" || "${RUNNER_OS:-}" != "Linux" ]]; then
+  echo "refusing runtime acceptance outside a recognized disposable Linux CI runner" >&2
   exit 2
 fi
 
@@ -173,7 +177,7 @@ if ! grep -Eq "published: ['\"]?${grafana_port}['\"]?" "$tmp_dir/compose.config.
 fi
 echo "acceptance: rendered compose config is isolated"
 
-"${compose[@]}" --profile grafana build grafana
+"${compose[@]}" "${ci_build[@]}" --profile grafana build grafana
 compose_started=1
 "${compose[@]}" --profile grafana up -d victoria-logs grafana
 
@@ -544,7 +548,8 @@ helper_sha="$(sha256sum "$helper_source" | awk '{print $1}')"
 sudoers_sha="$(sha256sum "$sudoers_source" | awk '{print $1}')"
 
 jq -n \
-  --arg workflow_sha "${GITHUB_WORKFLOW_SHA:-unknown}" --arg commit_sha "${GITHUB_SHA:-unknown}" --arg run_id "${GITHUB_RUN_ID:-unknown}" --arg workflow "${GITHUB_WORKFLOW:-unknown}" --arg project "$project_name" \
+  --arg workflow_sha "${GITHUB_WORKFLOW_SHA:-${CI_COMMIT_SHA:-unknown}}" --arg commit_sha "${GITHUB_SHA:-${CI_COMMIT_SHA:-unknown}}" \
+  --arg run_id "${GITHUB_RUN_ID:-${CI_PIPELINE_ID:-unknown}}" --arg workflow "${GITHUB_WORKFLOW:-${CI_JOB_NAME:-unknown}}" --arg project "$project_name" \
   --arg compose_sha "$compose_sha" --arg dashboard_sha "$dashboard_sha" --arg helper_sha "$helper_sha" --arg sudoers_sha "$sudoers_sha" --arg plugin_sha "$plugin_sha" \
   --arg grafana_image_id "$grafana_image_id" --arg victoria_image_id "$victoria_image_id" --argjson grafana_repo_digests "$grafana_repo_digests" --argjson victoria_repo_digests "$victoria_repo_digests" --argjson alpine_repo_digests "$alpine_digests" \
   --arg user_id "$fixture_user_id" --arg guild_id "$fixture_guild_id" --arg second_user_id "$fixture_second_user_id" --argjson panels "$(cat "$panel_results")" \
