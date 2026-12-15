@@ -1,8 +1,6 @@
-> **FB-028 final cutover:** A `main` push runs the off-host artifact workflow and publishes a non-authoritative, validation-gated production candidate handoff; it does not invoke SSH or deploy. Separately, an owner starts the `Deploy Production` workflow manually from `main` with a receiver-owned request ID and approved main SHA. That dispatch invokes the existing droplet `~/deploy-prod.sh` in explicit immutable mode and consumes only the exact retained, prepared candidate and separately signed authority. The withdrawn broker, replacement executor, new privileged operator and separate systemd installation are not used. No production deployment occurs merely by merging this workflow PR into `dev`.
+> **Current release path:** An owner-approved `dev` → `main` merge authorizes an ordinary release when `AUTO_DEPLOY_ENABLED=true`; GitHub Actions runs the automatic deployment workflow and its fail-closed readiness gates. The separate owner-dispatched `Deploy Production` workflow remains available for approved recovery and exceptional releases. A successful candidate build alone does not deploy. Keep the exact run, receiver-owned request and production health evidence with the release record.
 
 # Deployment and Install Links
-
-> **GitLab migration (2026-12-14):** the GitHub Actions workflows and attestation steps described below cannot run from GitLab. Merging to `main` currently deploys nothing through them. Replacement is planned in [CI/CD plan](ci-cd-plan.md) Phases 4 and 5.
 
 ## Deployment Model
 
@@ -18,8 +16,8 @@ Production and staging *when provisioned* use droplet-hosted containers with hea
 
 `Automatic Production Deployment` (`.github/workflows/auto-deploy-prod.yml`)
 runs on a push to `main`, only when the repository variable
-`AUTO_DEPLOY_ENABLED` is exactly `true`. **It is disabled by default.** Once
-enabled, the owner-approved `dev` → `main` merge is the authorization for that
+`AUTO_DEPLOY_ENABLED` is exactly `true`. It is configured `true` in the current
+GitHub repository. When enabled, the owner-approved `dev` → `main` merge is the authorization for that
 ordinary release, including the standing waiver of the decommissioned staging
 gate. It runs `deploy_prod.py --automatic`, which is the Windows launcher with
 the confirmation replaced by gates that fail closed before any receiver change:

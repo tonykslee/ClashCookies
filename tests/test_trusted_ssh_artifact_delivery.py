@@ -1897,9 +1897,6 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                 startup_destination = legacy_app / "ops" / "deploy" / "container-start.sh"
                 startup_destination.parent.mkdir(parents=True)
                 shutil.copy2(checkout / "ops" / "deploy" / "container-start.sh", startup_destination)
-                package = json.loads((legacy_app / "package.json").read_text(encoding="utf-8"))
-                package.setdefault("scripts", {})["start:runtime"] = "node -e \"require('http').createServer((_req,res)=>res.end('legacy-runtime')).listen(0,'127.0.0.1')\""
-                (legacy_app / "package.json").write_bytes(delivery.provenance._canonical_json(package) + b"\n")
                 subprocess.run(["git", "-C", str(legacy_app), "init", "--quiet"], check=True, capture_output=True)
                 subprocess.run(["git", "-C", str(legacy_app), "config", "user.email", "fixture@example.invalid"], check=True)
                 subprocess.run(["git", "-C", str(legacy_app), "config", "user.name", "fixture"], check=True)
@@ -1909,6 +1906,14 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                 dist_overlay = root / "legacy-dist-overlay"
                 node_overlay = root / "legacy-node-overlay"
                 shutil.copytree(extracted_runtime / "dist", dist_overlay, symlinks=True)
+                # The production startup wrapper now invokes dist/ClashCookies.js
+                # directly after migrations. Keep this isolated incumbent alive
+                # without a Discord login, while still exercising the real Prisma
+                # migration command against the disposable integration database.
+                (dist_overlay / "ClashCookies.js").write_text(
+                    "require('http').createServer((_req,res)=>res.end('legacy-runtime')).listen(0,'0.0.0.0');\n",
+                    encoding="utf-8",
+                )
                 shutil.copytree(extracted_runtime / "node_modules", node_overlay, symlinks=True)
                 dist_volume = f"clashcookies-preparation-legacy-dist-{os.getpid()}"
                 node_volume = f"clashcookies-preparation-legacy-node-{os.getpid()}"
@@ -1922,7 +1927,7 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                 node_options = subprocess.run(["docker", "volume", "inspect", "--format", "{{json .Options}}", node_volume], check=True, capture_output=True, text=True).stdout.strip()
                 self.assertEqual(node_options, "null", "legacy regression must use an ordinary named volume with default options")
                 subprocess.run(["docker", "run", "--rm", "--pull=never", "--network", "none", "--volume", f"{node_overlay}:/seed:ro", "--volume", f"{node_volume}:/target", "--entrypoint", "bash", image, "-euo", "pipefail", "-c", "cp -a /seed/. /target/"], check=True, capture_output=True, text=True)
-                container_id = subprocess.run(["docker", "run", "--detach", "--name", container_name, "--platform", "linux/amd64", "--network", "none", "--env", f"BUILD_SHA={legacy_revision}", "--env", "CLASHCOOKIES_PREBUILT=1", "--workdir", "/app", "--volume", f"{legacy_app}:/app", "--volume", f"{dist_volume}:/app/dist", "--volume", f"{node_volume}:/app/node_modules", image, "bash", "./ops/deploy/container-start.sh"], check=True, capture_output=True, text=True).stdout.strip()
+                container_id = subprocess.run(["docker", "run", "--detach", "--name", container_name, "--platform", "linux/amd64", "--network", candidate_docker_network, "--env", f"BUILD_SHA={legacy_revision}", "--env", "CLASHCOOKIES_PREBUILT=1", "--env", f"DATABASE_URL={candidate_database_url}", "--workdir", "/app", "--volume", f"{legacy_app}:/app", "--volume", f"{dist_volume}:/app/dist", "--volume", f"{node_volume}:/app/node_modules", image, "bash", "./ops/deploy/container-start.sh"], check=True, capture_output=True, text=True).stdout.strip()
                 source_path = root / "legacy-source.json"
                 legacy_source = {"contract": preparation.LEGACY_SOURCE_CONTRACT, "version": preparation.LEGACY_SOURCE_VERSION, "container_id": container_id, "checkout_path": str(legacy_app), "checkout_revision": legacy_revision, "image": image, "image_digest": candidate_identity.image_digest, "platform": candidate_identity.platform, "startup": {"entrypoint": "ops/deploy/container-start.sh", "prebuilt": True, "migrations": "deferred"}, "components": {"dist": str(dist_overlay), "node_modules": str(node_mountpoint), "prisma": str(legacy_app / "prisma"), "package.json": str(legacy_app / "package.json"), "yarn.lock": str(legacy_app / "yarn.lock"), "ops/deploy/container-start.sh": str(startup_destination)}, "mount_destinations": {"dist": {"type": "volume", "name": dist_volume, "source": str(dist_overlay), "destination": "/app/dist"}, "node_modules": {"type": "volume", "name": node_volume, "source": str(node_mountpoint), "destination": "/app/node_modules"}, "prisma": {"type": "bind", "source": str(legacy_app / "prisma"), "destination": "/app"}, "package.json": {"type": "bind", "source": str(legacy_app / "package.json"), "destination": "/app"}, "yarn.lock": {"type": "bind", "source": str(legacy_app / "yarn.lock"), "destination": "/app"}, "ops/deploy/container-start.sh": {"type": "bind", "source": str(startup_destination), "destination": "/app"}}}
                 source_path.write_bytes(delivery.provenance._canonical_json(legacy_source) + b"\n")
