@@ -1,3 +1,4 @@
+import { runtimeLifecycle } from "../RuntimeLifecycle";
 import { Prisma } from "@prisma/client";
 import { randomUUID } from "node:crypto";
 import { Client } from "discord.js";
@@ -287,8 +288,8 @@ export function startTelemetryScheduleLoop(client: Client): void {
     }
   };
 
-  void tick();
-  setInterval(() => {
-    void tick();
+  void runtimeLifecycle.run(tick);
+  runtimeLifecycle.setInterval(() => {
+    void runtimeLifecycle.run(tick);
   }, TELEMETRY_SCHEDULE_POLL_MS);
 }

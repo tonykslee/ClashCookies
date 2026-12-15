@@ -1,3 +1,4 @@
+import { runtimeLifecycle } from "./RuntimeLifecycle";
 import { type Client } from "discord.js";
 import { dozzleLog } from "../helper/dozzleLogger";
 import {
@@ -60,11 +61,11 @@ export class LayoutAlertSchedulerService {
     }
     if (this.timer) return { started: false, reason: "already_started" };
 
-    void this.runCycle().catch((error) => {
+    void runtimeLifecycle.run(() => this.runCycle()).catch((error) => {
       dozzleLog.warn(`[layout-alert] scheduler_cycle_failed failure_code=${String((error as { code?: unknown })?.code ?? "CYCLE_FAILED").slice(0, 100)}`);
     });
-    this.timer = setInterval(() => {
-      void this.runCycle().catch((error) => {
+    this.timer = runtimeLifecycle.setInterval(() => {
+      void runtimeLifecycle.run(() => this.runCycle()).catch((error) => {
         dozzleLog.warn(`[layout-alert] scheduler_cycle_failed failure_code=${String((error as { code?: unknown })?.code ?? "CYCLE_FAILED").slice(0, 100)}`);
       });
     }, this.intervalMs);

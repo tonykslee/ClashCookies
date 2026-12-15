@@ -1,3 +1,4 @@
+import { runtimeLifecycle } from "../src/services/RuntimeLifecycle";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ReminderDispatchStatus, ReminderTargetClanType, ReminderType } from "@prisma/client";
 
@@ -42,6 +43,7 @@ vi.mock("../src/services/CwlRegistryService", () => ({
 }));
 
 import {
+  REMINDER_DISPATCH_CLAIM_LEASE_MS,
   ReminderSchedulerService,
   fireBattleDayTransitionWar24hRemindersForClan,
   runReminderSchedulerCycle,
@@ -1557,8 +1559,8 @@ function installReminderFireLogStore() {
     const record: SchedulerFireLogRecord = {
       id: `fire-${nextId++}`,
       dedupeKey,
-      dispatchStatus: ReminderDispatchStatus.FAILED,
-      errorMessage: null,
+      dispatchStatus: data?.dispatchStatus ?? ReminderDispatchStatus.FAILED,
+      errorMessage: data?.errorMessage ?? null,
       messageId: null,
       dispatchedAt: new Date(),
     };
@@ -1577,17 +1579,21 @@ function installReminderFireLogStore() {
   });
   prismaMock.reminderFireLog.updateMany.mockImplementation(async ({ where, data }: any) => {
     const record = byId.get(String(where?.id ?? ""));
+    if (record && where?.dispatchStatus?.not) {
+      if (record.dispatchStatus === where.dispatchStatus.not) return { count: 0 };
+      Object.assign(record, data);
+      return { count: 1 };
+    }
     if (
       !record ||
-      String(where?.dedupeKey ?? "") !== record.dedupeKey ||
-      String(where?.dispatchStatus ?? "") !== record.dispatchStatus ||
-      String(where?.errorMessage ?? "") !== String(record.errorMessage ?? "")
+      (where?.dedupeKey != null && String(where.dedupeKey) !== record.dedupeKey) ||
+      (where?.dispatchStatus != null && String(where.dispatchStatus) !== record.dispatchStatus) ||
+      (Object.prototype.hasOwnProperty.call(where ?? {}, "errorMessage") &&
+        String(where.errorMessage ?? "") !== String(record.errorMessage ?? ""))
     ) {
       return { count: 0 };
     }
-    if (Object.prototype.hasOwnProperty.call(data ?? {}, "errorMessage")) {
-      record.errorMessage = data.errorMessage ?? null;
-    }
+    Object.assign(record, data);
     return { count: 1 };
   });
   prismaMock.reminderFireLog.update.mockImplementation(async ({ where, data }: any) => {
@@ -1720,7 +1726,7 @@ describe("ReminderSchedulerService retryable 24h WAR reminder dispatch", () => {
     });
     expect(dispatch.dispatchReminder).toHaveBeenCalledTimes(2);
     expect(prismaMock.reminderFireLog.create).toHaveBeenCalledTimes(1);
-    expect(prismaMock.reminderFireLog.updateMany).toHaveBeenCalledTimes(1);
+    expect(prismaMock.reminderFireLog.updateMany).toHaveBeenCalledTimes(3);
     expect(fireLogs.byDedupeKey.size).toBe(1);
     expect(fireLogs.byId.values().next().value).toMatchObject({
       dispatchStatus: ReminderDispatchStatus.SENT,
@@ -2795,5 +2801,197 @@ describe("ReminderSchedulerService startup fence", () => {
     await runCycle(dispatch);
     expect(dispatch.dispatchReminder).toHaveBeenCalledTimes(1);
     expect(fireLogs.byId.size).toBe(1);
+  });
+});
+
+describe("ReminderSchedulerService recovery after a process dies before dispatch", () => {
+  const nowMs = Date.parse("2026-04-05T00:00:00.000Z");
+  const rows = new Map<string, any>();
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.clearAllMocks();
+    vi.spyOn(Date, "now").mockReturnValue(nowMs);
+    rows.clear();
+    prismaMock.reminder.findMany.mockResolvedValue([
+      {
+        id: "rem-crash",
+        guildId: "guild-1",
+        channelId: "channel-1",
+        type: ReminderType.WAR_CWL,
+        isEnabled: true,
+        times: [{ offsetSeconds: 60 * 60 }],
+        targetClans: [{ clanTag: "#PYLQ0289", clanType: "FWA" }],
+      },
+    ]);
+    prismaMock.currentWar.findMany.mockResolvedValue([
+      {
+        clanTag: "#PYLQ0289",
+        clanName: "War Clan",
+        warId: 901,
+        state: "inWar",
+        startTime: new Date(nowMs - 23 * 60 * 60 * 1000),
+        endTime: new Date(nowMs + 30 * 60 * 1000),
+        updatedAt: new Date(nowMs),
+      },
+    ]);
+    prismaMock.trackedClan.findMany.mockResolvedValue([]);
+    prismaMock.raidTrackedClan.findMany.mockResolvedValue([]);
+    prismaMock.cwlTrackedClan.findMany.mockResolvedValue([]);
+    setTodoSnapshotRows({});
+
+    prismaMock.reminderFireLog.create.mockImplementation(async ({ data }: any) => {
+      if (rows.has(data.dedupeKey)) throw { code: "P2002" };
+      // Mirrors the column default, so omitting the status would read as delivered.
+      const row = { id: "fire-1", dispatchStatus: ReminderDispatchStatus.SENT, errorMessage: null, ...data };
+      rows.set(data.dedupeKey, row);
+      return { id: row.id };
+    });
+    prismaMock.reminderFireLog.findUnique.mockImplementation(async ({ where }: any) => {
+      const row = rows.get(where.dedupeKey);
+      return row ? { ...row } : null;
+    });
+    prismaMock.reminderFireLog.updateMany.mockImplementation(async ({ where, data }: any) => {
+      const row = [...rows.values()].find((entry) => entry.id === where.id);
+      const matches = where.dispatchStatus?.not
+        ? row?.dispatchStatus !== where.dispatchStatus.not
+        : row?.dispatchStatus === where.dispatchStatus && row?.errorMessage === where.errorMessage;
+      if (!row || !matches) {
+        return { count: 0 };
+      }
+      Object.assign(row, data);
+      return { count: 1 };
+    });
+    prismaMock.reminderFireLog.update.mockImplementation(async ({ where, data }: any) => {
+      Object.assign([...rows.values()].find((entry) => entry.id === where.id), data);
+      return {};
+    });
+  });
+
+  const cycle = (dispatchReminder: ReturnType<typeof vi.fn>, atMs: number) =>
+    runReminderSchedulerCycle({
+      client: {} as any,
+      dispatch: { dispatchReminder } as any,
+      nowMs: atMs,
+      intervalMs: 60_000,
+    });
+
+  /** Claim a row, then never return from Discord, as a killed process would. */
+  async function dieDuringDispatch(): Promise<void> {
+    const hung = vi.fn(() => new Promise<never>(() => undefined));
+    void cycle(hung, nowMs);
+    await vi.waitFor(() => expect(hung).toHaveBeenCalledTimes(1));
+  }
+
+  const onlyRow = () => [...rows.values()][0];
+  const sent = () => vi.fn().mockResolvedValue({ status: "sent", messageId: "msg-1" });
+
+  it("leaves an unconfirmed send marked in FAILED rather than sent", async () => {
+    await dieDuringDispatch();
+    expect(onlyRow()).toMatchObject({ dispatchStatus: ReminderDispatchStatus.FAILED });
+    expect(onlyRow().errorMessage).toMatch(new RegExp(`^reminder_claim\\|[^|]+\\|acquired_at_ms=${nowMs}$`));
+  });
+
+  it("does not resend while the claim lease is still live", async () => {
+    await dieDuringDispatch();
+    const dispatch = sent();
+    await expect(cycle(dispatch, nowMs + REMINDER_DISPATCH_CLAIM_LEASE_MS - 1)).resolves.toMatchObject({
+      fired: 0,
+      deduped: 1,
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("timestamps acquisition after a slow scheduler cycle snapshot", async () => {
+    const hung = vi.fn(() => new Promise<never>(() => undefined));
+    void cycle(hung, nowMs - 10 * 60_000);
+    await vi.waitFor(() => expect(hung).toHaveBeenCalledTimes(1));
+
+    const dispatch = sent();
+    await expect(cycle(dispatch, nowMs + REMINDER_DISPATCH_CLAIM_LEASE_MS - 1)).resolves.toMatchObject({
+      fired: 0,
+      deduped: 1,
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("recovers and sends once after the lease expires, then never again", async () => {
+    await dieDuringDispatch();
+    const dispatch = sent();
+    await expect(cycle(dispatch, nowMs + REMINDER_DISPATCH_CLAIM_LEASE_MS)).resolves.toMatchObject({
+      fired: 1,
+    });
+    expect(onlyRow()).toMatchObject({ dispatchStatus: ReminderDispatchStatus.SENT, messageId: "msg-1", errorMessage: null });
+    await cycle(dispatch, nowMs + 3 * REMINDER_DISPATCH_CLAIM_LEASE_MS);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries after restart a send that shutdown cut off", async () => {
+    const shuttingDown = vi.spyOn(runtimeLifecycle, "isShuttingDown").mockReturnValue(false);
+    try {
+      // client.destroy() makes an in-flight send fail although nothing was rejected by Discord.
+      const interrupted = vi.fn(async () => {
+        shuttingDown.mockReturnValue(true);
+        return { status: "failed", errorMessage: "Expected token to be set for this request" };
+      });
+      await cycle(interrupted, nowMs);
+      expect(onlyRow()).toMatchObject({ dispatchStatus: ReminderDispatchStatus.FAILED });
+    } finally {
+      shuttingDown.mockRestore();
+    }
+    const dispatch = sent();
+    await expect(cycle(dispatch, nowMs + REMINDER_DISPATCH_CLAIM_LEASE_MS)).resolves.toMatchObject({ fired: 1 });
+    expect(onlyRow()).toMatchObject({ dispatchStatus: ReminderDispatchStatus.SENT });
+  });
+
+  it("keeps a confirmed delivery when a superseded sender fails late", async () => {
+    let failLate!: () => void;
+    const slow = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          failLate = () => resolve({ status: "failed", errorMessage: "request timed out" });
+        }),
+    );
+    const first = cycle(slow, nowMs);
+    await vi.waitFor(() => expect(slow).toHaveBeenCalledTimes(1));
+    await cycle(sent(), nowMs + REMINDER_DISPATCH_CLAIM_LEASE_MS);
+    failLate();
+    await first;
+    expect(onlyRow()).toMatchObject({ dispatchStatus: ReminderDispatchStatus.SENT, errorMessage: null });
+  });
+
+  it("keeps a newer claim when a stale sender fails", async () => {
+    let failOld!: () => void;
+    const oldSender = vi.fn(() => new Promise((resolve) => {
+      failOld = () => resolve({ status: "failed", errorMessage: "request timed out" });
+    }));
+    const oldAttempt = cycle(oldSender, nowMs);
+    await vi.waitFor(() => expect(oldSender).toHaveBeenCalledTimes(1));
+    const oldMarker = onlyRow().errorMessage;
+
+    let confirmNew!: () => void;
+    const newSender = vi.fn(() => new Promise((resolve) => {
+      confirmNew = () => resolve({ status: "sent", messageId: "msg-new" });
+    }));
+    const newAttempt = cycle(newSender, nowMs + REMINDER_DISPATCH_CLAIM_LEASE_MS);
+    await vi.waitFor(() => expect(newSender).toHaveBeenCalledTimes(1));
+    const newMarker = onlyRow().errorMessage;
+    expect(newMarker).not.toBe(oldMarker);
+
+    failOld();
+    await oldAttempt;
+    expect(onlyRow()).toMatchObject({ dispatchStatus: ReminderDispatchStatus.FAILED, errorMessage: newMarker });
+
+    confirmNew();
+    await newAttempt;
+    expect(onlyRow()).toMatchObject({ dispatchStatus: ReminderDispatchStatus.SENT, messageId: "msg-new" });
+  });
+
+  it("lets only one caller win an expired claim", async () => {
+    await dieDuringDispatch();
+    prismaMock.reminderFireLog.updateMany.mockResolvedValueOnce({ count: 0 });
+    const dispatch = sent();
+    await cycle(dispatch, nowMs + REMINDER_DISPATCH_CLAIM_LEASE_MS);
+    expect(dispatch).not.toHaveBeenCalled();
   });
 });

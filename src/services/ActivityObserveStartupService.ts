@@ -1,3 +1,4 @@
+import { runtimeLifecycle } from "./RuntimeLifecycle";
 import { formatError } from "../helper/formatError";
 import { isCoCQueueSkippedError } from "./CoCRequestQueueService";
 import type { CollectionCycleOutcome } from "./CollectionCycleOutcome";
@@ -32,7 +33,7 @@ function scheduleObservedCycle(
 ): void {
   const startedAtMs = Date.now();
   const nextDueAt = new Date(startedAtMs + intervalMs);
-  void (async () => {
+  void runtimeLifecycle.run(async () => {
     await statusService.markStarted(ACTIVITY_OBSERVE_JOB_KEY, {
       displayName: ACTIVITY_OBSERVE_DISPLAY_NAME,
       intervalMs,
@@ -117,7 +118,7 @@ function scheduleObservedCycle(
         );
       });
     }
-  })().catch((err) => {
+  }).catch((err) => {
     console.error(
       `observeTrackedClans ${trigger} status wrapper failed: ${formatError(err)}`,
     );
@@ -143,7 +144,7 @@ export function startActivityObserveLoop(
   }
 
   const registerInterval = (): void => {
-    setInterval(() => {
+    runtimeLifecycle.setInterval(() => {
       scheduleObservedCycle(args.runObservedCycle, statusService, args.intervalMs, "scheduled");
     }, args.intervalMs);
   };
@@ -156,7 +157,7 @@ export function startActivityObserveLoop(
     console.log(
       `Skipping startup activity observe run; next run in ${initialObserveDelayMin} minute(s).`,
     );
-    setTimeout(() => {
+    runtimeLifecycle.setTimeout(() => {
       scheduleObservedCycle(args.runObservedCycle, statusService, args.intervalMs, "delayed");
       registerInterval();
     }, args.initialObserveDelayMs);

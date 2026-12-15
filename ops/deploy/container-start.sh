@@ -10,8 +10,11 @@ if [ "${CLASHCOOKIES_PREBUILT:-0}" = "1" ]; then
     exit 1
   fi
   echo "[deploy:start] action=skip-build reason=prebuilt build_sha=${BUILD_SHA:-unknown}"
-  npm run start:runtime
 else
   ./ops/deploy/ensure-yarn-deps.sh
-  npm run start
+  npm run build
 fi
+
+# Run the schema step first, then make Node the container's runtime process so it owns shutdown.
+./node_modules/.bin/prisma migrate deploy
+exec node dist/ClashCookies.js

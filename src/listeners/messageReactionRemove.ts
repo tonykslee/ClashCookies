@@ -1,3 +1,4 @@
+import { runtimeLifecycle } from "../services/RuntimeLifecycle";
 import { Client, MessageReaction, PartialMessageReaction, PartialUser, User } from "discord.js";
 import { formatError } from "../helper/formatError";
 import {
@@ -40,7 +41,7 @@ export default (client: Client): void => {
 
   isRegistered = true;
 
-  client.on("messageReactionRemove", async (reaction, user) => {
+  client.on("messageReactionRemove", runtimeLifecycle.intake("messageReactionRemove", async (reaction, user) => {
     try {
       const fullReaction = await materializeReaction(reaction);
       const fullUser = await materializeUser(user);
@@ -94,5 +95,5 @@ export default (client: Client): void => {
     } catch (err) {
       console.error(`messageReactionRemove failed: ${formatError(err)}`);
     }
-  });
+  }));
 };

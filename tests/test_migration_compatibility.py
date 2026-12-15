@@ -592,7 +592,11 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
             root = Path(directory)
             data = root / "data"
             subprocess.run([initdb, "-D", str(data), "-A", "trust", "-U", "postgres", "--no-locale"], check=True, capture_output=True, text=True, timeout=30)
-            subprocess.run([pg_ctl, "-D", str(data), "-o", f"-p {port}", "-w", "start"], check=True, capture_output=True, text=True, timeout=30)
+            subprocess.run(
+                [pg_ctl, "-D", str(data), "-l", str(data / "startup.log"),
+                 "-o", f"-h 127.0.0.1 -p {port} -c unix_socket_directories=", "-w", "start"],
+                check=True, capture_output=True, text=True, timeout=30,
+            )
             try:
                 subprocess.run([createdb, "-h", "127.0.0.1", "-p", str(port), "-U", "postgres", "cc_migration_compat"], check=True, capture_output=True, text=True, timeout=30)
                 env = {"PGHOST": "127.0.0.1", "PGPORT": str(port), "PGUSER": "postgres", "PGDATABASE": "cc_migration_compat"}
@@ -609,7 +613,7 @@ INSERT INTO "_prisma_migrations" VALUES ('a','{compatibility.HISTORICAL_CHECKSUM
                 subprocess.run([psql, "-v", "ON_ERROR_STOP=1"], input=compatibility.compatibility_sql(), env=env, check=True, capture_output=True, text=True, timeout=30)
                 corrected = subprocess.run([psql, "-v", "ON_ERROR_STOP=1", "-f", str(target)], env=env, capture_output=True, text=True, timeout=30)
                 self.assertEqual(corrected.returncode, 0, corrected.stderr)
-                verify = subprocess.run([psql, "-At", "-v", "ON_ERROR_STOP=1", "-c", 'SELECT conname, array_to_string(ARRAY(SELECT attname FROM pg_attribute WHERE attrelid = c.conrelid AND attnum = ANY(c.conkey) ORDER BY array_position(c.conkey, attnum)), \'[,]\') FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid WHERE t.relname = \'CurrentWar\';'], env=env, check=True, capture_output=True, text=True, timeout=30)
+                verify = subprocess.run([psql, "-At", "-v", "ON_ERROR_STOP=1", "-c", 'SELECT conname, array_to_string(ARRAY(SELECT attname FROM pg_attribute WHERE attrelid = c.conrelid AND attnum = ANY(c.conkey) ORDER BY array_position(c.conkey, attnum)), \',\') FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid WHERE t.relname = \'CurrentWar\';'], env=env, check=True, capture_output=True, text=True, timeout=30)
                 self.assertIn("CurrentWar_pkey|clanTag,guildId", verify.stdout)
                 subprocess.run([psql, "-v", "ON_ERROR_STOP=1", "-c", f"INSERT INTO \"_prisma_migrations\" VALUES ('c','{compatibility.HISTORICAL_CHECKSUMS[compatibility.HISTORICAL_PK_REPAIR]}',now(),'{compatibility.HISTORICAL_PK_REPAIR}',NULL,now());"], env=env, check=True, capture_output=True, text=True, timeout=30)
                 repeated = subprocess.run([psql, "-v", "ON_ERROR_STOP=1"], input=compatibility.compatibility_sql(), env=env, capture_output=True, text=True, timeout=30)
@@ -642,7 +646,11 @@ INSERT INTO "_prisma_migrations" VALUES ('a','{compatibility.HISTORICAL_CHECKSUM
             data = root / "data"
             env_file = root / "runtime.env"
             subprocess.run([initdb, "-D", str(data), "-A", "trust", "-U", "postgres", "--no-locale"], check=True, capture_output=True, text=True, timeout=30)
-            subprocess.run([pg_ctl, "-D", str(data), "-o", f"-p {port}", "-w", "start"], check=True, capture_output=True, text=True, timeout=30)
+            subprocess.run(
+                [pg_ctl, "-D", str(data), "-l", str(data / "startup.log"),
+                 "-o", f"-h 127.0.0.1 -p {port} -c unix_socket_directories=", "-w", "start"],
+                check=True, capture_output=True, text=True, timeout=30,
+            )
             try:
                 database = "cc_raid_catalog"
                 subprocess.run([createdb, "-h", "127.0.0.1", "-p", str(port), "-U", "postgres", database], check=True, capture_output=True, text=True, timeout=30)

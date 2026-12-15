@@ -1,3 +1,4 @@
+import { runtimeLifecycle } from "../RuntimeLifecycle";
 import {
   warStartupReconciliationGate,
   type WarStartupReconciliationView,
@@ -126,13 +127,13 @@ export class FwaMatchChecklistAutoPostSchedulerService {
       return { started: false, reason: "already_started" };
     }
 
-    void this.runCycle().catch((err) => {
+    void runtimeLifecycle.run(() => this.runCycle()).catch((err) => {
       dozzleLog.error(
         `[fwa match checklist auto-post] immediate_cycle_failed error=${formatError(err)}`,
       );
     });
-    this.timer = setInterval(() => {
-      void this.runCycle().catch((err) => {
+    this.timer = runtimeLifecycle.setInterval(() => {
+      void runtimeLifecycle.run(() => this.runCycle()).catch((err) => {
         dozzleLog.error(
           `[fwa match checklist auto-post] interval_cycle_failed error=${formatError(err)}`,
         );
