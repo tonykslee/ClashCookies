@@ -594,6 +594,7 @@ class AggregateWorkflowDecisionTests(unittest.TestCase):
             self.assertEqual(value["integrationProfile"], ci_validation.FULL_INTEGRATION_PROFILE, path)
             self.assertTrue(ci_validation.deployment_lifecycle_path(path), path)
         self.assertFalse(ci_validation.deployment_lifecycle_path("src/helper/clashTag.ts"))
+        self.assertTrue(ci_validation.deployment_lifecycle_path("docs/ci-cd-plan.md"))
 
         verifier = (ROOT / "scripts/verify-ci.sh").read_text(encoding="utf-8")
         selector = (ROOT / "scripts/gitlab-lifecycle-select.sh").read_text(encoding="utf-8")
@@ -643,6 +644,9 @@ class AggregateWorkflowDecisionTests(unittest.TestCase):
             self.assertFalse(ci_validation.requires_deployment_lifecycle_integration(root, base, ordinary))
             lifecycle = commit("scripts/immutable_runtime_lifecycle.py", "# lifecycle\n")
             self.assertTrue(ci_validation.requires_deployment_lifecycle_integration(root, ordinary, lifecycle))
+            ci_plan = commit("docs/ci-cd-plan.md", "CI lifecycle contract changed\n")
+            self.assertEqual(ci_validation.verification_profile(root, "feature", lifecycle, ci_plan), "full")
+            self.assertTrue(ci_validation.requires_deployment_lifecycle_integration(root, lifecycle, ci_plan))
 
     def test_required_unittest_runner_rejects_gated_skip(self):
         environment = dict(os.environ)

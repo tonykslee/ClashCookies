@@ -8,7 +8,7 @@ from pathlib import Path
 
 import yaml
 
-from scripts.ci_validation import verification_profile
+from scripts.ci_validation import requires_deployment_lifecycle_integration, verification_profile
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -87,7 +87,11 @@ class GitLabTriggerTests(unittest.TestCase):
         selector = config["gitlab-lifecycle-select"]
         builder = config["gitlab-lifecycle-artifact"]
         self.assertEqual(selector["artifacts"]["reports"]["dotenv"], "lifecycle.env")
-        self.assertEqual(builder["needs"], [{"job": "gitlab-lifecycle-select", "artifacts": True}])
+        self.assertEqual(builder["needs"][0], {"job": "gitlab-lifecycle-select", "artifacts": True})
+        self.assertEqual(builder["needs"][1:], [
+            {"job": "verify-review", "artifacts": False, "optional": True},
+            {"job": "verify-protected", "artifacts": False, "optional": True},
+        ])
         self.assertEqual(builder["artifacts"]["expire_in"], "2 days")
         groups = (
             "gitlab-lifecycle-state-runtime", "gitlab-lifecycle-coordinator",
@@ -110,6 +114,22 @@ class GitLabTriggerTests(unittest.TestCase):
             self.assertEqual(job["timeout"], "40m")
             self.assertEqual(job["needs"], [{"job": "gitlab-lifecycle-artifact", "artifacts": True}])
             self.assertNotIn("allow_failure", job)
+        mr_variables = {
+            "CI_PIPELINE_SOURCE": "merge_request_event",
+            "CI_MERGE_REQUEST_TARGET_BRANCH_NAME": "dev",
+        }
+        self.assertTrue(selected(config["verify-review"]["rules"], mr_variables))
+        for name in (
+            "gitlab-lifecycle-select", "gitlab-lifecycle-artifact", *groups,
+        ):
+            self.assertTrue(selected(resolved_job(name)["rules"], mr_variables), name)
+        api_variables = {
+            "CI_PIPELINE_SOURCE": "api",
+            "CC_DEPLOYMENT_LIFECYCLE_ONLY": "1",
+            "CI_COMMIT_BRANCH": "feature/phase-4a-deployment-lifecycle",
+        }
+        self.assertFalse(selected(config["verify-review"]["rules"], api_variables))
+        self.assertTrue(any("CI_PIPELINE_SOURCE == \"api\"" in rule.get("if", "") for rule in config["gitlab-lifecycle-select"]["rules"]))
         artifact_script = (ROOT / "scripts/gitlab-lifecycle-artifact.sh").read_text()
         lifecycle_script = (ROOT / "scripts/verify-deployment-lifecycle.sh").read_text()
         self.assertIn('test "$(git rev-parse HEAD)" = "$head_sha"', artifact_script)
@@ -154,8 +174,11 @@ class GitLabRepositoryTests(unittest.TestCase):
     def test_profiles(self):
         docs = self.commit("docs/Unicode é.md")
         self.assertEqual(verification_profile(self.root, "feature", self.base, docs), "docs")
+        ci_plan = self.commit("docs/ci-cd-plan.md")
+        self.assertEqual(verification_profile(self.root, "feature", docs, ci_plan), "full")
+        self.assertTrue(requires_deployment_lifecycle_integration(self.root, docs, ci_plan))
         executable_docs = self.commit("docs/ticket-shortcuts-and-search.md")
-        self.assertEqual(verification_profile(self.root, "feature", docs, executable_docs), "application")
+        self.assertEqual(verification_profile(self.root, "feature", ci_plan, executable_docs), "application")
         app = self.commit("src/commands/normal.ts")
         self.assertEqual(verification_profile(self.root, "integration", executable_docs, app), "application")
         deployment = self.commit("tests/fixtures/deploy-prod-readiness-harness.sh")

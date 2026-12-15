@@ -188,6 +188,9 @@ def classify_changes(
 
 # Markdown read by tests is an executable validation input.
 _DOCUMENTATION_INPUTS = {"docs/ticket-shortcuts-and-search.md"}
+# The CI/CD plan defines mandatory validation and release gates; changes to it
+# receive the complete GitLab profile even when the changed file is Markdown.
+_FULL_VALIDATION_INPUTS = {"docs/ci-cd-plan.md"}
 _OBSERVABILITY_INPUTS = {
     "src/helper/logRedaction.ts",
     "src/listeners/interactionCreate.ts",
@@ -224,6 +227,7 @@ _DEPLOYMENT_LIFECYCLE_PATHS = {
     "tests/test_production_wrapper_immutable_runtime.py",
     "tests/test_host_transition_integration.py",
     "tests/test_runtime_build_dependencies.py",
+    "docs/ci-cd-plan.md",
 }
 
 
@@ -250,6 +254,8 @@ def verification_profile(root: Path, context: str, base: str, head: str) -> str:
             return "full"
         paths = [path for _status, changed_paths in entries for path in changed_paths]
         if any(status[0] not in {"A", "M"} for status, _paths in entries):
+            return "full"
+        if any(path in _FULL_VALIDATION_INPUTS for path in paths):
             return "full"
         scopes = set()
         for path in paths:
