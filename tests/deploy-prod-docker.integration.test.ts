@@ -1,6 +1,6 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { delimiter, join, relative } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, it } from "vitest";
 
@@ -160,15 +160,14 @@ describe("real Docker deployment artifact smoke", () => {
       git(["reset", "--hard", oldSha]);
 
       const image = process.env.DEPLOY_TEST_IMAGE ?? "node:20-bookworm";
-      execFileSync("docker", ["pull", image], { stdio: "ignore", timeout: 300_000 });
       execFileSync("docker", [
-        "run", "-d", "--name", normalContainer,
+        "run", "--pull=never", "-d", "--name", normalContainer,
         "--label", "com.clashcookies.runtime=active",
         "--label", "com.clashcookies.environment=prod",
         "--label", "com.clashcookies.revision=old",
         "-p", `127.0.0.1:${port}:8080`, "-v", `${fixture}:/app`, image, "node", "/app/server.js",
       ], { encoding: "utf8", timeout: 30_000 });
-      execFileSync("docker", ["run", "-d", "--name", unrelatedContainer, image, "sleep", "300"], { encoding: "utf8", timeout: 30_000 });
+      execFileSync("docker", ["run", "--pull=never", "-d", "--name", unrelatedContainer, image, "sleep", "300"], { encoding: "utf8", timeout: 30_000 });
       execFileSync(bashExecutable(), ["-lc", `for i in $(seq 1 30); do curl --fail --silent http://127.0.0.1:${port}/healthz && exit 0; sleep 1; done; exit 1`], { timeout: 35_000 });
 
       const startedAt = Date.now();
@@ -312,15 +311,14 @@ describe("real Docker deployment artifact smoke", () => {
       git(["reset", "--hard", oldSha]);
 
       const image = process.env.DEPLOY_TEST_IMAGE ?? "node:20-bookworm";
-      execFileSync("docker", ["pull", image], { stdio: "ignore", timeout: 300_000 });
       execFileSync("docker", [
-        "run", "-d", "--name", normalContainer,
+        "run", "--pull=never", "-d", "--name", normalContainer,
         "--label", "com.clashcookies.runtime=active",
         "--label", "com.clashcookies.environment=prod",
         "--label", "com.clashcookies.revision=old",
         "-p", `127.0.0.1:${port}:8080`, "-v", `${fixture}:/app`, image, "node", "/app/server.js",
       ], { encoding: "utf8", timeout: 30_000 });
-      execFileSync("docker", ["run", "-d", "--name", unrelatedContainer, image, "sleep", "300"], { encoding: "utf8", timeout: 30_000 });
+      execFileSync("docker", ["run", "--pull=never", "-d", "--name", unrelatedContainer, image, "sleep", "300"], { encoding: "utf8", timeout: 30_000 });
       execFileSync(bashExecutable(), ["-lc", `for i in $(seq 1 30); do curl --fail --silent http://127.0.0.1:${port}/healthz && exit 0; sleep 1; done; exit 1`], { timeout: 35_000 });
 
       const stdout: string[] = [];
@@ -428,7 +426,7 @@ describe("real Docker deployment artifact smoke", () => {
 
     try {
       execFileSync("docker", [
-        "run", "-d", "--name", name,
+        "run", "--pull=never", "-d", "--name", name,
         ...labels.flatMap((label) => ["--label", label]),
         "--memory", "256m", "--memory-swap", "256m", "--cpus", "0.25", "--pids-limit", "64",
         image, "bash", "-lc", "sleep 30",
@@ -462,6 +460,7 @@ describe("real Docker deployment artifact smoke", () => {
     const suffix = `${process.pid}-${Date.now()}`;
     const distVolume = `clashcookies-test-dist-${suffix}`;
     const nodeModulesVolume = `clashcookies-test-node-modules-${suffix}`;
+    const image = process.env.DEPLOY_TEST_IMAGE ?? "node:20-bookworm";
     const repo = process.cwd();
     const fixture = mkdtempSync(join(tmpdir(), "clashcookies-docker-smoke-"));
     const dockerUser = typeof process.getuid === "function" && typeof process.getgid === "function"
@@ -477,17 +476,18 @@ describe("real Docker deployment artifact smoke", () => {
       });
       execFileSync("docker", ["volume", "create", distVolume], { encoding: "utf8" });
       execFileSync("docker", ["volume", "create", nodeModulesVolume], { encoding: "utf8" });
-      execFileSync("docker", ["run", "--rm", "-v", `${distVolume}:/dist`, "node:20-bookworm", "bash", "-lc", "chmod -R a+rwX /dist"], { timeout: 30_000 });
+      execFileSync("docker", ["run", "--pull=never", "--rm", "-v", `${distVolume}:/dist`, image, "bash", "-lc", "chmod -R a+rwX /dist"], { timeout: 30_000 });
       execFileSync(
         "docker",
         [
           "run",
+          "--pull=never",
           "--rm",
           "-v",
           `${join(repo, "node_modules")}:/source:ro`,
           "-v",
           `${nodeModulesVolume}:/target`,
-          "node:20-bookworm",
+          image,
           "bash",
           "-lc",
           `cp -a /source/. /target/ && chown -R ${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000} /target`,
@@ -498,6 +498,7 @@ describe("real Docker deployment artifact smoke", () => {
         "docker",
         [
           "run",
+          "--pull=never",
           "--rm",
           ...dockerUser,
           "-v",
@@ -508,7 +509,7 @@ describe("real Docker deployment artifact smoke", () => {
           `${distVolume}:/build-dist`,
           "-w",
           "/app",
-          "node:20-bookworm",
+          image,
           "bash",
           "-lc",
           "npm run build && test -d /app/dist && find /build-dist -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + && cp -r /app/dist/. /build-dist/ && test -s /build-dist/ClashCookies.js",
@@ -518,7 +519,7 @@ describe("real Docker deployment artifact smoke", () => {
       expect(
         execFileSync(
           "docker",
-          ["run", "--rm", ...dockerUser, "-v", `${distVolume}:/dist:ro`, "node:20-bookworm", "bash", "-lc", "test -s /dist/ClashCookies.js"],
+          ["run", "--pull=never", "--rm", ...dockerUser, "-v", `${distVolume}:/dist:ro`, image, "bash", "-lc", "test -s /dist/ClashCookies.js"],
           { encoding: "utf8", timeout: 30_000 },
         ),
       ).toBe("");
@@ -538,9 +539,12 @@ describe("real Docker deployment artifact smoke", () => {
     const suffix = `${process.pid}-${Date.now()}`;
     const distVolume = `clashcookies-test-artifact-dist-${suffix}`;
     const nodeModulesVolume = `clashcookies-test-artifact-node-modules-${suffix}`;
+    const image = process.env.DEPLOY_TEST_IMAGE ?? "node:20-bookworm";
     const repo = process.cwd();
     const deployScript = join(repo, "ops", "deploy", "deploy-prod.sh");
     const fixture = mkdtempSync(join(tmpdir(), "clashcookies-artifact-smoke-"));
+    const dockerShimDirectory = join(fixture, "docker-bin");
+    const dockerCalls = join(fixture, "docker-calls.log");
     const sourceDist = join(fixture, "dist");
     const sourceNodeModules = join(fixture, "node_modules");
     const revision = "artifact-test-revision";
@@ -551,22 +555,50 @@ describe("real Docker deployment artifact smoke", () => {
     writeFileSync(join(sourceNodeModules, "fixture-package", "index.js"), "dependency-source\n");
 
     try {
+      mkdirSync(dockerShimDirectory, { recursive: true });
+      const dockerShim = join(dockerShimDirectory, "docker");
+      writeFileSync(dockerShim, readFileSync(join(repo, "tests", "helpers", "docker-test-image-boundary.sh")));
+      execFileSync("chmod", ["+x", dockerShim]);
+      writeFileSync(dockerCalls, "");
+      const realDocker = execFileSync(bashExecutable(), ["-lc", "command -v docker"], { encoding: "utf8" }).trim();
       execFileSync("docker", ["volume", "create", distVolume], { encoding: "utf8" });
       execFileSync("docker", ["volume", "create", nodeModulesVolume], { encoding: "utf8" });
+      const wrapperArgs = [deployScript, sourceDist, sourceNodeModules, distVolume, nodeModulesVolume, revision];
+      const testDockerEnvironment = {
+        ...process.env,
+        PATH: `${dockerShimDirectory}${delimiter}${process.env.PATH ?? ""}`,
+        DEPLOY_TEST_REAL_DOCKER: realDocker,
+        DEPLOY_TEST_DOCKER_CALLS: dockerCalls,
+        DEPLOY_PROD_ARTIFACT_TEST_MODE: "1",
+        DEPLOY_INTENT_DIR: join(fixture, "attempt-intents"),
+        DEPLOY_DIAGNOSTIC_DIR: join(fixture, "diagnostics"),
+        ARTIFACT_IMAGE: image,
+      };
+      const missingImageTag = `clashcookies-test-missing-${suffix}`;
+      const missingImage = spawnSync(bashExecutable(), wrapperArgs, {
+        cwd: repo,
+        encoding: "utf8",
+        timeout: 120_000,
+        env: { ...testDockerEnvironment, ARTIFACT_IMAGE: missingImageTag },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const missingImageOutput = `${missingImage.stdout ?? ""}\n${missingImage.stderr ?? ""}`;
+      expect(missingImage.error, `missing-image wrapper spawn failed\n${sanitizeWrapperOutput(missingImageOutput)}`).toBeUndefined();
+      expect(missingImage.status).not.toBe(0);
+      expectWrapperOutput(missingImageOutput, missingImageTag, "nested missing-image artifact wrapper");
+      const missingImageCalls = readFileSync(dockerCalls, "utf8");
+      expect(missingImageCalls).toContain("run --pull=never");
+      expect(missingImageCalls).toContain(missingImageTag);
+      expect(missingImageCalls.split(/\r?\n/).some((line) => /^pull(?:\s|$)/.test(line))).toBe(false);
+      writeFileSync(dockerCalls, "");
       const result = spawnSync(
         bashExecutable(),
-        [deployScript, sourceDist, sourceNodeModules, distVolume, nodeModulesVolume, revision],
+        wrapperArgs,
         {
           cwd: repo,
           encoding: "utf8",
           timeout: 120_000,
-          env: {
-            ...process.env,
-            DEPLOY_PROD_ARTIFACT_TEST_MODE: "1",
-            DEPLOY_INTENT_DIR: join(fixture, "attempt-intents"),
-            DEPLOY_DIAGNOSTIC_DIR: join(fixture, "diagnostics"),
-            ARTIFACT_IMAGE: "node:20-bookworm",
-          },
+          env: testDockerEnvironment,
           stdio: ["ignore", "pipe", "pipe"],
         },
       );
@@ -574,14 +606,18 @@ describe("real Docker deployment artifact smoke", () => {
       expect(result.error, `artifact wrapper spawn failed\n${sanitizeWrapperOutput(output)}`).toBeUndefined();
       expectWrapperStatus(result.status, 0, output, "artifact wrapper");
       expectWrapperOutput(output, `artifact_test=success revision=${revision}`, "artifact wrapper");
+      const successfulNestedCalls = readFileSync(dockerCalls, "utf8");
+      expect(successfulNestedCalls.split(/\r?\n/).filter((line) => line.startsWith("run --pull=never")).length).toBe(3);
+      expect(successfulNestedCalls.split(/\r?\n/).some((line) => /^pull(?:\s|$)/.test(line))).toBe(false);
       const marker = execFileSync(
         "docker",
         [
           "run",
+          "--pull=never",
           "--rm",
           "-v",
           `${distVolume}:/dist:ro`,
-          "node:20-bookworm",
+          image,
           "bash",
           "-lc",
           "cat /dist/.clashcookies-artifact",

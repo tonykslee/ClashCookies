@@ -205,10 +205,19 @@ jobs:
       - name: Install dependencies
         if: steps.changes.outputs.run_full == 'true'
         run: npm ci
+      - name: Acquire wrapper lifecycle test image
+        if: steps.changes.outputs.run_full == 'true'
+        env:
+          DEPLOY_TEST_IMAGE: ${{ vars.DEPLOY_TEST_IMAGE || 'node:20-bookworm' }}
+        run: |
+          set -euo pipefail
+          docker pull "$DEPLOY_TEST_IMAGE"
+          docker image inspect "$DEPLOY_TEST_IMAGE" >/dev/null
       - name: Run production wrapper lifecycle tests
         if: steps.changes.outputs.run_full == 'true'
         env:
           REQUIRE_DOCKER_LIFECYCLE: "1"
+          DEPLOY_TEST_IMAGE: ${{ vars.DEPLOY_TEST_IMAGE || 'node:20-bookworm' }}
         run: npx vitest run tests/deploy-prod-docker.integration.test.ts
       - name: Run disposable observability runtime acceptance
         if: steps.changes.outputs.run_full == 'true' && steps.changes.outputs.run_observability == 'true'
