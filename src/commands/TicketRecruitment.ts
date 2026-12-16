@@ -18,7 +18,6 @@ import {
 } from "discord.js";
 import { dozzleLog } from "../helper/dozzleLogger";
 import type { CoCService } from "../services/CoCService";
-import { PlayerLinkVerificationService } from "../services/PlayerLinkVerificationService";
 import { createPlayerLink } from "../services/PlayerLinkService";
 import {
   EvidenceSendAmbiguousError,
@@ -181,7 +180,7 @@ async function saveAccounts(interaction: StringSelectMenuInteraction, ticketId: 
   await service.syncReviewPanelSafely(interaction.guild!, ticketId);
 }
 
-/** Purpose: ask for a player tag and API token, reusing the verified-linking services. */
+/** Purpose: ask for a player tag; API ownership verification remains optional through /link verify. */
 async function showLinkModal(interaction: ButtonInteraction, ticketId: string): Promise<void> {
   await applicant(interaction, ticketId, true);
   const modal = new ModalBuilder()
@@ -191,43 +190,29 @@ async function showLinkModal(interaction: ButtonInteraction, ticketId: string): 
       new LabelBuilder()
         .setLabel("Player tag")
         .setTextInputComponent(new TextInputBuilder().setCustomId("tag").setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(15)),
-      new LabelBuilder()
-        .setLabel("API token (in-game Settings, More Settings)")
-        .setTextInputComponent(new TextInputBuilder().setCustomId("token").setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(16)),
     );
   await interaction.showModal(modal);
 }
 
-/** Purpose: link the account to the applicant and verify it with their token. The token is never echoed. */
-async function submitLink(interaction: ModalSubmitInteraction, cocService: CoCService, ticketId: string): Promise<void> {
+/** Purpose: add a non-overwriting tag-only link for the applicant. */
+async function submitLink(interaction: ModalSubmitInteraction, _cocService: CoCService, ticketId: string): Promise<void> {
   await interaction.deferReply({ ephemeral: true });
   await applicant(interaction, ticketId);
   const tag = interaction.fields.getTextInputValue("tag");
-  const token = interaction.fields.getTextInputValue("token");
   const created = await createPlayerLink({ playerTag: tag, targetDiscordUserId: interaction.user.id, selfService: true });
   if (created.outcome === "invalid_tag") {
     await say(interaction, "That is not a valid Clash tag.");
     return;
   }
   if (created.outcome === "already_linked_to_other_user") {
-    await say(interaction, `${created.playerTag} is linked to another Discord user, so it cannot be linked here.`);
+    await say(interaction, `${created.playerTag} is linked to another Discord user. Run /link verify with this account's API token to verify ownership and recover the link.`);
     return;
   }
   if (created.outcome !== "created" && created.outcome !== "already_linked_to_you") {
     await say(interaction, "That account could not be linked.");
     return;
   }
-  const verified = await new PlayerLinkVerificationService(cocService).verifyPlayerToken({
-    playerTag: created.playerTag,
-    discordUserId: interaction.user.id,
-    token,
-  });
-  await say(
-    interaction,
-    verified.outcome === "verified"
-      ? `${created.playerTag} is linked and verified. Press **Accounts** to select it.`
-      : `${created.playerTag} is linked, but the token did not verify it (${verified.outcome.replace(/_/g, " ")}). Check the token and try Link Account again.`,
-  );
+  await say(interaction, `${created.playerTag} is linked. Press **Accounts** to select it. Ownership verification is optional; run /link verify if you need to recover a conflicting link or verify this account.`);
 }
 
 /** Purpose: choose which selected account a weight and screenshot are for. */

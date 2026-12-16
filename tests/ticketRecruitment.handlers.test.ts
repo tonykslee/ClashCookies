@@ -9,6 +9,12 @@ import {
 import { ticketRecruitmentService as service } from "../src/services/tickets/TicketRecruitmentService";
 import { TicketConfigError } from "../src/services/tickets/ticketValidation";
 import { WeightConflictUnconfirmedError } from "../src/services/WeightClaimReview";
+import { createPlayerLink } from "../src/services/PlayerLinkService";
+
+vi.mock("../src/services/PlayerLinkService", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/services/PlayerLinkService")>();
+  return { ...actual, createPlayerLink: vi.fn() };
+});
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -88,6 +94,29 @@ describe("applicant submission", () => {
     const interaction = modal(file);
     await handleRecruitmentModal(interaction, {} as any);
     expect(JSON.stringify(interaction.editReply.mock.calls)).not.toContain("secret");
+  });
+});
+
+describe("tag-only account linking", () => {
+  it("adds an unlinked tag without asking for an API token", async () => {
+    vi.spyOn(service, "requireApplicant").mockResolvedValue(ctx);
+    vi.mocked(createPlayerLink).mockResolvedValue({ outcome: "created", playerTag: "#PYLQGRJC", discordUserId: "u" });
+    const interaction = base({
+      customId: "ticket:rec:linkm:t1",
+      fields: { getTextInputValue: vi.fn(() => "#PYLQGRJC") },
+    });
+    await handleRecruitmentModal(interaction, { verifyPlayerToken: vi.fn() } as any);
+    expect(createPlayerLink).toHaveBeenCalledWith({ playerTag: "#PYLQGRJC", targetDiscordUserId: "u", selfService: true });
+    expect(interaction.editReply.mock.calls[0][0].content).toContain("Ownership verification is optional");
+    expect(interaction.fields.getTextInputValue).toHaveBeenCalledTimes(1);
+  });
+
+  it("directs a conflicting tag to /link verify", async () => {
+    vi.spyOn(service, "requireApplicant").mockResolvedValue(ctx);
+    vi.mocked(createPlayerLink).mockResolvedValue({ outcome: "already_linked_to_other_user", playerTag: "#PYLQGRJC", discordUserId: "u", existingDiscordUserId: "other" });
+    const interaction = base({ customId: "ticket:rec:linkm:t1", fields: { getTextInputValue: () => "#PYLQGRJC" } });
+    await handleRecruitmentModal(interaction, {} as any);
+    expect(interaction.editReply.mock.calls[0][0].content).toContain("Run /link verify");
   });
 });
 
