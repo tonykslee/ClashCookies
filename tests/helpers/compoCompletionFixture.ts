@@ -1,7 +1,10 @@
-import type { CompoReferencePopulation, CompoReferenceRoster } from "../../src/helper/compoRosterScoring";
+import type { CompoReferenceBand, CompoReferencePopulation, CompoReferenceRoster } from "../../src/helper/compoRosterScoring";
+import { bandForIndex, bandIndexForTotalWeight, normalizeAveragesToTotal } from "../../src/helper/nativeHeatMapRefBands";
 import {
+  classifyCompoWeight,
   COMPO_WEIGHT_SCHEME_V1,
   computeCompoWeightSchemeFingerprint,
+  deriveNativeBucketRegistry,
   type CompoWeightScheme,
 } from "../../src/helper/compoWeightScheme";
 
@@ -46,6 +49,30 @@ export function syntheticRosters(count: number, seed: number): CompoReferenceRos
   }));
 }
 
+/** 100k total-weight bands whose targets are the average native composition of the rosters inside them. */
+export function referenceBands(rosters: readonly CompoReferenceRoster[], scheme = COMPO_WEIGHT_SCHEME_V1): CompoReferenceBand[] {
+  const registry = deriveNativeBucketRegistry(scheme);
+  const byBand = new Map<number, CompoReferenceRoster[]>();
+  for (const roster of rosters) {
+    const index = bandIndexForTotalWeight(roster.weights.reduce((sum, weight) => sum + weight, 0), 100_000)!;
+    byBand.set(index, [...(byBand.get(index) ?? []), roster]);
+  }
+  return [...byBand]
+    .sort(([left], [right]) => left - right)
+    .map(([index, members]) => {
+      const averages = Object.fromEntries(
+        registry.map((bucket) => [
+          bucket.id,
+          members.flatMap((roster) => roster.weights).filter((weight) =>
+            bucket.sourceBuckets.includes(classifyCompoWeight(scheme, weight)!),
+          ).length / members.length,
+        ]),
+      );
+      const { counts } = normalizeAveragesToTotal({ averages, bucketIds: registry.map((bucket) => bucket.id), targetTotal: 50 });
+      return { ...bandForIndex(index, 100_000), estimated: false, targets: counts };
+    });
+}
+
 export function referencePopulation(
   rosters: readonly CompoReferenceRoster[],
   options: { scheme?: CompoWeightScheme; expired?: boolean } = {},
@@ -62,5 +89,6 @@ export function referencePopulation(
     },
     schemeFingerprint: computeCompoWeightSchemeFingerprint(options.scheme ?? COMPO_WEIGHT_SCHEME_V1),
     rosters,
+    bands: referenceBands(rosters, options.scheme),
   };
 }
