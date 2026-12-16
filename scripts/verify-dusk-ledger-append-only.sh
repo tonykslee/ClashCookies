@@ -4,15 +4,16 @@ set -euo pipefail
 scenario="Dusk ledger append-only PostgreSQL scenario"
 test_url="${LEDGER_TEST_DATABASE_URL:?LEDGER_TEST_DATABASE_URL is required}"
 control_url="${LEDGER_CONTROL_DATABASE_URL:?LEDGER_CONTROL_DATABASE_URL is required}"
-migration="prisma/migrations/20261112120000_add_dusk_wallet_ledger_foundation/migration.sql"
 sql="scripts/dusk-ledger-append-only.sql"
 control_sql="scripts/dusk-ledger-append-only-control.sql"
 started=$SECONDS
-evidence="$(mktemp)"
-trap 'rm -f "$evidence"' EXIT
+scratch="$(mktemp -d)"
+evidence="$scratch/cases.log"
+canonical="$scratch/canonical-migration.sql"
+trap 'rm -rf "$scratch"' EXIT
 
 command -v psql >/dev/null 2>&1 || { echo "$scenario: psql setup is missing" >&2; exit 1; }
-node scripts/check-dusk-ledger-migration-coverage.cjs
+node scripts/check-dusk-ledger-migration-coverage.cjs --export-canonical "$canonical"
 server_version="$(psql "$test_url" -X -v ON_ERROR_STOP=1 -Atc 'SHOW server_version')"
 echo "$scenario: PostgreSQL=$server_version"
 
@@ -24,8 +25,8 @@ assert_empty() {
 
 assert_empty "$test_url"
 assert_empty "$control_url"
-psql "$test_url" -X -v ON_ERROR_STOP=1 -f "$migration"
-psql "$control_url" -X -v ON_ERROR_STOP=1 -f "$migration"
+psql "$test_url" -X -q -v ON_ERROR_STOP=1 -f "$canonical"
+psql "$control_url" -X -q -v ON_ERROR_STOP=1 -f "$canonical"
 if ! psql "$test_url" -X -v ON_ERROR_STOP=1 -f "$sql" >>"$evidence" 2>&1; then cat "$evidence"; exit 1; fi
 if ! psql "$control_url" -X -v ON_ERROR_STOP=1 -f "$control_sql" >>"$evidence" 2>&1; then cat "$evidence"; exit 1; fi
 cat "$evidence"

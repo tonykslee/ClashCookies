@@ -5,75 +5,75 @@
   "migrations": [
     {
       "path": "prisma/migrations/20261112120000_add_dusk_wallet_ledger_foundation/migration.sql",
-      "sha256": "84e7f7a77814b30ca82a34bf6c3fa5e6a4cef69fad3e2949ef0b2a00fa17abbf"
+      "sha256": "b887c82411d26b5dc2802a954e973f26ce1ce87691f23c70a63c3c811564f633"
     },
     {
       "path": "prisma/migrations/20261115120000_add_sync_reaction_history/migration.sql",
-      "sha256": "96a31297a2e7ee5fc5d2a64d622ebd2485588374d1fddbc799a67fea4485c6a2"
+      "sha256": "a9521f9f2fec9d134bb8ce0eb4e4bd29ec84ffcc9a00fa6c8dc017b044e5c042"
     },
     {
       "path": "prisma/migrations/20261121120000_add_heatmapref_bucket_targets/migration.sql",
-      "sha256": "b78ac01c6fb014152ed5ca0f565c467f774ddba9d6d64f5f5b67e6dae9737dcb"
+      "sha256": "2e8212387326ddd8bc90226fa7032c2cc5b4f89d5b051eabb0b53d696064520f"
     },
     {
       "path": "prisma/migrations/20261123120000_add_fwa_war_members_observations/migration.sql",
-      "sha256": "6ed05fa8f2ca838e8286609bda3d138f14929fe58238f68ff13fc28d270c4ace"
+      "sha256": "90123ac12467ceeadddf8d2c15b35459309e9bac27adcc095c89630e95409a4f"
     },
     {
       "path": "prisma/migrations/20261123130000_add_fwa_war_members_observation_evidence/migration.sql",
-      "sha256": "006d7e458044833d7666813e2b5085bf065b66048f57a32f6f3e04d124465fe8"
+      "sha256": "3b979f86dac0f97db6a6b4f3c3bde1eb93ff89a3dcb226c4dd0db370eae12d00"
     },
     {
       "path": "prisma/migrations/20261124030000_add_native_heatmap_reference_publication/migration.sql",
-      "sha256": "aa7e547755d5000d24876a49848f87962cbffc83bb1c245f296f879a63318ed5"
+      "sha256": "521421aecb801774255ef3199dcc9365ee7968f73a7d78d36dd62e9c9bc2a4a3"
     },
     {
       "path": "prisma/migrations/20261124120000_add_fwa_accountability_notifications/migration.sql",
-      "sha256": "fb70d2d08c30e6c165860de13422c99fdf831e0eddc296dd531899c9843f71c9"
+      "sha256": "6bb0deba8e124877caec15a411baff7825ae029fc7a5ab6328164532bcfdfd25"
     },
     {
       "path": "prisma/migrations/20261210120000_add_ticket_configuration/migration.sql",
-      "sha256": "716e704dd107e028227ba62101b04ccf494baa95e49604ff4d3b995aa55ea4ba"
+      "sha256": "659d5f8d5acd7fd50c31028091872881268dcee902fb6fade5ddba2d9f01053b"
     },
     {
       "path": "prisma/migrations/20261210200000_add_ticket_provisioning_markers/migration.sql",
-      "sha256": "b8a79051e30cbc616e48cc03a6c3c9b4ec15f3d84fe6f3aaf6f9faea42514689"
+      "sha256": "2056abf97a24e0cd6ec359f5d0607dfebf30ddd177278fe9aed796a67d85c365"
     },
     {
       "path": "prisma/migrations/20261211000000_add_ticket_commands_and_players/migration.sql",
-      "sha256": "82e909b946c9ae99a112e98e847c90d724720e371e79cd0a522271bd65e100b7"
+      "sha256": "abcaf03d11c91758982f4eff1dec3a77b54ee627391af5f05d7bb5cc60bed4ff"
     },
     {
       "path": "prisma/migrations/20261211180000_add_fwa_matchup_sightings/migration.sql",
-      "sha256": "bcf54aef411e3e7611d49500b0892ffd5912ee65a4d0b686d8a9326902e61f8e"
+      "sha256": "23454cd4d0c2f423c2e969f1e35f545ba060232d1012bff39c86b0bd58f02d91"
     },
     {
       "path": "prisma/migrations/20261212000000_add_ticket_intro_embeds/migration.sql",
-      "sha256": "e470083310a0e3720158eb69ef0de20f21c4c69cdf1d17de114de193e06b9f7f"
+      "sha256": "d8a137b4d8c2e29f75194f1ffdd4d80d5c1496f3beb62cf153b7e048f2548e0f"
     },
     {
       "path": "prisma/migrations/20261212120000_add_ticket_recruitment/migration.sql",
-      "sha256": "875b6c77d502b40892e86dc248d43f34e2570548cb6ed6cac88abbd09479d374"
+      "sha256": "49317c16b9de91fe807ec4e235c3d550699a7f0ebc4490347625a90acb8a6d7e"
     },
     {
       "path": "prisma/migrations/20261213000000_add_ticket_type_transcript_routing/migration.sql",
-      "sha256": "1fce88cd5765bff1ec71aee596dc51793ad8fa9caa1909c07f19a86079fabde2"
+      "sha256": "bf269fffa9d90ac3154e71d885a2279bb5c923ab843c309f66d1071e1ed4f6cb"
     },
     {
       "path": "prisma/migrations/20261214000000_add_ticket_supplemental_access/migration.sql",
-      "sha256": "63a4f1f8f87e684d83f293500d2eae039ecce8ebcf8846d0b46c898b043db7d2"
+      "sha256": "44b0dd32da903e32d0268d9f6d88abdea63af8aa56ce58342ddd0a732ac9f7a4"
     },
     {
       "path": "prisma/migrations/20261215000000_add_ticket_soft_close/migration.sql",
-      "sha256": "05bb51d16b49a8fc095057854010a78370dcea96131294aa9db4ac0e1de69e84"
+      "sha256": "28c0fc0993fc667cdba40591c5230a0e5ba75e0a2887d72840c28f0949c1c9ab"
     },
     {
       "path": "prisma/migrations/20261216000000_add_clan_recruitment_profiles/migration.sql",
-      "sha256": "9d6130ef0376e3bb2b2cc62f71a50d56f5306ca681a3e8c749be6a96a0812659"
+      "sha256": "3db3f4f9b7093b052a6acb4eae6f8021e5b5d265cae6018e6b72d0af908999dd"
     },
     {
       "path": "prisma/migrations/20261217000000_add_tracked_clan_rep_role/migration.sql",
-      "sha256": "c4e32a1e526d16842fc49f1c16866df4b8d8fc60901a80d5b2ed84da6941d71c"
+      "sha256": "b1f80e7d08595e04036d00d5c232ee030d6c37555f4fb5d7ff69d234ce32c1b7"
     }
   ]
 }
