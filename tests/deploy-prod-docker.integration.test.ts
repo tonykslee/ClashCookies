@@ -460,6 +460,7 @@ describe("real Docker deployment artifact smoke", () => {
     const suffix = `${process.pid}-${Date.now()}`;
     const distVolume = `clashcookies-test-dist-${suffix}`;
     const nodeModulesVolume = `clashcookies-test-node-modules-${suffix}`;
+    const image = process.env.DEPLOY_TEST_IMAGE ?? "node:20-bookworm";
     const repo = process.cwd();
     const fixture = mkdtempSync(join(tmpdir(), "clashcookies-docker-smoke-"));
     const dockerUser = typeof process.getuid === "function" && typeof process.getgid === "function"
