@@ -1,6 +1,6 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { delimiter, join, relative } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, it } from "vitest";
 
@@ -542,6 +542,8 @@ describe("real Docker deployment artifact smoke", () => {
     const repo = process.cwd();
     const deployScript = join(repo, "ops", "deploy", "deploy-prod.sh");
     const fixture = mkdtempSync(join(tmpdir(), "clashcookies-artifact-smoke-"));
+    const dockerShimDirectory = join(fixture, "docker-bin");
+    const dockerCalls = join(fixture, "docker-calls.log");
     const sourceDist = join(fixture, "dist");
     const sourceNodeModules = join(fixture, "node_modules");
     const revision = "artifact-test-revision";
@@ -552,22 +554,50 @@ describe("real Docker deployment artifact smoke", () => {
     writeFileSync(join(sourceNodeModules, "fixture-package", "index.js"), "dependency-source\n");
 
     try {
+      mkdirSync(dockerShimDirectory, { recursive: true });
+      const dockerShim = join(dockerShimDirectory, "docker");
+      writeFileSync(dockerShim, readFileSync(join(repo, "tests", "helpers", "docker-test-image-boundary.sh")));
+      execFileSync("chmod", ["+x", dockerShim]);
+      writeFileSync(dockerCalls, "");
+      const realDocker = execFileSync(bashExecutable(), ["-lc", "command -v docker"], { encoding: "utf8" }).trim();
       execFileSync("docker", ["volume", "create", distVolume], { encoding: "utf8" });
       execFileSync("docker", ["volume", "create", nodeModulesVolume], { encoding: "utf8" });
+      const wrapperArgs = [deployScript, sourceDist, sourceNodeModules, distVolume, nodeModulesVolume, revision];
+      const testDockerEnvironment = {
+        ...process.env,
+        PATH: `${dockerShimDirectory}${delimiter}${process.env.PATH ?? ""}`,
+        DEPLOY_TEST_REAL_DOCKER: realDocker,
+        DEPLOY_TEST_DOCKER_CALLS: dockerCalls,
+        DEPLOY_PROD_ARTIFACT_TEST_MODE: "1",
+        DEPLOY_INTENT_DIR: join(fixture, "attempt-intents"),
+        DEPLOY_DIAGNOSTIC_DIR: join(fixture, "diagnostics"),
+        ARTIFACT_IMAGE: image,
+      };
+      const missingImageTag = `clashcookies-test-missing-${suffix}`;
+      const missingImage = spawnSync(bashExecutable(), wrapperArgs, {
+        cwd: repo,
+        encoding: "utf8",
+        timeout: 120_000,
+        env: { ...testDockerEnvironment, ARTIFACT_IMAGE: missingImageTag },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const missingImageOutput = `${missingImage.stdout ?? ""}\n${missingImage.stderr ?? ""}`;
+      expect(missingImage.error, `missing-image wrapper spawn failed\n${sanitizeWrapperOutput(missingImageOutput)}`).toBeUndefined();
+      expect(missingImage.status).not.toBe(0);
+      expectWrapperOutput(missingImageOutput, missingImageTag, "nested missing-image artifact wrapper");
+      const missingImageCalls = readFileSync(dockerCalls, "utf8");
+      expect(missingImageCalls).toContain("run --pull=never");
+      expect(missingImageCalls).toContain(missingImageTag);
+      expect(missingImageCalls.split(/\r?\n/).some((line) => /^pull(?:\s|$)/.test(line))).toBe(false);
+      writeFileSync(dockerCalls, "");
       const result = spawnSync(
         bashExecutable(),
-        [deployScript, sourceDist, sourceNodeModules, distVolume, nodeModulesVolume, revision],
+        wrapperArgs,
         {
           cwd: repo,
           encoding: "utf8",
           timeout: 120_000,
-          env: {
-            ...process.env,
-            DEPLOY_PROD_ARTIFACT_TEST_MODE: "1",
-            DEPLOY_INTENT_DIR: join(fixture, "attempt-intents"),
-            DEPLOY_DIAGNOSTIC_DIR: join(fixture, "diagnostics"),
-            ARTIFACT_IMAGE: image,
-          },
+          env: testDockerEnvironment,
           stdio: ["ignore", "pipe", "pipe"],
         },
       );
@@ -575,6 +605,9 @@ describe("real Docker deployment artifact smoke", () => {
       expect(result.error, `artifact wrapper spawn failed\n${sanitizeWrapperOutput(output)}`).toBeUndefined();
       expectWrapperStatus(result.status, 0, output, "artifact wrapper");
       expectWrapperOutput(output, `artifact_test=success revision=${revision}`, "artifact wrapper");
+      const successfulNestedCalls = readFileSync(dockerCalls, "utf8");
+      expect(successfulNestedCalls.split(/\r?\n/).filter((line) => line.startsWith("run --pull=never")).length).toBe(3);
+      expect(successfulNestedCalls.split(/\r?\n/).some((line) => /^pull(?:\s|$)/.test(line))).toBe(false);
       const marker = execFileSync(
         "docker",
         [

@@ -474,9 +474,16 @@ class StandardCiWorkflowTests(unittest.TestCase):
         runtime_workflow = (ROOT / ".github/workflows/runtime-artifact.yml").read_text(encoding="utf-8")
         public_job = runtime_workflow.split("  public-lifecycle-integration:", 1)[1].split("\n  ssh-delivery-retention-integration:", 1)[0]
         self.assertEqual(public_job.count("docker pull --platform \"$RUNTIME_ARTIFACT_PLATFORM\" \"$RUNTIME_ARTIFACT_IMAGE\""), 1)
-        self.assertIn("docker image inspect \"$RUNTIME_ARTIFACT_IMAGE\" --format '{{.Os}}/{{.Architecture}}'", public_job)
-        self.assertIn("test \"$(docker image inspect", public_job)
+        prepare_step = public_job.split("      - name: Prepare isolated integration runner", 1)[1].split("      - name:", 1)[0]
+        self.assertIn("docker image inspect \"$RUNTIME_ARTIFACT_IMAGE\" --format '{{.Os}}/{{.Architecture}}'", prepare_step)
+        self.assertIn("test \"$(docker image inspect", prepare_step)
+        self.assertIn("bash ./scripts/prepare-runtime-artifact-integration.sh", prepare_step)
+        self.assertNotIn("Acquire pinned lifecycle runtime image", public_job)
         self.assertEqual(runtime_workflow.count("docker pull --platform \"$RUNTIME_ARTIFACT_PLATFORM\" \"$RUNTIME_ARTIFACT_IMAGE\""), 3)
+
+        docker_boundary = (ROOT / "tests/helpers/docker-test-image-boundary.sh").read_text(encoding="utf-8")
+        self.assertIn('DEPLOY_PROD_ARTIFACT_TEST_MODE:-0', docker_boundary)
+        self.assertIn('exec "$real_docker" run --pull=never', docker_boundary)
 
     def test_parallel_build_matches_the_package_build_script(self):
         scripts = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["scripts"]

@@ -1572,6 +1572,33 @@ class RuntimeArtifactProvenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(provenance.ProvenanceError, "exact run attempt"):
             provenance.validate_completed_candidate_run(request, candidate_run_metadata(request), wrong_job_attempt, standard_ci_metadata=standard_ci_run_metadata(request), standard_ci_jobs=standard_ci_jobs(request))
 
+    def test_pre_change_candidate_step_profile_still_validates_and_requires_existing_evidence(self) -> None:
+        request = main_selection_request()
+        jobs = candidate_jobs()
+        lifecycle = next(job for job in jobs if job["name"] == "Public lifecycle integration")
+        lifecycle_steps = {step["name"] for step in lifecycle["steps"]}
+        self.assertIn("Prepare isolated integration runner", lifecycle_steps)
+        self.assertNotIn("Acquire pinned lifecycle runtime image", lifecycle_steps)
+        context = provenance.validate_completed_candidate_run(
+            request,
+            candidate_run_metadata(request),
+            jobs,
+            standard_ci_metadata=standard_ci_run_metadata(request),
+            standard_ci_jobs=standard_ci_jobs(request),
+        )
+        self.assertTrue(context["independentlyCompleted"])
+
+        missing_required = candidate_jobs()
+        missing_required[2]["steps"] = [step for step in missing_required[2]["steps"] if step["name"] != "Validate retrieved bytes and safely extract"]
+        with self.assertRaisesRegex(provenance.ProvenanceError, "mandatory step"):
+            provenance.validate_completed_candidate_run(
+                request,
+                candidate_run_metadata(request),
+                missing_required,
+                standard_ci_metadata=standard_ci_run_metadata(request),
+                standard_ci_jobs=standard_ci_jobs(request),
+            )
+
     def test_completed_candidate_rejects_development_lifecycle_shard_jobs(self) -> None:
         request = main_selection_request()
         lifecycle = next(job for job in candidate_jobs() if job["name"] == "Public lifecycle integration")

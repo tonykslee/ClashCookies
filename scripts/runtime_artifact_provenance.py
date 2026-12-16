@@ -222,7 +222,6 @@ CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS = {
         "Verify genuine attestation offline without token or network",
     },
     "Public lifecycle integration": {
-        "Acquire pinned lifecycle runtime image",
         "Prepare isolated integration runner",
         "Prepare isolated migration databases and runtime inputs",
         "Prepare mandatory migration rehearsal runtime",
