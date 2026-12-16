@@ -585,6 +585,7 @@ describe("compo refresh button behavior", () => {
     const payload = interaction.editReply.mock.calls.at(-1)?.[0];
     expect(collectButtonCustomIds(payload)).toEqual([
       "compo-refresh:advice:user-1:actual:auto:AAA111:0:0",
+      "compo-refresh:advice-details:user-1:actual:AAA111:0",
       "compo-refresh:advice-clan:user-1:actual:AAA111:auto:0:0",
       "post-channel:user-1",
     ]);

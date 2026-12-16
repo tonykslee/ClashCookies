@@ -1,3 +1,4 @@
+import { runtimeLifecycle } from "./RuntimeLifecycle";
 import { type Client } from "discord.js";
 import { AutoRoleRunScope, AutoRoleRunTrigger } from "@prisma/client";
 import { formatError } from "../helper/formatError";
@@ -149,11 +150,11 @@ export class AutoRoleSchedulerService {
       return { started: false, reason: "already_started" };
     }
 
-    void this.runCycle().catch((err) => {
+    void runtimeLifecycle.run(() => this.runCycle()).catch((err) => {
       dozzleLog.error(`[autorole-scheduler] immediate_cycle_failed error=${formatError(err)}`);
     });
-    this.timer = setInterval(() => {
-      void this.runCycle().catch((err) => {
+    this.timer = runtimeLifecycle.setInterval(() => {
+      void runtimeLifecycle.run(() => this.runCycle()).catch((err) => {
         dozzleLog.error(`[autorole-scheduler] interval_cycle_failed error=${formatError(err)}`);
       });
     }, this.intervalMs);

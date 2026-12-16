@@ -21,6 +21,6 @@ Deliver reliable, practical Dusk functionality that satisfies the owner's actual
 7. **Documentation accuracy:** keep authoritative rules and user-facing references current.
 8. **Development speed:** minimize delivery time and owner intervention without compromising higher priorities.
 
-Higher priorities guide tradeoffs; mandatory safeguards remain binding. Prefer verified evidence, one authoritative policy location and executable regression safeguards. Avoid speculative abstractions and unrelated refactoring. Surface material conflicts involving scope, architecture, authorization or budget. Passing CI alone does not prove the objective.
+Higher priorities guide tradeoffs; mandatory safeguards remain binding. Prefer verified evidence, one authoritative policy location and executable regression safeguards. Avoid speculative abstractions and unrelated refactoring. Surface material conflicts involving scope, architecture, authorization or budget. Passing CI alone does not prove the objective. Define observable acceptance criteria before implementation and verify the requested outcome from the relevant consumer's perspective. The [canonical workflow](ai-development-workflow.md#3-verification-and-completion) defines completion states and risk-based verification.
 
 See [agent entry](../AGENTS.md), [workflow](ai-development-workflow.md), [engineering standards](engineering-standards.md) and applicable [architecture contract](architecture-contract.md) sections.

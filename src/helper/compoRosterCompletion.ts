@@ -29,6 +29,12 @@ export const COMPO_COMPLETION_POLICY = Object.freeze({
   acceptableScoreRatio: 0.9,
   maxAlternatives: 3,
   maxReplacements: 3,
+  /** Accounts a recommended replacement plan may change. */
+  maxReplacementSteps: 3,
+  /** Share of the reference a replacement must add to be recommended; smaller gains are only listed. Provisional. */
+  minStepSimilarShareGain: 0.02,
+  /** At this similar share a roster is left alone. Matches the `Strong` health guideline. */
+  sufficientSimilarShare: 0.3,
 });
 
 /** Whether the member list is proven current; anything but `confirmed` cannot be planned around. */
@@ -125,6 +131,17 @@ export type CompoCompletionMemberWeight = Readonly<{
   source: "evidence" | "fallback" | "assumed";
 }>;
 
+/** One account of a recommended replacement plan, with the whole roster re-simulated after it. */
+export type CompoCompletionReplacementStep = CompoCompletionReplacement &
+  Readonly<{
+    removeBucket: string;
+    /** The roster with this step and every step before it applied together. */
+    similarCount: number;
+    similarShare: number;
+    referenceCount: number;
+    totalWeight: number;
+  }>;
+
 /** One swap for a full roster that raises its score. */
 export type CompoCompletionReplacement = Readonly<{
   removePlayerTag: string;
@@ -178,6 +195,8 @@ export type CompoCompletionResult = Readonly<
         scenarios: readonly CompoCompletionScenario[];
         /** Only for a full roster: vacancies are always filled before anyone is replaced. */
         replacements: readonly CompoCompletionReplacement[];
+        /** The swaps worth making together, in order; empty when none adds enough. Only for a full roster. */
+        replacementSteps: readonly CompoCompletionReplacementStep[];
       }
     | { status: "UNKNOWN"; reason: CompoCompletionUnknownReason }
   )
@@ -398,7 +417,7 @@ function* planScenario(input: {
 }
 
 /** Purpose: the typical real weight of each bucket, used as the incoming account of a simulated swap. */
-function replacementWeights(references: readonly (readonly number[])[], scheme: CompoWeightScheme): number[] {
+export function compoTypicalBucketWeights(references: readonly (readonly number[])[], scheme: CompoWeightScheme): number[] {
   const all = references.flat().sort(heaviestFirst);
   return scheme.bands.flatMap((band) => {
     const inBand = all.filter((weight) => classifyCompoWeight(scheme, weight) === band.bucket);
@@ -406,20 +425,22 @@ function replacementWeights(references: readonly (readonly number[])[], scheme: 
   });
 }
 
-function planReplacements(input: {
+type ReplacementInput = {
   scorer: CompoRosterScorer;
   scheme: CompoWeightScheme;
   members: readonly Member[];
-  references: readonly (readonly number[])[];
+  incoming: readonly number[];
   typical: readonly number[];
   sourceOf: (playerTag: string) => WeightSource;
-}): CompoCompletionReplacement[] {
-  const roster = input.scorer.forRoster(input.members);
-  const incoming = replacementWeights(input.references, input.scheme);
+};
+
+/** Every one-account change of a full roster, best first. */
+function rankSwaps(input: ReplacementInput, members: readonly Member[], removable: readonly Member[]) {
+  const roster = input.scorer.forRoster(members);
   // Members of equal weight are interchangeable to the score, so each weight is simulated once.
-  const outgoing = [...new Map(input.members.map((member) => [member.weight, member])).values()];
+  const outgoing = [...new Map(removable.map((member) => [member.weight, member])).values()];
   const simulations = outgoing.flatMap((member) =>
-    incoming
+    input.incoming
       .filter((weight) => weight !== member.weight)
       .map((weight) => ({
         // Ranking falls back to the key on equal gain, so the more typical resulting roster sorts first.
@@ -427,7 +448,7 @@ function planReplacements(input: {
         key: `${String(
           2 *
             atypicality(
-              input.members.map((other) => (other === member ? weight : other.weight)),
+              members.map((other) => (other === member ? weight : other.weight)),
               input.typical,
             ),
         ).padStart(10, "0")}:${identity(member.playerTag)}:${String(1_000_000 - weight)}`,
@@ -439,26 +460,72 @@ function planReplacements(input: {
         }),
       })),
   );
-  const removed = new Set<string>();
-  const replacements: CompoCompletionReplacement[] = [];
-  for (const entry of rankCompoRosterSimulations(simulations)) {
+  return rankCompoRosterSimulations(simulations).flatMap((entry) => {
     const { after, proportionalGain, similarCountDelta } = entry.simulation;
-    if (after.status !== "SCORED" || proportionalGain === null || proportionalGain <= 0) continue;
-    if (removed.has(entry.member.playerTag)) continue;
-    removed.add(entry.member.playerTag);
-    replacements.push({
-      removePlayerTag: entry.member.playerTag,
-      removeWeight: entry.member.weight,
-      removeWeightSource: input.sourceOf(entry.member.playerTag),
-      addBucket: classifyCompoWeight(input.scheme, entry.weight)!,
-      addWeight: entry.weight,
-      score: after.score,
-      similarCountDelta: similarCountDelta!,
-      proportionalGain,
-    });
+    if (after.status !== "SCORED" || proportionalGain === null || proportionalGain <= 0) return [];
+    return [{
+      after,
+      swap: {
+        removePlayerTag: entry.member.playerTag,
+        removeWeight: entry.member.weight,
+        removeWeightSource: input.sourceOf(entry.member.playerTag),
+        addBucket: classifyCompoWeight(input.scheme, entry.weight)!,
+        addWeight: entry.weight,
+        score: after.score,
+        similarCountDelta: similarCountDelta!,
+        proportionalGain,
+      } satisfies CompoCompletionReplacement,
+    }];
+  });
+}
+
+/** Purpose: the best distinct single swaps: one per outgoing and incoming weight bucket. */
+function planReplacements(input: ReplacementInput): CompoCompletionReplacement[] {
+  const removed = new Set<string>();
+  const pairs = new Set<string>();
+  const replacements: CompoCompletionReplacement[] = [];
+  for (const { swap } of rankSwaps(input, input.members, input.members)) {
+    const pair = `${classifyCompoWeight(input.scheme, swap.removeWeight)}>${swap.addBucket}`;
+    if (removed.has(swap.removePlayerTag) || pairs.has(pair)) continue;
+    removed.add(swap.removePlayerTag);
+    pairs.add(pair);
+    replacements.push(swap);
     if (replacements.length === COMPO_COMPLETION_POLICY.maxReplacements) break;
   }
   return replacements;
+}
+
+/**
+ * Purpose: swaps worth making together. Each step is chosen on the roster the earlier steps already changed, so every
+ * figure belongs to the combined roster and no independent gains are ever added up.
+ */
+function planReplacementSteps(input: ReplacementInput): CompoCompletionReplacementStep[] {
+  const steps: CompoCompletionReplacementStep[] = [];
+  let members = [...input.members];
+  let current = input.scorer.evaluate(members);
+  while (steps.length < COMPO_COMPLETION_POLICY.maxReplacementSteps && current.status === "SCORED") {
+    if (current.similarShare >= COMPO_COMPLETION_POLICY.sufficientSimilarShare) break;
+    const needed = Math.max(1, Math.ceil(current.referenceCount * COMPO_COMPLETION_POLICY.minStepSimilarShareGain));
+    // An account a step has just added is never swapped out again.
+    const removable = members.filter((member) => input.members.includes(member));
+    const best = rankSwaps(input, members, removable).find(({ swap }) => swap.similarCountDelta >= needed);
+    if (!best) break;
+    members = members.map((member) =>
+      member.playerTag === best.swap.removePlayerTag
+        ? { playerTag: `#SWAP-${steps.length}`, weight: best.swap.addWeight }
+        : member,
+    );
+    current = best.after;
+    steps.push({
+      ...best.swap,
+      removeBucket: classifyCompoWeight(input.scheme, best.swap.removeWeight)!,
+      similarCount: best.after.similarCount,
+      similarShare: best.after.similarShare,
+      referenceCount: best.after.referenceCount,
+      totalWeight: best.after.context.totalWeight,
+    });
+  }
+  return steps;
 }
 
 /** Purpose: weights keyed by canonical tag; two spellings of one tag with different values are a conflict. */
@@ -605,6 +672,14 @@ export function createCompoRosterCompletionPlanner(
     const sources = new Map(members.map((member) => [member.playerTag, sourceOf(member)]));
     const memberWeights = held.map((member) => ({ ...member, source: sources.get(member.playerTag)! }));
     if (held.length === COMPO_ROSTER_SIZE) {
+      const swapInput: ReplacementInput = {
+        scorer,
+        scheme,
+        members: held,
+        incoming: compoTypicalBucketWeights(references, scheme),
+        typical,
+        sourceOf: (playerTag) => sources.get(playerTag)!,
+      };
       return {
         ...base,
         status: "PLANNED",
@@ -612,14 +687,8 @@ export function createCompoRosterCompletionPlanner(
         memberWeights,
         replacementBaseline: scorer.evaluate(held),
         scenarios: [],
-        replacements: planOptions.omitReplacements ? [] : planReplacements({
-          scorer,
-          scheme,
-          members: held,
-          references,
-          typical,
-          sourceOf: (playerTag) => sources.get(playerTag)!,
-        }),
+        replacements: planOptions.omitReplacements ? [] : planReplacements(swapInput),
+        replacementSteps: planOptions.omitReplacements ? [] : planReplacementSteps(swapInput),
       };
     }
     const shared = { scorer, scheme, held, references, typical };
@@ -644,6 +713,7 @@ export function createCompoRosterCompletionPlanner(
           : []),
       ],
       replacements: [],
+      replacementSteps: [],
     };
   }
 

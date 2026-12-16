@@ -1,3 +1,4 @@
+import { runtimeLifecycle } from "../services/RuntimeLifecycle";
 import { Client, MessageReaction, PartialMessageReaction, PartialUser, User } from "discord.js";
 import { formatError } from "../helper/formatError";
 import { FWA_BASE_SWAP_ACK_EMOJI, handleFwaBaseSwapReaction } from "../commands/Fwa";
@@ -42,7 +43,7 @@ export default (client: Client): void => {
 
   isRegistered = true;
 
-  client.on("messageReactionAdd", async (reaction, user) => {
+  client.on("messageReactionAdd", runtimeLifecycle.intake("messageReactionAdd", async (reaction, user) => {
     try {
       const fullReaction = await materializeReaction(reaction);
       const fullUser = await materializeUser(user);
@@ -111,5 +112,5 @@ export default (client: Client): void => {
     } catch (err) {
       console.error(`messageReactionAdd failed: ${formatError(err)}`);
     }
-  });
+  }));
 };

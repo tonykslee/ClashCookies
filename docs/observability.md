@@ -33,8 +33,12 @@ Built-in health endpoints:
 
 Readiness returns HTTP `200` only when:
 
-- the Discord client is ready
-- the database probe succeeds
+- every expected Discord shard is `Ready` (not only `client.isReady()`, which stays true after a fatal shard close)
+- process startup in `ready.ts` has finished (otherwise `reason: "starting"`)
+- the database probe succeeds within 2 seconds
+- the process is not shutting down (`reason: "shutting_down"`)
+
+When the Node process receives `SIGTERM` or `SIGINT`, it fails readiness, stops taking Discord events and Dusk API requests, clears scheduler timers, waits up to 6 seconds for running work, then closes the Discord and database clients and exits `0`. The container entrypoint runs migrations before replacing itself with Node using `exec`; this ensures the runtime process receives the container stop signal. A 9.5 second hard deadline exits `1`. `[runtime] event=shutdown_drain_timeout` reports abandoned work. A reminder send that fails during shutdown leaves its exact `FAILED/errorMessage` claim marker intact and logs `[reminders] event=send_interrupted`; the corrected application retries it after the 2 minute claim lease. A rollback to the previous application version can read the unchanged schema but treats this marker as a terminal failure and will not retry it; restore the corrected version to resume delivery. A crash after Discord accepts the message but before `SENT` persists can still produce a duplicate after Discord's short nonce-dedupe window.
 
 Configured by environment:
 
@@ -623,6 +627,8 @@ Validation failures are fail-closed and should include the rejected boundary: so
 ## FB-002 P4b calculation diagnostics
 
 Composition calculation policy is identified by the immutable, deeply validated `legacy-v1` profile and its policy version inside code; this is diagnostic context, not reference provenance. The shared profile core validates original factual observations before aggregation, rejects contradictory calculation overrides and malformed generic reader values, checks safe count/weight/deviation arithmetic and missing-slot bounds, and centralizes unavailable projection construction so stale target deltas, scores, and recommendations cannot survive failed validation. Auto reports supported status only with finite deviation arithmetic and a safe resolved-plus-added total; Custom clears target-derived fields when its score is unavailable, while Raw retains its intentional null-score behavior. Member-count and unresolved-weight metadata are validated before both allocation and no-missing projection paths, and missing-slot execution is bounded to the 50-member roster contract. It keeps factual observations while reporting target-dependent results as UNKNOWN when normalized target evidence, global integrity, roster evidence, representative evidence, or profile coverage is unavailable. Generic profiles may provide an independent reference/count reader through every projection, scoring, and action-simulation path; advice diagnostics retain calculation identities, grouped swaps use a deterministic populated factual source, display deltas derive from calculation-space counts, display mappings are explicitly unambiguous, and Best Fit uses profile-derived upper bounds to add previously absent supported display buckets. Unavailable action evaluations are excluded from ranked alternatives. Diagnostic native profile/candidate artifacts remain non-authoritative and must never be logged or treated as active targets solely because they contain a profile name or populated counts. P4b does not add persistence, scheduler, source-ingestion, or native activation behavior.
+
+The operator command `native-reference advice-status` also reports `similarShares` (roster count, 10th and 25th percentile, median and 75th percentile of each reference clan's similar share against the others), the live yardstick for the advice health labels. It is computed only on that command, never per request.
 
 `/compo advice` reference decisions log `[compo-reference] status=ELIGIBLE generation=<id> fence=<n> age_days=<n> rosters=<n>` or `status=UNAVAILABLE reason=<code>` once per enabled request; a disabled switch logs nothing. A read failure logs at error level with `reason=reference_load_failed`, a switch change logs `event=activation_changed state=<enabled|disabled>`, and a failed returner lookup logs `[compo-advice] event=cwl_returners_unavailable`; a WAR summary that disagrees with its member rows logs `[compo-advice] event=war_snapshot_inconsistent clan=<tag>`. No player or weight data is logged.
 

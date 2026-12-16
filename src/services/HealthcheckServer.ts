@@ -1,6 +1,9 @@
 import http, { IncomingMessage, ServerResponse } from "node:http";
 import { AddressInfo } from "node:net";
 import os from "node:os";
+import { Status, type Client } from "discord.js";
+
+const DATABASE_CHECK_TIMEOUT_MS = 2_000;
 
 export type HealthSnapshot = {
   checks: {
@@ -10,6 +13,7 @@ export type HealthSnapshot = {
   service: "clashcookies";
   status: "error" | "ok";
   timestamp: string;
+  reason?: "shutting_down" | "starting";
   runtime?: {
     runtime_identity_sha256: string;
     preparation_metadata_sha256: string;
@@ -23,6 +27,8 @@ export type HealthSnapshot = {
 type HealthcheckDependencies = {
   checkDatabase: () => Promise<void>;
   isDiscordReady: () => boolean;
+  isShuttingDown?: () => boolean;
+  isStartupComplete?: () => boolean;
   logger?: Pick<Console, "error" | "log">;
   now?: () => Date;
 };
@@ -79,10 +85,71 @@ function createSnapshot(
   };
 }
 
+/**
+ * Purpose: report gateway readiness per shard. discord.js keeps `client.isReady()` true after a
+ * fatal shard close, so only every expected shard being Ready counts.
+ */
+export function isDiscordGatewayReady(client: Client): boolean {
+  if (!client.isReady()) return false;
+  const configured = client.options.shards;
+  const expected = Array.isArray(configured)
+    ? configured
+    : typeof configured === "number"
+      ? [configured]
+      : [...client.ws.shards.keys()];
+  return (
+    expected.length > 0 &&
+    expected.every((id) => client.ws.shards.get(id)?.status === Status.Ready)
+  );
+}
+
+/** Purpose: bound the database probe so a hung connection reads as not ready. */
+async function checkWithTimeout(check: () => Promise<void>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      check(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("database_check_timeout")),
+          DATABASE_CHECK_TIMEOUT_MS
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function evaluateReadiness(
-  dependencies: Pick<HealthcheckDependencies, "checkDatabase" | "isDiscordReady" | "now">
+  dependencies: Pick<
+    HealthcheckDependencies,
+    "checkDatabase" | "isDiscordReady" | "isShuttingDown" | "isStartupComplete" | "now"
+  >
 ): Promise<HealthSnapshot> {
   const now = dependencies.now ?? (() => new Date());
+  const blockedReason = (): HealthSnapshot["reason"] => {
+    if (dependencies.isShuttingDown?.()) return "shutting_down";
+    if (dependencies.isStartupComplete && !dependencies.isStartupComplete()) return "starting";
+    return undefined;
+  };
+  const blocked = (
+    reason: NonNullable<HealthSnapshot["reason"]>,
+    database: HealthSnapshot["checks"]["database"]
+  ): HealthSnapshot => ({
+    ...createSnapshot(
+      {
+        checks: { database, discord: dependencies.isDiscordReady() ? "ok" : "not_ready" },
+        status: "error",
+      },
+      now
+    ),
+    reason,
+  });
+
+  const initialReason = blockedReason();
+  if (initialReason) return blocked(initialReason, "skipped");
+
   if (!dependencies.isDiscordReady()) {
     return createSnapshot(
       {
@@ -97,7 +164,16 @@ export async function evaluateReadiness(
   }
 
   try {
-    await dependencies.checkDatabase();
+    await checkWithTimeout(dependencies.checkDatabase);
+    // State can change while the database probe is in flight.
+    const lateReason = blockedReason();
+    if (lateReason) return blocked(lateReason, "ok");
+    if (!dependencies.isDiscordReady()) {
+      return createSnapshot(
+        { checks: { database: "ok", discord: "not_ready" }, status: "error" },
+        now
+      );
+    }
     return createSnapshot(
       {
         checks: {
@@ -195,6 +271,8 @@ export function createHealthcheckHandler(dependencies: HealthcheckDependencies) 
       const snapshot = await evaluateReadiness({
         checkDatabase: dependencies.checkDatabase,
         isDiscordReady: dependencies.isDiscordReady,
+        isShuttingDown: dependencies.isShuttingDown,
+        isStartupComplete: dependencies.isStartupComplete,
         now,
       });
       writeJson(

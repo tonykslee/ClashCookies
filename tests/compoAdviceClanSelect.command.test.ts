@@ -70,13 +70,20 @@ describe("handleCompoAdviceClanSelectMenuInteraction", () => {
   });
 
   it.each([
-    ["private", 64, true],
-    ["public", 0, false],
-    ["unknown visibility", undefined, false],
-  ])("names players after a clan switch only on a %s message", async (_label, flags, named) => {
+    ["private", 64],
+    ["public", 0],
+  ])("keeps player names out of the default view after a clan switch on a %s message", async (_label, flags) => {
     vi.spyOn(CompoAdviceService.prototype, "refreshAdvice").mockResolvedValue(
       readyAdvice({
-        reference: { status: "ELIGIBLE", ageDays: 2, rosterCount: 120, totalWeightRange: null },
+        reference: {
+          status: "ELIGIBLE",
+          ageDays: 2,
+          rosterCount: 120,
+          totalWeightRange: null,
+          dataDateIso: "2026-12-10T00:00:00.000Z",
+          publishedAtIso: null,
+          bands: [],
+        },
         completion: {
           status: "UNKNOWN",
           reason: "unknown_weight",
@@ -92,8 +99,9 @@ describe("handleCompoAdviceClanSelectMenuInteraction", () => {
     await handleCompoAdviceClanSelectMenuInteraction(interaction);
 
     const embed = JSON.stringify(interaction.editReply.mock.calls[0]?.[0]?.embeds);
-    expect(embed.includes("Demo Member")).toBe(named);
-    expect(embed.includes("1 member(s)")).toBe(!named);
+    // The default view names no one, whatever the visibility.
+    expect(embed).not.toContain("Demo Member");
+    expect(embed).toContain("Advice withheld");
   });
 
   it("rejects clan switching when the requester does not match", async () => {
