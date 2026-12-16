@@ -37,13 +37,30 @@ describe("ticket availability", () => {
     const types = [{ id: "type-1", label: "Pilot", description: null, emoji: null }];
     const render = (values: Record<string, string>) => {
       const payload = buildTicketPanelPayload(panel, types, env(values));
+      const selector = payload.components[0]!.toJSON().components[0]!;
       return {
-        disabled: payload.components[0]!.toJSON().components[0]!.disabled,
         footer: payload.embeds[0]!.toJSON().footer?.text,
+        selector,
       };
     };
 
-    expect(render({ POLLING_ENV: "prod" })).toEqual({ disabled: true, footer: TICKET_OPENING_UNAVAILABLE_TEXT });
-    expect(render({ POLLING_ENV: "prod", [FLAG]: "true" })).toEqual({ disabled: false, footer: "Pilot testing only." });
+    expect(render({ POLLING_ENV: "prod" })).toEqual({
+      footer: TICKET_OPENING_UNAVAILABLE_TEXT,
+      selector: expect.objectContaining({
+        custom_id: "ticket:open:panel-1",
+        disabled: true,
+        placeholder: TICKET_OPENING_UNAVAILABLE_TEXT,
+        options: [expect.objectContaining({ value: "type-1" })],
+      }),
+    });
+    expect(render({ POLLING_ENV: "prod", [FLAG]: "true" })).toEqual({
+      footer: undefined,
+      selector: expect.objectContaining({
+        custom_id: "ticket:open:panel-1",
+        disabled: false,
+        placeholder: "Choose a ticket type",
+        options: [expect.objectContaining({ value: "type-1" })],
+      }),
+    });
   });
 });
