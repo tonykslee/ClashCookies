@@ -538,6 +538,7 @@ describe("real Docker deployment artifact smoke", () => {
     const suffix = `${process.pid}-${Date.now()}`;
     const distVolume = `clashcookies-test-artifact-dist-${suffix}`;
     const nodeModulesVolume = `clashcookies-test-artifact-node-modules-${suffix}`;
+    const image = process.env.DEPLOY_TEST_IMAGE ?? "node:20-bookworm";
     const repo = process.cwd();
     const deployScript = join(repo, "ops", "deploy", "deploy-prod.sh");
     const fixture = mkdtempSync(join(tmpdir(), "clashcookies-artifact-smoke-"));
@@ -565,7 +566,7 @@ describe("real Docker deployment artifact smoke", () => {
             DEPLOY_PROD_ARTIFACT_TEST_MODE: "1",
             DEPLOY_INTENT_DIR: join(fixture, "attempt-intents"),
             DEPLOY_DIAGNOSTIC_DIR: join(fixture, "diagnostics"),
-            ARTIFACT_IMAGE: "node:20-bookworm",
+            ARTIFACT_IMAGE: image,
           },
           stdio: ["ignore", "pipe", "pipe"],
         },
@@ -582,7 +583,7 @@ describe("real Docker deployment artifact smoke", () => {
           "--rm",
           "-v",
           `${distVolume}:/dist:ro`,
-          "node:20-bookworm",
+          image,
           "bash",
           "-lc",
           "cat /dist/.clashcookies-artifact",
