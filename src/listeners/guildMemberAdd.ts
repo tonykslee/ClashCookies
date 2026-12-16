@@ -1,3 +1,4 @@
+import { runtimeLifecycle } from "../services/RuntimeLifecycle";
 import { Client } from "discord.js";
 import { getTrackedClanRepRoleSyncRuntime } from "../services/TrackedClanRepRoleSyncService";
 
@@ -7,7 +8,7 @@ let isRegistered = false;
 export default (client: Client): void => {
   if (isRegistered) return;
   isRegistered = true;
-  client.on("guildMemberAdd", (member) => {
+  client.on("guildMemberAdd", runtimeLifecycle.intake("guildMemberAdd", (member) => {
     getTrackedClanRepRoleSyncRuntime(client).onMemberJoin(member);
-  });
+  }));
 };

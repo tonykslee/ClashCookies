@@ -28,6 +28,8 @@ export function readyAdvice(overrides: Partial<CompoAdviceReadyResult> = {}): Co
     warSnapshotConsistent: true,
     playerNames: {},
     refreshLine: "RAW Data last refreshed: <t:1709900000:F>",
+    memberWeights: [],
+    target: null,
     ...overrides,
   };
 }

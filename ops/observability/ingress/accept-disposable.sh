@@ -13,6 +13,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../../.." && pwd)"
+source "$repo/ops/observability/scripts/disposable-ci-guest.sh"
 driver_image="${DRIVER_IMAGE:-node:24-alpine}"
 hold="${BROWSER_HOLD:-}"
 id="dusk-logs-accept-$$-$RANDOM"
@@ -108,7 +109,11 @@ trap cleanup EXIT
 docker network create "$id-app" >/dev/null
 docker network create --internal "$id-edge" >/dev/null
 if ! docker image inspect clashcookies-grafana:13.4.0-victorialogs-0.35.0 >/dev/null 2>&1; then
-  "${observability[@]}" build grafana >/dev/null
+  ci_build=()
+  if is_clashcookies_ci_guest; then
+    ci_build=(-f "$repo/ops/observability/scripts/compose.disposable-ci-build.yml")
+  fi
+  "${observability[@]}" "${ci_build[@]}" build grafana >/dev/null
 fi
 "${observability[@]}" up -d --no-build victoria-logs grafana >/dev/null
 "${ingress[@]}" up -d caddy >/dev/null

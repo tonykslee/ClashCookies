@@ -1,3 +1,4 @@
+import { runtimeLifecycle } from "./RuntimeLifecycle";
 import { type Client } from "discord.js";
 import { dozzleLog } from "../helper/dozzleLogger";
 import { formatError } from "../helper/formatError";
@@ -76,13 +77,13 @@ export class RosterLifecycleSchedulerService {
       return { started: false, reason: "already_started" };
     }
 
-    void this.runCycle().catch((error) => {
+    void runtimeLifecycle.run(() => this.runCycle()).catch((error) => {
       dozzleLog.error(
         `[roster-lifecycle] event=startup_cycle_failed failure_code=ROSTER_LIFECYCLE_CYCLE_FAILED error=${formatError(error)}`,
       );
     });
-    this.timer = setInterval(() => {
-      void this.runCycle().catch((error) => {
+    this.timer = runtimeLifecycle.setInterval(() => {
+      void runtimeLifecycle.run(() => this.runCycle()).catch((error) => {
         dozzleLog.error(
           `[roster-lifecycle] event=interval_cycle_failed failure_code=ROSTER_LIFECYCLE_CYCLE_FAILED error=${formatError(error)}`,
         );

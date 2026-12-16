@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { ReminderType } from "@prisma/client";
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, Client } from "discord.js";
 import type { ClanWar } from "../../generated/coc-api";
@@ -73,6 +74,19 @@ type ConfirmedWarHeadline = {
 
 const MAX_REMINDER_MESSAGES = 3;
 
+/**
+ * Purpose: give one reminder message a stable nonce so Discord returns the original instead of
+ * posting again when a recovered claim resends within its short nonce window.
+ */
+function buildReminderMessageNonce(input: ReminderDispatchInput, index: number): string {
+  return createHash("sha256")
+    .update(
+      [input.reminderId, input.clanTag, input.eventIdentity, input.offsetSeconds, index].join("|"),
+    )
+    .digest("hex")
+    .slice(0, 24);
+}
+
 /** Purpose: send one reminder message sequence to configured channels with deterministic type-aware content. */
 export class ReminderDispatchService {
   private resolvedDefaultCoCService = false;
@@ -104,9 +118,11 @@ export class ReminderDispatchService {
         };
       }
       let firstMessageId: string | null = null;
-      for (const content of contents) {
+      for (const [index, content] of contents.entries()) {
         const sent = await channel.send({
           content: content.content,
+          nonce: buildReminderMessageNonce(input, index),
+          enforceNonce: true,
           allowedMentions: {
             parse: ["users"],
           },

@@ -1,3 +1,4 @@
+import { runtimeLifecycle } from "../RuntimeLifecycle";
 import { recordFetchEvent, runFetchTelemetryBatch } from "../../helper/fetchTelemetry";
 import { formatError } from "../../helper/formatError";
 import { SteadyStateLogGate } from "../../helper/steadyStateLogGate";
@@ -150,8 +151,8 @@ export class FwaFeedSchedulerService {
   start(): void {
     if (this.config.clansEnabled) {
       this.runWithJitter(() => this.runClansJob());
-      setInterval(() => {
-        this.runClansJob().catch((error) => {
+      runtimeLifecycle.setInterval(() => {
+        runtimeLifecycle.run(() => this.runClansJob()).catch((error) => {
           console.error(`[fwa-feed] clans interval failed: ${formatError(error)}`);
         });
       }, this.config.clansIntervalMs);
@@ -162,8 +163,8 @@ export class FwaFeedSchedulerService {
 
     if (this.config.clanMembersEnabled) {
       this.runWithJitter(() => this.runTrackedClanMembersJob());
-      setInterval(() => {
-        this.runTrackedClanMembersJob().catch((error) => {
+      runtimeLifecycle.setInterval(() => {
+        runtimeLifecycle.run(() => this.runTrackedClanMembersJob()).catch((error) => {
           console.error(`[fwa-feed] clan-members interval failed: ${formatError(error)}`);
         });
       }, this.config.clanMembersIntervalMs);
@@ -174,8 +175,8 @@ export class FwaFeedSchedulerService {
 
     if (this.config.warMembersSweepEnabled) {
       this.runWithJitter(() => this.runWarMembersSweepJob());
-      setInterval(() => {
-        this.runWarMembersSweepJob().catch((error) => {
+      runtimeLifecycle.setInterval(() => {
+        runtimeLifecycle.run(() => this.runWarMembersSweepJob()).catch((error) => {
           console.error(`[fwa-feed] war-members sweep interval failed: ${formatError(error)}`);
         });
       }, this.config.sweepTickIntervalMs);
@@ -186,8 +187,8 @@ export class FwaFeedSchedulerService {
 
     if (this.config.trackedClanWarsWatchEnabled) {
       this.runWithJitter(() => this.runTrackedClanWarsWatchJob());
-      setInterval(() => {
-        this.runTrackedClanWarsWatchJob().catch((error) => {
+      runtimeLifecycle.setInterval(() => {
+        runtimeLifecycle.run(() => this.runTrackedClanWarsWatchJob()).catch((error) => {
           console.error(`[fwa-feed] tracked clan wars watch interval failed: ${formatError(error)}`);
         });
       }, this.config.trackedClanWarsWatchTickMs);
@@ -198,8 +199,8 @@ export class FwaFeedSchedulerService {
 
     if (this.config.globalClanWarsSweepEnabled) {
       this.runWithJitter(() => this.runGlobalClanWarsSweepJob());
-      setInterval(() => {
-        this.runGlobalClanWarsSweepJob().catch((error) => {
+      runtimeLifecycle.setInterval(() => {
+        runtimeLifecycle.run(() => this.runGlobalClanWarsSweepJob()).catch((error) => {
           console.error(`[fwa-feed] global clan wars sweep interval failed: ${formatError(error)}`);
         });
       }, this.config.sweepTickIntervalMs);
@@ -504,14 +505,14 @@ export class FwaFeedSchedulerService {
   private runWithJitter(run: () => Promise<void>): void {
     const jitterMs = this.config.jitterMs;
     if (jitterMs <= 0) {
-      run().catch((error) => {
+      runtimeLifecycle.run(run).catch((error) => {
         console.error(`[fwa-feed] startup run failed: ${formatError(error)}`);
       });
       return;
     }
     const delayMs = Math.floor(Math.random() * jitterMs);
-    setTimeout(() => {
-      run().catch((error) => {
+    runtimeLifecycle.setTimeout(() => {
+      runtimeLifecycle.run(run).catch((error) => {
         console.error(`[fwa-feed] startup jitter run failed: ${formatError(error)}`);
       });
     }, delayMs);

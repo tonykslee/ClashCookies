@@ -12,6 +12,7 @@ Read [ranked priorities](docs/core-priorities.md) and [canonical development wor
 - Preserve one authoritative state owner; active runtime owns polling/writes, mirror only guarded snapshot sync. Preserve existing behavior, deterministic/idempotent delivery, DB-first hot paths and bounded queries/polling. Unknown or conflicting evidence stays UNKNOWN.
 - Do not silently expand scope, redesign architecture, weaken tests, bypass hooks, expose secrets or private Discord data, or perform unauthorized production, currency, migration, backup or deployment operations. Surface material conflicts.
 - Distinguish proposed, agreed, implemented, tested, merged, deployed and production-verified. CI alone is not acceptance.
+- Define observable acceptance criteria before implementation; call work verified only with evidence that the intended consumer behavior works. Prefer deterministic checks for recurring failures and state pending or blocked verification explicitly. See the canonical [verification workflow](docs/ai-development-workflow.md#3-verification-and-completion).
 
 ## Context routing (load affected sections and dependencies)
 
@@ -23,6 +24,6 @@ Read [ranked priorities](docs/core-priorities.md) and [canonical development wor
 | Economy or alliance transfers | [Economy roadmap](docs/roadmaps/dusk-economy.md), [reward evidence](docs/diagnostics/dusk-reward-evidence.md), [historical simulation](docs/diagnostics/dusk-historical-earnings-simulation.md), newer relevant diagnostics and [workflow details](docs/ai-development-details.md) economy section |
 | Runtime, schedulers, telemetry, migration | Relevant architecture, [observability](docs/observability.md), engineering standards and workflow details validation/operations sections |
 | Deployment, VM, backup, production data | [Deployment](docs/deployment.md), applicable runbooks, [backup roadmap](docs/roadmaps/production-backup-readiness.md), workflow details operations section; verify actual evidence and authorization |
-| Git, publication, CI, screenshots, Windows tooling | Applicable [workflow details](docs/ai-development-details.md) sections before action |
+| Git, publication, CI, screenshots, Windows tooling | Applicable [workflow details](docs/ai-development-details.md) sections before action; [GitHub restoration checkpoint](docs/github-restoration.md) for current provider/release gates; [CI/CD plan](docs/ci-cd-plan.md) is historical GitLab recovery evidence |
 
 Architecture contracts govern intended invariants, issues govern scoped outcomes, code/tests and observed evidence establish actual behavior. History is context, not current authority. Expand retrieval when cross-domain dependencies, ambiguity or risk warrant it. Never infer that an unread relevant contract is satisfied.

@@ -1,3 +1,4 @@
+import { runtimeLifecycle } from "../services/RuntimeLifecycle";
 import { Client, Message, PartialMessage } from "discord.js";
 import { formatError } from "../helper/formatError";
 import { trackedMessageService } from "../services/TrackedMessageService";
@@ -23,7 +24,7 @@ export default (client: Client): void => {
 
   isRegistered = true;
 
-  client.on("messageDelete", async (message) => {
+  client.on("messageDelete", runtimeLifecycle.intake("messageDelete", async (message) => {
     try {
       const fullMessage = await materializeMessage(message);
       if (!fullMessage?.id) return;
@@ -31,5 +32,5 @@ export default (client: Client): void => {
     } catch (err) {
       console.error(`messageDelete failed: ${formatError(err)}`);
     }
-  });
+  }));
 };

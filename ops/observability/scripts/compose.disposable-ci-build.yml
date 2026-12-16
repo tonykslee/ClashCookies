@@ -1,0 +1,9 @@
+# Build-time access to the proxy on the disposable Linux guest's loopback.
+services:
+  grafana:
+    build:
+      network: host
+      entitlements:
+        - network.host
+      args:
+        HTTPS_PROXY: http://127.0.0.1:3128

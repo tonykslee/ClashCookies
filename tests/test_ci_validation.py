@@ -1,4 +1,5 @@
 import json
+import hashlib
 import os
 import re
 import shutil
@@ -457,6 +458,33 @@ class StandardCiWorkflowTests(unittest.TestCase):
         self.assertNotIn("CI_VITEST_EXCLUDE", step)
         self.assertIn("process.env.CI_VITEST_EXCLUDE", (ROOT / "vitest.config.ts").read_text(encoding="utf-8"))
 
+    def test_docker_images_are_acquired_once_and_consumed_without_fallback_pulls(self):
+        ci_workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        ci_steps = ci_jobs()["docker-lifecycle"][1]
+        self.assertIn("docker pull \"$DEPLOY_TEST_IMAGE\"", ci_steps["Acquire wrapper lifecycle test image"])
+        self.assertIn("DEPLOY_TEST_IMAGE: ${{ vars.DEPLOY_TEST_IMAGE || 'node:20-bookworm' }}", ci_steps["Acquire wrapper lifecycle test image"])
+        self.assertIn("DEPLOY_TEST_IMAGE: ${{ vars.DEPLOY_TEST_IMAGE || 'node:20-bookworm' }}", ci_steps["Run production wrapper lifecycle tests"])
+        self.assertEqual(ci_workflow.count("docker pull \"$DEPLOY_TEST_IMAGE\""), 1)
+
+        docker_tests = (ROOT / DOCKER_TEST).read_text(encoding="utf-8")
+        self.assertNotIn('["pull", image]', docker_tests)
+        self.assertEqual(docker_tests.count('"--pull=never"'), docker_tests.count('"run"'))
+        self.assertIn('process.env.DEPLOY_TEST_IMAGE ?? "node:20-bookworm"', docker_tests)
+
+        runtime_workflow = (ROOT / ".github/workflows/runtime-artifact.yml").read_text(encoding="utf-8")
+        public_job = runtime_workflow.split("  public-lifecycle-integration:", 1)[1].split("\n  ssh-delivery-retention-integration:", 1)[0]
+        self.assertEqual(public_job.count("docker pull --platform \"$RUNTIME_ARTIFACT_PLATFORM\" \"$RUNTIME_ARTIFACT_IMAGE\""), 1)
+        prepare_step = public_job.split("      - name: Prepare isolated integration runner", 1)[1].split("      - name:", 1)[0]
+        self.assertIn("docker image inspect \"$RUNTIME_ARTIFACT_IMAGE\" --format '{{.Os}}/{{.Architecture}}'", prepare_step)
+        self.assertIn("test \"$(docker image inspect", prepare_step)
+        self.assertIn("bash ./scripts/prepare-runtime-artifact-integration.sh", prepare_step)
+        self.assertNotIn("Acquire pinned lifecycle runtime image", public_job)
+        self.assertEqual(runtime_workflow.count("docker pull --platform \"$RUNTIME_ARTIFACT_PLATFORM\" \"$RUNTIME_ARTIFACT_IMAGE\""), 3)
+
+        docker_boundary = (ROOT / "tests/helpers/docker-test-image-boundary.sh").read_text(encoding="utf-8")
+        self.assertIn('DEPLOY_PROD_ARTIFACT_TEST_MODE:-0', docker_boundary)
+        self.assertIn('exec "$real_docker" run --pull=never', docker_boundary)
+
     def test_parallel_build_matches_the_package_build_script(self):
         scripts = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["scripts"]
         self.assertEqual(scripts["build"], "prisma generate && node scripts/compile-typescript.js")
@@ -577,9 +605,121 @@ class AggregateWorkflowDecisionTests(unittest.TestCase):
         self.assertIn("test_real_public_lifecycle_migration_interruption_reconciles", runtime)
         self.assertIn("test_real_public_lifecycle_activate_and_restart_with_signed_fixture", runtime)
         self.assertIn("test_real_public_lifecycle_historical_raid_noop_restart_and_legacy_rollback", runtime)
-        self.assertLess(runtime.index("CC_PUBLIC_LIFECYCLE_DATABASE_URL"), runtime.index("CC_RAID_NOOP_DATABASE_URL"))
-        self.assertIn("CC_PUBLIC_LIFECYCLE_DATABASE_URL", runtime)
-        self.assertIn("CC_RAID_NOOP_DATABASE_URL", runtime)
+
+    def test_deployment_lifecycle_changes_select_named_gitlab_linux_integration(self):
+        for path in (
+            "scripts/durable_artifact_retention.py",
+            "scripts/durable_activation_transaction.py",
+            "scripts/immutable_runtime_lifecycle.py",
+            "scripts/deploy_prod.py",
+            "tests/test_durable_activation_transaction_integration.py",
+            "tests/test_durable_artifact_retention.py",
+            "scripts/verify_runtime_build_dependencies.py",
+            "tests/test_runtime_build_dependencies.py",
+        ):
+            value = classify_entries([("M", [path])])
+            self.assertEqual(value["integrationProfile"], ci_validation.FULL_INTEGRATION_PROFILE, path)
+            self.assertTrue(ci_validation.deployment_lifecycle_path(path), path)
+        self.assertFalse(ci_validation.deployment_lifecycle_path("src/helper/clashTag.ts"))
+        self.assertTrue(ci_validation.deployment_lifecycle_path("docs/ci-cd-plan.md"))
+
+        verifier = (ROOT / "scripts/verify-ci.sh").read_text(encoding="utf-8")
+        selector = (ROOT / "scripts/gitlab-lifecycle-select.sh").read_text(encoding="utf-8")
+        self.assertIn("requires-deployment-lifecycle", selector)
+        self.assertNotIn("CC_DEPLOYMENT_LIFECYCLE_ONLY", selector)
+        lifecycle = (ROOT / "scripts/verify-deployment-lifecycle.sh").read_text(encoding="utf-8")
+        for name in (
+            "test_post_activation_rollback_restores_prior_previous_known_good_pointer",
+            "test_unknown_or_conflicting_material_is_retained",
+            "test_missing_state_requires_explicit_initialization_and_existing_material_is_not_adopted",
+            "test_real_existing_schema_baseline_and_repeated_deployment",
+            "test_real_docker_historical_failure_and_rename_idempotence",
+            "test_real_coordinator_reconciliation_and_interrupted_rollback",
+            "test_real_coordinator_subprocess_termination_at_journal_boundaries",
+            "test_real_coordinator_failed_rollback_recovers_with_same_authority",
+            "test_real_coordinator_three_successive_activations_and_subsequent_rollback",
+            "test_real_public_lifecycle_incompatible_rollback_reaches_migration_boundary",
+            "test_real_public_lifecycle_migration_interruption_reconciles",
+            "test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback",
+        ):
+            self.assertIn(name, lifecycle)
+        self.assertIn("CC_REAL_RECEIVER=1", lifecycle)
+        self.assertIn("CC_REAL_RUNTIME_LIFECYCLE=1", lifecycle)
+        self.assertIn("CC_REAL_MIGRATION_REHEARSAL=1", lifecycle)
+        self.assertIn("run_required_unittest.py", lifecycle)
+        artifact_job = (ROOT / "scripts/gitlab-lifecycle-artifact.sh").read_text(encoding="utf-8")
+        self.assertIn("verify_runtime_build_dependencies.py", artifact_job)
+
+        builder = (ROOT / "scripts/build-runtime-artifact.sh").read_text(encoding="utf-8")
+        for option in ("--prepared-node-modules", "--node-modules-abi", "--network none"):
+            self.assertIn(option, builder)
+        self.assertIn("schema-engine-debian-openssl-3.0.x", builder)
+        self.assertIn("libquery_engine-debian-openssl-3.0.x.so.node", builder)
+
+        gitlab_ci = (ROOT / ".gitlab-ci.yml").read_text(encoding="utf-8")
+        self.assertIn("gitlab-lifecycle-select.sh", gitlab_ci)
+        self.assertNotIn("CC_DEPLOYMENT_LIFECYCLE_ONLY", gitlab_ci)
+
+    def test_deployment_lifecycle_selection_is_risk_scoped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, run, commit = git_repository(directory)
+            base = commit("README.md", "base\n")
+            ordinary = commit("src/helper/clashTag.ts", "export const value = 1;\n")
+            self.assertFalse(ci_validation.requires_deployment_lifecycle_integration(root, base, ordinary))
+            lifecycle = commit("scripts/immutable_runtime_lifecycle.py", "# lifecycle\n")
+            self.assertTrue(ci_validation.requires_deployment_lifecycle_integration(root, ordinary, lifecycle))
+            ci_plan = commit("docs/ci-cd-plan.md", "CI lifecycle contract changed\n")
+            self.assertEqual(ci_validation.verification_profile(root, "feature", lifecycle, ci_plan), "full")
+            self.assertTrue(ci_validation.requires_deployment_lifecycle_integration(root, lifecycle, ci_plan))
+
+    def test_required_unittest_runner_rejects_gated_skip(self):
+        environment = dict(os.environ)
+        environment.pop("CC_REAL_MIGRATION_REHEARSAL", None)
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/run_required_unittest.py"),
+             "tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_real_existing_schema_baseline_and_repeated_deployment"],
+            cwd=ROOT, env=environment, capture_output=True, text=True, check=False, timeout=30,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("may not be skipped", result.stderr)
+
+    def test_gitlab_lifecycle_fixture_is_byte_bound_and_development_only(self):
+        import importlib.util
+
+        path = ROOT / "scripts/prepare-deployment-lifecycle-fixture.py"
+        spec = importlib.util.spec_from_file_location("deployment_lifecycle_fixture", path)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            artifact_root = root / "artifact"
+            artifact_root.mkdir()
+            output_root = root / "fixture"
+            source_sha = "a" * 40
+            archive_name = f"clashcookies-runtime-{source_sha}.tar.gz"
+            archive = artifact_root / archive_name
+            archive.write_bytes(b"synthetic exact-head runtime archive")
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            (artifact_root / f"{archive_name}.sha256").write_text(f"{digest}  {archive_name}\n", encoding="utf-8")
+            (artifact_root / f"{archive_name}.manifest.json").write_text(json.dumps({
+                "source": {"gitSha": source_sha},
+                "artifact": {"name": archive_name, "artifactClass": "development-runtime-evidence"},
+                "identity": {"deployableRelease": False},
+            }), encoding="utf-8")
+
+            service_zip, identity_path = helper.prepare(artifact_root, output_root, source_sha)
+            identity = json.loads(identity_path.read_text(encoding="utf-8"))
+            self.assertTrue(service_zip.is_file())
+            self.assertEqual(identity["source_sha"], source_sha)
+            self.assertEqual(identity["archive_sha256"], digest)
+            self.assertEqual(identity["artifact_class"], "development-runtime-evidence")
+            extracted = helper.verify_and_extract(service_zip, identity_path, root / "reused", source_sha)
+            self.assertEqual(extracted.read_bytes(), archive.read_bytes())
+            with self.assertRaisesRegex(ValueError, "fixture service ZIP does not match its identity"):
+                identity_path.write_text(json.dumps({**identity, "artifact_service_zip_sha256": "0" * 64}), encoding="utf-8")
+                helper.verify_and_extract(service_zip, identity_path, root / "rejected", source_sha)
 
 
 LIFECYCLE_PREFIX = "tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests."

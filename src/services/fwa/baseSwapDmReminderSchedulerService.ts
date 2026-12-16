@@ -1,3 +1,4 @@
+import { runtimeLifecycle } from "../RuntimeLifecycle";
 import { warStartupReconciliationGate } from "../WarStartupReconciliationGate";
 import { type Client } from "discord.js";
 import { prisma } from "../../prisma";
@@ -608,13 +609,13 @@ export class FwaBaseSwapDmReminderSchedulerService {
       return { started: false, reason: "already_started" };
     }
 
-    void this.runCycle().catch((err) => {
+    void runtimeLifecycle.run(() => this.runCycle()).catch((err) => {
       dozzleLog.error(
         `[fwa base-swap dm-reminder] immediate_cycle_failed error=${formatError(err)}`,
       );
     });
-    this.timer = setInterval(() => {
-      void this.runCycle().catch((err) => {
+    this.timer = runtimeLifecycle.setInterval(() => {
+      void runtimeLifecycle.run(() => this.runCycle()).catch((err) => {
         dozzleLog.error(
           `[fwa base-swap dm-reminder] interval_cycle_failed error=${formatError(err)}`,
         );
