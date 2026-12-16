@@ -1,3 +1,4 @@
+import { runtimeLifecycle } from "../services/RuntimeLifecycle";
 import { warStartupReconciliationGate } from "../services/WarStartupReconciliationGate";
 import {
   ApplicationCommandOptionType,
@@ -1244,9 +1245,9 @@ export default (client: Client, cocService: CoCService): void => {
 
     startupPhase = "recruitment_reminders";
     await markStartupPhase(startupPhase, { pollingMode });
-    await runRecruitmentReminders();
-    setInterval(() => {
-      runRecruitmentReminders().catch((err) => {
+    await runtimeLifecycle.run(runRecruitmentReminders);
+    runtimeLifecycle.setInterval(() => {
+      runtimeLifecycle.run(runRecruitmentReminders).catch((err) => {
         console.error(`[recruitment] reminder interval failed: ${formatError(err)}`);
       });
     }, RECRUITMENT_REMINDER_INTERVAL_MS);
@@ -1293,9 +1294,9 @@ export default (client: Client, cocService: CoCService): void => {
       });
     };
 
-    await runRecruitmentRuleReminders();
-    setInterval(() => {
-      runRecruitmentRuleReminders().catch((err) => {
+    await runtimeLifecycle.run(runRecruitmentRuleReminders);
+    runtimeLifecycle.setInterval(() => {
+      runtimeLifecycle.run(runRecruitmentRuleReminders).catch((err) => {
         console.error(`[recruitment-reminder] interval failed: ${formatError(err)}`);
       });
     }, RECRUITMENT_RULE_REMINDER_INTERVAL_MS);
@@ -1336,9 +1337,9 @@ export default (client: Client, cocService: CoCService): void => {
 
     startupPhase = "deferment_reminders";
     await markStartupPhase(startupPhase, { pollingMode });
-    await runDefermentReminders();
-    setInterval(() => {
-      runDefermentReminders().catch((err) => {
+    await runtimeLifecycle.run(runDefermentReminders);
+    runtimeLifecycle.setInterval(() => {
+      runtimeLifecycle.run(runDefermentReminders).catch((err) => {
         console.error(`[defer] reminder interval failed: ${formatError(err)}`);
       });
     }, DEFERMENT_REMINDER_INTERVAL_MS);
@@ -1464,9 +1465,11 @@ export default (client: Client, cocService: CoCService): void => {
         console.error(`[tracked-messages] heatmapref failed: ${formatError(err)}`);
       }
       // Deliberately not awaited: an evaluation must not hold up the sweep or the legacy rebuild.
-      void pollCycleGuard
-        .run("heatmapref_native_regen", () =>
-          nativeHeatMapRefRegeneration.runTick({ guildId, pollingMode: activePollingEnabled ? "active" : "mirror" }),
+      void runtimeLifecycle
+        .run(() =>
+          pollCycleGuard.run("heatmapref_native_regen", () =>
+            nativeHeatMapRefRegeneration.runTick({ guildId, pollingMode: activePollingEnabled ? "active" : "mirror" }),
+          ),
         )
         .catch((err) => {
           console.error(`[heatmapref-native] tick_failed error=${formatError(err)}`);
@@ -1503,9 +1506,9 @@ export default (client: Client, cocService: CoCService): void => {
 
     startupPhase = "tracked_message_sweep";
     await markStartupPhase(startupPhase, { pollingMode });
-    await runTrackedMessageSweep();
-    setInterval(() => {
-      runTrackedMessageSweep().catch((err) => {
+    await runtimeLifecycle.run(runTrackedMessageSweep);
+    runtimeLifecycle.setInterval(() => {
+      runtimeLifecycle.run(runTrackedMessageSweep).catch((err) => {
         console.error(`[tracked-messages] interval failed: ${formatError(err)}`);
       });
     }, TRACKED_MESSAGE_SWEEP_INTERVAL_MS);
@@ -1749,7 +1752,7 @@ export default (client: Client, cocService: CoCService): void => {
       setNextNotifyRefreshAtMs(Date.now() + warEventPollMs);
       setNextWarMailRefreshAtMs(Date.now() + warEventPollMs);
       const startWarEventPoll = (trigger: "startup" | "interval") => {
-        runWarEventPoll(Date.now()).catch((err) => {
+        runtimeLifecycle.run(() => runWarEventPoll(Date.now())).catch((err) => {
           if (isCoCQueueSkippedError(err)) {
             console.warn(`[war-events] poll_skipped reason=${err.message}`);
             return;
@@ -1760,7 +1763,7 @@ export default (client: Client, cocService: CoCService): void => {
       // Not awaited: later schedulers read persisted state and must not wait on collection.
       // pollCycleGuard keeps the first interval tick from overlapping a still-running first poll.
       startWarEventPoll("startup");
-      setInterval(() => {
+      runtimeLifecycle.setInterval(() => {
         setNextNotifyRefreshAtMs(Date.now() + warEventPollMs);
         setNextWarMailRefreshAtMs(Date.now() + warEventPollMs);
         startWarEventPoll("interval");
@@ -2162,9 +2165,9 @@ export default (client: Client, cocService: CoCService): void => {
         }
       };
 
-      await runMirrorSyncCycle("startup");
-      setInterval(() => {
-        runMirrorSyncCycle("scheduled").catch((err) => {
+      await runtimeLifecycle.run(() => runMirrorSyncCycle("startup"));
+      runtimeLifecycle.setInterval(() => {
+        runtimeLifecycle.run(() => runMirrorSyncCycle("scheduled")).catch((err) => {
           console.error(`[mirror-sync] event=scheduled_failed error=${formatError(err)}`);
         });
       }, mirrorSyncIntervalMs);
@@ -2283,6 +2286,7 @@ export default (client: Client, cocService: CoCService): void => {
     }
 
     await markStartupComplete({ pollingMode });
+    runtimeLifecycle.markStartupComplete();
     console.log("ClashCookies is online");
     } catch (err) {
       await markStartupFailed(err, { phase: startupPhase });

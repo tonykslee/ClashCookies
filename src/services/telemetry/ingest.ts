@@ -1,3 +1,4 @@
+import { runtimeLifecycle } from "../RuntimeLifecycle";
 import { randomUUID } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../prisma";
@@ -282,8 +283,8 @@ export class TelemetryIngestService {
   /** Purpose: begin periodic aggregate flushes from in-memory rollups to the database. */
   startAutoFlush(): void {
     if (this.flushIntervalHandle) return;
-    this.flushIntervalHandle = setInterval(() => {
-      this.flush().catch((err) => {
+    this.flushIntervalHandle = runtimeLifecycle.setInterval(() => {
+      runtimeLifecycle.run(() => this.flush()).catch((err) => {
         dozzleLog.warn(`[telemetry-v2] flush failed error=${String((err as Error)?.message ?? err)}`);
       });
     }, this.flushIntervalMs);

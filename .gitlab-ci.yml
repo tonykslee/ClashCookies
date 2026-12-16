@@ -1,0 +1,145 @@
+workflow:
+  auto_cancel:
+    on_new_commit: interruptible
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "dev"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "main" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME == "dev" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID'
+    - if: '$CI_PIPELINE_SOURCE == "push" && ($CI_COMMIT_BRANCH == "dev" || $CI_COMMIT_BRANCH == "main")'
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && ($CI_COMMIT_BRANCH == "dev" || $CI_COMMIT_BRANCH == "main")'
+    - when: never
+
+variables:
+  GIT_DEPTH: "0"
+
+stages:
+  - standard
+  - lifecycle-artifact
+  - lifecycle
+
+.verify:
+  stage: standard
+  interruptible: true
+  timeout: 40m
+  script:
+    - bash scripts/gitlab-verify.sh
+  cache:
+    when: always
+    key:
+      files:
+        - yarn.lock
+      prefix: "yarn1-node20-linux-amd64-$CI_JOB_NAME"
+    paths:
+      - .ci-yarn-mirror/
+
+verify-review:
+  extends: .verify
+  tags: [clashcookies-review]
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+
+gitlab-lifecycle-select:
+  stage: standard
+  interruptible: true
+  tags: ["$CC_LIFECYCLE_RUNNER_TAG"]
+  variables:
+    CC_LIFECYCLE_RUNNER_TAG: clashcookies-review
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "schedule"'
+      variables:
+        CC_LIFECYCLE_RUNNER_TAG: clashcookies-protected
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  script:
+    - bash scripts/gitlab-lifecycle-select.sh
+  artifacts:
+    reports:
+      dotenv: lifecycle.env
+    expire_in: 2 days
+
+gitlab-lifecycle-artifact:
+  stage: lifecycle-artifact
+  interruptible: true
+  timeout: 40m
+  cache:
+    when: always
+    key:
+      files:
+        - yarn.lock
+      prefix: "yarn1-node20-linux-amd64-$CC_LIFECYCLE_CACHE_PROFILE"
+    paths:
+      - .ci-yarn-mirror/
+  tags: ["$CC_LIFECYCLE_RUNNER_TAG"]
+  variables:
+    CC_LIFECYCLE_RUNNER_TAG: clashcookies-review
+    CC_LIFECYCLE_CACHE_PROFILE: verify-review
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "schedule"'
+      variables:
+        CC_LIFECYCLE_RUNNER_TAG: clashcookies-protected
+        CC_LIFECYCLE_CACHE_PROFILE: verify-protected
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  needs:
+    - job: gitlab-lifecycle-select
+      artifacts: true
+    - job: verify-review
+      artifacts: false
+      optional: true
+    - job: verify-protected
+      artifacts: false
+      optional: true
+  script:
+    - bash scripts/gitlab-lifecycle-artifact.sh
+  artifacts:
+    paths:
+      - lifecycle-artifact/
+    expire_in: 2 days
+
+.gitlab-lifecycle-group:
+  stage: lifecycle
+  interruptible: true
+  timeout: 40m
+  tags: ["$CC_LIFECYCLE_RUNNER_TAG"]
+  variables:
+    CC_LIFECYCLE_RUNNER_TAG: clashcookies-review
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "schedule"'
+      variables:
+        CC_LIFECYCLE_RUNNER_TAG: clashcookies-protected
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  needs:
+    - job: gitlab-lifecycle-artifact
+      artifacts: true
+  script:
+    - test "$(git rev-parse HEAD)" = "$CI_COMMIT_SHA"
+    - if [[ -f "$CI_PROJECT_DIR/lifecycle-artifact/not-required" ]]; then test "$(cat "$CI_PROJECT_DIR/lifecycle-artifact/not-required")" = "$CI_COMMIT_SHA"; echo "Lifecycle group not selected for this risk profile"; exit 0; fi
+    - CC_LIFECYCLE_ARTIFACT_ROOT="$CI_PROJECT_DIR/lifecycle-artifact" bash scripts/verify-deployment-lifecycle.sh "$CI_COMMIT_SHA" "$CI_PROJECT_DIR/lifecycle-scratch" "$CC_LIFECYCLE_GROUP"
+
+gitlab-lifecycle-state-runtime:
+  extends: .gitlab-lifecycle-group
+  variables:
+    CC_LIFECYCLE_GROUP: state-runtime
+
+gitlab-lifecycle-coordinator:
+  extends: .gitlab-lifecycle-group
+  variables:
+    CC_LIFECYCLE_GROUP: coordinator
+
+gitlab-lifecycle-migration-baseline:
+  extends: .gitlab-lifecycle-group
+  variables:
+    CC_LIFECYCLE_GROUP: migration-baseline
+
+gitlab-lifecycle-migration-rollback:
+  extends: .gitlab-lifecycle-group
+  variables:
+    CC_LIFECYCLE_GROUP: migration-rollback
+
+gitlab-lifecycle-migration-activation:
+  extends: .gitlab-lifecycle-group
+  variables:
+    CC_LIFECYCLE_GROUP: migration-activation
+
+verify-protected:
+  extends: .verify
+  tags: [clashcookies-protected]
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "schedule"'
