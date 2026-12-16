@@ -851,6 +851,13 @@ jobs:
       - name: Require supported official GitHub CLI verifier
         run: test "$("$GH_ATTESTATION_CLI" version | awk 'NR == 1 { print $3 }')" = "$GH_ATTESTATION_CLI_VERSION"
 
+      - name: Acquire pinned lifecycle runtime image
+        if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
+        run: |
+          set -euo pipefail
+          docker pull --platform "$RUNTIME_ARTIFACT_PLATFORM" "$RUNTIME_ARTIFACT_IMAGE"
+          test "$(docker image inspect "$RUNTIME_ARTIFACT_IMAGE" --format '{{.Os}}/{{.Architecture}}')" = "$RUNTIME_ARTIFACT_PLATFORM"
+
       - name: Prepare isolated integration runner
         if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
         env:
@@ -899,7 +906,6 @@ jobs:
         if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
         run: |
           set -euo pipefail
-          docker pull --platform "$RUNTIME_ARTIFACT_PLATFORM" "$RUNTIME_ARTIFACT_IMAGE"
           baseline_schema="$RUNNER_TEMP/migration-baseline.prisma"
           git show 14a4f1b88c60ba657f4e5e0202c3d8c8b5591e09^:prisma/schema.prisma > "$baseline_schema"
           test -s "$baseline_schema"
@@ -1070,7 +1076,6 @@ jobs:
           test "$CC_REAL_RECEIVER" = 1
           test "$CC_RECEIVER_NETWORK_DISABLED" = 1
           export CC_REAL_RUNTIME_LIFECYCLE=1
-          docker pull --platform "$RUNTIME_ARTIFACT_PLATFORM" "$RUNTIME_ARTIFACT_IMAGE"
           case "$LIFECYCLE_SCENARIO" in
             migration-activation)
               python -m unittest \
@@ -1095,7 +1100,6 @@ jobs:
           test "$CC_REAL_RECEIVER" = 1
           test "$CC_RECEIVER_NETWORK_DISABLED" = 1
           export CC_REAL_RUNTIME_LIFECYCLE=1
-          docker pull --platform "$RUNTIME_ARTIFACT_PLATFORM" "$RUNTIME_ARTIFACT_IMAGE"
           case "$LIFECYCLE_SCENARIO" in
             migration-activation|migration-interruption)
               echo "$LIFECYCLE_SCENARIO ran in the migration-bearing rehearsal step."

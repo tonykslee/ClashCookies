@@ -160,15 +160,14 @@ describe("real Docker deployment artifact smoke", () => {
       git(["reset", "--hard", oldSha]);
 
       const image = process.env.DEPLOY_TEST_IMAGE ?? "node:20-bookworm";
-      execFileSync("docker", ["pull", image], { stdio: "ignore", timeout: 300_000 });
       execFileSync("docker", [
-        "run", "-d", "--name", normalContainer,
+        "run", "--pull=never", "-d", "--name", normalContainer,
         "--label", "com.clashcookies.runtime=active",
         "--label", "com.clashcookies.environment=prod",
         "--label", "com.clashcookies.revision=old",
         "-p", `127.0.0.1:${port}:8080`, "-v", `${fixture}:/app`, image, "node", "/app/server.js",
       ], { encoding: "utf8", timeout: 30_000 });
-      execFileSync("docker", ["run", "-d", "--name", unrelatedContainer, image, "sleep", "300"], { encoding: "utf8", timeout: 30_000 });
+      execFileSync("docker", ["run", "--pull=never", "-d", "--name", unrelatedContainer, image, "sleep", "300"], { encoding: "utf8", timeout: 30_000 });
       execFileSync(bashExecutable(), ["-lc", `for i in $(seq 1 30); do curl --fail --silent http://127.0.0.1:${port}/healthz && exit 0; sleep 1; done; exit 1`], { timeout: 35_000 });
 
       const startedAt = Date.now();
@@ -312,15 +311,14 @@ describe("real Docker deployment artifact smoke", () => {
       git(["reset", "--hard", oldSha]);
 
       const image = process.env.DEPLOY_TEST_IMAGE ?? "node:20-bookworm";
-      execFileSync("docker", ["pull", image], { stdio: "ignore", timeout: 300_000 });
       execFileSync("docker", [
-        "run", "-d", "--name", normalContainer,
+        "run", "--pull=never", "-d", "--name", normalContainer,
         "--label", "com.clashcookies.runtime=active",
         "--label", "com.clashcookies.environment=prod",
         "--label", "com.clashcookies.revision=old",
         "-p", `127.0.0.1:${port}:8080`, "-v", `${fixture}:/app`, image, "node", "/app/server.js",
       ], { encoding: "utf8", timeout: 30_000 });
-      execFileSync("docker", ["run", "-d", "--name", unrelatedContainer, image, "sleep", "300"], { encoding: "utf8", timeout: 30_000 });
+      execFileSync("docker", ["run", "--pull=never", "-d", "--name", unrelatedContainer, image, "sleep", "300"], { encoding: "utf8", timeout: 30_000 });
       execFileSync(bashExecutable(), ["-lc", `for i in $(seq 1 30); do curl --fail --silent http://127.0.0.1:${port}/healthz && exit 0; sleep 1; done; exit 1`], { timeout: 35_000 });
 
       const stdout: string[] = [];
@@ -428,7 +426,7 @@ describe("real Docker deployment artifact smoke", () => {
 
     try {
       execFileSync("docker", [
-        "run", "-d", "--name", name,
+        "run", "--pull=never", "-d", "--name", name,
         ...labels.flatMap((label) => ["--label", label]),
         "--memory", "256m", "--memory-swap", "256m", "--cpus", "0.25", "--pids-limit", "64",
         image, "bash", "-lc", "sleep 30",
@@ -477,17 +475,18 @@ describe("real Docker deployment artifact smoke", () => {
       });
       execFileSync("docker", ["volume", "create", distVolume], { encoding: "utf8" });
       execFileSync("docker", ["volume", "create", nodeModulesVolume], { encoding: "utf8" });
-      execFileSync("docker", ["run", "--rm", "-v", `${distVolume}:/dist`, "node:20-bookworm", "bash", "-lc", "chmod -R a+rwX /dist"], { timeout: 30_000 });
+      execFileSync("docker", ["run", "--pull=never", "--rm", "-v", `${distVolume}:/dist`, image, "bash", "-lc", "chmod -R a+rwX /dist"], { timeout: 30_000 });
       execFileSync(
         "docker",
         [
           "run",
+          "--pull=never",
           "--rm",
           "-v",
           `${join(repo, "node_modules")}:/source:ro`,
           "-v",
           `${nodeModulesVolume}:/target`,
-          "node:20-bookworm",
+          image,
           "bash",
           "-lc",
           `cp -a /source/. /target/ && chown -R ${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000} /target`,
@@ -498,6 +497,7 @@ describe("real Docker deployment artifact smoke", () => {
         "docker",
         [
           "run",
+          "--pull=never",
           "--rm",
           ...dockerUser,
           "-v",
@@ -508,7 +508,7 @@ describe("real Docker deployment artifact smoke", () => {
           `${distVolume}:/build-dist`,
           "-w",
           "/app",
-          "node:20-bookworm",
+          image,
           "bash",
           "-lc",
           "npm run build && test -d /app/dist && find /build-dist -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + && cp -r /app/dist/. /build-dist/ && test -s /build-dist/ClashCookies.js",
@@ -518,7 +518,7 @@ describe("real Docker deployment artifact smoke", () => {
       expect(
         execFileSync(
           "docker",
-          ["run", "--rm", ...dockerUser, "-v", `${distVolume}:/dist:ro`, "node:20-bookworm", "bash", "-lc", "test -s /dist/ClashCookies.js"],
+          ["run", "--pull=never", "--rm", ...dockerUser, "-v", `${distVolume}:/dist:ro`, image, "bash", "-lc", "test -s /dist/ClashCookies.js"],
           { encoding: "utf8", timeout: 30_000 },
         ),
       ).toBe("");
@@ -578,6 +578,7 @@ describe("real Docker deployment artifact smoke", () => {
         "docker",
         [
           "run",
+          "--pull=never",
           "--rm",
           "-v",
           `${distVolume}:/dist:ro`,

@@ -458,6 +458,26 @@ class StandardCiWorkflowTests(unittest.TestCase):
         self.assertNotIn("CI_VITEST_EXCLUDE", step)
         self.assertIn("process.env.CI_VITEST_EXCLUDE", (ROOT / "vitest.config.ts").read_text(encoding="utf-8"))
 
+    def test_docker_images_are_acquired_once_and_consumed_without_fallback_pulls(self):
+        ci_workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        ci_steps = ci_jobs()["docker-lifecycle"][1]
+        self.assertIn("docker pull \"$DEPLOY_TEST_IMAGE\"", ci_steps["Acquire wrapper lifecycle test image"])
+        self.assertIn("DEPLOY_TEST_IMAGE: ${{ vars.DEPLOY_TEST_IMAGE || 'node:20-bookworm' }}", ci_steps["Acquire wrapper lifecycle test image"])
+        self.assertIn("DEPLOY_TEST_IMAGE: ${{ vars.DEPLOY_TEST_IMAGE || 'node:20-bookworm' }}", ci_steps["Run production wrapper lifecycle tests"])
+        self.assertEqual(ci_workflow.count("docker pull \"$DEPLOY_TEST_IMAGE\""), 1)
+
+        docker_tests = (ROOT / DOCKER_TEST).read_text(encoding="utf-8")
+        self.assertNotIn('["pull", image]', docker_tests)
+        self.assertEqual(docker_tests.count('"--pull=never"'), docker_tests.count('"run"'))
+        self.assertIn('process.env.DEPLOY_TEST_IMAGE ?? "node:20-bookworm"', docker_tests)
+
+        runtime_workflow = (ROOT / ".github/workflows/runtime-artifact.yml").read_text(encoding="utf-8")
+        public_job = runtime_workflow.split("  public-lifecycle-integration:", 1)[1].split("\n  ssh-delivery-retention-integration:", 1)[0]
+        self.assertEqual(public_job.count("docker pull --platform \"$RUNTIME_ARTIFACT_PLATFORM\" \"$RUNTIME_ARTIFACT_IMAGE\""), 1)
+        self.assertIn("docker image inspect \"$RUNTIME_ARTIFACT_IMAGE\" --format '{{.Os}}/{{.Architecture}}'", public_job)
+        self.assertIn("test \"$(docker image inspect", public_job)
+        self.assertEqual(runtime_workflow.count("docker pull --platform \"$RUNTIME_ARTIFACT_PLATFORM\" \"$RUNTIME_ARTIFACT_IMAGE\""), 3)
+
     def test_parallel_build_matches_the_package_build_script(self):
         scripts = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["scripts"]
         self.assertEqual(scripts["build"], "prisma generate && node scripts/compile-typescript.js")
