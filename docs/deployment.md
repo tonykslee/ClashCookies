@@ -26,9 +26,15 @@ the confirmation replaced by gates that fail closed before any receiver change:
   run refuses instead of releasing newer code;
 - the signing key is the receiver's routine key (policy version 2);
 - exact-`main` CI, artifact attestation, receiver parity and incumbent checks,
-  successful `dev` push runs for the promoted revision, and no earlier failed
-  `dev` run among the unreleased commits (even one later superseded by success:
-  only the manual confirmation can disposition it);
+  successful `dev` push runs for the promoted revision, and check-level
+  disposition of earlier failed `dev` runs in the unreleased commits. A
+  same-SHA retry counts only at its latest unambiguous completed attempt and
+  only when that attempt passed every failed check. A descendant counts only
+  when a completed push run of the same required workflow on the promoted
+  lineage proves the same recognized job, failed step, and matrix leg passed.
+  Run summaries, skipped/profile-light checks, renamed or unmapped checks,
+  unrelated events, and ambiguous run identities do not prove coverage;
+  unresolved failures remain blocking with their missing evidence named;
 - no expected database migration;
 - `receiver.database_headroom_bytes` and `receiver.host_headroom_bytes` set, so
   preparation enforces disk headroom;
@@ -206,12 +212,22 @@ is that decision for ordinary releases when the owner enables it.
   merge commit whose promoted parent is a `dev` revision.
 - Unreleased validation: the range runs from the source revision of the running
   release to the selected SHA (at most 500 commits). A failed `dev` push
-  Standard CI or runtime artifact run in it blocks unless a later run of the
-  same workflow succeeded on a descendant; such a superseded failure needs the
-  owner's explicit disposition in the confirmation. An in-progress re-run or
-  ambiguous evidence blocks. Pending or unobserved `dev` runs are reported and
+  Standard CI or runtime artifact run in it blocks unless its failed checks
+  are covered by the latest successful same-SHA attempt or by a completed
+  same-workflow `dev` push on a descendant in the promoted lineage. Coverage is
+  matched by run ID, attempt, event, SHA, recognized job and executed failed
+  step; exact job names keep matrix legs distinct, and required profile steps
+  must actually run. Unsupported mappings, skipped checks, unrelated events,
+  and ambiguous evidence remain blocking. The manual path may still disposition
+  an unresolved failure through its existing owner confirmation. An
+  in-progress re-run blocks. Pending or unobserved `dev` runs are reported and
   do not block, and are never counted as passed. Pull request runs are not
   inspected; they remain part of the merge and promotion review.
+
+This check-coverage rule runs on the GitHub Actions release runner. It changes
+no receiver module, wrapper, adapter, dispatch helper, or parity pin, so this
+change requires no separate receiver installation or parity update. Existing
+receiver parity checks remain mandatory and unchanged.
 - Both checks run before the confirmation, again before the first mutation, and
   again before activation is signed. A failure at the last point needs
   reconciliation.
@@ -482,7 +498,7 @@ Artifacts, attestation bundles and candidate evidence are retained for 14 days a
 
 ### Development follow-up and validation boundary
 
-PR runs for the same workflow cancel only when superseded by a newer commit on that PR; each `dev` or `main` push has its own non-canceling concurrency key. `dev` and `main` pushes remain independent evidence. A `dev` push builds and attests its own non-production runtime artifact and runs the lifecycle, SSH and coordinator groups whenever the cumulative difference from `main` contains a high-risk or unknown change; when it holds only ordinary application and documentation changes, those groups are skipped. No PR artifact or runtime evidence is reused. After a reviewed green PR merge and independently verified tested-tree equivalence, the owner may begin the next feature immediately. A same-repository `dev` → `main` promotion pull request whose merge tree equals the `dev` head tree skips application CI. Promotion does not wait for `dev` push runs when the release's feature PRs meet the review, green-validation and tested-tree conditions in the [workflow details](ai-development-details.md); pending runs are not passed runs. Any known or subsequent dev, main, candidate, or deployment validation failure remains a release blocker and must be resolved before release eligibility. Main validation remains fresh and event-dependent checks are never treated as interchangeable. The classifier rules are in the [workflow details](ai-development-details.md).
+PR runs for the same workflow cancel only when superseded by a newer commit on that PR; each `dev` or `main` push has its own non-canceling concurrency key. `dev` and `main` pushes remain independent evidence. A `dev` push builds and attests its own non-production runtime artifact and runs the lifecycle, SSH and coordinator groups whenever the cumulative difference from `main` contains a high-risk or unknown change; when it holds only ordinary application and documentation changes, those groups are skipped. No PR artifact or runtime evidence is reused. After a reviewed green PR merge and independently verified tested-tree equivalence, the owner may begin the next feature immediately. A same-repository `dev` → `main` promotion pull request whose merge tree equals the `dev` head tree skips application CI. Promotion does not wait for `dev` push runs when the release's feature PRs meet the review, green-validation and tested-tree conditions in the [workflow details](ai-development-details.md); pending runs are not passed runs. Any unresolved dev, main, candidate, or deployment validation failure remains a release blocker until the check itself is proven or the existing manual path disposition is recorded. Main validation remains fresh and event-dependent checks are never treated as interchangeable. The classifier rules are in the [workflow details](ai-development-details.md).
 
 ### FB-028B-3a production-candidate producer boundary
 

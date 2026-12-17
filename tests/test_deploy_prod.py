@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -1560,15 +1561,32 @@ class DeployProdTests(unittest.TestCase):
         """
         main_sha, dev_sha, older, released = "a" * 40, "d" * 40, "1" * 40, "9" * 40
         green = {"status": "completed", "conclusion": "success", "run_attempt": 1}
-        world = {"current": main_sha, "parents": (released, dev_sha), "lineage": "ahead", "range": "ahead", "dev": {older: dict(green), dev_sha: dict(green)}, "main": [dict(green)], "duplicate": False, **overrides}
+        world = {"current": main_sha, "parents": (released, dev_sha), "lineage": "ahead", "range": "ahead", "dev_parent": older, "dev": {older: dict(green), dev_sha: dict(green)}, "main": [dict(green)], "duplicate": False, "attempt_jobs": {}, **overrides}
         candidate = {"targetSha": main_sha, "standardCiRun": {"id": 11, "attempt": 1}, "candidateRun": {"id": 12, "attempt": 1}}
-        commits = [{"sha": sha, "parents": [{"sha": parent}], "commit": {"committer": {"date": "2026-12-01T00:00:00Z"}}} for sha, parent in ((older, released), (dev_sha, older), (main_sha, dev_sha))]
+        commits = [{"sha": sha, "parents": [{"sha": parent}], "commit": {"committer": {"date": "2026-12-01T00:00:00Z"}}} for sha, parent in ((older, released), (dev_sha, world["dev_parent"]), (main_sha, dev_sha))]
 
         def runner(command, **_kwargs):
             if command[1] == "ls-remote":
                 return deploy_prod.CommandResult(0, f"{world['current']}\trefs/heads/main\n", "")
             endpoint = command[2]
-            if "/commits/" in endpoint:
+            if "/attempts/" in endpoint:
+                match = re.search(r"/runs/(\d+)/attempts/(\d+)/jobs", endpoint)
+                run_id, attempt = int(match[1]), int(match[2])
+                if (run_id, attempt) in world["attempt_jobs"]:
+                    jobs = world["attempt_jobs"][(run_id, attempt)]
+                else:
+                    workflow_offset = 1000 if run_id >= 1000 else 0
+                    sha = next(sha for sha in world["dev"] if int(sha[0], 16) == run_id - workflow_offset)
+                    row = world["dev"][sha]
+                    failed = row.get("conclusion") != "success"
+                    job_name = "build-runtime-artifact" if workflow_offset else "checks"
+                    step_name = "Build runtime artifact in pinned Linux environment" if workflow_offset else "Test"
+                    jobs = [
+                        {"id": run_id * 10 + 1, "run_id": run_id, "run_attempt": attempt, "name": job_name, "conclusion": "failure" if failed else "success", "steps": [{"name": step_name, "conclusion": "failure" if failed else "success"}]},
+                        {"id": run_id * 10 + 2, "run_id": run_id, "run_attempt": attempt, "name": "Real Docker lifecycle", "conclusion": "success", "steps": [{"name": "Run production wrapper lifecycle tests", "conclusion": "success"}]},
+                    ]
+                value = {"jobs": jobs}
+            elif "/commits/" in endpoint:
                 value = {"parents": [{"sha": item} for item in world["parents"]]}
             elif f"/compare/{dev_sha}...dev" in endpoint:
                 value = {"status": world["lineage"]}
@@ -1578,7 +1596,8 @@ class DeployProdTests(unittest.TestCase):
                 run_id = 11 if "/ci.yml/" in endpoint else 12
                 value = {"workflow_runs": [{"id": run_id, "head_sha": main_sha, "event": "push", "head_branch": "main", **row} for row in world["main"]]}
             else:
-                rows = [{"id": int(sha[0], 16), "head_sha": sha, "event": "push", "head_branch": "dev", "created_at": "2026-12-02T00:00:00Z", **row} for sha, row in world["dev"].items()]
+                workflow_offset = 1000 if "/runtime-artifact.yml/" in endpoint else 0
+                rows = [{"id": int(sha[0], 16) + workflow_offset, "head_sha": sha, "event": "push", "head_branch": "dev", "created_at": "2026-12-02T00:00:00Z", **row} for sha, row in world["dev"].items()]
                 if world["duplicate"]:
                     rows.append({**rows[0], "id": 99})
                 value = {"workflow_runs": rows}
@@ -1598,11 +1617,15 @@ class DeployProdTests(unittest.TestCase):
             for rows, state in (({dev_sha: pending}, "pending"), ({}, "not-observed"), ({dev_sha: {**green, "conclusion": "skipped"}}, "not-observed")):
                 self.assertEqual(set(self._release_gate(config, dev=rows)["devPushRuns"].values()), {state})
             superseded = self._release_gate(config, dev={older: failed, dev_sha: green})
-            self.assertEqual({(item["workflow"], item["sha"]) for item in superseded["supersededFailures"]}, {("ci.yml", older), ("runtime-artifact.yml", older)})
+            self.assertEqual({(item["workflow"], item["sha"]) for item in superseded["supersededFailures"]}, {("runtime-artifact.yml", older)})
+            for world in (
+                {"dev": {older: failed, dev_sha: pending}},
+                {"dev": {older: failed}},
+                {"dev": {older: green, dev_sha: failed}},
+            ):
+                result = self._release_gate(config, **world)
+                self.assertTrue(result["supersededFailures"])
             for message, world in (
-                ("no later run on a descendant", {"dev": {older: failed, dev_sha: pending}}),
-                ("no later run on a descendant", {"dev": {older: failed}}),
-                ("no later run on a descendant", {"dev": {older: green, dev_sha: failed}}),
                 ("being re-run", {"dev": {older: {**pending, "run_attempt": 2}}}),
                 ("ambiguous", {"duplicate": True}),
                 ("moved", {"current": "c" * 40}),
@@ -1643,6 +1666,66 @@ class DeployProdTests(unittest.TestCase):
         prompt = deploy_prod._release_confirmation_prompt("a" * 40, expectation, {**VALIDATION, "devPushRuns": {"Standard CI": "pending"}, "supersededFailures": [{"workflow": "ci.yml", "runId": 77, "sha": "1" * 40}]})
         self.assertIn("NOT complete (Standard CI)", prompt)
         self.assertIn("ci.yml run 77", prompt)
+
+    def test_release_gate_requires_same_sha_retry_check_coverage(self) -> None:
+        older, dev_sha = "1" * 40, "d" * 40
+        green = {"status": "completed", "conclusion": "success", "run_attempt": 1}
+        rerun = {"status": "completed", "conclusion": "success", "run_attempt": 2}
+        failed = {"status": "completed", "conclusion": "failure", "run_attempt": 1}
+
+        def job(run_id, attempt, name, conclusion, step_name, step_conclusion):
+            return {"id": run_id * 10 + attempt, "run_id": run_id, "run_attempt": attempt, "name": name, "conclusion": conclusion, "steps": [{"name": step_name, "conclusion": step_conclusion}]}
+
+        with TemporaryDirectory() as directory:
+            config = self._config(Path(directory))
+            covered = self._release_gate(config, dev={older: rerun, dev_sha: green}, attempt_jobs={
+                (1, 1): [job(1, 1, "checks", "failure", "Test", "failure")],
+                (1, 2): [job(1, 2, "checks", "success", "Test", "success")],
+            })
+            self.assertFalse(any(item["workflow"] == "ci.yml" for item in covered["supersededFailures"]))
+            skipped = self._release_gate(config, dev={older: rerun, dev_sha: green}, attempt_jobs={
+                (1, 1): [job(1, 1, "checks", "failure", "Test", "failure")],
+                (1, 2): [job(1, 2, "checks", "success", "Test", "skipped")],
+            })
+            self.assertTrue(any(item["workflow"] == "ci.yml" and "profile or step coverage differs" in item["reason"] for item in skipped["supersededFailures"]))
+
+            matrix_failed = job(1001, 1, "Public lifecycle integration (migration-interruption)", "failure", "Run mandatory public lifecycle integration", "failure")
+            matrix_passed = job(1013, 1, "Public lifecycle integration (migration-interruption)", "success", "Run mandatory public lifecycle integration", "success")
+            matrix = self._release_gate(config, dev={older: {**failed}, dev_sha: green}, attempt_jobs={(1001, 1): [matrix_failed], (1013, 1): [matrix_passed]})
+            self.assertFalse(any(item["workflow"] == "runtime-artifact.yml" for item in matrix["supersededFailures"]))
+            wrong_leg = job(1013, 1, "Public lifecycle integration", "success", "Run mandatory public lifecycle integration", "success")
+            matrix_blocked = self._release_gate(config, dev={older: failed, dev_sha: green}, attempt_jobs={(1001, 1): [matrix_failed], (1013, 1): [wrong_leg]})
+            self.assertTrue(any(item["workflow"] == "runtime-artifact.yml" and "matrix leg missing" in item["reason"] for item in matrix_blocked["supersededFailures"]))
+
+    def test_release_gate_accepts_descendant_docker_check_and_rejects_weak_evidence(self) -> None:
+        older, dev_sha = "1" * 40, "d" * 40
+        green = {"status": "completed", "conclusion": "success", "run_attempt": 1}
+        failed = {"status": "completed", "conclusion": "failure", "run_attempt": 1}
+
+        def job(run_id, name, conclusion, step_name, step_conclusion):
+            return {"id": run_id * 10, "run_id": run_id, "run_attempt": 1, "name": name, "conclusion": conclusion, "steps": [{"name": step_name, "conclusion": step_conclusion}]}
+
+        with TemporaryDirectory() as directory:
+            config = self._config(Path(directory))
+            docker_failures = {older: failed, dev_sha: green}
+            qualifying = self._release_gate(config, dev=docker_failures, attempt_jobs={
+                (1, 1): [job(1, "checks", "success", "Test", "success"), job(1, "Real Docker lifecycle", "failure", "Run production wrapper lifecycle tests", "failure")],
+                (13, 1): [job(13, "checks", "success", "Test", "success"), job(13, "Real Docker lifecycle", "success", "Run production wrapper lifecycle tests", "success")],
+            })
+            self.assertFalse(any(item["workflow"] == "ci.yml" for item in qualifying["supersededFailures"]))
+
+            weak_cases = (
+                {"attempt_jobs": {(13, 1): [job(13, "checks", "success", "Test", "skipped")]}},
+                {"attempt_jobs": {(13, 1): [job(13, "renamed checks", "success", "Test", "success")]}},
+                {"attempt_jobs": {(1, 1): [job(1, "unmapped job", "failure", "Test", "failure")]}},
+                {"dev": {older: failed, dev_sha: {**green, "event": "workflow_dispatch"}}},
+                {"dev_parent": "e" * 40},
+            )
+            for overrides in weak_cases:
+                with self.subTest(overrides=overrides):
+                    inputs = {"dev": {older: failed, dev_sha: green}, **overrides}
+                    result = self._release_gate(config, **inputs)
+                    self.assertTrue(any(item["workflow"] == "ci.yml" for item in result["supersededFailures"]))
 
     def test_receiver_module_list_matches_repository_imports(self) -> None:
         scripts = ROOT / "scripts"

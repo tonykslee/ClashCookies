@@ -628,7 +628,8 @@ def _dev_push_runs(config: DeployConfig, workflow: str, commits: dict[str, dict[
         for row in rows:
             sha = row.get("head_sha")
             if sha in commits and row.get("event") == "push" and row.get("head_branch") == "dev":
-                _require(sha not in found or found[sha].get("id") == row.get("id"), f"dev push {workflow} evidence for {sha} is ambiguous")
+                prior = found.get(sha)
+                _require(prior is None or all(prior.get(key) == row.get(key) for key in ("id", "run_attempt", "event", "head_branch", "head_sha", "status", "conclusion")), f"dev push {workflow} evidence for {sha} has ambiguous run or attempt history")
                 found[sha] = row
         if len(rows) < 100 or _timestamp(rows[-1]["created_at"]) < oldest:
             return found
@@ -647,13 +648,99 @@ def _descends_from(commits: dict[str, dict[str, Any]], descendant: str, ancestor
     return False
 
 
-def _assert_release_current(config: DeployConfig, candidate: dict[str, Any], released_sha: str, runner: Runner) -> dict[str, Any]:
-    """Require current, validated main and no unresolved unreleased failure.
+def _run_attempt_jobs(config: DeployConfig, workflow: str, run: dict[str, Any], attempt: int, runner: Runner) -> list[dict[str, Any]]:
+    """Read jobs for one immutable workflow run attempt and bind their identity."""
+    run_id = run.get("id")
+    value = _gh_json(config, f"repos/{config.repository}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100", runner)
+    jobs = value.get("jobs") if isinstance(value, dict) else None
+    _require(isinstance(jobs, list) and jobs, f"workflow {workflow} run {run_id} attempt {attempt} has no readable job evidence")
+    _require(run.get("event") == "push" and run.get("head_branch") == "dev" and GIT_SHA_RE.fullmatch(str(run.get("head_sha"))) is not None, f"workflow {workflow} run {run_id} is not bound to a dev push SHA")
+    _require(run.get("path") in (None, workflow), f"workflow run {run_id} path does not match {workflow}")
+    for job in jobs:
+        _require(isinstance(job, dict) and job.get("run_id") == run_id and job.get("run_attempt") == attempt, f"workflow {workflow} job evidence does not match run {run_id} attempt {attempt}")
+    return jobs
 
-    A failed dev push run blocks unless a later run of the same workflow
-    succeeded on a descendant; such failures are returned for the owner's
-    explicit disposition. Pending or unobserved dev runs are reported only.
-    """
+
+def _supported_failure_steps(workflow: str, name: Any) -> set[str] | None:
+    """Return the reviewed job-to-check map; exact names preserve matrix legs."""
+    if Path(workflow).name == "ci.yml":
+        return {
+            "checks": {"Lint", "Test", "Build", "Lint, test and build in parallel"},
+            "Real Docker lifecycle": {"Run production wrapper lifecycle tests", "Run disposable observability runtime acceptance", "Run disposable Grafana ingress acceptance"},
+        }.get(name)
+    if Path(workflow).name != "runtime-artifact.yml":
+        return None
+    fixed = {
+        "Build SHA-bound runtime artifact": {"Build runtime artifact in pinned Linux environment"},
+        "Generate authenticated runtime artifact attestation": {"Generate GitHub-native provenance attestation"},
+        "Validate runtime artifact bytes and provenance": {
+            "Run Linux descriptor-boundary regressions", "Run provenance contract regressions",
+            "Run trusted SSH delivery boundary regressions", "Run durable retention and readiness regressions",
+            "Run durable activation transaction regressions", "Run production wrapper and singleton regressions",
+            "Run immutable preparation and legacy custody regressions", "Run mandatory genuine immutable runtime lifecycle integration",
+            "Run candidate authorization and custody fixture regressions", "Run mandatory existing-schema baseline migration rehearsal",
+            "Run mandatory migration-bearing wrapper lifecycle rehearsal", "Run mandatory public lifecycle integration",
+            "Run mandatory genuine Linux/OpenSSH receiver integration", "Verify retained artifact offline after genuine delivery",
+            "Run required coordinator tests for this measured group",
+        },
+        "Retrieve and validate runtime artifact": {"Require every validation group to succeed"},
+        "Publish validated production candidate handoff": {"Create validation-gated candidate handoff"},
+    }
+    if name in fixed:
+        return fixed[name]
+    if name in {"Public lifecycle integration", *(f"Public lifecycle integration ({suffix})" for suffix in ("migration-interruption", "signed-activation", "raid-noop", "host-transition"))}:
+        return {"Run mandatory public lifecycle integration"}
+    if name in {f"Coordinator integration group {group}" for group in "ABCD"}:
+        return {"Run required coordinator tests for this measured group"}
+    return None
+
+
+def _failure_checks(workflow: str, run: dict[str, Any], attempt: int, jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Extract only explicitly mapped failing check steps from an attempt."""
+    failures: list[dict[str, Any]] = []
+    for job in jobs:
+        if job.get("conclusion") not in {"failure", "timed_out", "cancelled", "action_required"}:
+            continue
+        name = job.get("name")
+        supported_steps = _supported_failure_steps(workflow, name)
+        if supported_steps is None:
+            failures.append({"job": str(name or "unknown job"), "step": "unmapped job", "reason": "failure is outside the recognized Standard CI coverage map"})
+            continue
+        steps = job.get("steps")
+        if not isinstance(steps, list):
+            failures.append({"job": name, "step": "unknown steps", "reason": "job step evidence is malformed"})
+            continue
+        failed_steps = [step.get("name") for step in steps if isinstance(step, dict) and step.get("conclusion") in {"failure", "timed_out", "cancelled", "action_required"}]
+        if not failed_steps or any(step not in supported_steps for step in failed_steps):
+            failures.append({"job": name, "step": ", ".join(str(step) for step in failed_steps) or "unknown step", "reason": "failure has no recognized executed check step"})
+            continue
+        for step_name in failed_steps:
+            failures.append({"job": name, "step": step_name, "reason": "failed check step"})
+    return failures
+
+
+def _attempt_covers(config: DeployConfig, workflow: str, source: dict[str, Any], source_attempt: int, target: dict[str, Any], target_attempt: int, failures: list[dict[str, Any]], runner: Runner) -> tuple[bool, str]:
+    """Prove a later exact workflow attempt ran each mapped failed check successfully."""
+    if not failures or any(item["reason"] != "failed check step" for item in failures):
+        return False, "; ".join(f"{item['job']} / {item['step']}: {item['reason']}" for item in failures) or "no failed check evidence"
+    if source.get("event") != "push" or source.get("head_branch") != "dev" or target.get("event") != "push" or target.get("head_branch") != "dev":
+        return False, "run identity is not a dev push"
+    if source.get("path") not in (None, workflow) or target.get("path") not in (None, workflow):
+        return False, "workflow path does not match the required workflow"
+    target_jobs = _run_attempt_jobs(config, workflow, target, target_attempt, runner)
+    by_name = {job.get("name"): job for job in target_jobs if isinstance(job, dict)}
+    for check in failures:
+        job = by_name.get(check["job"])
+        if job is None or job.get("conclusion") != "success":
+            return False, f"{check['job']} did not complete successfully (job or matrix leg missing)"
+        steps = {step.get("name"): step.get("conclusion") for step in job.get("steps", []) if isinstance(step, dict)}
+        if steps.get(check["step"]) != "success":
+            return False, f"{check['job']} / {check['step']} was not executed successfully (profile or step coverage differs)"
+    return True, "all failed job and step identities passed on this attempt"
+
+
+def _assert_release_current(config: DeployConfig, candidate: dict[str, Any], released_sha: str, runner: Runner) -> dict[str, Any]:
+    """Require current main and resolve failures only with matched check evidence."""
     target_sha = candidate["targetSha"]
     _require(_git_origin_main_sha(config, runner) == target_sha, "origin/main moved after this release was selected; start again for the current main")
     _assert_selected_main_runs(config, candidate, runner)
@@ -672,9 +759,45 @@ def _assert_release_current(config: DeployConfig, candidate: dict[str, Any], rel
         for sha, row in sorted(runs.items()):
             if row.get("status") != "completed":
                 _require(row.get("run_attempt") in (None, 1), f"dev push {workflow} run {row.get('id')} is being re-run; wait for it to succeed")
-            elif row.get("conclusion") not in {"success", "skipped", "neutral"}:
-                _require(any(_descends_from(commits, later, sha) for later in succeeded), f"known validation failure: dev push {workflow} run {row.get('id')} for unreleased {sha} did not succeed and no later run on a descendant has succeeded")
-                superseded.append({"workflow": Path(workflow).name, "runId": row.get("id"), "sha": sha})
+                continue
+            if row.get("conclusion") in {"skipped", "neutral"}:
+                continue
+            if row.get("conclusion") not in {"success", "failure", "timed_out", "cancelled", "action_required"}:
+                continue
+            run_attempt = row.get("run_attempt")
+            _require(type(run_attempt) is int and run_attempt > 0 and isinstance(row.get("id"), int), f"dev push {workflow} run identity or attempt is malformed for {sha}")
+            if row.get("conclusion") == "success" and run_attempt == 1:
+                continue
+            failed_attempts: list[tuple[int, list[dict[str, Any]]]] = []
+            for prior_attempt in range(1, run_attempt + 1):
+                attempt_jobs = _run_attempt_jobs(config, workflow, row, prior_attempt, runner)
+                checks = _failure_checks(workflow, row, prior_attempt, attempt_jobs)
+                if checks:
+                    failed_attempts.append((prior_attempt, checks))
+            if row.get("conclusion") == "success" and failed_attempts:
+                for failed_attempt, checks in failed_attempts:
+                    covered, reason = _attempt_covers(config, workflow, row, failed_attempt, row, run_attempt, checks, runner)
+                    if not covered:
+                        superseded.append({"workflow": Path(workflow).name, "runId": row["id"], "attempt": failed_attempt, "sha": sha, "reason": f"same-SHA attempt {run_attempt} did not cover failed checks: {reason}"})
+            elif row.get("conclusion") != "success":
+                if not failed_attempts:
+                    failed_attempts = [(run_attempt, [{"job": "unknown", "step": "unknown", "reason": "failed workflow has no identifiable failed check evidence"}])]
+                for failed_attempt, checks in failed_attempts:
+                    resolved = False
+                    reasons: list[str] = []
+                    for later_sha in succeeded:
+                        if not _descends_from(commits, later_sha, sha):
+                            continue
+                        later = runs[later_sha]
+                        later_attempt = later.get("run_attempt", 1)
+                        covered, reason = _attempt_covers(config, workflow, row, failed_attempt, later, later_attempt, checks, runner)
+                        if covered:
+                            resolved = True
+                            break
+                        reasons.append(reason)
+                    if not resolved:
+                        detail = "; ".join(sorted(set(reasons))) or "no successful descendant in the promoted lineage ran this check"
+                        superseded.append({"workflow": Path(workflow).name, "runId": row["id"], "attempt": failed_attempt, "sha": sha, "reason": detail})
         tip = runs.get(dev_sha)
         states[label] = "success" if dev_sha in succeeded else "pending" if tip is not None and tip.get("status") != "completed" else "not-observed"
     return {"devSha": dev_sha, "releasedSha": released_sha, "devPushRuns": states, "supersededFailures": superseded}
@@ -1333,7 +1456,7 @@ def _release_confirmation_prompt(target_sha: str, expectation: dict[str, Any], v
     if incomplete:
         lines.append(f"  - dev push validation is NOT complete ({', '.join(incomplete)}): every change in this release merged through an independently reviewed, green PR with verified tested-tree equivalence;")
     for item in validation["supersededFailures"]:
-        lines.append(f"  - you have resolved the earlier failure of {item['workflow']} run {item['runId']} on unreleased {item['sha']} (a later run succeeded).")
+        lines.append(f"  - you have reviewed unresolved {item['workflow']} run {item['runId']} attempt {item.get('attempt', 1)} on unreleased {item['sha']}: {item.get('reason', 'failed checks remain unresolved')}.")
     if expectation["expected"]:
         names = ", ".join(expectation["newMigrations"]) or "schema or migration content changed without a new migration name"
         lines.append(f"  - you approve this release's DATABASE MIGRATION: {names}.")
@@ -2155,9 +2278,8 @@ def _await_dev_validation(config: DeployConfig, candidate: dict[str, Any], relea
         validation = _assert_release_current(config, candidate, released_sha, runner)
     incomplete = sorted(label for label, state in validation["devPushRuns"].items() if state != "success")
     _require(not incomplete, "dev push validation of the promoted revision has not succeeded: " + ", ".join(incomplete))
-    # A later success does not disposition an earlier failure; only the owner does.
-    failed = ", ".join(str(item.get("runId")) for item in validation["supersededFailures"])
-    _require(not failed, f"earlier dev validation runs failed and automatic release cannot disposition them (run IDs: {failed}); use the manual release path")
+    failed = "; ".join(f"run {item.get('runId')} attempt {item.get('attempt', 1)}: {item.get('reason', 'checks unresolved')}" for item in validation["supersededFailures"])
+    _require(not failed, f"earlier dev validation failures remain unresolved: {failed}; use the manual release path")
     return validation
 
 
