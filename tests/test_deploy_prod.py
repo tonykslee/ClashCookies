@@ -1494,6 +1494,12 @@ class DeployProdTests(unittest.TestCase):
             with self.assertRaisesRegex(deploy_prod.DeployProdError, "DEPLOY_RECEIVER_CONFIG is not configured"):
                 deploy_prod.build_automatic_config({}, Path(directory) / "missing", ROOT)
 
+    def test_shared_failure_diagnostics_do_not_classify_non_ssh_permission_errors_as_ssh(self) -> None:
+        result = deploy_prod.CommandResult(255, "", "permission denied while reading workflow metadata")
+        message = deploy_prod._safe_failure("GitHub API request", result)
+        self.assertNotIn("SSH authentication/session failed", message)
+        self.assertEqual(message, "GitHub API request failed with exit code 255: no safe diagnostic detail available")
+
     def test_receiver_release_marker_commands_are_exclusive_and_owner_bound(self) -> None:
         bash = shutil.which("bash") if os.name != "nt" else next((str(parent / "bin" / "bash.exe") for parent in Path(shutil.which("git") or "").parents if (parent / "bin" / "bash.exe").is_file()), None)
         if not bash or not Path(bash).is_file():

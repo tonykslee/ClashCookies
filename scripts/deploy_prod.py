@@ -244,30 +244,9 @@ def _run(command: Sequence[str], *, cwd: Path | None = None, timeout: int = 60, 
 def _safe_failure(label: str, result: CommandResult) -> str:
     # Never echo command output: SSH, signing, and GitHub tools may include
     # operator-local paths or credential-bearing diagnostics.
-    if result.timeout_seconds and label in {
-        "production backup unit inspection",
-        "receiver release marker",
-        "pre-mutation receiver release marker cleanup",
-        "read-only pre-mutation marker reconciliation",
-    }:
-        return f"{label} SSH subprocess timed out after {result.timeout_seconds} seconds; remote command completion is unknown"
     if result.timeout_seconds:
         return f"{label} timed out after {result.timeout_seconds} seconds with no result; it may already have taken effect"
     diagnostic = " ".join(f"{result.stderr or ''} {result.stdout or ''}".split()).lower()
-    if _is_retryable_ssh_connect_timeout(result):
-        detail = "SSH connection timed out before authentication/session; remote command execution is unconfirmed"
-    elif "host key verification failed" in diagnostic or "remote host identification has changed" in diagnostic:
-        detail = "SSH host-key verification failed"
-    elif "permission denied" in diagnostic or "too many authentication failures" in diagnostic:
-        detail = "SSH authentication/session failed"
-    elif result.returncode == 255 and any(marker in diagnostic for marker in ("activestate=", "unitfilestate=")):
-        detail = "SSH exited 255 after remote command output; completion is unconfirmed"
-    elif result.returncode == 255:
-        detail = "SSH exited 255; failure phase is unknown"
-    else:
-        detail = ""
-    if detail:
-        return f"{label} failed with exit code {result.returncode}: {detail}"
     categories = (
         ("fb-027 deployment lock acquisition deadline exceeded", f"{DEPLOYMENT_LOCK_CONTENTION_DIAGNOSTIC}; bounded retry is permitted"),
         ("deployment lock acquisition deadline exceeded", f"{DEPLOYMENT_LOCK_CONTENTION_DIAGNOSTIC}; bounded retry is permitted"),
@@ -288,6 +267,26 @@ def _safe_failure(label: str, result: CommandResult) -> str:
         ("timeout", "operation exceeded its timeout"),
     )
     detail = next((message for marker, message in categories if marker in diagnostic), "no safe diagnostic detail available")
+    return f"{label} failed with exit code {result.returncode}: {detail}"
+
+
+def _safe_ssh_failure(label: str, result: CommandResult) -> str:
+    """Add SSH phase detail only for callers that actually ran SSH."""
+    diagnostic = " ".join(f"{result.stderr or ''} {result.stdout or ''}".split()).lower()
+    if result.timeout_seconds:
+        return f"{label} SSH subprocess timed out after {result.timeout_seconds} seconds; remote command completion is unknown"
+    if _is_retryable_ssh_connect_timeout(result):
+        detail = "SSH connection timed out before authentication/session; remote command execution is unconfirmed"
+    elif "host key verification failed" in diagnostic or "remote host identification has changed" in diagnostic:
+        detail = "SSH host-key verification failed"
+    elif "permission denied" in diagnostic or "too many authentication failures" in diagnostic:
+        detail = "SSH authentication/session failed"
+    elif result.returncode == 255 and any(marker in diagnostic for marker in ("activestate=", "unitfilestate=")):
+        detail = "SSH exited 255 after remote command output; completion is unconfirmed"
+    elif result.returncode == 255:
+        detail = "SSH exited 255; failure phase is unknown"
+    else:
+        return _safe_failure(label, result)
     return f"{label} failed with exit code {result.returncode}: {detail}"
 
 
@@ -2376,7 +2375,7 @@ def _release_pre_mutation_slot(config: DeployConfig, operation_id: str, target_s
         _fail("pre-mutation marker cleanup refused: receiver release history proves a mutation boundary was crossed; release reconciliation is required", EXIT_RECONCILIATION)
 
     if not result.timeout_seconds and result.returncode != 255:
-        _fail(_safe_failure("pre-mutation receiver release marker cleanup", result), EXIT_RECONCILIATION)
+        _fail(_safe_ssh_failure("pre-mutation receiver release marker cleanup", result), EXIT_RECONCILIATION)
 
     print("[deploy-prod] pre-mutation marker cleanup response is uncertain; checking marker state once without further mutation.", file=sys.stderr)
     reconcile = (
@@ -2446,7 +2445,7 @@ def _read_backup_unit_status(config: DeployConfig, runner: Runner, *, now: datet
         if attempt < BACKUP_STATUS_RETRIES and _is_retryable_ssh_connect_timeout(result):
             print("[deploy-prod] backup unit SSH connection timed out before authentication/session; retrying the read-only status query once.", file=sys.stderr)
             continue
-        _fail(_safe_failure("production backup unit inspection", result), EXIT_RECONCILIATION)
+        _fail(_safe_ssh_failure("production backup unit inspection", result), EXIT_RECONCILIATION)
     sections = [dict(line.split("=", 1) for line in part.splitlines() if "=" in line) for part in result.stdout.split("---")]
     _require(len(sections) == 2, "production backup unit evidence is malformed", EXIT_AUTHORIZATION)
     timer, service = sections
