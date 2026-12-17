@@ -1575,12 +1575,13 @@ export class TicketLifecycleService {
       const current = await this.requireTicket(ticket.id);
       const type = await this.db.ticketType.findFirst({ where: { id: current.typeId, guildId: guild.id } });
       if (!type) throw new TicketConfigError(MISCONFIGURED_TEXT);
-      if (!current.channelId) await this.ensureChannel(guild, current, type, hold);
+      const requestedName = !current.channelId ? await this.ensureChannel(guild, current, type, hold) : null;
       const reserved = await this.requireTicket(ticket.id);
       if (reserved.channelId) {
         // New, recovered and previously recorded channels are all checked against Discord's current state.
         const channel = await this.requireChannel(guild, reserved);
         await this.requireSafeChannel(guild, reserved, channel);
+        if (requestedName) this.correctChannelName(channel, reserved, requestedName);
         await this.ensureOpeningMessage(guild, reserved, type, channel, hold);
       }
       const after = await this.requireTicket(ticket.id);
@@ -1845,7 +1846,7 @@ export class TicketLifecycleService {
    * Purpose: record the ticket's channel, adopting or creating it. Records nothing while an earlier
    * unconfirmed create may still appear, so a second channel is never requested blindly.
    */
-  private async ensureChannel(guild: Guild, ticket: Ticket, type: TicketType, hold: Hold): Promise<void> {
+  private async ensureChannel(guild: Guild, ticket: Ticket, type: TicketType, hold: Hold): Promise<string | null> {
     if (ticket.channelRequestedAt) {
       const found = await this.findChannelsByTopic(guild, ticket.id);
       if (found.length > 1) {
@@ -1859,10 +1860,9 @@ export class TicketLifecycleService {
       if (found[0]) {
         await hold({ channelId: found[0].id, channelRequestedAt: null });
         dozzleLog.info(`[ticket] event=channel_recovered ticket=${ticket.id} channel=${found[0].id}`);
-        await this.correctChannelName(found[0], ticket, type);
-        return;
+        return null;
       }
-      if (this.now().getTime() - ticket.channelRequestedAt.getTime() < CREATE_SETTLE_MS) return;
+      if (this.now().getTime() - ticket.channelRequestedAt.getTime() < CREATE_SETTLE_MS) return null;
     }
 
     // Setup may have changed since the ticket was reserved, so check it all again before creating.
@@ -1922,7 +1922,7 @@ export class TicketLifecycleService {
     } catch (error) {
       if (!wasRefused(error)) {
         dozzleLog.warn(`[ticket] event=channel_unconfirmed ticket=${ticket.id} ${describeTicketError(error)}`);
-        return;
+        return null;
       }
       dozzleLog.warn(
         `[ticket] event=channel_refused ticket=${ticket.id} code=${discordErrorCode(error) ?? "unknown"}`,
@@ -1933,34 +1933,32 @@ export class TicketLifecycleService {
       );
     }
     await hold({ channelId: channel.id, channelRequestedAt: null });
-    await this.correctChannelName(channel, ticket, type, requestedName);
+    return requestedName;
   }
 
-  /** Purpose: repair a Discord create-name normalization once, without retrying channel creation. */
-  private async correctChannelName(
-    channel: TextChannel,
-    ticket: Ticket,
-    type: TicketType,
-    requestedName = renderTicketChannelName(type.nameTemplate, {
-      number: ticket.number,
-      type: type.key,
-      username: ticket.openerUsername,
-    }),
-  ): Promise<void> {
+  /** Purpose: try one cosmetic correction for a safely verified channel created by this provisioning pass. */
+  private correctChannelName(channel: TextChannel, ticket: Ticket, requestedName: string): void {
     if (channel.name === requestedName) return;
-    try {
-      const renamed = await channel.setName(requestedName, `Ticket #${ticket.number}: apply configured channel name`);
-      if (renamed.name !== requestedName) {
-        dozzleLog.warn(
-          `[ticket] event=channel_rename_unverified ticket=${ticket.id} channel=${channel.id}`,
-        );
-        return;
-      }
-      dozzleLog.info(`[ticket] event=channel_renamed ticket=${ticket.id} channel=${channel.id}`);
-    } catch (error) {
+    const logRenameFailure = (error: unknown) => {
       dozzleLog.warn(
         `[ticket] event=channel_rename_failed ticket=${ticket.id} channel=${channel.id} ${describeTicketError(error)}`,
       );
+    };
+    try {
+      void channel
+        .setName(requestedName, `Ticket #${ticket.number}: apply configured channel name`)
+        .then((renamed) => {
+          if (renamed.name !== requestedName) {
+            dozzleLog.warn(
+              `[ticket] event=channel_rename_unverified ticket=${ticket.id} channel=${channel.id}`,
+            );
+            return;
+          }
+          dozzleLog.info(`[ticket] event=channel_renamed ticket=${ticket.id} channel=${channel.id}`);
+        })
+        .catch(logRenameFailure);
+    } catch (error) {
+      logRenameFailure(error);
     }
   }
 
