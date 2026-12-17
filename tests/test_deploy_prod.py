@@ -1623,8 +1623,8 @@ class DeployProdTests(unittest.TestCase):
                 {"dev": {older: failed}},
                 {"dev": {older: green, dev_sha: failed}},
             ):
-                result = self._release_gate(config, **world)
-                self.assertTrue(result["supersededFailures"])
+                with self.assertRaisesRegex(deploy_prod.DeployProdError, "no later run on a descendant"):
+                    self._release_gate(config, **world)
             for message, world in (
                 ("being re-run", {"dev": {older: {**pending, "run_attempt": 2}}}),
                 ("ambiguous", {"duplicate": True}),
@@ -1637,6 +1637,7 @@ class DeployProdTests(unittest.TestCase):
                 ("selected exact-main", {"main": [{**green, "run_attempt": 2}]}),
                 ("selected exact-main", {"main": [failed]}),
                 ("selected exact-main", {"main": [pending]}),
+                ("unknown conclusion", {"dev": {older: {**green, "conclusion": "mystery"}}}),
             ):
                 with self.subTest(message=message, world=world), self.assertRaisesRegex(deploy_prod.DeployProdError, message):
                     self._release_gate(config, **world)
@@ -1680,14 +1681,21 @@ class DeployProdTests(unittest.TestCase):
             config = self._config(Path(directory))
             covered = self._release_gate(config, dev={older: rerun, dev_sha: green}, attempt_jobs={
                 (1, 1): [job(1, 1, "checks", "failure", "Test", "failure")],
-                (1, 2): [job(1, 2, "checks", "success", "Test", "success")],
+                (1, 2): [job(1, 2, "checks", "success", "Test", "success"), job(1, 2, "Real Docker lifecycle", "success", "Run production wrapper lifecycle tests", "success")],
             })
             self.assertFalse(any(item["workflow"] == "ci.yml" for item in covered["supersededFailures"]))
             skipped = self._release_gate(config, dev={older: rerun, dev_sha: green}, attempt_jobs={
                 (1, 1): [job(1, 1, "checks", "failure", "Test", "failure")],
-                (1, 2): [job(1, 2, "checks", "success", "Test", "skipped")],
+                (1, 2): [job(1, 2, "checks", "success", "Test", "success"), job(1, 2, "Real Docker lifecycle", "success", "Run production wrapper lifecycle tests", "skipped")],
+                (13, 1): [job(13, 1, "checks", "success", "Test", "success"), job(13, 1, "Real Docker lifecycle", "success", "Run production wrapper lifecycle tests", "skipped")],
             })
             self.assertTrue(any(item["workflow"] == "ci.yml" and "profile or step coverage differs" in item["reason"] for item in skipped["supersededFailures"]))
+            missing = self._release_gate(config, dev={older: rerun, dev_sha: green}, attempt_jobs={
+                (1, 1): [job(1, 1, "checks", "failure", "Test", "failure")],
+                (1, 2): [job(1, 2, "checks", "success", "Test", "success")],
+                (13, 1): [job(13, 1, "checks", "success", "Test", "success")],
+            })
+            self.assertTrue(any(item["workflow"] == "ci.yml" and "Real Docker lifecycle did not complete successfully" in item["reason"] for item in missing["supersededFailures"]))
 
             matrix_failed = job(1001, 1, "Public lifecycle integration (migration-interruption)", "failure", "Run mandatory public lifecycle integration", "failure")
             matrix_passed = job(1013, 1, "Public lifecycle integration (migration-interruption)", "success", "Run mandatory public lifecycle integration", "success")
@@ -1716,16 +1724,23 @@ class DeployProdTests(unittest.TestCase):
 
             weak_cases = (
                 {"attempt_jobs": {(13, 1): [job(13, "checks", "success", "Test", "skipped")]}},
+                {"attempt_jobs": {(13, 1): [job(13, "checks", "success", "Test", "success"), job(13, "Real Docker lifecycle", "success", "Run production wrapper lifecycle tests", "skipped")]}},
+                {"attempt_jobs": {(13, 1): [job(13, "checks", "success", "Test", "success")]}},
                 {"attempt_jobs": {(13, 1): [job(13, "renamed checks", "success", "Test", "success")]}},
                 {"attempt_jobs": {(1, 1): [job(1, "unmapped job", "failure", "Test", "failure")]}},
-                {"dev": {older: failed, dev_sha: {**green, "event": "workflow_dispatch"}}},
-                {"dev_parent": "e" * 40},
             )
             for overrides in weak_cases:
                 with self.subTest(overrides=overrides):
                     inputs = {"dev": {older: failed, dev_sha: green}, **overrides}
                     result = self._release_gate(config, **inputs)
                     self.assertTrue(any(item["workflow"] == "ci.yml" for item in result["supersededFailures"]))
+            for overrides in (
+                {"dev": {older: failed, dev_sha: {**green, "event": "workflow_dispatch"}}},
+                {"dev_parent": "e" * 40},
+            ):
+                with self.subTest(overrides=overrides), self.assertRaisesRegex(deploy_prod.DeployProdError, "no later run on a descendant"):
+                    inputs = {"dev": {older: failed, dev_sha: green}, **overrides}
+                    self._release_gate(config, **inputs)
 
     def test_receiver_module_list_matches_repository_imports(self) -> None:
         scripts = ROOT / "scripts"

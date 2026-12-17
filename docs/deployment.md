@@ -32,6 +32,9 @@ the confirmation replaced by gates that fail closed before any receiver change:
   only when that attempt passed every failed check. A descendant counts only
   when a completed push run of the same required workflow on the promoted
   lineage proves the same recognized job, failed step, and matrix leg passed.
+  A `ci.yml` `checks` / `Test` failure also requires the dedicated
+  `Real Docker lifecycle` / `Run production wrapper lifecycle tests` step on
+  that same successful attempt, since #2429 moved that suite out of `Test`.
   Run summaries, skipped/profile-light checks, renamed or unmapped checks,
   unrelated events, and ambiguous run identities do not prove coverage;
   unresolved failures remain blocking with their missing evidence named;
@@ -216,8 +219,9 @@ is that decision for ordinary releases when the owner enables it.
   are covered by the latest successful same-SHA attempt or by a completed
   same-workflow `dev` push on a descendant in the promoted lineage. Coverage is
   matched by run ID, attempt, event, SHA, recognized job and executed failed
-  step; exact job names keep matrix legs distinct, and required profile steps
-  must actually run. Unsupported mappings, skipped checks, unrelated events,
+  step; `checks` / `Test` coverage includes the dedicated Docker suite on that
+  same attempt after the #2429 routing change. Exact job names keep matrix legs
+  distinct, and required profile steps must actually run. Unsupported mappings, skipped checks, unrelated events,
   and ambiguous evidence remain blocking. The manual path may still disposition
   an unresolved failure through its existing owner confirmation. An
   in-progress re-run blocks. Pending or unobserved `dev` runs are reported and

@@ -716,12 +716,15 @@ def _failure_checks(workflow: str, run: dict[str, Any], attempt: int, jobs: list
             continue
         for step_name in failed_steps:
             failures.append({"job": name, "step": step_name, "reason": "failed check step"})
+            if Path(workflow).name == "ci.yml" and name == "checks" and step_name == "Test":
+                # #2429 removed this Docker suite from Test, so require its relocated job too.
+                failures.append({"job": "Real Docker lifecycle", "step": "Run production wrapper lifecycle tests", "reason": "required coverage for the relocated Docker suite"})
     return failures
 
 
 def _attempt_covers(config: DeployConfig, workflow: str, source: dict[str, Any], source_attempt: int, target: dict[str, Any], target_attempt: int, failures: list[dict[str, Any]], runner: Runner) -> tuple[bool, str]:
     """Prove a later exact workflow attempt ran each mapped failed check successfully."""
-    if not failures or any(item["reason"] != "failed check step" for item in failures):
+    if not failures or any(item["reason"] not in {"failed check step", "required coverage for the relocated Docker suite"} for item in failures):
         return False, "; ".join(f"{item['job']} / {item['step']}: {item['reason']}" for item in failures) or "no failed check evidence"
     if source.get("event") != "push" or source.get("head_branch") != "dev" or target.get("event") != "push" or target.get("head_branch") != "dev":
         return False, "run identity is not a dev push"
@@ -762,8 +765,7 @@ def _assert_release_current(config: DeployConfig, candidate: dict[str, Any], rel
                 continue
             if row.get("conclusion") in {"skipped", "neutral"}:
                 continue
-            if row.get("conclusion") not in {"success", "failure", "timed_out", "cancelled", "action_required"}:
-                continue
+            _require(row.get("conclusion") in {"success", "failure", "timed_out", "cancelled", "action_required"}, f"dev push {workflow} run {row.get('id')} for {sha} has an unknown conclusion {row.get('conclusion')!r}")
             run_attempt = row.get("run_attempt")
             _require(type(run_attempt) is int and run_attempt > 0 and isinstance(row.get("id"), int), f"dev push {workflow} run identity or attempt is malformed for {sha}")
             if row.get("conclusion") == "success" and run_attempt == 1:
@@ -777,19 +779,34 @@ def _assert_release_current(config: DeployConfig, candidate: dict[str, Any], rel
             if row.get("conclusion") == "success" and failed_attempts:
                 for failed_attempt, checks in failed_attempts:
                     covered, reason = _attempt_covers(config, workflow, row, failed_attempt, row, run_attempt, checks, runner)
-                    if not covered:
-                        superseded.append({"workflow": Path(workflow).name, "runId": row["id"], "attempt": failed_attempt, "sha": sha, "reason": f"same-SHA attempt {run_attempt} did not cover failed checks: {reason}"})
+                    if covered:
+                        continue
+                    descendants = [later_sha for later_sha in succeeded if later_sha != sha and _descends_from(commits, later_sha, sha)]
+                    _require(descendants, f"known validation failure: dev push {workflow} run {row['id']} attempt {failed_attempt} for unreleased {sha} has no later successful run on a descendant")
+                    resolved, reasons = False, [f"same-SHA attempt {run_attempt} did not cover failed checks: {reason}"]
+                    for later_sha in descendants:
+                        later = runs[later_sha]
+                        later_attempt = later.get("run_attempt")
+                        _require(type(later_attempt) is int and later_attempt > 0, f"successful descendant {workflow} run {later.get('id')} has an unknown attempt")
+                        descendant_covered, descendant_reason = _attempt_covers(config, workflow, row, failed_attempt, later, later_attempt, checks, runner)
+                        if descendant_covered:
+                            resolved = True
+                            break
+                        reasons.append(descendant_reason)
+                    if not resolved:
+                        superseded.append({"workflow": Path(workflow).name, "runId": row["id"], "attempt": failed_attempt, "sha": sha, "reason": "; ".join(sorted(set(reasons)))})
             elif row.get("conclusion") != "success":
                 if not failed_attempts:
                     failed_attempts = [(run_attempt, [{"job": "unknown", "step": "unknown", "reason": "failed workflow has no identifiable failed check evidence"}])]
                 for failed_attempt, checks in failed_attempts:
                     resolved = False
                     reasons: list[str] = []
-                    for later_sha in succeeded:
-                        if not _descends_from(commits, later_sha, sha):
-                            continue
+                    descendants = [later_sha for later_sha in succeeded if later_sha != sha and _descends_from(commits, later_sha, sha)]
+                    _require(descendants, f"known validation failure: dev push {workflow} run {row['id']} attempt {failed_attempt} for unreleased {sha} did not succeed and no later run on a descendant has succeeded")
+                    for later_sha in descendants:
                         later = runs[later_sha]
-                        later_attempt = later.get("run_attempt", 1)
+                        later_attempt = later.get("run_attempt")
+                        _require(type(later_attempt) is int and later_attempt > 0, f"successful descendant {workflow} run {later.get('id')} has an unknown attempt")
                         covered, reason = _attempt_covers(config, workflow, row, failed_attempt, later, later_attempt, checks, runner)
                         if covered:
                             resolved = True
