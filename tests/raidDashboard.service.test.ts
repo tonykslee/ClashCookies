@@ -1193,6 +1193,87 @@ describe("RaidDashboardService", () => {
     expect(drilldown).not.toMatch(/raw|capped|→|~/);
   });
 
+  it.each([
+    ["missing district rows", { attackCount: 2 }],
+    ["destroyed district without a hall level", {
+      districtCount: 9,
+      districtsDestroyed: 1,
+      districts: [{ name: "Capital Peak", destructionPercent: 100, stars: 3 }],
+    }],
+    ["nonzero progress without a completed district", {
+      districtCount: 9,
+      districtsDestroyed: 0,
+      districts: [{ name: "Capital Peak", districtHallLevel: 10, destructionPercent: 25, stars: 1 }],
+    }],
+  ])("shows unavailable offense for %s instead of a false zero", async (_label, attackEntry) => {
+    prismaMock.raidTrackedClan.findMany.mockResolvedValueOnce([
+      {
+        clanTag: "2QG2C08UP",
+        name: "Alpha Raid",
+        upgrades: 2210,
+        joinType: "open",
+        createdAt: new Date("2026-05-01T00:00:00.000Z"),
+        updatedAt: new Date("2026-05-08T11:00:00.000Z"),
+      },
+    ]);
+
+    const cocService = {
+      getClanCapitalRaidSeasons: vi.fn(async () => [{
+        startTime: "2026-05-08T00:00:00.000Z",
+        endTime: "2026-05-11T00:00:00.000Z",
+        members: [{ attacks: 2 }],
+        attackLog: [attackEntry],
+        defenseLog: [],
+        defensiveReward: 45,
+      }]),
+      getClan: vi.fn(),
+    };
+
+    const rows = await listRaidDashboardRows({ cocService: cocService as any, guildId: "guild-1" });
+    const overview = buildRaidDashboardOverviewDescription(rows);
+
+    expect(rows[0]?.attacksCompleted).toBe(2);
+    expect(rows[0]?.raidMedalEstimate).toMatchObject({
+      offensiveMedalsForSixAttacks: null,
+      defensiveMedals: 45,
+      confidence: "insufficient_evidence",
+    });
+    expect(overview).toContain("Est. Offense — (district data unavailable) | Defense 45");
+    expect(overview).not.toContain("Est. Offense ~0");
+  });
+
+  it("keeps a confirmed zero estimate when attack data explicitly reports no destroyed districts", async () => {
+    prismaMock.raidTrackedClan.findMany.mockResolvedValueOnce([
+      {
+        clanTag: "2QG2C08UP",
+        name: "Alpha Raid",
+        upgrades: 2210,
+        joinType: "open",
+        createdAt: new Date("2026-05-01T00:00:00.000Z"),
+        updatedAt: new Date("2026-05-08T11:00:00.000Z"),
+      },
+    ]);
+    const cocService = {
+      getClanCapitalRaidSeasons: vi.fn(async () => [{
+        startTime: "2026-05-08T00:00:00.000Z",
+        endTime: "2026-05-11T00:00:00.000Z",
+        members: [{ attacks: 2 }],
+        attackLog: [{ attackCount: 2, districtCount: 9, districtsDestroyed: 0 }],
+        defenseLog: [],
+      }]),
+      getClan: vi.fn(),
+    };
+
+    const rows = await listRaidDashboardRows({ cocService: cocService as any, guildId: "guild-1" });
+    const overview = buildRaidDashboardOverviewDescription(rows);
+
+    expect(rows[0]?.raidMedalEstimate).toMatchObject({
+      offensiveMedalsForSixAttacks: 0,
+      confidence: "partial",
+    });
+    expect(overview).toContain("Est. Offense ~0");
+  });
+
   it("falls back to attack-log attacks when member totals are missing", async () => {
     prismaMock.raidTrackedClan.findMany.mockResolvedValueOnce([
       {

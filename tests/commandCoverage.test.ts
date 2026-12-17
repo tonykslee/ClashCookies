@@ -335,6 +335,8 @@ describe("command coverage", () => {
     expect(raidsHelpText).toContain("Older");
     expect(raidsHelpText).toContain("previous 7 calendar weekends");
     expect(raidsHelpText).toContain("Defense estimated from the defense log");
+    expect(raidsHelpText).toContain("usable district evidence is missing or incomplete");
+    expect(raidsHelpText).toContain("true zero estimate");
     expect(raidsHelpText).toContain("/raids roster add");
     expect(raidsHelpText).toContain("/raids roster status");
     expect(raidsHelpText).toContain("already on roster");

@@ -827,6 +827,7 @@ export function resolveRaidDashboardOffensiveMedals(
 
 function buildRaidDashboardMedalEstimate(input: {
   attackSections: RaidDashboardAttackSection[];
+  attackLog: ClanCapitalRaidSeason["attackLog"];
   attacksCompleted: number | null;
   finalizedOffensiveMedals: number | null;
   isFinalized: boolean;
@@ -879,15 +880,68 @@ function buildRaidDashboardMedalEstimate(input: {
     }
   }
 
+  const offensiveEvidenceAvailable = hasUsableOffensiveMedalEvidence({
+    attackSections: input.attackSections,
+    attackLog: input.attackLog,
+  });
+
   return {
     ...estimateRaidMedals({
       destroyedDistrictHallLevels,
       destroyedCapitalHallLevels,
       totalClanOffensiveAttacksUsed: input.attacksCompleted ?? 0,
+      offensiveEvidenceAvailable,
       defensiveMedals: input.defensiveMedals,
     }),
     source: "estimated",
   };
+}
+
+function hasUsableOffensiveMedalEvidence(input: {
+  attackSections: RaidDashboardAttackSection[];
+  attackLog: ClanCapitalRaidSeason["attackLog"];
+}): boolean {
+  if (input.attackSections.some((section) => section.districts.some((district) =>
+    district.districtHallLevel !== null && isDistrictFullyDestroyed(district) === true,
+  ))) {
+    return true;
+  }
+
+  let sawExplicitZeroDestroyed = false;
+  let sawDistrictRows = false;
+  let districtRowsFullyResolved = true;
+  let sawNonzeroProgress = false;
+  for (const section of input.attackSections) {
+    for (const district of section.districts) {
+      sawDistrictRows = true;
+      const destroyed = isDistrictFullyDestroyed(district);
+      if (district.destructionPercent !== null && district.destructionPercent > 0) {
+        sawNonzeroProgress = true;
+      }
+      if (district.stars !== null && district.stars > 0) {
+        sawNonzeroProgress = true;
+      }
+      if (district.districtHallLevel === null || destroyed === null) {
+        districtRowsFullyResolved = false;
+      }
+    }
+  }
+
+  for (const entry of input.attackLog ?? []) {
+    if (!entry || typeof entry !== "object") continue;
+    const value = entry as Record<string, unknown>;
+    const districtCount = normalizePositiveInt(value.districtCount);
+    const districtsDestroyed = normalizeNonNegativeInt(value.districtsDestroyed);
+    if (districtCount !== null && districtsDestroyed !== null && districtsDestroyed > 0) {
+      return false;
+    }
+    if (districtCount !== null && districtsDestroyed === 0) {
+      sawExplicitZeroDestroyed = true;
+    }
+  }
+
+  if (sawNonzeroProgress) return false;
+  return sawExplicitZeroDestroyed || (sawDistrictRows && districtRowsFullyResolved);
 }
 
 function formatRaidDashboardAverageAttacksPerCompletedRaid(value: number | null): string {
@@ -920,6 +974,12 @@ function buildRaidDashboardOverviewMedalLine(row: RaidDashboardClanRow): string 
   }
 
   const estimate = row.raidMedalEstimate ?? null;
+  if (estimate?.confidence === "insufficient_evidence" && estimate.source === "estimated") {
+    const defense = estimate.defensiveMedals === null
+      ? "—"
+      : String(capRaidMedalValue(estimate.defensiveMedals, RAID_MEDAL_DEFENSE_DISPLAY_CAP));
+    return `- 🏅 Est. Offense — (district data unavailable) | Defense ${defense}`;
+  }
   if (
     estimate?.offensiveMedalsForSixAttacks === null ||
     estimate?.offensiveMedalsForSixAttacks === undefined
@@ -948,6 +1008,12 @@ function buildRaidDashboardMedalDetailLine(row: RaidDashboardClanRow): string | 
     return null;
   }
   const estimate = row.raidMedalEstimate ?? null;
+  if (estimate?.confidence === "insufficient_evidence" && estimate.source === "estimated") {
+    const defense = estimate.defensiveMedals === null
+      ? "—"
+      : String(capRaidMedalValue(estimate.defensiveMedals, RAID_MEDAL_DEFENSE_DISPLAY_CAP));
+    return `Estimated medals: Offense — (district data unavailable) | Defense ${defense}`;
+  }
   if (estimate?.offensiveMedalsForSixAttacks === null || estimate === null) {
     return null;
   }
@@ -2038,6 +2104,7 @@ async function loadRaidDashboardRowsFromSourceRows(input: {
     );
     const raidMedalEstimate = buildRaidDashboardMedalEstimate({
       attackSections: snapshot.attackSections,
+      attackLog: snapshot.activeSeason?.attackLog,
       attacksCompleted: snapshot.counts.attacksCompleted,
       finalizedOffensiveMedals: resolveRaidDashboardOffensiveMedals(snapshot.activeSeason),
       isFinalized: isRaidSeasonFinalized(snapshot.activeSeason),
