@@ -183,8 +183,8 @@ describe("ReminderService create-draft flow", () => {
     reminderFixtures.set("guild-2/reminder-2", {
       id: "reminder-2",
       guildId: "guild-2",
-      isEnabled: false,
-      updatedByUserId: "before",
+      isEnabled: true,
+      updatedByUserId: "guild-2-admin",
     });
     const service = new ReminderService();
 
@@ -204,14 +204,9 @@ describe("ReminderService create-draft flow", () => {
     expect(reminderFixtures.get("guild-2/reminder-2")).toEqual({
       id: "reminder-2",
       guildId: "guild-2",
-      isEnabled: false,
-      updatedByUserId: "before",
+      isEnabled: true,
+      updatedByUserId: "guild-2-admin",
     });
-    expect(prismaMock.reminder.updateMany).toHaveBeenCalledWith({
-      where: { id: "reminder-1", guildId: "guild-1" },
-      data: { isEnabled: true, updatedByUserId: "guild-1-admin" },
-    });
-
     await service.setReminderEnabled({
       reminderId: "reminder-1",
       guildId: "guild-1",
@@ -223,13 +218,18 @@ describe("ReminderService create-draft flow", () => {
     expect(reminderFixtures.get("guild-2/reminder-2")).toEqual({
       id: "reminder-2",
       guildId: "guild-2",
+      isEnabled: true,
+      updatedByUserId: "guild-2-admin",
+    });
+    await service.setReminderEnabled({
+      reminderId: "reminder-2",
+      guildId: "guild-1",
       isEnabled: false,
-      updatedByUserId: "before",
+      actorUserId: "guild-1-admin",
     });
-    expect(prismaMock.reminder.updateMany).toHaveBeenNthCalledWith(2, {
-      where: { id: "reminder-1", guildId: "guild-1" },
-      data: { isEnabled: false, updatedByUserId: "guild-1-admin" },
-    });
+
+    expect(reminderFixtures.get("guild-2/reminder-2")?.isEnabled).toBe(true);
+    expect(reminderFixtures.get("guild-2/reminder-2")?.updatedByUserId).toBe("guild-2-admin");
   });
 
   it("deletes only the caller guild reminder", async () => {
@@ -262,9 +262,19 @@ describe("ReminderService create-draft flow", () => {
       isEnabled: true,
       updatedByUserId: "guild-2-admin",
     });
-    expect(prismaMock.reminder.deleteMany).toHaveBeenCalledWith({
-      where: { id: "reminder-1", guildId: "guild-1" },
+    const deletedOtherGuildReminder = await service.deleteReminder({
+      reminderId: "reminder-2",
+      guildId: "guild-1",
+      actorUserId: "guild-1-admin",
     });
+
+    expect(reminderFixtures.get("guild-2/reminder-2")).toEqual({
+      id: "reminder-2",
+      guildId: "guild-2",
+      isEnabled: true,
+      updatedByUserId: "guild-2-admin",
+    });
+    expect(deletedOtherGuildReminder).toBe(false);
   });
 
   it("persists a draft only when save is invoked and keeps the saved enabled state", async () => {
