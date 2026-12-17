@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import { WarEventHistoryService } from "../src/services/war-events/history";
 import { resolveCanonicalWarEndTimestamp } from "../src/services/war-events/warEndTimestampResolver";
@@ -134,29 +134,31 @@ describe("resolveCanonicalWarEndTimestamp", () => {
   });
 
   it("does not let unrelated or ambiguous war-log rows replace safe result fallbacks", async () => {
-    const coc = {
-      getClanWarLog: vi.fn().mockResolvedValue([
-        {
-          endTime: "20260910T180000.000Z",
-          clan: { stars: 99 },
-          opponent: { tag: "#OTHER", stars: 0 },
-          result: "win",
-        },
-        {
-          opponent: { tag: "#OPP" },
-          endTime: "20260910T180000.000Z",
-          clan: { stars: 50 },
-          result: "win",
-        },
-        {
-          opponent: { tag: "#OPP" },
-          endTime: "20260910T180000.000Z",
-          clan: { stars: 1 },
-          result: "lose",
-        },
-      ]),
-    };
-    const service = new WarEventHistoryService(coc as any, {} as any, {} as any, {} as any, {} as any);
+    const service = new WarEventHistoryService({
+      getClanWarLogResult: async () => ({
+        status: "available",
+        entries: [
+          {
+            endTime: "20260910T180000.000Z",
+            clan: { stars: 99 },
+            opponent: { tag: "#OTHER", stars: 0 },
+            result: "win",
+          },
+          {
+            opponent: { tag: "#OPP" },
+            endTime: "20260910T180000.000Z",
+            clan: { stars: 50 },
+            result: "win",
+          },
+          {
+            opponent: { tag: "#OPP" },
+            endTime: "20260910T180000.000Z",
+            clan: { stars: 1 },
+            result: "lose",
+          },
+        ],
+      }),
+    });
 
     const result = await service.getWarEndResultSnapshot({
       clanTag: "#CLAN",
@@ -168,6 +170,8 @@ describe("resolveCanonicalWarEndTimestamp", () => {
     });
 
     expect(result).toMatchObject({
+      warLogEvidence: { status: "available", match: "ambiguous" },
+      resultSource: "local_score",
       clanStars: 3,
       opponentStars: 2,
       resultLabel: "WIN",

@@ -262,14 +262,17 @@ export function computeExpectedWarEndPointsForTest(input: {
   matchType: MatchType;
   before: number | null;
   finalResult: WarEndResultSnapshot;
+  /** Stored expected outcome is metadata only and never proves the actual result. */
   outcome: "WIN" | "LOSE" | null;
   teamSize?: number | null;
 }): number | null {
   const before = input.before !== null && Number.isFinite(input.before) ? Math.trunc(input.before) : null;
   if (before === null) return null;
 
-  const resolvedOutcome = resolveWarEndOutcome(input.finalResult, input.outcome);
-  if (resolvedOutcome === "UNKNOWN") return before;
+  const resolvedOutcome = resolveWarEndOutcome(input.finalResult);
+  if (resolvedOutcome === "UNKNOWN") {
+    return input.matchType === "MM" ? before : null;
+  }
 
   if (input.matchType === "MM") return before;
   if (input.matchType === "FWA") {
@@ -293,15 +296,13 @@ export function computeExpectedWarEndPointsForTest(input: {
   return before;
 }
 
-/** Purpose: resolve best-available war-end outcome from CoC result and stored expected outcome. */
+/** Purpose: resolve the actual war-end outcome from verified CoC result evidence. */
 function resolveWarEndOutcome(
   finalResult: WarEndResultSnapshot,
-  outcome: "WIN" | "LOSE" | null
 ): ResolvedWarEndOutcome {
   if (finalResult.resultLabel === "WIN" || finalResult.resultLabel === "LOSE" || finalResult.resultLabel === "TIE") {
     return finalResult.resultLabel;
   }
-  if (outcome === "WIN" || outcome === "LOSE") return outcome;
   return "UNKNOWN";
 }
 
