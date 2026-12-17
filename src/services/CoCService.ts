@@ -17,6 +17,10 @@ import { getTelemetryContext } from "./telemetry/context";
 
 const DEFAULT_COC_API_REQUEST_TIMEOUT_MS = 15_000;
 
+export type ClanWarLogResult =
+  | { status: "available"; entries: ClanWarLogEntry[] }
+  | { status: "unavailable"; statusCode: number | null };
+
 function resolveCoCApiRequestTimeoutMs(): number {
   const configured = Math.trunc(Number(process.env.COC_API_REQUEST_TIMEOUT_MS));
   return Number.isFinite(configured) && configured > 0
@@ -297,8 +301,14 @@ export class CoCService {
     }
   }
 
-  /** Purpose: get clan war log. */
+  /** Preserve the list-only contract for callers that do not consume fetch evidence. */
   async getClanWarLog(tag: string, limit = 10): Promise<ClanWarLogEntry[]> {
+    const result = await this.getClanWarLogResult(tag, limit);
+    return result.status === "available" ? result.entries : [];
+  }
+
+  /** Keep a failed or malformed request distinct from a successfully read empty log. */
+  async getClanWarLogResult(tag: string, limit = 10): Promise<ClanWarLogResult> {
     const clanTag = tag.startsWith("#") ? tag : `#${tag}`;
     const startedAtMs = Date.now();
     try {
@@ -307,6 +317,11 @@ export class CoCService {
         detail: `tag=${clanTag} limit=${limit}`,
         run: (signal) => this.clansApi.getClanWarLog(clanTag, limit, undefined, undefined, { signal }),
       });
+      if (!Array.isArray(data?.items)) {
+        throw Object.assign(new Error("CoC API returned an invalid war log"), {
+          code: "COC_INVALID_RESPONSE",
+        });
+      }
       recordFetchEvent({
         namespace: "coc",
         operation: "getClanWarLog",
@@ -315,7 +330,7 @@ export class CoCService {
         durationMs: Date.now() - startedAtMs,
         status: "success",
       });
-      return Array.isArray(data.items) ? data.items : [];
+      return { status: "available", entries: data.items };
     } catch (err) {
       const status = (err as AxiosError)?.response?.status;
       const failure = toFailureTelemetry(err);
@@ -330,7 +345,7 @@ export class CoCService {
         errorCode: failure.errorCode,
         timeout: failure.timeout,
       });
-      return [];
+      return { status: "unavailable", statusCode: status ?? null };
     }
   }
 

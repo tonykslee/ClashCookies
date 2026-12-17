@@ -674,6 +674,20 @@ describe("War-end opponent tag rendering", () => {
     expect(opponentField?.value).not.toContain("##OPP123");
   });
 
+  it("shows unknown war-end stats without hiding an observed zero", async () => {
+    const coc = { getClanWarLogResult: vi.fn().mockResolvedValue({ status: "unavailable", statusCode: 500 }) };
+    const service = new WarEventLogService({} as Client, coc as any);
+    vi.spyOn((service as any).history, "getWarComplianceSnapshot")
+      .mockResolvedValue({ missedBoth: [], notFollowingPlan: [] });
+    const state = await (service as any).buildWarEndedViewState({
+      payload: buildBasePayload({ eventType: "war_ended", matchType: "BL", clanStars: null, opponentStars: 0 }),
+      guildId: "guild-1", warId: 1001, messageId: "msg-1", timestampUnix: 1,
+    });
+    expect(state.summary.resultLabel).toBe("UNKNOWN");
+    expect(state.summary.warStatsValue).toMatch(/\?.*:star:.*0/);
+    expect(state.summary.warStatsValue).toMatch(/\?.*:boom:.*\?/);
+  });
+
   it("war-ended embed points line uses persisted expected points", async () => {
     const service = buildServiceWithHistoryStub();
     const payload = buildBasePayload({
@@ -692,6 +706,28 @@ describe("War-end opponent tag rendering", () => {
     const fields = message.embeds[0]?.data?.fields ?? [];
     const pointsField = fields.find((field) => field.name === "FWA Points");
     expect(pointsField?.value).toBe("Alpha: 1200 -> 1199 (-1)");
+  });
+
+  it("war-ended embed does not present a legacy projected balance as observed", async () => {
+    const service = buildServiceWithHistoryStub();
+    const payload = buildBasePayload({
+      eventType: "war_ended",
+      fwaPoints: 100,
+      warStartFwaPoints: 100,
+      warEndFwaPoints: null,
+      matchType: "FWA",
+      outcome: "WIN",
+    });
+    const message = await (service as any).buildEventMessage(payload, "guild-1", {
+      includeRoleMention: false,
+      includeEventComponents: false,
+      warId: 1001,
+    });
+    const pointsField = (message.embeds[0]?.data?.fields ?? []).find(
+      (field) => field.name === "FWA Points",
+    );
+    expect(pointsField?.value).toBe("Alpha: 100 -> unknown");
+    expect(pointsField?.value).not.toContain("99");
   });
 });
 
@@ -837,6 +873,18 @@ describe("War-end expected points persistence via processSubscription", () => {
       },
       expectedWarEndFwaPoints: 350,
     });
+    await runProcessSubscriptionCase({
+      subOverrides: { matchType: "MM", warStartFwaPoints: 350, outcome: null },
+      finalResult: {
+        clanStars: null,
+        opponentStars: null,
+        clanDestruction: null,
+        opponentDestruction: null,
+        warEndTime: null,
+        resultLabel: "UNKNOWN",
+      },
+      expectedWarEndFwaPoints: 350,
+    });
   });
 
   it("persists BL expected points as +3 / +2 / +1 with strict >60 threshold", async () => {
@@ -914,7 +962,7 @@ describe("War-end expected points persistence via processSubscription", () => {
     });
   });
 
-  it("uses before unchanged when war-end outcome is unknown", async () => {
+  it("leaves FWA expected points unknown when war-end evidence is unavailable", async () => {
     await runProcessSubscriptionCase({
       subOverrides: { matchType: "FWA", warStartFwaPoints: 222, outcome: null },
       finalResult: {
@@ -925,8 +973,80 @@ describe("War-end expected points persistence via processSubscription", () => {
         warEndTime: null,
         resultLabel: "UNKNOWN",
       },
-      expectedWarEndFwaPoints: 222,
+      expectedWarEndFwaPoints: null,
     });
+  });
+
+  it("does not trust a legacy projected FWA end balance without war-end evidence", async () => {
+    await runProcessSubscriptionCase({
+      subOverrides: {
+        matchType: "FWA",
+        warStartFwaPoints: 100,
+        fwaPoints: 100,
+        warEndFwaPoints: 99,
+        outcome: "WIN",
+      },
+      finalResult: {
+        clanStars: null,
+        opponentStars: null,
+        clanDestruction: null,
+        opponentDestruction: null,
+        warEndTime: null,
+        resultLabel: "UNKNOWN",
+      },
+      expectedWarEndFwaPoints: null,
+    });
+  });
+
+  it("does not archive projected FWA points when the war log and scores are unavailable", async () => {
+    const service = new WarEventLogService({ channels: { fetch: vi.fn() } } as any, {} as any);
+    const sub = makeSubscription({
+      matchType: "FWA",
+      warStartFwaPoints: 100,
+      fwaPoints: 100,
+      warEndFwaPoints: 99,
+      outcome: "WIN",
+      clanStars: null,
+      opponentStars: null,
+      opponentTag: "#0PP123",
+    });
+    const store = createCurrentWarStore(makeCurrentWarStateFromSubscription(sub));
+    vi.spyOn(prisma, "$queryRaw").mockResolvedValue([sub] as any);
+    vi.spyOn(prisma.currentWar, "findUnique").mockImplementation(store.findUnique);
+    vi.spyOn(prisma.currentWar, "findFirst").mockImplementation(store.findFirst);
+    vi.spyOn(prisma.currentWar, "updateMany").mockImplementation(store.updateMany);
+    vi.spyOn(prisma.currentWar, "update").mockImplementation(store.update);
+    (service as any).getCurrentWarSnapshot = vi.fn().mockResolvedValue({ war: null, observation: { kind: "success" } });
+    (service as any).hasWarEndRecorded = vi.fn().mockResolvedValue(false);
+    (service as any).ensureCurrentWarId = vi.fn().mockResolvedValue(1001);
+    (service as any).syncWarAttacksFromWarSnapshot = vi.fn().mockResolvedValue(undefined);
+    const dispatchDetectedEvent = vi.spyOn(service as any, "dispatchDetectedEvent");
+    const emitEvent = vi.spyOn(service as any, "emitEvent").mockResolvedValue(undefined);
+    (service as any).evaluateAndDeliverCanonicalWarEndGoals = vi.fn().mockResolvedValue(undefined);
+    (service as any).reserveEventDelivery = vi.fn().mockResolvedValue({
+      state: "claimed",
+      warId: "99",
+      guardCreatedAt: new Date("2026-03-20T09:30:00.000Z"),
+    });
+    (service as any).reconcileWarEndedPointsDiscrepancy = vi.fn().mockResolvedValue(undefined);
+    (service as any).pointsGate = { evaluatePollerFetch: vi.fn().mockReturnValue({ allowed: false, fetchReason: "post_war_reconciliation" }) };
+    (service as any).pointsSync = { resetWarStartPointsJob: vi.fn(), maybeRunWarStartPointsCheck: vi.fn(), getPreviousSyncNum: vi.fn().mockResolvedValue(10) };
+    (service as any).currentSyncs = { markNeedsValidation: vi.fn().mockResolvedValue(undefined), getCurrentSyncForClan: vi.fn().mockResolvedValue(null) };
+    const archived = vi.fn().mockResolvedValue(99);
+    (service as any).history = {
+      resolveExactCanonicalWarEndedHistoryRow: vi.fn().mockResolvedValue(null),
+      resolveCanonicalWarEndedContext: vi.fn().mockResolvedValue(null),
+      getWarEndResultSnapshot: vi.fn().mockResolvedValue({ clanStars: null, opponentStars: null, clanDestruction: null, opponentDestruction: null, warEndTime: null, resultLabel: "UNKNOWN" }),
+      persistWarEndHistory: archived,
+    };
+    (service as any).resolveCanonicalWarEndedPayloadContext = vi.fn().mockImplementation(async (payload: unknown) => ({ payload, warId: 1001 }));
+    await (service as any).processSubscription("guild-1", "#AAA111", { previousSync: 10, activeSync: 11 });
+    expect(dispatchDetectedEvent).toHaveBeenCalledOnce();
+    expect(archived).toHaveBeenCalledOnce();
+    expect(archived.mock.calls[0][0]).toMatchObject({ warStartFwaPoints: 100, warEndFwaPoints: null, outcome: "WIN" });
+    const finalizationCall = getCurrentWarUpdateManyCallsByKind("finalization").at(-1);
+    expect(finalizationCall?.data?.warEndFwaPoints).toBeNull();
+    expect(emitEvent.mock.calls[0]?.[1]?.warEndFwaPoints).toBeNull();
   });
 
   it("persists null expected points when before points are unknown", async () => {
@@ -1273,6 +1393,36 @@ describe("Post-war same-war freeze guard", () => {
     expect(updateData?.inferredMatchType).toBe(true);
     expect(updateData?.warEndFwaPoints).toBe(99);
     expect(upsertPointsSync).not.toHaveBeenCalled();
+  });
+
+  it("does not restore a legacy end balance from CurrentWar when canonical points are unknown", async () => {
+    const { updateData } = await runFrozenPostWarPollCase({
+      subOverrides: {
+        outcome: "WIN",
+        matchType: "FWA",
+        warEndFwaPoints: 99,
+        fwaPoints: 100,
+      },
+      liveClanBalance: 200,
+      liveOpponentBalance: 201,
+      historyRow: {
+        warId: 1001,
+        syncNumber: 10,
+        matchType: "FWA",
+        expectedOutcome: "WIN",
+        actualOutcome: "UNKNOWN",
+        pointsAfterWar: null,
+        clanName: "Alpha",
+        opponentTag: "#OPP123",
+        opponentName: "Enemy",
+        warStartTime: new Date("2026-03-12T00:00:00.000Z"),
+        warEndTime: new Date("2026-03-12T01:00:00.000Z"),
+      },
+    });
+
+    expect(updateData?.matchType).toBe("FWA");
+    expect(updateData?.outcome).toBe("WIN");
+    expect(updateData?.warEndFwaPoints).toBeNull();
   });
 
   it("keeps an ended FWA LOSE stable after a post-war reconciliation poll", async () => {
@@ -3516,6 +3666,7 @@ describe("War-ended sync and metadata canonicalization", () => {
       syncNumber: 476,
       warStartTime: new Date("2026-03-10T00:00:00.000Z"),
       warEndTime: new Date("2026-03-11T00:00:00.000Z"),
+      warEndFwaPoints: null,
     });
     const sub = makeSubscription({
       guildId: "guild-1",
@@ -3624,6 +3775,7 @@ describe("War-ended sync and metadata canonicalization", () => {
         opponentDestruction: 69,
         warEndTime: new Date("2026-03-10T00:00:00.000Z"),
         resultLabel: "WIN",
+        resultSource: "war_log",
       }),
     };
 
@@ -3641,6 +3793,70 @@ describe("War-ended sync and metadata canonicalization", () => {
     expect(persistSpy.mock.calls[0]?.[0]?.guildId).toBe("guild-1");
     expect(persistSpy.mock.calls[1]?.[0]?.guildId).toBe("guild-1");
     expect(persistSpy.mock.calls[1]?.[0]?.warEndFwaPoints).toBe(8);
+  });
+
+  it("canonical refresh drops a legacy projected balance when result evidence is unknown", async () => {
+    const service = new WarEventLogService({ channels: { fetch: vi.fn() } } as unknown as Client, {} as any);
+    const payload = buildBasePayload({
+      eventType: "war_ended",
+      clanTag: "#R80L8VYG",
+      clanName: "Rocky Road",
+      opponentTag: "#8CPGGJ8P",
+      opponentName: "War Farmers 17",
+      matchType: "FWA",
+      outcome: "WIN",
+      warStartFwaPoints: 100,
+      fwaPoints: 100,
+      warEndFwaPoints: 99,
+      clanStars: null,
+      opponentStars: null,
+    });
+    const sub = makeSubscription({
+      guildId: "guild-1",
+      clanTag: "#R80L8VYG",
+      channelId: "chan-1",
+      notify: true,
+      state: "notInWar",
+    });
+    vi.spyOn(service as any, "reserveEventDelivery").mockResolvedValue({
+      state: "claimed",
+      warId: "1001303",
+      guardCreatedAt: new Date("2026-03-10T00:00:00.000Z"),
+    });
+    const emitSpy = vi.spyOn(service as any, "emitEvent").mockResolvedValue(undefined);
+    vi.spyOn(service as any, "evaluateAndDeliverCanonicalWarEndGoals").mockResolvedValue(undefined);
+    const persistSpy = vi.fn().mockResolvedValue(1001303);
+    (service as any).history = {
+      persistWarEndHistory: persistSpy,
+      resolveCanonicalWarEndedContext: vi.fn().mockResolvedValue({
+        warId: 1001303,
+        syncNumber: 477,
+        clanName: "Rocky Road",
+        opponentTag: "#8CPGGJ8P",
+        opponentName: "War Farmers 17",
+        warStartTime: new Date("2026-03-09T00:00:00.000Z"),
+        warEndTime: new Date("2026-03-10T00:00:00.000Z"),
+      }),
+      getWarEndResultSnapshot: vi.fn().mockResolvedValue({
+        clanStars: null,
+        opponentStars: null,
+        clanDestruction: null,
+        opponentDestruction: null,
+        warEndTime: new Date("2026-03-10T00:00:00.000Z"),
+        resultLabel: "UNKNOWN",
+      }),
+    };
+
+    await (service as any).dispatchDetectedEvent({
+      sub,
+      payload,
+      resolvedWarId: 1001303,
+    });
+
+    expect(persistSpy).toHaveBeenCalledTimes(2);
+    expect(persistSpy.mock.calls[0]?.[0]?.warEndFwaPoints).toBe(99);
+    expect(persistSpy.mock.calls[1]?.[0]?.warEndFwaPoints).toBeNull();
+    expect(emitSpy.mock.calls[0]?.[1]?.warEndFwaPoints).toBeNull();
   });
 
   it("preview last-war path uses canonical persisted war-ended context metadata", async () => {

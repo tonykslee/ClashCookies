@@ -43,6 +43,11 @@ function helpEmbedText(commandName: string): string {
 }
 
 describe("command coverage", () => {
+  it("explains missing war stats in notification and FWA mail help", () => {
+    expect(helpEmbedText("notify")).toContain("War stats show `?`");
+    expect(helpEmbedText("fwa")).toContain("War mail stats show `?`");
+  });
+
   it("ensures every registered command has a permissions target", () => {
     const missing = Commands.map((command) => command.name).filter(
       (name) => !hasPermissionTargetForCommand(name)

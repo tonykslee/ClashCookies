@@ -104,6 +104,7 @@ import {
   Fwa,
   buildTrackedMatchOverviewForTest,
   buildWarMailEmbedForTagForTest,
+  targetedWarMailIdentityResolver,
   clearPointsSnapshotCachesForTest,
   normalizeFwaMatchResponseModeForTest,
   resolveCurrentWarOutcomeForPersistenceForTest,
@@ -1782,6 +1783,31 @@ describe("/fwa match response normalization", () => {
     );
     expect(result.expectedOutcome).toBeNull();
     expect(result.renderResult.kind).not.toBe("resolved_fwa_expected_outcome");
+  });
+
+  it("shows unknown war-end stats in frozen mail when the log and scores are unavailable", async () => {
+    const { cocService } = configureRoutineMailRenderFixture();
+    cocService.getCurrentWar.mockResolvedValue({ state: "notInWar" });
+    const getClanWarLogResult = vi.fn().mockResolvedValue({ status: "unavailable", statusCode: 403 });
+    // Isolate the frozen renderer from the separate live identity and refresh gates.
+    const identity = vi.spyOn(targetedWarMailIdentityResolver, "resolve")
+      .mockImplementationOnce(async ({ currentWarRow }) => ({ currentWarRow, identity: null, reconciled: false }));
+    const axiosGet = vi.spyOn(axios, "get").mockResolvedValue({ status: 400, data: "" } as any);
+    const result = await buildWarMailEmbedForTagForTest(
+      { ...cocService, getClanWarLogResult } as any,
+      "guild-1",
+      "#HOME",
+      { routine: true, fetchReason: "mail_refresh" },
+    );
+    identity.mockRestore();
+    axiosGet.mockRestore();
+    expect(result.freezeRefresh).toBe(true);
+    expect(getClanWarLogResult).toHaveBeenCalledOnce();
+    const fields = result.embed.toJSON().fields;
+    expect(fields?.find((field) => field.name === "Final Result")?.value).toBe("UNKNOWN");
+    const stats = fields?.find((field) => field.name === "War Stats")?.value;
+    expect(stats).toMatch(/\?.*:star:.*\?/);
+    expect(stats).toMatch(/\?.*:boom:.*\?/);
   });
 
   it("shows stored points when only one routine website snapshot is available and currentness is false", async () => {
