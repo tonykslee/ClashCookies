@@ -60,6 +60,7 @@ import {
   buildFwaMatchChecklistContextKeyByTag,
   buildFwaMatchChecklistRowsFromCopyView,
   postFwaMatchChecklistMessage,
+  refreshCurrentFwaMatchChecklistsAfterSavedMatch,
 } from "../services/FwaMatchChecklistService";
 import { buildFwaMatchChecklistRenderStateForGuild } from "../services/FwaMatchChecklistStateService";
 import { getSourceOfTruthSync as getSourceOfTruthSyncService } from "../services/FwaSourceOfTruthService";
@@ -10396,6 +10397,26 @@ function buildFwaMatchTypeConfirmationUpsertInput(params: {
 export const buildFwaMatchTypeConfirmationUpsertInputForTest =
   buildFwaMatchTypeConfirmationUpsertInput;
 
+function launchSavedMatchChecklistRefresh(
+  client: Client,
+  identity: {
+    guildId: string;
+    clanTag: string;
+    warId: string | number;
+    warStartTime: Date;
+    opponentTag: string;
+    matchType: "FWA" | "BL" | "MM" | "SKIP" | "UNKNOWN";
+    outcome: "WIN" | "LOSE" | "UNKNOWN";
+    inferredMatchType: boolean;
+  },
+): void {
+  void refreshCurrentFwaMatchChecklistsAfterSavedMatch(client, identity).catch(() => {
+    console.warn(
+      `[fwa-checklist-saved-match-refresh] guild=${identity.guildId} clan=#${identity.clanTag.replace(/^#/, "")} war_id=${identity.warId} sync_reference=unknown view=both message_id=missing result=failed reason=unexpected_followup_failure`,
+    );
+  });
+}
+
 export async function handleFwaMatchTypeActionButton(
   interaction: ButtonInteraction,
 ): Promise<void> {
@@ -10452,6 +10473,16 @@ export async function handleFwaMatchTypeActionButton(
       } else {
         delete nextDraftByTag[parsed.tag];
       }
+      let savedMatchChecklistIdentity: {
+        guildId: string;
+        clanTag: string;
+        warId: string | number;
+        warStartTime: Date;
+        opponentTag: string;
+        matchType: "FWA" | "BL" | "MM" | "SKIP" | "UNKNOWN";
+        outcome: "WIN" | "LOSE" | "UNKNOWN";
+        inferredMatchType: boolean;
+      } | null = null;
       if (selection.explicitConfirmation) {
         const actionTarget = await resolveWarActionTarget({
           client: interaction.client,
@@ -10532,6 +10563,19 @@ export async function handleFwaMatchTypeActionButton(
           channelId: interaction.channelId,
           needsValidation: false,
         });
+        const confirmedWarId = identityPatch?.patch.warId ?? confirmationWar?.warId;
+        if (confirmedWarId !== null && confirmedWarId !== undefined) {
+          savedMatchChecklistIdentity = {
+            guildId: interaction.guildId,
+            clanTag: parsed.tag,
+            warId: confirmedWarId,
+            warStartTime: actionTarget.war.startTime,
+            opponentTag: actionTarget.war.opponentTag,
+            matchType: selection.explicitConfirmation.matchType,
+            outcome: selection.explicitConfirmation.expectedOutcome ?? "UNKNOWN",
+            inferredMatchType: false,
+          };
+        }
       }
       const draftPayload: FwaMatchCopyPayload = {
         ...payload,
@@ -10580,6 +10624,12 @@ export async function handleFwaMatchTypeActionButton(
           showMode,
         ),
       });
+      if (savedMatchChecklistIdentity) {
+        launchSavedMatchChecklistRefresh(
+          interaction.client,
+          savedMatchChecklistIdentity,
+        );
+      }
       return;
     }
 
@@ -12508,6 +12558,16 @@ async function handleFwaMailConfirmAction(
       interactionUserId: parsed.userId,
     });
   }
+  const savedMatchChecklistIdentity: Parameters<typeof launchSavedMatchChecklistRefresh>[1] = {
+    guildId: exactCurrentWarIdentity.guildId,
+    clanTag: exactCurrentWarIdentity.clanTag,
+    warId: exactCurrentWarIdentity.warId,
+    warStartTime: exactCurrentWarIdentity.startTime,
+    opponentTag: exactCurrentWarIdentity.opponentTag,
+    matchType: confirmedCurrentWarState?.matchType ?? rendered.matchType,
+    outcome: confirmedCurrentWarState?.outcome ?? "UNKNOWN",
+    inferredMatchType: confirmedCurrentWarState?.inferredMatchType ?? true,
+  };
   const renderedWarIdText =
     renderedWarIdNumber !== null ? String(renderedWarIdNumber) : null;
   const checkpointWarStartTime =
@@ -12851,6 +12911,7 @@ async function handleFwaMailConfirmAction(
           showMode,
         ),
       });
+      launchSavedMatchChecklistRefresh(interaction.client, savedMatchChecklistIdentity);
       return;
     }
   }
@@ -12892,6 +12953,7 @@ async function handleFwaMailConfirmAction(
       ),
     });
   }
+  launchSavedMatchChecklistRefresh(interaction.client, savedMatchChecklistIdentity);
 }
 
 export async function handleFwaMailConfirmButton(

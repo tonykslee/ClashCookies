@@ -14,6 +14,7 @@ import {
   hasSufficientReferenceWeightAnchors,
   NATIVE_REFERENCE_PROFILE_ID,
 } from "../helper/nativeHeatMapRefCandidate";
+import { NATIVE_REFERENCE_ESTIMATE_REASON_CODE } from "../helper/nativeHeatMapRefBands";
 import { isNativeReferenceExpired } from "../helper/nativeHeatMapRefExpiry";
 import { computeFwaWarMembersRosterFingerprint } from "./fwa-feeds/FwaWarMembersObservationService";
 import { normalizeFwaTag } from "./fwa-feeds/normalize";
@@ -160,9 +161,25 @@ export class NativeHeatMapRefPopulationService {
           generationPolicyVersion: generation.policyVersion,
           evaluationAtIso: generation.evaluationAt.toISOString(),
           expired: isNativeReferenceExpired(generation.evaluationAt, input.now ?? new Date()),
+          publishedAtIso: generation.createdAt?.toISOString(),
         }),
         schemeFingerprint: generation.bucketDefinitionFingerprint,
         rosters: Object.freeze(rosters),
+        bands: Object.freeze(
+          bands.map((band) => {
+            const targets = generation.targets.filter((target) => target.bandOrdinal === band.ordinal);
+            return Object.freeze({
+              weightMinInclusive: band.weightMinInclusive,
+              weightMaxInclusive: band.weightMaxInclusive,
+              estimated: targets.some((target) => target.reasonCode === NATIVE_REFERENCE_ESTIMATE_REASON_CODE),
+              targets: Object.freeze(
+                Object.fromEntries(
+                  targets.map((target) => [target.bucketId, target.status === "SUPPORTED" ? target.targetCount : null]),
+                ),
+              ),
+            });
+          }),
+        ),
       }),
     };
   }

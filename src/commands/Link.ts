@@ -298,6 +298,7 @@ function buildLinkDeleteSummaryLines(input: {
   notLinked: string[];
   invalid: string[];
   unauthorized: string[];
+  ownershipChanged: string[];
 }): string[] {
   const lines: string[] = [];
   if (input.deleted.length > 0) {
@@ -311,6 +312,9 @@ function buildLinkDeleteSummaryLines(input: {
   }
   if (input.unauthorized.length > 0) {
     lines.push(`unauthorized: ${input.unauthorized.join(", ")}.`);
+  }
+  if (input.ownershipChanged.length > 0) {
+    lines.push(`ownership changed; retry: ${input.ownershipChanged.join(", ")}.`);
   }
   if (lines.length === 0) {
     lines.push("invalid_tag: use Clash tags with characters `PYLQGRJCUV0289`.");
@@ -2208,7 +2212,7 @@ export const Link: Command = {
     },
     {
       name: "verify",
-      description: "Verify ownership of one of your linked player tags",
+      description: "Verify, create, or recover ownership of a player tag",
       type: ApplicationCommandOptionType.Subcommand,
       options: [
         {
@@ -2374,7 +2378,7 @@ export const Link: Command = {
       return;
     }
 
-    await interaction.deferReply();
+    await interaction.deferReply({ ephemeral: subcommand === "verify" });
 
     if (subcommand === "create") {
       const rawTag = interaction.options.getString("player-tag", true);
@@ -2461,6 +2465,7 @@ export const Link: Command = {
       const deleted: string[] = [];
       const notLinked: string[] = [];
       const unauthorized: string[] = [];
+      const ownershipChanged: string[] = [];
 
       for (const playerTag of validTags) {
         const result = await deletePlayerLink({
@@ -2481,6 +2486,10 @@ export const Link: Command = {
           unauthorized.push(result.playerTag);
           continue;
         }
+        if (result.outcome === "concurrent_change") {
+          ownershipChanged.push(result.playerTag);
+          continue;
+        }
         invalidTags.push(result.playerTag);
       }
 
@@ -2490,6 +2499,7 @@ export const Link: Command = {
           notLinked,
           invalid: invalidTags,
           unauthorized,
+          ownershipChanged,
         }).join("\n"),
       );
       return;
@@ -2503,11 +2513,12 @@ export const Link: Command = {
         playerTag: rawTag,
         discordUserId: interaction.user.id,
         token,
+        discordUsername: interaction.user.username,
       });
 
       if (result.outcome === "verified") {
         await interaction.editReply(
-          `verified: ${result.playerTag} now has verified ownership state.`,
+          `verified: ${result.playerTag} is linked to you with verified ownership.`,
         );
         return;
       }
@@ -2523,16 +2534,8 @@ export const Link: Command = {
         );
         return;
       }
-      if (result.outcome === "not_found") {
-        await interaction.editReply(
-          `not_found: no active link for ${result.playerTag}.`,
-        );
-        return;
-      }
-      if (result.outcome === "not_owner") {
-        await interaction.editReply(
-          `not_owner: ${result.playerTag} is linked to another Discord user.`,
-        );
+      if (result.outcome === "concurrent_change") {
+        await interaction.editReply(`ownership_changed: ${result.playerTag} changed during verification. Run /link verify again to confirm the current owner.`);
         return;
       }
       if (result.outcome === "service_error") {

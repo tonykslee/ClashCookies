@@ -77,16 +77,27 @@ async function render(
   reference: CompoOperationalReference,
   mode: "actual" | "war" = "actual",
   includePlayerNames = true,
+  options: { details?: boolean; targetBandMax?: number } = {},
 ): Promise<{ names: string[]; text: string }> {
   const service = new CompoAdviceService({ load: async () => reference });
-  const advice = await service.readAdvice({ guildId: "guild-1", targetTag: "#PYLQ", mode });
-  const payload = await buildCompoAdviceResponsePayload({ advice, client: {} as never, includePlayerNames });
+  const advice = await service.readAdvice({
+    guildId: "guild-1",
+    targetTag: "#PYLQ",
+    mode,
+    targetBandMax: options.targetBandMax ?? null,
+  });
+  const payload = await buildCompoAdviceResponsePayload({
+    advice,
+    client: {} as never,
+    includePlayerNames,
+    details: options.details,
+  });
   const embed = payload.embeds![0] as any;
   const fields: Array<{ name: string; value: string }> = embed.data.fields ?? [];
   for (const field of fields) expect(field.value.length).toBeLessThanOrEqual(1024);
   return {
     names: fields.map((field) => field.name),
-    text: [embed.data.title, embed.data.description ?? "", ...fields.map((field) => `${field.name}\n${field.value}`)].join("\n\n"),
+    text: [embed.data.title, embed.data.description ?? "", ...fields.map((field) => `${field.name}\n${field.value}`), embed.data.footer?.text ?? ""].join("\n\n"),
   };
 }
 
@@ -103,23 +114,27 @@ describe("normal recruitment advice", () => {
     mocks.loadActual.mockResolvedValue(actualContext(typical.slice(0, 44).map((weight, i) => member(i, weight))));
   });
 
-  it("lists weight priorities and a hypothetical completion, with no band controls or probabilities", async () => {
+  it("leads with projected health, the bucket comparison and what to recruit", async () => {
     const { names, text } = await render(eligible);
     expect(names).toEqual([
-      "Roster facts",
-      "Current score",
-      "Recruitment priorities (6 to add)",
-      "Projected completion (hypothetical)",
-      "Reference",
+      "Composition health",
+      expect.stringMatching(/^Composition vs \d\.\d\d–\d\.\d\dM reference$/),
+      "Recruit 6",
     ]);
-    expect(text).toContain("Members: 44 / 50 (6 vacancies)");
-    expect(text).toContain("The roster has 6 vacancies, so it has no score of its own yet.");
-    expect(text).toMatch(/1\. \*\*TH\S+ weight\*\*/);
-    expect(text).toContain("Age 2 day(s), limit 14");
-    expect(text).toMatch(/Coverage: 120 real rosters from other clans, totals \S+-\S+/);
-    expect(text).toMatch(/Would total \d\.\d+m and be similar to/);
-    expect(text).toContain("Not a matchmaking probability");
-    expect(text).not.toMatch(/\d%|match ?rate|Replacement/i);
+    expect(text).toContain("Members 44/50 (6 open)");
+    expect(text).toMatch(/\*\*(Strong|Comfortable|Caution|Concern)\*\* once filled \(projected\) — similar to \*\*\d+\*\* of 120/);
+    expect(text).toMatch(/Bucket Now Proj {2}Ref Diff/);
+    expect(text).toMatch(/Now \d\.\d\dM → projected \d\.\d\dM/);
+    expect(text).toContain("Reference data: Dec 10, 2026 · 2 day(s) old · valid for 14 days");
+    expect(text).toMatch(/120 clans · \d\.\d{3}–\d\.\d{3}M/);
+    expect(text).not.toMatch(/relative score|match ?rate|Replacement/i);
+  });
+
+  it("keeps scores and tested alternatives in the details view", async () => {
+    const { names, text } = await render(eligible, "actual", true, { details: true });
+    expect(names).toEqual(["Composition health", "Scores", "Tested completions", "Roster evidence", "Reference and health guide"]);
+    expect(text).toMatch(/Best completion: relative score \d\.\d{3}/);
+    expect(text).toContain("Strong ≥30% · Comfortable ≥17% · Caution ≥8% · Concern below that");
   });
 
   it("shows home members away in CWL as a separate hypothetical scenario", async () => {
@@ -132,11 +147,13 @@ describe("normal recruitment advice", () => {
     mocks.prisma.fwaPlayerCatalog.findMany.mockResolvedValue([{ playerTag: "#AWAY", latestKnownWeight: 165_000 }]);
 
     const { text } = await render(eligible);
+    expect(text).toContain("CWL: 1 home member(s) seen in a CWL clan may not return.");
+    expect(text).not.toContain("Away Demo");
 
-    expect(text).toContain("If CWL returners come back (hypothetical)");
-    expect(text).toContain("Returning: Away Demo");
-    expect(text).not.toContain("Gone Demo");
-    expect(text).toContain("they may not return");
+    const details = (await render(eligible, "actual", true, { details: true })).text;
+    expect(details).toContain("If CWL returners come back (hypothetical)");
+    expect(details).toContain("Returning: Away Demo");
+    expect(details).not.toContain("Gone Demo");
   });
 
   it.each([
@@ -150,7 +167,7 @@ describe("normal recruitment advice", () => {
 
     const { text } = await render(eligible);
 
-    expect(text).not.toContain("CWL returners");
+    expect(text).not.toContain("CWL:");
     expect(text).not.toContain("Away Demo");
   });
 
@@ -159,7 +176,7 @@ describe("normal recruitment advice", () => {
     mocks.prisma.cwlTrackedClan.findMany.mockResolvedValue([{ tag: "#CWL" }]);
     mocks.prisma.playerCurrent.findMany.mockResolvedValue([seen("#AWAY", "Away Demo", "#CWL", 165_000)]);
 
-    const { text } = await render(eligible, "actual", false);
+    const { text } = await render(eligible, "actual", false, { details: true });
 
     expect(text).toContain("Returning: 1 member(s)");
     expect(text).not.toMatch(/Away Demo|#AWAY/);
@@ -168,39 +185,150 @@ describe("normal recruitment advice", () => {
   it("still advises when the returner lookup fails", async () => {
     mocks.prisma.clanHomeMembershipPeriod.findMany.mockRejectedValue(new Error("offline"));
     const { names } = await render(eligible);
-    expect(names).toContain("Projected completion (hypothetical)");
+    expect(names).toContain("Recruit 6");
   });
 });
 
 describe("full roster replacement advice", () => {
-  it("scores the roster factually and offers single swaps, not recruits", async () => {
-    const weights = typical.map((weight, index) => (index >= 20 && index < 26 ? 90_000 : weight));
+  const weights = typical.map((weight, index) => (index >= 20 && index < 26 ? 90_000 : weight));
+  beforeEach(() => {
     mocks.loadActual.mockResolvedValue(actualContext(weights.map((weight, i) => member(i, weight))));
+  });
 
+  it("scores the roster factually and recommends cumulative bucket swaps without names", async () => {
     const { names, text } = await render(eligible);
-
-    expect(names).toEqual(["Roster facts", "Current score (factual)", "Replacement options", "Reference"]);
-    expect(text).toMatch(/• Replace \*\*Demo \d+\*\* \(\S+\) with a TH\S+-weight account/);
-    expect(text).toMatch(/similar \d+ → \d+, score \d\.\d{3} → \d\.\d{3}/);
+    expect(names).toEqual(["Composition health", expect.stringMatching(/^Composition vs/), "Replacements"]);
+    expect(text).toMatch(/Members 50\/50 · total \d\.\d\dM/);
+    expect(text).toMatch(/Bucket Now {2}Ref Diff/);
+    expect(text).toMatch(/• \*\*1× TH\S+ → TH\S+\*\*: \d+ similar \(\d+\.\d%\), total \d\.\d\dM/);
+    expect(text).toContain("others in a bucket can differ");
+    expect(text).not.toMatch(/Demo \d+|score \d/);
     expect(mocks.prisma.clanHomeMembershipPeriod.findMany).not.toHaveBeenCalled();
   });
 
-  it("names no replacement candidate where others can read", async () => {
-    const weights = typical.map((weight, index) => (index >= 20 && index < 26 ? 90_000 : weight));
-    mocks.loadActual.mockResolvedValue(actualContext(weights.map((weight, i) => member(i, weight))));
+  it("shows one bucket swap, not one line per near-equal account", async () => {
+    mocks.loadActual.mockResolvedValue(
+      actualContext(
+        syntheticRoster(seededRandom(5)).map((weight, i) =>
+          member(i, i < 3 ? 187_000 - i * 1_000 : Math.min(180_000, weight + 3_000)),
+        ),
+      ),
+    );
+    const { text } = await render({ ...eligible, population: referencePopulation(syntheticRosters(393, 7)) });
+    const lines = text.split("\n").filter((line) => line.startsWith("• "));
+    expect(lines.map((line) => line.split(":")[0])).toEqual(["• **1× TH19 → TH12**", "• **2× TH19 → TH12**"]);
+    expect(text).toContain("Each line is the complete set of swaps");
+  });
 
-    const { text } = await render(eligible, "actual", false);
-
-    expect(text).toMatch(/• Replace one member \(\S+\) with a TH\S+-weight account \(~\S+\): total \S+, similar/);
+  it("plans into a chosen lighter band and says when a band cannot be reached", async () => {
+    const total = weights.reduce((sum, weight) => sum + weight, 0);
+    const bands = eligible.status === "ELIGIBLE" ? eligible.population.bands! : [];
+    const lighter = [...bands].reverse().find((band) => band.weightMaxInclusive < total)!;
+    const { names, text } = await render(eligible, "actual", true, { targetBandMax: lighter.weightMaxInclusive });
+    expect(names.at(-1)).toMatch(/^Target \d\.\d\d–\d\.\d\dM$/);
+    expect(text).toMatch(/Weight change needed: -\S+ or more/);
+    expect(text).toMatch(/Replace \(all together\): \*\*\d+× TH\S+ → TH/);
+    expect(text).toMatch(/Result: \d\.\d\dM, similar to/);
     expect(text).not.toMatch(/Demo \d+/);
+
+    const gone = await render(eligible, "actual", true, { targetBandMax: 100_000 });
+    expect(gone.text).toContain("The current reference no longer supports that band.");
+  });
+
+  it("names members and exact weights only in a private details view", async () => {
+    const details = (await render(eligible, "actual", true, { details: true })).text;
+    expect(details).toMatch(/\*\*Demo \d+\*\* \(\S+\) → ~\S+ — \d+ similar, score \d\.\d{3}/);
+    expect((await render(eligible, "actual", false, { details: true })).text).not.toMatch(/Demo \d+/);
+  });
+
+  it("stops planning a chosen band once a newer reference no longer supports it", async () => {
+    const population = eligible.status === "ELIGIBLE" ? eligible.population : null!;
+    const chosen = population.bands![0]!.weightMaxInclusive;
+    const unsupported = population.bands!.map((band) => ({
+      ...band,
+      targets: Object.fromEntries(Object.keys(band.targets).map((bucket) => [bucket, null])),
+    }));
+
+    const { names, text } = await render(
+      { ...eligible, population: { ...population, bands: unsupported } },
+      "actual",
+      true,
+      { targetBandMax: chosen },
+    );
+
+    expect(names.at(-1)).toBe("Target band");
+    expect(text).toContain("The current reference no longer supports that band.");
+    expect(text).not.toMatch(/Result:|No reference row/);
+  });
+
+  it("still states differences for a full roster whose chosen band cannot be reached", async () => {
+    const bands = eligible.status === "ELIGIBLE" ? eligible.population.bands! : [];
+    const far = { ...bands[0]!, weightMinInclusive: 1_000_001, weightMaxInclusive: 1_100_000 };
+    const population = { ...(eligible as any).population, bands: [far, ...bands] };
+
+    const { text } = await render({ ...eligible, population } as CompoOperationalReference, "actual", true, {
+      targetBandMax: far.weightMaxInclusive,
+    });
+
+    expect(text).toContain("No tested plan reaches this band.");
+    expect(text).toMatch(/^TH\S+ +\d+ +\d+ +(\+|-)?\d+$/m);
   });
 
   it("classifies a TH19 weight as its own band", async () => {
-    const weights = typical.map((weight, index) => (index === 0 ? 185_000 : weight));
-    mocks.loadActual.mockResolvedValue(actualContext(weights.map((weight, i) => member(i, weight))));
+    mocks.loadActual.mockResolvedValue(
+      actualContext(typical.map((weight, i) => member(i, i === 0 ? 185_000 : weight))),
+    );
     const { text } = await render(eligible);
-    expect(text).toContain("TH19 1 ·");
-    expect(text).toContain("Current score (factual)");
+    expect(text).toMatch(/^TH19 +1 /m);
+  });
+});
+
+describe("composition differences", () => {
+  /** Table rows as cells; the last one is Diff. */
+  const diffs = (text: string) =>
+    text
+      .split("\n")
+      .filter((line) => /^(<=)?TH\S+ /.test(line))
+      .map((line) => line.trim().split(/ +/).at(-1));
+
+  it("states none for an incomplete roster against a band it cannot reach", async () => {
+    mocks.loadActual.mockResolvedValue(actualContext(typical.slice(0, 44).map((weight, i) => member(i, weight))));
+    const population = (eligible as Extract<CompoOperationalReference, { status: "ELIGIBLE" }>).population;
+    const far = { ...population.bands![0]!, weightMinInclusive: 1_000_001, weightMaxInclusive: 1_100_000 };
+
+    const { text } = await render(
+      { ...eligible, population: { ...population, bands: [far, ...population.bands!] } } as CompoOperationalReference,
+      "actual",
+      true,
+      { targetBandMax: far.weightMaxInclusive },
+    );
+
+    expect(text).toContain("No tested plan reaches this band.");
+    expect(text).toContain("No Diff: this roster is not complete and verified.");
+    expect(diffs(text).length).toBeGreaterThan(0);
+    expect(diffs(text).every((cell) => cell === "?")).toBe(true);
+  });
+
+  it("states none for 50 rows whose member list is not confirmed", async () => {
+    mocks.loadActual.mockResolvedValue(actualContext(typical.map((weight, i) => member(i, weight)), "partial"));
+    const { names, text } = await render(eligible);
+    expect(names[1]).toBe("Composition");
+    expect(text).toContain("**UNKNOWN**");
+    expect(diffs(text).every((cell) => cell === "?")).toBe(true);
+  });
+
+  it("labels differences and details that rest on fallback weights as conditional", async () => {
+    mocks.loadActual.mockResolvedValue(
+      actualContext(typical.slice(0, 44).map((weight, i) => member(i, weight, i === 0 ? "war" : "member"))),
+    );
+    const { names, text } = await render(eligible);
+    expect(names[1]).toMatch(/^Composition vs .* reference · conditional$/);
+    expect(text).toContain("lower-confidence fallback weight(s)");
+
+    const details = await render(eligible, "actual", true, { details: true });
+    expect(details.names).toContain("Tested completions · conditional");
+    expect(details.names.slice(0, 2)).toEqual(["Composition health", "Check before acting"]);
+    expect(details.text).toContain("lower-confidence fallback weight(s)");
   });
 });
 
@@ -212,9 +340,11 @@ describe("unavailable and conditional evidence", () => {
   ])("keeps roster facts and withholds advice: %s", async (reason, ageDays, message) => {
     mocks.loadActual.mockResolvedValue(actualContext(typical.slice(0, 44).map((weight, i) => member(i, weight))));
     const { names, text } = await render({ status: "UNAVAILABLE", reason, ageDays });
-    expect(names).toEqual(["Roster facts", "Advice unavailable"]);
+    expect(names).toEqual(["Composition health", "Composition", "Advice unavailable"]);
     expect(text).toContain(message);
-    expect(text).toContain("Members: 44 / 50");
+    expect(text).toContain("Members 44/50");
+    expect(text).toContain("**UNKNOWN**");
+    expect(text).not.toContain("Reference data:");
     expect(mocks.prisma.clanHomeMembershipPeriod.findMany).not.toHaveBeenCalled();
   });
 
@@ -223,17 +353,14 @@ describe("unavailable and conditional evidence", () => {
       actualContext(typical.map((weight, i) => member(i, weight, i === 3 ? "current" : "member"))),
     );
     const { names, text } = await render(eligible);
-    expect(names).toEqual([
-      "Roster facts",
-      "Current score",
-      "Conditional weights",
-      "Replacement options · conditional",
-      "Reference",
-    ]);
-    expect(text).toContain("Not scored. 1 weight(s) are not confirmed.");
-    expect(text).toContain("assumed for: Demo 4");
-    expect((await render(eligible, "actual", false)).text).not.toMatch(/Demo \d+/);
-    expect(text).toContain("With those weights assumed");
+    expect(names).toContain("Replacements · conditional");
+    expect(names).toContain("Check before acting");
+    expect(text).toMatch(/\*\*\S+\*\* \(conditional\) — similar to/);
+    expect(text).toContain("1 lower-confidence fallback weight(s)");
+    expect(text).not.toMatch(/Demo \d+/);
+    const details = (await render(eligible, "actual", true, { details: true })).text;
+    expect(details).toContain("Fallback weight assumed for: **Demo 4**".replace(/\*\*/g, ""));
+    expect(details).toContain("With assumed weights");
   });
 
   it("withholds advice when a weight is unknown everywhere", async () => {
@@ -241,8 +368,12 @@ describe("unavailable and conditional evidence", () => {
       actualContext(typical.map((weight, i) => member(i, i === 3 ? null : weight))),
     );
     const { names, text } = await render(eligible);
-    expect(names).toEqual(["Roster facts", "Current score", "Advice withheld", "Reference"]);
-    expect(text).toContain("No usable weight: Demo 4");
+    expect(names).toEqual(["Composition health", "Composition", "Advice withheld", "Check before acting"]);
+    expect(text).toContain("**UNKNOWN**");
+    expect(text).toContain("1 weight(s) are unknown and counted in no bucket.");
+    expect(text).toMatch(/^\? +1$/m);
+    expect(text).not.toMatch(/to add|open\)/);
+    expect((await render(eligible, "actual", true, { details: true })).text).toContain("No usable weight: Demo 4");
   });
 
   it("tells an unresolved weight from one outside every supported range and from a fallback", async () => {
@@ -251,8 +382,8 @@ describe("unavailable and conditional evidence", () => {
         typical.map((weight, i) => member(i, i === 3 ? null : i === 4 ? 200_000 : weight, i === 5 ? "current" : "member")),
       ),
     );
-    const { text } = await render(eligible);
-    expect(text).toContain("unresolved 1 · outside supported ranges 1 · fallback 1");
+    const { text } = await render(eligible, "actual", true, { details: true });
+    expect(text).toContain("Unknown 1 · outside supported ranges 1 · fallback 1");
   });
 
   it("does not plan around an unproven member list", async () => {
@@ -260,9 +391,9 @@ describe("unavailable and conditional evidence", () => {
       actualContext(typical.slice(0, 44).map((weight, i) => member(i, weight)), "stale"),
     );
     const { names, text } = await render(eligible);
-    expect(names).toEqual(["Roster facts", "Advice withheld", "Reference"]);
+    expect(names).toEqual(["Composition health", "Composition", "Advice withheld"]);
     expect(text).toContain("member list stale");
-    expect(text).not.toContain("vacancies");
+    expect(text).not.toMatch(/open\)|Recruit \d/);
   });
 });
 
@@ -298,8 +429,9 @@ describe("WAR mode", () => {
   it("scores a complete persisted war roster without recruitment advice", async () => {
     war(50);
     const { names, text } = await render(eligible, "war");
-    expect(names).toEqual(["Roster facts", "War roster score (factual)", "Reference"]);
-    expect(text).toMatch(/Similar to \d+ of 120 reference rosters/);
+    expect(names).toEqual(["Composition health", expect.stringMatching(/^Composition vs/), "Planning"]);
+    expect(text).toContain("War positions 50/50");
+    expect(text).toMatch(/similar to \*\*\d+\*\* of 120 reference clans \(\d+\.\d%\)/);
     expect(mocks.loadActual).not.toHaveBeenCalled();
   });
 
@@ -310,8 +442,8 @@ describe("WAR mode", () => {
   ])("scores nothing when the summary disagrees with its members: %s", async (_label, parent) => {
     war(50, "RAW", parent);
     const { names, text } = await render(eligible, "war");
-    expect(names).toEqual(["Roster facts", "War roster score", "Reference"]);
-    expect(text).toContain("War positions with data: 50 / 50");
+    expect(names).toEqual(["Composition health", expect.stringMatching(/^Composition/), "Planning"]);
+    expect(text).toContain("War positions 50/50");
     expect(text).toContain("its member rows disagree");
   });
 
@@ -324,8 +456,8 @@ describe("WAR mode", () => {
     const rows = await mocks.prisma.fwaTrackedClanWarRosterMemberCurrent.findMany();
     rows[49].position = position;
     const { names, text } = await render(eligible, "war");
-    expect(names).toEqual(["Roster facts", "War roster score", "Reference"]);
-    expect(text).toContain("War positions with data: 50 / 50");
+    expect(names).toEqual(["Composition health", expect.stringMatching(/^Composition/), "Planning"]);
+    expect(text).toContain("**UNKNOWN**");
   });
 
   it("reads the summary and members in one repeatable-read snapshot", async () => {
@@ -337,16 +469,16 @@ describe("WAR mode", () => {
   it("never calls missing war positions clan vacancies", async () => {
     war(47);
     const { text } = await render(eligible, "war");
-    expect(text).toContain("War positions with data: 47 / 50");
-    expect(text).toContain("Missing positions are not treated as clan vacancies.");
-    expect(text).not.toMatch(/\d+ vacancies|to add|Replace/);
+    expect(text).toContain("War positions 47/50");
+    expect(text).toContain("Missing war positions are not treated as clan vacancies.");
+    expect(text).not.toMatch(/open\)|to add|Recruit \d|Replacements/);
   });
 
   it("marks estimated weights conditional and unresolved ones unscored", async () => {
     war(50, "FILLED_FROM_LOWER_BLOCK");
-    expect((await render(eligible, "war")).names).toContain("War roster score (conditional)");
+    expect((await render(eligible, "war")).text).toContain("(conditional)");
     war(50, "UNRESOLVED_TRAILING_ZERO");
-    expect((await render(eligible, "war")).text).toContain("Not scored. 1 weight(s) are not confirmed.");
+    expect((await render(eligible, "war")).text).toContain("1 weight(s) are not confirmed.");
   });
 });
 

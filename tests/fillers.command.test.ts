@@ -102,7 +102,15 @@ type PlayerCurrentRow = {
   currentWeight: number | null;
 };
 
-const fillerState = new Set<string>();
+const fillerState = new Map<string, Set<string>>();
+function hasFiller(guildId: string, playerTag: string): boolean {
+  return fillerState.get(guildId)?.has(playerTag) ?? false;
+}
+function addFiller(guildId: string, playerTag: string): void {
+  const guildRows = fillerState.get(guildId) ?? new Set<string>();
+  guildRows.add(playerTag);
+  fillerState.set(guildId, guildRows);
+}
 const playerLinkFixtures = new Map<string, PlayerLinkRow>();
 const playerCurrentFixtures = new Map<string, PlayerCurrentRow>();
 
@@ -236,7 +244,7 @@ function setMockImplementations(): void {
 
   prismaMock.fillerAccount.findMany.mockImplementation(async (query: any) => {
     const where = query?.where ?? {};
-    let tags = [...fillerState];
+    let tags = [...(fillerState.get(String(where.guildId ?? "guild-1")) ?? new Set<string>())];
     if (where.playerTag?.in) {
       const allowed = new Set<string>(where.playerTag.in);
       tags = tags.filter((tag) => allowed.has(tag));
@@ -245,12 +253,13 @@ function setMockImplementations(): void {
   });
   prismaMock.fillerAccount.upsert.mockImplementation(async (input: any) => {
     const playerTag = String(input?.create?.playerTag ?? input?.where?.guildId_playerTag?.playerTag ?? "").trim();
+    const guildId = String(input?.create?.guildId ?? input?.where?.guildId_playerTag?.guildId ?? "guild-1");
     if (playerTag) {
-      fillerState.add(playerTag);
+      addFiller(guildId, playerTag);
     }
     return {
       id: `filler-${playerTag}`,
-      guildId: String(input?.create?.guildId ?? input?.where?.guildId_playerTag?.guildId ?? "guild-1"),
+      guildId,
       playerTag,
       createdByDiscordUserId: String(input?.create?.createdByDiscordUserId ?? ""),
       createdAt: new Date(),
@@ -260,10 +269,14 @@ function setMockImplementations(): void {
   prismaMock.fillerAccount.deleteMany.mockImplementation(async (input: any) => {
     const tags = new Set<string>(input?.where?.playerTag?.in ?? []);
     let count = 0;
-    for (const tag of tags) {
-      if (fillerState.delete(tag)) {
-        count += 1;
+    for (const [guildId, guildRows] of fillerState) {
+      if (input?.where?.guildId !== undefined && guildId !== input.where.guildId) continue;
+      for (const tag of tags) {
+        if (guildRows.delete(tag)) {
+          count += 1;
+        }
       }
+      if (guildRows.size === 0) fillerState.delete(guildId);
     }
     return { count };
   });
@@ -285,6 +298,7 @@ function setMockImplementations(): void {
 
 function makeInteraction(input: {
   subcommand: "list" | "set";
+  guildId?: string;
   userId?: string;
   targetUserId?: string;
   clan?: string | null;
@@ -303,7 +317,7 @@ function makeInteraction(input: {
   };
 
   return {
-    guildId: "guild-1",
+    guildId: input.guildId ?? "guild-1",
     id: `interaction-${Math.random().toString(36).slice(2)}`,
     user: { id: input.userId ?? "111111111111111111" },
     inGuild: () => true,
@@ -522,7 +536,7 @@ describe("/fillers command", () => {
     await interaction.__collectorHandlers.collect(select);
 
     expect(prismaMock.fillerAccount.upsert).toHaveBeenCalledTimes(1);
-    expect(fillerState.has(makeValidPlayerTag(0))).toBe(true);
+    expect(hasFiller("guild-1", makeValidPlayerTag(0))).toBe(true);
     expect(select.deferUpdate).toHaveBeenCalledTimes(1);
     expect(select.deferUpdate.mock.invocationCallOrder[0]).toBeLessThan(
       select.editReply.mock.invocationCallOrder[0],
@@ -815,8 +829,8 @@ describe("/fillers command", () => {
     await collectorHandlers.collect(selectAlpha);
 
     expect(prismaMock.fillerAccount.upsert).toHaveBeenCalledTimes(1);
-    expect(fillerState.has(makeValidPlayerTag(0))).toBe(true);
-    expect(fillerState.has(makeValidPlayerTag(1))).toBe(false);
+    expect(hasFiller("guild-1", makeValidPlayerTag(0))).toBe(true);
+    expect(hasFiller("guild-1", makeValidPlayerTag(1))).toBe(false);
     const selectAlphaPayload = getLastInteractionEditReplyPayload(selectAlpha);
     const selectAlphaEmbed = getEmbedJson(selectAlphaPayload);
     expect(String(selectAlphaEmbed.description)).toContain("Alpha");
@@ -830,8 +844,8 @@ describe("/fillers command", () => {
 
     expect(prismaMock.fillerAccount.upsert).toHaveBeenCalledTimes(2);
     expect(prismaMock.fillerAccount.deleteMany).toHaveBeenCalledTimes(1);
-    expect(fillerState.has(makeValidPlayerTag(0))).toBe(false);
-    expect(fillerState.has(makeValidPlayerTag(1))).toBe(true);
+    expect(hasFiller("guild-1", makeValidPlayerTag(0))).toBe(false);
+    expect(hasFiller("guild-1", makeValidPlayerTag(1))).toBe(true);
 
     const clearSelection = makeSelectInteraction({
       customId: selectCustomId,
@@ -840,7 +854,42 @@ describe("/fillers command", () => {
     await collectorHandlers.collect(clearSelection);
 
     expect(prismaMock.fillerAccount.deleteMany).toHaveBeenCalledTimes(2);
-    expect(fillerState.size).toBe(0);
+    expect(fillerState.get("guild-1")?.size ?? 0).toBe(0);
+  });
+
+  it("removes a filler designation in the caller guild and preserves the other guild row", async () => {
+    const tag = makeValidPlayerTag(0);
+    seedAccount({
+      playerTag: tag,
+      discordUserId: "222222222222222222",
+      playerName: "Shared Linked Player",
+      townHall: 18,
+      clanTag: "#PQL0289",
+      clanName: "Alpha Clan",
+      weight: 9200,
+    });
+    addFiller("guild-1", tag);
+    addFiller("guild-2", tag);
+
+    const interaction = makeInteraction({
+      subcommand: "set",
+      targetUserId: "222222222222222222",
+      guildId: "guild-1",
+    });
+    await runFillers(interaction);
+    const menu = getComponentJson(getLastEditPayload(interaction))[0].components[0];
+    const select = makeSelectInteraction({
+      customId: menu.custom_id ?? menu.customId,
+      values: [],
+    });
+
+    await interaction.__collectorHandlers.collect(select);
+
+    expect(hasFiller("guild-1", tag)).toBe(false);
+    expect(hasFiller("guild-2", tag)).toBe(true);
+    expect(prismaMock.fillerAccount.deleteMany).toHaveBeenCalledWith({
+      where: { guildId: "guild-1", playerTag: { in: [tag] } },
+    });
   });
 
   it("preserves repeated set selections across later sessions and updates clan lists immediately", async () => {
@@ -974,8 +1023,8 @@ describe("/fillers command", () => {
       clanName: "Beta Clan",
       weight: 7300,
     });
-    fillerState.add("#P0000");
-    fillerState.add("#P0008");
+    addFiller("guild-1", "#P0000");
+    addFiller("guild-1", "#P0008");
 
     const allInteraction = makeInteraction({ subcommand: "list" });
     await runFillers(allInteraction);
@@ -1066,10 +1115,10 @@ describe("/fillers command", () => {
         weight: 7300,
       }),
     );
-    fillerState.add("#P0000");
-    fillerState.add("#P0002");
-    fillerState.add("#P0008");
-    fillerState.add(unlinkedTag);
+    addFiller("guild-1", "#P0000");
+    addFiller("guild-1", "#P0002");
+    addFiller("guild-1", "#P0008");
+    addFiller("guild-1", unlinkedTag);
 
     const interaction = makeInteraction({ subcommand: "list" });
     await runFillers(interaction);
@@ -1108,7 +1157,7 @@ describe("/fillers command", () => {
         clanName: "Alpha Clan",
         weight: 9000 - index,
       });
-      fillerState.add(makeValidPlayerTag(index));
+      addFiller("guild-1", makeValidPlayerTag(index));
     }
 
     const interaction = makeInteraction({

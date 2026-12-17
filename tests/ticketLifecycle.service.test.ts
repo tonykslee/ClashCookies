@@ -88,7 +88,12 @@ async function arrange() {
       id,
       type: ChannelType.GuildText,
       guildId: GUILD_ID,
+      name: options.name,
       topic: options.topic,
+      setName: vi.fn(async (name: string) => {
+        channel.name = name;
+        return channel;
+      }),
       options,
       history: messages,
       permissionOverwrites: {
@@ -101,11 +106,16 @@ async function arrange() {
       },
       permissionsFor: () => new PermissionsBitField(PermissionsBitField.All),
       send: vi.fn(async (payload: any) => {
-        const message = {
+        const message: any = {
           id: String(BigInt(id) + BigInt(1000 + messages.length)),
           author: { id: BOT_ID },
           embeds: payload.embeds.map((embed: any) => embed.toJSON()),
           payload,
+          pinned: false,
+          pin: vi.fn(async () => {
+            message.pinned = true;
+            return message;
+          }),
         };
         messages.push(message);
         return message;
@@ -184,6 +194,7 @@ describe("ticket opening", () => {
     expect(guild.channels.create).toHaveBeenCalledTimes(1);
     const { options } = created[0];
     expect(options).toMatchObject({ name: "1-support-alice", parent: CATEGORY_ID, type: ChannelType.GuildText });
+    expect(created[0].setName).not.toHaveBeenCalled();
     const overwrites = options.permissionOverwrites;
     expect(overwrites.map((entry: any) => entry.id)).toEqual([GUILD_ID, ALICE, STAFF_ROLE_ID, BOT_ID]);
     expect(overwrites[0]).toEqual({
@@ -204,6 +215,11 @@ describe("ticket opening", () => {
       openingMessageId: created[0].history[0].id,
       workClaimToken: null,
     });
+    expect(
+      options.permissionOverwrites.flatMap((entry: any) => entry.allow ?? []),
+    ).not.toContain(PermissionFlagsBits.PinMessages);
+    expect(created[0].history[0].pin).toHaveBeenCalledTimes(1);
+    expect(created[0].history[0].id).toBe(tickets[0].openingMessageId);
   });
 
   it("posts the configured content, artwork, claim button and only the configured pings", async () => {
@@ -236,6 +252,147 @@ describe("ticket opening", () => {
     });
   });
 
+  it("renames a created channel once when Discord alters the configured Unicode separator", async () => {
+    const { config, guild, lifecycle, request, created, tickets } = await arrange();
+    const template = "{number}︱{type}-{username}";
+    const requestedName = "1︱support-alice";
+    await config.updateType(guild, "support", { nameTemplate: template });
+    const discordCreate = guild.channels.create;
+    guild.channels.create = vi.fn(async (options: any) => {
+      const channel = await discordCreate(options);
+      channel.name = options.name.replace("︱", "--");
+      return channel;
+    });
+
+    const result = await lifecycle.open(request());
+
+    expect(guild.channels.create).toHaveBeenCalledTimes(1);
+    expect(created[0].options.name).toBe(requestedName);
+    expect(created[0].setName).toHaveBeenCalledTimes(1);
+    expect(created[0].setName).toHaveBeenCalledWith(requestedName, expect.any(String));
+    expect(created[0].name).toBe(requestedName);
+    expect(result).toMatchObject({ outcome: "opened", channelId: created[0].id });
+    expect(tickets[0].status).toBe("OPEN");
+    expect(created[0].options.permissionOverwrites.map((entry: any) => entry.id)).toEqual([
+      GUILD_ID,
+      ALICE,
+      STAFF_ROLE_ID,
+      BOT_ID,
+    ]);
+  });
+
+  it("does not rename a created channel when Discord returns the exact configured Unicode name", async () => {
+    const { config, guild, lifecycle, request, created, tickets } = await arrange();
+    const requestedName = "1︱support-alice";
+    await config.updateType(guild, "support", { nameTemplate: "{number}︱{type}-{username}" });
+
+    const result = await lifecycle.open(request());
+
+    expect(guild.channels.create).toHaveBeenCalledTimes(1);
+    expect(created[0].options.name).toBe(requestedName);
+    expect(created[0].name).toBe(requestedName);
+    expect(created[0].setName).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ outcome: "opened", channelId: created[0].id });
+    expect(tickets[0].status).toBe("OPEN");
+  });
+
+  it("keeps the created ticket when its targeted rename fails and does not retry or duplicate it", async () => {
+    const { config, guild, lifecycle, request, created, tickets } = await arrange();
+    await config.updateType(guild, "support", { nameTemplate: "{number}︱{type}-{username}" });
+    const discordCreate = guild.channels.create;
+    guild.channels.create = vi.fn(async (options: any) => {
+      const channel = await discordCreate(options);
+      channel.name = options.name.replace("︱", "--");
+      channel.setName.mockRejectedValueOnce(refused(50013, 403));
+      return channel;
+    });
+
+    const result = await lifecycle.open(request());
+    const repeated = await lifecycle.open(request());
+
+    expect(result).toMatchObject({ outcome: "opened", channelId: created[0].id });
+    expect(repeated).toMatchObject({ outcome: "existing", channelId: created[0].id });
+    expect(created[0].setName).toHaveBeenCalledTimes(1);
+    expect(guild.channels.create).toHaveBeenCalledTimes(1);
+    expect(tickets[0].status).toBe("OPEN");
+    expect(created[0].history).toHaveLength(1);
+    expect(created[0].options.permissionOverwrites.map((entry: any) => entry.id)).toEqual([
+      GUILD_ID,
+      ALICE,
+      STAFF_ROLE_ID,
+      BOT_ID,
+    ]);
+  });
+
+  it("keeps a usable private ticket when the targeted rename times out", async () => {
+    const { config, guild, lifecycle, request, created, tickets } = await arrange();
+    await config.updateType(guild, "support", { nameTemplate: "{number}︱{type}-{username}" });
+    const discordCreate = guild.channels.create;
+    guild.channels.create = vi.fn(async (options: any) => {
+      const channel = await discordCreate(options);
+      channel.name = options.name.replace("︱", "--");
+      channel.setName.mockRejectedValueOnce(Object.assign(new Error("REST request timed out"), { name: "AbortError" }));
+      return channel;
+    });
+
+    const result = await lifecycle.open(request());
+    const repeated = await lifecycle.open(request());
+
+    expect(result).toMatchObject({ outcome: "opened", channelId: created[0].id });
+    expect(repeated).toMatchObject({ outcome: "existing", channelId: created[0].id });
+    expect(created[0].setName).toHaveBeenCalledTimes(1);
+    expect(guild.channels.create).toHaveBeenCalledTimes(1);
+    expect(created[0].history).toHaveLength(1);
+    expect(tickets[0].status).toBe("OPEN");
+    expect(created[0].permissionOverwrites.cache.get(GUILD_ID).deny.has(PermissionFlagsBits.ViewChannel)).toBe(true);
+    expect(created[0].permissionOverwrites.cache.get(ALICE).allow.has(PermissionFlagsBits.ViewChannel)).toBe(true);
+    expect(created[0].permissionOverwrites.cache.get(STAFF_ROLE_ID).allow.has(PermissionFlagsBits.ViewChannel)).toBe(true);
+    expect(created[0].permissionOverwrites.cache.get(BOT_ID).allow.has(PermissionFlagsBits.ViewChannel)).toBe(true);
+  });
+
+  it("opens a safe ticket without waiting for a stalled targeted rename", async () => {
+    const { config, guild, lifecycle, request, created, tickets } = await arrange();
+    await config.updateType(guild, "support", { nameTemplate: "{number}︱{type}-{username}" });
+    const discordCreate = guild.channels.create;
+    guild.channels.create = vi.fn(async (options: any) => {
+      const channel = await discordCreate(options);
+      channel.name = options.name.replace("︱", "--");
+      channel.setName.mockImplementation(() => new Promise(() => undefined));
+      return channel;
+    });
+
+    const result = await Promise.race([
+      lifecycle.open(request()),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 250)),
+    ]);
+
+    expect(result).toMatchObject({ outcome: "opened", channelId: created[0].id });
+    expect(created[0].setName).toHaveBeenCalledTimes(1);
+    expect(guild.channels.create).toHaveBeenCalledTimes(1);
+    expect(created[0].history).toHaveLength(1);
+    expect(tickets[0].status).toBe("OPEN");
+    expect(created[0].permissionOverwrites.cache.get(GUILD_ID).deny.has(PermissionFlagsBits.ViewChannel)).toBe(true);
+    expect(created[0].permissionOverwrites.cache.get(ALICE).allow.has(PermissionFlagsBits.ViewChannel)).toBe(true);
+    expect(created[0].permissionOverwrites.cache.get(STAFF_ROLE_ID).allow.has(PermissionFlagsBits.ViewChannel)).toBe(true);
+    expect(created[0].permissionOverwrites.cache.get(BOT_ID).allow.has(PermissionFlagsBits.ViewChannel)).toBe(true);
+  });
+
+  it("does not attempt a rename when a newly created channel fails its privacy check", async () => {
+    const { config, guild, lifecycle, request, created } = await arrange();
+    await config.updateType(guild, "support", { nameTemplate: "{number}︱{type}-{username}" });
+    const discordCreate = guild.channels.create;
+    guild.channels.create = vi.fn(async (options: any) => {
+      const channel = await discordCreate(options);
+      channel.name = options.name.replace("︱", "--");
+      channel.permissionOverwrites.cache.set(BOB, overwrite(BOB, OverwriteType.Member, VIEW));
+      return channel;
+    });
+
+    await expect(lifecycle.open(request())).rejects.toThrow("ask a server admin");
+
+    expect(created[0].setName).not.toHaveBeenCalled();
+  });
+
   it("posts the configured intro embeds, in order, as the whole intro in one message", async () => {
     const { db, lifecycle, request, created, tickets } = await arrange();
     const embeds = new TicketEmbedService(db);
@@ -254,10 +411,11 @@ describe("ticket opening", () => {
     expect(json[1]).toMatchObject({ title: "Rules", description: "Be kind, alice", color: 0x5865f2 });
     expect(json[2]).toEqual({ image: { url: "https://example.com/banner.png" }, footer: { text: "Ticket #1" } });
     expect(tickets[0].status).toBe("OPEN");
+    expect(posted[0].pin).toHaveBeenCalledTimes(1);
   });
 
   it("opens a type that has only configured embeds, colored from the guild default, with legacy text unused", async () => {
-    const { db, config, guild, lifecycle, request, created, tickets } = await arrange();
+    const { db, config, lifecycle, request, created, tickets } = await arrange();
     const embeds = new TicketEmbedService(db);
     await embeds.add(GUILD_ID, "support", { imageUrl: "https://example.com/apply.png" });
     await embeds.add(GUILD_ID, "support", { title: "Apply", description: "Read", colorHex: "#112233", thumbnailUrl: "https://example.com/t.png" });
@@ -316,6 +474,124 @@ describe("ticket opening", () => {
 
     expect(created[0].history).toHaveLength(1);
     expect(tickets[0]).toMatchObject({ status: "OPEN", openingMessageId: created[0].history[0].id });
+  });
+
+  it("recovery records the same already-pinned opening message without requesting another pin", async () => {
+    const { service, advance, request, client, created, tickets } = await arrange();
+    await service().open(request());
+    const opening = created[0].history[0];
+    expect(opening.pinned).toBe(true);
+
+    Object.assign(tickets[0], { status: "PROVISIONING", openingMessageId: null, openingRequestedAt: new Date() });
+    advance(10 * MINUTE);
+    await service().recoverPending(client);
+
+    expect(created[0].history).toHaveLength(1);
+    expect(opening.pin).toHaveBeenCalledTimes(1);
+    expect(tickets[0]).toMatchObject({ status: "OPEN", openingMessageId: opening.id });
+  });
+
+  it("leaves the ticket open and does not retry or duplicate the intro when pinning is rejected", async () => {
+    const { lifecycle, request, guild, created, tickets } = await arrange();
+    const create = guild.channels.create;
+    guild.channels.create = vi.fn(async (options: any) => {
+      const channel = await create(options);
+      const send = channel.send;
+      channel.send = vi.fn(async (payload: any) => {
+        const message = await send(payload);
+        message.pin.mockRejectedValue(refused(50013, 403));
+        return message;
+      });
+      return channel;
+    });
+
+    const first = await lifecycle.open(request());
+    await Promise.resolve();
+    const repeated = await lifecycle.open(request());
+
+    expect(first).toMatchObject({ outcome: "opened", channelId: created[0].id });
+    expect(repeated).toMatchObject({ outcome: "existing", channelId: created[0].id });
+    expect(tickets[0].status).toBe("OPEN");
+    expect(created[0].history).toHaveLength(1);
+    expect(created[0].history[0].pin).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not wait for a stalled pin request before opening the ticket", async () => {
+    const { lifecycle, request, guild, created, tickets } = await arrange();
+    const create = guild.channels.create;
+    guild.channels.create = vi.fn(async (options: any) => {
+      const channel = await create(options);
+      const send = channel.send;
+      channel.send = vi.fn(async (payload: any) => {
+        const message = await send(payload);
+        message.pin.mockImplementation(() => new Promise(() => undefined));
+        return message;
+      });
+      return channel;
+    });
+
+    const result = await Promise.race([
+      lifecycle.open(request()),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 250)),
+    ]);
+
+    expect(result).toMatchObject({ outcome: "opened", channelId: created[0].id });
+    expect(tickets[0].status).toBe("OPEN");
+    expect(created[0].history).toHaveLength(1);
+    expect(created[0].history[0].pin).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens the ticket without pinning when the bot lacks effective pin permission", async () => {
+    const { lifecycle, request, guild, created, tickets } = await arrange();
+    const create = guild.channels.create;
+    guild.channels.create = vi.fn(async (options: any) => {
+      const channel = await create(options);
+      channel.permissionsFor = () =>
+        new PermissionsBitField([
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.EmbedLinks,
+          PermissionFlagsBits.ReadMessageHistory,
+        ]);
+      return channel;
+    });
+
+    const result = await lifecycle.open(request());
+
+    expect(result).toMatchObject({ outcome: "opened", channelId: created[0].id });
+    expect(tickets[0].status).toBe("OPEN");
+    expect(created[0].history).toHaveLength(1);
+    expect(created[0].history[0].pin).not.toHaveBeenCalled();
+  });
+
+  it("opens when Discord rejects create overwrites that grant unheld Pin Messages", async () => {
+    const { lifecycle, request, guild, created, tickets } = await arrange();
+    const create = guild.channels.create;
+    const botPermissions = new PermissionsBitField([
+      PermissionFlagsBits.ViewChannel,
+      PermissionFlagsBits.SendMessages,
+      PermissionFlagsBits.EmbedLinks,
+      PermissionFlagsBits.ReadMessageHistory,
+    ]);
+    guild.channels.create = vi.fn(async (options: any) => {
+      const grantsPinMessages = options.permissionOverwrites.some((entry: any) =>
+        (entry.allow ?? []).includes(PermissionFlagsBits.PinMessages),
+      );
+      if (!botPermissions.has(PermissionFlagsBits.PinMessages) && grantsPinMessages) {
+        throw refused(50013, 403);
+      }
+      const channel = await create(options);
+      channel.permissionsFor = () => botPermissions;
+      return channel;
+    });
+
+    const result = await lifecycle.open(request());
+
+    expect(result).toMatchObject({ outcome: "opened", channelId: created[0].id });
+    expect(tickets[0]).toMatchObject({ status: "OPEN", openingMessageId: created[0].history[0].id });
+    expect(created[0].history).toHaveLength(1);
+    expect(created[0].history[0].pin).not.toHaveBeenCalled();
+    expect(guild.channels.create).toHaveBeenCalledTimes(1);
   });
 
   it("grants itself Mention Everyone only when the configured pings need it", async () => {
@@ -640,6 +916,24 @@ const UNSAFE_CHANGES: Array<[string, (channel: any) => void]> = [
 ];
 
 describe("ticket channel verification", () => {
+  it("never renames an unsafe channel recovered after an unconfirmed create", async () => {
+    const { config, lifecycle, request, guild, addChannel, created, advance } = await arrange();
+    await config.updateType(guild, "support", { nameTemplate: "{number}︱{type}-{username}" });
+    guild.channels.create.mockImplementationOnce(async (options: any) => {
+      const channel = addChannel(options);
+      channel.name = options.name.replace("︱", "--");
+      channel.permissionOverwrites.cache.set(BOB, overwrite(BOB, OverwriteType.Member, VIEW));
+      throw new Error("connection reset");
+    });
+
+    await expect(lifecycle.open(request())).resolves.toMatchObject({ outcome: "pending" });
+    advance(MINUTE);
+    await expect(lifecycle.open(request())).rejects.toThrow("ask a server admin");
+
+    expect(created[0].setName).not.toHaveBeenCalled();
+    expect(guild.channels.create).toHaveBeenCalledTimes(1);
+  });
+
   it.each(UNSAFE_CHANGES)("does not use a recovered channel that %s", async (_name, alter) => {
     const { lifecycle, request, guild, created, tickets } = await unconfirmedChannel(alter);
 

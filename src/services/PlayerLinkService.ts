@@ -15,7 +15,7 @@ export type PlayerLinkCreateOutcome =
   | "invalid_tag"
   | "invalid_user";
 
-export type PlayerLinkDeleteOutcome = "deleted" | "not_found" | "not_owner" | "invalid_tag";
+export type PlayerLinkDeleteOutcome = "deleted" | "not_found" | "not_owner" | "concurrent_change" | "invalid_tag";
 
 export type PlayerLinkCreateResult = {
   outcome: PlayerLinkCreateOutcome;
@@ -298,6 +298,56 @@ export async function markPlayerLinkVerified(input: {
   });
   if (updateResult.count > 0) notifyPlayerLinkChanged({ playerTags: [normalizedTag] });
   return updateResult.count > 0;
+}
+
+/** Purpose: commit token-proven ownership against the previously observed owner and notify both sides. */
+export async function commitVerifiedPlayerLinkOwnership(input: {
+  playerTag: string;
+  expectedLinkExists: boolean;
+  expectedDiscordUserId: string | null;
+  expectedUpdatedAt: Date | null;
+  discordUserId: string;
+  discordUsername?: string | null;
+  verifiedAt: Date;
+}): Promise<boolean> {
+  const normalizedTag = normalizePlayerTag(input.playerTag);
+  const targetUserId = normalizeDiscordUserId(input.discordUserId);
+  if (!normalizedTag || !targetUserId) return false;
+  const data = {
+    discordUserId: targetUserId,
+    discordUsername: sanitizeDiscordUsernameForPersistence(input.discordUsername),
+    linkSource: "SELF_SERVICE" as const,
+    verificationStatus: "VERIFIED" as const,
+    verificationMethod: "PLAYER_API_TOKEN" as const,
+    verifiedAt: input.verifiedAt,
+    verifiedByDiscordUserId: targetUserId,
+    lastVerifiedAt: input.verifiedAt,
+    verificationFailureReason: null,
+    importBatchKey: null,
+  };
+  let changed = false;
+  if (!input.expectedLinkExists) {
+    try {
+      await prisma.playerLink.create({ data: { playerTag: normalizedTag, ...data } });
+      changed = true;
+    } catch (error) {
+      if ((error as { code?: string } | null)?.code !== "P2002") throw error;
+    }
+  } else {
+    if (!input.expectedUpdatedAt) return false;
+    const updated = await prisma.playerLink.updateMany({
+      where: { playerTag: normalizedTag, discordUserId: input.expectedDiscordUserId, updatedAt: input.expectedUpdatedAt },
+      data,
+    });
+    changed = updated.count === 1;
+  }
+  if (changed) {
+    notifyPlayerLinkChanged({
+      discordUserIds: [input.expectedDiscordUserId, targetUserId],
+      playerTags: [normalizedTag],
+    });
+  }
+  return changed;
 }
 
 export async function revokePlayerLinkVerification(input: {
@@ -609,7 +659,7 @@ export async function deletePlayerLink(input: {
 
   const existing = await prisma.playerLink.findUnique({
     where: { playerTag: normalizedTag },
-    select: { discordUserId: true },
+    select: { discordUserId: true, updatedAt: true },
   });
   if (!existing?.discordUserId) {
     return { outcome: "not_found", playerTag: normalizedTag };
@@ -624,9 +674,24 @@ export async function deletePlayerLink(input: {
     };
   }
 
-  await prisma.playerLink.delete({
-    where: { playerTag: normalizedTag },
-  });
+  if (input.allowAdminDelete && !isOwner) {
+    await prisma.playerLink.delete({ where: { playerTag: normalizedTag } });
+  } else {
+    const deleted = await prisma.playerLink.deleteMany({
+      where: {
+        playerTag: normalizedTag,
+        discordUserId: requester,
+        updatedAt: existing.updatedAt,
+      },
+    });
+    if (deleted.count === 0) {
+      return {
+        outcome: "concurrent_change",
+        playerTag: normalizedTag,
+        existingDiscordUserId: existing.discordUserId,
+      };
+    }
+  }
   notifyPlayerLinkChanged({ discordUserIds: [existing.discordUserId], playerTags: [normalizedTag] });
   return {
     outcome: "deleted",

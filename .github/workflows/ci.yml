@@ -23,6 +23,7 @@ jobs:
   checks:
     outputs:
       run_full: ${{ steps.changes.outputs.run_full }}
+      integration_profile: ${{ steps.changes.outputs.integration_profile }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -80,11 +81,44 @@ jobs:
 
       - name: Test
         if: steps.changes.outputs.run_full == 'true' && !(github.event_name == 'pull_request' && github.base_ref == 'dev')
+        env:
+          CI_VITEST_EXCLUDE: tests/deploy-prod-docker.integration.test.ts
         run: |
           set -euo pipefail
           npm run test
           python -m unittest tests.test_ci_validation
           python -m unittest tests.test_deploy_prod
+
+      - name: Install PostgreSQL client for database profile
+        if: steps.changes.outputs.run_full == 'true' && steps.changes.outputs.integration_profile == 'full'
+        run: sudo apt-get update && sudo apt-get install --yes postgresql-client
+
+      - name: Start disposable PostgreSQL for ledger scenario
+        if: steps.changes.outputs.run_full == 'true' && steps.changes.outputs.integration_profile == 'full'
+        run: |
+          set -euo pipefail
+          docker run --detach --name dusk-ledger-postgres --publish 5432:5432 --env POSTGRES_USER=postgres --env POSTGRES_PASSWORD=ledger-test-password --env POSTGRES_DB=postgres postgres:18.1
+          for attempt in $(seq 1 60); do
+            if docker exec -e PGPASSWORD=ledger-test-password dusk-ledger-postgres pg_isready -U postgres -d postgres; then exit 0; fi
+            sleep 1
+          done
+          docker logs dusk-ledger-postgres
+          exit 1
+
+      - name: Run Dusk ledger append-only PostgreSQL scenario
+        if: steps.changes.outputs.run_full == 'true' && steps.changes.outputs.integration_profile == 'full'
+        env:
+          PGPASSWORD: ledger-test-password
+          LEDGER_TEST_DATABASE_URL: postgresql://postgres:ledger-test-password@127.0.0.1:5432/postgres
+          LEDGER_CONTROL_DATABASE_URL: postgresql://postgres:ledger-test-password@127.0.0.1:5432/ledger_control
+        run: |
+          set -euo pipefail
+          createdb --host 127.0.0.1 --username postgres ledger_control
+          bash scripts/verify-dusk-ledger-append-only.sh
+
+      - name: Remove disposable PostgreSQL for ledger scenario
+        if: always() && steps.changes.outputs.run_full == 'true' && steps.changes.outputs.integration_profile == 'full'
+        run: docker rm --force dusk-ledger-postgres || true
 
       - name: Build
         if: steps.changes.outputs.run_full == 'true' && !(github.event_name == 'pull_request' && github.base_ref == 'dev')
@@ -173,10 +207,19 @@ jobs:
       - name: Install dependencies
         if: steps.changes.outputs.run_full == 'true'
         run: npm ci
+      - name: Acquire wrapper lifecycle test image
+        if: steps.changes.outputs.run_full == 'true'
+        env:
+          DEPLOY_TEST_IMAGE: ${{ vars.DEPLOY_TEST_IMAGE || 'node:20-bookworm' }}
+        run: |
+          set -euo pipefail
+          docker pull "$DEPLOY_TEST_IMAGE"
+          docker image inspect "$DEPLOY_TEST_IMAGE" >/dev/null
       - name: Run production wrapper lifecycle tests
         if: steps.changes.outputs.run_full == 'true'
         env:
           REQUIRE_DOCKER_LIFECYCLE: "1"
+          DEPLOY_TEST_IMAGE: ${{ vars.DEPLOY_TEST_IMAGE || 'node:20-bookworm' }}
         run: npx vitest run tests/deploy-prod-docker.integration.test.ts
       - name: Run disposable observability runtime acceptance
         if: steps.changes.outputs.run_full == 'true' && steps.changes.outputs.run_observability == 'true'

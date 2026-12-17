@@ -14,6 +14,7 @@ const prismaMock = vi.hoisted(() => ({
     findUnique: vi.fn(),
     create: vi.fn(),
     delete: vi.fn(),
+    deleteMany: vi.fn(),
     findMany: vi.fn(),
     updateMany: vi.fn(),
   },
@@ -364,6 +365,7 @@ describe("/link run", () => {
     prismaMock.playerLink.findUnique.mockReset();
     prismaMock.playerLink.create.mockReset();
     prismaMock.playerLink.delete.mockReset();
+    prismaMock.playerLink.deleteMany.mockReset();
     prismaMock.playerLink.findMany.mockReset();
     prismaMock.playerLink.updateMany.mockReset();
     prismaMock.trackedClan.findMany.mockReset();
@@ -625,6 +627,7 @@ describe("/link run", () => {
   it("verifies an owned link with a player API token", async () => {
     prismaMock.playerLink.findUnique.mockResolvedValue({
       discordUserId: "111111111111111111",
+      updatedAt: new Date("2026-12-12T00:00:00.000Z"),
     });
     prismaMock.playerLink.updateMany.mockResolvedValue({ count: 1 });
     const verifyPlayerToken = vi.fn().mockResolvedValue({
@@ -642,24 +645,27 @@ describe("/link run", () => {
       verifyPlayerToken,
     } as any);
 
+    expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
     expect(verifyPlayerToken).toHaveBeenCalledWith("#PYL0289", "TOKEN-123");
     expect(prismaMock.playerLink.updateMany).toHaveBeenCalledWith({
-      where: { playerTag: "#PYL0289" },
-      data: {
+      where: { playerTag: "#PYL0289", discordUserId: "111111111111111111", updatedAt: new Date("2026-12-12T00:00:00.000Z") },
+      data: expect.objectContaining({
+        discordUserId: "111111111111111111",
+        linkSource: "SELF_SERVICE",
         verificationStatus: "VERIFIED",
         verificationMethod: "PLAYER_API_TOKEN",
         verifiedAt: expect.any(Date),
         verifiedByDiscordUserId: "111111111111111111",
         lastVerifiedAt: expect.any(Date),
         verificationFailureReason: null,
-      },
+      }),
     });
     expect(interaction.editReply).toHaveBeenCalledWith(
-      "verified: #PYL0289 now has verified ownership state.",
+      "verified: #PYL0289 is linked to you with verified ownership.",
     );
   });
 
-  it("rejects verify when the linked tag belongs to another Discord user", async () => {
+  it("does not transfer a conflicting tag when API verification fails", async () => {
     prismaMock.playerLink.findUnique.mockResolvedValue({
       discordUserId: "222222222222222222",
     });
@@ -675,8 +681,9 @@ describe("/link run", () => {
     } as any);
 
     expect(interaction.editReply).toHaveBeenCalledWith(
-      "not_owner: #PYL0289 is linked to another Discord user.",
+      "invalid_token: #PYL0289 could not be verified.",
     );
+    expect(prismaMock.playerLink.updateMany).not.toHaveBeenCalled();
   });
 
   it("shows trust state for a selected linked player tag", async () => {
@@ -824,8 +831,9 @@ describe("/link run", () => {
     ).mockResolvedValue(false);
     prismaMock.playerLink.findUnique.mockResolvedValue({
       discordUserId: "111111111111111111",
+      updatedAt: new Date("2026-12-12T00:00:00.000Z"),
     });
-    prismaMock.playerLink.delete.mockResolvedValue({});
+    prismaMock.playerLink.deleteMany.mockResolvedValue({ count: 1 });
     const interaction = makeInteraction({
       subcommand: "delete",
       playerTag: "#pyl0289",
@@ -835,10 +843,33 @@ describe("/link run", () => {
 
     await Link.run({} as any, interaction as any, {} as any);
 
-    expect(prismaMock.playerLink.delete).toHaveBeenCalledWith({
-      where: { playerTag: "#PYL0289" },
+    expect(prismaMock.playerLink.deleteMany).toHaveBeenCalledWith({
+      where: { playerTag: "#PYL0289", discordUserId: "111111111111111111", updatedAt: new Date("2026-12-12T00:00:00.000Z") },
     });
     expect(interaction.editReply).toHaveBeenCalledWith("deleted: #PYL0289.");
+  });
+
+  it("reports a concurrent ownership change instead of claiming the link was deleted", async () => {
+    vi.spyOn(
+      CommandPermissionService.prototype,
+      "canUseAnyTarget",
+    ).mockResolvedValue(false);
+    prismaMock.playerLink.findUnique.mockResolvedValue({
+      discordUserId: "111111111111111111",
+      updatedAt: new Date("2026-12-12T00:00:00.000Z"),
+    });
+    prismaMock.playerLink.deleteMany.mockResolvedValue({ count: 0 });
+    const interaction = makeInteraction({
+      subcommand: "delete",
+      playerTag: "#pyl0289",
+      userId: "111111111111111111",
+      isAdmin: false,
+    });
+
+    await Link.run({} as any, interaction as any, {} as any);
+
+    expect(interaction.editReply).toHaveBeenCalledWith("ownership changed; retry: #PYL0289.");
+    expect(prismaMock.playerLink.delete).not.toHaveBeenCalled();
   });
 
   it("deletes multiple links and reports invalid, not linked, and unauthorized buckets", async () => {
@@ -848,17 +879,17 @@ describe("/link run", () => {
     ).mockResolvedValue(false);
     prismaMock.playerLink.findUnique.mockImplementation(async ({ where }: any) => {
       if (where.playerTag === "#PYL0289") {
-        return { discordUserId: "111111111111111111" };
+        return { discordUserId: "111111111111111111", updatedAt: new Date("2026-12-12T00:00:00.000Z") };
       }
       if (where.playerTag === "#QGRJ2222") {
-        return { discordUserId: "222222222222222222" };
+        return { discordUserId: "222222222222222222", updatedAt: new Date("2026-12-12T00:00:00.000Z") };
       }
       if (where.playerTag === "#LCUV0289") {
         return null;
       }
       return null;
     });
-    prismaMock.playerLink.delete.mockResolvedValue({});
+    prismaMock.playerLink.deleteMany.mockResolvedValue({ count: 1 });
     const interaction = makeInteraction({
       subcommand: "delete",
       playerTag: "#pyl0289 qgrj2222 badtag, lcuv0289 #pyl0289",
@@ -868,9 +899,9 @@ describe("/link run", () => {
 
     await Link.run({} as any, interaction as any, {} as any);
 
-    expect(prismaMock.playerLink.delete).toHaveBeenCalledTimes(1);
-    expect(prismaMock.playerLink.delete).toHaveBeenCalledWith({
-      where: { playerTag: "#PYL0289" },
+    expect(prismaMock.playerLink.deleteMany).toHaveBeenCalledTimes(1);
+    expect(prismaMock.playerLink.deleteMany).toHaveBeenCalledWith({
+      where: { playerTag: "#PYL0289", discordUserId: "111111111111111111", updatedAt: new Date("2026-12-12T00:00:00.000Z") },
     });
     expect(interaction.editReply).toHaveBeenCalledWith(
       [

@@ -22,6 +22,7 @@ export type RaidMedalEstimatorInput = {
   destroyedDistrictHallLevels: number[];
   destroyedCapitalHallLevels: number[];
   totalClanOffensiveAttacksUsed: number;
+  offensiveEvidenceAvailable?: boolean;
   defensiveMedals?: number | null;
 };
 
@@ -31,7 +32,7 @@ export type RaidMedalEstimate = {
   offensiveMedalsForSixAttacks: number | null;
   defensiveMedals: number | null;
   totalEstimatedMedals: number | null;
-  confidence: "complete" | "partial" | "insufficient_offense";
+  confidence: "complete" | "partial" | "insufficient_offense" | "insufficient_evidence";
   sourceNotes: string[];
 };
 
@@ -119,6 +120,19 @@ export function estimateRaidMedals(input: RaidMedalEstimatorInput): RaidMedalEst
       defensiveMedals,
       totalEstimatedMedals: null,
       confidence: "insufficient_offense",
+      sourceNotes,
+    };
+  }
+
+  if (input.offensiveEvidenceAvailable === false) {
+    sourceNotes.push("offensive_medals_unavailable=insufficient_destroyed_district_evidence");
+    return {
+      offensiveBaseValue,
+      offensiveMedalsPerAttack: null,
+      offensiveMedalsForSixAttacks: null,
+      defensiveMedals,
+      totalEstimatedMedals: null,
+      confidence: "insufficient_evidence",
       sourceNotes,
     };
   }

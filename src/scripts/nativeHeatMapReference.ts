@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { NativeHeatMapReferencePublicationService, buildNativeHeatMapReferencePreview } from "../services/NativeHeatMapReferencePublicationService";
+import { summarizeCompoLeaveOneOutShares } from "../helper/compoAdviceHealth";
 import { validateNativeReferenceCandidateArtifact, type NativeReferenceCandidateArtifact } from "../helper/nativeHeatMapRefCandidate";
 import { prisma } from "../prisma";
 import { nativeRegenReviewId, parseNativeRegenMode } from "../helper/nativeHeatMapRefLifecycle";
@@ -141,7 +142,7 @@ export async function main(): Promise<void> {
     console.log(jsonSafe({
       activation: await advice.getActivation(),
       readiness: reference.status === "ELIGIBLE"
-        ? { status: reference.status, ageDays: reference.ageDays, rosters: reference.population.rosters.length, generationId: reference.population.provenance.generationId, fenceToken: reference.population.provenance.fenceToken }
+        ? { status: reference.status, ageDays: reference.ageDays, rosters: reference.population.rosters.length, similarShares: summarizeCompoLeaveOneOutShares(reference.population), generationId: reference.population.provenance.generationId, fenceToken: reference.population.provenance.fenceToken }
         : reference,
     }));
     return;

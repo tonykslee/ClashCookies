@@ -448,7 +448,8 @@ class StandardCiWorkflowTests(unittest.TestCase):
             self.assertIn(f"if: steps.changes.outputs.run_full == 'true' && !({DEV_PR_CONDITION})\n", steps[name], name)
         self.assertIn(f"if: steps.changes.outputs.run_full == 'true' && {DEV_PR_CONDITION}\n", steps[PARALLEL_STEP])
         self.assertIn("npm run test\n", steps["Test"])
-        self.assertNotIn("CI_VITEST_EXCLUDE", steps["Test"])
+        self.assertIn(f"CI_VITEST_EXCLUDE: {DOCKER_TEST}", steps["Test"])
+        self.assertIn("process.env.CI_VITEST_EXCLUDE", (ROOT / "vitest.config.ts").read_text(encoding="utf-8"))
 
     def test_docker_lifecycle_job_still_runs_the_excluded_docker_test(self):
         step = ci_jobs()["docker-lifecycle"][1]["Run production wrapper lifecycle tests"]
@@ -457,6 +458,77 @@ class StandardCiWorkflowTests(unittest.TestCase):
         self.assertIn("if: steps.changes.outputs.run_full == 'true'\n", step)
         self.assertNotIn("CI_VITEST_EXCLUDE", step)
         self.assertIn("process.env.CI_VITEST_EXCLUDE", (ROOT / "vitest.config.ts").read_text(encoding="utf-8"))
+
+    def test_docker_suite_is_excluded_from_general_runs_and_kept_for_full_event_profiles(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        checks = ci_jobs()["checks"][1]
+        docker = ci_jobs()["docker-lifecycle"][1]
+        self.assertRegex(
+            workflow,
+            r"(?ms)^  push:\n    branches:\n      - dev\n      - main\n  pull_request:\n    branches:\n      - dev\n      - main\n",
+        )
+        self.assertIn(f"CI_VITEST_EXCLUDE: {DOCKER_TEST}", checks["Test"])
+        self.assertIn(f"excluded=\"{DOCKER_TEST}\"", checks[PARALLEL_STEP])
+        self.assertIn("process.env.CI_VITEST_EXCLUDE", (ROOT / "vitest.config.ts").read_text(encoding="utf-8"))
+        for step_name in ("Acquire wrapper lifecycle test image", "Run production wrapper lifecycle tests"):
+            self.assertIn("if: steps.changes.outputs.run_full == 'true'", docker[step_name], step_name)
+
+        cases = (
+            ("feature PR to dev", {"event": "pull_request", "pr_base_ref": "dev"}, True),
+            ("dev push", {"event": "push", "ref_name": "dev"}, True),
+            ("feature PR to main", {"event": "pull_request", "pr_base_ref": "main", "pr_head_ref": "feature/example"}, True),
+            ("dev-to-main promotion PR", {
+                "event": "pull_request",
+                "pr_base_ref": "main",
+                "pr_head_ref": "dev",
+                "pr_head_sha": "b" * 40,
+                "pr_head_repository": "owner/repo",
+                "repository": "owner/repo",
+            }, False),
+            ("main push", {"event": "push", "ref_name": "main"}, True),
+        )
+        entries = [("M", ["src/helper/score.ts"])]
+        for name, context, required in cases:
+            with self.subTest(event=name):
+                if name == "dev push":
+                    with mock.patch.object(ci_validation, "_changed_entries", lambda *_args: entries), mock.patch.object(
+                        ci_validation, "_git", lambda *_args: "a" * 40,
+                    ):
+                        classified = ci_validation.classify_changes(
+                            root=Path("."), base="a" * 40, head="b" * 40, **context,
+                        )
+                else:
+                    classified = classify_entries(entries, **context)
+                self.assertEqual(classified["runFull"], required)
+                # The Docker suite is covered by its acquired-image job exactly when full Standard CI requires tests.
+                self.assertIn("if: steps.changes.outputs.run_full == 'true'", docker["Run production wrapper lifecycle tests"])
+
+    def test_docker_images_are_acquired_once_and_consumed_without_fallback_pulls(self):
+        ci_workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        ci_steps = ci_jobs()["docker-lifecycle"][1]
+        self.assertIn("docker pull \"$DEPLOY_TEST_IMAGE\"", ci_steps["Acquire wrapper lifecycle test image"])
+        self.assertIn("DEPLOY_TEST_IMAGE: ${{ vars.DEPLOY_TEST_IMAGE || 'node:20-bookworm' }}", ci_steps["Acquire wrapper lifecycle test image"])
+        self.assertIn("DEPLOY_TEST_IMAGE: ${{ vars.DEPLOY_TEST_IMAGE || 'node:20-bookworm' }}", ci_steps["Run production wrapper lifecycle tests"])
+        self.assertEqual(ci_workflow.count("docker pull \"$DEPLOY_TEST_IMAGE\""), 1)
+
+        docker_tests = (ROOT / DOCKER_TEST).read_text(encoding="utf-8")
+        self.assertNotIn('["pull", image]', docker_tests)
+        self.assertEqual(docker_tests.count('"--pull=never"'), docker_tests.count('"run"'))
+        self.assertIn('process.env.DEPLOY_TEST_IMAGE ?? "node:20-bookworm"', docker_tests)
+
+        runtime_workflow = (ROOT / ".github/workflows/runtime-artifact.yml").read_text(encoding="utf-8")
+        public_job = runtime_workflow.split("  public-lifecycle-integration:", 1)[1].split("\n  ssh-delivery-retention-integration:", 1)[0]
+        self.assertEqual(public_job.count("docker pull --platform \"$RUNTIME_ARTIFACT_PLATFORM\" \"$RUNTIME_ARTIFACT_IMAGE\""), 1)
+        prepare_step = public_job.split("      - name: Prepare isolated integration runner", 1)[1].split("      - name:", 1)[0]
+        self.assertIn("docker image inspect \"$RUNTIME_ARTIFACT_IMAGE\" --format '{{.Os}}/{{.Architecture}}'", prepare_step)
+        self.assertIn("test \"$(docker image inspect", prepare_step)
+        self.assertIn("bash ./scripts/prepare-runtime-artifact-integration.sh", prepare_step)
+        self.assertNotIn("Acquire pinned lifecycle runtime image", public_job)
+        self.assertEqual(runtime_workflow.count("docker pull --platform \"$RUNTIME_ARTIFACT_PLATFORM\" \"$RUNTIME_ARTIFACT_IMAGE\""), 3)
+
+        docker_boundary = (ROOT / "tests/helpers/docker-test-image-boundary.sh").read_text(encoding="utf-8")
+        self.assertIn('DEPLOY_PROD_ARTIFACT_TEST_MODE:-0', docker_boundary)
+        self.assertIn('exec "$real_docker" run --pull=never', docker_boundary)
 
     def test_parallel_build_matches_the_package_build_script(self):
         scripts = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["scripts"]

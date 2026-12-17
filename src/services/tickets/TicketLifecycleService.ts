@@ -1575,12 +1575,13 @@ export class TicketLifecycleService {
       const current = await this.requireTicket(ticket.id);
       const type = await this.db.ticketType.findFirst({ where: { id: current.typeId, guildId: guild.id } });
       if (!type) throw new TicketConfigError(MISCONFIGURED_TEXT);
-      if (!current.channelId) await this.ensureChannel(guild, current, type, hold);
+      const requestedName = !current.channelId ? await this.ensureChannel(guild, current, type, hold) : null;
       const reserved = await this.requireTicket(ticket.id);
       if (reserved.channelId) {
         // New, recovered and previously recorded channels are all checked against Discord's current state.
         const channel = await this.requireChannel(guild, reserved);
         await this.requireSafeChannel(guild, reserved, channel);
+        if (requestedName) this.correctChannelName(channel, reserved, requestedName);
         await this.ensureOpeningMessage(guild, reserved, type, channel, hold);
       }
       const after = await this.requireTicket(ticket.id);
@@ -1845,7 +1846,7 @@ export class TicketLifecycleService {
    * Purpose: record the ticket's channel, adopting or creating it. Records nothing while an earlier
    * unconfirmed create may still appear, so a second channel is never requested blindly.
    */
-  private async ensureChannel(guild: Guild, ticket: Ticket, type: TicketType, hold: Hold): Promise<void> {
+  private async ensureChannel(guild: Guild, ticket: Ticket, type: TicketType, hold: Hold): Promise<string | null> {
     if (ticket.channelRequestedAt) {
       const found = await this.findChannelsByTopic(guild, ticket.id);
       if (found.length > 1) {
@@ -1859,9 +1860,9 @@ export class TicketLifecycleService {
       if (found[0]) {
         await hold({ channelId: found[0].id, channelRequestedAt: null });
         dozzleLog.info(`[ticket] event=channel_recovered ticket=${ticket.id} channel=${found[0].id}`);
-        return;
+        return null;
       }
-      if (this.now().getTime() - ticket.channelRequestedAt.getTime() < CREATE_SETTLE_MS) return;
+      if (this.now().getTime() - ticket.channelRequestedAt.getTime() < CREATE_SETTLE_MS) return null;
     }
 
     // Setup may have changed since the ticket was reserved, so check it all again before creating.
@@ -1896,15 +1897,16 @@ export class TicketLifecycleService {
     const botUserId = guild.client.user?.id;
     if (!botUserId) throw new TicketConfigError(MISCONFIGURED_TEXT);
 
+    const requestedName = renderTicketChannelName(type.nameTemplate, {
+      number: ticket.number,
+      type: type.key,
+      username: ticket.openerUsername,
+    });
     await hold({ channelRequestedAt: this.now() });
     let channel: TextChannel;
     try {
       channel = await guild.channels.create({
-        name: renderTicketChannelName(type.nameTemplate, {
-          number: ticket.number,
-          type: type.key,
-          username: ticket.openerUsername,
-        }),
+        name: requestedName,
         type: ChannelType.GuildText,
         parent: type.categoryId,
         topic: ticketChannelTopic(ticket.id),
@@ -1920,7 +1922,7 @@ export class TicketLifecycleService {
     } catch (error) {
       if (!wasRefused(error)) {
         dozzleLog.warn(`[ticket] event=channel_unconfirmed ticket=${ticket.id} ${describeTicketError(error)}`);
-        return;
+        return null;
       }
       dozzleLog.warn(
         `[ticket] event=channel_refused ticket=${ticket.id} code=${discordErrorCode(error) ?? "unknown"}`,
@@ -1931,6 +1933,33 @@ export class TicketLifecycleService {
       );
     }
     await hold({ channelId: channel.id, channelRequestedAt: null });
+    return requestedName;
+  }
+
+  /** Purpose: try one cosmetic correction for a safely verified channel created by this provisioning pass. */
+  private correctChannelName(channel: TextChannel, ticket: Ticket, requestedName: string): void {
+    if (channel.name === requestedName) return;
+    const logRenameFailure = (error: unknown) => {
+      dozzleLog.warn(
+        `[ticket] event=channel_rename_failed ticket=${ticket.id} channel=${channel.id} ${describeTicketError(error)}`,
+      );
+    };
+    try {
+      void channel
+        .setName(requestedName, `Ticket #${ticket.number}: apply configured channel name`)
+        .then((renamed) => {
+          if (renamed.name !== requestedName) {
+            dozzleLog.warn(
+              `[ticket] event=channel_rename_unverified ticket=${ticket.id} channel=${channel.id}`,
+            );
+            return;
+          }
+          dozzleLog.info(`[ticket] event=channel_renamed ticket=${ticket.id} channel=${channel.id}`);
+        })
+        .catch(logRenameFailure);
+    } catch (error) {
+      logRenameFailure(error);
+    }
   }
 
   /** Purpose: refuse to use a channel that is not provably this ticket's private channel. */
@@ -1964,12 +1993,14 @@ export class TicketLifecycleService {
     channel: TextChannel,
     hold: Hold,
   ): Promise<void> {
-    const opened = (messageId: string) =>
-      hold({ openingMessageId: messageId, openingRequestedAt: null, status: "OPEN", lastErrorCode: null });
+    const opened = async (message: Message) => {
+      await hold({ openingMessageId: message.id, openingRequestedAt: null, status: "OPEN", lastErrorCode: null });
+      this.pinOpeningMessage(guild, ticket, channel, message);
+    };
     if (ticket.openingRequestedAt) {
       const found = await this.findOpeningMessage(guild, channel, ticket.number);
       if (found) {
-        await opened(found.id);
+        await opened(found);
         return;
       }
       if (this.now().getTime() - ticket.openingRequestedAt.getTime() < CREATE_SETTLE_MS) return;
@@ -2002,7 +2033,36 @@ export class TicketLifecycleService {
         `Your ticket channel is <#${channel.id}>, but its welcome message was refused. Please ask a server admin to check this ticket type.`,
       );
     }
-    await opened(message.id);
+    await opened(message);
+  }
+
+  /** Purpose: request one best-effort pin after the opening message id and OPEN state are recorded. */
+  private pinOpeningMessage(guild: Guild, ticket: Ticket, channel: TextChannel, message: Message): void {
+    if (message.pinned) return;
+    const botMember = guild.members.me;
+    const effectivePermissions = botMember ? channel.permissionsFor(botMember) : null;
+    if (
+      !effectivePermissions ||
+      (!effectivePermissions.has(PermissionFlagsBits.PinMessages) &&
+        !effectivePermissions.has(PermissionFlagsBits.ManageMessages))
+    ) {
+      dozzleLog.warn(`[ticket] event=opening_pin_skipped ticket=${ticket.id} channel=${channel.id} reason=permission_missing`);
+      return;
+    }
+    try {
+      void message
+        .pin()
+        .then(() => dozzleLog.info(`[ticket] event=opening_pinned ticket=${ticket.id} channel=${channel.id} message=${message.id}`))
+        .catch((error: unknown) =>
+          dozzleLog.warn(
+            `[ticket] event=opening_pin_failed ticket=${ticket.id} channel=${channel.id} message=${message.id} ${describeTicketError(error)}`,
+          ),
+        );
+    } catch (error) {
+      dozzleLog.warn(
+        `[ticket] event=opening_pin_failed ticket=${ticket.id} channel=${channel.id} message=${message.id} ${describeTicketError(error)}`,
+      );
+    }
   }
 
   /** Purpose: load a recorded ticket channel, releasing the ticket if it was deleted. */
