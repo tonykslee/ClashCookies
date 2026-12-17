@@ -2,10 +2,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import subprocess
 import time
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
+from io import StringIO
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -91,6 +97,116 @@ class AutomaticReleaseSshDiagnosticWorkflowTests(unittest.TestCase):
         self.assertFalse(diagnostic._result_failed(backup))
         self.assertEqual(diagnostic._safe_result_code(missing), "expected_missing_exact_revision; operational_checks_passed")
         self.assertFalse(diagnostic._result_failed(missing))
+
+    def test_main_runs_all_seven_verbose_pinned_probes_and_restores_helpers(self) -> None:
+        head = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        receiver = {
+            "authorization_policy": "/srv/custody/authorization-policy.json",
+            "activation_request_root": "/srv/requests",
+            "publication_root": "/srv/publication",
+            "prepared_root": "/srv/prepared",
+            "repository_root": "/srv/repository",
+            "receiving_root": "/srv/receiving",
+            "adapter_script": "/srv/lib/adapter.py",
+            "preparation_script": "/srv/lib/preparation.py",
+            "expected_identity": "/srv/custody/expected-identity.json",
+            "offline_expectation": "/srv/custody/offline-expectation.json",
+        }
+        identity_digest = hashlib.sha256(f"read-only-diagnostic:{head}".encode()).hexdigest()
+        workflow = "\n".join((
+            "CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256=" + "a" * 64,
+            "CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256=" + "b" * 64,
+            "CC_IMMUTABLE_RUNTIME_APPROVED_DISPATCH_SHA256=" + "c" * 64,
+        ))
+        now = datetime.now(timezone.utc)
+        started = (now - timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S UTC")
+        finished = (now - timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S UTC")
+        incumbent = {
+            "status": "PASS",
+            "checks": [],
+            "incumbent": {
+                "release": "a" * 64,
+                "inventorySha256": "b" * 64,
+                "schemaSha256": "c" * 64,
+                "sourceSha": "d" * 40,
+                "migrationNames": [],
+            },
+        }
+        policy = {
+            "status": "BLOCKED",
+            "code": "missing-exact-revision",
+            "operationalStatus": "PASS",
+            "checks": [],
+            "policySha256": "e" * 64,
+            "allowlistSha256": "f" * 64,
+            "publicationName": f"release-{identity_digest}",
+            "publicationAbsent": True,
+            "expectationSelection": "operation-specific",
+            "expectationRoot": "/srv/requests/.candidate-expectations",
+        }
+        backup = (
+            "ActiveState=active\nUnitFileState=enabled\n---\n"
+            f"ActiveState=inactive\nResult=success\nExecMainStatus=0\n"
+            f"ExecMainStartTimestamp={started}\nExecMainExitTimestamp={finished}\n"
+        )
+        ssh_outputs = [
+            json.dumps(incumbent), json.dumps(policy), backup,
+            json.dumps(incumbent), json.dumps(policy), "resource_admission=approved\n", backup,
+        ]
+        calls: list[list[str]] = []
+
+        def fake_run(command, **kwargs):
+            command = list(command)
+            calls.append(command)
+            if command[:3] == ["git", "rev-parse", "HEAD"]:
+                return subprocess.CompletedProcess(command, 0, stdout=head + "\n", stderr="")
+            if command and Path(command[0]).name == "ssh":
+                # The runner calls SSH once per real probe, in the requested probe order.
+                ssh_index = sum(Path(call[0]).name == "ssh" for call in calls[:-1])
+                self.assertLess(ssh_index, len(ssh_outputs))
+                return subprocess.CompletedProcess(command, 0, stdout=ssh_outputs[ssh_index], stderr="synthetic verbose SSH trace")
+            self.fail(f"unexpected subprocess command: {command!r}")
+
+        env = {
+            "GITHUB_SHA": head,
+            "SSH_HOST": "receiver.invalid",
+            "SSH_USER": "diagnostic",
+            "SSH_PORT": "22",
+            "SSH_PRIVATE_KEY": "synthetic-private-key",
+            "SSH_KNOWN_HOSTS": "receiver.invalid ssh-ed25519 synthetic-host-key",
+            "DEPLOY_RECEIVER_CONFIG": json.dumps(receiver),
+        }
+        original_ssh_args = diagnostic.deploy_prod._ssh_args
+        original_gh_json = diagnostic.deploy_prod._gh_json
+        output = StringIO()
+        with patch.dict(os.environ, env, clear=False), patch.object(diagnostic.subprocess, "run", side_effect=fake_run), redirect_stdout(output):
+            result = diagnostic._main()
+
+        self.assertEqual(result, 0, output.getvalue())
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual([row["stage"] for row in rows], [
+            "incumbent_preflight", "receiver_policy_preflight", "backup_units_preflight",
+            "incumbent_recheck", "receiver_policy_recheck", "installed_wrapper_admission_only",
+            "backup_units_recheck",
+        ])
+        ssh_calls = [call for call in calls if call and Path(call[0]).name == "ssh"]
+        self.assertEqual(len(ssh_calls), 7)
+        self.assertTrue(all(row["exit_status"] == 0 for row in rows))
+        for call in ssh_calls:
+            self.assertEqual(call[1], "-vv")
+            self.assertIn("-F", call)
+            self.assertIn("none", call)
+            self.assertIn("StrictHostKeyChecking=yes", call)
+            self.assertIn("IdentitiesOnly=yes", call)
+            self.assertIn("ConnectTimeout=10", call)
+            self.assertTrue(any(arg.startswith("UserKnownHostsFile=") for arg in call))
+            self.assertTrue(any(arg.startswith("IdentityFile=") for arg in call))
+        self.assertFalse(any(Path(call[0]).name == "gh" for call in calls))
+        self.assertEqual(sum(call[:3] == ["git", "rev-parse", "HEAD"] for call in calls), 5)
+        self.assertIs(diagnostic.deploy_prod._ssh_args, original_ssh_args)
+        self.assertIs(diagnostic.deploy_prod._gh_json, original_gh_json)
 
     def test_ssh_furthest_phase_and_semantic_permission_denial(self) -> None:
         trace = "debug1: Connection established.\ndebug1: Authenticated to hidden (publickey).\nremote: Permission denied\ndebug1: Exit status 1"

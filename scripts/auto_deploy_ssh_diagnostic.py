@@ -183,7 +183,7 @@ def _run_sequence(stages: list[tuple[str, Any]], records: list[dict[str, Any]], 
         for index, record in enumerate(related, start=1):
             transport = _safe_evidence(record["stderr"], record["stdout"], record["exit_status"])
             record_semantic = _safe_evidence(record["stderr"], record["stdout"], record["exit_status"])
-            if record_semantic.startswith(("resource_admission_", "remote_permission_denied", "receiver_")):
+            if semantic != "expected_missing_exact_revision; operational_checks_passed" and record_semantic.startswith(("resource_admission_", "remote_permission_denied")):
                 semantic = record_semantic
             if record["exit_status"] == 0 and semantic == "probe_completed":
                 semantic = "remote_probe_output_withheld"
@@ -339,9 +339,11 @@ def _main() -> int:
             ("backup_units_recheck", lambda: deploy_prod._read_backup_unit_status(config, runner)),
         ]
 
-        deploy_prod._ssh_args = original_ssh_args
-        deploy_prod._gh_json = original_gh_json
-        return _run_sequence(stages, records)
+        try:
+            return _run_sequence(stages, records)
+        finally:
+            deploy_prod._ssh_args = original_ssh_args
+            deploy_prod._gh_json = original_gh_json
 
 
 if __name__ == "__main__":
