@@ -10405,6 +10405,9 @@ function launchSavedMatchChecklistRefresh(
     warId: string | number;
     warStartTime: Date;
     opponentTag: string;
+    matchType: "FWA" | "BL" | "MM" | "SKIP" | "UNKNOWN";
+    outcome: "WIN" | "LOSE" | "UNKNOWN";
+    inferredMatchType: boolean;
   },
 ): void {
   void refreshCurrentFwaMatchChecklistsAfterSavedMatch(client, identity).catch(() => {
@@ -10476,6 +10479,9 @@ export async function handleFwaMatchTypeActionButton(
         warId: string | number;
         warStartTime: Date;
         opponentTag: string;
+        matchType: "FWA" | "BL" | "MM" | "SKIP" | "UNKNOWN";
+        outcome: "WIN" | "LOSE" | "UNKNOWN";
+        inferredMatchType: boolean;
       } | null = null;
       if (selection.explicitConfirmation) {
         const actionTarget = await resolveWarActionTarget({
@@ -10565,6 +10571,9 @@ export async function handleFwaMatchTypeActionButton(
             warId: confirmedWarId,
             warStartTime: actionTarget.war.startTime,
             opponentTag: actionTarget.war.opponentTag,
+            matchType: selection.explicitConfirmation.matchType,
+            outcome: selection.explicitConfirmation.expectedOutcome ?? "UNKNOWN",
+            inferredMatchType: false,
           };
         }
       }
@@ -12549,12 +12558,15 @@ async function handleFwaMailConfirmAction(
       interactionUserId: parsed.userId,
     });
   }
-  const savedMatchChecklistIdentity = {
+  const savedMatchChecklistIdentity: Parameters<typeof launchSavedMatchChecklistRefresh>[1] = {
     guildId: exactCurrentWarIdentity.guildId,
     clanTag: exactCurrentWarIdentity.clanTag,
     warId: exactCurrentWarIdentity.warId,
     warStartTime: exactCurrentWarIdentity.startTime,
     opponentTag: exactCurrentWarIdentity.opponentTag,
+    matchType: confirmedCurrentWarState?.matchType ?? rendered.matchType,
+    outcome: confirmedCurrentWarState?.outcome ?? "UNKNOWN",
+    inferredMatchType: confirmedCurrentWarState?.inferredMatchType ?? true,
   };
   const renderedWarIdText =
     renderedWarIdNumber !== null ? String(renderedWarIdNumber) : null;

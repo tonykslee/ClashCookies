@@ -43,6 +43,9 @@ type FwaChecklistMatchSaveIdentity = {
   warId: string | number;
   warStartTime: Date;
   opponentTag: string;
+  matchType: NonNullable<FwaMatchChecklistTrackedRow["matchType"]>;
+  outcome: NonNullable<FwaMatchChecklistTrackedRow["outcome"]>;
+  inferredMatchType: boolean;
 };
 
 function normalizeChecklistIdentityTag(tag: string | null | undefined): string {
@@ -82,7 +85,10 @@ function currentWarMatchesSavedChecklistIdentity(
       currentWar.startTime instanceof Date &&
       currentWar.startTime.getTime() === identity.warStartTime.getTime() &&
       normalizeChecklistIdentityTag(currentWar.opponentTag) ===
-        normalizeChecklistIdentityTag(identity.opponentTag),
+        normalizeChecklistIdentityTag(identity.opponentTag) &&
+      String(currentWar.matchType ?? "UNKNOWN").toUpperCase() === identity.matchType &&
+      String(currentWar.outcome ?? "UNKNOWN").toUpperCase() === identity.outcome &&
+      Boolean(currentWar.inferredMatchType) === identity.inferredMatchType,
   );
 }
 
@@ -141,7 +147,10 @@ export async function refreshCurrentFwaMatchChecklistsAfterSavedMatch(
   try {
     currentWar = await awaitSavedMatchChecklistRefreshStep(() => prisma.currentWar.findUnique({
       where: { clanTag_guildId: { guildId, clanTag: `#${clanTag}` } },
-      select: { warId: true, startTime: true, opponentTag: true, state: true },
+      select: {
+        warId: true, startTime: true, opponentTag: true, state: true,
+        matchType: true, outcome: true, inferredMatchType: true,
+      },
     }), deadlineAtMs);
   } catch {
     console.warn(
@@ -234,6 +243,19 @@ export async function refreshCurrentFwaMatchChecklistsAfterSavedMatch(
       continue;
     }
     if (
+      String(row.matchType ?? "UNKNOWN").toUpperCase() !== identity.matchType ||
+      String(row.outcome ?? "UNKNOWN").toUpperCase() !== identity.outcome ||
+      Boolean(row.matchStateInferred) !== identity.inferredMatchType
+    ) {
+      result.skipped += 1;
+      logSavedMatchChecklistRefresh({
+        guildId, clanTag, warId, syncReference, viewType, messageId: target.messageId,
+        matchType: row.matchType, outcome: row.outcome,
+        result: "skipped", reason: "built_revision_obsolete",
+      });
+      continue;
+    }
+    if (
       normalizeChecklistIdentityWarId(state.referenceId ?? syncReference) !== syncReference
     ) {
       result.skipped += 1;
@@ -249,7 +271,10 @@ export async function refreshCurrentFwaMatchChecklistsAfterSavedMatch(
       const currentWarBeforeEdit = await awaitSavedMatchChecklistRefreshStep(() =>
         prisma.currentWar.findUnique({
           where: { clanTag_guildId: { guildId, clanTag: `#${clanTag}` } },
-          select: { warId: true, startTime: true, opponentTag: true, state: true },
+          select: {
+            warId: true, startTime: true, opponentTag: true, state: true,
+            matchType: true, outcome: true, inferredMatchType: true,
+          },
         }), deadlineAtMs);
       if (!currentWarMatchesSavedChecklistIdentity(currentWarBeforeEdit, {
         ...identity, guildId, clanTag, warId, warStartTime, opponentTag,
@@ -296,6 +321,16 @@ export async function refreshCurrentFwaMatchChecklistsAfterSavedMatch(
           rows: state.rows,
           scopeKey: state.scopeKey,
           expiresAt: state.expiresAt,
+          savedMatchRevision: {
+            clanTag,
+            warId,
+            warStartTime,
+            opponentTag,
+            matchType: identity.matchType,
+            outcome: identity.outcome,
+            inferredMatchType: identity.inferredMatchType,
+            syncReferenceId: syncReference,
+          },
         }), deadlineAtMs,
       );
       if (updated) result.updated += 1;

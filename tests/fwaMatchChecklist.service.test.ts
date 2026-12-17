@@ -167,6 +167,9 @@ describe("FWA match checklist service", () => {
       startTime: new Date("2026-12-16T23:00:00.000Z"),
       opponentTag: "#2LYG2P28U",
       state: "inWar",
+      matchType: "FWA",
+      outcome: "LOSE",
+      inferredMatchType: false,
     });
   });
 
@@ -196,6 +199,7 @@ describe("FWA match checklist service", () => {
     const result = await refreshCurrentFwaMatchChecklistsAfterSavedMatch(client, {
       guildId: "guild-1", clanTag: "#LQQ99UV8", warId: 1001398,
       warStartTime: new Date("2026-12-16T23:00:00.000Z"), opponentTag: "#2LYG2P28U",
+      matchType: "FWA", outcome: "LOSE", inferredMatchType: false,
     });
     expect(result).toEqual({ updated: 2, failed: 0, skipped: 0 });
     expect(fetch).toHaveBeenCalledTimes(2);
@@ -229,6 +233,7 @@ describe("FWA match checklist service", () => {
     const result = await refreshCurrentFwaMatchChecklistsAfterSavedMatch(client, {
       guildId: "guild-1", clanTag: "#LQQ99UV8", warId: 1001398,
       warStartTime: new Date("2026-12-16T23:00:00.000Z"), opponentTag: "#2LYG2P28U",
+      matchType: "FWA", outcome: "LOSE", inferredMatchType: false,
     });
     expect(result).toEqual({ updated: 1, failed: 1, skipped: 0 });
     expect(prismaMock.currentWar.findUnique).toHaveBeenCalled();
