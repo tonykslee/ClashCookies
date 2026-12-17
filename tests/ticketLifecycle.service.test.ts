@@ -271,6 +271,21 @@ describe("ticket opening", () => {
     ]);
   });
 
+  it("does not rename a created channel when Discord returns the exact configured Unicode name", async () => {
+    const { config, guild, lifecycle, request, created, tickets } = await arrange();
+    const requestedName = "1︱support-alice";
+    await config.updateType(guild, "support", { nameTemplate: "{number}︱{type}-{username}" });
+
+    const result = await lifecycle.open(request());
+
+    expect(guild.channels.create).toHaveBeenCalledTimes(1);
+    expect(created[0].options.name).toBe(requestedName);
+    expect(created[0].name).toBe(requestedName);
+    expect(created[0].setName).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ outcome: "opened", channelId: created[0].id });
+    expect(tickets[0].status).toBe("OPEN");
+  });
+
   it("keeps the created ticket when its targeted rename fails and does not retry or duplicate it", async () => {
     const { config, guild, lifecycle, request, created, tickets } = await arrange();
     await config.updateType(guild, "support", { nameTemplate: "{number}︱{type}-{username}" });
@@ -290,6 +305,39 @@ describe("ticket opening", () => {
     expect(created[0].setName).toHaveBeenCalledTimes(1);
     expect(guild.channels.create).toHaveBeenCalledTimes(1);
     expect(tickets[0].status).toBe("OPEN");
+    expect(created[0].history).toHaveLength(1);
+    expect(created[0].options.permissionOverwrites.map((entry: any) => entry.id)).toEqual([
+      GUILD_ID,
+      ALICE,
+      STAFF_ROLE_ID,
+      BOT_ID,
+    ]);
+  });
+
+  it("keeps a usable private ticket when the targeted rename times out", async () => {
+    const { config, guild, lifecycle, request, created, tickets } = await arrange();
+    await config.updateType(guild, "support", { nameTemplate: "{number}︱{type}-{username}" });
+    const discordCreate = guild.channels.create;
+    guild.channels.create = vi.fn(async (options: any) => {
+      const channel = await discordCreate(options);
+      channel.name = options.name.replace("︱", "--");
+      channel.setName.mockRejectedValueOnce(Object.assign(new Error("REST request timed out"), { name: "AbortError" }));
+      return channel;
+    });
+
+    const result = await lifecycle.open(request());
+    const repeated = await lifecycle.open(request());
+
+    expect(result).toMatchObject({ outcome: "opened", channelId: created[0].id });
+    expect(repeated).toMatchObject({ outcome: "existing", channelId: created[0].id });
+    expect(created[0].setName).toHaveBeenCalledTimes(1);
+    expect(guild.channels.create).toHaveBeenCalledTimes(1);
+    expect(created[0].history).toHaveLength(1);
+    expect(tickets[0].status).toBe("OPEN");
+    expect(created[0].permissionOverwrites.cache.get(GUILD_ID).deny.has(PermissionFlagsBits.ViewChannel)).toBe(true);
+    expect(created[0].permissionOverwrites.cache.get(ALICE).allow.has(PermissionFlagsBits.ViewChannel)).toBe(true);
+    expect(created[0].permissionOverwrites.cache.get(STAFF_ROLE_ID).allow.has(PermissionFlagsBits.ViewChannel)).toBe(true);
+    expect(created[0].permissionOverwrites.cache.get(BOT_ID).allow.has(PermissionFlagsBits.ViewChannel)).toBe(true);
   });
 
   it("posts the configured intro embeds, in order, as the whole intro in one message", async () => {
