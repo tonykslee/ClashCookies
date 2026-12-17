@@ -33,6 +33,7 @@ import { prisma } from "../src/prisma";
 import { CoCService } from "../src/services/CoCService";
 import { CommandPermissionService } from "../src/services/CommandPermissionService";
 import { WarEventLogService } from "../src/services/WarEventLogService";
+import { trackedMessageService } from "../src/services/TrackedMessageService";
 import {
   encodeCurrentWarToken,
   toCurrentWarIdentity,
@@ -451,6 +452,35 @@ describe("fwa mail confirm button", () => {
         "[fwa-mail] event=pre_send_guard guild=guild-1 clan=#R80L8VYG war_id=1000110 war_start=2026-07-12T15:22:26.000Z opponent=#2LYPLQQUC stored_opponent_tag_form=bare result=retry_owned reason=revision_changed initial_update_count=0 retry_update_count=1 interaction_channel_id=command-channel-1 interaction_user_id=owner-1",
       ),
     );
+  });
+
+  it("sends, finalizes, and replies when checklist discovery never resolves", async () => {
+    const previewKey = await seedConfirmPayloadAndRenderer();
+    prismaMock.currentWar.findUnique.mockImplementation(async () => buildCurrentWarRow());
+    prismaMock.currentWar.updateMany.mockResolvedValue({ count: 1 });
+    vi.spyOn(trackedMessageService, "findCurrentFwaMatchChecklistAutoRefreshTargets")
+      .mockReturnValue(new Promise(() => undefined));
+    prismaMock.trackedClan.findUnique.mockResolvedValue({ mailConfig: null });
+    prismaMock.trackedClan.update.mockResolvedValue({});
+    pointsSyncMock.getCurrentSyncForClan.mockResolvedValue(null);
+    pointsSyncMock.markConfirmedByClanMail.mockResolvedValue(undefined);
+    lifecycleMock.getLifecycleForWar.mockResolvedValue(null);
+    repWorkActivityMock.recordMailSent.mockResolvedValue(undefined);
+    const sentMessage = { id: "sent-checklist-hung", delete: vi.fn() };
+    const send = vi.fn().mockResolvedValue(sentMessage);
+    const interaction = createInteraction({
+      customId: buildFwaMailConfirmCustomId("owner-1", previewKey),
+      send,
+    });
+
+    await handleFwaMailConfirmButton(interaction as any);
+
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(lifecycleMock.finalizeSendClaim).toHaveBeenCalledTimes(1);
+    expect(interaction.followUp).toHaveBeenCalledWith(expect.objectContaining({
+      ephemeral: true,
+      content: expect.stringContaining("War mail sent to <#mail-channel-1>"),
+    }));
   });
 
   it("treats a second zero-row retry as a same-war conflict instead of identity drift", async () => {
@@ -1476,6 +1506,7 @@ describe("fwa mail confirm button", () => {
 
     expect(rereadUpdatedAts).toEqual([
       "2026-07-12T15:24:26.000Z",
+      "2026-07-12T15:24:27.000Z",
       "2026-07-12T15:24:27.000Z",
     ]);
     expect(send).toHaveBeenCalledTimes(1);
