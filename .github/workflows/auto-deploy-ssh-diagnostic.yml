@@ -1,0 +1,34 @@
+name: Read-only automatic release SSH diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auto-deploy-ssh-diagnostic
+  cancel-in-progress: false
+
+jobs:
+  diagnostic:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.AUTO_DEPLOY_ENABLED == 'false'
+    runs-on: ubuntu-latest
+    environment: production-deploy
+    timeout-minutes: 18
+    steps:
+      - name: Checkout main diagnostic code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Run bounded read-only release preflight probes
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          DEPLOY_RECEIVER_CONFIG: ${{ secrets.DEPLOY_RECEIVER_CONFIG }}
+        run: python3 scripts/auto_deploy_ssh_diagnostic.py
