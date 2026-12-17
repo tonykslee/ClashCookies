@@ -5470,7 +5470,7 @@ describe("fwa checklist tracked messages", () => {
     expect(edit.mock.calls[0]?.[0]?.content).not.toContain("🔴");
   });
 
-  it("does not write a saved follow-up that expires while queued on the message lock", async () => {
+  it("does not start a queued saved follow-up after its absolute deadline", async () => {
     const tracked = makeTrackedChecklistRow();
     tracked.referenceId = "sync-604";
     tracked.expiresAt = new Date(Date.now() + 60_000);
@@ -5498,22 +5498,27 @@ describe("fwa checklist tracked messages", () => {
     expect(edit).toHaveBeenCalledTimes(1);
     const queuedRefresh = trackedMessageService.refreshFwaMatchChecklistMessage(message, null, {
       rows: tracked.metadata.rows as any,
+      deadlineAtMs: Date.now() + 40,
       savedMatchRevision: {
         clanTag: "#PYPY", warId: 1001, warStartTime: new Date("2026-05-13T18:00:00.000Z"),
         opponentTag: "#B1", matchType: "FWA", outcome: "WIN", inferredMatchType: false,
         syncReferenceId: "sync-604",
       },
     });
-    tracked.expiresAt = new Date(Date.now() - 1);
+    await new Promise((resolve) => setTimeout(resolve, 60));
     releaseFirstEdit();
 
     await expect(firstRefresh).resolves.toBe(true);
+    const lockOwnerEditCount = edit.mock.calls.length;
+    const lockOwnerMetadataWriteCount = prismaMock.trackedMessage.updateMany.mock.calls.length;
     await expect(queuedRefresh).resolves.toBe(false);
-    expect(edit).toHaveBeenCalledTimes(1);
-    expect(prismaMock.trackedMessage.update).toHaveBeenCalledWith(expect.objectContaining({
-      where: { messageId: tracked.messageId },
-      data: { status: TRACKED_MESSAGE_STATUS.EXPIRED },
-    }));
+    expect(edit).toHaveBeenCalledTimes(lockOwnerEditCount);
+    expect(prismaMock.trackedMessage.updateMany).toHaveBeenCalledTimes(lockOwnerMetadataWriteCount);
+    expect(tracked.status).toBe(TRACKED_MESSAGE_STATUS.ACTIVE);
+    expect(tracked.expiresAt.getTime()).toBeGreaterThan(Date.now());
+    expect(prismaMock.trackedMessage.findUnique).toHaveBeenCalledTimes(1);
+    expect(lockOwnerMetadataWriteCount).toBe(1);
+    expect(prismaMock.trackedMessage.update).not.toHaveBeenCalled();
   });
 
   it("reconciles metadata after a post-edit CAS conflict and keeps resolved rows for later reactions", async () => {

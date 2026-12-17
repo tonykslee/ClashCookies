@@ -331,6 +331,7 @@ export async function refreshCurrentFwaMatchChecklistsAfterSavedMatch(
             inferredMatchType: identity.inferredMatchType,
             syncReferenceId: syncReference,
           },
+          deadlineAtMs,
         }), deadlineAtMs,
       );
       if (updated) result.updated += 1;

@@ -233,6 +233,7 @@ export type FwaMatchChecklistRefreshOptions = {
   autoRefreshClaimToken?: string | null;
   autoRefreshCompletedAtIso?: string | null;
   client?: import("discord.js").Client;
+  deadlineAtMs?: number;
   savedMatchRevision?: {
     clanTag: string;
     warId: string | number;
@@ -6333,6 +6334,12 @@ export class TrackedMessageService {
     change?: FwaMatchChecklistReactionChange | null,
     options?: FwaMatchChecklistRefreshOptions,
   ): Promise<boolean> {
+    if (options?.deadlineAtMs !== undefined && Date.now() >= options.deadlineAtMs) {
+      console.info(
+        `[fwa-checklist-saved-revision] message_id=${message.id} result=skipped reason=followup_deadline_elapsed`,
+      );
+      return false;
+    }
     const tracked = await prisma.trackedMessage.findUnique({
       where: { messageId: message.id },
     });
