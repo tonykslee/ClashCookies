@@ -1,7 +1,7 @@
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../prisma";
 import { formatError } from "../../helper/formatError";
-import { CoCService } from "../CoCService";
+import type { ClanWarLogResult, CoCService } from "../CoCService";
 import { PointsSyncService } from "../PointsSyncService";
 import { WarComplianceService } from "../WarComplianceService";
 import { WarPlanViolationService } from "../WarPlanViolationService";
@@ -271,9 +271,35 @@ export type HistoricalRecoveryOptions = {
   assertBeforeCommit: (tx: Prisma.TransactionClient, warId: number) => Promise<void>;
 };
 
+type WarEndResultEvidence = WarEndResultSnapshot & {
+  warLogEvidence:
+    | Extract<ClanWarLogResult, { status: "unavailable" }>
+    | { status: "available"; match: "none" | "ambiguous" | "exact" };
+  resultSource: "war_log" | "local_score" | "unknown";
+};
+
+/** Reject missing and invalid scores without coercing them to a real zero. */
+function validStars(value: number | null | undefined): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 150
+    ? value
+    : null;
+}
+
+/** Keep missing destruction distinct from an observed zero percent. */
+function validDestruction(value: number | undefined): number | null {
+  return typeof value === "number" && value >= 0 && value <= 100 ? value : null;
+}
+
+/** Compare only complete scores from a single source. */
+function scoreOutcome(clan: number | null, opponent: number | null) {
+  if (clan === null || opponent === null) return null;
+  if (clan === opponent) return "TIE";
+  return clan > opponent ? "WIN" : "LOSE";
+}
+
 /** Purpose: encapsulate war-end history, compliance, and war-plan related logic. */
 export class WarEventHistoryService {
-  private readonly coc: CoCService;
+  private readonly coc: Pick<CoCService, "getClanWarLogResult">;
   private readonly pointsSync: PointsSyncService;
   private readonly compliance: WarComplianceService;
   private readonly warPlanViolations: WarPlanViolationService;
@@ -281,7 +307,7 @@ export class WarEventHistoryService {
 
   /** Purpose: initialize war history service dependencies. */
   constructor(
-    coc: CoCService,
+    coc: Pick<CoCService, "getClanWarLogResult">,
     pointsSync = new PointsSyncService(),
     compliance = new WarComplianceService(),
     warPlanViolations?: WarPlanViolationService,
@@ -958,11 +984,7 @@ export class WarEventHistoryService {
             Number.isFinite(pointsDelta)
           ? payload.warStartFwaPoints + pointsDelta
           : null;
-    const resolvedActualOutcome: "WIN" | "LOSE" | "TIE" | "UNKNOWN" =
-      payload.recovery?.actualOutcome ??
-      (finalResult.resultLabel === "UNKNOWN" && payload.outcome
-        ? payload.outcome
-        : finalResult.resultLabel);
+    const resolvedActualOutcome = payload.recovery?.actualOutcome ?? finalResult.resultLabel;
 
     const participationGuildId = resolveParticipationGuildId({
       payloadGuildId: scopedGuildId,
@@ -1049,7 +1071,7 @@ export class WarEventHistoryService {
             "opponentDestruction" = EXCLUDED."opponentDestruction",
             "pointsAfterWar" = EXCLUDED."pointsAfterWar",
             "expectedOutcome" = EXCLUDED."expectedOutcome",
-            "actualOutcome" = COALESCE(EXCLUDED."actualOutcome", "ClanWarHistory"."actualOutcome", EXCLUDED."expectedOutcome", 'UNKNOWN'),
+            "actualOutcome" = COALESCE(EXCLUDED."actualOutcome", "ClanWarHistory"."actualOutcome", 'UNKNOWN'),
             "prepStartTime" = EXCLUDED."prepStartTime",
             "warEndTime" = COALESCE("ClanWarHistory"."warEndTime", EXCLUDED."warEndTime"),
             "clanName" = EXCLUDED."clanName",
@@ -1143,6 +1165,8 @@ export class WarEventHistoryService {
                 startTime: warStartTime.toISOString(),
                 endTime: persistedWarEndTime ? persistedWarEndTime.toISOString() : null,
                 result: resolvedActualOutcome.toLowerCase(),
+                resultSource: payload.recovery ? "recovery" : finalResult.resultSource,
+                warLogEvidence: finalResult.warLogEvidence,
                 synced: true,
               },
               score: {
@@ -1526,61 +1550,46 @@ export class WarEventHistoryService {
     fallbackOpponentStars: number | null;
     warStartTime: Date | null;
     verifiedWarEndTime?: Date | null;
-  }): Promise<WarEndResultSnapshot> {
-    const log = await this.coc.getClanWarLog(input.clanTag, 10);
+  }): Promise<WarEndResultEvidence> {
+    const log = await this.coc.getClanWarLogResult(input.clanTag, 10);
     const normalizedOpponentTag = normalizeTag(input.opponentTag);
-
-    const matchingEntries = log.filter(
-      (entry) => normalizeTag(entry.opponent?.tag ?? "") === normalizedOpponentTag,
-    );
-    const exactTimestampEntries = input.verifiedWarEndTime
-      ? matchingEntries.filter((entry) => {
-          const endTime = parseCocTime(entry.endTime ?? null);
-          return endTime?.getTime() === input.verifiedWarEndTime?.getTime();
-        })
-      : [];
-    const matched = exactTimestampEntries.length === 1 ? exactTimestampEntries[0] : null;
-
-    const clanStars = Number.isFinite(Number(matched?.clan?.stars))
-      ? Number(matched?.clan?.stars)
-      : input.fallbackClanStars;
-    const opponentStars = Number.isFinite(Number(matched?.opponent?.stars))
-      ? Number(matched?.opponent?.stars)
-      : input.fallbackOpponentStars;
-    const clanDestruction = Number.isFinite(
-      Number(matched?.clan?.destructionPercentage),
-    )
-      ? Number(matched?.clan?.destructionPercentage)
+    // Compare the full API timestamp. parseCocTime drops milliseconds.
+    const end = input.verifiedWarEndTime;
+    const endTime = end && Number.isFinite(end.getTime())
+      ? end.toISOString().replace(/[-:]/g, "")
       : null;
-    const opponentDestruction = Number.isFinite(
-      Number(matched?.opponent?.destructionPercentage),
-    )
-      ? Number(matched?.opponent?.destructionPercentage)
-      : null;
-    let resultLabel: "WIN" | "LOSE" | "TIE" | "UNKNOWN" = "UNKNOWN";
-    if (clanStars !== null && opponentStars !== null) {
-      resultLabel =
-        clanStars > opponentStars
-          ? "WIN"
-          : clanStars < opponentStars
-            ? "LOSE"
-            : "TIE";
-    } else if (matched?.result) {
-      const result = String(matched.result).toLowerCase();
-      if (result.includes("win")) resultLabel = "WIN";
-      else if (result.includes("lose")) resultLabel = "LOSE";
-      else if (result.includes("tie")) resultLabel = "TIE";
-    }
+    const matches =
+      log.status === "available" && normalizedOpponentTag && endTime
+        ? log.entries.filter(
+            (entry) => entry?.endTime === endTime && normalizeTag(entry.opponent?.tag) === normalizedOpponentTag,
+          )
+        : [];
+    const matched = matches.length === 1 ? matches[0] : null;
+    const warLogEvidence: WarEndResultEvidence["warLogEvidence"] = log.status === "unavailable"
+      ? log
+      : { status: "available", match: matched ? "exact" : matches.length ? "ambiguous" : "none" };
+
+    // Never manufacture a result by combining one side of each score.
+    const logClan = validStars(matched?.clan?.stars);
+    const logOpponent = validStars(matched?.opponent?.stars);
+    const localClan = validStars(input.fallbackClanStars);
+    const localOpponent = validStars(input.fallbackOpponentStars);
+    const result = String(matched?.result ?? "").toUpperCase();
+    const logOutcome = scoreOutcome(logClan, logOpponent) ??
+      (result === "WIN" || result === "LOSE" || result === "TIE" ? result : null);
+    const localOutcome = scoreOutcome(localClan, localOpponent);
 
     return {
-      clanStars,
-      opponentStars,
-      clanDestruction,
-      opponentDestruction,
+      warLogEvidence,
+      resultSource: logOutcome ? "war_log" : localOutcome ? "local_score" : "unknown",
+      resultLabel: logOutcome ?? localOutcome ?? "UNKNOWN",
+      clanStars: logOutcome ? logClan : localClan,
+      opponentStars: logOutcome ? logOpponent : localOpponent,
+      clanDestruction: validDestruction(matched?.clan?.destructionPercentage),
+      opponentDestruction: validDestruction(matched?.opponent?.destructionPercentage),
       // Clan-war-log entries do not carry the exact war start or ID. Their
       // timestamp is therefore never promoted to canonical archive authority.
       warEndTime: null,
-      resultLabel,
     };
   }
 
@@ -1629,6 +1638,8 @@ export class WarEventHistoryService {
     after: number | null;
     finalResult: WarEndResultSnapshot;
   }): number | null {
+    // An unknown result cannot establish a zero change in archived points.
+    if (input.finalResult.resultLabel === "UNKNOWN" && input.matchType !== "MM") return null;
     return computeWarPointsDeltaForTest(input);
   }
 

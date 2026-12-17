@@ -480,6 +480,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "Optional `role` pings that role whenever a war event embed is posted.",
       "Works with clans outside tracked-clans table (tag must still be valid in CoC API).",
       "Posts at war start, battle day, and war end with opponent + points projection.",
+      "War stats show `?` for missing values. If neither the war log nor local scores establish a result, it stays UNKNOWN.",
     ],
     examples: [
       "/notify war clan-tag:2QG2C08UP target-channel:#war-events role:@Leaders",
@@ -839,6 +840,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "`/fwa blacklist-samples rebuild` rebuilds persisted blacklist matchup samples from stored FWA war history plus the active blacklist registry, using only persisted data. This command is admin-only by default.",
       "`/fwa blacklist-profile rebuild` rebuilds the persisted blacklist heatmapref profile from stored blacklist matchup samples only. This command is admin-only by default.",
       "War mail embed sidebar colors are state-coded: BL=black, MM=white, FWA WIN=green, FWA LOSE=red, unresolved=gray.",
+      "War mail stats show `?` for missing values. An expected outcome alone cannot establish the final result.",
       "Single-clan `/fwa match` embed sidebar color follows the same state mapping from the currently displayed effective state, including draft revisions.",
       "`/fwa match` war-changing state now shows field-specific mismatch lines (opponent, sync #, outcome, match type) against persisted points validation.",
       "When opponent points pages are missing, `/fwa match` uses `:interrobang: Clan not found on points.fwafarm`, and alliance low-confidence states still collapse to one sync warning line.",

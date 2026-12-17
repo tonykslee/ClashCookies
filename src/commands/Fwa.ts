@@ -5450,12 +5450,14 @@ function formatWarStatLine(left: string, emoji: string, right: string): string {
 }
 
 function formatWarInt(input: unknown): string {
+  if (input == null) return "?";
   const value = Number(input);
   if (!Number.isFinite(value)) return "?";
   return String(Math.max(0, Math.trunc(value)));
 }
 
 function formatWarPercent(input: unknown): string {
+  if (input == null) return "?";
   const value = Number(input);
   if (!Number.isFinite(value)) return "?";
   const rounded = Math.round(value * 100) / 100;

@@ -249,9 +249,12 @@ export function parseRecoveryInput(raw: unknown): RecoveryInput {
  * archive transaction, so the violation scheduler never evaluates or posts them.
  */
 export function createRecoveryHistory(war: RecoveryWar, stagedEndTime: Date): WarEventHistoryService {
-  const coc = {
-    getClanWarLog: async () => [{ ...war.warLog, endTime: formatWarLogTime(stagedEndTime) }],
-  } as unknown as CoCService;
+  const coc: Pick<CoCService, "getClanWarLogResult"> = {
+    getClanWarLogResult: async () => ({
+      status: "available",
+      entries: [{ ...war.warLog, endTime: formatWarLogTime(stagedEndTime) }],
+    }),
+  };
   const violations = {
     syncArchivedEvaluationState: async (input: { tx: any; guildId: string; warId: number }) => {
       if (war.matchType !== "FWA") return null;

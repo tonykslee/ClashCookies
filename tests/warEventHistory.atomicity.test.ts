@@ -727,6 +727,28 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
     expect(tx.warAttacks.deleteMany).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps an expected win separate from an unknown actual result and missing scores", async () => {
+    const { service } = buildService([]);
+    const tx = configureCurrentWarRecheck(persistedCurrentWar);
+    const warLogEvidence = { status: "unavailable", statusCode: 403 } as const;
+    vi.mocked(service.getWarEndResultSnapshot).mockResolvedValue({
+      warLogEvidence, resultSource: "unknown", resultLabel: "UNKNOWN", warEndTime: null,
+      clanStars: null, opponentStars: null, clanDestruction: null, opponentDestruction: null,
+    });
+    await expect(service.persistWarEndHistory(makeArchiveInput({
+      clanStars: null, opponentStars: null, warEndFwaPoints: null,
+    }))).resolves.toBe(99);
+
+    const historyValues = tx.$queryRaw.mock.calls[0][0].values;
+    expect(historyValues.slice(2, 9)).toEqual([null, null, null, null, null, "WIN", "UNKNOWN"]);
+    const lookupValues = tx.$executeRaw.mock.calls[0][0].values;
+    expect(lookupValues[5]).toBe("unknown");
+    expect(JSON.parse(lookupValues[6])).toMatchObject({
+      warMeta: { result: "unknown", resultSource: "unknown", warLogEvidence, endTime: archiveEnd.toISOString() },
+      fwa: { pointsAwarded: null },
+    });
+  });
+
   it.each([
     ["war start", { startTime: new Date("2026-04-01T00:00:00.000Z") }],
     ["opponent", { opponentTag: "#NEXT" }],

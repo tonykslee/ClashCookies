@@ -674,6 +674,20 @@ describe("War-end opponent tag rendering", () => {
     expect(opponentField?.value).not.toContain("##OPP123");
   });
 
+  it("shows unknown war-end stats without hiding an observed zero", async () => {
+    const coc = { getClanWarLogResult: vi.fn().mockResolvedValue({ status: "unavailable", statusCode: 500 }) };
+    const service = new WarEventLogService({} as Client, coc as any);
+    vi.spyOn((service as any).history, "getWarComplianceSnapshot")
+      .mockResolvedValue({ missedBoth: [], notFollowingPlan: [] });
+    const state = await (service as any).buildWarEndedViewState({
+      payload: buildBasePayload({ eventType: "war_ended", matchType: "BL", clanStars: null, opponentStars: 0 }),
+      guildId: "guild-1", warId: 1001, messageId: "msg-1", timestampUnix: 1,
+    });
+    expect(state.summary.resultLabel).toBe("UNKNOWN");
+    expect(state.summary.warStatsValue).toMatch(/\?.*:star:.*0/);
+    expect(state.summary.warStatsValue).toMatch(/\?.*:boom:.*\?/);
+  });
+
   it("war-ended embed points line uses persisted expected points", async () => {
     const service = buildServiceWithHistoryStub();
     const payload = buildBasePayload({
