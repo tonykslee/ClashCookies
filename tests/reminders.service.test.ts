@@ -22,6 +22,14 @@ const prismaMock = vi.hoisted(() => ({
   },
 }));
 
+type ReminderFixture = {
+  id: string;
+  guildId: string;
+  isEnabled: boolean;
+  updatedByUserId: string;
+};
+const reminderFixtures = new Map<string, ReminderFixture>();
+
 vi.mock("../src/prisma", () => ({
   prisma: prismaMock,
 }));
@@ -35,6 +43,7 @@ import { ReminderService } from "../src/services/reminders/ReminderService";
 describe("ReminderService create-draft flow", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    reminderFixtures.clear();
     prismaMock.trackedClan.findMany.mockResolvedValue([
       {
         tag: "#PQL0289",
@@ -57,6 +66,28 @@ describe("ReminderService create-draft flow", () => {
       updatedAt: new Date("2026-04-01T00:00:00.000Z"),
     });
     prismaMock.reminder.update.mockResolvedValue({});
+    prismaMock.reminder.updateMany.mockImplementation(async (input: any) => {
+      const where = input?.where ?? {};
+      let count = 0;
+      for (const row of reminderFixtures.values()) {
+        if (where.id !== undefined && row.id !== where.id) continue;
+        if (where.guildId !== undefined && row.guildId !== where.guildId) continue;
+        Object.assign(row, input?.data ?? {});
+        count += 1;
+      }
+      return { count };
+    });
+    prismaMock.reminder.deleteMany.mockImplementation(async (input: any) => {
+      const where = input?.where ?? {};
+      let count = 0;
+      for (const [key, row] of reminderFixtures) {
+        if (where.id !== undefined && row.id !== where.id) continue;
+        if (where.guildId !== undefined && row.guildId !== where.guildId) continue;
+        reminderFixtures.delete(key);
+        count += 1;
+      }
+      return { count };
+    });
     prismaMock.reminder.findFirst.mockResolvedValue({
       id: "rem-new-1",
       guildId: "guild-1",
@@ -140,6 +171,110 @@ describe("ReminderService create-draft flow", () => {
 
     expect(prismaMock.reminder.create).not.toHaveBeenCalled();
     expect(updated.isEnabled).toBe(false);
+  });
+
+  it("enables or disables only the caller guild reminder", async () => {
+    reminderFixtures.set("guild-1/reminder-1", {
+      id: "reminder-1",
+      guildId: "guild-1",
+      isEnabled: false,
+      updatedByUserId: "before",
+    });
+    reminderFixtures.set("guild-2/reminder-2", {
+      id: "reminder-2",
+      guildId: "guild-2",
+      isEnabled: true,
+      updatedByUserId: "guild-2-admin",
+    });
+    const service = new ReminderService();
+
+    await service.setReminderEnabled({
+      reminderId: "reminder-1",
+      guildId: "guild-1",
+      isEnabled: true,
+      actorUserId: "guild-1-admin",
+    });
+
+    expect(reminderFixtures.get("guild-1/reminder-1")).toEqual({
+      id: "reminder-1",
+      guildId: "guild-1",
+      isEnabled: true,
+      updatedByUserId: "guild-1-admin",
+    });
+    expect(reminderFixtures.get("guild-2/reminder-2")).toEqual({
+      id: "reminder-2",
+      guildId: "guild-2",
+      isEnabled: true,
+      updatedByUserId: "guild-2-admin",
+    });
+    await service.setReminderEnabled({
+      reminderId: "reminder-1",
+      guildId: "guild-1",
+      isEnabled: false,
+      actorUserId: "guild-1-admin",
+    });
+
+    expect(reminderFixtures.get("guild-1/reminder-1")?.isEnabled).toBe(false);
+    expect(reminderFixtures.get("guild-2/reminder-2")).toEqual({
+      id: "reminder-2",
+      guildId: "guild-2",
+      isEnabled: true,
+      updatedByUserId: "guild-2-admin",
+    });
+    await service.setReminderEnabled({
+      reminderId: "reminder-2",
+      guildId: "guild-1",
+      isEnabled: false,
+      actorUserId: "guild-1-admin",
+    });
+
+    expect(reminderFixtures.get("guild-2/reminder-2")?.isEnabled).toBe(true);
+    expect(reminderFixtures.get("guild-2/reminder-2")?.updatedByUserId).toBe("guild-2-admin");
+  });
+
+  it("deletes only the caller guild reminder", async () => {
+    reminderFixtures.set("guild-1/reminder-1", {
+      id: "reminder-1",
+      guildId: "guild-1",
+      isEnabled: true,
+      updatedByUserId: "guild-1-admin",
+    });
+    reminderFixtures.set("guild-2/reminder-2", {
+      id: "reminder-2",
+      guildId: "guild-2",
+      isEnabled: true,
+      updatedByUserId: "guild-2-admin",
+    });
+    const service = new ReminderService();
+
+    await expect(
+      service.deleteReminder({
+        reminderId: "reminder-1",
+        guildId: "guild-1",
+        actorUserId: "guild-1-admin",
+      }),
+    ).resolves.toBe(true);
+
+    expect(reminderFixtures.has("guild-1/reminder-1")).toBe(false);
+    expect(reminderFixtures.get("guild-2/reminder-2")).toEqual({
+      id: "reminder-2",
+      guildId: "guild-2",
+      isEnabled: true,
+      updatedByUserId: "guild-2-admin",
+    });
+    const deletedOtherGuildReminder = await service.deleteReminder({
+      reminderId: "reminder-2",
+      guildId: "guild-1",
+      actorUserId: "guild-1-admin",
+    });
+
+    expect(reminderFixtures.get("guild-2/reminder-2")).toEqual({
+      id: "reminder-2",
+      guildId: "guild-2",
+      isEnabled: true,
+      updatedByUserId: "guild-2-admin",
+    });
+    expect(deletedOtherGuildReminder).toBe(false);
   });
 
   it("persists a draft only when save is invoked and keeps the saved enabled state", async () => {
