@@ -82,7 +82,10 @@ RELEASE_HISTORY_NAME = ".release-history"
 RELEASE_SLOT_HOLDER_RE = re.compile(r"[A-Za-z0-9._-]{1,64} [0-9a-f]{40}")
 BACKUP_MAX_AGE_SECONDS = 26 * 3600
 BACKUP_UNIT_STATUS_COMMAND = "set -eu; systemctl show clashcookies-backup.timer -p ActiveState -p UnitFileState; echo ---; systemctl show clashcookies-backup.service --timestamp=utc -p ActiveState -p Result -p ExecMainStatus -p ExecMainStartTimestamp -p ExecMainExitTimestamp"
-BACKUP_STATUS_RETRIES = 1
+READ_ONLY_SSH_RETRIES = 2
+READ_ONLY_SSH_RETRY_DELAYS_SECONDS = (1.0, 2.0)
+READ_ONLY_SSH_CONNECT_TIMEOUT_SECONDS = 10
+READ_ONLY_SSH_RETRY_DEADLINE_SECONDS = 35.0
 AUTOMATIC_ROOT_ENV = "CC_AUTO_DEPLOY_ROOT"
 
 EXIT_OK = 0
@@ -275,8 +278,8 @@ def _safe_ssh_failure(label: str, result: CommandResult) -> str:
     diagnostic = " ".join(f"{result.stderr or ''} {result.stdout or ''}".split()).lower()
     if result.timeout_seconds:
         return f"{label} SSH subprocess timed out after {result.timeout_seconds} seconds; remote command completion is unknown"
-    if _is_retryable_ssh_connect_timeout(result):
-        detail = "SSH connection timed out before authentication/session; remote command execution is unconfirmed"
+    if _is_retryable_read_only_ssh_transport_failure(result):
+        detail = "SSH TCP connection was refused or timed out before authentication/session; remote command execution is unconfirmed"
     elif "host key verification failed" in diagnostic or "remote host identification has changed" in diagnostic:
         detail = "SSH host-key verification failed"
     elif "permission denied" in diagnostic or "too many authentication failures" in diagnostic:
@@ -290,14 +293,50 @@ def _safe_ssh_failure(label: str, result: CommandResult) -> str:
     return f"{label} failed with exit code {result.returncode}: {detail}"
 
 
-def _is_retryable_ssh_connect_timeout(result: CommandResult) -> bool:
-    """Identify only OpenSSH's explicit TCP connect timeout, excluding local timeouts."""
+def _is_retryable_read_only_ssh_transport_failure(result: CommandResult) -> bool:
+    """Identify explicit pre-auth TCP refusal/timeout, excluding ambiguous SSH 255s."""
     if result.returncode != 255 or result.timeout_seconds:
         return False
     diagnostic = " ".join((result.stderr or "").split()).lower()
-    if any(marker in diagnostic for marker in ("host key", "permission denied", "authentication failed", "too many authentication failures")):
+    if result.stdout.strip() or any(marker in diagnostic for marker in (
+        "host key", "remote host identification has changed", "permission denied",
+        "authentication failed", "authentications that can continue", "offering public key",
+        "authenticated to ", "connection established.", "debug1: exit status",
+    )):
         return False
-    return re.search(r"connect to (?:host|address) .+ port \d+:\s*(?:operation|connection) timed out\b", diagnostic) is not None
+    return re.search(
+        r"connect to (?:host|address) .+ port \d+:\s*(?:connection refused|(?:operation|connection) timed out)\b",
+        diagnostic,
+    ) is not None
+
+
+def _run_read_only_ssh_with_retries(
+    run: Callable[[], CommandResult],
+    *,
+    label: str,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> CommandResult:
+    """Retry only opted-in reads after explicit pre-auth TCP refusal/timeout."""
+    deadline = clock() + READ_ONLY_SSH_RETRY_DEADLINE_SECONDS
+    last_result: CommandResult | None = None
+    for attempt in range(READ_ONLY_SSH_RETRIES + 1):
+        if attempt and clock() >= deadline:
+            if last_result is None:
+                _fail("read-only SSH retry deadline elapsed before any attempt", EXIT_RECONCILIATION)
+            return last_result
+        result = run()
+        last_result = result
+        if result.returncode == 0 or not _is_retryable_read_only_ssh_transport_failure(result):
+            return result
+        if attempt >= READ_ONLY_SSH_RETRIES:
+            return result
+        delay = READ_ONLY_SSH_RETRY_DELAYS_SECONDS[attempt]
+        if clock() + delay >= deadline:
+            return result
+        print(f"[deploy-prod] {label} SSH TCP connect failed before authentication/session; retrying read-only probe after {delay:g}s.", file=sys.stderr)
+        sleep_fn(delay)
+    return result
 
 
 def _safe_delivery_failure(error: BaseException) -> str:
@@ -1109,36 +1148,43 @@ def _confirm(prompt: str, input_fn: Callable[[str], str]) -> bool:
         return False
 
 
-def _ssh_args(config: DeployConfig, *, scp: bool = False) -> list[str]:
+def _ssh_args(config: DeployConfig, *, scp: bool = False, connect_timeout_seconds: int | None = None) -> list[str]:
     executable = str(config.local.get("scp_executable" if scp else "ssh_executable", "scp" if scp else "ssh"))
     known_hosts = config.operator_path("known_hosts")
     identity = config.operator_path("ssh_identity")
     _require(known_hosts is not None and identity is not None, "SSH trust files are required", EXIT_AUTHORIZATION)
     host = f"{config.local.get('ssh_user')}@{config.local.get('ssh_host')}"
-    args = [executable, "-F", "none", "-o", "BatchMode=yes", "-o", "RequestTTY=no", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "ProxyCommand=none", "-o", "ProxyJump=none", "-o", "ControlMaster=no", "-o", "GlobalKnownHostsFile=none", "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}", "-o", f"IdentityFile={identity}", "-o", "IdentitiesOnly=yes", "-o", "ConnectionAttempts=1", "-o", f"ConnectTimeout={int(config.local.get('ssh_connect_timeout_seconds', 10))}"]
+    configured_connect_timeout = int(config.local.get("ssh_connect_timeout_seconds", 10))
+    if connect_timeout_seconds is not None:
+        configured_connect_timeout = min(configured_connect_timeout, connect_timeout_seconds)
+    args = [executable, "-F", "none", "-o", "BatchMode=yes", "-o", "RequestTTY=no", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "ProxyCommand=none", "-o", "ProxyJump=none", "-o", "ControlMaster=no", "-o", "GlobalKnownHostsFile=none", "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}", "-o", f"IdentityFile={identity}", "-o", "IdentitiesOnly=yes", "-o", "ConnectionAttempts=1", "-o", f"ConnectTimeout={configured_connect_timeout}"]
     args.extend(["-P" if scp else "-p", str(int(config.local.get("ssh_port", 22)))])
     if not scp:
         args.append(host)
     return args
 
 
-def _remote(config: DeployConfig, command: Sequence[str], runner: Runner, *, timeout: int = 1800, input_text: str | None = None, describe_failure: Callable[[CommandResult], str] | None = None) -> CommandResult:
-    args = _ssh_args(config)
+def _remote(config: DeployConfig, command: Sequence[str], runner: Runner, *, timeout: int = 1800, input_text: str | None = None, describe_failure: Callable[[CommandResult], str] | None = None, retry_read_only_transport: bool = False, label: str = "receiver read-only probe") -> CommandResult:
+    args = _ssh_args(config, connect_timeout_seconds=READ_ONLY_SSH_CONNECT_TIMEOUT_SECONDS if retry_read_only_transport else None)
     args.append(" ".join(shlex.quote(str(part)) for part in command))
     # SSH must never inherit the launcher's console input: without a payload it
     # gets an empty, closed pipe.
-    result = runner(args, cwd=config.repository_root, timeout=timeout, input_text=input_text if input_text is not None else "")
+    run = lambda: runner(args, cwd=config.repository_root, timeout=timeout, input_text=input_text if input_text is not None else "")
+    result = _run_read_only_ssh_with_retries(run, label=label) if retry_read_only_transport else run()
     if result.returncode != 0:
-        _fail(describe_failure(result) if describe_failure else _safe_failure("receiver operation", result), EXIT_RECONCILIATION)
+        failure = describe_failure(result) if describe_failure else (_safe_ssh_failure(label, result) if retry_read_only_transport else _safe_failure("receiver operation", result))
+        _fail(failure, EXIT_RECONCILIATION)
     return result
 
 
-def _remote_shell(config: DeployConfig, command: str, runner: Runner, *, timeout: int = 1800, label: str = "receiver operation") -> CommandResult:
+def _remote_shell(config: DeployConfig, command: str, runner: Runner, *, timeout: int = 1800, label: str = "receiver operation", retry_read_only_transport: bool = False) -> CommandResult:
     """Run one locally constructed, path-quoted receiver shell expression."""
-    args = _ssh_args(config)
+    args = _ssh_args(config, connect_timeout_seconds=READ_ONLY_SSH_CONNECT_TIMEOUT_SECONDS if retry_read_only_transport else None)
     args.append(command)
-    result = runner(args, cwd=config.repository_root, timeout=timeout, input_text="")
-    _require(result.returncode == 0, _safe_failure(label, result), EXIT_RECONCILIATION)
+    run = lambda: runner(args, cwd=config.repository_root, timeout=timeout, input_text="")
+    result = _run_read_only_ssh_with_retries(run, label=label) if retry_read_only_transport else run()
+    failure = _safe_ssh_failure(label, result) if retry_read_only_transport else _safe_failure(label, result)
+    _require(result.returncode == 0, failure, EXIT_RECONCILIATION)
     return result
 
 
@@ -1314,7 +1360,7 @@ else:
 """
     parity = _workflow_parity_pins(config, identity.source_sha, runner)
     command = [str(config.receiver.get("receiver_python_executable", "python3")), "-c", policy_probe, policy_path, identity.producer_workflow, identity.signer_workflow, identity.producer_revision, identity.signer_revision, config.receiver_path("publication_root"), candidate["identityDigest"], expectation_root, config.receiver_path("expected_identity"), config.receiver_path("offline_expectation"), config.receiver_path("repository_root"), config.receiver_path("receiving_root"), json.dumps(parity, sort_keys=True, separators=(",", ":"))]
-    result = _remote(config, command, runner, timeout=60)
+    result = _remote(config, command, runner, timeout=60, retry_read_only_transport=True, label="receiver policy inspection")
     if result.returncode != 0:
         _fail(_safe_failure("receiver authorization and operational preflight", result), EXIT_AUTHORIZATION)
     try:
@@ -1546,7 +1592,7 @@ def _inspect_incumbent(config: DeployConfig, candidate: dict[str, Any], runner: 
     """Read-only receiver drift, incumbent health, and rollback material checks."""
     arguments = {"modules": _receiver_module_pins(config, candidate["identity"].source_sha, runner), "entries": RECEIVER_ENTRY_MODULES, "adapterScript": config.receiver_path("adapter_script"), "preparationScript": config.receiver_path("preparation_script"), "publicationRoot": config.receiver_path("publication_root"), "preparedRoot": config.receiver_path("prepared_root"), "repositoryRoot": config.receiver_path("repository_root"), "containerName": str(config.receiver.get("container_name", "clashcookies-app")), "network": str(config.receiver.get("network", "clashcookies-prod_default")), "hostPort": int(config.receiver.get("host_port", 8085)), "healthPath": str(config.receiver.get("health_path", "/healthz"))}
     command = [str(config.receiver.get("receiver_python_executable", "python3")), "-", json.dumps(arguments, sort_keys=True, separators=(",", ":"))]
-    result = _remote(config, command, runner, timeout=120, input_text=_INCUMBENT_PROBE)
+    result = _remote(config, command, runner, timeout=120, input_text=_INCUMBENT_PROBE, retry_read_only_transport=True, label="receiver incumbent inspection")
     try:
         value = json.loads(result.stdout)
     except json.JSONDecodeError:
@@ -2386,7 +2432,10 @@ def _release_pre_mutation_slot(config: DeployConfig, operation_id: str, target_s
         f"else printf 'other-owner-marker\\n'; fi; "
         f"else printf 'unknown-marker\\n'; fi"
     )
-    checked = runner([*_ssh_args(config), reconcile], cwd=config.repository_root, timeout=30, input_text="")
+    checked = _run_read_only_ssh_with_retries(
+        lambda: runner([*_ssh_args(config, connect_timeout_seconds=READ_ONLY_SSH_CONNECT_TIMEOUT_SECONDS), reconcile], cwd=config.repository_root, timeout=30, input_text=""),
+        label="pre-mutation marker read-only reconciliation",
+    )
     state = checked.stdout.strip() if checked.returncode == 0 else ""
     if state == "absent-no-history":
         print("[deploy-prod] pre-mutation marker absence confirmed; receiver release history is absent.", file=sys.stderr)
@@ -2436,15 +2485,13 @@ def _prepare_automatic_custody(config: DeployConfig, runner: Runner) -> None:
 
 def _read_backup_unit_status(config: DeployConfig, runner: Runner, *, now: datetime | None = None) -> dict[str, str]:
     """Read and validate one bounded, receiver-reported backup run snapshot."""
-    args = _ssh_args(config)
+    args = _ssh_args(config, connect_timeout_seconds=READ_ONLY_SSH_CONNECT_TIMEOUT_SECONDS)
     args.append(BACKUP_UNIT_STATUS_COMMAND)
-    for attempt in range(BACKUP_STATUS_RETRIES + 1):
-        result = runner(args, cwd=config.repository_root, timeout=60, input_text="")
-        if result.returncode == 0:
-            break
-        if attempt < BACKUP_STATUS_RETRIES and _is_retryable_ssh_connect_timeout(result):
-            print("[deploy-prod] backup unit SSH connection timed out before authentication/session; retrying the read-only status query once.", file=sys.stderr)
-            continue
+    result = _run_read_only_ssh_with_retries(
+        lambda: runner(args, cwd=config.repository_root, timeout=60, input_text=""),
+        label="production backup unit inspection",
+    )
+    if result.returncode != 0:
         _fail(_safe_ssh_failure("production backup unit inspection", result), EXIT_RECONCILIATION)
     sections = [dict(line.split("=", 1) for line in part.splitlines() if "=" in line) for part in result.stdout.split("---")]
     _require(len(sections) == 2, "production backup unit evidence is malformed", EXIT_AUTHORIZATION)
@@ -2483,7 +2530,10 @@ def _assert_host_admission(config: DeployConfig, candidate: dict[str, Any], runn
     """Run the installed wrapper's own admission policy, only after proving its bytes."""
     pin = _workflow_parity_pins(config, candidate["targetSha"], runner)["wrapper_sha256"]
     command = f'set -eu; test "$(sha256sum -- "$HOME/deploy-prod.sh" | cut -d" " -f1)" = {shlex.quote(pin)}; CC_DEPLOY_ADMISSION_ONLY=1 exec "$HOME/deploy-prod.sh"'
-    result = runner([*_ssh_args(config), command], cwd=config.repository_root, timeout=120, input_text="")
+    result = _run_read_only_ssh_with_retries(
+        lambda: runner([*_ssh_args(config, connect_timeout_seconds=READ_ONLY_SSH_CONNECT_TIMEOUT_SECONDS), command], cwd=config.repository_root, timeout=120, input_text=""),
+        label="production host admission-only probe",
+    )
     reason = re.search(r"resource_admission=denied reason=([a-z_]+)", result.stdout + result.stderr)
     _require(result.returncode == 0 and "resource_admission=approved" in result.stdout + result.stderr, "production host resource admission refused: " + (reason[1] if reason else "admission probe did not complete"), EXIT_AUTHORIZATION)
 

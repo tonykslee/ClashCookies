@@ -22,9 +22,9 @@ import runtime_artifact_provenance as provenance
 
 MAX_COMMAND_SECONDS = 120
 CONNECT_TIMEOUT_SECONDS = 10
-# The read-only helper implementation below was reviewed from failed main
-# revision fd3e1f5dd74a8fedbba5da10bac91fbb215256b3.
-REVIEWED_DEPLOY_PROD_SHA256 = "a3a7b16f187aa55e1cd66130c4d9c79fdbc2cfc2384a8b3e70ac790574b8776b"
+# Failure evidence: diagnostic run 50181883265 on main 3985edc67a174b51b61066d2b74a2107514e4460.
+# The source digest intentionally pins the updated shared read-only SSH retry path.
+REVIEWED_DEPLOY_PROD_SHA256 = "5ae722398c34b10ffe8d033f2bea5c47220a488c4f38ff6357f1b2b5abacf3f0"
 
 
 def _git_blob_sha(path: Path) -> str:
@@ -56,7 +56,11 @@ def _safe_evidence(stderr: str, stdout: str, returncode: int | None) -> str:
     text = f"{stderr}\n{stdout}".lower()
     if "bounded command output exceeded" in text:
         return "ssh_output_exceeded_canonical_limit"
-    if "connect to address" in text and "timed out" in text:
+    if returncode is not None and deploy_prod._is_retryable_read_only_ssh_transport_failure(
+        deploy_prod.CommandResult(returncode, stdout, stderr)
+    ):
+        if "connection refused" in text:
+            return "tcp_connection_refused"
         return "tcp_connect_timed_out"
     if "authenticated to " in text and ("timed out" in text or returncode == 124):
         return "post_auth_session_timeout"
@@ -180,6 +184,30 @@ def _run_sequence(stages: list[tuple[str, Any]], records: list[dict[str, Any]], 
         semantic = _safe_result_code(result) or _safe_stage_code(f"{out.getvalue()}\n{err.getvalue()}\n{error or ''}") or "probe_completed"
         if _result_failed(result):
             failed = True
+        retryable = [
+            deploy_prod._is_retryable_read_only_ssh_transport_failure(
+                deploy_prod.CommandResult(record["exit_status"], record["stdout"], record["stderr"], record.get("timeout_seconds", 0))
+            )
+            for record in related
+        ]
+        recovered_refusal = len(related) > 1 and related[-1]["exit_status"] == 0 and any(
+            retryable[index] and "connection refused" in related[index]["stderr"].lower()
+            for index in range(len(related) - 1)
+        )
+        recovered_timeout = len(related) > 1 and related[-1]["exit_status"] == 0 and any(
+            retryable[index] and "timed out" in related[index]["stderr"].lower()
+            for index in range(len(related) - 1)
+        )
+        exhausted_transport = related[-1]["exit_status"] != 0 and retryable[-1]
+        retry_outcome = (
+            "recovered_transient_refusal" if recovered_refusal else
+            "recovered_transient_connect_timeout" if recovered_timeout else
+            "transient_transport_failure_exhausted" if exhausted_transport else
+            "retry_stopped_on_nonretryable_failure" if any(retryable[:-1]) and related[-1]["exit_status"] != 0 else
+            "not_retried"
+        )
+        if retry_outcome == "transient_transport_failure_exhausted":
+            semantic = retry_outcome
         for index, record in enumerate(related, start=1):
             transport = _safe_evidence(record["stderr"], record["stdout"], record["exit_status"])
             record_semantic = _safe_evidence(record["stderr"], record["stdout"], record["exit_status"])
@@ -187,11 +215,13 @@ def _run_sequence(stages: list[tuple[str, Any]], records: list[dict[str, Any]], 
                 semantic = record_semantic
             if record["exit_status"] == 0 and semantic == "probe_completed":
                 semantic = "remote_probe_output_withheld"
-            output(json.dumps({"stage": stage if len(related)==1 else f"{stage}_{index}",
+            output(json.dumps({"stage": stage,
+                "attempt": index,
                 "elapsed_ms": record["elapsed_ms"], "exit_status": record["exit_status"],
                 "ssh_phase": _phase(record["stderr"], record["stdout"], record["exit_status"]),
-                "transport_evidence": transport, "semantic_outcome": semantic}, sort_keys=True))
-            if record["exit_status"] != 0:
+                "transport_evidence": transport, "sanitized_result": transport,
+                "retry_outcome": retry_outcome, "semantic_outcome": semantic}, sort_keys=True))
+            if record["exit_status"] != 0 and not retry_outcome.startswith("recovered_transient_"):
                 failed = True
     return 1 if failed else 0
 
@@ -268,8 +298,8 @@ def _main() -> int:
 
         deploy_prod._gh_json = local_exact_revision
 
-        def verbose_ssh_args(config_arg: Any, *, scp: bool = False) -> list[str]:
-            args = original_ssh_args(config_arg, scp=scp)
+        def verbose_ssh_args(config_arg: Any, *, scp: bool = False, connect_timeout_seconds: int | None = None) -> list[str]:
+            args = original_ssh_args(config_arg, scp=scp, connect_timeout_seconds=connect_timeout_seconds)
             if not scp:
                 args.insert(1, "-vv")
             return args

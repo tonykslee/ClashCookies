@@ -1408,7 +1408,7 @@ class DeployProdTests(unittest.TestCase):
                 with self.subTest(units=units, kwargs=kwargs), self.assertRaises(deploy_prod.DeployProdError):
                     check(units, **kwargs)
 
-    def test_backup_status_retries_only_an_explicit_ssh_connect_timeout(self) -> None:
+    def test_read_only_ssh_retry_recovers_refusal_and_never_retries_other_failures(self) -> None:
         timer = "ActiveState=active\nUnitFileState=enabled\n"
         service = "ActiveState=inactive\nResult=success\nExecMainStatus=0\nExecMainStartTimestamp=Sun 2026-12-13 02:18:17 UTC\nExecMainExitTimestamp=Sun 2026-12-13 02:18:35 UTC\n"
         now = datetime(2026, 12, 13, 9, 0, tzinfo=timezone.utc)
@@ -1423,7 +1423,7 @@ class DeployProdTests(unittest.TestCase):
                 if "systemctl show clashcookies-backup" in " ".join(map(str, command)):
                     status_attempts += 1
                     if status_attempts == 1:
-                        return deploy_prod.CommandResult(255, "", "ssh: connect to host private-host.invalid port 22: Connection timed out")
+                        return deploy_prod.CommandResult(255, "", "ssh: connect to host private-host.invalid port 22: Connection refused")
                     return deploy_prod.CommandResult(0, f"{timer}---\n{service}", "")
                 monitor_attempts += 1
                 return deploy_prod.CommandResult(0, "", "")
@@ -1432,15 +1432,16 @@ class DeployProdTests(unittest.TestCase):
                 evidence = deploy_prod._assert_backup_current(config, runner, now=now)
             self.assertEqual(evidence, {"startedAt": "2026-12-13T02:18:17Z", "finishedAt": "2026-12-13T02:18:35Z"})
             self.assertEqual((status_attempts, monitor_attempts), (2, 1))
-            self.assertIn("before authentication/session", errors.getvalue())
+            self.assertIn("retrying read-only probe after 1s", errors.getvalue())
             self.assertNotIn("private-host", errors.getvalue())
 
             for failure, expected_attempts in (
                 (deploy_prod.CommandResult(255, "", "Host key verification failed"), 1),
                 (deploy_prod.CommandResult(255, "", "Permission denied (publickey)"), 1),
-                (deploy_prod.CommandResult(255, "", "operation timed out"), 1),
+                (deploy_prod.CommandResult(255, "", "ssh: connect to host private-host.invalid port 22: Connection established; remote failed"), 1),
+                (deploy_prod.CommandResult(1, "resource_admission=denied reason=insufficient_memory", "remote denied"), 1),
                 (deploy_prod.CommandResult(1, "", "command timed out after 60 seconds", 60), 1),
-                (deploy_prod.CommandResult(255, "", "ssh: connect to host private-host.invalid port 22: Operation timed out"), 2),
+                (deploy_prod.CommandResult(255, "", "ssh: connect to host private-host.invalid port 22: Operation timed out"), 3),
             ):
                 attempts = 0
 
@@ -1452,6 +1453,76 @@ class DeployProdTests(unittest.TestCase):
                 with self.subTest(failure=failure), patch.object(deploy_prod, "_ssh_args", return_value=["ssh"]), self.assertRaises(deploy_prod.DeployProdError):
                     deploy_prod._read_backup_unit_status(config, failing_runner, now=now)
                 self.assertEqual(attempts, expected_attempts)
+
+            malformed_attempts = 0
+            def malformed_runner(command, **_kwargs):
+                nonlocal malformed_attempts
+                malformed_attempts += 1
+                return deploy_prod.CommandResult(0, "malformed backup snapshot", "")
+            with patch.object(deploy_prod, "_ssh_args", return_value=["ssh"]), self.assertRaisesRegex(deploy_prod.DeployProdError, "evidence is malformed"):
+                deploy_prod._read_backup_unit_status(config, malformed_runner, now=now)
+            self.assertEqual(malformed_attempts, 1)
+
+            attempts = 0
+            def exhausted_runner(command, **_kwargs):
+                nonlocal attempts
+                attempts += 1
+                return deploy_prod.CommandResult(255, "", "ssh: connect to host private-host.invalid port 22: Connection refused")
+            with patch.object(deploy_prod, "_ssh_args", return_value=["ssh"]), self.assertRaisesRegex(deploy_prod.DeployProdError, "refused or timed out before authentication"):
+                deploy_prod._read_backup_unit_status(config, exhausted_runner, now=now)
+            self.assertEqual(attempts, 3)
+
+    def test_read_only_ssh_connect_timeout_cap_preserves_mutation_transport_defaults(self) -> None:
+        with TemporaryDirectory() as directory:
+            config = self._config(Path(directory))
+            config.local["ssh_connect_timeout_seconds"] = 60
+            config.local["ssh_identity"] = str(Path(directory) / "identity")
+            config.local["known_hosts"] = str(Path(directory) / "known_hosts")
+            normal = deploy_prod._ssh_args(config)
+            bounded = deploy_prod._ssh_args(config, connect_timeout_seconds=deploy_prod.READ_ONLY_SSH_CONNECT_TIMEOUT_SECONDS)
+            self.assertIn("ConnectTimeout=60", normal)
+            self.assertIn("ConnectTimeout=10", bounded)
+
+    def test_exhausted_read_only_ssh_probe_keeps_release_blocked_before_marker_claim(self) -> None:
+        with TemporaryDirectory() as directory:
+            config, run, effects, prompts, _manifests = self._automatic_flow(directory, "exhausted-read-only-ssh")
+            attempts = 0
+            now = datetime.now(timezone.utc)
+            read_backup = deploy_prod._assert_backup_current
+
+            def refusing_runner(command, **_kwargs):
+                nonlocal attempts
+                attempts += 1
+                return deploy_prod.CommandResult(255, "", "ssh: connect to host private-host.invalid port 22: Connection refused")
+
+            def exhausted_backup(_config, _runner):
+                return read_backup(config, refusing_runner, now=now)
+
+            with patch.object(deploy_prod, "_assert_backup_current", side_effect=exhausted_backup), patch.object(deploy_prod, "_ssh_args", return_value=["ssh"]):
+                _code, failure, _stderr = run()
+            self.assertIsNotNone(failure)
+            self.assertEqual(attempts, 3)
+            self.assertEqual(self.claim_calls, [])
+            self.assertEqual((self.slot, self.history, effects, prompts), ([], set(), [], []))
+
+    def test_mutating_marker_cleanup_is_not_retried_after_connection_refusal(self) -> None:
+        _claim, _free, free_pre_mutation, _record = self.real_release_slot
+        with TemporaryDirectory() as directory, patch.object(deploy_prod, "_ssh_args", return_value=["ssh"]):
+            config = self._config(Path(directory))
+            config.receiver["activation_request_root"] = "/srv/requests"
+            calls: list[str] = []
+
+            def runner(command, **_kwargs):
+                calls.append(command[-1])
+                if len(calls) == 1:
+                    return deploy_prod.CommandResult(255, "", "ssh: connect to host private-host.invalid port 22: Connection refused")
+                return deploy_prod.CommandResult(0, "owned-marker\n", "")
+
+            with self.assertRaisesRegex(deploy_prod.DeployProdError, "marker is retained"):
+                free_pre_mutation(config, "activate-once", "a" * 40, runner)
+            self.assertEqual(len(calls), 2)
+            self.assertIn("rm --", calls[0])
+            self.assertNotIn("rm --", calls[1])
 
     def test_locked_backup_revalidation_requires_the_same_fresh_receiver_run(self) -> None:
         now = datetime.now(timezone.utc).replace(microsecond=0)

@@ -96,6 +96,6 @@ provider_publish_github() {
   if [ -n "$number" ]; then
     [ -z "$body_file" ] || gh pr edit "$number" --body-file "$body_file" >/dev/null || return 2
   else
-    gh pr create --base "$base" --head "$branch" --title "$title" --body-file "$body_file" || return 2
+    gh pr create --draft --base "$base" --head "$branch" --title "$title" --body-file "$body_file" || return 2
   fi
 }
