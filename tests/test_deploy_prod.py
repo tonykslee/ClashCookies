@@ -1561,9 +1561,23 @@ class DeployProdTests(unittest.TestCase):
         """
         main_sha, dev_sha, older, released = "a" * 40, "d" * 40, "1" * 40, "9" * 40
         green = {"status": "completed", "conclusion": "success", "run_attempt": 1}
-        world = {"current": main_sha, "parents": (released, dev_sha), "lineage": "ahead", "range": "ahead", "dev_parent": older, "dev": {older: dict(green), dev_sha: dict(green)}, "main": [dict(green)], "duplicate": False, "attempt_jobs": {}, **overrides}
+        world = {"current": main_sha, "parents": (released, dev_sha), "lineage": "ahead", "range": "ahead", "dev_parent": older, "dev": {older: dict(green), dev_sha: dict(green)}, "main": [dict(green)], "duplicate": False, "attempt_jobs": {}, "attempt_totals": {}, **overrides}
         candidate = {"targetSha": main_sha, "standardCiRun": {"id": 11, "attempt": 1}, "candidateRun": {"id": 12, "attempt": 1}}
         commits = [{"sha": sha, "parents": [{"sha": parent}], "commit": {"committer": {"date": "2026-12-01T00:00:00Z"}}} for sha, parent in ((older, released), (dev_sha, world["dev_parent"]), (main_sha, dev_sha))]
+        ci_path = ".github/workflows/ci.yml"
+        package_path, vitest_path = "package.json", "vitest.config.ts"
+        target_workflow = (ROOT / ci_path).read_bytes().replace(b"\r\n", b"\n")
+        route_env = b"        env:\n          CI_VITEST_EXCLUDE: tests/deploy-prod-docker.integration.test.ts\n"
+        source_workflow = target_workflow.replace(route_env, b"", 1)
+        package_bytes = (ROOT / package_path).read_bytes().replace(b"\r\n", b"\n")
+        vitest_bytes = (ROOT / vitest_path).read_bytes().replace(b"\r\n", b"\n")
+        supplied_contents = dict(world.get("contents", {}))
+        world.setdefault("contents", {}).update({
+            (older, ci_path): source_workflow, (dev_sha, ci_path): target_workflow,
+            (older, package_path): package_bytes, (dev_sha, package_path): package_bytes,
+            (older, vitest_path): vitest_bytes, (dev_sha, vitest_path): vitest_bytes,
+        })
+        world["contents"].update(supplied_contents)
 
         def runner(command, **_kwargs):
             if command[1] == "ls-remote":
@@ -1572,6 +1586,8 @@ class DeployProdTests(unittest.TestCase):
             if "/attempts/" in endpoint:
                 match = re.search(r"/runs/(\d+)/attempts/(\d+)/jobs", endpoint)
                 run_id, attempt = int(match[1]), int(match[2])
+                page_match = re.search(r"[?&]page=(\d+)", endpoint)
+                page = int(page_match[1]) if page_match else 1
                 if (run_id, attempt) in world["attempt_jobs"]:
                     jobs = world["attempt_jobs"][(run_id, attempt)]
                 else:
@@ -1583,9 +1599,17 @@ class DeployProdTests(unittest.TestCase):
                     step_name = "Build runtime artifact in pinned Linux environment" if workflow_offset else "Test"
                     jobs = [
                         {"id": run_id * 10 + 1, "run_id": run_id, "run_attempt": attempt, "name": job_name, "conclusion": "failure" if failed else "success", "steps": [{"name": step_name, "conclusion": "failure" if failed else "success"}]},
-                        {"id": run_id * 10 + 2, "run_id": run_id, "run_attempt": attempt, "name": "Real Docker lifecycle", "conclusion": "success", "steps": [{"name": "Run production wrapper lifecycle tests", "conclusion": "success"}]},
+                        {"id": run_id * 10 + 2, "run_id": run_id, "run_attempt": attempt, "name": "Real Docker lifecycle", "conclusion": "success", "steps": [{"name": "Run production wrapper lifecycle tests", "conclusion": "success", "number": 1}]},
                     ]
-                value = {"jobs": jobs}
+                    jobs[0]["steps"][0]["number"] = 1
+                total_count = world["attempt_totals"].get((run_id, attempt), len(jobs))
+                value = {"jobs": jobs if page == 1 else [], "total_count": total_count}
+            elif "/contents/" in endpoint:
+                contents_ref = endpoint.split("/contents/", 1)[1]
+                path, revision = contents_ref.split("?ref=", 1)
+                content = world["contents"][(revision, path)]
+                blob_sha = hashlib.sha1(b"blob " + str(len(content)).encode("ascii") + b"\0" + content).hexdigest()
+                value = {"path": path, "sha": blob_sha, "size": len(content), "encoding": "base64", "content": base64.b64encode(content).decode("ascii")}
             elif "/commits/" in endpoint:
                 value = {"parents": [{"sha": item} for item in world["parents"]]}
             elif f"/compare/{dev_sha}...dev" in endpoint:
@@ -1597,7 +1621,8 @@ class DeployProdTests(unittest.TestCase):
                 value = {"workflow_runs": [{"id": run_id, "head_sha": main_sha, "event": "push", "head_branch": "main", **row} for row in world["main"]]}
             else:
                 workflow_offset = 1000 if "/runtime-artifact.yml/" in endpoint else 0
-                rows = [{"id": int(sha[0], 16) + workflow_offset, "head_sha": sha, "event": "push", "head_branch": "dev", "created_at": "2026-12-02T00:00:00Z", **row} for sha, row in world["dev"].items()]
+                workflow_path = ".github/workflows/runtime-artifact.yml" if workflow_offset else ".github/workflows/ci.yml"
+                rows = [{"id": int(sha[0], 16) + workflow_offset, "path": world.get("dev_paths", {}).get(sha, workflow_path), "head_sha": sha, "event": "push", "head_branch": "dev", "created_at": "2026-12-02T00:00:00Z", **row} for sha, row in world["dev"].items()]
                 if world["duplicate"]:
                     rows.append({**rows[0], "id": 99})
                 value = {"workflow_runs": rows}
@@ -1638,6 +1663,7 @@ class DeployProdTests(unittest.TestCase):
                 ("selected exact-main", {"main": [failed]}),
                 ("selected exact-main", {"main": [pending]}),
                 ("unknown conclusion", {"dev": {older: {**green, "conclusion": "mystery"}}}),
+                ("path does not match", {"dev_paths": {older: ".github/workflows/unrelated.yml"}}),
             ):
                 with self.subTest(message=message, world=world), self.assertRaisesRegex(deploy_prod.DeployProdError, message):
                     self._release_gate(config, **world)
@@ -1675,7 +1701,7 @@ class DeployProdTests(unittest.TestCase):
         failed = {"status": "completed", "conclusion": "failure", "run_attempt": 1}
 
         def job(run_id, attempt, name, conclusion, step_name, step_conclusion):
-            return {"id": run_id * 10 + attempt, "run_id": run_id, "run_attempt": attempt, "name": name, "conclusion": conclusion, "steps": [{"name": step_name, "conclusion": step_conclusion}]}
+            return {"id": run_id * 100 + attempt * 10 + (1 if name == "checks" else 2), "run_id": run_id, "run_attempt": attempt, "name": name, "conclusion": conclusion, "steps": [{"name": step_name, "conclusion": step_conclusion, "number": 1}]}
 
         with TemporaryDirectory() as directory:
             config = self._config(Path(directory))
@@ -1700,10 +1726,15 @@ class DeployProdTests(unittest.TestCase):
             matrix_failed = job(1001, 1, "Public lifecycle integration (migration-interruption)", "failure", "Run mandatory public lifecycle integration", "failure")
             matrix_passed = job(1013, 1, "Public lifecycle integration (migration-interruption)", "success", "Run mandatory public lifecycle integration", "success")
             matrix = self._release_gate(config, dev={older: {**failed}, dev_sha: green}, attempt_jobs={(1001, 1): [matrix_failed], (1013, 1): [matrix_passed]})
-            self.assertFalse(any(item["workflow"] == "runtime-artifact.yml" for item in matrix["supersededFailures"]))
+            self.assertTrue(any(item["workflow"] == "runtime-artifact.yml" and "no reviewed source-to-target mapping" in item["reason"] for item in matrix["supersededFailures"]))
             wrong_leg = job(1013, 1, "Public lifecycle integration", "success", "Run mandatory public lifecycle integration", "success")
             matrix_blocked = self._release_gate(config, dev={older: failed, dev_sha: green}, attempt_jobs={(1001, 1): [matrix_failed], (1013, 1): [wrong_leg]})
-            self.assertTrue(any(item["workflow"] == "runtime-artifact.yml" and "matrix leg missing" in item["reason"] for item in matrix_blocked["supersededFailures"]))
+            self.assertTrue(any(item["workflow"] == "runtime-artifact.yml" and "no reviewed source-to-target mapping" in item["reason"] for item in matrix_blocked["supersededFailures"]))
+
+            same_sha = self._release_gate(config, dev={older: {"status": "completed", "conclusion": "success", "run_attempt": 2}, dev_sha: green}, attempt_jobs={
+                (1001, 1): [matrix_failed], (1001, 2): [job(1001, 2, "Public lifecycle integration (migration-interruption)", "success", "Run mandatory public lifecycle integration", "success")],
+            })
+            self.assertFalse(any(item["workflow"] == "runtime-artifact.yml" for item in same_sha["supersededFailures"]))
 
     def test_release_gate_accepts_descendant_docker_check_and_rejects_weak_evidence(self) -> None:
         older, dev_sha = "1" * 40, "d" * 40
@@ -1711,7 +1742,7 @@ class DeployProdTests(unittest.TestCase):
         failed = {"status": "completed", "conclusion": "failure", "run_attempt": 1}
 
         def job(run_id, name, conclusion, step_name, step_conclusion):
-            return {"id": run_id * 10, "run_id": run_id, "run_attempt": 1, "name": name, "conclusion": conclusion, "steps": [{"name": step_name, "conclusion": step_conclusion}]}
+            return {"id": run_id * 100 + (1 if name == "checks" else 2), "run_id": run_id, "run_attempt": 1, "name": name, "conclusion": conclusion, "steps": [{"name": step_name, "conclusion": step_conclusion, "number": 1}]}
 
         with TemporaryDirectory() as directory:
             config = self._config(Path(directory))
@@ -1734,6 +1765,14 @@ class DeployProdTests(unittest.TestCase):
                     inputs = {"dev": {older: failed, dev_sha: green}, **overrides}
                     result = self._release_gate(config, **inputs)
                     self.assertTrue(any(item["workflow"] == "ci.yml" for item in result["supersededFailures"]))
+            target_workflow = (ROOT / ".github/workflows/ci.yml").read_bytes().replace(b"\r\n", b"\n")
+            narrower_selection = target_workflow.replace(
+                b"CI_VITEST_EXCLUDE: tests/deploy-prod-docker.integration.test.ts\n",
+                b"CI_VITEST_EXCLUDE: tests/deploy-prod-docker.integration.test.ts,tests/example.test.ts\n",
+            )
+            same_named_green_jobs = [job(13, "checks", "success", "Test", "success"), job(13, "Real Docker lifecycle", "success", "Run production wrapper lifecycle tests", "success")]
+            changed_selection = self._release_gate(config, dev={older: failed, dev_sha: green}, attempt_jobs={(13, 1): same_named_green_jobs}, contents={(dev_sha, ".github/workflows/ci.yml"): narrower_selection})
+            self.assertTrue(any(item["workflow"] == "ci.yml" and "reviewed Docker-suite relocation" in item["reason"] for item in changed_selection["supersededFailures"]))
             for overrides in (
                 {"dev": {older: failed, dev_sha: {**green, "event": "workflow_dispatch"}}},
                 {"dev_parent": "e" * 40},
@@ -1741,6 +1780,27 @@ class DeployProdTests(unittest.TestCase):
                 with self.subTest(overrides=overrides), self.assertRaisesRegex(deploy_prod.DeployProdError, "no later run on a descendant"):
                     inputs = {"dev": {older: failed, dev_sha: green}, **overrides}
                     self._release_gate(config, **inputs)
+
+    def test_release_gate_rejects_duplicate_and_incomplete_attempt_evidence(self) -> None:
+        older, dev_sha = "1" * 40, "d" * 40
+        green = {"status": "completed", "conclusion": "success", "run_attempt": 1}
+        failed = {"status": "completed", "conclusion": "failure", "run_attempt": 1}
+
+        def job(run_id, name, conclusion, step_name, step_conclusion, step_number=1):
+            return {"id": run_id * 10 + step_number, "run_id": run_id, "run_attempt": 1, "name": name, "conclusion": conclusion, "steps": [{"name": step_name, "conclusion": step_conclusion, "number": step_number}]}
+
+        with TemporaryDirectory() as directory:
+            config = self._config(Path(directory))
+            checks = job(13, "checks", "success", "Test", "success")
+            docker = job(13, "Real Docker lifecycle", "success", "Run production wrapper lifecycle tests", "success")
+            cases = (
+                ({"attempt_jobs": {(13, 1): [checks, {**checks, "id": checks["id"] + 1, "conclusion": "failure"}, docker]}}, "duplicate or incomplete job identity"),
+                ({"attempt_jobs": {(13, 1): [{**checks, "steps": [*checks["steps"], {**checks["steps"][0], "number": 2}]}, docker]}}, "duplicate or incomplete step identity"),
+                ({"attempt_jobs": {(13, 1): [checks, docker]}, "attempt_totals": {(13, 1): 3}}, "listing ended before all jobs were read"),
+            )
+            for overrides, message in cases:
+                with self.subTest(message=message), self.assertRaisesRegex(deploy_prod.DeployProdError, message):
+                    self._release_gate(config, dev={older: failed, dev_sha: green}, **overrides)
 
     def test_receiver_module_list_matches_repository_imports(self) -> None:
         scripts = ROOT / "scripts"

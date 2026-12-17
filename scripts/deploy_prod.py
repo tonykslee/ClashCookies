@@ -71,6 +71,7 @@ RECEIVER_ENTRY_MODULES = {
 RECEIVER_MODULES = tuple(sorted({name for names in RECEIVER_ENTRY_MODULES.values() for name in names}))
 MAX_RELEASE_COMMITS = 500
 MAX_DEV_RUN_PAGES = 10
+MAX_ATTEMPT_JOB_PAGES = 10
 RECOVERY_PROCEDURE = "docs/runbooks/production-immutable-first-release.md section 9 (restart, rollback, and interruption recovery)"
 # One receiver-side marker serializes manual and automatic releases and keeps an
 # unresolved one visible to a runner that has no local history.
@@ -628,8 +629,9 @@ def _dev_push_runs(config: DeployConfig, workflow: str, commits: dict[str, dict[
         for row in rows:
             sha = row.get("head_sha")
             if sha in commits and row.get("event") == "push" and row.get("head_branch") == "dev":
+                _require(row.get("path") == workflow, f"dev push {workflow} run {row.get('id')} path does not match the required workflow")
                 prior = found.get(sha)
-                _require(prior is None or all(prior.get(key) == row.get(key) for key in ("id", "run_attempt", "event", "head_branch", "head_sha", "status", "conclusion")), f"dev push {workflow} evidence for {sha} has ambiguous run or attempt history")
+                _require(prior is None or all(prior.get(key) == row.get(key) for key in ("id", "run_attempt", "path", "event", "head_branch", "head_sha", "status", "conclusion")), f"dev push {workflow} evidence for {sha} has ambiguous run or attempt history")
                 found[sha] = row
         if len(rows) < 100 or _timestamp(rows[-1]["created_at"]) < oldest:
             return found
@@ -648,17 +650,105 @@ def _descends_from(commits: dict[str, dict[str, Any]], descendant: str, ancestor
     return False
 
 
-def _run_attempt_jobs(config: DeployConfig, workflow: str, run: dict[str, Any], attempt: int, runner: Runner) -> list[dict[str, Any]]:
-    """Read jobs for one immutable workflow run attempt and bind their identity."""
+def _run_attempt_jobs(config: DeployConfig, workflow: str, run: dict[str, Any], attempt: int, runner: Runner, cache: dict[tuple[str, int, int], list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Read complete, unique jobs and steps for one immutable attempt."""
     run_id = run.get("id")
-    value = _gh_json(config, f"repos/{config.repository}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100", runner)
-    jobs = value.get("jobs") if isinstance(value, dict) else None
-    _require(isinstance(jobs, list) and jobs, f"workflow {workflow} run {run_id} attempt {attempt} has no readable job evidence")
+    cache_key = (workflow, run_id, attempt)
+    if cache_key in cache:
+        return cache[cache_key]
+    all_jobs: list[dict[str, Any]] = []
+    total_count: int | None = None
+    for page in range(1, MAX_ATTEMPT_JOB_PAGES + 1):
+        value = _gh_json(config, f"repos/{config.repository}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100&page={page}", runner)
+        jobs = value.get("jobs") if isinstance(value, dict) else None
+        listed_total = value.get("total_count") if isinstance(value, dict) else None
+        _require(type(listed_total) is int and 0 < listed_total <= MAX_ATTEMPT_JOB_PAGES * 100 and isinstance(jobs, list), f"workflow {workflow} run {run_id} attempt {attempt} job listing is incomplete or malformed")
+        _require(total_count in (None, listed_total), f"workflow {workflow} run {run_id} attempt {attempt} job listing changed during pagination")
+        total_count = listed_total
+        all_jobs.extend(jobs)
+        _require(len(all_jobs) <= total_count, f"workflow {workflow} run {run_id} attempt {attempt} returned duplicate or excess jobs")
+        if len(all_jobs) == total_count:
+            break
+        _require(bool(jobs), f"workflow {workflow} run {run_id} attempt {attempt} job listing ended before all jobs were read")
+    _require(total_count is not None and len(all_jobs) == total_count, f"workflow {workflow} run {run_id} attempt {attempt} job listing exceeded the page bound")
     _require(run.get("event") == "push" and run.get("head_branch") == "dev" and GIT_SHA_RE.fullmatch(str(run.get("head_sha"))) is not None, f"workflow {workflow} run {run_id} is not bound to a dev push SHA")
-    _require(run.get("path") in (None, workflow), f"workflow run {run_id} path does not match {workflow}")
-    for job in jobs:
+    _require(run.get("path") == workflow, f"workflow run {run_id} path does not match {workflow}")
+    job_ids: set[int] = set()
+    job_names: set[str] = set()
+    valid_conclusions = {"success", "failure", "neutral", "cancelled", "skipped", "timed_out", "action_required", "stale", "startup_failure"}
+    for job in all_jobs:
         _require(isinstance(job, dict) and job.get("run_id") == run_id and job.get("run_attempt") == attempt, f"workflow {workflow} job evidence does not match run {run_id} attempt {attempt}")
-    return jobs
+        job_id, name, conclusion, steps = job.get("id"), job.get("name"), job.get("conclusion"), job.get("steps")
+        _require(type(job_id) is int and job_id > 0 and job_id not in job_ids and isinstance(name, str) and name and name not in job_names, f"workflow {workflow} run {run_id} attempt {attempt} has a duplicate or incomplete job identity")
+        _require(conclusion in valid_conclusions and isinstance(steps, list), f"workflow {workflow} run {run_id} attempt {attempt} has incomplete job evidence")
+        job_ids.add(job_id)
+        job_names.add(name)
+        step_numbers: set[int] = set()
+        step_names: set[str] = set()
+        for step in steps:
+            _require(isinstance(step, dict), f"workflow {workflow} job {name} has malformed step evidence")
+            number, step_name = step.get("number"), step.get("name")
+            _require(type(number) is int and number > 0 and number not in step_numbers and isinstance(step_name, str) and step_name and step_name not in step_names, f"workflow {workflow} job {name} has a duplicate or incomplete step identity")
+            _require(step.get("conclusion") in valid_conclusions, f"workflow {workflow} job {name} step {step_name} has an unknown or incomplete conclusion")
+            step_numbers.add(number)
+            step_names.add(step_name)
+    cache[cache_key] = all_jobs
+    return all_jobs
+
+
+def _github_file_at(config: DeployConfig, revision: str, path: str, runner: Runner, cache: dict[tuple[str, str], bytes]) -> bytes:
+    """Read and verify a repository blob at an exact commit for selection proof."""
+    key = (revision, path)
+    if key in cache:
+        return cache[key]
+    value = _gh_json(config, f"repos/{config.repository}/contents/{path}?ref={revision}", runner)
+    _require(isinstance(value, dict) and value.get("path") == path and value.get("encoding") == "base64" and type(value.get("size")) is int and 0 < value["size"] <= 262144 and isinstance(value.get("content"), str), f"{path} selection evidence is incomplete at {revision}")
+    try:
+        encoded = value["content"]
+        _require(re.fullmatch(r"[A-Za-z0-9+/=\s]+", encoded) is not None, f"{path} selection evidence is malformed at {revision}")
+        content = base64.b64decode("".join(encoded.split()), validate=True)
+    except (ValueError, binascii.Error):
+        _fail(f"{path} selection evidence is malformed at {revision}")
+    _require(len(content) == value["size"], f"{path} selection evidence is truncated at {revision}")
+    blob_sha = hashlib.sha1(b"blob " + str(len(content)).encode("ascii") + b"\0" + content).hexdigest()
+    _require(value.get("sha") == blob_sha, f"{path} selection blob does not match its GitHub identity at {revision}")
+    cache[key] = content
+    return content
+
+
+def _verify_ci_test_selection(config: DeployConfig, source_sha: str, target_sha: str, runner: Runner, cache: dict[tuple[str, str], bytes]) -> tuple[bool, str]:
+    """Verify the reviewed #2429 source-to-target test-selection change only."""
+    paths = (".github/workflows/ci.yml", "package.json", "vitest.config.ts")
+    source_files = {path: _github_file_at(config, source_sha, path, runner, cache) for path in paths}
+    target_files = {path: _github_file_at(config, target_sha, path, runner, cache) for path in paths}
+    if any(source_files[path] != target_files[path] for path in paths[1:]):
+        return False, "package or Vitest selection changed between source and descendant"
+    source_workflow, target_workflow = source_files[paths[0]], target_files[paths[0]]
+    route_env = b"        env:\n          CI_VITEST_EXCLUDE: tests/deploy-prod-docker.integration.test.ts\n"
+    if source_workflow != target_workflow and (target_workflow.count(route_env) != 1 or target_workflow.replace(route_env, b"", 1) != source_workflow):
+        return False, "CI workflow differs beyond the reviewed Docker-suite relocation"
+    test_prefix = b"      - name: Test\n        if: steps.changes.outputs.run_full == 'true' && !(github.event_name == 'pull_request' && github.base_ref == 'dev')\n"
+    test_commands = b"        run: |\n          set -euo pipefail\n          npm run test\n          python -m unittest tests.test_ci_validation\n          python -m unittest tests.test_deploy_prod\n"
+    source_selection_ok = test_prefix + test_commands in source_workflow or test_prefix + route_env + test_commands in source_workflow
+    target_selection_ok = test_prefix + test_commands in target_workflow or test_prefix + route_env + test_commands in target_workflow
+    if not source_selection_ok or not target_selection_ok:
+        return False, "general Test step does not match the reviewed retained-check selection"
+    if source_workflow != target_workflow and (test_prefix + test_commands not in source_workflow or test_prefix + route_env + test_commands not in target_workflow):
+        return False, "source-to-target CI test selection is not the reviewed Docker-only relocation"
+    try:
+        package_value = json.loads(target_files["package.json"])
+    except (UnicodeError, json.JSONDecodeError):
+        return False, "npm test selection is malformed"
+    if not isinstance(package_value, dict) or package_value.get("scripts", {}).get("test") != "vitest run":
+        return False, "npm test selection is not the reviewed Vitest entry point"
+    vitest = target_files["vitest.config.ts"]
+    if not all(token in vitest for token in (b"process.env.CI_VITEST_EXCLUDE", b'include: ["src/**/*.test.ts", "tests/**/*.test.ts"]', b"exclude: [...configDefaults.exclude, ...ciExcluded]")):
+        return False, "Vitest no longer applies the reviewed CI exclusion to the general suite"
+    docker_job = b"  docker-lifecycle:\n    name: Real Docker lifecycle\n"
+    docker_step = b"      - name: Run production wrapper lifecycle tests\n        if: steps.changes.outputs.run_full == 'true'\n        env:\n          REQUIRE_DOCKER_LIFECYCLE: \"1\"\n          DEPLOY_TEST_IMAGE: ${{ vars.DEPLOY_TEST_IMAGE || 'node:20-bookworm' }}\n        run: npx vitest run tests/deploy-prod-docker.integration.test.ts\n"
+    if docker_job not in target_workflow or docker_step not in target_workflow:
+        return False, "dedicated Docker job selection differs from the reviewed mapping"
+    return True, "source and target retain the same general suite; only the reviewed Docker file moved to its dedicated job"
 
 
 def _supported_failure_steps(workflow: str, name: Any) -> set[str] | None:
@@ -715,22 +805,32 @@ def _failure_checks(workflow: str, run: dict[str, Any], attempt: int, jobs: list
             failures.append({"job": name, "step": ", ".join(str(step) for step in failed_steps) or "unknown step", "reason": "failure has no recognized executed check step"})
             continue
         for step_name in failed_steps:
-            failures.append({"job": name, "step": step_name, "reason": "failed check step"})
+            failure = {"job": name, "step": step_name, "reason": "failed check step"}
+            if Path(workflow).name == "ci.yml":
+                failure["selectionPolicy"] = "ci-workflow-selection-2429"
+            failures.append(failure)
             if Path(workflow).name == "ci.yml" and name == "checks" and step_name == "Test":
                 # #2429 removed this Docker suite from Test, so require its relocated job too.
-                failures.append({"job": "Real Docker lifecycle", "step": "Run production wrapper lifecycle tests", "reason": "required coverage for the relocated Docker suite"})
+                failures.append({"job": "Real Docker lifecycle", "step": "Run production wrapper lifecycle tests", "reason": "required coverage for the relocated Docker suite", "selectionPolicy": "ci-workflow-selection-2429"})
     return failures
 
 
-def _attempt_covers(config: DeployConfig, workflow: str, source: dict[str, Any], source_attempt: int, target: dict[str, Any], target_attempt: int, failures: list[dict[str, Any]], runner: Runner) -> tuple[bool, str]:
+def _attempt_covers(config: DeployConfig, workflow: str, source: dict[str, Any], source_attempt: int, target: dict[str, Any], target_attempt: int, failures: list[dict[str, Any]], runner: Runner, selection_cache: dict[tuple[str, str], bytes], job_cache: dict[tuple[str, int, int], list[dict[str, Any]]]) -> tuple[bool, str]:
     """Prove a later exact workflow attempt ran each mapped failed check successfully."""
     if not failures or any(item["reason"] not in {"failed check step", "required coverage for the relocated Docker suite"} for item in failures):
         return False, "; ".join(f"{item['job']} / {item['step']}: {item['reason']}" for item in failures) or "no failed check evidence"
     if source.get("event") != "push" or source.get("head_branch") != "dev" or target.get("event") != "push" or target.get("head_branch") != "dev":
         return False, "run identity is not a dev push"
-    if source.get("path") not in (None, workflow) or target.get("path") not in (None, workflow):
+    if source.get("path") != workflow or target.get("path") != workflow:
         return False, "workflow path does not match the required workflow"
-    target_jobs = _run_attempt_jobs(config, workflow, target, target_attempt, runner)
+    if Path(workflow).name == "runtime-artifact.yml" and source.get("head_sha") != target.get("head_sha"):
+        return False, "runtime-artifact descendant selection has no reviewed source-to-target mapping"
+    for check in failures:
+        if check.get("selectionPolicy") == "ci-workflow-selection-2429":
+            verified, reason = _verify_ci_test_selection(config, str(source["head_sha"]), str(target["head_sha"]), runner, selection_cache)
+            if not verified:
+                return False, reason
+    target_jobs = _run_attempt_jobs(config, workflow, target, target_attempt, runner, job_cache)
     by_name = {job.get("name"): job for job in target_jobs if isinstance(job, dict)}
     for check in failures:
         job = by_name.get(check["job"])
@@ -756,6 +856,8 @@ def _assert_release_current(config: DeployConfig, candidate: dict[str, Any], rel
     commits = _unreleased_commits(config, released_sha, target_sha, runner)
     states: dict[str, str] = {}
     superseded: list[dict[str, Any]] = []
+    selection_cache: dict[tuple[str, str], bytes] = {}
+    job_cache: dict[tuple[str, int, int], list[dict[str, Any]]] = {}
     for workflow, label in MAIN_VALIDATION_WORKFLOWS:
         runs = _dev_push_runs(config, workflow, commits, runner)
         succeeded = [sha for sha, row in runs.items() if row.get("status") == "completed" and row.get("conclusion") == "success"]
@@ -772,13 +874,13 @@ def _assert_release_current(config: DeployConfig, candidate: dict[str, Any], rel
                 continue
             failed_attempts: list[tuple[int, list[dict[str, Any]]]] = []
             for prior_attempt in range(1, run_attempt + 1):
-                attempt_jobs = _run_attempt_jobs(config, workflow, row, prior_attempt, runner)
+                attempt_jobs = _run_attempt_jobs(config, workflow, row, prior_attempt, runner, job_cache)
                 checks = _failure_checks(workflow, row, prior_attempt, attempt_jobs)
                 if checks:
                     failed_attempts.append((prior_attempt, checks))
             if row.get("conclusion") == "success" and failed_attempts:
                 for failed_attempt, checks in failed_attempts:
-                    covered, reason = _attempt_covers(config, workflow, row, failed_attempt, row, run_attempt, checks, runner)
+                    covered, reason = _attempt_covers(config, workflow, row, failed_attempt, row, run_attempt, checks, runner, selection_cache, job_cache)
                     if covered:
                         continue
                     descendants = [later_sha for later_sha in succeeded if later_sha != sha and _descends_from(commits, later_sha, sha)]
@@ -788,7 +890,7 @@ def _assert_release_current(config: DeployConfig, candidate: dict[str, Any], rel
                         later = runs[later_sha]
                         later_attempt = later.get("run_attempt")
                         _require(type(later_attempt) is int and later_attempt > 0, f"successful descendant {workflow} run {later.get('id')} has an unknown attempt")
-                        descendant_covered, descendant_reason = _attempt_covers(config, workflow, row, failed_attempt, later, later_attempt, checks, runner)
+                        descendant_covered, descendant_reason = _attempt_covers(config, workflow, row, failed_attempt, later, later_attempt, checks, runner, selection_cache, job_cache)
                         if descendant_covered:
                             resolved = True
                             break
@@ -807,7 +909,7 @@ def _assert_release_current(config: DeployConfig, candidate: dict[str, Any], rel
                         later = runs[later_sha]
                         later_attempt = later.get("run_attempt")
                         _require(type(later_attempt) is int and later_attempt > 0, f"successful descendant {workflow} run {later.get('id')} has an unknown attempt")
-                        covered, reason = _attempt_covers(config, workflow, row, failed_attempt, later, later_attempt, checks, runner)
+                        covered, reason = _attempt_covers(config, workflow, row, failed_attempt, later, later_attempt, checks, runner, selection_cache, job_cache)
                         if covered:
                             resolved = True
                             break

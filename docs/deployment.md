@@ -29,15 +29,22 @@ the confirmation replaced by gates that fail closed before any receiver change:
   successful `dev` push runs for the promoted revision, and check-level
   disposition of earlier failed `dev` runs in the unreleased commits. A
   same-SHA retry counts only at its latest unambiguous completed attempt and
-  only when that attempt passed every failed check. A descendant counts only
-  when a completed push run of the same required workflow on the promoted
-  lineage proves the same recognized job, failed step, and matrix leg passed.
-  A `ci.yml` `checks` / `Test` failure also requires the dedicated
-  `Real Docker lifecycle` / `Run production wrapper lifecycle tests` step on
-  that same successful attempt, since #2429 moved that suite out of `Test`.
-  Run summaries, skipped/profile-light checks, renamed or unmapped checks,
-  unrelated events, and ambiguous run identities do not prove coverage;
-  unresolved failures remain blocking with their missing evidence named;
+  only when its complete, unambiguous job listing shows every failed check
+  passed. Duplicate job or step identities, incomplete pagination, and unknown
+  conclusions are unresolved. A descendant counts only when a completed push
+  run of the same required workflow on the promoted lineage proves the failed
+  checks passed on one exact attempt. For `ci.yml` `checks` / `Test`, the gate
+  verifies the source and target workflow, npm, and Vitest selections against
+  the reviewed #2429 routing change, then requires both the retained general
+  `Test` step and the dedicated `Real Docker lifecycle` /
+  `Run production wrapper lifecycle tests` step to pass on that same attempt.
+  Same-named jobs or steps with changed or narrower test selection, summaries,
+  skipped/profile-light checks, renamed or unmapped checks, unrelated events,
+  and ambiguous run identities do not prove coverage. Descendant
+  `runtime-artifact.yml` mappings without a reviewed source-to-target selection
+  remain unresolved; same-SHA complete retries remain eligible. Unresolved
+  failures stay blocking in automatic releases with their missing evidence
+  named;
 - no expected database migration;
 - `receiver.database_headroom_bytes` and `receiver.host_headroom_bytes` set, so
   preparation enforces disk headroom;
@@ -218,20 +225,26 @@ is that decision for ordinary releases when the owner enables it.
   Standard CI or runtime artifact run in it blocks unless its failed checks
   are covered by the latest successful same-SHA attempt or by a completed
   same-workflow `dev` push on a descendant in the promoted lineage. Coverage is
-  matched by run ID, attempt, event, SHA, recognized job and executed failed
-  step; `checks` / `Test` coverage includes the dedicated Docker suite on that
-  same attempt after the #2429 routing change. Exact job names keep matrix legs
-  distinct, and required profile steps must actually run. Unsupported mappings, skipped checks, unrelated events,
+  matched by run ID, attempt, workflow path, event, SHA, recognized job and
+  executed failed step. The reviewed #2429 `ci.yml` source-to-target selection
+  is verified from the exact workflow, package and Vitest files; its retained
+  general suite and relocated Docker suite must both pass on that same attempt.
+  Exact job names keep matrix legs distinct, and required profile steps must
+  actually run. Runtime-artifact descendant selection has no reviewed mapping
+  yet and remains blocking; complete same-SHA retries are still accepted.
+  Unsupported mappings, skipped checks, unrelated events,
   and ambiguous evidence remain blocking. The manual path may still disposition
   an unresolved failure through its existing owner confirmation. An
   in-progress re-run blocks. Pending or unobserved `dev` runs are reported and
   do not block, and are never counted as passed. Pull request runs are not
   inspected; they remain part of the merge and promotion review.
 
-This check-coverage rule runs on the GitHub Actions release runner. It changes
-no receiver module, wrapper, adapter, dispatch helper, or parity pin, so this
-change requires no separate receiver installation or parity update. Existing
-receiver parity checks remain mandatory and unchanged.
+This check-coverage rule runs in `scripts/deploy_prod.py` on the GitHub Actions
+release runner. It changes no receiver module, wrapper, adapter, dispatch
+helper, or parity pin, so it requires no separate receiver installation or
+parity update. Existing receiver parity checks remain mandatory and unchanged;
+any later change to parity-pinned receiver files still requires its separate
+receiver update and verification.
 - Both checks run before the confirmation, again before the first mutation, and
   again before activation is signed. A failure at the last point needs
   reconciliation.
