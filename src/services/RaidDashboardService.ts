@@ -21,6 +21,8 @@ import {
 import { persistRaidDistrictHitHistoryFromAttackSections } from "./RaidDistrictHitHistoryService";
 import {
   estimateRaidMedals,
+  getRaidCapitalHallOffensiveMedalValue,
+  getRaidDistrictHallOffensiveMedalValue,
   type RaidMedalEstimate,
 } from "./RaidMedalEstimator";
 import { predictRaidDefenseMedalsFromDefenseLog } from "./RaidDefenseMedalEstimator";
@@ -901,47 +903,47 @@ function hasUsableOffensiveMedalEvidence(input: {
   attackSections: RaidDashboardAttackSection[];
   attackLog: ClanCapitalRaidSeason["attackLog"];
 }): boolean {
-  if (input.attackSections.some((section) => section.districts.some((district) =>
-    district.districtHallLevel !== null && isDistrictFullyDestroyed(district) === true,
-  ))) {
-    return true;
-  }
-
-  let sawExplicitZeroDestroyed = false;
-  let sawDistrictRows = false;
-  let districtRowsFullyResolved = true;
-  let sawNonzeroProgress = false;
-  for (const section of input.attackSections) {
-    for (const district of section.districts) {
-      sawDistrictRows = true;
-      const destroyed = isDistrictFullyDestroyed(district);
-      if (district.destructionPercent !== null && district.destructionPercent > 0) {
-        sawNonzeroProgress = true;
-      }
-      if (district.stars !== null && district.stars > 0) {
-        sawNonzeroProgress = true;
-      }
-      if (district.districtHallLevel === null || destroyed === null) {
-        districtRowsFullyResolved = false;
-      }
-    }
-  }
-
+  let sawAttackedEntry = false;
+  let sectionIndex = 0;
   for (const entry of input.attackLog ?? []) {
     if (!entry || typeof entry !== "object") continue;
     const value = entry as Record<string, unknown>;
-    const districtCount = normalizePositiveInt(value.districtCount);
-    const districtsDestroyed = normalizeNonNegativeInt(value.districtsDestroyed);
-    if (districtCount !== null && districtsDestroyed !== null && districtsDestroyed > 0) {
+    const section = input.attackSections[sectionIndex++];
+    const districts = section?.districts ?? [];
+    const attacks = calculateAttackCountFromRaidLogEntry(value, districts);
+    const destroyedDistrictCount = normalizeNonNegativeInt(value.districtsDestroyed);
+    const destroyedDistricts = districts.filter(
+      (district) => isDistrictFullyDestroyed(district) === true,
+    );
+    const isAttackedEntry = (attacks ?? 0) > 0 || (destroyedDistrictCount ?? 0) > 0;
+    if (!isAttackedEntry) continue;
+    sawAttackedEntry = true;
+
+    if (destroyedDistrictCount === 0) {
+      const hasPartialProgress = districts.some(
+        (district) => (district.destructionPercent ?? 0) > 0 || (district.stars ?? 0) > 0,
+      );
+      if (destroyedDistricts.length > 0 || hasPartialProgress) return false;
+      continue;
+    }
+
+    if (destroyedDistricts.length <= 0) {
       return false;
     }
-    if (districtCount !== null && districtsDestroyed === 0) {
-      sawExplicitZeroDestroyed = true;
+    if (destroyedDistricts.some((district) => !hasSupportedOffensiveHallValue(district))) {
+      return false;
     }
   }
 
-  if (sawNonzeroProgress) return false;
-  return sawExplicitZeroDestroyed || (sawDistrictRows && districtRowsFullyResolved);
+  return sawAttackedEntry;
+}
+
+function hasSupportedOffensiveHallValue(district: RaidDashboardDistrictRow): boolean {
+  if (district.districtHallLevel === null) return false;
+  const resolveValue = isRaidCapitalPeakDistrict(district.name)
+    ? getRaidCapitalHallOffensiveMedalValue
+    : getRaidDistrictHallOffensiveMedalValue;
+  return resolveValue(district.districtHallLevel) !== null;
 }
 
 function formatRaidDashboardAverageAttacksPerCompletedRaid(value: number | null): string {

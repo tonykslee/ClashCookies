@@ -1200,6 +1200,16 @@ describe("RaidDashboardService", () => {
       districtsDestroyed: 1,
       districts: [{ name: "Capital Peak", destructionPercent: 100, stars: 3 }],
     }],
+    ["destroyed district at an unsupported hall level", {
+      districtCount: 9,
+      districtsDestroyed: 1,
+      districts: [{
+        name: "Capital Peak",
+        districtHallLevel: 99,
+        destructionPercent: 100,
+        stars: 3,
+      }],
+    }],
     ["nonzero progress without a completed district", {
       districtCount: 9,
       districtsDestroyed: 0,
@@ -1233,6 +1243,44 @@ describe("RaidDashboardService", () => {
     const overview = buildRaidDashboardOverviewDescription(rows);
 
     expect(rows[0]?.attacksCompleted).toBe(2);
+    expect(rows[0]?.raidMedalEstimate).toMatchObject({
+      offensiveMedalsForSixAttacks: null,
+      defensiveMedals: 45,
+      confidence: "insufficient_evidence",
+    });
+    expect(overview).toContain("Est. Offense — (district data unavailable) | Defense 45");
+    expect(overview).not.toContain("Est. Offense ~0");
+  });
+
+  it("does not infer zero from one opponent's explicit zero when another attacked opponent lacks district evidence", async () => {
+    prismaMock.raidTrackedClan.findMany.mockResolvedValueOnce([
+      {
+        clanTag: "2QG2C08UP",
+        name: "Alpha Raid",
+        upgrades: 2210,
+        joinType: "open",
+        createdAt: new Date("2026-05-01T00:00:00.000Z"),
+        updatedAt: new Date("2026-05-08T11:00:00.000Z"),
+      },
+    ]);
+    const cocService = {
+      getClanCapitalRaidSeasons: vi.fn(async () => [{
+        startTime: "2026-05-08T00:00:00.000Z",
+        endTime: "2026-05-11T00:00:00.000Z",
+        members: [{ attacks: 4 }],
+        attackLog: [
+          { attackCount: 2, districtCount: 9, districtsDestroyed: 0 },
+          { defender: { name: "Opponent Two", tag: "2OPPONENT2" }, attackCount: 2 },
+        ],
+        defenseLog: [],
+        defensiveReward: 45,
+      }]),
+      getClan: vi.fn(),
+    };
+
+    const rows = await listRaidDashboardRows({ cocService: cocService as any, guildId: "guild-1" });
+    const overview = buildRaidDashboardOverviewDescription(rows);
+
     expect(rows[0]?.raidMedalEstimate).toMatchObject({
       offensiveMedalsForSixAttacks: null,
       defensiveMedals: 45,
