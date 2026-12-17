@@ -920,7 +920,6 @@ function hasUsableOffensiveMedalEvidence(input: {
       totalLoggedAttacks += attacks;
     }
     const destroyedDistrictCount = normalizeNonNegativeInt(value.districtsDestroyed);
-    const districtCount = normalizePositiveInt(value.districtCount);
     const destroyedDistricts = districts.filter(
       (district) => isDistrictFullyDestroyed(district) === true,
     );
@@ -942,12 +941,7 @@ function hasUsableOffensiveMedalEvidence(input: {
     if (destroyedDistricts.some((district) => !hasSupportedOffensiveHallValue(district))) {
       return false;
     }
-    if (
-      districtCount !== null &&
-      districts.length >= districtCount &&
-      destroyedDistrictCount !== null &&
-      destroyedDistricts.length < destroyedDistrictCount
-    ) {
+    if (destroyedDistrictCount !== null && destroyedDistricts.length < destroyedDistrictCount) {
       return false;
     }
   }

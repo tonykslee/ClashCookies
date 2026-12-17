@@ -790,8 +790,8 @@ describe("RaidDashboardService", () => {
         {
           defender: { name: "Open One", tag: "#OPEN1" },
           attackCount: 24,
-          districtCount: 9,
-          districtsDestroyed: 9,
+          districtCount: 1,
+          districtsDestroyed: 1,
           districts: [
             {
               name: "Capital Hall",
@@ -805,8 +805,8 @@ describe("RaidDashboardService", () => {
         {
           defender: { name: "Open Two", tag: "#OPEN2" },
           attacksUsed: 25,
-          districtCount: 9,
-          districtsDestroyed: 9,
+          districtCount: 1,
+          districtsDestroyed: 1,
           districts: [
             {
               name: "Capital Hall",
@@ -1217,6 +1217,14 @@ describe("RaidDashboardService", () => {
       districts: [
         { name: "Barbarian Camp", districtHallLevel: 4, destructionPercent: 100, stars: 3 },
         { name: "Wizard Valley", destructionPercent: 100, stars: 3 },
+      ],
+    }],
+    ["sparse destroyed-district details", {
+      attackCount: 2,
+      districtCount: 9,
+      districtsDestroyed: 2,
+      districts: [
+        { name: "Barbarian Camp", districtHallLevel: 4, destructionPercent: 100, stars: 3 },
       ],
     }],
     ["nonzero progress without a completed district", {
