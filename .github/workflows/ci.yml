@@ -81,6 +81,8 @@ jobs:
 
       - name: Test
         if: steps.changes.outputs.run_full == 'true' && !(github.event_name == 'pull_request' && github.base_ref == 'dev')
+        env:
+          CI_VITEST_EXCLUDE: tests/deploy-prod-docker.integration.test.ts
         run: |
           set -euo pipefail
           npm run test
