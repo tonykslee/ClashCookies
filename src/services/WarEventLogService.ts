@@ -5800,13 +5800,14 @@ export class WarEventLogService {
       ) {
         nextWarStartFwaPoints = before;
       }
-      nextWarEndFwaPoints = this.computeExpectedWarEndPoints({
-        matchType: nextMatchType,
-        before,
-        finalResult,
-        outcome: normalizeOutcome(nextOutcome),
-        teamSize: nextTeamSize,
-      });
+      nextWarEndFwaPoints =
+        this.computeExpectedWarEndPoints({
+          matchType: nextMatchType,
+          before,
+          finalResult,
+          outcome: normalizeOutcome(nextOutcome),
+          teamSize: nextTeamSize,
+        }) ?? sub.warEndFwaPoints;
     }
     if (freezeEndedWarMatchDecision) {
       restoreFrozenEndedWarContext();
@@ -7185,13 +7186,14 @@ export class WarEventLogService {
         warStartFwaPoints: payloadForDelivery.warStartFwaPoints,
         fwaPoints: payloadForDelivery.fwaPoints,
       });
-      const canonicalWarEndFwaPoints = this.computeExpectedWarEndPoints({
-        matchType: payloadForDelivery.matchType,
-        before: canonicalBeforePoints,
-        finalResult: canonicalFinalResult,
-        outcome: normalizeOutcome(payloadForDelivery.outcome),
-        teamSize: payloadForDelivery.teamSize ?? null,
-      });
+      const canonicalWarEndFwaPoints =
+        this.computeExpectedWarEndPoints({
+          matchType: payloadForDelivery.matchType,
+          before: canonicalBeforePoints,
+          finalResult: canonicalFinalResult,
+          outcome: normalizeOutcome(payloadForDelivery.outcome),
+          teamSize: payloadForDelivery.teamSize ?? null,
+        }) ?? payloadForDelivery.warEndFwaPoints;
       payloadForDelivery = {
         ...payloadForDelivery,
         warEndFwaPoints: canonicalWarEndFwaPoints,
