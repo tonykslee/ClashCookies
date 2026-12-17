@@ -5399,6 +5399,128 @@ describe("fwa checklist tracked messages", () => {
     expect(edit.mock.calls.at(-1)?.[0]?.content).toContain("✅");
   });
 
+  it("rejects an older saved correction when its delayed build finishes after the newer revision", async () => {
+    const tracked = makeTrackedChecklistRow();
+    tracked.referenceId = "sync-604";
+    tracked.expiresAt = new Date(Date.now() + 60_000);
+    const warStartTime = new Date("2026-05-13T18:00:00.000Z");
+    const baseRow = {
+      ...(tracked.metadata.rows[0] as any),
+      clanTag: "#PYPY",
+      matchType: "FWA",
+      matchStateInferred: false,
+      warId: 1001,
+      opponentTag: "#B1",
+      warStartTimeIso: warStartTime.toISOString(),
+    };
+    tracked.metadata = {
+      ...tracked.metadata,
+      kind: "mail_checklist",
+      referenceId: "sync-604",
+      rows: [{ ...baseRow, compactCopyLine: "📬 | 🟢 | ☐ | newer WIN" }],
+    } as any;
+    prismaMock.trackedMessage.findUnique.mockResolvedValue(tracked as any);
+    prismaMock.currentWar.findUnique.mockResolvedValue({
+      warId: 1001,
+      startTime: warStartTime,
+      opponentTag: "#B1",
+      state: "inWar",
+      matchType: "FWA",
+      inferredMatchType: false,
+      outcome: "WIN",
+    });
+    prismaMock.trackedMessage.updateMany.mockImplementation(async (args: any) => {
+      if (args?.where?.metadata && !matchesTrackedMessageCasMetadata(args, tracked.metadata)) {
+        return { count: 0 };
+      }
+      tracked.metadata = args.data.metadata;
+      return { count: 1 };
+    });
+    const edit = vi.fn().mockResolvedValue(undefined);
+    const message = {
+      id: tracked.messageId,
+      reactions: { cache: { values: function* () { yield* []; } } },
+      edit,
+    } as any;
+    const newerRows = [{ ...baseRow, outcome: "WIN", compactCopyLine: "📬 | 🟢 | ☐ | newer WIN" }];
+    const olderRows = [{ ...baseRow, outcome: "LOSE", compactCopyLine: "📭 | 🔴 | ☐ | older LOSE" }];
+    const savedRevision = (outcome: "WIN" | "LOSE") => ({
+      clanTag: "#PYPY", warId: 1001, warStartTime, opponentTag: "#B1",
+      matchType: "FWA" as const, outcome, inferredMatchType: false, syncReferenceId: "sync-604",
+    });
+    const newerRefresh = await trackedMessageService.refreshFwaMatchChecklistMessage(message, null, {
+      rows: newerRows as any,
+      savedMatchRevision: savedRevision("WIN"),
+    });
+    let releaseOlderBuild!: (rows: any[]) => void;
+    const olderBuild = new Promise<any[]>((resolve) => { releaseOlderBuild = resolve; });
+    const olderRefreshPromise = olderBuild.then((rows) =>
+      trackedMessageService.refreshFwaMatchChecklistMessage(message, null, {
+        rows,
+        savedMatchRevision: savedRevision("LOSE"),
+      }),
+    );
+    releaseOlderBuild(olderRows);
+    const olderRefresh = await olderRefreshPromise;
+
+    expect(newerRefresh).toBe(true);
+    expect(olderRefresh).toBe(false);
+    expect(edit).toHaveBeenCalledTimes(1);
+    expect(edit.mock.calls[0]?.[0]?.content).toContain("🟢");
+    expect(edit.mock.calls[0]?.[0]?.content).not.toContain("🔴");
+  });
+
+  it("does not start a queued saved follow-up after its absolute deadline", async () => {
+    const tracked = makeTrackedChecklistRow();
+    tracked.referenceId = "sync-604";
+    tracked.expiresAt = new Date(Date.now() + 60_000);
+    tracked.metadata = {
+      ...tracked.metadata,
+      kind: "mail_checklist",
+      referenceId: "sync-604",
+    } as any;
+    prismaMock.trackedMessage.findUnique.mockImplementation(async () => tracked);
+    prismaMock.trackedMessage.updateMany.mockResolvedValue({ count: 1 });
+    let releaseFirstEdit!: () => void;
+    const firstEditGate = new Promise<void>((resolve) => { releaseFirstEdit = resolve; });
+    const edit = vi.fn().mockImplementationOnce(() => firstEditGate).mockResolvedValue(undefined);
+    const message = {
+      id: tracked.messageId,
+      reactions: { cache: { values: function* () { yield* []; } } },
+      edit,
+    } as any;
+    const firstRefresh = trackedMessageService.refreshFwaMatchChecklistMessage(message, null, {
+      rows: tracked.metadata.rows as any,
+    });
+    for (let attempt = 0; attempt < 20 && edit.mock.calls.length === 0; attempt += 1) {
+      await Promise.resolve();
+    }
+    expect(edit).toHaveBeenCalledTimes(1);
+    const queuedRefresh = trackedMessageService.refreshFwaMatchChecklistMessage(message, null, {
+      rows: tracked.metadata.rows as any,
+      deadlineAtMs: Date.now() + 40,
+      savedMatchRevision: {
+        clanTag: "#PYPY", warId: 1001, warStartTime: new Date("2026-05-13T18:00:00.000Z"),
+        opponentTag: "#B1", matchType: "FWA", outcome: "WIN", inferredMatchType: false,
+        syncReferenceId: "sync-604",
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    releaseFirstEdit();
+
+    await expect(firstRefresh).resolves.toBe(true);
+    const lockOwnerEditCount = edit.mock.calls.length;
+    const lockOwnerMetadataWriteCount = prismaMock.trackedMessage.updateMany.mock.calls.length;
+    await expect(queuedRefresh).resolves.toBe(false);
+    expect(edit).toHaveBeenCalledTimes(lockOwnerEditCount);
+    expect(prismaMock.trackedMessage.updateMany).toHaveBeenCalledTimes(lockOwnerMetadataWriteCount);
+    expect(tracked.status).toBe(TRACKED_MESSAGE_STATUS.ACTIVE);
+    expect(tracked.expiresAt.getTime()).toBeGreaterThan(Date.now());
+    expect(prismaMock.trackedMessage.findUnique).toHaveBeenCalledTimes(1);
+    expect(lockOwnerMetadataWriteCount).toBe(1);
+    expect(prismaMock.trackedMessage.update).not.toHaveBeenCalled();
+  });
+
   it("reconciles metadata after a post-edit CAS conflict and keeps resolved rows for later reactions", async () => {
     const tracked = makeTrackedChecklistRow();
     tracked.expiresAt = new Date("2030-01-01T00:00:00.000Z");

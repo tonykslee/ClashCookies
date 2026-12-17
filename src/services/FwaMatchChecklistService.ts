@@ -5,6 +5,7 @@ import {
   ChatInputCommandInteraction,
   type ButtonInteraction,
 } from "discord.js";
+import { prisma } from "../prisma";
 import { truncateDiscordContent } from "../helper/discordContent";
 import { formatError } from "../helper/formatError";
 import { normalizeClanTag } from "./PlayerLinkService";
@@ -33,6 +34,326 @@ const FWA_MATCH_CHECKLIST_CHECKED_EMOJI = "✅";
 const FWA_MATCH_CHECKLIST_UNCHECKED_EMOJI = "☐";
 const FWA_MATCH_CHECKLIST_MANUAL_REFRESH_TIMEOUT_MS = 30_000;
 
+type FwaChecklistViewType = "Mail" | "Bases";
+const FWA_SAVED_MATCH_CHECKLIST_REFRESH_DEADLINE_MS = 10_000;
+
+type FwaChecklistMatchSaveIdentity = {
+  guildId: string;
+  clanTag: string;
+  warId: string | number;
+  warStartTime: Date;
+  opponentTag: string;
+  matchType: NonNullable<FwaMatchChecklistTrackedRow["matchType"]>;
+  outcome: NonNullable<FwaMatchChecklistTrackedRow["outcome"]>;
+  inferredMatchType: boolean;
+};
+
+function normalizeChecklistIdentityTag(tag: string | null | undefined): string {
+  return String(tag ?? "").trim().toUpperCase().replace(/^#/, "");
+}
+
+function normalizeChecklistIdentityWarId(warId: string | number | null | undefined): string | null {
+  const normalized = String(warId ?? "").trim();
+  return normalized || null;
+}
+
+function checklistRowMatchesSavedWar(
+  row: FwaMatchChecklistTrackedRow,
+  identity: FwaChecklistMatchSaveIdentity,
+): boolean {
+  const rowStart = row.warStartTimeIso ? new Date(row.warStartTimeIso) : null;
+  return (
+    normalizeChecklistIdentityTag(row.clanTag) === normalizeChecklistIdentityTag(identity.clanTag) &&
+    normalizeChecklistIdentityWarId(row.warId) === normalizeChecklistIdentityWarId(identity.warId) &&
+    rowStart instanceof Date &&
+    Number.isFinite(rowStart.getTime()) &&
+    rowStart.getTime() === identity.warStartTime.getTime() &&
+    normalizeChecklistIdentityTag(row.opponentTag) === normalizeChecklistIdentityTag(identity.opponentTag)
+  );
+}
+
+function currentWarMatchesSavedChecklistIdentity(
+  currentWar: any,
+  identity: FwaChecklistMatchSaveIdentity,
+): boolean {
+  const state = String(currentWar?.state ?? "").trim().toLowerCase();
+  return Boolean(
+    currentWar &&
+      ["preparation", "inwar"].includes(state) &&
+      normalizeChecklistIdentityWarId(currentWar.warId) ===
+        normalizeChecklistIdentityWarId(identity.warId) &&
+      currentWar.startTime instanceof Date &&
+      currentWar.startTime.getTime() === identity.warStartTime.getTime() &&
+      normalizeChecklistIdentityTag(currentWar.opponentTag) ===
+        normalizeChecklistIdentityTag(identity.opponentTag) &&
+      String(currentWar.matchType ?? "UNKNOWN").toUpperCase() === identity.matchType &&
+      String(currentWar.outcome ?? "UNKNOWN").toUpperCase() === identity.outcome &&
+      Boolean(currentWar.inferredMatchType) === identity.inferredMatchType,
+  );
+}
+
+function awaitSavedMatchChecklistRefreshStep<T>(
+  operation: () => Promise<T>,
+  deadlineAtMs: number,
+): Promise<T> {
+  const remainingMs = deadlineAtMs - Date.now();
+  if (remainingMs <= 0) return Promise.reject(new Error("checklist refresh deadline"));
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    Promise.resolve().then(operation),
+    new Promise<T>((_resolve, reject) => {
+      timeout = setTimeout(() => reject(new Error("checklist refresh deadline")), remainingMs);
+    }),
+  ]).finally(() => {
+    if (timeout) clearTimeout(timeout);
+  });
+}
+
+function logSavedMatchChecklistRefresh(params: {
+  guildId: string;
+  clanTag: string;
+  warId: string | number;
+  syncReference: string;
+  viewType: FwaChecklistViewType;
+  messageId?: string;
+  matchType?: string | null;
+  outcome?: string | null;
+  result: "updated" | "failed" | "skipped";
+  reason?: string;
+}): void {
+  console.info(
+    `[fwa-checklist-saved-match-refresh] guild=${params.guildId} clan=#${normalizeChecklistIdentityTag(params.clanTag)} war_id=${params.warId} sync_reference=${params.syncReference} view=${params.viewType} message_id=${params.messageId ?? "missing"} match_type=${params.matchType ?? "UNKNOWN"} outcome=${params.outcome ?? "UNKNOWN"} result=${params.result}${params.reason ? ` reason=${params.reason}` : ""}`,
+  );
+}
+
+/** Purpose: update only the existing active current-sync checklists after an exact current-war match decision is saved. */
+export async function refreshCurrentFwaMatchChecklistsAfterSavedMatch(
+  client: import("discord.js").Client,
+  identity: FwaChecklistMatchSaveIdentity,
+): Promise<{ updated: number; failed: number; skipped: number }> {
+  const deadlineAtMs = Date.now() + FWA_SAVED_MATCH_CHECKLIST_REFRESH_DEADLINE_MS;
+  const result = { updated: 0, failed: 0, skipped: 0 };
+  const guildId = String(identity.guildId ?? "").trim();
+  const clanTag = normalizeChecklistIdentityTag(identity.clanTag);
+  const warId = normalizeChecklistIdentityWarId(identity.warId);
+  const warStartTime = identity.warStartTime;
+  const opponentTag = normalizeChecklistIdentityTag(identity.opponentTag);
+  if (
+    !guildId || !clanTag || !warId || !opponentTag ||
+    !(warStartTime instanceof Date) || !Number.isFinite(warStartTime.getTime())
+  ) return { ...result, skipped: 2 };
+
+  let currentWar: any;
+  try {
+    currentWar = await awaitSavedMatchChecklistRefreshStep(() => prisma.currentWar.findUnique({
+      where: { clanTag_guildId: { guildId, clanTag: `#${clanTag}` } },
+      select: {
+        warId: true, startTime: true, opponentTag: true, state: true,
+        matchType: true, outcome: true, inferredMatchType: true,
+      },
+    }), deadlineAtMs);
+  } catch {
+    console.warn(
+      `[fwa-checklist-saved-match-refresh] guild=${guildId} clan=#${clanTag} war_id=${warId} sync_reference=unknown view=both message_id=missing result=failed reason=current_war_lookup`,
+    );
+    return { ...result, failed: 2 };
+  }
+  if (
+    !currentWarMatchesSavedChecklistIdentity(currentWar, {
+      ...identity, guildId, clanTag, warId, warStartTime, opponentTag,
+    })
+  ) {
+    console.info(
+      `[fwa-checklist-saved-match-refresh] guild=${guildId} clan=#${clanTag} war_id=${warId} sync_reference=unknown view=both message_id=missing result=skipped reason=current_war_identity_changed`,
+    );
+    return { ...result, skipped: 2 };
+  }
+
+  let targets;
+  try {
+    targets = await awaitSavedMatchChecklistRefreshStep(
+      () => trackedMessageService.findCurrentFwaMatchChecklistAutoRefreshTargets(Date.now(), { guildId }),
+      deadlineAtMs,
+    );
+  } catch {
+    console.warn(
+      `[fwa-checklist-saved-match-refresh] guild=${guildId} clan=#${clanTag} war_id=${warId} sync_reference=unknown view=both message_id=missing result=failed reason=target_discovery`,
+    );
+    return { ...result, failed: 2 };
+  }
+
+  const nowMs = Date.now();
+  for (const viewType of ["Mail", "Bases"] as const) {
+    const expectedKind = viewType === "Mail" ? "mail_checklist" : "bases_checklist";
+    const candidates = targets.filter((target) => {
+      const metadata = parseFwaMatchChecklistMetadata(target.metadata);
+      return (
+        target.guildId === guildId &&
+        target.status === "ACTIVE" &&
+        target.expiresAt instanceof Date &&
+        target.expiresAt.getTime() > nowMs &&
+        normalizeChecklistIdentityWarId(target.referenceId) ===
+          normalizeChecklistIdentityWarId(target.syncIdentity) &&
+        normalizeChecklistIdentityWarId(target.syncIdentity) !== null &&
+        metadata?.kind === expectedKind
+      );
+    });
+    if (candidates.length !== 1) {
+      result.skipped += 1;
+      logSavedMatchChecklistRefresh({
+        guildId, clanTag, warId, syncReference: "unknown", viewType,
+        result: "skipped", reason: candidates.length === 0 ? "post_missing" : "ambiguous_posts",
+      });
+      continue;
+    }
+
+    const target = candidates[0];
+    const syncReference = normalizeChecklistIdentityWarId(target.syncIdentity)!;
+    const metadata = parseFwaMatchChecklistMetadata(target.metadata);
+    let state;
+    try {
+      state = await awaitSavedMatchChecklistRefreshStep(() => buildFwaMatchChecklistRenderStateForGuild({
+        cocService: new CoCService(),
+        guildId,
+        warLookupCache: new Map(),
+        client,
+        viewType,
+        syncMessageId: syncReference,
+        previousRows: viewType === "Mail" ? metadata?.rows ?? null : undefined,
+        previousSyncIdentity: viewType === "Mail" ? syncReference : undefined,
+      }), deadlineAtMs);
+    } catch {
+      result.failed += 1;
+      logSavedMatchChecklistRefresh({
+        guildId, clanTag, warId, syncReference, viewType, messageId: target.messageId,
+        result: "failed", reason: "state_build",
+      });
+      continue;
+    }
+    const row = state.rows.find((candidate) =>
+      normalizeChecklistIdentityTag(candidate.clanTag) === clanTag,
+    );
+    if (!row || !checklistRowMatchesSavedWar(row, { ...identity, guildId, clanTag, warId, warStartTime, opponentTag })) {
+      result.skipped += 1;
+      logSavedMatchChecklistRefresh({
+        guildId, clanTag, warId, syncReference, viewType, messageId: target.messageId,
+        matchType: row?.matchType, outcome: row?.outcome,
+        result: "skipped", reason: "row_war_identity_mismatch",
+      });
+      continue;
+    }
+    if (
+      String(row.matchType ?? "UNKNOWN").toUpperCase() !== identity.matchType ||
+      String(row.outcome ?? "UNKNOWN").toUpperCase() !== identity.outcome ||
+      Boolean(row.matchStateInferred) !== identity.inferredMatchType
+    ) {
+      result.skipped += 1;
+      logSavedMatchChecklistRefresh({
+        guildId, clanTag, warId, syncReference, viewType, messageId: target.messageId,
+        matchType: row.matchType, outcome: row.outcome,
+        result: "skipped", reason: "built_revision_obsolete",
+      });
+      continue;
+    }
+    if (
+      normalizeChecklistIdentityWarId(state.referenceId ?? syncReference) !== syncReference
+    ) {
+      result.skipped += 1;
+      logSavedMatchChecklistRefresh({
+        guildId, clanTag, warId, syncReference, viewType, messageId: target.messageId,
+        matchType: row.matchType, outcome: row.outcome,
+        result: "skipped", reason: "render_sync_mismatch",
+      });
+      continue;
+    }
+
+    try {
+      const currentWarBeforeEdit = await awaitSavedMatchChecklistRefreshStep(() =>
+        prisma.currentWar.findUnique({
+          where: { clanTag_guildId: { guildId, clanTag: `#${clanTag}` } },
+          select: {
+            warId: true, startTime: true, opponentTag: true, state: true,
+            matchType: true, outcome: true, inferredMatchType: true,
+          },
+        }), deadlineAtMs);
+      if (!currentWarMatchesSavedChecklistIdentity(currentWarBeforeEdit, {
+        ...identity, guildId, clanTag, warId, warStartTime, opponentTag,
+      })) {
+        result.skipped += 1;
+        logSavedMatchChecklistRefresh({
+          guildId, clanTag, warId, syncReference, viewType, messageId: target.messageId,
+          matchType: row.matchType, outcome: row.outcome,
+          result: "skipped", reason: "current_war_changed_before_edit",
+        });
+        continue;
+      }
+      const currentSyncTargets = await awaitSavedMatchChecklistRefreshStep(
+        () => trackedMessageService.findCurrentFwaMatchChecklistAutoRefreshTargets(
+          Date.now(), { guildId, syncReference },
+        ), deadlineAtMs,
+      );
+      if (!currentSyncTargets.some((candidate) => candidate.messageId === target.messageId)) {
+        result.skipped += 1;
+        logSavedMatchChecklistRefresh({
+          guildId, clanTag, warId, syncReference, viewType, messageId: target.messageId,
+          matchType: row.matchType, outcome: row.outcome,
+          result: "skipped", reason: "sync_changed_before_edit",
+        });
+        continue;
+      }
+      const channel = await awaitSavedMatchChecklistRefreshStep(
+        () => client.channels.fetch(target.channelId), deadlineAtMs,
+      );
+      const message = await awaitSavedMatchChecklistRefreshStep(
+        () => Promise.resolve((channel as any)?.messages?.fetch?.(target.messageId)), deadlineAtMs,
+      );
+      if (!message || String(message.id) !== target.messageId) {
+        result.failed += 1;
+        logSavedMatchChecklistRefresh({
+          guildId, clanTag, warId, syncReference, viewType, messageId: target.messageId,
+          matchType: row.matchType, outcome: row.outcome,
+          result: "failed", reason: "post_fetch",
+        });
+        continue;
+      }
+      const updated = await awaitSavedMatchChecklistRefreshStep(
+        () => trackedMessageService.refreshFwaMatchChecklistMessage(message, null, {
+          rows: state.rows,
+          scopeKey: state.scopeKey,
+          expiresAt: state.expiresAt,
+          savedMatchRevision: {
+            clanTag,
+            warId,
+            warStartTime,
+            opponentTag,
+            matchType: identity.matchType,
+            outcome: identity.outcome,
+            inferredMatchType: identity.inferredMatchType,
+            syncReferenceId: syncReference,
+          },
+          deadlineAtMs,
+        }), deadlineAtMs,
+      );
+      if (updated) result.updated += 1;
+      else result.failed += 1;
+      logSavedMatchChecklistRefresh({
+        guildId, clanTag, warId, syncReference, viewType, messageId: target.messageId,
+        matchType: row.matchType, outcome: row.outcome,
+        result: updated ? "updated" : "failed",
+        reason: updated ? undefined : "tracked_refresh_not_applied",
+      });
+    } catch {
+      result.failed += 1;
+      logSavedMatchChecklistRefresh({
+        guildId, clanTag, warId, syncReference, viewType, messageId: target.messageId,
+        matchType: row.matchType, outcome: row.outcome,
+        result: "failed", reason: "edit_or_fetch",
+      });
+    }
+  }
+  return result;
+}
+
 type FwaManualRefreshPromiseSettlement<T> =
   | { status: "completed"; value: T }
   | { status: "rejected"; error: unknown };
@@ -51,6 +372,18 @@ type FwaManualRefreshPrepareOutcome =
     }
   | { status: "failure"; reason: "guild_missing" | "tracked_lookup_failed" | "state_build_failed" }
   | { status: "expired" };
+
+type FwaManualRefreshDiagnosticContext = {
+  applyOutcome?: string;
+  trackedStatus?: string;
+  trackedExpiresAt?: string | null;
+  syncReference?: string | null;
+  resolvedRows?: Array<{
+    clanTag: string;
+    matchType?: string | null;
+    outcome?: string | null;
+  }>;
+};
 
 const fwaMatchChecklistManualRefreshInFlight = new Map<string, symbol>();
 
@@ -122,16 +455,42 @@ function logFwaMatchChecklistManualRefresh(params: {
   phase: "prepare" | "apply" | "status" | "expired";
   durationMs?: number;
   outcome?: string;
+  applyOutcome?: string;
+  trackedStatus?: string;
+  trackedExpiresAt?: string | null;
+  syncReference?: string | null;
+  resolvedRows?: Array<{
+    clanTag: string;
+    matchType?: string | null;
+    outcome?: string | null;
+  }>;
   reason?: string;
 }): void {
+  const resolvedRows = (params.resolvedRows ?? []).slice(0, 3);
   const fields = [
     `[fwa-checklist-manual-refresh] event=${params.event}`,
     `guild=${params.guildId ?? "unknown"}`,
     `message=${params.messageId}`,
+    `clicked_message_id=${params.messageId}`,
     `view=${params.viewType ?? "unknown"}`,
+    params.trackedStatus ? `tracked_status=${params.trackedStatus}` : null,
+    params.trackedExpiresAt === undefined
+      ? null
+      : `tracked_expires_at=${params.trackedExpiresAt ?? "missing"}`,
+    params.syncReference === undefined
+      ? null
+      : `sync_reference=${params.syncReference ?? "missing"}`,
+    `resolved_row_count=${params.resolvedRows?.length ?? 0}`,
+    ...resolvedRows.map((row, index) =>
+      `resolved_row_${index + 1}=${normalizeTagBare(row.clanTag)}:${row.matchType ?? "UNKNOWN"}/${row.outcome ?? "UNKNOWN"}`,
+    ),
+    (params.resolvedRows?.length ?? 0) > resolvedRows.length
+      ? `resolved_rows_omitted=${(params.resolvedRows?.length ?? 0) - resolvedRows.length}`
+      : null,
     `phase=${params.phase}`,
     params.durationMs === undefined ? null : `duration_ms=${Math.max(0, Math.round(params.durationMs))}`,
     params.outcome ? `outcome=${params.outcome}` : null,
+    params.applyOutcome ? `apply_outcome=${params.applyOutcome}` : null,
     params.reason ? `reason=${params.reason}` : null,
   ].filter((field): field is string => Boolean(field));
   console.debug(fields.join(" "));
@@ -142,6 +501,7 @@ async function markFwaMatchChecklistRefreshExpired(
   interaction: ButtonInteraction,
   guildId: string | null,
   viewType?: "Mail" | "Bases",
+  diagnosticContext?: FwaManualRefreshDiagnosticContext,
 ): Promise<void> {
   const startedAt = Date.now();
   const edit = observeFwaMatchChecklistManualRefreshPromise(
@@ -161,6 +521,8 @@ async function markFwaMatchChecklistRefreshExpired(
     phase: "expired",
     durationMs: Date.now() - startedAt,
     outcome: "inactive_confirmed",
+    applyOutcome: "expired",
+    ...diagnosticContext,
   });
 }
 
@@ -680,6 +1042,8 @@ export async function handleFwaMatchChecklistRefreshButton(
   }
 
   const startedAt = Date.now();
+  const diagnosticContext: FwaManualRefreshDiagnosticContext = {};
+  let diagnosticViewType: "Mail" | "Bases" | undefined;
   logFwaMatchChecklistManualRefresh({
     event: "started",
     guildId,
@@ -706,11 +1070,19 @@ export async function handleFwaMatchChecklistRefreshButton(
     } catch {
       return { status: "failure", reason: "tracked_lookup_failed" };
     }
+    diagnosticContext.trackedStatus = String(trackedBeforeRefresh?.status ?? "MISSING");
+    diagnosticContext.trackedExpiresAt =
+      trackedBeforeRefresh?.expiresAt instanceof Date &&
+      Number.isFinite(trackedBeforeRefresh.expiresAt.getTime())
+        ? trackedBeforeRefresh.expiresAt.toISOString()
+        : null;
+    diagnosticContext.syncReference = trackedBeforeRefresh?.referenceId ?? null;
     if (trackedBeforeRefresh?.status !== "ACTIVE") return { status: "expired" };
 
     const trackedViewType = resolveFwaMatchChecklistViewType(
       trackedBeforeRefresh.metadata,
     );
+    diagnosticViewType = trackedViewType === "Bases" ? "Bases" : "Mail";
     const previousChecklistMetadata = parseFwaMatchChecklistMetadata(
       trackedBeforeRefresh.metadata,
     );
@@ -720,7 +1092,7 @@ export async function handleFwaMatchChecklistRefreshButton(
         guildId,
         warLookupCache: new Map(),
         client: interaction.client,
-        viewType: trackedViewType === "Bases" ? "Bases" : "Mail",
+        viewType: diagnosticViewType,
         syncMessageId: trackedBeforeRefresh.referenceId ?? null,
         previousRows:
           trackedViewType === "Mail" ? previousChecklistMetadata?.rows ?? null : null,
@@ -729,7 +1101,7 @@ export async function handleFwaMatchChecklistRefreshButton(
       });
       return {
         status: "success",
-        viewType: trackedViewType === "Bases" ? "Bases" : "Mail",
+        viewType: diagnosticViewType,
         checklistState,
       };
     } catch {
@@ -745,9 +1117,12 @@ export async function handleFwaMatchChecklistRefreshButton(
       event: "prepare_timeout",
       guildId,
       messageId,
+      viewType: diagnosticViewType,
+      ...diagnosticContext,
       phase: "prepare",
       durationMs: Date.now() - startedAt,
       outcome: "timeout",
+      applyOutcome: "not_attempted",
       reason: "pre_write_deadline",
     });
     releaseGuard();
@@ -759,9 +1134,12 @@ export async function handleFwaMatchChecklistRefreshButton(
       event: "prepare_failed",
       guildId,
       messageId,
+      viewType: diagnosticViewType,
+      ...diagnosticContext,
       phase: "prepare",
       durationMs: Date.now() - startedAt,
       outcome: "failed",
+      applyOutcome: "not_attempted",
       reason: "unexpected_prepare_rejection",
     });
     releaseGuard();
@@ -769,7 +1147,12 @@ export async function handleFwaMatchChecklistRefreshButton(
     return;
   }
   if (prepare.value.status === "expired") {
-    await markFwaMatchChecklistRefreshExpired(interaction, guildId);
+    await markFwaMatchChecklistRefreshExpired(
+      interaction,
+      guildId,
+      diagnosticViewType,
+      diagnosticContext,
+    );
     releaseGuard();
     await followUp("This checklist post can no longer be refreshed.");
     return;
@@ -779,9 +1162,12 @@ export async function handleFwaMatchChecklistRefreshButton(
       event: "prepare_failed",
       guildId,
       messageId,
+      viewType: diagnosticViewType,
+      ...diagnosticContext,
       phase: "prepare",
       durationMs: Date.now() - startedAt,
       outcome: "failed",
+      applyOutcome: "not_attempted",
       reason: prepare.value.reason,
     });
     releaseGuard();
@@ -790,6 +1176,8 @@ export async function handleFwaMatchChecklistRefreshButton(
   }
 
   const { checklistState, viewType } = prepare.value;
+  diagnosticContext.resolvedRows = (Array.isArray(checklistState.rows) ? checklistState.rows : [])
+    .map((row) => ({ clanTag: row.clanTag, matchType: row.matchType, outcome: row.outcome }));
   const applyStartedAt = Date.now();
   const applyOperation = Promise.resolve().then(() =>
     trackedMessageService.refreshFwaMatchChecklistMessage(
@@ -813,7 +1201,9 @@ export async function handleFwaMatchChecklistRefreshButton(
         guildId,
         messageId,
         viewType,
+        ...diagnosticContext,
         phase: "apply",
+        applyOutcome: settlement.status === "completed" && settlement.value ? "updated" : "failed",
         durationMs: Date.now() - applyStartedAt,
         outcome:
           settlement.status === "completed" && settlement.value ? "updated" : "failed",
@@ -828,7 +1218,9 @@ export async function handleFwaMatchChecklistRefreshButton(
       guildId,
       messageId,
       viewType,
+      ...diagnosticContext,
       phase: "apply",
+      applyOutcome: "timeout",
       durationMs: Date.now() - applyStartedAt,
       outcome: "timeout",
       reason: "write_deadline",
@@ -845,7 +1237,9 @@ export async function handleFwaMatchChecklistRefreshButton(
       guildId,
       messageId,
       viewType,
+      ...diagnosticContext,
       phase: "apply",
+      applyOutcome: "failed",
       durationMs: Date.now() - applyStartedAt,
       outcome: "failed",
       reason: apply.status === "rejected" ? "write_rejected" : "write_not_applied",
@@ -860,7 +1254,12 @@ export async function handleFwaMatchChecklistRefreshButton(
       trackedAfterRefresh.status === "completed" &&
       trackedAfterRefresh.value?.status !== "ACTIVE"
     ) {
-      await markFwaMatchChecklistRefreshExpired(interaction, guildId, viewType);
+      await markFwaMatchChecklistRefreshExpired(
+        interaction,
+        guildId,
+        viewType,
+        { ...diagnosticContext, applyOutcome: "expired" },
+      );
       releaseGuard();
       await followUp("This checklist post can no longer be refreshed.");
       return;
@@ -875,7 +1274,9 @@ export async function handleFwaMatchChecklistRefreshButton(
     guildId,
     messageId,
     viewType,
+    ...diagnosticContext,
     phase: "apply",
+    applyOutcome: "updated",
     durationMs: Date.now() - applyStartedAt,
     outcome: "updated",
   });

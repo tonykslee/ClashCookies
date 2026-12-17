@@ -233,6 +233,17 @@ export type FwaMatchChecklistRefreshOptions = {
   autoRefreshClaimToken?: string | null;
   autoRefreshCompletedAtIso?: string | null;
   client?: import("discord.js").Client;
+  deadlineAtMs?: number;
+  savedMatchRevision?: {
+    clanTag: string;
+    warId: string | number;
+    warStartTime: Date;
+    opponentTag: string;
+    matchType: NonNullable<FwaMatchChecklistTrackedRow["matchType"]>;
+    outcome: NonNullable<FwaMatchChecklistTrackedRow["outcome"]>;
+    inferredMatchType: boolean;
+    syncReferenceId: string;
+  };
 };
 
 type FwaMatchChecklistDiscordMessage = {
@@ -4406,12 +4417,14 @@ export class TrackedMessageService {
   /** Purpose: bulk-discover active checklist targets owned by each guild's latest legitimate sync root. */
   async findCurrentFwaMatchChecklistAutoRefreshTargets(
     nowMs: number = Date.now(),
+    scope?: { guildId?: string; syncReference?: string },
   ): Promise<FwaMatchChecklistAutoRefreshTarget[]> {
     const checklistRows = await prisma.trackedMessage.findMany({
       where: {
+        ...(scope?.guildId ? { guildId: scope.guildId } : {}),
         featureType: TRACKED_MESSAGE_FEATURE_TYPE.FWA_MATCH_CHECKLIST as any,
         status: TRACKED_MESSAGE_STATUS.ACTIVE,
-        referenceId: { not: null },
+        referenceId: scope?.syncReference ?? { not: null },
         expiresAt: { gt: new Date(nowMs) },
       },
       orderBy: [{ createdAt: "asc" }],
@@ -6321,6 +6334,12 @@ export class TrackedMessageService {
     change?: FwaMatchChecklistReactionChange | null,
     options?: FwaMatchChecklistRefreshOptions,
   ): Promise<boolean> {
+    if (options?.deadlineAtMs !== undefined && Date.now() >= options.deadlineAtMs) {
+      console.info(
+        `[fwa-checklist-saved-revision] message_id=${message.id} result=skipped reason=followup_deadline_elapsed`,
+      );
+      return false;
+    }
     const tracked = await prisma.trackedMessage.findUnique({
       where: { messageId: message.id },
     });
@@ -6349,6 +6368,75 @@ export class TrackedMessageService {
         metadata.autoRefreshClaimToken !== options.autoRefreshClaimToken)
     ) {
       return false;
+    }
+
+    const savedMatchRevision = options?.savedMatchRevision;
+    if (savedMatchRevision) {
+      const expectedClanTag = normalizeChecklistClanTag(savedMatchRevision.clanTag);
+      const suppliedRow = (options.rows ?? []).find(
+        (row) => normalizeChecklistClanTag(row.clanTag) === expectedClanTag,
+      );
+      const trackedSyncReference = normalizeTrackedMessageId(tracked.referenceId ?? null);
+      const suppliedWarStartTime = suppliedRow?.warStartTimeIso
+        ? new Date(suppliedRow.warStartTimeIso)
+        : null;
+      const suppliedRevisionMatches = Boolean(
+        suppliedRow &&
+          normalizeWarIdText(suppliedRow.warId) === normalizeWarIdText(savedMatchRevision.warId) &&
+          suppliedWarStartTime instanceof Date &&
+          Number.isFinite(suppliedWarStartTime.getTime()) &&
+          suppliedWarStartTime.getTime() === savedMatchRevision.warStartTime.getTime() &&
+          normalizeChecklistClanTag(suppliedRow.opponentTag ?? "") ===
+            normalizeChecklistClanTag(savedMatchRevision.opponentTag) &&
+          String(suppliedRow.matchType ?? "UNKNOWN").toUpperCase() === savedMatchRevision.matchType &&
+          String(suppliedRow.outcome ?? "UNKNOWN").toUpperCase() === savedMatchRevision.outcome &&
+          Boolean(suppliedRow.matchStateInferred) === savedMatchRevision.inferredMatchType
+      );
+      if (
+        trackedSyncReference !== savedMatchRevision.syncReferenceId ||
+        !suppliedRevisionMatches
+      ) {
+        console.info(
+          `[fwa-checklist-saved-revision] message_id=${message.id} result=skipped reason=target_or_rows_obsolete`,
+        );
+        return false;
+      }
+      const currentWar = await prisma.currentWar.findUnique({
+        where: {
+          clanTag_guildId: {
+            guildId: tracked.guildId,
+            clanTag: `#${expectedClanTag.replace(/^#/, "")}`,
+          },
+        },
+        select: {
+          warId: true,
+          startTime: true,
+          opponentTag: true,
+          state: true,
+          matchType: true,
+          inferredMatchType: true,
+          outcome: true,
+        },
+      });
+      const currentWarStartTime = currentWar?.startTime;
+      const currentWarMatchesSavedRevision = Boolean(
+        currentWar &&
+          ["preparation", "inwar"].includes(String(currentWar.state ?? "").toLowerCase()) &&
+          normalizeWarIdText(currentWar.warId) === normalizeWarIdText(savedMatchRevision.warId) &&
+          currentWarStartTime instanceof Date &&
+          currentWarStartTime.getTime() === savedMatchRevision.warStartTime.getTime() &&
+          normalizeChecklistClanTag(currentWar.opponentTag ?? "") ===
+            normalizeChecklistClanTag(savedMatchRevision.opponentTag) &&
+          String(currentWar.matchType ?? "UNKNOWN").toUpperCase() === savedMatchRevision.matchType &&
+          String(currentWar.outcome ?? "UNKNOWN").toUpperCase() === savedMatchRevision.outcome &&
+          Boolean(currentWar.inferredMatchType) === savedMatchRevision.inferredMatchType
+      );
+      if (!currentWarMatchesSavedRevision) {
+        console.info(
+          `[fwa-checklist-saved-revision] message_id=${message.id} result=skipped reason=saved_revision_obsolete`,
+        );
+        return false;
+      }
     }
 
     const viewType = resolveFwaMatchChecklistViewType(tracked.metadata);
