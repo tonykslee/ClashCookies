@@ -83,10 +83,10 @@ function sameIdentity(input: {
   warStartTime: Date;
   warId: number | null;
   row: {
-    clanTag?: string | null;
-    opponentTag?: string | null;
-    warStartTime?: Date | null;
-    warId?: number | null;
+    clanTag: string | null;
+    opponentTag: string | null;
+    warStartTime: Date | null;
+    warId: number | null;
   };
 }): boolean {
   return (
