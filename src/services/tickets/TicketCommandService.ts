@@ -242,6 +242,11 @@ export class TicketCommandService {
    * `handleMessage` makes, without running anything.
    */
   async listAvailable(guild: Guild, userId: string, ticket: Ticket): Promise<TicketCommand[]> {
+    return (await this.listForHelp(guild, userId, ticket)).filter((entry) => entry.allowed).map((entry) => entry.command);
+  }
+
+  /** Purpose: expose only ticket-applicable shortcut triggers and the same per-command role decision for safe help output. */
+  async listForHelp(guild: Guild, userId: string, ticket: Ticket): Promise<Array<{ command: TicketCommand; allowed: boolean }>> {
     const commands = await this.db.ticketCommand.findMany({ where: { guildId: guild.id }, orderBy: { trigger: "asc" } });
     const eligible = commands.filter(
       (command) =>
@@ -253,7 +258,7 @@ export class TicketCommandService {
     if (eligible.length === 0) return [];
     const member = await guild.members.fetch({ user: userId, force: true }).catch(() => null);
     if (!member) return [];
-    return eligible.filter((command) => this.rolesAllow(member, ticket, command));
+    return eligible.map((command) => ({ command, allowed: this.rolesAllow(member, ticket, command) }));
   }
 
   /** Purpose: the command's role restriction against the member's current roles. */

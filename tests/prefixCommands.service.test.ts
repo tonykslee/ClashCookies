@@ -37,11 +37,13 @@ function fakeClans(rows: Array<Record<string, any>>) {
   return {
     findMany: vi.fn(async (args: any) => {
       const short = args?.where?.shortName;
-      return rows.filter((row) => {
+      const filtered = rows.filter((row) => {
         if (short?.equals) return String(row.shortName ?? "").toLowerCase() === String(short.equals).toLowerCase();
         if (short && "not" in short) return row.shortName !== null;
         return true;
       });
+      const skip = args?.skip ?? 0;
+      return args?.take === undefined ? filtered.slice(skip) : filtered.slice(skip, skip + args.take);
     }),
   };
 }
@@ -108,6 +110,7 @@ describe("prefix parsing", () => {
     ["!th19", { kind: "layout", townhall: 19 }],
     ["  !th15  ", { kind: "layout", townhall: 15 }],
     ["!help", { kind: "help" }],
+    ["!help 2", { kind: "help", page: 2 }],
     ["!welcomeRR", { kind: "welcome", abbreviation: "RR" }],
     ["!rr", { kind: "clan", token: "rr" }],
     ["!rd2", { kind: "clan", token: "rd2" }],
@@ -488,7 +491,7 @@ describe("custom ticket commands", () => {
 });
 
 describe("!help", () => {
-  it("lists only what the member can use here, including clan and applicable ticket shortcuts", async () => {
+  it("lists built-ins and current-ticket triggers with access labels for staff and administrators", async () => {
     const { type, sent, tickets, guild, welcomeTemplate, events } = await setup();
     await welcomeTemplate();
     await tickets.save(guild, "!hi", { response: "hello" });
@@ -496,14 +499,15 @@ describe("!help", () => {
     await tickets.save(guild, "!later", { action: "delayed-close", closeAfterMinutes: 60 });
     await type("!help", STAFF);
     const staffText = sent().map((payload: any) => payload.content).join("\n");
-    expect(staffText).toContain("`!help`");
-    expect(staffText).not.toContain("!th10");
-    expect(staffText).not.toContain("`!rr`");
+    expect(staffText).toContain("`!help [page]`");
+    expect(staffText).toContain("`!th10` to `!th19`");
+    expect(staffText).toContain("No permission");
+    expect(staffText).toContain("`!rr` - Rising Dawn · No permission");
     expect(staffText).toContain("`!welcomeRR`");
-    expect(staffText).toContain("`!hi` - posts a saved reply");
-    expect(staffText).toContain("`!ct` - closes the ticket after 180 min");
-    expect(staffText).toContain("`!ct 30m`");
-    expect(staffText).toContain("`!later` - closes the ticket after 60 min unless cancelled.");
+    expect(staffText).toContain("`!hi` - posts a saved reply · Available");
+    expect(staffText).toContain("`!ct` - closes after 180 min");
+    expect(staffText).toContain("optional duration such as !ct 30m or !ct 2h");
+    expect(staffText).toContain("`!later` - closes after 60 min unless cancelled");
     expect(staffText).not.toContain("!later 30m");
     expect(staffText).not.toContain("!welcome`");
 
@@ -515,24 +519,74 @@ describe("!help", () => {
     expect(events.every((event) => event.family === "help" && event.outcome === "success")).toBe(true);
   });
 
-  it("hides ticket commands from a member outside the ticket's staff and from other channels", async () => {
-    const { type, sent, tickets, guild, ordinary } = await setup();
-    await tickets.save(guild, "!hi", { response: "hello" });
+  it("shows denied ticket triggers to a current-ticket member, but no private trigger or template outside a ticket", async () => {
+    const { type, sent, tickets, guild, ordinary, welcomeTemplate, channel } = await setup();
+    await welcomeTemplate();
+    await tickets.save(guild, "!hi", { response: "PRIVATE RESPONSE TEXT" });
+    await tickets.save(guild, "!ct", { action: "delayed-close" });
     await type("!help", STRANGER);
-    expect(sent()[0].content).not.toContain("!hi");
+    expect(sent()[0].content).toContain("`!hi` - posts a saved reply · No permission");
+    expect(sent()[0].content).toContain("`!ct`");
+    expect(JSON.stringify(sent())).not.toContain("PRIVATE RESPONSE TEXT");
+    expect(JSON.stringify(sent())).not.toContain("roleIds");
+    expect(JSON.stringify(sent())).not.toContain(STAFF_ROLE_ID);
+    channel.send.mockClear();
     await type("!help", ADMIN, { channel: ordinary });
-    expect(sent(ordinary)[0].content).not.toContain("!hi");
+    const publicHelp = sent(ordinary)[0].content;
+    expect(publicHelp).toContain("Ticket only");
+    expect(publicHelp).toContain("`!ct` - schedule ticket close · Ticket only");
+    expect(publicHelp).toContain("`!welcome<CLAN>` - post a configured ticket welcome · Ticket only");
+    expect(publicHelp).not.toContain("`!hi`");
+    expect(publicHelp).not.toContain("!welcomeRR");
+    expect(publicHelp).not.toContain("!welcome-template");
+    expect(JSON.stringify(sent(ordinary))).not.toContain("PRIVATE RESPONSE TEXT");
+    expect(sent().every((payload: any) => payload.allowedMentions?.parse?.length === 0)).toBe(true);
   });
 
-  it("flags unavailable clan shortcuts and paginates a long list", async () => {
-    const many = Array.from({ length: 120 }, (_, index) => ({ tag: `#T${index}`, name: `Clan number ${index} with a long display name`, shortName: `c${index}`, mailChannelId: null }));
-    const { type, sent } = await setup({ clans: [...many, { ...RR, shortName: "dup" }, { ...RR, shortName: "DUP" }] });
+  it("marks a public clan shortcut shadowed by a private ticket command as unavailable configuration", async () => {
+    const { type, sent, tickets, guild, ordinary } = await setup();
+    await tickets.save(guild, "!rr", { response: "PRIVATE COMPETING REPLY" });
+    await type("!help", ADMIN, { channel: ordinary });
+    const publicHelp = sent(ordinary)[0].content;
+    expect(publicHelp).toContain("`!rr` - Unavailable configuration");
+    expect(publicHelp).not.toContain("`!rr` - Rising Dawn · Available");
+    expect(publicHelp).not.toContain("PRIVATE COMPETING REPLY");
+    expect(publicHelp).not.toContain("also a ticket command");
+  });
+
+  it("labels family-policy denials without changing ticket execution authorization", async () => {
+    const { type, sent, tickets, guild, permissions, channel } = await setup();
+    await tickets.save(guild, "!ct", { action: "delayed-close" });
+    await permissions.removeRoleAccess("prefix:ticket", GUILD_ID, GUILD_ID);
+    await type("!help", STAFF);
+    expect(sent()[0].content).toContain("`!ct`");
+    expect(sent()[0].content).toContain("No permission");
+    channel.send.mockClear();
+    await type("!ct", STAFF);
+    expect(channel.send).not.toHaveBeenCalled();
+    expect((await tickets.find(GUILD_ID, "!ct"))?.closeAfterMinutes).toBe(180);
+  });
+
+  it("flags unavailable clan shortcuts and makes every long-list page reachable with bounded sends", async () => {
+    const many = Array.from({ length: 230 }, (_, index) => ({ tag: `#T${index}`, name: `Clan number ${index} with a long display name`, shortName: `c${index}`, mailChannelId: null }));
+    const { type, sent, channel } = await setup({ clans: [...many, { ...RR, shortName: "dup" }, { ...RR, shortName: "DUP" }] });
     await type("!help", ADMIN);
-    const messages = sent();
-    expect(messages.length).toBeGreaterThan(1);
-    expect(messages.length).toBeLessThanOrEqual(3);
-    expect(messages.every((payload: any) => payload.content.length <= 2000)).toBe(true);
-    expect(messages.map((payload: any) => payload.content).join("\n")).toContain("`!dup`: shared by more than one tracked clan");
+    const pages = [sent()[0].content];
+    const pageCount = Number(/Page 1\/(\d+)/.exec(pages[0])?.[1]);
+    expect(pageCount).toBeGreaterThan(1);
+    expect(pageCount).toBeLessThanOrEqual(20);
+    for (let page = 2; page <= pageCount; page += 1) {
+      channel.send.mockClear();
+      await type(`!help ${page}`, ADMIN);
+      expect(sent().length).toBe(1); // one message per invocation
+      expect(sent()[0].allowedMentions).toEqual({ parse: [] });
+      pages.push(sent()[0].content);
+    }
+    expect(pages.every((content) => content.length <= 2000)).toBe(true);
+    expect(pages.join("\n")).toContain("`!dup` - Unavailable configuration: shared by more than one tracked clan");
+    expect(pages.join("\n")).toContain("`!c119` - Unavailable configuration:");
+    expect(pages.join("\n")).toContain("`!c229` - Unavailable configuration:");
+    expect(pages.every((content) => !content.includes("@everyone"))).toBe(true);
   });
 
   it("respects the help policy", async () => {
@@ -694,7 +748,7 @@ describe("soft-closed tickets", () => {
     const help = sent().map((payload: any) => payload.content).join("\n");
     expect(help).toContain("`!ct`");
     expect(help).not.toContain("`!hi`");
-    expect(help).not.toContain("!welcomeRR");
+    expect(help).toContain("`!welcomeRR` - post the configured welcome message · Ticket only (open ticket required)");
 
     channel.send.mockClear();
     await type("!hi", STAFF); // plain replies stay off while closed
@@ -822,7 +876,7 @@ describe("review corrections: audit completeness and privacy", () => {
 
 describe("review corrections: help matches execution", () => {
   it("lists every shortcut it cannot run, with the reason the command itself would give", async () => {
-    const { type, sent, welcomeTemplate, tickets, guild, events } = await setup({
+    const { type, sent, welcomeTemplate, tickets, guild, events, channel } = await setup({
       clans: [
         RR,
         { tag: "#PQL0289", name: "No Mail", shortName: "NM", mailChannelId: null },
@@ -837,15 +891,14 @@ describe("review corrections: help matches execution", () => {
     await type("!help", ADMIN);
     const text = sent().map((payload: any) => payload.content).join("\n");
     expect(text).toContain("`!welcomeRR`");
-    expect(text).toContain("`!welcomeNM`: ");
-    expect(text).toContain("no usable mail channel");
-    expect(text).toContain("`!tw`: shared by more than one tracked clan");
-    expect(text).toContain("`!welcomeTW`: More than one tracked clan");
-    expect(text).toContain("`!ct`: also a ticket command");
-    expect(text).toContain("`!bad name`: the short name is reserved");
+    expect(text).toContain("`!welcomeNM` - post the configured welcome message · Unavailable configuration");
+    expect(text).toContain("`!tw` - Unavailable configuration: shared by more than one tracked clan");
+    expect(text).toContain("`!welcomeTW` - post the configured welcome message · Unavailable configuration");
+    expect(text).toContain("`!ct` - Unavailable configuration");
+    expect(text).toContain("`!bad name` - Unavailable configuration: the short name is reserved");
 
     // Running the same shortcuts gives the same answers.
-    sent().length = 0;
+    channel.send.mockClear();
     await type("!welcomeNM", ADMIN);
     expect(sent()[0].content).toContain("no usable mail channel");
     expect(events.at(-1)).toMatchObject({ reason: "no_mail_channel" });
@@ -856,7 +909,7 @@ describe("review corrections: help matches execution", () => {
     await type("!help", ADMIN);
     const text = sent().map((payload: any) => payload.content).join("\n");
     expect(text).not.toContain("**Welcome**");
-    expect(text).toContain("`!welcomeRR`: No welcome message is configured");
+    expect(text).toContain("`!welcomeRR` - post the configured welcome message · Unavailable configuration");
   });
 
   it("explains a template limited to other ticket types", async () => {
@@ -864,7 +917,7 @@ describe("review corrections: help matches execution", () => {
     await welcomeTemplate();
     restrictToOtherType(db, "!welcome-template");
     await type("!help", ADMIN);
-    expect(sent().map((payload: any) => payload.content).join("\n")).toContain("limited to other ticket types");
+    expect(sent().map((payload: any) => payload.content).join("\n")).toContain("`!welcomeRR` - post the configured welcome message · No permission");
   });
 });
 
@@ -956,7 +1009,7 @@ describe("review corrections: shadowed legacy commands are not advertised", () =
 
 describe("Rising Dawn welcome template in the docs", () => {
   const docs = readFileSync("docs/ticket-shortcuts-and-search.md", "utf8");
-  const block = /Copy-ready Rising Dawn template[^\n]*\n\n```\n([\s\S]*?)\n```/.exec(docs)?.[1] ?? "";
+  const block = (/Copy-ready Rising Dawn template[^\n]*\r?\n\r?\n```\r?\n([\s\S]*?)\r?\n```/.exec(docs)?.[1] ?? "").replace(/\r\n/g, "\n");
 
   it("is complete, saves as the template, and renders the owner's wording", async () => {
     expect(block).toContain("See you on the other side!");
