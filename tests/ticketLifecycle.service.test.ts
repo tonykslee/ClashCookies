@@ -106,11 +106,16 @@ async function arrange() {
       },
       permissionsFor: () => new PermissionsBitField(PermissionsBitField.All),
       send: vi.fn(async (payload: any) => {
-        const message = {
+        const message: any = {
           id: String(BigInt(id) + BigInt(1000 + messages.length)),
           author: { id: BOT_ID },
           embeds: payload.embeds.map((embed: any) => embed.toJSON()),
           payload,
+          pinned: false,
+          pin: vi.fn(async () => {
+            message.pinned = true;
+            return message;
+          }),
         };
         messages.push(message);
         return message;
@@ -210,6 +215,15 @@ describe("ticket opening", () => {
       openingMessageId: created[0].history[0].id,
       workClaimToken: null,
     });
+    const botOverwrite = options.permissionOverwrites.find((entry: any) => entry.id === BOT_ID);
+    expect(botOverwrite.allow).toContain(PermissionFlagsBits.PinMessages);
+    expect(
+      options.permissionOverwrites
+        .filter((entry: any) => entry.id !== BOT_ID)
+        .flatMap((entry: any) => entry.allow ?? []),
+    ).not.toContain(PermissionFlagsBits.PinMessages);
+    expect(created[0].history[0].pin).toHaveBeenCalledTimes(1);
+    expect(created[0].history[0].id).toBe(tickets[0].openingMessageId);
   });
 
   it("posts the configured content, artwork, claim button and only the configured pings", async () => {
@@ -401,10 +415,11 @@ describe("ticket opening", () => {
     expect(json[1]).toMatchObject({ title: "Rules", description: "Be kind, alice", color: 0x5865f2 });
     expect(json[2]).toEqual({ image: { url: "https://example.com/banner.png" }, footer: { text: "Ticket #1" } });
     expect(tickets[0].status).toBe("OPEN");
+    expect(posted[0].pin).toHaveBeenCalledTimes(1);
   });
 
   it("opens a type that has only configured embeds, colored from the guild default, with legacy text unused", async () => {
-    const { db, config, guild, lifecycle, request, created, tickets } = await arrange();
+    const { db, config, lifecycle, request, created, tickets } = await arrange();
     const embeds = new TicketEmbedService(db);
     await embeds.add(GUILD_ID, "support", { imageUrl: "https://example.com/apply.png" });
     await embeds.add(GUILD_ID, "support", { title: "Apply", description: "Read", colorHex: "#112233", thumbnailUrl: "https://example.com/t.png" });
@@ -463,6 +478,94 @@ describe("ticket opening", () => {
 
     expect(created[0].history).toHaveLength(1);
     expect(tickets[0]).toMatchObject({ status: "OPEN", openingMessageId: created[0].history[0].id });
+  });
+
+  it("recovery records the same already-pinned opening message without requesting another pin", async () => {
+    const { service, advance, request, client, created, tickets } = await arrange();
+    await service().open(request());
+    const opening = created[0].history[0];
+    expect(opening.pinned).toBe(true);
+
+    Object.assign(tickets[0], { status: "PROVISIONING", openingMessageId: null, openingRequestedAt: new Date() });
+    advance(10 * MINUTE);
+    await service().recoverPending(client);
+
+    expect(created[0].history).toHaveLength(1);
+    expect(opening.pin).toHaveBeenCalledTimes(1);
+    expect(tickets[0]).toMatchObject({ status: "OPEN", openingMessageId: opening.id });
+  });
+
+  it("leaves the ticket open and does not retry or duplicate the intro when pinning is rejected", async () => {
+    const { lifecycle, request, guild, created, tickets } = await arrange();
+    const create = guild.channels.create;
+    guild.channels.create = vi.fn(async (options: any) => {
+      const channel = await create(options);
+      const send = channel.send;
+      channel.send = vi.fn(async (payload: any) => {
+        const message = await send(payload);
+        message.pin.mockRejectedValue(refused(50013, 403));
+        return message;
+      });
+      return channel;
+    });
+
+    const first = await lifecycle.open(request());
+    await Promise.resolve();
+    const repeated = await lifecycle.open(request());
+
+    expect(first).toMatchObject({ outcome: "opened", channelId: created[0].id });
+    expect(repeated).toMatchObject({ outcome: "existing", channelId: created[0].id });
+    expect(tickets[0].status).toBe("OPEN");
+    expect(created[0].history).toHaveLength(1);
+    expect(created[0].history[0].pin).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not wait for a stalled pin request before opening the ticket", async () => {
+    const { lifecycle, request, guild, created, tickets } = await arrange();
+    const create = guild.channels.create;
+    guild.channels.create = vi.fn(async (options: any) => {
+      const channel = await create(options);
+      const send = channel.send;
+      channel.send = vi.fn(async (payload: any) => {
+        const message = await send(payload);
+        message.pin.mockImplementation(() => new Promise(() => undefined));
+        return message;
+      });
+      return channel;
+    });
+
+    const result = await Promise.race([
+      lifecycle.open(request()),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 250)),
+    ]);
+
+    expect(result).toMatchObject({ outcome: "opened", channelId: created[0].id });
+    expect(tickets[0].status).toBe("OPEN");
+    expect(created[0].history).toHaveLength(1);
+    expect(created[0].history[0].pin).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens the ticket without pinning when the bot lacks effective pin permission", async () => {
+    const { lifecycle, request, guild, created, tickets } = await arrange();
+    const create = guild.channels.create;
+    guild.channels.create = vi.fn(async (options: any) => {
+      const channel = await create(options);
+      channel.permissionsFor = () =>
+        new PermissionsBitField([
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.EmbedLinks,
+          PermissionFlagsBits.ReadMessageHistory,
+        ]);
+      return channel;
+    });
+
+    const result = await lifecycle.open(request());
+
+    expect(result).toMatchObject({ outcome: "opened", channelId: created[0].id });
+    expect(tickets[0].status).toBe("OPEN");
+    expect(created[0].history).toHaveLength(1);
+    expect(created[0].history[0].pin).not.toHaveBeenCalled();
   });
 
   it("grants itself Mention Everyone only when the configured pings need it", async () => {
