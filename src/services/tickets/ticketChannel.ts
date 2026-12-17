@@ -99,7 +99,6 @@ export function buildTicketOverwrites(input: {
       allow: [
         ...PARTICIPANT_PERMISSIONS,
         PermissionFlagsBits.ManageChannels,
-        PermissionFlagsBits.PinMessages,
         ...(input.botMentionsEveryone ? [PermissionFlagsBits.MentionEveryone] : []),
       ],
     },

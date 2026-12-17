@@ -215,12 +215,8 @@ describe("ticket opening", () => {
       openingMessageId: created[0].history[0].id,
       workClaimToken: null,
     });
-    const botOverwrite = options.permissionOverwrites.find((entry: any) => entry.id === BOT_ID);
-    expect(botOverwrite.allow).toContain(PermissionFlagsBits.PinMessages);
     expect(
-      options.permissionOverwrites
-        .filter((entry: any) => entry.id !== BOT_ID)
-        .flatMap((entry: any) => entry.allow ?? []),
+      options.permissionOverwrites.flatMap((entry: any) => entry.allow ?? []),
     ).not.toContain(PermissionFlagsBits.PinMessages);
     expect(created[0].history[0].pin).toHaveBeenCalledTimes(1);
     expect(created[0].history[0].id).toBe(tickets[0].openingMessageId);
@@ -566,6 +562,36 @@ describe("ticket opening", () => {
     expect(tickets[0].status).toBe("OPEN");
     expect(created[0].history).toHaveLength(1);
     expect(created[0].history[0].pin).not.toHaveBeenCalled();
+  });
+
+  it("opens when Discord rejects create overwrites that grant unheld Pin Messages", async () => {
+    const { lifecycle, request, guild, created, tickets } = await arrange();
+    const create = guild.channels.create;
+    const botPermissions = new PermissionsBitField([
+      PermissionFlagsBits.ViewChannel,
+      PermissionFlagsBits.SendMessages,
+      PermissionFlagsBits.EmbedLinks,
+      PermissionFlagsBits.ReadMessageHistory,
+    ]);
+    guild.channels.create = vi.fn(async (options: any) => {
+      const grantsPinMessages = options.permissionOverwrites.some((entry: any) =>
+        (entry.allow ?? []).includes(PermissionFlagsBits.PinMessages),
+      );
+      if (!botPermissions.has(PermissionFlagsBits.PinMessages) && grantsPinMessages) {
+        throw refused(50013, 403);
+      }
+      const channel = await create(options);
+      channel.permissionsFor = () => botPermissions;
+      return channel;
+    });
+
+    const result = await lifecycle.open(request());
+
+    expect(result).toMatchObject({ outcome: "opened", channelId: created[0].id });
+    expect(tickets[0]).toMatchObject({ status: "OPEN", openingMessageId: created[0].history[0].id });
+    expect(created[0].history).toHaveLength(1);
+    expect(created[0].history[0].pin).not.toHaveBeenCalled();
+    expect(guild.channels.create).toHaveBeenCalledTimes(1);
   });
 
   it("grants itself Mention Everyone only when the configured pings need it", async () => {
