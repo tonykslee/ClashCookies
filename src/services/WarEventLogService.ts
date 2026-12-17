@@ -5059,8 +5059,7 @@ export class WarEventLogService {
       nextMatchType = frozenEndedWarContext.matchType ?? sub.matchType;
       nextInferredMatchType = sub.inferredMatchType;
       nextWarStartFwaPoints = sub.warStartFwaPoints;
-      nextWarEndFwaPoints =
-        frozenEndedWarContext.pointsAfterWar ?? sub.warEndFwaPoints;
+      nextWarEndFwaPoints = frozenEndedWarContext.pointsAfterWar;
       nextClanStars = sub.clanStars;
       nextOpponentStars = sub.opponentStars;
     };
@@ -5800,14 +5799,13 @@ export class WarEventLogService {
       ) {
         nextWarStartFwaPoints = before;
       }
-      nextWarEndFwaPoints =
-        this.computeExpectedWarEndPoints({
-          matchType: nextMatchType,
-          before,
-          finalResult,
-          outcome: normalizeOutcome(nextOutcome),
-          teamSize: nextTeamSize,
-        }) ?? sub.warEndFwaPoints;
+      nextWarEndFwaPoints = this.computeExpectedWarEndPoints({
+        matchType: nextMatchType,
+        before,
+        finalResult,
+        outcome: normalizeOutcome(nextOutcome),
+        teamSize: nextTeamSize,
+      });
     }
     if (freezeEndedWarMatchDecision) {
       restoreFrozenEndedWarContext();
@@ -7186,14 +7184,13 @@ export class WarEventLogService {
         warStartFwaPoints: payloadForDelivery.warStartFwaPoints,
         fwaPoints: payloadForDelivery.fwaPoints,
       });
-      const canonicalWarEndFwaPoints =
-        this.computeExpectedWarEndPoints({
-          matchType: payloadForDelivery.matchType,
-          before: canonicalBeforePoints,
-          finalResult: canonicalFinalResult,
-          outcome: normalizeOutcome(payloadForDelivery.outcome),
-          teamSize: payloadForDelivery.teamSize ?? null,
-        }) ?? payloadForDelivery.warEndFwaPoints;
+      const canonicalWarEndFwaPoints = this.computeExpectedWarEndPoints({
+        matchType: payloadForDelivery.matchType,
+        before: canonicalBeforePoints,
+        finalResult: canonicalFinalResult,
+        outcome: normalizeOutcome(payloadForDelivery.outcome),
+        teamSize: payloadForDelivery.teamSize ?? null,
+      });
       payloadForDelivery = {
         ...payloadForDelivery,
         warEndFwaPoints: canonicalWarEndFwaPoints,
