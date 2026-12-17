@@ -448,7 +448,8 @@ class StandardCiWorkflowTests(unittest.TestCase):
             self.assertIn(f"if: steps.changes.outputs.run_full == 'true' && !({DEV_PR_CONDITION})\n", steps[name], name)
         self.assertIn(f"if: steps.changes.outputs.run_full == 'true' && {DEV_PR_CONDITION}\n", steps[PARALLEL_STEP])
         self.assertIn("npm run test\n", steps["Test"])
-        self.assertNotIn("CI_VITEST_EXCLUDE", steps["Test"])
+        self.assertIn(f"CI_VITEST_EXCLUDE: {DOCKER_TEST}", steps["Test"])
+        self.assertIn("process.env.CI_VITEST_EXCLUDE", (ROOT / "vitest.config.ts").read_text(encoding="utf-8"))
 
     def test_docker_lifecycle_job_still_runs_the_excluded_docker_test(self):
         step = ci_jobs()["docker-lifecycle"][1]["Run production wrapper lifecycle tests"]
@@ -457,6 +458,50 @@ class StandardCiWorkflowTests(unittest.TestCase):
         self.assertIn("if: steps.changes.outputs.run_full == 'true'\n", step)
         self.assertNotIn("CI_VITEST_EXCLUDE", step)
         self.assertIn("process.env.CI_VITEST_EXCLUDE", (ROOT / "vitest.config.ts").read_text(encoding="utf-8"))
+
+    def test_docker_suite_is_excluded_from_general_runs_and_kept_for_full_event_profiles(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        checks = ci_jobs()["checks"][1]
+        docker = ci_jobs()["docker-lifecycle"][1]
+        self.assertRegex(
+            workflow,
+            r"(?ms)^  push:\n    branches:\n      - dev\n      - main\n  pull_request:\n    branches:\n      - dev\n      - main\n",
+        )
+        self.assertIn(f"CI_VITEST_EXCLUDE: {DOCKER_TEST}", checks["Test"])
+        self.assertIn(f"excluded=\"{DOCKER_TEST}\"", checks[PARALLEL_STEP])
+        self.assertIn("process.env.CI_VITEST_EXCLUDE", (ROOT / "vitest.config.ts").read_text(encoding="utf-8"))
+        for step_name in ("Acquire wrapper lifecycle test image", "Run production wrapper lifecycle tests"):
+            self.assertIn("if: steps.changes.outputs.run_full == 'true'", docker[step_name], step_name)
+
+        cases = (
+            ("feature PR to dev", {"event": "pull_request", "pr_base_ref": "dev"}, True),
+            ("dev push", {"event": "push", "ref_name": "dev"}, True),
+            ("feature PR to main", {"event": "pull_request", "pr_base_ref": "main", "pr_head_ref": "feature/example"}, True),
+            ("dev-to-main promotion PR", {
+                "event": "pull_request",
+                "pr_base_ref": "main",
+                "pr_head_ref": "dev",
+                "pr_head_sha": "b" * 40,
+                "pr_head_repository": "owner/repo",
+                "repository": "owner/repo",
+            }, False),
+            ("main push", {"event": "push", "ref_name": "main"}, True),
+        )
+        entries = [("M", ["src/helper/score.ts"])]
+        for name, context, required in cases:
+            with self.subTest(event=name):
+                if name == "dev push":
+                    with mock.patch.object(ci_validation, "_changed_entries", lambda *_args: entries), mock.patch.object(
+                        ci_validation, "_git", lambda *_args: "a" * 40,
+                    ):
+                        classified = ci_validation.classify_changes(
+                            root=Path("."), base="a" * 40, head="b" * 40, **context,
+                        )
+                else:
+                    classified = classify_entries(entries, **context)
+                self.assertEqual(classified["runFull"], required)
+                # The Docker suite is covered by its acquired-image job exactly when full Standard CI requires tests.
+                self.assertIn("if: steps.changes.outputs.run_full == 'true'", docker["Run production wrapper lifecycle tests"])
 
     def test_docker_images_are_acquired_once_and_consumed_without_fallback_pulls(self):
         ci_workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
