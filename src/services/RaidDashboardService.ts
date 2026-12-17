@@ -21,6 +21,8 @@ import {
 import { persistRaidDistrictHitHistoryFromAttackSections } from "./RaidDistrictHitHistoryService";
 import {
   estimateRaidMedals,
+  getRaidCapitalHallOffensiveMedalValue,
+  getRaidDistrictHallOffensiveMedalValue,
   type RaidMedalEstimate,
 } from "./RaidMedalEstimator";
 import { predictRaidDefenseMedalsFromDefenseLog } from "./RaidDefenseMedalEstimator";
@@ -827,6 +829,7 @@ export function resolveRaidDashboardOffensiveMedals(
 
 function buildRaidDashboardMedalEstimate(input: {
   attackSections: RaidDashboardAttackSection[];
+  attackLog: ClanCapitalRaidSeason["attackLog"];
   attacksCompleted: number | null;
   finalizedOffensiveMedals: number | null;
   isFinalized: boolean;
@@ -879,15 +882,83 @@ function buildRaidDashboardMedalEstimate(input: {
     }
   }
 
+  const offensiveEvidenceAvailable = hasUsableOffensiveMedalEvidence({
+    attackSections: input.attackSections,
+    attackLog: input.attackLog,
+    totalOffensiveAttacksUsed: input.attacksCompleted,
+  });
+
   return {
     ...estimateRaidMedals({
       destroyedDistrictHallLevels,
       destroyedCapitalHallLevels,
       totalClanOffensiveAttacksUsed: input.attacksCompleted ?? 0,
+      offensiveEvidenceAvailable,
       defensiveMedals: input.defensiveMedals,
     }),
     source: "estimated",
   };
+}
+
+function hasUsableOffensiveMedalEvidence(input: {
+  attackSections: RaidDashboardAttackSection[];
+  attackLog: ClanCapitalRaidSeason["attackLog"];
+  totalOffensiveAttacksUsed: number | null;
+}): boolean {
+  let sawAttackedEntry = false;
+  let sawKnownAttackCount = false;
+  let totalLoggedAttacks = 0;
+  let sectionIndex = 0;
+  for (const entry of input.attackLog ?? []) {
+    if (!entry || typeof entry !== "object") continue;
+    const value = entry as Record<string, unknown>;
+    const section = input.attackSections[sectionIndex++];
+    const districts = section?.districts ?? [];
+    const attacks = calculateAttackCountFromRaidLogEntry(value, districts);
+    if (attacks !== null) {
+      sawKnownAttackCount = true;
+      totalLoggedAttacks += attacks;
+    }
+    const destroyedDistrictCount = normalizeNonNegativeInt(value.districtsDestroyed);
+    const destroyedDistricts = districts.filter(
+      (district) => isDistrictFullyDestroyed(district) === true,
+    );
+    const isAttackedEntry = (attacks ?? 0) > 0 || (destroyedDistrictCount ?? 0) > 0;
+    if (!isAttackedEntry) continue;
+    sawAttackedEntry = true;
+
+    if (destroyedDistrictCount === 0) {
+      const hasPartialProgress = districts.some(
+        (district) => (district.destructionPercent ?? 0) > 0 || (district.stars ?? 0) > 0,
+      );
+      if (destroyedDistricts.length > 0 || hasPartialProgress) return false;
+      continue;
+    }
+
+    if (destroyedDistricts.length <= 0) {
+      return false;
+    }
+    if (destroyedDistricts.some((district) => !hasSupportedOffensiveHallValue(district))) {
+      return false;
+    }
+    if (destroyedDistrictCount !== null && destroyedDistricts.length < destroyedDistrictCount) {
+      return false;
+    }
+  }
+
+  const attackLogCoversRecordedAttacks =
+    !sawKnownAttackCount ||
+    input.totalOffensiveAttacksUsed === null ||
+    totalLoggedAttacks >= input.totalOffensiveAttacksUsed;
+  return sawAttackedEntry && attackLogCoversRecordedAttacks;
+}
+
+function hasSupportedOffensiveHallValue(district: RaidDashboardDistrictRow): boolean {
+  if (district.districtHallLevel === null) return false;
+  const resolveValue = isRaidCapitalPeakDistrict(district.name)
+    ? getRaidCapitalHallOffensiveMedalValue
+    : getRaidDistrictHallOffensiveMedalValue;
+  return resolveValue(district.districtHallLevel) !== null;
 }
 
 function formatRaidDashboardAverageAttacksPerCompletedRaid(value: number | null): string {
@@ -920,6 +991,12 @@ function buildRaidDashboardOverviewMedalLine(row: RaidDashboardClanRow): string 
   }
 
   const estimate = row.raidMedalEstimate ?? null;
+  if (estimate?.confidence === "insufficient_evidence" && estimate.source === "estimated") {
+    const defense = estimate.defensiveMedals === null
+      ? "—"
+      : String(capRaidMedalValue(estimate.defensiveMedals, RAID_MEDAL_DEFENSE_DISPLAY_CAP));
+    return `- 🏅 Est. Offense — (district data unavailable) | Defense ${defense}`;
+  }
   if (
     estimate?.offensiveMedalsForSixAttacks === null ||
     estimate?.offensiveMedalsForSixAttacks === undefined
@@ -948,6 +1025,12 @@ function buildRaidDashboardMedalDetailLine(row: RaidDashboardClanRow): string | 
     return null;
   }
   const estimate = row.raidMedalEstimate ?? null;
+  if (estimate?.confidence === "insufficient_evidence" && estimate.source === "estimated") {
+    const defense = estimate.defensiveMedals === null
+      ? "—"
+      : String(capRaidMedalValue(estimate.defensiveMedals, RAID_MEDAL_DEFENSE_DISPLAY_CAP));
+    return `Estimated medals: Offense — (district data unavailable) | Defense ${defense}`;
+  }
   if (estimate?.offensiveMedalsForSixAttacks === null || estimate === null) {
     return null;
   }
@@ -2038,6 +2121,7 @@ async function loadRaidDashboardRowsFromSourceRows(input: {
     );
     const raidMedalEstimate = buildRaidDashboardMedalEstimate({
       attackSections: snapshot.attackSections,
+      attackLog: snapshot.activeSeason?.attackLog,
       attacksCompleted: snapshot.counts.attacksCompleted,
       finalizedOffensiveMedals: resolveRaidDashboardOffensiveMedals(snapshot.activeSeason),
       isFinalized: isRaidSeasonFinalized(snapshot.activeSeason),

@@ -790,8 +790,8 @@ describe("RaidDashboardService", () => {
         {
           defender: { name: "Open One", tag: "#OPEN1" },
           attackCount: 24,
-          districtCount: 9,
-          districtsDestroyed: 9,
+          districtCount: 1,
+          districtsDestroyed: 1,
           districts: [
             {
               name: "Capital Hall",
@@ -805,8 +805,8 @@ describe("RaidDashboardService", () => {
         {
           defender: { name: "Open Two", tag: "#OPEN2" },
           attacksUsed: 25,
-          districtCount: 9,
-          districtsDestroyed: 9,
+          districtCount: 1,
+          districtsDestroyed: 1,
           districts: [
             {
               name: "Capital Hall",
@@ -1191,6 +1191,188 @@ describe("RaidDashboardService", () => {
     expect(overview).toContain("- 🏅 Offense 1620 | Defense 340 | Total 1960");
     expect(drilldown).toContain("Medals: Offense 1620 | Defense 340 | Total 1960");
     expect(drilldown).not.toMatch(/raw|capped|→|~/);
+  });
+
+  it.each([
+    ["missing district rows", { attackCount: 2 }],
+    ["destroyed district without a hall level", {
+      districtCount: 9,
+      districtsDestroyed: 1,
+      districts: [{ name: "Capital Peak", destructionPercent: 100, stars: 3 }],
+    }],
+    ["destroyed district at an unsupported hall level", {
+      districtCount: 9,
+      districtsDestroyed: 1,
+      districts: [{
+        name: "Capital Peak",
+        districtHallLevel: 99,
+        destructionPercent: 100,
+        stars: 3,
+      }],
+    }],
+    ["two destroyed districts with supported hall evidence for only one", {
+      attackCount: 2,
+      districtCount: 2,
+      districtsDestroyed: 2,
+      districts: [
+        { name: "Barbarian Camp", districtHallLevel: 4, destructionPercent: 100, stars: 3 },
+        { name: "Wizard Valley", destructionPercent: 100, stars: 3 },
+      ],
+    }],
+    ["sparse destroyed-district details", {
+      attackCount: 2,
+      districtCount: 9,
+      districtsDestroyed: 2,
+      districts: [
+        { name: "Barbarian Camp", districtHallLevel: 4, destructionPercent: 100, stars: 3 },
+      ],
+    }],
+    ["nonzero progress without a completed district", {
+      districtCount: 9,
+      districtsDestroyed: 0,
+      districts: [{ name: "Capital Peak", districtHallLevel: 10, destructionPercent: 25, stars: 1 }],
+    }],
+  ])("shows unavailable offense for %s instead of a false zero", async (_label, attackEntry) => {
+    prismaMock.raidTrackedClan.findMany.mockResolvedValueOnce([
+      {
+        clanTag: "2QG2C08UP",
+        name: "Alpha Raid",
+        upgrades: 2210,
+        joinType: "open",
+        createdAt: new Date("2026-05-01T00:00:00.000Z"),
+        updatedAt: new Date("2026-05-08T11:00:00.000Z"),
+      },
+    ]);
+
+    const cocService = {
+      getClanCapitalRaidSeasons: vi.fn(async () => [{
+        startTime: "2026-05-08T00:00:00.000Z",
+        endTime: "2026-05-11T00:00:00.000Z",
+        members: [{ attacks: 2 }],
+        attackLog: [attackEntry],
+        defenseLog: [],
+        defensiveReward: 45,
+      }]),
+      getClan: vi.fn(),
+    };
+
+    const rows = await listRaidDashboardRows({ cocService: cocService as any, guildId: "guild-1" });
+    const overview = buildRaidDashboardOverviewDescription(rows);
+
+    expect(rows[0]?.attacksCompleted).toBe(2);
+    expect(rows[0]?.raidMedalEstimate).toMatchObject({
+      offensiveMedalsForSixAttacks: null,
+      defensiveMedals: 45,
+      confidence: "insufficient_evidence",
+    });
+    expect(overview).toContain("Est. Offense — (district data unavailable) | Defense 45");
+    expect(overview).not.toContain("Est. Offense ~0");
+  });
+
+  it("renders offense unavailable when members report more attacks than the zero-destruction log covers", async () => {
+    prismaMock.raidTrackedClan.findMany.mockResolvedValueOnce([
+      {
+        clanTag: "2QG2C08UP",
+        name: "Alpha Raid",
+        upgrades: 2210,
+        joinType: "open",
+        createdAt: new Date("2026-05-01T00:00:00.000Z"),
+        updatedAt: new Date("2026-05-08T11:00:00.000Z"),
+      },
+    ]);
+    const cocService = {
+      getClanCapitalRaidSeasons: vi.fn(async () => [{
+        startTime: "2026-05-08T00:00:00.000Z",
+        endTime: "2026-05-11T00:00:00.000Z",
+        members: [{ attacks: 4 }],
+        attackLog: [{ attackCount: 2, districtCount: 9, districtsDestroyed: 0 }],
+        defenseLog: [],
+        defensiveReward: 45,
+      }]),
+      getClan: vi.fn(),
+    };
+
+    const rows = await listRaidDashboardRows({ cocService: cocService as any, guildId: "guild-1" });
+    const overview = buildRaidDashboardOverviewDescription(rows);
+
+    expect(rows[0]?.attacksCompleted).toBe(4);
+    expect(rows[0]?.raidMedalEstimate).toMatchObject({
+      offensiveMedalsForSixAttacks: null,
+      defensiveMedals: 45,
+      confidence: "insufficient_evidence",
+    });
+    expect(overview).toContain("Est. Offense — (district data unavailable) | Defense 45");
+    expect(overview).not.toContain("Est. Offense ~0");
+  });
+
+  it("does not infer zero from one opponent's explicit zero when another attacked opponent lacks district evidence", async () => {
+    prismaMock.raidTrackedClan.findMany.mockResolvedValueOnce([
+      {
+        clanTag: "2QG2C08UP",
+        name: "Alpha Raid",
+        upgrades: 2210,
+        joinType: "open",
+        createdAt: new Date("2026-05-01T00:00:00.000Z"),
+        updatedAt: new Date("2026-05-08T11:00:00.000Z"),
+      },
+    ]);
+    const cocService = {
+      getClanCapitalRaidSeasons: vi.fn(async () => [{
+        startTime: "2026-05-08T00:00:00.000Z",
+        endTime: "2026-05-11T00:00:00.000Z",
+        members: [{ attacks: 4 }],
+        attackLog: [
+          { attackCount: 2, districtCount: 9, districtsDestroyed: 0 },
+          { defender: { name: "Opponent Two", tag: "2OPPONENT2" }, attackCount: 2 },
+        ],
+        defenseLog: [],
+        defensiveReward: 45,
+      }]),
+      getClan: vi.fn(),
+    };
+
+    const rows = await listRaidDashboardRows({ cocService: cocService as any, guildId: "guild-1" });
+    const overview = buildRaidDashboardOverviewDescription(rows);
+
+    expect(rows[0]?.raidMedalEstimate).toMatchObject({
+      offensiveMedalsForSixAttacks: null,
+      defensiveMedals: 45,
+      confidence: "insufficient_evidence",
+    });
+    expect(overview).toContain("Est. Offense — (district data unavailable) | Defense 45");
+    expect(overview).not.toContain("Est. Offense ~0");
+  });
+
+  it("keeps a confirmed zero estimate when attack data explicitly reports no destroyed districts", async () => {
+    prismaMock.raidTrackedClan.findMany.mockResolvedValueOnce([
+      {
+        clanTag: "2QG2C08UP",
+        name: "Alpha Raid",
+        upgrades: 2210,
+        joinType: "open",
+        createdAt: new Date("2026-05-01T00:00:00.000Z"),
+        updatedAt: new Date("2026-05-08T11:00:00.000Z"),
+      },
+    ]);
+    const cocService = {
+      getClanCapitalRaidSeasons: vi.fn(async () => [{
+        startTime: "2026-05-08T00:00:00.000Z",
+        endTime: "2026-05-11T00:00:00.000Z",
+        members: [{ attacks: 2 }],
+        attackLog: [{ attackCount: 2, districtCount: 9, districtsDestroyed: 0 }],
+        defenseLog: [],
+      }]),
+      getClan: vi.fn(),
+    };
+
+    const rows = await listRaidDashboardRows({ cocService: cocService as any, guildId: "guild-1" });
+    const overview = buildRaidDashboardOverviewDescription(rows);
+
+    expect(rows[0]?.raidMedalEstimate).toMatchObject({
+      offensiveMedalsForSixAttacks: 0,
+      confidence: "partial",
+    });
+    expect(overview).toContain("Est. Offense ~0");
   });
 
   it("falls back to attack-log attacks when member totals are missing", async () => {

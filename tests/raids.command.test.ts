@@ -1017,6 +1017,49 @@ describe("/raids command", () => {
     expect(backInteraction.message.edit).not.toHaveBeenCalled();
   });
 
+  it("shows refreshed offense evidence in the visible overview after Refresh", async () => {
+    let seasonReads = 0;
+    const cocService = {
+      getClanCapitalRaidSeasons: vi.fn(async () => {
+        const currentRead = seasonReads++;
+        const hasDistrictEvidence = currentRead >= 3;
+        return [{
+          startTime: "2026-05-08T00:00:00.000Z",
+          endTime: "2026-05-11T00:00:00.000Z",
+          members: [{ attacks: 6 }],
+          attackLog: [{
+            attackCount: 6,
+            ...(hasDistrictEvidence ? { districtCount: 9, districtsDestroyed: 1 } : {}),
+            districts: hasDistrictEvidence
+              ? [{
+                  name: "Barbarian Camp",
+                  districtHallLevel: 5,
+                  attackCount: 6,
+                  destructionPercent: 100,
+                  stars: 3,
+                }]
+              : [],
+          }],
+          defenseLog: [],
+          defensiveReward: 0,
+        }];
+      }),
+      getClan: vi.fn(),
+    };
+    const interaction = makeChatInteraction({ visibility: "public" });
+
+    await Raids.run({} as any, interaction as any, cocService as any);
+    const initialPayload = interaction.editReply.mock.calls[0]?.[0] as any;
+    const initialDescription = initialPayload.embeds[0].toJSON().description as string;
+    expect(initialDescription).toContain("Est. Offense — (district data unavailable)");
+
+    const refreshInteraction = makeButtonInteraction("raids:raids-itx-1:refresh");
+    await handleRaidsButtonInteraction(refreshInteraction as any, cocService as any);
+    const refreshedPayload = refreshInteraction.editReply.mock.calls[0]?.[0] as any;
+    const refreshedDescription = refreshedPayload.embeds[0].toJSON().description as string;
+    expect(refreshedDescription).toContain("Est. Offense ~462 | Defense —");
+  });
+
   it("adds roster tags from mixed free-form input and reports invalid and duplicate tags", async () => {
     prismaMock.raidRosterMember.findMany
       .mockResolvedValueOnce([])
