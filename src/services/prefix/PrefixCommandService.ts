@@ -254,7 +254,8 @@ export class PrefixCommandService {
       // A soft-closed ticket still answers its delayed-close shortcut, so `!help` lists that one.
       if (ticket?.status !== "OPEN" && ticket?.status !== "SOFT_CLOSED") ticket = null;
     }
-    const customList = ticket ? await this.tickets.list(guild.id) : [];
+    // Read trigger names for collision parity, but render configured triggers only inside a ticket.
+    const customList = await this.tickets.list(guild.id);
     const customTriggers = new Set(customList.map((command) => command.trigger));
     const groups = await this.clanGroups();
 
@@ -266,6 +267,8 @@ export class PrefixCommandService {
       if (resolved.status === "ok") {
         const clan = (resolved as Extract<ClanShortcut, { status: "ok" }>).clan;
         links.push(`${trigger} - ${clan.name?.trim() || clan.shortName} · ${clanAllowed ? "Available" : "No permission"}`);
+      } else if (resolved.status === "conflict") {
+        links.push(`${trigger} - ${clanAllowed ? "Unavailable configuration" : "No permission"}`);
       } else links.push(`${trigger} - ${clanAllowed ? `Unavailable configuration: ${CLAN_REASONS[resolved.status as keyof typeof CLAN_REASONS]}` : "No permission"}`);
     }
     if (links.length) lines.push("**Clan links** - post the tracked clan's in-game link:", ...links);
@@ -296,7 +299,7 @@ export class PrefixCommandService {
         }
       }
     } else {
-      lines.push("**Ticket commands** - configured replies, welcome shortcuts and delayed close · Ticket only.");
+      lines.push("**Ticket only**", "`!ct` - schedule ticket close · Ticket only.", "`!welcome<CLAN>` - post a configured ticket welcome · Ticket only.");
     }
     const pages = this.helpPages(lines);
     const page = Math.min(parsed.page, pages.length);

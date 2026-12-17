@@ -534,11 +534,24 @@ describe("!help", () => {
     await type("!help", ADMIN, { channel: ordinary });
     const publicHelp = sent(ordinary)[0].content;
     expect(publicHelp).toContain("Ticket only");
+    expect(publicHelp).toContain("`!ct` - schedule ticket close · Ticket only");
+    expect(publicHelp).toContain("`!welcome<CLAN>` - post a configured ticket welcome · Ticket only");
     expect(publicHelp).not.toContain("`!hi`");
-    expect(publicHelp).not.toContain("`!ct`");
     expect(publicHelp).not.toContain("!welcomeRR");
+    expect(publicHelp).not.toContain("!welcome-template");
     expect(JSON.stringify(sent(ordinary))).not.toContain("PRIVATE RESPONSE TEXT");
     expect(sent().every((payload: any) => payload.allowedMentions?.parse?.length === 0)).toBe(true);
+  });
+
+  it("marks a public clan shortcut shadowed by a private ticket command as unavailable configuration", async () => {
+    const { type, sent, tickets, guild, ordinary } = await setup();
+    await tickets.save(guild, "!rr", { response: "PRIVATE COMPETING REPLY" });
+    await type("!help", ADMIN, { channel: ordinary });
+    const publicHelp = sent(ordinary)[0].content;
+    expect(publicHelp).toContain("`!rr` - Unavailable configuration");
+    expect(publicHelp).not.toContain("`!rr` - Rising Dawn · Available");
+    expect(publicHelp).not.toContain("PRIVATE COMPETING REPLY");
+    expect(publicHelp).not.toContain("also a ticket command");
   });
 
   it("labels family-policy denials without changing ticket execution authorization", async () => {
@@ -881,7 +894,7 @@ describe("review corrections: help matches execution", () => {
     expect(text).toContain("`!welcomeNM` - post the configured welcome message · Unavailable configuration");
     expect(text).toContain("`!tw` - Unavailable configuration: shared by more than one tracked clan");
     expect(text).toContain("`!welcomeTW` - post the configured welcome message · Unavailable configuration");
-    expect(text).toContain("`!ct` - Unavailable configuration:");
+    expect(text).toContain("`!ct` - Unavailable configuration");
     expect(text).toContain("`!bad name` - Unavailable configuration: the short name is reserved");
 
     // Running the same shortcuts gives the same answers.
