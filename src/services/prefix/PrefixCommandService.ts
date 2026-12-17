@@ -31,8 +31,7 @@ type ClanRow = Pick<TrackedClan, "tag" | "name" | "shortName" | "mailChannelId">
 type Sendable = { send: (payload: any) => Promise<unknown> };
 
 const DISCORD_MESSAGE_LIMIT = 2000;
-const HELP_CHUNK = 1900;
-const HELP_MAX_MESSAGES = 3;
+const HELP_PAGE_SIZE = 1900;
 
 export class PrefixCommandService {
   constructor(
@@ -68,7 +67,7 @@ export class PrefixCommandService {
     if (context && parsed) {
       try {
         if (parsed.kind === "layout") return await this.layout(context, parsed);
-        if (parsed.kind === "help") return await this.help(context);
+        if (parsed.kind === "help") return await this.help(context, parsed);
         if (parsed.kind === "welcome") {
           const clans = await this.clansFor(parsed.abbreviation);
           if (clans.length > 0) return await this.welcome(context, parsed, clans);
@@ -238,18 +237,16 @@ export class PrefixCommandService {
 
   // ---- help -----------------------------------------------------------------------------------
 
-  /** Purpose: `!help`: the commands this member can use here, using the same eligibility rules as running them. Nothing is silently omitted: unavailable shortcuts are listed with why. */
-  private async help(context: Context): Promise<void> {
+  /** Purpose: `!help [page]`: list built-ins and safe current-ticket triggers, with execution-equivalent access labels. */
+  private async help(context: Context, parsed: Extract<ParsedPrefixCommand, { kind: "help" }>): Promise<void> {
     const { message, guild } = context;
     const member = await this.memberOf(context);
     if (!member) return this.record(context, "help", "failure", "member_unavailable");
     if (!(await this.allows(guild, member, "prefix:help"))) return this.record(context, "help", "denied", "policy");
 
-    const lines = ["**Dusk `!` commands**", "`!help` - list the commands you can use here."];
-    const unavailable: string[] = [];
-    if (await this.allows(guild, member, "prefix:layout")) {
-      lines.push("`!th10` to `!th19` - the current RISINGDAWN FWA base link for that Town Hall.");
-    }
+    const lines = ["**Dusk `!` commands**", "`!help [page]` - list commands and move through longer lists."];
+    const layoutAllowed = await this.allows(guild, member, "prefix:layout");
+    lines.push("**Layouts**", `\`!th10\` to \`!th19\` - current RISINGDAWN FWA base link for that Town Hall. · ${layoutAllowed ? "Available" : "No permission"}`);
 
     let ticket: Ticket | null = null;
     if (isTicketOpeningEnabled(this.env)) {
@@ -257,79 +254,79 @@ export class PrefixCommandService {
       // A soft-closed ticket still answers its delayed-close shortcut, so `!help` lists that one.
       if (ticket?.status !== "OPEN" && ticket?.status !== "SOFT_CLOSED") ticket = null;
     }
+    // Read trigger names for collision parity, but render configured triggers only inside a ticket.
     const customList = await this.tickets.list(guild.id);
     const customTriggers = new Set(customList.map((command) => command.trigger));
     const groups = await this.clanGroups();
 
-    if (await this.allows(guild, member, "prefix:clan")) {
-      const links: string[] = [];
-      for (const group of groups) {
-        const resolved = group.problem ? { status: group.problem } : this.clanShortcut(group.rows, customTriggers);
-        if (resolved.status === "ok") {
-          const clan = (resolved as Extract<ClanShortcut, { status: "ok" }>).clan;
-          links.push(`\`!${group.token}\` - ${clan.name?.trim() || clan.shortName}`);
-        } else unavailable.push(`\`!${group.token}\`: ${CLAN_REASONS[resolved.status as keyof typeof CLAN_REASONS]}`);
-      }
-      if (links.length > 0) lines.push("**Clan links** - post the clan's in-game link:", ...links);
+    const clanAllowed = await this.allows(guild, member, "prefix:clan");
+    const links: string[] = [];
+    for (const group of groups) {
+      const resolved = group.problem ? { status: group.problem } : this.clanShortcut(group.rows, customTriggers);
+      const trigger = `\`!${group.token}\``;
+      if (resolved.status === "ok") {
+        const clan = (resolved as Extract<ClanShortcut, { status: "ok" }>).clan;
+        links.push(`${trigger} - ${clan.name?.trim() || clan.shortName} · ${clanAllowed ? "Available" : "No permission"}`);
+      } else if (resolved.status === "conflict") {
+        links.push(`${trigger} - ${clanAllowed ? "Unavailable configuration" : "No permission"}`);
+      } else links.push(`${trigger} - ${clanAllowed ? `Unavailable configuration: ${CLAN_REASONS[resolved.status as keyof typeof CLAN_REASONS]}` : "No permission"}`);
     }
+    if (links.length) lines.push("**Clan links** - post the tracked clan's in-game link:", ...links);
 
     if (ticket) {
       const isAdministrator = member.permissions.has(PermissionFlagsBits.Administrator);
       const staff = isAdministrator || ticket.staffRoleIds.some((roleId) => member.roles.cache.has(roleId));
-      if (staff && ticket.status === "OPEN" && (await this.allows(guild, member, "prefix:welcome"))) {
-        const template = customList.find((command) => command.trigger === WELCOME_TEMPLATE_TRIGGER) ?? null;
-        const welcomes: string[] = [];
-        for (const group of groups) {
-          if (group.problem) continue; // unusable short names are reported with the clan links
-          const status = await this.welcomeStatus(guild, ticket, template, group.rows);
-          const trigger = `!welcome${group.token.toUpperCase()}`;
-          if (status.ok) welcomes.push(`\`${trigger}\``);
-          else unavailable.push(`\`${trigger}\`: ${status.message}`);
-        }
-        if (welcomes.length > 0) {
-          lines.push("**Welcome** - post the welcome message for a clan, then remove your command:", welcomes.join(" "));
+      const welcomeAllowed = await this.allows(guild, member, "prefix:welcome");
+      const template = customList.find((command) => command.trigger === WELCOME_TEMPLATE_TRIGGER) ?? null;
+      const welcomes: string[] = [];
+      for (const group of groups) {
+        if (group.problem) continue;
+        const status = await this.welcomeStatus(guild, ticket, template, group.rows);
+        const trigger = `\`!welcome${group.token.toUpperCase()}\``;
+        const access = !welcomeAllowed || !staff ? "No permission" : ticket.status !== "OPEN" ? "Ticket only (open ticket required)" : status.ok ? "Available" : status.denied ? "No permission" : "Unavailable configuration";
+        welcomes.push(`${trigger} - post the configured welcome message · ${access}`);
+      }
+      if (welcomes.length) lines.push("**Welcome shortcuts** - ticket command; opener mention only:", ...welcomes);
+      const ticketAllowed = await this.allows(guild, member, "prefix:ticket");
+      const entries = await this.tickets.listForHelp(guild, message.author.id, ticket);
+      if (entries.length) {
+        lines.push("**This ticket** - configured shortcuts; saved reply text and settings are private:");
+        for (const { command, allowed } of entries) {
+          const detail = command.closeAfterMinutes !== null
+            ? `closes after ${command.closeAfterMinutes} min unless cancelled${command.trigger === DURATION_OVERRIDE_TRIGGER ? "; optional duration such as !ct 30m or !ct 2h" : ""}`
+            : "posts a saved reply";
+          lines.push(`\`${command.trigger}\` - ${detail} · ${ticketAllowed && allowed ? "Available" : "No permission"}`);
         }
       }
-      if (await this.allows(guild, member, "prefix:ticket")) {
-        const available = await this.tickets.listAvailable(guild, message.author.id, ticket);
-        if (available.length > 0) {
-          lines.push("**This ticket**:");
-          for (const command of available) {
-            const detail =
-              command.closeAfterMinutes !== null
-                ? `closes the ticket after ${command.closeAfterMinutes} min unless cancelled${command.trigger === DURATION_OVERRIDE_TRIGGER ? "; add a duration (`!ct 30m`, `!ct 2h`; 1m-7d) to override it once" : ""}`
-                : "posts a saved reply";
-            lines.push(`\`${command.trigger}\` - ${detail}.`);
-          }
-        }
-      }
+    } else {
+      lines.push("**Ticket only**", "`!ct` - schedule ticket close · Ticket only.", "`!welcome<CLAN>` - post a configured ticket welcome · Ticket only.");
     }
-    if (unavailable.length > 0) lines.splice(2, 0, "**Unavailable right now**:", ...unavailable.map((line) => `- ${line}`));
-    const sent = await this.sendChunks(context, lines);
+    const pages = this.helpPages(lines);
+    const page = Math.min(parsed.page, pages.length);
+    const pageText = `${pages[page - 1]}\n\nPage ${page}/${pages.length}${page < pages.length ? " · next: `!help " + (page + 1) + "`" : " · end of list"}`;
+    const sent = await this.sendHelpPage(context, pageText);
     await this.record(context, "help", sent ? "success" : "failure", sent ? "ok" : "send_failed");
   }
 
-  /** Purpose: post lines as at most a few messages under Discord's limit, noting anything left out. */
-  private async sendChunks(context: Context, lines: string[]): Promise<boolean> {
-    const chunks: string[] = [];
+  /** Purpose: paginate the complete list without omitting commands or emitting multiple messages per request. */
+  private helpPages(lines: string[]): string[] {
+    const pages: string[] = [];
     let current = "";
-    let omitted = 0;
     for (const line of lines) {
-      const text = line.slice(0, HELP_CHUNK);
-      if (current.length + text.length + 1 > HELP_CHUNK) {
-        chunks.push(current);
+      const text = line.length > HELP_PAGE_SIZE ? `${line.slice(0, HELP_PAGE_SIZE - 1)}…` : line;
+      if (current && current.length + text.length + 1 > HELP_PAGE_SIZE) {
+        pages.push(current);
         current = "";
-      }
-      if (chunks.length >= HELP_MAX_MESSAGES) {
-        omitted += 1;
-        continue;
       }
       current += `${current ? "\n" : ""}${text}`;
     }
-    if (current) chunks.push(current);
-    if (omitted > 0) chunks[chunks.length - 1] += `\n…and ${omitted} more line(s). Use \`/help\` for the rest.`;
+    if (current) pages.push(current);
+    return pages.length ? pages : ["**Dusk `!` commands**"];
+  }
+
+  private async sendHelpPage(context: Context, content: string): Promise<boolean> {
     try {
-      for (const chunk of chunks) await this.channelOf(context).send({ content: chunk, allowedMentions: { parse: [] } });
+      await this.channelOf(context).send({ content, allowedMentions: { parse: [] } });
       return true;
     } catch (error) {
       dozzleLog.warn(`[prefix] event=help_send_failed channel=${context.message.channelId} ${describeTicketError(error)}`);
@@ -351,12 +348,19 @@ export class PrefixCommandService {
 
   /** Purpose: every tracked clan short name, grouped case-insensitively, for `!help`. Bounded. */
   private async clanGroups(): Promise<ClanGroup[]> {
-    const rows = await this.db.trackedClan.findMany({
-      where: { shortName: { not: null } },
-      select: { tag: true, name: true, shortName: true, mailChannelId: true },
-      orderBy: { shortName: "asc" },
-      take: 200,
-    });
+    const rows: ClanRow[] = [];
+    const batchSize = 200;
+    for (let skip = 0; ; skip += batchSize) {
+      const batch = await this.db.trackedClan.findMany({
+        where: { shortName: { not: null } },
+        select: { tag: true, name: true, shortName: true, mailChannelId: true },
+        orderBy: [{ shortName: "asc" }, { tag: "asc" }],
+        take: batchSize,
+        skip,
+      });
+      rows.push(...batch);
+      if (batch.length < batchSize) break;
+    }
     const groups = new Map<string, ClanGroup>();
     for (const row of rows) {
       const token = row.shortName?.trim().toLowerCase() ?? "";
