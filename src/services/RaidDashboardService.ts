@@ -885,6 +885,7 @@ function buildRaidDashboardMedalEstimate(input: {
   const offensiveEvidenceAvailable = hasUsableOffensiveMedalEvidence({
     attackSections: input.attackSections,
     attackLog: input.attackLog,
+    totalOffensiveAttacksUsed: input.attacksCompleted,
   });
 
   return {
@@ -902,8 +903,11 @@ function buildRaidDashboardMedalEstimate(input: {
 function hasUsableOffensiveMedalEvidence(input: {
   attackSections: RaidDashboardAttackSection[];
   attackLog: ClanCapitalRaidSeason["attackLog"];
+  totalOffensiveAttacksUsed: number | null;
 }): boolean {
   let sawAttackedEntry = false;
+  let sawKnownAttackCount = false;
+  let totalLoggedAttacks = 0;
   let sectionIndex = 0;
   for (const entry of input.attackLog ?? []) {
     if (!entry || typeof entry !== "object") continue;
@@ -911,7 +915,12 @@ function hasUsableOffensiveMedalEvidence(input: {
     const section = input.attackSections[sectionIndex++];
     const districts = section?.districts ?? [];
     const attacks = calculateAttackCountFromRaidLogEntry(value, districts);
+    if (attacks !== null) {
+      sawKnownAttackCount = true;
+      totalLoggedAttacks += attacks;
+    }
     const destroyedDistrictCount = normalizeNonNegativeInt(value.districtsDestroyed);
+    const districtCount = normalizePositiveInt(value.districtCount);
     const destroyedDistricts = districts.filter(
       (district) => isDistrictFullyDestroyed(district) === true,
     );
@@ -933,9 +942,21 @@ function hasUsableOffensiveMedalEvidence(input: {
     if (destroyedDistricts.some((district) => !hasSupportedOffensiveHallValue(district))) {
       return false;
     }
+    if (
+      districtCount !== null &&
+      districts.length >= districtCount &&
+      destroyedDistrictCount !== null &&
+      destroyedDistricts.length < destroyedDistrictCount
+    ) {
+      return false;
+    }
   }
 
-  return sawAttackedEntry;
+  const attackLogCoversRecordedAttacks =
+    !sawKnownAttackCount ||
+    input.totalOffensiveAttacksUsed === null ||
+    totalLoggedAttacks >= input.totalOffensiveAttacksUsed;
+  return sawAttackedEntry && attackLogCoversRecordedAttacks;
 }
 
 function hasSupportedOffensiveHallValue(district: RaidDashboardDistrictRow): boolean {
