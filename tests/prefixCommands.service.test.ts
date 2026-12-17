@@ -37,11 +37,13 @@ function fakeClans(rows: Array<Record<string, any>>) {
   return {
     findMany: vi.fn(async (args: any) => {
       const short = args?.where?.shortName;
-      return rows.filter((row) => {
+      const filtered = rows.filter((row) => {
         if (short?.equals) return String(row.shortName ?? "").toLowerCase() === String(short.equals).toLowerCase();
         if (short && "not" in short) return row.shortName !== null;
         return true;
       });
+      const skip = args?.skip ?? 0;
+      return args?.take === undefined ? filtered.slice(skip) : filtered.slice(skip, skip + args.take);
     }),
   };
 }
@@ -553,7 +555,7 @@ describe("!help", () => {
   });
 
   it("flags unavailable clan shortcuts and makes every long-list page reachable with bounded sends", async () => {
-    const many = Array.from({ length: 120 }, (_, index) => ({ tag: `#T${index}`, name: `Clan number ${index} with a long display name`, shortName: `c${index}`, mailChannelId: null }));
+    const many = Array.from({ length: 230 }, (_, index) => ({ tag: `#T${index}`, name: `Clan number ${index} with a long display name`, shortName: `c${index}`, mailChannelId: null }));
     const { type, sent, channel } = await setup({ clans: [...many, { ...RR, shortName: "dup" }, { ...RR, shortName: "DUP" }] });
     await type("!help", ADMIN);
     const pages = [sent()[0].content];
@@ -570,6 +572,7 @@ describe("!help", () => {
     expect(pages.every((content) => content.length <= 2000)).toBe(true);
     expect(pages.join("\n")).toContain("`!dup` - Unavailable configuration: shared by more than one tracked clan");
     expect(pages.join("\n")).toContain("`!c119` - Unavailable configuration:");
+    expect(pages.join("\n")).toContain("`!c229` - Unavailable configuration:");
     expect(pages.every((content) => !content.includes("@everyone"))).toBe(true);
   });
 

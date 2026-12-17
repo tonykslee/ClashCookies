@@ -254,7 +254,7 @@ export class PrefixCommandService {
       // A soft-closed ticket still answers its delayed-close shortcut, so `!help` lists that one.
       if (ticket?.status !== "OPEN" && ticket?.status !== "SOFT_CLOSED") ticket = null;
     }
-    const customList = await this.tickets.list(guild.id);
+    const customList = ticket ? await this.tickets.list(guild.id) : [];
     const customTriggers = new Set(customList.map((command) => command.trigger));
     const groups = await this.clanGroups();
 
@@ -345,12 +345,19 @@ export class PrefixCommandService {
 
   /** Purpose: every tracked clan short name, grouped case-insensitively, for `!help`. Bounded. */
   private async clanGroups(): Promise<ClanGroup[]> {
-    const rows = await this.db.trackedClan.findMany({
-      where: { shortName: { not: null } },
-      select: { tag: true, name: true, shortName: true, mailChannelId: true },
-      orderBy: { shortName: "asc" },
-      take: 200,
-    });
+    const rows: ClanRow[] = [];
+    const batchSize = 200;
+    for (let skip = 0; ; skip += batchSize) {
+      const batch = await this.db.trackedClan.findMany({
+        where: { shortName: { not: null } },
+        select: { tag: true, name: true, shortName: true, mailChannelId: true },
+        orderBy: [{ shortName: "asc" }, { tag: "asc" }],
+        take: batchSize,
+        skip,
+      });
+      rows.push(...batch);
+      if (batch.length < batchSize) break;
+    }
     const groups = new Map<string, ClanGroup>();
     for (const row of rows) {
       const token = row.shortName?.trim().toLowerCase() ?? "";
