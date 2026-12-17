@@ -69,6 +69,7 @@ class AutomaticReleaseSshDiagnosticWorkflowTests(unittest.TestCase):
         self.assertEqual(diagnostic._phase("Host key verification failed.", "", 255), "host-key")
         self.assertEqual(diagnostic._phase("Permission denied (publickey).", "", 255), "authentication/session")
         self.assertEqual(diagnostic._phase("debug1: Exit status 1", "unit output", 1), "remote output/exit")
+        self.assertEqual(diagnostic._safe_evidence("resource_admission=approved", "", 0), "resource_admission_approved")
         raw = "private.example Permission denied (publickey); private-key-content"
         sanitized = diagnostic._safe_evidence(raw, "", 255)
         self.assertEqual(sanitized, "authentication_rejected_or_unavailable")

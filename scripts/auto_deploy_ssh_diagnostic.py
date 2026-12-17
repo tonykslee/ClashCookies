@@ -37,16 +37,16 @@ def _phase(stderr: str, stdout: str, returncode: int | None) -> str:
     lowered = text.lower()
     if "host key verification failed" in lowered or "remote host identification has changed" in lowered:
         return "host-key"
-    if any(token in text for token in ("Authenticated to ", "Entering interactive session", "Offering public key:")):
+    if "permission denied" in lowered or "too many authentication failures" in lowered:
         return "authentication/session"
     if "Exit status " in text or stdout.strip():
         return "remote output/exit"
-    if "Connecting to " in text or "Connection established." in text or "connect to address" in lowered or "connection timed out" in lowered or "connection refused" in lowered:
-        return "TCP connect"
+    if any(token in text for token in ("Authenticated to ", "Entering interactive session", "Offering public key:", "Authentications that can continue:")):
+        return "authentication/session"
     if "Server host key:" in text:
         return "host-key"
-    if "Authentications that can continue:" in text or "Permission denied" in text:
-        return "authentication/session"
+    if "Connecting to " in text or "Connection established." in text or "connect to address" in lowered or "connection timed out" in lowered or "connection refused" in lowered:
+        return "TCP connect"
     return "UNKNOWN"
 
 
@@ -78,8 +78,6 @@ def _safe_evidence(stderr: str, stdout: str, returncode: int | None) -> str:
         return "receiver_file_access_denied"
     if "no such file or directory" in text:
         return "receiver_expected_path_missing"
-    if returncode == 0:
-        return "probe_completed; inspect sanitized stage result"
     if "resource_admission=denied reason=" in text:
         reason = re.search(r"resource_admission=denied reason=([a-z_]+)", text)
         return f"resource_admission_denied:{reason.group(1) if reason else 'unknown'}"
@@ -89,6 +87,8 @@ def _safe_evidence(stderr: str, stdout: str, returncode: int | None) -> str:
         return "receiver_probe_returned_blocked_evidence"
     if "status\": \"unknown\"" in text or '"status":"unknown"' in text:
         return "receiver_probe_returned_unknown_evidence"
+    if returncode == 0:
+        return "probe_completed; inspect sanitized stage result"
     if returncode is None:
         return "bounded_timeout; remote completion unknown"
     return "remote_command_failed; raw diagnostics withheld"
