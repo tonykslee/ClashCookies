@@ -60,11 +60,26 @@ recovery (#2270).
 
 ### Receiver release marker
 
+The automatic path performs the read-only backup timer/service inspection and
+its exact-run B2 freshness check before claiming the receiver marker. After
+claiming it, the path re-reads the receiver timer/service state and requires the
+same successful run timestamps, still within the freshness window, before any
+receiver mutation. The B2 monitor binds its result to those exact timestamps
+and requires a daily object under Governance Object Lock for at least the
+configured retention period; the under-marker comparison therefore reuses the
+same retained object evidence only when the receiver still reports that exact
+run. A changed, stale, or unreadable receiver snapshot blocks before mutation.
+Other release gates retain their existing ownership order.
+
 After taking the marker, both paths recheck `main`, the incumbent and the
-receiver policy, and the automatic path runs its host and backup gates. Before
-its first receiver change a release also writes `.release-history/<sha>`. That
-record is never cleared: a SHA that changed the receiver cannot be released
-again by either path, on any machine.
+receiver policy. Before its first receiver change a release also writes
+`.release-history/<sha>`. That record is never cleared: a SHA that changed the
+receiver cannot be released again by either path, on any machine. A pre-mutation
+cleanup command runs once after checking the owner-bound marker and absence of
+that SHA's history record. If its SSH response is uncertain, the runner issues
+one bounded read-only marker/history inspection and reports confirmed absence,
+retained state, or unknown state. It never repeats the mutating cleanup; retained
+or unknown state requires owner reconciliation.
 
 Manual and automatic releases both create `.release-in-flight` under
 `receiver.activation_request_root` before the first receiver change and remove

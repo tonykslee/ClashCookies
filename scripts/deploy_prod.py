@@ -81,6 +81,8 @@ RELEASE_SLOT_NAME = ".release-in-flight"
 RELEASE_HISTORY_NAME = ".release-history"
 RELEASE_SLOT_HOLDER_RE = re.compile(r"[A-Za-z0-9._-]{1,64} [0-9a-f]{40}")
 BACKUP_MAX_AGE_SECONDS = 26 * 3600
+BACKUP_UNIT_STATUS_COMMAND = "set -eu; systemctl show clashcookies-backup.timer -p ActiveState -p UnitFileState; echo ---; systemctl show clashcookies-backup.service --timestamp=utc -p ActiveState -p Result -p ExecMainStatus -p ExecMainStartTimestamp -p ExecMainExitTimestamp"
+BACKUP_STATUS_RETRIES = 1
 AUTOMATIC_ROOT_ENV = "CC_AUTO_DEPLOY_ROOT"
 
 EXIT_OK = 0
@@ -266,6 +268,36 @@ def _safe_failure(label: str, result: CommandResult) -> str:
     )
     detail = next((message for marker, message in categories if marker in diagnostic), "no safe diagnostic detail available")
     return f"{label} failed with exit code {result.returncode}: {detail}"
+
+
+def _safe_ssh_failure(label: str, result: CommandResult) -> str:
+    """Add SSH phase detail only for callers that actually ran SSH."""
+    diagnostic = " ".join(f"{result.stderr or ''} {result.stdout or ''}".split()).lower()
+    if result.timeout_seconds:
+        return f"{label} SSH subprocess timed out after {result.timeout_seconds} seconds; remote command completion is unknown"
+    if _is_retryable_ssh_connect_timeout(result):
+        detail = "SSH connection timed out before authentication/session; remote command execution is unconfirmed"
+    elif "host key verification failed" in diagnostic or "remote host identification has changed" in diagnostic:
+        detail = "SSH host-key verification failed"
+    elif "permission denied" in diagnostic or "too many authentication failures" in diagnostic:
+        detail = "SSH authentication/session failed"
+    elif result.returncode == 255 and any(marker in diagnostic for marker in ("activestate=", "unitfilestate=")):
+        detail = "SSH exited 255 after remote command output; completion is unconfirmed"
+    elif result.returncode == 255:
+        detail = "SSH exited 255; failure phase is unknown"
+    else:
+        return _safe_failure(label, result)
+    return f"{label} failed with exit code {result.returncode}: {detail}"
+
+
+def _is_retryable_ssh_connect_timeout(result: CommandResult) -> bool:
+    """Identify only OpenSSH's explicit TCP connect timeout, excluding local timeouts."""
+    if result.returncode != 255 or result.timeout_seconds:
+        return False
+    diagnostic = " ".join((result.stderr or "").split()).lower()
+    if any(marker in diagnostic for marker in ("host key", "permission denied", "authentication failed", "too many authentication failures")):
+        return False
+    return re.search(r"connect to (?:host|address) .+ port \d+:\s*(?:operation|connection) timed out\b", diagnostic) is not None
 
 
 def _safe_delivery_failure(error: BaseException) -> str:
@@ -2321,6 +2353,53 @@ def _release_release_slot(config: DeployConfig, operation_id: str, runner: Runne
     _remote_shell(config, command, runner, timeout=60, label="receiver release marker removal")
 
 
+def _release_pre_mutation_slot(config: DeployConfig, operation_id: str, target_sha: str, runner: Runner) -> None:
+    """Remove this operation's pre-mutation marker once; reconcile uncertain outcomes read-only."""
+    slot = _release_slot(config)
+    _history_directory, history_record = _release_history(config, target_sha)
+    expected_owner = shlex.quote(f"{operation_id} {target_sha}")
+    command = (
+        f"set -eu; if [ -e {history_record} ] || [ -L {history_record} ]; then exit 4; fi; "
+        f"if [ ! -e {slot} ] && [ ! -L {slot} ]; then exit 0; fi; "
+        f"test -d {slot} && test ! -L {slot}; "
+        f"test -f {slot}/operation && test ! -L {slot}/operation; "
+        f"test \"$(cat -- {slot}/operation)\" = {expected_owner} || exit 3; "
+        f"rm -- {slot}/operation; rmdir -- {slot}"
+    )
+    result = runner([*_ssh_args(config), command], cwd=config.repository_root, timeout=60, input_text="")
+    if result.returncode == 0:
+        return
+    if result.returncode == 3:
+        _fail("pre-mutation marker cleanup refused: the receiver marker belongs to another operation; owner reconciliation is required", EXIT_RECONCILIATION)
+    if result.returncode == 4:
+        _fail("pre-mutation marker cleanup refused: receiver release history proves a mutation boundary was crossed; release reconciliation is required", EXIT_RECONCILIATION)
+
+    if not result.timeout_seconds and result.returncode != 255:
+        _fail(_safe_ssh_failure("pre-mutation receiver release marker cleanup", result), EXIT_RECONCILIATION)
+
+    print("[deploy-prod] pre-mutation marker cleanup response is uncertain; checking marker state once without further mutation.", file=sys.stderr)
+    reconcile = (
+        f"set -eu; if [ -e {history_record} ] || [ -L {history_record} ]; then printf 'history-present\\n'; "
+        f"elif [ ! -e {slot} ] && [ ! -L {slot} ]; then printf 'absent-no-history\\n'; "
+        f"elif [ -d {slot} ] && [ ! -L {slot} ] && [ -f {slot}/operation ] && [ ! -L {slot}/operation ]; then "
+        f"if [ \"$(cat -- {slot}/operation)\" = {expected_owner} ]; then printf 'owned-marker\\n'; "
+        f"else printf 'other-owner-marker\\n'; fi; "
+        f"else printf 'unknown-marker\\n'; fi"
+    )
+    checked = runner([*_ssh_args(config), reconcile], cwd=config.repository_root, timeout=30, input_text="")
+    state = checked.stdout.strip() if checked.returncode == 0 else ""
+    if state == "absent-no-history":
+        print("[deploy-prod] pre-mutation marker absence confirmed; receiver release history is absent.", file=sys.stderr)
+        return
+    if state == "owned-marker":
+        _fail("pre-mutation marker is retained by this operation; owner reconciliation is required", EXIT_RECONCILIATION)
+    if state == "other-owner-marker":
+        _fail("pre-mutation marker is retained by another operation; owner reconciliation is required", EXIT_RECONCILIATION)
+    if state == "history-present":
+        _fail("pre-mutation marker state requires release reconciliation: receiver release history is present", EXIT_RECONCILIATION)
+    _fail("pre-mutation marker state is unknown; receiver owner reconciliation is required", EXIT_RECONCILIATION)
+
+
 def clear_in_flight(config: DeployConfig, operation_id: str, evidence_path: Path, *, runner: Runner = _run, input_fn: Callable[[str], str] = input) -> int:
     _require(REQUEST_ID_RE.fullmatch(operation_id) is not None, "operation ID is malformed")
     _require(evidence_path.is_file() and not evidence_path.is_symlink(), "local reconciliation evidence is unavailable")
@@ -2355,10 +2434,18 @@ def _prepare_automatic_custody(config: DeployConfig, runner: Runner) -> None:
     path.chmod(0o600)
 
 
-def _assert_backup_current(config: DeployConfig, runner: Runner, *, now: datetime | None = None) -> dict[str, str]:
-    """A recent successful run on this host, and the off-host object it produced."""
-    command = "set -eu; systemctl show clashcookies-backup.timer -p ActiveState -p UnitFileState; echo ---; systemctl show clashcookies-backup.service --timestamp=utc -p ActiveState -p Result -p ExecMainStatus -p ExecMainStartTimestamp -p ExecMainExitTimestamp"
-    result = _remote_shell(config, command, runner, timeout=60, label="production backup unit inspection")
+def _read_backup_unit_status(config: DeployConfig, runner: Runner, *, now: datetime | None = None) -> dict[str, str]:
+    """Read and validate one bounded, receiver-reported backup run snapshot."""
+    args = _ssh_args(config)
+    args.append(BACKUP_UNIT_STATUS_COMMAND)
+    for attempt in range(BACKUP_STATUS_RETRIES + 1):
+        result = runner(args, cwd=config.repository_root, timeout=60, input_text="")
+        if result.returncode == 0:
+            break
+        if attempt < BACKUP_STATUS_RETRIES and _is_retryable_ssh_connect_timeout(result):
+            print("[deploy-prod] backup unit SSH connection timed out before authentication/session; retrying the read-only status query once.", file=sys.stderr)
+            continue
+        _fail(_safe_ssh_failure("production backup unit inspection", result), EXIT_RECONCILIATION)
     sections = [dict(line.split("=", 1) for line in part.splitlines() if "=" in line) for part in result.stdout.split("---")]
     _require(len(sections) == 2, "production backup unit evidence is malformed", EXIT_AUTHORIZATION)
     timer, service = sections
@@ -2372,12 +2459,24 @@ def _assert_backup_current(config: DeployConfig, runner: Runner, *, now: datetim
     started, finished = times
     age = ((now or datetime.now(timezone.utc)) - finished).total_seconds()
     _require(started <= finished and -300 <= age <= BACKUP_MAX_AGE_SECONDS, "the last successful production backup is too old or contradictory", EXIT_AUTHORIZATION)
-    window = [item.isoformat().replace("+00:00", "Z") for item in times]
+    return {"startedAt": started.isoformat().replace("+00:00", "Z"), "finishedAt": finished.isoformat().replace("+00:00", "Z")}
+
+
+def _assert_backup_current(config: DeployConfig, runner: Runner, *, now: datetime | None = None) -> dict[str, str]:
+    """Verify the receiver's recent run and its protected off-host object before locking."""
+    evidence = _read_backup_unit_status(config, runner, now=now)
+    window = [evidence["startedAt"], evidence["finishedAt"]]
     monitor = runner([str(config.local.get("node_executable", "node")), str(config.repository_root / "scripts" / "backup-freshness-monitor.js"), "--captured-between", *window], cwd=config.repository_root, timeout=90)
     # The monitor prints only its own fixed failure codes.
     code = re.search(r"failure code=([a-z0-9_]+)", monitor.stderr)
     _require(monitor.returncode == 0, "no verified off-host object matches the production backup run: " + (code[1] if code else "monitor_failed"), EXIT_AUTHORIZATION)
-    return {"startedAt": window[0], "finishedAt": window[1]}
+    return evidence
+
+
+def _revalidate_backup_under_ownership(config: DeployConfig, expected: dict[str, str], runner: Runner) -> None:
+    """Re-read receiver state under the release marker and bind it to pre-lock B2 evidence."""
+    current = _read_backup_unit_status(config, runner)
+    _require(current == expected, "the receiver backup run changed after its off-host object was verified; restart preflight", EXIT_AUTHORIZATION)
 
 
 def _assert_host_admission(config: DeployConfig, candidate: dict[str, Any], runner: Runner) -> None:
@@ -2402,13 +2501,14 @@ def _await_dev_validation(config: DeployConfig, candidate: dict[str, Any], relea
     return validation
 
 
-def _automatic_gates(config: DeployConfig, candidate: dict[str, Any], expectation: dict[str, Any], runner: Runner) -> dict[str, Any]:
+def _automatic_gates(config: DeployConfig, candidate: dict[str, Any], expectation: dict[str, Any], backup_evidence: dict[str, str], runner: Runner) -> dict[str, Any]:
     """Mechanical replacements for the owner's release confirmation; all fail closed."""
     _require(not expectation["expected"], "this release changes the database schema or migrations; use the manual release path", EXIT_AUTHORIZATION)
     for name in ("database_headroom_bytes", "host_headroom_bytes"):
         _require(type(config.receiver.get(name)) is int and config.receiver[name] > 0, f"receiver.{name} is required for automatic release", EXIT_AUTHORIZATION)
     _assert_host_admission(config, candidate, runner)
-    return {"backup": _assert_backup_current(config, runner)}
+    _revalidate_backup_under_ownership(config, backup_evidence, runner)
+    return {"backup": backup_evidence}
 
 
 def build_automatic_config(environment: Any, root: Path, repository_root: Path, *, runner: Runner = _run) -> Path:
@@ -2501,9 +2601,10 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
     finally:
         if manifest.get("releaseSlot") == "claimed" and manifest.get("mutationStarted") is False:
             try:
-                _release_release_slot(config, operation_id, runner)
-            except DeployProdError:
-                print(f"[deploy-prod] the receiver release marker for {operation_id} remains; nothing else was changed. Clear it with --clear-in-flight.", file=sys.stderr)
+                _release_pre_mutation_slot(config, operation_id, str(manifest.get("targetSha", "")), runner)
+                print("[deploy-prod] pre-mutation receiver marker cleanup confirmed; mutation history is absent.", file=sys.stderr)
+            except DeployProdError as error:
+                print(f"[deploy-prod] pre-mutation marker cleanup requires reconciliation; release remains blocked: {error}", file=sys.stderr)
         timings.report(workspace)
 
 
@@ -2523,6 +2624,7 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
     retry_key = manifest["retryKey"]
     mutation_started = False
     automatic = promoted_sha is not None
+    backup_evidence: dict[str, str] | None = None
 
     def approve(prompt: str, reason: str) -> None:
         if _confirm(prompt, input_fn):
@@ -2567,6 +2669,9 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
         _write_manifest(workspace, manifest)
         if automatic:
             dev_validation = _await_dev_validation(config, candidate, incumbent["sourceSha"], dev_validation, runner)
+            # The B2 listing can be slow. Verify it before taking the receiver marker,
+            # then re-read the exact receiver run under ownership before mutation.
+            backup_evidence = _assert_backup_current(config, runner)
         else:
             timings.stop()
             approve(_release_confirmation_prompt(candidate["targetSha"], expectation, dev_validation), "owner declined the release confirmation; nothing was changed on the receiver")
@@ -2582,7 +2687,8 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
         owned_policy = _receiver_policy_preflight(config, candidate, runner)
         policy_evidence = {**owned_policy, "exactRevisionUpdatePlan": policy_evidence["exactRevisionUpdatePlan"]}
         if automatic:
-            manifest["releaseConfirmation"] = {"status": "AUTOMATIC_GATES_PASSED", **_automatic_gates(config, candidate, expectation, runner), "confirmedAt": _now_stamp()}
+            _require(backup_evidence is not None, "pre-lock backup evidence is unavailable", EXIT_AUTHORIZATION)
+            manifest["releaseConfirmation"] = {"status": "AUTOMATIC_GATES_PASSED", **_automatic_gates(config, candidate, expectation, backup_evidence, runner), "confirmedAt": _now_stamp()}
             _write_manifest(workspace, manifest)
     except (DeployProdError, OSError, ValueError, KeyError) as error:
         if manifest.get("phase") != "declined":
