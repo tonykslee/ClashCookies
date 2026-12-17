@@ -37,11 +37,13 @@ def _phase(stderr: str, stdout: str, returncode: int | None) -> str:
     lowered = text.lower()
     if "host key verification failed" in lowered or "remote host identification has changed" in lowered:
         return "host-key"
-    if "permission denied (publickey)" in lowered or "too many authentication failures" in lowered:
-        return "authentication/session"
     if "Exit status " in text or stdout.strip():
         return "remote output/exit"
-    if any(token in text for token in ("Authenticated to ", "Entering interactive session", "Offering public key:", "Authentications that can continue:")):
+    if "authenticated to " in lowered:
+        return "authentication/session"
+    if "permission denied (publickey)" in lowered or "too many authentication failures" in lowered:
+        return "authentication/session"
+    if any(token in text for token in ("Entering interactive session", "Offering public key:", "Authentications that can continue:")):
         return "authentication/session"
     if "Server host key:" in text:
         return "host-key"
@@ -52,12 +54,14 @@ def _phase(stderr: str, stdout: str, returncode: int | None) -> str:
 
 def _safe_evidence(stderr: str, stdout: str, returncode: int | None) -> str:
     text = f"{stderr}\n{stdout}".lower()
+    if "bounded command output exceeded" in text:
+        return "ssh_output_exceeded_canonical_limit"
     if "connect to address" in text and "timed out" in text:
         return "tcp_connect_timed_out"
-    if "connection established." in text and ("timed out" in text or returncode == 124):
-        return "post_connect_session_timeout"
     if "authenticated to " in text and ("timed out" in text or returncode == 124):
         return "post_auth_session_timeout"
+    if "connection established." in text and ("timed out" in text or returncode == 124):
+        return "post_connect_session_timeout"
     if "host key verification failed" in text or "remote host identification has changed" in text:
         return "host_key_verification_failed"
     if "permission denied (publickey)" in text or "too many authentication failures" in text:
@@ -141,6 +145,55 @@ def _safe_result_code(result: Any) -> str | None:
     if isinstance(result, dict) and "startedAt" in result and "finishedAt" in result:
         return "backup_units_passed; timestamps withheld"
     return None
+
+
+def _result_failed(result: Any) -> bool:
+    if isinstance(result, dict) and "startedAt" in result and "finishedAt" in result:
+        return False
+    if isinstance(result, dict) and result.get("code") == "missing-exact-revision" and result.get("operationalStatus") == "PASS":
+        return False
+    return isinstance(result, dict) and result.get("status") in {"BLOCKED", "UNKNOWN"}
+
+
+def _run_sequence(stages: list[tuple[str, Any]], records: list[dict[str, Any]], output=print) -> int:
+    failed = False
+    for stage, probe in stages:
+        started = time.monotonic_ns()
+        before = len(records)
+        out, err = io.StringIO(), io.StringIO()
+        error = None
+        result = None
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                result = probe()
+        except BaseException as caught:  # diagnostics must emit sanitized failure evidence
+            error = caught
+            failed = True
+        related = records[before:]
+        if not related:
+            code = _safe_stage_code(f"{out.getvalue()}\n{err.getvalue()}\n{error or ''}")
+            output(json.dumps({"stage": stage, "elapsed_ms": (time.monotonic_ns()-started)//1_000_000,
+                "exit_status": 2 if error else 0, "ssh_phase": "UNKNOWN",
+                "transport_evidence": "no_ssh_call_observed", "semantic_outcome": code or "probe_setup_failed"}, sort_keys=True))
+            failed = True
+            continue
+        semantic = _safe_result_code(result) or _safe_stage_code(f"{out.getvalue()}\n{err.getvalue()}\n{error or ''}") or "probe_completed"
+        if _result_failed(result):
+            failed = True
+        for index, record in enumerate(related, start=1):
+            transport = _safe_evidence(record["stderr"], record["stdout"], record["exit_status"])
+            record_semantic = _safe_evidence(record["stderr"], record["stdout"], record["exit_status"])
+            if record_semantic.startswith(("resource_admission_", "remote_permission_denied", "receiver_")):
+                semantic = record_semantic
+            if record["exit_status"] == 0 and semantic == "probe_completed":
+                semantic = "remote_probe_output_withheld"
+            output(json.dumps({"stage": stage if len(related)==1 else f"{stage}_{index}",
+                "elapsed_ms": record["elapsed_ms"], "exit_status": record["exit_status"],
+                "ssh_phase": _phase(record["stderr"], record["stdout"], record["exit_status"]),
+                "transport_evidence": transport, "semantic_outcome": semantic}, sort_keys=True))
+            if record["exit_status"] != 0:
+                failed = True
+    return 1 if failed else 0
 
 
 def _main() -> int:
@@ -242,6 +295,9 @@ def _main() -> int:
                     check=False,
                 )
                 stdout, stderr, code, timeout_seconds = result.stdout, result.stderr, result.returncode, 0
+                if (len(stdout.encode("utf-8", errors="replace")) > deploy_prod.MAX_OUTPUT
+                        or len(stderr.encode("utf-8", errors="replace")) > deploy_prod.MAX_OUTPUT):
+                    stdout, stderr, code = "", "bounded command output exceeded", 1
             except subprocess.TimeoutExpired as error:
                 stdout = error.stdout.decode("utf-8", "replace") if isinstance(error.stdout, bytes) else (error.stdout or "")
                 stderr = error.stderr.decode("utf-8", "replace") if isinstance(error.stderr, bytes) else (error.stderr or "")
@@ -283,61 +339,9 @@ def _main() -> int:
             ("backup_units_recheck", lambda: deploy_prod._read_backup_unit_status(config, runner)),
         ]
 
-        overall_failed = False
-        for stage, probe in stages:
-            start = time.monotonic_ns()
-            before = len(records)
-            captured_out, captured_err = io.StringIO(), io.StringIO()
-            error: BaseException | None = None
-            probe_result: Any = None
-            try:
-                with contextlib.redirect_stdout(captured_out), contextlib.redirect_stderr(captured_err):
-                    probe_result = probe()
-            except BaseException as caught:  # noqa: BLE001 - stage output is sanitized below
-                error = caught
-                overall_failed = True
-            related = records[before:]
-            for index, record in enumerate(related, start=1):
-                evidence = _safe_evidence(record["stderr"], record["stdout"], record["exit_status"])
-                result_code = _safe_result_code(probe_result)
-                if result_code:
-                    evidence = result_code
-                    expected_missing = (isinstance(probe_result, dict)
-                        and probe_result.get("code") == "missing-exact-revision"
-                        and probe_result.get("operationalStatus") == "PASS")
-                    if isinstance(probe_result, dict) and probe_result.get("status") != "PASS" and not expected_missing:
-                        overall_failed = True
-                stage_code = _safe_stage_code(f"{captured_out.getvalue()}\n{captured_err.getvalue()}\n{error or ''}")
-                if stage_code and not evidence.startswith(("tcp_", "post_", "remote_permission_denied", "host_key_", "authentication_")):
-                    evidence = stage_code
-                # Evidence returned by read probes is reduced to a fixed safe code.
-                if record["exit_status"] == 0 and not evidence.startswith((
-                        "resource_admission_", "receiver_evidence_", "backup_units_passed;", "receiver_incumbent_", "receiver_policy_")):
-                    evidence = "remote_probe_returned_output; content withheld"
-                print(json.dumps({
-                    "stage": stage if len(related) == 1 else f"{stage}_{index}",
-                    "elapsed_ms": record["elapsed_ms"],
-                    "exit_status": record["exit_status"],
-                    "ssh_phase": record["phase"],
-                    "evidence": evidence,
-                }, sort_keys=True))
-                if record["exit_status"] != 0:
-                    overall_failed = True
-            if not related:
-                stage_code = _safe_stage_code(f"{captured_out.getvalue()}\n{captured_err.getvalue()}\n{error or ''}")
-                detail = stage_code or (f"probe_setup_failed:{type(error).__name__}" if error else "no_ssh_call_observed")
-                print(json.dumps({
-                    "stage": stage,
-                    "elapsed_ms": (time.monotonic_ns() - start) // 1_000_000,
-                    "exit_status": 2 if error else 0,
-                    "ssh_phase": "UNKNOWN",
-                    "evidence": detail,
-                }, sort_keys=True))
-                overall_failed = True
-
         deploy_prod._ssh_args = original_ssh_args
         deploy_prod._gh_json = original_gh_json
-        return 1 if overall_failed else 0
+        return _run_sequence(stages, records)
 
 
 if __name__ == "__main__":

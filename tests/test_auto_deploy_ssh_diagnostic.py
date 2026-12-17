@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import time
 from pathlib import Path
 import sys
 import unittest
@@ -62,7 +64,7 @@ class AutomaticReleaseSshDiagnosticWorkflowTests(unittest.TestCase):
         self.assertIn("ConnectTimeout", (ROOT / "scripts/deploy_prod.py").read_text(encoding="utf-8"))
         self.assertIn("MAX_COMMAND_SECONDS = 120", SCRIPT)
         self.assertIn('"phase": _phase(stderr, stdout, code)', SCRIPT)
-        self.assertIn('"evidence": evidence', SCRIPT)
+        self.assertIn('"transport_evidence": transport', SCRIPT)
 
     def test_ssh_phase_and_failure_evidence_are_classified_without_raw_output(self) -> None:
         self.assertEqual(diagnostic._phase("debug1: Connecting to private.example port 22.", "", 255), "TCP connect")
@@ -81,6 +83,83 @@ class AutomaticReleaseSshDiagnosticWorkflowTests(unittest.TestCase):
         })
         self.assertEqual(blocked, "receiver_evidence_blocked;check_codes=backup-stale")
         self.assertNotIn("private host detail", blocked)
+
+    def test_backup_and_expected_missing_revision_are_not_operational_failures(self) -> None:
+        backup = {"startedAt": "2026-12-17T00:00:00Z", "finishedAt": "2026-12-17T00:01:00Z"}
+        missing = {"status": "BLOCKED", "code": "missing-exact-revision", "operationalStatus": "PASS"}
+        self.assertEqual(diagnostic._safe_result_code(backup), "backup_units_passed; timestamps withheld")
+        self.assertFalse(diagnostic._result_failed(backup))
+        self.assertEqual(diagnostic._safe_result_code(missing), "expected_missing_exact_revision; operational_checks_passed")
+        self.assertFalse(diagnostic._result_failed(missing))
+
+    def test_ssh_furthest_phase_and_semantic_permission_denial(self) -> None:
+        trace = "debug1: Connection established.\ndebug1: Authenticated to hidden (publickey).\nremote: Permission denied\ndebug1: Exit status 1"
+        self.assertEqual(diagnostic._phase(trace, "", 1), "remote output/exit")
+        self.assertEqual(diagnostic._safe_evidence(trace, "", 1), "remote_permission_denied")
+        tcp = "debug1: connect to address 192.0.2.1 port 22: Connection timed out"
+        self.assertEqual(diagnostic._phase(tcp, "", 255), "TCP connect")
+        self.assertEqual(diagnostic._safe_evidence(tcp, "", 255), "tcp_connect_timed_out")
+        post_auth = "debug1: Connection established.\ndebug1: Authenticated to hidden (publickey)."
+        self.assertEqual(diagnostic._safe_evidence(post_auth, "", 124), "post_auth_session_timeout")
+        denial = "resource_admission=denied reason=insufficient_memory"
+        self.assertEqual(diagnostic._safe_evidence(denial, "", 1), "resource_admission_denied:insufficient_memory")
+
+    def test_mocked_full_sequence_success_and_actionable_failures(self) -> None:
+        names = ["incumbent_preflight", "receiver_policy_preflight", "backup_units_preflight",
+                 "incumbent_recheck", "receiver_policy_recheck", "installed_wrapper_admission_only", "backup_units_recheck"]
+        def run_case(responses):
+            records, emitted, stages = [], [], []
+            for name, response in zip(names, responses):
+                def probe(response=response):
+                    records.append({"elapsed_ms": 4, "exit_status": response["exit"],
+                                    "stderr": response["trace"], "stdout": response["stdout"]})
+                    if response.get("raise"):
+                        raise RuntimeError(response["raise"])
+                    return response.get("result")
+                stages.append((name, probe))
+            code = diagnostic._run_sequence(stages, records, emitted.append)
+            return code, [json.loads(line) for line in emitted]
+
+        passed = {"exit": 0, "trace": "debug1: Connection established.\ndebug1: Authenticated to host (publickey).\ndebug1: Exit status 0", "stdout": "safe"}
+        policy = {"status": "BLOCKED", "code": "missing-exact-revision", "operationalStatus": "PASS"}
+        backup = {"startedAt": "2026-12-17T00:00:00Z", "finishedAt": "2026-12-17T00:01:00Z"}
+        good = [dict(passed, result={"status":"PASS"}) for _ in names]
+        good[1] = dict(passed, result=policy)
+        good[2] = dict(passed, result=backup)
+        good[4] = dict(passed, result=policy)
+        good[6] = dict(passed, result=backup)
+        code, output = run_case(good)
+        self.assertEqual(code, 0)
+        self.assertEqual([row["stage"] for row in output], names)
+        self.assertIn("expected_missing_exact_revision", output[1]["semantic_outcome"])
+        self.assertIn("backup_units_passed", output[2]["semantic_outcome"])
+
+        cases = [
+            ("tcp_connect_timed_out", "TCP connect", "debug1: connect to address 192.0.2.1 port 22: Connection timed out", 255, ""),
+            ("post_auth_session_timeout", "authentication/session", "debug1: Connection established.\ndebug1: Authenticated to host (publickey).", 124, ""),
+            ("remote_permission_denied", "remote output/exit", "debug1: Authenticated to host (publickey).\nPermission denied\ndebug1: Exit status 1", 1, ""),
+            ("resource_admission_denied:insufficient_memory", "remote output/exit", "debug1: Authenticated to host (publickey).\nresource_admission=denied reason=insufficient_memory\ndebug1: Exit status 1", 1, ""),
+        ]
+        for evidence, phase, trace, exit_code, stdout in cases:
+            responses = [dict(passed, result={"status":"PASS"}) for _ in names]
+            responses[5] = {"exit": exit_code, "trace": trace, "stdout": stdout, "result": None}
+            code, output = run_case(responses)
+            self.assertEqual(code, 1)
+            self.assertEqual(output[5]["transport_evidence"], evidence)
+            self.assertEqual(output[5]["ssh_phase"], phase)
+            self.assertNotIn("192.0.2.1", json.dumps(output))
+
+        malformed = [dict(passed, result={"status":"PASS"}) for _ in names]
+        malformed[0] = {"exit": 1, "trace": "debug1: Authenticated to host (publickey).\ndebug1: Exit status 1", "stdout": "private malformed payload", "result": None, "raise": "receiver incumbent inspection returned malformed evidence"}
+        code, output = run_case(malformed)
+        self.assertEqual(code, 1)
+        self.assertEqual(output[0]["semantic_outcome"], "receiver_probe_evidence_malformed")
+        self.assertNotIn("private malformed payload", json.dumps(output))
+        unknown = [dict(passed, result={"status":"PASS"}) for _ in names]
+        unknown[0] = dict(passed, result={"status":"UNKNOWN", "checks":[]})
+        code, output = run_case(unknown)
+        self.assertEqual(code, 1)
+        self.assertEqual(output[0]["semantic_outcome"], "receiver_evidence_unknown")
 
 
 if __name__ == "__main__":
