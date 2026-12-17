@@ -185,6 +185,11 @@ export async function arrange() {
           embeds: (payload.embeds ?? []).map((embed: any) => embed.toJSON()),
           components: rows(payload.components),
         });
+        message.pinned = false;
+        message.pin = vi.fn(async () => {
+          message.pinned = true;
+          return message;
+        });
         message.edit = vi.fn(async (data: any) => {
           if (data.components) message.components = rows(data.components);
           if (typeof data.content === "string") message.content = data.content;

@@ -1993,12 +1993,14 @@ export class TicketLifecycleService {
     channel: TextChannel,
     hold: Hold,
   ): Promise<void> {
-    const opened = (messageId: string) =>
-      hold({ openingMessageId: messageId, openingRequestedAt: null, status: "OPEN", lastErrorCode: null });
+    const opened = async (message: Message) => {
+      await hold({ openingMessageId: message.id, openingRequestedAt: null, status: "OPEN", lastErrorCode: null });
+      this.pinOpeningMessage(guild, ticket, channel, message);
+    };
     if (ticket.openingRequestedAt) {
       const found = await this.findOpeningMessage(guild, channel, ticket.number);
       if (found) {
-        await opened(found.id);
+        await opened(found);
         return;
       }
       if (this.now().getTime() - ticket.openingRequestedAt.getTime() < CREATE_SETTLE_MS) return;
@@ -2031,7 +2033,36 @@ export class TicketLifecycleService {
         `Your ticket channel is <#${channel.id}>, but its welcome message was refused. Please ask a server admin to check this ticket type.`,
       );
     }
-    await opened(message.id);
+    await opened(message);
+  }
+
+  /** Purpose: request one best-effort pin after the opening message id and OPEN state are recorded. */
+  private pinOpeningMessage(guild: Guild, ticket: Ticket, channel: TextChannel, message: Message): void {
+    if (message.pinned) return;
+    const botMember = guild.members.me;
+    const effectivePermissions = botMember ? channel.permissionsFor(botMember) : null;
+    if (
+      !effectivePermissions ||
+      (!effectivePermissions.has(PermissionFlagsBits.PinMessages) &&
+        !effectivePermissions.has(PermissionFlagsBits.ManageMessages))
+    ) {
+      dozzleLog.warn(`[ticket] event=opening_pin_skipped ticket=${ticket.id} channel=${channel.id} reason=permission_missing`);
+      return;
+    }
+    try {
+      void message
+        .pin()
+        .then(() => dozzleLog.info(`[ticket] event=opening_pinned ticket=${ticket.id} channel=${channel.id} message=${message.id}`))
+        .catch((error: unknown) =>
+          dozzleLog.warn(
+            `[ticket] event=opening_pin_failed ticket=${ticket.id} channel=${channel.id} message=${message.id} ${describeTicketError(error)}`,
+          ),
+        );
+    } catch (error) {
+      dozzleLog.warn(
+        `[ticket] event=opening_pin_failed ticket=${ticket.id} channel=${channel.id} message=${message.id} ${describeTicketError(error)}`,
+      );
+    }
   }
 
   /** Purpose: load a recorded ticket channel, releasing the ticket if it was deleted. */
