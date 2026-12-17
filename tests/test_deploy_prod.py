@@ -1295,6 +1295,18 @@ class DeployProdTests(unittest.TestCase):
         self.assertEqual(self.claim_calls, [])
         self.assertEqual((self.slot, self.history, effects, prompts), ([], set(), [], []))
 
+    def test_backup_revalidation_failure_under_marker_blocks_mutation_and_confirms_cleanup(self) -> None:
+        evidence = {"startedAt": "2026-12-17T01:00:00Z", "finishedAt": "2026-12-17T01:01:00Z"}
+        refusal = deploy_prod.DeployProdError("backup status SSH subprocess timed out; remote command completion is unknown", deploy_prod.EXIT_RECONCILIATION)
+        with TemporaryDirectory() as directory, patch.object(deploy_prod, "_assert_backup_current", return_value=evidence), patch.object(deploy_prod, "_revalidate_backup_under_ownership", side_effect=refusal), patch.object(deploy_prod, "_assert_host_admission"):
+            _config, run, effects, prompts, _manifests = self._automatic_flow(directory, "backup-read-under-lock")
+            _code, failure, stderr = run()
+        self.assertIsNotNone(failure)
+        self.assertIn("backup status SSH subprocess timed out", str(failure))
+        self.assertIn("pre-mutation receiver marker cleanup confirmed", stderr)
+        self.assertEqual(len(self.claim_calls), 1)
+        self.assertEqual((self.slot, self.history, effects, prompts), ([], set(), [], []))
+
     def test_uncertain_release_keeps_the_marker_and_blocks_a_fresh_runner(self) -> None:
         with TemporaryDirectory() as directory, TemporaryDirectory() as fresh, patch.object(deploy_prod, "_assert_host_admission"), patch.object(deploy_prod, "_assert_backup_current", return_value={"startedAt": "synthetic-start", "finishedAt": "synthetic-finish"}), patch.object(deploy_prod, "_revalidate_backup_under_ownership"):
             _config, run, _effects, _prompts, _manifests = self._automatic_flow(directory, "uncertain", dispatch_error=True)
@@ -1516,7 +1528,42 @@ class DeployProdTests(unittest.TestCase):
                 (Path(directory) / ".release-in-flight").mkdir()
                 claim(config, "activate-fourth", "c" * 40, runner)
 
-    def test_pre_mutation_cleanup_retries_after_lost_response_and_refuses_other_owners(self) -> None:
+    def test_pre_mutation_cleanup_confirms_absence_read_only_after_lost_response(self) -> None:
+        bash = shutil.which("bash") if os.name != "nt" else next((str(parent / "bin" / "bash.exe") for parent in Path(shutil.which("git") or "").parents if (parent / "bin" / "bash.exe").is_file()), None)
+        if not bash or not Path(bash).is_file():
+            self.skipTest("bash is required")
+        claim, _free, free_pre_mutation, _record = self.real_release_slot
+        with TemporaryDirectory() as directory:
+            config = self._config(Path(directory))
+            posix = Path(directory).as_posix()
+            config.receiver["activation_request_root"] = f"/{posix[0].lower()}{posix[2:]}" if os.name == "nt" else posix
+            calls: list[str] = []
+            errors = io.StringIO()
+            slot = deploy_prod._release_slot(config)
+            cleanup_mutation = f"rm -- {slot}/operation; rmdir -- {slot}"
+
+            def lost_response_runner(command, **kwargs):
+                script = command[-1]
+                calls.append(script)
+                result = deploy_prod._run([bash, "-c", script], **kwargs)
+                if len(calls) == 2 and cleanup_mutation in script:
+                    self.assertEqual(result.returncode, 0)
+                    return deploy_prod.CommandResult(255, "", "Connection reset by peer")
+                return result
+
+            with patch.object(deploy_prod, "_ssh_args", return_value=["ssh"]), contextlib.redirect_stderr(errors):
+                claim(config, "activate-lost-response", "a" * 40, lost_response_runner)
+                free_pre_mutation(config, "activate-lost-response", "a" * 40, lost_response_runner)
+
+            self.assertEqual(len(calls), 3)  # claim, one cleanup, one read-only reconciliation
+            self.assertIn(cleanup_mutation, calls[1])
+            self.assertNotIn("rm --", calls[2])
+            self.assertNotIn("rmdir --", calls[2])
+            self.assertIn("marker absence confirmed", errors.getvalue())
+            self.assertFalse((Path(directory) / ".release-in-flight").exists())
+            self.assertFalse((Path(directory) / ".release-history" / ("a" * 40)).exists())
+
+    def test_pre_mutation_cleanup_overlap_reconciles_read_only_and_preserves_successor(self) -> None:
         bash = shutil.which("bash") if os.name != "nt" else next((str(parent / "bin" / "bash.exe") for parent in Path(shutil.which("git") or "").parents if (parent / "bin" / "bash.exe").is_file()), None)
         if not bash or not Path(bash).is_file():
             self.skipTest("bash is required")
@@ -1525,35 +1572,74 @@ class DeployProdTests(unittest.TestCase):
             config = self._config(Path(directory))
             posix = Path(directory).as_posix()
             config.receiver["activation_request_root"] = f"/{posix[0].lower()}{posix[2:]}" if os.name == "nt" else posix
-            attempts = 0
+            paused_path = Path(directory) / "cleanup-paused"
+            resume_path = Path(directory) / "resume-cleanup"
+            cleanup_result: list[deploy_prod.CommandResult] = []
+            cleanup_thread: threading.Thread | None = None
 
             def runner(command, **kwargs):
                 return deploy_prod._run([bash, "-c", command[-1]], **kwargs)
 
-            def lost_first_response(command, **kwargs):
-                nonlocal attempts
-                attempts += 1
-                result = deploy_prod._run([bash, "-c", command[-1]], **kwargs)
-                if attempts == 1:
-                    self.assertEqual(result.returncode, 0)
-                    return deploy_prod.CommandResult(255, "", "Connection reset by peer")
-                return result
+            def overlapping_cleanup_runner(command, **kwargs):
+                nonlocal cleanup_thread
+                script = command[-1]
+                slot = deploy_prod._release_slot(config)
+                mutation = f"rm -- {slot}/operation; rmdir -- {slot}"
+                if mutation not in script:
+                    return runner(command, **kwargs)
+                pause_hook = (
+                    f"rm -- {slot}/operation; touch -- {shlex.quote(str(paused_path))}; "
+                    f"while [ ! -e {shlex.quote(str(resume_path))} ]; do sleep 0.01; done; rmdir -- {slot}"
+                )
+                self.assertIsNone(cleanup_thread)
+
+                def execute_paused_cleanup():
+                    result = deploy_prod._run([bash, "-c", script.replace(mutation, pause_hook)], **kwargs)
+                    cleanup_result.append(result)
+
+                cleanup_thread = threading.Thread(target=execute_paused_cleanup, daemon=True)
+                cleanup_thread.start()
+                for _ in range(500):
+                    if paused_path.exists():
+                        break
+                    threading.Event().wait(0.01)
+                self.assertTrue(paused_path.exists(), "cleanup must pause after removing only the operation file")
+                return deploy_prod.CommandResult(255, "", "Connection reset by peer")
 
             with patch.object(deploy_prod, "_ssh_args", return_value=["ssh"]):
                 claim(config, "activate-cleanup", "a" * 40, runner)
-                free_pre_mutation(config, "activate-cleanup", "a" * 40, lost_first_response)
-                self.assertEqual(attempts, 2)  # lost cleanup response, absent-marker confirmation
-                self.assertFalse((Path(directory) / ".release-in-flight").exists())
-                self.assertFalse((Path(directory) / ".release-history" / ("a" * 40)).exists())
+                try:
+                    with self.assertRaisesRegex(deploy_prod.DeployProdError, "state is unknown"):
+                        free_pre_mutation(config, "activate-cleanup", "a" * 40, overlapping_cleanup_runner)
+                    self.assertTrue(cleanup_thread and cleanup_thread.is_alive())
+                    self.assertTrue((Path(directory) / ".release-in-flight").is_dir())
+                    self.assertFalse((Path(directory) / ".release-in-flight" / "operation").exists())
+                    self.assertFalse((Path(directory) / ".release-history" / ("a" * 40)).exists())
 
-                claim(config, "activate-owner", "b" * 40, runner)
+                    # The existing claim contract can replace an empty marker.
+                    # Resume the old cleanup only after the successor owns it;
+                    # rmdir must refuse the successor's nonempty marker.
+                    claim(config, "activate-successor", "b" * 40, runner)
+                    owner_path = Path(directory) / ".release-in-flight" / "operation"
+                    self.assertEqual(owner_path.read_text(encoding="utf-8").strip(), "activate-successor " + "b" * 40)
+                finally:
+                    resume_path.touch()
+                    if cleanup_thread:
+                        cleanup_thread.join(timeout=5)
+
+                self.assertIsNotNone(cleanup_thread)
+                self.assertFalse(cleanup_thread.is_alive(), "the paused cleanup must finish within the test bound")
+                self.assertEqual(len(cleanup_result), 1)
+                self.assertNotEqual(cleanup_result[0].returncode, 0)
+                self.assertEqual(owner_path.read_text(encoding="utf-8").strip(), "activate-successor " + "b" * 40)
+
                 with self.assertRaisesRegex(deploy_prod.DeployProdError, "another operation"):
                     free_pre_mutation(config, "activate-other", "c" * 40, runner)
-                self.assertEqual((Path(directory) / ".release-in-flight" / "operation").read_text(encoding="utf-8").strip(), "activate-owner " + "b" * 40)
-                record(config, "activate-owner", "b" * 40, runner)
+                self.assertEqual(owner_path.read_text(encoding="utf-8").strip(), "activate-successor " + "b" * 40)
+                record(config, "activate-successor", "b" * 40, runner)
                 with self.assertRaisesRegex(deploy_prod.DeployProdError, "mutation boundary"):
-                    free_pre_mutation(config, "activate-owner", "b" * 40, runner)
-                self.assertEqual((Path(directory) / ".release-in-flight" / "operation").read_text(encoding="utf-8").strip(), "activate-owner " + "b" * 40)
+                    free_pre_mutation(config, "activate-successor", "b" * 40, runner)
+                self.assertEqual(owner_path.read_text(encoding="utf-8").strip(), "activate-successor " + "b" * 40)
 
     def test_automatic_workflow_is_main_only_disabled_by_default_and_environment_scoped(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "auto-deploy-prod.yml").read_text(encoding="utf-8")

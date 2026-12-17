@@ -244,6 +244,13 @@ def _run(command: Sequence[str], *, cwd: Path | None = None, timeout: int = 60, 
 def _safe_failure(label: str, result: CommandResult) -> str:
     # Never echo command output: SSH, signing, and GitHub tools may include
     # operator-local paths or credential-bearing diagnostics.
+    if result.timeout_seconds and label in {
+        "production backup unit inspection",
+        "receiver release marker",
+        "pre-mutation receiver release marker cleanup",
+        "read-only pre-mutation marker reconciliation",
+    }:
+        return f"{label} SSH subprocess timed out after {result.timeout_seconds} seconds; remote command completion is unknown"
     if result.timeout_seconds:
         return f"{label} timed out after {result.timeout_seconds} seconds with no result; it may already have taken effect"
     diagnostic = " ".join(f"{result.stderr or ''} {result.stdout or ''}".split()).lower()
@@ -292,18 +299,6 @@ def _is_retryable_ssh_connect_timeout(result: CommandResult) -> bool:
     if any(marker in diagnostic for marker in ("host key", "permission denied", "authentication failed", "too many authentication failures")):
         return False
     return re.search(r"connect to (?:host|address) .+ port \d+:\s*(?:operation|connection) timed out\b", diagnostic) is not None
-
-
-def _is_retryable_pre_mutation_cleanup_failure(result: CommandResult) -> bool:
-    """Allow one safe cleanup replay only when SSH's completion may be unknown."""
-    if result.returncode in {3, 4}:
-        return False
-    if result.timeout_seconds:
-        return True
-    if result.returncode != 255:
-        return False
-    diagnostic = " ".join((result.stderr or "").split()).lower()
-    return not any(marker in diagnostic for marker in ("host key", "permission denied", "authentication failed", "too many authentication failures"))
 
 
 def _safe_delivery_failure(error: BaseException) -> str:
@@ -2360,7 +2355,7 @@ def _release_release_slot(config: DeployConfig, operation_id: str, runner: Runne
 
 
 def _release_pre_mutation_slot(config: DeployConfig, operation_id: str, target_sha: str, runner: Runner) -> None:
-    """Remove only this operation's pre-mutation marker, safely repeating an uncertain cleanup."""
+    """Remove this operation's pre-mutation marker once; reconcile uncertain outcomes read-only."""
     slot = _release_slot(config)
     _history_directory, history_record = _release_history(config, target_sha)
     expected_owner = shlex.quote(f"{operation_id} {target_sha}")
@@ -2372,18 +2367,38 @@ def _release_pre_mutation_slot(config: DeployConfig, operation_id: str, target_s
         f"test \"$(cat -- {slot}/operation)\" = {expected_owner} || exit 3; "
         f"rm -- {slot}/operation; rmdir -- {slot}"
     )
-    for attempt in range(BACKUP_STATUS_RETRIES + 1):
-        result = runner([*_ssh_args(config), command], cwd=config.repository_root, timeout=60, input_text="")
-        if result.returncode == 0:
-            return
-        if attempt < BACKUP_STATUS_RETRIES and _is_retryable_pre_mutation_cleanup_failure(result):
-            print("[deploy-prod] pre-mutation marker cleanup result is uncertain; retrying once with owner and mutation checks.", file=sys.stderr)
-            continue
-        if result.returncode == 3:
-            _fail("pre-mutation marker cleanup refused: the receiver marker belongs to another operation", EXIT_RECONCILIATION)
-        if result.returncode == 4:
-            _fail("pre-mutation marker cleanup refused: receiver release history proves a mutation boundary was crossed", EXIT_RECONCILIATION)
+    result = runner([*_ssh_args(config), command], cwd=config.repository_root, timeout=60, input_text="")
+    if result.returncode == 0:
+        return
+    if result.returncode == 3:
+        _fail("pre-mutation marker cleanup refused: the receiver marker belongs to another operation; owner reconciliation is required", EXIT_RECONCILIATION)
+    if result.returncode == 4:
+        _fail("pre-mutation marker cleanup refused: receiver release history proves a mutation boundary was crossed; release reconciliation is required", EXIT_RECONCILIATION)
+
+    if not result.timeout_seconds and result.returncode != 255:
         _fail(_safe_failure("pre-mutation receiver release marker cleanup", result), EXIT_RECONCILIATION)
+
+    print("[deploy-prod] pre-mutation marker cleanup response is uncertain; checking marker state once without further mutation.", file=sys.stderr)
+    reconcile = (
+        f"set -eu; if [ -e {history_record} ] || [ -L {history_record} ]; then printf 'history-present\\n'; "
+        f"elif [ ! -e {slot} ] && [ ! -L {slot} ]; then printf 'absent-no-history\\n'; "
+        f"elif [ -d {slot} ] && [ ! -L {slot} ] && [ -f {slot}/operation ] && [ ! -L {slot}/operation ]; then "
+        f"if [ \"$(cat -- {slot}/operation)\" = {expected_owner} ]; then printf 'owned-marker\\n'; "
+        f"else printf 'other-owner-marker\\n'; fi; "
+        f"else printf 'unknown-marker\\n'; fi"
+    )
+    checked = runner([*_ssh_args(config), reconcile], cwd=config.repository_root, timeout=30, input_text="")
+    state = checked.stdout.strip() if checked.returncode == 0 else ""
+    if state == "absent-no-history":
+        print("[deploy-prod] pre-mutation marker absence confirmed; receiver release history is absent.", file=sys.stderr)
+        return
+    if state == "owned-marker":
+        _fail("pre-mutation marker is retained by this operation; owner reconciliation is required", EXIT_RECONCILIATION)
+    if state == "other-owner-marker":
+        _fail("pre-mutation marker is retained by another operation; owner reconciliation is required", EXIT_RECONCILIATION)
+    if state == "history-present":
+        _fail("pre-mutation marker state requires release reconciliation: receiver release history is present", EXIT_RECONCILIATION)
+    _fail("pre-mutation marker state is unknown; receiver owner reconciliation is required", EXIT_RECONCILIATION)
 
 
 def clear_in_flight(config: DeployConfig, operation_id: str, evidence_path: Path, *, runner: Runner = _run, input_fn: Callable[[str], str] = input) -> int:
@@ -2588,8 +2603,9 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
         if manifest.get("releaseSlot") == "claimed" and manifest.get("mutationStarted") is False:
             try:
                 _release_pre_mutation_slot(config, operation_id, str(manifest.get("targetSha", "")), runner)
+                print("[deploy-prod] pre-mutation receiver marker cleanup confirmed; mutation history is absent.", file=sys.stderr)
             except DeployProdError as error:
-                print(f"[deploy-prod] pre-mutation marker cleanup was not confirmed; release remains blocked: {error}", file=sys.stderr)
+                print(f"[deploy-prod] pre-mutation marker cleanup requires reconciliation; release remains blocked: {error}", file=sys.stderr)
         timings.report(workspace)
 
 

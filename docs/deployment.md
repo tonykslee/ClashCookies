@@ -75,9 +75,11 @@ After taking the marker, both paths recheck `main`, the incumbent and the
 receiver policy. Before its first receiver change a release also writes
 `.release-history/<sha>`. That record is never cleared: a SHA that changed the
 receiver cannot be released again by either path, on any machine. A pre-mutation
-cleanup may repeat only after the owner-bound marker and absence of that SHA's
-history record are checked on the receiver; another owner or uncertain state
-remains blocking.
+cleanup command runs once after checking the owner-bound marker and absence of
+that SHA's history record. If its SSH response is uncertain, the runner issues
+one bounded read-only marker/history inspection and reports confirmed absence,
+retained state, or unknown state. It never repeats the mutating cleanup; retained
+or unknown state requires owner reconciliation.
 
 Manual and automatic releases both create `.release-in-flight` under
 `receiver.activation_request_root` before the first receiver change and remove
