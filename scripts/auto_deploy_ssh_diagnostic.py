@@ -37,7 +37,7 @@ def _phase(stderr: str, stdout: str, returncode: int | None) -> str:
     lowered = text.lower()
     if "host key verification failed" in lowered or "remote host identification has changed" in lowered:
         return "host-key"
-    if "permission denied" in lowered or "too many authentication failures" in lowered:
+    if "permission denied (publickey)" in lowered or "too many authentication failures" in lowered:
         return "authentication/session"
     if "Exit status " in text or stdout.strip():
         return "remote output/exit"
@@ -52,12 +52,18 @@ def _phase(stderr: str, stdout: str, returncode: int | None) -> str:
 
 def _safe_evidence(stderr: str, stdout: str, returncode: int | None) -> str:
     text = f"{stderr}\n{stdout}".lower()
+    if "connect to address" in text and "timed out" in text:
+        return "tcp_connect_timed_out"
+    if "connection established." in text and ("timed out" in text or returncode == 124):
+        return "post_connect_session_timeout"
+    if "authenticated to " in text and ("timed out" in text or returncode == 124):
+        return "post_auth_session_timeout"
     if "host key verification failed" in text or "remote host identification has changed" in text:
         return "host_key_verification_failed"
-    if "permission denied" in text or "too many authentication failures" in text:
+    if "permission denied (publickey)" in text or "too many authentication failures" in text:
         return "authentication_rejected_or_unavailable"
-    if "connection timed out" in text or "operation timed out" in text:
-        return "tcp_connect_timed_out"
+    if "permission denied" in text:
+        return "remote_permission_denied"
     if "connection refused" in text:
         return "tcp_connection_refused"
     if "connection reset by peer" in text:
@@ -120,6 +126,8 @@ def _safe_stage_code(message: str) -> str | None:
 def _safe_result_code(result: Any) -> str | None:
     if isinstance(result, dict) and result.get("status") in {"PASS", "BLOCKED", "UNKNOWN"}:
         status = result["status"].lower()
+        if result.get("code") == "missing-exact-revision" and result.get("operationalStatus") == "PASS":
+            return "expected_missing_exact_revision; operational_checks_passed"
         codes = []
         checks = result.get("checks", [])
         if isinstance(checks, list):
@@ -256,6 +264,7 @@ def _main() -> int:
         candidate = {
             "targetSha": sha,
             "identityDigest": hashlib.sha256(f"read-only-diagnostic:{sha}".encode()).hexdigest(),
+            "identityKind": "synthetic-diagnostic-only",
             "identity": SimpleNamespace(
                 source_sha=sha,
                 producer_workflow=workflow,
@@ -293,10 +302,13 @@ def _main() -> int:
                 result_code = _safe_result_code(probe_result)
                 if result_code:
                     evidence = result_code
-                    if isinstance(probe_result, dict) and probe_result.get("status") != "PASS":
+                    expected_missing = (isinstance(probe_result, dict)
+                        and probe_result.get("code") == "missing-exact-revision"
+                        and probe_result.get("operationalStatus") == "PASS")
+                    if isinstance(probe_result, dict) and probe_result.get("status") != "PASS" and not expected_missing:
                         overall_failed = True
                 stage_code = _safe_stage_code(f"{captured_out.getvalue()}\n{captured_err.getvalue()}\n{error or ''}")
-                if stage_code:
+                if stage_code and not evidence.startswith(("tcp_", "post_", "remote_permission_denied", "host_key_", "authentication_")):
                     evidence = stage_code
                 # Evidence returned by read probes is reduced to a fixed safe code.
                 if record["exit_status"] == 0 and not evidence.startswith((
