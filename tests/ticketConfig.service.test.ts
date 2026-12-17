@@ -27,6 +27,7 @@ const newType = { key: "support", label: "General Support", categoryId: CATEGORY
 describe("ticket input validation", () => {
   it("accepts supported name templates and rejects unsafe ones", () => {
     expect(validateNameTemplate("{number} | {type}-{username}")).toBe("{number} | {type}-{username}");
+    expect(validateNameTemplate("{number}︱{type}-{username}")).toBe("{number}︱{type}-{username}");
     expect(() => validateNameTemplate("{type}-{username}")).toThrow("must include {number}");
     expect(() => validateNameTemplate("{number}-{opener}")).toThrow("unknown placeholder");
     expect(() => validateNameTemplate(`{number}-{type}-{username}-${"a".repeat(30)}`)).toThrow("channel name limit");
@@ -107,12 +108,30 @@ describe("TicketConfigService", () => {
     await service.setOpeningMessage(GUILD_ID, created.id, { title: "", body: "Welcome {user}" });
     expect((await service.setTypeEnabled(guild, "support", true)).enabled).toBe(true);
 
-    const edited = await service.updateType(guild, "SUPPORT", { label: "Help", sortOrder: 5, emoji: "🎫" });
-    expect(edited).toMatchObject({ id: created.id, key: "support", label: "Help", sortOrder: 5, enabled: true });
+    const nameTemplate = "{number}︱{type}-{username}";
+    const edited = await service.updateType(guild, "SUPPORT", {
+      label: "Help",
+      sortOrder: 5,
+      emoji: "🎫",
+      nameTemplate,
+    });
+    expect(edited).toMatchObject({
+      id: created.id,
+      key: "support",
+      label: "Help",
+      sortOrder: 5,
+      enabled: true,
+      nameTemplate,
+    });
 
     // A fresh service over the same storage sees the saved configuration, as after a restart.
     const [persisted] = await new TicketConfigService(db).listTypes(GUILD_ID);
-    expect(persisted).toMatchObject({ id: created.id, label: "Help", openingBody: "Welcome {user}" });
+    expect(persisted).toMatchObject({
+      id: created.id,
+      label: "Help",
+      openingBody: "Welcome {user}",
+      nameTemplate,
+    });
 
     expect((await service.setTypeEnabled(guild, "support", false)).enabled).toBe(false);
     expect(db.tables.type).toHaveLength(1);
