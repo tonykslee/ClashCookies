@@ -4406,12 +4406,14 @@ export class TrackedMessageService {
   /** Purpose: bulk-discover active checklist targets owned by each guild's latest legitimate sync root. */
   async findCurrentFwaMatchChecklistAutoRefreshTargets(
     nowMs: number = Date.now(),
+    scope?: { guildId?: string; syncReference?: string },
   ): Promise<FwaMatchChecklistAutoRefreshTarget[]> {
     const checklistRows = await prisma.trackedMessage.findMany({
       where: {
+        ...(scope?.guildId ? { guildId: scope.guildId } : {}),
         featureType: TRACKED_MESSAGE_FEATURE_TYPE.FWA_MATCH_CHECKLIST as any,
         status: TRACKED_MESSAGE_STATUS.ACTIVE,
-        referenceId: { not: null },
+        referenceId: scope?.syncReference ?? { not: null },
         expiresAt: { gt: new Date(nowMs) },
       },
       orderBy: [{ createdAt: "asc" }],

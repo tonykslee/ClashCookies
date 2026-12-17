@@ -35,6 +35,7 @@ const FWA_MATCH_CHECKLIST_UNCHECKED_EMOJI = "☐";
 const FWA_MATCH_CHECKLIST_MANUAL_REFRESH_TIMEOUT_MS = 30_000;
 
 type FwaChecklistViewType = "Mail" | "Bases";
+const FWA_SAVED_MATCH_CHECKLIST_REFRESH_DEADLINE_MS = 10_000;
 
 type FwaChecklistMatchSaveIdentity = {
   guildId: string;
@@ -68,6 +69,40 @@ function checklistRowMatchesSavedWar(
   );
 }
 
+function currentWarMatchesSavedChecklistIdentity(
+  currentWar: any,
+  identity: FwaChecklistMatchSaveIdentity,
+): boolean {
+  const state = String(currentWar?.state ?? "").trim().toLowerCase();
+  return Boolean(
+    currentWar &&
+      ["preparation", "inwar"].includes(state) &&
+      normalizeChecklistIdentityWarId(currentWar.warId) ===
+        normalizeChecklistIdentityWarId(identity.warId) &&
+      currentWar.startTime instanceof Date &&
+      currentWar.startTime.getTime() === identity.warStartTime.getTime() &&
+      normalizeChecklistIdentityTag(currentWar.opponentTag) ===
+        normalizeChecklistIdentityTag(identity.opponentTag),
+  );
+}
+
+function awaitSavedMatchChecklistRefreshStep<T>(
+  operation: () => Promise<T>,
+  deadlineAtMs: number,
+): Promise<T> {
+  const remainingMs = deadlineAtMs - Date.now();
+  if (remainingMs <= 0) return Promise.reject(new Error("checklist refresh deadline"));
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    Promise.resolve().then(operation),
+    new Promise<T>((_resolve, reject) => {
+      timeout = setTimeout(() => reject(new Error("checklist refresh deadline")), remainingMs);
+    }),
+  ]).finally(() => {
+    if (timeout) clearTimeout(timeout);
+  });
+}
+
 function logSavedMatchChecklistRefresh(params: {
   guildId: string;
   clanTag: string;
@@ -90,6 +125,7 @@ export async function refreshCurrentFwaMatchChecklistsAfterSavedMatch(
   client: import("discord.js").Client,
   identity: FwaChecklistMatchSaveIdentity,
 ): Promise<{ updated: number; failed: number; skipped: number }> {
+  const deadlineAtMs = Date.now() + FWA_SAVED_MATCH_CHECKLIST_REFRESH_DEADLINE_MS;
   const result = { updated: 0, failed: 0, skipped: 0 };
   const guildId = String(identity.guildId ?? "").trim();
   const clanTag = normalizeChecklistIdentityTag(identity.clanTag);
@@ -103,24 +139,20 @@ export async function refreshCurrentFwaMatchChecklistsAfterSavedMatch(
 
   let currentWar: any;
   try {
-    currentWar = await prisma.currentWar.findUnique({
+    currentWar = await awaitSavedMatchChecklistRefreshStep(() => prisma.currentWar.findUnique({
       where: { clanTag_guildId: { guildId, clanTag: `#${clanTag}` } },
       select: { warId: true, startTime: true, opponentTag: true, state: true },
-    });
+    }), deadlineAtMs);
   } catch {
     console.warn(
       `[fwa-checklist-saved-match-refresh] guild=${guildId} clan=#${clanTag} war_id=${warId} sync_reference=unknown view=both message_id=missing result=failed reason=current_war_lookup`,
     );
     return { ...result, failed: 2 };
   }
-  const currentState = String(currentWar?.state ?? "").trim().toLowerCase();
   if (
-    !currentWar ||
-    !["preparation", "inwar"].includes(currentState) ||
-    normalizeChecklistIdentityWarId(currentWar.warId) !== warId ||
-    !(currentWar.startTime instanceof Date) ||
-    currentWar.startTime.getTime() !== warStartTime.getTime() ||
-    normalizeChecklistIdentityTag(currentWar.opponentTag) !== opponentTag
+    !currentWarMatchesSavedChecklistIdentity(currentWar, {
+      ...identity, guildId, clanTag, warId, warStartTime, opponentTag,
+    })
   ) {
     console.info(
       `[fwa-checklist-saved-match-refresh] guild=${guildId} clan=#${clanTag} war_id=${warId} sync_reference=unknown view=both message_id=missing result=skipped reason=current_war_identity_changed`,
@@ -130,7 +162,10 @@ export async function refreshCurrentFwaMatchChecklistsAfterSavedMatch(
 
   let targets;
   try {
-    targets = await trackedMessageService.findCurrentFwaMatchChecklistAutoRefreshTargets(Date.now());
+    targets = await awaitSavedMatchChecklistRefreshStep(
+      () => trackedMessageService.findCurrentFwaMatchChecklistAutoRefreshTargets(Date.now(), { guildId }),
+      deadlineAtMs,
+    );
   } catch {
     console.warn(
       `[fwa-checklist-saved-match-refresh] guild=${guildId} clan=#${clanTag} war_id=${warId} sync_reference=unknown view=both message_id=missing result=failed reason=target_discovery`,
@@ -168,7 +203,7 @@ export async function refreshCurrentFwaMatchChecklistsAfterSavedMatch(
     const metadata = parseFwaMatchChecklistMetadata(target.metadata);
     let state;
     try {
-      state = await buildFwaMatchChecklistRenderStateForGuild({
+      state = await awaitSavedMatchChecklistRefreshStep(() => buildFwaMatchChecklistRenderStateForGuild({
         cocService: new CoCService(),
         guildId,
         warLookupCache: new Map(),
@@ -177,7 +212,7 @@ export async function refreshCurrentFwaMatchChecklistsAfterSavedMatch(
         syncMessageId: syncReference,
         previousRows: viewType === "Mail" ? metadata?.rows ?? null : undefined,
         previousSyncIdentity: viewType === "Mail" ? syncReference : undefined,
-      });
+      }), deadlineAtMs);
     } catch {
       result.failed += 1;
       logSavedMatchChecklistRefresh({
@@ -211,8 +246,42 @@ export async function refreshCurrentFwaMatchChecklistsAfterSavedMatch(
     }
 
     try {
-      const channel = await client.channels.fetch(target.channelId);
-      const message = await (channel as any)?.messages?.fetch?.(target.messageId);
+      const currentWarBeforeEdit = await awaitSavedMatchChecklistRefreshStep(() =>
+        prisma.currentWar.findUnique({
+          where: { clanTag_guildId: { guildId, clanTag: `#${clanTag}` } },
+          select: { warId: true, startTime: true, opponentTag: true, state: true },
+        }), deadlineAtMs);
+      if (!currentWarMatchesSavedChecklistIdentity(currentWarBeforeEdit, {
+        ...identity, guildId, clanTag, warId, warStartTime, opponentTag,
+      })) {
+        result.skipped += 1;
+        logSavedMatchChecklistRefresh({
+          guildId, clanTag, warId, syncReference, viewType, messageId: target.messageId,
+          matchType: row.matchType, outcome: row.outcome,
+          result: "skipped", reason: "current_war_changed_before_edit",
+        });
+        continue;
+      }
+      const currentSyncTargets = await awaitSavedMatchChecklistRefreshStep(
+        () => trackedMessageService.findCurrentFwaMatchChecklistAutoRefreshTargets(
+          Date.now(), { guildId, syncReference },
+        ), deadlineAtMs,
+      );
+      if (!currentSyncTargets.some((candidate) => candidate.messageId === target.messageId)) {
+        result.skipped += 1;
+        logSavedMatchChecklistRefresh({
+          guildId, clanTag, warId, syncReference, viewType, messageId: target.messageId,
+          matchType: row.matchType, outcome: row.outcome,
+          result: "skipped", reason: "sync_changed_before_edit",
+        });
+        continue;
+      }
+      const channel = await awaitSavedMatchChecklistRefreshStep(
+        () => client.channels.fetch(target.channelId), deadlineAtMs,
+      );
+      const message = await awaitSavedMatchChecklistRefreshStep(
+        () => Promise.resolve((channel as any)?.messages?.fetch?.(target.messageId)), deadlineAtMs,
+      );
       if (!message || String(message.id) !== target.messageId) {
         result.failed += 1;
         logSavedMatchChecklistRefresh({
@@ -222,11 +291,13 @@ export async function refreshCurrentFwaMatchChecklistsAfterSavedMatch(
         });
         continue;
       }
-      const updated = await trackedMessageService.refreshFwaMatchChecklistMessage(message, null, {
-        rows: state.rows,
-        scopeKey: state.scopeKey,
-        expiresAt: state.expiresAt,
-      });
+      const updated = await awaitSavedMatchChecklistRefreshStep(
+        () => trackedMessageService.refreshFwaMatchChecklistMessage(message, null, {
+          rows: state.rows,
+          scopeKey: state.scopeKey,
+          expiresAt: state.expiresAt,
+        }), deadlineAtMs,
+      );
       if (updated) result.updated += 1;
       else result.failed += 1;
       logSavedMatchChecklistRefresh({

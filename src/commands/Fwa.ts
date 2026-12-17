@@ -10397,6 +10397,23 @@ function buildFwaMatchTypeConfirmationUpsertInput(params: {
 export const buildFwaMatchTypeConfirmationUpsertInputForTest =
   buildFwaMatchTypeConfirmationUpsertInput;
 
+function launchSavedMatchChecklistRefresh(
+  client: Client,
+  identity: {
+    guildId: string;
+    clanTag: string;
+    warId: string | number;
+    warStartTime: Date;
+    opponentTag: string;
+  },
+): void {
+  void refreshCurrentFwaMatchChecklistsAfterSavedMatch(client, identity).catch(() => {
+    console.warn(
+      `[fwa-checklist-saved-match-refresh] guild=${identity.guildId} clan=#${identity.clanTag.replace(/^#/, "")} war_id=${identity.warId} sync_reference=unknown view=both message_id=missing result=failed reason=unexpected_followup_failure`,
+    );
+  });
+}
+
 export async function handleFwaMatchTypeActionButton(
   interaction: ButtonInteraction,
 ): Promise<void> {
@@ -10453,6 +10470,13 @@ export async function handleFwaMatchTypeActionButton(
       } else {
         delete nextDraftByTag[parsed.tag];
       }
+      let savedMatchChecklistIdentity: {
+        guildId: string;
+        clanTag: string;
+        warId: string | number;
+        warStartTime: Date;
+        opponentTag: string;
+      } | null = null;
       if (selection.explicitConfirmation) {
         const actionTarget = await resolveWarActionTarget({
           client: interaction.client,
@@ -10535,17 +10559,13 @@ export async function handleFwaMatchTypeActionButton(
         });
         const confirmedWarId = identityPatch?.patch.warId ?? confirmationWar?.warId;
         if (confirmedWarId !== null && confirmedWarId !== undefined) {
-          await refreshCurrentFwaMatchChecklistsAfterSavedMatch(interaction.client, {
+          savedMatchChecklistIdentity = {
             guildId: interaction.guildId,
             clanTag: parsed.tag,
             warId: confirmedWarId,
             warStartTime: actionTarget.war.startTime,
             opponentTag: actionTarget.war.opponentTag,
-          }).catch(() => {
-            console.warn(
-              `[fwa-checklist-saved-match-refresh] guild=${interaction.guildId} clan=#${parsed.tag} war_id=${confirmedWarId} sync_reference=unknown view=both message_id=missing result=failed reason=unexpected_followup_failure`,
-            );
-          });
+          };
         }
       }
       const draftPayload: FwaMatchCopyPayload = {
@@ -10595,6 +10615,12 @@ export async function handleFwaMatchTypeActionButton(
           showMode,
         ),
       });
+      if (savedMatchChecklistIdentity) {
+        launchSavedMatchChecklistRefresh(
+          interaction.client,
+          savedMatchChecklistIdentity,
+        );
+      }
       return;
     }
 
@@ -12523,17 +12549,13 @@ async function handleFwaMailConfirmAction(
       interactionUserId: parsed.userId,
     });
   }
-  await refreshCurrentFwaMatchChecklistsAfterSavedMatch(interaction.client, {
+  const savedMatchChecklistIdentity = {
     guildId: exactCurrentWarIdentity.guildId,
     clanTag: exactCurrentWarIdentity.clanTag,
     warId: exactCurrentWarIdentity.warId,
     warStartTime: exactCurrentWarIdentity.startTime,
     opponentTag: exactCurrentWarIdentity.opponentTag,
-  }).catch(() => {
-    console.warn(
-      `[fwa-checklist-saved-match-refresh] guild=${exactCurrentWarIdentity.guildId} clan=#${exactCurrentWarIdentity.clanTag} war_id=${exactCurrentWarIdentity.warId} sync_reference=unknown view=both message_id=missing result=failed reason=unexpected_followup_failure`,
-    );
-  });
+  };
   const renderedWarIdText =
     renderedWarIdNumber !== null ? String(renderedWarIdNumber) : null;
   const checkpointWarStartTime =
@@ -12877,6 +12899,7 @@ async function handleFwaMailConfirmAction(
           showMode,
         ),
       });
+      launchSavedMatchChecklistRefresh(interaction.client, savedMatchChecklistIdentity);
       return;
     }
   }
@@ -12918,6 +12941,7 @@ async function handleFwaMailConfirmAction(
       ),
     });
   }
+  launchSavedMatchChecklistRefresh(interaction.client, savedMatchChecklistIdentity);
 }
 
 export async function handleFwaMailConfirmButton(

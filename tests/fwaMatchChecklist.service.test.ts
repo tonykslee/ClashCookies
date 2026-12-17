@@ -200,6 +200,10 @@ describe("FWA match checklist service", () => {
     expect(result).toEqual({ updated: 2, failed: 0, skipped: 0 });
     expect(fetch).toHaveBeenCalledTimes(2);
     expect(fetch.mock.calls.map(([id]) => id).sort()).toEqual(["bases-message", "mail-message"]);
+    expect(trackedMessageMock.findCurrentFwaMatchChecklistAutoRefreshTargets)
+      .toHaveBeenNthCalledWith(1, expect.any(Number), { guildId: "guild-1" });
+    expect(trackedMessageMock.findCurrentFwaMatchChecklistAutoRefreshTargets)
+      .toHaveBeenNthCalledWith(2, expect.any(Number), { guildId: "guild-1", syncReference: "sync-604" });
     expect(trackedMessageMock.refreshFwaMatchChecklistMessage).toHaveBeenCalledTimes(2);
     for (const [, , options] of trackedMessageMock.refreshFwaMatchChecklistMessage.mock.calls) {
       expect(options.rows[0]).toMatchObject({ matchType: "FWA", outcome: "LOSE" });
