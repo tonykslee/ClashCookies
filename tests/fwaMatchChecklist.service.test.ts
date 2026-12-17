@@ -5,7 +5,9 @@ const trackedMessageMock = vi.hoisted(() => ({
   refreshFwaMatchChecklistMessage: vi.fn().mockResolvedValue(true),
   getActiveByMessageId: vi.fn().mockResolvedValue({ status: "ACTIVE" }),
   replaceOlderFwaMatchChecklistMessages: vi.fn().mockResolvedValue(0),
+  findCurrentFwaMatchChecklistAutoRefreshTargets: vi.fn().mockResolvedValue([]),
 }));
+const prismaMock = vi.hoisted(() => ({ currentWar: { findUnique: vi.fn() } }));
 const fwaChecklistRenderStateMock = vi.hoisted(() => ({
   buildFwaMatchChecklistRenderStateForGuild: vi.fn().mockResolvedValue({
     rows: [
@@ -34,6 +36,7 @@ vi.mock("../src/services/TrackedMessageService", async () => {
     trackedMessageService: trackedMessageMock,
   };
 });
+vi.mock("../src/prisma", () => ({ prisma: prismaMock }));
 
 vi.mock("../src/services/CoCService", () => ({
   CoCService: vi.fn().mockImplementation(() => ({})),
@@ -53,6 +56,7 @@ import {
   handleFwaMatchChecklistNewPlayersButton,
   postFwaMatchChecklistMessage,
   publishFwaMatchChecklistMessageToChannel,
+  refreshCurrentFwaMatchChecklistsAfterSavedMatch,
 } from "../src/services/FwaMatchChecklistService";
 
 function buildRows() {
@@ -153,6 +157,77 @@ describe("FWA match checklist service", () => {
     trackedMessageMock.refreshFwaMatchChecklistMessage.mockResolvedValue(true);
     trackedMessageMock.getActiveByMessageId.mockResolvedValue({ status: "ACTIVE" });
     trackedMessageMock.replaceOlderFwaMatchChecklistMessages.mockResolvedValue(0);
+    trackedMessageMock.findCurrentFwaMatchChecklistAutoRefreshTargets.mockResolvedValue([]);
+    fwaChecklistRenderStateMock.buildFwaMatchChecklistRenderStateForGuild.mockResolvedValue({
+      rows: [{ clanTag: "#PYPY", compactCopyLine: "📬 | 🟢 | Clan", badgeEmojiId: "111", badgeEmojiName: "rr", badgeEmojiInline: "<:rr:111>", contextKey: "ctx-rr" }],
+      scopeKey: "scope", checkedClanTags: [], referenceId: "sync-message-1", expiresAt: null, emptyMessage: null,
+    });
+    prismaMock.currentWar.findUnique.mockResolvedValue({
+      warId: 1001398,
+      startTime: new Date("2026-12-16T23:00:00.000Z"),
+      opponentTag: "#2LYG2P28U",
+      state: "inWar",
+    });
+  });
+
+  it("refreshes only the exact active current-sync Mail and Bases posts after a saved match", async () => {
+    const expiry = new Date(Date.now() + 60_000);
+    const targets = ["mail", "bases"].map((view, index) => ({
+      guildId: "guild-1", channelId: `channel-${index}`, messageId: `${view}-message`,
+      referenceId: "sync-604", syncIdentity: "sync-604", status: "ACTIVE", expiresAt: expiry,
+      metadata: { kind: view === "mail" ? "mail_checklist" : "bases_checklist", createdByUserId: "u", createdAtIso: "2026-12-16T22:00:00.000Z", rows: [{ clanTag: "#LQQ99UV8", compactCopyLine: "📬 | 🔘 | ☐ | Clan", badgeEmojiInline: "", matchType: "UNKNOWN", outcome: "UNKNOWN", warId: 1001398, opponentTag: "#2LYG2P28U", warStartTimeIso: "2026-12-16T23:00:00.000Z" }] },
+    }));
+    trackedMessageMock.findCurrentFwaMatchChecklistAutoRefreshTargets.mockResolvedValue([
+      ...targets,
+      { ...targets[0], messageId: "old-sync", referenceId: "sync-old", syncIdentity: "sync-604" },
+      { ...targets[1], guildId: "other-guild", messageId: "other-guild-post" },
+      { ...targets[1], messageId: "expired", expiresAt: new Date(Date.now() - 1) },
+    ]);
+    const fetch = vi.fn(async (messageId: string) => ({
+      id: messageId, reactions: { cache: { values: () => [][Symbol.iterator]() } }, edit: vi.fn(),
+    }));
+    const client = { channels: { fetch: vi.fn(async (channelId: string) => ({ messages: { fetch } })) } } as any;
+    fwaChecklistRenderStateMock.buildFwaMatchChecklistRenderStateForGuild.mockImplementation(async ({ viewType }: any) => ({
+      viewType, scopeKey: "scope", referenceId: "sync-604", expiresAt: expiry,
+      rows: [{ clanTag: "#LQQ99UV8", compactCopyLine: "📬 | 🔴 | Clan", badgeEmojiId: null,
+        badgeEmojiName: null, badgeEmojiInline: "", matchType: "FWA", outcome: "LOSE",
+        warId: 1001398, opponentTag: "#2LYG2P28U", warStartTimeIso: "2026-12-16T23:00:00.000Z" }],
+    }));
+    const result = await refreshCurrentFwaMatchChecklistsAfterSavedMatch(client, {
+      guildId: "guild-1", clanTag: "#LQQ99UV8", warId: 1001398,
+      warStartTime: new Date("2026-12-16T23:00:00.000Z"), opponentTag: "#2LYG2P28U",
+    });
+    expect(result).toEqual({ updated: 2, failed: 0, skipped: 0 });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch.mock.calls.map(([id]) => id).sort()).toEqual(["bases-message", "mail-message"]);
+    expect(trackedMessageMock.refreshFwaMatchChecklistMessage).toHaveBeenCalledTimes(2);
+    for (const [, , options] of trackedMessageMock.refreshFwaMatchChecklistMessage.mock.calls) {
+      expect(options.rows[0]).toMatchObject({ matchType: "FWA", outcome: "LOSE" });
+      expect(options.rows[0].compactCopyLine).toContain("🔴");
+    }
+    expect(trackedMessageMock.createFwaMatchChecklistTrackedMessage).not.toHaveBeenCalled();
+  });
+
+  it("keeps a saved match independent when one checklist edit fails", async () => {
+    const expiry = new Date(Date.now() + 60_000);
+    trackedMessageMock.findCurrentFwaMatchChecklistAutoRefreshTargets.mockResolvedValue(["mail", "bases"].map((view) => ({
+      guildId: "guild-1", channelId: "channel", messageId: `${view}-message`, referenceId: "sync-604",
+      syncIdentity: "sync-604", status: "ACTIVE", expiresAt: expiry,
+      metadata: { kind: view === "mail" ? "mail_checklist" : "bases_checklist", createdByUserId: "u", createdAtIso: "2026-12-16T22:00:00.000Z", rows: [{ clanTag: "#LQQ99UV8", compactCopyLine: "📬 | 🔘 | ☐ | Clan", badgeEmojiInline: "", matchType: "UNKNOWN", outcome: "UNKNOWN", warId: 1001398, opponentTag: "#2LYG2P28U", warStartTimeIso: "2026-12-16T23:00:00.000Z" }] },
+    })));
+    const client = { channels: { fetch: vi.fn(async () => ({ messages: { fetch: vi.fn(async (id: string) => ({ id })) } })) } } as any;
+    trackedMessageMock.refreshFwaMatchChecklistMessage.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    fwaChecklistRenderStateMock.buildFwaMatchChecklistRenderStateForGuild.mockImplementation(async ({ viewType }: any) => ({
+      viewType, scopeKey: "scope", referenceId: "sync-604", expiresAt: expiry,
+      rows: [{ clanTag: "#LQQ99UV8", matchType: "FWA", outcome: "LOSE", warId: 1001398,
+        opponentTag: "#2LYG2P28U", warStartTimeIso: "2026-12-16T23:00:00.000Z" }],
+    }));
+    const result = await refreshCurrentFwaMatchChecklistsAfterSavedMatch(client, {
+      guildId: "guild-1", clanTag: "#LQQ99UV8", warId: 1001398,
+      warStartTime: new Date("2026-12-16T23:00:00.000Z"), opponentTag: "#2LYG2P28U",
+    });
+    expect(result).toEqual({ updated: 1, failed: 1, skipped: 0 });
+    expect(prismaMock.currentWar.findUnique).toHaveBeenCalled();
   });
 
   it("builds checklist content with the mail checklist header and body", () => {

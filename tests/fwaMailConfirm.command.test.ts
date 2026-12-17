@@ -1477,6 +1477,7 @@ describe("fwa mail confirm button", () => {
     expect(rereadUpdatedAts).toEqual([
       "2026-07-12T15:24:26.000Z",
       "2026-07-12T15:24:27.000Z",
+      "2026-07-12T15:24:27.000Z",
     ]);
     expect(send).toHaveBeenCalledTimes(1);
     expect(prisma.currentWar.updateMany).toHaveBeenCalledTimes(1);

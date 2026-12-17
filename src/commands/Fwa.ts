@@ -60,6 +60,7 @@ import {
   buildFwaMatchChecklistContextKeyByTag,
   buildFwaMatchChecklistRowsFromCopyView,
   postFwaMatchChecklistMessage,
+  refreshCurrentFwaMatchChecklistsAfterSavedMatch,
 } from "../services/FwaMatchChecklistService";
 import { buildFwaMatchChecklistRenderStateForGuild } from "../services/FwaMatchChecklistStateService";
 import { getSourceOfTruthSync as getSourceOfTruthSyncService } from "../services/FwaSourceOfTruthService";
@@ -10532,6 +10533,20 @@ export async function handleFwaMatchTypeActionButton(
           channelId: interaction.channelId,
           needsValidation: false,
         });
+        const confirmedWarId = identityPatch?.patch.warId ?? confirmationWar?.warId;
+        if (confirmedWarId !== null && confirmedWarId !== undefined) {
+          await refreshCurrentFwaMatchChecklistsAfterSavedMatch(interaction.client, {
+            guildId: interaction.guildId,
+            clanTag: parsed.tag,
+            warId: confirmedWarId,
+            warStartTime: actionTarget.war.startTime,
+            opponentTag: actionTarget.war.opponentTag,
+          }).catch(() => {
+            console.warn(
+              `[fwa-checklist-saved-match-refresh] guild=${interaction.guildId} clan=#${parsed.tag} war_id=${confirmedWarId} sync_reference=unknown view=both message_id=missing result=failed reason=unexpected_followup_failure`,
+            );
+          });
+        }
       }
       const draftPayload: FwaMatchCopyPayload = {
         ...payload,
@@ -12508,6 +12523,17 @@ async function handleFwaMailConfirmAction(
       interactionUserId: parsed.userId,
     });
   }
+  await refreshCurrentFwaMatchChecklistsAfterSavedMatch(interaction.client, {
+    guildId: exactCurrentWarIdentity.guildId,
+    clanTag: exactCurrentWarIdentity.clanTag,
+    warId: exactCurrentWarIdentity.warId,
+    warStartTime: exactCurrentWarIdentity.startTime,
+    opponentTag: exactCurrentWarIdentity.opponentTag,
+  }).catch(() => {
+    console.warn(
+      `[fwa-checklist-saved-match-refresh] guild=${exactCurrentWarIdentity.guildId} clan=#${exactCurrentWarIdentity.clanTag} war_id=${exactCurrentWarIdentity.warId} sync_reference=unknown view=both message_id=missing result=failed reason=unexpected_followup_failure`,
+    );
+  });
   const renderedWarIdText =
     renderedWarIdNumber !== null ? String(renderedWarIdNumber) : null;
   const checkpointWarStartTime =
