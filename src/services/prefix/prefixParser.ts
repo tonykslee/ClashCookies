@@ -11,7 +11,7 @@ export const MAX_ABBREVIATION_LENGTH = 15;
 
 export type ParsedPrefixCommand =
   | { kind: "layout"; townhall: number; trigger: string }
-  | { kind: "help"; trigger: string }
+  | { kind: "help"; page: number; trigger: string }
   | { kind: "welcome"; abbreviation: string; trigger: string }
   | { kind: "clan"; token: string; trigger: string };
 
@@ -23,7 +23,8 @@ const CLAN_PATTERN = new RegExp(`^![a-z0-9]{1,${MAX_ABBREVIATION_LENGTH}}$`);
 export function parsePrefixCommand(content: string): ParsedPrefixCommand | null {
   const text = String(content ?? "").trim();
   if (text.length < 2 || text.length > 40 || !text.startsWith("!")) return null;
-  if (text === "!help") return { kind: "help", trigger: text };
+  const help = /^!help(?: ([1-9][0-9]{0,3}))?$/.exec(text);
+  if (help) return { kind: "help", page: help[1] ? Number(help[1]) : 1, trigger: text };
   const layout = LAYOUT_PATTERN.exec(text);
   if (layout) return { kind: "layout", townhall: Number(layout[1]), trigger: text };
   const welcome = WELCOME_PATTERN.exec(text);
