@@ -57,6 +57,8 @@ describe("WarEventLogService.pollClan", () => {
     const processSpy = vi
       .spyOn(service as any, "processSubscription")
       .mockResolvedValue(true);
+    const archiveReconcileSpy = vi.fn().mockResolvedValue(undefined);
+    (service as any).archiveReconciliation = { reconcile: archiveReconcileSpy };
     const pollSpy = vi.spyOn(service as any, "poll");
     const refreshSpy = vi.spyOn(service as any, "refreshBattleDayPosts");
     const dispatchSpy = vi.spyOn(service as any, "dispatchDetectedEvent");
@@ -72,6 +74,7 @@ describe("WarEventLogService.pollClan", () => {
     expect(findSpy).toHaveBeenCalledWith("guild-1", "#AAA111");
     expect(syncSpy).toHaveBeenCalledTimes(1);
     expect(processSpy).toHaveBeenCalledTimes(1);
+    expect(archiveReconcileSpy).toHaveBeenCalledWith({ guildId: "guild-1", clanTag: "#AAA111" });
     expect(processSpy).toHaveBeenCalledWith(
       "guild-1",
       "#AAA111",
@@ -127,6 +130,8 @@ describe("WarEventLogService.pollClan", () => {
     const processSpy = vi
       .spyOn(service as any, "processSubscription")
       .mockResolvedValue(false);
+    const archiveReconcileSpy = vi.fn().mockResolvedValue(undefined);
+    (service as any).archiveReconciliation = { reconcile: archiveReconcileSpy };
     const pollSpy = vi.spyOn(service as any, "poll");
     const refreshSpy = vi.spyOn(service as any, "refreshBattleDayPosts");
 
@@ -138,7 +143,29 @@ describe("WarEventLogService.pollClan", () => {
     expect(findSpy).toHaveBeenCalledTimes(1);
     expect(syncSpy).toHaveBeenCalledTimes(1);
     expect(processSpy).toHaveBeenCalledTimes(1);
+    expect(archiveReconcileSpy).toHaveBeenCalledWith({ guildId: "guild-1", clanTag: "#AAA111" });
     expect(pollSpy).not.toHaveBeenCalled();
     expect(refreshSpy).not.toHaveBeenCalled();
+  });
+
+  it("runs durable archive reconciliation when the current war worker throws", async () => {
+    const service = new WarEventLogService(
+      { channels: { fetch: vi.fn() } } as any,
+      {} as any,
+    );
+    vi.spyOn(service as any, "findSubscriptionByGuildAndTag").mockResolvedValue({
+      guildId: "guild-1",
+      clanTag: "#AAA111",
+    });
+    vi.spyOn(service as any, "buildPollSyncContext").mockResolvedValue({
+      previousSync: 41,
+      activeSync: 42,
+    });
+    vi.spyOn(service as any, "processSubscription").mockRejectedValue(new Error("poll failed"));
+    const archiveReconcileSpy = vi.fn().mockResolvedValue(undefined);
+    (service as any).archiveReconciliation = { reconcile: archiveReconcileSpy };
+
+    await expect(service.pollClan({ guildId: "guild-1", clanTag: "#AAA111" })).rejects.toThrow("poll failed");
+    expect(archiveReconcileSpy).toHaveBeenCalledWith({ guildId: "guild-1", clanTag: "#AAA111" });
   });
 });

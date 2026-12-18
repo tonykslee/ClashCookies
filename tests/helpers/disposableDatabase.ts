@@ -7,7 +7,10 @@
 export const DISPOSABLE_DATABASE_MARKER = "clashcookies:disposable-test-database";
 
 /** Suites name their own dedicated database: `<base>` or `<base>_<suffix>`. */
-export type DisposableDatabaseBase = "heatmapref_regen_test" | "autorole_replay";
+export type DisposableDatabaseBase =
+  | "heatmapref_regen_test"
+  | "autorole_replay"
+  | "war_archive_reconcile_test";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
 export class UnsafeTestDatabaseError extends Error {
