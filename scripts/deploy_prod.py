@@ -2906,6 +2906,19 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
             approve(_release_confirmation_prompt(candidate["targetSha"], expectation, dev_validation), "owner declined the release confirmation; nothing was changed on the receiver")
             manifest["releaseConfirmation"] = {"status": "OWNER_CONFIRMED", "independentlyVerified": False, "dispositionedFailures": dev_validation["supersededFailures"], "scope": ["recent-recoverable-backup", "staging-gate-or-waiver", "host-memory-and-disk-headroom", "activation-failure-risk", *(["database-migration"] if expectation["expected"] else [])], "confirmedAt": _now_stamp()}
             timings.start("preflight")
+        _write_manifest(workspace, manifest)
+        _claim_release_slot(config, operation_id, candidate["targetSha"], runner)
+        manifest["releaseSlot"] = "claimed"
+        _write_manifest(workspace, manifest)
+        # Everything read before ownership may be stale: read it again under it.
+        _assert_release_current_with_retries(config, candidate, dev_validation, runner)
+        _require(_inspect_incumbent(config, candidate, runner)["incumbent"] == incumbent, "the incumbent changed before this release took ownership; start again")
+        owned_policy = _receiver_policy_preflight(config, candidate, runner)
+        policy_evidence = {**owned_policy, "exactRevisionUpdatePlan": policy_evidence["exactRevisionUpdatePlan"]}
+        if automatic:
+            _require(backup_evidence is not None, "pre-lock backup evidence is unavailable", EXIT_AUTHORIZATION)
+            manifest["releaseConfirmation"] = {"status": "AUTOMATIC_GATES_PASSED", **_automatic_gates(config, candidate, expectation, backup_evidence, runner), "confirmedAt": _now_stamp()}
+            _write_manifest(workspace, manifest)
         delivery_envelope = _prepare_authorization(
             provenance,
             candidate["identity"],
@@ -2920,19 +2933,6 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
             revision_allowlist=candidate.get("verificationAllowlist"),
         )
         _validate_local_delivery_inputs(candidate, config.repository_root, delivery_envelope)
-        _write_manifest(workspace, manifest)
-        _claim_release_slot(config, operation_id, candidate["targetSha"], runner)
-        manifest["releaseSlot"] = "claimed"
-        _write_manifest(workspace, manifest)
-        # Everything read before ownership may be stale: read it again under it.
-        _assert_release_current_with_retries(config, candidate, dev_validation, runner)
-        _require(_inspect_incumbent(config, candidate, runner)["incumbent"] == incumbent, "the incumbent changed before this release took ownership; start again")
-        owned_policy = _receiver_policy_preflight(config, candidate, runner)
-        policy_evidence = {**owned_policy, "exactRevisionUpdatePlan": policy_evidence["exactRevisionUpdatePlan"]}
-        if automatic:
-            _require(backup_evidence is not None, "pre-lock backup evidence is unavailable", EXIT_AUTHORIZATION)
-            manifest["releaseConfirmation"] = {"status": "AUTOMATIC_GATES_PASSED", **_automatic_gates(config, candidate, expectation, backup_evidence, runner), "confirmedAt": _now_stamp()}
-            _write_manifest(workspace, manifest)
     except (DeployProdError, OSError, ValueError, KeyError) as error:
         if manifest.get("phase") != "declined":
             _record_stop(workspace, manifest, uncertain=False, reason=f"preflight refused before receiver mutation: {error}")

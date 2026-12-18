@@ -1318,6 +1318,54 @@ class DeployProdTests(unittest.TestCase):
                 self.assertEqual([item["mutationStarted"] for item in manifests()], [False])
                 self.assertEqual(self.slot, ["activate-held"] if case == "occupied" else [])
 
+    def test_automatic_gates_fail_before_authorization_signing(self) -> None:
+        refusal = deploy_prod.DeployProdError("synthetic under-marker automatic gate refusal", deploy_prod.EXIT_AUTHORIZATION)
+        with TemporaryDirectory() as directory, patch.object(deploy_prod, "_assert_host_admission"), patch.object(deploy_prod, "_assert_backup_current", return_value={"startedAt": "synthetic-start", "finishedAt": "synthetic-finish"}), patch.object(deploy_prod, "_revalidate_backup_under_ownership"):
+            _config, run, effects, prompts, manifests = self._automatic_flow(directory, "automatic-gate-before-sign")
+
+            def fail_automatic_gate(*_args, **_kwargs):
+                self.assertEqual(len(self.slot), 1, "automatic gate must run under the owned marker")
+                self.assertEqual(self.history, set(), "automatic gate must precede release history")
+                self.assertEqual(effects, [])
+                raise refusal
+
+            with patch.object(deploy_prod, "_automatic_gates", side_effect=fail_automatic_gate), patch.object(deploy_prod, "_prepare_authorization", wraps=deploy_prod._prepare_authorization) as sign:
+                _code, failure, stderr = run()
+            self.assertIsNotNone(failure)
+            self.assertIn("synthetic under-marker automatic gate refusal", str(failure))
+            sign.assert_not_called()
+            self.assertEqual(len(self.claim_calls), 1)
+            self.assertEqual((self.slot, self.history, effects, prompts), ([], set(), [], []))
+            self.assertEqual(manifests()[0]["phase"], "declined")
+            self.assertFalse(manifests()[0]["mutationStarted"])
+            self.assertIn("pre-mutation receiver marker cleanup confirmed", stderr)
+
+    def test_delivery_input_custody_failure_precedes_history_and_cleans_marker(self) -> None:
+        real_validate = deploy_prod._validate_local_delivery_inputs
+        with TemporaryDirectory() as directory, patch.object(deploy_prod, "_assert_host_admission"), patch.object(deploy_prod, "_assert_backup_current", return_value={"startedAt": "synthetic-start", "finishedAt": "synthetic-finish"}), patch.object(deploy_prod, "_revalidate_backup_under_ownership"):
+            config, run, effects, prompts, manifests = self._automatic_flow(directory, "input-custody-before-history")
+            allowlist_path = config.operator_path("allowlist")
+            allowlist_before = allowlist_path.read_bytes()
+
+            def refuse_envelope(candidate, repository_root, authorization_envelope=None):
+                if authorization_envelope is None:
+                    return real_validate(candidate, repository_root)
+                self.assertEqual(len(self.slot), 1, "full custody validation must run under the owned marker")
+                self.assertEqual(self.history, set(), "local custody validation must precede release history")
+                deploy_prod._fail("trusted delivery sender rejected local input (reason_code=sender.authorization_envelope_rejected)", deploy_prod.EXIT_RECONCILIATION)
+
+            with patch.object(deploy_prod, "_validate_local_delivery_inputs", side_effect=refuse_envelope):
+                _code, failure, stderr = run()
+            self.assertIsNotNone(failure)
+            self.assertIn("sender.authorization_envelope_rejected", str(failure))
+            self.assertEqual(len(self.claim_calls), 1)
+            self.assertEqual((self.slot, self.history, effects, prompts), ([], set(), [], []))
+            self.assertEqual(allowlist_path.read_bytes(), allowlist_before)
+            self.assertEqual(manifests()[0]["phase"], "declined")
+            self.assertFalse(manifests()[0]["mutationStarted"])
+            self.assertNotIn("deliveryAuthorization", manifests()[0])
+            self.assertIn("pre-mutation receiver marker cleanup confirmed", stderr)
+
     def test_backup_gate_completes_before_claim_and_revalidates_under_ownership(self) -> None:
         with TemporaryDirectory() as directory:
             config, run, effects, _prompts, _manifests = self._automatic_flow(directory, "backup-order")
