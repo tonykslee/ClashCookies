@@ -5,6 +5,7 @@ import { PlayerCurrentService } from "../src/services/PlayerCurrentService";
 /**
  * Real PostgreSQL concurrency checks for the PlayerCurrent write guard. Skipped unless
  * PLAYER_CURRENT_PG_TEST_URL names a disposable database that already has the Prisma schema:
+ *   psql -d <database> -c "COMMENT ON DATABASE <database> IS 'clashcookies:disposable-test-database'"
  *   DATABASE_URL=<url> npx prisma db push --skip-generate
  *   PLAYER_CURRENT_PG_TEST_URL=<url> npx vitest run tests/playerCurrent.postgres.test.ts
  */
