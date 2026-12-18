@@ -53,9 +53,15 @@ vi.mock("../src/prisma", () => ({
   prisma: prismaMock,
 }));
 
-vi.mock("../src/services/PlayerCurrentService", () => ({
-  playerCurrentService: playerCurrentServiceMock,
-}));
+vi.mock("../src/services/PlayerCurrentService", async () => {
+  const actual = await vi.importActual<typeof import("../src/services/PlayerCurrentService")>(
+    "../src/services/PlayerCurrentService",
+  );
+  return {
+    ...actual,
+    playerCurrentService: playerCurrentServiceMock,
+  };
+});
 
 vi.mock("../src/services/WeightInputDefermentService", () => ({
   listOpenDeferredWeightsByClanAndPlayerTags:
