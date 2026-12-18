@@ -849,6 +849,8 @@ def _safe_ssh_failure_diagnostic(raw: bytes | str) -> str:
     text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
     match = re.search(r"reason_code=([a-z0-9_.-]{1,64})", text)
     code = match.group(1) if match and match.group(1) in _RECEIVER_REASON_CODES else None
+    if code is None and "host key verification failed" in " ".join(text.split()).lower():
+        code = "transport.host_key_rejected"
     if code and (code.startswith("authorization.") or code.startswith("receiver.")):
         return f"receiver refused delivery (reason_code={code})"
     if code:

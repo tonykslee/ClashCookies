@@ -258,6 +258,8 @@ class TrustedSshDeliveryTests(unittest.TestCase):
         rejected = delivery._safe_ssh_failure_diagnostic("[trusted-ssh-artifact-delivery] refused reason_code=authorization.signature_invalid /private/key")
         self.assertEqual(rejected, "receiver refused delivery (reason_code=authorization.signature_invalid)")
         self.assertNotIn("/private", rejected)
+        host_key = delivery._safe_ssh_failure_diagnostic("Host key verification failed: /home/user/known_hosts")
+        self.assertEqual(host_key, "SSH delivery failed (reason_code=transport.host_key_rejected)")
 
     def test_rename_noreplace_collision_preserves_destination_error_cross_platform(self) -> None:
         class FakeLibc:
@@ -1456,13 +1458,13 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                     self.fail("disposable sshd did not become ready")
 
                 wait_for_server()
-                with self.assertRaisesRegex(delivery.DeliveryError, "[Hh]ost key"):
+                with self.assertRaisesRegex(delivery.DeliveryError, "reason_code=transport.host_key_rejected"):
                     deliver()
                 assert_no_receiver_activity()
                 wrong = client_key.with_suffix(".pub").read_text(encoding="utf-8").split()
                 known_hosts.write_text(f"[127.0.0.1]:{port} {wrong[0]} {wrong[1]}\n", encoding="utf-8")
                 known_hosts.chmod(0o600)
-                with self.assertRaisesRegex(delivery.DeliveryError, "[Hh]ost key"):
+                with self.assertRaisesRegex(delivery.DeliveryError, "reason_code=transport.host_key_rejected"):
                     deliver()
                 assert_no_receiver_activity()
                 known_hosts.write_text(f"[127.0.0.1]:{port} {server_pub[0]} {server_pub[1]}\n", encoding="utf-8")
@@ -1675,7 +1677,7 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                 changed_master_log = server_log_path.read_text(encoding="utf-8", errors="replace")[len(changed_log_before_master):]
                 self.assertNotIn("Starting session:", changed_master_log, "host-key-rejected master reached command execution")
 
-                with self.assertRaisesRegex(delivery.DeliveryError, "[Hh]ost key"):
+                with self.assertRaisesRegex(delivery.DeliveryError, "reason_code=transport.host_key_rejected"):
                     deliver()
                 self.assertEqual((custody_state(receiving), custody_state(publication)), changed_before, "changed-host-key rejection mutated receiver or publication custody")
                 capture = Path(os.environ["CC_RECEIVER_PUBLICATION_CAPTURE"])
