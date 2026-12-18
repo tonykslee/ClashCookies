@@ -1168,7 +1168,12 @@ def _ssh_args(config: DeployConfig, *, scp: bool = False, connect_timeout_second
         _require(control_action in {"check", "exit"}, "automatic SSH control action is invalid", EXIT_RECONCILIATION)
     reused = isinstance(control_path, str) and control_path != ""
     proxy_command = "none" if master or not reused else "/bin/false"
-    args = [executable, "-F", "none", "-o", "BatchMode=yes", "-o", "RequestTTY=no", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", f"ProxyCommand={proxy_command}", "-o", "ProxyJump=none", "-o", f"ControlMaster={'yes' if master else 'no'}", "-o", "GlobalKnownHostsFile=none", "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}", "-o", f"IdentityFile={identity}", "-o", "IdentitiesOnly=yes", "-o", "ConnectionAttempts=1", "-o", f"ConnectTimeout={configured_connect_timeout}"]
+    args = [executable, "-F", "none", "-o", "BatchMode=yes", "-o", "RequestTTY=no", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", f"ProxyCommand={proxy_command}", "-o", "ProxyJump=none"]
+    # -M enables ControlMaster itself. Supplying ControlMaster=yes as well
+    # makes OpenSSH toggle the already-enabled state to ask on some clients.
+    if not master:
+        args.extend(["-o", "ControlMaster=no"])
+    args.extend(["-o", "GlobalKnownHostsFile=none", "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}", "-o", f"IdentityFile={identity}", "-o", "IdentitiesOnly=yes", "-o", "ConnectionAttempts=1", "-o", f"ConnectTimeout={configured_connect_timeout}"])
     if reused:
         args.extend(["-o", f"ControlPath={control_path}", "-o", "ControlPersist=no", "-o", "IdentityAgent=none"])
         if master:

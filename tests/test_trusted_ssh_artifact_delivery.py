@@ -1449,7 +1449,7 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                 original_popen = subprocess.Popen
                 def capture_master(command, *args, **kwargs):
                     process = original_popen(command, *args, **kwargs)
-                    if "-M" in command and "-N" in command:
+                    if command.count("-M") == 1 and "-N" in command and "ControlMaster=yes" not in command:
                         master_processes.append(process)
                     return process
                 connections_before = connection_count()
@@ -1520,7 +1520,7 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                 setup_sockets: list[Path] = []
                 def capture_failed_master(command, *args, **kwargs):
                     process = original_popen(command, *args, **kwargs)
-                    if "-M" in command and "-N" in command:
+                    if command.count("-M") == 1 and "-N" in command and "ControlMaster=yes" not in command:
                         setup_processes.append(process)
                         setup_sockets.append(Path(failed_config.transport["ssh_control_path"]))
                     return process
@@ -1540,7 +1540,7 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                 before_handles: list[subprocess.Popen] = []
                 def capture_before_master(command, *args, **kwargs):
                     process = original_popen(command, *args, **kwargs)
-                    if "-M" in command and "-N" in command:
+                    if command.count("-M") == 1 and "-N" in command and "ControlMaster=yes" not in command:
                         before_handles.append(process)
                     return process
                 with patch.object(subprocess, "Popen", side_effect=capture_before_master):
@@ -1565,7 +1565,7 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                 after_handles: list[subprocess.Popen] = []
                 def capture_after_master(command, *args, **kwargs):
                     process = original_popen(command, *args, **kwargs)
-                    if "-M" in command and "-N" in command:
+                    if command.count("-M") == 1 and "-N" in command and "ControlMaster=yes" not in command:
                         after_handles.append(process)
                     return process
                 with patch.object(subprocess, "Popen", side_effect=capture_after_master):
