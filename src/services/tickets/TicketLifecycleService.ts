@@ -148,6 +148,8 @@ export type TicketClosedControlRequest = {
   channelId: string;
   /** The soft-close stamp carried by the pressed button. */
   stamp: number;
+  /** Optional prompt revision; the lease acquisition fences this exact revision before deleting. */
+  revision?: number;
 };
 
 export type TicketReopenResult = {
@@ -845,6 +847,22 @@ export class TicketLifecycleService {
   }
 
   /**
+   * Purpose: start terminal closure from OPEN after preflight, fenced by the scheduled deadline or
+   * the exact revision a staff member confirmed.
+   */
+  private async beginDeletionFromOpen(
+    ticket: Ticket,
+    extraWhere: Prisma.TicketWhereInput,
+    data: Prisma.TicketUncheckedUpdateManyInput,
+  ): Promise<boolean> {
+    const started = await this.db.ticket.updateMany({
+      where: { id: ticket.id, status: "OPEN", ...extraWhere },
+      data: { status: "CLOSING", workClaimToken: null, workClaimedAt: null, ...data },
+    });
+    return started.count > 0;
+  }
+
+  /**
    * Purpose: the single guarded transition from SOFT_CLOSED to terminal CLOSING, shared by the Delete
    * Ticket button and a scheduled `!ct` deadline. It takes the ticket's work lease, so it cannot race
    * an active reopen or close sync; an interrupted reopen is first rolled back to the verified closed
@@ -855,11 +873,16 @@ export class TicketLifecycleService {
     ticket: Ticket,
     extraWhere: Prisma.TicketWhereInput,
     data: Prisma.TicketUncheckedUpdateManyInput,
+    expectedRevision?: number,
   ): Promise<"started" | "busy" | "changed"> {
-    const lease = await this.acquire(ticket.id, "SOFT_CLOSED", extraWhere);
+    const leaseGuard = expectedRevision === undefined
+      ? extraWhere
+      : { AND: [extraWhere, { updatedAt: new Date(expectedRevision) }] };
+    const lease = await this.acquire(ticket.id, "SOFT_CLOSED", leaseGuard);
     if (!lease) {
       const current = await this.requireTicket(ticket.id);
-      return current.status === "SOFT_CLOSED" && this.matchesExtra(current, extraWhere) ? "busy" : "changed";
+      const revisionMatches = expectedRevision === undefined || current.updatedAt.getTime() === expectedRevision;
+      return current.status === "SOFT_CLOSED" && this.matchesExtra(current, extraWhere) && revisionMatches ? "busy" : "changed";
     }
     try {
       const current = await this.requireTicket(ticket.id);
@@ -927,6 +950,7 @@ export class TicketLifecycleService {
           attemptCount: 0,
           lastErrorCode: null,
         },
+        input.revision,
       );
       if (began === "started") {
         dozzleLog.info(`[ticket] event=delete_requested ticket=${ticket.id} guild=${guild.id} actor=${userId}`);
@@ -937,6 +961,35 @@ export class TicketLifecycleService {
       }
     }
     return this.finishClosure(guild, ticket.id);
+  }
+
+  /** Purpose: confirm `!ct now` without soft-closing an OPEN ticket before archive preflight. */
+  async deleteNow(input: TicketCloseRequest & { revision: number; softCloseStamp: number }): Promise<TicketCloseResult> {
+    const ticket = await this.requireClosedControl(
+      { ...input, stamp: input.softCloseStamp },
+      "Only this ticket's staff can delete it.",
+    );
+    if (ticket.updatedAt.getTime() !== input.revision) throw new TicketConfigError(STALE_CLOSED_CONTROL_TEXT);
+    if (ticket.status === "OPEN") {
+      if (input.softCloseStamp !== 0) throw new TicketConfigError(STALE_CLOSED_CONTROL_TEXT);
+      requireMessageContentIntent(input.guild);
+      await this.requireClosable(input.guild, ticket);
+      const started = await this.beginDeletionFromOpen(ticket, { updatedAt: new Date(input.revision) }, {
+        closeRequestedByUserId: input.userId,
+        closeAt: null,
+        closeNoticeMessageId: null,
+        closeBlockedNoticeAt: null,
+        attemptCount: 0,
+        lastErrorCode: null,
+      });
+      if (!started) throw new TicketConfigError(STALE_CLOSED_CONTROL_TEXT);
+      dozzleLog.info(`[ticket] event=delete_requested ticket=${ticket.id} guild=${input.guild.id} actor=${input.userId}`);
+      return this.finishClosure(input.guild, ticket.id);
+    }
+    if (ticket.status !== "SOFT_CLOSED" || ticket.softClosedAt?.getTime() !== input.softCloseStamp) {
+      throw new TicketConfigError(STALE_CLOSED_CONTROL_TEXT);
+    }
+    return this.deleteClosed({ ...input, stamp: input.softCloseStamp, revision: input.revision });
   }
 
   /**
@@ -1331,12 +1384,13 @@ export class TicketLifecycleService {
       });
       throw error;
     }
-    const started = await this.db.ticket.updateMany({
-      where: { id: ticket.id, status: "OPEN", closeAt },
+    const started = await this.beginDeletionFromOpen(ticket, { closeAt }, {
       // The notice id stays, marking this closure as a scheduled one.
-      data: { status: "CLOSING", closeAt: null, attemptCount: 0, lastErrorCode: null, workClaimToken: null, workClaimedAt: null },
+      closeAt: null,
+      attemptCount: 0,
+      lastErrorCode: null,
     });
-    if (started.count === 0) return this.closeResult(ticket.id);
+    if (!started) return this.closeResult(ticket.id);
     dozzleLog.info(`[ticket] event=close_due ticket=${ticket.id} guild=${guild.id}`);
     return this.finishClosure(guild, ticket.id);
   }

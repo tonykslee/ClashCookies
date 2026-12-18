@@ -756,6 +756,258 @@ describe("soft-closed tickets", () => {
   });
 });
 
+describe("!ct now immediate deletion", () => {
+  async function confirmThroughButton(world: any, customId: string, userId = STAFF, prefixAllowed = true) {
+    vi.spyOn(CommandPermissionService.prototype, "canActorUseAnyTarget").mockResolvedValue(prefixAllowed);
+    const { ticketLifecycleService } = await import("../src/services/tickets/TicketLifecycleService");
+    const { ticketCommandService } = await import("../src/services/tickets/TicketCommandService");
+    vi.spyOn(ticketLifecycleService, "deleteNow").mockImplementation((input) => world.lifecycle.deleteNow(input));
+    vi.spyOn(ticketCommandService, "authorizeImmediateDelete").mockImplementation((input) => world.tickets.authorizeImmediateDelete(input));
+    const { handleTicketClosedControlInteraction } = await import("../src/commands/Ticket");
+    const interaction: any = {
+      customId,
+      guild: world.guild,
+      channelId: world.channel.id,
+      user: { id: userId },
+      inGuild: () => true,
+      deferReply: vi.fn(async () => undefined),
+      editReply: vi.fn(async () => undefined),
+    };
+    await handleTicketClosedControlInteraction(interaction);
+    return interaction;
+  }
+
+  it("offers an authorized staff member confirmation without changing an open ticket", async () => {
+    const { type, channel, tickets, guild, ticket, sent } = await setup();
+    await tickets.save(guild, "!ct", { action: "delayed-close" });
+    await type("!ct now", STAFF);
+    expect(ticket.status).toBe("OPEN");
+    expect(ticket.closeAt).toBeNull();
+    expect(sent().at(-1)).toMatchObject({
+      content: expect.stringContaining("permanently deleted"),
+      allowedMentions: { parse: [] },
+    });
+    const row = sent().at(-1).components[0].toJSON();
+    expect(row.components.map((button: any) => button.label)).toEqual(["Delete ticket", "Cancel"]);
+    expect(row.components[0].custom_id).toContain("ticket:delete-now-confirm:");
+    expect(channel.send).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not offer confirmation to an unauthorized member", async () => {
+    const { type, channel, tickets, guild, ticket } = await setup();
+    await tickets.save(guild, "!ct", { action: "delayed-close" });
+    await type("!ct now", STRANGER);
+    expect(channel.send).not.toHaveBeenCalled();
+    expect(ticket.status).toBe("OPEN");
+    expect(ticket.closeAt).toBeNull();
+  });
+
+  it("cancels without changing the ticket or its existing scheduled deadline", async () => {
+    const { type, tickets, guild, ticket, sent } = await setup();
+    await tickets.save(guild, "!ct", { action: "delayed-close" });
+    await type("!ct", STAFF);
+    const deadline = ticket.closeAt;
+    await type("!ct now", STAFF);
+    const cancelId = sent().at(-1).components[0].toJSON().components[1].custom_id;
+    const interaction: any = {
+      customId: cancelId,
+      user: { id: STAFF },
+      update: vi.fn(async () => undefined),
+    };
+    const { handleTicketClosedControlInteraction } = await import("../src/commands/Ticket");
+    await handleTicketClosedControlInteraction(interaction);
+    expect(interaction.update).toHaveBeenCalledWith({ content: "The ticket was not deleted.", components: [] });
+    expect(ticket.status).toBe("OPEN");
+    expect(ticket.closeAt).toEqual(deadline);
+  });
+
+  it("does not let another member cancel a public confirmation", async () => {
+    const { type, tickets, guild, ticket, sent } = await setup();
+    await tickets.save(guild, "!ct", { action: "delayed-close" });
+    await type("!ct now", STAFF);
+    const cancelId = sent().at(-1).components[0].toJSON().components[1].custom_id;
+    const interaction: any = {
+      customId: cancelId,
+      user: { id: STRANGER },
+      reply: vi.fn(async () => undefined),
+      update: vi.fn(async () => undefined),
+    };
+    const { handleTicketClosedControlInteraction } = await import("../src/commands/Ticket");
+    await handleTicketClosedControlInteraction(interaction);
+    expect(interaction.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(interaction.update).not.toHaveBeenCalled();
+    expect(ticket.status).toBe("OPEN");
+    expect(ticket.closeAt).toBeNull();
+  });
+
+  it("rejects confirmation after the requester's command-specific role is revoked", async () => {
+    const world = await setup();
+    const staffMember = world.members.get(STAFF)!;
+    staffMember.roleIds.push(OTHER_ROLE_ID);
+    await world.tickets.save(world.guild, "!ct", { action: "delayed-close", roleIds: [OTHER_ROLE_ID] });
+    await world.type("!ct now", STAFF);
+    const customId = world.sent().at(-1).components[0].toJSON().components[0].custom_id;
+    staffMember.roleIds = [STAFF_ROLE_ID]; // Still ticket staff, but no longer has the saved !ct role.
+    const interaction = await confirmThroughButton(world, customId);
+    expect(interaction.editReply.mock.calls[0][0].content).toContain("no longer have permission to use `!ct`");
+    expect(world.ticket.status).toBe("OPEN");
+    expect(world.channel.delete).not.toHaveBeenCalled();
+  });
+
+  it("rejects confirmation after !ct is removed or changed away from delayed-close", async () => {
+    for (const change of ["remove", "reply"] as const) {
+      const world = await setup();
+      await world.tickets.save(world.guild, "!ct", { action: "delayed-close" });
+      await world.type("!ct now", STAFF);
+      const customId = world.sent().at(-1).components[0].toJSON().components[0].custom_id;
+      if (change === "remove") await world.tickets.remove(world.guild.id, "!ct");
+      else await world.tickets.save(world.guild, "!ct", { action: "reply", response: "A saved reply" });
+      const interaction = await confirmThroughButton(world, customId);
+      expect(interaction.editReply.mock.calls[0][0].content).toContain("removed or changed");
+      expect(world.ticket.status).toBe("OPEN");
+      expect(world.channel.delete).not.toHaveBeenCalled();
+    }
+  });
+
+  it("rejects confirmation after the shortcut's allowed ticket types change", async () => {
+    const world = await setup();
+    await world.tickets.save(world.guild, "!ct", { action: "delayed-close" });
+    await world.type("!ct now", STAFF);
+    const customId = world.sent().at(-1).components[0].toJSON().components[0].custom_id;
+    world.db.tables.command[0].typeIds = ["another-ticket-type"];
+    const interaction = await confirmThroughButton(world, customId);
+    expect(interaction.editReply.mock.calls[0][0].content).toContain("no longer allowed for this ticket type");
+    expect(world.ticket.status).toBe("OPEN");
+    expect(world.channel.delete).not.toHaveBeenCalled();
+  });
+
+  it("rejects a changed !ct configuration revision even if the shortcut is still a delayed close", async () => {
+    const world = await setup();
+    await world.tickets.save(world.guild, "!ct", { action: "delayed-close" });
+    await world.type("!ct now", STAFF);
+    const customId = world.sent().at(-1).components[0].toJSON().components[0].custom_id;
+    world.db.tables.command[0].updatedAt = new Date(world.db.tables.command[0].updatedAt.getTime() + 1000);
+    const interaction = await confirmThroughButton(world, customId);
+    expect(interaction.editReply.mock.calls[0][0].content).toContain("changed after this confirmation");
+    expect(world.ticket.status).toBe("OPEN");
+    expect(world.channel.delete).not.toHaveBeenCalled();
+  });
+
+  it("rechecks prefix policy at confirmation", async () => {
+    const world = await setup();
+    await world.tickets.save(world.guild, "!ct", { action: "delayed-close" });
+    await world.type("!ct now", STAFF);
+    const customId = world.sent().at(-1).components[0].toJSON().components[0].custom_id;
+    const interaction = await confirmThroughButton(world, customId, STAFF, false);
+    expect(interaction.editReply.mock.calls[0][0].content).toContain("no longer have permission to use ticket shortcuts");
+    expect(world.ticket.status).toBe("OPEN");
+    expect(world.channel.delete).not.toHaveBeenCalled();
+  });
+
+  it("confirms through the lifecycle owner and saves one transcript before deleting an open ticket", async () => {
+    const { type, tickets, guild, ticket, lifecycle, channel, sent } = await setup();
+    await tickets.save(guild, "!ct", { action: "delayed-close" });
+    await type("!ct now", STAFF);
+    const customId = sent().at(-1).components[0].toJSON().components[0].custom_id;
+    const interaction = await confirmThroughButton({ lifecycle, tickets, guild, channel }, customId);
+    expect(interaction.editReply).toHaveBeenCalledWith({ content: "Ticket #1 is deleted.", allowedMentions: { parse: [] } });
+    expect(ticket.status).toBe("CLOSED");
+    expect(channel.delete).toHaveBeenCalledTimes(1);
+    expect(ticket.transcriptMessageId).toBeTruthy();
+  });
+
+  it("confirms the same immediate deletion from a soft-closed ticket", async () => {
+    const { type, tickets, guild, ticket, lifecycle, channel, sent } = await setup();
+    await tickets.save(guild, "!ct", { action: "delayed-close" });
+    await lifecycle.softClose({ guild, ticketId: ticket.id, userId: OPENER, channelId: channel.id });
+    await type("!ct now", STAFF);
+    const customId = sent().at(-1).components[0].toJSON().components[0].custom_id;
+    await confirmThroughButton({ lifecycle, tickets, guild, channel }, customId);
+    expect(ticket.status).toBe("CLOSED");
+    expect(channel.delete).toHaveBeenCalledTimes(1);
+  });
+
+  it("races a confirmed prompt against a due scheduled close without duplicating the transcript", async () => {
+    const { type, tickets, guild, ticket, lifecycle, channel, sent } = await setup();
+    await tickets.save(guild, "!ct", { action: "delayed-close" });
+    await type("!ct", STAFF);
+    ticket.closeAt = new Date(Date.now() - 60_000);
+    await type("!ct now", STAFF);
+    const customId = sent().at(-1).components[0].toJSON().components[0].custom_id;
+    const [, ticketId, revision, softCloseStamp] = customId.match(/^ticket:delete-now-confirm:([^:]+):(\d+):(\d+):\d+$/)!;
+    const client: any = { guilds: { cache: new Map([[guild.id, guild]]) } };
+    const outcomes = await Promise.allSettled([
+      lifecycle.deleteNow({ guild, ticketId, revision: Number(revision), softCloseStamp: Number(softCloseStamp), userId: STAFF, channelId: channel.id }),
+      lifecycle.recoverPending(client),
+    ]);
+    expect(outcomes).toHaveLength(2);
+    expect(ticket.status).toBe("CLOSED");
+    expect(channel.delete).toHaveBeenCalledTimes(1);
+    expect(ticket.transcriptMessageId).toBeTruthy();
+  });
+
+  it("rejects a revision changed after preflight, at the OPEN-to-CLOSING write", async () => {
+    const world = await setup();
+    await world.tickets.save(world.guild, "!ct", { action: "delayed-close" });
+    await world.type("!ct now", STAFF);
+    const customId = world.sent().at(-1).components[0].toJSON().components[0].custom_id;
+    const [, ticketId, revision, softCloseStamp] = customId.match(/^ticket:delete-now-confirm:([^:]+):(\d+):(\d+):\d+$/)!;
+    const originalPreflight = (world.lifecycle as any).requireClosable.bind(world.lifecycle);
+    vi.spyOn(world.lifecycle as any, "requireClosable").mockImplementation(async (guild: any, ticket: any) => {
+      await originalPreflight(guild, ticket);
+      await world.db.ticket.updateMany({ where: { id: ticket.id }, data: { claimedByUserId: STRANGER } });
+    });
+    await expect(world.lifecycle.deleteNow({
+      guild: world.guild,
+      ticketId,
+      revision: Number(revision),
+      softCloseStamp: Number(softCloseStamp),
+      userId: STAFF,
+      channelId: world.channel.id,
+    })).rejects.toThrow("out of date");
+    expect(world.ticket.status).toBe("OPEN");
+    expect(world.ticket.claimedByUserId).toBe(STRANGER);
+    expect(world.channel.delete).not.toHaveBeenCalled();
+  });
+
+  it("does not adopt a new soft-close stamp after the ticket is reopened and reclosed", async () => {
+    const world = await setup();
+    await world.tickets.save(world.guild, "!ct", { action: "delayed-close" });
+    await world.lifecycle.softClose(world.request(OPENER));
+    await world.type("!ct now", STAFF);
+    const customId = world.sent().at(-1).components[0].toJSON().components[0].custom_id;
+    const firstStamp = world.ticket.softClosedAt.getTime();
+    world.advance(1000);
+    await world.lifecycle.reopen({
+      guild: world.guild,
+      ticketId: world.ticket.id,
+      userId: STAFF,
+      channelId: world.channel.id,
+      stamp: firstStamp,
+    });
+    world.advance(1000);
+    await world.lifecycle.softClose(world.request(OPENER));
+    expect(world.ticket.softClosedAt.getTime()).not.toBe(firstStamp);
+    const interaction = await confirmThroughButton(world, customId);
+    expect(interaction.editReply.mock.calls[0][0].content).toContain("out of date");
+    expect(world.ticket.status).toBe("SOFT_CLOSED");
+    expect(world.ticket.softClosedAt.getTime()).not.toBe(firstStamp);
+    expect(world.channel.delete).not.toHaveBeenCalled();
+  });
+
+  it("leaves an OPEN ticket OPEN when archive preflight refuses deletion", async () => {
+    const world = await setup();
+    await world.tickets.save(world.guild, "!ct", { action: "delayed-close" });
+    await world.type("!ct now", STAFF);
+    const customId = world.sent().at(-1).components[0].toJSON().components[0].custom_id;
+    world.log.permissionsFor.mockReturnValue({ has: () => true });
+    const interaction = await confirmThroughButton(world, customId);
+    expect(interaction.editReply.mock.calls[0][0].content).toContain("transcript channel");
+    expect(world.ticket.status).toBe("OPEN");
+    expect(world.channel.delete).not.toHaveBeenCalled();
+  });
+});
+
 describe("review corrections: trigger collisions", () => {
 
   it("keeps an existing runnable !welcome command and never turns it into the template", async () => {
