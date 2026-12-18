@@ -33,6 +33,18 @@ async function failureOf(work: () => unknown): Promise<Error> {
 }
 
 describe("disposable test database guard", () => {
+  it("accepts only the dedicated war-archive reconciliation database name", () => {
+    expect(
+      assertDisposableDatabaseUrl(
+        url("127.0.0.1", "war_archive_reconcile_test"),
+        "war_archive_reconcile_test",
+      ),
+    ).toBe("war_archive_reconcile_test");
+    expect(() =>
+      assertDisposableDatabaseUrl(url("127.0.0.1", "clashcookies"), "war_archive_reconcile_test"),
+    ).toThrow(UnsafeTestDatabaseError);
+  });
+
   it.each([
     ["a remote host", url("db.example.com", "heatmapref_regen_test")],
     ["a private network host", url("10.0.0.5", "heatmapref_regen_test")],
