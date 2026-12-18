@@ -9,7 +9,7 @@ import { dozzleLog } from "../../helper/dozzleLogger";
 import { prisma } from "../../prisma";
 import { ticketLifecycleService, type TicketLifecycleService } from "./TicketLifecycleService";
 import { isTicketOpeningEnabled } from "./ticketAvailability";
-import { buildCancelCloseRow } from "./ticketChannel";
+import { buildCancelCloseRow, buildDeleteNowConfirmRow } from "./ticketChannel";
 import { describeTicketError } from "./ticketErrorLog";
 import {
   DEFAULT_CLOSE_RESPONSE,
@@ -41,6 +41,17 @@ export type TicketCommandPatch = {
   clanLink?: string | null;
   roleIds?: string[];
   typeKeys?: string[];
+};
+
+export type TicketImmediateDeleteAuthorizationRequest = {
+  guild: Guild;
+  ticketId: string;
+  userId: string;
+  channelId: string;
+  revision: number;
+  softCloseStamp: number;
+  commandRevision: number;
+  authorize?: TicketShortcutHooks["authorize"];
 };
 
 export class TicketCommandService {
@@ -156,6 +167,38 @@ export class TicketCommandService {
     return trigger;
   }
 
+  /** Purpose: re-read current `!ct` configuration and apply the same role/type/policy rules at confirmation. */
+  async authorizeImmediateDelete(input: TicketImmediateDeleteAuthorizationRequest): Promise<Ticket> {
+    if (!isTicketOpeningEnabled(this.env)) throw new TicketConfigError("Ticket closing is not available yet.");
+    const ticket = await this.db.ticket.findFirst({ where: { id: input.ticketId, guildId: input.guild.id } });
+    if (!ticket || ticket.channelId !== input.channelId) throw new TicketConfigError("This deletion confirmation is out of date.");
+    if (ticket.status !== "OPEN" && ticket.status !== "SOFT_CLOSED") {
+      throw new TicketConfigError("This deletion confirmation is out of date.");
+    }
+    if (ticket.updatedAt.getTime() !== input.revision) throw new TicketConfigError("This deletion confirmation is out of date.");
+    if (ticket.status === "OPEN" ? input.softCloseStamp !== 0 : ticket.softClosedAt?.getTime() !== input.softCloseStamp) {
+      throw new TicketConfigError("This deletion confirmation is out of date.");
+    }
+
+    const command = await this.find(input.guild.id, DURATION_OVERRIDE_TRIGGER);
+    if (!command || command.closeAfterMinutes === null || isWelcomeTemplate(command)) {
+      throw new TicketConfigError("The `!ct` shortcut was removed or changed. Nothing was deleted.");
+    }
+    if (command.updatedAt.getTime() !== input.commandRevision) {
+      throw new TicketConfigError("The `!ct` shortcut changed after this confirmation was posted. Nothing was deleted.");
+    }
+    if (command.typeIds.length > 0 && !command.typeIds.includes(ticket.typeId)) {
+      throw new TicketConfigError("The `!ct` shortcut is no longer allowed for this ticket type. Nothing was deleted.");
+    }
+    const refusal = await this.refusal(input.guild, input.userId, ticket, command, input.authorize);
+    if (refusal) {
+      throw new TicketConfigError(refusal === "policy"
+        ? "You no longer have permission to use ticket shortcuts. Nothing was deleted."
+        : "You no longer have permission to use `!ct` in this ticket. Nothing was deleted.");
+    }
+    return ticket;
+  }
+
   /**
    * Purpose: run a shortcut typed in an open ticket. Anything else, including an unauthorized use, is
    * ignored without a reply. Returns whether the message named a configured shortcut for this ticket, so
@@ -213,6 +256,21 @@ export class TicketCommandService {
       // Validated only after authorization, so unauthorized users get no reply at all.
       let delayMinutes: number | undefined;
       if (args.length > 0) {
+        if (trigger === DURATION_OVERRIDE_TRIGGER && args.length === 1 && args[0]!.toLowerCase() === "now") {
+          await channel.send({
+            content: `Delete ticket #${ticket.number}? A transcript is saved and this channel is then permanently deleted. Attachments, images and links are not kept.`,
+            components: [buildDeleteNowConfirmRow(
+              ticket.id,
+              ticket.updatedAt.getTime(),
+              ticket.status === "SOFT_CLOSED" ? ticket.softClosedAt?.getTime() ?? 0 : 0,
+              command.updatedAt.getTime(),
+              message.author.id,
+            )],
+            allowedMentions: { parse: [] },
+          });
+          await audit("success", "immediate_delete_confirmation");
+          return true;
+        }
         const parsed = args.length === 1 ? parseCloseDuration(args[0]!) : null;
         if (parsed === null) {
           await audit("failure", "invalid_duration");
