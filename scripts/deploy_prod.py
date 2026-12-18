@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Thin owner-operated orchestration for the existing immutable release path.
 
-This module owns only Windows-side coordination and sanitized local evidence.
+This module owns local orchestration and sanitized evidence; Windows keeps its
+existing independent SSH calls while automatic Linux runs may own one transport.
 Candidate provenance, trusted delivery, immutable preparation, operational
 binding, activation, replay, lifecycle, rollback, and retention remain owned
 by the existing deployment modules and receiver.
@@ -23,6 +24,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -85,6 +87,8 @@ BACKUP_UNIT_STATUS_COMMAND = "set -eu; systemctl show clashcookies-backup.timer 
 READ_ONLY_SSH_RETRIES = 2
 READ_ONLY_SSH_RETRY_DELAYS_SECONDS = (1.0, 2.0)
 READ_ONLY_SSH_CONNECT_TIMEOUT_SECONDS = 10
+SSH_MASTER_STARTUP_TIMEOUT_SECONDS = 15.0
+SSH_MASTER_SHUTDOWN_TIMEOUT_SECONDS = 3.0
 READ_ONLY_SSH_RETRY_DEADLINE_SECONDS = 35.0
 AUTOMATIC_ROOT_ENV = "CC_AUTO_DEPLOY_ROOT"
 
@@ -1148,7 +1152,7 @@ def _confirm(prompt: str, input_fn: Callable[[str], str]) -> bool:
         return False
 
 
-def _ssh_args(config: DeployConfig, *, scp: bool = False, connect_timeout_seconds: int | None = None) -> list[str]:
+def _ssh_args(config: DeployConfig, *, scp: bool = False, connect_timeout_seconds: int | None = None, master: bool = False, control_action: str | None = None) -> list[str]:
     executable = str(config.local.get("scp_executable" if scp else "ssh_executable", "scp" if scp else "ssh"))
     known_hosts = config.operator_path("known_hosts")
     identity = config.operator_path("ssh_identity")
@@ -1157,11 +1161,126 @@ def _ssh_args(config: DeployConfig, *, scp: bool = False, connect_timeout_second
     configured_connect_timeout = int(config.local.get("ssh_connect_timeout_seconds", 10))
     if connect_timeout_seconds is not None:
         configured_connect_timeout = min(configured_connect_timeout, connect_timeout_seconds)
-    args = [executable, "-F", "none", "-o", "BatchMode=yes", "-o", "RequestTTY=no", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "ProxyCommand=none", "-o", "ProxyJump=none", "-o", "ControlMaster=no", "-o", "GlobalKnownHostsFile=none", "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}", "-o", f"IdentityFile={identity}", "-o", "IdentitiesOnly=yes", "-o", "ConnectionAttempts=1", "-o", f"ConnectTimeout={configured_connect_timeout}"]
+    control_path = config.transport.get("ssh_control_path")
+    if master or control_action is not None:
+        _require(isinstance(control_path, str) and control_path != "", "automatic SSH control socket is unavailable", EXIT_RECONCILIATION)
+    if control_action is not None:
+        _require(control_action in {"check", "exit"}, "automatic SSH control action is invalid", EXIT_RECONCILIATION)
+    reused = isinstance(control_path, str) and control_path != ""
+    proxy_command = "none" if master or not reused else "/bin/false"
+    args = [executable, "-F", "none", "-o", "BatchMode=yes", "-o", "RequestTTY=no", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", f"ProxyCommand={proxy_command}", "-o", "ProxyJump=none"]
+    # -M enables ControlMaster itself. Supplying ControlMaster=yes as well
+    # makes OpenSSH toggle the already-enabled state to ask on some clients.
+    if not master:
+        args.extend(["-o", "ControlMaster=no"])
+    args.extend(["-o", "GlobalKnownHostsFile=none", "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}", "-o", f"IdentityFile={identity}", "-o", "IdentitiesOnly=yes", "-o", "ConnectionAttempts=1", "-o", f"ConnectTimeout={configured_connect_timeout}"])
+    if reused:
+        args.extend(["-o", f"ControlPath={control_path}", "-o", "ControlPersist=no", "-o", "IdentityAgent=none"])
+        if master:
+            args.extend(["-o", "StreamLocalBindMask=0177", "-o", "StreamLocalBindUnlink=no", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2"])
+    if master:
+        args.extend(["-M", "-N"])
     args.extend(["-P" if scp else "-p", str(int(config.local.get("ssh_port", 22)))])
     if not scp:
+        if control_action is not None:
+            args.extend(["-O", control_action])
         args.append(host)
     return args
+
+
+def _write_shared_ssh_client(directory: Path, ssh_executable: str, control_path: str) -> Path:
+    executable = shutil.which(ssh_executable)
+    _require(executable is not None, "automatic SSH executable is unavailable", EXIT_RECONCILIATION)
+    wrapper = directory / "ssh-stream"
+    source = "\n".join((
+        f"#!{sys.executable}",
+        "import os, sys",
+        f"ssh = {executable!r}",
+        f"control_path = {control_path!r}",
+        "args = sys.argv[1:]",
+        "for index in range(len(args) - 1):",
+        "    if args[index] == '-o' and args[index + 1] == 'ProxyCommand=none':",
+        "        args[index + 1] = 'ProxyCommand=/bin/false'",
+        "        break",
+        "else:",
+        "    raise SystemExit('unexpected OpenSSH command shape')",
+        "try:",
+        "    port_index = args.index('-p')",
+        "except ValueError:",
+        "    raise SystemExit('explicit OpenSSH port is required')",
+        "args[port_index:port_index] = ['-o', 'ControlPath=' + control_path, '-o', 'ControlPersist=no', '-o', 'IdentityAgent=none']",
+        "os.execv(ssh, [ssh, *args])",
+        "",
+    ))
+    descriptor = os.open(wrapper, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o700)
+    with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as output:
+        output.write(source)
+        output.flush()
+        os.fsync(output.fileno())
+    os.chmod(wrapper, 0o700)
+    return wrapper
+
+
+@contextmanager
+def _automatic_ssh_transport(config: DeployConfig, *, enabled: bool = True):
+    """Own one pinned OpenSSH master for the automatic Linux runner lifetime."""
+    if not enabled or sys.platform != "linux" or config.transport.get("ssh_connection_reuse") is not True:
+        yield
+        return
+    _require("ssh_control_path" not in config.transport, "automatic SSH transport is already active", EXIT_RECONCILIATION)
+    with tempfile.TemporaryDirectory(prefix="cc-ssh-") as directory:
+        socket_path = str(Path(directory) / "c")
+        config.transport["ssh_control_path"] = socket_path
+        process: subprocess.Popen[bytes] | None = None
+        try:
+            config.transport["ssh_stream_executable"] = str(_write_shared_ssh_client(Path(directory), str(config.local.get("ssh_executable", "ssh")), socket_path))
+            command = _ssh_args(config, master=True, connect_timeout_seconds=int(SSH_MASTER_STARTUP_TIMEOUT_SECONDS))
+            try:
+                process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError as error:
+                _fail(f"automatic SSH transport could not start: {type(error).__name__}", EXIT_RECONCILIATION)
+            deadline = time.monotonic() + SSH_MASTER_STARTUP_TIMEOUT_SECONDS
+            while time.monotonic() < deadline:
+                if process.poll() is not None:
+                    _fail("automatic SSH transport setup failed before authentication", EXIT_RECONCILIATION)
+                try:
+                    checked = subprocess.run(_ssh_args(config, control_action="check"), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=min(1.0, max(0.1, deadline - time.monotonic())), check=False)
+                except (OSError, subprocess.TimeoutExpired):
+                    checked = None
+                if checked is not None and checked.returncode == 0:
+                    break
+                time.sleep(0.05)
+            else:
+                _fail("automatic SSH transport setup exceeded its bounded startup deadline", EXIT_RECONCILIATION)
+            yield
+        finally:
+            try:
+                if process is not None and process.poll() is None:
+                    try:
+                        subprocess.run(_ssh_args(config, control_action="exit"), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=SSH_MASTER_SHUTDOWN_TIMEOUT_SECONDS, check=False)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                    try:
+                        process.wait(timeout=SSH_MASTER_SHUTDOWN_TIMEOUT_SECONDS)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(process.pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                        try:
+                            process.wait(timeout=1.0)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                os.killpg(process.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                            try:
+                                process.wait(timeout=1.0)
+                            except subprocess.TimeoutExpired:
+                                _fail("automatic SSH transport process could not be reaped", EXIT_RECONCILIATION)
+            finally:
+                config.transport.pop("ssh_control_path", None)
+                config.transport.pop("ssh_stream_executable", None)
 
 
 def _remote(config: DeployConfig, command: Sequence[str], runner: Runner, *, timeout: int = 1800, input_text: str | None = None, describe_failure: Callable[[CommandResult], str] | None = None, retry_read_only_transport: bool = False, label: str = "receiver read-only probe") -> CommandResult:
@@ -1242,7 +1361,7 @@ def _load_retained_authorization(config: DeployConfig, path: Path, candidate: di
 
 def _endpoint(config: DeployConfig, sender_module: Any, receiver_paths: dict[str, str] | None = None) -> Any:
     paths = receiver_paths or {}
-    return sender_module.SshDeliveryEndpoint(host=str(config.local["ssh_host"]), user=str(config.local["ssh_user"]), known_hosts=config.operator_path("known_hosts"), identity_file=config.operator_path("ssh_identity"), destination=config.receiver_path("destination"), remote_repository_root=config.receiver_path("repository_root"), remote_receiving_root=config.receiver_path("receiving_root"), remote_publication_root=config.receiver_path("publication_root"), remote_expected_identity=paths.get("expected_identity", config.receiver_path("expected_identity")), remote_trusted_root=config.receiver_path("trusted_root"), remote_offline_expectation=paths.get("offline_expectation", config.receiver_path("offline_expectation")), remote_attestation_cli=config.receiver_path("attestation_cli"), remote_authorization_policy=config.receiver_path("authorization_policy"), port=int(config.local.get("ssh_port", 22)), connect_timeout_seconds=int(config.local.get("ssh_connect_timeout_seconds", 10)), execution_timeout_seconds=int(config.local.get("ssh_execution_timeout_seconds", sender_module.MAX_RECEIVING_SECONDS)), ssh_executable=str(config.local.get("ssh_executable", "ssh")))
+    return sender_module.SshDeliveryEndpoint(host=str(config.local["ssh_host"]), user=str(config.local["ssh_user"]), known_hosts=config.operator_path("known_hosts"), identity_file=config.operator_path("ssh_identity"), destination=config.receiver_path("destination"), remote_repository_root=config.receiver_path("repository_root"), remote_receiving_root=config.receiver_path("receiving_root"), remote_publication_root=config.receiver_path("publication_root"), remote_expected_identity=paths.get("expected_identity", config.receiver_path("expected_identity")), remote_trusted_root=config.receiver_path("trusted_root"), remote_offline_expectation=paths.get("offline_expectation", config.receiver_path("offline_expectation")), remote_attestation_cli=config.receiver_path("attestation_cli"), remote_authorization_policy=config.receiver_path("authorization_policy"), port=int(config.local.get("ssh_port", 22)), connect_timeout_seconds=int(config.local.get("ssh_connect_timeout_seconds", 10)), execution_timeout_seconds=int(config.local.get("ssh_execution_timeout_seconds", sender_module.MAX_RECEIVING_SECONDS)), ssh_executable=str(config.transport.get("ssh_stream_executable", config.local.get("ssh_executable", "ssh"))))
 
 
 def _fresh_receiver_expectation(candidate: dict[str, Any], config: DeployConfig) -> dict[str, Any]:
@@ -2615,7 +2734,7 @@ def build_automatic_config(environment: Any, root: Path, repository_root: Path, 
         "allowlist": str(private("revision-allowlist.json", b"")),
         "ssh_executable": "ssh", "openssl_executable": "openssl", "gh_executable": "gh", "git_executable": "git", "python_executable": "python3",
     }
-    value = {"contract": CONFIG_CONTRACT, "version": 1, "repository": "tonykslee/ClashCookies", "local": local, "receiver": receiver, "custody": {"workspace": str(directories["workspace"]), "evidence_root": str(directories["evidence"])}, "transport": {"delivery": "ssh", "activation": "workflow", "workflow_name": "Deploy Production"}}
+    value = {"contract": CONFIG_CONTRACT, "version": 1, "repository": "tonykslee/ClashCookies", "local": local, "receiver": receiver, "custody": {"workspace": str(directories["workspace"]), "evidence_root": str(directories["evidence"])}, "transport": {"delivery": "ssh", "activation": "workflow", "workflow_name": "Deploy Production", "ssh_connection_reuse": True}}
     path = root / "deploy-main.json"
     _write_json(path, value)
     _require(load_config(path, repository_root) is not None, "automatic configuration was not written")
@@ -2928,9 +3047,11 @@ def deploy(config: DeployConfig, *, runner: Runner = _run, input_fn: Callable[[s
     workspace_root.mkdir(parents=True, exist_ok=True)
     with _local_orchestration_lock(workspace_root):
         try:
-            if promoted_sha is not None:
-                _prepare_automatic_custody(config, runner)
-            return _deploy_locked(config, runner=runner, input_fn=input_fn, promoted_sha=promoted_sha)
+            use_shared_transport = promoted_sha is not None and config.transport.get("ssh_connection_reuse") is True
+            with _automatic_ssh_transport(config, enabled=use_shared_transport):
+                if promoted_sha is not None:
+                    _prepare_automatic_custody(config, runner)
+                return _deploy_locked(config, runner=runner, input_fn=input_fn, promoted_sha=promoted_sha)
         except KeyboardInterrupt:
             _record_interrupted_operation(workspace_root)
             raise
