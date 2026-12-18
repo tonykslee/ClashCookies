@@ -1,14 +1,17 @@
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { prisma } from "../src/prisma";
 import { blacklistClanService } from "../src/services/BlacklistClanService";
 
 /**
  * Real PostgreSQL concurrency checks for the confirmed-blacklist registration fence. Skipped unless
- * BLACKLIST_REGISTRY_PG_TEST_URL names a disposable database that already has the Prisma schema:
+ * BLACKLIST_REGISTRY_PG_TEST_URL names a database marked
+ * `clashcookies:disposable-test-database` that already has the Prisma schema:
  *   DATABASE_URL=<url> npx prisma db push --skip-generate
  *   BLACKLIST_REGISTRY_PG_TEST_URL=<url> npx vitest run tests/blacklistClan.postgres.test.ts
+ * The suite verifies this database marker before making any fixture changes.
  */
 const databaseUrl = process.env.BLACKLIST_REGISTRY_PG_TEST_URL;
+const expectedTimezone = process.env.BLACKLIST_REGISTRY_EXPECTED_TIMEZONE;
 if (databaseUrl) process.env.DATABASE_URL = databaseUrl;
 
 const OUR_TAG = "#2QG2C08UP";
@@ -44,8 +47,31 @@ const register = () =>
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe.skipIf(!databaseUrl)("confirmed blacklist registration against real PostgreSQL", () => {
+  beforeAll(async () => {
+    const [database] = await prisma.$queryRaw<Array<{ databaseName: string; marker: string | null }>>`
+      SELECT current_database() AS "databaseName",
+             pg_catalog.shobj_description(oid, 'pg_database') AS marker
+      FROM pg_catalog.pg_database
+      WHERE datname = current_database()`;
+    if (database?.marker !== "clashcookies:disposable-test-database") {
+      throw new Error(
+        `Refusing blacklist PostgreSQL tests against unmarked database ${database?.databaseName ?? "<unknown>"}`,
+      );
+    }
+    if (expectedTimezone) {
+      const [session] = await prisma.$queryRaw<Array<{ timezone: string }>>`
+        SELECT current_setting('TimeZone') AS timezone
+      `;
+      if (session?.timezone !== expectedTimezone) {
+        throw new Error(
+          `Expected PostgreSQL session timezone ${expectedTimezone}, got ${session?.timezone ?? "<unknown>"}`,
+        );
+      }
+    }
+  });
+
   beforeEach(async () => {
-    await prisma.blacklistClan.deleteMany({});
+    await prisma.blacklistClan.deleteMany({ where: { clanTag: OPPONENT_TAG } });
     await prisma.currentWar.deleteMany({ where: { clanTag: OUR_TAG } });
   });
   afterAll(async () => {

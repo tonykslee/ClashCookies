@@ -134,12 +134,12 @@ export class BlacklistClanService {
         ? await tx.$queryRaw<ConfirmationFenceRow[]>`
             SELECT "clanTag", "guildId", "warId", "opponentTag", "matchType"::text AS "matchType", "inferredMatchType"
             FROM "CurrentWar"
-            WHERE "clanTag" = ${fenceClanTag} AND "startTime" = ${input.warStartTime} AND "guildId" = ${guildId}
+            WHERE "clanTag" = ${fenceClanTag} AND "startTime" = (${input.warStartTime}::timestamptz AT TIME ZONE 'UTC') AND "guildId" = ${guildId}
             FOR UPDATE`
         : await tx.$queryRaw<ConfirmationFenceRow[]>`
             SELECT "clanTag", "guildId", "warId", "opponentTag", "matchType"::text AS "matchType", "inferredMatchType"
             FROM "CurrentWar"
-            WHERE "clanTag" = ${fenceClanTag} AND "startTime" = ${input.warStartTime}
+            WHERE "clanTag" = ${fenceClanTag} AND "startTime" = (${input.warStartTime}::timestamptz AT TIME ZONE 'UTC')
             FOR UPDATE`;
       const exact = candidates.filter(
         (row) =>
