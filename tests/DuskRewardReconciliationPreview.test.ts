@@ -51,13 +51,14 @@ type ReversalRequest = DuskRewardReconciliationLedgerSnapshot["reversalRequests"
 function ledgerEntry(overrides: Partial<LedgerEntry> = {}): LedgerEntry {
   return {
     id: "ledger-1",
-    walletId: "111111111111111",
+    walletId: "wallet-1",
     amount: 2,
     transactionType: DuskLedgerTransactionType.EARNING,
     beneficiaryMode: DuskLedgerBeneficiaryMode.SINGLE_RECIPIENT,
-    beneficiaryKey: null,
+    beneficiaryIdentityId: null,
     sourceEventType: "rep-work-activity",
     sourceEventId: "event-1",
+    guildId: "guild-1",
     idempotencyKey: "dedupe-1",
     reversalOfId: null,
     createdAt: new Date("2026-01-08T00:00:00.000Z"),
@@ -68,6 +69,7 @@ function ledgerEntry(overrides: Partial<LedgerEntry> = {}): LedgerEntry {
 function sourceEvent(overrides: Partial<SourceEvent> = {}): SourceEvent {
   return {
     id: "source-1",
+    responsibleGuildId: "guild-1",
     sourceEventType: "rep-work-activity",
     sourceEventId: "event-1",
     beneficiaryMode: DuskLedgerBeneficiaryMode.SINGLE_RECIPIENT,
@@ -80,8 +82,9 @@ function sourceEvent(overrides: Partial<SourceEvent> = {}): SourceEvent {
 function claim(overrides: Partial<Claim> = {}): Claim {
   return {
     id: "claim-1",
-    beneficiaryKey: null,
-    walletId: "111111111111111",
+    guildId: "guild-1",
+    beneficiaryIdentityId: null,
+    walletId: "wallet-1",
     ledgerEntryId: "ledger-1",
     createdAt: new Date("2026-01-08T00:00:00.000Z"),
     ...overrides,
@@ -91,7 +94,8 @@ function claim(overrides: Partial<Claim> = {}): Claim {
 function reversalRequest(overrides: Partial<ReversalRequest> = {}): ReversalRequest {
   return {
     id: "reversal-request-1",
-    walletId: "111111111111111",
+    guildId: "guild-1",
+    walletId: "wallet-1",
     originalEntryId: "ledger-1",
     requestedAmount: -2,
     sourceEventType: "technical-reversal",
@@ -108,6 +112,7 @@ function snapshot(overrides: Partial<DuskRewardReconciliationLedgerSnapshot> = {
     entries: [],
     sourceEvents: [],
     reversalRequests: [],
+    walletBindings: [{ guildId: "guild-1", discordUserId: "111111111111111", walletId: "wallet-1" }],
     truncated: false,
     consistency: "REPEATABLE_READ",
     ...overrides,

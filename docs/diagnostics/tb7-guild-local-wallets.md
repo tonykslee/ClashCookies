@@ -1,0 +1,35 @@
+# TB7 guild-local Dusk wallets
+
+## Scope and status
+
+This document describes the TB7 implementation slice proposed from fresh `origin/dev` at `a2164cf79573f582421938d527030b7a634ddd99`. It is a draft PR change only. It has not been merged, deployed, migrated, or applied to production. Rewards remain unwired and wallet mutation remains behind `DUSK_WALLET_MUTATIONS_ENABLED`, which defaults off.
+
+The approved production inventory established zero legacy rows in the seven Dusk accounting tables; that evidence is recorded on #2287 and in DB-C. The migration still repeats an empty-table guard because any restore or state change after the inventory must fail closed.
+
+## Data and runtime boundary
+
+- `DuskIdentity` gives each Discord principal an opaque random UUID. `DuskIdentityBinding` is the only active Discord-ID mapping. It is not part of immutable facts.
+- `DuskWallet` uses a UUID key and required `(guildId, identityId)`. One principal can therefore hold a distinct balance in each guild. A no-binding self read returns zero without creating identity or wallet rows.
+- Entries, claims, and reversal requests use wallet UUID plus guild. Composite foreign keys require the referenced wallet, entry, source event, and reversal request to agree on guild. Multi-beneficiary identity must match the wallet identity.
+- Source-event identity and reward-policy versions stay global. Each source event has exactly one `responsibleGuildId`; a reused event attributed to another guild is rejected. Policy definitions remain globally versioned.
+- Actor and beneficiary references in immutable accounting facts use opaque identity UUIDs. Arbitrary attribution JSON and direct Discord-ID columns are removed. Source/idempotency/reason strings reject Discord IDs, mentions, game tags, and email addresses. The current admin permission checks, two-step confirmation, reason capture, audit display and reversal workflow remain; rendered actor references are opaque.
+- Game-account unlink only removes the game association. It does not delete/rotate the Discord principal identity or wallet, change a balance, or transfer value. A new verified owner has their own principal identity and future activity.
+- The migration retains all six existing UPDATE/DELETE immutable triggers and their functions, enabled on the same tables. It adds an immutable trigger to the erasure projection. No real erasure command, journal client, reward source, spend/redemption, payout, or role grant is activated here.
+- `MirrorSyncService` continues excluding all Dusk tables.
+
+## Migration behavior and rollback limits
+
+`20261218210000_tb7_guild_local_wallets` is one transaction. It asserts that each of the seven legacy Dusk accounting tables is empty before changing anything. It has no backfill or legacy converter. An unexpected nonempty pre-migration restore must abort for owner review.
+
+Before the first TB7 ledger write, recovery may use the verified empty-state backup or a reviewed forward schema repair. After any TB7 ledger write, the old application/schema is not a safe binary rollback: keep the new schema and use a reviewed forward repair. Restoring an older copy can lose newer accounting facts. Accepted recovery remains a maximum 24-hour non-monetary progression loss only after a successful daily backup; a missed backup does not extend that window. Purchased or redeemable value is outside that acceptance and needs a separate recovery design before activation.
+
+## Evidence and rehearsal gates
+
+Draft verification executed the exact existing Dusk foundation migration followed by the exact TB7 migration SQL on a fresh, guarded, disposable PostgreSQL 18 cluster. It verified two guild wallets for one opaque identity, global policy and source-event behavior, cross-guild and beneficiary/wallet constraints, valid inserts, all six original immutable triggers' UPDATE and DELETE rejection, and refusal plus transactional rollback for a synthetic nonempty legacy wallet. This is not a restored production-schema rehearsal and is not evidence of production deployment.
+
+Before merge/release, rehearse on a fresh verified restore of the existing production schema at PostgreSQL 17.12, not `prisma db push`. Keep the historical blank-chain `CurrentWar` migration blocker (#2216) distinct from an existing-schema migration test. Compare migration history, the six trigger definitions and enabled state, all surviving/replaced checks and indexes, command privacy/admin behavior, cross-guild rejection, and pre-migration nonempty fail-closed behavior. Rehearse synthetic authenticated erasure-journal replay twice on a post-migration backup and verify the app cannot start before successful replay. No real production restore was used for this PR.
+
+### Separate future gates
+
+- **Real erasure activation:** separately approve verification semantics and link-data scope; name the journal custodian; independently test authenticated journal recovery, sequence validation, key custody/rotation/retention, idempotent replay and fail-closed monitoring. The schema projection alone does not perform erasure.
+- **Production rollout:** separately authorize a verified recent backup, completed restored-copy rehearsal, reviewed change window and forward-repair plan. This PR authorizes no production access, migration, deployment, reward activation, merge, or erasure activation.

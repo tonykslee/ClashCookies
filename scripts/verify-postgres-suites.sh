@@ -112,4 +112,12 @@ create_database ledger_control
 LEDGER_TEST_DATABASE_URL="$server/ledger_protected" LEDGER_CONTROL_DATABASE_URL="$server/ledger_control" \
   bash scripts/verify-dusk-ledger-append-only.sh
 
-echo "PostgreSQL scenarios passed: suites_with_setup=${suites_seconds}s; row_lock_control=${control_seconds}s; ledger=$((SECONDS - ledger_started))s; total=$((SECONDS - started))s"
+tb7_started=$SECONDS
+create_database tb7_guild_wallets_empty
+create_database tb7_guild_wallets_nonempty
+sql "COMMENT ON DATABASE tb7_guild_wallets_empty IS '$marker'"
+sql "COMMENT ON DATABASE tb7_guild_wallets_nonempty IS '$marker'"
+TB7_EMPTY_DATABASE_URL="$server/tb7_guild_wallets_empty" TB7_NONEMPTY_DATABASE_URL="$server/tb7_guild_wallets_nonempty" \
+  bash scripts/verify-tb7-guild-wallets.sh
+
+echo "PostgreSQL scenarios passed: suites_with_setup=${suites_seconds}s; row_lock_control=${control_seconds}s; ledger=$((SECONDS - ledger_started))s; tb7=$((SECONDS - tb7_started))s; total=$((SECONDS - started))s"
