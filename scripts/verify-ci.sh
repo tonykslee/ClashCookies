@@ -113,7 +113,7 @@ else
     export "$variable=$url"
   }
   create_fixture autorole_replay AUTOROLE_PG_TEST_URL
-  create_fixture blacklist BLACKLIST_REGISTRY_PG_TEST_URL
+  create_fixture blacklist_registry_test BLACKLIST_REGISTRY_PG_TEST_URL
   create_fixture heatmapref_regen_test_population HEATMAPREF_POPULATION_PG_TEST_URL
   create_fixture heatmapref_regen_test_regeneration HEATMAPREF_REGEN_PG_TEST_URL
   create_fixture player_current PLAYER_CURRENT_PG_TEST_URL
