@@ -22,9 +22,10 @@ import runtime_artifact_provenance as provenance
 
 MAX_COMMAND_SECONDS = 120
 CONNECT_TIMEOUT_SECONDS = 10
-# Failure evidence: diagnostic run 50181883265 on main 3985edc67a174b51b61066d2b74a2107514e4460.
-# The source digest intentionally pins the updated shared read-only SSH retry path.
-REVIEWED_DEPLOY_PROD_SHA256 = "33c6a840c39032691d6b86c020047935f2ad4d64c1a49d9e8b826a8132d86784"
+# Failure evidence: run 50181883265 on main 3985edc67a174b51b61066d2b74a2107514e4460;
+# owner also matched run 50196666452 to UFW LIMIT blocks.
+# The source digest pins the runner-local shared OpenSSH transport path.
+REVIEWED_DEPLOY_PROD_SHA256 = "272e586f05c4b0b771b6c78592c0b3e096acbf370e2883024f2adf981312d5f0"
 
 
 def _git_blob_sha(path: Path) -> str:
@@ -35,6 +36,8 @@ def _git_blob_sha(path: Path) -> str:
 def _phase(stderr: str, stdout: str, returncode: int | None) -> str:
     text = f"{stderr}\n{stdout}"
     lowered = text.lower()
+    if "mux_client_hello_exchange" in lowered or "mux_client_request_session" in lowered:
+        return "reused authenticated transport"
     if "host key verification failed" in lowered or "remote host identification has changed" in lowered:
         return "host-key"
     if "Exit status " in text or stdout.strip():
@@ -54,6 +57,8 @@ def _phase(stderr: str, stdout: str, returncode: int | None) -> str:
 
 def _safe_evidence(stderr: str, stdout: str, returncode: int | None) -> str:
     text = f"{stderr}\n{stdout}".lower()
+    if returncode == 0 and ("mux_client_hello_exchange" in text or "mux_client_request_session" in text):
+        return "existing_authenticated_transport"
     if "bounded command output exceeded" in text:
         return "ssh_output_exceeded_canonical_limit"
     if returncode is not None and deploy_prod._is_retryable_read_only_ssh_transport_failure(
@@ -274,7 +279,7 @@ def _main() -> int:
             },
             "receiver": receiver,
             "custody": {},
-            "transport": {"delivery": "ssh", "activation": "workflow", "workflow_name": "Deploy Production"},
+            "transport": {"delivery": "ssh", "activation": "workflow", "workflow_name": "Deploy Production", "ssh_connection_reuse": True},
         }
         config = deploy_prod.DeployConfig(value, root / "diagnostic.json", Path.cwd())
         original_ssh_args = deploy_prod._ssh_args
@@ -298,8 +303,8 @@ def _main() -> int:
 
         deploy_prod._gh_json = local_exact_revision
 
-        def verbose_ssh_args(config_arg: Any, *, scp: bool = False, connect_timeout_seconds: int | None = None) -> list[str]:
-            args = original_ssh_args(config_arg, scp=scp, connect_timeout_seconds=connect_timeout_seconds)
+        def verbose_ssh_args(config_arg: Any, *, scp: bool = False, connect_timeout_seconds: int | None = None, **options: Any) -> list[str]:
+            args = original_ssh_args(config_arg, scp=scp, connect_timeout_seconds=connect_timeout_seconds, **options)
             if not scp:
                 args.insert(1, "-vv")
             return args
@@ -370,7 +375,13 @@ def _main() -> int:
         ]
 
         try:
-            return _run_sequence(stages, records)
+            try:
+                with deploy_prod._automatic_ssh_transport(config):
+                    print(json.dumps({"stage": "shared_transport_setup", "exit_status": 0, "transport_evidence": "owned_linux_control_master_ready"}, sort_keys=True))
+                    return _run_sequence(stages, records)
+            except deploy_prod.DeployProdError:
+                print(json.dumps({"stage": "shared_transport_setup", "exit_status": 2, "transport_evidence": "owned_linux_control_master_setup_failed", "semantic_outcome": "diagnostic_stopped_before_ssh_probes"}, sort_keys=True))
+                return 2
         finally:
             deploy_prod._ssh_args = original_ssh_args
             deploy_prod._gh_json = original_gh_json

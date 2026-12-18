@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from io import BytesIO
+import contextlib
 import importlib.util
 import json
 import getpass
@@ -25,6 +26,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 from tempfile import TemporaryDirectory
 import unittest
@@ -39,6 +41,7 @@ assert SPEC and SPEC.loader
 delivery = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = delivery
 SPEC.loader.exec_module(delivery)
+import deploy_prod
 
 PREP_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "immutable_runtime_preparation.py"
 PREP_SPEC = importlib.util.spec_from_file_location("immutable_runtime_preparation_integration", PREP_SCRIPT)
@@ -1353,14 +1356,16 @@ delivery.publish_synthetic_authorized_delivery_for_test(
             config.write_text("\n".join([
                 f"Port {port}", "ListenAddress 127.0.0.1", f"HostKey {server_key}",
                 f"AuthorizedKeysFile {authorized}", "PasswordAuthentication no", "KbdInteractiveAuthentication no",
-                "PubkeyAuthentication yes", "UsePAM no", "StrictModes no", "LogLevel QUIET",
+                "PubkeyAuthentication yes", "UsePAM no", "StrictModes no", "LogLevel VERBOSE",
                 "PermitUserEnvironment no", receiver_env,
             ]) + "\n", encoding="utf-8")
             config.chmod(0o600)
             server_command = [shutil.which("sshd"), "-D", "-e", "-f", str(config)]
+            server_log_path = root / "sshd.log"
 
             def start_server() -> subprocess.Popen:
-                return subprocess.Popen(server_command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                with server_log_path.open("ab") as server_log:
+                    return subprocess.Popen(server_command, stdout=subprocess.DEVNULL, stderr=server_log)
 
             def stop_server(server: subprocess.Popen) -> None:
                 server.terminate()
@@ -1370,13 +1375,18 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                     server.kill()
                     server.wait(timeout=2)
 
+            def connection_count() -> int:
+                return server_log_path.read_text(encoding="utf-8", errors="replace").count("Connection from ") if server_log_path.exists() else 0
+
+            stream_ssh_executable = "ssh"
+
             def endpoint() -> delivery.SshDeliveryEndpoint:
                 return delivery.SshDeliveryEndpoint(
                     host="127.0.0.1", user=user, known_hosts=known_hosts, identity_file=client_key,
                     destination=str(publication), remote_repository_root=str(checkout), remote_receiving_root=str(receiving),
                     remote_publication_root=str(publication), remote_expected_identity=str(identity_path),
                     remote_trusted_root=str(trusted_root), remote_offline_expectation=str(expectation), remote_attestation_cli=str(gh_wrapper), port=port,
-                    execution_timeout_seconds=delivery.MAX_RECEIVING_SECONDS,
+                    execution_timeout_seconds=delivery.MAX_RECEIVING_SECONDS, ssh_executable=stream_ssh_executable,
                 )
 
             def deliver() -> delivery.DeliveryResult:
@@ -1428,28 +1438,51 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                 local_version = subprocess.run([str(gh_cli), "version"], check=False, capture_output=True, text=True)
                 self.assertEqual(local_version.returncode, 0, local_version.stderr)
                 self.assertIn("gh version " + delivery.provenance.SUPPORTED_GH_VERSION, local_version.stdout)
-                remote_version = subprocess.run([
-                    "ssh", "-F", "none", "-T", "-o", "BatchMode=yes", "-o", "RequestTTY=no",
-                    "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}",
-                    "-o", f"IdentityFile={client_key}", "-o", "IdentitiesOnly=yes", "-o", f"Port={port}",
-                    f"{user}@127.0.0.1", shlex.quote(str(gh_wrapper)) + " version",
-                ], check=False, capture_output=True, text=True)
+                deploy_config = deploy_prod.DeployConfig({
+                    "contract": deploy_prod.CONFIG_CONTRACT, "version": 1, "repository": "tonykslee/ClashCookies",
+                    "local": {"known_hosts": str(known_hosts), "ssh_identity": str(client_key), "ssh_host": "127.0.0.1", "ssh_user": user, "ssh_port": port, "ssh_executable": "ssh", "scp_executable": "scp"},
+                    "receiver": {}, "custody": {}, "transport": {"ssh_connection_reuse": True},
+                }, root / "deploy-config.json", checkout)
+                transport_scope = contextlib.ExitStack()
+                self.addCleanup(transport_scope.close)
+                master_processes: list[subprocess.Popen] = []
+                original_popen = subprocess.Popen
+                def capture_master(command, *args, **kwargs):
+                    process = original_popen(command, *args, **kwargs)
+                    if "-M" in command and "-N" in command:
+                        master_processes.append(process)
+                    return process
+                connections_before = connection_count()
+                with patch.object(subprocess, "Popen", side_effect=capture_master):
+                    transport_scope.enter_context(deploy_prod._automatic_ssh_transport(deploy_config))
+                control_path = Path(deploy_config.transport["ssh_control_path"])
+                stream_wrapper = Path(deploy_config.transport["ssh_stream_executable"])
+                stream_ssh_executable = str(stream_wrapper)
+                self.assertTrue(stream_wrapper.is_file())
+                self.assertEqual(stat.S_IMODE(stream_wrapper.stat().st_mode), 0o700)
+                self.assertEqual(len(master_processes), 1)
+                self.assertIsNone(master_processes[0].poll())
+                for _ in range(2):
+                    self.assertEqual(deploy_prod._remote_shell(deploy_config, "true", deploy_prod._run).returncode, 0)
+                remote_version = deploy_prod._remote_shell(deploy_config, shlex.quote(str(gh_wrapper)) + " version", deploy_prod._run)
                 self.assertEqual(remote_version.returncode, 0, remote_version.stderr)
                 self.assertIn("gh version " + delivery.provenance.SUPPORTED_GH_VERSION, remote_version.stdout)
                 receiver_environment_names = ["PYTHONPATH", *delivery.RECEIVER_CONFIG_ENV.values()]
                 environment_probe = "import json,os; print(json.dumps({key: os.environ.get(key) for key in " + repr(receiver_environment_names) + "}, sort_keys=True))"
-                remote_environment = subprocess.run([
-                    "ssh", "-F", "none", "-T", "-o", "BatchMode=yes", "-o", "RequestTTY=no",
-                    "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}",
-                    "-o", f"IdentityFile={client_key}", "-o", "IdentitiesOnly=yes", "-o", f"Port={port}",
-                    f"{user}@127.0.0.1", "python3", "-c", shlex.quote(environment_probe),
-                ], check=False, capture_output=True, text=True)
+                remote_environment = deploy_prod._remote(deploy_config, ["python3", "-c", environment_probe], deploy_prod._run)
                 self.assertEqual(remote_environment.returncode, 0, remote_environment.stderr)
                 self.assertEqual(json.loads(remote_environment.stdout), {variable: expected for variable, expected in {
                     "PYTHONPATH": str(SCRIPT.parent),
                     "CC_RECEIVER_REPOSITORY_ROOT": str(checkout), "CC_RECEIVER_RECEIVING_ROOT": str(receiving), "CC_RECEIVER_PUBLICATION_ROOT": str(publication),
                     "CC_RECEIVER_EXPECTED_IDENTITY": str(identity_path), "CC_RECEIVER_TRUSTED_ROOT": str(trusted_root), "CC_RECEIVER_OFFLINE_EXPECTATION": str(expectation), "CC_RECEIVER_ATTESTATION_CLI": str(gh_wrapper),
                 }.items()})
+                scp_source = root / "scp-source.json"
+                scp_source.write_bytes(b"shared OpenSSH transport copy proof\n")
+                scp_source.chmod(0o600)
+                scp_directory = root / "scp-private"
+                scp_directory.mkdir(mode=0o700)
+                deploy_prod._publish_private_no_replace(deploy_config, scp_source, str(scp_directory), "evidence.json", deploy_prod._run, label="transport regression")
+                self.assertEqual((scp_directory / "evidence.json").read_bytes(), scp_source.read_bytes())
                 result = deliver()
                 self.assertEqual(result.status, "published")
                 self.assertEqual(Path(result.publication, "artifact-service.zip").read_bytes(), service_zip.read_bytes())
@@ -1472,7 +1505,102 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                 trusted_root.write_bytes(trusted_bytes)
                 trusted_root.chmod(0o600)
 
+                time.sleep(0.1)
+                self.assertEqual(connection_count() - connections_before, 1, "sequential SSH, SCP, and framed streaming sessions must use one physical TCP connection")
+                transport_scope.close()
+                self.assertFalse(control_path.exists(), "owned SSH control socket leaked after normal cleanup")
+                self.assertIsNotNone(master_processes[0].poll(), "owned SSH master process leaked after normal cleanup")
+
+                # Failed master setup is bounded and cleans its process and socket.
+                with socket.socket() as unused:
+                    unused.bind(("127.0.0.1", 0))
+                    closed_port = unused.getsockname()[1]
+                failed_config = deploy_prod.DeployConfig({**deploy_config.value, "local": {**deploy_config.local, "ssh_port": closed_port}, "transport": {"ssh_connection_reuse": True}}, root / "failed-config.json", checkout)
+                setup_processes: list[subprocess.Popen] = []
+                setup_sockets: list[Path] = []
+                def capture_failed_master(command, *args, **kwargs):
+                    process = original_popen(command, *args, **kwargs)
+                    if "-M" in command and "-N" in command:
+                        setup_processes.append(process)
+                        setup_sockets.append(Path(failed_config.transport["ssh_control_path"]))
+                    return process
+                with patch.object(subprocess, "Popen", side_effect=capture_failed_master):
+                    with self.assertRaisesRegex(deploy_prod.DeployProdError, "transport setup failed|startup deadline"):
+                        with deploy_prod._automatic_ssh_transport(failed_config):
+                            self.fail("unreachable disposable sshd unexpectedly authenticated")
+                self.assertNotIn("ssh_control_path", failed_config.transport)
+                self.assertEqual(len(setup_processes), 1)
+                self.assertIsNotNone(setup_processes[0].poll(), "failed SSH setup leaked its master process")
+                self.assertFalse(setup_sockets[0].exists(), "failed SSH setup leaked its control socket")
+
+                # Loss before a mutation cannot open a replacement TCP connection.
+                before_config = deploy_prod.DeployConfig(deploy_config.value, root / "before-loss.json", checkout)
+                before_scope = contextlib.ExitStack()
+                self.addCleanup(before_scope.close)
+                before_handles: list[subprocess.Popen] = []
+                def capture_before_master(command, *args, **kwargs):
+                    process = original_popen(command, *args, **kwargs)
+                    if "-M" in command and "-N" in command:
+                        before_handles.append(process)
+                    return process
+                with patch.object(subprocess, "Popen", side_effect=capture_before_master):
+                    before_scope.enter_context(deploy_prod._automatic_ssh_transport(before_config))
+                before_socket = Path(before_config.transport["ssh_control_path"])
+                before_marker = root / "before-loss-mutation"
+                before_connections = connection_count()
+                before_handles[0].terminate()
+                before_handles[0].wait(timeout=3)
+                with self.assertRaises(deploy_prod.DeployProdError):
+                    deploy_prod._remote_shell(before_config, f"printf replay > {shlex.quote(str(before_marker))}", deploy_prod._run)
+                self.assertFalse(before_marker.exists(), "a fresh connection replayed the mutation after transport loss")
+                self.assertEqual(connection_count(), before_connections, "transport loss silently created another SSH connection")
+                before_scope.close()
+                self.assertFalse(before_socket.exists(), "pre-mutation transport loss left a socket behind")
+                self.assertIsNotNone(before_handles[0].poll(), "pre-mutation SSH master process leaked")
+
+                # Loss after receiver-side mutation leaves the result uncertain and is never replayed.
+                after_config = deploy_prod.DeployConfig(deploy_config.value, root / "after-loss.json", checkout)
+                after_scope = contextlib.ExitStack()
+                self.addCleanup(after_scope.close)
+                after_handles: list[subprocess.Popen] = []
+                def capture_after_master(command, *args, **kwargs):
+                    process = original_popen(command, *args, **kwargs)
+                    if "-M" in command and "-N" in command:
+                        after_handles.append(process)
+                    return process
+                with patch.object(subprocess, "Popen", side_effect=capture_after_master):
+                    after_scope.enter_context(deploy_prod._automatic_ssh_transport(after_config))
+                after_socket = Path(after_config.transport["ssh_control_path"])
+                after_marker = root / "after-loss-mutation"
+                after_connections = connection_count()
+                outcomes: list[BaseException | None] = []
+                def uncertain_mutation() -> None:
+                    try:
+                        deploy_prod._remote_shell(after_config, f"printf x >> {shlex.quote(str(after_marker))}; sleep 10", deploy_prod._run, timeout=20)
+                        outcomes.append(None)
+                    except BaseException as error:
+                        outcomes.append(error)
+                mutation_thread = threading.Thread(target=uncertain_mutation, daemon=True)
+                mutation_thread.start()
+                deadline = time.monotonic() + 8
+                while not after_marker.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(after_marker.exists(), "disposable mutation did not reach receiver before transport loss")
+                after_handles[0].terminate()
+                after_handles[0].wait(timeout=3)
+                mutation_thread.join(timeout=8)
+                self.assertFalse(mutation_thread.is_alive(), "lost mutation acknowledgment did not fail within bounded time")
+                self.assertTrue(outcomes and isinstance(outcomes[0], deploy_prod.DeployProdError), f"lost mutation acknowledgment was not surfaced: {outcomes}")
+                with self.assertRaises(deploy_prod.DeployProdError):
+                    deploy_prod._remote_shell(after_config, f"printf x >> {shlex.quote(str(after_marker))}", deploy_prod._run)
+                self.assertEqual(after_marker.read_bytes(), b"x", "transport loss replayed an already-applied mutation")
+                self.assertEqual(connection_count(), after_connections, "post-mutation transport loss opened a replacement SSH connection")
+                after_scope.close()
+                self.assertFalse(after_socket.exists(), "post-mutation transport loss left a socket behind")
+                self.assertIsNotNone(after_handles[0].poll(), "post-mutation SSH master process leaked")
+
                 changed_before = (custody_state(receiving), custody_state(publication))
+                self.assertNotIn("ssh_control_path", deploy_config.transport)
                 stop_server(server)
                 subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(root / "changed_server_key")], check=True, capture_output=True)
                 changed_key = root / "changed_server_key"

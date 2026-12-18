@@ -53,6 +53,20 @@ the confirmation replaced by gates that fail closed before any receiver change:
   26 hours, and one verified off-host daily object captured during that run.
   This is backup freshness evidence, not a restore test.
 
+The automatic Linux `deploy_prod.py` runner owns one short-lived OpenSSH master
+across its receiver preflight, artifact transfer, preparation, workflow-dispatch
+wait, and final SSH verification. The private per-run control socket is created
+with strict pinned host verification, the exact configured identity, agent
+disabled, bounded startup, and deterministic cleanup. Child SSH, SCP, and
+framed-stream delivery sessions use that socket with a failing proxy fallback,
+so a missing or lost master cannot open a replacement TCP connection. A lost
+mutation acknowledgment is surfaced for reconciliation and is not replayed.
+The separate `deploy-prod.yml` activation workflow remains unchanged and keeps
+its own existing SSH action and trust boundary; no socket crosses GitHub jobs.
+The owner-operated Windows launcher retains its existing SSH behavior. The
+main-only read-only hosted diagnostic uses the same Linux runner transport and
+remains guarded by `AUTO_DEPLOY_ENABLED == 'false'`.
+
 The receiver limits the routine key to forward delivery and forward activation:
 it cannot authorize recovery, rollback custody, host transition, or a
 migration. A failed activation can still leave the bot down until manual
@@ -569,7 +583,7 @@ Retention owns the original ZIP, attestation, canonical authorization, independe
 
 ### Trusted SSH artifact-delivery boundary (FB-028B-2b-2)
 
-The repository now contains a delivery-only boundary in `scripts/trusted_ssh_artifact_delivery.py`. It transfers the original exact artifact-service ZIP and bounded attestation/authorization evidence through standard OpenSSH with `-F none`, `StrictHostKeyChecking=yes`, an explicitly supplied owner-controlled `known_hosts`, global-known-hosts and proxy/multiplexing/forwarding disabled, an explicit disposable identity, `BatchMode=yes`, and no shell command interpolation. Sender pipe drains, writer cleanup, subprocess reaping, receiver frame reads, validation, and publication share bounded deadlines. The receiver accepts a length- and digest-framed stream into a private owner-checked Linux workspace outside the mutable checkout, rejects trailing bytes, and returns a structured acknowledgment bound to the requested identity and retained publication bytes. It rejects symlinked transport inputs, unsafe extracted links, path traversal, special files, substitutions, oversized or truncated inputs, incomplete ZIP evidence, and unsafe publication roots; it never executes received contents.
+The repository now contains a delivery-only boundary in `scripts/trusted_ssh_artifact_delivery.py`. It transfers the original exact artifact-service ZIP and bounded attestation/authorization evidence through standard OpenSSH with `-F none`, `StrictHostKeyChecking=yes`, an explicitly supplied owner-controlled `known_hosts`, global-known-hosts and proxy/multiplexing/forwarding disabled by default, an explicit disposable identity, `BatchMode=yes`, and no shell command interpolation. Only automatic Linux orchestration supplies its private control socket through a short-lived local SSH shim for framed streaming; receiver modules and ordinary delivery behavior remain unchanged. Sender pipe drains, writer cleanup, subprocess reaping, receiver frame reads, validation, and publication share bounded deadlines. The receiver accepts a length- and digest-framed stream into a private owner-checked Linux workspace outside the mutable checkout, rejects trailing bytes, and returns a structured acknowledgment bound to the requested identity and retained publication bytes. It rejects symlinked transport inputs, unsafe extracted links, path traversal, special files, substitutions, oversized or truncated inputs, incomplete ZIP evidence, and unsafe publication roots; it never executes received contents.
 
 The receiving verifier checks the same private ZIP snapshot for the expected outer ZIP and inner archive digest/size, extracts only the named archive plus its checksum and manifest into a destination that did not previously exist, and reuses the hardened validator before atomic no-replacement publication. Receiving, publication, and trust inputs are independently configured and non-overlapping; existing ancestors, descriptor identity, temporary bytes, sidecars, and receiving elapsed time are bounded and checked. Published ZIP and attestation bytes are reverified before a new or identical-retry acknowledgment; conflicting, substituted, incomplete, or stale content is rejected. The synthetic authorization test seam reuses the existing signed-record verifier and `AuthorizationReplayJournal.reserve()` only; delivery never consumes authorization and never enables production eligibility.
 
