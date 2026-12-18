@@ -1794,6 +1794,8 @@ delivery.publish_synthetic_authorized_delivery_for_test(
     @unittest.skipUnless(os.environ.get("CC_REAL_RECEIVER") == "1", "candidate OpenSSH integration is enabled only by mandatory Linux CI")
     def test_real_openssh_candidate_receiver_uses_hardened_validator_and_authorization_custody(self) -> None:
         """Exercise routine and owner candidate signatures over real OpenSSH with only attestation synthetic."""
+        previous_umask = os.umask(0o022)
+        self.addCleanup(os.umask, previous_umask)
         self.assertEqual(os.name, "posix", "candidate receiver integration requires Linux/POSIX")
         for executable in ("ssh", "sshd", "ssh-keygen", "openssl"):
             self.assertIsNotNone(shutil.which(executable), f"candidate receiver integration requires {executable}")
@@ -1852,10 +1854,12 @@ delivery.publish_synthetic_authorized_delivery_for_test(
             archive_path = root / archive_name
             archive_path.write_bytes(candidate_archive_bytes)
             service_zip = root / "candidate-artifact-service.zip"
-            with ZipFile(service_zip, "w") as candidate_service:
+            candidate_service_bytes = BytesIO()
+            with ZipFile(candidate_service_bytes, "w") as candidate_service:
                 candidate_service.writestr(archive_name, candidate_archive_bytes)
                 candidate_service.writestr(f"{archive_name}.sha256", f"{archive_digest}  {archive_name}\n")
                 candidate_service.writestr(f"{archive_name}.manifest.json", json.dumps(external_manifest, ensure_ascii=True, sort_keys=True, separators=(",", ":")))
+            delivery.provenance._write_private_bytes(service_zip, candidate_service_bytes.getvalue(), "candidate test artifact-service ZIP")
             service_digest = hashlib.sha256(service_zip.read_bytes()).hexdigest()
             candidate_identity = replace(candidate_identity, artifact_service_zip_sha256=service_digest, artifact_service_zip_bytes=service_zip.stat().st_size)
             delivery.provenance.validate_trusted_release_identity(candidate_identity)
@@ -1874,14 +1878,14 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                 "verificationCompletedAt": verification_completed,
             }
             context_path = root / "independent-verification-context.json"
-            context_path.write_bytes(delivery.provenance._canonical_json(context) + b"\n")
+            delivery.provenance._write_private_bytes(context_path, delivery.provenance._canonical_json(context) + b"\n", "candidate test verification context")
 
             candidate_identity_two = replace(candidate_identity, artifact_id=candidate_identity.artifact_id + 1)
             delivery.provenance.validate_trusted_release_identity(candidate_identity_two)
             context_two = dict(context)
             context_two["identitySha256"] = delivery.provenance._identity_fingerprint(candidate_identity_two)
             context_two_path = root / "independent-verification-context-two.json"
-            context_two_path.write_bytes(delivery.provenance._canonical_json(context_two) + b"\n")
+            delivery.provenance._write_private_bytes(context_two_path, delivery.provenance._canonical_json(context_two) + b"\n", "candidate test verification context")
 
             expectation = {"repository": candidate_identity.repository, "repository_id": str(candidate_identity.repository_id), "repository_owner_id": str(candidate_identity.repository_owner_id), "repository_visibility": "public", "producer_workflow": candidate_identity.producer_workflow, "producer_revision": candidate_identity.producer_revision, "signer_workflow": candidate_identity.signer_workflow, "signer_revision": candidate_identity.signer_revision, "source_ref": candidate_identity.source_ref, "source_sha": candidate_identity.source_sha, "event": candidate_identity.event, "workflow_name": CANDIDATE_WORKFLOW_DISPLAY_NAME, "run_id": candidate_identity.run_id, "run_attempt": candidate_identity.run_attempt, "artifact_class": candidate_identity.artifact_class, "platform": candidate_identity.platform, "image": candidate_identity.image, "image_digest": candidate_identity.image_digest, "archive_name": candidate_identity.archive_name, "archive_sha256": candidate_identity.archive_sha256, "archive_bytes": candidate_identity.archive_bytes, "verifier_version": delivery.provenance.SUPPORTED_GH_VERSION}
             verifier_output = root / "synthetic-verifier-output.json"
@@ -1981,7 +1985,7 @@ delivery.publish_synthetic_authorized_delivery_for_test(
             invalid_signature = bytes([valid_signature[0] ^ 1, *valid_signature[1:]])
             rejected_envelope = delivery.provenance.assemble_owner_authorization_envelope(authorization_record, invalid_signature, "candidate-routine-key")
             rejected_envelope_path = root / "rejected-authorization-envelope.json"
-            rejected_envelope_path.write_bytes(delivery.provenance._canonical_json(rejected_envelope) + b"\n")
+            delivery.provenance._write_private_bytes(rejected_envelope_path, delivery.provenance._canonical_json(rejected_envelope) + b"\n", "candidate test rejected authorization envelope")
             authorization_record_two = delivery.provenance.prepare_owner_authorization_record(candidate_identity_two, authorization_id="delivery-operation-two", issued_at=now.isoformat().replace("+00:00", "Z"), expires_at=(now + timedelta(hours=24)).isoformat().replace("+00:00", "Z"), signing_key_id="candidate-owner-key", verification_context_sha256=hashlib.sha256(context_two_path.read_bytes()).hexdigest(), delivery_destination=str(root / "publication"), verification_completed_at=verification_completed)
             record_two_path = material / "authorization-record-two.json"
             signature_two_path = material / "authorization-record-two.sig"
@@ -1989,7 +1993,7 @@ delivery.publish_synthetic_authorized_delivery_for_test(
             subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(private_key), "-in", str(record_two_path), "-out", str(signature_two_path)], check=True, capture_output=True)
             envelope_two = delivery.provenance.assemble_owner_authorization_envelope(authorization_record_two, signature_two_path.read_bytes(), "candidate-owner-key")
             envelope_two_path = root / "authorization-envelope-two.json"
-            envelope_two_path.write_bytes(delivery.provenance._canonical_json(envelope_two) + b"\n")
+            delivery.provenance._write_private_bytes(envelope_two_path, delivery.provenance._canonical_json(envelope_two) + b"\n", "candidate test owner authorization envelope")
             journal = root / "authorization-journal"
             journal.mkdir(mode=0o700)
             candidate_trust = delivery.provenance.AuthorizationTrustConfig(public_key, "candidate-owner-key", key_fingerprint, checkout, routine_public_key, "candidate-routine-key", routine_fingerprint)
@@ -2013,7 +2017,7 @@ delivery.publish_synthetic_authorized_delivery_for_test(
             trusted_root = root / "trusted-root.jsonl"
             trusted_root.write_text("synthetic candidate trust root\n", encoding="utf-8")
             bundle = root / "attestation-bundle.json"
-            bundle.write_text("{\"synthetic\":true}\n", encoding="utf-8")
+            delivery.provenance._write_private_bytes(bundle, b"{\"synthetic\":true}\n", "candidate test attestation bundle")
             gh_wrapper = root / "synthetic-gh"
             gh_wrapper.write_text("#!/bin/sh\nif [ \"$1\" = version ]; then echo 'gh version 2.89.0'; else cat \"$CC_SYNTHETIC_VERIFIER_OUTPUT\"; fi\n", encoding="utf-8")
             gh_wrapper.chmod(0o700)
@@ -2050,8 +2054,10 @@ delivery.publish_synthetic_authorized_delivery_for_test(
             (operation_one_root / "offline-expectation.json").write_bytes((root / "expectation.json").read_bytes())
             (operation_two_root / "expected-identity.json").write_bytes(identity_path_two.read_bytes())
             (operation_two_root / "offline-expectation.json").write_bytes((root / "expectation.json").read_bytes())
-            for private_input in (service_zip, context_path, context_two_path, envelope_path, rejected_envelope_path, envelope_two_path, identity_path, identity_path_two, trusted_root, bundle, verifier_output, policy_path, allowlist, root / "expectation.json", operation_one_root / "expected-identity.json", operation_one_root / "offline-expectation.json", operation_two_root / "expected-identity.json", operation_two_root / "offline-expectation.json"):
+            for private_input in (identity_path, identity_path_two, trusted_root, verifier_output, policy_path, allowlist, root / "expectation.json", operation_one_root / "expected-identity.json", operation_one_root / "offline-expectation.json", operation_two_root / "expected-identity.json", operation_two_root / "offline-expectation.json"):
                 private_input.chmod(0o600)
+            for delivery_input in (service_zip, bundle, context_path, context_two_path, envelope_path, rejected_envelope_path, envelope_two_path):
+                self.assertEqual(delivery_input.stat().st_mode & 0o777, 0o600, f"delivery input was not privately created: {delivery_input.name}")
             config.write_text("\n".join([f"Port {port_number}", "ListenAddress 127.0.0.1", f"HostKey {server_key}", f"AuthorizedKeysFile {authorized}", "PasswordAuthentication no", "KbdInteractiveAuthentication no", "PubkeyAuthentication yes", "UsePAM no", "StrictModes no", "LogLevel QUIET", "PermitUserEnvironment no", set_env]) + "\n", encoding="utf-8")
             config.chmod(0o600)
             server = subprocess.Popen([shutil.which("sshd"), "-D", "-e", "-f", str(config)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -2125,7 +2131,12 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                 self.assertFalse((publication / f"release-{delivery._identity_digest(candidate_identity)}").exists(), "rejected authorization must not publish candidate bytes")
                 self.assertEqual(list(journal.iterdir()), [], "rejected authorization must not reserve replay state")
 
-                normal = delivery.deliver_exact_artifact_over_ssh(endpoint(operation_one_root / "expected-identity.json", operation_one_root / "offline-expectation.json"), service_zip, candidate_identity, checkout, attestation_bundle=bundle, authorization_envelope=envelope_path, candidate_verification_context=context_path)
+                normal = deploy_prod._deliver_candidate_over_ssh(
+                    endpoint(operation_one_root / "expected-identity.json", operation_one_root / "offline-expectation.json"),
+                    {"serviceZip": service_zip, "identity": candidate_identity, "attestation": bundle, "contextPath": context_path},
+                    checkout,
+                    envelope_path,
+                )
                 self.assertEqual(normal.status, "published")
                 publication_path = publication / f"release-{delivery._identity_digest(candidate_identity)}"
                 self.assertTrue(publication_path.is_dir(), "normal candidate delivery did not publish")

@@ -676,14 +676,14 @@ unknown, extra, or reordered Compose files remain application evidence and
 block the singleton check. All other runtime identity signals and duplicate
 Dusk runtime checks remain active.
 
-This code change does not update an installed receiver. `immutable_runtime_lifecycle.py`
-is one of the nine receiver modules whose Git blob identities are checked by
-the launcher against the exact approved `main` revision. This change also
-updates the pinned `trusted_ssh_artifact_delivery.py` receiver entry point.
-After the reviewed change is merged to `dev` and its containing revision is
-promoted to `main`, receiver installation still requires separate owner
-authorization through the existing receiver-maintenance/host-transition
-procedure; invoking the release launcher does not authorize or perform it.
+This sender-local custody correction does not modify receiver code. The
+`trusted_ssh_artifact_delivery.py` entry point remains receiver parity-pinned;
+its installed bytes and import closure must match the exact approved `main`
+revision. After the reviewed change is merged to `dev` and its containing
+revision is promoted to `main`, any receiver installation or reconciliation
+still requires separate owner authorization through the existing
+receiver-maintenance/host-transition procedure. Invoking the release launcher
+does not authorize or perform it.
 
 For this delivery change, install the reviewed file from the exact promoted
 `main` SHA at `~/.local/lib/clashcookies/trusted_ssh_artifact_delivery.py` on
