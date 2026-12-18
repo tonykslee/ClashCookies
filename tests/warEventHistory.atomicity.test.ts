@@ -294,6 +294,7 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
       actualOutcome: "WIN",
       pointsAfterWar: 99,
       clanName: "Alpha",
+      clanTag: "#AAA111",
       opponentTag: "#OPP",
       opponentName: "Beta",
       warStartTime: new Date("2026-03-30T00:00:00.000Z"),
@@ -308,6 +309,16 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
         warStartTime: new Date("2026-03-30T00:00:00.000Z"),
       }),
     ).resolves.toBe(false);
+    expect(prismaMock.warLookup.findUnique).toHaveBeenCalledWith({
+      where: { warId: "99" },
+      select: {
+        warId: true,
+        clanTag: true,
+        opponentTag: true,
+        startTime: true,
+        payload: true,
+      },
+    });
   });
 
   it("rejects a durable archive whose roster is smaller than the authoritative team size", async () => {
