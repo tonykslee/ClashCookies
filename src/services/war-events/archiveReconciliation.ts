@@ -37,20 +37,25 @@ export type WarArchiveReconciliationResult = {
 
 type StagedWarIdentity = {
   warId: number;
+  guildId: string;
   clanTag: string;
   opponentTag: string;
   warStartTime: Date;
   warEndTime: Date | null;
   expectedTeamSize: number | null;
+  hasObligation?: boolean;
 };
 
 type RawWarIdentity = {
   warId: number;
+  guildId: string;
+  hasObligation: boolean;
   clanTag: string;
   opponentTag: string;
   warStartTime: Date | string;
   warEndTime: Date | string | null;
   expectedTeamSize: number | string | null;
+  lastReconciledAt: string | null;
 };
 
 function normalizeTag(value: unknown): string {
@@ -129,6 +134,7 @@ function storedIdentityMatches(
   const row = payload as Record<string, unknown>;
   return (
     Number(row.warId) === identity.warId &&
+    String(row.guildId ?? "").trim() === identity.guildId &&
     normalizeTag(row.clanTag) === identity.clanTag &&
     normalizeTag(row.opponentTag) === identity.opponentTag &&
     row.warStartTime === identity.warStartTime.toISOString() &&
@@ -168,24 +174,28 @@ export class WarArchiveReconciliationService {
     warStartTime: Date | null;
     warEndTime: Date | null;
     expectedTeamSize?: number | null;
-  }): Promise<void> {
+  }): Promise<number> {
     let warId = Number(input.warId);
+    const guildId = String(input.guildId ?? "").trim();
     const clanTag = normalizeTag(input.clanTag);
     const opponentTag = normalizeTag(input.opponentTag);
-    if (!clanTag || !opponentTag || !validDate(input.warStartTime)) return;
+    if (!guildId || !clanTag || !opponentTag || !validDate(input.warStartTime)) {
+      throw new Error("exact war identity unavailable for durable archive obligation");
+    }
     if (!Number.isInteger(warId) || warId <= 0) {
+      // Prisma persists DateTime here as a timezone-free UTC timestamp.
       const staged = await this.deps.db.$queryRaw<Array<{ warId: number }>>(Prisma.sql`
         SELECT DISTINCT "warId"
         FROM "WarAttacks"
         WHERE "clanTag" = ${clanTag}
           AND "opponentClanTag" = ${opponentTag}
-          AND "warStartTime" = ${input.warStartTime}
+          AND "warStartTime" = (${input.warStartTime} AT TIME ZONE 'UTC')
         ORDER BY "warId"
         LIMIT 2
       `);
       if (staged.length !== 1 || !Number.isInteger(Number(staged[0]?.warId))) {
         this.warn(`durable archive obligation unavailable reason=war_id_unresolved clan=${clanTag} opponent=${opponentTag} war_start=${input.warStartTime.toISOString()}`);
-        return;
+        throw new Error("war ID unresolved; archive evidence remains pending");
       }
       warId = Math.trunc(Number(staged[0].warId));
     }
@@ -199,7 +209,7 @@ export class WarArchiveReconciliationService {
     const payload = {
       kind: ARCHIVE_OBLIGATION_EVENT,
       status: "observed",
-      guildId: String(input.guildId ?? "").trim(),
+      guildId,
       warId,
       clanTag,
       opponentTag,
@@ -218,38 +228,82 @@ export class WarArchiveReconciliationService {
       if (this.errorCode(error) !== "P2002") throw error;
       const existing = await this.deps.db.warEvent.findUnique({ where });
       if (!existing || !storedIdentityMatches(existing.payload, {
-        warId, clanTag, opponentTag, warStartTime: input.warStartTime,
+        warId, guildId: payload.guildId, clanTag, opponentTag, warStartTime: input.warStartTime,
         warEndTime: validDate(input.warEndTime) ? input.warEndTime : null,
         expectedTeamSize: payload.expectedTeamSize,
       })) {
         throw new Error("conflicting durable war archive obligation");
       }
+      const existingPayload = existing.payload as Record<string, unknown>;
+      if (String(existingPayload.guildId ?? "").trim() !== payload.guildId) {
+        throw new Error("durable war archive obligation belongs to another guild");
+      }
     }
+    return warId;
   }
 
   async markArchiveComplete(input: {
-    warId: number; clanTag: string; opponentTag: string;
-    warStartTime: Date; warEndTime: Date | null;
-  }): Promise<void> {
-    const identity: StagedWarIdentity = { ...input, expectedTeamSize: null };
+    obligationWarId: number; archiveWarId: number; guildId: string;
+    clanTag: string; opponentTag: string; warStartTime: Date; warEndTime: Date | null;
+  }): Promise<boolean> {
+    const identity: StagedWarIdentity = {
+      warId: input.obligationWarId,
+      guildId: input.guildId,
+      clanTag: normalizeTag(input.clanTag),
+      opponentTag: normalizeTag(input.opponentTag),
+      warStartTime: input.warStartTime,
+      warEndTime: input.warEndTime,
+      expectedTeamSize: null,
+    };
     const where = {
       warId_clanTag_eventType: {
-        warId: input.warId, clanTag: normalizeTag(input.clanTag),
+        warId: input.obligationWarId, clanTag: normalizeTag(input.clanTag),
         eventType: ARCHIVE_OBLIGATION_EVENT,
       },
     };
     const event = await this.deps.db.warEvent.findUnique({ where });
-    if (!event || !storedIdentityMatches(event.payload, identity)) return;
+    if (
+      !event ||
+      !storedIdentityMatches(event.payload, identity) ||
+      String((event.payload as Record<string, unknown>)?.guildId ?? "").trim() !== input.guildId
+    ) return false;
     const payload = event.payload as Record<string, unknown>;
-    if (payload.status === "archived") return;
-    await this.deps.db.warEvent.updateMany({
+    if (payload.status === "archived") return true;
+    const updated = await this.deps.db.warEvent.updateMany({
       where: {
-        warId: input.warId, clanTag: normalizeTag(input.clanTag),
+        warId: input.obligationWarId, clanTag: normalizeTag(input.clanTag),
         eventType: ARCHIVE_OBLIGATION_EVENT,
         payload: { path: ["status"], equals: "observed" },
       },
-      data: { payload: { ...payload, status: "archived", archivedAt: (this.deps.now?.() ?? new Date()).toISOString() } },
+      data: { payload: { ...payload, status: "archived", canonicalArchiveWarId: input.archiveWarId, archivedAt: (this.deps.now?.() ?? new Date()).toISOString() } },
     });
+    return updated.count === 1;
+  }
+
+  private async markReconciled(identity: Pick<StagedWarIdentity, "warId" | "guildId" | "clanTag">, now: Date): Promise<boolean> {
+    const where = {
+      warId_clanTag_eventType: {
+        warId: identity.warId,
+        clanTag: identity.clanTag,
+        eventType: ARCHIVE_OBLIGATION_EVENT,
+      },
+    };
+    const event = await this.deps.db.warEvent.findUnique({ where });
+    if (!event || !event.payload || typeof event.payload !== "object" || Array.isArray(event.payload)) return false;
+    const payload = event.payload as Record<string, unknown>;
+    if (payload.status !== "observed" || String(payload.guildId ?? "").trim() !== identity.guildId) return false;
+    const previous = parseCocTime(payload.lastReconciledAt);
+    const reconciledAt = new Date(Math.max(now.getTime(), (previous?.getTime() ?? 0) + 1));
+    const update = await this.deps.db.warEvent.updateMany({
+      where: {
+        warId: identity.warId,
+        clanTag: identity.clanTag,
+        eventType: ARCHIVE_OBLIGATION_EVENT,
+        payload: { path: ["status"], equals: "observed" },
+      },
+      data: { payload: { ...payload, lastReconciledAt: reconciledAt.toISOString() } },
+    });
+    return update.count === 1;
   }
 
   async reconcile(input: {
@@ -268,29 +322,39 @@ export class WarArchiveReconciliationService {
       WITH observed_wars AS (
         SELECT
           obligation."warId" AS "warId",
+          obligation."payload"->>'guildId' AS "guildId",
+          TRUE AS "hasObligation",
           obligation."clanTag" AS "clanTag",
           obligation."payload"->>'opponentTag' AS "opponentTag",
           obligation."payload"->>'warStartTime' AS "warStartTime",
           NULLIF(obligation."payload"->>'warEndTime', '') AS "warEndTime",
           obligation."payload"->>'expectedTeamSize' AS "expectedTeamSize",
+          obligation."payload"->>'lastReconciledAt' AS "lastReconciledAt",
           obligation."createdAt" AS "observedAt"
         FROM "WarEvent" obligation
         WHERE obligation."clanTag" = ${clanTag}
           AND obligation."eventType" = ${ARCHIVE_OBLIGATION_EVENT}
           AND obligation."payload"->>'status' = 'observed'
+          AND obligation."payload"->>'guildId' = ${guildId}
           AND obligation."createdAt" <= ${cutoff}
         UNION ALL
         SELECT
           wa."warId" AS "warId",
+          ${guildId}::text AS "guildId",
+          FALSE AS "hasObligation",
           wa."clanTag" AS "clanTag",
           wa."opponentClanTag" AS "opponentTag",
-          wa."warStartTime"::text AS "warStartTime",
-          wa."warEndTime"::text AS "warEndTime",
+          to_char(wa."warStartTime", 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "warStartTime",
+          CASE WHEN wa."warEndTime" IS NULL THEN NULL
+            ELSE to_char(wa."warEndTime", 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+          END AS "warEndTime",
           COUNT(DISTINCT CASE WHEN wa."attackOrder" = 0 THEN wa."playerTag" END)::text AS "expectedTeamSize",
+          NULL::text AS "lastReconciledAt",
           MIN(wa."createdAt") AS "observedAt"
         FROM "WarAttacks" wa
         WHERE wa."clanTag" = ${clanTag}
           AND wa."warState" = 'warEnded'
+          AND wa."opponentClanTag" IS NOT NULL
           AND wa."warEndTime" <= ${cutoff}
           AND NOT EXISTS (
             SELECT 1 FROM "WarEvent" obligation
@@ -301,15 +365,14 @@ export class WarArchiveReconciliationService {
         GROUP BY wa."warId", wa."clanTag", wa."opponentClanTag", wa."warStartTime", wa."warEndTime"
       )
       SELECT observed_wars."warId", observed_wars."clanTag", observed_wars."opponentTag",
-             observed_wars."warStartTime", observed_wars."warEndTime", observed_wars."expectedTeamSize"
+             observed_wars."guildId", observed_wars."hasObligation", observed_wars."warStartTime", observed_wars."warEndTime",
+             observed_wars."expectedTeamSize", observed_wars."lastReconciledAt"
       FROM observed_wars
-      LEFT JOIN "WarEvent" alert
-        ON alert."warId" = observed_wars."warId"
-        AND alert."clanTag" = observed_wars."clanTag"
-        AND alert."eventType" = ${ARCHIVE_MISSING_EVENT}
-        AND COALESCE(alert."payload"->>'status', '') <> 'observed'
-      WHERE alert."warId" IS NULL
-      ORDER BY COALESCE(observed_wars."warEndTime", observed_wars."warStartTime") DESC
+      ORDER BY
+        CASE WHEN observed_wars."lastReconciledAt" IS NULL THEN 0 ELSE 1 END,
+        observed_wars."lastReconciledAt" ASC,
+        observed_wars."observedAt" ASC,
+        observed_wars."warId" ASC
       LIMIT ${MAX_STAGED_WARS}
     `);
     const wars: StagedWarIdentity[] = rawWars.map((row) => ({
@@ -328,11 +391,45 @@ export class WarArchiveReconciliationService {
     };
     let warLogResult: ClanWarLogResult | null = null;
 
-    for (const identity of wars) {
+    for (const [candidateIndex, identity] of wars.entries()) {
+      identity.warId = Math.trunc(Number(identity.warId));
+      identity.clanTag = normalizeTag(identity.clanTag);
+      identity.opponentTag = normalizeTag(identity.opponentTag);
       if (
-        !Number.isInteger(Number(identity.warId)) ||
-        Number(identity.warId) <= 0 ||
-        normalizeTag(identity.clanTag) !== clanTag ||
+        !Number.isInteger(identity.warId) || identity.warId <= 0 ||
+        identity.clanTag !== clanTag || identity.guildId !== guildId
+      ) {
+        result.unknown += 1;
+        continue;
+      }
+      if (!identity.hasObligation) {
+        try {
+          await this.recordObservedWar({
+            guildId,
+            warId: identity.warId,
+            clanTag: identity.clanTag,
+            opponentTag: identity.opponentTag,
+            warStartTime: identity.warStartTime,
+            warEndTime: identity.warEndTime,
+            expectedTeamSize: identity.expectedTeamSize,
+          });
+        } catch (error) {
+          this.warn(`legacy archive obligation unavailable clan=${clanTag} war_id=${identity.warId} code=${this.errorCode(error)}`);
+          result.unknown += 1;
+          continue;
+        }
+        identity.hasObligation = true;
+      }
+      // Give each claim a stable position in this bounded batch. If the clock
+      // is fixed or has coarse precision, equal timestamps would keep the same
+      // lowest war IDs at the head of every LIMIT query.
+      const progressTime = new Date(now.getTime() + candidateIndex);
+      if (!(await this.markReconciled(identity, progressTime))) {
+        this.warn(`archive obligation ownership or progress conflict clan=${clanTag} war_id=${identity.warId}`);
+        result.unknown += 1;
+        continue;
+      }
+      if (
         !normalizeTag(identity.opponentTag) ||
         !validDate(identity.warStartTime) ||
         (identity.warEndTime !== null && !validDate(identity.warEndTime))
@@ -340,9 +437,6 @@ export class WarArchiveReconciliationService {
         result.unknown += 1;
         continue;
       }
-      identity.warId = Math.trunc(Number(identity.warId));
-      identity.clanTag = clanTag;
-      identity.opponentTag = normalizeTag(identity.opponentTag);
       let canonical: { warId: number } | null = null;
       try {
         canonical = await this.deps.history.resolveExactCanonicalWarEndedHistoryRow({
@@ -376,8 +470,17 @@ export class WarArchiveReconciliationService {
           continue;
         }
         if (complete) {
-          await this.markArchiveComplete(identity);
-          result.archived += 1;
+          const marked = await this.markArchiveComplete({
+            obligationWarId: identity.warId,
+            archiveWarId: canonical.warId,
+            guildId: identity.guildId,
+            clanTag: identity.clanTag,
+            opponentTag: identity.opponentTag,
+            warStartTime: identity.warStartTime,
+            warEndTime: identity.warEndTime,
+          });
+          if (marked) result.archived += 1;
+          else result.unknown += 1;
           continue;
         }
       }
@@ -389,16 +492,32 @@ export class WarArchiveReconciliationService {
         result.unknown += 1;
         continue;
       }
+      if (event && String((event.payload as Record<string, unknown>)?.guildId ?? "").trim() !== identity.guildId) {
+        this.warn(`archive alert guild conflict clan=${clanTag} war_id=${identity.warId}`);
+        result.unknown += 1;
+        continue;
+      }
       if (event?.payload && typeof event.payload === "object") {
         const payload = event.payload as Record<string, unknown>;
-        if (
-          payload.status === "alerted" ||
-          payload.status === "sending" ||
-          payload.status === "delivery_unknown"
-        ) {
-          if (payload.status !== "alerted") {
-            this.warn(`archive alert delivery outcome unknown clan=${clanTag} war_id=${identity.warId} war_start=${identity.warStartTime.toISOString()}`);
-          }
+        if (payload.status === "sending") {
+          await this.deps.db.warEvent.updateMany({
+            where: {
+              warId: identity.warId,
+              clanTag: identity.clanTag,
+              eventType: ARCHIVE_MISSING_EVENT,
+              payload: { path: ["status"], equals: "sending" },
+            },
+            data: { payload: { ...payload, status: "delivery_unknown", deliveryNote: "send outcome not durably observed after restart" } },
+          });
+          this.warn(`archive alert delivery outcome unknown clan=${clanTag} war_id=${identity.warId} war_start=${identity.warStartTime.toISOString()}`);
+          continue;
+        }
+        if (payload.status === "alerted" || payload.status === "delivery_unknown") {
+          continue;
+        }
+        if (payload.status !== "observed") {
+          this.warn(`archive alert state conflict clan=${clanTag} war_id=${identity.warId} status=${String(payload.status)}`);
+          result.unknown += 1;
           continue;
         }
       }
@@ -413,7 +532,7 @@ export class WarArchiveReconciliationService {
               payload: {
                 kind: ARCHIVE_MISSING_EVENT,
                 status: "observed",
-                guildId,
+                guildId: identity.guildId,
                 warId: identity.warId,
                 clanTag: identity.clanTag,
                 opponentTag: identity.opponentTag,
@@ -440,7 +559,7 @@ export class WarArchiveReconciliationService {
       }
       const evidence = matchingWarLogEvidence(warLogResult, identity);
       const alert: WarArchiveAlert = {
-        guildId,
+        guildId: identity.guildId,
         warId: identity.warId,
         clanTag: identity.clanTag,
         opponentTag: identity.opponentTag,
@@ -488,7 +607,7 @@ export class WarArchiveReconciliationService {
               payload: {
                 kind: ARCHIVE_MISSING_EVENT,
                 status: "alerted",
-                guildId,
+                guildId: identity.guildId,
                 warId: identity.warId,
                 clanTag: identity.clanTag,
                 opponentTag: identity.opponentTag,
@@ -515,6 +634,19 @@ export class WarArchiveReconciliationService {
             },
           });
           result.unknown += 1;
+        } else {
+          await this.deps.db.warEvent.update({
+            where,
+            data: {
+              payload: {
+                ...(event.payload as Record<string, unknown>),
+                status: "observed",
+                lastAttemptAt: now.toISOString(),
+                lastAttemptOutcome: "not_attempted",
+                warLogEvidence: evidence,
+              },
+            },
+          });
         }
       } catch (error) {
         this.warn(`archive alert delivery unavailable clan=${clanTag} war_id=${identity.warId} code=${this.errorCode(error)}`);

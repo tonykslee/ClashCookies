@@ -37,27 +37,38 @@ function makePersistedStore() {
 
   const db = {
     $queryRaw: vi.fn(async () => {
-      const event = store.events.find((row) => row.eventType === "war_archive_missing");
-      if (event && event.payload?.status !== "observed") return [];
-      const obligation = store.events.find((row) => row.eventType === "war_archive_obligation" && row.payload?.status === "observed");
-      if (obligation) return [{
-        warId: obligation.warId,
-        clanTag: obligation.clanTag,
-        opponentTag: obligation.payload.opponentTag,
-        warStartTime: new Date(obligation.payload.warStartTime),
-        warEndTime: obligation.payload.warEndTime ? new Date(obligation.payload.warEndTime) : null,
-        expectedTeamSize: obligation.payload.expectedTeamSize,
-      }];
-      return [
-        {
+      const obligations = store.events
+        .filter((row) => row.eventType === "war_archive_obligation" && row.payload?.status === "observed")
+        .map((obligation) => ({
+          warId: obligation.warId,
+          guildId: obligation.payload.guildId,
+          hasObligation: true,
+          clanTag: obligation.clanTag,
+          opponentTag: obligation.payload.opponentTag,
+          warStartTime: new Date(obligation.payload.warStartTime),
+          warEndTime: obligation.payload.warEndTime ? new Date(obligation.payload.warEndTime) : null,
+          expectedTeamSize: obligation.payload.expectedTeamSize,
+          lastReconciledAt: obligation.payload.lastReconciledAt ?? null,
+          observedAt: obligation.createdAt,
+        }))
+        .sort((a, b) => Number(a.lastReconciledAt !== null) - Number(b.lastReconciledAt !== null)
+          || String(a.lastReconciledAt ?? "").localeCompare(String(b.lastReconciledAt ?? ""))
+          || a.observedAt.getTime() - b.observedAt.getTime()
+          || a.warId - b.warId)
+        .slice(0, 50);
+      if (obligations.length) return obligations;
+      return store.staged.map((row: any) => ({
           warId: 81,
-          clanTag: "#CLAN1",
-          opponentTag: "#OPP1",
-          warStartTime: WAR_START,
-          warEndTime: WAR_END,
+          guildId: "guild-1",
+          hasObligation: false,
+          clanTag: row.clanTag,
+          opponentTag: row.opponentClanTag,
+          warStartTime: row.warStartTime,
+          warEndTime: row.warEndTime,
           expectedTeamSize: 1,
-        },
-      ];
+          lastReconciledAt: null,
+          observedAt: row.createdAt ?? NOW,
+        }));
     }),
     warAttacks: {
       findMany: vi.fn(async () => store.staged),
@@ -216,6 +227,25 @@ describe("war archive reconciliation consumer", () => {
     expect(store.events[0].payload).toEqual(original);
   });
 
+  it("resolves an unknown live ID only from one exact staged war and fails closed otherwise", async () => {
+    const { db, store } = makePersistedStore();
+    const service = makeService(db, vi.fn(async () => true));
+    const resolved = await service.recordObservedWar({
+      guildId: "guild-1", warId: null, clanTag: "#CLAN1", opponentTag: "#OPP1",
+      warStartTime: WAR_START, warEndTime: WAR_END, expectedTeamSize: 1,
+    });
+    expect(resolved).toBe(81);
+    expect(store.events[0]).toMatchObject({ warId: 81, payload: { status: "observed", guildId: "guild-1" } });
+
+    store.events.length = 0;
+    store.staged = [];
+    await expect(service.recordObservedWar({
+      guildId: "guild-1", warId: null, clanTag: "#CLAN1", opponentTag: "#OPP1",
+      warStartTime: WAR_START, warEndTime: WAR_END, expectedTeamSize: 1,
+    })).rejects.toThrow("war ID unresolved; archive evidence remains pending");
+    expect(store.events).toHaveLength(0);
+  });
+
   it("does not alert when the exact archive is present and complete", async () => {
     const { db } = makePersistedStore();
     const sendAlert = vi.fn(async () => true);
@@ -278,6 +308,96 @@ describe("war archive reconciliation consumer", () => {
     });
 
     expect(sendAlert).toHaveBeenCalledOnce();
-    expect(store.events[0].payload.status).toBe("delivery_unknown");
+    expect(store.events.find((row) => row.eventType === "war_archive_missing")?.payload.status).toBe("delivery_unknown");
+  });
+
+  it("advances a bounded persisted batch across polls and restart despite blocked candidates", async () => {
+    const { db, store } = makePersistedStore();
+    store.staged = [];
+    const base = new Date("2026-12-01T00:00:00.000Z");
+    const startFor = (id: number) => new Date(base.getTime() + id * 60_000);
+    for (let id = 1; id <= 55; id += 1) {
+      await db.warEvent.create({
+        data: {
+          warId: id,
+          clanTag: "#CLAN1",
+          eventType: "war_archive_obligation",
+          payload: {
+            kind: "war_archive_obligation",
+            status: "observed",
+            guildId: "guild-1",
+            warId: id,
+            clanTag: "#CLAN1",
+            opponentTag: "#OPP1",
+            warStartTime: startFor(id).toISOString(),
+            warEndTime: new Date(startFor(id).getTime() + 24 * 60 * 60_000).toISOString(),
+            expectedTeamSize: 1,
+          },
+        },
+      });
+      store.events.at(-1)!.createdAt = new Date("2026-12-02T00:00:00.000Z");
+    }
+    await db.warEvent.create({
+      data: {
+        warId: 40,
+        clanTag: "#CLAN1",
+        eventType: "war_archive_missing",
+        payload: {
+          kind: "war_archive_missing",
+          status: "alerted",
+          guildId: "another-guild",
+          warId: 40,
+          clanTag: "#CLAN1",
+          opponentTag: "#OPP1",
+          warStartTime: startFor(40).toISOString(),
+          warEndTime: new Date(startFor(40).getTime() + 24 * 60 * 60_000).toISOString(),
+        },
+      },
+    });
+
+    const resolvedIds: number[] = [];
+    const sendAlert = vi.fn(async (alert: any, claimBeforeSend: () => Promise<void>) => {
+      await claimBeforeSend();
+      return alert.warId === 3 ? "NOT_ATTEMPTED" as const : "SENT" as const;
+    });
+    const history = {
+      resolveExactCanonicalWarEndedHistoryRow: vi.fn(async ({ warStartTime }: any) => {
+        const id = Math.round((warStartTime.getTime() - base.getTime()) / 60_000);
+        resolvedIds.push(id);
+        if (id === 1 || id === 2) throw new Error("temporarily unavailable");
+        return { warId: 2000 + id };
+      }),
+      isWarEndArchiveComplete: vi.fn(async ({ warId }: any) => warId >= 2016 && warId <= 2030),
+    };
+    const makeRuntime = () => new WarArchiveReconciliationService({
+      db,
+      history: history as any,
+      coc: { getClanWarLogResult: vi.fn(async () => ({ status: "unavailable" as const, statusCode: 503 })) } as any,
+      sendAlert,
+      now: () => NOW,
+      warn: vi.fn(),
+    });
+
+    await makeRuntime().reconcile({ guildId: "guild-1", clanTag: "#CLAN1" });
+    expect(resolvedIds).toHaveLength(50);
+    expect(resolvedIds).toEqual(Array.from({ length: 50 }, (_, index) => index + 1));
+    expect(store.events.find((row) => row.eventType === "war_archive_obligation" && row.warId === 16)?.payload)
+      .toMatchObject({ status: "archived", canonicalArchiveWarId: 2016 });
+    expect(store.events.find((row) => row.eventType === "war_archive_obligation" && row.warId === 40)?.payload)
+      .toMatchObject({ status: "observed", lastReconciledAt: expect.any(String) });
+
+    const afterRestart = makeRuntime();
+    await afterRestart.reconcile({ guildId: "guild-1", clanTag: "#CLAN1" });
+    expect(resolvedIds.slice(50, 55)).toEqual([51, 52, 53, 54, 55]);
+
+    const beforeThirdPoll = resolvedIds.length;
+    await makeRuntime().reconcile({ guildId: "guild-1", clanTag: "#CLAN1" });
+    expect(resolvedIds.slice(beforeThirdPoll)).toEqual([
+      51, 52, 53, 54, 55,
+      ...Array.from({ length: 15 }, (_, index) => index + 1),
+      ...Array.from({ length: 20 }, (_, index) => index + 31),
+    ]);
+    expect(resolvedIds.slice(beforeThirdPoll)).not.toContain(16);
+    expect(sendAlert.mock.calls.filter(([alert]) => alert.warId === 3)).toHaveLength(3);
   });
 });

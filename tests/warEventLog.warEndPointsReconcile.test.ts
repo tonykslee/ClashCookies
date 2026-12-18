@@ -8,6 +8,7 @@ import {
   buildWarEndDiscrepancyFingerprintForTest,
   buildNotifyWarRefreshCustomId,
 } from "../src/services/WarEventLogService";
+import { WarArchiveReconciliationService } from "../src/services/war-events/archiveReconciliation";
 import { knownBlacklistEvidenceService } from "../src/services/KnownBlacklistEvidenceService";
 
 function mockMaintenanceWindowObserveWarFetch() {
@@ -47,6 +48,63 @@ function buildBasePayload(overrides?: Partial<Record<string, unknown>>) {
     opponentDestruction: 69,
     ...overrides,
   };
+}
+
+type WarEventFixture = ReturnType<typeof makeWarEventFixture>;
+
+function makeWarEventFixture() {
+  const events: Array<Record<string, any>> = [];
+  const keyOf = (value: { warId: number; clanTag: string; eventType: string }) =>
+    `${value.warId}|${value.clanTag}|${value.eventType}`;
+  const find = (where: any) => {
+    const identity = where.warId_clanTag_eventType ?? where;
+    return events.find((row) => keyOf(row) === keyOf(identity)) ?? null;
+  };
+  const db = {
+    $queryRaw: vi.fn(async () => []),
+    warEvent: {
+      findUnique: vi.fn(async ({ where }: any) => find(where)),
+      create: vi.fn(async ({ data }: any) => {
+        if (find(data)) throw Object.assign(new Error("duplicate WarEvent identity"), { code: "P2002" });
+        const row = { ...data, createdAt: new Date() };
+        events.push(row);
+        return row;
+      }),
+      update: vi.fn(async ({ where, data }: any) => {
+        const row = find(where);
+        if (!row) throw new Error("missing WarEvent fixture row");
+        Object.assign(row, data);
+        return row;
+      }),
+      updateMany: vi.fn(async ({ where, data }: any) => {
+        const row = find(where);
+        if (!row) return { count: 0 };
+        const expectedStatus = where.payload?.equals;
+        if (expectedStatus && row.payload?.status !== expectedStatus) return { count: 0 };
+        Object.assign(row, data);
+        return { count: 1 };
+      }),
+    },
+  };
+  return { db, events };
+}
+
+function attachArchiveReconciliationFixture(
+  service: WarEventLogService,
+  store: WarEventFixture = makeWarEventFixture(),
+): WarEventFixture {
+  (service as any).archiveReconciliation = new WarArchiveReconciliationService({
+    db: store.db as any,
+    history: {
+      resolveExactCanonicalWarEndedHistoryRow: vi.fn().mockResolvedValue(null),
+      isWarEndArchiveComplete: vi.fn().mockResolvedValue(false),
+    },
+    coc: {
+      getClanWarLogResult: vi.fn().mockResolvedValue({ status: "unavailable", statusCode: null }),
+    } as any,
+    sendAlert: vi.fn().mockResolvedValue("NOT_ATTEMPTED"),
+  });
+  return store;
 }
 
 function makeSubscription(
@@ -1036,9 +1094,11 @@ describe("War-end expected points persistence via processSubscription", () => {
     (service as any).history = {
       resolveExactCanonicalWarEndedHistoryRow: vi.fn().mockResolvedValue(null),
       resolveCanonicalWarEndedContext: vi.fn().mockResolvedValue(null),
+      isWarEndArchiveComplete: vi.fn().mockResolvedValue(true),
       getWarEndResultSnapshot: vi.fn().mockResolvedValue({ clanStars: null, opponentStars: null, clanDestruction: null, opponentDestruction: null, warEndTime: null, resultLabel: "UNKNOWN" }),
       persistWarEndHistory: archived,
     };
+    attachArchiveReconciliationFixture(service);
     (service as any).resolveCanonicalWarEndedPayloadContext = vi.fn().mockImplementation(async (payload: unknown) => ({ payload, warId: 1001 }));
     await (service as any).processSubscription("guild-1", "#AAA111", { previousSync: 10, activeSync: 11 });
     expect(dispatchDetectedEvent).toHaveBeenCalledOnce();
@@ -2030,6 +2090,7 @@ describe("War outage recovery reconciliation", () => {
   function buildOutageRecoveryService(input: {
     subOverrides: Partial<Record<string, unknown>>;
     snapshots: Array<{ war: Record<string, unknown> | null; observation: { kind: "success" } | { kind: "failure"; statusCode: number | null } }>;
+    warEventStore?: WarEventFixture;
   }): {
     service: WarEventLogService;
     sub: Record<string, unknown>;
@@ -2038,6 +2099,7 @@ describe("War outage recovery reconciliation", () => {
     dispatchSpy: ReturnType<typeof vi.fn>;
     ensureSpy: ReturnType<typeof vi.spyOn>;
     allocateSpy: ReturnType<typeof vi.spyOn>;
+    warEventStore: WarEventFixture;
   } {
     mockMaintenanceWindowObserveWarFetch();
     const service = new WarEventLogService(
@@ -2089,6 +2151,10 @@ describe("War outage recovery reconciliation", () => {
         resultLabel: "UNKNOWN",
       }),
     };
+    const warEventStore = attachArchiveReconciliationFixture(
+      service,
+      input.warEventStore,
+    );
     (service as any).pointsGate = {
       evaluatePollerFetch: vi.fn().mockResolvedValue({
         allowed: false,
@@ -2118,6 +2184,7 @@ describe("War outage recovery reconciliation", () => {
       dispatchSpy,
       ensureSpy,
       allocateSpy,
+      warEventStore,
     };
   }
 
@@ -2707,6 +2774,57 @@ describe("War outage recovery reconciliation", () => {
     expect(updateSpy).not.toHaveBeenCalled();
   });
 
+  it("preserves staged war evidence when durable obligation persistence fails", async () => {
+    const warEventStore = makeWarEventFixture();
+    const { service, updateSpy } = buildOutageRecoveryService({
+      warEventStore,
+      subOverrides: {
+        state: "inWar",
+        warId: 1001,
+        startTime: new Date("2026-03-12T00:00:00.000Z"),
+        endTime: new Date("2026-03-13T00:00:00.000Z"),
+        clanName: "Alpha",
+        opponentTag: "#XYZ111",
+        opponentName: "Enemy",
+      },
+      snapshots: [
+        {
+          war: {
+            state: "preparation",
+            clan: { tag: "#AAA111", name: "Alpha", members: [] },
+            opponent: { tag: "#NEW999", name: "New Enemy" },
+            preparationStartTime: "20260314T000000.000Z",
+            startTime: "20260315T000000.000Z",
+            endTime: "20260316T000000.000Z",
+            teamSize: 50,
+            attacksPerMember: 2,
+          },
+          observation: { kind: "success" as const },
+        },
+      ],
+    });
+    const deleteSpy = enableActualWarAttackSync(service);
+    const history = (service as any).history;
+    history.persistWarEndHistory = vi.fn();
+    vi.spyOn(prisma.warAttacks, "findFirst").mockResolvedValue({
+      opponentClanTag: "#XYZ111",
+      warId: 1001,
+      warStartTime: new Date("2026-03-12T00:00:00.000Z"),
+      warEndTime: new Date("2026-03-13T00:00:00.000Z"),
+    } as any);
+    warEventStore.db.warEvent.create.mockRejectedValueOnce(new Error("obligation write failed"));
+
+    await expect((service as any).processSubscription("guild-1", "#AAA111", {
+      previousSync: null,
+      activeSync: null,
+    })).rejects.toThrow("obligation write failed");
+
+    expect(history.persistWarEndHistory).not.toHaveBeenCalled();
+    expect(deleteSpy).not.toHaveBeenCalled();
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(warEventStore.events).toHaveLength(0);
+  });
+
   it("permits active rollover when prior evidence is already fully archived", async () => {
     const { service, dispatchSpy } = buildOutageRecoveryService({
       subOverrides: {
@@ -2860,8 +2978,10 @@ describe("War outage recovery reconciliation", () => {
   });
 
   it("retains the active identity across restart, then prunes only after successful recovery", async () => {
+    const warEventStore = makeWarEventFixture();
     const makeSetup = () =>
       buildOutageRecoveryService({
+        warEventStore,
         subOverrides: {
           state: "inWar",
           warId: 1001,
@@ -2902,6 +3022,18 @@ describe("War outage recovery reconciliation", () => {
       activeSync: null,
     });
     expect(firstDeleteSpy).not.toHaveBeenCalled();
+    expect(warEventStore.events).toHaveLength(1);
+    expect(warEventStore.events[0]).toMatchObject({
+      eventType: "war_archive_obligation",
+      warId: 1001,
+      clanTag: "#AAA111",
+    });
+    expect(warEventStore.events[0].payload).toMatchObject({
+      status: "observed",
+      guildId: "guild-1",
+      opponentTag: "#XYZ111",
+      warStartTime: "2026-03-12T00:00:00.000Z",
+    });
 
     vi.restoreAllMocks();
     const restarted = makeSetup();
@@ -2919,6 +3051,7 @@ describe("War outage recovery reconciliation", () => {
     );
     expect(restartedDeleteSpy).not.toHaveBeenCalled();
     expect(restartedHistory.persistWarEndHistory).toHaveBeenCalledTimes(1);
+    expect(warEventStore.events[0].payload.status).toBe("archived");
   });
 
   it("skips recovery when exact old history already exists and continues normal new-war processing", async () => {
@@ -3209,6 +3342,7 @@ describe("FWA police poll-time enforcement", () => {
     (service as any).history = {
       persistWarEndHistory: vi.fn().mockResolvedValue(1001),
       resolveCanonicalWarEndedContext: vi.fn().mockResolvedValue(null),
+      isWarEndArchiveComplete: vi.fn().mockResolvedValue(true),
       getWarEndResultSnapshot: vi.fn().mockResolvedValue({
         clanStars: 100,
         opponentStars: 99,
@@ -3218,6 +3352,7 @@ describe("FWA police poll-time enforcement", () => {
         resultLabel: "WIN",
       }),
     };
+    attachArchiveReconciliationFixture(service);
 
     await (service as any).dispatchDetectedEvent({
       sub: makeSubscription({
@@ -3252,7 +3387,9 @@ describe("FWA police poll-time enforcement", () => {
       const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
       (service as any).history = {
         persistWarEndHistory: persistSpy,
+        isWarEndArchiveComplete: vi.fn().mockResolvedValue(false),
       };
+      const obligationStore = attachArchiveReconciliationFixture(service);
 
       const result = await (service as any).dispatchDetectedEvent({
         sub: makeSubscription({
@@ -3273,6 +3410,14 @@ describe("FWA police poll-time enforcement", () => {
         reason: "archive_persistence_failed",
       });
       expect(persistSpy).toHaveBeenCalledTimes(1);
+      expect(obligationStore.events).toHaveLength(1);
+      expect(obligationStore.events[0].payload).toMatchObject({
+        kind: "war_archive_obligation",
+        status: "observed",
+        guildId: "guild-1",
+        warId: 1001,
+        clanTag: "#AAA111",
+      });
       expect(reserveSpy).not.toHaveBeenCalled();
       expect(emitSpy).not.toHaveBeenCalled();
       expect(
@@ -3293,7 +3438,9 @@ describe("FWA police poll-time enforcement", () => {
     const emitSpy = vi.spyOn(service as any, "emitEvent");
     (service as any).history = {
       persistWarEndHistory: persistSpy,
+      isWarEndArchiveComplete: vi.fn().mockResolvedValue(false),
     };
+    const obligationStore = attachArchiveReconciliationFixture(service);
 
     const result = await (service as any).dispatchDetectedEvent({
       sub: makeSubscription({
@@ -3312,6 +3459,7 @@ describe("FWA police poll-time enforcement", () => {
     });
     expect(reserveSpy).not.toHaveBeenCalled();
     expect(emitSpy).not.toHaveBeenCalled();
+    expect(obligationStore.events).toHaveLength(1);
   });
 });
 
@@ -3687,6 +3835,7 @@ describe("War-ended sync and metadata canonicalization", () => {
     const persistSpy = vi.fn().mockResolvedValue(1001303);
     (service as any).history = {
       persistWarEndHistory: persistSpy,
+      isWarEndArchiveComplete: vi.fn().mockResolvedValue(true),
       resolveCanonicalWarEndedContext: vi.fn().mockResolvedValue({
         warId: 1001303,
         syncNumber: 477,
@@ -3705,6 +3854,7 @@ describe("War-ended sync and metadata canonicalization", () => {
         resultLabel: "UNKNOWN",
       }),
     };
+    attachArchiveReconciliationFixture(service);
 
     await (service as any).dispatchDetectedEvent({
       sub,
@@ -3759,6 +3909,7 @@ describe("War-ended sync and metadata canonicalization", () => {
     const persistSpy = vi.fn().mockResolvedValue(1001303);
     (service as any).history = {
       persistWarEndHistory: persistSpy,
+      isWarEndArchiveComplete: vi.fn().mockResolvedValue(true),
       resolveCanonicalWarEndedContext: vi.fn().mockResolvedValue({
         warId: 1001303,
         syncNumber: 477,
@@ -3778,6 +3929,7 @@ describe("War-ended sync and metadata canonicalization", () => {
         resultSource: "war_log",
       }),
     };
+    attachArchiveReconciliationFixture(service);
 
     await (service as any).dispatchDetectedEvent({
       sub,
@@ -3828,6 +3980,7 @@ describe("War-ended sync and metadata canonicalization", () => {
     const persistSpy = vi.fn().mockResolvedValue(1001303);
     (service as any).history = {
       persistWarEndHistory: persistSpy,
+      isWarEndArchiveComplete: vi.fn().mockResolvedValue(true),
       resolveCanonicalWarEndedContext: vi.fn().mockResolvedValue({
         warId: 1001303,
         syncNumber: 477,
@@ -3846,6 +3999,7 @@ describe("War-ended sync and metadata canonicalization", () => {
         resultLabel: "UNKNOWN",
       }),
     };
+    attachArchiveReconciliationFixture(service);
 
     await (service as any).dispatchDetectedEvent({
       sub,
