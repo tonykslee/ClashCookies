@@ -11,7 +11,6 @@ import {
   Client,
   ModalBuilder,
   ModalSubmitInteraction,
-  PermissionFlagsBits,
   StringSelectMenuInteraction,
   TextChannel,
   TextInputBuilder,
@@ -23,7 +22,7 @@ import { Command } from "../Command";
 import { dozzleLog } from "../helper/dozzleLogger";
 import { CommandPermissionService } from "../services/CommandPermissionService";
 import { CoCService } from "../services/CoCService";
-import { prefixCommandService } from "../services/prefix/PrefixCommandService";
+import { canMemberUsePrefixTarget, prefixCommandService } from "../services/prefix/PrefixCommandService";
 import { ticketCommandService, type TicketCommandPatch } from "../services/tickets/TicketCommandService";
 import { buildIntroEmbeds } from "../services/tickets/ticketChannel";
 import { ticketEmbedService, type TicketEmbedPatch } from "../services/tickets/TicketEmbedService";
@@ -1116,6 +1115,15 @@ export async function handleTicketCloseInteraction(interaction: ButtonInteractio
 export async function handleTicketClosedControlInteraction(interaction: ButtonInteraction): Promise<void> {
   const { customId } = interaction;
   if (customId.startsWith(TICKET_DELETE_NOW_CANCEL_PREFIX)) {
+    const [, requestedByUserId = ""] = customId.slice(TICKET_DELETE_NOW_CANCEL_PREFIX.length).split(":");
+    if (interaction.user.id !== requestedByUserId) {
+      await interaction.reply({
+        content: "Only the person who requested this deletion can cancel it.",
+        ephemeral: true,
+        allowedMentions: { parse: [] },
+      });
+      return;
+    }
     await interaction.update({ content: "The ticket was not deleted.", components: [] });
     return;
   }
@@ -1125,24 +1133,23 @@ export async function handleTicketClosedControlInteraction(interaction: ButtonIn
     try {
       const guild = interaction.guild;
       if (!interaction.inGuild() || !guild) throw new TicketConfigError("Tickets can only be managed in a server.");
-      const [ticketId = "", revision] = customId.slice(TICKET_DELETE_NOW_CONFIRM_PREFIX.length).split(":");
-      const member = await guild.members.fetch({ user: interaction.user.id, force: true }).catch(() => null);
-      if (!member) throw new TicketConfigError("Could not verify your roles. Try again.");
-      const prefixAllowed = await commandPermissionService.canActorUseAnyTarget(
-        ["prefix:ticket"],
-        {
-          userId: member.id,
-          guildId: guild.id,
-          isAdministrator: member.permissions.has(PermissionFlagsBits.Administrator),
-          roleIds: [...member.roles.cache.keys()],
-        },
-        { exclusionsWin: true },
-      );
-      if (!prefixAllowed) throw new TicketConfigError("You no longer have permission to use ticket shortcuts.");
+      const [ticketId = "", revision, softCloseStamp, commandRevision] = customId.slice(TICKET_DELETE_NOW_CONFIRM_PREFIX.length).split(":");
+      const authorization = {
+        guild,
+        ticketId,
+        userId: interaction.user.id,
+        channelId: interaction.channelId,
+        revision: Number(revision) || 0,
+        softCloseStamp: Number(softCloseStamp) || 0,
+        commandRevision: Number(commandRevision) || 0,
+        authorize: (member: any) => canMemberUsePrefixTarget(guild, member, "prefix:ticket", commandPermissionService),
+      };
+      await ticketCommandService.authorizeImmediateDelete(authorization);
       const result = await ticketLifecycleService.deleteNow({
         guild,
         ticketId,
-        revision: Number(revision) || 0,
+        revision: authorization.revision,
+        softCloseStamp: authorization.softCloseStamp,
         userId: interaction.user.id,
         channelId: interaction.channelId,
       });

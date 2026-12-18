@@ -209,10 +209,16 @@ export function buildDeleteConfirmRow(ticketId: string, softClosedAt: Date) {
 }
 
 /** Purpose: confirm an immediate prefix deletion against the ticket revision seen by the invoker. */
-export function buildDeleteNowConfirmRow(ticketId: string, revision: number) {
+export function buildDeleteNowConfirmRow(
+  ticketId: string,
+  revision: number,
+  softCloseStamp: number,
+  commandRevision: number,
+  requestedByUserId: string,
+) {
   return new ActionRowBuilder<ButtonBuilder>().addComponents(
-    new ButtonBuilder().setCustomId(`${TICKET_DELETE_NOW_CONFIRM_PREFIX}${ticketId}:${revision}`).setLabel("Delete ticket").setStyle(ButtonStyle.Danger),
-    new ButtonBuilder().setCustomId(`${TICKET_DELETE_NOW_CANCEL_PREFIX}${ticketId}:${revision}`).setLabel("Cancel").setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId(`${TICKET_DELETE_NOW_CONFIRM_PREFIX}${ticketId}:${revision}:${softCloseStamp}:${commandRevision}`).setLabel("Delete ticket").setStyle(ButtonStyle.Danger),
+    new ButtonBuilder().setCustomId(`${TICKET_DELETE_NOW_CANCEL_PREFIX}${ticketId}:${requestedByUserId}`).setLabel("Cancel").setStyle(ButtonStyle.Secondary),
   );
 }
 

@@ -30,6 +30,23 @@ export type PrefixDb = Pick<typeof prisma, "trackedClan" | "ticket">;
 type ClanRow = Pick<TrackedClan, "tag" | "name" | "shortName" | "mailChannelId">;
 type Sendable = { send: (payload: any) => Promise<unknown> };
 
+/** Purpose: evaluate a live guild member against one prefix family using the shared permission policy. */
+export async function canMemberUsePrefixTarget(
+  guild: Guild,
+  member: GuildMember,
+  target: PrefixPermissionTarget,
+  permissions: Pick<CommandPermissionService, "canActorUseAnyTarget">,
+): Promise<boolean> {
+  const actor: PermissionActor = {
+    userId: member.id,
+    guildId: guild.id,
+    isAdministrator: member.permissions.has(PermissionFlagsBits.Administrator),
+    roleIds: [...member.roles.cache.keys()],
+  };
+  // Exclusions win so removing a role restricts holders even if another role grants access.
+  return permissions.canActorUseAnyTarget([target], actor, { exclusionsWin: true });
+}
+
 const DISCORD_MESSAGE_LIMIT = 2000;
 const HELP_PAGE_SIZE = 1900;
 
@@ -411,14 +428,7 @@ export class PrefixCommandService {
 
   /** Purpose: the central `/permission` policy for a family, evaluated for a message author. */
   private async allows(guild: Guild, member: GuildMember, target: PrefixPermissionTarget): Promise<boolean> {
-    const actor: PermissionActor = {
-      userId: member.id,
-      guildId: guild.id,
-      isAdministrator: member.permissions.has(PermissionFlagsBits.Administrator),
-      roleIds: [...member.roles.cache.keys()],
-    };
-    // Exclusions win so that removing a role restricts members who also hold @everyone or unrelated roles.
-    return this.permissions.canActorUseAnyTarget([target], actor, { exclusionsWin: true });
+    return canMemberUsePrefixTarget(guild, member, target, this.permissions);
   }
 
   private channelOf(context: Context): Sendable {
