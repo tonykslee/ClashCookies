@@ -676,19 +676,22 @@ unknown, extra, or reordered Compose files remain application evidence and
 block the singleton check. All other runtime identity signals and duplicate
 Dusk runtime checks remain active.
 
-This code change does not update an installed receiver. `immutable_runtime_lifecycle.py`
-is one of the nine receiver modules whose Git blob identities are checked by
-the launcher against the exact approved `main` revision. This change also
-updates the pinned `trusted_ssh_artifact_delivery.py` receiver entry point.
-After the reviewed change is merged to `dev` and its containing revision is
-promoted to `main`, receiver installation still requires separate owner
-authorization through the existing receiver-maintenance/host-transition
-procedure; invoking the release launcher does not authorize or perform it.
+This sender-local custody correction does not modify receiver code. The
+`trusted_ssh_artifact_delivery.py` entry point remains receiver parity-pinned;
+its installed bytes and import closure must match the exact approved `main`
+revision. After the reviewed change is merged to `dev` and its containing
+revision is promoted to `main`, any receiver installation or reconciliation
+still requires separate owner authorization through the existing
+receiver-maintenance/host-transition procedure. Invoking the release launcher
+does not authorize or perform it.
 
-For this delivery change, install the reviewed file from the exact promoted
-`main` SHA at `~/.local/lib/clashcookies/trusted_ssh_artifact_delivery.py` on
-the receiver hosts covered by the host-transition runbook. Verify the complete
-entry-point import closure at those receiver-owned paths:
+After promotion, first compare the installed receiver entry point and its
+import closure with the exact promoted `main` SHA. If all installed bytes
+already match, no reinstall is needed. If any file is missing or differs,
+separately authorize maintenance and install only the needed files from that
+reviewed SHA at `~/.local/lib/clashcookies/` on the receiver hosts covered by
+the host-transition runbook. Verify the complete entry-point import closure at
+those receiver-owned paths:
 `durable_artifact_retention.py`, `runtime_artifact_provenance.py`,
 `trusted_ssh_artifact_delivery.py`, and `validate-runtime-artifact.py`. For
 each file, compare the installed SHA-256 with

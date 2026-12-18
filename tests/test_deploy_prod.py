@@ -185,7 +185,7 @@ class DeployProdTests(unittest.TestCase):
                 self.assertEqual(config.operator_path(name), expected)
 
             workspace = config.custody_path("workspace") / "candidate"
-            workspace.mkdir(parents=True)
+            workspace.mkdir(parents=True, mode=0o700)
             identity = candidate["identity"]
             runs = [
                 {"id": 47076815302, "run_attempt": 1},
@@ -207,6 +207,9 @@ class DeployProdTests(unittest.TestCase):
             with patch.object(deploy_prod, "_git_origin_main_sha", return_value=candidate["targetSha"]), patch.object(deploy_prod, "_run_candidates", side_effect=runs), patch.object(deploy_prod, "_selection_request", return_value=request), patch.object(deploy_prod.provenance, "verify_completed_candidate_selection", side_effect=verify), patch.object(deploy_prod, "_gh_json", side_effect=[authoritative, exact_run]):
                 resolved = deploy_prod.resolve_candidate(config, workspace, runner=lambda *args, **kwargs: deploy_prod.CommandResult(0))
             self.assertEqual(resolved["verificationMetadata"], {"repository_visibility": "public", "workflow_name": "Runtime Artifact Round Trip"})
+            if os.name == "posix":
+                self.assertEqual(resolved["identityPath"].stat().st_mode & 0o777, 0o600)
+                self.assertEqual(resolved["contextPath"].stat().st_mode & 0o777, 0o600)
 
     def test_ssh_execution_timeout_defaults_to_receiver_bound_and_rejects_overrides(self) -> None:
         with TemporaryDirectory() as directory:
@@ -448,6 +451,59 @@ class DeployProdTests(unittest.TestCase):
         self.assertNotIn("DO-NOT-LOG", diagnostic)
         self.assertNotIn("private.pem", diagnostic)
         self.assertLessEqual(len(diagnostic), 100)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX umask and private-input modes are required")
+    def test_launcher_delivery_inputs_are_private_and_legacy_envelope_refuses_before_ssh(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, candidate, _private_key = self._fixture(root)
+            workspace = root / "authorization-workspace"
+            workspace.mkdir(mode=0o700)
+            previous_umask = os.umask(0o022)
+            try:
+                envelope = deploy_prod._prepare_authorization(
+                    provenance,
+                    candidate["identity"],
+                    authorization_id="umask-regression",
+                    scope="forward-release",
+                    verification_digest=candidate["contextDigest"],
+                    destination=config.receiver_path("destination"),
+                    verification_completed_at=candidate["verificationContext"]["verificationCompletedAt"],
+                    config=config,
+                    workspace=workspace,
+                    runner=deploy_prod._run,
+                )
+                delivery_paths = (candidate["serviceZip"], candidate["attestation"], envelope, candidate["contextPath"])
+                self.assertEqual([path.stat().st_mode & 0o777 for path in delivery_paths], [0o600] * 4)
+
+                # Recreate the exact former envelope_path.write_bytes behavior
+                # with the real launcher-produced and OpenSSL-signed bytes.
+                signed_bytes = envelope.read_bytes()
+                envelope.unlink()
+                envelope.write_bytes(signed_bytes)
+                context_bytes = candidate["contextPath"].read_bytes()
+                candidate["contextPath"].unlink()
+                candidate["contextPath"].write_bytes(context_bytes)
+                self.assertEqual(envelope.stat().st_mode & 0o777, 0o644)
+                self.assertEqual(candidate["contextPath"].stat().st_mode & 0o777, 0o644)
+                with patch.object(deploy_prod.sender, "deliver_exact_artifact_over_ssh", side_effect=AssertionError("SSH must not start")) as ssh_delivery:
+                    with self.assertRaisesRegex(deploy_prod.DeployProdError, "reason_code=sender.authorization_envelope_rejected") as refusal:
+                        deploy_prod._deliver_candidate_over_ssh(object(), candidate, config.repository_root, envelope)
+                ssh_delivery.assert_not_called()
+                safe = deploy_prod._safe_delivery_failure(refusal.exception)
+                self.assertEqual(safe, "trusted delivery sender rejected local input (reason_code=sender.authorization_envelope_rejected)")
+                self.assertNotIn(str(root), safe)
+            finally:
+                os.umask(previous_umask)
+
+    def test_sender_local_reason_codes_are_allowlisted_and_redacted(self) -> None:
+        for code in deploy_prod._LOCAL_DELIVERY_INPUT_REASON_CODES:
+            with self.subTest(code=code):
+                error = deploy_prod.DeployProdError(f"unsafe /private/secret/key token=hidden reason_code={code}", deploy_prod.EXIT_RECONCILIATION)
+                safe = deploy_prod._safe_delivery_failure(error)
+                self.assertEqual(safe, f"trusted delivery sender rejected local input (reason_code={code})")
+                self.assertNotIn("/private", safe)
+                self.assertNotIn("hidden", safe)
 
     def test_authoritative_repository_metadata_rejects_conflict(self) -> None:
         with TemporaryDirectory() as directory:
@@ -783,10 +839,10 @@ class DeployProdTests(unittest.TestCase):
         python_executable = str(Path(sys.executable).resolve())
         context_path = root / "verification-context.json"
         context = {"verificationCompletedAt": "2026-12-02T00:00:00Z"}
-        context_path.write_bytes(provenance._canonical_json(context) + b"\n")
+        provenance._write_private_bytes(context_path, provenance._canonical_json(context) + b"\n", "test candidate verification context")
         candidate = {"targetSha": identity.source_sha, "identity": identity, "identityPath": root / "identity.json", "contextPath": context_path, "verificationContext": context, "verificationMetadata": {"repository_visibility": "public", "workflow_name": "Runtime Artifact Round Trip"}, "identityDigest": provenance._identity_fingerprint(identity), "contextDigest": hashlib.sha256(context_path.read_bytes()).hexdigest(), "serviceZip": root / "artifact-service.zip", "attestation": root / "attestation-bundle.json", "candidateRun": {"id": identity.run_id, "attempt": identity.run_attempt}, "standardCiRun": {"id": 9001, "attempt": 1}}
-        candidate["serviceZip"].write_bytes(b"synthetic")
-        candidate["attestation"].write_bytes(b"synthetic")
+        provenance._write_private_bytes(candidate["serviceZip"], b"synthetic", "test candidate service ZIP")
+        provenance._write_private_bytes(candidate["attestation"], b"synthetic", "test candidate attestation bundle")
         fingerprint = hashlib.sha256(der_key.read_bytes()).hexdigest()
         value = {"contract": deploy_prod.CONFIG_CONTRACT, "version": 1, "repository": provenance.RELEASE_REPOSITORY, "transport": {"delivery": "ssh", "activation": "workflow", "workflow_name": "Deploy Production"}, "local": {"allowlist": str(allowlist_path), "known_hosts": str(known_hosts), "ssh_identity": str(ssh_identity), "signing_private_key": str(private_key), "signing_public_key": str(public_key), "signing_key_id": "synthetic-owner-key", "signing_key_fingerprint": fingerprint, "ssh_host": "receiver.invalid", "ssh_user": "owner", "ssh_port": 22, "ssh_executable": python_executable, "scp_executable": python_executable, "openssl_executable": openssl, "gh_executable": python_executable, "git_executable": python_executable, "python_executable": python_executable}, "custody": {"workspace": str(workspace), "evidence_root": str(evidence)}, "receiver": {"destination": "/srv/clashcookies/publication", "repository_root": "/srv/clashcookies/repository", "receiving_root": "/srv/clashcookies/receiving", "publication_root": "/srv/clashcookies/publication", "prepared_root": "/srv/clashcookies/prepared", "expected_identity": "/srv/clashcookies/custody/expected-identity.json", "trusted_root": "/srv/clashcookies/custody/trusted-root.jsonl", "offline_expectation": "/srv/clashcookies/custody/offline-expectation.json", "attestation_cli": "/usr/local/bin/gh", "authorization_policy": "/srv/clashcookies/custody/authorization-policy.json", "activation_journal": "/srv/clashcookies/custody/activation-journal", "activation_request_root": "/srv/clashcookies/custody/activation-requests", "preparation_script": "/srv/clashcookies/lib/immutable_runtime_preparation.py", "dispatch_script": "/srv/clashcookies/lib/production_workflow_dispatch.py", "adapter_script": "/srv/clashcookies/lib/production_wrapper_immutable_runtime.py", "deployment_lock_file": "/srv/clashcookies/clashcookies-prod-deploy.lock.flock", "legacy_source": "/srv/clashcookies/custody/legacy", "trusted_root_version": "a" * 16, "receiver_python_executable": "python3"}}
         return deploy_prod.DeployConfig(value, root / "deploy.json", checkout), candidate, private_key
@@ -1261,6 +1317,54 @@ class DeployProdTests(unittest.TestCase):
                 self.assertEqual((effects, prompts), ([], []))
                 self.assertEqual([item["mutationStarted"] for item in manifests()], [False])
                 self.assertEqual(self.slot, ["activate-held"] if case == "occupied" else [])
+
+    def test_automatic_gates_fail_before_authorization_signing(self) -> None:
+        refusal = deploy_prod.DeployProdError("synthetic under-marker automatic gate refusal", deploy_prod.EXIT_AUTHORIZATION)
+        with TemporaryDirectory() as directory, patch.object(deploy_prod, "_assert_host_admission"), patch.object(deploy_prod, "_assert_backup_current", return_value={"startedAt": "synthetic-start", "finishedAt": "synthetic-finish"}), patch.object(deploy_prod, "_revalidate_backup_under_ownership"):
+            _config, run, effects, prompts, manifests = self._automatic_flow(directory, "automatic-gate-before-sign")
+
+            def fail_automatic_gate(*_args, **_kwargs):
+                self.assertEqual(len(self.slot), 1, "automatic gate must run under the owned marker")
+                self.assertEqual(self.history, set(), "automatic gate must precede release history")
+                self.assertEqual(effects, [])
+                raise refusal
+
+            with patch.object(deploy_prod, "_automatic_gates", side_effect=fail_automatic_gate), patch.object(deploy_prod, "_prepare_authorization", wraps=deploy_prod._prepare_authorization) as sign:
+                _code, failure, stderr = run()
+            self.assertIsNotNone(failure)
+            self.assertIn("synthetic under-marker automatic gate refusal", str(failure))
+            sign.assert_not_called()
+            self.assertEqual(len(self.claim_calls), 1)
+            self.assertEqual((self.slot, self.history, effects, prompts), ([], set(), [], []))
+            self.assertEqual(manifests()[0]["phase"], "declined")
+            self.assertFalse(manifests()[0]["mutationStarted"])
+            self.assertIn("pre-mutation receiver marker cleanup confirmed", stderr)
+
+    def test_delivery_input_custody_failure_precedes_history_and_cleans_marker(self) -> None:
+        real_validate = deploy_prod._validate_local_delivery_inputs
+        with TemporaryDirectory() as directory, patch.object(deploy_prod, "_assert_host_admission"), patch.object(deploy_prod, "_assert_backup_current", return_value={"startedAt": "synthetic-start", "finishedAt": "synthetic-finish"}), patch.object(deploy_prod, "_revalidate_backup_under_ownership"):
+            config, run, effects, prompts, manifests = self._automatic_flow(directory, "input-custody-before-history")
+            allowlist_path = config.operator_path("allowlist")
+            allowlist_before = allowlist_path.read_bytes()
+
+            def refuse_envelope(candidate, repository_root, authorization_envelope=None):
+                if authorization_envelope is None:
+                    return real_validate(candidate, repository_root)
+                self.assertEqual(len(self.slot), 1, "full custody validation must run under the owned marker")
+                self.assertEqual(self.history, set(), "local custody validation must precede release history")
+                deploy_prod._fail("trusted delivery sender rejected local input (reason_code=sender.authorization_envelope_rejected)", deploy_prod.EXIT_RECONCILIATION)
+
+            with patch.object(deploy_prod, "_validate_local_delivery_inputs", side_effect=refuse_envelope):
+                _code, failure, stderr = run()
+            self.assertIsNotNone(failure)
+            self.assertIn("sender.authorization_envelope_rejected", str(failure))
+            self.assertEqual(len(self.claim_calls), 1)
+            self.assertEqual((self.slot, self.history, effects, prompts), ([], set(), [], []))
+            self.assertEqual(allowlist_path.read_bytes(), allowlist_before)
+            self.assertEqual(manifests()[0]["phase"], "declined")
+            self.assertFalse(manifests()[0]["mutationStarted"])
+            self.assertNotIn("deliveryAuthorization", manifests()[0])
+            self.assertIn("pre-mutation receiver marker cleanup confirmed", stderr)
 
     def test_backup_gate_completes_before_claim_and_revalidates_under_ownership(self) -> None:
         with TemporaryDirectory() as directory:
@@ -2929,9 +3033,13 @@ builtins.__import__ = _hooked
         with TemporaryDirectory() as directory:
             root = Path(directory)
             config, candidate, _ = self._fixture(root, "interrupt")
-            with patch.object(deploy_prod, "resolve_candidate", return_value=candidate), patch.object(deploy_prod, "_verify_receiver_revision_policy", return_value={"policySha256": "a" * 64, "allowlistReady": True}), patch.object(deploy_prod, "_prepare_authorization", return_value=root / "delivery.json"), patch.object(deploy_prod, "_prepare_receiver_expectations", side_effect=KeyboardInterrupt):
+            def runner(command, **kwargs):
+                if len(command) >= 3 and command[1:3] == ["pkeyutl", "-sign"]:
+                    return deploy_prod._run(command, **kwargs)
+                return deploy_prod.CommandResult(0)
+            with patch.object(deploy_prod, "resolve_candidate", return_value=candidate), patch.object(deploy_prod, "_verify_receiver_revision_policy", return_value={"policySha256": "a" * 64, "allowlistReady": True}), patch.object(deploy_prod, "_prepare_authorization", wraps=deploy_prod._prepare_authorization), patch.object(deploy_prod, "_prepare_receiver_expectations", side_effect=KeyboardInterrupt):
                 with self.assertRaises(KeyboardInterrupt):
-                    deploy_prod.deploy(config, runner=lambda *args, **kwargs: deploy_prod.CommandResult(0), input_fn=lambda _prompt: "y")
+                    deploy_prod.deploy(config, runner=runner, input_fn=lambda _prompt: "y")
             manifest_path = next((root / "workspace").glob("activate-*/orchestration.json"))
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             self.assertEqual(manifest["phase"], "reconciliation-required")
