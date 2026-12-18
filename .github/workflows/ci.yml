@@ -58,6 +58,8 @@ jobs:
           run_full="$(printf '%s' "$classification" | jq -r '.runFull')"
           echo "run_full=$run_full" >> "$GITHUB_OUTPUT"
           echo "integration_profile=$(printf '%s' "$classification" | jq -r '.integrationProfile')" >> "$GITHUB_OUTPUT"
+          # A dev push is measured against main, so take the base the classifier actually used.
+          echo "base_sha=$(printf '%s' "$classification" | jq -r '.baseSha')" >> "$GITHUB_OUTPUT"
           if [[ "$run_full" == "true" ]]; then echo "Full Standard CI required"; else echo "Lightweight PR: application Standard CI is not required"; fi
 
       - name: Setup Node.js
@@ -89,15 +91,40 @@ jobs:
           python -m unittest tests.test_ci_validation
           python -m unittest tests.test_deploy_prod
 
+      # Independent of the integration profile: it adds only the PostgreSQL steps below to an ordinary
+      # change that reaches a real-database suite. The full profile always runs them.
+      - name: Select PostgreSQL scenarios
+        id: postgres
+        if: steps.changes.outputs.run_full == 'true'
+        shell: bash
+        env:
+          INTEGRATION_PROFILE: ${{ steps.changes.outputs.integration_profile }}
+          BASE_SHA: ${{ steps.changes.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          required=true
+          if [[ "$INTEGRATION_PROFILE" == "ordinary-smoke" ]]; then
+            required="$(node scripts/ci-test-selection.cjs --postgres-scenarios "$BASE_SHA" "$GITHUB_SHA")"
+          fi
+          case "$required" in
+            true|false) ;;
+            *) echo "PostgreSQL scenario selection is invalid" >&2; exit 1 ;;
+          esac
+          echo "required=$required" >> "$GITHUB_OUTPUT"
+          echo "PostgreSQL scenarios required: $required" | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Install PostgreSQL client for database profile
-        if: steps.changes.outputs.run_full == 'true' && steps.changes.outputs.integration_profile == 'full'
+        if: steps.postgres.outputs.required == 'true'
         run: sudo apt-get update && sudo apt-get install --yes postgresql-client
 
       - name: Start disposable PostgreSQL for database scenarios
-        if: steps.changes.outputs.run_full == 'true' && steps.changes.outputs.integration_profile == 'full'
+        if: steps.postgres.outputs.required == 'true'
         run: |
           set -euo pipefail
-          docker run --detach --name ci-postgres --publish 127.0.0.1:5432:5432 --env POSTGRES_USER=postgres --env POSTGRES_PASSWORD=ci-test-password --env POSTGRES_DB=postgres postgres:18.1 -c shared_preload_libraries=pg_stat_statements
+          # The identity the scenario script requires: new for this server, settable only at startup.
+          server_id="cc-disposable-$(openssl rand -hex 16)"
+          echo "CC_POSTGRES_SUITES_SERVER_ID=$server_id" >> "$GITHUB_ENV"
+          docker run --detach --name ci-postgres --publish 127.0.0.1:5432:5432 --env POSTGRES_USER=postgres --env POSTGRES_PASSWORD=ci-test-password --env POSTGRES_DB=postgres postgres:18.1 -c shared_preload_libraries=pg_stat_statements -c cluster_name="$server_id"
           for attempt in $(seq 1 60); do
             # TCP only: the image's temporary initialization server listens on the socket alone.
             if docker exec ci-postgres pg_isready -h 127.0.0.1 -U postgres -d postgres; then exit 0; fi
@@ -109,14 +136,14 @@ jobs:
       # Every real-database suite and the ledger scenario run here and only here; the general
       # Vitest run leaves them skipped because it sets no opt-in variable.
       - name: Run PostgreSQL scenarios
-        if: steps.changes.outputs.run_full == 'true' && steps.changes.outputs.integration_profile == 'full'
+        if: steps.postgres.outputs.required == 'true'
         env:
           PGPASSWORD: ci-test-password
           CC_POSTGRES_SUITES_SERVER_URL: postgresql://postgres:ci-test-password@127.0.0.1:5432
         run: bash scripts/verify-postgres-suites.sh
 
       - name: Remove disposable PostgreSQL
-        if: always() && steps.changes.outputs.run_full == 'true' && steps.changes.outputs.integration_profile == 'full'
+        if: always() && steps.postgres.outputs.required == 'true'
         run: docker rm --force ci-postgres || true
 
       - name: Build

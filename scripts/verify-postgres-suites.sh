@@ -3,8 +3,12 @@
 #
 # CC_POSTGRES_SUITES_SERVER_URL must name a disposable loopback server, without a database:
 #   postgresql://user:password@127.0.0.1:5432
-# The server needs shared_preload_libraries=pg_stat_statements. This script creates every database it uses
-# and fails if one already exists. It never drops or reuses a database, so discard the server afterwards.
+# CC_POSTGRES_SUITES_SERVER_ID is the identity whoever provisioned that server gave it at startup:
+#   postgres -c cluster_name=cc-disposable-<32 hex digits, new for each server>
+# A server that does not report exactly that name, set on its command line, or that already holds another
+# database, is refused before anything is written. A loopback port alone proves nothing: it can be a tunnel.
+# The server also needs shared_preload_libraries=pg_stat_statements. This script creates every database it
+# uses and never drops or reuses one, so discard the server afterwards.
 #
 # The suite schema comes from `prisma db push`, which is not migration-equivalent (#2216): it has none of
 # the triggers or partial indexes that exist only in migration SQL. The ledger scenario is separate and
@@ -19,6 +23,26 @@ fi
 for tool in psql createdb node npx; do
   command -v "$tool" >/dev/null || { echo "PostgreSQL suites: $tool is missing" >&2; exit 1; }
 done
+
+server_id="${CC_POSTGRES_SUITES_SERVER_ID:-}"
+if [[ ! "$server_id" =~ ^cc-disposable-[0-9a-f]{32}$ ]]; then
+  echo "CC_POSTGRES_SUITES_SERVER_ID must be cc-disposable-<32 hex digits>, set when the server was started" >&2
+  exit 1
+fi
+# libpq variables that could send a connection somewhere other than the checked URL.
+unset PGHOST PGHOSTADDR PGPORT PGDATABASE PGSERVICE PGSERVICEFILE PGOPTIONS
+# One read-only statement. Nothing is created until the server has identified itself.
+identity="$(PGOPTIONS='-c default_transaction_read_only=on' psql "$server/postgres" -X -q -A -t -v ON_ERROR_STOP=1 -c \
+  "SELECT current_setting('cluster_name') || '|'
+     || (SELECT source FROM pg_settings WHERE name = 'cluster_name') || '|'
+     || (SELECT count(*) FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres')")" || {
+  echo "PostgreSQL suites: the server could not be identified; nothing was written" >&2
+  exit 1
+}
+if [[ "${identity%$'\r'}" != "$server_id|command line|0" ]]; then
+  echo "PostgreSQL suites: refusing this server: it is not the freshly provisioned disposable server named by CC_POSTGRES_SUITES_SERVER_ID; nothing was written" >&2
+  exit 1
+fi
 
 marker="clashcookies:disposable-test-database"
 blacklist_timezone="America/Los_Angeles"
