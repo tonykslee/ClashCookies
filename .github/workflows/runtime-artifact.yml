@@ -945,6 +945,8 @@ jobs:
             docker run --rm --pull=never --platform "$RUNTIME_ARTIFACT_PLATFORM" --network "$CC_RUNTIME_ARTIFACT_DOCKER_NETWORK" --env "DATABASE_URL=$url" --volume "$CC_MIGRATION_RUNTIME_ROOT:/app:ro" --volume "$baseline_schema:/baseline/schema.prisma:ro" --entrypoint /app/node_modules/.bin/prisma "$RUNTIME_ARTIFACT_IMAGE" db push --schema /baseline/schema.prisma --skip-generate --accept-data-loss
             docker exec -i -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d "$database" -v ON_ERROR_STOP=1 < "$seed_sql"
             docker exec -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d "$database" -v ON_ERROR_STOP=1 -c 'CREATE UNIQUE INDEX IF NOT EXISTS "CwlEventClan_current_clan_key" ON "CwlEventClan"("clanTag") WHERE "isCurrent" = true;'
+            # Restore SQL-only Dusk foundation objects omitted by db push: checks, partial indexes, and all six immutable triggers.
+            docker exec -i -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d "$database" -v ON_ERROR_STOP=1 < tests/fixtures/dusk-pre-tb7-catalog.sql
           done
           if [ "$complete_history" = true ]; then
           full_sql="$RUNNER_TEMP/migration-history-complete.sql"
@@ -1064,6 +1066,7 @@ jobs:
           CC_REAL_MIGRATION_REHEARSAL=1 python -m unittest \
             tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_real_existing_schema_baseline_and_repeated_deployment \
             tests.test_migration_compatibility.MigrationCompatibilityContractTests.test_partial_interruption_is_classified_uncertain -v
+          docker exec -i -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d artifact_migration_baseline -v ON_ERROR_STOP=1 < tests/fixtures/assert-dusk-immutable-triggers.sql
           echo "Full historical clean initialization, WarAttacks repair, and historical CWL bootstrap are deferred to #2216; they are not supported-path pass criteria."
 
       - name: Run mandatory migration-bearing wrapper lifecycle rehearsal
@@ -1078,14 +1081,17 @@ jobs:
               python -m unittest \
                 tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback \
                 -v
+              trigger_database=artifact_migration_incumbent
               ;;
             migration-interruption)
               export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_INTERRUPTION_DATABASE_URL"
               python -m unittest \
                 tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_migration_interruption_reconciles -v
+              trigger_database=artifact_migration_interruption
               ;;
             *) echo "unknown migration scenario: $LIFECYCLE_SCENARIO" >&2; exit 1 ;;
           esac
+          docker exec -i -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d "$trigger_database" -v ON_ERROR_STOP=1 < tests/fixtures/assert-dusk-immutable-triggers.sql
 
       - name: Run mandatory public lifecycle integration
         run: |
