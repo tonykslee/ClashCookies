@@ -14,7 +14,7 @@ The hosted base URL is `https://api.duskhq.xyz/api/v1`. The listener is off by d
 
 ## Use the hosted API
 
-For commands and layouts, consumers need the base URL and a general service key issued by the owner. For protected member context, use the [Vercel adapter](member-context.md) and its dedicated credentials. Neither integration requires a ClashCookies checkout.
+For commands and layouts, server-side consumers need the base URL and a general service key issued by the owner. For protected member context, use the [Vercel adapter](member-context.md) and its dedicated credentials. The blacklist registry has its own read-only credential and exact route scope for a privileged Tampermonkey runtime; never use a general or member credential in a browser. The actual userscript integration remains pending source review. None of these integrations requires a ClashCookies checkout.
 
 ```
 curl -H "Authorization: Bearer $DUSK_API_KEY" "https://api.duskhq.xyz/api/v1/fwa/layouts?townhall=18"
@@ -24,7 +24,7 @@ Keep credentials in server-side secrets. Authentication failures return `401`. T
 
 ## Interactive documentation
 
-`https://api.duskhq.xyz/docs` renders [openapi.json](openapi.json) with Swagger UI. Click **Authorize**, paste a general service key, then **Try it out** on commands or FWA layouts. The key stays in the open page's memory and goes only to this API. The member operation is documentation-only in Swagger. Its credentials stay in Vercel.
+`https://api.duskhq.xyz/docs` renders [openapi.json](openapi.json) with Swagger UI. Click **Authorize**, paste a general service key, then **Try it out** on commands or FWA layouts. The key stays in the open page's memory and goes only to this API. Member and blacklist registry operations are documentation-only in Swagger; their dedicated credentials are never collected by the docs page.
 
 ## Endpoints
 
@@ -32,6 +32,7 @@ Keep credentials in server-side secrets. Authentication failures return `401`. T
 | --- | --- |
 | `GET /api/v1/commands` | Slash command directory from the bot's registry and `/help` metadata |
 | `GET /api/v1/fwa/layouts?townhall=&type=&limit=` | Canonical FWA layouts with semantic freshness |
+| `GET /api/v1/fwa/blacklist-clans` | Complete, bounded, single-read active and inactive blacklist registry snapshot |
 | `GET /api/v1/fwa/weight-health?tag=&limit=&cursor=` | Member-restricted tracked FWA weight health and submission zones |
 | `GET /api/v1/members/me` | Signed-in Discord subject, RD membership, approved roles, canonical linked accounts and persisted profiles |
 | `GET /api/v1/clans?type=fwa\|cwl` | Tracked clan directory ([details](clans-and-rosters.md)) |
@@ -39,7 +40,7 @@ Keep credentials in server-side secrets. Authentication failures return `401`. T
 | `GET /api/v1/rosters`, `GET /api/v1/rosters/{id}` | Member-restricted published roster index and detail |
 | `GET /api/v1/cwl/clans/{tag}/rotation\|round\|participants` | Member-restricted CWL plan, observed round and season roster ([details](cwl.md)) |
 
-Every request requires a scoped bearer key. Member context and the member-restricted roster and CWL routes additionally require a signed `Dusk-Identity` header.
+Every request requires a scoped bearer key. Member context and the member-restricted roster and CWL routes additionally require a signed `Dusk-Identity` header. The blacklist registry route accepts only its dedicated bearer; it does not accept general or member credentials.
 
 ## Frontend integration
 
@@ -106,6 +107,7 @@ Handle these cases:
 | --- | --- | --- |
 | `DUSK_API_ENABLED` | off | Set to `true` to start the listener |
 | `DUSK_API_KEYS` | none | 1–4 comma-separated service keys, each at least 32 characters |
+| `DUSK_API_BLACKLIST_READ_KEY` | unset | Optional dedicated 43-character URL-safe bearer accepted only for the complete blacklist snapshot route. Keep it out of page JS and userscript source; future consumers must enter/store it through private Tampermonkey runtime APIs. Unset or invalid configuration disables this route. |
 | `DUSK_API_HOST` | `127.0.0.1` | Bind address. Behind the ingress, production uses `0.0.0.0` *inside the container*; the port is never published to the host |
 | `DUSK_API_PORT` | `8081` | Port; must differ from `HEALTHCHECK_PORT` |
 | `DUSK_MEMBER_API_KEY` | unset | Dedicated bearer key for the member endpoint |
@@ -143,4 +145,10 @@ Inside a container, the loopback default is reachable only from within that cont
 | URL / headers | 1024 characters / 8 KiB |
 | Request body | not accepted |
 
-Each request logs `[dusk-api] event=request` with request ID, route, status, code and duration. HTTP 5xx and partial source failures use `warn`. Routes are labeled `commands`, `fwa_layouts`, `clans`, `members_me`, `clan_members`, `rosters`, `roster_detail`, `cwl_rotation`, `cwl_round` or `cwl_participants`, never with a tag or ID. The `members_me` route can report `unavailable_sources` as a fixed list of `discord`, `links` or `profiles`. Partial failures count as failures in the existing `dusk_api` telemetry rollup even when the response includes useful evidence. Logs omit credentials, Discord and player identifiers, query values, addresses and payloads.
+Each request logs `[dusk-api] event=request` with request ID, route, status, code and duration. HTTP 5xx and partial source failures use `warn`. Routes are labeled `commands`, `fwa_layouts`, `blacklist_clans`, `clans`, `members_me`, `clan_members`, `rosters`, `roster_detail`, `cwl_rotation`, `cwl_round` or `cwl_participants`, never with a tag or ID. The `members_me` route can report `unavailable_sources` as a fixed list of `discord`, `links` or `profiles`. Partial failures count as failures in the existing `dusk_api` telemetry rollup even when the response includes useful evidence. Logs omit credentials, Discord and player identifiers, query values, addresses and payloads.
+
+### Blacklist registry snapshot
+
+The endpoint returns one complete snapshot in normalized tag order. It reads at most 5,001 rows and returns no snapshot when the registry exceeds 5,000 rows. The serialized JSON response, including its final newline, is capped at 1 MiB. Any overflow, timeout, malformed row or other error is an error response; consumers must keep unreturned status `UNKNOWN`, never infer absence from a failed request. `snapshotObservedAt` is the time the successful read completed. `registeredAt` is the Dusk registry row creation time, not the official FWA blacklist-added date. `firstObservedAt` and `lastObservedAt` are registry evidence dates. The public `source` is one of `confirmed_war`, `manual_or_bulk`, or `other`; internal source labels and identifiers are not returned.
+
+The optional credential lives only in the private runtime environment and is revoked by removing or replacing it during an approved activation. This feature work does not issue or activate a production credential. Future userscript work must use Tampermonkey's private runtime prompt/storage APIs and must not copy the token into page DOM, page JavaScript, local/session storage, or userscript source.

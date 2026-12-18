@@ -1,6 +1,6 @@
 // Starts Swagger UI from the one OpenAPI specification (docs/api/openapi.json, served unchanged at
-// /docs/openapi.json). Requests are sent only to the origin that served this page. Nothing is stored:
-// the bearer token lives in page memory and is gone when the tab closes (no persistAuthorization).
+// /docs/openapi.json). Requests are sent only to the origin that served this page. Server credentials
+// are not collected here; protected operations stay visible but cannot be tried from the docs page.
 (function () {
   "use strict";
   var root = document.getElementById("swagger-ui");
@@ -26,12 +26,14 @@
         "/api/v1/cwl/clans/{tag}/round",
         "/api/v1/cwl/clans/{tag}/participants",
         "/api/v1/fwa/weight-health",
+        "/api/v1/fwa/blacklist-clans",
       ];
       // Keep the private operations visible without collecting their server-side credentials.
       privatePaths.forEach(function (path) {
         if (spec.paths[path]) spec.paths[path].get.security = [];
       });
       delete spec.components.securitySchemes.memberServiceKey;
+      delete spec.components.securitySchemes.blacklistRegistryKey;
       delete spec.components.securitySchemes.memberIdentity;
       delete spec.components.securitySchemes.rosterIdentity;
       delete spec.components.securitySchemes.weightHealthIdentity;
