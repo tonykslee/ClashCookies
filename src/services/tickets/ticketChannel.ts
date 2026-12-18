@@ -27,6 +27,8 @@ export const TICKET_REOPEN_PREFIX = "ticket:reopen:";
 export const TICKET_DELETE_PREFIX = "ticket:delete:";
 export const TICKET_DELETE_CONFIRM_PREFIX = "ticket:delete-confirm:";
 export const TICKET_DELETE_CANCEL_PREFIX = "ticket:delete-cancel:";
+export const TICKET_DELETE_NOW_CONFIRM_PREFIX = "ticket:delete-now-confirm:";
+export const TICKET_DELETE_NOW_CANCEL_PREFIX = "ticket:delete-now-cancel:";
 
 const PARTICIPANT_PERMISSIONS = [
   PermissionFlagsBits.ViewChannel,
@@ -203,6 +205,20 @@ export function buildDeleteConfirmRow(ticketId: string, softClosedAt: Date) {
   return new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder().setCustomId(`${TICKET_DELETE_CONFIRM_PREFIX}${ticketId}:${stamp}`).setLabel("Delete ticket").setStyle(ButtonStyle.Danger),
     new ButtonBuilder().setCustomId(`${TICKET_DELETE_CANCEL_PREFIX}${ticketId}:${stamp}`).setLabel("Cancel").setStyle(ButtonStyle.Secondary),
+  );
+}
+
+/** Purpose: confirm an immediate prefix deletion against the ticket revision seen by the invoker. */
+export function buildDeleteNowConfirmRow(
+  ticketId: string,
+  revision: number,
+  softCloseStamp: number,
+  commandRevision: number,
+  requestedByUserId: string,
+) {
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder().setCustomId(`${TICKET_DELETE_NOW_CONFIRM_PREFIX}${ticketId}:${revision}:${softCloseStamp}:${commandRevision}`).setLabel("Delete ticket").setStyle(ButtonStyle.Danger),
+    new ButtonBuilder().setCustomId(`${TICKET_DELETE_NOW_CANCEL_PREFIX}${ticketId}:${requestedByUserId}`).setLabel("Cancel").setStyle(ButtonStyle.Secondary),
   );
 }
 

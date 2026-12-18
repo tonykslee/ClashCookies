@@ -30,6 +30,23 @@ export type PrefixDb = Pick<typeof prisma, "trackedClan" | "ticket">;
 type ClanRow = Pick<TrackedClan, "tag" | "name" | "shortName" | "mailChannelId">;
 type Sendable = { send: (payload: any) => Promise<unknown> };
 
+/** Purpose: evaluate a live guild member against one prefix family using the shared permission policy. */
+export async function canMemberUsePrefixTarget(
+  guild: Guild,
+  member: GuildMember,
+  target: PrefixPermissionTarget,
+  permissions: Pick<CommandPermissionService, "canActorUseAnyTarget">,
+): Promise<boolean> {
+  const actor: PermissionActor = {
+    userId: member.id,
+    guildId: guild.id,
+    isAdministrator: member.permissions.has(PermissionFlagsBits.Administrator),
+    roleIds: [...member.roles.cache.keys()],
+  };
+  // Exclusions win so removing a role restricts holders even if another role grants access.
+  return permissions.canActorUseAnyTarget([target], actor, { exclusionsWin: true });
+}
+
 const DISCORD_MESSAGE_LIMIT = 2000;
 const HELP_PAGE_SIZE = 1900;
 
@@ -293,13 +310,13 @@ export class PrefixCommandService {
         lines.push("**This ticket** - configured shortcuts; saved reply text and settings are private:");
         for (const { command, allowed } of entries) {
           const detail = command.closeAfterMinutes !== null
-            ? `closes after ${command.closeAfterMinutes} min unless cancelled${command.trigger === DURATION_OVERRIDE_TRIGGER ? "; optional duration such as !ct 30m or !ct 2h" : ""}`
+            ? `closes after ${command.closeAfterMinutes} min unless cancelled${command.trigger === DURATION_OVERRIDE_TRIGGER ? "; optional duration such as !ct 30m or !ct 2h; !ct now asks to confirm immediate deletion" : ""}`
             : "posts a saved reply";
           lines.push(`\`${command.trigger}\` - ${detail} · ${ticketAllowed && allowed ? "Available" : "No permission"}`);
         }
       }
     } else {
-      lines.push("**Ticket only**", "`!ct` - schedule ticket close · Ticket only.", "`!welcome<CLAN>` - post a configured ticket welcome · Ticket only.");
+      lines.push("**Ticket only**", "`!ct` - schedule ticket close · Ticket only.", "`!ct now` - ask to confirm immediate ticket deletion · Ticket only.", "`!welcome<CLAN>` - post a configured ticket welcome · Ticket only.");
     }
     const pages = this.helpPages(lines);
     const page = Math.min(parsed.page, pages.length);
@@ -411,14 +428,7 @@ export class PrefixCommandService {
 
   /** Purpose: the central `/permission` policy for a family, evaluated for a message author. */
   private async allows(guild: Guild, member: GuildMember, target: PrefixPermissionTarget): Promise<boolean> {
-    const actor: PermissionActor = {
-      userId: member.id,
-      guildId: guild.id,
-      isAdministrator: member.permissions.has(PermissionFlagsBits.Administrator),
-      roleIds: [...member.roles.cache.keys()],
-    };
-    // Exclusions win so that removing a role restricts members who also hold @everyone or unrelated roles.
-    return this.permissions.canActorUseAnyTarget([target], actor, { exclusionsWin: true });
+    return canMemberUsePrefixTarget(guild, member, target, this.permissions);
   }
 
   private channelOf(context: Context): Sendable {

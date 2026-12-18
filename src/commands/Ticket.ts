@@ -22,7 +22,7 @@ import { Command } from "../Command";
 import { dozzleLog } from "../helper/dozzleLogger";
 import { CommandPermissionService } from "../services/CommandPermissionService";
 import { CoCService } from "../services/CoCService";
-import { prefixCommandService } from "../services/prefix/PrefixCommandService";
+import { canMemberUsePrefixTarget, prefixCommandService } from "../services/prefix/PrefixCommandService";
 import { ticketCommandService, type TicketCommandPatch } from "../services/tickets/TicketCommandService";
 import { buildIntroEmbeds } from "../services/tickets/ticketChannel";
 import { ticketEmbedService, type TicketEmbedPatch } from "../services/tickets/TicketEmbedService";
@@ -40,6 +40,8 @@ import {
   TICKET_CLOSE_BUTTON_PREFIX,
   TICKET_DELETE_CANCEL_PREFIX,
   TICKET_DELETE_CONFIRM_PREFIX,
+  TICKET_DELETE_NOW_CANCEL_PREFIX,
+  TICKET_DELETE_NOW_CONFIRM_PREFIX,
   TICKET_DELETE_PREFIX,
   TICKET_REOPEN_PREFIX,
   TICKET_CLOSE_CANCEL_PREFIX,
@@ -110,7 +112,7 @@ export function isTicketCloseCustomId(customId: string): boolean {
 
 /** Purpose: recognize the closed-state Reopen Ticket and Delete Ticket buttons and the delete confirmation. */
 export function isTicketClosedControlCustomId(customId: string): boolean {
-  return [TICKET_REOPEN_PREFIX, TICKET_DELETE_PREFIX, TICKET_DELETE_CONFIRM_PREFIX, TICKET_DELETE_CANCEL_PREFIX].some(
+  return [TICKET_REOPEN_PREFIX, TICKET_DELETE_PREFIX, TICKET_DELETE_CONFIRM_PREFIX, TICKET_DELETE_CANCEL_PREFIX, TICKET_DELETE_NOW_CONFIRM_PREFIX, TICKET_DELETE_NOW_CANCEL_PREFIX].some(
     (prefix) => customId.startsWith(prefix),
   );
 }
@@ -1112,6 +1114,54 @@ export async function handleTicketCloseInteraction(interaction: ButtonInteractio
 /** Purpose: Reopen Ticket and Delete Ticket (with its confirmation) on the closed-state message. */
 export async function handleTicketClosedControlInteraction(interaction: ButtonInteraction): Promise<void> {
   const { customId } = interaction;
+  if (customId.startsWith(TICKET_DELETE_NOW_CANCEL_PREFIX)) {
+    const [, requestedByUserId = ""] = customId.slice(TICKET_DELETE_NOW_CANCEL_PREFIX.length).split(":");
+    if (interaction.user.id !== requestedByUserId) {
+      await interaction.reply({
+        content: "Only the person who requested this deletion can cancel it.",
+        ephemeral: true,
+        allowedMentions: { parse: [] },
+      });
+      return;
+    }
+    await interaction.update({ content: "The ticket was not deleted.", components: [] });
+    return;
+  }
+  if (customId.startsWith(TICKET_DELETE_NOW_CONFIRM_PREFIX)) {
+    await interaction.deferReply({ ephemeral: true });
+    let content: string;
+    try {
+      const guild = interaction.guild;
+      if (!interaction.inGuild() || !guild) throw new TicketConfigError("Tickets can only be managed in a server.");
+      const [ticketId = "", revision, softCloseStamp, commandRevision] = customId.slice(TICKET_DELETE_NOW_CONFIRM_PREFIX.length).split(":");
+      const authorization = {
+        guild,
+        ticketId,
+        userId: interaction.user.id,
+        channelId: interaction.channelId,
+        revision: Number(revision) || 0,
+        softCloseStamp: Number(softCloseStamp) || 0,
+        commandRevision: Number(commandRevision) || 0,
+        authorize: (member: any) => canMemberUsePrefixTarget(guild, member, "prefix:ticket", commandPermissionService),
+      };
+      await ticketCommandService.authorizeImmediateDelete(authorization);
+      const result = await ticketLifecycleService.deleteNow({
+        guild,
+        ticketId,
+        revision: authorization.revision,
+        softCloseStamp: authorization.softCloseStamp,
+        userId: interaction.user.id,
+        channelId: interaction.channelId,
+      });
+      content = result.outcome === "closed"
+        ? `Ticket #${result.number} is deleted.`
+        : `Ticket #${result.number} is still being deleted. The channel is removed once its transcript is saved.`;
+    } catch (error) {
+      content = describeMemberFailure(error);
+    }
+    await interaction.editReply({ content, allowedMentions: { parse: [] } });
+    return;
+  }
   if (customId.startsWith(TICKET_DELETE_CANCEL_PREFIX)) {
     await interaction.update({ content: "The ticket was not deleted.", components: [] });
     return;
