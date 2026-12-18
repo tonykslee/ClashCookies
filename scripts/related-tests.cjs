@@ -6,11 +6,15 @@ const { dirname, relative, resolve } = require("node:path");
 const ts = require("typescript");
 const { compilerOptions, staticImports } = require("./ci-test-selection.cjs");
 
-const USAGE = `Usage: node scripts/related-tests.cjs [--run] [--base <ref>] [file...]
+const USAGE = `Usage: node scripts/related-tests.cjs [--run] [--conservative] [--base <ref>] [file...]
 
 Lists the test files that import the changed files, directly or transitively. Without files, the changes are
 those since the merge base with <ref> (default origin/dev), including uncommitted and untracked files.
---run also runs the selection with Vitest.`;
+Suites whose inputs imports cannot show are listed as not run; CI must verify them.
+--run           also runs the selection with Vitest
+--conservative  also selects those suites (can take many minutes)
+
+A targeted run does not replace CI.`;
 
 // Loaded by Vitest for every test file, so a change to anything they import can affect any test.
 const GLOBAL_ROOTS = ["vitest.config.ts", "tests/setup/databaseGuard.ts"];
@@ -57,6 +61,10 @@ function inspectFile(file, root, options) {
       else info.problem = `unresolved import "${name}"`;
     }
   } catch (error) {
+    // Only a computed reference is a per-suite gap. Anything else leaves the graph itself unknown.
+    if (error.message !== "dynamic module reference") {
+      throw new Error(`${relative(root, file)}: ${error.message}`);
+    }
     info.problem = error.message;
   }
   return info;
@@ -75,9 +83,10 @@ function blindSpot(closure, outsideSrc) {
 /**
  * @param changed repository-relative or absolute paths
  * @param tests repository-relative paths of every test file
- * @returns `full` with its reasons, or the selected tests split by why they were chosen
+ * @param conservative also select the suites that imports cannot rule out
+ * @returns `full` with its reasons, or the importing tests, the unverifiable ones and what is selected to run
  */
-function selectTests({ changed, tests, root = process.cwd() }) {
+function selectTests({ changed, tests, root = process.cwd(), conservative = false }) {
   const total = tests.length;
   const full = (reasons) => ({ full: true, reasons, total, consumers: [], unverifiable: [], selected: tests });
   const options = compilerOptions(root);
@@ -125,7 +134,7 @@ function selectTests({ changed, tests, root = process.cwd() }) {
   const orphans = paths.filter((file) => !reached.has(file));
   if (orphans.length) return full(orphans.map((file) => `no test imports ${local(file)}`));
 
-  const selected = [...consumers, ...unverifiable.map((item) => item.test)].sort();
+  const selected = [...consumers, ...(conservative ? unverifiable.map((item) => item.test) : [])].sort();
   return { full: false, reasons: [], total, consumers, unverifiable, selected };
 }
 
@@ -150,10 +159,12 @@ function changedFiles(base) {
 function main(argv) {
   const files = [];
   let run = false;
+  let conservative = false;
   let base = "origin/dev";
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === "--help") return console.log(USAGE), 0;
     if (argv[i] === "--run") run = true;
+    else if (argv[i] === "--conservative") conservative = true;
     else if (argv[i] === "--base" && argv[i + 1]) base = argv[++i];
     else if (argv[i].startsWith("-")) return console.error(USAGE), 2;
     else files.push(resolve(argv[i]));
@@ -163,7 +174,7 @@ function main(argv) {
   const started = Date.now();
   let result;
   try {
-    result = selectTests({ changed: files.length ? files : changedFiles(base), tests: testFiles() });
+    result = selectTests({ changed: files.length ? files : changedFiles(base), tests: testFiles(), conservative });
   } catch (error) {
     result = { full: true, reasons: [`selection failed: ${error.message}`], selected: [] };
   }
@@ -172,10 +183,14 @@ function main(argv) {
     console.log(`FULL RUN: ${result.total ? `all ${result.total}` : "every"} test files (analysis ${seconds} s)`);
     result.reasons.forEach((reason) => console.log(`  because ${reason}`));
   } else {
-    console.log(`Selected ${result.selected.length} of ${result.total} test files (analysis ${seconds} s): ` +
-      `${result.consumers.length} import the changes, ${result.unverifiable.length} cannot be ruled out`);
-    result.consumers.forEach((test) => console.log(test));
-    result.unverifiable.forEach(({ test, reason }) => console.log(`${test}  (${reason})`));
+    console.log(`${conservative ? "Conservative" : "Fast"} selection: ${result.selected.length} of ` +
+      `${result.total} test files (analysis ${seconds} s)`);
+    console.log(`\nIncluded, import the changes (${result.consumers.length}):`);
+    result.consumers.forEach((test) => console.log(`  ${test}`));
+    console.log(`\n${conservative ? "Included" : "NOT RUN, CI must verify"}, ` +
+      `imports cannot rule out (${result.unverifiable.length}):`);
+    result.unverifiable.forEach(({ test, reason }) => console.log(`  ${test}  (${reason})`));
+    console.log("\nA targeted run does not replace CI.");
   }
   if (!run) return 0;
 
@@ -184,6 +199,9 @@ function main(argv) {
   const outcome = spawnSync(process.execPath, [vitest, "run", ...(result.full ? [] : result.selected)],
     { stdio: "inherit" });
   console.log(`Vitest took ${((Date.now() - runStarted) / 1000).toFixed(1)} s`);
+  if (!result.full && !conservative && result.unverifiable.length) {
+    console.log(`${result.unverifiable.length} suites listed above were NOT RUN; CI must verify them.`);
+  }
   return outcome.status ?? 1;
 }
 

@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 const { selectTests } = require("../scripts/related-tests.cjs");
+const { databaseRequired } = require("../scripts/ci-test-selection.cjs");
 
 const roots: string[] = [];
 
@@ -22,7 +23,7 @@ const PROJECT = {
 };
 
 /** Selects against a throwaway project, so module resolution runs for real on this platform. */
-function select(changed: string[], extra: Record<string, string> = {}) {
+function select(changed: string[], extra: Record<string, string> = {}, conservative = false) {
   const root = mkdtempSync(join(tmpdir(), "related-tests-"));
   roots.push(root);
   const files = { ...PROJECT, ...extra };
@@ -31,7 +32,7 @@ function select(changed: string[], extra: Record<string, string> = {}) {
     writeFileSync(join(root, file), content);
   }
   const tests = Object.keys(files).filter((file) => file.endsWith(".test.ts"));
-  return selectTests({ root, changed, tests });
+  return selectTests({ root, changed, tests, conservative });
 }
 
 describe("related test selection", () => {
@@ -61,18 +62,34 @@ describe("related test selection", () => {
     ["a computed importActual", "const load = (name: string) => vi.importActual(name);", "dynamic module reference"],
     ["a source file read by path", 'import { readFileSync } from "fs"; readFileSync("src/service.ts");', "reads source files"],
     ["a spawned process", 'import { execFileSync } from "node:child_process";', "spawns processes"],
-  ])("keeps a test with %s in the selection", (_name, source, reason) => {
-    const result = select(["src/service.ts"], { "tests/blind.test.ts": source });
-    expect(result.selected).toContain("tests/blind.test.ts");
-    expect(result.selected).not.toContain("tests/unrelated.test.ts");
-    expect(result.unverifiable).toEqual([{ test: "tests/blind.test.ts", reason: expect.stringContaining(reason) }]);
+  ])("reports a test with %s and runs it only conservatively", (_name, source, reason) => {
+    const extra = { "tests/blind.test.ts": source };
+    const fast = select(["src/service.ts"], extra);
+    expect(fast.selected).toEqual(["tests/direct.test.ts", "tests/transitive.test.ts"]);
+    expect(fast.unverifiable).toEqual([{ test: "tests/blind.test.ts", reason: expect.stringContaining(reason) }]);
+    const conservative = select(["src/service.ts"], extra, true);
+    expect(conservative.selected).toContain("tests/blind.test.ts");
+    expect(conservative.selected).not.toContain("tests/unrelated.test.ts");
   });
 
-  it("does not keep a test that reads only its own temporary files", () => {
+  it("runs an importing test even when it also has a blind spot", () => {
+    const result = select(["src/service.ts"], {
+      "tests/both.test.ts": 'import "../src/service"; import "node:child_process";',
+    });
+    expect(result.selected).toContain("tests/both.test.ts");
+    expect(result.unverifiable).toEqual([]);
+  });
+
+  it("fails on an unparseable file so that the command runs everything", () => {
+    expect(() => select(["src/service.ts"], { "tests/broken.test.ts": "const = ;" }))
+      .toThrow("unparseable TypeScript");
+  });
+
+  it("does not report a test that reads only its own temporary files", () => {
     const result = select(["src/service.ts"], {
       "tests/temp.test.ts": 'import { readFileSync } from "fs"; readFileSync("out.json");',
     });
-    expect(result.selected).not.toContain("tests/temp.test.ts");
+    expect(result.unverifiable).toEqual([]);
   });
 
   it.each([
@@ -114,6 +131,38 @@ describe("related test selection", () => {
     expect(result.consumers).toEqual(expect.arrayContaining([
       "tests/fillers.command.test.ts", "tests/duskApi.memberContext.test.ts",
     ]));
+    expect(result.selected).toEqual([...result.consumers].sort());
     expect(result.selected.length).toBeLessThan(result.total / 2);
+    expect(result.unverifiable.length).toBeGreaterThan(0);
   }, 60_000);
+});
+
+describe("command failures", () => {
+  it("runs everything, never a partial selection, when the git range is unknown", () => {
+    const { execFileSync } = require("node:child_process");
+    const output = execFileSync(process.execPath, ["scripts/related-tests.cjs", "--base", "no-such-ref"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    expect(output).toContain("FULL RUN");
+    expect(output).toContain("selection failed");
+  }, 60_000);
+});
+
+describe("CI selector behaviour after sharing its parsing", () => {
+  const root = "tests/blacklistClan.postgres.test.ts";
+  const read = (source: string) => () => source;
+
+  it("keeps its verdicts for empty, persistence and unrelated changes", () => {
+    expect(databaseRequired([], [root])).toBe(true);
+    expect(databaseRequired([root], [])).toBe(true);
+    expect(databaseRequired(["src/a.ts"], [root], read('import "@prisma/client";'))).toBe(true);
+    expect(databaseRequired(["src/a.ts"], [root], read("export {};"))).toBe(false);
+  });
+
+  it.each([
+    ["const = ;", "unparseable TypeScript"],
+    ["const load = (name: string) => require(name);", "dynamic module reference"],
+    ['import "./missing";', "unresolved module"],
+  ])("still throws on %s", (source, message) => {
+    expect(() => databaseRequired(["src/a.ts"], [root], read(source))).toThrow(message);
+  });
 });
