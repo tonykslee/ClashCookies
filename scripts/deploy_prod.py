@@ -346,6 +346,8 @@ def _run_read_only_ssh_with_retries(
 def _safe_delivery_failure(error: BaseException) -> str:
     diagnostic = " ".join(str(error).split()).lower()
     reason_code = re.search(r"reason_code=([a-z0-9_.-]{1,64})", diagnostic)
+    if reason_code is not None and reason_code.group(1) in _LOCAL_DELIVERY_INPUT_REASON_CODES:
+        return f"trusted delivery sender rejected local input (reason_code={reason_code.group(1)})"
     if reason_code is not None and reason_code.group(1) in sender._RECEIVER_REASON_CODES:
         return f"trusted delivery refused (reason_code={reason_code.group(1)})"
     categories = (
@@ -361,6 +363,43 @@ def _safe_delivery_failure(error: BaseException) -> str:
         ("publication", "receiver immutable publication failed"),
     )
     return next((message for marker, message in categories if marker in diagnostic), "trusted SSH delivery was rejected")
+
+
+_LOCAL_DELIVERY_INPUT_REASON_CODES = frozenset({
+    "sender.artifact_service_zip_rejected",
+    "sender.attestation_bundle_rejected",
+    "sender.authorization_envelope_rejected",
+    "sender.verification_context_rejected",
+})
+
+
+def _validate_local_delivery_inputs(candidate: dict[str, Any], repository_root: Path, authorization_envelope: Path | None = None) -> None:
+    """Check every delivery file's custody before any receiver mutation or SSH."""
+    checks = [
+        (candidate["serviceZip"], "artifact service ZIP", sender.MAX_SERVICE_ZIP_BYTES, "sender.artifact_service_zip_rejected"),
+        (candidate["attestation"], "attestation bundle", provenance.MAX_BUNDLE_BYTES, "sender.attestation_bundle_rejected"),
+    ]
+    if authorization_envelope is not None:
+        checks.append((authorization_envelope, "authorization envelope", provenance.MAX_AUTHORIZATION_RECORD_BYTES, "sender.authorization_envelope_rejected"))
+    checks.append((candidate["contextPath"], "independent candidate verification context", sender.MAX_VERIFICATION_CONTEXT_BYTES, "sender.verification_context_rejected"))
+    for path, label, maximum, reason_code in checks:
+        try:
+            sender._assert_private_input(Path(path), repository_root, label, maximum)
+        except (sender.DeliveryError, provenance.ProvenanceError, OSError, ValueError, TypeError):
+            _fail(f"trusted delivery sender rejected local input (reason_code={reason_code})", EXIT_RECONCILIATION)
+
+
+def _deliver_candidate_over_ssh(endpoint: Any, candidate: dict[str, Any], repository_root: Path, authorization_envelope: Path) -> Any:
+    _validate_local_delivery_inputs(candidate, repository_root, authorization_envelope)
+    return sender.deliver_exact_artifact_over_ssh(
+        endpoint,
+        candidate["serviceZip"],
+        candidate["identity"],
+        repository_root,
+        attestation_bundle=candidate["attestation"],
+        authorization_envelope=authorization_envelope,
+        candidate_verification_context=candidate["contextPath"],
+    )
 
 
 def _local_digest(path: Path) -> tuple[str, int]:
@@ -1141,11 +1180,11 @@ def resolve_candidate(config: DeployConfig, workspace: Path, runner: Runner = _r
         _fail(f"exact candidate verification refused: {error}")
     identity_path = workspace / "candidate-identity.json"
     context_path = workspace / "verification-context.json"
-    identity_path.write_bytes(provenance._canonical_json(provenance._authorization_identity_payload(identity)) + b"\n")
-    context_path.write_bytes(provenance._canonical_json(context) + b"\n")
+    provenance._write_private_bytes(identity_path, provenance._canonical_json(provenance._authorization_identity_payload(identity)) + b"\n", "candidate identity")
+    provenance._write_private_bytes(context_path, provenance._canonical_json(context) + b"\n", "candidate verification context")
     identity_digest = provenance._identity_fingerprint(identity)
     verification_metadata = _verified_repository_metadata(config, candidate_run, identity, runner)
-    return {"targetSha": target_sha, "identity": identity, "identityPath": identity_path, "contextPath": context_path, "verificationContext": context, "verificationMetadata": verification_metadata, "identityDigest": identity_digest, "contextDigest": context_digest, "serviceZip": workspace / "artifact-service.zip", "attestation": workspace / "attestation-bundle.json", "selection": selection, "candidateRun": {"id": candidate_run["id"], "attempt": candidate_run["run_attempt"]}, "standardCiRun": {"id": standard_run["id"], "attempt": standard_run["run_attempt"]}, "allowlistPlan": allowlist_plan, "allowlistSha256": allowlist_sha256, "allowlistBytes": allowlist_bytes, "ciWaitSeconds": ci_wait_seconds}
+    return {"targetSha": target_sha, "identity": identity, "identityPath": identity_path, "contextPath": context_path, "verificationContext": context, "verificationMetadata": verification_metadata, "identityDigest": identity_digest, "contextDigest": context_digest, "serviceZip": workspace / "artifact-service.zip", "attestation": workspace / "attestation-bundle.json", "selection": selection, "candidateRun": {"id": candidate_run["id"], "attempt": candidate_run["run_attempt"]}, "standardCiRun": {"id": standard_run["id"], "attempt": standard_run["run_attempt"]}, "allowlistPlan": allowlist_plan, "verificationAllowlist": verification_allowlist, "allowlistSha256": allowlist_sha256, "allowlistBytes": allowlist_bytes, "ciWaitSeconds": ci_wait_seconds}
 
 
 def _confirm(prompt: str, input_fn: Callable[[str], str]) -> bool:
@@ -1317,7 +1356,7 @@ def _write_manifest(workspace: Path, manifest: dict[str, Any]) -> None:
     _write_json(workspace / "orchestration.json", manifest)
 
 
-def _prepare_authorization(provenance: Any, identity: Any, *, authorization_id: str, scope: str, verification_digest: str, destination: str | None, verification_completed_at: str | None, config: DeployConfig, workspace: Path, runner: Runner) -> Path:
+def _prepare_authorization(provenance: Any, identity: Any, *, authorization_id: str, scope: str, verification_digest: str, destination: str | None, verification_completed_at: str | None, config: DeployConfig, workspace: Path, runner: Runner, revision_allowlist: Any = None) -> Path:
     now = datetime.now(timezone.utc)
     if verification_completed_at is not None:
         verified_at = _timestamp(verification_completed_at)
@@ -1330,7 +1369,10 @@ def _prepare_authorization(provenance: Any, identity: Any, *, authorization_id: 
     envelope_path = stem.with_name(stem.name + "-envelope.json")
     # The verifier signs exactly provenance._canonical_json(record), without
     # the human-readable newline used by retained JSON evidence files.
-    record_path.write_bytes(provenance._canonical_json(record))
+    provenance._write_private_bytes(record_path, provenance._canonical_json(record), "owner authorization record")
+    # OpenSSL truncates this private pre-created file instead of creating one
+    # with umask-derived permissions.
+    provenance._write_private_bytes(signature_path, b"", "owner authorization signature")
     private_key = config.operator_path("signing_private_key")
     public_key = config.operator_path("signing_public_key")
     allowlist_path = config.operator_path("allowlist")
@@ -1341,9 +1383,10 @@ def _prepare_authorization(provenance: Any, identity: Any, *, authorization_id: 
     _require(len(signature) == 64, "owner signing returned an invalid Ed25519 signature", EXIT_AUTHORIZATION)
     envelope = provenance.assemble_owner_authorization_envelope(record, signature, str(config.local["signing_key_id"]))
     trust = provenance.AuthorizationTrustConfig(public_key, str(config.local["signing_key_id"]), str(config.local["signing_key_fingerprint"]), config.repository_root)
-    revision_allowlist = provenance.authorization_revision_allowlist_from_json(_read_json(allowlist_path, "revision allowlist"))
+    if revision_allowlist is None:
+        revision_allowlist = provenance.authorization_revision_allowlist_from_json(_read_json(allowlist_path, "revision allowlist"))
     provenance.verify_signed_authorization_record(envelope, trust, identity, revision_allowlist)
-    envelope_path.write_bytes(provenance._canonical_json(envelope) + b"\n")
+    provenance._write_private_bytes(envelope_path, provenance._canonical_json(envelope) + b"\n", "owner authorization envelope")
     return envelope_path
 
 
@@ -2822,6 +2865,7 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
             _assert_promoted_revision(config, promoted_sha, runner)
         resolve_started = time.perf_counter()
         candidate = resolve_candidate(config, workspace, runner)
+        _validate_local_delivery_inputs(candidate, config.repository_root)
         _require(promoted_sha is None or candidate["targetSha"] == promoted_sha, "this run was superseded: the selected release is not its GITHUB_SHA")
         ci_wait = float(candidate.get("ciWaitSeconds", 0.0))
         timings.add("ciWait", ci_wait)
@@ -2875,6 +2919,20 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
             _require(backup_evidence is not None, "pre-lock backup evidence is unavailable", EXIT_AUTHORIZATION)
             manifest["releaseConfirmation"] = {"status": "AUTOMATIC_GATES_PASSED", **_automatic_gates(config, candidate, expectation, backup_evidence, runner), "confirmedAt": _now_stamp()}
             _write_manifest(workspace, manifest)
+        delivery_envelope = _prepare_authorization(
+            provenance,
+            candidate["identity"],
+            authorization_id=f"delivery-{operation_id}",
+            scope="forward-release",
+            verification_digest=candidate["contextDigest"],
+            destination=config.receiver_path("destination"),
+            verification_completed_at=candidate["verificationContext"]["verificationCompletedAt"],
+            config=config,
+            workspace=workspace,
+            runner=runner,
+            revision_allowlist=candidate.get("verificationAllowlist"),
+        )
+        _validate_local_delivery_inputs(candidate, config.repository_root, delivery_envelope)
     except (DeployProdError, OSError, ValueError, KeyError) as error:
         if manifest.get("phase") != "declined":
             _record_stop(workspace, manifest, uncertain=False, reason=f"preflight refused before receiver mutation: {error}")
@@ -2910,11 +2968,6 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
         raise
     manifest.update({"phase": "receiver-policy-verified", "receiverPolicy": policy_evidence, "allowlistUpdate": {"local": local_allowlist_update, "receiver": receiver_allowlist_update}})
     _write_manifest(workspace, manifest)
-    try:
-        delivery_envelope = _prepare_authorization(provenance, candidate["identity"], authorization_id=f"delivery-{operation_id}", scope="forward-release", verification_digest=candidate["contextDigest"], destination=config.receiver_path("destination"), verification_completed_at=json.loads(candidate["contextPath"].read_text(encoding="utf-8"))["verificationCompletedAt"], config=config, workspace=workspace, runner=runner)
-    except (DeployProdError, OSError, ValueError, KeyError):
-        _record_stop(workspace, manifest, uncertain=mutation_started, reason="delivery authorization failed after receiver mutation state began" if mutation_started else "delivery authorization failed before receiver mutation")
-        raise
     manifest.update({"phase": "delivery-authorized", "deliveryAuthorization": str(delivery_envelope)})
     _write_manifest(workspace, manifest)
     try:
@@ -2936,7 +2989,7 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
     manifest.update({"phase": "receiver-expectations-published", "receiverExpectationPaths": receiver_expectations})
     _write_manifest(workspace, manifest)
     try:
-        delivery_result = sender.deliver_exact_artifact_over_ssh(_endpoint(config, sender, receiver_expectations), candidate["serviceZip"], candidate["identity"], config.repository_root, attestation_bundle=candidate["attestation"], authorization_envelope=delivery_envelope, candidate_verification_context=candidate["contextPath"])
+        delivery_result = _deliver_candidate_over_ssh(_endpoint(config, sender, receiver_expectations), candidate, config.repository_root, delivery_envelope)
     except Exception as error:
         _mark_reconciliation(workspace, manifest, "trusted delivery failed after authorization")
         _fail(f"trusted delivery failed after authorization; reconcile the exact operation: {_safe_delivery_failure(error)}", EXIT_RECONCILIATION)
