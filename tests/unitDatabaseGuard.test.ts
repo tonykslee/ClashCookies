@@ -39,6 +39,14 @@ describe("unit test database guard", () => {
     await expect(getPrismaClient().$connect()).resolves.toBeUndefined();
   });
 
+  // A reused worker keeps the first file's ESM binding of PrismaClient; re-running the setup stands in for the next file.
+  it("applies the latest setup to a PrismaClient imported before it", async () => {
+    vi.resetModules();
+    await import("./setup/databaseGuard");
+    const current = await import("./helpers/unitDatabaseGuard");
+    await expect(new PrismaClient().currentWar.findMany()).rejects.toThrow(current.UnstubbedDatabaseOperationError);
+  });
+
   it("keeps stubs working and lets a caller's own error handling run", async () => {
     await expect(prisma.playerLink.count().catch(() => -1)).resolves.toBe(-1);
     const spy = vi.spyOn(prisma.playerLink, "count").mockResolvedValue(3);
