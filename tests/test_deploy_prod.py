@@ -432,11 +432,22 @@ class DeployProdTests(unittest.TestCase):
                     deploy_prod.deploy(config, runner=lambda *args, **kwargs: deploy_prod.CommandResult(0), input_fn=lambda _prompt: "y")
 
     def test_delivery_failure_diagnostic_is_bounded_and_sanitized(self) -> None:
-        error = deploy_prod.sender.DeliveryError("receiver expectation mismatch at /private/secret and token=top-secret")
+        error = deploy_prod.sender.DeliveryError("receiver refused delivery (reason_code=receiver.expectation_rejected) at /private/secret and token=top-secret")
         diagnostic = deploy_prod._safe_delivery_failure(error)
-        self.assertEqual(diagnostic, "receiver expectation selection was rejected")
+        self.assertEqual(diagnostic, "trusted delivery refused (reason_code=receiver.expectation_rejected)")
         self.assertNotIn("/private/secret", diagnostic)
         self.assertNotIn("top-secret", diagnostic)
+
+    def test_delivery_authorization_reason_code_is_preserved_without_raw_diagnostics(self) -> None:
+        error = deploy_prod.sender.DeliveryError(
+            "receiver refused delivery (reason_code=authorization.signature_invalid) "
+            "private-key=DO-NOT-LOG /home/runner/private.pem"
+        )
+        diagnostic = deploy_prod._safe_delivery_failure(error)
+        self.assertEqual(diagnostic, "trusted delivery refused (reason_code=authorization.signature_invalid)")
+        self.assertNotIn("DO-NOT-LOG", diagnostic)
+        self.assertNotIn("private.pem", diagnostic)
+        self.assertLessEqual(len(diagnostic), 100)
 
     def test_authoritative_repository_metadata_rejects_conflict(self) -> None:
         with TemporaryDirectory() as directory:

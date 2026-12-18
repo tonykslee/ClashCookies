@@ -765,25 +765,73 @@ def _bind_operation_expectations_to_authorization(selection: dict[str, str], aut
     _require(operation_id == selection["operation_id"] and retry_key == authorization_id, "operation expectation path does not match the verified delivery authorization")
 
 
-def _safe_receiver_diagnostic(raw: bytes | str) -> str:
-    """Return one bounded, non-sensitive category for receiver diagnostics."""
+_RECEIVER_REASON_CODES = frozenset({
+    "receiver.configuration_rejected",
+    "receiver.expectation_rejected",
+    "receiver.allowlist_rejected",
+    "receiver.authorization_rejected",
+    "receiver.attestation_rejected",
+    "receiver.publication_rejected",
+    "receiver.timed_out",
+    "receiver.deadline_exceeded",
+    "receiver.rejected",
+    "authorization.key_untrusted",
+    "authorization.signature_invalid",
+    "authorization.key_fingerprint_mismatch",
+    "authorization.producer_revision_unlisted",
+    "authorization.signer_revision_unlisted",
+    "authorization.workflow_unlisted",
+    "authorization.routine_scope_forbidden",
+    "authorization.context_mismatch",
+    "authorization.context_digest_mismatch",
+    "authorization.operation_binding_mismatch",
+    "authorization.retry_binding_mismatch",
+    "authorization.expired_or_not_yet_valid",
+})
+
+
+def _receiver_reason_code(raw: bytes | str) -> str:
+    """Map private receiver exceptions to a bounded, non-sensitive reason code."""
     text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
     text = " ".join(text.split()).lower()
-    categories = (
-        ("host key", "SSH Host key verification failed"),
-        ("receiver configuration", "receiver-owned configuration rejected the request"),
-        ("expectation", "receiver expectation selection was rejected"),
-        ("allowlist", "receiver authorization allowlist rejected the request"),
-        ("authorization", "receiver authorization evidence was rejected"),
-        ("attestation", "receiver attestation verification failed"),
-        ("publication", "receiver immutable publication failed"),
-        ("timed out", "trusted SSH delivery timed out"),
-        ("deadline", "trusted SSH delivery exceeded its deadline"),
+    specific = (
+        ("authorization signing key is not the independently trusted key", "authorization.key_untrusted"),
+        ("ed25519 authorization signature is invalid", "authorization.signature_invalid"),
+        ("trusted public-key fingerprint does not match policy", "authorization.key_fingerprint_mismatch"),
+        ("authorization producer revision is not allowlisted", "authorization.producer_revision_unlisted"),
+        ("authorization signer revision is not allowlisted", "authorization.signer_revision_unlisted"),
+        ("authorization workflow is not allowlisted", "authorization.workflow_unlisted"),
+        ("routine authorization key cannot authorize this scope", "authorization.routine_scope_forbidden"),
+        ("authorization context does not match release identity", "authorization.context_mismatch"),
+        ("candidate authorization is not bound to the exact verification context bytes", "authorization.context_digest_mismatch"),
+        ("candidate authorization is not an independently approved forward authorization bound", "authorization.context_mismatch"),
+        ("operation expectation path does not match the verified delivery authorization", "authorization.operation_binding_mismatch"),
+        ("operation expectation path is not bound to a delivery authorization", "authorization.operation_binding_mismatch"),
+        ("authorization retry key must be stable and identity-bound", "authorization.retry_binding_mismatch"),
+        ("authorization is stale or not yet valid", "authorization.expired_or_not_yet_valid"),
     )
-    for marker, category in categories:
+    for marker, code in specific:
         if marker in text:
-            return category
-    return "receiver rejected the trusted delivery"
+            return code
+    categories = (
+        ("receiver-owned configuration", "receiver.configuration_rejected"),
+        ("expectation", "receiver.expectation_rejected"),
+        ("allowlist", "receiver.allowlist_rejected"),
+        ("authorization", "receiver.authorization_rejected"),
+        ("attestation", "receiver.attestation_rejected"),
+        ("publication", "receiver.publication_rejected"),
+        ("timed out", "receiver.timed_out"),
+        ("deadline", "receiver.deadline_exceeded"),
+    )
+    return next((code for marker, code in categories if marker in text), "receiver.rejected")
+
+
+def _safe_receiver_diagnostic(raw: bytes | str) -> str:
+    """Return one bounded, non-sensitive receiver reason code."""
+    text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+    match = re.search(r"reason_code=([a-z0-9_.-]{1,64})", text)
+    code = match.group(1) if match and match.group(1) in _RECEIVER_REASON_CODES else _receiver_reason_code(text)
+    return f"receiver refused delivery (reason_code={code})"
 
 
 def _safe_publication_name(identity: Any) -> str:
@@ -1742,5 +1790,7 @@ if __name__ == "__main__":
         if args.command == "receive":
             raise SystemExit(receive_command(args))
     except (DeliveryError, provenance.ProvenanceError, OSError, ValueError, BadZipFile) as error:
-        print(f"[trusted-ssh-artifact-delivery] failed: {error}", file=sys.stderr)
+        # Exception text can contain private paths or untrusted input. Emit
+        # only the fixed vocabulary; the sender preserves this code safely.
+        print(f"[trusted-ssh-artifact-delivery] refused reason_code={_receiver_reason_code(error)}", file=sys.stderr)
         raise SystemExit(1)
