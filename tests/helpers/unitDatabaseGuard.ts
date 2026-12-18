@@ -19,6 +19,11 @@ export const OPT_IN_SUITES: Readonly<Record<string, string>> = {
   "tests/warArchiveReconciliation.postgres.integration.test.ts": "WAR_ARCHIVE_TEST_DATABASE_URL",
 };
 
+/** A suite that also requires an enable flag stays refused until that flag is "1", matching its own skip rule. */
+export const OPT_IN_FLAGS: Readonly<Record<string, string>> = {
+  "tests/warArchiveReconciliation.postgres.integration.test.ts": "CC_ENABLE_WAR_ARCHIVE_POSTGRES",
+};
+
 export class UnstubbedDatabaseOperationError extends Error {
   constructor(operation: string) {
     super(
@@ -83,6 +88,8 @@ export async function verifyOptInDatabase(
   const variable = suite ? OPT_IN_SUITES[suite] : undefined;
   const value = variable ? env[variable] : undefined;
   if (!value) return null;
+  const flag = suite ? OPT_IN_FLAGS[suite] : undefined;
+  if (flag && env[flag] !== "1") return null;
 
   const refuse = (reason: string) => new Error(`Refusing the database in ${variable}: ${reason}.`);
   let url: URL;

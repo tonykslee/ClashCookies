@@ -59,6 +59,14 @@ describe("unit test database guard", () => {
     expect(Object.keys(OPT_IN_SUITES).every((file) => file.startsWith("tests/"))).toBe(true);
   });
 
+  it("needs the war-archive enable flag as well as its URL", async () => {
+    const suite = "/repo/tests/warArchiveReconciliation.postgres.integration.test.ts";
+    const marked = identityClient({ database: "disposable", marker: DISPOSABLE_DATABASE_MARKER });
+    const urlOnly = { WAR_ARCHIVE_TEST_DATABASE_URL: URL_VALUE };
+    await expect(verifyOptInDatabase(suite, urlOnly, marked)).resolves.toBeNull();
+    await expect(verifyOptInDatabase(suite, { ...urlOnly, CC_ENABLE_WAR_ARCHIVE_POSTGRES: "1" }, marked)).resolves.toBe(URL_VALUE);
+  });
+
   it.each([
     ["a remote host", "postgresql://u:secret@db.example.com/disposable", "disposable", DISPOSABLE_DATABASE_MARKER],
     ["URL parameters", `${URL_VALUE}?host=db.example.com`, "disposable", DISPOSABLE_DATABASE_MARKER],
