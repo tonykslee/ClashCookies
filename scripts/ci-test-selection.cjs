@@ -5,35 +5,52 @@ const { isBuiltin } = require("node:module");
 const { relative, resolve } = require("node:path");
 const ts = require("typescript");
 
+/** The project's compiler options for module resolution, or null when they cannot be established. */
+function compilerOptions(root) {
+  const config = ts.readConfigFile(resolve(root, "tsconfig.json"), ts.sys.readFile);
+  if (config.error) return null;
+  const { options, errors } = ts.parseJsonConfigFileContent(config.config, ts.sys, root);
+  return errors.length ? null : options;
+}
+
+/** The literal module references of one file, and whether it also has computed ones. */
+function literalImports(file, readSource) {
+  const source = ts.createSourceFile(file, readSource(file), ts.ScriptTarget.Latest, true);
+  if (source.parseDiagnostics.length) throw new Error("unparseable TypeScript");
+  const modules = ts.preProcessFile(source.text, true, true).importedFiles.map((item) => item.fileName);
+  let dynamic = false;
+  function checkDynamic(node) {
+    if (ts.isCallExpression(node) &&
+        (node.expression.kind === ts.SyntaxKind.ImportKeyword || node.expression.getText(source) === "require") &&
+        (!node.arguments.length || !ts.isStringLiteralLike(node.arguments[0]))) {
+      dynamic = true;
+    }
+    ts.forEachChild(node, checkDynamic);
+  }
+  checkDynamic(source);
+  return { source, modules, dynamic };
+}
+
+/** The literal module references of one file. Throws when they cannot all be known statically. */
+function staticImports(file, readSource) {
+  const result = literalImports(file, readSource);
+  if (result.dynamic) throw new Error("dynamic module reference");
+  return result;
+}
+
 function databaseRequired(
   changed,
   roots,
   readSource = (file) => readFileSync(file, "utf8"),
   { persistenceHeuristic = true } = {},
 ) {
-  const config = ts.readConfigFile("tsconfig.json", ts.sys.readFile);
-  if (config.error || !roots.length || !changed.length) return true;
-  const { options, errors } = ts.parseJsonConfigFileContent(config.config, ts.sys, ".");
-  if (errors.length) return true;
+  const options = compilerOptions(".");
+  if (!options || !roots.length || !changed.length) return true;
 
   const pending = roots.map((file) => resolve(file));
   const visited = new Set();
   const changedFiles = new Set(changed.map((file) => resolve(file)));
-  const inspect = (file) => {
-    const source = ts.createSourceFile(file, readSource(file), ts.ScriptTarget.Latest, true);
-    if (source.parseDiagnostics.length) throw new Error("unparseable TypeScript");
-    const modules = ts.preProcessFile(source.text, true, true).importedFiles.map((item) => item.fileName);
-    function checkDynamic(node) {
-      if (ts.isCallExpression(node) &&
-          (node.expression.kind === ts.SyntaxKind.ImportKeyword || node.expression.getText(source) === "require") &&
-          (!node.arguments.length || !ts.isStringLiteralLike(node.arguments[0]))) {
-        throw new Error("dynamic module reference");
-      }
-      ts.forEachChild(node, checkDynamic);
-    }
-    checkDynamic(source);
-    return modules;
-  };
+  const inspect = (file) => staticImports(file, readSource).modules;
 
   // New persistence paths may precede their dedicated DB regressions.
   for (const file of persistenceHeuristic ? changedFiles : []) {
@@ -95,4 +112,6 @@ if (require.main === module) {
   }
 }
 
-module.exports = { databaseRequired, postgresScenariosRequired, POSTGRES_SCENARIO_ROOTS };
+module.exports = {
+  databaseRequired, postgresScenariosRequired, POSTGRES_SCENARIO_ROOTS, compilerOptions, staticImports, literalImports,
+};
