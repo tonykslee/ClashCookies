@@ -36,10 +36,10 @@ Section 7 uses today's catalog weights to approximate the existing builder, and 
 
 Everything below was checked in a scratch PostgreSQL 16 database. The production database name is not recorded in the repository: use the one your existing read-only connection uses wherever `<db>` appears. Nothing else needs substituting. **Do not change grants, roles or the database for this.** If the preflight shows a missing `SELECT`, stop and send me the output.
 
-1. In a dedicated CMD window, open the existing tunnel and leave it running (documented in the workflow details, section 5):
+1. Before opening the tunnel, verify that `clash-ovh` resolves to the approved host/user/port in `%USERPROFILE%\.clashcookies\deploy-main.json` and that strict known-host checking is enabled. In a dedicated CMD window, open the approved tunnel and leave it running (documented in the workflow details, section 5):
 
 ```
-ssh -N -L 127.0.0.1:15432:127.0.0.1:5432 clash-vm
+ssh -N -L 127.0.0.1:15432:127.0.0.1:5432 clash-ovh
 ```
 
 2. In another CMD window, from the repository root, confirm the role and that all nine tables are readable. Expect `clashcookies_dusk_readonly` and nine rows of `t`. psql asks for the password; do not put it on the command line.
