@@ -390,6 +390,50 @@ describe("AccountRowsService", () => {
     );
   });
 
+  it.each([
+    { source: "live_refresh", expectedClan: "#CLANA", expectedObservedAt: true },
+    { source: "accounts-refresh", expectedClan: "#CLANA", expectedObservedAt: true },
+    { source: "activity_observe", expectedClan: "#CLANA", expectedObservedAt: true },
+    { source: "fwa_feed", expectedClan: "#CLANA", expectedObservedAt: false },
+  ])("uses live PlayerCurrent observation time only for supported source $source", async ({
+    source,
+    expectedClan,
+    expectedObservedAt,
+  }) => {
+    const observedAt = new Date("2026-04-20T00:00:00.000Z");
+    playerCurrentServiceMock.listPlayerCurrentByTags.mockResolvedValue(
+      new Map([
+        [
+          "#PYLQ0289",
+          {
+            playerTag: "#PYLQ0289",
+            playerName: "Observed Alpha",
+            currentClanTag: "#CLANA",
+            currentClanName: "Clan A",
+            lastFetchedAt: observedAt,
+            lastSource: source,
+          },
+        ],
+      ]),
+    );
+    prismaMock.trackedClan.findMany.mockResolvedValue([
+      { tag: "#CLANA", name: "Clan A" },
+    ]);
+
+    const rows = await buildAccountsRows({
+      guildId: "guild-1",
+      linkedNameByTag: new Map([ ["#PYLQ0289", "Observed Alpha"] ]),
+      tags: ["#PYLQ0289"],
+      includeObservations: true,
+    });
+
+    expect(rows[0]).toMatchObject({
+      clanTag: expectedClan,
+      clanState: "known",
+      observedAt: { clan: expectedObservedAt ? observedAt : null },
+    });
+  });
+
   it("uses the freshest current FWA membership row during a transient cross-clan overlap", async () => {
     playerCurrentServiceMock.listPlayerCurrentByTags.mockResolvedValue(
       new Map([
