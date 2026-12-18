@@ -24,7 +24,7 @@ MAX_COMMAND_SECONDS = 120
 CONNECT_TIMEOUT_SECONDS = 10
 # Failure evidence: diagnostic run 50181883265 on main 3985edc67a174b51b61066d2b74a2107514e4460.
 # The source digest intentionally pins the updated shared read-only SSH retry path.
-REVIEWED_DEPLOY_PROD_SHA256 = "5ae722398c34b10ffe8d033f2bea5c47220a488c4f38ff6357f1b2b5abacf3f0"
+REVIEWED_DEPLOY_PROD_SHA256 = "33c6a840c39032691d6b86c020047935f2ad4d64c1a49d9e8b826a8132d86784"
 
 
 def _git_blob_sha(path: Path) -> str:

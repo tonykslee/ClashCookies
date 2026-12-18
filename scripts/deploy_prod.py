@@ -2526,15 +2526,28 @@ def _revalidate_backup_under_ownership(config: DeployConfig, expected: dict[str,
     _require(current == expected, "the receiver backup run changed after its off-host object was verified; restart preflight", EXIT_AUTHORIZATION)
 
 
-def _assert_host_admission(config: DeployConfig, candidate: dict[str, Any], runner: Runner) -> None:
+def _assert_host_admission(
+    config: DeployConfig,
+    candidate: dict[str, Any],
+    runner: Runner,
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
     """Run the installed wrapper's own admission policy, only after proving its bytes."""
     pin = _workflow_parity_pins(config, candidate["targetSha"], runner)["wrapper_sha256"]
     command = f'set -eu; test "$(sha256sum -- "$HOME/deploy-prod.sh" | cut -d" " -f1)" = {shlex.quote(pin)}; CC_DEPLOY_ADMISSION_ONLY=1 exec "$HOME/deploy-prod.sh"'
     result = _run_read_only_ssh_with_retries(
         lambda: runner([*_ssh_args(config, connect_timeout_seconds=READ_ONLY_SSH_CONNECT_TIMEOUT_SECONDS), command], cwd=config.repository_root, timeout=120, input_text=""),
         label="production host admission-only probe",
+        sleep_fn=sleep_fn,
+        clock=clock,
     )
     reason = re.search(r"resource_admission=denied reason=([a-z_]+)", result.stdout + result.stderr)
+    if result.returncode != 0 and reason:
+        _fail(f"production host resource admission refused: {reason[1]}", EXIT_AUTHORIZATION)
+    if result.returncode != 0:
+        _fail(_safe_ssh_failure("production host admission-only probe", result), EXIT_RECONCILIATION)
     _require(result.returncode == 0 and "resource_admission=approved" in result.stdout + result.stderr, "production host resource admission refused: " + (reason[1] if reason else "admission probe did not complete"), EXIT_AUTHORIZATION)
 
 
