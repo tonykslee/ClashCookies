@@ -79,7 +79,7 @@ describe("AccountDisplayService", () => {
     );
 
     expect(text).toBe(
-      "<:badge:1> <:badge:2> <:th16:116> [Displayed Alpha](<https://link.clashofclans.com/en/?action=OpenPlayerProfile&tag=PYLQ0289>) :crown: `#PYLQ0289` - 210k · Clan UNKNOWN",
+      "<:badge:1> <:badge:2> <:th16:116> [Displayed Alpha](<https://link.clashofclans.com/en/?action=OpenPlayerProfile&tag=PYLQ0289>) :crown: `#PYLQ0289` - 210k",
     );
   });
 
@@ -105,6 +105,36 @@ describe("AccountDisplayService", () => {
 
     expect(text).toContain("`#PYLQ0289` - 210k · C63+/S31/A118+");
     expect(text.match(/OpenPlayerProfile/g)).toHaveLength(1);
+  });
+
+  it("adds clan age only when the caller opts into the account-specific suffix", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-04-20T00:30:00.000Z"));
+    const entry = {
+      tag: "#PYLQ0289",
+      name: "Displayed Alpha",
+      repBadgeTokens: [],
+      townHall: 16,
+      weight: null,
+      weightSource: null,
+      clanTag: "#CURR1",
+      clanName: "Current Clan",
+      clanRole: null,
+      clanState: "known" as const,
+      isTrackedFwaClan: true,
+      trackedClanSortOrder: 0,
+      observedAt: {
+        townHall: null,
+        clan: new Date("2026-04-20T00:29:00.000Z"),
+        weight: null,
+      },
+    };
+    const withoutSuffix = buildAccountDisplayRowText(entry, new Map());
+    const withSuffix = buildAccountDisplayRowText(entry, new Map(), { includeClanObservationAge: true });
+
+    expect(withoutSuffix).not.toContain("Clan");
+    expect(withSuffix).toContain("Clan 1m");
+    vi.useRealTimers();
   });
 
   it("combines canonical account rows with rep badges", async () => {

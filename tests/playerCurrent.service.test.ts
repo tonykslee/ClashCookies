@@ -178,6 +178,48 @@ describe("PlayerCurrentService", () => {
     expect(cocService.getPlayerRaw).not.toHaveBeenCalled();
   });
 
+  it("does not date snapshot-hydrated clan membership with an incomplete live source timestamp", async () => {
+    prismaMock.playerCurrent.findMany.mockResolvedValue([
+      makeCurrentRow({
+        currentClanTag: null,
+        currentClanName: null,
+        lastSeenAt: null,
+        lastFetchedAt: null,
+        lastSource: "activity_observe",
+      }),
+    ]);
+    (todoSnapshotService.listSnapshotsByPlayerTags as any).mockResolvedValueOnce([
+      {
+        playerTag: "#PQL0289",
+        playerName: "Snapshot Player",
+        townHall: 15,
+        clanTag: "#2QG2C08UP",
+        clanName: "Snapshot Clan",
+        updatedAt: new Date("2026-04-19T00:00:00.000Z"),
+        lastUpdatedAt: new Date("2026-04-20T00:00:00.000Z"),
+      },
+    ]);
+    prismaMock.playerCurrent.updateMany.mockResolvedValue({ count: 0 });
+    prismaMock.playerCurrent.createMany.mockResolvedValue({ count: 0 });
+
+    const resolved = await playerCurrentService.resolveCurrentPlayersForTags({
+      playerTags: ["#PQL0289"],
+      requireFields: ["currentClanTag"],
+    });
+
+    const updateData = prismaMock.playerCurrent.updateMany.mock.calls[0][0].data;
+    expect(updateData).toMatchObject({
+      currentClanTag: "#2QG2C08UP",
+      lastFetchedAt: null,
+      lastSource: "activity_observe",
+    });
+    expect(resolved.get("#PQL0289")).toMatchObject({
+      currentClanTag: null,
+      lastFetchedAt: null,
+      lastSource: "activity_observe",
+    });
+  });
+
   it("persists live town hall even when the live player has no clan tag", async () => {
     prismaMock.playerCurrent.findMany.mockResolvedValueOnce([]);
     prismaMock.fwaPlayerCatalog.findMany.mockResolvedValueOnce([]);

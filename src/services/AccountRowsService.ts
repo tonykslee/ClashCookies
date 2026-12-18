@@ -1,9 +1,7 @@
 import { prisma } from "../prisma";
 import { resolveEffectivePlayerWeight } from "../helper/effectiveWeightResolution";
-import {
-  isAuthoritativeLivePlayerCurrentSource,
-  playerCurrentService,
-} from "./PlayerCurrentService";
+import { isAuthoritativeLivePlayerCurrentSource } from "./PlayerCurrentFreshness";
+import { playerCurrentService } from "./PlayerCurrentService";
 import { listOpenDeferredWeightsByClanAndPlayerTags } from "./WeightInputDefermentService";
 import { normalizeClashTagInput } from "../helper/clashTag";
 
@@ -307,11 +305,11 @@ export async function buildAccountsRows(input: {
       clanState,
       // PlayerCurrent can combine fields from different observations. Activity's
       // lastSeenAt describes activity, so neither supplies clan observation time.
-      clanObservedAt: resolveDisplayedClanObservedAt({
+      clanObservedAt: input.includeObservations ? resolveDisplayedClanObservedAt({
         clanState,
         preferredTrackedMemberRow,
         playerCurrent,
-      }),
+      }) : null,
       preferredMemberRow,
       fwaCatalogRow,
       playerCurrentWeight: normalizePositiveInteger(playerCurrent?.currentWeight),

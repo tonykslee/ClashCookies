@@ -124,7 +124,7 @@ function buildAccountGroupBlockLines(
   ];
 
   for (const entry of group.entries) {
-    lines.push(buildAccountDisplayRowText(entry, townHallEmojiByLevel));
+    lines.push(buildAccountDisplayRowText(entry, townHallEmojiByLevel, { includeClanObservationAge: true }));
   }
 
   return lines;

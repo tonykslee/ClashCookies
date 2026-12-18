@@ -90,13 +90,15 @@ function formatClanObservationAge(entry: AccountDisplayRow, now = new Date()): s
 export function buildAccountDisplayRowText(
   entry: AccountDisplayRow,
   townHallEmojiByLevel: AccountDisplayEmojiMap,
+  options: { includeClanObservationAge?: boolean } = {},
 ): string {
   const crown = entry.clanRole ? " :crown:" : "";
   const playerLink = buildPlayerProfileMarkdownLink(entry.name, entry.tag);
   const badgePrefix =
     entry.repBadgeTokens.length > 0 ? `${entry.repBadgeTokens.join(" ")} ` : "";
   const tenureSuffix = entry.tenureLabel ? ` · ${entry.tenureLabel}` : "";
-  return `${badgePrefix}${renderTownHallIcon(entry.townHall, townHallEmojiByLevel)} ${playerLink}${crown} \`${entry.tag}\` - ${formatCompactWeightK(entry.weight)}${tenureSuffix} · ${formatClanObservationAge(entry)}`;
+  const clanAgeSuffix = options.includeClanObservationAge ? ` · ${formatClanObservationAge(entry)}` : "";
+  return `${badgePrefix}${renderTownHallIcon(entry.townHall, townHallEmojiByLevel)} ${playerLink}${crown} \`${entry.tag}\` - ${formatCompactWeightK(entry.weight)}${tenureSuffix}${clanAgeSuffix}`;
 }
 
 /** Purpose: combine canonical persisted account rows with display-only rep badge tokens. */
