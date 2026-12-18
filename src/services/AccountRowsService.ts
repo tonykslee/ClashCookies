@@ -1,9 +1,7 @@
 import { prisma } from "../prisma";
 import { resolveEffectivePlayerWeight } from "../helper/effectiveWeightResolution";
-import {
-  isAuthoritativeLivePlayerCurrentSource,
-  playerCurrentService,
-} from "./PlayerCurrentService";
+import { isAuthoritativeLivePlayerCurrentSource } from "./PlayerCurrentFreshness";
+import { playerCurrentService } from "./PlayerCurrentService";
 import { listOpenDeferredWeightsByClanAndPlayerTags } from "./WeightInputDefermentService";
 import { normalizeClashTagInput } from "../helper/clashTag";
 
@@ -124,6 +122,23 @@ function resolveAccountClanState(input: {
   if (isAuthoritativeLivePlayerCurrentSource(input.playerCurrent?.lastSource)) return "no_clan";
   if (activityClanTag) return "known";
   return "unknown";
+}
+
+function resolveDisplayedClanObservedAt(input: {
+  clanState: "known" | "no_clan" | "unknown";
+  preferredTrackedMemberRow: FwaClanMemberCurrentRow | null;
+  playerCurrent: PlayerCurrentSnapshot | null;
+}): Date | null {
+  if (input.preferredTrackedMemberRow) return input.preferredTrackedMemberRow.sourceSyncedAt;
+  if (
+    input.clanState !== "unknown" &&
+    isAuthoritativeLivePlayerCurrentSource(input.playerCurrent?.lastSource)
+  ) {
+    return input.playerCurrent?.lastFetchedAt ?? null;
+  }
+  // PlayerActivity has no membership-observation timestamp. Its lastSeenAt is
+  // activity evidence, not proof of when the displayed clan was observed.
+  return null;
 }
 
 /** Purpose: build consistent account rows from persisted player/clan state. */
@@ -290,7 +305,11 @@ export async function buildAccountsRows(input: {
       clanState,
       // PlayerCurrent can combine fields from different observations. Activity's
       // lastSeenAt describes activity, so neither supplies clan observation time.
-      clanObservedAt: preferredTrackedMemberRow?.sourceSyncedAt ?? null,
+      clanObservedAt: input.includeObservations ? resolveDisplayedClanObservedAt({
+        clanState,
+        preferredTrackedMemberRow,
+        playerCurrent,
+      }) : null,
       preferredMemberRow,
       fwaCatalogRow,
       playerCurrentWeight: normalizePositiveInteger(playerCurrent?.currentWeight),
