@@ -7,6 +7,7 @@ import { blacklistClanService } from "../src/services/BlacklistClanService";
  * BLACKLIST_REGISTRY_PG_TEST_URL names a loopback database matching
  * `blacklist_registry_test[_suffix]`, marked `clashcookies:disposable-test-database`,
  * that already has the Prisma schema:
+ *   psql -d <database> -c "COMMENT ON DATABASE <database> IS 'clashcookies:disposable-test-database'"
  *   DATABASE_URL=<url> npx prisma db push --skip-generate
  *   BLACKLIST_REGISTRY_PG_TEST_URL=<url> npx vitest run tests/blacklistClan.postgres.test.ts
  * The suite verifies this database marker before making any fixture changes.

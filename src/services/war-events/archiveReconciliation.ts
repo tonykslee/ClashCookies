@@ -193,11 +193,12 @@ export class WarArchiveReconciliationService {
         ORDER BY "warId"
         LIMIT 2
       `);
-      if (staged.length !== 1 || !Number.isInteger(Number(staged[0]?.warId))) {
+      const stagedWarId = Number(staged[0]?.warId);
+      if (staged.length !== 1 || !Number.isInteger(stagedWarId) || stagedWarId <= 0) {
         this.warn(`durable archive obligation unavailable reason=war_id_unresolved clan=${clanTag} opponent=${opponentTag} war_start=${input.warStartTime.toISOString()}`);
         throw new Error("war ID unresolved; archive evidence remains pending");
       }
-      warId = Math.trunc(Number(staged[0].warId));
+      warId = Math.trunc(stagedWarId);
     }
     const where = {
       warId_clanTag_eventType: {
