@@ -81,6 +81,19 @@ one bounded read-only marker/history inspection and reports confirmed absence,
 retained state, or unknown state. It never repeats the mutating cleanup; retained
 or unknown state requires owner reconciliation.
 
+The release runner applies one bounded SSH retry policy only to verified
+read-only incumbent inspection, receiver policy inspection, backup status,
+admission-only, and pre-mutation marker reconciliation probes. It retries an
+explicit pre-authentication TCP connection refusal or connect timeout at most
+twice, after 1s and 2s, with a 10s connect cap and a 35s retry deadline. Ambiguous
+SSH exit 255, execution timeout, host-key or authentication rejection,
+malformed/denied evidence, and every mutation remain non-retryable. These retries
+do not replace or relax any freshness, identity, parity, ownership, or
+post-mutation reconciliation gate. The manual main-only SSH diagnostic runs
+these same probe helpers and emits per-attempt phase, elapsed time, and
+sanitized result; it marks recovered transient failures separately from
+exhaustion.
+
 Manual and automatic releases both create `.release-in-flight` under
 `receiver.activation_request_root` before the first receiver change and remove
 it only after verified success or a stop that changed nothing. While it exists,
