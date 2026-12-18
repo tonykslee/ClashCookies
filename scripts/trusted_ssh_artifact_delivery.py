@@ -775,6 +775,7 @@ _RECEIVER_REASON_CODES = frozenset({
     "receiver.timed_out",
     "receiver.deadline_exceeded",
     "receiver.rejected",
+    "transport.host_key_rejected",
     "authorization.key_untrusted",
     "authorization.signature_invalid",
     "authorization.key_fingerprint_mismatch",
@@ -795,6 +796,7 @@ def _receiver_reason_code(raw: bytes | str) -> str:
     text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
     text = " ".join(text.split()).lower()
     specific = (
+        ("host key verification failed", "transport.host_key_rejected"),
         ("authorization signing key is not the independently trusted key", "authorization.key_untrusted"),
         ("ed25519 authorization signature is invalid", "authorization.signature_invalid"),
         ("trusted public-key fingerprint does not match policy", "authorization.key_fingerprint_mismatch"),

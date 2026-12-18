@@ -233,6 +233,7 @@ class TrustedSshDeliveryTests(unittest.TestCase):
             ("authorization producer revision is not allowlisted: deadbeef", "authorization.producer_revision_unlisted"),
             ("routine authorization key cannot authorize this scope: activation-recovery", "authorization.routine_scope_forbidden"),
             ("candidate authorization is not bound to the exact verification context bytes: hash=secret", "authorization.context_digest_mismatch"),
+            ("Host key verification failed for ssh.example: /private/key", "transport.host_key_rejected"),
             ("unexpected private key /home/user/key.pem and token=secret", "receiver.rejected"),
         )
         for raw, expected in cases:
@@ -778,7 +779,7 @@ class TrustedSshDeliveryTests(unittest.TestCase):
             endpoint = delivery.SshDeliveryEndpoint("127.0.0.1", getpass.getuser(), known_hosts, identity_file, str(root / "publication"), "/tmp/repo", "/tmp/receiving", str(root / "publication"), "/tmp/identity.json", "/tmp/trusted-root", "/tmp/expectation", remote_attestation_cli="/tmp/gh-network-disabled", port=22, execution_timeout_seconds=1)
             old_path = os.environ.get("PATH", "")
             with patch.dict(os.environ, {"PATH": str(root) + os.pathsep + old_path}):
-                for mode, expected_error in (("silent", "timed out"), ("excessive", "output exceeds"), ("disconnect", "stream failed"), ("hostkey", "Host key verification failed")):
+                for mode, expected_error in (("silent", "timed out"), ("excessive", "output exceeds"), ("disconnect", "stream failed"), ("hostkey", "reason_code=transport.host_key_rejected")):
                     with self.subTest(mode=mode), patch.dict(os.environ, {"FAKE_SSH_MODE": mode}):
                         with self.assertRaisesRegex(delivery.DeliveryError, expected_error):
                             delivery._ssh_stream(endpoint, checkout, header, [("artifact-service.zip", artifact, artifact.stat().st_size)], delivery.DeliveryLimits(max_subprocess_output_bytes=1024))
@@ -2271,6 +2272,7 @@ module.prepare_immutable_runtime(**args)
                 lost_record = json.loads(json.dumps(authorization_record))
                 lost_record["authorization"]["authorization_id"] = "candidate-ssh-lost-ack"
                 lost_record["authorization"]["retry_key"] = "candidate-ssh-lost-ack"
+                lost_record["authorization"]["signing_key_id"] = "candidate-test-key"
                 lost_record["authorization"]["destination"] = str(lost_publication)
                 lost_record_path = material / "lost-ack-record.json"
                 lost_signature_path = material / "lost-ack-record.sig"
@@ -2302,7 +2304,7 @@ module.prepare_immutable_runtime(**args)
                 drop_ssh.write_text(f"#!/bin/sh\n{shlex.quote(real_ssh)} \"$@\" >/dev/null\nstatus=$?\nif [ \"$status\" -eq 0 ]; then\n  printf '%s\\n' 'synthetic acknowledgment loss after successful receiver execution' >&2\n  exit 75\nfi\nexit \"$status\"\n", encoding="utf-8")
                 drop_ssh.chmod(0o700)
                 with patch.dict(os.environ, {"PATH": str(drop_directory) + os.pathsep + os.environ["PATH"]}):
-                    with self.assertRaisesRegex(delivery.DeliveryError, "receiver rejected the trusted delivery") as loss:
+                    with self.assertRaisesRegex(delivery.DeliveryError, "reason_code=receiver.authorization_rejected") as loss:
                         lost_deliver()
                     self.assertNotIn("synthetic acknowledgment loss after successful receiver execution", str(loss.exception))
                 lost_publication_path = lost_publication / f"release-{delivery._identity_digest(candidate_identity)}"
