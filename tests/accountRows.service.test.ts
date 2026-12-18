@@ -326,6 +326,7 @@ describe("AccountRowsService", () => {
       guildId: "guild-1",
       linkedNameByTag: new Map([["#PYLQ0289", "Moved Alpha"]]),
       tags: ["#PYLQ0289"],
+      includeObservations: true,
     });
 
     expect(rows[0]).toEqual(
@@ -336,6 +337,7 @@ describe("AccountRowsService", () => {
         clanState: "known",
         isTrackedFwaClan: true,
         trackedClanSortOrder: 1,
+        observedAt: expect.objectContaining({ clan: new Date("2026-04-20T00:00:00.000Z") }),
       }),
     );
     expect(prismaMock.trackedClan.findMany).toHaveBeenCalledWith({
@@ -357,6 +359,7 @@ describe("AccountRowsService", () => {
             currentClanTag: null,
             currentClanName: null,
             currentWeight: null,
+            lastFetchedAt: new Date("2026-04-20T00:00:00.000Z"),
             lastSource: "activity_observe",
           },
         ],
@@ -373,6 +376,7 @@ describe("AccountRowsService", () => {
       guildId: "guild-1",
       linkedNameByTag: new Map([["#PYLQ0289", "Clanless Alpha"]]),
       tags: ["#PYLQ0289"],
+      includeObservations: true,
     });
 
     expect(rows[0]).toEqual(
@@ -381,6 +385,7 @@ describe("AccountRowsService", () => {
         clanName: null,
         clanState: "no_clan",
         isTrackedFwaClan: false,
+        observedAt: expect.objectContaining({ clan: new Date("2026-04-20T00:00:00.000Z") }),
       }),
     );
   });

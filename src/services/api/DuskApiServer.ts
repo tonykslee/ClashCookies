@@ -9,6 +9,11 @@ import { dozzleLog } from "../../helper/dozzleLogger";
 import { isMirrorPollingMode } from "../PollingModeService";
 import { TelemetryIngestService } from "../telemetry/ingest";
 import { ApiError, ApiErrorCode } from "./apiError";
+import {
+  BLACKLIST_REGISTRY_PATH,
+  buildBlacklistRegistryResponse,
+  type BlacklistRegistryReader,
+} from "./blacklistRegistryResource";
 import { buildCommandsResponse, CommandsResponse } from "./commandsResource";
 import {
   buildFwaLayoutsResponse,
@@ -40,6 +45,7 @@ const MAX_KEYS = 4;
 const MAX_HEADER_BYTES = 8 * 1024;
 const MAX_CONNECTIONS = 64;
 const RATE_WINDOW_MS = 60_000;
+const BLACKLIST_CREDENTIAL = /^[A-Za-z0-9_-]{43}$/;
 
 export type DuskApiConfig = {
   enabled: boolean;
@@ -69,7 +75,7 @@ export const DUSK_API_DEFAULT_LIMITS: DuskApiLimits = {
 export type DuskApiRequestLog = {
   requestId: string;
   route:
-    | "commands" | "fwa_layouts" | "clans" | "members_me"
+    | "commands" | "fwa_layouts" | "blacklist_clans" | "clans" | "members_me"
     | "clan_members" | "rosters" | "roster_detail"
     | "cwl_rotation" | "cwl_round" | "cwl_participants" | "fwa_weight_health" | "unmatched";
   status: number;
@@ -80,6 +86,9 @@ export type DuskApiRequestLog = {
 
 export type DuskApiDependencies = {
   keys: string[];
+  /** A dedicated bearer accepted only by the complete blacklist registry snapshot route. */
+  blacklistRegistryKey?: string;
+  blacklistRegistryReader?: BlacklistRegistryReader;
   /** The registered commands, supplied by the entry point so services never import command code. */
   commands: readonly Command[];
   limits?: Partial<DuskApiLimits>;
@@ -126,6 +135,20 @@ export function resolveDuskApiConfigFromEnv(env: NodeJS.ProcessEnv): DuskApiConf
     keys,
     problem,
   };
+}
+
+/** Purpose: keep the browser credential independent from all existing general and member secrets. */
+export function resolveBlacklistRegistryCredentialFromEnv(
+  env: NodeJS.ProcessEnv,
+  generalKeys: readonly string[],
+): string | null | "invalid_config" {
+  const key = env.DUSK_API_BLACKLIST_READ_KEY;
+  if (key === undefined) return null;
+  if (
+    !BLACKLIST_CREDENTIAL.test(key) || generalKeys.includes(key) ||
+    key === env.DUSK_MEMBER_API_KEY || key === env.DUSK_MEMBER_API_SIGNING_SECRET
+  ) return "invalid_config";
+  return key;
 }
 
 /** Purpose: compare credentials as fixed-length digests so timing does not reveal key content. */
@@ -182,6 +205,11 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
   const keyCounters = keyDigests.map(() => createWindowCounter(limits.requestsPerMinute, now));
   const failedAuthCounter = createWindowCounter(limits.failedAuthPerMinute, now);
   const memberContext = dependencies.memberContext;
+  const blacklistRegistryKeyDigest = dependencies.blacklistRegistryKey
+    ? digest(dependencies.blacklistRegistryKey)
+    : null;
+  const blacklistRegistryRateLimit = createWindowCounter(limits.requestsPerMinute, now);
+  const blacklistRegistryFailedAuth = createWindowCounter(limits.failedAuthPerMinute, now);
   const memberAuthorization = memberContext && !dependencies.keys.includes(memberContext.config.key) ? {
     keyDigest: digest(memberContext.config.key),
     rateLimit: createWindowCounter(limits.requestsPerMinute, now),
@@ -324,6 +352,23 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
     enforceRateLimit(keyCounters[keyIndex]());
   }
 
+  /** Purpose: authorize this one browser-facing route without accepting any other API credential. */
+  function authorizeBlacklistRegistry(request: IncomingMessage): void {
+    const match = /^Bearer ([\x21-\x7e]+)$/i.exec(request.headers.authorization ?? "");
+    const presented = match ? digest(match[1]) : null;
+    if (
+      request.headersDistinct.authorization?.length !== 1 ||
+      !blacklistRegistryKeyDigest || !presented ||
+      !timingSafeEqual(blacklistRegistryKeyDigest, presented)
+    ) {
+      enforceRateLimit(blacklistRegistryFailedAuth());
+      throw new ApiError(401, "unauthorized", "A valid registry credential is required.", {
+        "WWW-Authenticate": "Bearer",
+      });
+    }
+    enforceRateLimit(blacklistRegistryRateLimit());
+  }
+
   /** Purpose: run one read under the concurrency cap and response deadline. */
   async function runBounded<T>(work: () => Promise<T>): Promise<T> {
     if (inFlight >= limits.maxConcurrent) {
@@ -378,58 +423,74 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
         throw new ApiError(413, "payload_too_large", "Request bodies are not accepted.");
       }
       const pathname = target.split("?")[0];
-      const isMemberRoute = pathname === MEMBER_CONTEXT_PATH;
-      const restrictedRoute =
-        (memberContext?.rosterRoleIds?.length ? matchRosterRoute(pathname) : null) ??
-        (memberContext?.cwlRoleIds?.length ? matchCwlRoute(pathname) : null) ??
-        (memberContext?.weightHealthRoleIds?.length ? matchFwaWeightHealthRoute(pathname) : null);
-      if (isMemberRoute) route = "members_me";
-      if (restrictedRoute) route = restrictedRoute.name;
-      authorize(request, isMemberRoute || restrictedRoute !== null);
-      if ((isMemberRoute || restrictedRoute) && memberContext && memberAuthorization) {
+      if (pathname === BLACKLIST_REGISTRY_PATH) {
+        route = "blacklist_clans";
+        authorizeBlacklistRegistry(request);
         if (request.method !== "GET") {
           throw new ApiError(405, "method_not_allowed", "Only GET is supported.", { Allow: "GET" });
-        }
-        const tokens = request.headersDistinct[MEMBER_IDENTITY_HEADER.toLowerCase()];
-        const userId = memberAuthorization.verifyIdentity(
-          tokens?.length === 1 ? tokens[0] : undefined,
-          now(),
-          restrictedRoute?.disclosure === "fwa_weight_health" ? FWA_WEIGHT_HEALTH_IDENTITY_SCOPE : restrictedRoute ? ROSTER_IDENTITY_SCOPE : undefined,
-        );
-        if (!userId) rejectAuthentication();
-        if (restrictedRoute) {
-          const params = new URLSearchParams(target.slice(pathname.length));
-          body = `${JSON.stringify(await readForApprovedMember(restrictedRoute, params, userId))}\n`;
-        } else {
-          const cursor = createMemberCursor(memberContext.config, userId);
-          const after = cursor.decode(target);
-          const result = await runBounded(() => buildMemberContextResponse({
-            guildId: memberContext.config.guildId,
-            roleIds: memberContext.config.roleIds,
-            userId,
-            now,
-            after,
-            encodeCursor: cursor.encode,
-          }, memberContext.readers));
-          if (result.discord.status === "unavailable") unavailableSources.push("discord");
-          if (result.links.status === "unavailable") unavailableSources.push("links");
-          else if (result.links.profilesStatus === "unavailable") unavailableSources.push("profiles");
-          body = `${JSON.stringify(result)}\n`;
-        }
-      } else {
-        if (!target.startsWith("/")) {
-          throw new ApiError(400, "invalid_request", "The request target must be a path.");
         }
         const url = new URL(`http://localhost${target}`);
-        const matched = Object.prototype.hasOwnProperty.call(routes, url.pathname)
-          ? routes[url.pathname as keyof typeof routes]
-          : null;
-        if (!matched) throw new ApiError(404, "not_found", "Unknown API route.");
-        route = matched.name;
-        if (request.method !== "GET") {
-          throw new ApiError(405, "method_not_allowed", "Only GET is supported.", { Allow: "GET" });
+        if ([...url.searchParams.keys()].length > 0) {
+          throw new ApiError(400, "invalid_request", "This endpoint takes no query parameters.");
         }
-        body = `${JSON.stringify(await runBounded(matched.prepare(url.searchParams)))}\n`;
+        body = `${JSON.stringify(await runBounded(() => buildBlacklistRegistryResponse(
+          now,
+          dependencies.blacklistRegistryReader,
+        )))}\n`;
+      } else {
+        const isMemberRoute = pathname === MEMBER_CONTEXT_PATH;
+        const restrictedRoute =
+          (memberContext?.rosterRoleIds?.length ? matchRosterRoute(pathname) : null) ??
+          (memberContext?.cwlRoleIds?.length ? matchCwlRoute(pathname) : null) ??
+          (memberContext?.weightHealthRoleIds?.length ? matchFwaWeightHealthRoute(pathname) : null);
+        if (isMemberRoute) route = "members_me";
+        if (restrictedRoute) route = restrictedRoute.name;
+        authorize(request, isMemberRoute || restrictedRoute !== null);
+        if ((isMemberRoute || restrictedRoute) && memberContext && memberAuthorization) {
+          if (request.method !== "GET") {
+            throw new ApiError(405, "method_not_allowed", "Only GET is supported.", { Allow: "GET" });
+          }
+          const tokens = request.headersDistinct[MEMBER_IDENTITY_HEADER.toLowerCase()];
+          const userId = memberAuthorization.verifyIdentity(
+            tokens?.length === 1 ? tokens[0] : undefined,
+            now(),
+            restrictedRoute?.disclosure === "fwa_weight_health" ? FWA_WEIGHT_HEALTH_IDENTITY_SCOPE : restrictedRoute ? ROSTER_IDENTITY_SCOPE : undefined,
+          );
+          if (!userId) rejectAuthentication();
+          if (restrictedRoute) {
+            const params = new URLSearchParams(target.slice(pathname.length));
+            body = `${JSON.stringify(await readForApprovedMember(restrictedRoute, params, userId))}\n`;
+          } else {
+            const cursor = createMemberCursor(memberContext.config, userId);
+            const after = cursor.decode(target);
+            const result = await runBounded(() => buildMemberContextResponse({
+              guildId: memberContext.config.guildId,
+              roleIds: memberContext.config.roleIds,
+              userId,
+              now,
+              after,
+              encodeCursor: cursor.encode,
+            }, memberContext.readers));
+            if (result.discord.status === "unavailable") unavailableSources.push("discord");
+            if (result.links.status === "unavailable") unavailableSources.push("links");
+            else if (result.links.profilesStatus === "unavailable") unavailableSources.push("profiles");
+            body = `${JSON.stringify(result)}\n`;
+          }
+        } else {
+          if (!target.startsWith("/")) {
+            throw new ApiError(400, "invalid_request", "The request target must be a path.");
+          }
+          const url = new URL(`http://localhost${target}`);
+          const matched = Object.prototype.hasOwnProperty.call(routes, url.pathname)
+            ? routes[url.pathname as keyof typeof routes]
+            : null;
+          if (!matched) throw new ApiError(404, "not_found", "Unknown API route.");
+          route = matched.name;
+          if (request.method !== "GET") {
+            throw new ApiError(405, "method_not_allowed", "Only GET is supported.", { Allow: "GET" });
+          }
+          body = `${JSON.stringify(await runBounded(matched.prepare(url.searchParams)))}\n`;
+        }
       }
     } catch (error) {
       const failure =
@@ -545,7 +606,16 @@ export function startDuskApiServer(
         weightHealthRoleIds: roleIdsFor("DUSK_API_WEIGHT_HEALTH_ROLE_IDS", "weight_health_access_disabled", memberConfig.guildId),
       }
     : undefined;
-  const server = createDuskApiServer({ keys: config.keys, commands, memberContext });
+  const blacklistRegistryKey = resolveBlacklistRegistryCredentialFromEnv(env, config.keys);
+  if (blacklistRegistryKey === "invalid_config") {
+    dozzleLog.warn("[dusk-api] event=blacklist_registry_disabled reason=invalid_config");
+  }
+  const server = createDuskApiServer({
+    keys: config.keys,
+    commands,
+    memberContext,
+    blacklistRegistryKey: blacklistRegistryKey === "invalid_config" ? undefined : blacklistRegistryKey ?? undefined,
+  });
   server.on("error", (error: NodeJS.ErrnoException) => {
     dozzleLog.error(`[dusk-api] event=listener_error code=${error.code ?? "unknown"}`);
   });
