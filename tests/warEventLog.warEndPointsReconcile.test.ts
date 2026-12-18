@@ -1,6 +1,93 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Client } from "discord.js";
 import { ChannelType, EmbedBuilder } from "discord.js";
+
+const failClosedPrisma = vi.hoisted(() => {
+  const unexpectedCalls: string[] = [];
+  const operations = new Map<string, ReturnType<typeof vi.fn>>();
+  const delegates = new Map<string, object>();
+  const operation = (name: string) => {
+    let mock = operations.get(name);
+    if (!mock) {
+      mock = vi.fn(async () => {
+        unexpectedCalls.push(name);
+        throw new Error(`Unstubbed Prisma operation in war-end fixture: ${name}`);
+      });
+      operations.set(name, mock);
+    }
+    return mock;
+  };
+  const delegate = (name: string) => {
+    let mock = delegates.get(name);
+    if (!mock) {
+      mock = new Proxy({}, {
+        get(target, property, receiver) {
+          if (Reflect.has(target, property)) {
+            return Reflect.get(target, property, receiver);
+          }
+          if (typeof property !== "string") return undefined;
+          return operation(`prisma.${name}.${property}`);
+        },
+        getOwnPropertyDescriptor(target, property) {
+          if (Reflect.has(target, property)) {
+            return Reflect.getOwnPropertyDescriptor(target, property);
+          }
+          if (typeof property !== "string") return undefined;
+          return {
+            configurable: true,
+            enumerable: true,
+            writable: true,
+            value: operation(`prisma.${name}.${property}`),
+          };
+        },
+      });
+      delegates.set(name, mock);
+    }
+    return mock;
+  };
+  const prisma = new Proxy({}, {
+      get(target, property, receiver) {
+        if (Reflect.has(target, property)) {
+          return Reflect.get(target, property, receiver);
+        }
+        if (typeof property !== "string") return undefined;
+        return property.startsWith("$")
+          ? operation(`prisma.${property}`)
+          : delegate(property);
+      },
+      getOwnPropertyDescriptor(target, property) {
+        if (Reflect.has(target, property)) {
+          return Reflect.getOwnPropertyDescriptor(target, property);
+        }
+        if (typeof property !== "string") return undefined;
+        return {
+          configurable: true,
+          enumerable: true,
+          writable: true,
+          value: property.startsWith("$")
+            ? operation(`prisma.${property}`)
+            : delegate(property),
+        };
+      },
+    });
+  return {
+    prisma,
+    takeUnexpectedCalls: () => unexpectedCalls.splice(0),
+    allow: (name: string, value: unknown) => operation(name).mockResolvedValue(value),
+    reset: () => {
+      for (const [name, mock] of operations) {
+        mock.mockReset();
+        mock.mockImplementation(async () => {
+          unexpectedCalls.push(name);
+          throw new Error(`Unstubbed Prisma operation in war-end fixture: ${name}`);
+        });
+      }
+    },
+  };
+});
+
+vi.mock("../src/prisma", () => ({ prisma: failClosedPrisma.prisma }));
+
 import { prisma } from "../src/prisma";
 import { MaintenanceWindowService } from "../src/services/MaintenanceWindowService";
 import {
@@ -10,6 +97,29 @@ import {
 } from "../src/services/WarEventLogService";
 import { WarArchiveReconciliationService } from "../src/services/war-events/archiveReconciliation";
 import { knownBlacklistEvidenceService } from "../src/services/KnownBlacklistEvidenceService";
+
+afterEach(() => {
+  const unexpectedCalls = failClosedPrisma.takeUnexpectedCalls();
+  failClosedPrisma.reset();
+  if (unexpectedCalls.length) {
+    throw new Error(
+      `Unstubbed Prisma call(s) in war-end fixture: ${[...new Set(unexpectedCalls)].join(", ")}`,
+    );
+  }
+});
+
+function buildWarEndPointsReconcileFixture(
+  client: Client,
+  coc: unknown = {},
+): WarEventLogService {
+  failClosedPrisma.allow("prisma.clanWarHistory.findFirst", null);
+  failClosedPrisma.allow("prisma.clanWarHistory.findUnique", null);
+  failClosedPrisma.allow("prisma.maintenanceWindowRuntimeState.findUnique", null);
+  failClosedPrisma.allow("prisma.blacklistClan.findMany", []);
+  failClosedPrisma.allow("prisma.fwaClanWarLogCurrent.findMany", []);
+  failClosedPrisma.allow("prisma.reminder.findMany", []);
+  return new WarEventLogService(client, coc as any);
+}
 
 function mockMaintenanceWindowObserveWarFetch() {
   return vi
@@ -659,7 +769,7 @@ function getCurrentWarUpdateManyCallsByKind(kind: CurrentWarUpdateManyKind) {
 
 function buildServiceWithHistoryStub(): WarEventLogService {
   const client = { channels: { fetch: vi.fn() } } as unknown as Client;
-  const service = new WarEventLogService(client, {} as any);
+  const service = buildWarEndPointsReconcileFixture(client, {} as any);
   const history = (service as any).history;
   vi.spyOn(history, "buildWarPlanText").mockResolvedValue(null);
   vi.spyOn(history, "getWarEndResultSnapshot").mockResolvedValue({
@@ -707,7 +817,7 @@ describe("War-end opponent tag rendering", () => {
         }),
       },
     } as unknown as Client;
-    const service = new WarEventLogService(client, {} as any);
+    const service = buildWarEndPointsReconcileFixture(client, {} as any);
     (service as any).history = {
       buildWarPlanText: vi.fn().mockResolvedValue(null),
       getWarEndResultSnapshot: vi.fn().mockResolvedValue({
@@ -734,7 +844,7 @@ describe("War-end opponent tag rendering", () => {
 
   it("shows unknown war-end stats without hiding an observed zero", async () => {
     const coc = { getClanWarLogResult: vi.fn().mockResolvedValue({ status: "unavailable", statusCode: 500 }) };
-    const service = new WarEventLogService({} as Client, coc as any);
+    const service = buildWarEndPointsReconcileFixture({} as Client, coc as any);
     vi.spyOn((service as any).history, "getWarComplianceSnapshot")
       .mockResolvedValue({ missedBoth: [], notFollowingPlan: [] });
     const state = await (service as any).buildWarEndedViewState({
@@ -808,7 +918,7 @@ describe("War-end expected points persistence via processSubscription", () => {
   }): Promise<Record<string, unknown> | undefined> {
     vi.restoreAllMocks();
     mockMaintenanceWindowObserveWarFetch();
-    const service = new WarEventLogService({ channels: { fetch: vi.fn() } } as unknown as Client, {} as any);
+    const service = buildWarEndPointsReconcileFixture({ channels: { fetch: vi.fn() } } as unknown as Client, {} as any);
     const sub = makeSubscription(input.subOverrides);
     const currentWarStore = createCurrentWarStore(
       makeCurrentWarStateFromSubscription(sub),
@@ -1057,7 +1167,7 @@ describe("War-end expected points persistence via processSubscription", () => {
   });
 
   it("does not archive projected FWA points when the war log and scores are unavailable", async () => {
-    const service = new WarEventLogService({ channels: { fetch: vi.fn() } } as any, {} as any);
+    const service = buildWarEndPointsReconcileFixture({ channels: { fetch: vi.fn() } } as any, {} as any);
     const sub = makeSubscription({
       matchType: "FWA",
       warStartFwaPoints: 100,
@@ -1166,7 +1276,7 @@ describe("WarEventLogService gate-independent blacklist evidence", () => {
     inferredMatchType: boolean;
   }) {
     const fetchSnapshot = vi.fn();
-    const service = new WarEventLogService(
+    const service = buildWarEndPointsReconcileFixture(
       { channels: { fetch: vi.fn() } } as unknown as Client,
       {} as any,
     );
@@ -1324,7 +1434,7 @@ describe("Post-war same-war freeze guard", () => {
     upsertPointsSync: ReturnType<typeof vi.fn>;
   }> {
     vi.restoreAllMocks();
-    const service = new WarEventLogService(
+    const service = buildWarEndPointsReconcileFixture(
       { channels: { fetch: vi.fn() } } as unknown as Client,
       {} as any,
     );
@@ -1552,7 +1662,7 @@ describe("Post-war same-war freeze guard", () => {
 
   it("keeps paired tracked clans from flipping each other's ended-war outcome", async () => {
     vi.restoreAllMocks();
-    const service = new WarEventLogService(
+    const service = buildWarEndPointsReconcileFixture(
       { channels: { fetch: vi.fn() } } as unknown as Client,
       {} as any,
     );
@@ -1756,7 +1866,7 @@ describe("Match-type confirmation rollover via processSubscription", () => {
     inferredMatchType: boolean | null;
   }> {
     vi.restoreAllMocks();
-    const service = new WarEventLogService({ channels: { fetch: vi.fn() } } as unknown as Client, {} as any);
+    const service = buildWarEndPointsReconcileFixture({ channels: { fetch: vi.fn() } } as unknown as Client, {} as any);
     const sub = makeSubscription({
       matchType: "BL",
       inferredMatchType: false,
@@ -1863,7 +1973,7 @@ describe("Match-type confirmation rollover via processSubscription", () => {
   });
 
   it("allows next-war live opponent inference once stale confirmed state is reset", async () => {
-    const service = new WarEventLogService({ channels: { fetch: vi.fn() } } as unknown as Client, {} as any);
+    const service = buildWarEndPointsReconcileFixture({ channels: { fetch: vi.fn() } } as unknown as Client, {} as any);
     const sub = makeSubscription({
       matchType: "BL",
       inferredMatchType: false,
@@ -1963,7 +2073,7 @@ describe("Match-type confirmation rollover via processSubscription", () => {
   });
 
   it("preserves same-war confirmed outcome while still refreshing live points fields", async () => {
-    const service = new WarEventLogService({ channels: { fetch: vi.fn() } } as unknown as Client, {} as any);
+    const service = buildWarEndPointsReconcileFixture({ channels: { fetch: vi.fn() } } as unknown as Client, {} as any);
     const sub = makeSubscription({
       matchType: "FWA",
       inferredMatchType: false,
@@ -2102,7 +2212,7 @@ describe("War outage recovery reconciliation", () => {
     warEventStore: WarEventFixture;
   } {
     mockMaintenanceWindowObserveWarFetch();
-    const service = new WarEventLogService(
+    const service = buildWarEndPointsReconcileFixture(
       { channels: { fetch: vi.fn() } } as unknown as Client,
       {} as any,
     );
@@ -3292,7 +3402,7 @@ describe("FWA police poll-time enforcement", () => {
     service: WarEventLogService;
     enforceSpy: ReturnType<typeof vi.spyOn>;
   } {
-    const service = new WarEventLogService(
+    const service = buildWarEndPointsReconcileFixture(
       { channels: { fetch: vi.fn() } } as unknown as Client,
       {} as any,
     );
@@ -3396,7 +3506,7 @@ describe("FWA police poll-time enforcement", () => {
   });
 
   it("does not trigger police delivery from war-ended dispatch flow", async () => {
-    const service = new WarEventLogService(
+    const service = buildWarEndPointsReconcileFixture(
       { channels: { fetch: vi.fn() } } as unknown as Client,
       {} as any,
     );
@@ -3446,7 +3556,7 @@ describe("FWA police poll-time enforcement", () => {
   it.each(["FWA", "BL", "MM"] as const)(
     "blocks %s notification delivery when ended-war archival fails",
     async (matchType) => {
-      const service = new WarEventLogService(
+      const service = buildWarEndPointsReconcileFixture(
         { channels: { fetch: vi.fn() } } as unknown as Client,
         {} as any,
       );
@@ -3500,7 +3610,7 @@ describe("FWA police poll-time enforcement", () => {
   );
 
   it("keeps notifications disabled behind the archival retry gate", async () => {
-    const service = new WarEventLogService(
+    const service = buildWarEndPointsReconcileFixture(
       { channels: { fetch: vi.fn() } } as unknown as Client,
       {} as any,
     );
@@ -3545,7 +3655,7 @@ describe("War-end points reconciliation", () => {
         fetch: vi.fn().mockResolvedValue(channelMock),
       },
     } as unknown as Client;
-    const service = new WarEventLogService(client, {} as any);
+    const service = buildWarEndPointsReconcileFixture(client, {} as any);
     (service as any).points = {
       fetchSnapshot: vi.fn().mockResolvedValue({ balance: 100 }),
     };
@@ -3557,7 +3667,7 @@ describe("War-end points reconciliation", () => {
 
   it("equal expected/actual points produce no warning output", async () => {
     const channelFetch = vi.fn();
-    const service = new WarEventLogService(
+    const service = buildWarEndPointsReconcileFixture(
       { channels: { fetch: channelFetch } } as unknown as Client,
       {} as any
     );
@@ -3775,7 +3885,7 @@ describe("War-ended sync and metadata canonicalization", () => {
     archiveWarId: number;
     store?: WarEventFixture;
   }) {
-    const service = new WarEventLogService(
+    const service = buildWarEndPointsReconcileFixture(
       { channels: { fetch: vi.fn() } } as unknown as Client,
       {} as any,
     );
@@ -3921,7 +4031,7 @@ describe("War-ended sync and metadata canonicalization", () => {
   it("continues archiving a shared exact war without changing its owning guild obligation", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const store = makeWarEventFixture();
-    const firstGuildService = new WarEventLogService(
+    const firstGuildService = buildWarEndPointsReconcileFixture(
       { channels: { fetch: vi.fn() } } as unknown as Client,
       {} as any,
     );
@@ -3954,7 +4064,7 @@ describe("War-ended sync and metadata canonicalization", () => {
   });
 
   it("uses the same resolved sync for tie outcome logic and displayed event sync", async () => {
-    const service = new WarEventLogService({ channels: { fetch: vi.fn() } } as unknown as Client, {} as any);
+    const service = buildWarEndPointsReconcileFixture({ channels: { fetch: vi.fn() } } as unknown as Client, {} as any);
     const sub = makeSubscription({
       clanTag: "#R80L8VYG",
       opponentTag: "#8CPGGJ8P",
@@ -4061,7 +4171,7 @@ describe("War-ended sync and metadata canonicalization", () => {
   });
 
   it("uses canonical persisted war-ended context for live dispatch metadata", async () => {
-    const service = new WarEventLogService({ channels: { fetch: vi.fn() } } as unknown as Client, {} as any);
+    const service = buildWarEndPointsReconcileFixture({ channels: { fetch: vi.fn() } } as unknown as Client, {} as any);
     const payload = buildBasePayload({
       eventType: "war_ended",
       clanTag: "#R80L8VYG",
@@ -4133,7 +4243,7 @@ describe("War-ended sync and metadata canonicalization", () => {
   });
 
   it("recomputes canonical war-ended expected points before live emit", async () => {
-    const service = new WarEventLogService({ channels: { fetch: vi.fn() } } as unknown as Client, {} as any);
+    const service = buildWarEndPointsReconcileFixture({ channels: { fetch: vi.fn() } } as unknown as Client, {} as any);
     const payload = buildBasePayload({
       eventType: "war_ended",
       clanTag: "#R80L8VYG",
@@ -4205,7 +4315,7 @@ describe("War-ended sync and metadata canonicalization", () => {
   });
 
   it("canonical refresh drops a legacy projected balance when result evidence is unknown", async () => {
-    const service = new WarEventLogService({ channels: { fetch: vi.fn() } } as unknown as Client, {} as any);
+    const service = buildWarEndPointsReconcileFixture({ channels: { fetch: vi.fn() } } as unknown as Client, {} as any);
     const payload = buildBasePayload({
       eventType: "war_ended",
       clanTag: "#R80L8VYG",
@@ -4335,7 +4445,7 @@ describe("Battle-day swap reminder dispatch", () => {
   });
 
   it("sends the reminder even when notify is disabled", async () => {
-    const service = new WarEventLogService(
+    const service = buildWarEndPointsReconcileFixture(
       { channels: { fetch: vi.fn() } } as unknown as Client,
       {} as any,
     );
@@ -4368,7 +4478,7 @@ describe("Battle-day swap reminder dispatch", () => {
   });
 
   it("still sends the reminder when battle-day delivery is blocked by reservation", async () => {
-    const service = new WarEventLogService(
+    const service = buildWarEndPointsReconcileFixture(
       { channels: { fetch: vi.fn() } } as unknown as Client,
       {} as any,
     );
@@ -4422,7 +4532,7 @@ describe("War-start notify refresh sync fallback", () => {
     payloadSyncNumber: number | null;
   }> {
     vi.restoreAllMocks();
-    const service = new WarEventLogService(
+    const service = buildWarEndPointsReconcileFixture(
       { channels: { fetch: vi.fn() } } as unknown as Client,
       {} as any,
     );
@@ -4553,7 +4663,7 @@ describe("War-start notify refresh sync fallback", () => {
         opponent: { tag: "#OPP123", name: "Enemy", stars: 0 },
       }),
     };
-    const service = new WarEventLogService(
+    const service = buildWarEndPointsReconcileFixture(
       { channels: { fetch: channelFetch } } as unknown as Client,
       coc as any
     );
@@ -4699,7 +4809,7 @@ describe("War refresh identity retention", () => {
       isTextBased: () => true,
       messages: { fetch: messageFetch },
     });
-    const service = new WarEventLogService(
+    const service = buildWarEndPointsReconcileFixture(
       { channels: { fetch: channelFetch } } as unknown as Client,
       {
         getCurrentWar: vi.fn().mockResolvedValue({
@@ -4787,7 +4897,7 @@ describe("War refresh identity retention", () => {
       isTextBased: () => true,
       messages: { fetch: messageFetch },
     });
-    const service = new WarEventLogService(
+    const service = buildWarEndPointsReconcileFixture(
       { channels: { fetch: channelFetch } } as unknown as Client,
       {
         getCurrentWar: vi.fn().mockResolvedValue({
