@@ -855,6 +855,63 @@ describe("/reminders command", () => {
     );
   });
 
+  it.each([
+    {
+      name: "type",
+      customId: "reminders:type:reminder-1",
+      values: [ReminderType.RAIDS],
+      method: "setReminderType",
+      expected: { type: ReminderType.RAIDS },
+    },
+    {
+      name: "channel",
+      customId: "reminders:channel-here:reminder-1",
+      values: undefined,
+      method: "setReminderChannel",
+      expected: { channelId: "channel-1" },
+    },
+    {
+      name: "offsets",
+      customId: "reminders:offsets:reminder-1",
+      values: ["7200"],
+      method: "replaceReminderOffsets",
+      expected: { offsetsSeconds: [7200] },
+    },
+    {
+      name: "targets",
+      customId: "reminders:clans:reminder-1",
+      values: [`${ReminderTargetClanType.FWA}|#PQL0289`],
+      method: "replaceReminderTargetsFromEncodedValues",
+      expected: { encodedValues: [`${ReminderTargetClanType.FWA}|#PQL0289`] },
+    },
+  ])("routes the edit-panel $name change with the interaction guild", async (testCase) => {
+    const interaction = createInteraction({ subcommand: "edit", id: "reminder-1" });
+    await Reminders.run({} as any, interaction as any, {} as any);
+    const handler = getCollectHandler(interaction);
+    const component: any = {
+      isButton: () => testCase.values === undefined,
+      isStringSelectMenu: () => testCase.values !== undefined,
+      user: { id: "user-1" },
+      customId: testCase.customId,
+      channelId: "channel-1",
+      values: testCase.values,
+      deferUpdate: vi.fn().mockResolvedValue(undefined),
+      reply: vi.fn().mockResolvedValue(undefined),
+      followUp: vi.fn().mockResolvedValue(undefined),
+      replied: false,
+      deferred: false,
+    };
+
+    await handler(component);
+
+    expect(reminderServiceMock[testCase.method as keyof typeof reminderServiceMock]).toHaveBeenCalledWith({
+      reminderId: "reminder-1",
+      guildId: "guild-1",
+      ...testCase.expected,
+      actorUserId: "user-1",
+    });
+  });
+
   it("rejects edit when both id and clan are provided", async () => {
     const interaction = createInteraction({
       subcommand: "edit",
