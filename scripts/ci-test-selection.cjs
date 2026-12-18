@@ -5,7 +5,12 @@ const { isBuiltin } = require("node:module");
 const { relative, resolve } = require("node:path");
 const ts = require("typescript");
 
-function databaseRequired(changed, roots, readSource = (file) => readFileSync(file, "utf8")) {
+function databaseRequired(
+  changed,
+  roots,
+  readSource = (file) => readFileSync(file, "utf8"),
+  { persistenceHeuristic = true } = {},
+) {
   const config = ts.readConfigFile("tsconfig.json", ts.sys.readFile);
   if (config.error || !roots.length || !changed.length) return true;
   const { options, errors } = ts.parseJsonConfigFileContent(config.config, ts.sys, ".");
@@ -31,7 +36,7 @@ function databaseRequired(changed, roots, readSource = (file) => readFileSync(fi
   };
 
   // New persistence paths may precede their dedicated DB regressions.
-  for (const file of changedFiles) {
+  for (const file of persistenceHeuristic ? changedFiles : []) {
     if (!/\.[cm]?tsx?$/.test(file)) continue;
     const imports = inspect(file);
     if (imports.some((name) => /(?:^|[/@])(?:prisma|postgres|database|db|pg)(?:[/.-]|$)/i.test(name))) return true;
@@ -58,17 +63,36 @@ function gitPaths(args) {
   return execFileSync("git", args, { encoding: "utf8" }).split("\0").filter(Boolean);
 }
 
+/**
+ * Whether a change can alter the outcome of a PostgreSQL scenario step: it touches a real-database suite, the
+ * guard that runs before it, or anything either imports. Every other input of that step is a high-risk path,
+ * which the path classifier already sends to the full profile.
+ */
+function postgresScenariosRequired(changed, roots, readSource) {
+  return databaseRequired(changed, roots, readSource, { persistenceHeuristic: false });
+}
+
+const POSTGRES_SCENARIO_ROOTS = [
+  "tests/*.postgres.test.ts",
+  "tests/*.postgres.integration.test.ts",
+  "tests/setup/databaseGuard.ts",
+];
+
 if (require.main === module) {
   try {
-    const [base, head] = process.argv.slice(2);
+    const args = process.argv.slice(2);
+    const scenarios = args[0] === "--postgres-scenarios";
+    const [base, head] = scenarios ? args.slice(1) : args;
     if (![base, head].every((sha) => /^[0-9a-f]{40}$/.test(sha ?? ""))) throw new Error("invalid range");
     const changed = gitPaths(["diff", "--name-only", "--no-renames", "-z", base, head]);
-    const roots = gitPaths(["ls-files", "-z", "tests/*.postgres.test.ts", "tests/cwlEventInstance.migration.test.ts"]);
-    console.log(databaseRequired(changed, roots));
+    const roots = gitPaths(["ls-files", "-z", ...(scenarios
+      ? POSTGRES_SCENARIO_ROOTS
+      : ["tests/*.postgres.test.ts", "tests/cwlEventInstance.migration.test.ts"])]);
+    console.log(scenarios ? postgresScenariosRequired(changed, roots) : databaseRequired(changed, roots));
   } catch {
     console.error("Unable to establish DB dependency coverage; running the physical PostgreSQL suite.");
     console.log(true);
   }
 }
 
-module.exports = { databaseRequired };
+module.exports = { databaseRequired, postgresScenariosRequired, POSTGRES_SCENARIO_ROOTS };

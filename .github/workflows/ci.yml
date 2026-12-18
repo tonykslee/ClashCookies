@@ -58,6 +58,8 @@ jobs:
           run_full="$(printf '%s' "$classification" | jq -r '.runFull')"
           echo "run_full=$run_full" >> "$GITHUB_OUTPUT"
           echo "integration_profile=$(printf '%s' "$classification" | jq -r '.integrationProfile')" >> "$GITHUB_OUTPUT"
+          # A dev push is measured against main, so take the base the classifier actually used.
+          echo "base_sha=$(printf '%s' "$classification" | jq -r '.baseSha')" >> "$GITHUB_OUTPUT"
           if [[ "$run_full" == "true" ]]; then echo "Full Standard CI required"; else echo "Lightweight PR: application Standard CI is not required"; fi
 
       - name: Setup Node.js
@@ -89,49 +91,60 @@ jobs:
           python -m unittest tests.test_ci_validation
           python -m unittest tests.test_deploy_prod
 
+      # Independent of the integration profile: it adds only the PostgreSQL steps below to an ordinary
+      # change that reaches a real-database suite. The full profile always runs them.
+      - name: Select PostgreSQL scenarios
+        id: postgres
+        if: steps.changes.outputs.run_full == 'true'
+        shell: bash
+        env:
+          INTEGRATION_PROFILE: ${{ steps.changes.outputs.integration_profile }}
+          BASE_SHA: ${{ steps.changes.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          required=true
+          if [[ "$INTEGRATION_PROFILE" == "ordinary-smoke" ]]; then
+            required="$(node scripts/ci-test-selection.cjs --postgres-scenarios "$BASE_SHA" "$GITHUB_SHA")"
+          fi
+          case "$required" in
+            true|false) ;;
+            *) echo "PostgreSQL scenario selection is invalid" >&2; exit 1 ;;
+          esac
+          echo "required=$required" >> "$GITHUB_OUTPUT"
+          echo "PostgreSQL scenarios required: $required" | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Install PostgreSQL client for database profile
-        if: steps.changes.outputs.run_full == 'true' && steps.changes.outputs.integration_profile == 'full'
+        if: steps.postgres.outputs.required == 'true'
         run: sudo apt-get update && sudo apt-get install --yes postgresql-client
 
-      - name: Start disposable PostgreSQL for ledger and war-archive scenarios
-        if: steps.changes.outputs.run_full == 'true' && steps.changes.outputs.integration_profile == 'full'
+      - name: Start disposable PostgreSQL for database scenarios
+        if: steps.postgres.outputs.required == 'true'
         run: |
           set -euo pipefail
-          docker run --detach --name dusk-ledger-postgres --publish 5432:5432 --env POSTGRES_USER=postgres --env POSTGRES_PASSWORD=ledger-test-password --env POSTGRES_DB=postgres postgres:18.1
+          # The identity the scenario script requires: new for this server, settable only at startup.
+          server_id="cc-disposable-$(openssl rand -hex 16)"
+          echo "CC_POSTGRES_SUITES_SERVER_ID=$server_id" >> "$GITHUB_ENV"
+          docker run --detach --name ci-postgres --publish 127.0.0.1:5432:5432 --env POSTGRES_USER=postgres --env POSTGRES_PASSWORD=ci-test-password --env POSTGRES_DB=postgres postgres:18.1 -c shared_preload_libraries=pg_stat_statements -c cluster_name="$server_id"
           for attempt in $(seq 1 60); do
-            if docker exec -e PGPASSWORD=ledger-test-password dusk-ledger-postgres pg_isready -U postgres -d postgres; then exit 0; fi
+            # TCP only: the image's temporary initialization server listens on the socket alone.
+            if docker exec ci-postgres pg_isready -h 127.0.0.1 -U postgres -d postgres; then exit 0; fi
             sleep 1
           done
-          docker logs dusk-ledger-postgres
+          docker logs ci-postgres
           exit 1
 
-      - name: Run war archive reconciliation PostgreSQL scenario
-        if: steps.changes.outputs.run_full == 'true' && steps.changes.outputs.integration_profile == 'full'
+      # Every real-database suite and the ledger scenario run here and only here; the general
+      # Vitest run leaves them skipped because it sets no opt-in variable.
+      - name: Run PostgreSQL scenarios
+        if: steps.postgres.outputs.required == 'true'
         env:
-          PGPASSWORD: ledger-test-password
-          CC_ENABLE_WAR_ARCHIVE_POSTGRES: "1"
-          WAR_ARCHIVE_TEST_DATABASE_URL: postgresql://postgres:ledger-test-password@127.0.0.1:5432/war_archive_reconcile_test
-        run: |
-          set -euo pipefail
-          createdb --host 127.0.0.1 --username postgres war_archive_reconcile_test
-          psql --host 127.0.0.1 --username postgres --dbname postgres --command "COMMENT ON DATABASE war_archive_reconcile_test IS 'clashcookies:disposable-test-database'"
-          DATABASE_URL="$WAR_ARCHIVE_TEST_DATABASE_URL" npx prisma db push --skip-generate
-          npx vitest run tests/warArchiveReconciliation.postgres.integration.test.ts
+          PGPASSWORD: ci-test-password
+          CC_POSTGRES_SUITES_SERVER_URL: postgresql://postgres:ci-test-password@127.0.0.1:5432
+        run: bash scripts/verify-postgres-suites.sh
 
-      - name: Run Dusk ledger append-only PostgreSQL scenario
-        if: steps.changes.outputs.run_full == 'true' && steps.changes.outputs.integration_profile == 'full'
-        env:
-          PGPASSWORD: ledger-test-password
-          LEDGER_TEST_DATABASE_URL: postgresql://postgres:ledger-test-password@127.0.0.1:5432/postgres
-          LEDGER_CONTROL_DATABASE_URL: postgresql://postgres:ledger-test-password@127.0.0.1:5432/ledger_control
-        run: |
-          set -euo pipefail
-          createdb --host 127.0.0.1 --username postgres ledger_control
-          bash scripts/verify-dusk-ledger-append-only.sh
-
-      - name: Remove disposable PostgreSQL for ledger scenario
-        if: always() && steps.changes.outputs.run_full == 'true' && steps.changes.outputs.integration_profile == 'full'
-        run: docker rm --force dusk-ledger-postgres || true
+      - name: Remove disposable PostgreSQL
+        if: always() && steps.postgres.outputs.required == 'true'
+        run: docker rm --force ci-postgres || true
 
       - name: Build
         if: steps.changes.outputs.run_full == 'true' && !(github.event_name == 'pull_request' && github.base_ref == 'dev')

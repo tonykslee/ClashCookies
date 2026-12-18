@@ -113,6 +113,43 @@ python() {{ record "${{!#}}"; }}
     return result.returncode, result.stdout + result.stderr
 
 
+SERVER_ID = "cc-disposable-" + "0123456789abcdef" * 2
+
+
+def run_postgres_entry_point(identity, *, server_id=SERVER_ID, server="postgresql://postgres@127.0.0.1:5432", query_fails=False):
+    """Run the real entry point against a synthetic server. Returns (exit code, output, client calls)."""
+    with tempfile.TemporaryDirectory() as directory:
+        log = Path(directory) / "calls.log"
+        reply = "return 2" if query_fails else "echo '" + identity + "'"
+        stubs = f'''
+psql() {{ echo "psql ${{PGOPTIONS:-}} ${{*//$'\\n'/ }}" >> "{log.as_posix()}"; {reply}; }}
+createdb() {{ echo "createdb $*" >> "{log.as_posix()}"; return 9; }}
+source scripts/verify-postgres-suites.sh
+'''
+        environment = os.environ.copy()
+        environment.update(CC_POSTGRES_SUITES_SERVER_URL=server, CC_POSTGRES_SUITES_SERVER_ID=server_id)
+        result = subprocess.run(["bash", "-c", stubs], cwd=ROOT, env=environment, text=True, capture_output=True)
+        calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+    return result.returncode, result.stdout + result.stderr, calls
+
+
+def run_scenario_selection(profile, answer="false"):
+    """Run the real selection step with a stand-in for the dependency selector."""
+    step = ci_jobs()["checks"][1]["Select PostgreSQL scenarios"]
+    lines = step[step.index("        run: |\n") + len("        run: |\n"):].splitlines()
+    script = "\n".join(line[10:] for line in lines if line.startswith("          ") or not line.strip())
+    with tempfile.TemporaryDirectory() as directory:
+        output = Path(directory) / "output"
+        stubs = f'''
+export INTEGRATION_PROFILE="{profile}" BASE_SHA=base GITHUB_SHA=head
+export GITHUB_OUTPUT="{output.as_posix()}" GITHUB_STEP_SUMMARY="{(Path(directory) / "summary").as_posix()}"
+node() {{ [[ "$*" == "scripts/ci-test-selection.cjs --postgres-scenarios base head" ]] || return 8; echo "{answer}"; }}
+'''
+        result = subprocess.run(["bash", "-c", stubs + script], cwd=ROOT, text=True, capture_output=True)
+        written = output.read_text(encoding="utf-8").strip() if output.exists() else ""
+    return result.returncode, written
+
+
 def classify_process(changes, event, *, invalid_base=False, ref_name="main", pr_base_ref="dev"):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -441,6 +478,57 @@ class StandardCiWorkflowTests(unittest.TestCase):
         self.assertEqual(set(by_name), set(runtime_artifact_provenance.STANDARD_CI_REQUIRED_JOBS))
         for name, required in runtime_artifact_provenance.STANDARD_CI_REQUIRED_JOBS.items():
             self.assertLessEqual(required, set(by_name[name]), name)
+
+    def test_postgres_scenarios_refuse_an_unidentified_server_before_writing(self):
+        refused = {
+            "unmarked production tunnel": "main|configuration file|3",
+            "no cluster name": "|default|0",
+            "another disposable server": "cc-disposable-" + "f" * 32 + "|command line|0",
+            "name set in a configuration file": SERVER_ID + "|configuration file|0",
+            "already holds a database": SERVER_ID + "|command line|1",
+        }
+        for case, identity in refused.items():
+            code, output, calls = run_postgres_entry_point(identity)
+            self.assertNotEqual(code, 0, case)
+            self.assertIn("nothing was written", output, case)
+            self.assertEqual(len(calls), 1, case)
+            self.assertIn("default_transaction_read_only=on", calls[0], case)
+
+        code, output, calls = run_postgres_entry_point("", query_fails=True)
+        self.assertNotEqual(code, 0)
+        self.assertIn("could not be identified", output)
+        self.assertEqual(len(calls), 1)
+
+    def test_postgres_scenarios_do_not_connect_without_a_valid_identity_and_loopback_url(self):
+        for overrides in ({"server_id": ""}, {"server_id": "main"}, {"server": "postgresql://postgres@db.example.com:5432"}):
+            code, _output, calls = run_postgres_entry_point(SERVER_ID + "|command line|0", **overrides)
+            self.assertNotEqual(code, 0, overrides)
+            self.assertEqual(calls, [], overrides)
+
+    def test_postgres_scenarios_write_only_after_the_identity_matches(self):
+        code, _output, calls = run_postgres_entry_point(SERVER_ID + "|command line|0")
+        self.assertEqual(code, 9)
+        self.assertEqual([call.split()[0] for call in calls], ["psql", "createdb"])
+
+    def test_postgres_scenario_selection_is_independent_and_fails_closed(self):
+        self.assertEqual(run_scenario_selection("full"), (0, "required=true"))
+        self.assertEqual(run_scenario_selection("ordinary-smoke", "true"), (0, "required=true"))
+        self.assertEqual(run_scenario_selection("ordinary-smoke", "false"), (0, "required=false"))
+        for answer in ("", "maybe"):
+            code, written = run_scenario_selection("ordinary-smoke", answer)
+            self.assertNotEqual(code, 0, answer)
+            self.assertEqual(written, "", answer)
+
+        steps = ci_jobs()["checks"][1]
+        for name in ("Install PostgreSQL client for database profile", "Start disposable PostgreSQL for database scenarios",
+                     "Run PostgreSQL scenarios", "Remove disposable PostgreSQL"):
+            self.assertIn("steps.postgres.outputs.required == 'true'", steps[name], name)
+        start = steps["Start disposable PostgreSQL for database scenarios"]
+        self.assertIn('server_id="cc-disposable-$(openssl rand -hex 16)"', start)
+        self.assertIn('-c cluster_name="$server_id"', start)
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertEqual(workflow.count("steps.postgres.outputs"), 4)
+        self.assertNotIn("--postgres-scenarios", (ROOT / ".github/workflows/runtime-artifact.yml").read_text(encoding="utf-8"))
 
     def test_only_dev_pull_requests_leave_the_separate_steps(self):
         steps = ci_jobs()["checks"][1]
