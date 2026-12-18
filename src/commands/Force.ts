@@ -133,7 +133,7 @@ export const Force: Command = {
   options: [
     {
       name: "sync",
-      description: "Repair points, warId, and message tracking data",
+      description: "Refresh points or repair message tracking data",
       type: ApplicationCommandOptionType.SubcommandGroup,
       options: [
         {
@@ -162,12 +162,12 @@ export const Force: Command = {
         },
         {
           name: "warid",
-          description: "Repair warId values in CurrentWar or ClanWarHistory",
+          description: "Disabled: war identity repair is unsafe",
           type: ApplicationCommandOptionType.Subcommand,
           options: [
             {
               name: "table",
-              description: "Table to repair",
+              description: "Legacy input ignored; command is disabled",
               type: ApplicationCommandOptionType.String,
               required: true,
               choices: [
@@ -177,50 +177,50 @@ export const Force: Command = {
             },
             {
               name: "tag",
-              description: "Filter: clan tag (with or without #)",
+              description: "Legacy input ignored; command is disabled",
               type: ApplicationCommandOptionType.String,
               required: false,
               autocomplete: true,
             },
             {
               name: "confirm",
-              description: "Set true to execute writes. Default is preview-only.",
+              description: "Legacy input ignored; command is disabled",
               type: ApplicationCommandOptionType.Boolean,
               required: false,
             },
             {
               name: "overwrite",
-              description: "Allow updating non-null warId rows",
+              description: "Legacy input ignored; command is disabled",
               type: ApplicationCommandOptionType.Boolean,
               required: false,
             },
             {
               name: "set_war_id",
-              description: "Set this explicit warId instead of deriving",
+              description: "Legacy input ignored; command is disabled",
               type: ApplicationCommandOptionType.Integer,
               required: false,
             },
             {
               name: "filter_war_id",
-              description: "Filter by existing warId",
+              description: "Legacy input ignored; command is disabled",
               type: ApplicationCommandOptionType.Integer,
               required: false,
             },
             {
               name: "war_start_time",
-              description: "Filter: war start time (ISO 8601, UTC)",
+              description: "Legacy input ignored; command is disabled",
               type: ApplicationCommandOptionType.String,
               required: false,
             },
             {
               name: "sync_number",
-              description: "Filter: sync number",
+              description: "Legacy input ignored; command is disabled",
               type: ApplicationCommandOptionType.Integer,
               required: false,
             },
             {
               name: "opponent_tag",
-              description: "Filter: opponent tag (with or without #)",
+              description: "Legacy input ignored; command is disabled",
               type: ApplicationCommandOptionType.String,
               required: false,
             },
