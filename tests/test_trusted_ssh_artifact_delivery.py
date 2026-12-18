@@ -1357,7 +1357,7 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                 f"Port {port}", "ListenAddress 127.0.0.1", f"HostKey {server_key}",
                 f"AuthorizedKeysFile {authorized}", "PasswordAuthentication no", "KbdInteractiveAuthentication no",
                 "PubkeyAuthentication yes", "UsePAM no", "StrictModes no", "LogLevel VERBOSE",
-                "PermitUserEnvironment no", receiver_env,
+                "PermitUserEnvironment no", "Subsystem sftp /usr/lib/openssh/sftp-server", receiver_env,
             ]) + "\n", encoding="utf-8")
             config.chmod(0o600)
             server_command = [shutil.which("sshd"), "-D", "-e", "-f", str(config)]
@@ -1607,6 +1607,42 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                 config.write_text(config.read_text(encoding="utf-8").replace(str(server_key), str(changed_key)), encoding="utf-8")
                 server = start_server()
                 wait_for_server()
+
+                # A changed server key must stop both a new shared master and a
+                # direct delivery attempt before any receiver command runs.
+                stream_ssh_executable = "ssh"
+                changed_config = deploy_prod.DeployConfig(deploy_config.value, root / "changed-host-config.json", checkout)
+                changed_log_before = server_log_path.read_text(encoding="utf-8", errors="replace")
+                strict_probe = subprocess.run(
+                    deploy_prod._ssh_args(changed_config) + ["true"],
+                    check=False, capture_output=True, text=True, timeout=10,
+                )
+                self.assertNotEqual(strict_probe.returncode, 0)
+                self.assertRegex(strict_probe.stderr, "[Hh]ost key verification failed")
+                strict_probe_log = server_log_path.read_text(encoding="utf-8", errors="replace")[len(changed_log_before):]
+                self.assertNotIn("Starting session:", strict_probe_log, "strict host-key rejection reached command execution")
+
+                changed_log_before_master = server_log_path.read_text(encoding="utf-8", errors="replace")
+                changed_master_processes: list[subprocess.Popen] = []
+                changed_master_sockets: list[Path] = []
+                changed_remote_commands: list[str] = []
+                def capture_changed_master(command, *args, **kwargs):
+                    process = original_popen(command, *args, **kwargs)
+                    if "-M" in command and "-N" in command:
+                        changed_master_processes.append(process)
+                        changed_master_sockets.append(Path(changed_config.transport["ssh_control_path"]))
+                    return process
+                with patch.object(subprocess, "Popen", side_effect=capture_changed_master):
+                    with self.assertRaisesRegex(deploy_prod.DeployProdError, "transport setup failed|startup deadline"):
+                        with deploy_prod._automatic_ssh_transport(changed_config):
+                            changed_remote_commands.append("true")
+                self.assertEqual(changed_remote_commands, [], "changed host key must refuse master setup before any command")
+                self.assertEqual(len(changed_master_processes), 1)
+                self.assertIsNotNone(changed_master_processes[0].poll(), "host-key-rejected SSH master leaked")
+                self.assertFalse(changed_master_sockets[0].exists(), "host-key-rejected SSH master left a control socket")
+                changed_master_log = server_log_path.read_text(encoding="utf-8", errors="replace")[len(changed_log_before_master):]
+                self.assertNotIn("Starting session:", changed_master_log, "host-key-rejected master reached command execution")
+
                 with self.assertRaisesRegex(delivery.DeliveryError, "[Hh]ost key"):
                     deliver()
                 self.assertEqual((custody_state(receiving), custody_state(publication)), changed_before, "changed-host-key rejection mutated receiver or publication custody")
