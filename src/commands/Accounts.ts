@@ -504,7 +504,7 @@ async function buildAccountDisplayRowsWithTenure(input: {
   tags: string[];
 }): Promise<AccountDisplayRow[]> {
   const [rows, analytics] = await Promise.all([
-    buildAccountDisplayRows(input),
+    buildAccountDisplayRows({ ...input, includeObservations: true }),
     loadAccountTenureAnalytics({ guildId: input.guildId, playerTags: input.tags }),
   ]);
   const analyticsByTag = new Map(analytics.map((result) => [normalizeTag(result.playerTag), result]));

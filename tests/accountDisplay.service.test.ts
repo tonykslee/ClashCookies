@@ -79,7 +79,7 @@ describe("AccountDisplayService", () => {
     );
 
     expect(text).toBe(
-      "<:badge:1> <:badge:2> <:th16:116> [Displayed Alpha](<https://link.clashofclans.com/en/?action=OpenPlayerProfile&tag=PYLQ0289>) :crown: `#PYLQ0289` - 210k",
+      "<:badge:1> <:badge:2> <:th16:116> [Displayed Alpha](<https://link.clashofclans.com/en/?action=OpenPlayerProfile&tag=PYLQ0289>) :crown: `#PYLQ0289` - 210k · Clan UNKNOWN",
     );
   });
 

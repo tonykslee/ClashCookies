@@ -126,6 +126,23 @@ function resolveAccountClanState(input: {
   return "unknown";
 }
 
+function resolveDisplayedClanObservedAt(input: {
+  clanState: "known" | "no_clan" | "unknown";
+  preferredTrackedMemberRow: FwaClanMemberCurrentRow | null;
+  playerCurrent: PlayerCurrentSnapshot | null;
+}): Date | null {
+  if (input.preferredTrackedMemberRow) return input.preferredTrackedMemberRow.sourceSyncedAt;
+  if (
+    input.clanState !== "unknown" &&
+    isAuthoritativeLivePlayerCurrentSource(input.playerCurrent?.lastSource)
+  ) {
+    return input.playerCurrent?.lastFetchedAt ?? null;
+  }
+  // PlayerActivity has no membership-observation timestamp. Its lastSeenAt is
+  // activity evidence, not proof of when the displayed clan was observed.
+  return null;
+}
+
 /** Purpose: build consistent account rows from persisted player/clan state. */
 export async function buildAccountsRows(input: {
   guildId: string;
@@ -290,7 +307,11 @@ export async function buildAccountsRows(input: {
       clanState,
       // PlayerCurrent can combine fields from different observations. Activity's
       // lastSeenAt describes activity, so neither supplies clan observation time.
-      clanObservedAt: preferredTrackedMemberRow?.sourceSyncedAt ?? null,
+      clanObservedAt: resolveDisplayedClanObservedAt({
+        clanState,
+        preferredTrackedMemberRow,
+        playerCurrent,
+      }),
       preferredMemberRow,
       fwaCatalogRow,
       playerCurrentWeight: normalizePositiveInteger(playerCurrent?.currentWeight),
