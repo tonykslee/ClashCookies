@@ -4,6 +4,7 @@ import { assertDisposableDatabaseUrl, DISPOSABLE_DATABASE_MARKER } from "./helpe
 import { WarArchiveReconciliationService } from "../src/services/war-events/archiveReconciliation";
 
 const databaseUrl = process.env.WAR_ARCHIVE_TEST_DATABASE_URL;
+const integrationEnabled = process.env.CC_ENABLE_WAR_ARCHIVE_POSTGRES === "1" && Boolean(databaseUrl);
 const TEST_DATABASE = "war_archive_reconcile_test";
 const clanTag = "#TB5WAR1";
 const opponentTag = "#TB5OPP1";
@@ -32,7 +33,7 @@ async function verifyDatabaseMarker(client: PrismaClient): Promise<void> {
   }
 }
 
-describe.skipIf(!databaseUrl)("war archive reconciliation against PostgreSQL", () => {
+describe.skipIf(!integrationEnabled)("war archive reconciliation against PostgreSQL", () => {
   it("reconciles an exact rollover obligation and retains the alert claim across restart", async () => {
     assertTestDatabaseUrl(databaseUrl!);
     let db = new PrismaClient({ datasources: { db: { url: databaseUrl } } });
@@ -403,6 +404,39 @@ describe.skipIf(!databaseUrl)("war archive reconciliation against PostgreSQL", (
         warEndTime: new Date("2026-10-06T00:00:00.000Z"),
         expectedTeamSize: 1,
       })).rejects.toThrow("war ID unresolved; archive evidence remains pending");
+
+      for (const [warId, day, playerTag] of [
+        [0, "2026-10-08", "#TB5ZERO1"],
+        [-1, "2026-10-09", "#TB5NEGATIVE1"],
+      ] as const) {
+        const invalidStart = new Date(`${day}T00:00:00.000Z`);
+        await db.warAttacks.create({
+          data: {
+            warId,
+            clanTag,
+            opponentClanTag: opponentTag,
+            warStartTime: invalidStart,
+            warEndTime: new Date(invalidStart.getTime() + 24 * 60 * 60_000),
+            warState: "inWar",
+            playerTag,
+            attackOrder: 0,
+            attackNumber: 0,
+            stars: 0,
+            trueStars: 0,
+            destruction: 0,
+            attackSeenAt: invalidStart,
+          },
+        });
+        await expect(makeService(db).recordObservedWar({
+          guildId: "tb5-guild",
+          warId: null,
+          clanTag,
+          opponentTag,
+          warStartTime: invalidStart,
+          warEndTime: new Date(invalidStart.getTime() + 24 * 60 * 60_000),
+          expectedTeamSize: 1,
+        })).rejects.toThrow("war ID unresolved; archive evidence remains pending");
+      }
     } finally {
       await db.warEvent.deleteMany({ where: { clanTag, eventType: { in: ["war_archive_missing", "war_archive_obligation", "war_ended"] } } }).catch(() => undefined);
       await db.warAttacks.deleteMany({ where: { clanTag } }).catch(() => undefined);
