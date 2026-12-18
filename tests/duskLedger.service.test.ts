@@ -469,6 +469,15 @@ describe("DuskLedgerService", () => {
     );
   });
 
+  it("rejects idempotency-key reuse for a different source event", async () => {
+    txMock.duskLedgerEntry.findUnique.mockResolvedValue(makeEntry({ sourceEventId: "different-event" }));
+    const service = new DuskLedgerService();
+
+    await expect(service.recordEarning({ ...baseInput, amount: 10 })).rejects.toBeInstanceOf(
+      DuskLedgerIdempotencyConflictError,
+    );
+  });
+
   it("rejects cross-wallet claims for an authoritative single-recipient event", async () => {
     const existingClaim = { id: "claim-1", walletId: "discord-1" };
     txMock.duskLedgerSourceEventClaim.findFirst
@@ -553,6 +562,17 @@ describe("DuskLedgerService", () => {
       DuskInsufficientBalanceError,
     );
     expect(txMock.duskLedgerEntry.create).not.toHaveBeenCalled();
+  });
+
+  it("conditions every debit on the wallet having enough balance", async () => {
+    const service = new DuskLedgerService();
+
+    await service.spend({ ...baseInput, amount: 7 });
+
+    expect(txMock.duskWallet.updateMany).toHaveBeenCalledWith({
+      where: { discordUserId: "discord-1", balance: { gte: 7 } },
+      data: { balance: { decrement: 7 } },
+    });
   });
 
   it("rejects zero, fractional, and sign-invalid amounts", async () => {
