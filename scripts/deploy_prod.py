@@ -345,6 +345,9 @@ def _run_read_only_ssh_with_retries(
 
 def _safe_delivery_failure(error: BaseException) -> str:
     diagnostic = " ".join(str(error).split()).lower()
+    reason_code = re.search(r"reason_code=([a-z0-9_.-]{1,64})", diagnostic)
+    if reason_code is not None and reason_code.group(1) in sender._RECEIVER_REASON_CODES:
+        return f"trusted delivery refused (reason_code={reason_code.group(1)})"
     categories = (
         ("execution timeout", "SSH execution timeout is out of bounds"),
         ("expectation", "receiver expectation selection was rejected"),
