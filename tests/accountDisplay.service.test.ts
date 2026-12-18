@@ -107,6 +107,36 @@ describe("AccountDisplayService", () => {
     expect(text.match(/OpenPlayerProfile/g)).toHaveLength(1);
   });
 
+  it("adds clan age only when the caller opts into the account-specific suffix", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-04-20T00:30:00.000Z"));
+    const entry = {
+      tag: "#PYLQ0289",
+      name: "Displayed Alpha",
+      repBadgeTokens: [],
+      townHall: 16,
+      weight: null,
+      weightSource: null,
+      clanTag: "#CURR1",
+      clanName: "Current Clan",
+      clanRole: null,
+      clanState: "known" as const,
+      isTrackedFwaClan: true,
+      trackedClanSortOrder: 0,
+      observedAt: {
+        townHall: null,
+        clan: new Date("2026-04-20T00:29:00.000Z"),
+        weight: null,
+      },
+    };
+    const withoutSuffix = buildAccountDisplayRowText(entry, new Map());
+    const withSuffix = buildAccountDisplayRowText(entry, new Map(), { includeClanObservationAge: true });
+
+    expect(withoutSuffix).not.toContain("Clan");
+    expect(withSuffix).toContain("Clan 1m");
+    vi.useRealTimers();
+  });
+
   it("combines canonical account rows with rep badges", async () => {
     accountRowsServiceMock.buildAccountsRows.mockResolvedValue([
       {
