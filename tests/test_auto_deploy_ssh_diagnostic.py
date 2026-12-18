@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -61,7 +62,9 @@ class AutomaticReleaseSshDiagnosticWorkflowTests(unittest.TestCase):
 
     def test_ssh_is_pinned_verbose_private_and_bounded(self) -> None:
         self.assertIn('args.insert(1, "-vv")', SCRIPT)
-        self.assertIn("original_ssh_args(config_arg, scp=scp, connect_timeout_seconds=connect_timeout_seconds)", SCRIPT)
+        self.assertIn("original_ssh_args(config_arg, scp=scp, connect_timeout_seconds=connect_timeout_seconds, **options)", SCRIPT)
+        self.assertIn("with deploy_prod._automatic_ssh_transport(config)", SCRIPT)
+        self.assertIn('"ssh_connection_reuse": True', SCRIPT)
         self.assertIn('"stderr": stderr', SCRIPT)
         self.assertIn('"stdout": stdout', SCRIPT)
         self.assertIn("capture_output=True", SCRIPT)
@@ -71,6 +74,8 @@ class AutomaticReleaseSshDiagnosticWorkflowTests(unittest.TestCase):
         self.assertIn("MAX_COMMAND_SECONDS = 120", SCRIPT)
         self.assertIn('"phase": _phase(stderr, stdout, code)', SCRIPT)
         self.assertIn('"transport_evidence": transport', SCRIPT)
+        self.assertEqual(diagnostic._phase("debug1: mux_client_hello_exchange: master version 4", "", 0), "reused authenticated transport")
+        self.assertEqual(diagnostic._safe_evidence("debug1: mux_client_request_session: entering", "", 0), "existing_authenticated_transport")
 
     def test_ssh_phase_and_failure_evidence_are_classified_without_raw_output(self) -> None:
         self.assertEqual(diagnostic._phase("debug1: Connecting to private.example port 22.", "", 255), "TCP connect")
@@ -99,9 +104,7 @@ class AutomaticReleaseSshDiagnosticWorkflowTests(unittest.TestCase):
         self.assertFalse(diagnostic._result_failed(missing))
 
     def test_main_runs_all_seven_verbose_pinned_probes_and_restores_helpers(self) -> None:
-        head = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=True,
-        ).stdout.strip()
+        head = "a" * 40
         receiver = {
             "authorization_policy": "/srv/custody/authorization-policy.json",
             "activation_request_root": "/srv/requests",
@@ -185,24 +188,25 @@ class AutomaticReleaseSshDiagnosticWorkflowTests(unittest.TestCase):
         original_ssh_args = diagnostic.deploy_prod._ssh_args
         original_gh_json = diagnostic.deploy_prod._gh_json
         output = StringIO()
-        with patch.dict(os.environ, env, clear=False), patch.object(diagnostic.subprocess, "run", side_effect=fake_run), redirect_stdout(output):
+        with patch.dict(os.environ, env, clear=False), patch.object(diagnostic.subprocess, "run", side_effect=fake_run), patch.object(diagnostic.deploy_prod, "_automatic_ssh_transport", return_value=contextlib.nullcontext()), redirect_stdout(output):
             result = diagnostic._main()
 
         self.assertEqual(result, 0, output.getvalue())
         rows = [json.loads(line) for line in output.getvalue().splitlines()]
         self.assertEqual([row["stage"] for row in rows], [
+            "shared_transport_setup",
             "incumbent_preflight", "receiver_policy_preflight", "backup_units_preflight",
             "incumbent_recheck", "receiver_policy_recheck", "installed_wrapper_admission_only",
             "installed_wrapper_admission_only", "backup_units_recheck", "backup_units_recheck",
         ])
         ssh_calls = [call for call in calls if call and Path(call[0]).name == "ssh"]
         self.assertEqual(len(ssh_calls), 9)
-        self.assertTrue(all(row["exit_status"] == 0 for index, row in enumerate(rows) if index not in {5, 7}))
-        self.assertEqual([rows[index]["exit_status"] for index in (5, 7)], [255, 255])
-        self.assertEqual([rows[index]["attempt"] for index in (5, 6, 7, 8)], [1, 2, 1, 2])
-        self.assertEqual([rows[index]["retry_outcome"] for index in (5, 6, 7, 8)], ["recovered_transient_refusal"] * 4)
-        self.assertEqual([rows[index]["transport_evidence"] for index in (5, 7)], ["tcp_connection_refused"] * 2)
-        self.assertEqual([rows[index]["sanitized_result"] for index in (6, 8)], ["resource_admission_approved", "probe_completed; inspect sanitized stage result"])
+        self.assertTrue(all(row["exit_status"] == 0 for index, row in enumerate(rows) if index not in {6, 8}))
+        self.assertEqual([rows[index]["exit_status"] for index in (6, 8)], [255, 255])
+        self.assertEqual([rows[index]["attempt"] for index in (6, 7, 8, 9)], [1, 2, 1, 2])
+        self.assertEqual([rows[index]["retry_outcome"] for index in (6, 7, 8, 9)], ["recovered_transient_refusal"] * 4)
+        self.assertEqual([rows[index]["transport_evidence"] for index in (6, 8)], ["tcp_connection_refused"] * 2)
+        self.assertEqual([rows[index]["sanitized_result"] for index in (7, 9)], ["resource_admission_approved", "probe_completed; inspect sanitized stage result"])
         self.assertNotIn("private-host", output.getvalue())
         for call in ssh_calls:
             self.assertEqual(call[1], "-vv")

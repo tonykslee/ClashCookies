@@ -1483,6 +1483,42 @@ class DeployProdTests(unittest.TestCase):
             self.assertIn("ConnectTimeout=60", normal)
             self.assertIn("ConnectTimeout=10", bounded)
 
+    def test_runner_local_transport_opts_in_only_shared_linux_path(self) -> None:
+        with TemporaryDirectory() as directory:
+            config = self._config(Path(directory))
+            config.local["ssh_identity"] = str(Path(directory) / "identity")
+            config.local["known_hosts"] = str(Path(directory) / "known_hosts")
+            legacy = deploy_prod._ssh_args(config)
+            self.assertIn("ProxyCommand=none", legacy)
+            self.assertNotIn("ControlPath", legacy)
+            self.assertNotIn("IdentityAgent=none", legacy)
+
+            socket_path = "/tmp/cc-ssh-private/c"
+            config.transport["ssh_control_path"] = socket_path
+            shared = deploy_prod._ssh_args(config)
+            for option in (f"ControlPath={socket_path}", "ControlPersist=no", "ProxyCommand=/bin/false", "IdentityAgent=none", "IdentitiesOnly=yes", "ForwardAgent=no", "StrictHostKeyChecking=yes"):
+                self.assertIn(option, shared)
+            scp = deploy_prod._ssh_args(config, scp=True)
+            self.assertIn(f"ControlPath={socket_path}", scp)
+            self.assertIn("ProxyCommand=/bin/false", scp)
+            master = deploy_prod._ssh_args(config, master=True)
+            self.assertNotIn("ControlMaster=yes", master)
+            self.assertNotIn("ControlMaster=ask", master)
+            self.assertIn("-M", master)
+            self.assertEqual(master.count("-M"), 1)
+            self.assertIn("-N", master)
+            ssh = shutil.which(master[0])
+            self.assertIsNotNone(ssh, "OpenSSH is required to verify effective master mode")
+            effective = subprocess.run(
+                [ssh, "-G", *master[1:]], check=True, capture_output=True, text=True, timeout=10,
+            ).stdout.lower().splitlines()
+            self.assertRegex("\n".join(effective), r"(?m)^controlmaster (?:yes|true)$")
+            self.assertIn("batchmode yes", effective)
+            self.assertRegex("\n".join(effective), r"(?m)^requesttty (?:no|false)$")
+            check = deploy_prod._ssh_args(config, control_action="check")
+            self.assertIn("-O", check)
+            self.assertIn("check", check)
+
     def test_read_only_ssh_retry_deadline_is_separate_from_remote_execution_timeout(self) -> None:
         now = [0.0]
         execution_timeouts: list[int] = []
@@ -1655,8 +1691,50 @@ class DeployProdTests(unittest.TestCase):
             self.assertEqual(config.local["signing_key_id"], "routine-key")
             self.assertRegex(config.local["signing_key_fingerprint"], r"^[0-9a-f]{64}$")
             self.assertEqual(config.receiver, fixture.receiver)
+            self.assertIs(config.transport.get("ssh_connection_reuse"), True)
             with self.assertRaisesRegex(deploy_prod.DeployProdError, "DEPLOY_RECEIVER_CONFIG is not configured"):
                 deploy_prod.build_automatic_config({}, Path(directory) / "missing", ROOT)
+
+    def test_automatic_transport_lifetime_covers_custody_workflow_wait_and_final_verification(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = self._config(root)
+            config.custody["workspace"] = str(root / "workspace")
+            config.transport["ssh_connection_reuse"] = True
+            events: list[str] = []
+            active = {"value": False}
+
+            @contextlib.contextmanager
+            def owned_transport(actual_config, *, enabled=True):
+                self.assertIs(actual_config, config)
+                self.assertTrue(enabled)
+                active["value"] = True
+                events.append("transport-enter")
+                try:
+                    yield
+                finally:
+                    events.append("transport-exit")
+                    active["value"] = False
+
+            def prepare_custody(_config, _runner):
+                self.assertTrue(active["value"])
+                events.append("automatic-custody")
+
+            def locked_deploy(_actual_config, **_kwargs):
+                self.assertTrue(active["value"])
+                events.extend(("workflow-dispatch-and-wait", "final-ssh-verification"))
+                return deploy_prod.EXIT_OK
+
+            with (
+                patch.object(deploy_prod, "_validate_config", return_value=[]),
+                patch.object(deploy_prod, "_local_orchestration_lock", side_effect=lambda _root: contextlib.nullcontext()),
+                patch.object(deploy_prod, "_automatic_ssh_transport", side_effect=owned_transport),
+                patch.object(deploy_prod, "_prepare_automatic_custody", side_effect=prepare_custody),
+                patch.object(deploy_prod, "_deploy_locked", side_effect=locked_deploy),
+            ):
+                result = deploy_prod.deploy(config, promoted_sha="a" * 40)
+            self.assertEqual(result, deploy_prod.EXIT_OK)
+            self.assertEqual(events, ["transport-enter", "automatic-custody", "workflow-dispatch-and-wait", "final-ssh-verification", "transport-exit"])
 
     def test_shared_failure_diagnostics_do_not_classify_non_ssh_permission_errors_as_ssh(self) -> None:
         result = deploy_prod.CommandResult(255, "", "permission denied while reading workflow metadata")
