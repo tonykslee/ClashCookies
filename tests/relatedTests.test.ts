@@ -23,7 +23,7 @@ const PROJECT = {
 };
 
 /** Selects against a throwaway project, so module resolution runs for real on this platform. */
-function select(changed: string[], extra: Record<string, string> = {}, conservative = false) {
+function select(changed: string[], extra: Record<string, string> = {}, conservative = false, allowDocs = false) {
   const root = mkdtempSync(join(tmpdir(), "related-tests-"));
   roots.push(root);
   const files = { ...PROJECT, ...extra };
@@ -32,7 +32,7 @@ function select(changed: string[], extra: Record<string, string> = {}, conservat
     writeFileSync(join(root, file), content);
   }
   const tests = Object.keys(files).filter((file) => file.endsWith(".test.ts"));
-  return selectTests({ root, changed, tests, conservative });
+  return selectTests({ root, changed, tests, conservative, allowDocs });
 }
 
 describe("related test selection", () => {
@@ -70,6 +70,41 @@ describe("related test selection", () => {
     const conservative = select(["src/service.ts"], extra, true);
     expect(conservative.selected).toContain("tests/blind.test.ts");
     expect(conservative.selected).not.toContain("tests/unrelated.test.ts");
+  });
+
+  it.each([
+    ["a computed import", 'import "../src/service"; const load = (name: string) => import(name);'],
+    ["a computed require", 'require("../src/service"); const load = (name: string) => require(name);'],
+    ["a computed importActual", 'import "../src/service"; const load = (n: string) => vi.importActual(n);'],
+  ])("runs a consumer in fast mode when its importing file also has %s", (_name, source) => {
+    // Both the test itself and a module between it and the change.
+    const result = select(["src/service.ts"], {
+      "tests/mixed.test.ts": source,
+      "src/loader.ts": source.replaceAll("../src/", "./"),
+      "tests/through.test.ts": 'import "../src/loader";',
+    });
+    expect(result.full).toBe(false);
+    expect(result.selected).toEqual(expect.arrayContaining(["tests/mixed.test.ts", "tests/through.test.ts"]));
+  });
+
+  const DOCS = { "docs/guide.md": "# Guide", "README.md": "# Readme", "tests/fixtures/data.md": "# Fixture" };
+
+  it("lists documentation changed along with source instead of running everything", () => {
+    const result = select(["src/service.ts", "docs/guide.md", "README.md"], DOCS, false, true);
+    expect(result.full).toBe(false);
+    expect(result.uncheckedDocs).toEqual(["docs/guide.md", "README.md"]);
+    expect(result.selected).toEqual(["tests/direct.test.ts", "tests/transitive.test.ts"]);
+  });
+
+  it.each([
+    ["documentation alone", ["docs/guide.md"], false, true],
+    ["conservative mode", ["src/service.ts", "docs/guide.md"], true, true],
+    ["named files", ["src/service.ts", "docs/guide.md"], false, false],
+    ["a deleted document", ["src/service.ts", "docs/gone.md"], false, true],
+    ["Markdown outside the documentation paths", ["src/service.ts", "tests/fixtures/data.md"], false, true],
+    ["configuration beside documentation", ["src/service.ts", "docs/guide.md", "tsconfig.json"], false, true],
+  ])("still runs everything for %s", (_name, changed, conservative, allowDocs) => {
+    expect(select(changed, DOCS, conservative, allowDocs).full).toBe(true);
   });
 
   it("runs an importing test even when it also has a blind spot", () => {

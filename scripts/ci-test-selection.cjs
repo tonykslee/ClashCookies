@@ -13,21 +13,29 @@ function compilerOptions(root) {
   return errors.length ? null : options;
 }
 
-/** The literal module references of one file. Throws when they cannot all be known statically. */
-function staticImports(file, readSource) {
+/** The literal module references of one file, and whether it also has computed ones. */
+function literalImports(file, readSource) {
   const source = ts.createSourceFile(file, readSource(file), ts.ScriptTarget.Latest, true);
   if (source.parseDiagnostics.length) throw new Error("unparseable TypeScript");
   const modules = ts.preProcessFile(source.text, true, true).importedFiles.map((item) => item.fileName);
+  let dynamic = false;
   function checkDynamic(node) {
     if (ts.isCallExpression(node) &&
         (node.expression.kind === ts.SyntaxKind.ImportKeyword || node.expression.getText(source) === "require") &&
         (!node.arguments.length || !ts.isStringLiteralLike(node.arguments[0]))) {
-      throw new Error("dynamic module reference");
+      dynamic = true;
     }
     ts.forEachChild(node, checkDynamic);
   }
   checkDynamic(source);
-  return { source, modules };
+  return { source, modules, dynamic };
+}
+
+/** The literal module references of one file. Throws when they cannot all be known statically. */
+function staticImports(file, readSource) {
+  const result = literalImports(file, readSource);
+  if (result.dynamic) throw new Error("dynamic module reference");
+  return result;
 }
 
 function databaseRequired(
@@ -105,5 +113,5 @@ if (require.main === module) {
 }
 
 module.exports = {
-  databaseRequired, postgresScenariosRequired, POSTGRES_SCENARIO_ROOTS, compilerOptions, staticImports,
+  databaseRequired, postgresScenariosRequired, POSTGRES_SCENARIO_ROOTS, compilerOptions, staticImports, literalImports,
 };
