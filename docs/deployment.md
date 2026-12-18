@@ -678,17 +678,45 @@ Dusk runtime checks remain active.
 
 This code change does not update an installed receiver. `immutable_runtime_lifecycle.py`
 is one of the nine receiver modules whose Git blob identities are checked by
-the launcher against the exact approved `main` revision. After the reviewed
-change is merged to `dev`, its receiver code can be installed only through the
-existing separately authorized receiver-maintenance/host-transition
-procedure, and the corresponding release must be promoted to `main` before
-receiver drift validation can pass for that release. Follow
-[production host transition](runbooks/production-host-transition.md): install
-the reviewed module set from the approved commit at the receiver-owned paths,
-verify each installed file against that commit, preserve the signed record's
-nine module digests, and independently verify the installed wrapper, adapter,
-and dispatch hashes against their workflow pins. No production receiver is
-changed by this repository task.
+the launcher against the exact approved `main` revision. This change also
+updates the pinned `trusted_ssh_artifact_delivery.py` receiver entry point.
+After the reviewed change is merged to `dev` and its containing revision is
+promoted to `main`, receiver installation still requires separate owner
+authorization through the existing receiver-maintenance/host-transition
+procedure; invoking the release launcher does not authorize or perform it.
+
+For this delivery change, install the reviewed file from the exact promoted
+`main` SHA at `~/.local/lib/clashcookies/trusted_ssh_artifact_delivery.py` on
+the receiver hosts covered by the host-transition runbook. Verify the complete
+entry-point import closure at those receiver-owned paths:
+`durable_artifact_retention.py`, `runtime_artifact_provenance.py`,
+`trusted_ssh_artifact_delivery.py`, and `validate-runtime-artifact.py`. For
+each file, compare the installed SHA-256 with
+`git show <promoted-main-sha>:scripts/<file> | sha256sum`; replace a file only
+from that reviewed SHA. Preserve the signed record's nine module digests and
+independently verify the installed `deploy-prod.sh`, immutable wrapper adapter,
+and workflow-dispatch helper SHA-256 values against the parity pins in that
+same promoted `main` revision. Retain the commit SHA, installed-file hashes,
+pin comparison, and operator authorization as maintenance evidence. Before a
+later separately authorized release can mutate the receiver, its existing
+read-only drift/parity preflight must report `PASS` against that exact `main`
+SHA. Follow [production host transition](runbooks/production-host-transition.md)
+for the maintenance boundary; no production receiver is changed by this
+repository task.
+
+### Routine authorization timestamps
+
+The launcher creates `issued_at` in UTC after the independent verification
+context's `verificationCompletedAt`, signs the canonical authorization record
+with the configured routine key, and gives the forward authority a 24-hour
+validity window. The receiver checks `issued_at <= receiver UTC now < expires_at`;
+therefore a receiver clock behind the launcher's issuance time could produce a
+stale/not-yet-valid refusal. This is a plausible clock-skew hypothesis only:
+the retained incident log has no receiver reason code or clock observation,
+so it does not establish skew as the cause. The local Ed25519 verification
+receipt timestamp is generated during signature verification and is not a
+replacement for the independent verifier's context timestamp. Do not make a
+production delivery attempt solely to test this hypothesis.
 
 ## Dusk REST API HTTPS ingress
 
