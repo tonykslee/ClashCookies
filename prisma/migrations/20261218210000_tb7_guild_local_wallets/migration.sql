@@ -1,6 +1,14 @@
 BEGIN;
 SET LOCAL search_path = public;
 
+-- Fence every legacy accounting table before testing the empty-ledger premise.
+-- Writers already in flight finish before these locks are granted and are then
+-- included in the counts below; new writers wait until this transaction ends.
+LOCK TABLE public."DuskLedgerEntry", public."DuskLedgerReversalRequest",
+  public."DuskLedgerReversalResolution", public."DuskLedgerSourceEvent",
+  public."DuskLedgerSourceEventClaim", public."DuskWallet",
+  public."DuskRewardPolicyVersion" IN ACCESS EXCLUSIVE MODE;
+
 -- TB7 intentionally has no legacy identity conversion. Any pre-existing accounting row
 -- means the previously approved empty-ledger premise has changed and requires review.
 DO $$
@@ -88,6 +96,9 @@ ALTER TABLE "DuskLedgerEntry"
   ADD COLUMN "actorIdentityId" UUID,
   ADD CONSTRAINT "DuskLedgerEntry_wallet_guild_fkey"
     FOREIGN KEY ("walletId", "guildId") REFERENCES "DuskWallet"("walletId", "guildId") ON DELETE RESTRICT ON UPDATE CASCADE,
+  ADD CONSTRAINT "DuskLedgerEntry_id_guild_wallet_key" UNIQUE ("id", "guildId", "walletId"),
+  ADD CONSTRAINT "DuskLedgerEntry_reversal_wallet_guild_fkey"
+    FOREIGN KEY ("reversalOfId", "guildId", "walletId") REFERENCES "DuskLedgerEntry"("id", "guildId", "walletId") ON DELETE RESTRICT ON UPDATE CASCADE,
   ADD CONSTRAINT "DuskLedgerEntry_beneficiaryIdentityId_fkey"
     FOREIGN KEY ("beneficiaryIdentityId") REFERENCES "DuskIdentity"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
   ADD CONSTRAINT "DuskLedgerEntry_beneficiary_wallet_guild_fkey"
@@ -123,6 +134,8 @@ ALTER TABLE "DuskLedgerSourceEventClaim"
     FOREIGN KEY ("walletId", "guildId") REFERENCES "DuskWallet"("walletId", "guildId") ON DELETE RESTRICT ON UPDATE CASCADE,
   ADD CONSTRAINT "DuskLedgerSourceEventClaim_entry_guild_fkey"
     FOREIGN KEY ("ledgerEntryId", "guildId") REFERENCES "DuskLedgerEntry"("id", "guildId") ON DELETE RESTRICT ON UPDATE CASCADE,
+  ADD CONSTRAINT "DuskLedgerSourceEventClaim_entry_wallet_guild_fkey"
+    FOREIGN KEY ("ledgerEntryId", "guildId", "walletId") REFERENCES "DuskLedgerEntry"("id", "guildId", "walletId") ON DELETE RESTRICT ON UPDATE CASCADE,
   ADD CONSTRAINT "DuskLedgerSourceEventClaim_beneficiaryIdentityId_fkey"
     FOREIGN KEY ("beneficiaryIdentityId") REFERENCES "DuskIdentity"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
   ADD CONSTRAINT "DuskLedgerSourceEventClaim_beneficiary_wallet_guild_fkey"
@@ -130,7 +143,8 @@ ALTER TABLE "DuskLedgerSourceEventClaim"
     REFERENCES "DuskWallet"("walletId", "guildId", "identityId") ON DELETE RESTRICT ON UPDATE CASCADE;
 
 ALTER TABLE "DuskLedgerSourceEventClaim"
-  ADD CONSTRAINT "DuskLedgerSourceEventClaim_ledgerEntryId_guildId_key" UNIQUE ("ledgerEntryId", "guildId");
+  ADD CONSTRAINT "DuskLedgerSourceEventClaim_ledgerEntryId_guildId_key" UNIQUE ("ledgerEntryId", "guildId"),
+  ADD CONSTRAINT "DuskLedgerSourceEventClaim_ledgerEntryId_guildId_walletId_key" UNIQUE ("ledgerEntryId", "guildId", "walletId");
 
 ALTER TABLE "DuskLedgerReversalRequest"
   DROP CONSTRAINT "DuskLedgerReversalRequest_originalEntryId_fkey",
@@ -143,23 +157,32 @@ ALTER TABLE "DuskLedgerReversalRequest"
     FOREIGN KEY ("walletId", "guildId") REFERENCES "DuskWallet"("walletId", "guildId") ON DELETE RESTRICT ON UPDATE CASCADE,
   ADD CONSTRAINT "DuskLedgerReversalRequest_originalEntry_guild_fkey"
     FOREIGN KEY ("originalEntryId", "guildId") REFERENCES "DuskLedgerEntry"("id", "guildId") ON DELETE RESTRICT ON UPDATE CASCADE,
+  ADD CONSTRAINT "DuskLedgerReversalRequest_originalEntry_wallet_guild_fkey"
+    FOREIGN KEY ("originalEntryId", "guildId", "walletId") REFERENCES "DuskLedgerEntry"("id", "guildId", "walletId") ON DELETE RESTRICT ON UPDATE CASCADE,
   ADD CONSTRAINT "DuskLedgerReversalRequest_actorIdentityId_fkey"
     FOREIGN KEY ("actorIdentityId") REFERENCES "DuskIdentity"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
-  ADD CONSTRAINT "DuskLedgerReversalRequest_id_guildId_key" UNIQUE ("id", "guildId");
+  ADD CONSTRAINT "DuskLedgerReversalRequest_id_guildId_key" UNIQUE ("id", "guildId"),
+  ADD CONSTRAINT "DuskLedgerReversalRequest_id_guildId_walletId_key" UNIQUE ("id", "guildId", "walletId");
 
 ALTER TABLE "DuskLedgerReversalResolution"
   DROP CONSTRAINT "DuskLedgerReversalResolution_reversalRequestId_fkey",
   DROP CONSTRAINT "DuskLedgerReversalResolution_resolutionEntryId_fkey",
   DROP COLUMN "actorDiscordUserId",
   ADD COLUMN "guildId" TEXT NOT NULL,
+  ADD COLUMN "walletId" UUID NOT NULL,
   ADD COLUMN "actorIdentityId" UUID NOT NULL,
   ADD CONSTRAINT "DuskLedgerReversalResolution_request_guild_fkey"
     FOREIGN KEY ("reversalRequestId", "guildId") REFERENCES "DuskLedgerReversalRequest"("id", "guildId") ON DELETE RESTRICT ON UPDATE CASCADE,
+  ADD CONSTRAINT "DuskLedgerReversalResolution_request_wallet_guild_fkey"
+    FOREIGN KEY ("reversalRequestId", "guildId", "walletId") REFERENCES "DuskLedgerReversalRequest"("id", "guildId", "walletId") ON DELETE RESTRICT ON UPDATE CASCADE,
   ADD CONSTRAINT "DuskLedgerReversalResolution_entry_guild_fkey"
     FOREIGN KEY ("resolutionEntryId", "guildId") REFERENCES "DuskLedgerEntry"("id", "guildId") ON DELETE RESTRICT ON UPDATE CASCADE,
+  ADD CONSTRAINT "DuskLedgerReversalResolution_entry_wallet_guild_fkey"
+    FOREIGN KEY ("resolutionEntryId", "guildId", "walletId") REFERENCES "DuskLedgerEntry"("id", "guildId", "walletId") ON DELETE RESTRICT ON UPDATE CASCADE,
   ADD CONSTRAINT "DuskLedgerReversalResolution_actorIdentityId_fkey"
     FOREIGN KEY ("actorIdentityId") REFERENCES "DuskIdentity"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
   ADD CONSTRAINT "DuskLedgerReversalResolution_reversalRequestId_guildId_key" UNIQUE ("reversalRequestId", "guildId"),
+  ADD CONSTRAINT "DuskLedgerReversalResolution_request_guild_wallet_key" UNIQUE ("reversalRequestId", "guildId", "walletId"),
   ADD CONSTRAINT "DuskLedgerReversalResolution_resolutionEntryId_guildId_key" UNIQUE ("resolutionEntryId", "guildId");
 
 ALTER TABLE "DuskRewardPolicyVersion"

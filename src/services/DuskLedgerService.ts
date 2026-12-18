@@ -208,6 +208,7 @@ const DUSK_AUDIT_REVERSAL_SELECT = {
     select: {
       id: true,
       guildId: true,
+      walletId: true,
       reversalRequestId: true,
       resolutionType: true,
       actorIdentityId: true,
@@ -313,6 +314,7 @@ const DUSK_REWARD_RECONCILIATION_REVERSAL_SELECT = {
     select: {
       id: true,
       guildId: true,
+      walletId: true,
       resolutionType: true,
       resolutionEntryId: true,
       createdAt: true,
@@ -834,6 +836,7 @@ export class DuskLedgerService {
       const resolution = await tx.duskLedgerReversalResolution.create({
         data: {
           guildId: request.guildId,
+          walletId: request.walletId,
           reversalRequestId: request.id,
           resolutionEntryId: entry?.id ?? undefined,
           resolutionType: input.resolutionType,
@@ -1064,6 +1067,7 @@ export class DuskLedgerService {
                 responsibleGuildId: true,
                 createdAt: true,
                 claims: {
+                  where: { guildId },
                   select: {
                     id: true,
                     beneficiaryIdentityId: true,
@@ -1076,7 +1080,7 @@ export class DuskLedgerService {
                   take: 100,
                 },
                 _count: {
-                  select: { claims: true },
+                  select: { claims: { where: { guildId } } },
                 },
               },
             },
@@ -1087,12 +1091,11 @@ export class DuskLedgerService {
     if (!entry) return null;
 
     const storedSourceEvent = entry.sourceEventClaim?.sourceEvent ??
-      (await prisma.duskLedgerSourceEvent.findUnique({
+      (await prisma.duskLedgerSourceEvent.findFirst({
         where: {
-          sourceEventType_sourceEventId: {
-            sourceEventType: entry.sourceEventType,
-            sourceEventId: entry.sourceEventId,
-          },
+          sourceEventType: entry.sourceEventType,
+          sourceEventId: entry.sourceEventId,
+          responsibleGuildId: guildId,
         },
         select: {
           id: true,
@@ -1102,6 +1105,7 @@ export class DuskLedgerService {
           responsibleGuildId: true,
           createdAt: true,
           claims: {
+            where: { guildId },
             select: {
               id: true,
               beneficiaryIdentityId: true,
@@ -1114,12 +1118,13 @@ export class DuskLedgerService {
             take: 100,
           },
           _count: {
-            select: { claims: true },
+            select: { claims: { where: { guildId } } },
           },
         },
       }));
-    const claims = storedSourceEvent?.claims ?? [];
-    const claimsTotal = storedSourceEvent?._count?.claims ?? claims.length;
+    const responsibleSourceEvent = storedSourceEvent?.responsibleGuildId === guildId ? storedSourceEvent : null;
+    const claims = responsibleSourceEvent?.claims ?? [];
+    const claimsTotal = responsibleSourceEvent?._count?.claims ?? claims.length;
     const operationalEvidence = await this.resolveOperationalEvidence({
       walletId,
       sourceEventType: entry.sourceEventType,
@@ -1135,14 +1140,14 @@ export class DuskLedgerService {
         sourceEventId: entry.sourceEventId,
         guildId: entry.guildId,
       },
-      sourceEvent: storedSourceEvent
+      sourceEvent: responsibleSourceEvent
         ? {
-            id: storedSourceEvent.id,
-            sourceEventType: storedSourceEvent.sourceEventType,
-            sourceEventId: storedSourceEvent.sourceEventId,
-            beneficiaryMode: storedSourceEvent.beneficiaryMode,
-            responsibleGuildId: storedSourceEvent.responsibleGuildId,
-            createdAt: storedSourceEvent.createdAt,
+            id: responsibleSourceEvent.id,
+            sourceEventType: responsibleSourceEvent.sourceEventType,
+            sourceEventId: responsibleSourceEvent.sourceEventId,
+            beneficiaryMode: responsibleSourceEvent.beneficiaryMode,
+            responsibleGuildId: responsibleSourceEvent.responsibleGuildId,
+            createdAt: responsibleSourceEvent.createdAt,
           }
         : null,
       claims,
@@ -1178,6 +1183,7 @@ export class DuskLedgerService {
     const sourceEventTypes = [...new Set(input.sourceEventTypes.map((value) => value.trim()).filter(Boolean))];
     const sourceEventIds = [...new Set(input.sourceEventIds.map((value) => value.trim()).filter(Boolean))];
     const idempotencyKeys = [...new Set(input.idempotencyKeys.map((value) => value.trim()).filter(Boolean))];
+    const scopeGuildIds = [...new Set(input.walletScopes.map((scope) => scope.guildId))];
     const limit = Math.min(Math.max(Math.trunc(input.limit), 1), 50_000);
     if (!sourceEventTypes.length || (!sourceEventIds.length && !idempotencyKeys.length)) {
       return { entries: [], sourceEvents: [], reversalRequests: [], walletBindings: [], truncated: false, consistency: "REPEATABLE_READ" };
@@ -1187,11 +1193,11 @@ export class DuskLedgerService {
       ...DUSK_REWARD_RECONCILIATION_SOURCE_EVENT_SELECT,
       claims: {
         ...DUSK_REWARD_RECONCILIATION_SOURCE_EVENT_SELECT.claims,
-        where: { createdAt: { lte: input.snapshotAt } },
+        where: { guildId: { in: scopeGuildIds }, createdAt: { lte: input.snapshotAt } },
       },
       _count: {
         select: {
-          claims: { where: { createdAt: { lte: input.snapshotAt } } },
+          claims: { where: { guildId: { in: scopeGuildIds }, createdAt: { lte: input.snapshotAt } } },
         },
       },
     } satisfies Prisma.DuskLedgerSourceEventSelect;

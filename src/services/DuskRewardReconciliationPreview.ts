@@ -285,8 +285,8 @@ function buildReconciliationEvent(
       outcome: "CONFLICTING_CLAIM",
       reasonCode: "LEDGER_RESPONSIBLE_GUILD_MISMATCH",
       ledgerEvidence: "CONFLICTING_RECORDS",
-      matchedClaimId: claims[0]?.id ?? null,
-      matchedLedgerEntryId: claims[0]?.ledgerEntryId ?? null,
+      matchedClaimId: null,
+      matchedLedgerEntryId: null,
     };
   }
   const reversalEntries = matchingEntry

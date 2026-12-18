@@ -73,6 +73,7 @@ function sourceEvent(overrides: Partial<SourceEvent> = {}): SourceEvent {
     sourceEventType: "rep-work-activity",
     sourceEventId: "event-1",
     beneficiaryMode: DuskLedgerBeneficiaryMode.SINGLE_RECIPIENT,
+    responsibleGuildId: "guild-1",
     claims: [claim()],
     _count: { claims: 1 },
     ...overrides,
@@ -279,6 +280,27 @@ describe("Dusk reward reconciliation preview", () => {
       ledgerEvidence: "SNAPSHOT_TRUNCATED",
     });
     expect(result.summary.ledgerSnapshotTruncated).toBe(true);
+  });
+
+  it("reports a global source-event guild conflict without exposing another guild's claim identifiers", () => {
+    const evaluation = evaluateDuskRepWorkRewards({ scope, events: [event("event-1", "dedupe-1")] });
+    const result = reconcileDuskRepWorkRewardPreview(
+      evaluation,
+      snapshot({ sourceEvents: [sourceEvent({
+        responsibleGuildId: "guild-a",
+        claims: [claim({ id: "guild-a-claim", ledgerEntryId: "guild-a-entry", beneficiaryIdentityId: "guild-a-identity" })],
+      })] }),
+    );
+
+    expect(result.events[0]).toMatchObject({
+      outcome: "CONFLICTING_CLAIM",
+      reasonCode: "LEDGER_RESPONSIBLE_GUILD_MISMATCH",
+      matchedClaimId: null,
+      matchedLedgerEntryId: null,
+    });
+    expect(JSON.stringify(result)).not.toContain("guild-a-claim");
+    expect(JSON.stringify(result)).not.toContain("guild-a-entry");
+    expect(JSON.stringify(result)).not.toContain("guild-a-identity");
   });
 
   it("does not mark a matching claim as already recorded when ledger or reversal reads are truncated", () => {

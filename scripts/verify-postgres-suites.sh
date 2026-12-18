@@ -115,9 +115,14 @@ LEDGER_TEST_DATABASE_URL="$server/ledger_protected" LEDGER_CONTROL_DATABASE_URL=
 tb7_started=$SECONDS
 create_database tb7_guild_wallets_empty
 create_database tb7_guild_wallets_nonempty
+create_database tb7_guild_wallets_concurrent
+create_database tb7_guild_wallets_rollback
 sql "COMMENT ON DATABASE tb7_guild_wallets_empty IS '$marker'"
 sql "COMMENT ON DATABASE tb7_guild_wallets_nonempty IS '$marker'"
+sql "COMMENT ON DATABASE tb7_guild_wallets_concurrent IS '$marker'"
+sql "COMMENT ON DATABASE tb7_guild_wallets_rollback IS '$marker'"
 TB7_EMPTY_DATABASE_URL="$server/tb7_guild_wallets_empty" TB7_NONEMPTY_DATABASE_URL="$server/tb7_guild_wallets_nonempty" \
+  TB7_CONCURRENT_DATABASE_URL="$server/tb7_guild_wallets_concurrent" TB7_ROLLBACK_DATABASE_URL="$server/tb7_guild_wallets_rollback" \
   bash scripts/verify-tb7-guild-wallets.sh
 
 echo "PostgreSQL scenarios passed: suites_with_setup=${suites_seconds}s; row_lock_control=${control_seconds}s; ledger=$((SECONDS - ledger_started))s; tb7=$((SECONDS - tb7_started))s; total=$((SECONDS - started))s"

@@ -59,6 +59,7 @@ const prismaMock = vi.hoisted(() => ({
   },
   duskLedgerSourceEvent: {
     findUnique: vi.fn(),
+    findFirst: vi.fn(),
     findMany: vi.fn(),
   },
   duskLedgerSourceEventClaim: {
@@ -190,6 +191,7 @@ describe("DuskLedgerService", () => {
     prismaMock.duskLedgerEntry.findFirst.mockResolvedValue(null);
     prismaMock.duskLedgerEntry.aggregate.mockResolvedValue({ _sum: { amount: null } });
     prismaMock.duskLedgerSourceEvent.findUnique.mockResolvedValue(null);
+    prismaMock.duskLedgerSourceEvent.findFirst.mockResolvedValue(null);
     prismaMock.duskLedgerSourceEventClaim.findFirst.mockResolvedValue(null);
     prismaMock.duskLedgerReversalRequest.findUnique.mockResolvedValue(null);
     prismaMock.duskLedgerEntry.findMany.mockResolvedValue([]);
@@ -235,8 +237,8 @@ describe("DuskLedgerService", () => {
     );
     expect(txMock.duskLedgerSourceEvent.findMany).toHaveBeenCalledWith(expect.objectContaining({
       select: expect.objectContaining({
-        claims: expect.objectContaining({ where: { createdAt: { lte: snapshotAt } } }),
-        _count: { select: { claims: { where: { createdAt: { lte: snapshotAt } } } } },
+        claims: expect.objectContaining({ where: { guildId: { in: ["guild-1"] }, createdAt: { lte: snapshotAt } } }),
+        _count: { select: { claims: { where: { guildId: { in: ["guild-1"] }, createdAt: { lte: snapshotAt } } } } },
       }),
     }));
     expect(txMock.duskLedgerEntry.findMany).toHaveBeenCalledWith(expect.objectContaining({
@@ -948,6 +950,43 @@ describe("DuskLedgerService", () => {
     expect(prismaMock.duskLedgerEntry.create).not.toHaveBeenCalled();
   });
 
+  it("does not expose guild-A claims when a guild-B correction shares the global source reference", async () => {
+    const service = new DuskLedgerService();
+    prismaMock.duskLedgerEntry.findFirst.mockResolvedValue({
+      id: "correction-b",
+      guildId: "guild-b",
+      walletId: "wallet-b",
+      sourceEventType: "rep-work-activity",
+      sourceEventId: "shared-source",
+      policy: null,
+      sourceEventClaim: null,
+    });
+    prismaMock.duskLedgerSourceEvent.findFirst.mockResolvedValue({
+      id: "source-a",
+      sourceEventType: "rep-work-activity",
+      sourceEventId: "shared-source",
+      beneficiaryMode: "MULTI_BENEFICIARY",
+      responsibleGuildId: "guild-a",
+      createdAt: new Date("2026-11-12T20:00:00.000Z"),
+      claims: [{ id: "claim-a", guildId: "guild-a", walletId: "wallet-a", beneficiaryIdentityId: "identity-a", ledgerEntryId: "entry-a" }],
+      _count: { claims: 1 },
+    });
+
+    const result = await service.getSourceEventAudit("guild-b", "discord-1", "correction-b");
+
+    expect(prismaMock.duskLedgerSourceEvent.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: { sourceEventType: "rep-work-activity", sourceEventId: "shared-source", responsibleGuildId: "guild-b" },
+      select: expect.objectContaining({
+        claims: expect.objectContaining({ where: { guildId: "guild-b" } }),
+        _count: { select: { claims: { where: { guildId: "guild-b" } } } },
+      }),
+    }));
+    expect(result?.sourceEvent).toBeNull();
+    expect(result?.claims).toEqual([]);
+    expect(JSON.stringify(result)).not.toContain("identity-a");
+    expect(JSON.stringify(result)).not.toContain("claim-a");
+  });
+
   it("uses the direct claim relation when a bounded source claim sample overflows", async () => {
     const service = new DuskLedgerService();
     const allClaims = Array.from({ length: 101 }, (_, index) => ({
@@ -973,6 +1012,7 @@ describe("DuskLedgerService", () => {
           sourceEventType: "unknown-source",
           sourceEventId: "source-1",
           beneficiaryMode: "MULTI_BENEFICIARY",
+          responsibleGuildId: "guild-1",
           createdAt: new Date("2026-11-12T20:00:00.000Z"),
           claims,
           _count: { claims: 101 },

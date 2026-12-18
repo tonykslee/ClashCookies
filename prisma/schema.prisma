@@ -2944,7 +2944,7 @@ model DuskLedgerEntry {
   beneficiary         DuskIdentity?                 @relation("DuskLedgerEntryBeneficiary", fields: [beneficiaryIdentityId], references: [id], onDelete: Restrict)
   actor               DuskIdentity?                 @relation("DuskLedgerEntryActor", fields: [actorIdentityId], references: [id], onDelete: Restrict)
   policy             DuskRewardPolicyVersion?      @relation(fields: [policyVersion], references: [version], onDelete: Restrict)
-  reversalOf         DuskLedgerEntry?              @relation("DuskLedgerEntryReversal", fields: [reversalOfId], references: [id], onDelete: Restrict)
+  reversalOf         DuskLedgerEntry?              @relation("DuskLedgerEntryReversal", fields: [reversalOfId, guildId, walletId], references: [id, guildId, walletId], onDelete: Restrict)
   reversals          DuskLedgerEntry[]             @relation("DuskLedgerEntryReversal")
   sourceEventClaim   DuskLedgerSourceEventClaim?
   reversalRequests   DuskLedgerReversalRequest[]   @relation("DuskReversalRequestOriginal")
@@ -2952,6 +2952,7 @@ model DuskLedgerEntry {
 
   @@unique([walletId, idempotencyKey])
   @@unique([id, guildId])
+  @@unique([id, guildId, walletId])
   @@unique([reversalOfId])
   // Partial uniqueness for null/non-null beneficiaryIdentityId is enforced in the SQL migration.
   @@index([walletId, sourceEventType, sourceEventId, beneficiaryIdentityId])
@@ -2986,12 +2987,13 @@ model DuskLedgerSourceEventClaim {
 
   sourceEvent DuskLedgerSourceEvent @relation(fields: [sourceEventId, guildId], references: [id, responsibleGuildId], onDelete: Restrict)
   wallet      DuskWallet            @relation(fields: [walletId, guildId], references: [walletId, guildId], onDelete: Restrict)
-  ledgerEntry DuskLedgerEntry       @relation(fields: [ledgerEntryId, guildId], references: [id, guildId], onDelete: Restrict)
+  ledgerEntry DuskLedgerEntry       @relation(fields: [ledgerEntryId, guildId, walletId], references: [id, guildId, walletId], onDelete: Restrict)
   beneficiary DuskIdentity?         @relation("DuskSourceClaimBeneficiary", fields: [beneficiaryIdentityId], references: [id], onDelete: Restrict)
 
   @@index([sourceEventId, beneficiaryIdentityId], map: "DuskLedgerSourceEventClaim_source_beneficiary_idx")
   @@index([walletId, createdAt])
   @@unique([ledgerEntryId, guildId])
+  @@unique([ledgerEntryId, guildId, walletId])
 }
 
 /// Immutable audit record for a reversal that could not be applied without overdrawing.
@@ -3011,7 +3013,7 @@ model DuskLedgerReversalRequest {
   createdAt          DateTime @default(now())
 
   wallet        DuskWallet                    @relation(fields: [walletId, guildId], references: [walletId, guildId], onDelete: Restrict)
-  originalEntry DuskLedgerEntry               @relation("DuskReversalRequestOriginal", fields: [originalEntryId, guildId], references: [id, guildId], onDelete: Restrict)
+  originalEntry DuskLedgerEntry               @relation("DuskReversalRequestOriginal", fields: [originalEntryId, guildId, walletId], references: [id, guildId, walletId], onDelete: Restrict)
   actor         DuskIdentity                  @relation("DuskReversalRequestActor", fields: [actorIdentityId], references: [id], onDelete: Restrict)
   resolution    DuskLedgerReversalResolution?
 
@@ -3019,6 +3021,7 @@ model DuskLedgerReversalRequest {
   @@unique([sourceEventType, sourceEventId])
   @@unique([originalEntryId])
   @@unique([id, guildId])
+  @@unique([id, guildId, walletId])
   @@index([walletId, createdAt])
 }
 
@@ -3029,16 +3032,19 @@ model DuskLedgerReversalResolution {
   resolutionEntryId  String?                    @unique
   resolutionType     DuskReversalResolutionType
   guildId            String
+  walletId           String                         @db.Uuid
   actorIdentityId    String                         @db.Uuid
   reason             String                     @db.VarChar(500)
   createdAt          DateTime                   @default(now())
 
-  reversalRequest DuskLedgerReversalRequest @relation(fields: [reversalRequestId, guildId], references: [id, guildId], onDelete: Restrict)
-  resolutionEntry DuskLedgerEntry?          @relation("DuskReversalResolutionEntry", fields: [resolutionEntryId, guildId], references: [id, guildId], onDelete: Restrict)
+  reversalRequest DuskLedgerReversalRequest @relation(fields: [reversalRequestId, guildId, walletId], references: [id, guildId, walletId], onDelete: Restrict)
+  resolutionEntry DuskLedgerEntry?          @relation("DuskReversalResolutionEntry", fields: [resolutionEntryId, guildId, walletId], references: [id, guildId, walletId], onDelete: Restrict)
   actor           DuskIdentity              @relation("DuskReversalResolutionActor", fields: [actorIdentityId], references: [id], onDelete: Restrict)
 
   @@unique([reversalRequestId, guildId])
   @@unique([resolutionEntryId, guildId])
+  @@unique([reversalRequestId, guildId, walletId], map: "DuskLedgerReversalResolution_request_guild_wallet_key")
+  @@unique([resolutionEntryId, guildId, walletId])
 }
 
 /// Opaque, immutable policy provenance. It stores versioned definitions but does not activate reward rates.
