@@ -50,10 +50,10 @@ class AutomaticReleaseSshDiagnosticWorkflowTests(unittest.TestCase):
         self.assertEqual(SCRIPT.count("_inspect_incumbent(config, candidate, runner)"), 2)
         self.assertEqual(SCRIPT.count("_verify_receiver_revision_policy(config, candidate, runner)"), 2)
         self.assertEqual(SCRIPT.count("_read_backup_unit_status(config, runner)"), 2)
-        self.assertIn("BACKUP_STATUS_RETRIES = 1", (ROOT / "scripts/deploy_prod.py").read_text(encoding="utf-8"))
+        self.assertIn("READ_ONLY_SSH_RETRIES = 2", (ROOT / "scripts/deploy_prod.py").read_text(encoding="utf-8"))
         self.assertIn("_assert_host_admission(config, candidate, runner)", SCRIPT)
         self.assertIn("CC_DEPLOY_ADMISSION_ONLY=1 exec", (ROOT / "scripts/deploy_prod.py").read_text(encoding="utf-8"))
-        self.assertIn("fd3e1f5dd74a8fedbba5da10bac91fbb215256b3", SCRIPT)
+        self.assertIn("3985edc67a174b51b61066d2b74a2107514e4460", SCRIPT)
         source = (ROOT / "scripts/deploy_prod.py").read_text(encoding="utf-8").encode("utf-8")
         self.assertEqual(diagnostic.REVIEWED_DEPLOY_PROD_SHA256, hashlib.sha256(source).hexdigest())
         for forbidden in ("_claim_release_slot", "_release_release_slot", "_deploy_locked", "_dispatch_workflow", "--automatic", "backup-freshness-monitor", "B2_KEY_ID", "B2_APP_KEY"):
@@ -61,7 +61,7 @@ class AutomaticReleaseSshDiagnosticWorkflowTests(unittest.TestCase):
 
     def test_ssh_is_pinned_verbose_private_and_bounded(self) -> None:
         self.assertIn('args.insert(1, "-vv")', SCRIPT)
-        self.assertIn("original_ssh_args(config_arg, scp=scp)", SCRIPT)
+        self.assertIn("original_ssh_args(config_arg, scp=scp, connect_timeout_seconds=connect_timeout_seconds)", SCRIPT)
         self.assertIn('"stderr": stderr', SCRIPT)
         self.assertIn('"stdout": stdout', SCRIPT)
         self.assertIn("capture_output=True", SCRIPT)
@@ -163,10 +163,14 @@ class AutomaticReleaseSshDiagnosticWorkflowTests(unittest.TestCase):
             if command[:3] == ["git", "rev-parse", "HEAD"]:
                 return subprocess.CompletedProcess(command, 0, stdout=head + "\n", stderr="")
             if command and Path(command[0]).name == "ssh":
-                # The runner calls SSH once per real probe, in the requested probe order.
+                # Recreate run 50181883265: the first five probes succeed,
+                # then admission and backup recheck each recover from refusal.
                 ssh_index = sum(Path(call[0]).name == "ssh" for call in calls[:-1])
-                self.assertLess(ssh_index, len(ssh_outputs))
-                return subprocess.CompletedProcess(command, 0, stdout=ssh_outputs[ssh_index], stderr="synthetic verbose SSH trace")
+                if ssh_index in {5, 7}:
+                    return subprocess.CompletedProcess(command, 255, stdout="", stderr="ssh: connect to host private-host.invalid port 22: Connection refused")
+                success_index = ssh_index - sum(failure_index < ssh_index for failure_index in (5, 7))
+                self.assertLess(success_index, len(ssh_outputs))
+                return subprocess.CompletedProcess(command, 0, stdout=ssh_outputs[success_index], stderr="synthetic verbose SSH trace")
             self.fail(f"unexpected subprocess command: {command!r}")
 
         env = {
@@ -189,11 +193,17 @@ class AutomaticReleaseSshDiagnosticWorkflowTests(unittest.TestCase):
         self.assertEqual([row["stage"] for row in rows], [
             "incumbent_preflight", "receiver_policy_preflight", "backup_units_preflight",
             "incumbent_recheck", "receiver_policy_recheck", "installed_wrapper_admission_only",
-            "backup_units_recheck",
+            "installed_wrapper_admission_only", "backup_units_recheck", "backup_units_recheck",
         ])
         ssh_calls = [call for call in calls if call and Path(call[0]).name == "ssh"]
-        self.assertEqual(len(ssh_calls), 7)
-        self.assertTrue(all(row["exit_status"] == 0 for row in rows))
+        self.assertEqual(len(ssh_calls), 9)
+        self.assertTrue(all(row["exit_status"] == 0 for index, row in enumerate(rows) if index not in {5, 7}))
+        self.assertEqual([rows[index]["exit_status"] for index in (5, 7)], [255, 255])
+        self.assertEqual([rows[index]["attempt"] for index in (5, 6, 7, 8)], [1, 2, 1, 2])
+        self.assertEqual([rows[index]["retry_outcome"] for index in (5, 6, 7, 8)], ["recovered_transient_refusal"] * 4)
+        self.assertEqual([rows[index]["transport_evidence"] for index in (5, 7)], ["tcp_connection_refused"] * 2)
+        self.assertEqual([rows[index]["sanitized_result"] for index in (6, 8)], ["resource_admission_approved", "probe_completed; inspect sanitized stage result"])
+        self.assertNotIn("private-host", output.getvalue())
         for call in ssh_calls:
             self.assertEqual(call[1], "-vv")
             self.assertIn("-F", call)
@@ -219,6 +229,46 @@ class AutomaticReleaseSshDiagnosticWorkflowTests(unittest.TestCase):
         self.assertEqual(diagnostic._safe_evidence(post_auth, "", 124), "post_auth_session_timeout")
         denial = "resource_admission=denied reason=insufficient_memory"
         self.assertEqual(diagnostic._safe_evidence(denial, "", 1), "resource_admission_denied:insufficient_memory")
+        refused = "ssh: connect to host private-host.invalid port 22: Connection refused"
+        self.assertEqual(diagnostic._phase(refused, "", 255), "TCP connect")
+        self.assertEqual(diagnostic._safe_evidence(refused, "", 255), "tcp_connection_refused")
+
+    def test_diagnostic_sequence_reports_exhausted_pre_auth_refusals_per_attempt(self) -> None:
+        records, emitted = [], []
+        calls = 0
+
+        def runner():
+            nonlocal calls
+            calls += 1
+            result = diagnostic.deploy_prod.CommandResult(
+                255, "", "ssh: connect to host private-host.invalid port 22: Connection refused",
+            )
+            records.append({
+                "elapsed_ms": 7, "exit_status": result.returncode,
+                "stderr": result.stderr, "stdout": result.stdout,
+                "timeout_seconds": result.timeout_seconds,
+            })
+            return result
+
+        def probe():
+            result = diagnostic.deploy_prod._run_read_only_ssh_with_retries(
+                runner, label="diagnostic backup status",
+            )
+            diagnostic.deploy_prod._require(
+                result.returncode == 0,
+                diagnostic.deploy_prod._safe_ssh_failure("diagnostic backup status", result),
+                diagnostic.deploy_prod.EXIT_RECONCILIATION,
+            )
+
+        outcome = diagnostic._run_sequence([("backup_units_preflight", probe)], records, emitted.append)
+        rows = [json.loads(line) for line in emitted]
+        self.assertEqual(outcome, 1)
+        self.assertEqual(calls, 3)
+        self.assertEqual([row["attempt"] for row in rows], [1, 2, 3])
+        self.assertEqual([row["retry_outcome"] for row in rows], ["transient_transport_failure_exhausted"] * 3)
+        self.assertEqual([row["ssh_phase"] for row in rows], ["TCP connect"] * 3)
+        self.assertEqual([row["sanitized_result"] for row in rows], ["tcp_connection_refused"] * 3)
+        self.assertNotIn("private-host", json.dumps(rows))
 
     def test_mocked_full_sequence_success_and_actionable_failures(self) -> None:
         names = ["incumbent_preflight", "receiver_policy_preflight", "backup_units_preflight",
