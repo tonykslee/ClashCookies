@@ -6213,15 +6213,23 @@ export class WarEventLogService {
     }
 
     const recoveryWarId = recoveryLiveWarId ?? "unknown";
-    const obligationWarId = await this.archiveReconciliation.recordObservedWar({
-      guildId: params.sub.guildId,
-      warId: Number(recoveryWarId),
-      clanTag: params.sub.clanTag,
-      opponentTag: recoveryOpponentTag,
-      warStartTime: params.sub.startTime,
-      warEndTime: params.sub.endTime ?? oldAttackRow?.warEndTime ?? null,
-      expectedTeamSize: params.sub.teamSize,
-    });
+    let obligationWarId: number | null = null;
+    try {
+      obligationWarId = await this.archiveReconciliation.recordObservedWar({
+        guildId: params.sub.guildId,
+        warId: Number(recoveryWarId),
+        clanTag: params.sub.clanTag,
+        opponentTag: recoveryOpponentTag,
+        warStartTime: params.sub.startTime,
+        warEndTime: params.sub.endTime ?? oldAttackRow?.warEndTime ?? null,
+        expectedTeamSize: params.sub.teamSize,
+      });
+    } catch (error) {
+      const code = String((error as { code?: unknown } | null)?.code ?? "unknown");
+      console.error(
+        `[war-events] event=archive_obligation_unavailable guild=${params.sub.guildId} clan=${params.sub.clanTag} live_war_id=${recoveryWarId} war_start=${params.sub.startTime.toISOString()} code=${code} action=continue_archive_recovery`,
+      );
+    }
     const recoveryPreparationStartTime =
       params.sub.prepStartTime ??
       new Date(params.sub.startTime.getTime() - 24 * 60 * 60 * 1000);
@@ -6309,15 +6317,17 @@ export class WarEventLogService {
         );
         return "failed";
       }
-      await this.archiveReconciliation.markArchiveComplete({
-        obligationWarId,
-        archiveWarId: persistedWarId,
-        guildId: params.sub.guildId,
-        clanTag: params.sub.clanTag,
-        opponentTag: recoveryOpponentTag,
-        warStartTime: params.sub.startTime,
-        warEndTime: params.sub.endTime ?? oldAttackRow?.warEndTime ?? null,
-      });
+      if (obligationWarId !== null) {
+        await this.archiveReconciliation.markArchiveComplete({
+          obligationWarId,
+          archiveWarId: persistedWarId,
+          guildId: params.sub.guildId,
+          clanTag: params.sub.clanTag,
+          opponentTag: recoveryOpponentTag,
+          warStartTime: params.sub.startTime,
+          warEndTime: params.sub.endTime ?? oldAttackRow?.warEndTime ?? null,
+        });
+      }
       console.info(
         `[war-events] event=archive_recovery_success guild=${params.sub.guildId} clan=${params.sub.clanTag} war_start=${params.sub.startTime.toISOString()} war_id=${recoveryWarId} persisted_war_id=${Math.trunc(Number(persistedWarId))} opponent=${recoveryOpponentTag}`,
       );

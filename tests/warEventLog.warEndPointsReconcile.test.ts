@@ -2564,6 +2564,68 @@ describe("War outage recovery reconciliation", () => {
     ).toBe(true);
   });
 
+  it("continues safe old-war archival when obligation persistence fails", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warEventStore = makeWarEventFixture();
+    const { service, dispatchSpy, ensureSpy, allocateSpy } = buildOutageRecoveryService({
+      warEventStore,
+      subOverrides: {
+        state: "notInWar",
+        warId: 1001,
+        startTime: new Date("2026-03-12T00:00:00.000Z"),
+        endTime: new Date("2026-03-13T00:00:00.000Z"),
+        clanName: "Alpha",
+        opponentTag: null,
+        opponentName: "Enemy",
+      },
+      snapshots: [
+        {
+          war: {
+            state: "preparation",
+            clan: { tag: "#AAA111", name: "Alpha", stars: 0, attacks: 0, destructionPercentage: 0 },
+            opponent: { tag: "#NEW999", name: "New Enemy", stars: 0, attacks: 0, destructionPercentage: 0 },
+            preparationStartTime: "20260314T000000.000Z",
+            startTime: "20260315T000000.000Z",
+            endTime: "20260316T000000.000Z",
+            teamSize: 50,
+            attacksPerMember: 2,
+          },
+          observation: { kind: "success" as const },
+        },
+      ],
+    });
+    const history = (service as any).history;
+    vi.spyOn(history, "resolveExactCanonicalWarEndedHistoryRow").mockResolvedValue(null);
+    const persistSpy = vi.fn().mockResolvedValue(1001);
+    history.persistWarEndHistory = persistSpy;
+    vi.spyOn(prisma.warAttacks, "findFirst").mockResolvedValue({
+      opponentClanTag: "#XYZ111",
+      warId: 1001,
+      warEndTime: new Date("2026-03-13T00:00:00.000Z"),
+    } as any);
+    warEventStore.db.warEvent.create.mockRejectedValue(new Error("obligation write failed"));
+    const markCompleteSpy = vi.spyOn((service as any).archiveReconciliation, "markArchiveComplete");
+
+    const result = await (service as any).processSubscription("guild-1", "#AAA111", {
+      previousSync: 10,
+      activeSync: 11,
+    });
+
+    expect(result).toBe(false);
+    expect(persistSpy).toHaveBeenCalledOnce();
+    expect(history.isWarEndArchiveComplete).toHaveBeenCalledOnce();
+    expect(markCompleteSpy).not.toHaveBeenCalled();
+    expect(warEventStore.events).toHaveLength(0);
+    expect((service as any).syncWarAttacksFromWarSnapshot).not.toHaveBeenCalled();
+    expect(dispatchSpy).not.toHaveBeenCalled();
+    expect(ensureSpy).not.toHaveBeenCalled();
+    expect(allocateSpy).not.toHaveBeenCalled();
+    expect(errorSpy.mock.calls.some(([message]) =>
+      String(message).includes("event=archive_obligation_unavailable") &&
+      String(message).includes("action=continue_archive_recovery"),
+    )).toBe(true);
+  });
+
   it("treats an empty recovery result as failed and retains the retry boundary", async () => {
     const recoveryPersistSpy = vi.fn().mockResolvedValue(null);
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -2776,6 +2838,7 @@ describe("War outage recovery reconciliation", () => {
 
   it("preserves staged war evidence when durable obligation persistence fails", async () => {
     const warEventStore = makeWarEventFixture();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     const { service, updateSpy } = buildOutageRecoveryService({
       warEventStore,
       subOverrides: {
@@ -2805,7 +2868,7 @@ describe("War outage recovery reconciliation", () => {
     });
     const deleteSpy = enableActualWarAttackSync(service);
     const history = (service as any).history;
-    history.persistWarEndHistory = vi.fn();
+    history.persistWarEndHistory = vi.fn().mockResolvedValue(null);
     vi.spyOn(prisma.warAttacks, "findFirst").mockResolvedValue({
       opponentClanTag: "#XYZ111",
       warId: 1001,
@@ -2814,15 +2877,23 @@ describe("War outage recovery reconciliation", () => {
     } as any);
     warEventStore.db.warEvent.create.mockRejectedValueOnce(new Error("obligation write failed"));
 
-    await expect((service as any).processSubscription("guild-1", "#AAA111", {
+    await (service as any).processSubscription("guild-1", "#AAA111", {
       previousSync: null,
       activeSync: null,
-    })).rejects.toThrow("obligation write failed");
+    });
 
-    expect(history.persistWarEndHistory).not.toHaveBeenCalled();
+    expect(history.persistWarEndHistory).toHaveBeenCalledOnce();
     expect(deleteSpy).not.toHaveBeenCalled();
     expect(updateSpy).not.toHaveBeenCalled();
     expect(warEventStore.events).toHaveLength(0);
+    expect(errorSpy.mock.calls.some(([message]) =>
+      String(message).includes("event=archive_obligation_unavailable") &&
+      String(message).includes("action=continue_archive_recovery"),
+    )).toBe(true);
+    expect(errorSpy.mock.calls.some(([message]) =>
+      String(message).includes("event=archive_recovery_failed") &&
+      String(message).includes("reason=empty_archive_result"),
+    )).toBe(true);
   });
 
   it("permits active rollover when prior evidence is already fully archived", async () => {
