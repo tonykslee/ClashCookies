@@ -29,6 +29,7 @@ import tarfile
 import threading
 import time
 from tempfile import TemporaryDirectory
+from typing import Any
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -233,6 +234,9 @@ class TrustedSshDeliveryTests(unittest.TestCase):
             ("authorization producer revision is not allowlisted: deadbeef", "authorization.producer_revision_unlisted"),
             ("routine authorization key cannot authorize this scope: activation-recovery", "authorization.routine_scope_forbidden"),
             ("candidate authorization is not bound to the exact verification context bytes: hash=secret", "authorization.context_digest_mismatch"),
+            ("authorization is stale or not yet valid: issued_at=2030-01-01T00:00:00Z receiver_now=2029-12-31T23:59:59Z", "authorization.expired_or_not_yet_valid"),
+            ("receiver-side authorization public key is not private: /custody/private.pem", "authorization.custody_rejected"),
+            ("receiver-side authorization journal_path is not private: /journal", "authorization.replay_journal_rejected"),
             ("Host key verification failed for ssh.example: /private/key", "transport.host_key_rejected"),
             ("unexpected private key /home/user/key.pem and token=secret", "receiver.rejected"),
         )
@@ -245,6 +249,15 @@ class TrustedSshDeliveryTests(unittest.TestCase):
                 self.assertNotIn("/private", diagnostic)
                 self.assertNotIn("secret", diagnostic)
                 self.assertLessEqual(len(diagnostic), 100)
+
+    def test_ambiguous_ssh_failure_never_claims_receiver_authorization_rejection(self) -> None:
+        diagnostic = delivery._safe_ssh_failure_diagnostic("synthetic acknowledgment loss after successful receiver execution; token=secret")
+        self.assertEqual(diagnostic, "SSH delivery outcome is unknown (reason_code=transport.acknowledgment_unknown)")
+        self.assertNotIn("secret", diagnostic)
+        self.assertLessEqual(len(diagnostic), 100)
+        rejected = delivery._safe_ssh_failure_diagnostic("[trusted-ssh-artifact-delivery] refused reason_code=authorization.signature_invalid /private/key")
+        self.assertEqual(rejected, "receiver refused delivery (reason_code=authorization.signature_invalid)")
+        self.assertNotIn("/private", rejected)
 
     def test_rename_noreplace_collision_preserves_destination_error_cross_platform(self) -> None:
         class FakeLibc:
@@ -1935,14 +1948,33 @@ delivery.publish_synthetic_authorized_delivery_for_test(
             self.assertNotEqual(key_fingerprint, routine_fingerprint, "owner and routine authorization keys must be independent")
             allowlist = material / "revision-allowlist.json"
             allowlist.write_bytes(delivery.provenance._canonical_json({"producer_workflow": candidate_identity.producer_workflow, "producer_revisions": [producer_revision], "signer_workflow": candidate_identity.signer_workflow, "signer_revisions": [signer_revision]}) + b"\n")
-            authorization_record = delivery.provenance.prepare_owner_authorization_record(candidate_identity, authorization_id="delivery-operation-one", issued_at=now.isoformat().replace("+00:00", "Z"), expires_at=(now + timedelta(hours=24)).isoformat().replace("+00:00", "Z"), signing_key_id="candidate-routine-key", verification_context_sha256=hashlib.sha256(context_path.read_bytes()).hexdigest(), delivery_destination=str(root / "publication"), verification_completed_at=verification_completed)
-            record_path = material / "authorization-record.json"
-            signature_path = material / "authorization-record.sig"
-            record_path.write_bytes(delivery.provenance._canonical_json(authorization_record))
-            subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(routine_private_key), "-in", str(record_path), "-out", str(signature_path)], check=True, capture_output=True)
-            envelope = delivery.provenance.assemble_owner_authorization_envelope(authorization_record, signature_path.read_bytes(), "candidate-routine-key")
-            envelope_path = root / "authorization-envelope.json"
-            envelope_path.write_bytes(delivery.provenance._canonical_json(envelope) + b"\n")
+            launcher_workspace = material / "launcher-generated"
+            launcher_workspace.mkdir(mode=0o700)
+            launcher_operator_paths = {"signing_private_key": routine_private_key, "signing_public_key": routine_public_key, "allowlist": allowlist}
+            launcher_config = SimpleNamespace(
+                local={"signing_key_id": "candidate-routine-key", "signing_key_fingerprint": routine_fingerprint},
+                operator_path=launcher_operator_paths.__getitem__,
+                repository_root=checkout,
+            )
+            envelope_path = deploy_prod._prepare_authorization(
+                delivery.provenance,
+                candidate_identity,
+                authorization_id="delivery-operation-one",
+                scope="forward-release",
+                verification_digest=hashlib.sha256(context_path.read_bytes()).hexdigest(),
+                destination=str(root / "publication"),
+                verification_completed_at=verification_completed,
+                config=launcher_config,
+                workspace=launcher_workspace,
+                runner=deploy_prod._run,
+            )
+            envelope = json.loads(envelope_path.read_bytes())
+            authorization_record = envelope["record"]
+            self.assertEqual(authorization_record["authorization"]["signing_key_id"], "candidate-routine-key")
+            self.assertGreaterEqual(
+                datetime.fromisoformat(authorization_record["authorization"]["issued_at"].replace("Z", "+00:00")),
+                datetime.fromisoformat(verification_completed.replace("Z", "+00:00")),
+            )
             valid_signature = base64.b64decode(envelope["signature"]["value"], validate=True)
             invalid_signature = bytes([valid_signature[0] ^ 1, *valid_signature[1:]])
             rejected_envelope = delivery.provenance.assemble_owner_authorization_envelope(authorization_record, invalid_signature, "candidate-routine-key")
@@ -1960,8 +1992,19 @@ delivery.publish_synthetic_authorized_delivery_for_test(
             journal.mkdir(mode=0o700)
             candidate_trust = delivery.provenance.AuthorizationTrustConfig(public_key, "candidate-owner-key", key_fingerprint, checkout, routine_public_key, "candidate-routine-key", routine_fingerprint)
             candidate_allowlist = delivery.provenance.AuthorizationRevisionAllowlist(candidate_identity.producer_workflow, (producer_revision,), candidate_identity.signer_workflow, (signer_revision,))
+            launcher_issued_at = datetime.fromisoformat(authorization_record["authorization"]["issued_at"].replace("Z", "+00:00"))
+            with self.assertRaisesRegex(delivery.provenance.ProvenanceError, "authorization is stale or not yet valid") as skew_refusal:
+                delivery.provenance.verify_signed_authorization_record(
+                    envelope,
+                    candidate_trust,
+                    candidate_identity,
+                    candidate_allowlist,
+                    now=launcher_issued_at - timedelta(seconds=1),
+                )
+            self.assertEqual(delivery._receiver_reason_code(str(skew_refusal.exception)), "authorization.expired_or_not_yet_valid")
             policy_path = root / "receiver-authorization-policy.json"
-            policy_path.write_bytes(delivery.provenance._canonical_json({"contract": "clashcookies.receiver-authorization-policy", "version": 2, "repository": candidate_identity.repository, "destination": str(root / "publication"), "artifact_class": candidate_identity.artifact_class, "authorization_context": delivery.provenance.OWNER_APPROVED_CANDIDATE_AUTHORIZATION_CONTEXT, "public_key_path": str(public_key), "key_id": "candidate-owner-key", "key_fingerprint": key_fingerprint, "routine_public_key_path": str(routine_public_key), "routine_key_id": "candidate-routine-key", "routine_key_fingerprint": routine_fingerprint, "allowlist_path": str(allowlist), "journal_path": str(journal)}))
+            receiver_policy = {"contract": "clashcookies.receiver-authorization-policy", "version": 2, "repository": candidate_identity.repository, "destination": str(root / "publication"), "artifact_class": candidate_identity.artifact_class, "authorization_context": delivery.provenance.OWNER_APPROVED_CANDIDATE_AUTHORIZATION_CONTEXT, "public_key_path": str(public_key), "key_id": "candidate-owner-key", "key_fingerprint": key_fingerprint, "routine_public_key_path": str(routine_public_key), "routine_key_id": "candidate-routine-key", "routine_key_fingerprint": routine_fingerprint, "allowlist_path": str(allowlist), "journal_path": str(journal)}
+            policy_path.write_bytes(delivery.provenance._canonical_json(receiver_policy))
 
             identity_path = root / "candidate-identity.json"
             identity_path.write_bytes(delivery.provenance._canonical_json(delivery._identity_payload(candidate_identity)) + b"\n")
@@ -2050,6 +2093,30 @@ delivery.publish_synthetic_authorized_delivery_for_test(
                 assert_receiver_environment({"receiving": receiving, "publication": publication, "policy": policy_path})
                 def endpoint(expected_identity: Path, offline_expectation: Path) -> delivery.SshDeliveryEndpoint:
                     return delivery.SshDeliveryEndpoint(host="127.0.0.1", user=user, known_hosts=known_hosts, identity_file=client_key, destination=str(publication), remote_repository_root=str(checkout), remote_receiving_root=str(receiving), remote_publication_root=str(publication), remote_expected_identity=str(expected_identity), remote_trusted_root=str(trusted_root), remote_offline_expectation=str(offline_expectation), remote_attestation_cli=str(gh_wrapper), remote_authorization_policy=str(policy_path), port=port_number, execution_timeout_seconds=delivery.MAX_RECEIVING_SECONDS)
+
+                def set_receiver_policy(value: dict[str, Any]) -> None:
+                    policy_path.write_bytes(delivery.provenance._canonical_json(value))
+                    policy_path.chmod(0o600)
+
+                bad_journal = root / "bad-authorization-journal"
+                bad_journal.mkdir(mode=0o755)
+                set_receiver_policy({**receiver_policy, "journal_path": str(bad_journal)})
+                with self.assertRaisesRegex(delivery.DeliveryError, "authorization.replay_journal_rejected"):
+                    delivery.deliver_exact_artifact_over_ssh(endpoint(operation_one_root / "expected-identity.json", operation_one_root / "offline-expectation.json"), service_zip, candidate_identity, checkout, attestation_bundle=bundle, authorization_envelope=envelope_path, candidate_verification_context=context_path)
+                self.assertEqual(list(bad_journal.iterdir()), [], "unsafe journal custody must fail before replay state is written")
+                self.assertFalse((publication / f"release-{delivery._identity_digest(candidate_identity)}").exists(), "unsafe journal custody must fail before publication")
+
+                bad_key_custody = root / "bad-authorization-key-custody"
+                bad_key_custody.mkdir(mode=0o700)
+                unprotected_public_key = bad_key_custody / "owner-public.pem"
+                shutil.copyfile(public_key, unprotected_public_key)
+                unprotected_public_key.chmod(0o644)
+                set_receiver_policy({**receiver_policy, "public_key_path": str(unprotected_public_key)})
+                with self.assertRaisesRegex(delivery.DeliveryError, "authorization.custody_rejected"):
+                    delivery.deliver_exact_artifact_over_ssh(endpoint(operation_one_root / "expected-identity.json", operation_one_root / "offline-expectation.json"), service_zip, candidate_identity, checkout, attestation_bundle=bundle, authorization_envelope=envelope_path, candidate_verification_context=context_path)
+                self.assertEqual(list(journal.iterdir()), [], "unsafe trusted-key custody must fail before replay reservation")
+                self.assertFalse((publication / f"release-{delivery._identity_digest(candidate_identity)}").exists(), "unsafe trusted-key custody must fail before publication")
+                set_receiver_policy(receiver_policy)
 
                 with self.assertRaisesRegex(delivery.DeliveryError, "authorization.signature_invalid"):
                     delivery.deliver_exact_artifact_over_ssh(endpoint(operation_one_root / "expected-identity.json", operation_one_root / "offline-expectation.json"), service_zip, candidate_identity, checkout, attestation_bundle=bundle, authorization_envelope=rejected_envelope_path, candidate_verification_context=context_path)
@@ -2272,18 +2339,22 @@ module.prepare_immutable_runtime(**args)
                 lost_record = json.loads(json.dumps(authorization_record))
                 lost_record["authorization"]["authorization_id"] = "candidate-ssh-lost-ack"
                 lost_record["authorization"]["retry_key"] = "candidate-ssh-lost-ack"
-                lost_record["authorization"]["signing_key_id"] = "candidate-test-key"
+                lost_record["authorization"]["signing_key_id"] = "candidate-owner-key"
                 lost_record["authorization"]["destination"] = str(lost_publication)
                 lost_record_path = material / "lost-ack-record.json"
                 lost_signature_path = material / "lost-ack-record.sig"
                 lost_record_path.write_bytes(delivery.provenance._canonical_json(lost_record))
                 subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(private_key), "-in", str(lost_record_path), "-out", str(lost_signature_path)], check=True, capture_output=True)
-                lost_envelope = delivery.provenance.assemble_owner_authorization_envelope(lost_record, lost_signature_path.read_bytes(), "candidate-test-key")
+                lost_envelope = delivery.provenance.assemble_owner_authorization_envelope(lost_record, lost_signature_path.read_bytes(), "candidate-owner-key")
+                self.assertEqual(lost_record["authorization"]["signing_key_id"], candidate_trust.expected_key_id)
+                self.assertEqual(lost_envelope["signature"]["key_id"], candidate_trust.expected_key_id)
                 lost_envelope_path = lost_root / "authorization-envelope.json"
                 lost_envelope_path.write_bytes(delivery.provenance._canonical_json(lost_envelope) + b"\n")
                 lost_envelope_path.chmod(0o600)
                 lost_policy_path = lost_root / "receiver-authorization-policy.json"
-                lost_policy_path.write_bytes(delivery.provenance._canonical_json({"contract": "clashcookies.receiver-authorization-policy", "version": 1, "repository": candidate_identity.repository, "destination": str(lost_publication), "artifact_class": candidate_identity.artifact_class, "authorization_context": delivery.provenance.OWNER_APPROVED_CANDIDATE_AUTHORIZATION_CONTEXT, "public_key_path": str(public_key), "key_id": "candidate-test-key", "key_fingerprint": key_fingerprint, "allowlist_path": str(allowlist), "journal_path": str(lost_journal)}))
+                lost_policy = {"contract": "clashcookies.receiver-authorization-policy", "version": 1, "repository": candidate_identity.repository, "destination": str(lost_publication), "artifact_class": candidate_identity.artifact_class, "authorization_context": delivery.provenance.OWNER_APPROVED_CANDIDATE_AUTHORIZATION_CONTEXT, "public_key_path": str(public_key), "key_id": candidate_trust.expected_key_id, "key_fingerprint": key_fingerprint, "allowlist_path": str(allowlist), "journal_path": str(lost_journal)}
+                self.assertEqual(lost_policy["key_id"], lost_envelope["signature"]["key_id"])
+                lost_policy_path.write_bytes(delivery.provenance._canonical_json(lost_policy))
                 lost_policy_path.chmod(0o600)
                 lost_receiver_env = sshd_setenv({"PYTHONPATH": SCRIPT.parent, "CC_RECEIVER_REPOSITORY_ROOT": checkout, "CC_RECEIVER_RECEIVING_ROOT": lost_receiving, "CC_RECEIVER_PUBLICATION_ROOT": lost_publication, "CC_RECEIVER_EXPECTED_IDENTITY": identity_path, "CC_RECEIVER_TRUSTED_ROOT": trusted_root, "CC_RECEIVER_OFFLINE_EXPECTATION": root / "expectation.json", "CC_RECEIVER_EXPECTATION_ROOT": expectation_root, "CC_RECEIVER_ATTESTATION_CLI": gh_wrapper, "CC_RECEIVER_AUTHORIZATION_POLICY": lost_policy_path, "CC_SYNTHETIC_VERIFIER_OUTPUT": verifier_output})
                 config.write_text("\n".join([f"Port {port_number}", "ListenAddress 127.0.0.1", f"HostKey {server_key}", f"AuthorizedKeysFile {authorized}", "PasswordAuthentication no", "KbdInteractiveAuthentication no", "PubkeyAuthentication yes", "UsePAM no", "StrictModes no", "LogLevel QUIET", "PermitUserEnvironment no", lost_receiver_env]) + "\n", encoding="utf-8")
@@ -2304,7 +2375,7 @@ module.prepare_immutable_runtime(**args)
                 drop_ssh.write_text(f"#!/bin/sh\n{shlex.quote(real_ssh)} \"$@\" >/dev/null\nstatus=$?\nif [ \"$status\" -eq 0 ]; then\n  printf '%s\\n' 'synthetic acknowledgment loss after successful receiver execution' >&2\n  exit 75\nfi\nexit \"$status\"\n", encoding="utf-8")
                 drop_ssh.chmod(0o700)
                 with patch.dict(os.environ, {"PATH": str(drop_directory) + os.pathsep + os.environ["PATH"]}):
-                    with self.assertRaisesRegex(delivery.DeliveryError, "reason_code=receiver.authorization_rejected") as loss:
+                    with self.assertRaisesRegex(delivery.DeliveryError, "reason_code=transport.acknowledgment_unknown") as loss:
                         lost_deliver()
                     self.assertNotIn("synthetic acknowledgment loss after successful receiver execution", str(loss.exception))
                 lost_publication_path = lost_publication / f"release-{delivery._identity_digest(candidate_identity)}"
@@ -2326,7 +2397,7 @@ module.prepare_immutable_runtime(**args)
                         trusted_root_version=trusted_root_digest[:16],
                         verifier_version=delivery.provenance.SUPPORTED_GH_VERSION,
                         authorization_public_key=public_key,
-                        authorization_key_id="candidate-test-key",
+                        authorization_key_id=candidate_trust.expected_key_id,
                         authorization_key_fingerprint=key_fingerprint,
                         authorization_allowlist=allowlist,
                         excluded_roots=(lost_receiving,),

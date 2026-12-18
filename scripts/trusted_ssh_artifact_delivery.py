@@ -788,6 +788,9 @@ _RECEIVER_REASON_CODES = frozenset({
     "authorization.operation_binding_mismatch",
     "authorization.retry_binding_mismatch",
     "authorization.expired_or_not_yet_valid",
+    "authorization.custody_rejected",
+    "authorization.replay_journal_rejected",
+    "transport.acknowledgment_unknown",
 })
 
 
@@ -797,6 +800,11 @@ def _receiver_reason_code(raw: bytes | str) -> str:
     text = " ".join(text.split()).lower()
     specific = (
         ("host key verification failed", "transport.host_key_rejected"),
+        ("receiver-side routine authorization public key", "authorization.custody_rejected"),
+        ("receiver-side authorization public key", "authorization.custody_rejected"),
+        ("trusted public-key custody", "authorization.custody_rejected"),
+        ("authorization journal_path", "authorization.replay_journal_rejected"),
+        ("authorization replay journal", "authorization.replay_journal_rejected"),
         ("authorization signing key is not the independently trusted key", "authorization.key_untrusted"),
         ("ed25519 authorization signature is invalid", "authorization.signature_invalid"),
         ("trusted public-key fingerprint does not match policy", "authorization.key_fingerprint_mismatch"),
@@ -834,6 +842,18 @@ def _safe_receiver_diagnostic(raw: bytes | str) -> str:
     match = re.search(r"reason_code=([a-z0-9_.-]{1,64})", text)
     code = match.group(1) if match and match.group(1) in _RECEIVER_REASON_CODES else _receiver_reason_code(text)
     return f"receiver refused delivery (reason_code={code})"
+
+
+def _safe_ssh_failure_diagnostic(raw: bytes | str) -> str:
+    """Keep explicit receiver refusals; otherwise preserve transport ambiguity."""
+    text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+    match = re.search(r"reason_code=([a-z0-9_.-]{1,64})", text)
+    code = match.group(1) if match and match.group(1) in _RECEIVER_REASON_CODES else None
+    if code and (code.startswith("authorization.") or code.startswith("receiver.")):
+        return f"receiver refused delivery (reason_code={code})"
+    if code:
+        return f"SSH delivery failed (reason_code={code})"
+    return "SSH delivery outcome is unknown (reason_code=transport.acknowledgment_unknown)"
 
 
 def _safe_publication_name(identity: Any) -> str:
@@ -1511,10 +1531,10 @@ def _ssh_stream(endpoint: SshDeliveryEndpoint, repository_root: Path, header: by
         process.wait(timeout=max(0.1, min(1.0, deadline - time.monotonic())))
         if write_error:
             diagnostics = bytes(collected["stderr"]).decode("utf-8", "replace")[-400:]
-            _fail(f"SSH artifact stream failed: {write_error[0]}; {_safe_receiver_diagnostic(diagnostics)}")
+            _fail(f"SSH artifact stream failed; {_safe_ssh_failure_diagnostic(diagnostics)}")
         if output_errors:
             _fail(f"SSH receiver output drain failed: {output_errors[0]}")
-        _require(process.returncode == 0, f"SSH artifact receiver failed: {_safe_receiver_diagnostic(bytes(collected['stderr']))}")
+        _require(process.returncode == 0, _safe_ssh_failure_diagnostic(bytes(collected["stderr"])))
         try:
             acknowledgment = json.loads(bytes(collected["stdout"]).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
