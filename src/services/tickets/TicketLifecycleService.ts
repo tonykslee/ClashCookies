@@ -939,6 +939,21 @@ export class TicketLifecycleService {
     return this.finishClosure(guild, ticket.id);
   }
 
+  /** Purpose: confirm an immediate `!ct now` deletion after checking the same ticket staff/admin policy. */
+  async deleteNow(input: TicketCloseRequest & { revision: number }): Promise<TicketCloseResult> {
+    let ticket = await this.requireClosedControl({ ...input, stamp: 0 }, "Only this ticket's staff can delete it.");
+    if (ticket.updatedAt.getTime() !== input.revision) throw new TicketConfigError(STALE_CLOSED_CONTROL_TEXT);
+    if (ticket.status !== "OPEN" && ticket.status !== "SOFT_CLOSED" && ticket.status !== "CLOSING") {
+      throw new TicketConfigError(DELETING_TEXT);
+    }
+    if (ticket.status === "OPEN") {
+      await this.softClose(input);
+      ticket = await this.requireTicket(ticket.id);
+    }
+    if (!ticket.softClosedAt) throw new TicketConfigError(BUSY_TEXT);
+    return this.deleteClosed({ ...input, stamp: ticket.softClosedAt.getTime() });
+  }
+
   /**
    * Purpose: grant or withdraw participant-level access to the ticket channel the command ran in.
    * Only the ticket's staff and administrators may do this, only while the ticket is open, and never

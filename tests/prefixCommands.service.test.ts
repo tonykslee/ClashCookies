@@ -756,6 +756,108 @@ describe("soft-closed tickets", () => {
   });
 });
 
+describe("!ct now immediate deletion", () => {
+  it("offers an authorized staff member confirmation without changing an open ticket", async () => {
+    const { type, channel, tickets, guild, ticket, sent } = await setup();
+    await tickets.save(guild, "!ct", { action: "delayed-close" });
+    await type("!ct now", STAFF);
+    expect(ticket.status).toBe("OPEN");
+    expect(ticket.closeAt).toBeNull();
+    expect(sent().at(-1)).toMatchObject({
+      content: expect.stringContaining("permanently deleted"),
+      allowedMentions: { parse: [] },
+    });
+    const row = sent().at(-1).components[0].toJSON();
+    expect(row.components.map((button: any) => button.label)).toEqual(["Delete ticket", "Cancel"]);
+    expect(row.components[0].custom_id).toContain("ticket:delete-now-confirm:");
+    expect(channel.send).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not offer confirmation to an unauthorized member", async () => {
+    const { type, channel, tickets, guild, ticket } = await setup();
+    await tickets.save(guild, "!ct", { action: "delayed-close" });
+    await type("!ct now", STRANGER);
+    expect(channel.send).not.toHaveBeenCalled();
+    expect(ticket.status).toBe("OPEN");
+    expect(ticket.closeAt).toBeNull();
+  });
+
+  it("cancels without changing the ticket or its existing scheduled deadline", async () => {
+    const { type, tickets, guild, ticket, sent } = await setup();
+    await tickets.save(guild, "!ct", { action: "delayed-close" });
+    await type("!ct", STAFF);
+    const deadline = ticket.closeAt;
+    await type("!ct now", STAFF);
+    const cancelId = sent().at(-1).components[0].toJSON().components[1].custom_id;
+    const interaction: any = {
+      customId: cancelId,
+      update: vi.fn(async () => undefined),
+    };
+    const { handleTicketClosedControlInteraction } = await import("../src/commands/Ticket");
+    await handleTicketClosedControlInteraction(interaction);
+    expect(interaction.update).toHaveBeenCalledWith({ content: "The ticket was not deleted.", components: [] });
+    expect(ticket.status).toBe("OPEN");
+    expect(ticket.closeAt).toEqual(deadline);
+  });
+
+  it("confirms through the lifecycle owner and saves one transcript before deleting an open ticket", async () => {
+    const { type, tickets, guild, ticket, lifecycle, channel, sent } = await setup();
+    await tickets.save(guild, "!ct", { action: "delayed-close" });
+    await type("!ct now", STAFF);
+    const customId = sent().at(-1).components[0].toJSON().components[0].custom_id;
+    vi.spyOn(CommandPermissionService.prototype, "canActorUseAnyTarget").mockResolvedValue(true);
+    const { ticketLifecycleService } = await import("../src/services/tickets/TicketLifecycleService");
+    vi.spyOn(ticketLifecycleService, "deleteNow").mockImplementation((input) => lifecycle.deleteNow(input));
+    const interaction: any = {
+      customId,
+      guild,
+      channelId: channel.id,
+      user: { id: STAFF },
+      inGuild: () => true,
+      deferReply: vi.fn(async () => undefined),
+      editReply: vi.fn(async () => undefined),
+    };
+    const { handleTicketClosedControlInteraction } = await import("../src/commands/Ticket");
+    await handleTicketClosedControlInteraction(interaction);
+    expect(interaction.editReply).toHaveBeenCalledWith({ content: "Ticket #1 is deleted.", allowedMentions: { parse: [] } });
+    expect(ticket.status).toBe("CLOSED");
+    expect(channel.delete).toHaveBeenCalledTimes(1);
+    expect(ticket.transcriptMessageId).toBeTruthy();
+  });
+
+  it("confirms the same immediate deletion from a soft-closed ticket", async () => {
+    const { type, tickets, guild, ticket, lifecycle, channel, sent } = await setup();
+    await tickets.save(guild, "!ct", { action: "delayed-close" });
+    await lifecycle.softClose({ guild, ticketId: ticket.id, userId: OPENER, channelId: channel.id });
+    await type("!ct now", STAFF);
+    const customId = sent().at(-1).components[0].toJSON().components[0].custom_id;
+    const [, ticketId, revision] = customId.match(/^ticket:delete-now-confirm:([^:]+):(\d+)$/)!;
+    await expect(lifecycle.deleteNow({ guild, ticketId, revision: Number(revision), userId: STAFF, channelId: channel.id }))
+      .resolves.toMatchObject({ outcome: "closed", number: 1 });
+    expect(ticket.status).toBe("CLOSED");
+    expect(channel.delete).toHaveBeenCalledTimes(1);
+  });
+
+  it("races a confirmed prompt against a due scheduled close without duplicating the transcript", async () => {
+    const { type, tickets, guild, ticket, lifecycle, channel, sent } = await setup();
+    await tickets.save(guild, "!ct", { action: "delayed-close" });
+    await type("!ct", STAFF);
+    ticket.closeAt = new Date(Date.now() - 60_000);
+    await type("!ct now", STAFF);
+    const customId = sent().at(-1).components[0].toJSON().components[0].custom_id;
+    const [, ticketId, revision] = customId.match(/^ticket:delete-now-confirm:([^:]+):(\d+)$/)!;
+    const client: any = { guilds: { cache: new Map([[guild.id, guild]]) } };
+    const outcomes = await Promise.allSettled([
+      lifecycle.deleteNow({ guild, ticketId, revision: Number(revision), userId: STAFF, channelId: channel.id }),
+      lifecycle.recoverPending(client),
+    ]);
+    expect(outcomes).toHaveLength(2);
+    expect(ticket.status).toBe("CLOSED");
+    expect(channel.delete).toHaveBeenCalledTimes(1);
+    expect(ticket.transcriptMessageId).toBeTruthy();
+  });
+});
+
 describe("review corrections: trigger collisions", () => {
 
   it("keeps an existing runnable !welcome command and never turns it into the template", async () => {

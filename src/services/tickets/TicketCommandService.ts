@@ -9,7 +9,7 @@ import { dozzleLog } from "../../helper/dozzleLogger";
 import { prisma } from "../../prisma";
 import { ticketLifecycleService, type TicketLifecycleService } from "./TicketLifecycleService";
 import { isTicketOpeningEnabled } from "./ticketAvailability";
-import { buildCancelCloseRow } from "./ticketChannel";
+import { buildCancelCloseRow, buildDeleteNowConfirmRow } from "./ticketChannel";
 import { describeTicketError } from "./ticketErrorLog";
 import {
   DEFAULT_CLOSE_RESPONSE,
@@ -213,6 +213,15 @@ export class TicketCommandService {
       // Validated only after authorization, so unauthorized users get no reply at all.
       let delayMinutes: number | undefined;
       if (args.length > 0) {
+        if (trigger === DURATION_OVERRIDE_TRIGGER && args.length === 1 && args[0]!.toLowerCase() === "now") {
+          await channel.send({
+            content: `Delete ticket #${ticket.number}? A transcript is saved and this channel is then permanently deleted. Attachments, images and links are not kept.`,
+            components: [buildDeleteNowConfirmRow(ticket.id, ticket.updatedAt.getTime())],
+            allowedMentions: { parse: [] },
+          });
+          await audit("success", "immediate_delete_confirmation");
+          return true;
+        }
         const parsed = args.length === 1 ? parseCloseDuration(args[0]!) : null;
         if (parsed === null) {
           await audit("failure", "invalid_duration");

@@ -293,13 +293,13 @@ export class PrefixCommandService {
         lines.push("**This ticket** - configured shortcuts; saved reply text and settings are private:");
         for (const { command, allowed } of entries) {
           const detail = command.closeAfterMinutes !== null
-            ? `closes after ${command.closeAfterMinutes} min unless cancelled${command.trigger === DURATION_OVERRIDE_TRIGGER ? "; optional duration such as !ct 30m or !ct 2h" : ""}`
+            ? `closes after ${command.closeAfterMinutes} min unless cancelled${command.trigger === DURATION_OVERRIDE_TRIGGER ? "; optional duration such as !ct 30m or !ct 2h; !ct now asks to confirm immediate deletion" : ""}`
             : "posts a saved reply";
           lines.push(`\`${command.trigger}\` - ${detail} · ${ticketAllowed && allowed ? "Available" : "No permission"}`);
         }
       }
     } else {
-      lines.push("**Ticket only**", "`!ct` - schedule ticket close · Ticket only.", "`!welcome<CLAN>` - post a configured ticket welcome · Ticket only.");
+      lines.push("**Ticket only**", "`!ct` - schedule ticket close · Ticket only.", "`!ct now` - ask to confirm immediate ticket deletion · Ticket only.", "`!welcome<CLAN>` - post a configured ticket welcome · Ticket only.");
     }
     const pages = this.helpPages(lines);
     const page = Math.min(parsed.page, pages.length);
