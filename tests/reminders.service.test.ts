@@ -16,6 +16,7 @@ const prismaMock = vi.hoisted(() => ({
     updateMany: vi.fn(),
     deleteMany: vi.fn(),
   },
+  $transaction: vi.fn(),
   reminderTargetClan: {
     findMany: vi.fn(),
     createMany: vi.fn(),
@@ -43,6 +44,7 @@ import { ReminderService } from "../src/services/reminders/ReminderService";
 describe("ReminderService create-draft flow", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    prismaMock.$transaction.mockReset();
     reminderFixtures.clear();
     prismaMock.trackedClan.findMany.mockResolvedValue([
       {
@@ -275,6 +277,115 @@ describe("ReminderService create-draft flow", () => {
       updatedByUserId: "guild-2-admin",
     });
     expect(deletedOtherGuildReminder).toBe(false);
+  });
+
+  it("does not change another guild reminder type through the edit-panel mutator", async () => {
+    reminderFixtures.set("guild-2/reminder-2", {
+      id: "reminder-2",
+      guildId: "guild-2",
+      isEnabled: true,
+      updatedByUserId: "guild-2-admin",
+    });
+    const service = new ReminderService();
+
+    await service.setReminderType({
+      reminderId: "reminder-2",
+      guildId: "guild-1",
+      type: ReminderType.RAIDS,
+      actorUserId: "guild-1-admin",
+    });
+
+    expect(reminderFixtures.get("guild-2/reminder-2")).toEqual({
+      id: "reminder-2",
+      guildId: "guild-2",
+      isEnabled: true,
+      updatedByUserId: "guild-2-admin",
+    });
+  });
+
+  it("does not change another guild reminder channel through the edit-panel mutator", async () => {
+    reminderFixtures.set("guild-2/reminder-2", {
+      id: "reminder-2",
+      guildId: "guild-2",
+      isEnabled: true,
+      updatedByUserId: "guild-2-admin",
+    });
+    const service = new ReminderService();
+
+    await service.setReminderChannel({
+      reminderId: "reminder-2",
+      guildId: "guild-1",
+      channelId: "999999999999999999",
+      actorUserId: "guild-1-admin",
+    });
+
+    expect(reminderFixtures.get("guild-2/reminder-2")).toEqual({
+      id: "reminder-2",
+      guildId: "guild-2",
+      isEnabled: true,
+      updatedByUserId: "guild-2-admin",
+    });
+  });
+
+  it("does not replace offsets on another guild reminder through the edit-panel mutator", async () => {
+    const otherGuildReminder = { id: "reminder-2", guildId: "guild-2" };
+    const deleteOffsets = vi.fn().mockResolvedValue({ count: 1 });
+    const createOffsets = vi.fn().mockResolvedValue({ count: 1 });
+    const updateReminder = vi.fn().mockResolvedValue({});
+    prismaMock.reminder.findFirst.mockImplementation(async ({ where }: any) => {
+      if (where.id !== otherGuildReminder.id) return null;
+      if (where.guildId !== undefined && where.guildId !== otherGuildReminder.guildId) return null;
+      return { id: otherGuildReminder.id };
+    });
+    (prismaMock as any).$transaction = vi.fn(async (work: (tx: any) => Promise<unknown>) =>
+      work({
+        reminder: { findFirst: prismaMock.reminder.findFirst, update: updateReminder },
+        reminderTimeOffset: { deleteMany: deleteOffsets, createMany: createOffsets },
+      }),
+    );
+    const service = new ReminderService();
+
+    await service.replaceReminderOffsets({
+      reminderId: otherGuildReminder.id,
+      guildId: "guild-1",
+      offsetsSeconds: [7200],
+      actorUserId: "guild-1-admin",
+    });
+
+    expect(deleteOffsets).not.toHaveBeenCalled();
+    expect(createOffsets).not.toHaveBeenCalled();
+    expect(updateReminder).not.toHaveBeenCalled();
+  });
+
+  it("does not replace targets on another guild reminder through the edit-panel mutator", async () => {
+    const otherGuildReminder = { id: "reminder-2", guildId: "guild-2" };
+    const deleteTargets = vi.fn().mockResolvedValue({ count: 1 });
+    const createTargets = vi.fn().mockResolvedValue({ count: 1 });
+    const updateReminder = vi.fn().mockResolvedValue({});
+    prismaMock.reminder.findFirst.mockImplementation(async ({ where }: any) => {
+      if (where.id !== otherGuildReminder.id) return null;
+      if (where.guildId !== undefined && where.guildId !== otherGuildReminder.guildId) return null;
+      return { id: otherGuildReminder.id };
+    });
+    (prismaMock as any).$transaction = vi.fn(async (work: (tx: any) => Promise<unknown>) =>
+      work({
+        reminder: { findFirst: prismaMock.reminder.findFirst, update: updateReminder },
+        reminderTargetClan: { deleteMany: deleteTargets, createMany: createTargets },
+      }),
+    );
+    const service = new ReminderService();
+    const options = await service.listSelectableClanOptions("guild-1");
+
+    await service.replaceReminderTargetsFromEncodedValues({
+      reminderId: otherGuildReminder.id,
+      guildId: "guild-1",
+      encodedValues: [options[0].value],
+      actorUserId: "guild-1-admin",
+    });
+
+    expect(deleteTargets).not.toHaveBeenCalled();
+    expect(createTargets).not.toHaveBeenCalled();
+    expect(updateReminder).not.toHaveBeenCalled();
   });
 
   it("persists a draft only when save is invoked and keeps the saved enabled state", async () => {
