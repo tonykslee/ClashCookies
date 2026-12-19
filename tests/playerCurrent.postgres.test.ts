@@ -134,13 +134,22 @@ describe.skipIf(!databaseUrl)("PlayerCurrent writes against real PostgreSQL", ()
     expect((await readRow()).role).toBeNull();
   });
 
-  it("keeps profile observations from writing a deferment into the generic current cache", async () => {
+  it("preserves cached weight and provenance across profile refreshes", async () => {
     await observe(NEWER);
+    const recordedAt = new Date("2026-03-01T09:30:00.000Z");
+    await prisma.playerCurrent.update({
+      where: { playerTag: TAG },
+      data: { currentWeight: 178000, currentWeightSource: "legacy-generic", currentWeightMeasuredAt: recordedAt },
+    });
+    const refreshed = { clanTag: NEWER.clanTag, at: new Date("2026-03-01T10:10:00.000Z") };
+    await observe(refreshed);
 
-    await observe(OLDER);
-
-    await expectStored(NEWER);
-    expect((await readRow()).currentWeight).toBeNull();
+    await expectStored(refreshed);
+    expect(await readRow()).toMatchObject({
+      currentWeight: 178000,
+      currentWeightSource: "legacy-generic",
+      currentWeightMeasuredAt: recordedAt,
+    });
   });
 
   it("does not let fallback-only data replace a live row it did not read", async () => {

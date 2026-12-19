@@ -106,9 +106,10 @@ function buildInactiveWarEmojiSequence(missedWarStates: { emoji: string }[]): st
 }
 
 async function loadInactiveDisplayWeightsByTags(tags: string[]): Promise<Map<string, number | null>> {
-  return resolveLinkListDisplayWeightsByPlayerTags({
+  const resolved = await resolveLinkListDisplayWeightsByPlayerTags({
     playerTagsInOrder: tags.map((tag) => formatInactivePlayerTag(tag)),
   });
+  return new Map([...resolved].map(([tag, value]) => [tag, value.weight]));
 }
 
 function buildInactivePlayerDisplayValue(

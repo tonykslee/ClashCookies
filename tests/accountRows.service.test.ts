@@ -24,6 +24,7 @@ const playerCurrentServiceMock = vi.hoisted(() => ({
 
 const weightInputDefermentServiceMock = vi.hoisted(() => ({
   listOpenDeferredWeightRowsByClanAndPlayerTags: vi.fn(),
+  listRetiredDeferredWeightsByGuildAndPlayerTags: vi.fn(),
 }));
 
 vi.mock("../src/prisma", () => ({
@@ -42,6 +43,7 @@ vi.mock("../src/services/PlayerCurrentService", async () => {
 
 vi.mock("../src/services/WeightInputDefermentService", () => ({
   listOpenDeferredWeightRowsByClanAndPlayerTags: weightInputDefermentServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags,
+  listRetiredDeferredWeightsByGuildAndPlayerTags: weightInputDefermentServiceMock.listRetiredDeferredWeightsByGuildAndPlayerTags,
 }));
 
 import { buildAccountsRows } from "../src/services/AccountRowsService";
@@ -57,6 +59,7 @@ describe("AccountRowsService", () => {
     prismaMock.externalPlayerWeightCurrent.findMany.mockResolvedValue([]);
     prismaMock.trackedClan.findMany.mockResolvedValue([]);
     weightInputDefermentServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags.mockResolvedValue(new Map());
+    weightInputDefermentServiceMock.listRetiredDeferredWeightsByGuildAndPlayerTags.mockResolvedValue(new Map());
   });
 
   it("starts bulk hydration reads together before awaiting deferred weights", async () => {
@@ -74,6 +77,30 @@ describe("AccountRowsService", () => {
     expect(prismaMock.trackedClan.findMany).not.toHaveBeenCalled();
 
     await promise;
+  });
+
+  it("does not present catalog ingestion time as a weight observation", async () => {
+    prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([
+      {
+        playerTag: "#PYLQ0289",
+        latestTownHall: 16,
+        latestKnownWeight: 145000,
+        lastSyncedAt: new Date("2026-04-20T00:00:00.000Z"),
+      },
+    ]);
+
+    const [row] = await buildAccountsRows({
+      guildId: "guild-1",
+      linkedNameByTag: new Map(),
+      tags: ["#PYLQ0289"],
+      includeObservations: true,
+    });
+
+    expect(row).toMatchObject({
+      weight: 145000,
+      weightSource: "FwaPlayerCatalog",
+      observedAt: { weight: null },
+    });
   });
 
   it("hydrates representative account state and preserves the existing weight precedence", async () => {

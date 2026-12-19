@@ -4,12 +4,12 @@ This change introduces a shared, read-only weight resolver for `/accounts`, `/co
 
 ## Approved precedence
 
-1. Match positive FWA member evidence to the consumer's current clan where available. If no positive current member weight resolves, use positive catalog weight as labeled last-known FWA evidence.
-2. Match active deferment by guild and clan scope. A clan-specific deferment wins over a guild-wide one. Without clan context, only the explicit guild-wide scope matches. With no guild context, no deferment matches.
-3. When FWA and the selected active deferment both exist, FWA wins at equality or above; otherwise the deferment wins.
-4. If neither authoritative source resolves a positive weight, preserve war evidence with its clan/war context, then labeled external cached evidence, then generic PlayerCurrent. A PlayerCurrent record marked as a prior `WeightInputDeferment` write is rejected as stale deferment residue.
+1. Match positive FWA member evidence to the consumer's requested clan. A conflicting row for another clan is never treated as current. If no matching current row exists, select active deferment by guild and clan scope; clan-specific beats guild-wide, and without clan context only explicit guild-wide qualifies.
+2. When matching current FWA and the selected active deferment both exist, FWA wins at equality or above; otherwise the deferment wins. An off-clan FWA row is labeled last-known and cannot override either.
+3. With neither current FWA nor applicable active deferment, use positive FWA catalog weight as last-known fallback, followed by contextual war evidence, labeled external cached evidence, then generic PlayerCurrent.
+4. A PlayerCurrent record explicitly marked as a prior `WeightInputDeferment` write is rejected. If provenance is unknown, a value matching a retained resolved/cleared defer row is also rejected; unrelated generic cache weights and values with known non-defer provenance remain eligible.
 
-Observation time is populated only when the source supplies an observation timestamp. Snapshot sync/ingest timestamps are reported as `recordedAt`; missing source provenance remains `unknown`. External and PlayerCurrent evidence remain last-known fallback and cannot override current FWA/deferment evidence.
+Observation time is populated only when the source supplies an observation timestamp. Snapshot sync/ingest timestamps are reported as `recordedAt`; missing source provenance remains `unknown`. External and PlayerCurrent evidence remain last-known fallback and cannot override current FWA/deferment evidence. CWL and link-list show `~` for last-known/contextual weights and `?` for unknown weights.
 
 ## Consumer trace and deliberate display changes
 
@@ -19,10 +19,10 @@ Observation time is populated only when the source supplies an observation times
 | `/compo` | Current FWA, selected deferment, contextual same-clan/war evidence, then labeled cached fallbacks. Old totals can change when a previous source ordering let generic cache evidence mask current/war evidence. |
 | `/link list` | Adds explicit guild-wide defer matching when clan context is absent; clan-specific scope wins when supplied. |
 | `/roster` | External/manual cached weights are fallback only; current FWA/deferment take precedence. FWA sync time is not presented as source observation time. |
-| `/defer check` and scheduler | Both use the same FWA `>=` defer threshold. Profile refresh and approval leave PlayerCurrent weight and provenance untouched, preventing removed deferments from reappearing through that cache. |
+| `/defer check` and scheduler | Both use the same FWA `>=` defer threshold. Profile refresh and approval leave PlayerCurrent weight and provenance untouched. Approval creates profile-only PlayerCurrent data only when missing, locks and compares the cached weight to the review snapshot, then changes the deferment in the same transaction. |
 | CWL | Resolver receives the actual invoking guild and the actual CWL clan. No guild context means no deferment match. Source reads are bulk queries, not per-member reads. |
 
-The cutover intentionally changes visible source labels/totals where external or generic PlayerCurrent data previously masked an authoritative source, where no-clan consumers ignored explicit guild deferments, and where old feed timestamps were presented as source observation times. War-specific values remain usable but are identified as contextual evidence.
+The cutover intentionally changes visible source labels/totals where external or generic PlayerCurrent data previously masked an authoritative source, where a different-clan member row was treated as current, where no-clan consumers ignored explicit guild deferments, and where old feed timestamps were presented as source observation times. Catalog/off-clan/cache weights display as last-known where shown; unknown weights display `?`. War-specific values remain usable but are identified as contextual evidence.
 
 ## Verification record
 

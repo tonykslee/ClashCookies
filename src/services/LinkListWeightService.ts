@@ -1,8 +1,8 @@
-import { resolveDbcPlayerWeight } from "../helper/effectiveWeightResolution";
+import { resolveDbcPlayerWeight, type DbcWeightResolution } from "../helper/effectiveWeightResolution";
 import { prisma } from "../prisma";
 import { toPositiveCompoWeight } from "../helper/compoActualWeight";
 import { normalizeClanTag, normalizePlayerTag } from "./PlayerLinkService";
-import { listOpenDeferredWeightRowsByClanAndPlayerTags } from "./WeightInputDefermentService";
+import { listOpenDeferredWeightRowsByClanAndPlayerTags, listRetiredDeferredWeightsByGuildAndPlayerTags } from "./WeightInputDefermentService";
 
 type FwaClanMemberCurrentRow = {
   clanTag: string;
@@ -28,20 +28,20 @@ export async function resolveLinkListDisplayWeightsByPlayerTags(input: {
   playerTagsInOrder: string[];
   guildId?: string | null;
   clanTag?: string | null;
-}): Promise<Map<string, number | null>> {
+}): Promise<Map<string, DbcWeightResolution>> {
   const normalizedOrdered = input.playerTagsInOrder
     .map((tag) => normalizePlayerTag(tag))
     .filter(Boolean);
-  const result = new Map<string, number | null>();
+  const result = new Map<string, DbcWeightResolution>();
   for (const playerTag of normalizedOrdered) {
-    result.set(playerTag, null);
+    result.set(playerTag, { weight: null, source: null, observedAt: null, recordedAt: null, sourceContext: null, provenance: null, status: "unknown" });
   }
   if (normalizedOrdered.length === 0) {
     return result;
   }
 
   const uniqueOrdered = [...new Set(normalizedOrdered)];
-  const [memberRows, catalogRows, playerCurrentRows, externalRows] = await Promise.all([
+  const [memberRows, catalogRows, playerCurrentRows, externalRows, retiredDeferredByPlayerTag] = await Promise.all([
     prisma.fwaClanMemberCurrent.findMany({
       where: { playerTag: { in: uniqueOrdered } },
       orderBy: [{ playerTag: "asc" }, { sourceSyncedAt: "desc" }, { clanTag: "asc" }],
@@ -72,6 +72,7 @@ export async function resolveLinkListDisplayWeightsByPlayerTags(input: {
       where: { playerTag: { in: uniqueOrdered } },
       select: { playerTag: true, weight: true, source: true, measuredAt: true },
     }),
+    listRetiredDeferredWeightsByGuildAndPlayerTags({ guildId: input.guildId, playerTags: uniqueOrdered }),
   ]);
   let deferredByPlayerTag = new Map<string, { deferredWeight: number; createdAt: Date; scopeKey: string }>();
   if (input.guildId) {
@@ -104,11 +105,11 @@ export async function resolveLinkListDisplayWeightsByPlayerTags(input: {
     catalogWeightByTag.set(playerTag, toPositiveCompoWeight(row.latestKnownWeight));
   }
 
-  const currentWeightByTag = new Map<string, number | null>();
+  const currentWeightByTag = new Map<string, PlayerCurrentRow>();
   for (const row of playerCurrentRows as PlayerCurrentRow[]) {
     const playerTag = normalizePlayerTag(row.playerTag);
     if (!playerTag || currentWeightByTag.has(playerTag)) continue;
-    currentWeightByTag.set(playerTag, toPositiveCompoWeight(row.currentWeight));
+    currentWeightByTag.set(playerTag, row);
   }
   const externalByTag = new Map<string, { weight: number; source: string; measuredAt: Date }>();
   for (const row of externalRows ?? []) {
@@ -135,9 +136,10 @@ export async function resolveLinkListDisplayWeightsByPlayerTags(input: {
       fwaCandidates: [...memberCandidates, { source: "FwaPlayerCatalog", weight: catalogWeightByTag.get(playerTag) ?? null, provenance: "unknown" }],
       deferments: deferRow ? [{ source: "WeightInputDeferment", weight: deferRow.deferredWeight, observedAt: deferRow.createdAt, provenance: "unknown", scopeKey: deferRow.scopeKey }] : [],
       external: externalByTag.has(playerTag) ? { source: "ExternalPlayerWeightCurrent", weight: externalByTag.get(playerTag)!.weight, observedAt: externalByTag.get(playerTag)!.measuredAt, sourceContext: externalByTag.get(playerTag)!.source, provenance: "recorded" } : null,
-      playerCurrent: { source: "PlayerCurrent", weight: currentWeightByTag.get(playerTag) ?? null, provenance: "unknown" },
+      playerCurrent: currentWeightByTag.has(playerTag) ? { source: "PlayerCurrent", weight: currentWeightByTag.get(playerTag)?.currentWeight, observedAt: currentWeightByTag.get(playerTag)?.currentWeightMeasuredAt, sourceContext: currentWeightByTag.get(playerTag)?.currentWeightSource ?? null, provenance: currentWeightByTag.get(playerTag)?.currentWeightSource ? "recorded" : "unknown" } : null,
+      legacyDeferWeights: retiredDeferredByPlayerTag.get(playerTag) ?? [],
     });
-    result.set(playerTag, resolved.weight);
+    result.set(playerTag, resolved);
   }
 
   return result;

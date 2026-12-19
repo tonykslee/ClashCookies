@@ -1538,8 +1538,8 @@ describe("/link run", () => {
     const description = String(embed.description ?? "");
     const rows = getInlineRows(description);
     expect(rows).toHaveLength(2);
-    expect(rows[0]).toMatch(/^<:badge_columns:1>\s+`\s*Refreshed`\s+`140k`$/u);
-    expect(rows[1]).toMatch(/^\u274C\s+`\s*New Unlinked`\s+`132k`$/u);
+    expect(rows[0]).toMatch(/^<:badge_columns:1>\s+`\s*Refreshed`\s+`~140k`$/u);
+    expect(rows[1]).toMatch(/^\u274C\s+`\s*New Unlinked`\s+`~132k`$/u);
     expect(prismaMock.trackedClanRep.findMany).toHaveBeenCalledTimes(1);
     expect(getComponentCustomId(payload.components[0].components[0])).toBe(
       buildLinkListRefreshButtonCustomId(
@@ -2342,9 +2342,9 @@ describe("/link run", () => {
     const rows = getInlineRows(description);
     expect(rows).toHaveLength(3);
     expect(rows.map((row) => getInlineRowSegments(row).cells.slice(2).map((cell) => cell.trim()))).toEqual([
-      ["145k", "—"],
-      ["—", "—"],
-      ["125k", "↓4"],
+      ["~145k", "—"],
+      ["?", "—"],
+      ["~125k", "↓4"],
     ]);
     expect(compoSpy).toHaveBeenCalledTimes(1);
 
@@ -2359,9 +2359,9 @@ describe("/link run", () => {
     const fallbackDescription = String(fallbackPayload.embeds[0].toJSON().description ?? "");
     const fallbackRows = getInlineRows(fallbackDescription);
     expect(fallbackRows.map((row) => getInlineRowSegments(row).cells.slice(2).map((cell) => cell.trim()))).toEqual([
-      ["145k", "—"],
-      ["—", "—"],
-      ["125k", "—"],
+      ["~145k", "—"],
+      ["?", "—"],
+      ["~125k", "—"],
     ]);
     expect(fallbackDescription).toContain("ACTUAL partial source unavailable");
     expect(compoSpy).toHaveBeenCalledTimes(2);
@@ -2466,12 +2466,12 @@ describe("/link run", () => {
         return [parsed.playerName.trim(), parsed.cells.map((cell) => cell.trim())] as const;
       }),
     );
-    expect(rowsByName.get("Band 161")?.slice(2)).toEqual(["161k", "↑2"]);
-    expect(rowsByName.get("Band 166")?.slice(2)).toEqual(["166k", "↑2"]);
-    expect(rowsByName.get("Band 170")?.slice(2)).toEqual(["170k", "↑2"]);
-    expect(rowsByName.get("Band 159")?.slice(2)).toEqual(["159k", "="]);
-    expect(rowsByName.get("Band Missing")?.slice(2)).toEqual(["—", "—"]);
-    expect(rowsByName.get("Band Deficit")?.slice(2)).toEqual(["145k", "↓1"]);
+    expect(rowsByName.get("Band 161")?.slice(2)).toEqual(["~161k", "↑2"]);
+    expect(rowsByName.get("Band 166")?.slice(2)).toEqual(["~166k", "↑2"]);
+    expect(rowsByName.get("Band 170")?.slice(2)).toEqual(["~170k", "↑2"]);
+    expect(rowsByName.get("Band 159")?.slice(2)).toEqual(["~159k", "="]);
+    expect(rowsByName.get("Band Missing")?.slice(2)).toEqual(["?", "—"]);
+    expect(rowsByName.get("Band Deficit")?.slice(2)).toEqual(["~145k", "↓1"]);
     expect(description).toContain(
       `ACTUAL partial source <t:${Math.floor(sourceSyncedAt.getTime() / 1000)}:R>`,
     );
@@ -3425,7 +3425,7 @@ describe("/link list select menu", () => {
     const rows = getInlineRows(description);
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatch(
-      /^<:badge_select:1>\s+`120k`\s+`—`\s+`#PQL0289`$/u,
+      /^<:badge_select:1>\s+`~120k`\s+`—`\s+`#PQL0289`$/u,
     );
     expect(firstEmbed.footer?.text).toBe("Sort: Discord Name");
     expect(payload.components[0].components[0].toJSON().label).toBe(
@@ -3565,7 +3565,7 @@ describe("/link list select menu", () => {
     const rows = getInlineRows(String(payload.embeds[0].toJSON().description ?? ""));
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatch(
-      /^<:badge_select:1>\s+`Alpha Select`\s+`120k`\s+`—`$/u,
+      /^<:badge_select:1>\s+`Alpha Select`\s+`~120k`\s+`—`$/u,
     );
     expect(payload.components[2].components[0].toJSON().placeholder).toBe(
       "Columns",
@@ -4005,9 +4005,9 @@ describe("/link list sort button", () => {
     expect(weightRows).toHaveLength(3);
     expect(getInlineRowSegments(weightRows[0] ?? "").status).toBe("<:badge_sort:1>");
     expect(weightRows.map((row) => getInlineRowSegments(row).value.trim())).toEqual([
-      "166k",
-      "145k",
-      "120k",
+      "~166k",
+      "~145k",
+      "~120k",
     ]);
     expect(weightRows.map((row) => getInlineRowSegments(row).playerName.trim())).toEqual([
       "Bravo",
@@ -4347,7 +4347,7 @@ describe("/link list sort button", () => {
 
     expect(deferUpdate).toHaveBeenCalledTimes(1);
     expect(editReply).toHaveBeenCalledTimes(1);
-    expect(prismaMock.weightInputDeferment.findMany).toHaveBeenCalledTimes(1);
+    expect(prismaMock.weightInputDeferment.findMany).toHaveBeenCalledTimes(2);
     const payload = editReply.mock.calls[0]?.[0] as any;
     expect(payload.embeds[0].toJSON().footer?.text).toBe("Sort: Weight Desc");
     const description = payload.embeds
@@ -4356,9 +4356,9 @@ describe("/link list sort button", () => {
     const rows = getInlineRows(description);
     expect(rows).toHaveLength(3);
     expect(rows.map((row) => getInlineRowSegments(row).value)).toEqual([
-      "150k",
-      "150k",
-      "150k",
+      "~150k",
+      "~150k",
+      "~145k",
     ]);
   });
 

@@ -51,6 +51,7 @@ vi.mock("../src/prisma", () => {
     }),
   };
   const client = () => ({
+    $queryRaw: vi.fn(async () => []),
     clanNotifyConfig: { findMany: vi.fn(async () => []) },
     trackedClan: { findMany: vi.fn(async () => []) },
     currentWar: { findMany: vi.fn(async () => []) },
@@ -154,16 +155,16 @@ describe("atomic weight entry", () => {
     expect(store.current.get(TAG)?.currentWeight ?? null).toBeNull();
   });
 
-  it("preserves a cached weight changed after the version was read", async () => {
+  it("refuses a stale confirmation after the cached weight changes without rewriting it", async () => {
     store.current.set(TAG, { playerTag: TAG, currentWeight: 100000 });
     const expected = await readWeightEntryVersion(base);
     store.beforeTransaction = () => {
       store.current.get(TAG)!.currentWeight = 110000;
     };
     const result = await commitWeightEntryAtomically({ ...base, expected });
-    expect(result.outcome).toBe("committed");
+    expect(result.outcome).toBe("entry_changed");
     expect(store.current.get(TAG)?.currentWeight).toBe(110000);
-    expect(store.deferments).toHaveLength(1);
+    expect(store.deferments).toHaveLength(0);
   });
 
   it("never rewrites a weight another writer set while the live profile was being fetched", async () => {
@@ -175,9 +176,9 @@ describe("atomic weight entry", () => {
       return { tag: TAG };
     });
     const result = await commitWeightEntryAtomically({ ...base, expected });
-    expect(result.outcome).toBe("committed");
+    expect(result.outcome).toBe("entry_changed");
     expect(store.current.get(TAG)?.currentWeight).toBe(118000);
-    expect(store.deferments).toHaveLength(1);
+    expect(store.deferments).toHaveLength(0);
     const { playerCurrentService } = await import("../src/services/PlayerCurrentService");
     expect(playerCurrentService.upsertPlayerCurrentFromLivePlayer).not.toHaveBeenCalled();
   });

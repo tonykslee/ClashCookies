@@ -646,6 +646,12 @@ export async function commitWeightEntryAtomically(input: {
       // and provenance, and create profile data only when the player row does not exist.
       await tx.playerCurrent.createMany({ data: [insertRow], skipDuplicates: true });
 
+      // Approval is fenced against the value the reviewer saw. Lock and compare without updating
+      // PlayerCurrent so the cache remains untouched while stale confirmations still fail closed.
+      await tx.$queryRaw`SELECT "playerTag" FROM "PlayerCurrent" WHERE "playerTag" = ${playerTag} FOR UPDATE`;
+      const current = await tx.playerCurrent.findUnique({ where: { playerTag }, select: { currentWeight: true } });
+      if ((current?.currentWeight ?? null) !== expected.currentWeight) throw new AtomicWeightAbort("entry_changed");
+
       const data = {
         clanTag: scope.clanTag,
         deferredWeight: input.deferredWeight,
@@ -1057,7 +1063,7 @@ export async function listOpenDeferredWeightRowsByClanAndPlayerTags(input: {
   });
 
   const rowsByPlayerTag = new Map<string, typeof rows>();
-  for (const row of rows) {
+  for (const row of rows ?? []) {
     const playerTag = normalizePlayerTag(row.playerTag);
     if (!playerTag) continue;
     const existing = rowsByPlayerTag.get(playerTag) ?? [];
@@ -1125,6 +1131,26 @@ export async function listOpenDeferredWeightRowsByClanAndPlayerTags(input: {
     result.set(clanTagKey, deferredByPlayerTag);
   }
 
+  return result;
+}
+
+/** Purpose: find retired defer values in one batch so ambiguous unmarked PlayerCurrent residue can be rejected. */
+export async function listRetiredDeferredWeightsByGuildAndPlayerTags(input: { guildId: string | null | undefined; playerTags: string[] }): Promise<Map<string, number[]>> {
+  const guildId = String(input.guildId ?? "").trim();
+  const playerTags = [...new Set(input.playerTags.map((tag) => normalizePlayerTag(tag)).filter(Boolean))];
+  if (!guildId || playerTags.length === 0) return new Map();
+  const rows = await prisma.weightInputDeferment.findMany({
+    where: { guildId, status: { not: "open" }, playerTag: { in: playerTags } },
+    select: { playerTag: true, deferredWeight: true },
+  });
+  const result = new Map<string, number[]>();
+  for (const row of rows ?? []) {
+    const tag = normalizePlayerTag(row.playerTag);
+    if (!tag) continue;
+    const weights = result.get(tag) ?? [];
+    weights.push(row.deferredWeight);
+    result.set(tag, weights);
+  }
   return result;
 }
 

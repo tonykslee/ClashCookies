@@ -38,6 +38,7 @@ import { prisma } from "../prisma";
 import { resolveDbcPlayerWeight } from "../helper/effectiveWeightResolution";
 import {
   listOpenDeferredWeightRowsByClanAndPlayerTags,
+  listRetiredDeferredWeightsByGuildAndPlayerTags,
   normalizePlayerTag,
 } from "./WeightInputDefermentService";
 import { normalizeTag } from "./war-events/core";
@@ -124,7 +125,7 @@ export type CompoActualStateMemberContext = {
   townHall: number | null;
   resolvedWeight: number | null;
   resolvedBucket: CompoWarWeightBucket | null;
-  resolvedWeightSource: "member" | "catalog" | "defer" | "current" | "external" | "war" | null;
+  resolvedWeightSource: "member" | "off_clan" | "catalog" | "defer" | "current" | "external" | "war" | null;
 };
 
 export type CompoActualStateContext = {
@@ -807,12 +808,14 @@ async function loadCompoActualStateContextFromTrackedClans(input: {
         });
   const playerCurrentWeightsPromise =
     allPlayerTags.size === 0
-      ? Promise.resolve([] as Array<{ playerTag: string; currentWeight: number | null }>)
+      ? Promise.resolve([] as Array<{ playerTag: string; currentWeight: number | null; currentWeightSource: string | null; currentWeightMeasuredAt: Date | null }>)
       : prisma.playerCurrent.findMany({
           where: { playerTag: { in: [...allPlayerTags] } },
           select: {
             playerTag: true,
             currentWeight: true,
+            currentWeightSource: true,
+            currentWeightMeasuredAt: true,
           },
         });
   const externalWeightsPromise =
@@ -849,14 +852,16 @@ async function loadCompoActualStateContextFromTrackedClans(input: {
         })),
       })
     : Promise.resolve(new Map<string, Map<string, { deferredWeight: number; createdAt: Date; scopeKey: string }>>());
+  const retiredDeferredPromise = listRetiredDeferredWeightsByGuildAndPlayerTags({ guildId: input.guildId, playerTags: [...allPlayerTags] });
 
-  const [catalogRows, playerCurrentRows, externalWeightRows, warFallbackMembers, deferredByClanTag] =
+  const [catalogRows, playerCurrentRows, externalWeightRows, warFallbackMembers, deferredByClanTag, retiredDeferredByTag] =
     await Promise.all([
       catalogWeightsPromise,
       playerCurrentWeightsPromise,
       externalWeightsPromise,
       warFallbackMembersPromise,
       deferredByClanTagPromise,
+      retiredDeferredPromise,
     ]);
 
   const catalogWeightByPlayerTag = new Map<string, number>();
@@ -869,14 +874,13 @@ async function loadCompoActualStateContextFromTrackedClans(input: {
     catalogWeightByPlayerTag.set(playerTag, weight);
   }
 
-  const currentWeightByPlayerTag = new Map<string, number>();
+  const currentWeightByPlayerTag = new Map<string, (typeof playerCurrentRows)[number]>();
   for (const row of playerCurrentRows) {
     const playerTag = normalizePlayerTag(row.playerTag);
-    const weight = toPositiveCompoWeight(row.currentWeight);
-    if (!playerTag || currentWeightByPlayerTag.has(playerTag) || weight === null) {
+    if (!playerTag || currentWeightByPlayerTag.has(playerTag)) {
       continue;
     }
-    currentWeightByPlayerTag.set(playerTag, weight);
+    currentWeightByPlayerTag.set(playerTag, row);
   }
 
   const externalWeightByPlayerTag = new Map<string, { weight: number; source: string; measuredAt: Date }>();
@@ -934,7 +938,8 @@ async function loadCompoActualStateContextFromTrackedClans(input: {
       const sameClanWarWeight = playerTag
         ? warFallbackByClanAndPlayerTag.get(`${clanTag}|${playerTag}`) ?? null
         : null;
-      const currentWeight = playerTag ? currentWeightByPlayerTag.get(playerTag) ?? null : null;
+      const playerCurrent = playerTag ? currentWeightByPlayerTag.get(playerTag) ?? null : null;
+      const currentWeight = playerCurrent?.currentWeight ?? null;
       const anyWarWeight = playerTag ? warFallbackByPlayerTag.get(playerTag) ?? null : null;
       const deferRow = playerTag ? deferredByPlayerTag.get(playerTag) ?? null : null;
       const deferredWeight = deferRow?.deferredWeight ?? null;
@@ -944,11 +949,12 @@ async function loadCompoActualStateContextFromTrackedClans(input: {
         clanTag,
         fwaCandidates: [
           { source: "FwaClanMemberCurrent", weight: member.weight, recordedAt: member.sourceSyncedAt, sourceContext: clanTag, provenance: "unknown" },
-          { source: "FwaPlayerCatalog", weight: catalogWeight, provenance: "observed" },
+          { source: "FwaPlayerCatalog", weight: catalogWeight, provenance: "unknown" },
         ],
         deferments: deferRow ? [{ source: "WeightInputDeferment", weight: deferredWeight, observedAt: deferRow.createdAt, provenance: "unknown", scopeKey: deferRow.scopeKey }] : [],
         external: external ? { source: "ExternalPlayerWeightCurrent", weight: external.weight, observedAt: external.measuredAt, sourceContext: external.source, provenance: "recorded" } : null,
-        playerCurrent: { source: "PlayerCurrent", weight: currentWeight, provenance: "unknown" },
+        playerCurrent: playerCurrent ? { source: "PlayerCurrent", weight: currentWeight, observedAt: playerCurrent.currentWeightMeasuredAt, sourceContext: playerCurrent.currentWeightSource, provenance: playerCurrent.currentWeightSource ? "recorded" : "unknown" } : null,
+        legacyDeferWeights: retiredDeferredByTag.get(playerTag ?? "") ?? [],
         warCandidates: [
           { source: "FwaTrackedClanWarRosterMemberCurrent", weight: sameClanWarWeight, sourceContext: `clan:${clanTag}`, provenance: "recorded" },
           { source: "FwaTrackedClanWarRosterMemberCurrent", weight: anyWarWeight, sourceContext: "other tracked FWA war clan", provenance: "recorded" },
@@ -957,17 +963,19 @@ async function loadCompoActualStateContextFromTrackedClans(input: {
       const resolvedWeight = resolved.weight;
       const resolvedWeightSource = resolved.source === "FwaClanMemberCurrent"
         ? "member"
-        : resolved.source === "FwaPlayerCatalog"
-          ? "catalog"
-          : resolved.source === "WeightInputDeferment"
-            ? "defer"
-            : resolved.source === "PlayerCurrent"
-              ? "current"
-              : resolved.source === "ExternalPlayerWeightCurrent"
-                ? "external"
-                : resolved.source === "FwaTrackedClanWarRosterMemberCurrent"
-                  ? "war"
-                  : null;
+        : resolved.source === "FwaClanMemberOffClan"
+          ? "off_clan"
+          : resolved.source === "FwaPlayerCatalog"
+            ? "catalog"
+            : resolved.source === "WeightInputDeferment"
+              ? "defer"
+              : resolved.source === "PlayerCurrent"
+                ? "current"
+                : resolved.source === "ExternalPlayerWeightCurrent"
+                  ? "external"
+                  : resolved.source === "FwaTrackedClanWarRosterMemberCurrent"
+                    ? "war"
+                    : null;
       const bucket = getCompoWarWeightBucket(resolvedWeight);
       const normalizedTownHall =
         Number.isFinite(Number(member.townHall)) && Number(member.townHall) > 0

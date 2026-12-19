@@ -3,6 +3,7 @@ import { playerCurrentService } from "./PlayerCurrentService";
 import {
   formatPendingAge,
   listOpenDeferredWeightRowsByClanAndPlayerTags,
+  listRetiredDeferredWeightsByGuildAndPlayerTags,
 } from "./WeightInputDefermentService";
 import { normalizeClanTag, normalizePlayerTag } from "./PlayerLinkService";
 import { resolveDbcPlayerWeight } from "../helper/effectiveWeightResolution";
@@ -14,6 +15,7 @@ export type RosterWeightSource =
   | "Manual"
   | "WeightInputDeferment"
   | "FwaClanMemberCurrent"
+  | "OffClan"
   | "ExternalPlayerWeightCurrent"
   | "PlayerCurrent"
   | "Unknown";
@@ -107,7 +109,7 @@ export async function resolveRosterCurrentWeightRecords(input: {
 
   const normalizedGuildId = String(input.guildId ?? "").trim();
   const normalizedClanTag = normalizeClanTag(input.clanTag ?? "") || null;
-  const [catalogRows, trophiesRows, manualRows, playerCurrentRows, deferredRowsByClanAndPlayerTag] = await Promise.all([
+  const [catalogRows, trophiesRows, manualRows, playerCurrentRows, deferredRowsByClanAndPlayerTag, retiredDeferredByTag] = await Promise.all([
     prisma.fwaPlayerCatalog.findMany({
       where: { playerTag: { in: normalizedTags } },
       select: {
@@ -133,6 +135,7 @@ export async function resolveRosterCurrentWeightRecords(input: {
         playerTag: true,
         weight: true,
         measuredAt: true,
+        source: true,
       },
     }),
     playerCurrentService.listPlayerCurrentByTags(normalizedTags),
@@ -146,7 +149,8 @@ export async function resolveRosterCurrentWeightRecords(input: {
             },
           ],
         })
-      : Promise.resolve(new Map<string, Map<string, { deferredWeight: number; createdAt: Date }>>()),
+      : Promise.resolve(new Map<string, Map<string, { deferredWeight: number; createdAt: Date }>>() ),
+    listRetiredDeferredWeightsByGuildAndPlayerTags({ guildId: normalizedGuildId, playerTags: normalizedTags }),
   ]);
 
   const latestFwaByTag = new Map<string, { weight: number | null; measuredAt: Date }>();
@@ -170,7 +174,7 @@ export async function resolveRosterCurrentWeightRecords(input: {
     membersByTag.set(playerTag, rows);
   }
 
-  const manualByTag = new Map<string, { weight: number; measuredAt: Date }>();
+  const manualByTag = new Map<string, { weight: number; measuredAt: Date; source: string | null }>();
   for (const row of manualRows) {
     const playerTag = normalizePlayerTag(row.playerTag);
     const weight = normalizeRosterWeightValue(row.weight);
@@ -178,6 +182,7 @@ export async function resolveRosterCurrentWeightRecords(input: {
     manualByTag.set(playerTag, {
       weight,
       measuredAt: row.measuredAt,
+      source: row.source ?? null,
     });
   }
 
@@ -208,14 +213,14 @@ export async function resolveRosterCurrentWeightRecords(input: {
       clanTag: normalizedClanTag,
       fwaCandidates: [
         ...(selectedMember ? [{ source: "FwaClanMemberCurrent" as const, weight: selectedMember.weight, recordedAt: selectedMember.sourceSyncedAt, sourceContext: selectedMember.clanTag, provenance: "unknown" as const }] : []),
-        { source: "FwaPlayerCatalog", weight: fwa?.weight ?? null, observedAt: fwa?.measuredAt, provenance: "observed" },
+        { source: "FwaPlayerCatalog", weight: fwa?.weight ?? null, recordedAt: fwa?.measuredAt, provenance: "unknown" },
       ],
       deferments: deferredRow ? [{ source: "WeightInputDeferment", weight: deferredRow.deferredWeight, observedAt: deferredRow.createdAt, provenance: "unknown", scopeKey: deferredRow.scopeKey }] : [],
-      external: manual ? { source: "ExternalPlayerWeightCurrent", weight: manual.weight, observedAt: manual.measuredAt, sourceContext: "ROSTER_MANAGE", provenance: "recorded" } : null,
+      external: manual ? { source: "ExternalPlayerWeightCurrent", weight: manual.weight, observedAt: manual.measuredAt, sourceContext: manual.source, provenance: manual.source ? "recorded" : "unknown" } : null,
       playerCurrent: playerCurrent ? { source: "PlayerCurrent", weight: playerCurrent.weight, observedAt: playerCurrent.measuredAt, sourceContext: playerCurrent.source, provenance: playerCurrent.source ? "recorded" : "unknown" } : null,
     });
     if (resolution.weight !== null) {
-      const weightSource: RosterWeightSource = resolution.source === "FwaClanMemberCurrent" || resolution.source === "FwaPlayerCatalog" ? "FWA" : resolution.source === "ExternalPlayerWeightCurrent" ? "Manual" : resolution.source === "FwaTrackedClanWarRosterMemberCurrent" ? "Unknown" : resolution.source ?? "Unknown";
+      const weightSource: RosterWeightSource = resolution.source === "FwaClanMemberCurrent" || resolution.source === "FwaPlayerCatalog" ? "FWA" : resolution.source === "FwaClanMemberOffClan" ? "OffClan" : resolution.source === "ExternalPlayerWeightCurrent" ? "Manual" : resolution.source === "FwaTrackedClanWarRosterMemberCurrent" ? "Unknown" : resolution.source ?? "Unknown";
       result.set(playerTag, {
         playerTag,
         weight: resolution.weight,

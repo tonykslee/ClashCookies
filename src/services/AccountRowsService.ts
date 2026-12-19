@@ -3,7 +3,7 @@ import { resolveDbcPlayerWeight } from "../helper/effectiveWeightResolution";
 import { dozzleLog } from "../helper/dozzleLogger";
 import { isAuthoritativeLivePlayerCurrentSource } from "./PlayerCurrentFreshness";
 import { playerCurrentService } from "./PlayerCurrentService";
-import { listOpenDeferredWeightRowsByClanAndPlayerTags } from "./WeightInputDefermentService";
+import { listOpenDeferredWeightRowsByClanAndPlayerTags, listRetiredDeferredWeightsByGuildAndPlayerTags } from "./WeightInputDefermentService";
 import { normalizeClashTagInput } from "../helper/clashTag";
 import {
   isWeightResolutionShadowEnabled,
@@ -19,6 +19,7 @@ export type AccountRow = {
   weight: number | null;
   weightSource:
     | "FwaClanMemberCurrent"
+    | "FwaClanMemberOffClan"
     | "FwaPlayerCatalog"
     | "PlayerCurrent"
     | "ExternalPlayerWeightCurrent"
@@ -349,13 +350,13 @@ export async function buildAccountsRows(input: {
     };
   });
 
-  const deferredWeightByClanAndPlayerTag = await listOpenDeferredWeightRowsByClanAndPlayerTags({
+  const [deferredWeightByClanAndPlayerTag, retiredDeferredByPlayerTag] = await Promise.all([listOpenDeferredWeightRowsByClanAndPlayerTags({
     guildId: input.guildId,
     clanPlayerTags: contexts.map((context) => ({
       clanTag: context.clanTag,
       playerTags: [context.tag],
     })),
-  });
+  }), listRetiredDeferredWeightsByGuildAndPlayerTags({ guildId: input.guildId, playerTags: contexts.map((context) => context.tag) })]);
 
   const shadowTraces: WeightResolutionShadowTrace[] = [];
   const rows = contexts.map((context) => {
@@ -377,6 +378,7 @@ export async function buildAccountsRows(input: {
       deferments: deferRow && deferredWeight !== null ? [{ source: "WeightInputDeferment", weight: deferredWeight, recordedAt: deferRow.createdAt, provenance: "unknown", scopeKey: deferRow.scopeKey }] : [],
       external: context.externalWeightRow ? { source: "ExternalPlayerWeightCurrent", weight: context.externalWeightRow.weight, observedAt: context.externalWeightRow.measuredAt, sourceContext: context.externalWeightRow.source, provenance: "recorded" } : null,
       playerCurrent: { source: "PlayerCurrent", weight: context.playerCurrentWeight, recordedAt: context.playerCurrent?.currentWeightMeasuredAt, sourceContext: context.playerCurrent?.currentWeightSource ?? null, provenance: context.playerCurrent?.currentWeightSource ? "recorded" : "unknown" },
+      legacyDeferWeights: retiredDeferredByPlayerTag.get(context.tag) ?? [],
     });
     if (shadowEnabled) {
       shadowTraces.push(traceWeightResolutionShadow({
@@ -403,7 +405,8 @@ export async function buildAccountsRows(input: {
     }
 
     const weightObservations: Partial<Record<NonNullable<AccountRow["weightSource"]>, Date | null>> = {
-      FwaPlayerCatalog: context.fwaCatalogRow?.lastSyncedAt,
+      // Catalog sync time records ingestion, not when the underlying weight was observed.
+      FwaPlayerCatalog: null,
       ExternalPlayerWeightCurrent: context.externalWeightRow?.measuredAt,
     };
     const observedAt = input.includeObservations ? {
@@ -415,7 +418,7 @@ export async function buildAccountsRows(input: {
       clan: context.clanObservedAt,
       // Clan roster refreshes can retain weight and PlayerCurrent hydrates its
       // weight and measurement time independently.
-      weight: weight.source && weight.source !== "FwaTrackedClanWarRosterMemberCurrent" ? weightObservations[weight.source] ?? null : null,
+      weight: weight.source && weight.source !== "FwaTrackedClanWarRosterMemberCurrent" && weight.source !== "FwaClanMemberOffClan" ? weightObservations[weight.source] ?? null : null,
     } : undefined;
 
     return {

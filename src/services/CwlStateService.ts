@@ -19,7 +19,7 @@ import {
 } from "./PlayerLinkService";
 import { parseCocTime } from "./war-events/core";
 import { resolveDbcPlayerWeight } from "../helper/effectiveWeightResolution";
-import { listOpenDeferredWeightRowsByClanAndPlayerTags } from "./WeightInputDefermentService";
+import { listOpenDeferredWeightRowsByClanAndPlayerTags, listRetiredDeferredWeightsByGuildAndPlayerTags } from "./WeightInputDefermentService";
 
 export type CwlCurrentRoundRecord = {
   season: string;
@@ -83,6 +83,7 @@ export type CwlSeasonRosterEntry = {
   playerName: string;
   townHall: number | null;
   currentWeight?: number | null;
+  currentWeightStatus?: "current" | "deferred" | "war_context" | "last_known" | "unknown";
   role?: string | null;
   linkedDiscordUserId: string | null;
   linkedDiscordUsername: string | null;
@@ -2750,7 +2751,7 @@ export class CwlStateService {
       rosterRowsByTag.set(normalizedPlayerTag, row);
     }
     const rosterTags = [...rosterRowsByTag.keys()];
-    const [currentRound, currentMembers, playerLinks, playerCurrents, fwaMembers, fwaCatalog, externalWeights, deferredWeights] = await Promise.all([
+    const [currentRound, currentMembers, playerLinks, playerCurrents, fwaMembers, fwaCatalog, externalWeights, deferredWeights, retiredDeferredByTag] = await Promise.all([
       prisma.currentCwlRound.findUnique({
         where: { eventInstanceId_clanTag: { eventInstanceId, clanTag } },
       }),
@@ -2796,6 +2797,7 @@ export class CwlStateService {
       input.guildId
         ? listOpenDeferredWeightRowsByClanAndPlayerTags({ guildId: input.guildId, clanPlayerTags: [{ clanTag, playerTags: rosterTags }] })
         : Promise.resolve(new Map<string, Map<string, { deferredWeight: number; createdAt: Date; scopeKey: string }>>()),
+      listRetiredDeferredWeightsByGuildAndPlayerTags({ guildId: input.guildId, playerTags: rosterTags }),
     ]);
 
     const currentMemberByTag = new Map<string, (typeof currentMembers)[number]>();
@@ -2844,6 +2846,7 @@ export class CwlStateService {
         deferments: deferRow && input.guildId ? [{ source: "WeightInputDeferment", weight: deferRow.deferredWeight, observedAt: deferRow.createdAt, provenance: "unknown", scopeKey: deferRow.scopeKey }] : [],
         external: external ? { source: "ExternalPlayerWeightCurrent", weight: external.weight, observedAt: external.measuredAt, sourceContext: external.source, provenance: "recorded" } : null,
         playerCurrent: playerCurrent ? { source: "PlayerCurrent", weight: playerCurrent.currentWeight, observedAt: playerCurrent.currentWeightMeasuredAt, sourceContext: playerCurrent.currentWeightSource, provenance: playerCurrent.currentWeightSource ? "recorded" : "unknown" } : null,
+        legacyDeferWeights: retiredDeferredByTag.get(playerTag) ?? [],
       });
       return {
         season: row.season,
@@ -2856,6 +2859,7 @@ export class CwlStateService {
           playerTag,
         townHall: currentMember?.townHall ?? row.townHall,
         currentWeight: resolution.weight,
+        currentWeightStatus: resolution.status,
         role: playerCurrent?.role ?? null,
         linkedDiscordUserId: playerLink?.discordUserId ?? null,
         linkedDiscordUsername: playerLink?.discordUsername ?? null,

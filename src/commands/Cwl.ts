@@ -1160,10 +1160,13 @@ function renderMembersListLines(input: {
         ? " :warning:"
         : "";
     const badgeParts = [formatCwlMembersRoleBadge(entry.role), rosterWarning ? ":warning:" : ""].filter(Boolean);
+    const weightLabel = entry.currentWeight == null
+      ? "?"
+      : `${entry.currentWeightStatus === "current" || entry.currentWeightStatus === "deferred" ? "" : "~"}${Math.round(entry.currentWeight / 1000)}k`;
     lines.push(
       `${renderTownHallIcon(entry.townHall, input.townHallEmojiByLevel)} ${entry.playerName} \`${
         entry.playerTag
-      }\`${badgeParts.length > 0 ? ` ${badgeParts.join(" ")}` : ""} - days ${entry.daysParticipated} - ${linkLabel} - ${currentLabel}`,
+      }\`${badgeParts.length > 0 ? ` ${badgeParts.join(" ")}` : ""} - ${weightLabel} - days ${entry.daysParticipated} - ${linkLabel} - ${currentLabel}`,
     );
   }
   if (input.entries.length <= 0) {
