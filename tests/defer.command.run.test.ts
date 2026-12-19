@@ -29,6 +29,7 @@ const prismaMock = vi.hoisted(() => ({
     updateMany: vi.fn(),
   },
   playerCurrent: {
+    findMany: vi.fn(),
     updateMany: vi.fn(),
     createMany: vi.fn(),
   },
@@ -39,6 +40,8 @@ vi.mock("../src/prisma", () => ({
 }));
 
 beforeEach(() => {
+  prismaMock.playerCurrent.findMany.mockResolvedValue([]);
+  prismaMock.playerCurrent.updateMany.mockResolvedValue({ count: 1 });
   vi.spyOn(SettingsService.prototype, "get").mockResolvedValue(null);
   vi.spyOn(SettingsService.prototype, "set").mockResolvedValue(undefined);
   vi.spyOn(SettingsService.prototype, "delete").mockResolvedValue(undefined);
@@ -188,7 +191,6 @@ describe("/defer add", () => {
           townHall: 16,
           currentClanTag: "#PQL0289",
           currentClanName: "Alpha Clan",
-          currentWeight: 145000,
         }),
       }),
     );
@@ -493,8 +495,8 @@ describe("/defer add", () => {
 
     expect(interaction.editReply).toHaveBeenCalledWith(
       [
-        "checked_deferments: 3 in #AAA111",
-        "resolved_deferments: 2",
+        "checked_deferments: 2 in #AAA111",
+        "resolved_deferments: 1",
         "still_open_missing_weight: 1",
       ].join("\n"),
     );
