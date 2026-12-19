@@ -44,7 +44,7 @@ Then run:
 1. `/ticket setup transcript-channel:#pilot-transcripts staff-roles:@Ticket Pilot Staff`
 2. `/ticket panel create key:pilot channel:#pilot-panel`
 3. `/ticket type create key:pilot label:Pilot category:Ticket Pilot staff-roles:@Ticket Pilot Staff panel:pilot`
-4. `/ticket type edit key:pilot` and fill in the opening message. Optionally configure the intro as embeds with `/ticket embed add key:pilot` (color, title, description, image, thumbnail), set a guild default with `/ticket embed default`, and check the result with `/ticket embed preview key:pilot`; the embeds replace the single opening message. Check them in step 2 of the acceptance table
+4. Add an intro embed with `/ticket embed add key:pilot title:Welcome description:This is a ticket pilot.`. Optionally set a guild default with `/ticket embed default`, and check the result with `/ticket embed preview key:pilot`. Check the rendered intro in step 2 of the acceptance table
 5. `/ticket type enable key:pilot`
 6. `/ticket panel publish key:pilot`
 7. `/ticket command set trigger:!pilothello` with no other options, and enter any reply containing `{user}` in the form

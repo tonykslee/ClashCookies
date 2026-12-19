@@ -282,7 +282,7 @@ export class TicketConfigService {
       if (!config) throw new TicketConfigError("Run `/ticket setup` before enabling ticket types.");
       if (!type.openingBody && (await this.db.ticketEmbed.count({ where: { typeId: type.id } })) === 0) {
         throw new TicketConfigError(
-          `Set the intro first: add an embed with \`/ticket embed add key:${type.key}\`, or run \`/ticket type edit key:${type.key}\` with no other options for a single opening message.`,
+          `Set the intro first by adding an embed with \`/ticket embed add key:${type.key}\`.`,
         );
       }
       const routing = effectiveTranscriptRouting(config, type);
