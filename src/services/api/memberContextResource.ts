@@ -8,6 +8,7 @@ import {
   type DiscordUserLinkPosition,
   type PlayerLinkWithTrust,
 } from "../PlayerLinkService";
+import { isTokenOwnershipProof } from "../PlayerLinkOwnershipService";
 import { observationFreshness as freshness } from "./freshness";
 
 const MAX_ACCOUNT_LINKS = 20;
@@ -110,7 +111,7 @@ export async function buildMemberContextResponse(
       profilesStatus: !page || !rows ? "unavailable" : "available",
       accounts: links.map((link) => {
         const trustTier = getPlayerLinkTrustTier(link);
-        const ownershipVerified = trustTier === "verified" && link.verifiedByDiscordUserId === input.userId &&
+        const ownershipVerified = isTokenOwnershipProof({ ...link, discordUserId: input.userId }) &&
           link.verifiedAt !== null && link.verifiedAt.getTime() <= now.getTime();
         return {
           tag: link.playerTag,
