@@ -16,6 +16,7 @@ const prismaMock = vi.hoisted(() => ({
     findMany: vi.fn(),
   },
   playerCurrent: {
+    findMany: vi.fn(),
     updateMany: vi.fn(),
     createMany: vi.fn(),
   },
@@ -171,6 +172,7 @@ describe("WeightInputDefermentService list filtering", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([]);
+    prismaMock.playerCurrent.findMany.mockResolvedValue([]);
     prismaMock.weightInputDeferment.findMany.mockResolvedValue([]);
     prismaMock.trackedClan.findMany.mockResolvedValue([]);
     prismaMock.currentWar.findMany.mockResolvedValue([]);
@@ -234,6 +236,7 @@ describe("WeightInputDefermentService list filtering", () => {
     expect(result.get("#AAA111")?.get("#PYLQ0289")).toEqual({
       deferredWeight: 180000,
       createdAt: new Date("2026-04-09T00:00:00.000Z"),
+      scopeKey: buildDeferScopeKey("guild-1", null),
     });
     expect(prismaMock.weightInputDeferment.findMany).toHaveBeenCalledWith(expect.objectContaining({
       where: expect.objectContaining({ createdAt: { lte: cutoff } }),
@@ -368,6 +371,7 @@ describe("WeightInputDefermentService list filtering", () => {
     expect(result.get("#AAA111")?.get("#PQL0289")).toEqual({
       deferredWeight: 178000,
       createdAt: new Date("2026-04-02T00:00:00.000Z"),
+      scopeKey: buildDeferScopeKey("guild-1", "#AAA111"),
     });
     expect(result.get("#AAA111")?.get("#QGRJ2222")).toBeUndefined();
   });
@@ -520,23 +524,15 @@ describe("WeightInputDefermentService clan check", () => {
 
     expect(result).toEqual({
       clanTag: "#AAA111",
-      checkedCount: 3,
-      resolvedCount: 2,
+      checkedCount: 2,
+      resolvedCount: 1,
       stillOpenMissingWeightCount: 1,
     });
-    expect(prismaMock.weightInputDeferment.updateMany).toHaveBeenCalledTimes(2);
+    expect(prismaMock.weightInputDeferment.updateMany).toHaveBeenCalledTimes(1);
     expect(prismaMock.weightInputDeferment.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({
-          id: "row-1",
-          status: "open",
-        }),
-      }),
-    );
-    expect(prismaMock.weightInputDeferment.updateMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: expect.objectContaining({
-          id: "row-2",
+          id: { in: ["row-1"] },
           status: "open",
         }),
       }),
@@ -622,6 +618,7 @@ describe("WeightInputDefermentService lifecycle processing", () => {
     prismaMock.trackedClan.findMany.mockResolvedValue([]);
     prismaMock.currentWar.findMany.mockResolvedValue([]);
     prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([]);
+    prismaMock.playerCurrent.findMany.mockResolvedValue([]);
     prismaMock.playerCurrent.updateMany.mockResolvedValue({ count: 1 });
     prismaMock.clanNotifyConfig.findFirst.mockResolvedValue({
       guildId: "guild-1",

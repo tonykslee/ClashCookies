@@ -118,6 +118,7 @@ const playerCurrentServiceMock = vi.hoisted(() => ({
 
 const defermentServiceMock = vi.hoisted(() => ({
   listOpenDeferredWeightRowsByClanAndPlayerTags: vi.fn(),
+  listRetiredDeferredWeightsByGuildAndPlayerTags: vi.fn(),
 }));
 
 function makeRosterEmojiClient(options?: { missing?: string[] }) {
@@ -285,16 +286,16 @@ vi.mock("../src/prisma", () => ({
   prisma: prismaMock,
 }));
 
-vi.mock("../src/services/WeightInputDefermentService", async () => {
-  const actual = await vi.importActual<typeof import("../src/services/WeightInputDefermentService")>(
-    "../src/services/WeightInputDefermentService",
-  );
-  return {
-    ...actual,
-    listOpenDeferredWeightRowsByClanAndPlayerTags:
-      defermentServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags,
-  };
-});
+vi.mock("../src/services/WeightInputDefermentService", () => ({
+  formatPendingAge: (createdAt: Date, now: Date = new Date()) => {
+    const totalHours = Math.floor(Math.max(0, now.getTime() - createdAt.getTime()) / (60 * 60 * 1000));
+    return `${Math.floor(totalHours / 24)}d ${totalHours % 24}h`;
+  },
+  listOpenDeferredWeightRowsByClanAndPlayerTags:
+    defermentServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags,
+  listRetiredDeferredWeightsByGuildAndPlayerTags:
+    defermentServiceMock.listRetiredDeferredWeightsByGuildAndPlayerTags,
+}));
 
 vi.mock("../src/services/PlayerLinkService", async () => {
   const actual = await vi.importActual<typeof import("../src/services/PlayerLinkService")>(
@@ -593,6 +594,7 @@ describe("RosterService", () => {
     playerCurrentServiceMock.hydrateMissingCurrentPlayersForTags.mockResolvedValue(new Map());
     playerCurrentServiceMock.upsertPlayerCurrentFromLivePlayer.mockResolvedValue(null);
     defermentServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags.mockResolvedValue(new Map());
+    defermentServiceMock.listRetiredDeferredWeightsByGuildAndPlayerTags.mockResolvedValue(new Map());
     fwaClanMembersSyncServiceMock.refreshCurrentClanMembersForClanTags.mockResolvedValue({
       clanCount: 1,
       rowCount: 1,
@@ -1403,9 +1405,9 @@ describe("RosterService", () => {
     expect(result).toMatchObject({ outcome: "ready" });
     if (result.outcome !== "ready") return;
     const accountOptions = getRosterSignupAccountOptions(result.panel);
-    expect(accountOptions.map((option) => [option.value, option.description, option.default] as const)).toEqual([
-      [playerTag, `${playerTag} | available`, false],
-    ]);
+    // The FWA catalog row is authoritative fallback evidence; a larger cached external value
+    // cannot make the account eligible when the catalog weight is below the configured minimum.
+    expect(accountOptions.map((option) => option.value)).toEqual(["none"]);
   });
 
   it("applies town hall and minimum weight gates together when both are configured", async () => {
@@ -3185,12 +3187,14 @@ describe("RosterService", () => {
         playerTag: "#PQL0289",
         trophies: 5200,
         weight: 42_000,
+        clanTag: "#2QG2C08UP",
         sourceSyncedAt: new Date("2026-04-20T01:00:00.000Z"),
       },
       {
         playerTag: "#QGRJ2222",
         trophies: 5400,
         weight: null,
+        clanTag: "#2QG2C08UP",
         sourceSyncedAt: new Date("2026-04-20T01:05:00.000Z"),
       },
     ] as any);
@@ -3243,7 +3247,7 @@ describe("RosterService", () => {
     expect(bravoRowIndex).toBeLessThan(alphaRowIndex);
     expect(description).toContain("bravo-user");
     expect(description).toContain("55k");
-    expect(description).toContain("40k");
+    expect(description).toContain("42k");
     expect(description).toContain("Min. TH 13");
     expect(description).not.toContain("```");
   });
@@ -3337,12 +3341,14 @@ describe("RosterService", () => {
           playerTag: "#PQL0289",
           trophies: 5200,
           weight: 99_000,
+          clanTag: "#2QG2C08UP",
           sourceSyncedAt: new Date("2026-04-22T10:00:00.000Z"),
         },
         {
           playerTag: "#QGRJ2222",
           trophies: 5400,
           weight: 88_000,
+          clanTag: "#2QG2C08UP",
           sourceSyncedAt: new Date("2026-04-22T08:00:00.000Z"),
         },
       ] as any);
@@ -3372,9 +3378,11 @@ describe("RosterService", () => {
       expect(description).toContain("SOURCE");
       expect(description).toContain("AGE");
       expect(description).toContain("FWA");
-      expect(description).toContain("Manual");
-      expect(description).toContain("0d 2h");
-      expect(description).toContain("1d 3h");
+      expect(description).toContain("99k");
+      expect(description).toContain("88k");
+      expect(description).not.toContain("Manual");
+      expect(description).not.toContain("0d 2h");
+      expect(description).not.toContain("1d 3h");
     } finally {
       vi.useRealTimers();
     }
@@ -3475,12 +3483,14 @@ describe("RosterService", () => {
           playerTag: "#PL22CGC0",
           trophies: 5200,
           weight: 164000,
+          clanTag: "#2JCJYGRCY",
           sourceSyncedAt: new Date("2026-06-04T12:44:51.860Z"),
         },
         {
           playerTag: "#QGRJ2222",
           trophies: 5000,
           weight: 160000,
+          clanTag: "#2JCJYGRCY",
           sourceSyncedAt: new Date("2026-06-04T12:44:51.860Z"),
         },
       ] as any);
@@ -3494,6 +3504,7 @@ describe("RosterService", () => {
                 {
                   deferredWeight: 178000,
                   createdAt: new Date("2026-06-10T10:04:42.664Z"),
+                  scopeKey: "guild:1324040917602013261|clan:2JCJYGRCY",
                 },
               ],
             ]),
@@ -3701,6 +3712,7 @@ describe("RosterService", () => {
           playerTag: "#PQL0289",
           trophies: 5200,
           weight: 99_000,
+          clanTag: "#2QG2C08UP",
           sourceSyncedAt: new Date("2026-04-22T10:00:00.000Z"),
         },
       ] as any);
@@ -3726,16 +3738,16 @@ describe("RosterService", () => {
       expect(view?.signups).toHaveLength(1);
       expect(view?.signups[0]).toMatchObject({
         playerTag: "#PQL0289",
-        weight: 150000,
-        weightSource: "Manual",
-        weightMeasuredAt: new Date("2026-04-21T08:00:00.000Z"),
+        weight: 99_000,
+        weightSource: "FWA",
+        weightMeasuredAt: null,
       });
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it("renders the higher deferred/manual weight in the roster board weight column", async () => {
+  it("keeps current FWA ahead of a higher cached manual weight", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-22T12:00:00.000Z"));
     try {
@@ -3805,6 +3817,7 @@ describe("RosterService", () => {
           playerTag: "#PQL0289",
           trophies: 5200,
           weight: 99_000,
+          clanTag: "#2QG2C08UP",
           sourceSyncedAt: new Date("2026-04-22T10:00:00.000Z"),
         },
       ] as any);
@@ -3828,9 +3841,10 @@ describe("RosterService", () => {
       const payload = await rosterService.buildRosterSignupPayload("roster-1");
       const description = String(payload?.embed.toJSON().description ?? "");
 
-      expect(description).toContain("150k");
-      expect(description).toContain("Manual");
-      expect(description).toContain("1d 4h");
+      expect(description).toContain("99k");
+      expect(description).toContain("FWA");
+      expect(description).not.toContain("Manual");
+      expect(description).not.toContain("1d 4h");
       expect(description).not.toContain("145k");
     } finally {
       vi.useRealTimers();
@@ -3932,7 +3946,7 @@ describe("RosterService", () => {
 
       expect(description).toContain("150k");
       expect(description).toContain("FWA");
-      expect(description).toContain("2h");
+      expect(description).not.toContain("2h");
       expect(description).not.toContain("145k");
     } finally {
       vi.useRealTimers();

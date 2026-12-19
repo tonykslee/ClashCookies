@@ -920,7 +920,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
   defer: {
     summary: "Track deferred FWA weight-input tasks for prospective members.",
     details: [
-      "`add` queues a player tag + known weight when FWAStats roster entry is not yet possible and upserts the same deferred weight into `PlayerCurrent.currentWeight` after fetching the live player profile.",
+      "`add` queues a player tag + known weight when FWAStats roster entry is not yet possible. It may refresh profile fields, while the deferred value remains owned by the deferment row and leaves any independent `PlayerCurrent` cached weight and provenance intact.",
       "`list` shows only open deferments in oldest-first order for the active scope.",
       "`list clan:<trackedClan>` filters by the clan's current members and includes matching guild-scoped rows.",
       "`check clan:<trackedClan>` checks open clan-scoped and guild-scoped rows against current FWAStats weight; only positive current weights resolve rows.",

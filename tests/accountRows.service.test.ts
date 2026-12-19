@@ -23,7 +23,8 @@ const playerCurrentServiceMock = vi.hoisted(() => ({
 }));
 
 const weightInputDefermentServiceMock = vi.hoisted(() => ({
-  listOpenDeferredWeightsByClanAndPlayerTags: vi.fn(),
+  listOpenDeferredWeightRowsByClanAndPlayerTags: vi.fn(),
+  listRetiredDeferredWeightsByGuildAndPlayerTags: vi.fn(),
 }));
 
 vi.mock("../src/prisma", () => ({
@@ -40,15 +41,10 @@ vi.mock("../src/services/PlayerCurrentService", async () => {
   };
 });
 
-vi.mock("../src/services/WeightInputDefermentService", async () => {
-  const actual = await vi.importActual<typeof import("../src/services/WeightInputDefermentService")>(
-    "../src/services/WeightInputDefermentService",
-  );
-  return {
-    ...actual,
-    listOpenDeferredWeightsByClanAndPlayerTags: weightInputDefermentServiceMock.listOpenDeferredWeightsByClanAndPlayerTags,
-  };
-});
+vi.mock("../src/services/WeightInputDefermentService", () => ({
+  listOpenDeferredWeightRowsByClanAndPlayerTags: weightInputDefermentServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags,
+  listRetiredDeferredWeightsByGuildAndPlayerTags: weightInputDefermentServiceMock.listRetiredDeferredWeightsByGuildAndPlayerTags,
+}));
 
 import { buildAccountsRows } from "../src/services/AccountRowsService";
 
@@ -62,7 +58,8 @@ describe("AccountRowsService", () => {
     prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([]);
     prismaMock.externalPlayerWeightCurrent.findMany.mockResolvedValue([]);
     prismaMock.trackedClan.findMany.mockResolvedValue([]);
-    weightInputDefermentServiceMock.listOpenDeferredWeightsByClanAndPlayerTags.mockResolvedValue(new Map());
+    weightInputDefermentServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags.mockResolvedValue(new Map());
+    weightInputDefermentServiceMock.listRetiredDeferredWeightsByGuildAndPlayerTags.mockResolvedValue(new Map());
   });
 
   it("starts bulk hydration reads together before awaiting deferred weights", async () => {
@@ -80,6 +77,30 @@ describe("AccountRowsService", () => {
     expect(prismaMock.trackedClan.findMany).not.toHaveBeenCalled();
 
     await promise;
+  });
+
+  it("does not present catalog ingestion time as a weight observation", async () => {
+    prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([
+      {
+        playerTag: "#PYLQ0289",
+        latestTownHall: 16,
+        latestKnownWeight: 145000,
+        lastSyncedAt: new Date("2026-04-20T00:00:00.000Z"),
+      },
+    ]);
+
+    const [row] = await buildAccountsRows({
+      guildId: "guild-1",
+      linkedNameByTag: new Map(),
+      tags: ["#PYLQ0289"],
+      includeObservations: true,
+    });
+
+    expect(row).toMatchObject({
+      weight: 145000,
+      weightSource: "FwaPlayerCatalog",
+      observedAt: { weight: null },
+    });
   });
 
   it("hydrates representative account state and preserves the existing weight precedence", async () => {
@@ -228,9 +249,12 @@ describe("AccountRowsService", () => {
     prismaMock.trackedClan.findMany.mockResolvedValue([
       { tag: "#CURR1", name: "Current Clan" },
     ]);
-    weightInputDefermentServiceMock.listOpenDeferredWeightsByClanAndPlayerTags.mockResolvedValue(
+    weightInputDefermentServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags.mockResolvedValue(
       new Map([
-        ["#CURR1", new Map([["#PYLQ0289", 175000], ["#QGRJ2222", 177000]])],
+        ["#CURR1", new Map([
+          ["#PYLQ0289", { deferredWeight: 175000, createdAt: new Date("2026-04-02T00:00:00.000Z"), scopeKey: "guild:guild-1|clan:CURR1" }],
+          ["#QGRJ2222", { deferredWeight: 177000, createdAt: new Date("2026-04-02T00:00:00.000Z"), scopeKey: "guild:guild-1|clan:CURR1" }],
+        ])],
       ]),
     );
 

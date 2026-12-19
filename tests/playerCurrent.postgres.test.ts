@@ -29,12 +29,11 @@ function livePlayer(clanTag: string | null) {
 
 const service = new PlayerCurrentService();
 
-function observe(observation: Observation, extra: { currentWeight?: number } = {}) {
+function observe(observation: Observation) {
   return service.upsertPlayerCurrentFromLivePlayer({
     playerTag: TAG,
     livePlayer: livePlayer(observation.clanTag),
     now: observation.at,
-    ...extra,
   });
 }
 
@@ -135,13 +134,22 @@ describe.skipIf(!databaseUrl)("PlayerCurrent writes against real PostgreSQL", ()
     expect((await readRow()).role).toBeNull();
   });
 
-  it("saves an explicit deferment weight even when its membership is superseded", async () => {
+  it("preserves cached weight and provenance across profile refreshes", async () => {
     await observe(NEWER);
+    const recordedAt = new Date("2026-03-01T09:30:00.000Z");
+    await prisma.playerCurrent.update({
+      where: { playerTag: TAG },
+      data: { currentWeight: 178000, currentWeightSource: "legacy-generic", currentWeightMeasuredAt: recordedAt },
+    });
+    const refreshed = { clanTag: NEWER.clanTag, at: new Date("2026-03-01T10:10:00.000Z") };
+    await observe(refreshed);
 
-    await observe(OLDER, { currentWeight: 150000 });
-
-    await expectStored(NEWER);
-    expect((await readRow()).currentWeight).toBe(150000);
+    await expectStored(refreshed);
+    expect(await readRow()).toMatchObject({
+      currentWeight: 178000,
+      currentWeightSource: "legacy-generic",
+      currentWeightMeasuredAt: recordedAt,
+    });
   });
 
   it("does not let fallback-only data replace a live row it did not read", async () => {
