@@ -7,6 +7,7 @@ import { SettingsService } from "./SettingsService";
 import { playerCurrentService } from "./PlayerCurrentService";
 import { buildFwaWeightPageUrl } from "./FwaWeightCatalogService";
 import { normalizeTag, normalizeTagBare } from "./war-events/core";
+import { resolveDbcPlayerWeight } from "../helper/effectiveWeightResolution";
 import type { CoCService } from "./CoCService";
 
 export type DefermentStatus = "open" | "resolved" | "cleared";
@@ -77,6 +78,7 @@ export type OpenWeightInputDefermentRow = {
 export type OpenWeightInputDefermentMatchRow = {
   deferredWeight: number;
   createdAt: Date;
+  scopeKey: string;
 };
 
 export type OpenWeightInputDefermentCreatedAtWindow = {
@@ -476,10 +478,11 @@ export async function addWeightInputDefermentWithPlayerProfile(input: {
   });
 
   try {
+    const existingPlayerCurrent = (await playerCurrentService.listPlayerCurrentByTags([playerTag])).get(playerTag) ?? null;
     await playerCurrentService.upsertPlayerCurrentFromLivePlayer({
       playerTag,
       livePlayer,
-      currentWeight: input.deferredWeight,
+      existing: existingPlayerCurrent,
     });
   } catch (error) {
     logDeferStage({
@@ -639,12 +642,9 @@ export async function commitWeightEntryAtomically(input: {
       const expected = input.expected;
       // Only ever inserts a missing row (weight fields null); an existing row, and the weight on it,
       // is never rewritten from data read before this transaction.
+      // A defer is not a PlayerCurrent weight observation. Preserve its independent cache value
+      // and provenance, and create profile data only when the player row does not exist.
       await tx.playerCurrent.createMany({ data: [insertRow], skipDuplicates: true });
-      const current = await tx.playerCurrent.updateMany({
-        where: { playerTag, currentWeight: expected.currentWeight },
-        data: { currentWeight: input.deferredWeight },
-      });
-      if (current.count === 0) throw new AtomicWeightAbort("entry_changed");
 
       const data = {
         clanTag: scope.clanTag,
@@ -815,12 +815,14 @@ export async function checkOpenWeightInputDefermentsForClan(input: {
         id: true,
         playerTag: true,
         scopeKey: true,
+        deferredWeight: true,
+        createdAt: true,
       },
       orderBy: [{ createdAt: "asc" }, { playerTag: "asc" }],
     }),
   ]);
 
-  const currentWeightByPlayerTag = new Map<string, number | null>();
+  const currentWeightByPlayerTag = new Map<string, { weight: number | null; observedAt: Date }>();
   for (const member of currentMembers) {
     const playerTag = normalizePlayerTag(member.playerTag);
     if (!playerTag || currentWeightByPlayerTag.has(playerTag)) continue;
@@ -831,40 +833,50 @@ export async function checkOpenWeightInputDefermentsForClan(input: {
       Math.trunc(member.weight) > 0
         ? Math.trunc(member.weight)
         : null;
-    currentWeightByPlayerTag.set(playerTag, weight);
+    currentWeightByPlayerTag.set(playerTag, { weight, observedAt: member.sourceSyncedAt });
   }
 
-  const currentMemberTags = new Set(currentWeightByPlayerTag.keys());
-  let checkedCount = 0;
-  let resolvedCount = 0;
-  let stillOpenMissingWeightCount = 0;
-
+  const preferredRowByTag = new Map<string, (typeof openRows)[number]>();
   for (const row of openRows) {
     const playerTag = normalizePlayerTag(row.playerTag);
-    if (!playerTag || !currentMemberTags.has(playerTag)) continue;
-    checkedCount += 1;
-    const currentWeight = currentWeightByPlayerTag.get(playerTag) ?? null;
-    if (currentWeight !== null && currentWeight > 0) {
-      const updated = await prisma.weightInputDeferment.updateMany({
-        where: {
-          id: row.id,
-          status: "open",
-          scopeKey: row.scopeKey,
-          playerTag: row.playerTag,
-        },
-        data: {
-          status: "resolved",
-          resolvedAt: new Date(),
-          processingLockToken: null,
-          processingLockExpiresAt: null,
-        },
-      });
-      if (updated.count > 0) {
-        resolvedCount += 1;
-      }
-    } else {
-      stillOpenMissingWeightCount += 1;
+    if (!playerTag) continue;
+    const existing = preferredRowByTag.get(playerTag);
+    const rowIsClan = row.scopeKey === clanScopeKey;
+    const existingIsClan = existing?.scopeKey === clanScopeKey;
+    if (!existing || (rowIsClan && !existingIsClan) || (row.scopeKey === existing.scopeKey && row.createdAt > existing.createdAt)) {
+      preferredRowByTag.set(playerTag, row);
     }
+  }
+
+  let checkedCount = 0;
+  let stillOpenMissingWeightCount = 0;
+  const idsToResolve: string[] = [];
+  for (const [playerTag, row] of preferredRowByTag) {
+    const fwa = currentWeightByPlayerTag.get(playerTag);
+    if (!fwa) continue;
+    checkedCount += 1;
+    const resolution = resolveDbcPlayerWeight({
+      guildId: input.guildId,
+      clanTag: normalizedClanTag,
+      fwaCandidates: [{ source: "FwaClanMemberCurrent", weight: fwa.weight, observedAt: fwa.observedAt, sourceContext: normalizedClanTag, provenance: "observed" }],
+      deferments: [{ source: "WeightInputDeferment", weight: row.deferredWeight, observedAt: row.createdAt, provenance: "unknown", scopeKey: row.scopeKey }],
+    });
+    if (resolution.source === "FwaClanMemberCurrent") idsToResolve.push(row.id);
+    else stillOpenMissingWeightCount += 1;
+  }
+
+  let resolvedCount = 0;
+  if (idsToResolve.length > 0) {
+    const updated = await prisma.weightInputDeferment.updateMany({
+      where: { id: { in: idsToResolve }, status: "open" },
+      data: {
+        status: "resolved",
+        resolvedAt: new Date(),
+        processingLockToken: null,
+        processingLockExpiresAt: null,
+      },
+    });
+    resolvedCount = updated.count;
   }
 
   return {
@@ -1065,6 +1077,7 @@ export async function listOpenDeferredWeightRowsByClanAndPlayerTags(input: {
           | {
               deferredWeight: number;
               createdAt: Date;
+              scopeKey: string;
               scopePriority: number;
               createdAtMs: number;
             }
@@ -1096,7 +1109,7 @@ export async function listOpenDeferredWeightRowsByClanAndPlayerTags(input: {
           (scopePriority === best.scopePriority &&
             createdAtMs > best.createdAtMs)
         ) {
-          best = { deferredWeight, createdAt: row.createdAt, scopePriority, createdAtMs };
+          best = { deferredWeight, createdAt: row.createdAt, scopeKey: row.scopeKey, scopePriority, createdAtMs };
         }
       }
 
@@ -1104,6 +1117,7 @@ export async function listOpenDeferredWeightRowsByClanAndPlayerTags(input: {
         deferredByPlayerTag.set(playerTag, {
           deferredWeight: best.deferredWeight,
           createdAt: best.createdAt,
+          scopeKey: best.scopeKey,
         });
       }
     }
@@ -1468,10 +1482,13 @@ export async function processWeightInputDefermentStages(
         );
         continue;
       }
-      if (
-        destination.currentWeight !== null &&
-        destination.currentWeight >= locked.deferredWeight
-      ) {
+      const deferResolution = resolveDbcPlayerWeight({
+        guildId: locked.guildId,
+        clanTag: locked.clanTag,
+        fwaCandidates: [{ source: "FwaClanMemberCurrent", weight: destination.currentWeight, sourceContext: destination.clanTag, provenance: "observed" }],
+        deferments: [{ source: "WeightInputDeferment", weight: locked.deferredWeight, observedAt: locked.createdAt, provenance: "unknown", scopeKey: locked.scopeKey }],
+      });
+      if (deferResolution.source === "FwaClanMemberCurrent") {
         const resolved = await markDefermentResolvedByCurrentWeight({
           rowId: locked.id,
           token: lock.token,

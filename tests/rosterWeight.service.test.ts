@@ -32,16 +32,14 @@ vi.mock("../src/prisma", () => ({
   prisma: prismaMock,
 }));
 
-vi.mock("../src/services/WeightInputDefermentService", async () => {
-  const actual = await vi.importActual<typeof import("../src/services/WeightInputDefermentService")>(
-    "../src/services/WeightInputDefermentService",
-  );
-  return {
-    ...actual,
-    listOpenDeferredWeightRowsByClanAndPlayerTags:
-      defermentServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags,
-  };
-});
+vi.mock("../src/services/WeightInputDefermentService", () => ({
+  listOpenDeferredWeightRowsByClanAndPlayerTags:
+    defermentServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags,
+  formatPendingAge: (createdAt: Date, now = new Date()) => {
+    const hours = Math.floor(Math.max(0, now.getTime() - createdAt.getTime()) / 3600000);
+    return `${Math.floor(hours / 24)}d ${hours % 24}h`;
+  },
+}));
 
 vi.mock("../src/services/PlayerCurrentService", async () => {
   const actual = await vi.importActual<typeof import("../src/services/PlayerCurrentService")>(
@@ -212,6 +210,7 @@ describe("RosterWeightService", () => {
               {
                 deferredWeight: 178000,
                 createdAt: new Date("2026-06-10T10:04:42.664Z"),
+                scopeKey: "guild:1324040917602013261|clan:2JCJYGRCY",
               },
             ],
           ]),
@@ -259,10 +258,16 @@ describe("RosterWeightService", () => {
       },
       {
         playerTag: "#QGRJ2222",
+        clanTag: "#FWA1",
+        weight: 150000,
+        sourceSyncedAt: new Date("2026-04-22T11:00:00.000Z"),
         trophies: 5400,
       },
       {
         playerTag: "#LQ9P8R2",
+        clanTag: "#FWA1",
+        weight: 150000,
+        sourceSyncedAt: new Date("2026-04-22T11:30:00.000Z"),
         trophies: 5600,
       },
       {
@@ -303,14 +308,14 @@ describe("RosterWeightService", () => {
       playerTag: "#QGRJ2222",
       weight: 150000,
       weightSource: "FWA",
-      weightMeasuredAt: new Date("2026-04-22T11:00:00.000Z"),
+      weightMeasuredAt: null,
       trophies: 5400,
     });
     expect(resolved.get("#LQ9P8R2")).toEqual({
       playerTag: "#LQ9P8R2",
       weight: 150000,
       weightSource: "FWA",
-      weightMeasuredAt: new Date("2026-04-22T11:30:00.000Z"),
+      weightMeasuredAt: null,
       trophies: 5600,
     });
     expect(resolved.get("#PQL0288")).toEqual({
@@ -340,6 +345,7 @@ describe("RosterWeightService", () => {
               {
                 deferredWeight: 150000,
                 createdAt: new Date("2026-04-21T08:00:00.000Z"),
+                scopeKey: "guild:guild-1|clan:2QG2C08UP",
               },
             ],
           ]),

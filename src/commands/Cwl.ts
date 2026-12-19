@@ -3462,7 +3462,7 @@ async function handleMembersSubcommand(interaction: ChatInputCommandInteraction)
       where: { season, tag: clanTag },
       select: { tag: true, name: true },
     }),
-    cwlStateService.listSeasonRosterForClan({ clanTag, season }),
+    cwlStateService.listSeasonRosterForClan({ clanTag, season, guildId: interaction.guildId }),
     cwlStateService.getCurrentRoundForClan({ clanTag, season }),
   ]);
   if (!trackedClan) {

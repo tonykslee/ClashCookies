@@ -18,6 +18,8 @@ import {
   normalizePlayerTag,
 } from "./PlayerLinkService";
 import { parseCocTime } from "./war-events/core";
+import { resolveDbcPlayerWeight } from "../helper/effectiveWeightResolution";
+import { listOpenDeferredWeightRowsByClanAndPlayerTags } from "./WeightInputDefermentService";
 
 export type CwlCurrentRoundRecord = {
   season: string;
@@ -2726,6 +2728,7 @@ export class CwlStateService {
     clanTag: string;
     season?: string;
     eventInstanceId?: string | null;
+    guildId?: string | null;
   }): Promise<CwlSeasonRosterEntry[]> {
     const season = input.season ?? resolveCurrentCwlSeasonKey();
     const clanTag = normalizeClanTag(input.clanTag);
@@ -2747,7 +2750,7 @@ export class CwlStateService {
       rosterRowsByTag.set(normalizedPlayerTag, row);
     }
     const rosterTags = [...rosterRowsByTag.keys()];
-    const [currentRound, currentMembers, playerLinks, playerCurrents] = await Promise.all([
+    const [currentRound, currentMembers, playerLinks, playerCurrents, fwaMembers, fwaCatalog, externalWeights, deferredWeights] = await Promise.all([
       prisma.currentCwlRound.findUnique({
         where: { eventInstanceId_clanTag: { eventInstanceId, clanTag } },
       }),
@@ -2772,9 +2775,27 @@ export class CwlStateService {
         select: {
           playerTag: true,
           currentWeight: true,
+          currentWeightSource: true,
+          currentWeightMeasuredAt: true,
           role: true,
         },
       }),
+      prisma.fwaClanMemberCurrent.findMany({
+        where: { playerTag: { in: rosterTags } },
+        select: { playerTag: true, clanTag: true, weight: true, sourceSyncedAt: true },
+        orderBy: [{ sourceSyncedAt: "desc" }, { clanTag: "asc" }],
+      }),
+      prisma.fwaPlayerCatalog.findMany({
+        where: { playerTag: { in: rosterTags } },
+        select: { playerTag: true, latestKnownWeight: true, lastSyncedAt: true },
+      }),
+      prisma.externalPlayerWeightCurrent.findMany({
+        where: { playerTag: { in: rosterTags } },
+        select: { playerTag: true, weight: true, source: true, measuredAt: true },
+      }),
+      input.guildId
+        ? listOpenDeferredWeightRowsByClanAndPlayerTags({ guildId: input.guildId, clanPlayerTags: [{ clanTag, playerTags: rosterTags }] })
+        : Promise.resolve(new Map<string, Map<string, { deferredWeight: number; createdAt: Date; scopeKey: string }>>()),
     ]);
 
     const currentMemberByTag = new Map<string, (typeof currentMembers)[number]>();
@@ -2795,10 +2816,35 @@ export class CwlStateService {
       if (!normalizedPlayerTag || playerCurrentByTag.has(normalizedPlayerTag)) continue;
       playerCurrentByTag.set(normalizedPlayerTag, row);
     }
+    const fwaMembersByTag = new Map<string, typeof fwaMembers>();
+    for (const row of fwaMembers) {
+      const tag = normalizePlayerTag(row.playerTag);
+      if (!tag) continue;
+      const rows = fwaMembersByTag.get(tag) ?? [];
+      rows.push(row);
+      fwaMembersByTag.set(tag, rows);
+    }
+    const catalogByTag = new Map(fwaCatalog.map((row) => [normalizePlayerTag(row.playerTag), row] as const));
+    const externalByTag = new Map(externalWeights.map((row) => [normalizePlayerTag(row.playerTag), row] as const));
+    const deferByTag = (deferredWeights.get(clanTag) ?? new Map()) as Map<string, { deferredWeight: number; createdAt: Date; scopeKey: string }>;
     const rosterEntries = [...rosterRowsByTag.entries()].map(([playerTag, row]) => {
       const currentMember = currentMemberByTag.get(playerTag) ?? null;
       const playerLink = playerLinkByTag.get(playerTag) ?? null;
       const playerCurrent = playerCurrentByTag.get(playerTag) ?? null;
+      const catalog = catalogByTag.get(playerTag) ?? null;
+      const external = externalByTag.get(playerTag) ?? null;
+      const deferRow = deferByTag.get(playerTag) ?? null;
+      const resolution = resolveDbcPlayerWeight({
+        guildId: input.guildId,
+        clanTag,
+        fwaCandidates: [
+          ...(fwaMembersByTag.get(playerTag) ?? []).map((candidate) => ({ source: "FwaClanMemberCurrent" as const, weight: candidate.weight, recordedAt: candidate.sourceSyncedAt, sourceContext: candidate.clanTag, provenance: "unknown" as const })),
+          { source: "FwaPlayerCatalog", weight: catalog?.latestKnownWeight, recordedAt: catalog?.lastSyncedAt, provenance: "unknown" },
+        ],
+        deferments: deferRow && input.guildId ? [{ source: "WeightInputDeferment", weight: deferRow.deferredWeight, observedAt: deferRow.createdAt, provenance: "unknown", scopeKey: deferRow.scopeKey }] : [],
+        external: external ? { source: "ExternalPlayerWeightCurrent", weight: external.weight, observedAt: external.measuredAt, sourceContext: external.source, provenance: "recorded" } : null,
+        playerCurrent: playerCurrent ? { source: "PlayerCurrent", weight: playerCurrent.currentWeight, observedAt: playerCurrent.currentWeightMeasuredAt, sourceContext: playerCurrent.currentWeightSource, provenance: playerCurrent.currentWeightSource ? "recorded" : "unknown" } : null,
+      });
       return {
         season: row.season,
         clanTag: row.cwlClanTag,
@@ -2809,7 +2855,7 @@ export class CwlStateService {
           sanitizeCwlName(currentMember?.playerName) ??
           playerTag,
         townHall: currentMember?.townHall ?? row.townHall,
-        currentWeight: playerCurrent?.currentWeight ?? null,
+        currentWeight: resolution.weight,
         role: playerCurrent?.role ?? null,
         linkedDiscordUserId: playerLink?.discordUserId ?? null,
         linkedDiscordUsername: playerLink?.discordUsername ?? null,

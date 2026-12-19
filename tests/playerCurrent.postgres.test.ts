@@ -29,12 +29,11 @@ function livePlayer(clanTag: string | null) {
 
 const service = new PlayerCurrentService();
 
-function observe(observation: Observation, extra: { currentWeight?: number } = {}) {
+function observe(observation: Observation) {
   return service.upsertPlayerCurrentFromLivePlayer({
     playerTag: TAG,
     livePlayer: livePlayer(observation.clanTag),
     now: observation.at,
-    ...extra,
   });
 }
 
@@ -135,13 +134,13 @@ describe.skipIf(!databaseUrl)("PlayerCurrent writes against real PostgreSQL", ()
     expect((await readRow()).role).toBeNull();
   });
 
-  it("saves an explicit deferment weight even when its membership is superseded", async () => {
+  it("keeps profile observations from writing a deferment into the generic current cache", async () => {
     await observe(NEWER);
 
-    await observe(OLDER, { currentWeight: 150000 });
+    await observe(OLDER);
 
     await expectStored(NEWER);
-    expect((await readRow()).currentWeight).toBe(150000);
+    expect((await readRow()).currentWeight).toBeNull();
   });
 
   it("does not let fallback-only data replace a live row it did not read", async () => {

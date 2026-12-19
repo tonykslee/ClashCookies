@@ -941,12 +941,12 @@ describe("CompoActualStateService", () => {
     ]);
     expect(result.stateRows?.[1]).toEqual([
       "Alpha Clan",
-      "798,000",
-      "2",
+      "632,000",
+      "3",
       "1",
       "6",
       "2",
-      "1",
+      "0",
       "0",
       "1",
       "1",
@@ -1017,10 +1017,10 @@ describe("CompoActualStateService", () => {
     const context = await loadCompoActualStateContext("guild-1");
     const clan = context.clans[0];
 
-    expect(clan?.base.resolvedTotalWeight).toBe(806000);
+    expect(clan?.base.resolvedTotalWeight).toBe(817000);
     expect(clan?.base.unresolvedWeightCount).toBe(3);
     expect(clan?.members.find((member) => member.playerTag === "#P000002")?.resolvedWeightSource).toBe("member");
-    expect(clan?.members.find((member) => member.playerTag === "#P000008")?.resolvedWeightSource).toBe("catalog");
+    expect(clan?.members.find((member) => member.playerTag === "#P000008")?.resolvedWeightSource).toBe("current");
     expect(clan?.members.find((member) => member.playerTag === "#P000009")?.resolvedWeightSource).toBe("defer");
     expect(clan?.members.find((member) => member.playerTag === "#P000020")?.resolvedWeightSource).toBe("war");
     expect(clan?.members.find((member) => member.playerTag === "#P000028")?.resolvedWeightSource).toBe("war");
@@ -1324,9 +1324,9 @@ describe("CompoActualStateService", () => {
       "<=TH13",
     ]);
     expect(result.stateRows?.[1]?.[0]).toBe("Alpha Clan");
-    expect(result.stateRows?.[1]?.[1]).toBe("798,000");
+    expect(result.stateRows?.[1]?.[1]).toBe("632,000");
     expect(result.stateRows?.[1]?.[2]).toEqual(expect.any(String));
-    expect(result.stateRows?.[1]?.[3]).toBe("46");
+    expect(result.stateRows?.[1]?.[3]).toBe("47");
     expect(result.stateRows?.[1]?.[4]).toBe("1");
     expect(result.stateRows?.[1]?.[5]).toBe("6");
     expect(result.stateRows?.[1]?.[6]).toEqual(expect.any(String));

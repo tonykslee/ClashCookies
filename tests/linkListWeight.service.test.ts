@@ -11,6 +11,7 @@ const prismaMock = vi.hoisted(() => ({
   playerCurrent: {
     findMany: vi.fn(),
   },
+  externalPlayerWeightCurrent: { findMany: vi.fn() },
 }));
 
 vi.mock("../src/prisma", () => ({
@@ -25,9 +26,10 @@ describe("resolveLinkListDisplayWeightsByPlayerTags", () => {
     prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([]);
     prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([]);
     prismaMock.playerCurrent.findMany.mockResolvedValue([]);
+    prismaMock.externalPlayerWeightCurrent.findMany.mockResolvedValue([]);
   });
 
-  it("resolves member, catalog, and player-current weights in priority order", async () => {
+  it("uses the current member row as FWA evidence and generic cache only when it is absent", async () => {
     prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
       {
         playerTag: "#PYLQ0289",
@@ -75,7 +77,7 @@ describe("resolveLinkListDisplayWeightsByPlayerTags", () => {
       playerTagsInOrder: ["pylq0289", "#qgrj2222", "#lcuv0289", "#GGRJ2222"],
     });
 
-    expect(resolved.get("#PYLQ0289")).toBe(145000);
+    expect(resolved.get("#PYLQ0289")).toBeNull();
     expect(resolved.get("#QGRJ2222")).toBe(166000);
     expect(resolved.get("#LCUV0289")).toBe(98000);
     expect(resolved.get("#GGRJ2222")).toBeNull();
@@ -109,13 +111,17 @@ describe("resolveLinkListDisplayWeightsByPlayerTags", () => {
     const deferredSpy = vi
       .spyOn(
         WeightInputDefermentService,
-        "listOpenDeferredWeightsByClanAndPlayerTags",
+        "listOpenDeferredWeightRowsByClanAndPlayerTags",
       )
       .mockResolvedValue(
         new Map([
           [
             "#PQL0289",
-            new Map([["#PQL0289", 150000], ["#QGRJ2222", 145000], ["#LCUV0289", 150000]]),
+            new Map([
+              ["#PQL0289", { deferredWeight: 150000, createdAt: new Date(), scopeKey: "guild:guild-1|clan:PQL0289" }],
+              ["#QGRJ2222", { deferredWeight: 145000, createdAt: new Date(), scopeKey: "guild:guild-1|clan:PQL0289" }],
+              ["#LCUV0289", { deferredWeight: 150000, createdAt: new Date(), scopeKey: "guild:guild-1|clan:PQL0289" }],
+            ]),
           ],
         ]),
       );
@@ -142,7 +148,7 @@ describe("resolveLinkListDisplayWeightsByPlayerTags", () => {
     );
   });
 
-  it("skips deferred lookup when guildId or clanTag is missing", async () => {
+  it("uses only an explicit guild-wide defer when clan context is missing", async () => {
     prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
       {
         playerTag: "#PQL0289",
@@ -153,9 +159,9 @@ describe("resolveLinkListDisplayWeightsByPlayerTags", () => {
     const deferredSpy = vi
       .spyOn(
         WeightInputDefermentService,
-        "listOpenDeferredWeightsByClanAndPlayerTags",
+        "listOpenDeferredWeightRowsByClanAndPlayerTags",
       )
-      .mockResolvedValue(new Map());
+      .mockResolvedValue(new Map([["", new Map([["#PQL0289", { deferredWeight: 155000, createdAt: new Date(), scopeKey: "guild:guild-1" }]])]]));
 
     const withoutGuild = await resolveLinkListDisplayWeightsByPlayerTags({
       playerTagsInOrder: ["#PQL0289"],
@@ -169,8 +175,8 @@ describe("resolveLinkListDisplayWeightsByPlayerTags", () => {
     });
 
     expect(withoutGuild.get("#PQL0289")).toBe(145000);
-    expect(withoutClan.get("#PQL0289")).toBe(145000);
-    expect(deferredSpy).not.toHaveBeenCalled();
+    expect(withoutClan.get("#PQL0289")).toBe(155000);
+    expect(deferredSpy).toHaveBeenCalledTimes(1);
   });
 
 });

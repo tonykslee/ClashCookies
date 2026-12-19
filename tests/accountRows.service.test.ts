@@ -23,7 +23,7 @@ const playerCurrentServiceMock = vi.hoisted(() => ({
 }));
 
 const weightInputDefermentServiceMock = vi.hoisted(() => ({
-  listOpenDeferredWeightsByClanAndPlayerTags: vi.fn(),
+  listOpenDeferredWeightRowsByClanAndPlayerTags: vi.fn(),
 }));
 
 vi.mock("../src/prisma", () => ({
@@ -40,15 +40,9 @@ vi.mock("../src/services/PlayerCurrentService", async () => {
   };
 });
 
-vi.mock("../src/services/WeightInputDefermentService", async () => {
-  const actual = await vi.importActual<typeof import("../src/services/WeightInputDefermentService")>(
-    "../src/services/WeightInputDefermentService",
-  );
-  return {
-    ...actual,
-    listOpenDeferredWeightsByClanAndPlayerTags: weightInputDefermentServiceMock.listOpenDeferredWeightsByClanAndPlayerTags,
-  };
-});
+vi.mock("../src/services/WeightInputDefermentService", () => ({
+  listOpenDeferredWeightRowsByClanAndPlayerTags: weightInputDefermentServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags,
+}));
 
 import { buildAccountsRows } from "../src/services/AccountRowsService";
 
@@ -62,7 +56,7 @@ describe("AccountRowsService", () => {
     prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([]);
     prismaMock.externalPlayerWeightCurrent.findMany.mockResolvedValue([]);
     prismaMock.trackedClan.findMany.mockResolvedValue([]);
-    weightInputDefermentServiceMock.listOpenDeferredWeightsByClanAndPlayerTags.mockResolvedValue(new Map());
+    weightInputDefermentServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags.mockResolvedValue(new Map());
   });
 
   it("starts bulk hydration reads together before awaiting deferred weights", async () => {
@@ -228,9 +222,12 @@ describe("AccountRowsService", () => {
     prismaMock.trackedClan.findMany.mockResolvedValue([
       { tag: "#CURR1", name: "Current Clan" },
     ]);
-    weightInputDefermentServiceMock.listOpenDeferredWeightsByClanAndPlayerTags.mockResolvedValue(
+    weightInputDefermentServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags.mockResolvedValue(
       new Map([
-        ["#CURR1", new Map([["#PYLQ0289", 175000], ["#QGRJ2222", 177000]])],
+        ["#CURR1", new Map([
+          ["#PYLQ0289", { deferredWeight: 175000, createdAt: new Date("2026-04-02T00:00:00.000Z"), scopeKey: "guild:guild-1|clan:CURR1" }],
+          ["#QGRJ2222", { deferredWeight: 177000, createdAt: new Date("2026-04-02T00:00:00.000Z"), scopeKey: "guild:guild-1|clan:CURR1" }],
+        ])],
       ]),
     );
 

@@ -668,7 +668,7 @@ describe("/accounts command", () => {
       "TH17 [Tracked One](<https://link.clashofclans.com/en/?action=OpenPlayerProfile&tag=PYLQ0289>) :crown: `#PYLQ0289` - 210k",
     );
     expect(description).toContain(
-      "TH18 [Free One](<https://link.clashofclans.com/en/?action=OpenPlayerProfile&tag=QGRJ2222>) `#QGRJ2222` - 145k",
+      "TH18 [Free One](<https://link.clashofclans.com/en/?action=OpenPlayerProfile&tag=QGRJ2222>) `#QGRJ2222` - —",
     );
     expect(description).toContain(
       "TH16 [Weight Missing](<https://link.clashofclans.com/en/?action=OpenPlayerProfile&tag=LQ9P8R2>) `#LQ9P8R2` - —",
@@ -748,15 +748,15 @@ describe("/accounts command", () => {
     const freeClanTag = "#PQLQ0289";
     vi.spyOn(
       WeightInputDefermentService,
-      "listOpenDeferredWeightsByClanAndPlayerTags",
+      "listOpenDeferredWeightRowsByClanAndPlayerTags",
     ).mockResolvedValue(
       new Map([
         [
           freeClanTag,
           new Map([
-            ["#PYLQ0289", 175000],
-            ["#QGRJ2222", 176000],
-            ["#LQ9P8R2", 177000],
+            ["#PYLQ0289", { scopeKey: `guild:123456789012345678|clan:${freeClanTag.slice(1)}`, deferredWeight: 175000, createdAt: new Date("2026-04-02T00:00:00.000Z") }],
+            ["#QGRJ2222", { scopeKey: `guild:123456789012345678|clan:${freeClanTag.slice(1)}`, deferredWeight: 176000, createdAt: new Date("2026-04-02T00:00:00.000Z") }],
+            ["#LQ9P8R2", { scopeKey: `guild:123456789012345678|clan:${freeClanTag.slice(1)}`, deferredWeight: 177000, createdAt: new Date("2026-04-02T00:00:00.000Z") }],
           ]),
         ],
       ]),

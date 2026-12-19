@@ -5,7 +5,7 @@ import {
   listOpenDeferredWeightRowsByClanAndPlayerTags,
 } from "./WeightInputDefermentService";
 import { normalizeClanTag, normalizePlayerTag } from "./PlayerLinkService";
-import { resolveEffectivePlayerWeight } from "../helper/effectiveWeightResolution";
+import { resolveDbcPlayerWeight } from "../helper/effectiveWeightResolution";
 
 export const ROSTER_MANAGE_WEIGHT_SOURCE = "ROSTER_MANAGE" as const;
 
@@ -13,6 +13,8 @@ export type RosterWeightSource =
   | "FWA"
   | "Manual"
   | "WeightInputDeferment"
+  | "FwaClanMemberCurrent"
+  | "ExternalPlayerWeightCurrent"
   | "PlayerCurrent"
   | "Unknown";
 
@@ -118,7 +120,10 @@ export async function resolveRosterCurrentWeightRecords(input: {
       where: { playerTag: { in: normalizedTags } },
       orderBy: [{ playerTag: "asc" }, { sourceSyncedAt: "desc" }, { clanTag: "asc" }],
       select: {
+        clanTag: true,
         playerTag: true,
+        weight: true,
+        sourceSyncedAt: true,
         trophies: true,
       },
     }),
@@ -154,11 +159,15 @@ export async function resolveRosterCurrentWeightRecords(input: {
     });
   }
 
+  const membersByTag = new Map<string, Array<{ clanTag: string; weight: number | null; sourceSyncedAt: Date }>>();
   const trophiesByTag = new Map<string, number | null>();
   for (const row of trophiesRows) {
     const playerTag = normalizePlayerTag(row.playerTag);
-    if (!playerTag || trophiesByTag.has(playerTag)) continue;
-    trophiesByTag.set(playerTag, normalizeRosterWeightValue(row.trophies));
+    if (!playerTag) continue;
+    if (!trophiesByTag.has(playerTag)) trophiesByTag.set(playerTag, normalizeRosterWeightValue(row.trophies));
+    const rows = membersByTag.get(playerTag) ?? [];
+    rows.push({ clanTag: normalizeClanTag(row.clanTag), weight: normalizeRosterWeightValue(row.weight), sourceSyncedAt: row.sourceSyncedAt });
+    membersByTag.set(playerTag, rows);
   }
 
   const manualByTag = new Map<string, { weight: number; measuredAt: Date }>();
@@ -172,7 +181,7 @@ export async function resolveRosterCurrentWeightRecords(input: {
     });
   }
 
-  const playerCurrentByTag = new Map<string, { weight: number | null; measuredAt: Date | null }>();
+  const playerCurrentByTag = new Map<string, { weight: number | null; measuredAt: Date | null; source: string | null }>();
   for (const [playerTag, row] of playerCurrentRows) {
     if (!playerTag || playerCurrentByTag.has(playerTag)) continue;
     const weight = normalizeRosterWeightValue(row.currentWeight);
@@ -180,6 +189,7 @@ export async function resolveRosterCurrentWeightRecords(input: {
     playerCurrentByTag.set(playerTag, {
       weight,
       measuredAt: row.currentWeightMeasuredAt ?? null,
+      source: row.currentWeightSource ?? null,
     });
   }
 
@@ -191,29 +201,26 @@ export async function resolveRosterCurrentWeightRecords(input: {
     const manual = manualByTag.get(playerTag) ?? null;
     const deferredRow = deferredRowsByPlayerTag.get(playerTag) ?? null;
     const playerCurrent = playerCurrentByTag.get(playerTag) ?? null;
-    const resolved = resolveEffectivePlayerWeight({
-      primaryCandidates: [{ source: "FWA", weight: fwa?.weight ?? null }],
-      overrideCandidates: [
-        { source: "Manual", weight: manual?.weight ?? null },
-        { source: "WeightInputDeferment", weight: deferredRow?.deferredWeight ?? null },
+    const memberRowsForTag = membersByTag.get(playerTag) ?? [];
+    const selectedMember = (normalizedClanTag ? memberRowsForTag.find((row) => normalizeClanTag(row.clanTag) === normalizedClanTag) : null) ?? memberRowsForTag[0] ?? null;
+    const resolution = resolveDbcPlayerWeight({
+      guildId: normalizedGuildId || null,
+      clanTag: normalizedClanTag,
+      fwaCandidates: [
+        ...(selectedMember ? [{ source: "FwaClanMemberCurrent" as const, weight: selectedMember.weight, recordedAt: selectedMember.sourceSyncedAt, sourceContext: selectedMember.clanTag, provenance: "unknown" as const }] : []),
+        { source: "FwaPlayerCatalog", weight: fwa?.weight ?? null, observedAt: fwa?.measuredAt, provenance: "observed" },
       ],
-      fallbackCandidates: [{ source: "PlayerCurrent", weight: playerCurrent?.weight ?? null }],
+      deferments: deferredRow ? [{ source: "WeightInputDeferment", weight: deferredRow.deferredWeight, observedAt: deferredRow.createdAt, provenance: "unknown", scopeKey: deferredRow.scopeKey }] : [],
+      external: manual ? { source: "ExternalPlayerWeightCurrent", weight: manual.weight, observedAt: manual.measuredAt, sourceContext: "ROSTER_MANAGE", provenance: "recorded" } : null,
+      playerCurrent: playerCurrent ? { source: "PlayerCurrent", weight: playerCurrent.weight, observedAt: playerCurrent.measuredAt, sourceContext: playerCurrent.source, provenance: playerCurrent.source ? "recorded" : "unknown" } : null,
     });
-    if (resolved.resolvedWeight !== null) {
+    if (resolution.weight !== null) {
+      const weightSource: RosterWeightSource = resolution.source === "FwaClanMemberCurrent" || resolution.source === "FwaPlayerCatalog" ? "FWA" : resolution.source === "ExternalPlayerWeightCurrent" ? "Manual" : resolution.source === "FwaTrackedClanWarRosterMemberCurrent" ? "Unknown" : resolution.source ?? "Unknown";
       result.set(playerTag, {
         playerTag,
-        weight: resolved.resolvedWeight,
-        weightSource: resolved.resolvedWeightSource ?? "Unknown",
-        weightMeasuredAt:
-          resolved.resolvedWeightSource === "FWA"
-            ? fwa?.measuredAt ?? null
-            : resolved.resolvedWeightSource === "Manual"
-              ? manual?.measuredAt ?? null
-              : resolved.resolvedWeightSource === "WeightInputDeferment"
-                ? deferredRow?.createdAt ?? null
-              : resolved.resolvedWeightSource === "PlayerCurrent"
-                ? playerCurrent?.measuredAt ?? null
-                : null,
+        weight: resolution.weight,
+        weightSource,
+        weightMeasuredAt: resolution.observedAt,
         trophies: trophiesByTag.get(playerTag) ?? null,
       });
       continue;

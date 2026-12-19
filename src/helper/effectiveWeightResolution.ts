@@ -10,6 +10,94 @@ export type EffectiveWeightResolution<TSource extends string> = {
   resolvedWeightSource: TSource | null;
 };
 
+export type DbcWeightSource =
+  | "FwaClanMemberCurrent"
+  | "FwaPlayerCatalog"
+  | "WeightInputDeferment"
+  | "ExternalPlayerWeightCurrent"
+  | "PlayerCurrent"
+  | "FwaTrackedClanWarRosterMemberCurrent";
+
+export type DbcWeightEvidence = {
+  weight: number | null | undefined;
+  source: DbcWeightSource;
+  observedAt?: Date | null;
+  recordedAt?: Date | null;
+  sourceContext?: string | null;
+  provenance: "observed" | "recorded" | "unknown";
+};
+
+export type DbcWeightResolution = {
+  weight: number | null;
+  source: DbcWeightSource | null;
+  observedAt: Date | null;
+  recordedAt: Date | null;
+  sourceContext: string | null;
+  provenance: "observed" | "recorded" | "unknown" | null;
+};
+
+/**
+ * Purpose: apply the DB-C M2 read precedence consistently across account, compo, roster, CWL,
+ * link-list and ticket consumers. FWA and active deferments are authoritative; war evidence is
+ * explicitly contextual last-known evidence; generic caches are last-known only.
+ */
+export function resolveDbcPlayerWeight(input: {
+  guildId?: string | null;
+  clanTag?: string | null;
+  fwaCandidates?: DbcWeightEvidence[];
+  deferments?: Array<DbcWeightEvidence & { scopeKey: string }>;
+  external?: DbcWeightEvidence | null;
+  playerCurrent?: DbcWeightEvidence | null;
+  warCandidates?: DbcWeightEvidence[];
+}): DbcWeightResolution {
+  const positive = (evidence: DbcWeightEvidence | null | undefined): DbcWeightResolution | null => {
+    if (evidence?.source === "PlayerCurrent" && evidence.sourceContext === "WeightInputDeferment") return null;
+    const weight = toPositiveCompoWeight(evidence?.weight);
+    if (!evidence || weight === null) return null;
+    return {
+      weight,
+      source: evidence.source,
+      observedAt: evidence.observedAt ?? null,
+      recordedAt: evidence.recordedAt ?? null,
+      sourceContext: evidence.sourceContext ?? null,
+      provenance: evidence.provenance,
+    };
+  };
+  const fwaCandidates = input.fwaCandidates ?? [];
+  const memberEvidence = fwaCandidates.find((candidate) => candidate.source === "FwaClanMemberCurrent");
+  const selectedFwaEvidence = memberEvidence ?? fwaCandidates.find((candidate) => candidate.source === "FwaPlayerCatalog") ?? null;
+  const fwa = positive(selectedFwaEvidence);
+
+  const guildId = String(input.guildId ?? "").trim();
+  const clanTag = String(input.clanTag ?? "").trim().toUpperCase().replace(/^#/, "");
+  const guildScope = guildId ? `guild:${guildId}` : null;
+  const clanScope = guildId && clanTag ? `${guildScope}|clan:${clanTag}` : null;
+  const matchedDefers = (input.deferments ?? [])
+    .filter((row) => row.scopeKey === clanScope || row.scopeKey === guildScope)
+    .sort((left, right) => {
+      const leftPriority = clanScope && left.scopeKey === clanScope ? 0 : 1;
+      const rightPriority = clanScope && right.scopeKey === clanScope ? 0 : 1;
+      return leftPriority - rightPriority || (right.observedAt?.getTime() ?? 0) - (left.observedAt?.getTime() ?? 0);
+    });
+  const defer = positive(matchedDefers[0]);
+  if (fwa && defer) return (fwa.weight ?? 0) >= (defer.weight ?? 0) ? fwa : defer;
+  if (fwa) return fwa;
+  if (defer) return defer;
+
+  const war = (input.warCandidates ?? [])
+    .map((candidate) => positive(candidate))
+    .filter((candidate): candidate is DbcWeightResolution => candidate !== null)[0] ?? null;
+  if (war) return war;
+  return positive(input.external) ?? positive(input.playerCurrent) ?? {
+    weight: null,
+    source: null,
+    observedAt: null,
+    recordedAt: null,
+    sourceContext: null,
+    provenance: null,
+  };
+}
+
 function resolveBestPositiveWeight<TSource extends string>(
   candidates: Array<EffectiveWeightCandidate<TSource>>,
 ): EffectiveWeightResolution<TSource> {

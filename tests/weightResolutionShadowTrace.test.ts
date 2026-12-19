@@ -16,7 +16,7 @@ const prismaMock = vi.hoisted(() => ({
 }));
 const playerCurrentServiceMock = vi.hoisted(() => ({ listPlayerCurrentByTags: vi.fn() }));
 const defermentServiceMock = vi.hoisted(() => ({
-  listOpenDeferredWeightsByClanAndPlayerTags: vi.fn(),
+  listOpenDeferredWeightRowsByClanAndPlayerTags: vi.fn(),
 }));
 
 vi.mock("../src/prisma", () => ({ prisma: prismaMock }));
@@ -27,18 +27,22 @@ vi.mock("../src/services/PlayerCurrentService", async () => {
   return { ...actual, playerCurrentService: playerCurrentServiceMock };
 });
 vi.mock("../src/services/WeightInputDefermentService", async () => {
-  const actual = await vi.importActual<typeof import("../src/services/WeightInputDefermentService")>(
-    "../src/services/WeightInputDefermentService",
-  );
   return {
-    ...actual,
-    listOpenDeferredWeightsByClanAndPlayerTags:
-      defermentServiceMock.listOpenDeferredWeightsByClanAndPlayerTags,
+    normalizePlayerTag: (value: string) => {
+      const normalized = String(value ?? "").trim().toUpperCase().replace(/^#/, "");
+      return normalized ? `#${normalized}` : "";
+    },
+    parseDeferWeightInput: (value: string) => Number(value) || null,
+    commitWeightEntryAtomically: vi.fn(),
+    readWeightEntryVersion: vi.fn(),
+    listOpenDeferredWeightRowsByClanAndPlayerTags:
+      defermentServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags,
   };
 });
 
 import { dozzleConsoleSink } from "../src/helper/dozzleLogger";
 import { buildAccountsRows } from "../src/services/AccountRowsService";
+import { resolveDbcPlayerWeight } from "../src/helper/effectiveWeightResolution";
 import { traceWeightResolutionShadow } from "../src/services/WeightResolutionShadowTracer";
 import { TicketRecruitmentService } from "../src/services/tickets/TicketRecruitmentService";
 
@@ -79,8 +83,8 @@ function arrangeSyntheticAccount(): void {
     source: "manual",
   }]);
   prismaMock.trackedClan.findMany.mockResolvedValue([{ tag: CLAN, name: "Synthetic Clan" }]);
-  defermentServiceMock.listOpenDeferredWeightsByClanAndPlayerTags.mockResolvedValue(
-    new Map([[CLAN, new Map([[TAG, 150000]])]]),
+  defermentServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags.mockResolvedValue(
+    new Map([[CLAN, new Map([[TAG, { deferredWeight: 150000, createdAt: new Date("2026-04-04T00:00:00.000Z"), scopeKey: "guild:synthetic-guild|clan:CLANA" }]])]]),
   );
 }
 
@@ -98,6 +102,9 @@ describe("weight resolution shadow tracer", () => {
 
   it("records source, observation time, ingestion time, and unknown provenance separately", () => {
     const trace = traceWeightResolutionShadow({
+      guildId: "guild-1",
+      clanTag: CLAN,
+      deferScopeKey: "guild:guild-1|clan:CLANA",
       visibleWeight: 200000,
       visibleSource: "ExternalPlayerWeightCurrent",
       memberRowPresent: true,
@@ -149,6 +156,8 @@ describe("weight resolution shadow tracer", () => {
 
   it("uses catalog only when there is no current member row and does not call ingest time an observation", () => {
     const trace = traceWeightResolutionShadow({
+      guildId: "guild-1",
+      clanTag: CLAN,
       visibleWeight: 190000,
       visibleSource: "FwaPlayerCatalog",
       memberRowPresent: false,
@@ -178,7 +187,7 @@ describe("weight resolution shadow tracer", () => {
     { fwa: 140000, defer: 150000, expectedWeight: 150000, expectedSource: "WeightInputDeferment" },
     { fwa: 150000, defer: 150000, expectedWeight: 150000, expectedSource: "FwaClanMemberCurrent" },
     { fwa: 160000, defer: 150000, expectedWeight: 160000, expectedSource: "FwaClanMemberCurrent" },
-    { fwa: null, defer: null, expectedWeight: null, expectedSource: null },
+    { fwa: null, defer: null, expectedWeight: 220000, expectedSource: "ExternalPlayerWeightCurrent" },
   ])("shadows the FWA >= active defer resolution rule ($fwa vs $defer)", ({
     fwa,
     defer,
@@ -186,6 +195,9 @@ describe("weight resolution shadow tracer", () => {
     expectedSource,
   }) => {
     const trace = traceWeightResolutionShadow({
+      guildId: "guild-1",
+      clanTag: CLAN,
+      deferScopeKey: "guild:guild-1|clan:CLANA",
       visibleWeight: null,
       visibleSource: null,
       memberRowPresent: true,
@@ -204,7 +216,7 @@ describe("weight resolution shadow tracer", () => {
     expect(trace.shadow).toEqual({ weight: expectedWeight, source: expectedSource });
   });
 
-  it("uses FWA at or above active defer in the shadow while leaving account output unchanged", async () => {
+  it("uses authoritative FWA/defer precedence for account output and aggregates without identifiers", async () => {
     const debugSpy = vi.spyOn(dozzleConsoleSink, "debug").mockImplementation(() => undefined);
     const rows = await buildAccountsRows({
       guildId: "synthetic-guild",
@@ -212,23 +224,22 @@ describe("weight resolution shadow tracer", () => {
       tags: [TAG],
     });
 
-    // The visible legacy resolver still lets the external row win. Shadow output is diagnostic only.
     expect(rows[0]).toMatchObject({
       tag: TAG,
       name: "Synthetic Alpha",
-      weight: 200000,
-      weightSource: "ExternalPlayerWeightCurrent",
+      weight: 150000,
+      weightSource: "WeightInputDeferment",
       clanTag: CLAN,
     });
     expect(debugSpy).toHaveBeenCalledWith(expect.stringContaining(
-      "accounts=1 visible_sources=ExternalPlayerWeightCurrent:1 shadow_sources=WeightInputDeferment:1 value_differences=1 source_differences=1 external_current_winner=1",
+      "accounts=1 visible_sources=WeightInputDeferment:1 shadow_sources=WeightInputDeferment:1 value_differences=0 source_differences=0 external_current_winner=0",
     ));
     const emitted = debugSpy.mock.calls.map(([message]) => String(message)).join("\n");
     expect(emitted).not.toContain(TAG);
     expect(emitted).not.toContain("Synthetic Alpha");
   });
 
-  it("keeps the ticket approval conflict on the existing visible account result", async () => {
+  it("uses the shared resolver in ticket approval conflict checks", async () => {
     const debugSpy = vi.spyOn(dozzleConsoleSink, "debug").mockImplementation(() => undefined);
     const ticketService = new TicketRecruitmentService();
     const conflict = await ticketService.conflictFor("synthetic-guild", {
@@ -236,18 +247,64 @@ describe("weight resolution shadow tracer", () => {
       claimedWeight: 190000,
     } as never);
 
-    expect(conflict).toMatchObject({
-      conflicts: true,
-      outcome: "claim_not_higher_ignored",
-      effectiveWeight: 200000,
-      effectiveSource: "ExternalPlayerWeightCurrent",
-    });
-    expect(debugSpy).toHaveBeenCalledWith(expect.stringContaining("external_current_winner=1"));
+    expect(conflict).toMatchObject({ effectiveWeight: 150000, effectiveSource: "WeightInputDeferment" });
+    expect(debugSpy).toHaveBeenCalledWith(expect.stringContaining("value_differences=0"));
   });
 
   it("does not issue the optional clan submission read when shadow mode is disabled", async () => {
     vi.stubEnv("DUSK_WEIGHT_RESOLUTION_SHADOW", "0");
     await buildAccountsRows({ guildId: "synthetic-guild", linkedNameByTag: new Map(), tags: [TAG] });
     expect(prismaMock.fwaClanCatalog.findMany).not.toHaveBeenCalled();
+  });
+});
+
+describe("DB-C M2 shared resolver synthetic cases", () => {
+  it.each([
+    [149000, 150000, 150000, "WeightInputDeferment"],
+    [150000, 150000, 150000, "FwaClanMemberCurrent"],
+    [151000, 150000, 151000, "FwaClanMemberCurrent"],
+  ])("applies FWA >= active defer (%i vs %i)", (fwa, defer, expected, source) => {
+    const result = resolveDbcPlayerWeight({
+      guildId: "g1",
+      clanTag: "#CLANA",
+      fwaCandidates: [{ source: "FwaClanMemberCurrent", weight: fwa, provenance: "observed" }],
+      deferments: [{ source: "WeightInputDeferment", weight: defer, scopeKey: "guild:g1|clan:CLANA", provenance: "unknown" }],
+    });
+    expect(result).toMatchObject({ weight: expected, source });
+  });
+
+  it("prefers clan defer over guild defer and uses only guild-wide defer without clan context", () => {
+    const defers = [
+      { source: "WeightInputDeferment" as const, weight: 180000, scopeKey: "guild:g1", provenance: "unknown" as const },
+      { source: "WeightInputDeferment" as const, weight: 190000, scopeKey: "guild:g1|clan:CLANA", provenance: "unknown" as const },
+    ];
+    expect(resolveDbcPlayerWeight({ guildId: "g1", clanTag: "#CLANA", deferments: defers })).toMatchObject({ weight: 190000, source: "WeightInputDeferment" });
+    expect(resolveDbcPlayerWeight({ guildId: "g1", deferments: defers })).toMatchObject({ weight: 180000, source: "WeightInputDeferment" });
+    expect(resolveDbcPlayerWeight({ clanTag: "#CLANA", deferments: defers })).toMatchObject({ weight: null, source: null });
+  });
+
+  it("keeps transferred current-clan evidence ahead of old-clan evidence and excludes removed defer cache writes", () => {
+    const transfer = resolveDbcPlayerWeight({
+      fwaCandidates: [
+        { source: "FwaClanMemberCurrent", weight: 130000, sourceContext: "#NEWCLAN", provenance: "observed" },
+        { source: "FwaClanMemberCurrent", weight: 220000, sourceContext: "#OLDCLAN", provenance: "observed" },
+      ],
+    });
+    expect(transfer).toMatchObject({ weight: 130000, sourceContext: "#NEWCLAN" });
+
+    const afterRemoval = resolveDbcPlayerWeight({
+      guildId: "g1",
+      clanTag: "#CLANA",
+      playerCurrent: { source: "PlayerCurrent", weight: 180000, sourceContext: "WeightInputDeferment", provenance: "recorded" },
+    });
+    expect(afterRemoval).toMatchObject({ weight: null, source: null });
+  });
+
+  it("allows labeled external last-known data for non-FWA accounts only when authority is absent", () => {
+    const result = resolveDbcPlayerWeight({
+      external: { source: "ExternalPlayerWeightCurrent", weight: 155000, observedAt: sourceObservedAt, sourceContext: "manual", provenance: "recorded" },
+      playerCurrent: { source: "PlayerCurrent", weight: 160000, recordedAt: memberIngestedAt, provenance: "unknown" },
+    });
+    expect(result).toMatchObject({ weight: 155000, source: "ExternalPlayerWeightCurrent", observedAt: sourceObservedAt, provenance: "recorded" });
   });
 });

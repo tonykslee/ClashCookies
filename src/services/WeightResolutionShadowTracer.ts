@@ -1,4 +1,4 @@
-import { resolveEffectivePlayerWeight } from "../helper/effectiveWeightResolution";
+import { resolveDbcPlayerWeight } from "../helper/effectiveWeightResolution";
 import { toPositiveCompoWeight } from "../helper/compoActualWeight";
 
 export const WEIGHT_RESOLUTION_SHADOW_ENV = "DUSK_WEIGHT_RESOLUTION_SHADOW";
@@ -52,6 +52,8 @@ export function isWeightResolutionShadowEnabled(env: NodeJS.ProcessEnv = process
  * when it is higher. External and PlayerCurrent values are recorded as caches, not shadow sources.
  */
 export function traceWeightResolutionShadow(input: {
+  guildId?: string | null;
+  clanTag?: string | null;
   visibleWeight: number | null;
   visibleSource: string | null;
   memberRowPresent: boolean;
@@ -61,6 +63,8 @@ export function traceWeightResolutionShadow(input: {
   catalogWeight: number | null;
   catalogIngestedAt: Date | null;
   deferredWeight: number | null;
+  deferScopeKey?: string | null;
+  deferRecordedAt?: Date | null;
   externalWeight: number | null;
   externalRecordedAt: Date | null;
   playerCurrentWeight: number | null;
@@ -70,9 +74,13 @@ export function traceWeightResolutionShadow(input: {
   const fwaSource: "FwaClanMemberCurrent" | "FwaPlayerCatalog" = input.memberRowPresent
     ? "FwaClanMemberCurrent"
     : "FwaPlayerCatalog";
-  const resolution = resolveEffectivePlayerWeight({
-    primaryCandidates: [{ source: fwaSource, weight: fwaWeight }],
-    overrideCandidates: [{ source: "WeightInputDeferment", weight: input.deferredWeight }],
+  const resolution = resolveDbcPlayerWeight({
+    guildId: input.guildId,
+    clanTag: input.clanTag,
+    fwaCandidates: [{ source: fwaSource, weight: fwaWeight, observedAt: input.memberRowPresent ? input.memberClanWeightSubmitDate : null, recordedAt: input.memberRowPresent ? input.memberIngestedAt : input.catalogIngestedAt, sourceContext: input.memberRowPresent ? input.clanTag ?? null : null, provenance: input.memberClanWeightSubmitDate ? "observed" : "unknown" }],
+    deferments: input.deferredWeight === null ? [] : [{ source: "WeightInputDeferment", weight: input.deferredWeight, recordedAt: input.deferRecordedAt ?? null, provenance: "unknown", scopeKey: input.deferScopeKey ?? (input.guildId ? (input.clanTag ? `guild:${input.guildId}|clan:${input.clanTag.replace(/^#/, "")}` : `guild:${input.guildId}`) : "") }],
+    external: { source: "ExternalPlayerWeightCurrent", weight: input.externalWeight, observedAt: input.externalRecordedAt, provenance: "recorded" },
+    playerCurrent: { source: "PlayerCurrent", weight: input.playerCurrentWeight, observedAt: input.playerCurrentRecordedAt, provenance: "unknown" },
   });
   const candidates: WeightResolutionShadowCandidate[] = [
     {
@@ -98,8 +106,8 @@ export function traceWeightResolutionShadow(input: {
       weight: toPositiveCompoWeight(input.deferredWeight),
       sourceObservedAt: null,
       sourceObservedAtScope: "unknown",
-      recordedAt: null,
-      recordedAtKind: "unknown",
+      recordedAt: input.deferRecordedAt ?? null,
+      recordedAtKind: input.deferRecordedAt ? "ingested" : "unknown",
       provenance: "unknown",
     },
     {
@@ -121,12 +129,12 @@ export function traceWeightResolutionShadow(input: {
       provenance: "unknown",
     },
   ];
-  const valueDiffers = input.visibleWeight !== resolution.resolvedWeight;
-  const sourceDiffers = input.visibleSource !== resolution.resolvedWeightSource;
+  const valueDiffers = input.visibleWeight !== resolution.weight;
+  const sourceDiffers = input.visibleSource !== resolution.source;
 
   return {
     visible: { weight: input.visibleWeight, source: input.visibleSource },
-    shadow: { weight: resolution.resolvedWeight, source: resolution.resolvedWeightSource },
+    shadow: { weight: resolution.weight, source: resolution.source },
     candidates,
     difference: valueDiffers
       ? sourceDiffers ? "value_and_source" : "value"

@@ -392,8 +392,12 @@ function buildPersistData(record: PlayerCurrentLike): {
  */
 async function writePlayerCurrentUnlessSuperseded(
   data: ReturnType<typeof buildPersistData>,
+  preserveWeightFields = false,
 ): Promise<boolean> {
-  const { playerTag, ...updateData } = data;
+  const { playerTag, currentWeight, currentWeightSource, currentWeightMeasuredAt, ...profileUpdateData } = data;
+  const updateData = preserveWeightFields
+    ? profileUpdateData
+    : { ...profileUpdateData, currentWeight, currentWeightSource, currentWeightMeasuredAt };
   const replaceable: Prisma.PlayerCurrentWhereInput[] = [
     { lastSource: null },
     { lastSource: { notIn: AUTHORITATIVE_LIVE_PLAYER_CURRENT_SOURCES } },
@@ -690,7 +694,6 @@ export class PlayerCurrentService {
     existing?: PlayerCurrentLike | null;
     source?: PlayerCurrentResolutionSource;
     now?: Date;
-    currentWeight?: number | null;
   }): Promise<PlayerCurrentLike | null> {
     const playerTag = normalizePlayerTag(input.playerTag);
     if (!playerTag || !input.livePlayer) {
@@ -699,19 +702,9 @@ export class PlayerCurrentService {
 
     const state = input.existing ? { ...input.existing } : createMissingPlayerCurrent({ playerTag });
     applyLivePlayer(state, input.livePlayer, input.now ?? new Date());
-    if (input.currentWeight !== undefined) {
-      state.currentWeight = input.currentWeight;
-    }
     const source = input.source ?? "live_refresh";
     state.lastSource = source;
-    if (!(await writePlayerCurrentUnlessSuperseded(buildPersistData(state)))) {
-      // An explicit weight entry is not an observation, so a newer observation must not drop it.
-      if (input.currentWeight !== undefined) {
-        await prisma.playerCurrent.update({
-          where: { playerTag },
-          data: { currentWeight: input.currentWeight },
-        });
-      }
+    if (!(await writePlayerCurrentUnlessSuperseded(buildPersistData(state), true))) {
       return (await this.listPlayerCurrentByTags([playerTag])).get(playerTag) ?? null;
     }
     return {
