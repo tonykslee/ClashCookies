@@ -23,6 +23,61 @@ POSTGRES_TOOLS = {name: shutil.which(name) for name in ("initdb", "pg_ctl", "cre
 POSTGRES_REHEARSAL_AVAILABLE = os.name == "posix" and all(POSTGRES_TOOLS.values())
 POSTGRES_CATALOG_INSPECTION_AVAILABLE = os.name == "posix" and all(POSTGRES_TOOLS.values()) and shutil.which("postgres") is not None
 class MigrationCompatibilityContractTests(unittest.TestCase):
+    def test_ci_dusk_baseline_fixture_tracks_canonical_foundation_catalog(self) -> None:
+        foundation = ROOT / "prisma/migrations/20261112120000_add_dusk_wallet_ledger_foundation/migration.sql"
+        fixture = ROOT / "tests/fixtures/dusk-pre-tb7-catalog.sql"
+        post_migration_assertion = ROOT / "tests/fixtures/assert-dusk-immutable-triggers.sql"
+        canonical = foundation.read_text(encoding="utf-8")
+        restored = fixture.read_text(encoding="utf-8")
+        asserted = post_migration_assertion.read_text(encoding="utf-8")
+
+        # A changed foundation requires an intentional fixture review. The fixture
+        # must restore all SQL-only objects omitted by the historical db-push setup.
+        self.assertEqual(
+            hashlib.sha256(compatibility._migration_bytes(foundation)).hexdigest(),
+            "b887c82411d26b5dc2802a954e973f26ce1ce87691f23c70a63c3c811564f633",
+        )
+        for name in (
+            "DuskWallet_balance_nonnegative",
+            "DuskLedgerEntry_amount_nonzero",
+            "DuskLedgerEntry_beneficiary_shape",
+            "DuskLedgerEntry_earning_positive",
+            "DuskLedgerEntry_spend_negative",
+            "DuskLedgerEntry_reversal_reference",
+            "DuskLedgerReversalRequest_requestedAmount_nonzero",
+            "DuskLedgerEntry_wallet_source_single_key",
+            "DuskLedgerEntry_wallet_source_multi_key",
+            "DuskLedgerSourceEventClaim_single_event_key",
+            "DuskLedgerSourceEventClaim_multi_event_beneficiary_key",
+            "DuskLedgerEntry_immutable",
+            "DuskRewardPolicyVersion_immutable",
+            "DuskLedgerSourceEvent_immutable",
+            "DuskLedgerSourceEventClaim_immutable",
+            "DuskLedgerReversalRequest_immutable",
+            "DuskLedgerReversalResolution_immutable",
+        ):
+            with self.subTest(catalog_object=name):
+                self.assertIn(f'"{name}"', canonical)
+                self.assertIn(f'"{name}"', restored)
+        for function_name in (
+            "dusk_ledger_entry_immutable",
+            "dusk_policy_version_immutable",
+            "dusk_source_event_immutable",
+        ):
+            with self.subTest(trigger_function=function_name):
+                self.assertIn(f'FUNCTION "{function_name}"()', canonical)
+                self.assertIn(f'FUNCTION public."{function_name}"()', restored)
+        for trigger_name in (
+            "DuskLedgerEntry_immutable",
+            "DuskRewardPolicyVersion_immutable",
+            "DuskLedgerSourceEvent_immutable",
+            "DuskLedgerSourceEventClaim_immutable",
+            "DuskLedgerReversalRequest_immutable",
+            "DuskLedgerReversalResolution_immutable",
+        ):
+            with self.subTest(post_migration_trigger=trigger_name):
+                self.assertIn(f"'{trigger_name}'", asserted)
+
     def test_restored_raid_migration_matches_authenticated_successful_bytes(self) -> None:
         migration = ROOT / "prisma/migrations/20260508110000_add_raid_intel_layout_marks/migration.sql"
         self.assertEqual(hashlib.sha256(compatibility._migration_bytes(migration)).hexdigest(), "269a22b47ed9eee2c9c214217ec31190c6af3d82b9a914946fa2fa9a7f3344cd")

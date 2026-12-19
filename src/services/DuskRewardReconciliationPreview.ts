@@ -50,6 +50,7 @@ export type DuskRewardReconciliationReasonCode =
   | "LEDGER_AMOUNT_MISMATCH"
   | "LEDGER_WALLET_MISMATCH"
   | "LEDGER_IDENTITY_MISMATCH"
+  | "LEDGER_RESPONSIBLE_GUILD_MISMATCH"
   | "LEDGER_DEDUPE_KEY_SOURCE_MISMATCH"
   | "MULTIPLE_CLAIMS_FOR_SOURCE"
   | "REVERSED_LEDGER_ENTRY"
@@ -136,6 +137,7 @@ export type DuskRewardReconciliationPreviewStore = {
     limit: number;
   }): Promise<readonly RepWorkActivityAuditEvent[]>;
   listRewardReconciliationSnapshot(input: {
+    walletScopes: readonly { guildId: string; discordUserId: string }[];
     sourceEventTypes: readonly string[];
     sourceEventIds: readonly string[];
     idempotencyKeys: readonly string[];
@@ -194,6 +196,7 @@ function ledgerSnapshotIncompleteReason(snapshot: DuskRewardReconciliationLedger
 function buildReconciliationEvent(
   event: DuskRepWorkRewardEvent,
   snapshot: DuskRewardReconciliationLedgerSnapshot,
+  guildId: string,
 ): DuskRewardReconciliationEvent {
   const sourceEventId = nonEmpty(event.sourceEventId);
   const canonicalDedupeKey = nonEmpty(event.canonicalDedupeKey);
@@ -241,6 +244,9 @@ function buildReconciliationEvent(
   const sourceEvents = snapshot.sourceEvents.filter(
     (sourceEvent) => isRepWorkSourceEventType(sourceEvent.sourceEventType) && sourceEvent.sourceEventId === sourceEventId,
   );
+  const walletId = snapshot.walletBindings.find(
+    (binding) => binding.guildId === guildId && binding.discordUserId === event.discordUserId,
+  )?.walletId ?? null;
   const snapshotIncomplete = isLedgerSnapshotIncomplete(snapshot);
   const claims = sourceEvents.flatMap((sourceEvent) => sourceEvent.claims);
   const directEntries = snapshot.entries.filter(
@@ -255,15 +261,16 @@ function buildReconciliationEvent(
 
   const matchingEntry = directEntries.find(
     (entry) =>
-      entry.walletId === event.discordUserId &&
+      entry.guildId === guildId &&
+      entry.walletId === walletId &&
       entry.transactionType === DuskLedgerTransactionType.EARNING &&
       entry.amount === event.simulationOnlyDuskits &&
       entry.beneficiaryMode === DuskLedgerBeneficiaryMode.SINGLE_RECIPIENT &&
-      entry.beneficiaryKey === null &&
+      entry.beneficiaryIdentityId === null &&
       entry.idempotencyKey === canonicalDedupeKey,
   );
   const matchingClaim = claims.find(
-    (claim) => claim.walletId === event.discordUserId && claim.beneficiaryKey === null,
+    (claim) => claim.guildId === guildId && claim.walletId === walletId && claim.beneficiaryIdentityId === null,
   );
   const matchingClaimEntry = matchingClaim
     ? snapshot.entries.find((entry) => entry.id === matchingClaim.ledgerEntryId)
@@ -272,6 +279,16 @@ function buildReconciliationEvent(
     (entry) => entry.idempotencyKey === canonicalDedupeKey &&
       (entry.sourceEventId !== sourceEventId || !isRepWorkSourceEventType(entry.sourceEventType)),
   );
+  if (sourceEvents.some((sourceEvent) => sourceEvent.responsibleGuildId !== guildId)) {
+    return {
+      ...base,
+      outcome: "CONFLICTING_CLAIM",
+      reasonCode: "LEDGER_RESPONSIBLE_GUILD_MISMATCH",
+      ledgerEvidence: "CONFLICTING_RECORDS",
+      matchedClaimId: null,
+      matchedLedgerEntryId: null,
+    };
+  }
   const reversalEntries = matchingEntry
     ? snapshot.entries.filter((entry) => entry.reversalOfId === matchingEntry.id)
     : [];
@@ -355,13 +372,13 @@ function buildReconciliationEvent(
     };
   }
 
-  const reasonCode = claims.some((claim) => claim.walletId !== event.discordUserId)
+  const reasonCode = claims.some((claim) => claim.guildId !== guildId || claim.walletId !== walletId)
     ? "LEDGER_WALLET_MISMATCH"
     : sourceEvents.length && !claims.length
     ? "SOURCE_EVENT_WITHOUT_CLAIM"
     : claims.length && !matchingClaimEntry
       ? "CLAIM_WITHOUT_LEDGER_ENTRY"
-      : directEntries.some((entry) => entry.walletId !== event.discordUserId)
+      : directEntries.some((entry) => entry.guildId !== guildId || entry.walletId !== walletId)
         ? "LEDGER_WALLET_MISMATCH"
         : directEntries.some((entry) => entry.idempotencyKey !== canonicalDedupeKey)
           ? "LEDGER_IDENTITY_MISMATCH"
@@ -405,7 +422,7 @@ export function reconcileDuskRepWorkRewardPreview(
   evaluation: DuskRepWorkRewardEvaluation,
   ledgerSnapshot: DuskRewardReconciliationLedgerSnapshot,
 ): DuskRewardReconciliationPreview {
-  const events = evaluation.events.map((event) => buildReconciliationEvent(event, ledgerSnapshot));
+  const events = evaluation.events.map((event) => buildReconciliationEvent(event, ledgerSnapshot, evaluation.scope.guildId));
   const outcomeCounts = emptyOutcomeCounts();
   const reasonCounts: Record<string, number> = {};
   for (const event of events) {
@@ -465,6 +482,9 @@ export async function previewDuskRepWorkRewardReconciliationFromStore(
     .map((event) => event.canonicalDedupeKey)
     .filter((value): value is string => Boolean(value));
   const ledgerSnapshot = await store.listRewardReconciliationSnapshot({
+    walletScopes: evaluation.events.flatMap((event) => event.discordUserId
+      ? [{ guildId: evaluation.scope.guildId, discordUserId: event.discordUserId }]
+      : []),
     sourceEventTypes: DUSK_REP_WORK_SOURCE_EVENT_TYPES,
     sourceEventIds,
     idempotencyKeys,

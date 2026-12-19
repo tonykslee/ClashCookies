@@ -14,23 +14,21 @@ import { repWorkActivityService } from "./RepWorkActivityService";
 const MAX_DUSKIT_AMOUNT = 2_147_483_647;
 const SERIALIZABLE_RETRY_LIMIT = 3;
 
-export type DuskLedgerAttribution = Prisma.InputJsonValue;
-
 type CommonLedgerInput = {
+  guildId: string;
   discordUserId: string;
   sourceEventType: string;
   sourceEventId: string;
   idempotencyKey: string;
   reason: string;
   actorDiscordUserId?: string | null;
-  attribution?: DuskLedgerAttribution | null;
   policyVersion?: string | null;
 };
 
 export type DuskEarningInput = CommonLedgerInput & {
   amount: number;
   beneficiaryMode?: DuskLedgerBeneficiaryMode;
-  beneficiaryKey?: string | null;
+  beneficiaryIdentityId?: string | null;
 };
 
 export type DuskSpendInput = CommonLedgerInput & {
@@ -46,6 +44,7 @@ export type DuskReversalInput = CommonLedgerInput & {
 };
 
 export type DuskPendingReversalResolutionInput = {
+  guildId: string;
   discordUserId: string;
   reversalRequestId: string;
   resolutionType: DuskReversalResolutionType;
@@ -100,18 +99,18 @@ export type DuskLedgerEntryPage = {
 
 const DUSK_AUDIT_ENTRY_SELECT = {
   id: true,
+  guildId: true,
   walletId: true,
   amount: true,
   transactionType: true,
   beneficiaryMode: true,
-  beneficiaryKey: true,
+  beneficiaryIdentityId: true,
   sourceEventType: true,
   sourceEventId: true,
   idempotencyKey: true,
-  attribution: true,
   policyVersion: true,
   reason: true,
-  actorDiscordUserId: true,
+  actorIdentityId: true,
   reversalOfId: true,
   createdAt: true,
   policy: {
@@ -119,14 +118,14 @@ const DUSK_AUDIT_ENTRY_SELECT = {
       version: true,
       policyKey: true,
       definition: true,
-      createdByDiscordUserId: true,
+      createdByIdentityId: true,
       createdAt: true,
     },
   },
   sourceEventClaim: {
     select: {
       id: true,
-      beneficiaryKey: true,
+      beneficiaryIdentityId: true,
       createdAt: true,
       sourceEvent: {
         select: {
@@ -138,7 +137,7 @@ const DUSK_AUDIT_ENTRY_SELECT = {
           claims: {
             select: {
               id: true,
-              beneficiaryKey: true,
+              beneficiaryIdentityId: true,
               walletId: true,
               ledgerEntryId: true,
               createdAt: true,
@@ -185,16 +184,16 @@ export type DuskAuditEntryPage = {
 
 const DUSK_AUDIT_REVERSAL_SELECT = {
   id: true,
+  guildId: true,
   walletId: true,
   originalEntryId: true,
   requestedAmount: true,
   sourceEventType: true,
   sourceEventId: true,
   idempotencyKey: true,
-  attribution: true,
   policyVersion: true,
   reason: true,
-  actorDiscordUserId: true,
+  actorIdentityId: true,
   createdAt: true,
   originalEntry: {
     select: {
@@ -208,9 +207,11 @@ const DUSK_AUDIT_REVERSAL_SELECT = {
   resolution: {
     select: {
       id: true,
+      guildId: true,
+      walletId: true,
       reversalRequestId: true,
       resolutionType: true,
-      actorDiscordUserId: true,
+      actorIdentityId: true,
       reason: true,
       resolutionEntryId: true,
       createdAt: true,
@@ -237,18 +238,19 @@ export type DuskOperationalEvidence = {
 export type DuskSourceEventAudit = {
   entry: Pick<
     DuskAuditLedgerEntry,
-    "id" | "walletId" | "sourceEventType" | "sourceEventId" | "attribution"
+    "id" | "walletId" | "guildId" | "sourceEventType" | "sourceEventId"
   >;
   sourceEvent: {
     id: string;
     sourceEventType: string;
     sourceEventId: string;
     beneficiaryMode: DuskLedgerBeneficiaryMode;
+    responsibleGuildId: string;
     createdAt: Date;
   } | null;
   claims: Array<{
     id: string;
-    beneficiaryKey: string | null;
+    beneficiaryIdentityId: string | null;
     walletId: string;
     ledgerEntryId: string;
     createdAt: Date;
@@ -262,11 +264,12 @@ export type DuskSourceEventAudit = {
 
 const DUSK_REWARD_RECONCILIATION_ENTRY_SELECT = {
   id: true,
+  guildId: true,
   walletId: true,
   amount: true,
   transactionType: true,
   beneficiaryMode: true,
-  beneficiaryKey: true,
+  beneficiaryIdentityId: true,
   sourceEventType: true,
   sourceEventId: true,
   idempotencyKey: true,
@@ -279,10 +282,12 @@ const DUSK_REWARD_RECONCILIATION_SOURCE_EVENT_SELECT = {
   sourceEventType: true,
   sourceEventId: true,
   beneficiaryMode: true,
+  responsibleGuildId: true,
   claims: {
     select: {
       id: true,
-      beneficiaryKey: true,
+      beneficiaryIdentityId: true,
+      guildId: true,
       walletId: true,
       ledgerEntryId: true,
       createdAt: true,
@@ -297,6 +302,7 @@ const DUSK_REWARD_RECONCILIATION_SOURCE_EVENT_SELECT = {
 
 const DUSK_REWARD_RECONCILIATION_REVERSAL_SELECT = {
   id: true,
+  guildId: true,
   walletId: true,
   originalEntryId: true,
   requestedAmount: true,
@@ -307,6 +313,8 @@ const DUSK_REWARD_RECONCILIATION_REVERSAL_SELECT = {
   resolution: {
     select: {
       id: true,
+      guildId: true,
+      walletId: true,
       resolutionType: true,
       resolutionEntryId: true,
       createdAt: true,
@@ -330,11 +338,13 @@ export type DuskRewardReconciliationLedgerSnapshot = {
   entries: DuskRewardReconciliationLedgerEntry[];
   sourceEvents: DuskRewardReconciliationSourceEvent[];
   reversalRequests: DuskRewardReconciliationReversalRequest[];
+  walletBindings: Array<{ guildId: string; discordUserId: string; walletId: string | null }>;
   truncated: boolean;
   consistency: "REPEATABLE_READ" | "NON_ATOMIC" | "UNKNOWN";
 };
 
 export type DuskRewardReconciliationLedgerSnapshotInput = {
+  walletScopes: readonly { guildId: string; discordUserId: string }[];
   sourceEventTypes: readonly string[];
   sourceEventIds: readonly string[];
   idempotencyKeys: readonly string[];
@@ -383,9 +393,16 @@ type NormalizedLedgerInput = CommonLedgerInput & {
   amount: number;
   transactionType: DuskLedgerTransactionType;
   beneficiaryMode?: DuskLedgerBeneficiaryMode | null;
-  beneficiaryKey?: string | null;
+  beneficiaryIdentityId?: string | null;
   reversalOfId?: string | null;
 };
+
+type PreparedCommonLedgerInput = CommonLedgerInput & {
+  walletId: string;
+  actorIdentityId: string | null;
+};
+
+type PreparedLedgerInput = NormalizedLedgerInput & Pick<PreparedCommonLedgerInput, "walletId" | "actorIdentityId">;
 
 type DuskLedgerTransaction = Prisma.TransactionClient;
 
@@ -406,6 +423,13 @@ function normalizeActorDiscordUserId(value: string | null | undefined): string |
   return normalizeRequiredString(value, "actorDiscordUserId", 64);
 }
 
+function assertNoDirectPersonalIdentifiers(value: string, fieldName: string): string {
+  if (/<@!?\d{17,20}>|\b\d{17,20}\b|(?:^|\s)#[A-Z0-9]{3,12}\b|\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i.test(value)) {
+    throw new DuskLedgerValidationError(`${fieldName} must not contain Discord IDs, mentions, player tags, or email addresses.`);
+  }
+  return value;
+}
+
 function normalizeAmount(value: number, allowNegative: boolean): number {
   if (!Number.isSafeInteger(value) || value === 0 || Math.abs(value) > MAX_DUSKIT_AMOUNT) {
     throw new DuskLedgerValidationError("amount must be a non-zero safe integer within the database integer range.");
@@ -421,43 +445,38 @@ function normalizeCommonInput(input: CommonLedgerInput): CommonLedgerInput {
   if (policyVersion && policyVersion.length > 64) {
     throw new DuskLedgerValidationError("policyVersion must be at most 64 characters.");
   }
-  return {
+  const normalized = {
+    guildId: normalizeRequiredString(input.guildId, "guildId", 64),
     discordUserId: normalizeDiscordUserId(input.discordUserId),
     sourceEventType: normalizeRequiredString(input.sourceEventType, "sourceEventType", 64),
     sourceEventId: normalizeRequiredString(input.sourceEventId, "sourceEventId", 128),
     idempotencyKey: normalizeRequiredString(input.idempotencyKey, "idempotencyKey", 128),
-    reason: normalizeRequiredString(input.reason, "reason", 500),
+    reason: assertNoDirectPersonalIdentifiers(normalizeRequiredString(input.reason, "reason", 500), "reason"),
     actorDiscordUserId: normalizeActorDiscordUserId(input.actorDiscordUserId),
-    attribution: input.attribution ?? null,
     policyVersion,
   };
+  for (const field of ["sourceEventType", "sourceEventId", "idempotencyKey"] as const) {
+    assertNoDirectPersonalIdentifiers(normalized[field], field);
+  }
+  return normalized;
 }
 
 function normalizeBeneficiary(input: DuskEarningInput): {
   beneficiaryMode: DuskLedgerBeneficiaryMode;
-  beneficiaryKey: string | null;
+  beneficiaryIdentityId: string | null;
 } {
   const beneficiaryMode = input.beneficiaryMode ?? DuskLedgerBeneficiaryMode.SINGLE_RECIPIENT;
-  const beneficiaryKey = input.beneficiaryKey?.trim() || null;
-  if (beneficiaryMode === DuskLedgerBeneficiaryMode.SINGLE_RECIPIENT && beneficiaryKey) {
-    throw new DuskLedgerValidationError("Single-recipient earning events cannot include a beneficiaryKey.");
+  const beneficiaryIdentityId = input.beneficiaryIdentityId?.trim() || null;
+  if (beneficiaryMode === DuskLedgerBeneficiaryMode.SINGLE_RECIPIENT && beneficiaryIdentityId) {
+    throw new DuskLedgerValidationError("Single-recipient earning events cannot include a beneficiary identity.");
   }
-  if (beneficiaryMode === DuskLedgerBeneficiaryMode.MULTI_BENEFICIARY && !beneficiaryKey) {
-    throw new DuskLedgerValidationError("Multi-beneficiary earning events require a beneficiaryKey.");
+  if (beneficiaryMode === DuskLedgerBeneficiaryMode.MULTI_BENEFICIARY && !beneficiaryIdentityId) {
+    throw new DuskLedgerValidationError("Multi-beneficiary earning events require a beneficiary identity.");
   }
-  if (beneficiaryKey && beneficiaryKey.length > 128) {
-    throw new DuskLedgerValidationError("beneficiaryKey must be at most 128 characters.");
+  if (beneficiaryIdentityId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(beneficiaryIdentityId)) {
+    throw new DuskLedgerValidationError("beneficiaryIdentityId must be an opaque identity UUID.");
   }
-  return { beneficiaryMode, beneficiaryKey };
-}
-
-function canonicalizeJson(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalizeJson).join(",")}]`;
-  return `{${Object.entries(value as Record<string, unknown>)
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([key, entry]) => `${JSON.stringify(key)}:${canonicalizeJson(entry)}`)
-    .join(",")}}`;
+  return { beneficiaryMode, beneficiaryIdentityId };
 }
 
 function isPrismaErrorCode(error: unknown, code: string): boolean {
@@ -492,20 +511,20 @@ function wrapAmbiguousLedgerError(
 
 function assertSameIdempotentRequest(
   existing: DuskLedgerEntry,
-  requested: NormalizedLedgerInput,
+  requested: PreparedCommonLedgerInput & Partial<NormalizedLedgerInput>,
 ): void {
   if (
     existing.amount !== requested.amount ||
     existing.transactionType !== requested.transactionType ||
     existing.beneficiaryMode !== (requested.beneficiaryMode ?? null) ||
-    existing.beneficiaryKey !== (requested.beneficiaryKey ?? null) ||
+    existing.beneficiaryIdentityId !== (requested.beneficiaryIdentityId ?? null) ||
     existing.sourceEventType !== requested.sourceEventType ||
     existing.sourceEventId !== requested.sourceEventId ||
     existing.reversalOfId !== (requested.reversalOfId ?? null) ||
     existing.policyVersion !== (requested.policyVersion ?? null) ||
-    existing.actorDiscordUserId !== (requested.actorDiscordUserId ?? null) ||
+    existing.actorIdentityId !== ("actorIdentityId" in requested ? requested.actorIdentityId : null) ||
     existing.reason !== requested.reason ||
-    canonicalizeJson(existing.attribution) !== canonicalizeJson(requested.attribution)
+    existing.guildId !== requested.guildId
   ) {
     throw new DuskLedgerIdempotencyConflictError(
       `Idempotency key ${requested.idempotencyKey} was already used for a different ledger operation.`,
@@ -516,18 +535,59 @@ function assertSameIdempotentRequest(
 /** Purpose: provide the transaction-safe persistence primitive for the Dusk wallet foundation. */
 export class DuskLedgerService {
   /** Purpose: create a zero-balance wallet without creating a ledger entry. */
-  async ensureWallet(discordUserId: string): Promise<{ discordUserId: string; balance: number }> {
-    const walletId = normalizeDiscordUserId(discordUserId);
-    let wallet = await prisma.duskWallet.findUnique({ where: { discordUserId: walletId } });
-    if (wallet) return { discordUserId: wallet.discordUserId, balance: wallet.balance };
+  async ensureWallet(guildId: string, discordUserId: string): Promise<{ walletId: string; balance: number }> {
+    const normalizedGuildId = normalizeRequiredString(guildId, "guildId", 64);
+    const identityId = await this.resolveIdentityId(discordUserId, true);
+    if (!identityId) throw new DuskLedgerValidationError("The wallet identity could not be resolved.");
+    let wallet = await prisma.duskWallet.findUnique({
+      where: { guildId_identityId: { guildId: normalizedGuildId, identityId } },
+    });
+    if (wallet) return { walletId: wallet.walletId, balance: wallet.balance };
     try {
-      wallet = await prisma.duskWallet.create({ data: { discordUserId: walletId } });
+      wallet = await prisma.duskWallet.create({ data: { guildId: normalizedGuildId, identityId } });
     } catch (error) {
       if (!isPrismaErrorCode(error, "P2002")) throw error;
-      wallet = await prisma.duskWallet.findUnique({ where: { discordUserId: walletId } });
+      wallet = await prisma.duskWallet.findUnique({
+        where: { guildId_identityId: { guildId: normalizedGuildId, identityId } },
+      });
       if (!wallet) throw error;
     }
-    return { discordUserId: wallet.discordUserId, balance: wallet.balance };
+    return { walletId: wallet.walletId, balance: wallet.balance };
+  }
+
+  private async resolveIdentityId(discordUserId: string, create: boolean): Promise<string | null> {
+    const principalId = normalizeDiscordUserId(discordUserId);
+    let binding = await prisma.duskIdentityBinding.findUnique({ where: { discordUserId: principalId } });
+    if (!binding && create) {
+      try {
+        binding = await prisma.$transaction(async (tx) => {
+          const identity = await tx.duskIdentity.create({ data: {} });
+          return tx.duskIdentityBinding.create({
+            data: { discordUserId: principalId, identityId: identity.id },
+          });
+        });
+      } catch (error) {
+        if (!isPrismaErrorCode(error, "P2002")) throw error;
+        binding = await prisma.duskIdentityBinding.findUnique({ where: { discordUserId: principalId } });
+        if (!binding) throw error;
+      }
+    }
+    if (!binding) return null;
+    const erasure = await prisma.duskIdentityErasure.findUnique({ where: { identityId: binding.identityId } });
+    if (erasure) {
+      throw new DuskLedgerValidationError("This Dusk identity is erased and cannot receive new wallet activity.");
+    }
+    return binding.identityId;
+  }
+
+  private async findWalletId(guildId: string, discordUserId: string): Promise<string | null> {
+    const identityId = await this.resolveIdentityId(discordUserId, false);
+    if (!identityId) return null;
+    const wallet = await prisma.duskWallet.findUnique({
+      where: { guildId_identityId: { guildId: normalizeRequiredString(guildId, "guildId", 64), identityId } },
+      select: { walletId: true },
+    });
+    return wallet?.walletId ?? null;
   }
 
   /** Purpose: append a positive earning entry; no reward source calls this in M1a. */
@@ -582,7 +642,11 @@ export class DuskLedgerService {
       throw new DuskLedgerValidationError("actorDiscordUserId is required for reversals.");
     }
     const originalEntryId = normalizeRequiredString(input.originalEntryId, "originalEntryId", 64);
-    const walletId = common.discordUserId;
+    const wallet = await this.ensureWallet(common.guildId, common.discordUserId);
+    const actorIdentityId = await this.resolveIdentityId(common.actorDiscordUserId!, true);
+    if (!actorIdentityId) throw new DuskLedgerValidationError("The acting principal could not be resolved.");
+    const preparedCommon: PreparedCommonLedgerInput = { ...common, walletId: wallet.walletId, actorIdentityId };
+    const walletId = wallet.walletId;
     const reference: DuskLedgerMutationReference = {
       operation: "reversal",
       idempotencyKey: common.idempotencyKey,
@@ -598,7 +662,7 @@ export class DuskLedgerService {
         });
         if (existing) {
           assertSameIdempotentRequest(existing, {
-            ...common,
+            ...preparedCommon,
             amount: existing.amount,
             transactionType: DuskLedgerTransactionType.REVERSAL,
             reversalOfId: originalEntryId,
@@ -610,7 +674,7 @@ export class DuskLedgerService {
           where: { walletId_idempotencyKey: { walletId, idempotencyKey: common.idempotencyKey } },
         });
         if (pendingByKey) {
-          assertSamePendingReversalRequest(pendingByKey, common, originalEntryId);
+          assertSamePendingReversalRequest(pendingByKey, preparedCommon, originalEntryId);
           return this.buildPendingReversalResult(tx, pendingByKey, true);
         }
 
@@ -647,7 +711,7 @@ export class DuskLedgerService {
 
         try {
           return await this.appendInTransaction(tx, {
-            ...common,
+            ...preparedCommon,
             amount: -original.amount,
             transactionType: DuskLedgerTransactionType.REVERSAL,
             reversalOfId: original.id,
@@ -656,16 +720,16 @@ export class DuskLedgerService {
           if (!(error instanceof DuskInsufficientBalanceError)) throw error;
           const reversalRequest = await tx.duskLedgerReversalRequest.create({
             data: {
+              guildId: common.guildId,
               walletId,
               originalEntryId: original.id,
               requestedAmount: -original.amount,
               sourceEventType: common.sourceEventType,
               sourceEventId: common.sourceEventId,
               idempotencyKey: common.idempotencyKey,
-              attribution: common.attribution ?? undefined,
               policyVersion: common.policyVersion ?? undefined,
               reason: common.reason,
-              actorDiscordUserId: common.actorDiscordUserId!,
+              actorIdentityId,
             },
           });
           return this.buildPendingReversalResult(tx, reversalRequest, false);
@@ -674,7 +738,7 @@ export class DuskLedgerService {
     } catch (error) {
       try {
         if (!isPrismaErrorCode(error, "P2002")) throw error;
-        return await this.recoverReversalConflict({ common, originalEntryId, walletId, error });
+        return await this.recoverReversalConflict({ common: preparedCommon, originalEntryId, walletId, error });
       } catch (recoveryError) {
         throw wrapAmbiguousLedgerError(recoveryError, reference);
       }
@@ -683,13 +747,15 @@ export class DuskLedgerService {
 
   /** Purpose: read one pending or resolved reversal request for an administrator review flow. */
   async getReversalRequest(
+    guildId: string,
     discordUserId: string,
     reversalRequestId: string,
   ): Promise<DuskAuditReversalRequest | null> {
-    const walletId = normalizeDiscordUserId(discordUserId);
+    const walletId = await this.findWalletId(guildId, discordUserId);
+    if (!walletId) return null;
     const requestId = normalizeRequiredString(reversalRequestId, "reversalRequestId", 64);
     return prisma.duskLedgerReversalRequest.findFirst({
-      where: { id: requestId, walletId },
+      where: { id: requestId, guildId, walletId },
       select: DUSK_AUDIT_REVERSAL_SELECT,
     });
   }
@@ -703,11 +769,12 @@ export class DuskLedgerService {
   async resolvePendingReversal(
     input: DuskPendingReversalResolutionInput,
   ): Promise<DuskPendingReversalResolutionResult> {
-    const walletId = normalizeDiscordUserId(input.discordUserId);
+    const walletId = await this.findWalletId(input.guildId, input.discordUserId);
+    if (!walletId) throw new DuskLedgerValidationError("The reversal request does not belong to this wallet.");
     const requestId = normalizeRequiredString(input.reversalRequestId, "reversalRequestId", 64);
-    const reason = normalizeRequiredString(input.reason, "reason", 500);
-    const actorDiscordUserId = normalizeActorDiscordUserId(input.actorDiscordUserId);
-    if (!actorDiscordUserId) {
+    const reason = assertNoDirectPersonalIdentifiers(normalizeRequiredString(input.reason, "reason", 500), "reason");
+    const actorIdentityId = await this.resolveIdentityId(input.actorDiscordUserId, true);
+    if (!actorIdentityId) {
       throw new DuskLedgerValidationError("actorDiscordUserId is required for reversal resolution.");
     }
     if (
@@ -723,7 +790,7 @@ export class DuskLedgerService {
 
     const resolve = async (tx: DuskLedgerTransaction): Promise<DuskPendingReversalResolutionResult> => {
       const request = await tx.duskLedgerReversalRequest.findUnique({
-        where: { id: requestId },
+        where: { id: requestId, guildId: input.guildId },
         include: { resolution: true },
       });
       if (!request || request.walletId !== walletId) {
@@ -731,7 +798,7 @@ export class DuskLedgerService {
       }
 
       if (request.resolution) {
-        assertSameReversalResolution(request.resolution, input.resolutionType, actorDiscordUserId, reason);
+        assertSameReversalResolution(request.resolution, input.resolutionType, actorIdentityId, reason);
         const entry = request.resolution.resolutionEntryId
           ? await tx.duskLedgerEntry.findUnique({ where: { id: request.resolution.resolutionEntryId } })
           : null;
@@ -747,16 +814,17 @@ export class DuskLedgerService {
           throw new DuskLedgerAlreadyReversedError("The original ledger entry already has a reversal.");
         }
         const applied = await this.appendInTransaction(tx, {
-          discordUserId: request.walletId,
+          guildId: request.guildId,
+          discordUserId: input.discordUserId,
+          walletId: request.walletId,
+          actorIdentityId,
           amount: request.requestedAmount,
           transactionType: DuskLedgerTransactionType.REVERSAL,
           sourceEventType: request.sourceEventType,
           sourceEventId: request.sourceEventId,
           idempotencyKey: request.idempotencyKey,
-          attribution: (request.attribution ?? null) as DuskLedgerAttribution | null,
           policyVersion: request.policyVersion,
           reason,
-          actorDiscordUserId,
           reversalOfId: request.originalEntryId,
         });
         if (applied.outcome !== "applied") {
@@ -767,10 +835,12 @@ export class DuskLedgerService {
 
       const resolution = await tx.duskLedgerReversalResolution.create({
         data: {
+          guildId: request.guildId,
+          walletId: request.walletId,
           reversalRequestId: request.id,
           resolutionEntryId: entry?.id ?? undefined,
           resolutionType: input.resolutionType,
-          actorDiscordUserId,
+          actorIdentityId,
           reason,
         },
       });
@@ -783,12 +853,12 @@ export class DuskLedgerService {
       try {
         if (!isPrismaErrorCode(error, "P2002")) throw error;
         const request = await prisma.duskLedgerReversalRequest.findFirst({
-          where: { id: requestId, walletId },
+          where: { id: requestId, guildId: input.guildId, walletId },
           select: DUSK_AUDIT_REVERSAL_SELECT,
         });
         const resolution = request?.resolution;
         if (!resolution) throw error;
-        assertSameReversalResolution(resolution, input.resolutionType, actorDiscordUserId, reason);
+        assertSameReversalResolution(resolution, input.resolutionType, actorIdentityId, reason);
         const entry = resolution.resolutionEntryId
           ? await prisma.duskLedgerEntry.findUnique({ where: { id: resolution.resolutionEntryId } })
           : null;
@@ -800,19 +870,24 @@ export class DuskLedgerService {
   }
 
   /** Purpose: read the projected balance owned by the wallet, without consulting PlayerLink. */
-  async getBalance(discordUserId: string): Promise<number> {
+  async getBalance(guildId: string, discordUserId: string): Promise<number> {
+    const walletId = await this.findWalletId(guildId, discordUserId);
+    if (!walletId) return 0;
     const wallet = await prisma.duskWallet.findUnique({
-      where: { discordUserId: normalizeDiscordUserId(discordUserId) },
+      where: { walletId },
       select: { balance: true },
     });
     return wallet?.balance ?? 0;
   }
 
   /** Purpose: sum only still-valid earning entries; spending and administrative entries are not earnings. */
-  async getLifetimeEarned(discordUserId: string): Promise<number> {
+  async getLifetimeEarned(guildId: string, discordUserId: string): Promise<number> {
+    const walletId = await this.findWalletId(guildId, discordUserId);
+    if (!walletId) return 0;
     const result = await prisma.duskLedgerEntry.aggregate({
       where: {
-        walletId: normalizeDiscordUserId(discordUserId),
+        guildId,
+        walletId,
         transactionType: DuskLedgerTransactionType.EARNING,
         amount: { gt: 0 },
         reversals: { none: {} },
@@ -835,10 +910,12 @@ export class DuskLedgerService {
   }
 
   /** Purpose: expose append-only history for a later member/admin read surface. */
-  async listEntries(discordUserId: string, take = 100): Promise<DuskLedgerEntry[]> {
+  async listEntries(guildId: string, discordUserId: string, take = 100): Promise<DuskLedgerEntry[]> {
+    const walletId = await this.findWalletId(guildId, discordUserId);
+    if (!walletId) return [];
     const normalizedTake = Math.min(Math.max(Math.trunc(take), 1), 500);
     return prisma.duskLedgerEntry.findMany({
-      where: { walletId: normalizeDiscordUserId(discordUserId) },
+      where: { guildId, walletId },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       take: normalizedTake,
     });
@@ -846,14 +923,17 @@ export class DuskLedgerService {
 
   /** Purpose: read one bounded, stable history page without loading the user's full ledger. */
   async listEntryPage(
+    guildId: string,
     discordUserId: string,
     before: DuskLedgerEntryCursor | null = null,
     take = 10,
   ): Promise<DuskLedgerEntryPage> {
     const normalizedTake = Math.min(Math.max(Math.trunc(take), 1), 100);
-    const walletId = normalizeDiscordUserId(discordUserId);
+    const walletId = await this.findWalletId(guildId, discordUserId);
+    if (!walletId) return { entries: [], hasMore: false, nextCursor: null };
     const entries = await prisma.duskLedgerEntry.findMany({
       where: {
+        guildId,
         walletId,
         ...(before
           ? {
@@ -882,14 +962,17 @@ export class DuskLedgerService {
 
   /** Purpose: read a bounded, relation-enriched ledger page for the administrator audit surface. */
   async listAuditEntryPage(
+    guildId: string,
     discordUserId: string,
     before: DuskLedgerEntryCursor | null = null,
     take = 8,
   ): Promise<DuskAuditEntryPage> {
     const normalizedTake = Math.min(Math.max(Math.trunc(take), 1), 50);
-    const walletId = normalizeDiscordUserId(discordUserId);
+    const walletId = await this.findWalletId(guildId, discordUserId);
+    if (!walletId) return { entries: [], hasMore: false, nextCursor: null };
     const entries = await prisma.duskLedgerEntry.findMany({
       where: {
+        guildId,
         walletId,
         ...(before
           ? {
@@ -918,10 +1001,12 @@ export class DuskLedgerService {
   }
 
   /** Purpose: expose unresolved reversal requests for a future audited M1b review surface. */
-  async listPendingReversals(discordUserId: string, take = 100): Promise<DuskLedgerReversalRequest[]> {
+  async listPendingReversals(guildId: string, discordUserId: string, take = 100): Promise<DuskLedgerReversalRequest[]> {
+    const walletId = await this.findWalletId(guildId, discordUserId);
+    if (!walletId) return [];
     const normalizedTake = Math.min(Math.max(Math.trunc(take), 1), 500);
     return prisma.duskLedgerReversalRequest.findMany({
-      where: { walletId: normalizeDiscordUserId(discordUserId), resolution: null },
+      where: { guildId, walletId, resolution: null },
       orderBy: [{ createdAt: "asc" }, { id: "asc" }],
       take: normalizedTake,
     });
@@ -929,12 +1014,15 @@ export class DuskLedgerService {
 
   /** Purpose: read bounded pending and resolved reversal requests without changing their state. */
   async listReversalRequests(
+    guildId: string,
     discordUserId: string,
     take = 50,
   ): Promise<DuskAuditReversalRequest[]> {
     const normalizedTake = Math.min(Math.max(Math.trunc(take), 1), 100);
+    const walletId = await this.findWalletId(guildId, discordUserId);
+    if (!walletId) return [];
     return prisma.duskLedgerReversalRequest.findMany({
-      where: { walletId: normalizeDiscordUserId(discordUserId) },
+      where: { guildId, walletId },
       select: DUSK_AUDIT_REVERSAL_SELECT,
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       take: normalizedTake,
@@ -943,26 +1031,27 @@ export class DuskLedgerService {
 
   /** Purpose: resolve one wallet-owned source event, its claims, and independent operational evidence. */
   async getSourceEventAudit(
+    guildId: string,
     discordUserId: string,
     entryId: string,
-    guildId?: string | null,
   ): Promise<DuskSourceEventAudit | null> {
-    const walletId = normalizeDiscordUserId(discordUserId);
+    const walletId = await this.findWalletId(guildId, discordUserId);
+    if (!walletId) return null;
     const normalizedEntryId = normalizeRequiredString(entryId, "entryId", 64);
     const entry = await prisma.duskLedgerEntry.findFirst({
-      where: { id: normalizedEntryId, walletId },
+      where: { id: normalizedEntryId, guildId, walletId },
       select: {
         id: true,
+        guildId: true,
         walletId: true,
         sourceEventType: true,
         sourceEventId: true,
-        attribution: true,
         policy: {
           select: {
             version: true,
             policyKey: true,
             definition: true,
-            createdByDiscordUserId: true,
+            createdByIdentityId: true,
             createdAt: true,
           },
         },
@@ -975,11 +1064,14 @@ export class DuskLedgerService {
                 sourceEventType: true,
                 sourceEventId: true,
                 beneficiaryMode: true,
+                responsibleGuildId: true,
                 createdAt: true,
                 claims: {
+                  where: { guildId },
                   select: {
                     id: true,
-                    beneficiaryKey: true,
+                    beneficiaryIdentityId: true,
+                    guildId: true,
                     walletId: true,
                     ledgerEntryId: true,
                     createdAt: true,
@@ -988,7 +1080,7 @@ export class DuskLedgerService {
                   take: 100,
                 },
                 _count: {
-                  select: { claims: true },
+                  select: { claims: { where: { guildId } } },
                 },
               },
             },
@@ -999,23 +1091,25 @@ export class DuskLedgerService {
     if (!entry) return null;
 
     const storedSourceEvent = entry.sourceEventClaim?.sourceEvent ??
-      (await prisma.duskLedgerSourceEvent.findUnique({
+      (await prisma.duskLedgerSourceEvent.findFirst({
         where: {
-          sourceEventType_sourceEventId: {
-            sourceEventType: entry.sourceEventType,
-            sourceEventId: entry.sourceEventId,
-          },
+          sourceEventType: entry.sourceEventType,
+          sourceEventId: entry.sourceEventId,
+          responsibleGuildId: guildId,
         },
         select: {
           id: true,
           sourceEventType: true,
           sourceEventId: true,
           beneficiaryMode: true,
+          responsibleGuildId: true,
           createdAt: true,
           claims: {
+            where: { guildId },
             select: {
               id: true,
-              beneficiaryKey: true,
+              beneficiaryIdentityId: true,
+              guildId: true,
               walletId: true,
               ledgerEntryId: true,
               createdAt: true,
@@ -1024,12 +1118,13 @@ export class DuskLedgerService {
             take: 100,
           },
           _count: {
-            select: { claims: true },
+            select: { claims: { where: { guildId } } },
           },
         },
       }));
-    const claims = storedSourceEvent?.claims ?? [];
-    const claimsTotal = storedSourceEvent?._count?.claims ?? claims.length;
+    const responsibleSourceEvent = storedSourceEvent?.responsibleGuildId === guildId ? storedSourceEvent : null;
+    const claims = responsibleSourceEvent?.claims ?? [];
+    const claimsTotal = responsibleSourceEvent?._count?.claims ?? claims.length;
     const operationalEvidence = await this.resolveOperationalEvidence({
       walletId,
       sourceEventType: entry.sourceEventType,
@@ -1043,15 +1138,16 @@ export class DuskLedgerService {
         walletId: entry.walletId,
         sourceEventType: entry.sourceEventType,
         sourceEventId: entry.sourceEventId,
-        attribution: entry.attribution,
+        guildId: entry.guildId,
       },
-      sourceEvent: storedSourceEvent
+      sourceEvent: responsibleSourceEvent
         ? {
-            id: storedSourceEvent.id,
-            sourceEventType: storedSourceEvent.sourceEventType,
-            sourceEventId: storedSourceEvent.sourceEventId,
-            beneficiaryMode: storedSourceEvent.beneficiaryMode,
-            createdAt: storedSourceEvent.createdAt,
+            id: responsibleSourceEvent.id,
+            sourceEventType: responsibleSourceEvent.sourceEventType,
+            sourceEventId: responsibleSourceEvent.sourceEventId,
+            beneficiaryMode: responsibleSourceEvent.beneficiaryMode,
+            responsibleGuildId: responsibleSourceEvent.responsibleGuildId,
+            createdAt: responsibleSourceEvent.createdAt,
           }
         : null,
       claims,
@@ -1087,20 +1183,21 @@ export class DuskLedgerService {
     const sourceEventTypes = [...new Set(input.sourceEventTypes.map((value) => value.trim()).filter(Boolean))];
     const sourceEventIds = [...new Set(input.sourceEventIds.map((value) => value.trim()).filter(Boolean))];
     const idempotencyKeys = [...new Set(input.idempotencyKeys.map((value) => value.trim()).filter(Boolean))];
+    const scopeGuildIds = [...new Set(input.walletScopes.map((scope) => scope.guildId))];
     const limit = Math.min(Math.max(Math.trunc(input.limit), 1), 50_000);
     if (!sourceEventTypes.length || (!sourceEventIds.length && !idempotencyKeys.length)) {
-      return { entries: [], sourceEvents: [], reversalRequests: [], truncated: false, consistency: "REPEATABLE_READ" };
+      return { entries: [], sourceEvents: [], reversalRequests: [], walletBindings: [], truncated: false, consistency: "REPEATABLE_READ" };
     }
 
     const sourceEventSelect = {
       ...DUSK_REWARD_RECONCILIATION_SOURCE_EVENT_SELECT,
       claims: {
         ...DUSK_REWARD_RECONCILIATION_SOURCE_EVENT_SELECT.claims,
-        where: { createdAt: { lte: input.snapshotAt } },
+        where: { guildId: { in: scopeGuildIds }, createdAt: { lte: input.snapshotAt } },
       },
       _count: {
         select: {
-          claims: { where: { createdAt: { lte: input.snapshotAt } } },
+          claims: { where: { guildId: { in: scopeGuildIds }, createdAt: { lte: input.snapshotAt } } },
         },
       },
     } satisfies Prisma.DuskLedgerSourceEventSelect;
@@ -1165,6 +1262,34 @@ export class DuskLedgerService {
           take: limit + 1,
         })
       : [];
+    const scopes = [...new Map(input.walletScopes.map((scope) => [
+      `${scope.guildId}\u0000${scope.discordUserId}`,
+      { guildId: scope.guildId, discordUserId: scope.discordUserId },
+    ])).values()];
+    const principals = [...new Set(scopes.map((scope) => scope.discordUserId))];
+    const bindings = principals.length
+      ? await db.duskIdentityBinding.findMany({
+          where: { discordUserId: { in: principals } },
+          select: { discordUserId: true, identityId: true },
+        })
+      : [];
+    const identityByPrincipal = new Map(bindings.map((binding) => [binding.discordUserId, binding.identityId]));
+    const identityIds = [...new Set(bindings.map((binding) => binding.identityId))];
+    const scopeGuilds = [...new Set(scopes.map((scope) => scope.guildId))];
+    const walletRows = identityIds.length && scopeGuilds.length
+      ? await db.duskWallet.findMany({
+          where: { guildId: { in: scopeGuilds }, identityId: { in: identityIds } },
+          select: { walletId: true, guildId: true, identityId: true },
+        })
+      : [];
+    const walletByScope = new Map(walletRows.map((wallet) => [`${wallet.guildId}\u0000${wallet.identityId}`, wallet.walletId]));
+    const walletBindings = scopes.map((scope) => {
+      const identityId = identityByPrincipal.get(scope.discordUserId);
+      return {
+        ...scope,
+        walletId: identityId ? walletByScope.get(`${scope.guildId}\u0000${identityId}`) ?? null : null,
+      };
+    });
     const allEntries = [...entries, ...reversalEntriesWithOverflow.slice(0, limit)].filter(
       (entry, index, rows) => rows.findIndex((candidate) => candidate.id === entry.id) === index,
     );
@@ -1172,6 +1297,7 @@ export class DuskLedgerService {
       entries: allEntries,
       sourceEvents,
       reversalRequests: reversalRequestsWithOverflow.slice(0, limit),
+      walletBindings,
       consistency: "REPEATABLE_READ",
       truncated:
         sourceEventsWithOverflow.length > limit ||
@@ -1216,7 +1342,11 @@ export class DuskLedgerService {
       };
     }
 
-    const matchesWallet = record.discordUserId === input.walletId;
+    const [recordIdentityId, wallet] = await Promise.all([
+      this.resolveIdentityId(record.discordUserId, false),
+      prisma.duskWallet.findUnique({ where: { walletId: input.walletId }, select: { identityId: true } }),
+    ]);
+    const matchesWallet = Boolean(wallet?.identityId && recordIdentityId === wallet.identityId);
     const matchesGuild = !input.guildId || record.guildId === input.guildId;
     if (!matchesWallet || !matchesGuild) {
       return {
@@ -1236,14 +1366,22 @@ export class DuskLedgerService {
   }
 
   private async appendSignedEntry(input: NormalizedLedgerInput): Promise<DuskLedgerMutationResult> {
+    const wallet = await this.ensureWallet(input.guildId, input.discordUserId);
+    const actorIdentityId = input.actorDiscordUserId
+      ? await this.resolveIdentityId(input.actorDiscordUserId, true)
+      : null;
+    if (input.actorDiscordUserId && !actorIdentityId) {
+      throw new DuskLedgerValidationError("The acting principal could not be resolved.");
+    }
+    const prepared: PreparedLedgerInput = { ...input, walletId: wallet.walletId, actorIdentityId };
     try {
-      return await this.runSerializable((tx) => this.appendInTransaction(tx, input));
+      return await this.runSerializable((tx) => this.appendInTransaction(tx, prepared));
     } catch (error) {
       if (!isPrismaErrorCode(error, "P2002")) throw error;
       const existing = await prisma.duskLedgerEntry.findUnique({
         where: {
           walletId_idempotencyKey: {
-            walletId: input.discordUserId,
+            walletId: wallet.walletId,
             idempotencyKey: input.idempotencyKey,
           },
         },
@@ -1262,7 +1400,7 @@ export class DuskLedgerService {
             const matchingClaim = await prisma.duskLedgerSourceEventClaim.findFirst({
               where: {
                 sourceEventId: sourceEvent.id,
-                beneficiaryKey: input.beneficiaryKey ?? null,
+                beneficiaryIdentityId: input.beneficiaryIdentityId ?? null,
               },
             });
             const singleRecipientClaim =
@@ -1271,7 +1409,12 @@ export class DuskLedgerService {
                     where: { sourceEventId: sourceEvent.id },
                   })
                 : null;
-            if (sourceEvent.beneficiaryMode !== input.beneficiaryMode || matchingClaim || singleRecipientClaim) {
+            if (
+              sourceEvent.responsibleGuildId !== input.guildId ||
+              sourceEvent.beneficiaryMode !== input.beneficiaryMode ||
+              matchingClaim ||
+              singleRecipientClaim
+            ) {
               throw new DuskLedgerEventAlreadyClaimedError(
                 `Source event ${input.sourceEventType}:${input.sourceEventId} was already claimed.`,
               );
@@ -1279,11 +1422,11 @@ export class DuskLedgerService {
           }
         }
         const sourceExisting = await prisma.duskLedgerEntry.findFirst({
-          where: {
-            walletId: input.discordUserId,
+            where: {
+              walletId: wallet.walletId,
             sourceEventType: input.sourceEventType,
             sourceEventId: input.sourceEventId,
-            beneficiaryKey: input.beneficiaryKey ?? null,
+            beneficiaryIdentityId: input.beneficiaryIdentityId ?? null,
           },
         });
         if (sourceExisting) {
@@ -1293,11 +1436,11 @@ export class DuskLedgerService {
         }
         throw error;
       }
-      assertSameIdempotentRequest(existing, input);
+      assertSameIdempotentRequest(existing, prepared);
       return {
         outcome: "applied",
         entry: existing,
-        balance: await this.getBalance(input.discordUserId),
+        balance: await this.getBalance(input.guildId, input.discordUserId),
         duplicate: true,
       };
     }
@@ -1305,10 +1448,10 @@ export class DuskLedgerService {
 
   private async appendInTransaction(
     tx: DuskLedgerTransaction,
-    input: NormalizedLedgerInput,
+    input: PreparedLedgerInput,
   ): Promise<DuskLedgerMutationResult> {
     const existing = await tx.duskLedgerEntry.findUnique({
-      where: { walletId_idempotencyKey: { walletId: input.discordUserId, idempotencyKey: input.idempotencyKey } },
+      where: { walletId_idempotencyKey: { walletId: input.walletId, idempotencyKey: input.idempotencyKey } },
     });
     if (existing) {
       assertSameIdempotentRequest(existing, input);
@@ -1320,11 +1463,9 @@ export class DuskLedgerService {
       sourceEventId = await this.ensureEarningSourceEvent(tx, input);
     }
 
-    await this.createWalletIfAbsent(tx, input.discordUserId);
-
     if (input.amount < 0) {
       const debit = await tx.duskWallet.updateMany({
-        where: { discordUserId: input.discordUserId, balance: { gte: -input.amount } },
+        where: { walletId: input.walletId, guildId: input.guildId, balance: { gte: -input.amount } },
         data: { balance: { decrement: -input.amount } },
       });
       if (debit.count !== 1) {
@@ -1332,25 +1473,25 @@ export class DuskLedgerService {
       }
     } else {
       await tx.duskWallet.update({
-        where: { discordUserId: input.discordUserId },
+        where: { walletId: input.walletId },
         data: { balance: { increment: input.amount } },
       });
     }
 
     const entry = await tx.duskLedgerEntry.create({
       data: {
-        walletId: input.discordUserId,
+        guildId: input.guildId,
+        walletId: input.walletId,
         amount: input.amount,
         transactionType: input.transactionType,
         beneficiaryMode: input.beneficiaryMode ?? undefined,
-        beneficiaryKey: input.beneficiaryKey ?? undefined,
+        beneficiaryIdentityId: input.beneficiaryIdentityId ?? undefined,
         sourceEventType: input.sourceEventType,
         sourceEventId: input.sourceEventId,
         idempotencyKey: input.idempotencyKey,
-        attribution: input.attribution ?? undefined,
         policyVersion: input.policyVersion ?? undefined,
         reason: input.reason,
-        actorDiscordUserId: input.actorDiscordUserId ?? undefined,
+        actorIdentityId: input.actorIdentityId ?? undefined,
         reversalOfId: input.reversalOfId ?? undefined,
       },
     });
@@ -1358,8 +1499,9 @@ export class DuskLedgerService {
       await tx.duskLedgerSourceEventClaim.create({
         data: {
           sourceEventId,
-          beneficiaryKey: input.beneficiaryKey ?? undefined,
-          walletId: input.discordUserId,
+          beneficiaryIdentityId: input.beneficiaryIdentityId ?? undefined,
+          guildId: input.guildId,
+          walletId: input.walletId,
           ledgerEntryId: entry.id,
         },
       });
@@ -1386,8 +1528,14 @@ export class DuskLedgerService {
         data: {
           ...sourceEventKey,
           beneficiaryMode: input.beneficiaryMode,
+          responsibleGuildId: input.guildId,
         },
       });
+    }
+    if (sourceEvent.responsibleGuildId !== input.guildId) {
+      throw new DuskLedgerEventAlreadyClaimedError(
+        `Source event ${input.sourceEventType}:${input.sourceEventId} belongs to another responsible guild.`,
+      );
     }
     if (sourceEvent.beneficiaryMode !== input.beneficiaryMode) {
       throw new DuskLedgerEventAlreadyClaimedError(
@@ -1398,7 +1546,7 @@ export class DuskLedgerService {
     const existingClaim = await tx.duskLedgerSourceEventClaim.findFirst({
       where: {
         sourceEventId: sourceEvent.id,
-        beneficiaryKey: input.beneficiaryKey ?? null,
+        beneficiaryIdentityId: input.beneficiaryIdentityId ?? null,
       },
     });
     if (existingClaim) {
@@ -1419,19 +1567,13 @@ export class DuskLedgerService {
     return sourceEvent.id;
   }
 
-  private async createWalletIfAbsent(tx: DuskLedgerTransaction, walletId: string): Promise<void> {
-    const existing = await tx.duskWallet.findUnique({ where: { discordUserId: walletId } });
-    if (existing) return;
-    await tx.duskWallet.create({ data: { discordUserId: walletId } });
-  }
-
   private async buildMutationResult(
     tx: DuskLedgerTransaction,
     entry: DuskLedgerEntry,
     duplicate: boolean,
   ): Promise<DuskLedgerMutationResult> {
     const wallet = await tx.duskWallet.findUnique({
-      where: { discordUserId: entry.walletId },
+      where: { walletId: entry.walletId },
       select: { balance: true },
     });
     if (!wallet) throw new Error("Dusk wallet disappeared while reading the ledger result.");
@@ -1444,7 +1586,7 @@ export class DuskLedgerService {
     duplicate: boolean,
   ): Promise<DuskLedgerPendingReversalResult> {
     const wallet = await tx.duskWallet.findUnique({
-      where: { discordUserId: reversalRequest.walletId },
+      where: { walletId: reversalRequest.walletId },
       select: { balance: true },
     });
     if (!wallet) throw new Error("Dusk wallet disappeared while reading the pending reversal result.");
@@ -1459,16 +1601,16 @@ export class DuskLedgerService {
   ): Promise<DuskPendingReversalResolutionResult> {
     const walletId = entry?.walletId ?? null;
     const wallet = walletId
-      ? await tx.duskWallet.findUnique({ where: { discordUserId: walletId }, select: { balance: true } })
+      ? await tx.duskWallet.findUnique({ where: { walletId }, select: { balance: true } })
       : null;
     if (!walletId || !wallet) {
       const request = await tx.duskLedgerReversalRequest.findUnique({
-        where: { id: resolution.reversalRequestId },
+        where: { id: resolution.reversalRequestId, guildId: resolution.guildId },
         select: { walletId: true },
       });
       if (!request) throw new Error("Dusk reversal request disappeared while reading its resolution.");
       const fallbackWallet = await tx.duskWallet.findUnique({
-        where: { discordUserId: request.walletId },
+        where: { walletId: request.walletId },
         select: { balance: true },
       });
       if (!fallbackWallet) throw new Error("Dusk wallet disappeared while reading the resolution result.");
@@ -1483,7 +1625,7 @@ export class DuskLedgerService {
     walletId,
     error,
   }: {
-    common: CommonLedgerInput;
+    common: PreparedCommonLedgerInput;
     originalEntryId: string;
     walletId: string;
     error: unknown;
@@ -1512,9 +1654,10 @@ export class DuskLedgerService {
     const entryWithSource = await prisma.duskLedgerEntry.findFirst({
       where: {
         walletId,
+        guildId: common.guildId,
         sourceEventType: common.sourceEventType,
         sourceEventId: common.sourceEventId,
-        beneficiaryKey: null,
+        beneficiaryIdentityId: null,
       },
     });
     if (entryWithSource) {
@@ -1570,7 +1713,7 @@ export class DuskLedgerService {
 
 function assertSamePendingReversalRequest(
   existing: DuskLedgerReversalRequest,
-  requested: CommonLedgerInput,
+  requested: PreparedCommonLedgerInput,
   originalEntryId: string,
 ): void {
   if (
@@ -1578,9 +1721,9 @@ function assertSamePendingReversalRequest(
     existing.sourceEventType !== requested.sourceEventType ||
     existing.sourceEventId !== requested.sourceEventId ||
     existing.policyVersion !== (requested.policyVersion ?? null) ||
-    existing.actorDiscordUserId !== requested.actorDiscordUserId ||
+    existing.actorIdentityId !== ("actorIdentityId" in requested ? requested.actorIdentityId : null) ||
     existing.reason !== requested.reason ||
-    canonicalizeJson(existing.attribution) !== canonicalizeJson(requested.attribution)
+    existing.guildId !== requested.guildId
   ) {
     throw new DuskLedgerIdempotencyConflictError(
       `Idempotency key ${requested.idempotencyKey} was already used for a different reversal request.`,
@@ -1591,12 +1734,12 @@ function assertSamePendingReversalRequest(
 function assertSameReversalResolution(
   existing: DuskLedgerReversalResolution,
   resolutionType: DuskReversalResolutionType,
-  actorDiscordUserId: string,
+  actorIdentityId: string,
   reason: string,
 ): void {
   if (
     existing.resolutionType !== resolutionType ||
-    existing.actorDiscordUserId !== actorDiscordUserId ||
+    existing.actorIdentityId !== actorIdentityId ||
     existing.reason !== reason
   ) {
     throw new DuskLedgerIdempotencyConflictError(

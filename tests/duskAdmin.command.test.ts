@@ -7,18 +7,18 @@ import { hasPermissionTargetForCommand } from "../src/services/CommandPermission
 function makeEntry(overrides: Record<string, unknown> = {}) {
   return {
     id: "entry-1",
-    walletId: "member-1",
+    guildId: "guild-1",
+    walletId: "wallet-1",
     amount: 10,
     transactionType: "EARNING",
     beneficiaryMode: "SINGLE_RECIPIENT",
-    beneficiaryKey: null,
+    beneficiaryIdentityId: null,
     sourceEventType: "unknown-source",
     sourceEventId: "source-1",
     idempotencyKey: "request-1",
-    attribution: null,
     policyVersion: "policy-v1",
     reason: "verified work",
-    actorDiscordUserId: "actor-1",
+    actorIdentityId: "22222222-2222-4222-8222-222222222222",
     reversalOfId: null,
     createdAt: new Date("2026-11-12T20:00:00.000Z"),
     policy: null,
@@ -47,16 +47,16 @@ function makeMaximumLengthEntry(index: number) {
 function makeMaximumLengthReversal(index: number) {
   return {
     id: `request-${index}-${"q".repeat(90)}`,
-    walletId: "member-1",
+    guildId: "guild-1",
+    walletId: "wallet-1",
     originalEntryId: `entry-${index}-${"e".repeat(70)}`,
     requestedAmount: 10,
     sourceEventType: `source-type-${"s".repeat(55)}`,
     sourceEventId: `source-${"i".repeat(100)}-${index}`,
     idempotencyKey: `request-key-${index}`,
-    attribution: null,
     policyVersion: `policy-${"p".repeat(55)}`,
     reason: `reversal reason ${"reason-detail ".repeat(30)}`,
-    actorDiscordUserId: `requester-${"a".repeat(65)}`,
+    actorIdentityId: "33333333-3333-4333-8333-333333333333",
     createdAt: new Date("2026-11-12T20:00:00.000Z"),
     originalEntry: {
       id: `entry-${index}-${"e".repeat(70)}`,
@@ -68,7 +68,7 @@ function makeMaximumLengthReversal(index: number) {
     resolution: {
       id: `resolution-${index}`,
       resolutionType: "REJECTED",
-      actorDiscordUserId: `reviewer-${"r".repeat(65)}`,
+      actorIdentityId: "44444444-4444-4444-8444-444444444444",
       reason: `review reason ${"review-detail ".repeat(30)}`,
       resolutionEntryId: `resolution-entry-${"x".repeat(70)}`,
       createdAt: new Date("2026-11-12T20:00:00.000Z"),
@@ -255,10 +255,10 @@ describe("/dusk-admin audit", () => {
     await DuskAdmin.run({} as any, interaction, {} as any);
 
     expect(interaction.guild.members.fetch).toHaveBeenCalledWith({ user: "member-1", force: true });
-    expect(duskLedgerService.getBalance).toHaveBeenCalledWith("member-1");
-    expect(duskLedgerService.getLifetimeEarned).toHaveBeenCalledWith("member-1");
-    expect(duskLedgerService.listAuditEntryPage).toHaveBeenCalledWith("member-1", null, 5);
-    expect(duskLedgerService.listReversalRequests).toHaveBeenCalledWith("member-1", 50);
+    expect(duskLedgerService.getBalance).toHaveBeenCalledWith("guild-1", "member-1");
+    expect(duskLedgerService.getLifetimeEarned).toHaveBeenCalledWith("guild-1", "member-1");
+    expect(duskLedgerService.listAuditEntryPage).toHaveBeenCalledWith("guild-1", "member-1", null, 5);
+    expect(duskLedgerService.listReversalRequests).toHaveBeenCalledWith("guild-1", "member-1", 50);
     expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
     const response = interaction.editReply.mock.calls[0][0];
     expect(response.allowedMentions).toEqual({ parse: [] });
@@ -297,7 +297,7 @@ describe("/dusk-admin audit", () => {
       update: vi.fn(),
     };
     await collect?.(validButton);
-    expect(duskLedgerService.listAuditEntryPage).toHaveBeenCalledWith("member-1", null, 8);
+    expect(duskLedgerService.listAuditEntryPage).toHaveBeenCalledWith("guild-1", "member-1", null, 8);
     expect(validButton.update).toHaveBeenCalledWith(expect.objectContaining({ allowedMentions: { parse: [] } }));
   });
 
@@ -322,7 +322,7 @@ describe("/dusk-admin audit", () => {
       deferred: false,
     };
     await collect?.(select);
-    expect(duskLedgerService.getSourceEventAudit).toHaveBeenCalledWith("member-1", "entry-1", "guild-1");
+    expect(duskLedgerService.getSourceEventAudit).toHaveBeenCalledWith("guild-1", "member-1", "entry-1");
     const embed = select.update.mock.calls[0][0].embeds[0].toJSON();
     expect(embed.fields).toEqual(expect.arrayContaining([
       expect.objectContaining({ name: "Operational evidence", value: expect.stringContaining("UNKNOWN") }),

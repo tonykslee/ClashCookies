@@ -146,7 +146,7 @@ describe("interactionCreate /dusk private response integration", () => {
     };
     await collect?.(historyButton);
 
-    expect(duskLedgerService.listEntryPage).toHaveBeenCalledWith("discord-1", null, 8);
+    expect(duskLedgerService.listEntryPage).toHaveBeenCalledWith("guild-1", "discord-1", null, 8);
     expect(historyButton.update).toHaveBeenCalledTimes(1);
     expectNoPublicPostButton(historyButton.update.mock.calls[0][0]);
   }, 30000);
