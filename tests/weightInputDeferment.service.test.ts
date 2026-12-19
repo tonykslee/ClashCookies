@@ -12,6 +12,12 @@ const prismaMock = vi.hoisted(() => ({
   currentWar: {
     findMany: vi.fn(),
   },
+  fwaPlayerCatalog: {
+    findMany: vi.fn(),
+  },
+  fwaFeedSyncState: {
+    findFirst: vi.fn(),
+  },
   fwaClanMemberCurrent: {
     findMany: vi.fn(),
   },
@@ -458,19 +464,24 @@ describe("WeightInputDefermentService clan check", () => {
     prismaMock.weightInputDeferment.updateMany.mockResolvedValue({ count: 0 });
   });
 
-  it("resolves matching clan and guild-scoped deferments when current weight is positive", async () => {
+  it("prefers the clan-scoped deferment and resolves it on a confirmed current weight", async () => {
+    const syncedAt = new Date();
+    prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([
+      { playerTag: "#PYLQ0289", latestKnownWeight: 145000, lastSyncedAt: syncedAt },
+      { playerTag: "#QGRJ2222", latestKnownWeight: 0, lastSyncedAt: syncedAt },
+    ]);
     prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
       {
         clanTag: "#AAA111",
         playerTag: "#PYLQ0289",
         weight: 145000,
-        sourceSyncedAt: new Date("2026-04-02T11:00:00.000Z"),
+        sourceSyncedAt: syncedAt,
       },
       {
         clanTag: "#AAA111",
         playerTag: "#QGRJ2222",
         weight: 0,
-        sourceSyncedAt: new Date("2026-04-02T11:00:00.000Z"),
+        sourceSyncedAt: syncedAt,
       },
     ]);
     prismaMock.weightInputDeferment.findMany.mockResolvedValue([
@@ -526,7 +537,7 @@ describe("WeightInputDefermentService clan check", () => {
       clanTag: "#AAA111",
       checkedCount: 2,
       resolvedCount: 1,
-      stillOpenMissingWeightCount: 1,
+      keptOpen: { guild_ownership_unproven: 0, fwa_weight_not_confirmed: 1, fwa_weight_below_deferred: 0 },
     });
     expect(prismaMock.weightInputDeferment.updateMany).toHaveBeenCalledTimes(1);
     expect(prismaMock.weightInputDeferment.updateMany).toHaveBeenCalledWith(
@@ -540,12 +551,16 @@ describe("WeightInputDefermentService clan check", () => {
   });
 
   it("leaves matching deferments open when current weight is missing or zero", async () => {
+    const syncedAt = new Date();
+    prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([
+      { playerTag: "#PYLQ0289", latestKnownWeight: null, lastSyncedAt: syncedAt },
+    ]);
     prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
       {
         clanTag: "#AAA111",
         playerTag: "#PYLQ0289",
         weight: null,
-        sourceSyncedAt: new Date("2026-04-02T11:00:00.000Z"),
+        sourceSyncedAt: syncedAt,
       },
     ]);
     prismaMock.weightInputDeferment.findMany.mockResolvedValue([
@@ -570,7 +585,7 @@ describe("WeightInputDefermentService clan check", () => {
       clanTag: "#AAA111",
       checkedCount: 1,
       resolvedCount: 0,
-      stillOpenMissingWeightCount: 1,
+      keptOpen: { guild_ownership_unproven: 0, fwa_weight_not_confirmed: 1, fwa_weight_below_deferred: 0 },
     });
     expect(prismaMock.weightInputDeferment.updateMany).not.toHaveBeenCalled();
   });
@@ -973,12 +988,16 @@ describe("WeightInputDefermentService lifecycle processing", () => {
   });
 
   it("auto-resolves open deferments when current weight already matches deferredWeight", async () => {
+    const syncedAt = new Date();
+    prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([
+      { playerTag: "#PYLQ0289", latestKnownWeight: 145000, lastSyncedAt: syncedAt },
+    ]);
     const record: MutableRecord = {
       id: "row-auto-resolve",
       guildId: "guild-1",
       scopeKey: "guild:guild-1|clan:AAA111",
       clanTag: "#AAA111",
-      playerTag: "#ABC0289",
+      playerTag: "#PYLQ0289",
       deferredWeight: 145000,
       status: "open",
       createdAt: new Date(Date.now() - 6 * 24 * 60 * 60 * 1000),
@@ -992,8 +1011,9 @@ describe("WeightInputDefermentService lifecycle processing", () => {
     prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
       {
         clanTag: "#AAA111",
+        playerTag: "#PYLQ0289",
         weight: 145000,
-        sourceSyncedAt: new Date(),
+        sourceSyncedAt: syncedAt,
       },
     ]);
     prismaMock.trackedClan.findMany.mockResolvedValue([
@@ -1026,12 +1046,16 @@ describe("WeightInputDefermentService lifecycle processing", () => {
   });
 
   it("auto-resolves open deferments when current weight is higher than deferredWeight", async () => {
+    const syncedAt = new Date();
+    prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([
+      { playerTag: "#PYLQ0289", latestKnownWeight: 146000, lastSyncedAt: syncedAt },
+    ]);
     const record: MutableRecord = {
       id: "row-auto-resolve-high",
       guildId: "guild-1",
       scopeKey: "guild:guild-1|clan:AAA111",
       clanTag: "#AAA111",
-      playerTag: "#ABC0289",
+      playerTag: "#PYLQ0289",
       deferredWeight: 145000,
       status: "open",
       createdAt: new Date(Date.now() - 6 * 24 * 60 * 60 * 1000),
@@ -1045,8 +1069,9 @@ describe("WeightInputDefermentService lifecycle processing", () => {
     prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
       {
         clanTag: "#AAA111",
+        playerTag: "#PYLQ0289",
         weight: 146000,
-        sourceSyncedAt: new Date(),
+        sourceSyncedAt: syncedAt,
       },
     ]);
     prismaMock.trackedClan.findMany.mockResolvedValue([

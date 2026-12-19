@@ -19,6 +19,12 @@ const prismaMock = vi.hoisted(() => ({
   currentWar: {
     findMany: vi.fn(),
   },
+  fwaPlayerCatalog: {
+    findMany: vi.fn(),
+  },
+  fwaFeedSyncState: {
+    findFirst: vi.fn(),
+  },
   fwaClanMemberCurrent: {
     findMany: vi.fn(),
   },
@@ -435,6 +441,11 @@ describe("/defer add", () => {
   });
 
   it("checks clan-filtered deferments and reports resolved vs still-open counts", async () => {
+    const syncedAt = new Date();
+    prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([
+      { playerTag: "#PYLQ0289", latestKnownWeight: 145000, lastSyncedAt: syncedAt },
+      { playerTag: "#QGRJ2222", latestKnownWeight: null, lastSyncedAt: syncedAt },
+    ]);
     prismaMock.trackedClan.findFirst.mockResolvedValue({
       tag: "#AAA111",
     });
@@ -443,13 +454,13 @@ describe("/defer add", () => {
         clanTag: "#AAA111",
         playerTag: "#PYLQ0289",
         weight: 145000,
-        sourceSyncedAt: new Date("2026-04-02T11:00:00.000Z"),
+        sourceSyncedAt: syncedAt,
       },
       {
         clanTag: "#AAA111",
         playerTag: "#QGRJ2222",
         weight: null,
-        sourceSyncedAt: new Date("2026-04-02T11:00:00.000Z"),
+        sourceSyncedAt: syncedAt,
       },
     ]);
     prismaMock.weightInputDeferment.findMany.mockResolvedValue([
@@ -497,7 +508,7 @@ describe("/defer add", () => {
       [
         "checked_deferments: 2 in #AAA111",
         "resolved_deferments: 1",
-        "still_open_missing_weight: 1",
+        "still_open_weight_not_confirmed_current: 1",
       ].join("\n"),
     );
   });

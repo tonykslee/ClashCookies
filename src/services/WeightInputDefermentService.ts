@@ -7,8 +7,8 @@ import { SettingsService } from "./SettingsService";
 import { playerCurrentService } from "./PlayerCurrentService";
 import { buildFwaWeightPageUrl } from "./FwaWeightCatalogService";
 import { normalizeTag, normalizeTagBare } from "./war-events/core";
-import { resolveDbcPlayerWeight } from "../helper/effectiveWeightResolution";
 import { getConfiguredClanMembersCadenceMinutes, getHomeRosterCoverage } from "./HomeRosterService";
+import { FwaFeedSyncStateService } from "./fwa-feeds/FwaFeedSyncStateService";
 import type { CoCService } from "./CoCService";
 
 export type DefermentStatus = "open" | "resolved" | "cleared";
@@ -97,7 +97,7 @@ export type DeferCheckClanResult = {
   clanTag: string;
   checkedCount: number;
   resolvedCount: number;
-  stillOpenMissingWeightCount: number;
+  keptOpen: Record<DefermentKeptOpenReason, number>;
 };
 
 export type DeferRoutingConfig = {
@@ -706,6 +706,99 @@ export async function commitWeightEntryAtomically(input: {
   }
 }
 
+/** Why FWA evidence did not close an open defer. */
+export type DefermentKeptOpenReason =
+  | "guild_ownership_unproven"
+  | "fwa_weight_not_confirmed"
+  | "fwa_weight_below_deferred";
+
+function emptyKeptOpenCounts(): Record<DefermentKeptOpenReason, number> {
+  return { guild_ownership_unproven: 0, fwa_weight_not_confirmed: 0, fwa_weight_below_deferred: 0 };
+}
+
+/**
+ * Purpose: read FWAStats weights that stored data proves are current, per player and clan.
+ * A roster refresh renews `sourceSyncedAt` without fetching a weight, so a weight counts only when
+ * the member feed wrote it (row and catalog share the instant and value) or a later feed fetch found
+ * the clan unchanged. A player with two current clans has no confirmed weight.
+ */
+async function listConfirmedFwaWeights(
+  playerTags: string[],
+  now: Date,
+): Promise<Map<string, { clanTag: string; weight: number }>> {
+  const confirmed = new Map<string, { clanTag: string; weight: number }>();
+  if (playerTags.length === 0) return confirmed;
+  const [members, catalogRows] = await Promise.all([
+    prisma.fwaClanMemberCurrent.findMany({
+      where: { playerTag: { in: playerTags } },
+      select: { clanTag: true, playerTag: true, weight: true, sourceSyncedAt: true },
+    }),
+    prisma.fwaPlayerCatalog.findMany({
+      where: { playerTag: { in: playerTags } },
+      select: { playerTag: true, latestKnownWeight: true, lastSyncedAt: true },
+    }),
+  ]);
+
+  const syncState = new FwaFeedSyncStateService();
+  const clanTags = [...new Set(members.map((row) => normalizeTag(row.clanTag)))];
+  const unchangedFetchAtByClan = new Map<string, Date>();
+  await Promise.all(
+    clanTags.map(async (clanTag) => {
+      const state = await syncState.getState({ feedType: "CLAN_MEMBERS", scopeType: "CLAN_TAG", scopeKey: clanTag });
+      // Only the FWAStats member feed records NOOP; roster refreshes always record SUCCESS.
+      if (state?.lastStatus === "NOOP" && state.lastSuccessAt) unchangedFetchAtByClan.set(clanTag, state.lastSuccessAt);
+    }),
+  );
+
+  const cadenceMinutes = getConfiguredClanMembersCadenceMinutes();
+  const isFresh = (at: Date | undefined) =>
+    at !== undefined && getHomeRosterCoverage({ lastSuccessAt: at, now, cadenceMinutes }).coverage === "CURRENT";
+  const catalogByTag = new Map(catalogRows.map((row) => [normalizePlayerTag(row.playerTag), row]));
+
+  for (const playerTag of playerTags) {
+    const current = members.filter(
+      (row) =>
+        normalizePlayerTag(row.playerTag) === playerTag &&
+        (isFresh(row.sourceSyncedAt) || isFresh(unchangedFetchAtByClan.get(normalizeTag(row.clanTag)))),
+    );
+    if (current.length !== 1) continue;
+    const [member] = current;
+    const weight = Math.trunc(member.weight ?? 0);
+    if (!(weight > 0)) continue;
+    const clanTag = normalizeTag(member.clanTag);
+    const catalog = catalogByTag.get(playerTag);
+    const writtenByFeed =
+      isFresh(member.sourceSyncedAt) &&
+      catalog?.latestKnownWeight === member.weight &&
+      catalog.lastSyncedAt.getTime() === member.sourceSyncedAt.getTime();
+    if (writtenByFeed || isFresh(unchangedFetchAtByClan.get(clanTag))) confirmed.set(playerTag, { clanTag, weight });
+  }
+  return confirmed;
+}
+
+/**
+ * Purpose: the one FWA close rule shared by the reminder cycle and `/defer check`; null closes.
+ * No stored record says which guild owns a tracked clan, so only a defer that names its own clan
+ * can be closed, and only by that clan's confirmed weight at or above the deferred weight.
+ */
+async function evaluateDefermentsAgainstFwa(
+  rows: Array<{ guildId: string; scopeKey: string; clanTag: string | null; playerTag: string; deferredWeight: number }>,
+  now: Date,
+): Promise<Array<DefermentKeptOpenReason | null>> {
+  const isClanScoped = (row: (typeof rows)[number]) =>
+    Boolean(row.clanTag) && row.scopeKey === buildDeferScopeKey(row.guildId, row.clanTag);
+  const confirmed = await listConfirmedFwaWeights(
+    [...new Set(rows.filter(isClanScoped).map((row) => normalizePlayerTag(row.playerTag)).filter(Boolean))],
+    now,
+  );
+  return rows.map((row) => {
+    if (!isClanScoped(row)) return "guild_ownership_unproven";
+    const fwa = confirmed.get(normalizePlayerTag(row.playerTag));
+    if (!fwa || fwa.clanTag !== normalizeTag(row.clanTag ?? "")) return "fwa_weight_not_confirmed";
+    return fwa.weight >= row.deferredWeight ? null : "fwa_weight_below_deferred";
+  });
+}
+
 async function listOpenWeightInputDefermentsForClan(input: {
   guildId: string;
   clanTag: string;
@@ -791,7 +884,7 @@ export async function checkOpenWeightInputDefermentsForClan(input: {
       clanTag: "",
       checkedCount: 0,
       resolvedCount: 0,
-      stillOpenMissingWeightCount: 0,
+      keptOpen: emptyKeptOpenCounts(),
     };
   }
 
@@ -805,12 +898,7 @@ export async function checkOpenWeightInputDefermentsForClan(input: {
           { clanTag: { equals: normalizeTagBare(normalizedClanTag), mode: "insensitive" } },
         ],
       },
-      select: {
-        playerTag: true,
-        weight: true,
-        sourceSyncedAt: true,
-      },
-      orderBy: [{ sourceSyncedAt: "desc" }],
+      select: { playerTag: true },
     }),
     prisma.weightInputDeferment.findMany({
       where: {
@@ -820,6 +908,8 @@ export async function checkOpenWeightInputDefermentsForClan(input: {
       },
       select: {
         id: true,
+        guildId: true,
+        clanTag: true,
         playerTag: true,
         scopeKey: true,
         deferredWeight: true,
@@ -829,19 +919,7 @@ export async function checkOpenWeightInputDefermentsForClan(input: {
     }),
   ]);
 
-  const currentWeightByPlayerTag = new Map<string, { weight: number | null; observedAt: Date }>();
-  for (const member of currentMembers) {
-    const playerTag = normalizePlayerTag(member.playerTag);
-    if (!playerTag || currentWeightByPlayerTag.has(playerTag)) continue;
-    const weight =
-      member.weight !== null &&
-      member.weight !== undefined &&
-      Number.isFinite(member.weight) &&
-      Math.trunc(member.weight) > 0
-        ? Math.trunc(member.weight)
-        : null;
-    currentWeightByPlayerTag.set(playerTag, { weight, observedAt: member.sourceSyncedAt });
-  }
+  const currentMemberTags = new Set(currentMembers.map((member) => normalizePlayerTag(member.playerTag)));
 
   const preferredRowByTag = new Map<string, (typeof openRows)[number]>();
   for (const row of openRows) {
@@ -855,22 +933,17 @@ export async function checkOpenWeightInputDefermentsForClan(input: {
     }
   }
 
-  let checkedCount = 0;
-  let stillOpenMissingWeightCount = 0;
+  const candidates = [...preferredRowByTag]
+    .filter(([playerTag]) => currentMemberTags.has(playerTag))
+    .map(([, row]) => row);
+  const reasons = await evaluateDefermentsAgainstFwa(candidates, new Date());
+  const keptOpen = emptyKeptOpenCounts();
   const idsToResolve: string[] = [];
-  for (const [playerTag, row] of preferredRowByTag) {
-    const fwa = currentWeightByPlayerTag.get(playerTag);
-    if (!fwa) continue;
-    checkedCount += 1;
-    const resolution = resolveDbcPlayerWeight({
-      guildId: input.guildId,
-      clanTag: normalizedClanTag,
-      fwaCandidates: [{ source: "FwaClanMemberCurrent", weight: fwa.weight, observedAt: fwa.observedAt, sourceContext: normalizedClanTag, provenance: "observed" }],
-      deferments: [{ source: "WeightInputDeferment", weight: row.deferredWeight, observedAt: row.createdAt, provenance: "unknown", scopeKey: row.scopeKey }],
-    });
-    if (resolution.source === "FwaClanMemberCurrent") idsToResolve.push(row.id);
-    else stillOpenMissingWeightCount += 1;
-  }
+  candidates.forEach((row, index) => {
+    const reason = reasons[index];
+    if (reason === null) idsToResolve.push(row.id);
+    else keptOpen[reason] += 1;
+  });
 
   let resolvedCount = 0;
   if (idsToResolve.length > 0) {
@@ -888,9 +961,9 @@ export async function checkOpenWeightInputDefermentsForClan(input: {
 
   return {
     clanTag: normalizedClanTag,
-    checkedCount,
+    checkedCount: candidates.length,
     resolvedCount,
-    stillOpenMissingWeightCount,
+    keptOpen,
   };
 }
 
@@ -1288,14 +1361,11 @@ type ReminderDestination = {
   clanTag: string;
   clanName: string | null;
   currentWeight: number | null;
-  /** True only when every fresh member row places the player in this one clan. */
-  isVerifiedCurrentClan: boolean;
 };
 
 /** Purpose: resolve reminder routing from the player's current tracked-clan membership. */
 async function resolveCurrentReminderDestination(input: {
   playerTag: string;
-  now: Date;
 }): Promise<ReminderDestination | null> {
   const playerTag = normalizeTag(input.playerTag);
   if (!playerTag) return null;
@@ -1347,17 +1417,6 @@ async function resolveCurrentReminderDestination(input: {
     trackedByBare.set(bare, tracked);
   }
 
-  const cadenceMinutes = getConfiguredClanMembersCadenceMinutes();
-  const freshClanTags = new Set(
-    memberships
-      .filter(
-        (row) =>
-          getHomeRosterCoverage({ lastSuccessAt: row.sourceSyncedAt, now: input.now, cadenceMinutes })
-            .coverage === "CURRENT",
-      )
-      .map((row) => normalizeTagBare(row.clanTag)),
-  );
-
   for (const membership of memberships) {
     const bare = normalizeTagBare(membership.clanTag);
     if (!bare) continue;
@@ -1368,7 +1427,6 @@ async function resolveCurrentReminderDestination(input: {
       clanTag: normalizeTag(tracked.tag),
       clanName: tracked.name?.trim() || null,
       currentWeight: membership.weight ?? null,
-      isVerifiedCurrentClan: freshClanTags.size === 1 && freshClanTags.has(bare),
     };
   }
   return null;
@@ -1517,7 +1575,6 @@ export async function processWeightInputDefermentStages(
       const dueStages = getDueDefermentStagesForTest(locked, now);
       const destination = await resolveCurrentReminderDestination({
         playerTag: locked.playerTag,
-        now,
       });
       if (!destination) {
         console.log(
@@ -1525,18 +1582,8 @@ export async function processWeightInputDefermentStages(
         );
         continue;
       }
-      // Stale or ambiguous membership never supersedes a defer. A guild-wide defer has no clan of
-      // its own, so the verified current clan supplies it; a clan defer only accepts its own clan.
-      const verifiedClanTag = destination.isVerifiedCurrentClan ? destination.clanTag : null;
-      const deferResolution = resolveDbcPlayerWeight({
-        guildId: locked.guildId,
-        clanTag: locked.clanTag ?? verifiedClanTag,
-        fwaCandidates: verifiedClanTag
-          ? [{ source: "FwaClanMemberCurrent", weight: destination.currentWeight, sourceContext: verifiedClanTag, provenance: "observed" }]
-          : [],
-        deferments: [{ source: "WeightInputDeferment", weight: locked.deferredWeight, observedAt: locked.createdAt, provenance: "unknown", scopeKey: locked.scopeKey }],
-      });
-      if (deferResolution.source === "FwaClanMemberCurrent") {
+      const [keptOpenReason] = await evaluateDefermentsAgainstFwa([locked], now);
+      if (keptOpenReason === null) {
         const resolved = await markDefermentResolvedByCurrentWeight({
           rowId: locked.id,
           token: lock.token,
@@ -1549,6 +1596,9 @@ export async function processWeightInputDefermentStages(
         }
         continue;
       }
+      console.log(
+        `[defer] guild=${locked.guildId} player=${locked.playerTag} status=kept_open reason=${keptOpenReason}`
+      );
       let routingConfig = routingConfigByGuildId.get(locked.guildId);
       if (!routingConfig) {
         routingConfig = await getDeferRoutingConfig(locked.guildId);
