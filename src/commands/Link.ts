@@ -2139,6 +2139,17 @@ function canAdminBypass(interaction: ChatInputCommandInteraction): boolean {
   );
 }
 
+const IMPORT_CONFLICT_TAG_LIMIT = 20;
+
+/** Purpose: name conflicting tags without exceeding the Discord message limit. */
+function formatImportConflictTags(tags: readonly string[]): string[] {
+  if (tags.length === 0) return [];
+  const hidden = tags.length - IMPORT_CONFLICT_TAG_LIMIT;
+  return [
+    `conflicting tags: ${tags.slice(0, IMPORT_CONFLICT_TAG_LIMIT).join(", ")}${hidden > 0 ? ` (+${hidden} more)` : ""}`,
+  ];
+}
+
 async function canUseAdminCreateOverride(
   interaction: ChatInputCommandInteraction,
 ): Promise<boolean> {
@@ -2583,6 +2594,8 @@ export const Link: Command = {
           `rows missing Tag, ID, or Username skipped: ${result.missingRequiredCount}`,
           `invalid tags skipped: ${result.invalidTagCount}`,
           `invalid discord ids skipped: ${result.invalidDiscordUserIdCount}`,
+          `conflicting links left unchanged: ${result.conflictCount}`,
+          ...formatImportConflictTags(result.conflictTags),
         ].join("\n"),
       );
       return;

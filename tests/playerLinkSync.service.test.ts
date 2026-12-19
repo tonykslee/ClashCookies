@@ -10,7 +10,7 @@ const prismaMock = vi.hoisted(() => ({
   playerLink: {
     findMany: vi.fn(),
     create: vi.fn(),
-    update: vi.fn(),
+    updateMany: vi.fn(),
   },
 }));
 
@@ -27,7 +27,7 @@ describe("PlayerLinkSyncService ClashPerk sync", () => {
     vi.clearAllMocks();
     prismaMock.playerLink.findMany.mockReset();
     prismaMock.playerLink.create.mockReset();
-    prismaMock.playerLink.update.mockReset();
+    prismaMock.playerLink.updateMany.mockReset();
   });
 
   it("creates a new row with playerName from Name", async () => {
@@ -91,15 +91,20 @@ describe("PlayerLinkSyncService ClashPerk sync", () => {
         verificationMethod: "LEGACY",
       },
     ]);
-    prismaMock.playerLink.update.mockResolvedValueOnce(undefined);
+    prismaMock.playerLink.updateMany.mockResolvedValueOnce({ count: 1 });
 
     const service = new PlayerLinkSyncService();
     const result = await service.syncFromPublicGoogleSheet(
       "https://docs.google.com/spreadsheets/d/test-sheet/edit#gid=0",
     );
 
-    expect(prismaMock.playerLink.update).toHaveBeenCalledWith({
-      where: { playerTag: "#PYL0289" },
+    expect(prismaMock.playerLink.updateMany).toHaveBeenCalledWith({
+      where: {
+        playerTag: "#PYL0289",
+        discordUserId: "111111111111111111",
+        linkSource: "LEGACY",
+        verificationStatus: "UNVERIFIED",
+      },
       data: {
         discordUserId: "111111111111111111",
         discordUsername: "discord-user",
@@ -139,7 +144,7 @@ describe("PlayerLinkSyncService ClashPerk sync", () => {
       "https://docs.google.com/spreadsheets/d/test-sheet/edit#gid=0",
     );
 
-    expect(prismaMock.playerLink.update).not.toHaveBeenCalled();
+    expect(prismaMock.playerLink.updateMany).not.toHaveBeenCalled();
     expect(result).toMatchObject({
       insertedCount: 0,
       updatedCount: 0,
