@@ -1744,6 +1744,70 @@ describe("/link run", () => {
     expect(description).not.toContain("<:th15:15>");
   });
 
+  it("uses crowns only for linked leaders while preserving rep badges and pagination", () => {
+    const row = (
+      playerName: string,
+      playerTag: string,
+      clanRole: string,
+      isLinked: boolean,
+      linkedStatusMarkerOverride: string | null = null,
+    ) => ({
+      townHallLabel: "17",
+      playerName,
+      discordDisplayName: playerName,
+      discordUsername: playerName,
+      weightLabel: "145k",
+      inactivityLabel: "—",
+      clanRoleLabel: clanRole,
+      clanRole,
+      playerTag,
+      violationsLabel: "0",
+      linkedStatusMarkerOverride,
+      isLinked,
+    });
+    const linkedRows = [
+      row("Leader", "#LEADER", "Leader", true),
+      row("Co-leader", "#COLEAD", "Co-Leader", true),
+      row("Member", "#MEMBER", "Member", true),
+      row("Rep leader", "#REPLEAD", "leader", true, "<:rep:123>"),
+    ];
+    const lines = buildLinkListDescriptionLinesForTest({
+      linkedRows,
+      unlinkedRows: [row("Unlinked leader", "#UNLINK", "Leader", false)],
+      statusIcons: { linked: "✅", unlinked: "❌" },
+      columns: ["player-name"],
+    });
+
+    expect(lines).toEqual([
+      "Linked Users: 4",
+      "👑 `         Leader`",
+      "👑 `      Co-leader`",
+      "✅ `         Member`",
+      "<:rep:123> `     Rep leader`",
+      "Unlinked users: 1",
+      "❌ `Unlinked leader`",
+    ]);
+
+    const pagedLines = buildLinkListDescriptionLinesForTest({
+      linkedRows: Array.from({ length: 80 }, (_, index) =>
+        row(
+          `Player ${String(index).padStart(2, "0")}`,
+          `#TAG${index}`,
+          index === 65 ? "Co-Leader" : "Member",
+          true,
+        ),
+      ),
+      unlinkedRows: [],
+      statusIcons: { linked: "✅", unlinked: "❌" },
+      columns: ["player-name", "player-tag"],
+    });
+    const embeds = buildDescriptionEmbeds("Roster", pagedLines, "discord");
+    const descriptions = embeds.embeds.map((embed) => String(embed.toJSON().description ?? ""));
+    expect(descriptions).toHaveLength(2);
+    expect(descriptions[1]).toContain("👑 `Player 65`");
+    expect(embeds.renderedRows).toBe(80);
+  });
+
   it("renders compact values, keeps tags only in Player Tags mode, and places filler markers at the far right", () => {
     const linkedRepRow = {
       townHallLabel: "18",
@@ -1755,6 +1819,7 @@ describe("/link run", () => {
       clanRoleLabel: "lead",
       playerTag: "#QR9R0LGJ9",
       violationsLabel: "0",
+      clanRole: "Leader",
       linkedStatusMarkerOverride: "<:badge:1>",
       rightMarker: "\u{1F9CD}",
       isLinked: true,

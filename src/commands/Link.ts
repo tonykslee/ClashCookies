@@ -1039,6 +1039,7 @@ async function buildLinkListView(input: {
           linkedStatusMarkerOverride: isLinked
             ? repBadgeTokensByTag.get(playerTag)?.[0] ?? null
             : null,
+          clanRole: member.role,
         rightMarker: fillerTagSet.has(playerTag) ? "\u{1F9CD}" : null,
         isLinked,
       },
