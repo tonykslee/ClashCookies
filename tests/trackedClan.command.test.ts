@@ -21,6 +21,11 @@ const prismaMock = vi.hoisted(() => {
   const trackedClanGuildConfig = { upsert: vi.fn(), findUnique: vi.fn(), findMany: vi.fn() };
   return {
     trackedClan,
+    trackedClanGuildConfig: {
+      findUnique: vi.fn(),
+      findMany: vi.fn(),
+      upsert: vi.fn(),
+    },
     trackedClanRep,
     trackedClanGuildConfig,
     cwlTrackedClan: {
@@ -103,8 +108,8 @@ const prismaMock = vi.hoisted(() => {
       if (typeof arg === "function") {
         return arg({
           trackedClan,
+          trackedClanGuildConfig: prismaMock.trackedClanGuildConfig,
           trackedClanRep,
-          trackedClanGuildConfig,
           cwlTrackedClan: prismaMock.cwlTrackedClan,
           cwlPlayerClanSeason: prismaMock.cwlPlayerClanSeason,
           cwlRotationPlan: prismaMock.cwlRotationPlan,
@@ -349,6 +354,7 @@ describe("/clan command behavior", () => {
 
     prismaMock.trackedClan.findMany.mockResolvedValue([]);
     prismaMock.trackedClan.findUnique.mockResolvedValue(null);
+    prismaMock.trackedClanGuildConfig.findUnique.mockResolvedValue(null);
     prismaMock.trackedClanGuildConfig.upsert.mockImplementation(async (args: any) => ({
       id: "guild-config",
       ...args.create,
@@ -3387,6 +3393,8 @@ describe("/clan command behavior", () => {
         for (const input of [
           { roles: { "clan-rep": { id: "rep-role-1" } }, guildRoles: { "rep-role-1": safeRole } },
           { booleans: { "clear-clan-rep": true } },
+          { strings: { tag: "#2QG2C08UP", "lose-style": "TRADITIONAL" } },
+          { strings: { tag: "#2QG2C08UP", reps: "#2RVGJYLC0" } },
         ]) {
           const interaction = createInteraction({
             subcommand: "configure",
@@ -3398,6 +3406,8 @@ describe("/clan command behavior", () => {
         }
       }
       expect(prismaMock.trackedClan.upsert).not.toHaveBeenCalled();
+      expect(prismaMock.trackedClanRep.deleteMany).not.toHaveBeenCalled();
+      expect(prismaMock.trackedClanRep.createMany).not.toHaveBeenCalled();
       expect(repRoleSyncMock.releaseRepRole).not.toHaveBeenCalled();
     });
 
@@ -4198,6 +4208,24 @@ describe("/clan command behavior", () => {
     expect(getReplyContent(interaction)).toContain("Set timezone for <@111111111111111111> to America/Los_Angeles.");
     expect(getReplyContent(interaction)).toContain("Current local time:");
     expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+  });
+
+  it("rejects representative eligibility writes from a non-owner guild", async () => {
+    for (const subcommand of ["add", "remove"]) {
+      const interaction = createInteraction({
+        subcommand,
+        subcommandGroup: "rep",
+        guildId: "guild-other",
+        strings: { clan: "#2QG2C08UP", player: "#2RVGJYLC0" },
+      });
+
+      await TrackedClan.run({} as any, interaction as any, {} as any);
+
+      expect(getReplyContent(interaction)).toContain("alliance owner");
+    }
+    expect(prismaMock.trackedClan.findUnique).not.toHaveBeenCalled();
+    expect(prismaMock.trackedClanRep.createMany).not.toHaveBeenCalled();
+    expect(prismaMock.trackedClanRep.deleteMany).not.toHaveBeenCalled();
   });
 
   it("rejects invalid rep timezone aliases and leaves persistence untouched", async () => {

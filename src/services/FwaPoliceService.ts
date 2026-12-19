@@ -32,7 +32,7 @@ import {
 } from "./FwaPoliceTemplateCatalog";
 import { emojiResolverService } from "./emoji/EmojiResolverService";
 import { BotLogChannelService } from "./BotLogChannelService";
-import { resolveTrackedClanGuildConfig } from "./TrackedClanGuildConfigService";
+import { resolveTrackedClanGuildConfig, upsertTrackedClanGuildConfig } from "./TrackedClanGuildConfigService";
 
 type TrackedClanPoliceRow = {
   tag: string;
@@ -1274,14 +1274,10 @@ export class FwaPoliceService {
     const tracked = await resolveTrackedClanByTag(input.clanTag, input.guildId, true);
     if (!tracked) return null;
 
-    const updated = await prisma.trackedClanGuildConfig.upsert({
-      where: { guildId_clanTag: { guildId: input.guildId, clanTag: tracked.tag } },
-      create: {
-        guildId: input.guildId,
-        clanTag: tracked.tag,
-        fwaPoliceDmEnabled: Boolean(input.enableDm),
-        fwaPoliceLogEnabled: Boolean(input.enableLog),
-      },
+    const updated = await upsertTrackedClanGuildConfig({
+      db: prisma,
+      guildId: input.guildId,
+      clanTag: tracked.tag,
       update: {
         fwaPoliceDmEnabled: Boolean(input.enableDm),
         fwaPoliceLogEnabled: Boolean(input.enableLog),

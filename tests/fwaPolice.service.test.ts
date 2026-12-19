@@ -4,6 +4,7 @@ const prismaMock = vi.hoisted(() => ({
   trackedClan: {
     findFirst: vi.fn(),
     findMany: vi.fn(),
+    findUnique: vi.fn(),
     update: vi.fn(),
   },
   trackedClanGuildConfig: { findUnique: vi.fn(), findMany: vi.fn(), upsert: vi.fn() },
@@ -193,10 +194,17 @@ describe("FwaPoliceService", () => {
 
   afterEach(() => vi.unstubAllEnvs());
 
-  it("persists guild-local clan police delivery preferences", async () => {
+  it("preserves legacy settings on the owner's first police-only scoped write", async () => {
+    prismaMock.trackedClan.findUnique.mockResolvedValue({
+      clanBadge: "legacy-badge", shortName: "RD", mailChannelId: "legacy-mail", logChannelId: "legacy-log",
+      leaderChannelId: "legacy-leader", chatChannelId: "legacy-chat", clanRoleId: "legacy-clan-role",
+      leadRoleId: "legacy-lead-role", repRoleId: "legacy-rep-role", notifyChannelId: "legacy-notify",
+      notifyRole: "legacy-notify-role", notifyEnabled: true, mailConfig: { lastWarId: "legacy-war" },
+      fwaPoliceDmEnabled: false, fwaPoliceLogEnabled: false,
+    } as any);
     const service = new FwaPoliceService();
     const saved = await service.setClanConfig({
-      guildId: "guild-a",
+      guildId: "guild-1",
       clanTag: "#2QG2C08UP",
       enableDm: true,
       enableLog: false,
@@ -209,8 +217,12 @@ describe("FwaPoliceService", () => {
       enableLog: false,
     });
     expect(prismaMock.trackedClanGuildConfig.upsert).toHaveBeenCalledWith(expect.objectContaining({
-      where: { guildId_clanTag: { guildId: "guild-a", clanTag: "#2QG2C08UP" } },
-      create: expect.objectContaining({ fwaPoliceDmEnabled: true, fwaPoliceLogEnabled: false }),
+      where: { guildId_clanTag: { guildId: "guild-1", clanTag: "#2QG2C08UP" } },
+      create: expect.objectContaining({
+        clanBadge: "legacy-badge", mailChannelId: "legacy-mail", logChannelId: "legacy-log",
+        mailConfig: { lastWarId: "legacy-war" }, fwaPoliceDmEnabled: true, fwaPoliceLogEnabled: false,
+      }),
+      update: { fwaPoliceDmEnabled: true, fwaPoliceLogEnabled: false },
     }));
     expect(prismaMock.trackedClan.update).not.toHaveBeenCalled();
   });

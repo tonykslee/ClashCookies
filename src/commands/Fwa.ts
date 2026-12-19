@@ -122,6 +122,7 @@ import {
 import { getNextWarMailRefreshAtMs } from "../services/refreshSchedule";
 import { emojiResolverService } from "../services/emoji/EmojiResolverService";
 import { WarEventHistoryService } from "../services/war-events/history";
+import { upsertTrackedClanGuildConfig } from "../services/TrackedClanGuildConfigService";
 import {
   buildOutcomeMismatchWarning,
   buildPointsMismatchWarning,
@@ -5327,16 +5328,11 @@ async function saveCurrentWarMailConfig(params: {
 }): Promise<void> {
   const normalizedTag = normalizeTag(params.tag);
   const clanTag = `#${normalizedTag}`;
-  await prisma.trackedClanGuildConfig.upsert({
-    where: { guildId_clanTag: { guildId: params.guildId, clanTag } },
-    create: {
-      guildId: params.guildId,
-      clanTag,
-      mailConfig: asMailConfigInputJson(params.mailConfig),
-    },
-    update: {
-      mailConfig: asMailConfigInputJson(params.mailConfig),
-    },
+  await upsertTrackedClanGuildConfig({
+    db: prisma,
+    guildId: params.guildId,
+    clanTag,
+    update: { mailConfig: asMailConfigInputJson(params.mailConfig) },
   });
 }
 

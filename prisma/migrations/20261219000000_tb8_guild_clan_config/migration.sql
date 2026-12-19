@@ -37,6 +37,9 @@ CREATE INDEX "TrackedClanGuildConfig_clanTag_idx"
 
 -- Preserve existing reminder claims while moving their dedupe namespace to the owning guild.
 -- Refuse any unexpected pre-existing target key rather than overwriting or dropping a claim.
+-- Rollback boundary: pre-TB8 binaries query unprefixed keys and will miss these claims after
+-- this rewrite. Do not start an old binary against the migrated database; it can resend due
+-- reminders. This migration is forward-only after application processing resumes.
 DO $$
 BEGIN
   IF EXISTS (

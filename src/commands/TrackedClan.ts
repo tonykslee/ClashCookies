@@ -106,6 +106,7 @@ import {
 } from "../services/TrackedClanRepRoleSyncService";
 import { toFailureTelemetry } from "../services/telemetry/ingest";
 import { createCurrentWarRowIfMissing } from "../services/ActiveWarIdentityReconciliationService";
+import { upsertTrackedClanGuildConfig } from "../services/TrackedClanGuildConfigService";
 
 const CUSTOM_EMOJI_PATTERN = /^<(a?):([A-Za-z0-9_]+):(\d+)>$/;
 const SHORTCODE_EMOJI_PATTERN = /^:([A-Za-z0-9_]+):$/;
@@ -1873,6 +1874,18 @@ export const TrackedClan: Command = {
       console.info(
         `[tracked-clan] stage=interaction_deferred command=tracked-clan guild=${interaction.guildId ?? "none"} user=${interaction.user.id}`,
       );
+
+      if (
+        subcommandGroup === "rep" &&
+        (subcommand === "add" || subcommand === "remove") &&
+        (!getConfiguredGuildId() || interaction.guildId !== getConfiguredGuildId())
+      ) {
+        await safeReply(interaction, {
+          ephemeral: true,
+          content: "Representative eligibility can only be changed in the configured server (the alliance owner).",
+        });
+        return;
+      }
 
       if (subcommandGroup === "rep") {
         if (subcommand === "list") {
@@ -3646,12 +3659,12 @@ export const TrackedClan: Command = {
           });
           return;
         }
-        if (clanRep || clearClanRep) {
+        if (clanRep || clearClanRep || loseStyle !== null || repsInput !== null) {
           const configuredGuildId = getConfiguredGuildId();
           if (!configuredGuildId || interaction.guildId !== configuredGuildId) {
             await safeReply(interaction, {
               ephemeral: true,
-              content: "Clan rep roles can only be configured or cleared in the configured server.",
+              content: "Shared FWA policy and representative eligibility can only be changed in the configured server (the alliance owner).",
             });
             return;
           }
@@ -3791,27 +3804,11 @@ export const TrackedClan: Command = {
               });
               let savedGuildConfig = null;
               if (interaction.guildId) {
-                savedGuildConfig = await tx.trackedClanGuildConfig.upsert({
-                  where: { guildId_clanTag: { guildId: interaction.guildId, clanTag: tag } },
-                  create: {
-                    guildId: interaction.guildId,
-                    clanTag: tag,
-                    clanBadge: clanBadgeInput !== null ? clanBadge : legacyFallback?.clanBadge ?? null,
-                    shortName: shortNameInput !== null ? shortName : legacyFallback?.shortName ?? null,
-                    mailChannelId: mailChannel?.id ?? legacyFallback?.mailChannelId ?? null,
-                    logChannelId: logChannel?.id ?? legacyFallback?.logChannelId ?? null,
-                    leaderChannelId: leaderChannel?.id ?? legacyFallback?.leaderChannelId ?? null,
-                    chatChannelId: chatChannel?.id ?? legacyFallback?.chatChannelId ?? null,
-                    clanRoleId: clanRole?.id ?? legacyFallback?.clanRoleId ?? null,
-                    leadRoleId: leadRole?.id ?? legacyFallback?.leadRoleId ?? null,
-                    repRoleId: clanRep?.id ?? (clearClanRep ? null : legacyFallback?.repRoleId ?? null),
-                    notifyChannelId: legacyFallback?.notifyChannelId ?? null,
-                    notifyRole: legacyFallback?.notifyRole ?? null,
-                    notifyEnabled: legacyFallback?.notifyEnabled ?? false,
-                    mailConfig: legacyFallback?.mailConfig ?? undefined,
-                    fwaPoliceDmEnabled: legacyFallback?.fwaPoliceDmEnabled ?? false,
-                    fwaPoliceLogEnabled: legacyFallback?.fwaPoliceLogEnabled ?? false,
-                  },
+                savedGuildConfig = await upsertTrackedClanGuildConfig({
+                  db: tx,
+                  guildId: interaction.guildId,
+                  clanTag: tag,
+                  legacy: legacyFallback,
                   update: {
                     ...(mailChannel ? { mailChannelId: mailChannel.id } : {}),
                     ...(logChannel ? { logChannelId: logChannel.id } : {}),

@@ -1,4 +1,24 @@
-import type { TrackedClanGuildConfig } from "@prisma/client";
+import type { Prisma, TrackedClanGuildConfig } from "@prisma/client";
+
+type ConfigWriterDb = Pick<Prisma.TransactionClient, "trackedClan" | "trackedClanGuildConfig">;
+export type TrackedClanGuildConfigPatch = Partial<Pick<
+  Prisma.TrackedClanGuildConfigUncheckedCreateInput,
+  | "mailConfig"
+  | "clanBadge"
+  | "shortName"
+  | "mailChannelId"
+  | "logChannelId"
+  | "leaderChannelId"
+  | "chatChannelId"
+  | "clanRoleId"
+  | "leadRoleId"
+  | "repRoleId"
+  | "notifyChannelId"
+  | "notifyRole"
+  | "notifyEnabled"
+  | "fwaPoliceDmEnabled"
+  | "fwaPoliceLogEnabled"
+>>;
 
 export type LegacyTrackedClanConfig = {
   tag: string;
@@ -25,6 +45,75 @@ export function requireUnambiguousLegacyGuildOwner(candidates: string[]): string
     throw new Error(owners.length === 0 ? "TB8_BACKFILL_OWNER_MISSING" : "TB8_BACKFILL_OWNER_AMBIGUOUS");
   }
   return owners[0];
+}
+
+/**
+ * Create the first scoped row with the verified owner's complete legacy state, then apply only
+ * the requested fields. Other guilds start with empty local settings and never copy Discord IDs.
+ */
+export async function upsertTrackedClanGuildConfig(input: {
+  db: ConfigWriterDb;
+  guildId: string;
+  clanTag: string;
+  legacy?: LegacyTrackedClanConfig | null;
+  update: TrackedClanGuildConfigPatch;
+}): Promise<TrackedClanGuildConfig> {
+  const configuredGuildId = String(process.env.GUILD_ID ?? "").trim();
+  let legacy = input.legacy ?? null;
+  if (
+    !Object.prototype.hasOwnProperty.call(input, "legacy") &&
+    configuredGuildId.length > 0 &&
+    configuredGuildId === input.guildId
+  ) {
+    legacy = await input.db.trackedClan.findUnique({
+      where: { tag: input.clanTag },
+      select: {
+        tag: true,
+        clanBadge: true,
+        shortName: true,
+        mailChannelId: true,
+        logChannelId: true,
+        leaderChannelId: true,
+        chatChannelId: true,
+        clanRoleId: true,
+        leadRoleId: true,
+        repRoleId: true,
+        notifyChannelId: true,
+        notifyRole: true,
+        notifyEnabled: true,
+        mailConfig: true,
+        fwaPoliceDmEnabled: true,
+        fwaPoliceLogEnabled: true,
+      },
+    });
+  }
+
+  const create: Prisma.TrackedClanGuildConfigUncheckedCreateInput = {
+    guildId: input.guildId,
+    clanTag: input.clanTag,
+    clanBadge: legacy?.clanBadge ?? null,
+    shortName: legacy?.shortName ?? null,
+    mailChannelId: legacy?.mailChannelId ?? null,
+    logChannelId: legacy?.logChannelId ?? null,
+    leaderChannelId: legacy?.leaderChannelId ?? null,
+    chatChannelId: legacy?.chatChannelId ?? null,
+    clanRoleId: legacy?.clanRoleId ?? null,
+    leadRoleId: legacy?.leadRoleId ?? null,
+    repRoleId: legacy?.repRoleId ?? null,
+    notifyChannelId: legacy?.notifyChannelId ?? null,
+    notifyRole: legacy?.notifyRole ?? null,
+    notifyEnabled: legacy?.notifyEnabled ?? false,
+    mailConfig: legacy?.mailConfig == null ? undefined : legacy.mailConfig as Prisma.InputJsonValue,
+    fwaPoliceDmEnabled: legacy?.fwaPoliceDmEnabled ?? false,
+    fwaPoliceLogEnabled: legacy?.fwaPoliceLogEnabled ?? false,
+    ...input.update,
+  };
+
+  return input.db.trackedClanGuildConfig.upsert({
+    where: { guildId_clanTag: { guildId: input.guildId, clanTag: input.clanTag } },
+    create,
+    update: input.update,
+  });
 }
 
 /** Additive compatibility reader. New guild-scoped settings win; absent rows retain legacy behavior. */
