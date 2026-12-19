@@ -48,6 +48,8 @@ export type PublicGoogleSheetPlayerLinkSyncResult = {
   missingRequiredCount: number;
   invalidTagCount: number;
   invalidDiscordUserIdCount: number;
+  conflictCount: number;
+  conflictTags: string[];
 };
 
 type ClashPerkColumnIndexes = {
@@ -130,6 +132,16 @@ function normalizeClashPerkPlayerName(input: unknown): string | null {
   return normalizePersistedPlayerName(input);
 }
 
+/** Purpose: identify links whose owner a bulk import must never change. */
+function isProtectedFromImport(link: { linkSource: string; verificationStatus: string }): boolean {
+  return (
+    link.verificationStatus === "VERIFIED" ||
+    link.verificationStatus === "REVOKED" ||
+    link.linkSource === "SELF_SERVICE" ||
+    link.linkSource === "EMBED_SELF_SERVICE"
+  );
+}
+
 export class PlayerLinkSyncService {
   /** Purpose: initialize service dependencies. */
   constructor(
@@ -154,7 +166,7 @@ export class PlayerLinkSyncService {
 
       await prisma.playerLink.upsert({
         where: { playerTag: tag },
-        update: { discordUserId: userId },
+        update: {},
         create: {
           playerTag: tag,
           discordUserId: userId,
@@ -194,6 +206,8 @@ export class PlayerLinkSyncService {
         missingRequiredCount: 0,
         invalidTagCount: 0,
         invalidDiscordUserIdCount: 0,
+        conflictCount: 0,
+        conflictTags: [],
       };
     }
 
@@ -266,12 +280,15 @@ export class PlayerLinkSyncService {
         missingRequiredCount,
         invalidTagCount,
         invalidDiscordUserIdCount,
+        conflictCount: 0,
+        conflictTags: [],
       };
     }
 
     let insertedCount = 0;
     let updatedCount = 0;
     let unchangedCount = 0;
+    const conflictTags: string[] = [];
 
     const existingRows = await prisma.playerLink.findMany({
       where: {
@@ -298,19 +315,26 @@ export class PlayerLinkSyncService {
       const existing = existingByTag.get(row.playerTag);
 
       if (!existing) {
-        await prisma.playerLink.create({
-          data: {
-            playerTag: row.playerTag,
-            discordUserId: row.discordUserId,
-            discordUsername: row.discordUsername,
-            playerName: row.playerName,
-            ...buildPlayerLinkTrustWriteData({
-              linkSource: "IMPORT_CLASHPERK",
-              verificationMethod: "IMPORT",
-              importBatchKey: buildImportBatchKey(identity),
-            }),
-          },
-        });
+        try {
+          await prisma.playerLink.create({
+            data: {
+              playerTag: row.playerTag,
+              discordUserId: row.discordUserId,
+              discordUsername: row.discordUsername,
+              playerName: row.playerName,
+              ...buildPlayerLinkTrustWriteData({
+                linkSource: "IMPORT_CLASHPERK",
+                verificationMethod: "IMPORT",
+                importBatchKey: buildImportBatchKey(identity),
+              }),
+            },
+          });
+        } catch (error) {
+          // Linked by someone else after the read above; never overwrite it.
+          if ((error as { code?: string } | null)?.code !== "P2002") throw error;
+          conflictTags.push(row.playerTag);
+          continue;
+        }
         insertedCount += 1;
         continue;
       }
@@ -328,6 +352,11 @@ export class PlayerLinkSyncService {
         String(existing.verificationMethod ?? "").trim() === "LEGACY";
 
       const isSameDiscordUserId = existingDiscordUserId === row.discordUserId;
+      // Only the owner of a protected link may change it, so a sheet never moves it.
+      if (!isSameDiscordUserId && isProtectedFromImport(existing)) {
+        conflictTags.push(row.playerTag);
+        continue;
+      }
       const isSameDiscordUsername =
         existingDiscordUsername === row.discordUsername;
       const isSamePlayerName =
@@ -368,10 +397,20 @@ export class PlayerLinkSyncService {
         );
       }
 
-      await prisma.playerLink.update({
-        where: { playerTag: row.playerTag },
+      // Conditional on what was read, so a concurrent /link verify or delete wins.
+      const updated = await prisma.playerLink.updateMany({
+        where: {
+          playerTag: row.playerTag,
+          discordUserId: existing.discordUserId,
+          linkSource: existing.linkSource,
+          verificationStatus: existing.verificationStatus,
+        },
         data: updateData,
       });
+      if (updated.count === 0) {
+        conflictTags.push(row.playerTag);
+        continue;
+      }
       updatedCount += 1;
     }
 
@@ -385,6 +424,8 @@ export class PlayerLinkSyncService {
       missingRequiredCount,
       invalidTagCount,
       invalidDiscordUserIdCount,
+      conflictCount: conflictTags.length,
+      conflictTags,
     };
   }
 
@@ -440,7 +481,7 @@ export class PlayerLinkSyncService {
         if (!tag || !userId) continue;
         await prisma.playerLink.upsert({
           where: { playerTag: tag },
-          update: { discordUserId: userId },
+          update: {},
           create: {
             playerTag: tag,
             discordUserId: userId,

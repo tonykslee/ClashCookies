@@ -3085,6 +3085,8 @@ describe("/link run", () => {
       missingRequiredCount: 1,
       invalidTagCount: 0,
       invalidDiscordUserIdCount: 0,
+      conflictCount: 22,
+      conflictTags: Array.from({ length: 22 }, (_, index) => `#TAG${index}`),
     });
 
     const interaction = makeInteraction({
@@ -3107,6 +3109,8 @@ describe("/link run", () => {
         "rows missing Tag, ID, or Username skipped: 1",
         "invalid tags skipped: 0",
         "invalid discord ids skipped: 0",
+        "conflicting links left unchanged: 22",
+        `conflicting tags: ${Array.from({ length: 20 }, (_, index) => `#TAG${index}`).join(", ")} (+2 more)`,
       ].join("\n"),
     );
   });
