@@ -74,6 +74,10 @@
     {
       "path": "prisma/migrations/20261217000000_add_tracked_clan_rep_role/migration.sql",
       "sha256": "b1f80e7d08595e04036d00d5c232ee030d6c37555f4fb5d7ff69d234ce32c1b7"
+    },
+    {
+      "path": "prisma/migrations/20261218210000_tb7_guild_local_wallets/migration.sql",
+      "sha256": "16ee7d51a28ddd9ba2cc0e73d66f8dea105f8d8bb9953c5c6eb60ef7298a4d63"
     }
   ]
 }

@@ -111,7 +111,7 @@ function formatEntryValue(entry: DuskAuditLedgerEntry): string {
   const lines = [
     `Type: ${transactionLabel(entry.transactionType)} · Amount: ${formatAmount(entry.amount)}`,
     `When: ${formatTimestamp(entry.createdAt)} · Reason: ${sanitize(entry.reason, 180)}`,
-    `Actor: ${sanitize(entry.actorDiscordUserId, 80)} · Source: ${sanitize(entry.sourceEventType, 64)}:${sanitize(entry.sourceEventId, 120)}`,
+    `Actor identity: ${sanitize(entry.actorIdentityId, 80)} · Source: ${sanitize(entry.sourceEventType, 64)}:${sanitize(entry.sourceEventId, 120)}`,
     `Policy: ${sanitize(entry.policyVersion, 64)} · Original: ${sanitize(entry.reversalOfId, 80)}`,
     `Reversal(s): ${sanitize(entry.reversals.map((reversal) => reversal.id).join(", "), 160)}`,
   ];
@@ -240,11 +240,11 @@ function buildReversalValue(request: DuskAuditReversalRequest): string {
       `Status: ${resolution ? resolution.resolutionType : "PENDING"}`,
       `Requested: ${formatAmount(request.requestedAmount)} · Created: ${formatTimestamp(request.createdAt)}`,
       `Reason: ${sanitize(request.reason, 180)}`,
-      `Requesting actor: ${sanitize(request.actorDiscordUserId, 80)}`,
+      `Requesting actor identity: ${sanitize(request.actorIdentityId, 80)}`,
       `Original: ${sanitize(request.originalEntryId, 80)} · Amount: ${formatAmount(request.originalEntry.amount)} · ${formatTimestamp(request.originalEntry.createdAt)}`,
       `Original reason: ${sanitize(request.originalEntry.reason, 150)} · Source: ${sanitize(request.sourceEventType, 64)}:${sanitize(request.sourceEventId, 120)}`,
       resolution
-        ? `Reviewing actor: ${sanitize(resolution.actorDiscordUserId, 80)} · Reviewed: ${formatTimestamp(resolution.createdAt)} · Review reason: ${sanitize(resolution.reason, 150)}`
+        ? `Reviewing actor identity: ${sanitize(resolution.actorIdentityId, 80)} · Reviewed: ${formatTimestamp(resolution.createdAt)} · Review reason: ${sanitize(resolution.reason, 150)}`
         : "Reviewing actor: — · Reviewed: —",
       `Resolution entry: ${sanitize(resolution?.resolutionEntryId, 80)}`,
     ].join("\n"),
@@ -287,7 +287,7 @@ function buildSourceEmbed(member: AuditMember, detail: DuskSourceEventAudit): Em
         .slice(0, 8)
         .map(
           (claim) =>
-            `${sanitize(claim.id, 80)} · wallet: ${claim.walletId === detail.entry.walletId ? "target member" : "other wallet (not displayed)"} · entry: ${sanitize(claim.ledgerEntryId, 80)} · beneficiary: ${sanitize(claim.beneficiaryKey, 100)} · ${formatTimestamp(claim.createdAt)}`,
+            `${sanitize(claim.id, 80)} · wallet: ${claim.walletId === detail.entry.walletId ? "target member" : "other wallet (not displayed)"} · entry: ${sanitize(claim.ledgerEntryId, 80)} · beneficiary identity: ${sanitize(claim.beneficiaryIdentityId, 100)} · ${formatTimestamp(claim.createdAt)}`,
         )
         .join("\n")
     : "No source-event claims are available.";
@@ -333,8 +333,8 @@ function buildSourceEmbed(member: AuditMember, detail: DuskSourceEventAudit): Em
           : "UNKNOWN — no stored policy version row is available.",
       },
       {
-        name: "Ledger attribution metadata",
-        value: safeJson(detail.entry.attribution),
+        name: "Responsible guild",
+        value: sanitize(detail.sourceEvent?.responsibleGuildId ?? detail.entry.guildId, 80),
       },
   ]);
   return embed;
@@ -986,7 +986,7 @@ async function runDuskAdminMutation(
     } else {
       const reversalRequestId = interaction.options.getString("request", true);
       const action = interaction.options.getString("action", true);
-      const request = await duskLedgerService.getReversalRequest(target.id, reversalRequestId);
+      const request = await duskLedgerService.getReversalRequest(interaction.guildId!, target.id, reversalRequestId);
       if (!request) {
         await interaction.reply({
           content: "That reversal request was not found for the verified target member.",
@@ -1092,6 +1092,7 @@ async function runDuskAdminMutation(
         const actorDiscordUserId = interaction.user.id;
         if (draft.kind === "adjust") {
           result = await duskLedgerService.recordCorrection({
+            guildId: interaction.guildId!,
             discordUserId: draft.targetId,
             amount: draft.amount,
             sourceEventType: draft.sourceEventType,
@@ -1099,10 +1100,10 @@ async function runDuskAdminMutation(
             idempotencyKey: draft.idempotencyKey,
             reason: draft.reason,
             actorDiscordUserId,
-            attribution: { guildId: interaction.guildId, command: "dusk-admin adjust" },
           });
         } else if (draft.kind === "reverse") {
           result = await duskLedgerService.reverse({
+            guildId: interaction.guildId!,
             discordUserId: draft.targetId,
             originalEntryId: draft.originalEntryId,
             sourceEventType: draft.sourceEventType,
@@ -1110,10 +1111,10 @@ async function runDuskAdminMutation(
             idempotencyKey: draft.idempotencyKey,
             reason: draft.reason,
             actorDiscordUserId,
-            attribution: { guildId: interaction.guildId, command: "dusk-admin reverse" },
           });
         } else {
           result = await duskLedgerService.resolvePendingReversal({
+            guildId: interaction.guildId!,
             discordUserId: draft.targetId,
             reversalRequestId: draft.reversalRequestId,
             resolutionType: draft.resolutionType,
@@ -1260,10 +1261,10 @@ export const DuskAdmin: Command = {
 
     try {
       const [balance, lifetimeEarned, recentPage, reversalRequests] = await Promise.all([
-        duskLedgerService.getBalance(target.id),
-        duskLedgerService.getLifetimeEarned(target.id),
-        duskLedgerService.listAuditEntryPage(target.id, null, RECENT_ENTRY_LIMIT),
-        duskLedgerService.listReversalRequests(target.id, 50),
+        duskLedgerService.getBalance(guildId, target.id),
+        duskLedgerService.getLifetimeEarned(guildId, target.id),
+        duskLedgerService.listAuditEntryPage(guildId, target.id, null, RECENT_ENTRY_LIMIT),
+        duskLedgerService.listReversalRequests(guildId, target.id, 50),
       ]);
 
       let historyPages: DuskAuditEntryPage[] = [];
@@ -1292,7 +1293,7 @@ export const DuskAdmin: Command = {
       const renderHistory = async (component?: ButtonInteraction): Promise<void> => {
         view = "history";
         if (historyPages.length === 0) {
-          historyPages.push(await duskLedgerService.listAuditEntryPage(target.id, null, AUDIT_PAGE_SIZE));
+          historyPages.push(await duskLedgerService.listAuditEntryPage(guildId, target.id, null, AUDIT_PAGE_SIZE));
         }
         const page = historyPages.at(-1)!;
         const payload = {
@@ -1321,7 +1322,7 @@ export const DuskAdmin: Command = {
       const renderSource = async (component: StringSelectMenuInteraction): Promise<void> => {
         const entryId = component.values[0];
         if (!entryId) return;
-        const detail = await duskLedgerService.getSourceEventAudit(target.id, entryId, guildId);
+        const detail = await duskLedgerService.getSourceEventAudit(guildId, target.id, entryId);
         if (!detail) {
           await component.reply({
             content: "That transaction's source detail is unavailable.",
@@ -1375,7 +1376,7 @@ export const DuskAdmin: Command = {
           } else if (component.customId === `${prefix}:older` && view === "history") {
             const current = historyPages.at(-1);
             if (current?.hasMore && current.nextCursor && historyPages.length < MAX_HISTORY_PAGES) {
-              historyPages.push(await duskLedgerService.listAuditEntryPage(target.id, current.nextCursor, AUDIT_PAGE_SIZE));
+              historyPages.push(await duskLedgerService.listAuditEntryPage(guildId, target.id, current.nextCursor, AUDIT_PAGE_SIZE));
             }
             await renderHistory(component);
           } else if (component.customId === `${prefix}:newer` && view === "history") {

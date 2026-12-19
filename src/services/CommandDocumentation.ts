@@ -1108,7 +1108,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
     details: [
       "`/force sync data` refreshes live points.fwafarm data into `ClanPointsSync` for the current war when possible.",
       "`/force sync mail` validates supplied mail references against the current-channel active-war identity before writing `WarMailLifecycle`, and still repairs notify references in `ClanPostedMessage`. Lifecycle ownership follows the full active-war identity (war start time + opponent when available), not `warId` alone.",
-      "`/force sync warid` is a DB repair tool for `CurrentWar` and `ClanWarHistory` only.",
+      "`/force sync warid` is disabled because no safe repair contract is established; it refuses without database writes. Normal polling and archival continue to own war identity creation.",
       "`/force refresh heatmapref` rebuilds `HeatMapRef` from persisted FWA WarMembers data, and is the manual repair path for the automatic cycle job. A blocked rebuild preserves existing rows and reports zero rows written plus the retained-row count.",
       "`/force mail update` first reconciles active-war lifecycle tracking (marking definitively missing references as DELETED), then refreshes existing sent war-mail in place and re-attaches it to the 20-minute refresh loop when valid.",
       "`/force poll war-events` runs the real war-event poll + refresh pipeline immediately.",
@@ -1119,8 +1119,6 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "/force sync data tag:2QG2C08UP datapoint:points",
       "/force sync mail tag:2QG2C08UP message-type:mail message-id:1234567890123456789",
       "/force sync mail tag:2QG2C08UP message-type:notify:war start message-id:1234567890123456789",
-      "/force sync warid table:currentwar tag:2QG2C08UP",
-      "/force sync warid table:clanwarhistory tag:2QG2C08UP set-war-id:1001274",
       "/force refresh heatmapref",
       "/force poll war-events",
       "/force mail update tag:2QG2C08UP",

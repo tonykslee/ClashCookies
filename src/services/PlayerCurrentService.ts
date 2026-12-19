@@ -242,7 +242,14 @@ function applyMissingFields(
   if (target.currentWeightMeasuredAt === null && currentWeightMeasuredAt !== null) target.currentWeightMeasuredAt = currentWeightMeasuredAt;
   if (target.achievementsJson === null && achievementsJson !== null) target.achievementsJson = achievementsJson;
   if (target.lastSeenAt === null && lastSeenAt !== null) target.lastSeenAt = lastSeenAt;
-  if (target.lastFetchedAt === null && lastFetchedAt !== null) target.lastFetchedAt = lastFetchedAt;
+  // lastFetchedAt is the timestamp for an authoritative live PlayerCurrent
+  // observation. Never let a catalog or Todo fallback timestamp inherit that
+  // provenance when hydrating a partially populated live row.
+  if (
+    target.lastFetchedAt === null &&
+    lastFetchedAt !== null &&
+    !isAuthoritativeLivePlayerCurrentSource(target.lastSource)
+  ) target.lastFetchedAt = lastFetchedAt;
   if (target.lastSource === null && lastSource !== null) target.lastSource = lastSource;
   if (target.source === "missing" && sourceLabel !== "missing") {
     target.source = sourceLabel;

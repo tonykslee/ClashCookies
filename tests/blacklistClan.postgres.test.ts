@@ -1,14 +1,39 @@
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { prisma } from "../src/prisma";
 import { blacklistClanService } from "../src/services/BlacklistClanService";
 
 /**
  * Real PostgreSQL concurrency checks for the confirmed-blacklist registration fence. Skipped unless
- * BLACKLIST_REGISTRY_PG_TEST_URL names a disposable database that already has the Prisma schema:
+ * BLACKLIST_REGISTRY_PG_TEST_URL names a loopback database matching
+ * `blacklist_registry_test[_suffix]`, marked `clashcookies:disposable-test-database`,
+ * that already has the Prisma schema:
+ *   psql -d <database> -c "COMMENT ON DATABASE <database> IS 'clashcookies:disposable-test-database'"
  *   DATABASE_URL=<url> npx prisma db push --skip-generate
  *   BLACKLIST_REGISTRY_PG_TEST_URL=<url> npx vitest run tests/blacklistClan.postgres.test.ts
+ * The suite verifies this database marker before making any fixture changes.
  */
 const databaseUrl = process.env.BLACKLIST_REGISTRY_PG_TEST_URL;
+const expectedTimezone = process.env.BLACKLIST_REGISTRY_EXPECTED_TIMEZONE;
+function assertDisposableBlacklistDatabaseUrl(value: string): string {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error("Refusing blacklist PostgreSQL tests: database URL is invalid");
+  }
+  const databaseName = url.pathname.slice(1);
+  if (
+    (url.protocol !== "postgresql:" && url.protocol !== "postgres:") ||
+    !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) ||
+    url.search !== "" ||
+    url.hash !== "" ||
+    !/^blacklist_registry_test(?:_[a-z0-9]+)?$/.test(databaseName)
+  ) {
+    throw new Error("Refusing blacklist PostgreSQL tests: URL must target a dedicated loopback blacklist_registry_test database");
+  }
+  return databaseName;
+}
+const expectedDatabaseName = databaseUrl ? assertDisposableBlacklistDatabaseUrl(databaseUrl) : null;
 if (databaseUrl) process.env.DATABASE_URL = databaseUrl;
 
 const OUR_TAG = "#2QG2C08UP";
@@ -44,8 +69,36 @@ const register = () =>
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe.skipIf(!databaseUrl)("confirmed blacklist registration against real PostgreSQL", () => {
+  beforeAll(async () => {
+    const [database] = await prisma.$queryRaw<Array<{ databaseName: string; schemaName: string; marker: string | null }>>`
+      SELECT current_database() AS "databaseName",
+             current_schema() AS "schemaName",
+             pg_catalog.shobj_description(oid, 'pg_database') AS marker
+      FROM pg_catalog.pg_database
+      WHERE datname = current_database()`;
+    if (
+      database?.databaseName !== expectedDatabaseName ||
+      database?.schemaName !== "public" ||
+      database?.marker !== "clashcookies:disposable-test-database"
+    ) {
+      throw new Error(
+        `Refusing blacklist PostgreSQL tests: connected database identity is not the requested disposable target (${database?.databaseName ?? "<unknown>"})`,
+      );
+    }
+    if (expectedTimezone) {
+      const [session] = await prisma.$queryRaw<Array<{ timezone: string }>>`
+        SELECT current_setting('TimeZone') AS timezone
+      `;
+      if (session?.timezone !== expectedTimezone) {
+        throw new Error(
+          `Expected PostgreSQL session timezone ${expectedTimezone}, got ${session?.timezone ?? "<unknown>"}`,
+        );
+      }
+    }
+  });
+
   beforeEach(async () => {
-    await prisma.blacklistClan.deleteMany({});
+    await prisma.blacklistClan.deleteMany({ where: { clanTag: OPPONENT_TAG } });
     await prisma.currentWar.deleteMany({ where: { clanTag: OUR_TAG } });
   });
   afterAll(async () => {

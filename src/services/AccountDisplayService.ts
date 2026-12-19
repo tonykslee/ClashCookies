@@ -6,6 +6,7 @@ import {
 } from "../helper/townHallEmoji";
 import { buildAccountsRows, type AccountRow } from "./AccountRowsService";
 import { listTrackedClanRepBadgesForPlayerTags } from "./TrackedClanRepService";
+import { observationFreshness } from "./api/freshness";
 
 export type AccountDisplayEmojiMap = TownHallEmojiMap;
 
@@ -65,17 +66,39 @@ function buildPlayerProfileMarkdownLink(playerName: string | null, playerTag: st
   return `[${label}](<https://link.clashofclans.com/en/?action=OpenPlayerProfile&tag=${encodedTag}>)`;
 }
 
+function formatClanObservationAge(entry: AccountDisplayRow, now = new Date()): string {
+  const observedAt = entry.observedAt?.clan;
+  const observedAtMs = observedAt?.getTime() ?? NaN;
+  const freshness = observationFreshness(observedAt, now);
+  if (freshness.status === "unknown" || !observedAt || !Number.isFinite(observedAtMs)) {
+    return entry.clanState === "no_clan" ? "No clan · UNKNOWN" : "Clan UNKNOWN";
+  }
+  const ageMs = now.getTime() - observedAtMs;
+  const age = ageMs < 60_000
+    ? "<1m"
+    : ageMs < 60 * 60_000
+      ? `${Math.floor(ageMs / 60_000)}m`
+      : ageMs < 24 * 60 * 60_000
+        ? `${Math.floor(ageMs / (60 * 60_000))}h`
+        : `${Math.floor(ageMs / (24 * 60 * 60_000))}d`;
+  const stale = freshness.status === "stale";
+  if (entry.clanState === "no_clan") return `No clan · ${stale ? "stale " : ""}${age}`;
+  return `Clan ${stale ? "stale " : ""}${age}`;
+}
+
 /** Purpose: render one account display row exactly as the /accounts command currently formats it. */
 export function buildAccountDisplayRowText(
   entry: AccountDisplayRow,
   townHallEmojiByLevel: AccountDisplayEmojiMap,
+  options: { includeClanObservationAge?: boolean } = {},
 ): string {
   const crown = entry.clanRole ? " :crown:" : "";
   const playerLink = buildPlayerProfileMarkdownLink(entry.name, entry.tag);
   const badgePrefix =
     entry.repBadgeTokens.length > 0 ? `${entry.repBadgeTokens.join(" ")} ` : "";
   const tenureSuffix = entry.tenureLabel ? ` · ${entry.tenureLabel}` : "";
-  return `${badgePrefix}${renderTownHallIcon(entry.townHall, townHallEmojiByLevel)} ${playerLink}${crown} \`${entry.tag}\` - ${formatCompactWeightK(entry.weight)}${tenureSuffix}`;
+  const clanAgeSuffix = options.includeClanObservationAge ? ` · ${formatClanObservationAge(entry)}` : "";
+  return `${badgePrefix}${renderTownHallIcon(entry.townHall, townHallEmojiByLevel)} ${playerLink}${crown} \`${entry.tag}\` - ${formatCompactWeightK(entry.weight)}${tenureSuffix}${clanAgeSuffix}`;
 }
 
 /** Purpose: combine canonical persisted account rows with display-only rep badge tokens. */
@@ -83,6 +106,7 @@ export async function buildAccountDisplayRows(input: {
   guildId: string;
   linkedNameByTag: Map<string, string>;
   tags: string[];
+  includeObservations?: boolean;
 }): Promise<AccountDisplayRow[]> {
   const [accountRows, repBadgeTokensByTag] = await Promise.all([
     buildAccountsRows(input),

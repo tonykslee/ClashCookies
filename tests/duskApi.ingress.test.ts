@@ -17,6 +17,7 @@ const { runChecks, scanForLeaks, reviewReport, fetchAllLayouts } = require("../s
 const ROOT = process.cwd();
 const read = (path: string) => readFileSync(join(ROOT, path), "utf8");
 const KEY = "synthetic-ingress-key-0123456789abcdef";
+const BLACKLIST_KEY = "B".repeat(43);
 const NOW = new Date("2026-12-11T00:00:00.000Z");
 const ID = "123456789012345678";
 const caddyBin = process.env.CADDY_BIN || findOnPath("caddy");
@@ -46,8 +47,10 @@ describe("ingress configuration contract", () => {
 
   it("forwards exactly the allowlisted read-only routes and answers everything else itself", () => {
     expect(caddyfile).toContain(
-      "@api path_regexp ^/api/v1/(commands|fwa/layouts|members/me|clans|rosters|fwa/weight-health|clans/[A-Za-z0-9]+/members|rosters/[A-Za-z0-9_-]+|cwl/clans/[A-Za-z0-9]+/(rotation|round|participants))$",
+      "@api path_regexp ^/api/v1/(commands|fwa/layouts|members/me|clans|rosters|fwa/weight-health|fwa/blacklist-clans|clans/[A-Za-z0-9]+/members|rosters/[A-Za-z0-9_-]+|cwl/clans/[A-Za-z0-9]+/(rotation|round|participants))$",
     );
+    expect(caddyfile).toContain("@blacklistRegistry path /api/v1/fwa/blacklist-clans");
+    expect(caddyfile).toContain("vars @blacklistRegistry route_label blacklist_clans");
     expect(caddyfile.match(/reverse_proxy/g)).toHaveLength(1);
     expect(caddyfile).toMatch(/handle \{\s+error "not found" 404/);
     expect(caddyfile).not.toMatch(/healthz|metrics|8080|2019:|5432/);
@@ -154,7 +157,7 @@ describe("interactive API documentation contract", () => {
     expect(html).not.toMatch(/https?:\/\/|<script>|onload=|style=/);
     expect(html.match(/(?:src|href)="([^"]+)"/g)?.every((attribute) => /="\/docs\//.test(attribute))).toBe(true);
     // Only the bundled Swagger UI release's own text mentions other hosts; the bundle makes none by default.
-    expect(relative(ROOT, docsDir)).toBe("ops/ingress/docs");
+    expect(relative(ROOT, docsDir).replace(/\\/g, "/")).toBe("ops/ingress/docs");
   });
 
   it("documents member context without exposing a browser credential prompt or Try it out", async () => {
@@ -175,6 +178,7 @@ describe("interactive API documentation contract", () => {
       "/api/v1/clans/{tag}/members", "/api/v1/rosters", "/api/v1/rosters/{id}",
       "/api/v1/cwl/clans/{tag}/rotation", "/api/v1/cwl/clans/{tag}/round", "/api/v1/cwl/clans/{tag}/participants",
       "/api/v1/fwa/weight-health",
+      "/api/v1/fwa/blacklist-clans",
     ]) {
       expect(settings.spec.paths[path].get.security).toEqual([]);
       expect(allow(path, "get")).toBe(false);
@@ -184,6 +188,8 @@ describe("interactive API documentation contract", () => {
     expect(allow("/api/v1/commands", "get")).toBe(true);
     expect(allow("/api/v1/fwa/layouts", "get")).toBe(true);
     expect(allow("/api/v1/fwa/weight-health", "get")).toBe(false);
+    expect(allow("/api/v1/fwa/blacklist-clans", "get")).toBe(false);
+    expect(settings.spec.components.securitySchemes).not.toHaveProperty("blacklistRegistryKey");
   });
 });
 
@@ -396,6 +402,7 @@ describe("real API with hostile stored data, checked through the external script
     persistent?: boolean;
     rows?: ReturnType<typeof hostileRows>;
     memberContext?: DuskApiDependencies["memberContext"];
+    blacklistRegistryKey?: string;
   } = {}) {
     const rows = options.rows ?? hostileRows();
     type Where = { Townhall?: number; Type?: string };
@@ -409,6 +416,8 @@ describe("real API with hostile stored data, checked through the external script
     const service = new FwaLayoutService({ db: db as never });
     const server = createDuskApiServer({
       keys: [KEY], commands: Commands, layoutsReader: service, memberContext: options.memberContext,
+      blacklistRegistryKey: options.blacklistRegistryKey,
+      blacklistRegistryReader: { listSnapshotRows: async () => [] },
       now: () => NOW, recordRequest: () => { upstreamHits += 1; },
     });
     (options.persistent ? persistent : servers).push(server);
@@ -592,6 +601,7 @@ describe("real API with hostile stored data, checked through the external script
     beforeAll(async () => {
       apiPort = await serveApi({
         persistent: true,
+        blacklistRegistryKey: BLACKLIST_KEY,
         memberContext: {
           config: memberConfig,
           readers: {
@@ -623,6 +633,20 @@ describe("real API with hostile stored data, checked through the external script
       expect((await ingress("/api/v1/fwa/layouts?townhall=18&limit=1")).status).toBe(200);
       expect((await ingress("/api/v1/commands", { key: null })).status).toBe(401);
       expect((await ingress("/api/v1/commands", { key: "x".repeat(40) })).status).toBe(401);
+      expect((await ingress("/api/v1/fwa/blacklist-clans")).status).toBe(401);
+      expect((await ingress("/api/v1/fwa/blacklist-clans", { key: KEY })).status).toBe(401);
+      log.length = 0;
+      const registry = await ingress("/api/v1/fwa/blacklist-clans", { key: BLACKLIST_KEY });
+      expect(registry.status).toBe(200);
+      expect(JSON.parse(registry.text)).toMatchObject({ complete: true, clans: [] });
+      expect(registry.headers["cache-control"]).toBe("no-store");
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const registryLogs = log.join("");
+      expect(registryLogs).not.toContain(BLACKLIST_KEY);
+      expect(registryLogs).not.toMatch(/Authorization|request_id=/i);
+      const routeLabels = registryLogs.split("\n").filter((line) => line.includes("handled request")).map((line) => JSON.parse(line).route ?? null);
+      expect(routeLabels.filter(Boolean)).toEqual(["blacklist_clans"]);
+      expect((await ingress("/api/v1/fwa/blacklist-clans/", { key: BLACKLIST_KEY })).status).toBe(404);
       expect((await ingress("/api/v1/fwa/layouts?bogus=1")).status).toBe(400);
       const before = upstreamHits;
       const member = await ingress("/api/v1/members/me");

@@ -5,33 +5,55 @@ const { isBuiltin } = require("node:module");
 const { relative, resolve } = require("node:path");
 const ts = require("typescript");
 
-function databaseRequired(changed, roots, readSource = (file) => readFileSync(file, "utf8")) {
-  const config = ts.readConfigFile("tsconfig.json", ts.sys.readFile);
-  if (config.error || !roots.length || !changed.length) return true;
-  const { options, errors } = ts.parseJsonConfigFileContent(config.config, ts.sys, ".");
-  if (errors.length) return true;
+/** The project's compiler options for module resolution, or null when they cannot be established. */
+function compilerOptions(root) {
+  const config = ts.readConfigFile(resolve(root, "tsconfig.json"), ts.sys.readFile);
+  if (config.error) return null;
+  const { options, errors } = ts.parseJsonConfigFileContent(config.config, ts.sys, root);
+  return errors.length ? null : options;
+}
+
+/** The literal module references of one file, and whether it also has computed ones. */
+function literalImports(file, readSource) {
+  const source = ts.createSourceFile(file, readSource(file), ts.ScriptTarget.Latest, true);
+  if (source.parseDiagnostics.length) throw new Error("unparseable TypeScript");
+  const modules = ts.preProcessFile(source.text, true, true).importedFiles.map((item) => item.fileName);
+  let dynamic = false;
+  function checkDynamic(node) {
+    if (ts.isCallExpression(node) &&
+        (node.expression.kind === ts.SyntaxKind.ImportKeyword || node.expression.getText(source) === "require") &&
+        (!node.arguments.length || !ts.isStringLiteralLike(node.arguments[0]))) {
+      dynamic = true;
+    }
+    ts.forEachChild(node, checkDynamic);
+  }
+  checkDynamic(source);
+  return { source, modules, dynamic };
+}
+
+/** The literal module references of one file. Throws when they cannot all be known statically. */
+function staticImports(file, readSource) {
+  const result = literalImports(file, readSource);
+  if (result.dynamic) throw new Error("dynamic module reference");
+  return result;
+}
+
+function databaseRequired(
+  changed,
+  roots,
+  readSource = (file) => readFileSync(file, "utf8"),
+  { persistenceHeuristic = true } = {},
+) {
+  const options = compilerOptions(".");
+  if (!options || !roots.length || !changed.length) return true;
 
   const pending = roots.map((file) => resolve(file));
   const visited = new Set();
   const changedFiles = new Set(changed.map((file) => resolve(file)));
-  const inspect = (file) => {
-    const source = ts.createSourceFile(file, readSource(file), ts.ScriptTarget.Latest, true);
-    if (source.parseDiagnostics.length) throw new Error("unparseable TypeScript");
-    const modules = ts.preProcessFile(source.text, true, true).importedFiles.map((item) => item.fileName);
-    function checkDynamic(node) {
-      if (ts.isCallExpression(node) &&
-          (node.expression.kind === ts.SyntaxKind.ImportKeyword || node.expression.getText(source) === "require") &&
-          (!node.arguments.length || !ts.isStringLiteralLike(node.arguments[0]))) {
-        throw new Error("dynamic module reference");
-      }
-      ts.forEachChild(node, checkDynamic);
-    }
-    checkDynamic(source);
-    return modules;
-  };
+  const inspect = (file) => staticImports(file, readSource).modules;
 
   // New persistence paths may precede their dedicated DB regressions.
-  for (const file of changedFiles) {
+  for (const file of persistenceHeuristic ? changedFiles : []) {
     if (!/\.[cm]?tsx?$/.test(file)) continue;
     const imports = inspect(file);
     if (imports.some((name) => /(?:^|[/@])(?:prisma|postgres|database|db|pg)(?:[/.-]|$)/i.test(name))) return true;
@@ -58,17 +80,38 @@ function gitPaths(args) {
   return execFileSync("git", args, { encoding: "utf8" }).split("\0").filter(Boolean);
 }
 
+/**
+ * Whether a change can alter the outcome of a PostgreSQL scenario step: it touches a real-database suite, the
+ * guard that runs before it, or anything either imports. Every other input of that step is a high-risk path,
+ * which the path classifier already sends to the full profile.
+ */
+function postgresScenariosRequired(changed, roots, readSource) {
+  return databaseRequired(changed, roots, readSource, { persistenceHeuristic: false });
+}
+
+const POSTGRES_SCENARIO_ROOTS = [
+  "tests/*.postgres.test.ts",
+  "tests/*.postgres.integration.test.ts",
+  "tests/setup/databaseGuard.ts",
+];
+
 if (require.main === module) {
   try {
-    const [base, head] = process.argv.slice(2);
+    const args = process.argv.slice(2);
+    const scenarios = args[0] === "--postgres-scenarios";
+    const [base, head] = scenarios ? args.slice(1) : args;
     if (![base, head].every((sha) => /^[0-9a-f]{40}$/.test(sha ?? ""))) throw new Error("invalid range");
     const changed = gitPaths(["diff", "--name-only", "--no-renames", "-z", base, head]);
-    const roots = gitPaths(["ls-files", "-z", "tests/*.postgres.test.ts", "tests/cwlEventInstance.migration.test.ts"]);
-    console.log(databaseRequired(changed, roots));
+    const roots = gitPaths(["ls-files", "-z", ...(scenarios
+      ? POSTGRES_SCENARIO_ROOTS
+      : ["tests/*.postgres.test.ts", "tests/cwlEventInstance.migration.test.ts"])]);
+    console.log(scenarios ? postgresScenariosRequired(changed, roots) : databaseRequired(changed, roots));
   } catch {
     console.error("Unable to establish DB dependency coverage; running the physical PostgreSQL suite.");
     console.log(true);
   }
 }
 
-module.exports = { databaseRequired };
+module.exports = {
+  databaseRequired, postgresScenariosRequired, POSTGRES_SCENARIO_ROOTS, compilerOptions, staticImports, literalImports,
+};

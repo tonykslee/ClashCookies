@@ -3,7 +3,7 @@
   "info": {
     "title": "Dusk REST API",
     "version": "1.0.0",
-    "description": "Read-only, server-to-server API for Dusk. Never call it from a browser: the credential must stay on your server. No CORS headers are sent."
+    "description": "Read-only Dusk API. General credentials stay server-side; the dedicated blacklist registry credential is for a privileged browser userscript runtime only and never belongs in page JavaScript or page storage. No CORS headers are sent."
   },
   "servers": [
     {
@@ -615,8 +615,8 @@
                                 "tag": "#PQLG0289",
                                 "name": "Synthetic Dawn",
                                 "freshness": {
-                                  "status": "unknown",
-                                  "observedAt": null
+                                  "status": "fresh",
+                                  "observedAt": "2026-12-12T17:00:00.000Z"
                                 }
                               },
                               "effectiveWeight": 172000,
@@ -645,8 +645,8 @@
                                 "tag": null,
                                 "name": null,
                                 "freshness": {
-                                  "status": "unknown",
-                                  "observedAt": null
+                                  "status": "stale",
+                                  "observedAt": "2026-12-11T18:00:00.000Z"
                                 }
                               },
                               "effectiveWeight": null,
@@ -1849,6 +1849,74 @@
           }
         ]
       }
+    },
+    "/api/v1/fwa/blacklist-clans": {
+      "get": {
+        "operationId": "readBlacklistRegistrySnapshot",
+        "summary": "Complete blacklist registry snapshot",
+        "description": "One complete, single-read snapshot of active and inactive BlacklistClan rows, normalized and sorted by tag. No filters or pagination. More than 5,000 rows, a serialized response above 1 MiB, malformed evidence, timeout, or any failure returns an error and never a partial snapshot; consumers must treat an unsuccessful request as UNKNOWN, not absent. registeredAt is the Dusk registry row creation date, not the official FWA blacklist-added date. firstObservedAt and lastObservedAt are evidence observation dates.",
+        "responses": {
+          "200": {
+            "description": "Complete registry snapshot",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BlacklistRegistryResponse"
+                },
+                "example": {
+                  "apiVersion": "v1",
+                  "snapshotObservedAt": "2026-12-18T12:00:00.000Z",
+                  "complete": true,
+                  "clans": [
+                    {
+                      "tag": "#PYLQ0289",
+                      "active": true,
+                      "registeredAt": "2026-05-20T12:00:00.000Z",
+                      "firstObservedAt": "2026-05-19T18:00:00.000Z",
+                      "lastObservedAt": "2026-12-17T18:00:00.000Z",
+                      "source": "confirmed_war"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          }
+        },
+        "security": [
+          {
+            "blacklistRegistryKey": []
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -1880,6 +1948,11 @@
         "in": "header",
         "name": "Dusk-Identity",
         "description": "Fresh signed delegation with scope `fwa-weight-health:read:member`; the independent weight-health role allowlist is checked on every request."
+      },
+      "blacklistRegistryKey": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Dedicated revocable read credential accepted only for the blacklist registry snapshot route. Keep it in private Tampermonkey runtime storage; never expose it to the page DOM, page JavaScript, page storage, or userscript source. It is not a general Dusk API or member credential."
       }
     },
     "headers": {
@@ -4118,6 +4191,79 @@
             "type": [
               "string",
               "null"
+            ]
+          }
+        }
+      },
+      "BlacklistRegistryResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "apiVersion",
+          "snapshotObservedAt",
+          "complete",
+          "clans"
+        ],
+        "properties": {
+          "apiVersion": {
+            "const": "v1"
+          },
+          "snapshotObservedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Time the complete database read was observed."
+          },
+          "complete": {
+            "const": true,
+            "description": "Present only with a successful, complete snapshot."
+          },
+          "clans": {
+            "type": "array",
+            "maxItems": 5000,
+            "items": {
+              "$ref": "#/components/schemas/BlacklistRegistryClan"
+            }
+          }
+        }
+      },
+      "BlacklistRegistryClan": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "tag",
+          "active",
+          "registeredAt",
+          "firstObservedAt",
+          "lastObservedAt",
+          "source"
+        ],
+        "properties": {
+          "tag": {
+            "type": "string",
+            "pattern": "^#[0289PYLQGRJCUV]{4,15}$"
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "registeredAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "BlacklistClan row creation date; not the official FWA blacklist-added date."
+          },
+          "firstObservedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lastObservedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "confirmed_war",
+              "manual_or_bulk",
+              "other"
             ]
           }
         }

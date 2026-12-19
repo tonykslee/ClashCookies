@@ -35,9 +35,11 @@ Signed-in guests may read their own canonical links, including verified profiles
 | `links.nextCursor` | On an available page, a cursor means more rows and null marks the end. Continue even if the current page returned no readable accounts. |
 | `links.profilesStatus: "unavailable"` | Profile hydration failed. When link evidence was available, the accounts and trust fields remain usable with `profile: null`. |
 | Profile fields missing | The read completed and the missing fields have no usable persisted evidence. `clan.status` distinguishes observed clanlessness from unknown. |
-| `fresh`, `stale`, `unknown` | The six-hour cutoff applies only when the timestamp belongs to the selected field. Mixed PlayerCurrent data, activity clan fallback and weight retained during a roster refresh can have an unknown date even when the value is available. Clan freshness describes the membership observation. |
+| `fresh`, `stale`, `unknown` | The six-hour cutoff applies only when the timestamp belongs to the selected field. Clan freshness uses the selected tracked FWA roster's `sourceSyncedAt`, or an authoritative live `PlayerCurrent` observation's `lastFetchedAt` when that live observation supplies the selected clan tag or confirms clanlessness. Fallback or mixed-field clan evidence without its own timestamp remains `unknown`. Weight retained during a roster refresh can also have an unknown date even when the value is available. |
 | `weightFreshness.status: "withheld"` | The signed-in subject lacks token-verified ownership, so effective weight is omitted as a null value. |
 | `401`, `429`, `503`, `504` | Authentication failed, caller limit reached, service unavailable, or deadline exceeded. Treat the context as unavailable. |
+
+The clan `freshness` value now includes `observedAt` for supported authoritative live PlayerCurrent membership observations, including confirmed clanlessness. This is a response-semantics correction; the response shape, authorization, and OpenAPI schema are unchanged.
 
 `ownershipVerified` requires Dusk's `PLAYER_API_TOKEN` verification, a recorded timestamp and the current subject as verifier. `trustTier` and `verificationStatus` describe the stored link. Tag-only, trusted, imported, legacy and revoked link evidence never substitutes for the subject's ownership verification. Effective weight uses Dusk's existing account-row rules. It is separate from the weight submitted for a website CWL signup. Escape names and other response strings as text when rendering.
 

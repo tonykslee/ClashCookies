@@ -7,25 +7,25 @@ import { duskLedgerService } from "../src/services/DuskLedgerService";
 function makeEntry(overrides: Record<string, unknown> = {}) {
   return {
     id: "entry-1",
-    walletId: "discord-1",
+    guildId: "guild-1",
+    walletId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
     amount: 10,
     transactionType: "EARNING",
     beneficiaryMode: "SINGLE_RECIPIENT",
-    beneficiaryKey: null,
+    beneficiaryIdentityId: null,
     sourceEventType: "test",
     sourceEventId: "event-1",
     idempotencyKey: "request-1",
-    attribution: null,
     policyVersion: "draft",
     reason: "verified work",
-    actorDiscordUserId: null,
+    actorIdentityId: null,
     reversalOfId: null,
     createdAt: new Date("2026-11-12T20:00:00.000Z"),
     ...overrides,
   } as any;
 }
 
-function makeInteraction(userId = "discord-1") {
+function makeInteraction(userId = "discord-1", guildId: string | null = "guild-1") {
   const collector = {
     on: vi.fn(),
   };
@@ -35,7 +35,9 @@ function makeInteraction(userId = "discord-1") {
   return {
     interaction: {
       id: "interaction-1",
+      guildId,
       user: { id: userId },
+      reply: vi.fn(),
       deferReply: vi.fn(),
       editReply: vi.fn(),
       fetchReply: vi.fn().mockResolvedValue(message),
@@ -75,9 +77,9 @@ describe("/dusk", () => {
     await Dusk.run({} as any, interaction as any, {} as any);
 
     expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
-    expect(duskLedgerService.getBalance).toHaveBeenCalledWith("discord-1");
-    expect(duskLedgerService.getLifetimeEarned).toHaveBeenCalledWith("discord-1");
-    expect(duskLedgerService.listEntries).toHaveBeenCalledWith("discord-1", 5);
+    expect(duskLedgerService.getBalance).toHaveBeenCalledWith("guild-1", "discord-1");
+    expect(duskLedgerService.getLifetimeEarned).toHaveBeenCalledWith("guild-1", "discord-1");
+    expect(duskLedgerService.listEntries).toHaveBeenCalledWith("guild-1", "discord-1", 5);
     const response = interaction.editReply.mock.calls[0][0];
     const embed = response.embeds[0].toJSON();
     expect(embed.fields).toEqual(
@@ -87,6 +89,15 @@ describe("/dusk", () => {
       ]),
     );
     expect(response.components[0].components[0].data.label).toBe("View History");
+  });
+
+  it("fails privately outside a guild without looking up a wallet", async () => {
+    const { interaction } = makeInteraction("discord-1", null);
+
+    await Dusk.run({} as any, interaction as any, {} as any);
+
+    expect(interaction.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(duskLedgerService.getBalance).not.toHaveBeenCalled();
   });
 
   it("uses only the caller's Discord identity and displays qualifying lifetime earnings", async () => {
@@ -100,9 +111,9 @@ describe("/dusk", () => {
 
     await Dusk.run({} as any, interaction as any, {} as any);
 
-    expect(duskLedgerService.getBalance).toHaveBeenCalledWith("caller-only");
-    expect(duskLedgerService.getLifetimeEarned).toHaveBeenCalledWith("caller-only");
-    expect(duskLedgerService.listEntries).toHaveBeenCalledWith("caller-only", 5);
+    expect(duskLedgerService.getBalance).toHaveBeenCalledWith("guild-1", "caller-only");
+    expect(duskLedgerService.getLifetimeEarned).toHaveBeenCalledWith("guild-1", "caller-only");
+    expect(duskLedgerService.listEntries).toHaveBeenCalledWith("guild-1", "caller-only", 5);
     expect(interaction.options.getString).not.toHaveBeenCalled();
     const embed = interaction.editReply.mock.calls[0][0].embeds[0].toJSON();
     expect(embed.fields).toEqual(
@@ -146,7 +157,7 @@ describe("/dusk", () => {
       deferred: false,
     };
     await collect(historyButton);
-    expect(duskLedgerService.listEntryPage).toHaveBeenCalledWith("caller-only", null, 8);
+    expect(duskLedgerService.listEntryPage).toHaveBeenCalledWith("guild-1", "caller-only", null, 8);
     expect(historyButton.update).toHaveBeenCalled();
 
     const olderButton = {
@@ -158,7 +169,7 @@ describe("/dusk", () => {
       deferred: false,
     };
     await collect(olderButton);
-    expect(duskLedgerService.listEntryPage).toHaveBeenCalledWith("caller-only", nextCursor, 8);
+    expect(duskLedgerService.listEntryPage).toHaveBeenCalledWith("guild-1", "caller-only", nextCursor, 8);
     expect(olderButton.update).toHaveBeenCalled();
   });
 

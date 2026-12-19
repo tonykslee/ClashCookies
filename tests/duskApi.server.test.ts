@@ -14,6 +14,7 @@ import {
   DuskApiDependencies,
   DuskApiRequestLog,
   resolveDuskApiConfigFromEnv,
+  resolveBlacklistRegistryCredentialFromEnv,
   startDuskApiServer,
 } from "../src/services/api/DuskApiServer";
 import { FwaLayoutService } from "../src/services/FwaLayoutService";
@@ -21,6 +22,7 @@ import { TelemetryIngestService } from "../src/services/telemetry/ingest";
 
 const KEY = "synthetic-test-key-0123456789abcdef";
 const SECOND_KEY = "synthetic-test-key-fedcba9876543210";
+const BLACKLIST_KEY = "B".repeat(43);
 const NOW = new Date("2026-12-11T00:00:00.000Z");
 const PRIVATE_ID = "123456789012345678";
 const spec = JSON.parse(readFileSync(join(process.cwd(), "docs", "api", "openapi.json"), "utf8"));
@@ -291,6 +293,166 @@ describe("Dusk API authentication", () => {
     expect((await call(both.port, "/api/v1/fwa/layouts", { key: SECOND_KEY })).status).toBe(200);
     const revoked = await serve({ keys: [KEY] });
     expect((await call(revoked.port, "/api/v1/fwa/layouts", { key: SECOND_KEY })).status).toBe(401);
+  });
+
+  it("isolates the blacklist browser credential to its exact route", async () => {
+    const memberKey = "M".repeat(43);
+    const memberSecret = "S".repeat(43);
+    const { port } = await serve({
+      blacklistRegistryKey: BLACKLIST_KEY,
+      blacklistRegistryReader: { listSnapshotRows: async () => [] },
+      memberContext: {
+        config: { key: memberKey, signingSecret: memberSecret, guildId: PRIVATE_ID, roleIds: [] },
+        readers: {} as never,
+      },
+    });
+    const endpoint = "/api/v1/fwa/blacklist-clans";
+    expectError(await call(port, endpoint, { key: null }), 401, "unauthorized");
+    expectError(await call(port, endpoint, { key: KEY }), 401, "unauthorized");
+    expectError(await call(port, endpoint, { key: memberKey }), 401, "unauthorized");
+    expect((await call(port, endpoint, { key: BLACKLIST_KEY })).status).toBe(200);
+    for (const path of ["/api/v1/commands", "/api/v1/fwa/layouts", "/api/v1/fwa/blacklist-clans/"]) {
+      expectError(await call(port, path, { key: BLACKLIST_KEY }), 401, "unauthorized");
+    }
+  });
+
+  it("requires a distinct well-formed browser credential", () => {
+    expect(resolveBlacklistRegistryCredentialFromEnv({}, [KEY])).toBeNull();
+    expect(resolveBlacklistRegistryCredentialFromEnv({ DUSK_API_BLACKLIST_READ_KEY: BLACKLIST_KEY }, [KEY])).toBe(BLACKLIST_KEY);
+    expect(resolveBlacklistRegistryCredentialFromEnv({ DUSK_API_BLACKLIST_READ_KEY: KEY }, [KEY])).toBe("invalid_config");
+    expect(resolveBlacklistRegistryCredentialFromEnv({ DUSK_API_BLACKLIST_READ_KEY: "*".repeat(43) }, [KEY])).toBe("invalid_config");
+    expect(resolveBlacklistRegistryCredentialFromEnv({
+      DUSK_API_BLACKLIST_READ_KEY: BLACKLIST_KEY,
+      DUSK_MEMBER_API_KEY: BLACKLIST_KEY,
+    }, [KEY])).toBe("invalid_config");
+    expect(resolveBlacklistRegistryCredentialFromEnv({
+      DUSK_API_BLACKLIST_READ_KEY: BLACKLIST_KEY,
+      DUSK_MEMBER_API_SIGNING_SECRET: BLACKLIST_KEY,
+    }, [KEY])).toBe("invalid_config");
+  });
+
+  it("revokes the browser token independently and keeps its request quota separate", async () => {
+    const active = await serve({
+      blacklistRegistryKey: BLACKLIST_KEY,
+      blacklistRegistryReader: { listSnapshotRows: async () => [] },
+      limits: { requestsPerMinute: 1 },
+    });
+    expect((await call(active.port, "/api/v1/fwa/blacklist-clans", { key: BLACKLIST_KEY })).status).toBe(200);
+    expectError(await call(active.port, "/api/v1/fwa/blacklist-clans", { key: BLACKLIST_KEY }), 429, "rate_limited");
+    expect((await call(active.port, "/api/v1/commands", { key: KEY })).status).toBe(200);
+    const revoked = await serve({ blacklistRegistryReader: { listSnapshotRows: async () => [] } });
+    expectError(await call(revoked.port, "/api/v1/fwa/blacklist-clans", { key: BLACKLIST_KEY }), 401, "unauthorized");
+  });
+});
+
+describe("blacklist registry snapshot route", () => {
+  const endpoint = "/api/v1/fwa/blacklist-clans";
+  const row = (clanTag: string, sourceLabel = "manual-import", active = true) => ({
+    clanTag,
+    clanName: "private clan name",
+    active,
+    sourceLabel,
+    createdAt: new Date("2026-05-20T12:00:00.000Z"),
+    firstSeenAt: new Date("2026-05-19T18:00:00.000Z"),
+    lastSeenAt: new Date("2026-12-17T18:00:00.000Z"),
+  });
+
+  it("returns one normalized, sorted complete snapshot with dates and coarse source only", async () => {
+    const rows = [row("#pylq0289", "confirmed-war:4567"), row("#PYLQ0288", "manual-import", false), row("#PYLQ0282", "private-source:secret-id")];
+    const reader = { listSnapshotRows: vi.fn(async () => rows) };
+    const { port, logs } = await serve({ blacklistRegistryKey: BLACKLIST_KEY, blacklistRegistryReader: reader });
+    const reply = await call(port, endpoint, { key: BLACKLIST_KEY });
+    expect(reply.status).toBe(200);
+    expect(reply.headers["cache-control"]).toBe("no-store");
+    expect(reader.listSnapshotRows).toHaveBeenCalledTimes(1);
+    expect(reader.listSnapshotRows).toHaveBeenCalledWith({ take: 5001 });
+    expect(reply.body).toMatchObject({ apiVersion: "v1", complete: true, clans: [
+      { tag: "#PYLQ0282", active: true, source: "other" },
+      { tag: "#PYLQ0288", active: false, source: "manual_or_bulk" },
+      { tag: "#PYLQ0289", active: true, source: "confirmed_war" },
+    ] });
+    expect(reply.body.snapshotObservedAt).toBe(NOW.toISOString());
+    expect(reply.body.clans[2]).toMatchObject({
+      registeredAt: "2026-05-20T12:00:00.000Z",
+      firstObservedAt: "2026-05-19T18:00:00.000Z",
+      lastObservedAt: "2026-12-17T18:00:00.000Z",
+    });
+    expect(reply.text).not.toContain("private clan name");
+    expect(reply.text).not.toContain("private-source");
+    expect(reply.text).not.toContain("secret-id");
+    expect(reply.text).not.toContain("confirmed-war:4567");
+    expect(JSON.stringify(logs)).not.toContain(BLACKLIST_KEY);
+  });
+
+  it("does not turn overflow, malformed rows, or a timed out read into an absent snapshot", async () => {
+    const overflow = Array.from({ length: 5001 }, (_, index) => row(`#${String(index).padStart(7, "0")}`));
+    const tooMany = await serve({ blacklistRegistryKey: BLACKLIST_KEY, blacklistRegistryReader: { listSnapshotRows: async () => overflow } });
+    expectError(await call(tooMany.port, endpoint, { key: BLACKLIST_KEY }), 503, "data_unavailable");
+    const malformed = await serve({ blacklistRegistryKey: BLACKLIST_KEY, blacklistRegistryReader: { listSnapshotRows: async () => [row("invalid-tag")] } });
+    expectError(await call(malformed.port, endpoint, { key: BLACKLIST_KEY }), 503, "data_unavailable");
+    const malformedDateRow = { ...row("#PYLQ0289"), createdAt: new Date(Number.NaN) };
+    const malformedDate = await serve({ blacklistRegistryKey: BLACKLIST_KEY, blacklistRegistryReader: { listSnapshotRows: async () => [malformedDateRow] } });
+    expectError(await call(malformedDate.port, endpoint, { key: BLACKLIST_KEY }), 503, "data_unavailable");
+    const failedRead = await serve({ blacklistRegistryKey: BLACKLIST_KEY, blacklistRegistryReader: {
+      listSnapshotRows: async () => { throw new Error("postgresql://private-user:secret@db.local/registry"); },
+    } });
+    const failed = await call(failedRead.port, endpoint, { key: BLACKLIST_KEY });
+    expectError(failed, 500, "internal_error");
+    expect(failed.text).not.toContain("private-user");
+    const timeout = await serve({
+      blacklistRegistryKey: BLACKLIST_KEY,
+      blacklistRegistryReader: { listSnapshotRows: () => new Promise(() => undefined) },
+      limits: { handlerTimeoutMs: 20 },
+    });
+    expectError(await call(timeout.port, endpoint, { key: BLACKLIST_KEY }), 504, "timeout");
+  });
+
+  it("uses a single read so concurrent registry changes cannot produce mixed pages", async () => {
+    let current = [row("#PYLQ0288")];
+    let release: (() => void) | undefined;
+    const reader = {
+      listSnapshotRows: vi.fn(async () => {
+        const rowsFromOneRead = [...current];
+        await new Promise<void>((resolve) => { release = resolve; });
+        return rowsFromOneRead;
+      }),
+    };
+    const { port } = await serve({ blacklistRegistryKey: BLACKLIST_KEY, blacklistRegistryReader: reader });
+    const response = call(port, endpoint, { key: BLACKLIST_KEY });
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+    current = [row("#PYLQ0282"), row("#PYLQ0288", "manual-import", false)];
+    release!();
+    const reply = await response;
+    expect(reader.listSnapshotRows).toHaveBeenCalledTimes(1);
+    expect(reply.body.complete).toBe(true);
+    expect(reply.body.clans.map((clan: any) => clan.tag)).toEqual(["#PYLQ0288"]);
+  });
+
+  it("keeps the maximum allowed serialized snapshot below the byte ceiling", async () => {
+    const alphabet = "0289PYLQGRJCUV";
+    const rows = Array.from({ length: 5000 }, (_, index) => {
+      let value = index;
+      let tag = "";
+      for (let digit = 0; digit < 4; digit += 1) {
+        tag = alphabet[value % alphabet.length] + tag;
+        value = Math.floor(value / alphabet.length);
+      }
+      return row(`#${tag}`);
+    });
+    const { port } = await serve({ blacklistRegistryKey: BLACKLIST_KEY, blacklistRegistryReader: { listSnapshotRows: async () => rows } });
+    const reply = await call(port, endpoint, { key: BLACKLIST_KEY });
+    expect(reply.status).toBe(200);
+    expect(Buffer.byteLength(reply.text, "utf8")).toBeLessThanOrEqual(1_048_576);
+    expect(reply.body.clans).toHaveLength(5000);
+    expect(schemaErrors(reply.body, spec.components.schemas.BlacklistRegistryResponse)).toEqual([]);
+  });
+
+  it("rejects query parameters and methods without exposing a snapshot", async () => {
+    const reader = { listSnapshotRows: vi.fn(async () => []) };
+    const { port } = await serve({ blacklistRegistryKey: BLACKLIST_KEY, blacklistRegistryReader: reader });
+    expectError(await call(port, `${endpoint}?limit=1`, { key: BLACKLIST_KEY }), 400, "invalid_request");
+    expectError(await call(port, endpoint, { method: "POST", key: BLACKLIST_KEY }), 405, "method_not_allowed");
+    expect(reader.listSnapshotRows).not.toHaveBeenCalled();
   });
 });
 
@@ -612,5 +774,15 @@ describe("published examples", () => {
       readFileSync(join(process.cwd(), "docs", "api", "examples", file), "utf8"),
     );
     expect(schemaErrors(example, spec.components.schemas[schema])).toEqual([]);
+  });
+
+  it("documents the route-only credential and complete blacklist response", () => {
+    const operation = spec.paths["/api/v1/fwa/blacklist-clans"].get;
+    expect(operation.security).toEqual([{ blacklistRegistryKey: [] }]);
+    expect(spec.components.securitySchemes.blacklistRegistryKey.scheme).toBe("bearer");
+    expect(schemaErrors(
+      operation.responses["200"].content["application/json"].example,
+      spec.components.schemas.BlacklistRegistryResponse,
+    )).toEqual([]);
   });
 });

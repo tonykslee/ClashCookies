@@ -124,13 +124,22 @@ export const Dusk: Command = {
     _cocService: CoCService,
   ) => {
     const discordUserId = interaction.user.id;
+    const guildId = interaction.guildId;
+    if (!guildId) {
+      await interaction.reply({
+        content: "Duskits wallets are scoped to a server. Run this command in a server.",
+        ephemeral: true,
+        allowedMentions: { parse: [] },
+      });
+      return;
+    }
     await interaction.deferReply({ ephemeral: true });
 
     try {
       const [balance, lifetimeEarned, recentEntries] = await Promise.all([
-        duskLedgerService.getBalance(discordUserId),
-        duskLedgerService.getLifetimeEarned(discordUserId),
-        duskLedgerService.listEntries(discordUserId, RECENT_ENTRY_LIMIT),
+        duskLedgerService.getBalance(guildId, discordUserId),
+        duskLedgerService.getLifetimeEarned(guildId, discordUserId),
+        duskLedgerService.listEntries(guildId, discordUserId, RECENT_ENTRY_LIMIT),
       ]);
       const walletEmbed = buildWalletEmbed({ balance, lifetimeEarned, recentEntries });
       const customIdPrefix = `dusk:${interaction.id}`;
@@ -167,6 +176,7 @@ export const Dusk: Command = {
 
           if (button.customId === `${customIdPrefix}:history`) {
             const page = await duskLedgerService.listEntryPage(
+              guildId,
               discordUserId,
               null,
               HISTORY_PAGE_SIZE,
@@ -201,6 +211,7 @@ export const Dusk: Command = {
             const current = historyPages.at(-1)!;
             if (current.page.hasMore && current.page.nextCursor && historyPages.length < HISTORY_MAX_PAGES) {
               const page = await duskLedgerService.listEntryPage(
+                guildId,
                 discordUserId,
                 current.page.nextCursor,
                 HISTORY_PAGE_SIZE,
