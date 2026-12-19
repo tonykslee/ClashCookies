@@ -237,9 +237,13 @@ function applyMissingFields(
   if (target.expLevel === null && expLevel !== null) target.expLevel = expLevel;
   if (target.role === null && role !== null) target.role = role;
   if (target.leagueName === null && leagueName !== null) target.leagueName = leagueName;
-  if (target.currentWeight === null && currentWeight !== null) target.currentWeight = currentWeight;
-  if (target.currentWeightSource === null && currentWeightSource !== null) target.currentWeightSource = currentWeightSource;
-  if (target.currentWeightMeasuredAt === null && currentWeightMeasuredAt !== null) target.currentWeightMeasuredAt = currentWeightMeasuredAt;
+  // Weight, source and time are one observation and move together, only when this fallback supplies
+  // the weight. A retained weight may be legacy defer residue, so it never inherits provenance.
+  if (target.currentWeight === null && currentWeight !== null) {
+    target.currentWeight = currentWeight;
+    target.currentWeightSource = currentWeightSource;
+    target.currentWeightMeasuredAt = currentWeightMeasuredAt;
+  }
   if (target.achievementsJson === null && achievementsJson !== null) target.achievementsJson = achievementsJson;
   if (target.lastSeenAt === null && lastSeenAt !== null) target.lastSeenAt = lastSeenAt;
   // lastFetchedAt is the timestamp for an authoritative live PlayerCurrent

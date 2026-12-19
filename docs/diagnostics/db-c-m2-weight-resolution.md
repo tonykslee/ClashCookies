@@ -11,6 +11,15 @@ This change introduces a shared, read-only weight resolver for `/accounts`, `/co
 
 Observation time is populated only when the source supplies an observation timestamp. Snapshot sync/ingest timestamps are reported as `recordedAt`; missing source provenance remains `unknown`. External and PlayerCurrent evidence remain last-known fallback and cannot override current FWA/deferment evidence. CWL and link-list show `~` for last-known/contextual weights and `?` for unknown weights.
 
+## PlayerCurrent weight provenance
+
+A PlayerCurrent refresh writes weight, source and timestamp together, and only when it supplies the weight. A retained weight keeps its existing metadata. For a weight filled from the FWA catalog, `currentWeightMeasuredAt` holds the catalog sync time, not a time the player's weight was measured.
+
+Known limits, with no historical cleanup:
+
+- Older rows can carry a legacy defer value labeled `FWA`, either because legacy ticket approval replaced only the weight or because an earlier refresh labeled an unsourced leftover. Stored data cannot tell these from genuine FWA values. They can still appear as last-known weights and are not verified fresh FWA evidence.
+- CWL, link-list and compo pass `currentWeightMeasuredAt` to the resolver as `observedAt`, and `/roster` displays it as the weight age for a PlayerCurrent fallback. That age can reflect a catalog sync, not a measurement.
+
 ## Consumer trace and deliberate display changes
 
 | Consumer | Evidence and behavior |
