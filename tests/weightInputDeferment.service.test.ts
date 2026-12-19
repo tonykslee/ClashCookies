@@ -993,7 +993,7 @@ describe("WeightInputDefermentService lifecycle processing", () => {
       {
         clanTag: "#AAA111",
         weight: 145000,
-        sourceSyncedAt: new Date("2026-03-22T00:00:00.000Z"),
+        sourceSyncedAt: new Date(),
       },
     ]);
     prismaMock.trackedClan.findMany.mockResolvedValue([
@@ -1046,7 +1046,7 @@ describe("WeightInputDefermentService lifecycle processing", () => {
       {
         clanTag: "#AAA111",
         weight: 146000,
-        sourceSyncedAt: new Date("2026-03-22T00:00:00.000Z"),
+        sourceSyncedAt: new Date(),
       },
     ]);
     prismaMock.trackedClan.findMany.mockResolvedValue([

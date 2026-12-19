@@ -8,6 +8,7 @@ import { playerCurrentService } from "./PlayerCurrentService";
 import { buildFwaWeightPageUrl } from "./FwaWeightCatalogService";
 import { normalizeTag, normalizeTagBare } from "./war-events/core";
 import { resolveDbcPlayerWeight } from "../helper/effectiveWeightResolution";
+import { getConfiguredClanMembersCadenceMinutes, getHomeRosterCoverage } from "./HomeRosterService";
 import type { CoCService } from "./CoCService";
 
 export type DefermentStatus = "open" | "resolved" | "cleared";
@@ -1287,11 +1288,14 @@ type ReminderDestination = {
   clanTag: string;
   clanName: string | null;
   currentWeight: number | null;
+  /** True only when every fresh member row places the player in this one clan. */
+  isVerifiedCurrentClan: boolean;
 };
 
 /** Purpose: resolve reminder routing from the player's current tracked-clan membership. */
 async function resolveCurrentReminderDestination(input: {
   playerTag: string;
+  now: Date;
 }): Promise<ReminderDestination | null> {
   const playerTag = normalizeTag(input.playerTag);
   if (!playerTag) return null;
@@ -1343,6 +1347,17 @@ async function resolveCurrentReminderDestination(input: {
     trackedByBare.set(bare, tracked);
   }
 
+  const cadenceMinutes = getConfiguredClanMembersCadenceMinutes();
+  const freshClanTags = new Set(
+    memberships
+      .filter(
+        (row) =>
+          getHomeRosterCoverage({ lastSuccessAt: row.sourceSyncedAt, now: input.now, cadenceMinutes })
+            .coverage === "CURRENT",
+      )
+      .map((row) => normalizeTagBare(row.clanTag)),
+  );
+
   for (const membership of memberships) {
     const bare = normalizeTagBare(membership.clanTag);
     if (!bare) continue;
@@ -1353,6 +1368,7 @@ async function resolveCurrentReminderDestination(input: {
       clanTag: normalizeTag(tracked.tag),
       clanName: tracked.name?.trim() || null,
       currentWeight: membership.weight ?? null,
+      isVerifiedCurrentClan: freshClanTags.size === 1 && freshClanTags.has(bare),
     };
   }
   return null;
@@ -1501,6 +1517,7 @@ export async function processWeightInputDefermentStages(
       const dueStages = getDueDefermentStagesForTest(locked, now);
       const destination = await resolveCurrentReminderDestination({
         playerTag: locked.playerTag,
+        now,
       });
       if (!destination) {
         console.log(
@@ -1508,10 +1525,15 @@ export async function processWeightInputDefermentStages(
         );
         continue;
       }
+      // Stale or ambiguous membership never supersedes a defer. A guild-wide defer has no clan of
+      // its own, so the verified current clan supplies it; a clan defer only accepts its own clan.
+      const verifiedClanTag = destination.isVerifiedCurrentClan ? destination.clanTag : null;
       const deferResolution = resolveDbcPlayerWeight({
         guildId: locked.guildId,
-        clanTag: locked.clanTag,
-        fwaCandidates: [{ source: "FwaClanMemberCurrent", weight: destination.currentWeight, sourceContext: destination.clanTag, provenance: "observed" }],
+        clanTag: locked.clanTag ?? verifiedClanTag,
+        fwaCandidates: verifiedClanTag
+          ? [{ source: "FwaClanMemberCurrent", weight: destination.currentWeight, sourceContext: verifiedClanTag, provenance: "observed" }]
+          : [],
         deferments: [{ source: "WeightInputDeferment", weight: locked.deferredWeight, observedAt: locked.createdAt, provenance: "unknown", scopeKey: locked.scopeKey }],
       });
       if (deferResolution.source === "FwaClanMemberCurrent") {
