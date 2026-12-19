@@ -12,7 +12,7 @@ const prismaMock = vi.hoisted(() => {
     fwaPlayerCatalog: table(),
     playerCurrent: table(),
     externalPlayerWeightCurrent: table(),
-    weightInputDeferment: table(),
+    weightInputDeferment: { ...table(), updateMany: vi.fn() },
     warPlanComplianceEvaluation: table(),
     trackedClanRep: table(),
     playerActivity: { aggregate: vi.fn(), count: vi.fn(), findMany: vi.fn() },
@@ -51,6 +51,8 @@ vi.mock("../src/services/emoji/EmojiResolverService", async () => {
 
 import { Inactive } from "../src/commands/Inactive";
 import { buildLinkListSortButtonCustomId, handleLinkListSortButton } from "../src/commands/Link";
+import { resolveLinkListDisplayWeightsByPlayerTags } from "../src/services/LinkListWeightService";
+import { checkOpenWeightInputDefermentsForClan } from "../src/services/WeightInputDefermentService";
 
 const CLAN_TAG = "#PQL0289";
 const RETIRED_TAG = "#PYLQ0289";
@@ -77,7 +79,44 @@ function arrange(retiredRows: Deferment[]): void {
   );
 }
 
-function makeInactiveInteraction(mode: Mode, guildId: string | null) {
+/** An open (manual) deferment; guild-wide unless a clan is named. */
+const open = (guildId: string, playerTag: string, deferredWeight: number, clan?: string) => ({
+  id: `${guildId}:${clan ?? "guild"}:${playerTag}`,
+  guildId,
+  playerTag,
+  deferredWeight,
+  scopeKey: clan ? `guild:${guildId}|clan:${clan.slice(1)}` : `guild:${guildId}`,
+  createdAt: new Date("2025-01-01T00:00:00.000Z"),
+});
+
+function arrangeOpen(openRows: ReturnType<typeof open>[]): void {
+  prismaMock.weightInputDeferment.findMany.mockImplementation(async (args: any) =>
+    args.where.status === "open"
+      ? openRows.filter(
+          (row) => row.guildId === args.where.guildId && args.where.scopeKey.in.includes(row.scopeKey),
+        )
+      : [],
+  );
+}
+
+/** Member rows carrying the given FWA weights; every other cache is empty. */
+function arrangeFwa(weight: number, clanTag = CLAN_TAG, syncedAt = "2026-03-21T00:00:00.000Z"): void {
+  prismaMock.playerCurrent.findMany.mockResolvedValue([]);
+  const row = (playerTag: string, clan: string, index: number, rowWeight: number) => ({
+    clanTag: clan,
+    playerTag,
+    playerName: ["Retired", "Cached", "Recorded", "Stayer"][index],
+    townHall: 18,
+    weight: rowWeight,
+    sourceSyncedAt: new Date(syncedAt),
+  });
+  const rows = PLAYER_TAGS.map((playerTag, index) => row(playerTag, clanTag, index, weight));
+  // Keeps the tracked clan's membership snapshot available once the others have left it.
+  if (clanTag !== CLAN_TAG) rows.push(row("#UVQG0289", CLAN_TAG, 3, 0));
+  prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue(rows);
+}
+
+function makeInactiveInteraction(mode: Mode, guildId: string | null, inClan: boolean | null = null) {
   let collect: (button: any) => Promise<void>;
   const editReply = vi.fn().mockResolvedValue({
     createMessageComponentCollector: () => ({
@@ -95,7 +134,7 @@ function makeInactiveInteraction(mode: Mode, guildId: string | null) {
     options: {
       getInteger: (name: string) =>
         name === "days" && mode !== "wars" ? 7 : name === "wars" && mode !== "days" ? 3 : null,
-      getBoolean: () => null,
+      getBoolean: (name: string) => (name === "in-clan" ? inClan : null),
       getString: (name: string) => (name === "clan" ? CLAN_TAG : null),
     },
     async showWeights(): Promise<string> {
@@ -107,8 +146,12 @@ function makeInactiveInteraction(mode: Mode, guildId: string | null) {
 }
 
 /** Weight shown per player name in the /inactive weight view. */
-async function inactiveWeights(mode: Mode, guildId = "guild-1"): Promise<string[]> {
-  const interaction = makeInactiveInteraction(mode, guildId);
+async function inactiveWeights(
+  mode: Mode,
+  guildId = "guild-1",
+  inClan: boolean | null = null,
+): Promise<string[]> {
+  const interaction = makeInactiveInteraction(mode, guildId, inClan);
   await Inactive.run({} as any, interaction as any, {} as any);
   const description = await interaction.showWeights();
   return ["Retired", "Cached", "Recorded"].map((name) => {
@@ -248,4 +291,86 @@ describe("/inactive retired deferred weights", () => {
       expect(prismaMock.weightInputDeferment.findMany).not.toHaveBeenCalled();
     },
   );
+
+  describe.each(["days", "wars", "combined"] as const)("open overrides in %s mode", (mode) => {
+    const all = (value: string) => [value, value, value];
+
+    it.each([
+      ["below", 140000, "150k"],
+      ["equal to", 150000, "150k"],
+      ["above", 160000, "160k"],
+    ])("applies the guild-wide defer against FWA %s it", async (_label, fwa, shown) => {
+      arrangeFwa(fwa);
+      arrangeOpen(PLAYER_TAGS.map((tag) => open("guild-1", tag, 150000)));
+
+      expect(await inactiveWeights(mode)).toEqual(all(shown));
+    });
+
+    it("prefers the clan defer over the guild-wide one, and applicable FWA over it", async () => {
+      const rows = PLAYER_TAGS.flatMap((tag) => [
+        open("guild-1", tag, 150000),
+        open("guild-1", tag, 140000, CLAN_TAG),
+      ]);
+      arrangeOpen(rows);
+
+      arrangeFwa(130000);
+      expect(await inactiveWeights(mode)).toEqual(all("140k"));
+      arrangeFwa(145000);
+      expect(await inactiveWeights(mode)).toEqual(all("145k"));
+    });
+
+    it("uses only the guild-wide defer when the row's clan is not current", async () => {
+      arrangeFwa(170000, "#QGRJ2222");
+      // The roster mock also returns the other clan, so coverage counts all four members.
+      prismaMock.playerActivity.count.mockResolvedValue(4);
+      arrangeOpen(
+        PLAYER_TAGS.flatMap((tag) => [
+          open("guild-1", tag, 150000),
+          open("guild-1", tag, 140000, CLAN_TAG),
+        ]),
+      );
+
+      expect(await inactiveWeights(mode, "guild-1", false)).toEqual(all("150k"));
+    });
+
+    it("ignores another guild's open defers", async () => {
+      arrangeFwa(140000);
+      arrangeOpen(PLAYER_TAGS.map((tag) => open("guild-2", tag, 150000)));
+
+      expect(await inactiveWeights(mode)).toEqual(all("140k"));
+    });
+
+    it("keeps a manual weight across refreshes while no FWA record applies", async () => {
+      arrangeOpen(PLAYER_TAGS.map((tag) => open("guild-1", tag, 150000)));
+      for (const [syncedAt, cached] of [
+        ["2026-03-21T00:00:00.000Z", 170000],
+        ["2026-09-21T00:00:00.000Z", 180000],
+      ] as const) {
+        arrangeFwa(0, CLAN_TAG, syncedAt);
+        prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue(
+          PLAYER_TAGS.map((playerTag) => ({ playerTag, latestKnownWeight: cached })),
+        );
+        prismaMock.playerCurrent.findMany.mockResolvedValue(
+          PLAYER_TAGS.map((playerTag) => ({ playerTag, currentWeight: cached })),
+        );
+
+        await checkOpenWeightInputDefermentsForClan({ guildId: "guild-1", clanTag: CLAN_TAG });
+        expect(await inactiveWeights(mode)).toEqual(all("150k"));
+      }
+      expect(prismaMock.weightInputDeferment.updateMany).not.toHaveBeenCalled();
+    });
+  });
+
+  it("credits FWA, not the defer, when the two are equal", async () => {
+    arrangeFwa(150000);
+    arrangeOpen([open("guild-1", RETIRED_TAG, 150000)]);
+
+    const resolved = await resolveLinkListDisplayWeightsByPlayerTags({
+      guildId: "guild-1",
+      clanTagByPlayerTag: new Map([[RETIRED_TAG, CLAN_TAG]]),
+      playerTagsInOrder: [RETIRED_TAG],
+    });
+
+    expect(resolved.get(RETIRED_TAG)?.source).toBe("FwaClanMemberCurrent");
+  });
 });

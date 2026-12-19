@@ -106,12 +106,22 @@ function buildInactiveWarEmojiSequence(missedWarStates: { emoji: string }[]): st
 }
 
 async function loadInactiveDisplayWeightsByTags(
-  tags: string[],
+  rows: Array<{ playerTag: string; clanTag: string }>,
   guildId: string | null,
+  inClan: boolean | undefined,
 ): Promise<Map<string, number | null>> {
+  // Every mode keeps only the row clan's current members unless in-clan:false, which keeps only
+  // former members. So a row's clan is verified current membership exactly in the first case.
+  const clanTagByPlayerTag = new Map<string, string>();
+  if (inClan !== false) {
+    for (const row of rows) {
+      clanTagByPlayerTag.set(normalizePlayerTag(row.playerTag), normalizeClanTag(row.clanTag));
+    }
+  }
   const resolved = await resolveLinkListDisplayWeightsByPlayerTags({
     guildId,
-    playerTagsInOrder: tags.map((tag) => formatInactivePlayerTag(tag)),
+    clanTagByPlayerTag,
+    playerTagsInOrder: rows.map((row) => formatInactivePlayerTag(row.playerTag)),
   });
   return new Map([...resolved].map(([tag, value]) => [tag, value.weight]));
 }
@@ -1016,8 +1026,9 @@ async function runDaysMode(
     sortedEntries.map((player) => player.playerTag)
   );
   const daysDisplayWeightByPlayerTag = await loadInactiveDisplayWeightsByTags(
-    sortedEntries.map((player) => player.playerTag),
+    sortedEntries,
     interaction.guildId,
+    inClan,
   );
   const tagPages = buildGroupedPages(
     sortedEntries,
@@ -1108,8 +1119,9 @@ async function runWarsMode(
   const sortedResults = sortInactiveWarRowsForDisplay(results, trackedTags);
   const discordUserIdByPlayerTag = await loadInactiveWarDiscordLinks(sortedResults);
   const weightByPlayerTag = await loadInactiveDisplayWeightsByTags(
-    sortedResults.map((row) => row.playerTag),
+    sortedResults,
     interaction.guildId,
+    inClan,
   );
   const tagPages = buildInactiveWarGroupedPages({
     rows: sortedResults,
@@ -1263,8 +1275,9 @@ async function runCombinedMode(
     rows.map((row) => row.playerTag)
   );
   const displayWeightByPlayerTag = await loadInactiveDisplayWeightsByTags(
-    rows.map((row) => row.playerTag),
+    rows,
     interaction.guildId,
+    inClan,
   );
   const tagPages = buildGroupedPages(
     rows,

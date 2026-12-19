@@ -28,6 +28,8 @@ export async function resolveLinkListDisplayWeightsByPlayerTags(input: {
   playerTagsInOrder: string[];
   guildId?: string | null;
   clanTag?: string | null;
+  /** Verified clan per normalized player tag, for lists spanning clans. A player absent here has no clan. */
+  clanTagByPlayerTag?: ReadonlyMap<string, string>;
 }): Promise<Map<string, DbcWeightResolution>> {
   const normalizedOrdered = input.playerTagsInOrder
     .map((tag) => normalizePlayerTag(tag))
@@ -41,6 +43,8 @@ export async function resolveLinkListDisplayWeightsByPlayerTags(input: {
   }
 
   const uniqueOrdered = [...new Set(normalizedOrdered)];
+  const clanTagFor = (playerTag: string): string =>
+    normalizeClanTag((input.clanTagByPlayerTag ? input.clanTagByPlayerTag.get(playerTag) : input.clanTag) ?? "");
   const [memberRows, catalogRows, playerCurrentRows, externalRows, retiredDeferredByPlayerTag] = await Promise.all([
     prisma.fwaClanMemberCurrent.findMany({
       where: { playerTag: { in: uniqueOrdered } },
@@ -76,17 +80,18 @@ export async function resolveLinkListDisplayWeightsByPlayerTags(input: {
   ]);
   let deferredByPlayerTag = new Map<string, { deferredWeight: number; createdAt: Date; scopeKey: string }>();
   if (input.guildId) {
-    const normalizedClanTag = normalizeClanTag(input.clanTag ?? "") || null;
+    const playerTagsByClan = new Map<string, string[]>();
+    for (const playerTag of uniqueOrdered) {
+      const clanTag = clanTagFor(playerTag);
+      playerTagsByClan.set(clanTag, [...(playerTagsByClan.get(clanTag) ?? []), playerTag]);
+    }
     const rowsByClan = await listOpenDeferredWeightRowsByClanAndPlayerTags({
       guildId: input.guildId,
-      clanPlayerTags: [
-        {
-          clanTag: normalizedClanTag,
-          playerTags: uniqueOrdered,
-        },
-      ],
+      clanPlayerTags: [...playerTagsByClan].map(([clanTag, playerTags]) => ({ clanTag: clanTag || null, playerTags })),
     });
-    deferredByPlayerTag = rowsByClan.get(normalizedClanTag ?? "") ?? new Map();
+    for (const rows of rowsByClan.values()) {
+      for (const [playerTag, row] of rows) deferredByPlayerTag.set(playerTag, row);
+    }
   }
 
   const memberRowsByTag = new Map<string, FwaClanMemberCurrentRow[]>();
@@ -120,7 +125,7 @@ export async function resolveLinkListDisplayWeightsByPlayerTags(input: {
 
   for (const playerTag of normalizedOrdered) {
     const memberRowsForTag = memberRowsByTag.get(playerTag) ?? [];
-    const requestedClan = normalizeClanTag(input.clanTag ?? "");
+    const requestedClan = clanTagFor(playerTag);
     const selectedMember = (requestedClan ? memberRowsForTag.find((row) => normalizeClanTag(row.clanTag) === requestedClan) : null) ?? memberRowsForTag[0] ?? null;
     const memberCandidates = selectedMember ? [{
       source: "FwaClanMemberCurrent" as const,
@@ -132,7 +137,7 @@ export async function resolveLinkListDisplayWeightsByPlayerTags(input: {
     const deferRow = deferredByPlayerTag.get(playerTag) ?? null;
     const resolved = resolveDbcPlayerWeight({
       guildId: input.guildId,
-      clanTag: input.clanTag,
+      clanTag: requestedClan,
       fwaCandidates: [...memberCandidates, { source: "FwaPlayerCatalog", weight: catalogWeightByTag.get(playerTag) ?? null, provenance: "unknown" }],
       deferments: deferRow ? [{ source: "WeightInputDeferment", weight: deferRow.deferredWeight, observedAt: deferRow.createdAt, provenance: "unknown", scopeKey: deferRow.scopeKey }] : [],
       external: externalByTag.has(playerTag) ? { source: "ExternalPlayerWeightCurrent", weight: externalByTag.get(playerTag)!.weight, observedAt: externalByTag.get(playerTag)!.measuredAt, sourceContext: externalByTag.get(playerTag)!.source, provenance: "recorded" } : null,
