@@ -269,6 +269,28 @@ describe("/ticket staff commands", () => {
     expect(interaction.deferReply).not.toHaveBeenCalled();
   });
 
+  it("gives private guidance instead of opening a modal for a bare ticket type edit", async () => {
+    const requireType = vi.spyOn(ticketConfigService, "requireType").mockResolvedValue({ key: "support" } as any);
+    const updateType = vi.spyOn(ticketConfigService, "updateType");
+    const interaction = slash("type", "edit", { key: "support" });
+    interaction.memberPermissions = new PermissionsBitField(PermissionsBitField.Flags.Administrator);
+
+    await Ticket.run({} as any, interaction, {} as any);
+
+    expect(requireType).toHaveBeenCalledWith(GUILD_ID, "support");
+    expect(interaction.showModal).not.toHaveBeenCalled();
+    expect(interaction.deferReply).not.toHaveBeenCalled();
+    expect(updateType).not.toHaveBeenCalled();
+    expect(interaction.reply).toHaveBeenCalledWith(
+      expect.objectContaining({
+        ephemeral: true,
+        allowedMentions: { parse: [] },
+        content: expect.stringContaining("/ticket type view key:support"),
+      }),
+    );
+    expect(interaction.reply.mock.calls[0][0].content).toContain("/ticket embed add key:support");
+  });
+
   it("rechecks permission before saving a submitted command", async () => {
     vi.spyOn(SettingsService.prototype, "get").mockResolvedValue(null);
     const save = vi.spyOn(ticketCommandService, "save");
