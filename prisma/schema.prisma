@@ -2885,6 +2885,7 @@ model DuskIdentity {
   actorReversalRequests DuskLedgerReversalRequest[]    @relation("DuskReversalRequestActor")
   actorResolutions    DuskLedgerReversalResolution[]  @relation("DuskReversalResolutionActor")
   createdPolicies     DuskRewardPolicyVersion[]        @relation("DuskPolicyCreator")
+  playerLinkOwnership PlayerLinkOwnershipEvent[]
 }
 
 /// The only live mapping from a Discord principal to its opaque Dusk identity.
@@ -3479,4 +3480,33 @@ model TicketRecruitmentAccount {
   recruitment           TicketRecruitment @relation(fields: [ticketId], references: [ticketId], onDelete: Cascade)
 
   @@unique([ticketId, playerTag])
+}
+
+enum PlayerLinkOwnershipEventKind {
+  BASELINE
+  SET
+  REMOVED
+}
+
+/// Append-only, written by database triggers on PlayerLink (migration SQL only).
+model PlayerLinkOwnershipEvent {
+  id              BigInt                       @id @default(autoincrement())
+  playerTag       String
+  kind            PlayerLinkOwnershipEventKind
+  ownerIdentityId String?                      @db.Uuid
+  ownerProven     Boolean
+  recordedAt      DateTime                     @default(now())
+  owner           DuskIdentity?                @relation(fields: [ownerIdentityId], references: [id], onDelete: Restrict)
+
+  @@index([playerTag, id])
+  @@index([ownerIdentityId])
+}
+
+/// Proves the history still lives in the relation it was written to; a logical restore changes the OIDs.
+model PlayerLinkOwnershipEpoch {
+  id                 Int       @id @default(autoincrement())
+  historyRelationOid BigInt
+  databaseOid        BigInt
+  validFrom          DateTime
+  gapStartsAt        DateTime?
 }
