@@ -554,7 +554,17 @@ export const Defer: Command = {
         [
           `checked_deferments: ${result.checkedCount} in ${resolvedClanTag}`,
           `resolved_deferments: ${result.resolvedCount}`,
-          `still_open_missing_weight: ${result.stillOpenMissingWeightCount}`,
+          ...(result.keptOpen.fwa_weight_not_confirmed > 0
+            ? [`still_open_weight_not_confirmed_current: ${result.keptOpen.fwa_weight_not_confirmed}`]
+            : []),
+          ...(result.keptOpen.fwa_weight_below_deferred > 0
+            ? [`still_open_weight_below_deferred: ${result.keptOpen.fwa_weight_below_deferred}`]
+            : []),
+          ...(result.keptOpen.guild_ownership_unproven > 0
+            ? [
+                `still_open_guild_wide: ${result.keptOpen.guild_ownership_unproven} (no record says this server owns the clan; use /defer remove)`,
+              ]
+            : []),
         ].join("\n"),
       );
       return;

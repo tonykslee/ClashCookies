@@ -17,6 +17,7 @@ const prismaMock = vi.hoisted(() => ({
 
 const defermentServiceMock = vi.hoisted(() => ({
   listOpenDeferredWeightRowsByClanAndPlayerTags: vi.fn(),
+  listRetiredDeferredWeightsByGuildAndPlayerTags: vi.fn(),
 }));
 
 const autoRoleServiceMock = vi.hoisted(() => ({
@@ -30,26 +31,20 @@ vi.mock("../src/prisma", () => ({
   prisma: prismaMock,
 }));
 
-vi.mock("../src/services/WeightInputDefermentService", async () => {
-  const actual = await vi.importActual<typeof import("../src/services/WeightInputDefermentService")>(
-    "../src/services/WeightInputDefermentService",
-  );
-  return {
-    ...actual,
-    listOpenDeferredWeightRowsByClanAndPlayerTags:
-      defermentServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags,
-  };
-});
+vi.mock("../src/services/WeightInputDefermentService", () => ({
+  formatPendingAge: (createdAt: Date, now: Date = new Date()) => {
+    const totalHours = Math.floor(Math.max(0, now.getTime() - createdAt.getTime()) / (60 * 60 * 1000));
+    return `${Math.floor(totalHours / 24)}d ${totalHours % 24}h`;
+  },
+  listOpenDeferredWeightRowsByClanAndPlayerTags:
+    defermentServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags,
+  listRetiredDeferredWeightsByGuildAndPlayerTags:
+    defermentServiceMock.listRetiredDeferredWeightsByGuildAndPlayerTags,
+}));
 
-vi.mock("../src/services/AutoRoleService", async () => {
-  const actual = await vi.importActual<typeof import("../src/services/AutoRoleService")>(
-    "../src/services/AutoRoleService",
-  );
-  return {
-    ...actual,
-    autoRoleService: autoRoleServiceMock,
-  };
-});
+vi.mock("../src/services/AutoRoleService", () => ({
+  autoRoleService: autoRoleServiceMock,
+}));
 
 import {
   Roster,
@@ -410,6 +405,7 @@ describe("/roster command", () => {
     prismaMock.cwlTrackedClan.findMany.mockReset();
     prismaMock.cwlTrackedClan.findMany.mockResolvedValue([]);
     defermentServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags.mockResolvedValue(new Map());
+    defermentServiceMock.listRetiredDeferredWeightsByGuildAndPlayerTags.mockResolvedValue(new Map());
     autoRoleServiceMock.getDelayedSignupRoleIds.mockReset();
     autoRoleServiceMock.addDelayedSignupRole.mockReset();
     autoRoleServiceMock.removeDelayedSignupRole.mockReset();
