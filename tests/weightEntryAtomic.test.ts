@@ -51,6 +51,7 @@ vi.mock("../src/prisma", () => {
     }),
   };
   const client = () => ({
+    $queryRaw: vi.fn(async () => []),
     clanNotifyConfig: { findMany: vi.fn(async () => []) },
     trackedClan: { findMany: vi.fn(async () => []) },
     currentWar: { findMany: vi.fn(async () => []) },
@@ -110,10 +111,10 @@ beforeEach(() => {
 });
 
 describe("atomic weight entry", () => {
-  it("writes the fallback weight and the deferment together", async () => {
+  it("writes the deferment without recording it as a PlayerCurrent weight", async () => {
     const result = await commitWeightEntryAtomically({ ...base, ...version(await readWeightEntryVersion(base)) });
     expect(result).toMatchObject({ outcome: "committed", result: { outcome: "created" } });
-    expect(store.current.get(TAG)?.currentWeight).toBe(135000);
+    expect(store.current.get(TAG)?.currentWeight ?? null).toBeNull();
     expect(store.deferments).toHaveLength(1);
     expect(store.deferments[0]).toMatchObject({ deferredWeight: 135000, status: "open" });
   });
@@ -139,7 +140,7 @@ describe("atomic weight entry", () => {
     const second = await commitWeightEntryAtomically({ ...base, deferredWeight: 90000, expected });
     expect(second.outcome).toBe("entry_changed");
     expect(store.deferments[0].deferredWeight).toBe(135000);
-    expect(store.current.get(TAG)?.currentWeight).toBe(135000);
+    expect(store.current.get(TAG)?.currentWeight).toBe(100000);
   });
 
   it("refuses to overwrite a newer entry made after the version was read, and rolls everything back", async () => {
@@ -154,7 +155,7 @@ describe("atomic weight entry", () => {
     expect(store.current.get(TAG)?.currentWeight ?? null).toBeNull();
   });
 
-  it("refuses when the fallback weight changed after the version was read", async () => {
+  it("refuses a stale confirmation after the cached weight changes without rewriting it", async () => {
     store.current.set(TAG, { playerTag: TAG, currentWeight: 100000 });
     const expected = await readWeightEntryVersion(base);
     store.beforeTransaction = () => {

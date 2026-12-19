@@ -32,6 +32,9 @@ const prismaMock = vi.hoisted(() => ({
   playerCurrent: {
     findMany: vi.fn(),
   },
+  externalPlayerWeightCurrent: {
+    findMany: vi.fn(),
+  },
   // Still read by the shared ACTUAL context loader; placement itself never ranks against it.
   heatMapRef: {
     findMany: vi.fn(),
@@ -207,6 +210,7 @@ describe("CompoPlaceService", () => {
     prismaMock.fwaTrackedClanWarRosterMemberCurrent.findMany.mockReset();
     prismaMock.fwaPlayerCatalog.findMany.mockReset();
     prismaMock.playerCurrent.findMany.mockReset();
+    prismaMock.externalPlayerWeightCurrent.findMany.mockReset().mockResolvedValue([]);
     prismaMock.weightInputDeferment.findMany.mockReset();
     prismaMock.clanWarHistory.findMany.mockReset();
     prismaMock.playerLink.findMany.mockReset();

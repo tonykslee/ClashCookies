@@ -881,7 +881,7 @@ async function buildLinkListView(input: {
     ? new Map(
         (compoComposition?.members ?? []).map((member) => [
           member.playerTag,
-          member.resolvedWeight,
+          { weight: member.resolvedWeight, status: member.resolvedWeight === null ? "unknown" : member.resolvedWeightSource === "member" || member.resolvedWeightSource === "defer" ? "current" : member.resolvedWeightSource === "war" ? "war_context" : "last_known" },
         ]),
       )
     : await resolveLinkListDisplayWeightsByPlayerTags({
@@ -934,7 +934,8 @@ async function buildLinkListView(input: {
         MAX_PLAYER_NAME_CHARS,
       ),
     );
-    const weightValue = weightByTag.get(playerTag) ?? null;
+    const weightResolution = weightByTag.get(playerTag) ?? { weight: null, status: "unknown" };
+    const weightValue = weightResolution.weight;
     const inactivityRow = inactivityByTag.get(playerTag) ?? null;
     const inactivityDays = inactivityDaysByTag.get(playerTag) ?? null;
     const homeAnalyticsRow = homeAnalyticsByTag.get(playerTag) ?? null;
@@ -972,7 +973,7 @@ async function buildLinkListView(input: {
           ),
         )
       : sanitizeInlineCodeCell(WEIGHT_PLACEHOLDER);
-    const weightLabel = sanitizeInlineCodeCell(formatCompactWeightK(weightValue));
+    const weightLabel = sanitizeInlineCodeCell(weightValue === null ? "?" : `${weightResolution.status === "current" ? "" : "~"}${formatCompactWeightK(weightValue)}`);
     const compoMember = compoMemberByTag.get(playerTag);
     const compoLabel = sanitizeInlineCodeCell(
       formatLinkListCompoLabel({

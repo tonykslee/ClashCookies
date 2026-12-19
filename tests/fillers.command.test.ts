@@ -42,7 +42,8 @@ const playerCurrentServiceMock = vi.hoisted(() => ({
 }));
 
 const deferredWeightServiceMock = vi.hoisted(() => ({
-  listOpenDeferredWeightsByClanAndPlayerTags: vi.fn(),
+  listOpenDeferredWeightRowsByClanAndPlayerTags: vi.fn(),
+  listRetiredDeferredWeightsByGuildAndPlayerTags: vi.fn(),
 }));
 
 const emojiResolverMock = vi.hoisted(() => ({
@@ -64,8 +65,10 @@ vi.mock("../src/services/PlayerCurrentService", async () => {
 });
 
 vi.mock("../src/services/WeightInputDefermentService", () => ({
-  listOpenDeferredWeightsByClanAndPlayerTags:
-    deferredWeightServiceMock.listOpenDeferredWeightsByClanAndPlayerTags,
+  listOpenDeferredWeightRowsByClanAndPlayerTags:
+    deferredWeightServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags,
+  listRetiredDeferredWeightsByGuildAndPlayerTags:
+    deferredWeightServiceMock.listRetiredDeferredWeightsByGuildAndPlayerTags,
 }));
 
 vi.mock("../src/services/emoji/EmojiResolverService", async () => {
@@ -296,7 +299,8 @@ function setMockImplementations(): void {
   playerCurrentServiceMock.listPlayerCurrentByTags.mockImplementation(async (tags: string[]) => {
     return new Map(tags.map((tag) => [tag, playerCurrentFixtures.get(tag) ?? null]));
   });
-  deferredWeightServiceMock.listOpenDeferredWeightsByClanAndPlayerTags.mockResolvedValue(new Map());
+  deferredWeightServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags.mockResolvedValue(new Map());
+  deferredWeightServiceMock.listRetiredDeferredWeightsByGuildAndPlayerTags.mockResolvedValue(new Map());
   emojiResolverMock.fetchApplicationEmojiInventory.mockResolvedValue({
     ok: false,
   });

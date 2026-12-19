@@ -84,6 +84,10 @@ const prismaMock = vi.hoisted(() => ({
   playerCurrent: {
     findMany: vi.fn(),
   },
+  fwaClanMemberCurrent: { findMany: vi.fn() },
+  fwaPlayerCatalog: { findMany: vi.fn() },
+  externalPlayerWeightCurrent: { findMany: vi.fn() },
+  weightInputDeferment: { findMany: vi.fn() },
   playerLink: {
     findMany: vi.fn(),
   },
@@ -211,6 +215,10 @@ describe("CwlStateService", () => {
     prismaMock.cwlPlayerClanSeason.count.mockResolvedValue(0);
     prismaMock.cwlSeasonRosterState.findUnique.mockResolvedValue(null);
     prismaMock.playerCurrent.findMany.mockResolvedValue([]);
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([]);
+    prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([]);
+    prismaMock.externalPlayerWeightCurrent.findMany.mockResolvedValue([]);
+    prismaMock.weightInputDeferment.findMany.mockResolvedValue([]);
     prismaMock.playerLink.findMany.mockResolvedValue([]);
     prismaMock.$transaction.mockImplementation(async (fn: (tx: typeof txMock) => Promise<unknown>, _options?: unknown) => fn(txMock));
 
@@ -2283,6 +2291,66 @@ describe("CwlStateService", () => {
         }),
       ]),
     );
+  });
+
+  it("resolves CWL weights in the invoking guild and clan, ahead of cache-only sources", async () => {
+    const playerTag = "#PYLQ0289";
+    const clanTag = "#2QG2C08UP";
+    prismaMock.cwlPlayerClanSeason.findMany.mockResolvedValue([{
+      season: "2026-04",
+      cwlClanTag: clanTag,
+      playerTag,
+      playerName: "CWL Player",
+      townHall: 16,
+      daysParticipated: 1,
+      lastRoundDay: 1,
+    }] as never);
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([{
+      playerTag,
+      clanTag,
+      weight: 170000,
+      sourceSyncedAt: new Date("2026-04-02T00:00:00.000Z"),
+    }, {
+      playerTag,
+      clanTag: "#CLANB",
+      weight: 260000,
+      sourceSyncedAt: new Date("2026-04-08T00:00:00.000Z"),
+    }] as never);
+    prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([{
+      playerTag,
+      latestKnownWeight: 240000,
+      lastSyncedAt: new Date("2026-04-03T00:00:00.000Z"),
+    }] as never);
+    prismaMock.externalPlayerWeightCurrent.findMany.mockResolvedValue([{
+      playerTag,
+      weight: 250000,
+      source: "manual",
+      measuredAt: new Date("2026-04-04T00:00:00.000Z"),
+    }] as never);
+    prismaMock.playerCurrent.findMany.mockResolvedValue([{
+      playerTag,
+      currentWeight: 260000,
+      currentWeightSource: "accounts-refresh",
+      currentWeightMeasuredAt: new Date("2026-04-05T00:00:00.000Z"),
+      role: null,
+    }] as never);
+    prismaMock.weightInputDeferment.findMany.mockResolvedValue([
+      { scopeKey: "guild:guild-cwl|clan:2QG2C08UP", playerTag, deferredWeight: 180000, createdAt: new Date("2026-04-06T00:00:00.000Z") },
+      { scopeKey: "guild:guild-cwl", playerTag, deferredWeight: 190000, createdAt: new Date("2026-04-07T00:00:00.000Z") },
+    ] as never);
+
+    const roster = await cwlStateService.listSeasonRosterForClan({ clanTag, season: "2026-04", guildId: "guild-cwl" });
+
+    expect(roster[0]?.currentWeight).toBe(180000);
+    expect(roster[0]?.currentWeightStatus).toBe("deferred");
+    expect(prismaMock.fwaClanMemberCurrent.findMany).toHaveBeenCalledTimes(1);
+    expect(prismaMock.fwaPlayerCatalog.findMany).toHaveBeenCalledTimes(1);
+    expect(prismaMock.externalPlayerWeightCurrent.findMany).toHaveBeenCalledTimes(1);
+    expect(prismaMock.playerCurrent.findMany).toHaveBeenCalledTimes(1);
+    expect(prismaMock.weightInputDeferment.findMany).toHaveBeenCalledTimes(2);
+    expect(prismaMock.weightInputDeferment.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ guildId: "guild-cwl", scopeKey: { in: ["guild:guild-cwl|clan:2QG2C08UP", "guild:guild-cwl"] } }),
+    }));
   });
 
   it("returns one normalized canonical row when duplicate persisted tags differ only by case", async () => {

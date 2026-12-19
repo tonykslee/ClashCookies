@@ -920,10 +920,10 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
   defer: {
     summary: "Track deferred FWA weight-input tasks for prospective members.",
     details: [
-      "`add` queues a player tag + known weight when FWAStats roster entry is not yet possible and upserts the same deferred weight into `PlayerCurrent.currentWeight` after fetching the live player profile.",
+      "`add` queues a player tag + known weight when FWAStats roster entry is not yet possible. It may refresh profile fields, while the deferred value remains owned by the deferment row and leaves any independent `PlayerCurrent` cached weight and provenance intact.",
       "`list` shows only open deferments in oldest-first order for the active scope.",
       "`list clan:<trackedClan>` filters by the clan's current members and includes matching guild-scoped rows.",
-      "`check clan:<trackedClan>` checks open clan-scoped and guild-scoped rows against current FWAStats weight; only positive current weights resolve rows.",
+      "`check clan:<trackedClan>` resolves a clan-scoped row only when a confirmed current FWAStats weight for that clan is at or above the deferred weight; guild-wide rows stay open until `/defer remove`.",
       "`config` stores guild-level defer routing overrides for channel, ping role, ping toggle, and delivery toggle; when the channel override is unset the command falls back to the current tracked clan log channel routing, and the reset button only clears the channel override.",
       "`remove` resolves one open deferment after weight entry is completed in FWAStats.",
       "`clear` marks all open deferments in scope as cleared.",
