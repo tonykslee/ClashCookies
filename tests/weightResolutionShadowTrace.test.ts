@@ -17,6 +17,7 @@ const prismaMock = vi.hoisted(() => ({
 const playerCurrentServiceMock = vi.hoisted(() => ({ listPlayerCurrentByTags: vi.fn() }));
 const defermentServiceMock = vi.hoisted(() => ({
   listOpenDeferredWeightRowsByClanAndPlayerTags: vi.fn(),
+  listRetiredDeferredWeightsByGuildAndPlayerTags: vi.fn(),
 }));
 
 vi.mock("../src/prisma", () => ({ prisma: prismaMock }));
@@ -37,6 +38,8 @@ vi.mock("../src/services/WeightInputDefermentService", async () => {
     readWeightEntryVersion: vi.fn(),
     listOpenDeferredWeightRowsByClanAndPlayerTags:
       defermentServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags,
+    listRetiredDeferredWeightsByGuildAndPlayerTags:
+      defermentServiceMock.listRetiredDeferredWeightsByGuildAndPlayerTags,
   };
 });
 
@@ -83,6 +86,7 @@ function arrangeSyntheticAccount(): void {
     source: "manual",
   }]);
   prismaMock.trackedClan.findMany.mockResolvedValue([{ tag: CLAN, name: "Synthetic Clan" }]);
+  defermentServiceMock.listRetiredDeferredWeightsByGuildAndPlayerTags.mockResolvedValue(new Map());
   defermentServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags.mockResolvedValue(
     new Map([[CLAN, new Map([[TAG, { deferredWeight: 150000, createdAt: new Date("2026-04-04T00:00:00.000Z"), scopeKey: "guild:synthetic-guild|clan:CLANA" }]])]]),
   );
@@ -267,10 +271,23 @@ describe("DB-C M2 shared resolver synthetic cases", () => {
     const result = resolveDbcPlayerWeight({
       guildId: "g1",
       clanTag: "#CLANA",
-      fwaCandidates: [{ source: "FwaClanMemberCurrent", weight: fwa, provenance: "observed" }],
+      fwaCandidates: [{ source: "FwaClanMemberCurrent", weight: fwa, sourceContext: "#CLANA", provenance: "observed" }],
       deferments: [{ source: "WeightInputDeferment", weight: defer, scopeKey: "guild:g1|clan:CLANA", provenance: "unknown" }],
     });
     expect(result).toMatchObject({ weight: expected, source });
+  });
+
+  it.each([
+    ["another clan", "#CLANB"],
+    ["no clan", undefined],
+  ])("does not treat a higher FWA member row from %s as current over an active defer", (_label, sourceContext) => {
+    const result = resolveDbcPlayerWeight({
+      guildId: "g1",
+      clanTag: "#CLANA",
+      fwaCandidates: [{ source: "FwaClanMemberCurrent", weight: 200000, sourceContext, provenance: "observed" }],
+      deferments: [{ source: "WeightInputDeferment", weight: 150000, scopeKey: "guild:g1|clan:CLANA", provenance: "unknown" }],
+    });
+    expect(result).toMatchObject({ weight: 150000, source: "WeightInputDeferment" });
   });
 
   it("prefers clan defer over guild defer and uses only guild-wide defer without clan context", () => {
