@@ -460,28 +460,9 @@ async function runTicketCommand(interaction: ChatInputCommandInteraction): Promi
     const key = interaction.options.getString("key", true);
     if (Object.keys(readTypePatch(interaction)).length === 0) {
       const type = await ticketConfigService.requireType(guild.id, key);
-      await interaction.showModal(
-        new ModalBuilder()
-          .setCustomId(`${MESSAGE_MODAL_PREFIX}${type.id}:${type.updatedAt.getTime()}`)
-          .setTitle("Ticket opening message")
-          .addComponents(
-            textInputRow({
-              id: "title",
-              label: "Title (optional)",
-              style: TextInputStyle.Short,
-              required: false,
-              maxLength: TICKET_LIMITS.title,
-              value: type.openingTitle,
-            }),
-            textInputRow({
-              id: "body",
-              label: "Message: {user} {username} {number} {type}",
-              style: TextInputStyle.Paragraph,
-              required: true,
-              maxLength: TICKET_LIMITS.modalBody,
-              value: type.openingBody,
-            }),
-          ),
+      await respond(
+        interaction,
+        `No changes made to ticket type \`${type.key}\`. View its saved configuration with \`/ticket type view key:${type.key}\`. To edit settings, provide one or more options to \`/ticket type edit\` (for example, \`name-template\`). Add intro content with \`/ticket embed add key:${type.key}\`.`,
       );
       return;
     }
@@ -718,7 +699,7 @@ async function runTicketCommand(interaction: ChatInputCommandInteraction): Promi
       audit("type_create", type.key);
       await respond(
         interaction,
-        `Created ticket type \`${type.key}\` (disabled). Next, run \`/ticket type edit key:${type.key}\` with no other options to write its opening message, then \`/ticket type enable key:${type.key}\`.`,
+        `Created ticket type \`${type.key}\` (disabled). Add its intro with \`/ticket embed add key:${type.key}\`, then run \`/ticket type enable key:${type.key}\`.`,
       );
       return;
     }
@@ -1396,7 +1377,7 @@ export const Ticket: Command = {
         },
         {
           name: "edit",
-          description: "Edit a type. With only a key, opens the opening-message editor.",
+          description: "Edit type settings; provide an option. Add intro content with /ticket embed add.",
           type: ApplicationCommandOptionType.Subcommand,
           options: [
             typeKeyOption,
