@@ -64,7 +64,7 @@ export function resolveDbcPlayerWeight(input: {
     };
   };
   const fwaCandidates = input.fwaCandidates ?? [];
-  const memberEvidence = fwaCandidates.find((candidate) => candidate.source === "FwaClanMemberCurrent");
+  const memberEvidence = fwaCandidates.find((candidate) => candidate.source === "FwaClanMemberCurrent" && toPositiveCompoWeight(candidate.weight) !== null);
   const selectedFwaEvidence = memberEvidence ?? fwaCandidates.find((candidate) => candidate.source === "FwaPlayerCatalog") ?? null;
   const fwa = positive(selectedFwaEvidence);
 

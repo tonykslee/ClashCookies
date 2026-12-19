@@ -77,7 +77,7 @@ describe("resolveLinkListDisplayWeightsByPlayerTags", () => {
       playerTagsInOrder: ["pylq0289", "#qgrj2222", "#lcuv0289", "#GGRJ2222"],
     });
 
-    expect(resolved.get("#PYLQ0289")).toBeNull();
+    expect(resolved.get("#PYLQ0289")).toBe(145000);
     expect(resolved.get("#QGRJ2222")).toBe(166000);
     expect(resolved.get("#LCUV0289")).toBe(98000);
     expect(resolved.get("#GGRJ2222")).toBeNull();

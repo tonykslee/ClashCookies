@@ -299,9 +299,9 @@ describe("RosterWeightService", () => {
 
     expect(resolved.get("#PQL0289")).toEqual({
       playerTag: "#PQL0289",
-      weight: 150000,
-      weightSource: "Manual",
-      weightMeasuredAt: new Date("2026-04-21T08:00:00.000Z"),
+      weight: 145000,
+      weightSource: "FWA",
+      weightMeasuredAt: new Date("2026-04-22T10:00:00.000Z"),
       trophies: 5100,
     });
     expect(resolved.get("#QGRJ2222")).toEqual({

@@ -4,7 +4,7 @@ This change introduces a shared, read-only weight resolver for `/accounts`, `/co
 
 ## Approved precedence
 
-1. Match FWA evidence to the consumer's current clan where available. A current FWA member row is authoritative; use the catalog only when no member row exists.
+1. Match positive FWA member evidence to the consumer's current clan where available. If no positive current member weight resolves, use positive catalog weight as labeled last-known FWA evidence.
 2. Match active deferment by guild and clan scope. A clan-specific deferment wins over a guild-wide one. Without clan context, only the explicit guild-wide scope matches. With no guild context, no deferment matches.
 3. When FWA and the selected active deferment both exist, FWA wins at equality or above; otherwise the deferment wins.
 4. If neither authoritative source resolves a positive weight, preserve war evidence with its clan/war context, then labeled external cached evidence, then generic PlayerCurrent. A PlayerCurrent record marked as a prior `WeightInputDeferment` write is rejected as stale deferment residue.

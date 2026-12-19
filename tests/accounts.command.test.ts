@@ -668,7 +668,7 @@ describe("/accounts command", () => {
       "TH17 [Tracked One](<https://link.clashofclans.com/en/?action=OpenPlayerProfile&tag=PYLQ0289>) :crown: `#PYLQ0289` - 210k",
     );
     expect(description).toContain(
-      "TH18 [Free One](<https://link.clashofclans.com/en/?action=OpenPlayerProfile&tag=QGRJ2222>) `#QGRJ2222` - —",
+      "TH18 [Free One](<https://link.clashofclans.com/en/?action=OpenPlayerProfile&tag=QGRJ2222>) `#QGRJ2222` - 145k",
     );
     expect(description).toContain(
       "TH16 [Weight Missing](<https://link.clashofclans.com/en/?action=OpenPlayerProfile&tag=LQ9P8R2>) `#LQ9P8R2` - —",
