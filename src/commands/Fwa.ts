@@ -5306,10 +5306,14 @@ async function getCurrentWarMailConfig(
   tag: string,
 ): Promise<MatchMailConfig> {
   const normalizedTag = normalizeTag(tag);
-  const row = await prisma.trackedClan.findUnique({
-    where: { tag: `#${normalizedTag}` },
+  const clanTag = `#${normalizedTag}`;
+  const scoped = await prisma.trackedClanGuildConfig.findUnique({
+    where: { guildId_clanTag: { guildId, clanTag } },
     select: { mailConfig: true },
   });
+  const row = scoped ?? (String(process.env.GUILD_ID ?? "").trim() === guildId
+    ? await prisma.trackedClan.findUnique({ where: { tag: clanTag }, select: { mailConfig: true } })
+    : null);
   return parseMatchMailConfig(
     row?.mailConfig as Prisma.JsonValue | null | undefined,
   );
@@ -5322,9 +5326,15 @@ async function saveCurrentWarMailConfig(params: {
   mailConfig: MatchMailConfig;
 }): Promise<void> {
   const normalizedTag = normalizeTag(params.tag);
-  await prisma.trackedClan.update({
-    where: { tag: `#${normalizedTag}` },
-    data: {
+  const clanTag = `#${normalizedTag}`;
+  await prisma.trackedClanGuildConfig.upsert({
+    where: { guildId_clanTag: { guildId: params.guildId, clanTag } },
+    create: {
+      guildId: params.guildId,
+      clanTag,
+      mailConfig: asMailConfigInputJson(params.mailConfig),
+    },
+    update: {
       mailConfig: asMailConfigInputJson(params.mailConfig),
     },
   });
@@ -19598,6 +19608,7 @@ export const Fwa: Command = {
         const enableDm = interaction.options.getBoolean("enable-dm", true);
         const enableLog = interaction.options.getBoolean("enable-log", true);
         const saved = await fwaPoliceService.setClanConfig({
+          guildId: interaction.guildId!,
           clanTag,
           enableDm,
           enableLog,

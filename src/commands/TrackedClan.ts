@@ -3724,8 +3724,17 @@ export const TrackedClan: Command = {
         // intermediate roles, no stale "previous role" evidence).
         const transition = await runRepRoleTransition(async () => {
           const current = await prisma.trackedClan.findUnique({ where: { tag } });
+          const currentGuildConfig = interaction.guildId
+            ? await prisma.trackedClanGuildConfig.findUnique({
+                where: { guildId_clanTag: { guildId: interaction.guildId, clanTag: tag } },
+              })
+            : null;
+          const legacyFallback = interaction.guildId === getConfiguredGuildId() ? current : null;
+          const previousRepRoleId = currentGuildConfig
+            ? currentGuildConfig.repRoleId
+            : current?.repRoleId ?? null;
           const changing =
-            Boolean(current?.repRoleId) && (clearClanRep || (clanRep !== null && clanRep.id !== current?.repRoleId));
+            Boolean(previousRepRoleId) && (clearClanRep || (clanRep !== null && clanRep.id !== previousRepRoleId));
           if (clanRep) {
             const conflict = await findRepRoleConflict({
               roleId: clanRep.id,
@@ -3747,7 +3756,7 @@ export const TrackedClan: Command = {
           let evidence: { roleId: string; userIds: string[] } | null = null;
           if (changing) {
             try {
-              evidence = await snapshotRepRoleForRelease(tag);
+              evidence = await snapshotRepRoleForRelease(tag, previousRepRoleId ?? undefined);
             } catch (snapshotErr) {
               console.error(`tracked-clan configure rep role snapshot failed for ${tag}: ${formatError(snapshotErr)}`);
               return {
@@ -3765,37 +3774,77 @@ export const TrackedClan: Command = {
                   tag,
                   name: clan.name ?? null,
                   loseStyle: createLoseStyle,
-                  mailChannelId: mailChannel?.id ?? null,
-                  logChannelId: logChannel?.id ?? null,
-                  leaderChannelId: leaderChannel?.id ?? null,
-                  chatChannelId: chatChannel?.id ?? null,
-                  clanRoleId: clanRole?.id ?? null,
-                  leadRoleId: leadRole?.id ?? null,
-                  repRoleId: clanRep?.id ?? null,
-                  clanBadge,
-                  shortName,
+                  mailChannelId: null,
+                  logChannelId: null,
+                  leaderChannelId: null,
+                  chatChannelId: null,
+                  clanRoleId: null,
+                  leadRoleId: null,
+                  repRoleId: null,
+                  clanBadge: null,
+                  shortName: null,
                 },
                 update: {
                   name: clan.name ?? null,
                   ...(loseStyle ? { loseStyle } : {}),
-                  ...(mailChannel ? { mailChannelId: mailChannel.id } : {}),
-                  ...(logChannel ? { logChannelId: logChannel.id } : {}),
-                  ...(leaderChannel ? { leaderChannelId: leaderChannel.id } : {}),
-                  ...(chatChannel ? { chatChannelId: chatChannel.id } : {}),
-                  ...(clanRole ? { clanRoleId: clanRole.id } : {}),
-                  ...(leadRole ? { leadRoleId: leadRole.id } : {}),
-                  ...(clanRep ? { repRoleId: clanRep.id } : clearClanRep ? { repRoleId: null } : {}),
-                  ...(clanBadge ? { clanBadge } : {}),
-                  ...(shortName ? { shortName } : {}),
                 },
               });
+              let savedGuildConfig = null;
+              if (interaction.guildId) {
+                savedGuildConfig = await tx.trackedClanGuildConfig.upsert({
+                  where: { guildId_clanTag: { guildId: interaction.guildId, clanTag: tag } },
+                  create: {
+                    guildId: interaction.guildId,
+                    clanTag: tag,
+                    clanBadge: clanBadgeInput !== null ? clanBadge : legacyFallback?.clanBadge ?? null,
+                    shortName: shortNameInput !== null ? shortName : legacyFallback?.shortName ?? null,
+                    mailChannelId: mailChannel?.id ?? legacyFallback?.mailChannelId ?? null,
+                    logChannelId: logChannel?.id ?? legacyFallback?.logChannelId ?? null,
+                    leaderChannelId: leaderChannel?.id ?? legacyFallback?.leaderChannelId ?? null,
+                    chatChannelId: chatChannel?.id ?? legacyFallback?.chatChannelId ?? null,
+                    clanRoleId: clanRole?.id ?? legacyFallback?.clanRoleId ?? null,
+                    leadRoleId: leadRole?.id ?? legacyFallback?.leadRoleId ?? null,
+                    repRoleId: clanRep?.id ?? (clearClanRep ? null : legacyFallback?.repRoleId ?? null),
+                    notifyChannelId: legacyFallback?.notifyChannelId ?? null,
+                    notifyRole: legacyFallback?.notifyRole ?? null,
+                    notifyEnabled: legacyFallback?.notifyEnabled ?? false,
+                    mailConfig: legacyFallback?.mailConfig ?? undefined,
+                    fwaPoliceDmEnabled: legacyFallback?.fwaPoliceDmEnabled ?? false,
+                    fwaPoliceLogEnabled: legacyFallback?.fwaPoliceLogEnabled ?? false,
+                  },
+                  update: {
+                    ...(mailChannel ? { mailChannelId: mailChannel.id } : {}),
+                    ...(logChannel ? { logChannelId: logChannel.id } : {}),
+                    ...(leaderChannel ? { leaderChannelId: leaderChannel.id } : {}),
+                    ...(chatChannel ? { chatChannelId: chatChannel.id } : {}),
+                    ...(clanRole ? { clanRoleId: clanRole.id } : {}),
+                    ...(leadRole ? { leadRoleId: leadRole.id } : {}),
+                    ...(clanRep ? { repRoleId: clanRep.id } : clearClanRep ? { repRoleId: null } : {}),
+                    ...(clanBadgeInput !== null ? { clanBadge } : {}),
+                    ...(shortName ? { shortName } : {}),
+                  },
+                });
+              }
               if (repsInput !== null) {
                 await replaceTrackedClanRepsForClan(tx as any, {
                   clanTag: tag,
                   playerTags: parsedReps?.validTags ?? [],
                 });
               }
-              return upserted;
+              return savedGuildConfig
+                ? {
+                    ...upserted,
+                    clanBadge: savedGuildConfig.clanBadge,
+                    shortName: savedGuildConfig.shortName,
+                    mailChannelId: savedGuildConfig.mailChannelId,
+                    logChannelId: savedGuildConfig.logChannelId,
+                    leaderChannelId: savedGuildConfig.leaderChannelId,
+                    chatChannelId: savedGuildConfig.chatChannelId,
+                    clanRoleId: savedGuildConfig.clanRoleId,
+                    leadRoleId: savedGuildConfig.leadRoleId,
+                    repRoleId: savedGuildConfig.repRoleId,
+                  }
+                : upserted;
             });
             noteRepRoleStateChanged();
             return { kind: "saved" as const, saved: row, existing: current, changing, evidence };

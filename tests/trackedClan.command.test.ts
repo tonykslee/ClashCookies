@@ -18,9 +18,11 @@ const prismaMock = vi.hoisted(() => {
     deleteMany: vi.fn(),
     createMany: vi.fn(),
   };
+  const trackedClanGuildConfig = { upsert: vi.fn(), findUnique: vi.fn(), findMany: vi.fn() };
   return {
     trackedClan,
     trackedClanRep,
+    trackedClanGuildConfig,
     cwlTrackedClan: {
       findMany: vi.fn(),
       createMany: vi.fn(),
@@ -102,6 +104,7 @@ const prismaMock = vi.hoisted(() => {
         return arg({
           trackedClan,
           trackedClanRep,
+          trackedClanGuildConfig,
           cwlTrackedClan: prismaMock.cwlTrackedClan,
           cwlPlayerClanSeason: prismaMock.cwlPlayerClanSeason,
           cwlRotationPlan: prismaMock.cwlRotationPlan,
@@ -327,6 +330,7 @@ function createDeferred<T>() {
 describe("/clan command behavior", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.stubEnv("GUILD_ID", "guild-1");
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-03-26T00:00:00.000Z"));
     vi.spyOn(console, "info").mockImplementation(() => undefined);
@@ -345,6 +349,11 @@ describe("/clan command behavior", () => {
 
     prismaMock.trackedClan.findMany.mockResolvedValue([]);
     prismaMock.trackedClan.findUnique.mockResolvedValue(null);
+    prismaMock.trackedClanGuildConfig.upsert.mockImplementation(async (args: any) => ({
+      id: "guild-config",
+      ...args.create,
+      ...args.update,
+    }) as never);
     prismaMock.trackedClan.deleteMany.mockResolvedValue({ count: 0 });
     prismaMock.trackedClanRep.findMany.mockResolvedValue([]);
     prismaMock.trackedClanRep.findFirst.mockResolvedValue(null);
@@ -423,6 +432,7 @@ describe("/clan command behavior", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.useRealTimers();
+    vi.unstubAllEnvs();
   });
 
   it("adds CWL tags with partial success and reports added/existing/invalid/duplicates", async () => {
@@ -3064,7 +3074,7 @@ describe("/clan command behavior", () => {
     );
   });
 
-  it("persists leaderChannelId when /clan configure receives leader-channel", async () => {
+  it("persists guild-local leaderChannelId without overwriting shared legacy routing", async () => {
     prismaMock.trackedClan.findUnique.mockResolvedValueOnce(null);
     prismaMock.trackedClan.upsert.mockResolvedValueOnce({
       tag: "#2QG2C08UP",
@@ -3096,17 +3106,11 @@ describe("/clan command behavior", () => {
 
     await TrackedClan.run({} as any, interaction as any, cocService as any);
 
-    expect(prismaMock.trackedClan.upsert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        create: expect.objectContaining({
-          leaderChannelId: "leader-channel-1",
-          leadRoleId: null,
-        }),
-        update: expect.objectContaining({
-          leaderChannelId: "leader-channel-1",
-        }),
-      }),
-    );
+    expect((prismaMock.trackedClan.upsert.mock.calls[0]?.[0] as any).create.leaderChannelId).toBeNull();
+    expect(prismaMock.trackedClanGuildConfig.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      where: { guildId_clanTag: { guildId: "guild-1", clanTag: "#2QG2C08UP" } },
+      create: expect.objectContaining({ guildId: "guild-1", clanTag: "#2QG2C08UP", leaderChannelId: "leader-channel-1" }),
+    }));
     expect(getReplyContent(interaction)).toContain("leaderChannel: <#leader-channel-1>");
     expect(getReplyContent(interaction)).toContain("leadRole: not set");
   });
@@ -3172,12 +3176,11 @@ describe("/clan command behavior", () => {
 
       await TrackedClan.run({} as any, interaction as any, cocService() as any);
 
-      expect(prismaMock.trackedClan.upsert).toHaveBeenCalledWith(
-        expect.objectContaining({
-          create: expect.objectContaining({ repRoleId: "rep-role-1" }),
-          update: expect.objectContaining({ repRoleId: "rep-role-1" }),
-        }),
-      );
+      expect(prismaMock.trackedClan.upsert.mock.calls[0]?.[0]).not.toHaveProperty("update.repRoleId");
+      expect(prismaMock.trackedClanGuildConfig.upsert).toHaveBeenCalledWith(expect.objectContaining({
+        create: expect.objectContaining({ repRoleId: "rep-role-1" }),
+        update: expect.objectContaining({ repRoleId: "rep-role-1" }),
+      }));
       expect(repRoleSyncMock.reconcileRepRoles).toHaveBeenCalledWith(expect.anything(), {
         clanTags: ["#2QG2C08UP"],
       });
@@ -3236,7 +3239,8 @@ describe("/clan command behavior", () => {
       await TrackedClan.run({} as any, interaction as any, cocService() as any);
 
       const args = prismaMock.trackedClan.upsert.mock.calls[0]?.[0] as any;
-      expect(args.update.repRoleId).toBeNull();
+      expect(args.update).not.toHaveProperty("repRoleId");
+      expect((prismaMock.trackedClanGuildConfig.upsert.mock.calls[0]?.[0] as any).update.repRoleId).toBeNull();
       expect(repRoleSyncMock.releaseRepRole).toHaveBeenCalledWith(expect.anything(), {
         roleId: "rep-role-1",
         clanTag: "#2QG2C08UP",
@@ -3586,12 +3590,11 @@ describe("/clan command behavior", () => {
 
     await TrackedClan.run({} as any, interaction as any, cocService as any);
 
-    expect(prismaMock.trackedClan.upsert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        create: expect.objectContaining({ chatChannelId: "chat-channel-1" }),
-        update: expect.objectContaining({ chatChannelId: "chat-channel-1" }),
-      }),
-    );
+    expect((prismaMock.trackedClan.upsert.mock.calls[0]?.[0] as any).create.chatChannelId).toBeNull();
+    expect(prismaMock.trackedClanGuildConfig.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      create: expect.objectContaining({ chatChannelId: "chat-channel-1" }),
+      update: expect.objectContaining({ chatChannelId: "chat-channel-1" }),
+    }));
     expect(getReplyContent(interaction)).toContain("chatChannel: <#chat-channel-1>");
   });
 
@@ -3654,6 +3657,34 @@ describe("/clan command behavior", () => {
     const update = (prismaMock.trackedClan.upsert.mock.calls[0]?.[0] as any)?.update ?? {};
     expect(Object.prototype.hasOwnProperty.call(update, "chatChannelId")).toBe(false);
     expect(getReplyContent(interaction)).toContain("chatChannel: <#chat-channel-1>");
+  });
+
+  it("does not copy legacy Discord routing into an unverified second guild", async () => {
+    prismaMock.trackedClan.findUnique.mockResolvedValueOnce({
+      tag: "#2QG2C08UP",
+      logChannelId: "legacy-private-log",
+      leaderChannelId: "legacy-private-leader",
+      clanBadge: "legacy-badge",
+      shortName: "RD",
+    });
+    prismaMock.trackedClan.upsert.mockResolvedValueOnce({ tag: "#2QG2C08UP", name: "Alpha Clan" });
+    const interaction = createInteraction({
+      subcommand: "configure",
+      guildId: "guild-b",
+      strings: { tag: "#2QG2C08UP" },
+    });
+
+    await TrackedClan.run({} as any, interaction as any, {
+      getClan: vi.fn().mockResolvedValue({ name: "Alpha Clan" }),
+      getCurrentWar: vi.fn().mockResolvedValue(null),
+    } as any);
+
+    const create = (prismaMock.trackedClanGuildConfig.upsert.mock.calls[0]?.[0] as any).create;
+    expect(create.guildId).toBe("guild-b");
+    expect(create.logChannelId).toBeNull();
+    expect(create.leaderChannelId).toBeNull();
+    expect(create.clanBadge).toBeNull();
+    expect(create.shortName).toBeNull();
   });
 
   it("rejects a non-text chat-channel before changing clan config", async () => {
@@ -3903,16 +3934,11 @@ describe("/clan command behavior", () => {
 
     await TrackedClan.run({} as any, interaction as any, cocService as any);
 
-    expect(prismaMock.trackedClan.upsert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        create: expect.objectContaining({
-          leadRoleId: "lead-role-1",
-        }),
-        update: expect.objectContaining({
-          leadRoleId: "lead-role-1",
-        }),
-      }),
-    );
+    expect((prismaMock.trackedClan.upsert.mock.calls[0]?.[0] as any).create.leadRoleId).toBeNull();
+    expect(prismaMock.trackedClanGuildConfig.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      create: expect.objectContaining({ leadRoleId: "lead-role-1" }),
+      update: expect.objectContaining({ leadRoleId: "lead-role-1" }),
+    }));
     expect(getReplyContent(interaction)).toContain("leadRole: <@&lead-role-1>");
   });
 
@@ -3920,6 +3946,7 @@ describe("/clan command behavior", () => {
     prismaMock.trackedClan.findUnique.mockResolvedValueOnce({
       tag: "#2QG2C08UP",
       leaderChannelId: "leader-channel-1",
+      leadRoleId: "lead-role-1",
     });
     prismaMock.trackedClan.upsert.mockResolvedValueOnce({
       tag: "#2QG2C08UP",

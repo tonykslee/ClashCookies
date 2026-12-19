@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const prismaMock = vi.hoisted(() => ({
   trackedClan: {
@@ -6,6 +6,7 @@ const prismaMock = vi.hoisted(() => ({
     findMany: vi.fn(),
     update: vi.fn(),
   },
+  trackedClanGuildConfig: { findUnique: vi.fn(), findMany: vi.fn(), upsert: vi.fn() },
   currentWar: {
     findFirst: vi.fn(),
   },
@@ -128,6 +129,7 @@ it("classifies the open-phase WIN reason without strict breach context", () => {
 describe("FwaPoliceService", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.stubEnv("GUILD_ID", "guild-1");
     prismaMock.trackedClan.findFirst.mockResolvedValue({
       tag: "#2QG2C08UP",
       name: "Alpha",
@@ -148,6 +150,13 @@ describe("FwaPoliceService", () => {
         logChannelId: "channel-1",
       },
     ]);
+    prismaMock.trackedClanGuildConfig.findUnique.mockResolvedValue(null);
+    prismaMock.trackedClanGuildConfig.findMany.mockResolvedValue([]);
+    prismaMock.trackedClanGuildConfig.upsert.mockImplementation(async (args: any) => ({
+      clanTag: args.create?.clanTag ?? args.where.guildId_clanTag.clanTag,
+      ...args.create,
+      ...args.update,
+    }));
     prismaMock.trackedClan.update.mockResolvedValue({
       tag: "#2QG2C08UP",
       name: "Alpha",
@@ -182,9 +191,12 @@ describe("FwaPoliceService", () => {
     ]);
   });
 
-  it("persists clan police config on tracked clan rows", async () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("persists guild-local clan police delivery preferences", async () => {
     const service = new FwaPoliceService();
     const saved = await service.setClanConfig({
+      guildId: "guild-a",
       clanTag: "#2QG2C08UP",
       enableDm: true,
       enableLog: false,
@@ -196,15 +208,25 @@ describe("FwaPoliceService", () => {
       enableDm: true,
       enableLog: false,
     });
-    expect(prismaMock.trackedClan.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { tag: "#2QG2C08UP" },
-        data: {
-          fwaPoliceDmEnabled: true,
-          fwaPoliceLogEnabled: false,
-        },
-      }),
-    );
+    expect(prismaMock.trackedClanGuildConfig.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      where: { guildId_clanTag: { guildId: "guild-a", clanTag: "#2QG2C08UP" } },
+      create: expect.objectContaining({ fwaPoliceDmEnabled: true, fwaPoliceLogEnabled: false }),
+    }));
+    expect(prismaMock.trackedClan.update).not.toHaveBeenCalled();
+  });
+
+  it("does not use the legacy guild's FWA police settings for another guild", async () => {
+    const service = new FwaPoliceService();
+    const result = await service.enforceWarViolations({
+      client: {} as any,
+      guildId: "guild-b",
+      clanTag: "#2QG2C08UP",
+      warId: 12345,
+      warCompliance: { evaluate: vi.fn() } as any,
+    });
+
+    expect(result).toEqual({ evaluatedViolations: 0, created: 0, deduped: 0, dmSent: 0, logSent: 0 });
+    expect(prismaMock.currentWar.findFirst).not.toHaveBeenCalled();
   });
 
   it("fails LOG sample send when clan log channel is not configured", async () => {
