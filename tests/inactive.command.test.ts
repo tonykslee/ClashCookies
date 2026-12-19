@@ -28,6 +28,9 @@ const prismaMock = vi.hoisted(() => ({
   externalPlayerWeightCurrent: {
     findMany: vi.fn(),
   },
+  weightInputDeferment: {
+    findMany: vi.fn(),
+  },
   playerActivity: {
     aggregate: vi.fn(),
     count: vi.fn(),
@@ -165,6 +168,7 @@ describe("/inactive command", () => {
     prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([]);
     prismaMock.playerCurrent.findMany.mockResolvedValue([]);
     prismaMock.externalPlayerWeightCurrent.findMany.mockResolvedValue([]);
+    prismaMock.weightInputDeferment.findMany.mockResolvedValue([]);
     emojiResolverServiceMock.fetchApplicationEmojiInventory.mockResolvedValue({
       ok: true,
       snapshot: {

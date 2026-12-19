@@ -105,8 +105,12 @@ function buildInactiveWarEmojiSequence(missedWarStates: { emoji: string }[]): st
   return missedWarStates.map((state) => state.emoji).join(" ");
 }
 
-async function loadInactiveDisplayWeightsByTags(tags: string[]): Promise<Map<string, number | null>> {
+async function loadInactiveDisplayWeightsByTags(
+  tags: string[],
+  guildId: string | null,
+): Promise<Map<string, number | null>> {
   const resolved = await resolveLinkListDisplayWeightsByPlayerTags({
+    guildId,
     playerTagsInOrder: tags.map((tag) => formatInactivePlayerTag(tag)),
   });
   return new Map([...resolved].map(([tag, value]) => [tag, value.weight]));
@@ -1013,6 +1017,7 @@ async function runDaysMode(
   );
   const daysDisplayWeightByPlayerTag = await loadInactiveDisplayWeightsByTags(
     sortedEntries.map((player) => player.playerTag),
+    interaction.guildId,
   );
   const tagPages = buildGroupedPages(
     sortedEntries,
@@ -1104,6 +1109,7 @@ async function runWarsMode(
   const discordUserIdByPlayerTag = await loadInactiveWarDiscordLinks(sortedResults);
   const weightByPlayerTag = await loadInactiveDisplayWeightsByTags(
     sortedResults.map((row) => row.playerTag),
+    interaction.guildId,
   );
   const tagPages = buildInactiveWarGroupedPages({
     rows: sortedResults,
@@ -1258,6 +1264,7 @@ async function runCombinedMode(
   );
   const displayWeightByPlayerTag = await loadInactiveDisplayWeightsByTags(
     rows.map((row) => row.playerTag),
+    interaction.guildId,
   );
   const tagPages = buildGroupedPages(
     rows,
