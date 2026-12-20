@@ -19,16 +19,14 @@ function text(value: unknown): string {
   return String(value ?? "").trim().toUpperCase();
 }
 
-function resolveTarget(input: WarTargetTimingInput, teamSize: number | null): Target | string {
-  const matchType = text(input.matchType);
-  const expected = text(input.expectedOutcome);
-  if (matchType === "BL" || (matchType === "FWA" && expected === "WIN")) {
-    return teamSize === null
-      ? "Unavailable: the war size was not recorded."
-      : { stars: teamSize * 3, label: "perfect war" };
+/**
+ * Only a loss strategy is ever recorded. Nothing records perfect war as a war's target, so it is
+ * never inferred from an expected win, a BL matchup or the final score.
+ */
+function resolveTarget(input: WarTargetTimingInput): Target | string {
+  if (text(input.matchType) !== "FWA" || text(input.expectedOutcome) !== "LOSE") {
+    return "No recorded star target for this war.";
   }
-  if (matchType !== "FWA") return "No recorded star target for this match type.";
-  if (expected !== "LOSE") return "Unavailable: no expected outcome was recorded.";
   if (input.loseStyle === "TRIPLE_TOP_30") return { stars: 90, label: "top-30 loss" };
   if (input.loseStyle === "TRADITIONAL") return { stars: 100, label: "traditional loss" };
   return "Unavailable: no loss style was recorded for this war.";
@@ -48,8 +46,7 @@ export function formatWarTargetTimingRows(input: WarTargetTimingInput): string[]
   const meta = payload?.warMeta;
   const sameWar = normalizeTag(meta?.clanTag) === normalizeTag(input.clanTag) &&
     Date.parse(String(meta?.startTime ?? "")) === input.warStartTime.getTime();
-  const rawTeamSize = sameWar ? Number(meta?.teamSize) : NaN;
-  const target = resolveTarget(input, Number.isInteger(rawTeamSize) && rawTeamSize > 0 ? rawTeamSize : null);
+  const target = resolveTarget(input);
   if (typeof target === "string") return [target];
 
   const header = `Target: ${target.stars}★ (${target.label})`;

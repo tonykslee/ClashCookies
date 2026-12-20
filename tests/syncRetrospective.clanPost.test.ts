@@ -298,25 +298,34 @@ describe("war target timing", () => {
   const at = (minutes: number) => new Date(warStart.getTime() + minutes * 60_000).toISOString();
   const attack = (defenderPosition: number, stars: number, minutes: number | null) =>
     ({ defenderPosition, stars, attackSeenAt: minutes === null ? null : at(minutes), order: defenderPosition });
+  /** Triples on the first `count` bases, all seen at `minutes`. */
+  const triples = (count: number, minutes: number) =>
+    Array.from({ length: count }, (_, index) => attack(index + 1, 3, minutes));
   function input(attacks: unknown[], extra: Partial<WarTargetTimingInput> = {}): WarTargetTimingInput {
     return {
-      clanTag: ALPHA, matchType: "BL", expectedOutcome: null, loseStyle: null, clanStars: 6,
+      clanTag: ALPHA, matchType: "FWA", expectedOutcome: "LOSE", loseStyle: "TRIPLE_TOP_30", clanStars: 90,
       warStartTime: warStart, warEndTime: warEnd,
-      lookupPayload: { warMeta: { clanTag: ALPHA, startTime: warStart.toISOString(), teamSize: 2 }, attacks },
+      lookupPayload: { warMeta: { clanTag: ALPHA, startTime: warStart.toISOString(), teamSize: 50 }, attacks },
       ...extra,
     };
   }
 
   it("counts only each base's best hit", () => {
-    // Raw stars pass 6 at minute 20; best hits only reach 6 at minute 95.
-    const rows = formatWarTargetTimingRows(input([attack(1, 3, 10), attack(1, 3, 20), attack(2, 2, 30), attack(2, 3, 95)]));
-    expect(rows).toEqual(["Target: 6★ (perfect war)", "First seen at target 1h 35m into battle day."]);
+    // Raw stars pass 90 at minute 20; best hits only reach 90 at minute 95.
+    const rows = formatWarTargetTimingRows(input([...triples(29, 10), attack(1, 3, 20), attack(30, 2, 30), attack(30, 3, 95)]));
+    expect(rows).toEqual(["Target: 90★ (top-30 loss)", "First seen at target 1h 35m into battle day."]);
+  });
+
+  it.each([
+    ["an expected FWA win", { matchType: "FWA", expectedOutcome: "WIN" }],
+    ["a BL matchup", { matchType: "BL", expectedOutcome: null }],
+  ])("shows no perfect-war timing for %s that finished on maximum stars", (_name, war) => {
+    const rows = formatWarTargetTimingRows(input(triples(50, 10), { ...war, loseStyle: null, clanStars: 150 }));
+    expect(rows).toEqual(["No recorded star target for this war."]);
   });
 
   it("takes loss targets only from the recorded style", () => {
-    const loss = (loseStyle: string | null) => formatWarTargetTimingRows(input([], {
-      matchType: "FWA", expectedOutcome: "LOSE", loseStyle, clanStars: 40,
-    }))[0];
+    const loss = (loseStyle: string | null) => formatWarTargetTimingRows(input([], { loseStyle, clanStars: 40 }))[0];
     expect(loss("TRIPLE_TOP_30")).toBe("Target: 90★ (top-30 loss)");
     expect(loss("TRADITIONAL")).toBe("Target: 100★ (traditional loss)");
     expect(loss(null)).toContain("no loss style was recorded");
@@ -324,14 +333,14 @@ describe("war target timing", () => {
 
   it("says when timing is unavailable or the target was not reached", () => {
     const unavailable = [
-      input([attack(1, 3, null), attack(2, 3, null)]),
-      input([attack(1, 3, 10)]),
-      input([], { lookupPayload: null, matchType: "FWA", expectedOutcome: "LOSE", loseStyle: "TRADITIONAL", clanStars: 100 }),
+      input(triples(30, 10).map((hit) => ({ ...hit, attackSeenAt: null }))),
+      input(triples(29, 10)),
+      input([], { lookupPayload: null }),
     ];
     for (const candidate of unavailable) {
       expect(formatWarTargetTimingRows(candidate)[1]).toContain("Timing unavailable");
     }
-    expect(formatWarTargetTimingRows(input([attack(1, 3, 10)], { clanStars: 3 }))[1]).toBe("Not reached (finished at 3★).");
+    expect(formatWarTargetTimingRows(input(triples(1, 10), { clanStars: 3 }))[1]).toBe("Not reached (finished at 3★).");
   });
 });
 
