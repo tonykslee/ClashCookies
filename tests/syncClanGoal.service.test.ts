@@ -47,6 +47,7 @@ vi.mock("../src/helper/dozzleLogger", () => ({
 
 import {
   SYNC_BOUNDARY_CAPTURE_GRACE_MS,
+  SYNC_READINESS_PROJECTION_TIMEOUT_MS,
   buildSyncClanMemberSnapshotRows,
   SyncClanGoalService,
 } from "../src/services/SyncClanGoalService";
@@ -389,6 +390,27 @@ describe("SYNC_ZERO_DEVIATION", () => {
 
     const row = prismaMock.syncClanReadinessSnapshot.createMany.mock.calls[0][0].data[0];
     expect(row.deviationScore).toBe(0);
+    expect(JSON.parse(row.compositionCapture).retrospectiveReadiness).toEqual({
+      algorithmVersion: "compo-actual:readiness:v1",
+      deviationScore: null,
+    });
+  });
+
+  it("keeps reward snapshot capture when display readiness projection stalls", async () => {
+    readinessProjectionMock.mockImplementationOnce(() => new Promise(() => {}));
+    const service = makeService(
+      { channels: { fetch: vi.fn() } } as any,
+      { getRoutingConfigForType: vi.fn(), getChannelId: vi.fn() } as any,
+    );
+
+    const result = await service.runCycle(NOW);
+
+    expect(SYNC_READINESS_PROJECTION_TIMEOUT_MS).toBe(250);
+    expect(result.captured).toBe(1);
+    expect(result.qualified).toBe(1);
+    expect(prismaMock.syncClanReadinessSnapshot.createMany).toHaveBeenCalledTimes(1);
+    const row = prismaMock.syncClanReadinessSnapshot.createMany.mock.calls[0][0].data[0];
+    expect(row).toMatchObject({ deviationScore: 0, memberCount: 50, unresolvedWeightCount: 0 });
     expect(JSON.parse(row.compositionCapture).retrospectiveReadiness).toEqual({
       algorithmVersion: "compo-actual:readiness:v1",
       deviationScore: null,

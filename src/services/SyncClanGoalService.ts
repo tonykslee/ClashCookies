@@ -40,6 +40,7 @@ export const SYNC_ZERO_DEVIATION_EVENT_TYPE =
 export const SYNC_CLAN_READINESS_ALGORITHM_VERSION = "compo-actual:auto:v1";
 export const SYNC_BOUNDARY_CAPTURE_GRACE_MS = 5 * 15_000;
 export const SYNC_CAPTURE_CANDIDATE_WINDOW_MS = 2 * SYNC_BOUNDARY_CAPTURE_GRACE_MS;
+export const SYNC_READINESS_PROJECTION_TIMEOUT_MS = 250;
 export const SYNC_GOAL_RECONCILIATION_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const SYNC_GOAL_RECONCILIATION_LIMIT = 100;
 export const SYNC_GOAL_CAPTURE_LIMIT = 100;
@@ -113,6 +114,39 @@ function zeroSummary(): SyncClanGoalCycleSummary {
 
 function isFiniteDate(value: Date | null | undefined): value is Date {
   return value instanceof Date && Number.isFinite(value.getTime());
+}
+
+function projectReadinessWithFallback(input: {
+  context: CompoActualStateContext;
+  guildId: string;
+  syncTime: Date;
+}): Promise<ReadonlyMap<string, ReturnType<typeof projectCompoActualStateView>>> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timeout: ReturnType<typeof setTimeout>;
+    const finish = (projection: ReadonlyMap<string, ReturnType<typeof projectCompoActualStateView>>) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      resolve(projection);
+    };
+    timeout = setTimeout(() => {
+      dozzleLog.warn(
+        `[sync-clan-goals] event=display_readiness_projection outcome=unavailable reason=timeout guild_id=${input.guildId} sync_identity=${input.syncTime.toISOString()} timeout_ms=${SYNC_READINESS_PROJECTION_TIMEOUT_MS}`,
+      );
+      finish(new Map());
+    }, SYNC_READINESS_PROJECTION_TIMEOUT_MS);
+    void projectCompoActualStateReadiness(input.context).then(
+      finish,
+      (error) => {
+        if (settled) return;
+        dozzleLog.warn(
+          `[sync-clan-goals] event=display_readiness_projection outcome=unavailable reason=failure guild_id=${input.guildId} sync_identity=${input.syncTime.toISOString()} error=${formatError(error)}`,
+        );
+        finish(new Map());
+      },
+    );
+  });
 }
 
 function isSupportedDestination(channel: any, guildId: string): boolean {
@@ -316,7 +350,11 @@ export class SyncClanGoalService {
         const context = await contextPromise;
         let readinessPromise = readinessProjections.get(contextKey);
         if (!readinessPromise) {
-          readinessPromise = projectCompoActualStateReadiness(context);
+          readinessPromise = projectReadinessWithFallback({
+            context,
+            guildId: schedule.guildId,
+            syncTime: schedule.syncTime,
+          });
           readinessProjections.set(contextKey, readinessPromise);
         }
         const projectionMap = await readinessPromise;
