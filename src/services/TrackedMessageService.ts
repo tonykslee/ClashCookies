@@ -4313,6 +4313,7 @@ export class TrackedMessageService {
     claimed: boolean;
     claimKey: string | null;
     sourceTrackedMessageId: string | null;
+    claimCreatedAt: Date | null;
   }> {
     const guildId = String(params.guildId ?? "").trim();
     const syncMessageId = normalizeTrackedMessageId(params.syncMessageId ?? null);
@@ -4326,6 +4327,7 @@ export class TrackedMessageService {
         claimed: false,
         claimKey: null,
         sourceTrackedMessageId: null,
+        claimCreatedAt: null,
       };
     }
 
@@ -4342,6 +4344,7 @@ export class TrackedMessageService {
         claimed: false,
         claimKey,
         sourceTrackedMessageId: sourceTracked?.id ?? null,
+        claimCreatedAt: null,
       };
     }
 
@@ -4360,6 +4363,10 @@ export class TrackedMessageService {
       claimed: claimed.count > 0,
       claimKey,
       sourceTrackedMessageId: sourceTracked.id,
+      claimCreatedAt: await prisma.trackedMessageClaim.findFirst({
+        where: { trackedMessageId: sourceTracked.id, userId: claimKey, clanTag: claimKey },
+        select: { createdAt: true },
+      }).then((row) => row?.createdAt ?? null),
     };
   }
 

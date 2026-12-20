@@ -84,6 +84,7 @@ function isSupportedChecklistDestination(
 }
 
 export class FwaMatchChecklistAutoPostService {
+  private readonly countdownLastAttemptAt = new Map<string, number>();
   private readonly cocServiceFactory: CoCServiceFactory;
 
   constructor(
@@ -358,6 +359,17 @@ export class FwaMatchChecklistAutoPostService {
     const guildId = String(params.tracked.guildId ?? "").trim();
     const syncMessageId = String(params.tracked.messageId ?? "").trim();
     if (!guildId || !syncMessageId) return { posted: 0, skipped: 1, failed: 0 };
+    const reconcileKey = `${guildId}|${syncMessageId}`;
+    const previousAttemptAt = this.countdownLastAttemptAt.get(reconcileKey);
+    if (previousAttemptAt !== undefined && params.nowMs - previousAttemptAt < 5 * 60_000) {
+      return { posted: 0, skipped: 1, failed: 0 };
+    }
+    this.countdownLastAttemptAt.set(reconcileKey, params.nowMs);
+    if (this.countdownLastAttemptAt.size > 500) {
+      for (const [key, attemptedAt] of this.countdownLastAttemptAt) {
+        if (params.nowMs - attemptedAt > 60 * 60_000) this.countdownLastAttemptAt.delete(key);
+      }
+    }
     const basesMessage = await trackedMessageService.findFwaMatchChecklistPublicationBySyncReference({
       guildId,
       syncMessageId,
@@ -404,12 +416,18 @@ export class FwaMatchChecklistAutoPostService {
           rows: state.rows,
           syncMessageId,
           nowMs: params.nowMs,
+          pinned: existing?.metadata && typeof existing.metadata === "object"
+            ? {
+                atIso: (existing.metadata as any).preparationCountdownAtIso ?? null,
+                clanTag: (existing.metadata as any).preparationCountdownSourceClanTag ?? null,
+              }
+            : null,
         })
       : { status: "unavailable" as const };
     const rendered = renderFwaPreparationCountdown(countdown);
     const content = `**Approximate preparation time remaining**\n${rendered}\nSync: https://discord.com/channels/${guildId}/${params.tracked.channelId}/${syncMessageId}`;
     const channel = await params.client.channels.fetch(channelId).catch(() => null);
-    if (!isSupportedChecklistDestination(channel)) {
+    if (!isSupportedChecklistDestination(channel) || channel.id !== channelId || (channel as any).guildId !== guildId) {
       if (claim.claimed && claim.sourceTrackedMessageId && claim.claimKey) {
         await trackedMessageService.releaseFwaMatchChecklistPublicationClaim({
           sourceTrackedMessageId: claim.sourceTrackedMessageId,
@@ -422,42 +440,61 @@ export class FwaMatchChecklistAutoPostService {
     if (existing) {
       const message = await channel.messages.fetch(existing.messageId).catch(() => null);
       if (!message) return { posted: 0, skipped: 1, failed: 1 };
+      if (message.author?.id !== params.client.user?.id || message.channelId !== channelId || message.guildId !== guildId) {
+        return { posted: 0, skipped: 1, failed: 1 };
+      }
       if (message.content !== content) await message.edit(content);
-      await trackedMessageService.createFwaMatchChecklistTrackedMessage({
-        guildId,
-        channelId,
-        messageId: existing.messageId,
-        referenceId: syncMessageId,
-        expiresAt: params.tracked.expiresAt ?? params.tracked.fallbackExpiresAt ?? null,
-        metadata: {
-          kind: "prep_countdown",
-          createdByUserId: "system",
-          createdAtIso: new Date(params.nowMs).toISOString(),
-          scopeKey: `fwa_prep_countdown|guild=${guildId}|sync=${syncMessageId}`,
+      const metadata = existing.metadata && typeof existing.metadata === "object" ? existing.metadata as any : {};
+      const wantedAt = countdown.status === "available" ? countdown.at.toISOString() : null;
+      const wantedClan = countdown.status === "available" ? countdown.clanTag : null;
+      if (message.content !== content || metadata.preparationCountdownAtIso !== wantedAt || metadata.preparationCountdownSourceClanTag !== wantedClan) {
+        await trackedMessageService.createFwaMatchChecklistTrackedMessage({
+          guildId,
+          channelId,
+          messageId: existing.messageId,
           referenceId: syncMessageId,
-          rows: [],
-          preparationCountdownAtIso: countdown.status === "available" ? countdown.at.toISOString() : null,
-          preparationCountdownSourceClanTag: countdown.status === "available" ? countdown.clanTag : null,
-        },
-      });
+          expiresAt: params.tracked.expiresAt ?? params.tracked.fallbackExpiresAt ?? null,
+          metadata: {
+            kind: "prep_countdown",
+            createdByUserId: "system",
+            createdAtIso: metadata.createdAtIso ?? new Date(params.nowMs).toISOString(),
+            scopeKey: `fwa_prep_countdown|guild=${guildId}|sync=${syncMessageId}`,
+            referenceId: syncMessageId,
+            rows: [],
+            preparationCountdownAtIso: wantedAt,
+            preparationCountdownSourceClanTag: wantedClan,
+          },
+        });
+      }
       return { posted: 0, skipped: 1, failed: 0 };
     }
 
     if (!claim.claimed) {
       // Recover the crash window after Discord accepted the send but before tracking persisted.
       const recent = await channel.messages.fetch({ limit: 100 }).catch(() => null);
-      const recovered = recent && typeof recent.find === "function"
-        ? recent.find((message: any) =>
+      const claimAt = claim.claimCreatedAt instanceof Date ? claim.claimCreatedAt.getTime() : NaN;
+      const recentMessages = recent && typeof recent.values === "function" ? Array.from(recent.values()) : [];
+      const matches = Number.isFinite(claimAt) ? recentMessages.filter((message: any) =>
             typeof message?.content === "string" &&
-            message.content.includes("**Approximate preparation time remaining**") &&
-            message.content.includes(`Sync: https://discord.com/channels/${guildId}/${params.tracked.channelId}/${syncMessageId}`),
-          )
-        : null;
+            message.content.startsWith("**Approximate preparation time remaining**\n") &&
+            message.content.split("\n").includes(`Sync: https://discord.com/channels/${guildId}/${params.tracked.channelId}/${syncMessageId}`) &&
+            message.author?.id === params.client.user?.id && message.channelId === channelId && message.guildId === guildId &&
+            Number.isFinite(Number(message.createdTimestamp)) && Number(message.createdTimestamp) >= claimAt - 60_000 &&
+            Number(message.createdTimestamp) <= claimAt + 5 * 60_000 && Number(message.createdTimestamp) <= params.nowMs + 60_000,
+          ) : [];
+      const recovered: any = matches.length === 1 ? matches[0] : null;
       if (!recovered?.id) {
         // The claim remains as a no-duplicate fence if history cannot establish the outcome.
         console.warn(`[fwa prep countdown] event=recovery_unconfirmed guild=${guildId} sync=${syncMessageId}`);
         return { posted: 0, skipped: 1, failed: 1 };
       }
+      const recoveredTimestampSeconds = /Preparation ends <t:(\d+):R>/.exec(recovered.content)?.[1];
+      const recoveredAtIso = recoveredTimestampSeconds
+        ? new Date(Number(recoveredTimestampSeconds) * 1000).toISOString()
+        : countdown.status === "available" ? countdown.at.toISOString() : null;
+      const recoveredClan = countdown.status === "available" && countdown.at.toISOString() === recoveredAtIso
+        ? countdown.clanTag
+        : null;
       await trackedMessageService.createFwaMatchChecklistTrackedMessage({
         guildId,
         channelId,
@@ -471,8 +508,8 @@ export class FwaMatchChecklistAutoPostService {
           scopeKey: `fwa_prep_countdown|guild=${guildId}|sync=${syncMessageId}`,
           referenceId: syncMessageId,
           rows: [],
-          preparationCountdownAtIso: countdown.status === "available" ? countdown.at.toISOString() : null,
-          preparationCountdownSourceClanTag: countdown.status === "available" ? countdown.clanTag : null,
+          preparationCountdownAtIso: recoveredAtIso,
+          preparationCountdownSourceClanTag: recoveredClan,
         },
       });
       return { posted: 0, skipped: 0, failed: 0 };

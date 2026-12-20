@@ -70,4 +70,12 @@ describe("FWA preparation countdown", () => {
     expect(renderFwaPreparationCountdown(result)).toBe("Preparation end time expired.");
     expect(renderFwaPreparationCountdown({ status: "unavailable" })).toBe("Preparation end time unavailable.");
   });
+
+  it("rejects missing war identity instead of matching null values", () => {
+    const missingCandidate = { ...candidate("#ONE", 1, "2026-05-14T01:00:00.000Z"), warId: null, opponentTag: null, warStartTimeIso: null };
+    const missingRow = { ...row("#ONE", 1), warId: null, opponentTag: null, warStartTimeIso: null };
+    expect(resolveFwaPreparationCountdown({
+      candidates: [missingCandidate], rows: [missingRow], syncMessageId: "sync-1", nowMs: NOW,
+    })).toEqual({ status: "unavailable" });
+  });
 });

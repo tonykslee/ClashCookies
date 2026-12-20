@@ -18,13 +18,27 @@ function normalizeTag(value: unknown): string {
   return String(value ?? "").trim().replace(/^#/, "").toUpperCase();
 }
 
+function identity(value: unknown): string | null {
+  const normalized = String(value ?? "").trim();
+  return normalized ? normalized.toUpperCase() : null;
+}
+
 /** Purpose: choose the earliest future prep end whose clan and exact war identity occur in this sync's FWA rows. */
 export function resolveFwaPreparationCountdown(input: {
   candidates: readonly FwaPreparationEndCandidate[];
   rows: readonly FwaMatchChecklistTrackedRow[];
   syncMessageId: string;
   nowMs: number;
+  pinned?: { atIso: string | null; clanTag: string | null } | null;
 }): FwaPreparationCountdown {
+  if (input.pinned?.atIso) {
+    const pinnedMs = Date.parse(input.pinned.atIso);
+    if (Number.isFinite(pinnedMs)) {
+      return pinnedMs > input.nowMs
+        ? { status: "available", at: new Date(pinnedMs), clanTag: normalizeTag(input.pinned.clanTag) }
+        : { status: "expired" };
+    }
+  }
   const syncMessageId = String(input.syncMessageId ?? "").trim();
   const rowsByClan = new Map(input.rows.map((row) => [normalizeTag(row.clanTag), row]));
   const valid: Array<{ at: Date; clanTag: string }> = [];
@@ -34,9 +48,15 @@ export function resolveFwaPreparationCountdown(input: {
     const clanTag = normalizeTag(candidate.clanTag);
     const row = rowsByClan.get(clanTag);
     if (!row || row.matchType !== "FWA") continue;
-    if (String(row.warId ?? "") !== String(candidate.warId ?? "")) continue;
-    if (normalizeTag(row.opponentTag) !== normalizeTag(candidate.opponentTag)) continue;
-    if (String(row.warStartTimeIso ?? "") !== String(candidate.warStartTimeIso ?? "")) continue;
+    const rowWarId = identity(row.warId);
+    const candidateWarId = identity(candidate.warId);
+    const rowOpponent = normalizeTag(row.opponentTag);
+    const candidateOpponent = normalizeTag(candidate.opponentTag);
+    const rowStart = Date.parse(String(row.warStartTimeIso ?? ""));
+    const candidateStart = Date.parse(String(candidate.warStartTimeIso ?? ""));
+    if (!rowWarId || !candidateWarId || rowWarId !== candidateWarId) continue;
+    if (!rowOpponent || !candidateOpponent || rowOpponent !== candidateOpponent) continue;
+    if (!Number.isFinite(rowStart) || !Number.isFinite(candidateStart) || rowStart !== candidateStart) continue;
     const ms = Date.parse(String(candidate.preparationEndAtIso ?? ""));
     if (!Number.isFinite(ms)) continue;
     if (ms <= input.nowMs) {

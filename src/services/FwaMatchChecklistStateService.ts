@@ -1340,6 +1340,8 @@ async function buildFwaMatchBasesRenderStateForGuild(params: {
       (liveWarIdentity.state === "preparation" || liveWarIdentity.state === "inWar") &&
       effectiveMatchState.matchType === "FWA" &&
       activeCurrentWar?.startTime instanceof Date &&
+      activeCurrentWar.warId !== null && activeCurrentWar.warId !== undefined && String(activeCurrentWar.warId).trim() !== "" &&
+      typeof activeCurrentWar.opponentTag === "string" && activeCurrentWar.opponentTag.trim() !== "" &&
       warStartTimeIso
     ) {
       preparationEndCandidates.push({
