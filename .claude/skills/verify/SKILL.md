@@ -1,9 +1,9 @@
 ---
-name: verify-dusk
+name: verify
 description: Verify the war-archive reconciliation consumer scenario at the current revision on a PostgreSQL cluster created for this run. Explicit invocation only.
 disable-model-invocation: true
 ---
 
-Claude Code discovery adapter. Read `.agents/skills/verify-dusk/SKILL.md` from the repository root and follow it.
+Claude Code discovery adapter. Read `.agents/skills/verify/SKILL.md` from the repository root and follow it.
 
 $ARGUMENTS

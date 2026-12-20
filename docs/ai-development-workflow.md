@@ -48,3 +48,18 @@ Features merged to dev must be production-ready. Separate owner approval for dev
 ## 5. Efficiency and maintenance
 
 Read relevant sections only, reuse verified evidence within its revision, expand for affected dependencies and risk. Keep prompts and reviews concise; don't repeat entire policy in each handoff. Prefer executable safeguards over accumulating instructions. Use existing usage reports where available, track correction cycles and first-pass acceptance, and respect budget constraints. Store domain rules in their authoritative sources and historical evidence separately. No redundant policy copies or new approval gates.
+
+### Resume handoff
+
+Use this short template when handing work back or resuming it:
+
+```text
+Checkout: <path/worktree>; branch <branch>; base <base SHA>; current HEAD <SHA>
+Issue/PR: <link or number>; PR state/target <state> / <branch>
+Verified: <acceptance criteria and checks, with exact SHA and outcomes>
+Next: <one concrete action>; blockers/owner decision needed: <none or details>
+```
+
+### SK1 skills update
+
+The full [Stage C SK1 list and decisions](https://app.notion.com/p/43819d6c5495810885bbccf8e344909a) remains the roadmap. This change adds the `verify` rename, Pocock `tdd` and `code-review` at the pinned source revision, and this resume template. All other candidates and scheduler/work-item trials remain on the SK1 roadmap for incremental evaluation; this update does not install them or claim that the full list has been audited.
