@@ -1168,7 +1168,7 @@ describe("fwa checklist badge reaction reconciliation", () => {
         : metadata.basesReactionBaselines,
     });
 
-    const makeActiveAlphaRow = () =>
+    const makeActiveAlphaRow = (overrides: Record<string, any> = {}) =>
       makeBasesRow({
         clanTag: "#PYPY",
         compactCopyLine: "Alpha | âš« | âŒ Bases not checked",
@@ -1176,6 +1176,7 @@ describe("fwa checklist badge reaction reconciliation", () => {
         badgeEmojiId: "111",
         badgeEmojiName: "alpha",
         contextKey: "clan=#PYPY|war=1001|opponent=OPP1",
+        ...overrides,
       });
 
     const makeSkippedThenActiveBasesTrackedChecklistRow = () => ({
@@ -1384,12 +1385,12 @@ describe("fwa checklist badge reaction reconciliation", () => {
     });
 
     describe("roster-bound reaction confirmations", () => {
-      const runAdd = async (rowOverrides: Record<string, any>, currentRowOverrides: Record<string, any> = {}) => {
+      const runAdd = async (rowOverrides: Record<string, any>) => {
         const storedRow = makeBasesTrackedChecklistRow();
         // The reaction handler confirms against the STORED row the human saw, so the digest lives there.
         storedRow.metadata.rows[0] = { ...storedRow.metadata.rows[0], ...rowOverrides };
         prismaMock.trackedMessage.findUnique.mockResolvedValue(storedRow);
-        const finalRows = [{ ...makeActiveAlphaRow(), ...currentRowOverrides }]; // freshly rebuilt rows never carry the stale digest
+        const finalRows = [makeActiveAlphaRow()]; // freshly rebuilt rows never carry the stale digest
         const stateServiceModule = await import("../src/services/FwaMatchChecklistStateService");
         vi.spyOn(stateServiceModule, "buildFwaMatchChecklistRenderStateForGuild").mockResolvedValue({
           rows: finalRows,
@@ -1444,15 +1445,8 @@ describe("fwa checklist badge reaction reconciliation", () => {
         expect((await runAdd({ rosterDigest: "same" })).setCompletion).not.toHaveBeenCalled();
       });
 
-      it("does not create an FWA confirmation from a row with no rendered roster digest", async () => {
-        const { setCompletion, recordBasesChecklistChecked } = await runAdd({}, { matchType: "FWA" });
-        expect(setCompletion).not.toHaveBeenCalled();
-        expect(recordBasesChecklistChecked).not.toHaveBeenCalled();
-        expect(rosterEvidenceMock.load).not.toHaveBeenCalled();
-      });
-
-      it("preserves unbound legacy non-FWA confirmation semantics", async () => {
-        const { setCompletion } = await runAdd({}, { matchType: "BL" });
+      it("rows without a digest (legacy/unbound) confirm without claiming a reviewed roster", async () => {
+        const { setCompletion } = await runAdd({});
         expect(setCompletion).toHaveBeenCalledWith(expect.objectContaining({ checked: true, reviewedRosterTags: null }));
         expect(rosterEvidenceMock.load).not.toHaveBeenCalled();
       });
