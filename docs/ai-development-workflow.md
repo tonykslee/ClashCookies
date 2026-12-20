@@ -64,6 +64,8 @@ Optional example from the [SK1 pilot #2480](https://github.com/tonykslee/ClashCo
 
 > **Skills / entry point:** `verify-dusk`, explicitly invoked as `/verify-dusk` in Claude Code. **Outcome:** PASS; war-archive scenario, 2 cases, 0 skipped, harness exit 0, disposable cluster removed. One reconstructed manual-prompt comparison also passed (185 s / 16 turns versus 98 s / 7 turns for the skill run). **First-pass evidence:** the manual-prompt run rebuilt database provisioning instead of using the harness; the skill run used the harness. Per-run correction counts were not recorded. **Unknown:** Codex model invocation and token/spend totals were not verified; the account usage limit blocked model runs until Dec 22.
 
+> **Optional direct read:** if the skill registry does not find this skill in a nested checkout, read `.agents/skills/verify/SKILL.md` from the repository root.
+
 ### SK1 skills update
 
 The full [Stage C SK1 list and decisions](https://app.notion.com/p/43819d6c5495810885bbccf8e344909a) remains the roadmap. This PR adds the `verify` rename; Pocock `tdd`, `code-review`, `grill-me`, `grilling`, `grill-with-docs`, `domain-modeling`, `to-spec`, `to-tickets`, `diagnosing-bugs`, `retro`, `codebase-design` and `prototype`; P-Stack `in-your-own-words`, `create-verification-skill`, `maintain-verification-skill`, `architect`, `recall` and `sharpen`; and this resume template. Deferred candidates and scheduler/work-item trials remain on the SK1 roadmap; this PR does not install external suites or claim that the full list has been audited. See `.agents/skills/UPSTREAM.md` for source pins, overlap choices and deferrals.
