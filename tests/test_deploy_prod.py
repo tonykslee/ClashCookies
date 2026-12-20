@@ -1219,7 +1219,7 @@ class DeployProdTests(unittest.TestCase):
             with self.assertRaisesRegex(deploy_prod.DeployProdError, "conflicts with preserved dispatch"):
                 deploy_prod._dispatch_workflow(config, "activate-conflict", target, runner, allow_dispatch=False, preserved_dispatch=preserved)
 
-    def _flow(self, directory: str, nonce: str, *, answers=None, migration_required: bool = False, dispatch_error: bool = False, verification_error: bool = False, expectation_error: Exception | None = None, automatic: bool = False):
+    def _flow(self, directory: str, nonce: str, *, answers=None, migration_required: bool = False, binding_migration_required: bool | None = None, dispatch_error: bool = False, verification_error: bool = False, expectation_error: Exception | None = None, automatic: bool = False):
         """Run the real orchestration with disposable receiver effects."""
         config, candidate, _ = self._fixture(Path(directory), nonce)
         identity = candidate["identity"]
@@ -1249,8 +1249,10 @@ class DeployProdTests(unittest.TestCase):
 
         def binding_probe(_config, _candidate, operation_id, _retry_key, _runner):
             binding, _digest = self._binding(candidate, operation_id)
-            if migration_required:
+            if migration_required or binding_migration_required is True:
                 binding["migration"] = {**binding["migration"], "required": True, "phase": "pending", "candidate_inventory_sha256": self.candidate_migrations["inventorySha256"], "candidate_schema_sha256": self.candidate_migrations["schemaSha256"]}
+            elif binding_migration_required is False:
+                binding["migration"] = {**binding["migration"], "required": False, "phase": "not-required", "candidate_inventory_sha256": self.candidate_migrations["inventorySha256"], "candidate_schema_sha256": self.candidate_migrations["schemaSha256"]}
             return {"binding": binding, "bindingDigest": activation.activation_binding_digest(binding), "databaseObservationSha256": "c" * 64}
 
         def dispatch(*_args, **_kwargs):
@@ -1339,6 +1341,19 @@ class DeployProdTests(unittest.TestCase):
             self.assertLess(effects.index("verified-migration-backup"), effects.index("dispatch"))
             self.assertEqual(manifests()[0]["releaseConfirmation"]["status"], "AUTOMATIC_MIGRATION_BACKUP_VERIFIED")
             self.assertEqual(self.slot, [])
+
+    def test_automatic_candidate_migration_with_receiver_no_migration_fails_closed(self) -> None:
+        with TemporaryDirectory() as directory, patch.object(deploy_prod, "_assert_host_admission"), patch.object(deploy_prod, "_assert_backup_current") as existing_backup, patch.object(deploy_prod, "_run_migration_backup") as migration_backup:
+            self.candidate_migrations = {"inventorySha256": "c" * 64, "schemaSha256": "c" * 64, "migrationNames": ["20260101000000_base", "20261201000000_added"]}
+            _config, run, effects, prompts, manifests = self._automatic_flow(directory, "auto-migration-mismatch", binding_migration_required=False)
+            _code, failure, _stderr = run()
+            self.assertIsNotNone(failure)
+            self.assertIn("receiver binding says no migration is required", str(failure))
+            self.assertNotIn("dispatch", effects)
+            self.assertEqual(prompts, [])
+            existing_backup.assert_not_called()
+            migration_backup.assert_not_called()
+            self.assertEqual(manifests()[0]["phase"], "reconciliation-required")
 
     def test_automatic_migration_backup_failure_blocks_activation_and_is_not_retried(self) -> None:
         refusal = deploy_prod.DeployProdError("fresh encrypted off-host migration backup could not be verified: stale_object", deploy_prod.EXIT_AUTHORIZATION)

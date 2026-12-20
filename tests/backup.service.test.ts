@@ -188,7 +188,8 @@ describe("loadBackupConfig", () => {
 
   it("limits automatic migration backup elevation to one exact fixed unit start", async () => {
     const rules = await readFile("ops/backup/clashcookies-backup-deploy.sudoers", "utf8");
-    expect(rules.trim()).toBe("tilo ALL=(root) NOPASSWD: /usr/bin/systemctl start clashcookies-backup.service");
+    const activeRules = rules.split(/\r?\n/).map((line) => line.trim()).filter((line) => line && !line.startsWith("#"));
+    expect(activeRules).toEqual(["tilo ALL=(root) NOPASSWD: /usr/bin/systemctl start clashcookies-backup.service"]);
     expect(rules).not.toContain("* ");
     expect(rules).not.toContain("sh -c");
   });

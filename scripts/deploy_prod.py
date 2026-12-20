@@ -3091,6 +3091,13 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
             _fail(f"migration backup was not verified; activation was not authorized: {error}", EXIT_RECONCILIATION)
         manifest["releaseConfirmation"] = {"status": "AUTOMATIC_MIGRATION_BACKUP_VERIFIED", "targetSha": candidate["targetSha"], "candidateIdentitySha256": candidate["identityDigest"], "activationBindingSha256": binding_digest, "databaseIdentitySha256": migration.get("database_identity_sha256"), "backup": migration_backup, "confirmedAt": _now_stamp()}
         _write_manifest(workspace, manifest)
+    elif automatic and expectation["expected"]:
+        # The candidate inventory and the receiver's prepared binding are two
+        # independently sourced views of the schema transition. A receiver
+        # claiming no migration cannot waive the backup gate for a candidate
+        # that introduced one: this may be stale or contradictory evidence.
+        _mark_reconciliation(workspace, manifest, "receiver binding contradicts the candidate migration expectation")
+        _fail("receiver binding says no migration is required for a migration-bearing candidate; activation was not authorized", EXIT_RECONCILIATION)
     if not _migration_is_covered(migration, expectation):
         timings.stop()
         approve("\nUNEXPECTED DATABASE MIGRATION: the receiver binding requires a migration that your release confirmation did not cover. Review the binding above and your backup evidence. Approve this migration and continue to activation? [y/N] ", "owner declined an unexpected database migration after preparation")
