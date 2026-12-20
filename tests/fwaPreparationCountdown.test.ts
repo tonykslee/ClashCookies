@@ -71,6 +71,18 @@ describe("FWA preparation countdown", () => {
     expect(renderFwaPreparationCountdown({ status: "unavailable" })).toBe("Preparation end time unavailable.");
   });
 
+  it("does not replace a known expired earliest end with a later future end", () => {
+    expect(resolveFwaPreparationCountdown({
+      candidates: [
+        candidate("#ONE", 1, "2026-05-12T23:00:00.000Z"),
+        candidate("#TWO", 2, "2026-05-14T06:00:00.000Z"),
+      ],
+      rows: [row("#ONE", 1), row("#TWO", 2)],
+      syncMessageId: "sync-1",
+      nowMs: NOW,
+    })).toEqual({ status: "expired" });
+  });
+
   it("rejects missing war identity instead of matching null values", () => {
     const missingCandidate = { ...candidate("#ONE", 1, "2026-05-14T01:00:00.000Z"), warId: null, opponentTag: null, warStartTimeIso: null };
     const missingRow = { ...row("#ONE", 1), warId: null, opponentTag: null, warStartTimeIso: null };

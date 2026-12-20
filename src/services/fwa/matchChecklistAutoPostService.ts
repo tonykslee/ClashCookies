@@ -458,7 +458,7 @@ export class FwaMatchChecklistAutoPostService {
       const metadata = existing.metadata && typeof existing.metadata === "object" ? existing.metadata as any : {};
       const pinnedAt = typeof metadata.preparationCountdownAtIso === "string" ? metadata.preparationCountdownAtIso : null;
       const pinnedClan = typeof metadata.preparationCountdownSourceClanTag === "string" ? metadata.preparationCountdownSourceClanTag : null;
-      const preserveExpiredPin = countdown.status === "expired" && pinnedAt !== null && pinnedClan !== null;
+      const preserveExpiredPin = countdown.status === "expired" && pinnedAt !== null && Number.isFinite(Date.parse(pinnedAt));
       const wantedAt = countdown.status === "available" ? countdown.at.toISOString() : preserveExpiredPin ? pinnedAt : null;
       const wantedClan = countdown.status === "available" ? countdown.clanTag : preserveExpiredPin ? pinnedClan : null;
       if (message.content !== content || metadata.preparationCountdownAtIso !== wantedAt || metadata.preparationCountdownSourceClanTag !== wantedClan) {

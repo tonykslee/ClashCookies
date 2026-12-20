@@ -42,7 +42,6 @@ export function resolveFwaPreparationCountdown(input: {
   const syncMessageId = String(input.syncMessageId ?? "").trim();
   const rowsByClan = new Map(input.rows.map((row) => [normalizeTag(row.clanTag), row]));
   const valid: Array<{ at: Date; clanTag: string }> = [];
-  let expired = false;
   for (const candidate of input.candidates) {
     if (String(candidate.syncMessageId ?? "").trim() !== syncMessageId) continue;
     const clanTag = normalizeTag(candidate.clanTag);
@@ -59,15 +58,15 @@ export function resolveFwaPreparationCountdown(input: {
     if (!Number.isFinite(rowStart) || !Number.isFinite(candidateStart) || rowStart !== candidateStart) continue;
     const ms = Date.parse(String(candidate.preparationEndAtIso ?? ""));
     if (!Number.isFinite(ms)) continue;
-    if (ms <= input.nowMs) {
-      expired = true;
-      continue;
-    }
     valid.push({ at: new Date(ms), clanTag });
   }
   valid.sort((a, b) => a.at.getTime() - b.at.getTime() || a.clanTag.localeCompare(b.clanTag));
-  if (valid[0]) return { status: "available", ...valid[0] };
-  return expired ? { status: "expired" } : { status: "unavailable" };
+  if (valid[0]) {
+    return valid[0].at.getTime() > input.nowMs
+      ? { status: "available", ...valid[0] }
+      : { status: "expired" };
+  }
+  return { status: "unavailable" };
 }
 
 /** Purpose: render a stable countdown post using Discord's self-updating relative timestamp. */

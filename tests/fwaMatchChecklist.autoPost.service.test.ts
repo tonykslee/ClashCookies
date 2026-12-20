@@ -1073,18 +1073,19 @@ describe("FwaMatchChecklistAutoPostService", () => {
     }));
   });
 
-  it("recovers a send accepted before tracking persistence without sending a duplicate", async () => {
-    const recoveredMessage = { id: "recovered", content: "**Approximate preparation time remaining**\nPreparation ends <t:1778716800:R>.\nSync: https://discord.com/channels/guild-1/sync-channel/sync-message-1", author: { id: "bot-1" }, channelId: "checklist-channel", guildId: "guild-1", createdTimestamp: Date.parse("2026-05-13T00:01:00.000Z") };
+  it("keeps a recovered timestamp pin without clan provenance through expiry and later ticks", async () => {
+    const recoveredMessage: any = { id: "recovered", content: "**Approximate preparation time remaining**\nPreparation ends <t:1778716800:R>.\nSync: https://discord.com/channels/guild-1/sync-channel/sync-message-1", author: { id: "bot-1" }, channelId: "checklist-channel", guildId: "guild-1", createdTimestamp: Date.parse("2026-05-13T00:01:00.000Z"), edit: vi.fn(async (content: string) => { recoveredMessage.content = content; }) };
     const recent = { values: () => [recoveredMessage].values() };
     const channel = {
       ...makeChecklistChannel(),
-      messages: { fetch: vi.fn().mockResolvedValue(recent) },
+      messages: { fetch: vi.fn().mockResolvedValueOnce(recent).mockResolvedValue(recoveredMessage) },
     };
     const client = { user: { id: "bot-1" }, channels: { fetch: vi.fn().mockResolvedValue(channel) } } as any;
+    let recoveredRecord: any = null;
     vi.mocked(trackedMessageService.findFwaMatchChecklistPublicationBySyncReference).mockImplementation(
       async ({ viewType }) => viewType === "Bases"
         ? { id: "bases-id", messageId: "bases-message", referenceId: "sync-message-1", guildId: "guild-1", channelId: "checklist-channel", expiresAt: SYNC_FALLBACK_EXPIRES_AT, status: "ACTIVE" as any, metadata: {} }
-        : null,
+        : recoveredRecord,
     );
     vi.mocked(trackedMessageService.claimFwaMatchChecklistPublication).mockResolvedValue({
       claimed: false,
@@ -1092,18 +1093,50 @@ describe("FwaMatchChecklistAutoPostService", () => {
       sourceTrackedMessageId: "sync-root-row",
       claimCreatedAt: new Date("2026-05-13T00:00:00.000Z"),
     });
+    vi.mocked(trackedMessageService.createFwaMatchChecklistTrackedMessage).mockImplementation(async (input: any) => {
+      recoveredRecord = {
+        id: "count-id", messageId: input.messageId, referenceId: input.referenceId, guildId: input.guildId,
+        channelId: input.channelId, expiresAt: input.expiresAt, status: "ACTIVE", metadata: input.metadata,
+      };
+      return undefined;
+    });
+    renderStateMock.buildFwaMatchChecklistRenderStateForGuild
+      .mockResolvedValueOnce({ rows: [], preparationEndCandidates: [] } as any)
+      .mockResolvedValueOnce({
+        rows: [{ clanTag: "#LATER", compactCopyLine: "row", badgeEmojiId: null, badgeEmojiName: null, badgeEmojiInline: "", matchType: "FWA", warId: 2, opponentTag: "#OPP", warStartTimeIso: "2026-05-14T00:00:00.000Z" }],
+        preparationEndCandidates: [{ syncMessageId: "sync-message-1", clanTag: "#LATER", warId: 2, opponentTag: "#OPP", warStartTimeIso: "2026-05-14T00:00:00.000Z", preparationEndAtIso: "2026-05-14T12:00:00.000Z" }],
+      } as any)
+      .mockResolvedValueOnce({
+        rows: [{ clanTag: "#LATER", compactCopyLine: "row", badgeEmojiId: null, badgeEmojiName: null, badgeEmojiInline: "", matchType: "FWA", warId: 2, opponentTag: "#OPP", warStartTimeIso: "2026-05-14T00:00:00.000Z" }],
+        preparationEndCandidates: [{ syncMessageId: "sync-message-1", clanTag: "#LATER", warId: 2, opponentTag: "#OPP", warStartTimeIso: "2026-05-14T00:00:00.000Z", preparationEndAtIso: "2026-05-14T12:00:00.000Z" }],
+      } as any);
     const service = new FwaMatchChecklistAutoPostService(undefined, () => ({} as any));
-    const result = await service.postPreparationCountdownForSync({
+    const tracked = { guildId: "guild-1", channelId: "sync-channel", messageId: "sync-message-1", expiresAt: SYNC_FALLBACK_EXPIRES_AT };
+    const recovered = await service.postPreparationCountdownForSync({
       client,
-      tracked: { guildId: "guild-1", channelId: "sync-channel", messageId: "sync-message-1", expiresAt: SYNC_FALLBACK_EXPIRES_AT },
+      tracked,
       nowMs: Date.parse("2026-05-13T00:02:00.000Z"),
     });
-    expect(result).toEqual({ posted: 0, skipped: 0, failed: 0 });
+    expect(recovered).toEqual({ posted: 0, skipped: 0, failed: 0 });
     expect(channel.send).not.toHaveBeenCalled();
     expect(trackedMessageService.createFwaMatchChecklistTrackedMessage).toHaveBeenCalledWith(expect.objectContaining({
       messageId: "recovered",
-      metadata: expect.objectContaining({ kind: "prep_countdown" }),
+      metadata: expect.objectContaining({ kind: "prep_countdown", preparationCountdownAtIso: "2026-05-14T00:00:00.000Z", preparationCountdownSourceClanTag: null }),
     }));
+
+    const expiryTick = await service.postPreparationCountdownForSync({ client, tracked, nowMs: Date.parse("2026-05-14T00:01:00.000Z") });
+    expect(expiryTick).toEqual({ posted: 0, skipped: 1, failed: 0 });
+    expect(recoveredMessage.content).toContain("Preparation end time expired.");
+    expect(recoveredRecord.metadata).toEqual(expect.objectContaining({
+      preparationCountdownAtIso: "2026-05-14T00:00:00.000Z",
+      preparationCountdownSourceClanTag: null,
+    }));
+
+    const laterTick = await service.postPreparationCountdownForSync({ client, tracked, nowMs: Date.parse("2026-05-14T00:07:00.000Z") });
+    expect(laterTick).toEqual({ posted: 0, skipped: 1, failed: 0 });
+    expect(recoveredMessage.content).toContain("Preparation end time expired.");
+    expect(recoveredMessage.content).not.toContain("<t:1778760000:R>");
+    expect(recoveredRecord.metadata.preparationCountdownSourceClanTag).toBeNull();
   });
 
   it("does not adopt a matching countdown authored by a member", async () => {
