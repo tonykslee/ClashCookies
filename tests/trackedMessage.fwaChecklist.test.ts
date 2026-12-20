@@ -5521,6 +5521,61 @@ describe("fwa checklist tracked messages", () => {
     expect(prismaMock.trackedMessage.update).not.toHaveBeenCalled();
   });
 
+  it("applies a queued base-swap link to fresh rows under the lock and preserves a completed reaction", async () => {
+    const tracked = makeBasesTrackedChecklistRow();
+    const originalRows = tracked.metadata.rows as any[];
+    originalRows.push({ ...originalRows[0], clanTag: "#TWC", compactCopyLine: "Bravo", basesStatus: "not_checked" });
+    tracked.expiresAt = new Date("2030-01-01T00:00:00.000Z");
+    let currentTracked: any = tracked;
+    prismaMock.trackedMessage.findUnique.mockImplementation(async () => currentTracked);
+    prismaMock.trackedMessage.updateMany.mockImplementation(async (args: any) => {
+      matchesTrackedMessageCasMetadata(args, currentTracked.metadata);
+      currentTracked = { ...currentTracked, metadata: args.data.metadata };
+      return { count: 1 };
+    });
+
+    let releaseFirstEdit!: () => void;
+    const firstEditGate = new Promise<void>((resolve) => { releaseFirstEdit = resolve; });
+    let firstEditStarted!: () => void;
+    const firstEditStartedGate = new Promise<void>((resolve) => { firstEditStarted = resolve; });
+    const edit = vi.fn()
+      .mockImplementationOnce(async () => {
+        firstEditStarted();
+        await firstEditGate;
+      })
+      .mockResolvedValue(undefined);
+    const message = {
+      id: tracked.messageId,
+      reactions: { cache: { values: function* () { yield* []; } } },
+      edit,
+    } as any;
+
+    const reactionRows = originalRows.map((row) => row.clanTag === "#PYPY"
+      ? { ...row, basesStatus: "all_good" }
+      : row);
+    const reactionRefresh = trackedMessageService.refreshFwaMatchChecklistMessage(message, null, {
+      rows: reactionRows,
+    });
+    await firstEditStartedGate;
+
+    const baseSwapRefresh = trackedMessageService.refreshFwaMatchChecklistMessage(message, null, {
+      expectedReferenceId: "sync-message-1",
+      updateRows: (latestRows) => latestRows.map((row) => row.clanTag === "#PYPY"
+        ? { ...row, baseSwapJumpUrl: "https://discord.test/swap" }
+        : row),
+    });
+    releaseFirstEdit();
+
+    await expect(reactionRefresh).resolves.toBe(true);
+    await expect(baseSwapRefresh).resolves.toBe(true);
+    expect(currentTracked.metadata.rows[0]).toMatchObject({
+      clanTag: "#PYPY",
+      basesStatus: "all_good",
+      baseSwapJumpUrl: "https://discord.test/swap",
+    });
+    expect(currentTracked.metadata.rows[1]).toMatchObject({ clanTag: "#TWC", basesStatus: "not_checked" });
+  });
+
   it("reconciles metadata after a post-edit CAS conflict and keeps resolved rows for later reactions", async () => {
     const tracked = makeTrackedChecklistRow();
     tracked.expiresAt = new Date("2030-01-01T00:00:00.000Z");

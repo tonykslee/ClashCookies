@@ -235,6 +235,9 @@ export type FwaMatchChecklistReactionChange = {
 
 export type FwaMatchChecklistRefreshOptions = {
   rows?: FwaMatchChecklistTrackedRow[];
+  /** Apply a narrow row update to the latest persisted rows while holding the per-message refresh lock. */
+  updateRows?: (rows: FwaMatchChecklistTrackedRow[]) => FwaMatchChecklistTrackedRow[] | null;
+  expectedReferenceId?: string | null;
   scopeKey?: string | null;
   expiresAt?: Date | null;
   syncNumber?: number | null;
@@ -6390,6 +6393,8 @@ export class TrackedMessageService {
     });
     if (!tracked || tracked.status !== TRACKED_MESSAGE_STATUS.ACTIVE) return false;
     if ((tracked.featureType as string) !== TRACKED_MESSAGE_FEATURE_TYPE.FWA_MATCH_CHECKLIST) return false;
+    if (options?.expectedReferenceId !== undefined &&
+        normalizeTrackedMessageId(tracked.referenceId ?? null) !== normalizeTrackedMessageId(options.expectedReferenceId)) return false;
     if (tracked.expiresAt instanceof Date && tracked.expiresAt.getTime() <= Date.now()) {
       await prisma.trackedMessage.update({
         where: { messageId: message.id },
@@ -6406,6 +6411,7 @@ export class TrackedMessageService {
       });
       return false;
     }
+    if (options?.updateRows && metadata.kind !== "bases_checklist") return false;
 
     if (
       options?.automatic === true &&
@@ -6929,7 +6935,11 @@ export class TrackedMessageService {
       // Reaction refreshes operate on the persisted tracked-message snapshot.
       // Live-war acquisition belongs to initial publication and explicit
       // refreshes, never to this event hot path.
-      let effectiveRows = (options?.rows ?? metadata.rows).map((row) => ({ ...row }));
+      const updatedRows = options?.updateRows
+        ? options.updateRows(metadata.rows.map((row) => ({ ...row })))
+        : options?.rows ?? metadata.rows;
+      if (!updatedRows) return false;
+      let effectiveRows = updatedRows.map((row) => ({ ...row }));
       const priorBaseSwapLinks = new Map(
         metadata.rows.filter((row) => row.baseSwapJumpUrl).map((row) => [
           `${normalizeChecklistClanTag(row.clanTag)}:${String(row.warId ?? "")}:${String(row.warStartTimeIso ?? "")}:${normalizeChecklistClanTag(row.opponentTag ?? "")}`,

@@ -685,6 +685,7 @@ export async function refreshCurrentFwaBasesChecklistAfterBaseSwap(input: {
     console.info(`[fwa-checklist-base-swap-link] guild=${guildId || "unknown"} clan=#${clanTag || "unknown"} sync=${syncMessageId || "unknown"} result=skipped reason=identity_incomplete`);
     return false;
   }
+  const warStartTimeIso = input.warStartTime.toISOString();
   try {
     const currentWar = await prisma.currentWar.findUnique({
       where: { clanTag_guildId: { guildId, clanTag: `#${clanTag}` } },
@@ -709,21 +710,28 @@ export async function refreshCurrentFwaBasesChecklistAfterBaseSwap(input: {
       return false;
     }
     const target = matches[0];
-    const metadata = parseFwaMatchChecklistMetadata(target.metadata);
-    const row = metadata?.rows.find((candidate) => normalizeChecklistIdentityTag(candidate.clanTag) === clanTag);
-    if (!metadata || !row || String(row.warId) !== String(input.warId) || row.warStartTimeIso !== input.warStartTime.toISOString() ||
-        normalizeChecklistIdentityTag(row.opponentTag) !== normalizeChecklistIdentityTag(input.opponentTag)) {
-      console.info(`[fwa-checklist-base-swap-link] guild=${guildId} clan=#${clanTag} sync=${syncMessageId} result=skipped reason=war_row_mismatch`);
-      return false;
-    }
     const channel: any = await input.client.channels.fetch(target.channelId);
     const message: any = await channel?.messages?.fetch(target.messageId);
     if (!message?.edit || !message?.reactions?.cache) return false;
     const jumpUrl = `https://discord.com/channels/${guildId}/${input.baseSwapChannelId}/${input.baseSwapMessageId}`;
-    const rows = metadata.rows.map((candidate) => normalizeChecklistIdentityTag(candidate.clanTag) === clanTag
-      ? { ...candidate, baseSwapJumpUrl: jumpUrl }
-      : candidate);
-    return await trackedMessageService.refreshFwaMatchChecklistMessage(message, null, { rows, client: input.client });
+    const refreshed = await trackedMessageService.refreshFwaMatchChecklistMessage(message, null, {
+      client: input.client,
+      expectedReferenceId: syncMessageId,
+      updateRows: (latestRows) => {
+        const matchingRows = latestRows.filter((candidate) => normalizeChecklistIdentityTag(candidate.clanTag) === clanTag);
+        if (matchingRows.length !== 1) return null;
+        const row = matchingRows[0];
+        if (String(row.warId) !== String(input.warId) || row.warStartTimeIso !== warStartTimeIso ||
+            normalizeChecklistIdentityTag(row.opponentTag) !== normalizeChecklistIdentityTag(input.opponentTag)) return null;
+        return latestRows.map((candidate) => normalizeChecklistIdentityTag(candidate.clanTag) === clanTag
+          ? { ...candidate, baseSwapJumpUrl: jumpUrl }
+          : candidate);
+      },
+    });
+    if (!refreshed) {
+      console.info(`[fwa-checklist-base-swap-link] guild=${guildId} clan=#${clanTag} sync=${syncMessageId} result=skipped reason=war_row_mismatch_or_refresh_rejected`);
+    }
+    return refreshed;
   } catch (err) {
     console.warn(`[fwa-checklist-base-swap-link] guild=${guildId} clan=#${clanTag} sync=${syncMessageId} result=failed error=${formatError(err)}`);
     return false;
