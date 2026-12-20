@@ -53,6 +53,37 @@ describe("FWA checklist automatic-refresh typed logic", () => {
     ).toMatchObject({ complete: true, unresolvedCount: 0 });
   });
 
+  it("keeps Bases refresh open until an FWA row has a validated rendered roster digest", () => {
+    expect(
+      assessFwaMatchChecklistCompletion({
+        rows: [row()],
+        expectedTrackedClanTags: ["#PYPY"],
+        viewType: "Bases",
+      }),
+    ).toMatchObject({ complete: false, unresolvedCount: 1, reason: "typed_rows_unresolved" });
+    expect(
+      assessFwaMatchChecklistCompletion({
+        rows: [row({ rosterDigest: "synthetic-digest" })],
+        expectedTrackedClanTags: ["#PYPY"],
+        viewType: "Bases",
+      }),
+    ).toMatchObject({ complete: true, unresolvedCount: 0 });
+    expect(
+      assessFwaMatchChecklistCompletion({
+        rows: [row({ matchType: "BL", rosterDigest: null })],
+        expectedTrackedClanTags: ["#PYPY"],
+        viewType: "Bases",
+      }),
+    ).toMatchObject({ complete: true, unresolvedCount: 0 });
+    expect(
+      assessFwaMatchChecklistCompletion({
+        rows: [row({ basesStatus: "all_good", rosterDigest: null })],
+        expectedTrackedClanTags: ["#PYPY"],
+        viewType: "Bases",
+      }),
+    ).toMatchObject({ complete: true, unresolvedCount: 0 });
+  });
+
   it("rejects missing or placeholder opponents and preserves automatic metadata", () => {
     expect(
       assessFwaMatchChecklistCompletion({
