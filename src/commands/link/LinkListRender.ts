@@ -42,6 +42,7 @@ export const MAX_LINK_LIST_DISPLAY_NAME_CHARS = 15;
 export const MAX_PLAYER_NAME_CHARS = MAX_LINK_LIST_DISPLAY_NAME_CHARS;
 export const MAX_IDENTITY_CHARS = MAX_LINK_LIST_DISPLAY_NAME_CHARS;
 export const WEIGHT_PLACEHOLDER = "\u2014";
+const LINK_LIST_COMPO_MAX_ROSTER_DELTA = 50;
 
 export const LINK_LIST_SELECTABLE_COLUMNS: readonly LinkListColumnId[] = [
   "townhall",
@@ -665,7 +666,13 @@ export function formatLinkListCompoLabel(input: {
   }
   const normalized = Math.trunc(delta);
   if (normalized === 0) return "=";
-  return normalized > 0 ? `↑${normalized}` : `↓${Math.abs(normalized)}`;
+  const magnitude = Math.abs(normalized);
+  const sign = normalized > 0 ? "+" : "-";
+  // A valid roster delta is at most 50. Keep malformed/outlier values exact
+  // without emitting an unbounded cell that could crowd Discord embeds.
+  return magnitude <= LINK_LIST_COMPO_MAX_ROSTER_DELTA
+    ? sign.repeat(magnitude)
+    : `${sign}×${magnitude}`;
 }
 
 /** Purpose: expose the persisted ACTUAL source age without implying a fresh verification. */
@@ -720,7 +727,7 @@ export function buildLinkListDescriptionLines(input: {
   }
   if (columns.includes("compo")) {
     lines.push(
-      "Compo: ↑N surplus • ↓N deficit • = on target • — unavailable; partial ACTUAL snapshots reflect resolved persisted roster data.",
+      "Compo: + repeated per surplus • - repeated per deficit • = on target • — unavailable; over-50 deltas use ±×N; partial ACTUAL snapshots reflect resolved persisted roster data.",
     );
     lines.push(input.compoFreshnessLabel ?? "ACTUAL source unavailable");
   }
