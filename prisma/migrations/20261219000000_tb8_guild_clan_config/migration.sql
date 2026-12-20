@@ -1,6 +1,8 @@
 -- TB8 expands shared clan identity into guild-local settings. Legacy columns stay
 -- readable/writable through the compatibility adapter until an explicitly
 -- verified ownership backfill is separately approved and applied.
+BEGIN;
+
 CREATE TABLE "TrackedClanGuildConfig" (
     "id" TEXT NOT NULL,
     "guildId" TEXT NOT NULL,
@@ -55,3 +57,5 @@ END $$;
 
 UPDATE "ReminderFireLog"
 SET "dedupeKey" = "guildId" || '|' || "dedupeKey";
+
+COMMIT;
