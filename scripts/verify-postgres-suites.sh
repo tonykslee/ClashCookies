@@ -87,7 +87,7 @@ echo "::group::PostgreSQL suites"
 env "${opt_ins[@]}" CC_ENABLE_WAR_ARCHIVE_POSTGRES=1 BLACKLIST_REGISTRY_EXPECTED_TIMEZONE="$blacklist_timezone" \
   CI_VITEST_EXCLUDE= npx vitest run "${files[@]}" --reporter=verbose --reporter=json --outputFile.json="$scratch/suites.json"
 echo "::endgroup::"
-node scripts/check-postgres-suite-results.cjs suites "$scratch/suites.json"
+node scripts/check-postgres-suite-results.cjs suites "$scratch/suites.json" "${files[@]}"
 suites_seconds=$((SECONDS - started))
 
 # Negative control: with the blacklist row lock removed at load time, the two concurrency cases must fail.
@@ -125,5 +125,15 @@ sql "COMMENT ON DATABASE tb7_guild_wallets_rollback IS '$marker'"
 TB7_EMPTY_DATABASE_URL="$server/tb7_guild_wallets_empty" TB7_NONEMPTY_DATABASE_URL="$server/tb7_guild_wallets_nonempty" \
   TB7_CONCURRENT_DATABASE_URL="$server/tb7_guild_wallets_concurrent" TB7_ROLLBACK_DATABASE_URL="$server/tb7_guild_wallets_rollback" \
   bash scripts/verify-tb7-guild-wallets.sh
+
+link_ownership_started=$SECONDS
+create_database player_link_ownership_test
+create_database player_link_ownership_test_rollback
+sql "COMMENT ON DATABASE player_link_ownership_test IS '$marker'"
+sql "COMMENT ON DATABASE player_link_ownership_test_rollback IS '$marker'"
+PLAYER_LINK_OWNERSHIP_DATABASE_URL="$server/player_link_ownership_test" \
+  PLAYER_LINK_OWNERSHIP_ROLLBACK_DATABASE_URL="$server/player_link_ownership_test_rollback" \
+  bash scripts/verify-player-link-ownership.sh
+echo "PlayerLink ownership scenario: $((SECONDS - link_ownership_started))s"
 
 echo "PostgreSQL scenarios passed: suites_with_setup=${suites_seconds}s; row_lock_control=${control_seconds}s; ledger=$((SECONDS - ledger_started))s; tb7=$((SECONDS - tb7_started))s; total=$((SECONDS - started))s"

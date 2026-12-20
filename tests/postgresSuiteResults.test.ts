@@ -38,7 +38,14 @@ describe("PostgreSQL scenario result check", () => {
 
   it("runs every guarded suite with its own opt-in variable, from one CI step", () => {
     const script = readFileSync("scripts/verify-postgres-suites.sh", "utf8");
-    for (const [file, variable] of Object.entries(OPT_IN_SUITES)) expect(script).toContain(`"${file}|${variable}|`);
+    for (const [file, variable] of Object.entries(OPT_IN_SUITES)) {
+      if (file === "tests/playerLinkOwnership.postgres.test.ts") {
+        expect(script).toContain("bash scripts/verify-player-link-ownership.sh");
+        expect(script).toContain("PLAYER_LINK_OWNERSHIP_DATABASE_URL=\"$server/player_link_ownership_test\"");
+      } else {
+        expect(script).toContain(`"${file}|${variable}|`);
+      }
+    }
 
     const workflow = readFileSync(".github/workflows/ci.yml", "utf8");
     expect(workflow.split("bash scripts/verify-postgres-suites.sh")).toHaveLength(2);
