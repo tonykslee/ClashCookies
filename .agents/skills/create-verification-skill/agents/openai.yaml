@@ -1,0 +1,5 @@
+interface:
+  display_name: "create verification skill"
+  short_description: "Source-pinned create verification skill guidance"
+policy:
+  allow_implicit_invocation: false
