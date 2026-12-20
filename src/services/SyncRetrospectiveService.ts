@@ -1,5 +1,6 @@
 import { prisma } from "../prisma";
 import { normalizeTag } from "./war-events/core";
+import { readCapturedRetrospectiveReadiness } from "../helper/syncCompositionCapture";
 
 type RetrospectiveDb = {
   syncCycle: {
@@ -158,6 +159,7 @@ type SnapshotRow = {
   projectionComplete: boolean;
   fillerCaptureComplete: boolean;
   fillerPlayerTags: string[];
+  compositionCapture: string | null;
 };
 
 type PointsSyncIdentityRow = {
@@ -235,18 +237,29 @@ function normalizeSnapshotRow(row: any): SnapshotRow | null {
   const guildId = normalizeGuildId(row?.guildId);
   const clanTag = normalizeTag(row?.clanTag);
   if (!guildId || !clanTag || !isValidDate(row?.syncTime)) return null;
+  const capturedReadiness = readCapturedRetrospectiveReadiness(row?.compositionCapture);
+  const capturedDeviation = capturedReadiness.status === "captured"
+    ? capturedReadiness.deviationScore
+    : capturedReadiness.status === "malformed"
+      ? null
+      : finiteNumber(row?.deviationScore);
   return {
     guildId,
     syncTime: row.syncTime,
     clanTag,
     clanName: normalizeText(row?.clanName),
     memberCount: Number.isInteger(Number(row?.memberCount)) ? Number(row.memberCount) : null,
-    deviationScore: finiteNumber(row?.deviationScore),
-    projectionComplete: row?.projectionComplete === true,
+    deviationScore: capturedDeviation,
+    projectionComplete: capturedReadiness.status === "captured"
+      ? capturedDeviation !== null
+      : capturedReadiness.status === "malformed"
+        ? false
+        : row?.projectionComplete === true,
     fillerCaptureComplete: row?.fillerCaptureComplete === true,
     fillerPlayerTags: Array.isArray(row?.fillerPlayerTags)
       ? row.fillerPlayerTags.map((tag: unknown) => normalizeTag(String(tag))).filter(Boolean)
       : [],
+    compositionCapture: typeof row?.compositionCapture === "string" ? row.compositionCapture : null,
   };
 }
 
@@ -608,6 +621,7 @@ export class SyncRetrospectiveService {
             memberCount: true,
             deviationScore: true,
             projectionComplete: true,
+            compositionCapture: true,
             fillerCaptureComplete: true,
             fillerPlayerTags: true,
           },

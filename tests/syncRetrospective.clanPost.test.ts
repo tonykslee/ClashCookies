@@ -442,6 +442,29 @@ describe("at-sync composition", () => {
     expect(partial).toContain("Deviation: unavailable");
     expect(partial).not.toContain("Total weight");
   });
+
+  it("prefers a captured native-aware score, preserves zero, and labels legacy or malformed evidence", () => {
+    const capture = (readiness: unknown) => JSON.stringify({
+      buckets: { TH18: 1 }, weightTotal: 1, weightedMemberCount: 1, memberCount: 1, rosterComplete: true,
+      retrospectiveReadiness: readiness,
+    });
+    const format = (compositionCapture: string, legacyScore: number | null = 9) => formatSyncCompositionRows({
+      compositionCapture,
+      deviationScore: legacyScore,
+      projectionComplete: legacyScore !== null,
+    }).at(-1);
+
+    expect(format(capture({ algorithmVersion: "compo-actual:readiness:v1", deviationScore: 0 })))
+      .toBe("Deviation: 0");
+    expect(format(capture({ algorithmVersion: "compo-actual:readiness:v1", deviationScore: null })))
+      .toContain("sync-time readiness projection had no score");
+    expect(format(serializeSyncCompositionCapture(clan([150000]))))
+      .toBe("Deviation: 9 (legacy readiness capture)");
+    expect(format(capture({ algorithmVersion: "compo-actual:readiness:v1", deviationScore: "9" })))
+      .toContain("evidence is malformed");
+    expect(formatSyncCompositionRows({ compositionCapture: null, deviationScore: null, projectionComplete: false }).at(-1))
+      .toContain("unavailable");
+  });
 });
 
 describe("per-clan retrospective routing", () => {
