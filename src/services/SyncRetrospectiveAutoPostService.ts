@@ -56,7 +56,7 @@ type AutoPostDb = {
 type SkipReason = Exclude<SyncRetrospectiveCompletionState["reason"], "complete">
   | "terminal_delivery" | "routing_disabled" | "enabled_at_unavailable"
   | "destination_unconfigured" | "suppression_in_flight" | "delivery_in_flight"
-  | "completion_outside_freshness_window";
+  | "completion_not_yet_observed" | "completion_timestamp_inconsistent";
 
 export type SyncRetrospectiveAutoPostSummary = {
   candidates: number;
@@ -153,7 +153,7 @@ function staleCompletionSuppressedPayload(candidate: SyncCycleCandidate) {
     kind: "sync_retrospective_delivery",
     status: "suppressed",
     syncNumber: candidate.syncNumber,
-    reason: "completion_outside_freshness_window",
+    reason: "completion_expired",
   };
 }
 
@@ -309,13 +309,21 @@ export class SyncRetrospectiveAutoPostService {
         }
         summary.complete += 1;
 
+        if (!isValidDate(completion.completedAt)) {
+          recordEvidenceSkip(candidate, "completion_time_unavailable");
+          continue;
+        }
         const completedAtMs = completion.completedAt.getTime();
         const syncTimeMs = candidate.syncTime.getTime();
-        if (
-          completedAtMs < now.getTime() - SYNC_RETROSPECTIVE_AUTO_POST_COMPLETION_MAX_AGE_MS ||
-          completedAtMs > now.getTime() ||
-          completedAtMs < syncTimeMs
-        ) {
+        if (completedAtMs > now.getTime()) {
+          recordEvidenceSkip(candidate, "completion_not_yet_observed");
+          continue;
+        }
+        if (completedAtMs < syncTimeMs) {
+          recordEvidenceSkip(candidate, "completion_timestamp_inconsistent");
+          continue;
+        }
+        if (completedAtMs < now.getTime() - SYNC_RETROSPECTIVE_AUTO_POST_COMPLETION_MAX_AGE_MS) {
           const suppression = await markSyncEventSuppressed({
             eventModel: this.db.syncEvent,
             identity,
@@ -325,7 +333,7 @@ export class SyncRetrospectiveAutoPostService {
           if (suppression.state === "suppressed") {
             summary.suppressed += 1;
             dozzleLog.debug(
-              `[retrospective-auto-post] event=suppressed guild_id=${candidate.guildId} sync_number=${candidate.syncNumber} reason=completion_outside_freshness_window reclaim=${suppression.reason === "reclaimed" ? 1 : 0}`,
+              `[retrospective-auto-post] event=suppressed guild_id=${candidate.guildId} sync_number=${candidate.syncNumber} reason=completion_expired reclaim=${suppression.reason === "reclaimed" ? 1 : 0}`,
             );
           } else if (suppression.state === "unavailable") {
             summary.failed += 1;
