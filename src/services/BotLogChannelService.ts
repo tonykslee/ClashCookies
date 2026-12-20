@@ -15,6 +15,7 @@ export const BOT_LOG_CHANNEL_TYPES = [
   "ban-join-alert",
   "clan-goals",
   "sync-retrospective",
+  "sync-retrospective-clan",
   "bases-checked",
   "mail-posted",
   "mail-confirmed",
@@ -36,6 +37,7 @@ export const ROUTED_BOT_LOG_CHANNEL_TYPES = [
   "ban-join-alert",
   "clan-goals",
   "sync-retrospective",
+  "sync-retrospective-clan",
   "bases-checked",
   "mail-posted",
   "mail-confirmed",
@@ -83,8 +85,19 @@ function routedBotLogRoutingKey(
   return `${ROUTED_BOT_LOG_ROUTING_SETTING_PREFIX}:${guildId}:${type}`;
 }
 
-function syncRetrospectiveEnabledAtKey(guildId: string): string {
-  return `${SYNC_RETROSPECTIVE_ENABLED_AT_SETTING_PREFIX}:${guildId}`;
+type EnabledAtBotLogType = "sync-retrospective" | "sync-retrospective-clan";
+
+function syncRetrospectiveEnabledAtKey(
+  guildId: string,
+  type: EnabledAtBotLogType = "sync-retrospective",
+): string {
+  const suffix = type === "sync-retrospective-clan" ? ":clan" : "";
+  return `${SYNC_RETROSPECTIVE_ENABLED_AT_SETTING_PREFIX}:${guildId}${suffix}`;
+}
+
+/** Purpose: identify the automatic-post types that record a no-backfill enable boundary. */
+function tracksEnabledAt(type: RoutedBotLogChannelType): type is EnabledAtBotLogType {
+  return type === "sync-retrospective" || type === "sync-retrospective-clan";
 }
 
 function normalizeChannelId(input: string | null | undefined): string | null {
@@ -125,6 +138,10 @@ function getAllowedRoutingModes(
       "CUSTOM",
       "DISABLED",
     ]);
+  }
+  if (type === "sync-retrospective-clan") {
+    // Names players, so it goes to the clan's leader channel or nowhere.
+    return new Set<RoutedBotLogRoutingMode>(["CLAN_LEAD", "DISABLED"]);
   }
   const modes = new Set<RoutedBotLogRoutingMode>([
     "CLAN_LOG",
@@ -299,8 +316,8 @@ export class BotLogChannelService {
     routingMode: RoutedBotLogRoutingMode;
     channelId?: string | null;
   }): Promise<void> {
-    const existingEnabledAt = input.type === "sync-retrospective"
-      ? await this.getSyncRetrospectiveEnabledAt(input.guildId)
+    const existingEnabledAt = tracksEnabledAt(input.type)
+      ? await this.getSyncRetrospectiveEnabledAt(input.guildId, input.type)
       : null;
     const allowedModes = getAllowedRoutingModes(input.type);
     const routingMode = normalizeRoutedBotLogRoutingMode(input.routingMode);
@@ -324,13 +341,13 @@ export class BotLogChannelService {
       }),
     );
 
-    if (input.type === "sync-retrospective") {
+    if (tracksEnabledAt(input.type)) {
       const isEnabled = routingMode !== "DISABLED";
       if (!isEnabled) {
-        await this.settings.delete(syncRetrospectiveEnabledAtKey(input.guildId));
+        await this.settings.delete(syncRetrospectiveEnabledAtKey(input.guildId, input.type));
       } else if (!existingEnabledAt) {
         await this.settings.set(
-          syncRetrospectiveEnabledAtKey(input.guildId),
+          syncRetrospectiveEnabledAtKey(input.guildId, input.type),
           new Date().toISOString(),
         );
       }
@@ -343,14 +360,17 @@ export class BotLogChannelService {
     type: RoutedBotLogChannelType,
   ): Promise<void> {
     await this.settings.delete(routedBotLogRoutingKey(guildId, type));
-    if (type === "sync-retrospective") {
-      await this.settings.delete(syncRetrospectiveEnabledAtKey(guildId));
+    if (tracksEnabledAt(type)) {
+      await this.settings.delete(syncRetrospectiveEnabledAtKey(guildId, type));
     }
   }
 
   /** Purpose: read the durable no-backfill enable boundary for automatic retrospectives. */
-  async getSyncRetrospectiveEnabledAt(guildId: string): Promise<Date | null> {
-    const raw = await this.settings.get(syncRetrospectiveEnabledAtKey(guildId));
+  async getSyncRetrospectiveEnabledAt(
+    guildId: string,
+    type: EnabledAtBotLogType = "sync-retrospective",
+  ): Promise<Date | null> {
+    const raw = await this.settings.get(syncRetrospectiveEnabledAtKey(guildId, type));
     if (!raw) return null;
     const parsed = new Date(raw);
     return Number.isFinite(parsed.getTime()) ? parsed : null;

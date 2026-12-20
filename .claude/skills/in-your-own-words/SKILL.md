@@ -1,0 +1,9 @@
+---
+name: in-your-own-words
+description: "Restate in your own words what you think the user's goals are and what problem they're trying to solve. Use for /in-your-own-words."
+disable-model-invocation: true
+---
+
+Claude Code adapter. Read .agents/skills/in-your-own-words/SKILL.md from the repository root and follow it. Required references are in the same skill directory.
+
+$ARGUMENTS

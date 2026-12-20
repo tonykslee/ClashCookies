@@ -2753,7 +2753,7 @@
               "null"
             ],
             "minimum": 1,
-            "description": "AccountRows effective weight, only when the subject has verified ownership."
+            "description": "AccountRows effective weight for trusted, non-revoked links, including links without token-verified ownership. This does not establish ownership proof."
           },
           "weightFreshness": {
             "type": "object",

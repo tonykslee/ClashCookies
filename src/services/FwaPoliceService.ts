@@ -32,6 +32,7 @@ import {
 } from "./FwaPoliceTemplateCatalog";
 import { emojiResolverService } from "./emoji/EmojiResolverService";
 import { BotLogChannelService } from "./BotLogChannelService";
+import { resolveTrackedClanGuildConfig, upsertTrackedClanGuildConfig } from "./TrackedClanGuildConfigService";
 
 type TrackedClanPoliceRow = {
   tag: string;
@@ -40,6 +41,16 @@ type TrackedClanPoliceRow = {
   loseStyle: FwaLoseStyle;
   fwaPoliceDmEnabled: boolean;
   fwaPoliceLogEnabled: boolean;
+  clanBadge?: string | null;
+  mailChannelId?: string | null;
+  chatChannelId?: string | null;
+  clanRoleId?: string | null;
+  leadRoleId?: string | null;
+  repRoleId?: string | null;
+  notifyChannelId?: string | null;
+  notifyRole?: string | null;
+  notifyEnabled?: boolean;
+  mailConfig?: unknown;
   logChannelId: string | null;
   leaderChannelId?: string | null;
 };
@@ -592,11 +603,13 @@ function buildPoliceMessagePresentation(input: {
 
 async function resolveTrackedClanByTag(
   clanTag: string,
+  guildId: string,
+  allowUnownedLegacyLookup = false,
 ): Promise<TrackedClanPoliceRow | null> {
   const normalized = normalizeClanTag(clanTag);
   if (!normalized) return null;
   const bare = normalized.slice(1);
-  return prisma.trackedClan.findFirst({
+  const legacy = await prisma.trackedClan.findFirst({
     where: {
       OR: [
         { tag: { equals: normalized, mode: "insensitive" } },
@@ -612,8 +625,25 @@ async function resolveTrackedClanByTag(
       fwaPoliceLogEnabled: true,
       logChannelId: true,
       leaderChannelId: true,
+      clanBadge: true,
+      mailChannelId: true,
+      chatChannelId: true,
+      clanRoleId: true,
+      leadRoleId: true,
+      repRoleId: true,
+      notifyChannelId: true,
+      notifyRole: true,
+      notifyEnabled: true,
+      mailConfig: true,
     },
   });
+  if (!legacy) return null;
+  const scoped = await prisma.trackedClanGuildConfig.findUnique({
+    where: { guildId_clanTag: { guildId, clanTag: legacy.tag } },
+  });
+  if (!scoped && String(process.env.GUILD_ID ?? "").trim() !== guildId && !allowUnownedLegacyLookup) return null;
+  const resolved = resolveTrackedClanGuildConfig(guildId, legacy.tag, legacy as any, scoped);
+  return { ...legacy, ...resolved } as TrackedClanPoliceRow;
 }
 
 async function resolveWarplanContextForClan(input: {
@@ -885,7 +915,7 @@ export class FwaPoliceService {
     clanTag?: string | null;
   }): Promise<FwaPoliceStatusResult> {
     const normalizedRequestedClanTag = normalizeClanTag(input.clanTag ?? "");
-    const trackedRows = (await prisma.trackedClan.findMany({
+    const legacyRows = (await prisma.trackedClan.findMany({
       orderBy: { createdAt: "asc" },
       select: {
         tag: true,
@@ -895,8 +925,32 @@ export class FwaPoliceService {
         fwaPoliceDmEnabled: true,
         fwaPoliceLogEnabled: true,
         logChannelId: true,
+        clanBadge: true,
+        mailChannelId: true,
+        leaderChannelId: true,
+        chatChannelId: true,
+        clanRoleId: true,
+        leadRoleId: true,
+        repRoleId: true,
+        notifyChannelId: true,
+        notifyRole: true,
+        notifyEnabled: true,
+        mailConfig: true,
       },
     })) as TrackedClanPoliceRow[];
+    const scopedRows = await prisma.trackedClanGuildConfig.findMany({ where: { guildId: input.guildId } });
+    const isLegacyOwnerGuild = String(process.env.GUILD_ID ?? "").trim() === input.guildId;
+    const trackedRows = (isLegacyOwnerGuild
+      ? legacyRows.map((legacy) => ({
+          ...legacy,
+          ...resolveTrackedClanGuildConfig(input.guildId, legacy.tag, legacy as any, scopedRows.find((row) => row.clanTag === legacy.tag) ?? null),
+        }))
+      : scopedRows.flatMap((scoped) => {
+          const legacy = legacyRows.find((row) => row.tag === scoped.clanTag);
+          return legacy
+            ? [{ ...legacy, ...resolveTrackedClanGuildConfig(input.guildId, scoped.clanTag, legacy as any, scoped) }]
+            : [];
+        })) as TrackedClanPoliceRow[];
     const normalizedBotLogChannelId =
       normalizeFwaPoliceText(
         await this.botLogChannels.getChannelId(input.guildId).catch(() => null),
@@ -1212,30 +1266,27 @@ export class FwaPoliceService {
 
   /** Purpose: persist clan-scoped police automation toggles on the tracked-clan source of truth. */
   async setClanConfig(input: {
+    guildId: string;
     clanTag: string;
     enableDm: boolean;
     enableLog: boolean;
   }): Promise<FwaPoliceClanConfig | null> {
-    const tracked = await resolveTrackedClanByTag(input.clanTag);
+    const tracked = await resolveTrackedClanByTag(input.clanTag, input.guildId, true);
     if (!tracked) return null;
 
-    const updated = await prisma.trackedClan.update({
-      where: { tag: tracked.tag },
-      data: {
+    const updated = await upsertTrackedClanGuildConfig({
+      db: prisma,
+      guildId: input.guildId,
+      clanTag: tracked.tag,
+      update: {
         fwaPoliceDmEnabled: Boolean(input.enableDm),
         fwaPoliceLogEnabled: Boolean(input.enableLog),
-      },
-      select: {
-        tag: true,
-        name: true,
-        fwaPoliceDmEnabled: true,
-        fwaPoliceLogEnabled: true,
       },
     });
 
     return {
-      clanTag: normalizeClanTag(updated.tag),
-      clanName: normalizeFwaPoliceText(updated.name) || null,
+      clanTag: normalizeClanTag(updated.clanTag),
+      clanName: tracked.name,
       enableDm: Boolean(updated.fwaPoliceDmEnabled),
       enableLog: Boolean(updated.fwaPoliceLogEnabled),
     };
@@ -1250,7 +1301,7 @@ export class FwaPoliceService {
     destination: "DM" | "LOG";
     requestingUserId: string;
   }): Promise<FwaPoliceSendSampleResult> {
-    const tracked = await resolveTrackedClanByTag(input.clanTag);
+    const tracked = await resolveTrackedClanByTag(input.clanTag, input.guildId);
     if (!tracked) {
       return { ok: false, error: "CLAN_NOT_TRACKED" };
     }
@@ -1344,7 +1395,7 @@ export class FwaPoliceService {
       return empty;
     }
 
-    const tracked = await resolveTrackedClanByTag(normalizedClanTag);
+    const tracked = await resolveTrackedClanByTag(normalizedClanTag, input.guildId);
     if (!tracked) return empty;
     const enableDm = Boolean(tracked.fwaPoliceDmEnabled);
     const enableLog = Boolean(tracked.fwaPoliceLogEnabled);

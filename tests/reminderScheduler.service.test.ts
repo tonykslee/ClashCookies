@@ -1,6 +1,9 @@
 import { runtimeLifecycle } from "../src/services/RuntimeLifecycle";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ReminderDispatchStatus, ReminderTargetClanType, ReminderType } from "@prisma/client";
+import { ActivityService } from "../src/services/ActivityService";
+import { playerCurrentService } from "../src/services/PlayerCurrentService";
+import { resolveTrackedClanGuildConfig } from "../src/services/TrackedClanGuildConfigService";
 
 const prismaMock = vi.hoisted(() => ({
   reminder: {
@@ -43,6 +46,7 @@ vi.mock("../src/services/CwlRegistryService", () => ({
 }));
 
 import {
+  buildReminderDedupeKey,
   REMINDER_DISPATCH_CLAIM_LEASE_MS,
   ReminderSchedulerService,
   fireBattleDayTransitionWar24hRemindersForClan,
@@ -2378,7 +2382,7 @@ describe("ReminderSchedulerService battle-day transition trigger", () => {
 
     const fireLogs = installReminderFireLogStore();
     const dedupeKey =
-      "rem-war-transition-maintenance|FWA|#R80L8VYG|WAR:war-id:1000267|86400";
+      "guild-1|rem-war-transition-maintenance|FWA|#R80L8VYG|WAR:war-id:1000267|86400";
     const seedRecord: SchedulerFireLogRecord = {
       id: "fire-seeded-maintenance",
       dedupeKey,
@@ -2521,7 +2525,7 @@ describe("ReminderSchedulerService battle-day transition trigger", () => {
     });
 
     const fireLogs = installReminderFireLogStore();
-    const dedupeKey = "rem-war-transition|FWA|#R80L8VYG|WAR:war-id:1000267|86400";
+    const dedupeKey = "guild-1|rem-war-transition|FWA|#R80L8VYG|WAR:war-id:1000267|86400";
     const seedRecord: SchedulerFireLogRecord = {
       id: "fire-seeded",
       dedupeKey,
@@ -2885,6 +2889,110 @@ describe("ReminderSchedulerService recovery after a process dies before dispatch
 
   const onlyRow = () => [...rows.values()][0];
   const sent = () => vi.fn().mockResolvedValue({ status: "sent", messageId: "msg-1" });
+
+  it("delivers the same observed war independently to each guild and dedupes each guild separately", async () => {
+    const clanTag = "#2QG2C08UP";
+    const getClan = vi.fn().mockResolvedValue({ tag: clanTag, name: "Shared API Clan", members: [] });
+    vi.spyOn(playerCurrentService, "listPlayerCurrentByTags").mockResolvedValue(new Map());
+    const activity = new ActivityService({ getClan } as any);
+    const pollCycleId = `tb8-scheduler-${Date.now()}`;
+    const [observedA, observedB] = await Promise.all([
+      activity.observeClanDetailed("guild-a", clanTag, { activityObserveCycleId: pollCycleId }),
+      activity.observeClanDetailed("guild-b", clanTag, { activityObserveCycleId: pollCycleId }),
+    ]);
+    expect(getClan).toHaveBeenCalledTimes(1);
+    expect(observedA.clanName).toBe("Shared API Clan");
+    expect(observedB.clanName).toBe(observedA.clanName);
+    const legacyConfig = {
+      tag: clanTag, clanBadge: null, shortName: null, mailChannelId: null, logChannelId: null,
+      leaderChannelId: null, chatChannelId: null, clanRoleId: null, leadRoleId: null, repRoleId: null,
+      notifyChannelId: null, notifyRole: null, notifyEnabled: false,
+    };
+    const guildConfig = (guildId: string) => resolveTrackedClanGuildConfig(guildId, clanTag, legacyConfig, {
+      id: `config-${guildId}`, guildId, clanTag, clanBadge: `badge-${guildId}`,
+      notifyChannelId: `channel-${guildId}`,
+    } as any);
+    expect(guildConfig("guild-a").clanBadge).toBe("badge-guild-a");
+    expect(guildConfig("guild-b").clanBadge).toBe("badge-guild-b");
+
+    prismaMock.reminder.findMany.mockResolvedValue(["guild-a", "guild-b"].map((guildId) => ({
+      id: `rem-${guildId}`,
+      guildId,
+      channelId: guildConfig(guildId).notifyChannelId!,
+      type: ReminderType.WAR_CWL,
+      isEnabled: true,
+      times: [{ offsetSeconds: 3600 }],
+      targetClans: [{ clanTag, clanType: "FWA" }],
+    })));
+    prismaMock.currentWar.findMany.mockResolvedValue(["guild-a", "guild-b"].map((guildId) => ({
+      guildId,
+      clanTag,
+      clanName: "Shared API Clan",
+      warId: 777,
+      state: "inWar",
+      startTime: new Date(nowMs - 23 * 60 * 60 * 1000),
+      endTime: new Date(nowMs + 30 * 60 * 1000),
+      updatedAt: new Date(nowMs),
+    })));
+    const firstDispatch = sent();
+
+    await expect(cycle(firstDispatch, nowMs)).resolves.toMatchObject({ fired: 2, deduped: 0 });
+    expect(firstDispatch).toHaveBeenCalledTimes(2);
+    expect(firstDispatch).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ guildId: "guild-a", channelId: "channel-guild-a" }));
+    expect(firstDispatch).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ guildId: "guild-b", channelId: "channel-guild-b" }));
+    expect([...rows.keys()]).toEqual(expect.arrayContaining([
+      expect.stringContaining("guild-a|rem-guild-a|"),
+      expect.stringContaining("guild-b|rem-guild-b|"),
+    ]));
+
+    const secondDispatch = sent();
+    await expect(cycle(secondDispatch, nowMs + 1)).resolves.toMatchObject({ fired: 0, deduped: 2 });
+    expect(secondDispatch).not.toHaveBeenCalled();
+  });
+
+  it("suppresses a legacy reminder claim after the migration guild-prefix rewrite", async () => {
+    const guildId = "guild-a";
+    const reminderId = "rem-legacy-a";
+    const clanTag = "#2QG2C08UP";
+    const eventIdentity = "WAR:war-id:777";
+    prismaMock.reminder.findMany.mockResolvedValue([{
+      id: reminderId,
+      guildId,
+      channelId: "channel-a",
+      type: ReminderType.WAR_CWL,
+      isEnabled: true,
+      times: [{ offsetSeconds: 3600 }],
+      targetClans: [{ clanTag, clanType: "FWA" }],
+    }]);
+    prismaMock.currentWar.findMany.mockResolvedValue([{
+      guildId,
+      clanTag,
+      clanName: "Shared API Clan",
+      warId: 777,
+      state: "inWar",
+      startTime: new Date(nowMs - 23 * 60 * 60 * 1000),
+      endTime: new Date(nowMs + 30 * 60 * 1000),
+      updatedAt: new Date(nowMs),
+    }]);
+    const migratedKey = buildReminderDedupeKey({
+      guildId, reminderId, clanTag, clanType: ReminderTargetClanType.FWA, eventIdentity, offsetSeconds: 3600,
+    });
+    const preMigrationKey = migratedKey.slice(`${guildId}|`.length);
+    expect(migratedKey).toBe(`${guildId}|${preMigrationKey}`);
+    rows.set(migratedKey, {
+      id: "migrated-old-claim",
+      dedupeKey: migratedKey,
+      guildId,
+      dispatchStatus: ReminderDispatchStatus.SENT,
+      errorMessage: null,
+      messageId: "historic-message",
+    });
+
+    const dispatch = sent();
+    await expect(cycle(dispatch, nowMs)).resolves.toMatchObject({ fired: 0, deduped: 1 });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(rows.has(preMigrationKey)).toBe(false);
+  });
 
   it("leaves an unconfirmed send marked in FAILED rather than sent", async () => {
     await dieDuringDispatch();

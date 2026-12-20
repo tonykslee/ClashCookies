@@ -108,10 +108,39 @@ export type FwaMatchChecklistRenderState = {
   scopeKey: string;
   checkedClanTags: string[];
   referenceId: string | null;
+  syncNumber: number | null;
   expiresAt: Date | null;
   emptyMessage: string | null;
   expectedTrackedClanTags?: string[];
 };
+
+/** Resolve only the cycle explicitly linked to this exact published Discord sync post. */
+export async function resolveFwaChecklistSyncNumberByMessageId(
+  guildIdInput: string,
+  messageIdInput: string | null,
+): Promise<number | null> {
+  const guildId = String(guildIdInput ?? "").trim();
+  const messageId = String(messageIdInput ?? "").trim();
+  if (!guildId || !messageId) return null;
+  try {
+    const schedules = await prisma.scheduledSyncPost.findMany({
+      where: { guildId, publishedMessageId: messageId },
+      select: { id: true },
+      take: 2,
+    });
+    if (schedules.length !== 1 || !String(schedules[0]?.id ?? "").trim()) return null;
+    const cycles = await prisma.syncCycle.findMany({
+      where: { guildId, scheduledSyncPostId: schedules[0].id },
+      select: { syncNumber: true },
+      take: 2,
+    });
+    if (cycles.length !== 1) return null;
+    const syncNumber = cycles[0]?.syncNumber;
+    return Number.isSafeInteger(syncNumber) && Number(syncNumber) > 0 ? Number(syncNumber) : null;
+  } catch {
+    return null;
+  }
+}
 
 const MAILBOX_SENT_EMOJI = "📬";
 const MAILBOX_NOT_SENT_EMOJI = "📭";
@@ -1066,6 +1095,10 @@ async function buildFwaMatchBasesRenderStateForGuild(params: {
         .catch(() => null);
   let currentSyncIdentity =
     overrideSyncIdentity ?? resolveTrackedMessageSyncIdentity(latestActiveSyncPost);
+  const syncNumber = await resolveFwaChecklistSyncNumberByMessageId(
+    params.guildId,
+    currentSyncIdentity,
+  );
   let currentSyncIdentitySource: FwaChecklistSyncIdentitySource =
     overrideSyncIdentity
       ? "override"
@@ -1087,6 +1120,7 @@ async function buildFwaMatchBasesRenderStateForGuild(params: {
       }),
       checkedClanTags: [],
       referenceId: currentSyncIdentity,
+      syncNumber,
       expiresAt: buildFallbackChecklistExpiresAt({
         nowMs: params.nowMs ?? Date.now(),
         fallbackExpiresAt: params.fallbackExpiresAt ?? null,
@@ -1467,6 +1501,7 @@ async function buildFwaMatchBasesRenderStateForGuild(params: {
     scopeKey,
     checkedClanTags: [],
     referenceId: currentSyncIdentity,
+    syncNumber,
     expiresAt: resolveChecklistExpiresAt({
       warTimingCandidates: checklistExpiresAtCandidates,
       fallbackExpiresAt: params.fallbackExpiresAt ?? null,
@@ -1718,6 +1753,10 @@ export async function buildFwaMatchChecklistRenderStateForGuild(params: {
         .catch(() => null);
   const currentSyncIdentity =
     overrideSyncIdentity ?? resolveTrackedMessageSyncIdentity(latestActiveSyncPost);
+  const syncNumber = await resolveFwaChecklistSyncNumberByMessageId(
+    params.guildId,
+    currentSyncIdentity,
+  );
   const trackedClans = await prisma.trackedClan.findMany({
     orderBy: { createdAt: "asc" },
     select: { tag: true, clanBadge: true, name: true, shortName: true },
@@ -1733,6 +1772,7 @@ export async function buildFwaMatchChecklistRenderStateForGuild(params: {
       }),
       checkedClanTags: [],
       referenceId: currentSyncIdentity,
+      syncNumber,
       expiresAt: buildFallbackChecklistExpiresAt({
         nowMs: params.nowMs ?? Date.now(),
         fallbackExpiresAt: params.fallbackExpiresAt ?? null,
@@ -2000,6 +2040,7 @@ export async function buildFwaMatchChecklistRenderStateForGuild(params: {
     scopeKey,
     checkedClanTags,
     referenceId: currentSyncIdentity,
+    syncNumber,
     expiresAt: resolveChecklistExpiresAt({
       warTimingCandidates: checklistExpiresAtCandidates,
       fallbackExpiresAt: params.fallbackExpiresAt ?? null,

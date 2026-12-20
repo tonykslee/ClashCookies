@@ -122,6 +122,7 @@ import {
 import { getNextWarMailRefreshAtMs } from "../services/refreshSchedule";
 import { emojiResolverService } from "../services/emoji/EmojiResolverService";
 import { WarEventHistoryService } from "../services/war-events/history";
+import { upsertTrackedClanGuildConfig } from "../services/TrackedClanGuildConfigService";
 import {
   buildOutcomeMismatchWarning,
   buildPointsMismatchWarning,
@@ -5306,10 +5307,14 @@ async function getCurrentWarMailConfig(
   tag: string,
 ): Promise<MatchMailConfig> {
   const normalizedTag = normalizeTag(tag);
-  const row = await prisma.trackedClan.findUnique({
-    where: { tag: `#${normalizedTag}` },
+  const clanTag = `#${normalizedTag}`;
+  const scoped = await prisma.trackedClanGuildConfig.findUnique({
+    where: { guildId_clanTag: { guildId, clanTag } },
     select: { mailConfig: true },
   });
+  const row = scoped ?? (String(process.env.GUILD_ID ?? "").trim() === guildId
+    ? await prisma.trackedClan.findUnique({ where: { tag: clanTag }, select: { mailConfig: true } })
+    : null);
   return parseMatchMailConfig(
     row?.mailConfig as Prisma.JsonValue | null | undefined,
   );
@@ -5322,11 +5327,12 @@ async function saveCurrentWarMailConfig(params: {
   mailConfig: MatchMailConfig;
 }): Promise<void> {
   const normalizedTag = normalizeTag(params.tag);
-  await prisma.trackedClan.update({
-    where: { tag: `#${normalizedTag}` },
-    data: {
-      mailConfig: asMailConfigInputJson(params.mailConfig),
-    },
+  const clanTag = `#${normalizedTag}`;
+  await upsertTrackedClanGuildConfig({
+    db: prisma,
+    guildId: params.guildId,
+    clanTag,
+    update: { mailConfig: asMailConfigInputJson(params.mailConfig) },
   });
 }
 
@@ -19204,6 +19210,7 @@ export const Fwa: Command = {
         scopeKey: checklistState.scopeKey,
         checkedClanTags: checklistState.checkedClanTags,
         referenceId: checklistState.referenceId,
+        syncNumber: checklistState.syncNumber,
         expiresAt: checklistState.expiresAt,
         expectedTrackedClanTags: checklistState.expectedTrackedClanTags,
       });
@@ -19598,6 +19605,7 @@ export const Fwa: Command = {
         const enableDm = interaction.options.getBoolean("enable-dm", true);
         const enableLog = interaction.options.getBoolean("enable-log", true);
         const saved = await fwaPoliceService.setClanConfig({
+          guildId: interaction.guildId!,
           clanTag,
           enableDm,
           enableLog,

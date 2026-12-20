@@ -238,10 +238,10 @@ export async function findRoleOwnershipConflicts(
 
 /** Purpose: tag of another clan whose rep role is this role, if any. */
 async function findOtherClanBoundToRole(roleId: string, exceptClanTag?: string): Promise<string | null> {
-  const rows = await prisma.trackedClan.findMany({ where: { repRoleId: roleId }, select: { tag: true } });
   const except = exceptClanTag ? normalizeClanTag(exceptClanTag) : null;
-  const other = rows.find((row) => normalizeClanTag(row.tag) !== except);
-  return other ? other.tag : null;
+  const bindings = await loadRoleBindings();
+  const other = bindings.find((row) => row.roleId === roleId && row.clanTag !== except);
+  return other?.clanTag ?? null;
 }
 
 /** Purpose: configure-time check that a proposed rep role is not owned by any other purpose or clan. */
@@ -422,14 +422,28 @@ async function loadCompleteMembers(guild: Guild): Promise<Map<string, GuildMembe
 type RoleBinding = { clanTag: string; roleId: string };
 
 async function loadRoleBindings(): Promise<RoleBinding[]> {
-  const rows = await prisma.trackedClan.findMany({
-    where: { repRoleId: { not: null } },
-    select: { tag: true, repRoleId: true },
-    orderBy: { tag: "asc" },
-  });
-  return rows
-    .map((row) => ({ clanTag: normalizeClanTag(row.tag), roleId: String(row.repRoleId ?? "").trim() }))
-    .filter((row) => row.clanTag && row.roleId);
+  const guildId = getConfiguredGuildId();
+  const scopedRows = guildId
+    ? await prisma.trackedClanGuildConfig.findMany({
+        where: { guildId, repRoleId: { not: null } },
+        select: { clanTag: true, repRoleId: true },
+        orderBy: { clanTag: "asc" },
+      })
+    : [];
+  const scopedTags = new Set(scopedRows.map((row) => normalizeClanTag(row.clanTag)));
+  const legacyRows = !guildId || guildId === String(process.env.GUILD_ID ?? "").trim()
+    ? await prisma.trackedClan.findMany({
+        where: { repRoleId: { not: null } },
+        select: { tag: true, repRoleId: true },
+        orderBy: { tag: "asc" },
+      })
+    : [];
+  return [
+    ...scopedRows.map((row) => ({ clanTag: normalizeClanTag(row.clanTag), roleId: String(row.repRoleId ?? "").trim() })),
+    ...legacyRows
+      .filter((row) => !scopedTags.has(normalizeClanTag(row.tag)))
+      .map((row) => ({ clanTag: normalizeClanTag(row.tag), roleId: String(row.repRoleId ?? "").trim() })),
+  ].filter((row) => row.clanTag && row.roleId);
 }
 
 type ResolvedRole =
@@ -763,10 +777,19 @@ async function reconcileRepRolesForUserLocked(
  */
 export async function snapshotRepRoleForRelease(
   clanTagInput: string,
+  scopedRoleId?: string,
 ): Promise<{ roleId: string; userIds: string[] } | null> {
   const clanTag = normalizeClanTag(clanTagInput);
   const row = await prisma.trackedClan.findUnique({ where: { tag: clanTag }, select: { repRoleId: true } });
-  const roleId = String(row?.repRoleId ?? "").trim();
+  const guildId = getConfiguredGuildId();
+  const scoped = guildId
+    ? await prisma.trackedClanGuildConfig.findUnique({
+        where: { guildId_clanTag: { guildId, clanTag } },
+        select: { repRoleId: true },
+      })
+    : null;
+  const legacyAllowed = guildId === String(process.env.GUILD_ID ?? "").trim();
+  const roleId = String(scopedRoleId ?? scoped?.repRoleId ?? (legacyAllowed ? row?.repRoleId : null) ?? "").trim();
   if (!roleId) return null;
   const expected = await loadExpectedRepUsersByClan([clanTag]);
   return { roleId, userIds: [...(expected.usersByClan.get(clanTag) ?? [])] };

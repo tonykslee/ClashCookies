@@ -157,6 +157,21 @@ Deferred notifications may add one allowlisted `reason` such as `deployment_busy
 
 ## Recovery
 
+### Player-link ownership history recovery gate
+
+Keep the application and every worker that can read or act on ownership-dependent data **stopped** throughout database recovery. A physical/storage snapshot preserves the ownership-history relation and database identifiers, so a raw snapshot restore is **not automatically detected**; `resolveVerifiedOwner` can return a stale owner as `KNOWN` until the recovery procedure runs. The current container startup runs `prisma migrate deploy` and then starts the application; it cannot identify this restore case or enforce this gate.
+
+Use this order for both dump restores and physical/storage-snapshot restores:
+
+1. Stop the application and all ownership-dependent workers. Keep them stopped.
+2. Restore the database and verify that the intended restored database is the one selected for recovery.
+3. Establish the verified backup/snapshot time, including its UTC offset. Do not substitute the restore time or an estimated timestamp.
+4. On the restored database, run `SELECT reopen_player_link_ownership_history('<verified backup time with offset>');`.
+5. Before starting the application or workers, call the deployed `resolveVerifiedOwner` for an affected player at the verified backup time and confirm it returns `UNKNOWN` with reason `RESTORE_GAP`. Record the observed result. If the procedure call fails, the resolver call fails, or the result differs, leave the application and workers stopped and resolve the recovery failure.
+6. Start the application and workers only after the procedure and ownership-resolution check both succeed.
+
+This sequence is currently an operator-enforced gate. No startup guard or automated restore detector enforces it, so production rollout remains blocked until the recovery order can be carried out and verified for the applicable restore. Do not infer that a clean startup or successful migration deploy means ownership history was reopened.
+
 1. Retrieve the read-only B2 recovery key and the off-host age private identity.
 2. List objects and inspect Object Lock retention before selecting a backup.
 3. Download a selected `.dump.age` object and its recorded checksum metadata to an isolated recovery host.

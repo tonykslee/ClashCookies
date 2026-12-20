@@ -1,0 +1,5 @@
+interface:
+  display_name: "recall"
+  short_description: "Source-pinned recall guidance"
+policy:
+  allow_implicit_invocation: false

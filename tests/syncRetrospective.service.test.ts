@@ -64,7 +64,7 @@ function history(overrides: Record<string, unknown> = {}) {
     actualOutcome: "WIN",
     prepStartTime: new Date("2026-08-10T00:00:00.000Z"),
     warStartTime: new Date("2026-08-10T00:00:00.000Z"),
-    opponentTag: "#OPP111",
+    opponentTag: "#2PQ111",
     clanName: "Alpha",
     clanTag: "#AAA111",
     ...overrides,
@@ -401,7 +401,7 @@ describe("SyncRetrospectiveService", () => {
       histories: [history()],
       pointsSync: [{
         clanTag: "#AAA111", warId: "101", warStartTime: history().prepStartTime,
-        opponentTag: "#OPP111", syncNum: 42,
+        opponentTag: "#2PQ111", syncNum: 42,
       }],
       participation: [
         { warId: "101", clanTag: "#AAA111", playerTag: "#P1", attacksUsed: 2, attacksMissed: -1, starsEarned: 3 },
@@ -524,7 +524,7 @@ describe("SyncRetrospectiveService", () => {
     expect(db.clanWarHistory.findMany).toHaveBeenCalledTimes(1);
     expect(db.clanWarHistory.findMany.mock.calls[0][0].where).toEqual({
       syncNumber: 42,
-      OR: [{ warId: { in: [701] } }],
+      OR: [{ clanTag: owned.clanTag, warStartTime: owned.warStartTime, opponentTag: owned.opponentTag }],
     });
     expect(db.clanWarParticipation.findMany).toHaveBeenCalledTimes(1);
     expect(db.warLookup.findMany).not.toHaveBeenCalled();

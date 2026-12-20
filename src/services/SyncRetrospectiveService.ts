@@ -133,13 +133,19 @@ type HistoryRow = {
   clanTag: string;
 };
 
-type CompletionHistoryRow = {
+export type SyncRetrospectiveWarIdentity = {
   warId: number;
-  syncNumber: number | null;
+  syncNumber: number;
   clanTag: string;
-  warStartTime: Date | null;
+  warStartTime: Date;
   warEndTime: Date | null;
-  opponentTag: string | null;
+  opponentTag: string;
+};
+
+/** One participating clan and its single proven history row; null when missing or ambiguous. */
+export type SyncRetrospectiveParticipantWar = {
+  clanTag: string;
+  war: SyncRetrospectiveWarIdentity | null;
 };
 
 type SnapshotRow = {
@@ -156,7 +162,6 @@ type SnapshotRow = {
 
 type PointsSyncIdentityRow = {
   clanTag: string;
-  warId: number | null;
   warStartTime: Date;
   opponentTag: string;
   syncNum: number;
@@ -246,15 +251,13 @@ function normalizeSnapshotRow(row: any): SnapshotRow | null {
 }
 
 function normalizePointsSyncIdentity(row: any): PointsSyncIdentityRow | null {
-  const clanTag = normalizeText(row?.clanTag);
-  const opponentTag = normalizeText(row?.opponentTag);
+  const clanTag = normalizeTag(row?.clanTag);
+  const opponentTag = normalizeTag(row?.opponentTag);
   const warStartTime = row?.warStartTime;
   const syncNum = normalizeSyncNumber(row?.syncNum);
   if (!clanTag || !opponentTag || !isValidDate(warStartTime) || syncNum <= 0) return null;
-  const parsedWarId = Number(row?.warId);
   return {
     clanTag,
-    warId: Number.isInteger(parsedWarId) && parsedWarId > 0 ? parsedWarId : null,
     warStartTime,
     opponentTag,
     syncNum,
@@ -263,33 +266,32 @@ function normalizePointsSyncIdentity(row: any): PointsSyncIdentityRow | null {
 
 type GuildOwnedHistoryClause = {
   syncNumber: number;
-  warId?: number;
-  clanTag?: string;
-  warStartTime?: Date;
-  opponentTag?: string;
+  clanTag: string;
+  warStartTime: Date;
+  opponentTag: string;
 };
 
 /** Purpose: key an exact persisted history identity consistently across pooled cohort reads. */
 function completionHistoryKey(clause: GuildOwnedHistoryClause): string {
-  return JSON.stringify(clause.warId !== undefined
-    ? [clause.syncNumber, clause.warId]
-    : [clause.syncNumber, clause.clanTag, clause.warStartTime?.getTime(), clause.opponentTag]);
+  return JSON.stringify([clause.syncNumber, clause.clanTag, clause.warStartTime.getTime(), clause.opponentTag]);
 }
 
+/**
+ * Points `warId` is allocated by a different counter than `ClanWarHistory.warId`, so it never
+ * identifies history. Only clan, opponent, war start and sync together do.
+ */
 function buildGuildOwnedHistoryClauses(
   pointsSyncRows: PointsSyncIdentityRow[],
   syncNumbers: Set<number>,
 ): GuildOwnedHistoryClause[] {
   return pointsSyncRows
     .filter((row) => syncNumbers.has(row.syncNum))
-    .map((row) => row.warId !== null
-      ? { syncNumber: row.syncNum, warId: row.warId }
-      : {
-          syncNumber: row.syncNum,
-          clanTag: row.clanTag,
-          warStartTime: row.warStartTime,
-          opponentTag: row.opponentTag,
-        });
+    .map((row) => ({
+      syncNumber: row.syncNum,
+      clanTag: row.clanTag,
+      warStartTime: row.warStartTime,
+      opponentTag: row.opponentTag,
+    }));
 }
 
 function buildGuildOwnedHistoryWhere(
@@ -297,62 +299,41 @@ function buildGuildOwnedHistoryWhere(
   evaluationRows: any[],
   syncNumber: number,
 ): any | null {
-  const pointClauses = buildGuildOwnedHistoryClauses(pointsSyncRows, new Set([syncNumber]));
-  const directWarIds = new Set<number>();
-  const fallbackIdentities: Array<{
-    clanTag: string;
-    warStartTime: Date;
-    opponentTag: string;
-  }> = [];
-
-  for (const row of pointClauses) {
-    if (row.warId !== undefined) directWarIds.add(row.warId);
-    else fallbackIdentities.push({
-      clanTag: row.clanTag!,
-      warStartTime: row.warStartTime!,
-      opponentTag: row.opponentTag!,
-    });
-  }
-  for (const row of evaluationRows) {
-    const warId = Number(row?.warId);
-    if (Number.isInteger(warId) && warId > 0) directWarIds.add(warId);
-  }
-
+  // Evaluation war ids are real ClanWarHistory keys (foreign key), unlike points war ids.
+  const evaluationWarIds = [...new Set(evaluationRows
+    .map((row) => Number(row?.warId))
+    .filter((warId) => Number.isInteger(warId) && warId > 0))];
   const identityOr = [
-    ...(directWarIds.size > 0 ? [{ warId: { in: [...directWarIds] } }] : []),
-    ...fallbackIdentities.map((identity) => ({
-      clanTag: identity.clanTag,
-      warStartTime: identity.warStartTime,
-      opponentTag: identity.opponentTag,
-    })),
+    ...(evaluationWarIds.length > 0 ? [{ warId: { in: evaluationWarIds } }] : []),
+    ...buildGuildOwnedHistoryClauses(pointsSyncRows, new Set([syncNumber]))
+      .map(({ clanTag, warStartTime, opponentTag }) => ({ clanTag, warStartTime, opponentTag })),
   ];
   if (identityOr.length === 0) return null;
   return { syncNumber, OR: identityOr };
 }
 
-function normalizeCompletionHistoryRow(row: any): CompletionHistoryRow | null {
+function normalizeCompletionHistoryRow(row: any): SyncRetrospectiveWarIdentity | null {
   const warId = Number(row?.warId);
-  const syncNumber = normalizeSyncNumber(row?.syncNumber) || null;
+  const syncNumber = normalizeSyncNumber(row?.syncNumber);
   const clanTag = normalizeTag(row?.clanTag);
-  if (!Number.isInteger(warId) || warId <= 0 || !clanTag || syncNumber === null) return null;
+  const opponentTag = normalizeTag(row?.opponentTag);
+  if (!Number.isInteger(warId) || warId <= 0 || !clanTag || !opponentTag) return null;
+  if (syncNumber <= 0 || !isValidDate(row?.warStartTime)) return null;
   return {
     warId,
     syncNumber,
     clanTag,
-    warStartTime: isValidDate(row?.warStartTime) ? row.warStartTime : null,
+    warStartTime: row.warStartTime,
     warEndTime: isValidDate(row?.warEndTime) ? row.warEndTime : null,
-    opponentTag: normalizeTag(row?.opponentTag) || null,
+    opponentTag,
   };
 }
 
 /** Purpose: evaluate the exact participant cohort against canonical histories for one sync. */
 function evaluateCompletion(
-  syncNumber: number,
-  pointsSyncRows: PointsSyncIdentityRow[],
-  histories: CompletionHistoryRow[],
+  participants: SyncRetrospectiveParticipantWar[],
 ): SyncRetrospectiveCompletionState {
-  const participantTags = new Set(pointsSyncRows.map((row) => normalizeTag(row.clanTag)));
-  if (participantTags.size === 0) {
+  if (participants.length === 0) {
     return {
       complete: false,
       participantClanCount: 0,
@@ -362,60 +343,22 @@ function evaluateCompletion(
     };
   }
 
-  const endedHistories: CompletionHistoryRow[] = [];
-  let missingHistory = false;
-  let missingCompletionTime = false;
-
-  for (const participantTag of participantTags) {
-    const participantRows = pointsSyncRows.filter((row) => normalizeTag(row.clanTag) === participantTag);
-    const matches = histories.filter((history) => participantRows.some((point) =>
-      point.warId !== null
-          ? history.warId === point.warId && history.syncNumber === syncNumber
-        : history.clanTag === participantTag &&
-          history.warStartTime?.getTime() === point.warStartTime.getTime() &&
-          history.opponentTag === normalizeTag(point.opponentTag)
-    ));
-    if (matches.length === 0) {
-      missingHistory = true;
-      continue;
-    }
-    const ended = matches.find((history) => history.warEndTime !== null);
-    if (!ended) {
-      missingCompletionTime = true;
-      continue;
-    }
-    endedHistories.push(ended);
-  }
-
-  const completedAt = endedHistories.length > 0
-    ? new Date(Math.max(...endedHistories.map((history) => history.warEndTime!.getTime())))
-    : null;
-  const endedParticipantClanCount = endedHistories.length;
-  if (missingHistory) {
-    return {
-      complete: false,
-      participantClanCount: participantTags.size,
-      endedParticipantClanCount,
-      completedAt,
-      reason: "incomplete_history",
-    };
-  }
-  if (missingCompletionTime || endedParticipantClanCount !== participantTags.size || !completedAt) {
-    return {
-      complete: false,
-      participantClanCount: participantTags.size,
-      endedParticipantClanCount,
-      completedAt,
-      reason: "completion_time_unavailable",
-    };
-  }
-  return {
-    complete: true,
-    participantClanCount: participantTags.size,
-    endedParticipantClanCount,
+  const endTimes = participants
+    .map((participant) => participant.war?.warEndTime?.getTime())
+    .filter((time): time is number => time !== undefined);
+  const completedAt = endTimes.length > 0 ? new Date(Math.max(...endTimes)) : null;
+  const counts = {
+    participantClanCount: participants.length,
+    endedParticipantClanCount: endTimes.length,
     completedAt,
-    reason: "complete",
   };
+  if (participants.some((participant) => participant.war === null)) {
+    return { complete: false, ...counts, reason: "incomplete_history" };
+  }
+  if (endTimes.length !== participants.length) {
+    return { complete: false, ...counts, reason: "completion_time_unavailable" };
+  }
+  return { complete: true, ...counts, reason: "complete" };
 }
 
 /** Purpose: build a DB-first read model for one historically mapped sync cycle without writes or external calls. */
@@ -452,7 +395,6 @@ export class SyncRetrospectiveService {
         where: { guildId, syncNum: { in: syncNumbers } },
         select: {
           clanTag: true,
-          warId: true,
           warStartTime: true,
           opponentTag: true,
           syncNum: true,
@@ -531,6 +473,11 @@ export class SyncRetrospectiveService {
 
   /** Purpose: read current completion evidence for the already-loaded, bounded reconciliation candidates. */
   async getCompletionStates(cycles: CompletionCycle[]): Promise<SyncRetrospectiveCompletionState[]> {
+    return (await this.getParticipantWars(cycles)).map(evaluateCompletion);
+  }
+
+  /** Purpose: match each participating clan to exactly one history row, or to none. */
+  async getParticipantWars(cycles: CompletionCycle[]): Promise<SyncRetrospectiveParticipantWar[][]> {
     if (cycles.length === 0) return [];
     const cohorts = new Map(cycles.map((cycle) => [JSON.stringify([cycle.guildId, cycle.syncNumber]), [] as PointsSyncIdentityRow[]]));
     const rawPointsRows = await this.db.clanPointsSync.findMany({
@@ -538,7 +485,6 @@ export class SyncRetrospectiveService {
       select: {
         guildId: true,
         clanTag: true,
-        warId: true,
         warStartTime: true,
         opponentTag: true,
         syncNum: true,
@@ -556,7 +502,7 @@ export class SyncRetrospectiveService {
     const clauses = [...new Map([...clausesByCohort.values()].flat().map((clause) => [
       completionHistoryKey(clause), clause,
     ])).values()];
-    const historiesByIdentity = new Map<string, CompletionHistoryRow>();
+    const historiesByIdentity = new Map<string, SyncRetrospectiveWarIdentity>();
     // Bound SQL parameters even when older syncs have unusually large participant cohorts.
     const clauseLimit = 500;
     for (let offset = 0; offset < clauses.length; offset += clauseLimit) {
@@ -573,23 +519,29 @@ export class SyncRetrospectiveService {
       });
       for (const raw of rawHistories) {
         const history = normalizeCompletionHistoryRow(raw);
-        if (!history || history.syncNumber === null) continue;
-        historiesByIdentity.set(completionHistoryKey({ syncNumber: history.syncNumber, warId: history.warId }), history);
-        historiesByIdentity.set(completionHistoryKey({
-          syncNumber: history.syncNumber,
-          clanTag: raw.clanTag,
-          warStartTime: history.warStartTime ?? undefined,
-          opponentTag: raw.opponentTag,
-        }), history);
+        if (history) historiesByIdentity.set(completionHistoryKey(history), history);
       }
     }
 
     return cycles.map(({ guildId, syncNumber }) => {
       const key = JSON.stringify([guildId, syncNumber]);
-      const histories = (clausesByCohort.get(key) ?? [])
-        .map((clause) => historiesByIdentity.get(completionHistoryKey(clause)))
-        .filter((history): history is CompletionHistoryRow => history !== undefined);
-      return evaluateCompletion(syncNumber, cohorts.get(key) ?? [], histories);
+      const matches = new Map<string, Map<number, SyncRetrospectiveWarIdentity>>();
+      for (const point of cohorts.get(key) ?? []) {
+        if (point.syncNum !== syncNumber) continue;
+        const wars = matches.get(point.clanTag) ?? new Map<number, SyncRetrospectiveWarIdentity>();
+        const war = historiesByIdentity.get(completionHistoryKey({
+          syncNumber,
+          clanTag: point.clanTag,
+          warStartTime: point.warStartTime,
+          opponentTag: point.opponentTag,
+        }));
+        if (war) wars.set(war.warId, war);
+        matches.set(point.clanTag, wars);
+      }
+      return [...matches].map(([clanTag, wars]) => ({
+        clanTag,
+        war: wars.size === 1 ? [...wars.values()][0] : null,
+      }));
     });
   }
 
@@ -605,7 +557,6 @@ export class SyncRetrospectiveService {
         where: { guildId, syncNum: syncNumber },
         select: {
           clanTag: true,
-          warId: true,
           warStartTime: true,
           opponentTag: true,
           syncNum: true,

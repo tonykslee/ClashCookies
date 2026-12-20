@@ -17,6 +17,7 @@ import { normalizeClanTag } from "./PlayerLinkService";
 import { FwaClanMembersSyncService } from "./fwa-feeds/FwaClanMembersSyncService";
 import {
   loadCompoActualStateContext,
+  projectCompoActualStateReadiness,
   type CompoActualStateClanContext,
   type CompoActualStateContext,
 } from "./CompoActualStateService";
@@ -28,7 +29,6 @@ import {
   type SyncReadinessTrackedMetadata,
   type SyncTimeTrackedMetadata,
 } from "./TrackedMessageService";
-import type { HeatMapRef } from "@prisma/client";
 
 const SYNC_READINESS_REFRESH_BUTTON_PREFIX = "sync-time:fwa-clan-list";
 export const SYNC_TIME_FWA_CLAN_LIST_REFRESH_BUTTON_CUSTOM_ID =
@@ -160,12 +160,10 @@ function buildRefreshRow(input: {
   );
 }
 
-function buildReadinessRow(clan: CompoActualStateClanContext, heatMapRefs: readonly HeatMapRef[]): string {
-  const projection = projectCompoActualStateView({
-    view: "auto",
-    base: clan.base,
-    heatMapRefs,
-  });
+function buildReadinessRow(
+  clan: CompoActualStateClanContext,
+  projection: ReturnType<typeof projectCompoActualStateView>,
+): string {
   const deviationScore = projection.deviationScore ?? null;
   const indicator = classifyFwaReadinessIndicator({
     memberCount: clan.base.memberCount,
@@ -178,7 +176,10 @@ function buildReadinessRow(clan: CompoActualStateClanContext, heatMapRefs: reado
   )}`;
 }
 
-function buildReadinessDescription(context: CompoActualStateContext): string {
+function buildReadinessDescription(
+  context: CompoActualStateContext,
+  projections: ReadonlyMap<string, ReturnType<typeof projectCompoActualStateView>>,
+): string {
   if (context.clans.length === 0) {
     return [
       "No tracked clans are configured for DB-backed ACTUAL readiness.",
@@ -186,7 +187,10 @@ function buildReadinessDescription(context: CompoActualStateContext): string {
   }
 
   return [
-    ...context.clans.map((clan) => buildReadinessRow(clan, context.heatMapRefs)),
+    ...context.clans.map((clan) => {
+      const projection = projections.get(clan.clanTag);
+      return projection ? buildReadinessRow(clan, projection) : `${buildReadinessLabel(clan)} | Dev n/a`;
+    }),
     "",
     "✅ = 50/50, complete data, Dev ≤ 20",
     "⚠️ = Dev > 20 and ≤ 30, or roster/data is not ready",
@@ -194,10 +198,13 @@ function buildReadinessDescription(context: CompoActualStateContext): string {
   ].join("\n");
 }
 
-function buildReadinessEmbed(context: CompoActualStateContext): EmbedBuilder {
+function buildReadinessEmbed(
+  context: CompoActualStateContext,
+  projections: ReadonlyMap<string, ReturnType<typeof projectCompoActualStateView>>,
+): EmbedBuilder {
   return new EmbedBuilder()
     .setTitle(`FWA Readiness (${context.clans.length})`)
-    .setDescription(buildReadinessDescription(context))
+    .setDescription(buildReadinessDescription(context, projections))
     .setColor(0x57f287);
 }
 
@@ -383,7 +390,8 @@ async function renderReadinessPayload(input: {
 }): Promise<SyncReadinessMessagePayload> {
   const now = input.now ?? new Date();
   const context = await loadCompoActualStateContext(input.guildId ?? null);
-  const embed = buildReadinessEmbed(context);
+  const projections = await projectCompoActualStateReadiness(context);
+  const embed = buildReadinessEmbed(context, projections);
   const trackedClanCount = context.clans.length;
 
   console.info(

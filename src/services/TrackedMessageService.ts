@@ -164,6 +164,7 @@ export type FwaMatchChecklistTrackedMetadata = {
   createdAtIso: string;
   scopeKey?: string | null;
   referenceId?: string | null;
+  syncNumber?: number | null;
   checkedClanTags?: string[];
   basesReactionBaselines?: FwaMatchChecklistReactionBaseline[];
   rows: FwaMatchChecklistTrackedRow[];
@@ -228,6 +229,7 @@ export type FwaMatchChecklistRefreshOptions = {
   rows?: FwaMatchChecklistTrackedRow[];
   scopeKey?: string | null;
   expiresAt?: Date | null;
+  syncNumber?: number | null;
   expectedTrackedClanTags?: string[];
   automatic?: boolean;
   autoRefreshClaimToken?: string | null;
@@ -508,9 +510,13 @@ export function buildFwaMatchChecklistContent(input: {
 export function buildFwaMatchChecklistMessageContent(input: {
   rows: Iterable<FwaMatchChecklistTrackedRow>;
   checkedClanTags: Iterable<string>;
+  syncNumber?: number | null;
 }): string {
   return [
     "# Clan Mail Checklist",
+    ...(Number.isSafeInteger(input.syncNumber) && Number(input.syncNumber) > 0
+      ? [`Sync #${input.syncNumber}`]
+      : []),
     "",
     "React with your clan's badge to indicate that the in-game mails have been sent.",
     "",
@@ -2107,6 +2113,10 @@ export function parseFwaMatchChecklistMetadata(
     createdAtIso,
     scopeKey: scopeKey || null,
     referenceId: String(value.referenceId ?? "").trim() || null,
+    syncNumber:
+      Number.isSafeInteger(value.syncNumber) && Number(value.syncNumber) > 0
+        ? Number(value.syncNumber)
+        : null,
     checkedClanTags,
     basesReactionBaselines,
     expectedTrackedClanTags: Array.isArray(value.expectedTrackedClanTags)
@@ -7173,6 +7183,7 @@ export class TrackedMessageService {
     const content = buildFwaMatchChecklistMessageContent({
       rows: effectiveRows,
       checkedClanTags: reactedTags,
+      syncNumber: options?.syncNumber ?? metadata.syncNumber ?? null,
     });
     const extendedExpiresAt = options?.automatic
       ? null
@@ -7199,6 +7210,7 @@ export class TrackedMessageService {
       createdAtIso: metadata.createdAtIso,
       scopeKey: options?.scopeKey ?? metadata.scopeKey ?? null,
       referenceId: tracked.referenceId ?? null,
+      syncNumber: options?.syncNumber ?? metadata.syncNumber ?? null,
       checkedClanTags: [...reactedTags],
       expectedTrackedClanTags:
         options?.expectedTrackedClanTags ?? metadata.expectedTrackedClanTags,
@@ -7224,6 +7236,7 @@ export class TrackedMessageService {
         buildFwaMatchChecklistMessageContent({
           rows: reconciledMetadata.rows,
           checkedClanTags: reconciledMetadata.checkedClanTags ?? [],
+          syncNumber: reconciledMetadata.syncNumber ?? null,
         }),
     });
     if (!persistedMetadata) {

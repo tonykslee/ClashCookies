@@ -31,6 +31,7 @@ const BOT_LOGS_BAN_LOG_TYPE: RoutedBotLogChannelType = "ban-log";
 const BOT_LOGS_BAN_JOIN_ALERT_TYPE: RoutedBotLogChannelType = "ban-join-alert";
 const BOT_LOGS_CLAN_GOALS_TYPE: RoutedBotLogChannelType = "clan-goals";
 const BOT_LOGS_SYNC_RETROSPECTIVE_TYPE: RoutedBotLogChannelType = "sync-retrospective";
+const BOT_LOGS_SYNC_RETROSPECTIVE_CLAN_TYPE: RoutedBotLogChannelType = "sync-retrospective-clan";
 const BOT_LOGS_BASES_CHECKED_TYPE: RoutedBotLogChannelType = "bases-checked";
 const BOT_LOGS_MAIL_POSTED_TYPE: RoutedBotLogChannelType = "mail-posted";
 const BOT_LOGS_MAIL_CONFIRMED_TYPE: RoutedBotLogChannelType = "mail-confirmed";
@@ -84,6 +85,7 @@ function isRoutedBotLogType(
     type === BOT_LOGS_BAN_JOIN_ALERT_TYPE ||
     type === BOT_LOGS_CLAN_GOALS_TYPE ||
     type === BOT_LOGS_SYNC_RETROSPECTIVE_TYPE ||
+    type === BOT_LOGS_SYNC_RETROSPECTIVE_CLAN_TYPE ||
     type === BOT_LOGS_BASES_CHECKED_TYPE ||
     type === BOT_LOGS_MAIL_POSTED_TYPE ||
     type === BOT_LOGS_MAIL_CONFIRMED_TYPE ||
@@ -95,6 +97,7 @@ function formatRoutedBotLogLabel(type: RoutedBotLogChannelType): string {
   if (type === BOT_LOGS_BAN_LOG_TYPE) return "Ban log";
   if (type === BOT_LOGS_BAN_JOIN_ALERT_TYPE) return "Ban join alert";
   if (type === BOT_LOGS_SYNC_RETROSPECTIVE_TYPE) return "Sync retrospective";
+  if (type === BOT_LOGS_SYNC_RETROSPECTIVE_CLAN_TYPE) return "Per-clan sync retrospective";
   if (type === BOT_LOGS_BASES_CHECKED_TYPE) return "Bases checked";
   if (type === BOT_LOGS_MAIL_POSTED_TYPE) return "Mail posted";
   if (type === BOT_LOGS_MAIL_CONFIRMED_TYPE) return "Mail confirmed";
@@ -128,9 +131,12 @@ function parseRoutedBotLogRoutingMode(
   type: RoutedBotLogChannelType,
   value: string | null,
 ): RoutedBotLogRoutingMode | null {
+  if (value === "false") return "DISABLED";
+  if (type === BOT_LOGS_SYNC_RETROSPECTIVE_CLAN_TYPE) {
+    return value === "clan-lead channel" ? "CLAN_LEAD" : null;
+  }
   if (value === "bot-log channel") return "BOT_LOG";
   if (value === "custom") return "CUSTOM";
-  if (value === "false") return "DISABLED";
   if (
     type === BOT_LOGS_BAN_JOIN_ALERT_TYPE ||
     type === BOT_LOGS_CLAN_GOALS_TYPE ||
@@ -572,6 +578,12 @@ async function renderBotLogConfigurationSummary(
       interaction,
       botLogChannelService,
       guildId,
+      BOT_LOGS_SYNC_RETROSPECTIVE_CLAN_TYPE,
+    ),
+    await renderRoutedBotLogRow(
+      interaction,
+      botLogChannelService,
+      guildId,
       BOT_LOGS_BASES_CHECKED_TYPE,
     ),
     await renderRoutedBotLogRow(
@@ -688,7 +700,7 @@ export const BotLogs: Command = {
     if (enableRaw && !isRoutingConfigType) {
       await interaction.reply({
         ephemeral: true,
-        content: "`enable` is only supported with `type:base-swap`, `type:ban-log`, `type:ban-join-alert`, `type:clan-goals`, `type:sync-retrospective`, `type:bases-checked`, `type:mail-posted`, `type:mail-confirmed`, or `type:fwa-police-mirror`.",
+        content: "`enable` is only supported with `type:base-swap`, `type:ban-log`, `type:ban-join-alert`, `type:clan-goals`, `type:sync-retrospective`, `type:sync-retrospective-clan`, `type:bases-checked`, `type:mail-posted`, `type:mail-confirmed`, or `type:fwa-police-mirror`.",
       });
       return;
     }
@@ -735,6 +747,8 @@ export const BotLogs: Command = {
                   ? "Invalid clan-goals routing mode. Use clan-log channel, clan-lead channel, clan-chat channel, bot-log channel, custom, or false."
                   : requestedType === BOT_LOGS_SYNC_RETROSPECTIVE_TYPE
                     ? "Invalid sync-retrospective routing mode. Use bot-log channel, custom, or false."
+                    : requestedType === BOT_LOGS_SYNC_RETROSPECTIVE_CLAN_TYPE
+                      ? "Invalid sync-retrospective-clan routing mode. Use clan-lead channel or false."
                     : requestedType === BOT_LOGS_BASES_CHECKED_TYPE ||
                         requestedType === BOT_LOGS_MAIL_POSTED_TYPE ||
                         requestedType === BOT_LOGS_MAIL_CONFIRMED_TYPE ||
