@@ -256,6 +256,7 @@ describe("FwaMatchChecklistAutoPostService", () => {
         scopeKey: `${viewType ?? "Mail"}-scope`,
         checkedClanTags: [],
         referenceId: "sync-message-1",
+        syncNumber: 604,
         expiresAt:
           fallbackExpiresAt ?? new Date("2026-05-13T00:30:00.000Z"),
         emptyMessage: null,
@@ -309,6 +310,7 @@ describe("FwaMatchChecklistAutoPostService", () => {
         guildId: "guild-1",
         channelId: "checklist-channel",
         referenceId: "sync-message-1",
+        syncNumber: 604,
       }),
     );
     expect(publishMock.publishFwaMatchChecklistMessageToChannel).toHaveBeenCalledTimes(1);
