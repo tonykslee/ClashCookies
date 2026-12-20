@@ -782,7 +782,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
         "`embed` is admin-gated and posts a reusable self-service Link Account embed with button + modal flow.",
       "`list` reads persisted current-member rows by default and includes a tracked-clan dropdown plus `Refresh Data`, sort, and `Columns` controls. `Refresh Data` reloads the selected clan's live CoC membership, persists the result, and rerenders the same message from DB. The sort-cycle button rotates `Discord Name -> Weight Desc -> Player Tags -> Player Name -> Clan Role -> Inactivity -> Violations (30d) -> Clan Tenure` and updates the same message in place. Sort controls row order while columns control visible fields. The default column set still comes from the active sort mode, and selected columns are preserved across Refresh Data, sort cycling, and tracked-clan switching. The selectable `Compo` column uses the same persisted ACTUAL Auto-Detect Band projection and resolved roster buckets as `/compo state mode:actual`; `↑N`/`↓N` show surplus/deficit, `=` is on target, and `—` is unavailable. Partial persisted evidence is called out in the legend and never converted into a guessed zero. The selectable `Tenure` column is derived read-only analytics: `C` is active Home Clan Tenure, `S` is the consecutive current physical-clan streak, and `A` is the consecutive monitored-alliance streak; counters are not persisted, `+` marks a known lower bound, and no Home leaves C unavailable while safely resolved S/A remain visible. `Clan Role` shows `lead`, `co`, `eld`, or `mem` from the in-game role value for each row instead of numeric clan position. `Inactivity` uses the same missed-war data as `/inactive wars`; rows show missed-war count as `? 2WAR` and days are shown as `?` unless a reliable shared days source is available. `Violations (30d)` currently reflects persisted completed evaluations only.",
         "`list` shows active sort mode in the embed footer.",
-      "`sync-clashperk` is admin-gated and imports missing local PlayerLink rows from a public Google Sheet with ClashPerk-style columns.",
+      "`sync-clashperk` is admin-gated and imports missing local PlayerLink rows from a public Google Sheet with ClashPerk-style columns. It never changes the owner of a verified, revoked or self-service link, and reports those tags as conflicts.",
     ],
     examples: [
       "/link create player-tag:#ABC123 #DEF456",
@@ -920,10 +920,10 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
   defer: {
     summary: "Track deferred FWA weight-input tasks for prospective members.",
     details: [
-      "`add` queues a player tag + known weight when FWAStats roster entry is not yet possible and upserts the same deferred weight into `PlayerCurrent.currentWeight` after fetching the live player profile.",
+      "`add` queues a player tag + known weight when FWAStats roster entry is not yet possible. It may refresh profile fields, while the deferred value remains owned by the deferment row and leaves any independent `PlayerCurrent` cached weight and provenance intact.",
       "`list` shows only open deferments in oldest-first order for the active scope.",
       "`list clan:<trackedClan>` filters by the clan's current members and includes matching guild-scoped rows.",
-      "`check clan:<trackedClan>` checks open clan-scoped and guild-scoped rows against current FWAStats weight; only positive current weights resolve rows.",
+      "`check clan:<trackedClan>` resolves a clan-scoped row only when a confirmed current FWAStats weight for that clan is at or above the deferred weight; guild-wide rows stay open until `/defer remove`.",
       "`config` stores guild-level defer routing overrides for channel, ping role, ping toggle, and delivery toggle; when the channel override is unset the command falls back to the current tracked clan log channel routing, and the reset button only clears the channel override.",
       "`remove` resolves one open deferment after weight entry is completed in FWAStats.",
       "`clear` marks all open deferments in scope as cleared.",

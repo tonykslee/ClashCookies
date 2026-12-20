@@ -648,7 +648,7 @@ describe("/cwl command", () => {
     );
     expect(description).toContain("Members spun in CWL: 1");
     expect(description).toContain("Signed up + spun in CWL: 1");
-    expect(description).toContain("<:th19:1572442203844902932> Alpha `#PYLQ0289` - days 2 - <@111111111111111111> - 0/0");
+    expect(description).toContain("<:th19:1572442203844902932> Alpha `#PYLQ0289` - ? - days 2 - <@111111111111111111> - 0/0");
     expect(description).toContain("Not signed up but included in CWL");
     expect(description).toContain("none");
     expect(description).not.toContain("preparation 0/0");
@@ -732,7 +732,7 @@ describe("/cwl command", () => {
     expect(description).toContain("Members spun in CWL: 1");
     expect(description).toContain("Signed up + spun in CWL: 1");
     expect(description.match(/Alpha `#PYLQ0289`/g) ?? []).toHaveLength(1);
-    expect(description).toContain("<:th16:1016> Alpha `#PYLQ0289` - days 2 - <@111111111111111111> - 0/0");
+    expect(description).toContain("<:th16:1016> Alpha `#PYLQ0289` - ? - days 2 - <@111111111111111111> - 0/0");
     expect(description).not.toContain("Alpha Duplicate");
     expect(description).toContain("Not signed up but included in CWL\nnone");
   });
@@ -902,9 +902,9 @@ describe("/cwl command", () => {
     );
     expect(description).toContain("Members spun in CWL: 2");
     expect(description).toContain("Signed up + spun in CWL: 1");
-    expect(description).toContain("<:th18:1018> Alpha `#PYLQ0289` - days 3 - <@111111111111111111> - 0/0");
+    expect(description).toContain("<:th18:1018> Alpha `#PYLQ0289` - ? - days 3 - <@111111111111111111> - 0/0");
     expect(description).toMatch(
-      /(?:<:th17:\d+>|TH17) Bravo `#QGRJ2222` :warning: - days 1 - unlinked - not in current lineup/,
+      /(?:<:th17:\d+>|TH17) Bravo `#QGRJ2222` :warning: - \? - days 1 - unlinked - not in current lineup/,
     );
     expect(description).toContain("Not signed up but included in CWL");
     expect(description).toContain("`QGRJ2222`");
@@ -950,8 +950,8 @@ describe("/cwl command", () => {
     await Cwl.run({} as any, interaction as any);
 
     const description = getAllEmbedDescriptions(interaction).join("\n");
-    expect(description).toContain("TH18 Alpha `#PYLQ0289` - days 2 - unlinked - no current round");
-    expect(description).toContain("TH? Bravo `#QGRJ2222` - days 1 - unlinked - no current round");
+    expect(description).toContain("TH18 Alpha `#PYLQ0289` - ? - days 2 - unlinked - no current round");
+    expect(description).toContain("TH? Bravo `#QGRJ2222` - ? - days 1 - unlinked - no current round");
     expect(description).not.toContain(":warning:");
     expect(description).toContain("Roster: none found");
     expect(description).toContain("Members spun in CWL: 2");
@@ -1043,7 +1043,7 @@ describe("/cwl command", () => {
     expect(description).toContain("Members spun in CWL: 1");
     expect(description).toContain("Signed up + spun in CWL: 1");
     expect(description.match(/Alpha `#PYLQ0289`/g) ?? []).toHaveLength(1);
-    expect(description).toContain("<:th16:1016> Alpha `#PYLQ0289` - days 2 - <@111111111111111111> - 0/0");
+    expect(description).toContain("<:th16:1016> Alpha `#PYLQ0289` - ? - days 2 - <@111111111111111111> - 0/0");
     expect(description).toContain("Not signed up but included in CWL");
     expect(description).toContain("none");
     expect(description).not.toContain("Alpha Duplicate");

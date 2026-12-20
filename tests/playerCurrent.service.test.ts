@@ -426,7 +426,6 @@ describe("PlayerCurrentService", () => {
     await playerCurrentService.upsertPlayerCurrentFromLivePlayer({
       playerTag: "#PYLQ0289",
       livePlayer,
-      currentWeight: 145000,
       source: "accounts-refresh",
     });
 
@@ -438,7 +437,6 @@ describe("PlayerCurrentService", () => {
           townHall: 16,
           currentClanTag: "#PQL0289",
           currentClanName: "Alpha Clan",
-          currentWeight: 145000,
         }),
       }),
     );
@@ -639,6 +637,7 @@ describe("PlayerCurrentService", () => {
     await playerCurrentService.upsertPlayerCurrentFromLivePlayer({
       playerTag: "#PQL0289",
       livePlayer: makeLivePlayer(),
+      existing: makeCurrentRow(),
       source: "activity_observe",
       now: observedAt,
     });
@@ -702,19 +701,25 @@ describe("PlayerCurrentService", () => {
     expect(prismaMock.playerCurrent.update).not.toHaveBeenCalled();
   });
 
-  it("still saves an explicit weight when the observation is superseded", async () => {
-    keepStoredRow();
-
-    await playerCurrentService.upsertPlayerCurrentFromLivePlayer({
+  it("preserves stored weight value and provenance during profile refresh", async () => {
+    const result = await playerCurrentService.upsertPlayerCurrentFromLivePlayer({
       playerTag: "#PQL0289",
       livePlayer: makeLivePlayer(),
-      currentWeight: 145000,
+      existing: makeCurrentRow(),
     });
 
-    expect(prismaMock.playerCurrent.update).toHaveBeenCalledWith({
-      where: { playerTag: "#PQL0289" },
-      data: { currentWeight: 145000 },
-    });
+    expect(result?.currentWeight).toBe(123);
+    expect(result?.currentWeightSource).toBe("primary");
+    expect(result?.currentWeightMeasuredAt).toEqual(new Date("2026-04-20T00:00:00.000Z"));
+    expect(prismaMock.playerCurrent.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.not.objectContaining({
+          currentWeight: expect.anything(),
+          currentWeightSource: expect.anything(),
+          currentWeightMeasuredAt: expect.anything(),
+        }),
+      }),
+    );
   });
 
   it("reports queue-skipped refreshes as deferred", async () => {

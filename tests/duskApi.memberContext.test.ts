@@ -187,7 +187,15 @@ describe("protected member context over HTTP", () => {
       where: { playerTag: { in: ["#PYLQ0289", "#QGRJ0289"] } },
     }));
     expect(db.playerActivity.findMany).toHaveBeenCalledTimes(1);
-    expect(db.weightInputDeferment.findMany).toHaveBeenCalledTimes(1);
+    // Two bulk reads for the whole page: open deferments, then retired values that expose defer residue.
+    const playerTags = { in: ["#PYLQ0289", "#QGRJ0289"] };
+    expect(db.weightInputDeferment.findMany).toHaveBeenCalledTimes(2);
+    expect(db.weightInputDeferment.findMany).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      where: expect.objectContaining({ guildId, status: "open", playerTag: playerTags }),
+    }));
+    expect(db.weightInputDeferment.findMany).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      where: { guildId, status: { not: "open" }, playerTag: playerTags },
+    }));
   });
 
   it("keeps a verified nonmember's self links and distinguishes an empty page", async () => {

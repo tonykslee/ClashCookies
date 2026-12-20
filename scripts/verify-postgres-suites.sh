@@ -69,6 +69,7 @@ suites=(
   "tests/nativeHeatMapRefPopulation.postgres.test.ts|HEATMAPREF_POPULATION_PG_TEST_URL|heatmapref_regen_test_population"
   "tests/nativeHeatMapRefRegeneration.postgres.test.ts|HEATMAPREF_REGEN_PG_TEST_URL|heatmapref_regen_test_regeneration"
   "tests/playerCurrent.postgres.test.ts|PLAYER_CURRENT_PG_TEST_URL|player_current_test"
+  "tests/playerLinkImport.postgres.test.ts|PLAYER_LINK_IMPORT_PG_TEST_URL|player_link_import_test"
   "tests/warArchiveReconciliation.postgres.integration.test.ts|WAR_ARCHIVE_TEST_DATABASE_URL|war_archive_reconcile_test"
 )
 files=()
@@ -86,7 +87,7 @@ echo "::group::PostgreSQL suites"
 env "${opt_ins[@]}" CC_ENABLE_WAR_ARCHIVE_POSTGRES=1 BLACKLIST_REGISTRY_EXPECTED_TIMEZONE="$blacklist_timezone" \
   CI_VITEST_EXCLUDE= npx vitest run "${files[@]}" --reporter=verbose --reporter=json --outputFile.json="$scratch/suites.json"
 echo "::endgroup::"
-node scripts/check-postgres-suite-results.cjs suites "$scratch/suites.json"
+node scripts/check-postgres-suite-results.cjs suites "$scratch/suites.json" "${files[@]}"
 suites_seconds=$((SECONDS - started))
 
 # Negative control: with the blacklist row lock removed at load time, the two concurrency cases must fail.

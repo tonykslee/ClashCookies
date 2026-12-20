@@ -1977,6 +1977,64 @@ describe("MembershipStreakService", () => {
     expect(result).toMatchObject({ clanStreakSyncs: 0, allianceStreakSyncs: 0, latestAllianceEvidenceStatus: "ABSENT" });
   });
 
+  it("does not prove absence when the player is on a stored FWA roster without a canonical owner", async () => {
+    const latest = historical(589, 5, rockyRoad);
+    const otherClan = historical(588, 3, partyBlizzard, [otherPlayerTag]);
+    // Same sync, complete guild roster, but no points row or compliance evaluation.
+    const unowned = historical(588, 3, rockyRoad, [playerTag], 400588);
+    const { service } = serviceFor({
+      cycles: [
+        { guildId, syncNumber: 589, syncTime: time(5) },
+        { guildId, syncNumber: 588, syncTime: time(3) },
+      ],
+      points: [latest.point, otherClan.point],
+      histories: [latest.history, otherClan.history, unowned.history],
+      participation: [...latest.participation, ...otherClan.participation, ...unowned.participation],
+    });
+
+    const batch = await service.getMembershipStreakBatchForPlayers(input());
+
+    expect(batch.evidenceByPlayer[playerTag]![1]!.fwa.status).toBe("UNKNOWN");
+    expect(batch.streaks[0]).toMatchObject({
+      clanStreakSyncs: 1,
+      clanStreakIsLowerBound: true,
+      allianceStreakSyncs: 1,
+      allianceStreakIsLowerBound: true,
+    });
+  });
+
+  it.each([
+    ["only other players are on the unowned roster", otherPlayerTag, guildId],
+    ["the unowned roster belongs to another guild", playerTag, "other-guild"],
+  ])("keeps a departure exact when %s", async (_label, rosterTag, rosterGuildId) => {
+    const latest = historical(589, 5, rockyRoad);
+    const otherClan = historical(588, 3, partyBlizzard, [otherPlayerTag]);
+    const unowned = historical(588, 3, rockyRoad, [rosterTag], 400588);
+    const { service } = serviceFor({
+      cycles: [
+        { guildId, syncNumber: 589, syncTime: time(5) },
+        { guildId, syncNumber: 588, syncTime: time(3) },
+      ],
+      points: [latest.point, otherClan.point],
+      histories: [latest.history, otherClan.history, unowned.history],
+      participation: [
+        ...latest.participation,
+        ...otherClan.participation,
+        ...unowned.participation.map((row) => ({ ...row, guildId: rosterGuildId })),
+      ],
+    });
+
+    const batch = await service.getMembershipStreakBatchForPlayers(input());
+
+    expect(batch.evidenceByPlayer[playerTag]![1]!.fwa.status).toBe("ABSENT");
+    expect(batch.streaks[0]).toMatchObject({
+      clanStreakSyncs: 1,
+      clanStreakIsLowerBound: false,
+      allianceStreakSyncs: 1,
+      allianceStreakIsLowerBound: false,
+    });
+  });
+
   it("ignores an orphaned BL history from another guild beside valid FWA evidence", async () => {
     const fwa = historical(588, 3, rockyRoad);
     const orphan = nonFwaHistorical(588, 3, rockyRoad, "BL", [playerTag], 400588);

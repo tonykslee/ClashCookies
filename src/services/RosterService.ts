@@ -5420,6 +5420,7 @@ async function renderRosterBoardShortcodes(text: string, client?: Client | null)
 
 async function resolveRosterSignupViewWeights(
   signups: RosterSignupViewRecord[],
+  input: { guildId: string; clanTag: string | null },
 ): Promise<RosterSignupViewRecord[]> {
   const playerTags = signups.map((signup) => normalizePlayerTag(signup.playerTag)).filter(Boolean);
   if (playerTags.length <= 0) {
@@ -5428,6 +5429,8 @@ async function resolveRosterSignupViewWeights(
 
   const resolvedWeightRows = await resolveRosterCurrentWeightRecords({
     playerTags,
+    guildId: input.guildId,
+    clanTag: input.clanTag,
   });
 
   return signups.map((signup) => {
@@ -5453,7 +5456,7 @@ async function buildRosterSignupPayloadFromView(
       ? view
       : ({
           ...view,
-          signups: await resolveRosterSignupViewWeights(view.signups),
+          signups: await resolveRosterSignupViewWeights(view.signups, { guildId: view.roster.guildId, clanTag: view.roster.clanTag }),
         } as RosterSignupView);
   const title = normalizeRosterText(resolvedView.clanDisplayName ?? null) ?? normalizeClanTag(resolvedView.roster.clanTag ?? "") ?? "Roster";
   const groups = buildRosterGroupsWithSignups(resolvedView);

@@ -63,7 +63,8 @@ if (require.main === module) {
   try {
     const report = JSON.parse(readFileSync(path, "utf8"));
     if (mode !== "suites" && mode !== "row-lock-control") throw new Error(`unknown mode: ${mode}`);
-    const lines = mode === "suites" ? checkSuites(report, trackedSuites()) : checkRowLockControl(report);
+    const suites = process.argv.slice(4);
+    const lines = mode === "suites" ? checkSuites(report, suites) : checkRowLockControl(report);
     console.log(lines.join("\n"));
   } catch (error) {
     console.error(`PostgreSQL scenario check failed: ${error.message}`);
