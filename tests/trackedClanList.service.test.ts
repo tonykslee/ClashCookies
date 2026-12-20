@@ -77,11 +77,25 @@ afterEach(() => {
 
 import {
   buildFwaTrackedClanMinimalListRender,
+  formatCwlSpinStatusEmojiResolved,
   listCwlTrackedClansForDetailedDisplay,
   listFwaTrackedClansForDisplay,
   loadFwaTrackedClanMinimalListState,
   refreshCwlTrackedClanDetailedDisplayWithQueueContext,
 } from "../src/services/TrackedClanListService";
+
+describe("CWL minimal spin indicator", () => {
+  it("uses the requested search animation and crossed swords only for a confirmed match", () => {
+    expect(formatCwlSpinStatusEmojiResolved("searching")).toBe("<a:a_search_1:1511521538715685016>");
+    expect(formatCwlSpinStatusEmojiResolved("matched")).toBe("⚔️");
+    expect(formatCwlSpinStatusEmojiResolved("idle")).toBe("💤");
+    expect(formatCwlSpinStatusEmojiResolved("searching", {
+      leagueEmojiByLabel: new Map(),
+      unrankedEmoji: "-",
+      searchingEmoji: "<resolved:a_search_1>",
+    })).toBe("<resolved:a_search_1>");
+  });
+});
 
 function buildCwlTrackedClanSeasonRow(input: {
   tag: string;
@@ -691,7 +705,7 @@ describe("TrackedClanListService CWL detailed helpers", () => {
     }
   });
 
-  it("keeps searching detection intact when live league lookup throws a search-related error", async () => {
+  it("does not infer searching from a live lookup error that mentions search", async () => {
     prismaMock.cwlTrackedClan.findMany.mockResolvedValue([
       {
         season: "2026-07",
@@ -730,12 +744,14 @@ describe("TrackedClanListService CWL detailed helpers", () => {
 
     expect(result).toMatchObject({
       matchedCount: 0,
-      searchingCount: 1,
-      idleCount: 0,
+      searchingCount: 0,
+      idleCount: 1,
+      failedClanCount: 1,
+      failedClanTags: ["#PYLQ0289"],
     });
     expect(result.rows).toEqual([
       expect.objectContaining({
-        spinStatus: "searching",
+        spinStatus: "idle",
       }),
     ]);
   });
