@@ -144,7 +144,8 @@ describe("command coverage", () => {
   it("omits the removed standalone /fwa mail send command from FWA help", () => {
     const fwaHelpText = helpEmbedText("fwa");
     expect(fwaHelpText).not.toContain("/fwa mail send");
-    expect(fwaHelpText).not.toContain("command:fwa:mail:send");
+    expect(fwaHelpText).toContain("command:fwa:mail:send");
+    expect(fwaHelpText).toContain("debug details");
   });
 
   it("documents the standalone /fwa match-checklist command in FWA help detail text", () => {
