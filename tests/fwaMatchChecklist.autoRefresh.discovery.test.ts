@@ -140,4 +140,46 @@ describe("FWA checklist refresh target discovery", () => {
     expect(second).toMatchObject({ claimed: false, reason: "not_due" });
     expect(prismaMock.trackedMessage.updateMany).toHaveBeenCalledTimes(1);
   });
+
+  it("reopens an early-completed Bases checklist while an FWA row still lacks its rendered roster digest", async () => {
+    const nowMs = new Date("2026-05-13T00:30:00.000Z").getTime();
+    const tracked: any = {
+      id: "tracked-bases-1",
+      status: TRACKED_MESSAGE_STATUS.ACTIVE,
+      expiresAt: new Date("2026-05-14T00:00:00.000Z"),
+      metadata: {
+        kind: "bases_checklist",
+        createdByUserId: "system",
+        createdAtIso: "2026-05-13T00:00:00.000Z",
+        autoRefreshLastAttemptAtIso: "2026-05-13T00:15:00.000Z",
+        autoRefreshCompletedAtIso: "2026-05-13T00:15:00.000Z",
+        rows: [{
+          clanTag: "#PYPY",
+          compactCopyLine: "RR | 🟢 | #OPP | FWA-WIN · ❌ Bases not checked",
+          matchType: "FWA",
+          basesStatus: "not_checked",
+          warId: 123,
+          opponentTag: "#OPP",
+          warStartTimeIso: "2026-05-13T00:00:00.000Z",
+          rosterDigest: null,
+        }],
+      },
+    };
+    prismaMock.trackedMessage.findUnique.mockResolvedValue(tracked);
+    prismaMock.trackedMessage.updateMany.mockImplementation(async ({ data }: any) => {
+      tracked.metadata = data.metadata;
+      return { count: 1 };
+    });
+
+    const claim = await trackedMessageService.claimFwaMatchChecklistAutoRefresh({
+      messageId: "bases-1",
+      nowMs,
+      safetyCutoffAtMs: new Date("2026-05-13T06:00:00.000Z").getTime(),
+      intervalMs: 15 * 60 * 1000,
+    });
+
+    expect(claim).toMatchObject({ claimed: true });
+    expect(claim.metadata?.autoRefreshCompletedAtIso).toBeNull();
+    expect(claim.metadata?.autoRefreshClaimToken).toContain("fwa-checklist-auto-refresh:bases-1");
+  });
 });

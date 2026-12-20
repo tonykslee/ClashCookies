@@ -375,6 +375,7 @@ export class FwaMatchChecklistAutoPostSchedulerService {
         const completion = assessFwaMatchChecklistCompletion({
           rows: state.rows,
           expectedTrackedClanTags: state.expectedTrackedClanTags,
+          viewType,
         });
         const changed =
           !areFwaMatchChecklistRowsEqual(claim.metadata.rows, state.rows) ||
