@@ -46,7 +46,10 @@ async function runManualReport(interaction: ChatInputCommandInteraction): Promis
     period,
     timeZone,
   });
-  await interaction.editReply(truncateDiscordContent(renderTelemetryReport(report)));
+  await interaction.editReply({
+    content: truncateDiscordContent(renderTelemetryReport(report)),
+    allowedMentions: { parse: [], repliedUser: false },
+  });
 }
 
 async function runScheduleSet(interaction: ChatInputCommandInteraction): Promise<void> {
