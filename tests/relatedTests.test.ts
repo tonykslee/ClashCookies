@@ -62,6 +62,7 @@ describe("related test selection", () => {
     ["a computed importActual", "const load = (name: string) => vi.importActual(name);", "dynamic module reference"],
     ["a source file read by path", 'import { readFileSync } from "fs"; readFileSync("src/service.ts");', "reads source files"],
     ["a source file read through an environment-variable path", 'import { readFileSync } from "fs"; readFileSync(process.env.CHANGED_SOURCE_PATH!);', "non-literal path"],
+    ["a source file read through an environment-variable path with an element-access API", 'import * as fs from "node:fs"; fs["readFileSync"](process.env.CHANGED_SOURCE_PATH!);', "non-literal path"],
     ["a spawned process", 'import { execFileSync } from "node:child_process";', "spawns processes"],
   ])("reports a test with %s and runs it only conservatively", (_name, source, reason) => {
     const extra = { "tests/blind.test.ts": source };

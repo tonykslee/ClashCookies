@@ -40,7 +40,10 @@ function inspectFile(file, root, options) {
       }
       if (ts.isCallExpression(node)) {
         const name = ts.isIdentifier(node.expression) ? node.expression.text
-          : ts.isPropertyAccessExpression(node.expression) ? node.expression.name.text : "";
+          : ts.isPropertyAccessExpression(node.expression) ? node.expression.name.text
+          : ts.isElementAccessExpression(node.expression) && node.expression.argumentExpression &&
+            ts.isStringLiteralLike(node.expression.argumentExpression)
+              ? node.expression.argumentExpression.text : "";
         if (["readFile", "readFileSync", "open", "openSync", "createReadStream"].includes(name)) {
           const path = node.arguments[0];
           if (!path || !(ts.isStringLiteralLike(path) || ts.isNoSubstitutionTemplateLiteral(path))) {
