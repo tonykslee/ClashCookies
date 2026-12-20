@@ -61,6 +61,8 @@ type AccountAutocompleteChoice = {
   value: string;
 };
 
+type AccountsView = "overview" | "competitive";
+
 const ACCOUNTS_DESCRIPTION_LIMIT = 4096;
 const ACCOUNTS_DESCRIPTION_RESERVE = 100;
 const ACCOUNTS_USABLE_DESCRIPTION_LIMIT = ACCOUNTS_DESCRIPTION_LIMIT - ACCOUNTS_DESCRIPTION_RESERVE;
@@ -110,9 +112,16 @@ function buildClanHeadingMarkdown(group: Pick<ClanGroup, "clanName" | "clanTag">
   return clanTag ? buildClanProfileMarkdownLink(label, clanTag) : label;
 }
 
+function formatAccountTownHall(entry: AccountDisplayRow, emojiByLevel: AccountDisplayEmojiMap): string {
+  const townHall = entry.townHall;
+  if (!Number.isInteger(townHall) || Number(townHall) <= 0) return "TH?";
+  return emojiByLevel.get(Number(townHall)) ?? `TH${Number(townHall)}`;
+}
+
 function buildAccountGroupBlockLines(
   group: ClanGroup,
   townHallEmojiByLevel: AccountDisplayEmojiMap,
+  view: AccountsView,
 ): string[] {
   const lines: string[] = [
     `**${
@@ -125,7 +134,23 @@ function buildAccountGroupBlockLines(
   ];
 
   for (const entry of group.entries) {
-    lines.push(buildAccountDisplayRowText(entry, townHallEmojiByLevel, { includeClanObservationAge: true }));
+    if (view === "overview") {
+      lines.push(buildAccountDisplayRowText(entry, townHallEmojiByLevel, { includeClanObservationAge: true }));
+      continue;
+    }
+    const playerName = sanitizeDisplayText(entry.name) || entry.tag;
+    const encodedTag = normalizeTag(entry.tag).replace(/^#/, "");
+    const competitive = entry.competitive;
+    const league = competitive.leagueName ?? "League unavailable";
+    const trophies = competitive.trophies === null
+      ? "Trophies unavailable"
+      : `${competitive.trophies.toLocaleString("en-US")} trophies`;
+    const freshness = competitive.status === "unavailable"
+      ? "unavailable · "
+      : competitive.status === "stale"
+        ? `stale${competitive.observedAt ? ` (<t:${Math.floor(competitive.observedAt.getTime() / 1000)}:R>)` : ""} · `
+        : "";
+    lines.push(`${formatAccountTownHall(entry, townHallEmojiByLevel)} [${playerName}](<https://link.clashofclans.com/en/?action=OpenPlayerProfile&tag=${encodedTag}>) \`${entry.tag}\` — ${freshness}${league} · ${trophies}`);
   }
 
   return lines;
@@ -350,13 +375,14 @@ function buildPages(input: {
   townHallEmojiByLevel: AccountDisplayEmojiMap;
   linkedDiscordLine: string | null;
   headerLines: string[];
+  view: AccountsView;
 }): string[] {
-  const { groups, townHallEmojiByLevel, linkedDiscordLine, headerLines } = input;
+  const { groups, townHallEmojiByLevel, linkedDiscordLine, headerLines, view } = input;
   const pages: string[] = [];
   let lines: string[] = [];
 
   for (const group of groups) {
-    const groupLines = buildAccountGroupBlockLines(group, townHallEmojiByLevel);
+    const groupLines = buildAccountGroupBlockLines(group, townHallEmojiByLevel, view);
     const appended = appendBlockIfFits(lines, groupLines, linkedDiscordLine, headerLines);
     if (appended !== null) {
       lines = appended;
@@ -396,6 +422,7 @@ function buildAccountsControlsRow(
   refreshing: boolean,
   showAddWeight = false,
   showTodo = false,
+  view: AccountsView = "overview",
 ) {
   const row = new ActionRowBuilder<ButtonBuilder>();
   if (totalPages > 1) {
@@ -425,7 +452,19 @@ function buildAccountsControlsRow(
     );
   }
   if (showTodo) row.addComponents(new ButtonBuilder().setCustomId(`${prefix}:todo`).setLabel("To-do").setStyle(ButtonStyle.Secondary));
-  return [row];
+  const viewRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`${prefix}:view:overview`)
+      .setLabel("Overview")
+      .setStyle(view === "overview" ? ButtonStyle.Primary : ButtonStyle.Secondary)
+      .setDisabled(view === "overview"),
+    new ButtonBuilder()
+      .setCustomId(`${prefix}:view:competitive`)
+      .setLabel("Competitive")
+      .setStyle(view === "competitive" ? ButtonStyle.Primary : ButtonStyle.Secondary)
+      .setDisabled(view === "competitive"),
+  );
+  return [row, viewRow];
 }
 
 function buildEmbeds(
@@ -433,6 +472,7 @@ function buildEmbeds(
   townHallEmojiByLevel: AccountDisplayEmojiMap,
   linkedDiscordUserId?: string | null,
   serverMemberSince = "unavailable",
+  view: AccountsView = "overview",
 ): EmbedBuilder[] {
   const groups = buildGroups(rows);
   const linkedDiscordLine = linkedDiscordUserId
@@ -442,10 +482,10 @@ function buildEmbeds(
     `Alliance tenure: unavailable · Server member since: ${serverMemberSince}`,
     ACCOUNTS_TENURE_LEGEND,
   ];
-  const pages = buildPages({ groups, townHallEmojiByLevel, linkedDiscordLine, headerLines });
+  const pages = buildPages({ groups, townHallEmojiByLevel, linkedDiscordLine, headerLines, view });
   return pages.map((description, index) =>
     new EmbedBuilder()
-      .setTitle(`My Accounts by Clan (${rows.length})`)
+      .setTitle(`${view === "competitive" ? "Competitive Accounts" : "Accounts by Clan"} (${rows.length})`)
       .setDescription(description)
       .setFooter({ text: `Page ${index + 1}/${pages.length}` }),
   );
@@ -671,25 +711,21 @@ export const Accounts: Command = {
       }),
       resolveTargetGuildMember(interaction, targetDiscordUserId),
     ]);
-    const embeds = buildEmbeds(
-      rows,
-      townHallEmojiByLevel,
-      linkedDiscordHeaderId,
-      formatServerMemberSince(targetGuildMember),
-    );
-    for (const embed of embeds) {
-      embed.setTitle(`Accounts by Clan (${rows.length})`);
-    }
+    let embedsByView = {
+      overview: buildEmbeds(rows, townHallEmojiByLevel, linkedDiscordHeaderId, formatServerMemberSince(targetGuildMember)),
+      competitive: buildEmbeds(rows, townHallEmojiByLevel, linkedDiscordHeaderId, formatServerMemberSince(targetGuildMember), "competitive"),
+    };
     const prefix = `accounts:${interaction.id}`;
     // Only authorized members are offered Add Weight; every use re-checks.
     const showAddWeight = await canAddWeight(interaction);
     const showTodo = !rawTag && targetDiscordUserId === interaction.user.id;
     let page = 0;
     let refreshing = false;
+    let view: AccountsView = "overview";
 
     const reply = await interaction.editReply({
-      embeds: [embeds[page]],
-      components: buildAccountsControlsRow(prefix, page, embeds.length, refreshing, showAddWeight, showTodo),
+      embeds: [embedsByView[view][page]],
+      components: buildAccountsControlsRow(prefix, page, embedsByView[view].length, refreshing, showAddWeight, showTodo, view),
     });
 
     const collector = reply.createMessageComponentCollector({
@@ -702,11 +738,22 @@ export const Accounts: Command = {
           btn.customId === `${prefix}:next` ||
           btn.customId === `${prefix}:refresh` ||
           btn.customId === `${prefix}:addweight` ||
-          btn.customId === `${prefix}:todo`
+          btn.customId === `${prefix}:todo` ||
+          btn.customId === `${prefix}:view:overview` ||
+          btn.customId === `${prefix}:view:competitive`
         ),
     });
 
     collector.on("collect", async (btn) => {
+      if (btn.customId === `${prefix}:view:overview` || btn.customId === `${prefix}:view:competitive`) {
+        view = btn.customId.endsWith(":competitive") ? "competitive" : "overview";
+        page = 0;
+        await btn.update({
+          embeds: [embedsByView[view][page]],
+          components: buildAccountsControlsRow(prefix, page, embedsByView[view].length, refreshing, showAddWeight, showTodo, view),
+        });
+        return;
+      }
       if (btn.customId === `${prefix}:todo`) {
         await openSelfTodoFromAccounts({ interaction: btn, cocService: cocService as never, targetDiscordUserId });
         return;
@@ -724,19 +771,16 @@ export const Accounts: Command = {
                 buildAccountDisplayRowsWithTenure({ guildId, linkedNameByTag, tags: uniqueTags }),
                 resolveTargetGuildMember(interaction, targetDiscordUserId),
               ]);
-              const freshEmbeds = buildEmbeds(
-                freshRows,
-                townHallEmojiByLevel,
-                linkedDiscordHeaderId,
-                formatServerMemberSince(freshMember),
-              );
-              for (const embed of freshEmbeds) embed.setTitle(`Accounts by Clan (${freshRows.length})`);
+              const freshEmbedsByView = {
+                overview: buildEmbeds(freshRows, townHallEmojiByLevel, linkedDiscordHeaderId, formatServerMemberSince(freshMember)),
+                competitive: buildEmbeds(freshRows, townHallEmojiByLevel, linkedDiscordHeaderId, formatServerMemberSince(freshMember), "competitive"),
+              };
               rows.splice(0, rows.length, ...freshRows);
-              embeds.splice(0, embeds.length, ...freshEmbeds);
-              if (page >= embeds.length) page = Math.max(0, embeds.length - 1);
+              embedsByView = freshEmbedsByView;
+              if (page >= embedsByView[view].length) page = Math.max(0, embedsByView[view].length - 1);
               await interaction.editReply({
-                embeds: [embeds[page]],
-                components: buildAccountsControlsRow(prefix, page, embeds.length, refreshing, showAddWeight, showTodo),
+                embeds: [embedsByView[view][page]],
+                components: buildAccountsControlsRow(prefix, page, embedsByView[view].length, refreshing, showAddWeight, showTodo, view),
               });
             },
           });
@@ -750,8 +794,8 @@ export const Accounts: Command = {
         refreshing = true;
         try {
           await btn.update({
-            embeds: [embeds[page]],
-            components: buildAccountsControlsRow(prefix, page, embeds.length, true, showAddWeight, showTodo),
+            embeds: [embedsByView[view][page]],
+            components: buildAccountsControlsRow(prefix, page, embedsByView[view].length, true, showAddWeight, showTodo, view),
           });
           try {
             await runWithCoCQueueContext(
@@ -775,22 +819,17 @@ export const Accounts: Command = {
               }),
               resolveTargetGuildMember(interaction, targetDiscordUserId),
             ]);
-            const refreshedEmbeds = buildEmbeds(
-              refreshedRows,
-              townHallEmojiByLevel,
-              linkedDiscordHeaderId,
-              formatServerMemberSince(refreshedTargetGuildMember),
-            );
-            for (const embed of refreshedEmbeds) {
-              embed.setTitle(`Accounts by Clan (${refreshedRows.length})`);
-            }
+            const refreshedEmbedsByView = {
+              overview: buildEmbeds(refreshedRows, townHallEmojiByLevel, linkedDiscordHeaderId, formatServerMemberSince(refreshedTargetGuildMember)),
+              competitive: buildEmbeds(refreshedRows, townHallEmojiByLevel, linkedDiscordHeaderId, formatServerMemberSince(refreshedTargetGuildMember), "competitive"),
+            };
             rows.splice(0, rows.length, ...refreshedRows);
-            embeds.splice(0, embeds.length, ...refreshedEmbeds);
-            if (page >= embeds.length) page = Math.max(0, embeds.length - 1);
+            embedsByView = refreshedEmbedsByView;
+            if (page >= embedsByView[view].length) page = Math.max(0, embedsByView[view].length - 1);
           } finally {
             await interaction.editReply({
-              embeds: [embeds[page]],
-              components: buildAccountsControlsRow(prefix, page, embeds.length, false, showAddWeight, showTodo),
+              embeds: [embedsByView[view][page]],
+              components: buildAccountsControlsRow(prefix, page, embedsByView[view].length, false, showAddWeight, showTodo, view),
             }).catch(() => undefined);
           }
         } finally {
@@ -800,16 +839,16 @@ export const Accounts: Command = {
       }
 
       if (btn.customId.endsWith(":prev")) page = Math.max(0, page - 1);
-      if (btn.customId.endsWith(":next")) page = Math.min(embeds.length - 1, page + 1);
+      if (btn.customId.endsWith(":next")) page = Math.min(embedsByView[view].length - 1, page + 1);
       await btn.update({
-        embeds: [embeds[page]],
-        components: buildAccountsControlsRow(prefix, page, embeds.length, false, showAddWeight, showTodo),
+        embeds: [embedsByView[view][page]],
+        components: buildAccountsControlsRow(prefix, page, embedsByView[view].length, false, showAddWeight, showTodo, view),
       });
     });
 
     collector.on("end", async () => {
       await interaction
-        .editReply({ embeds: [embeds[page]], components: [] })
+        .editReply({ embeds: [embedsByView[view][page]], components: [] })
         .catch(() => undefined);
     });
   },
