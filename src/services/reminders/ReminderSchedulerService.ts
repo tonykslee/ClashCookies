@@ -273,6 +273,7 @@ export async function runReminderSchedulerCycle(input: {
       }
 
       const dedupeKey = buildReminderDedupeKey({
+        guildId: reminder.guildId,
         reminderId: reminder.id,
         clanTag: context.clanTag,
         clanType: context.clanType,
@@ -553,6 +554,7 @@ export async function fireBattleDayTransitionWar24hRemindersForClan(input: {
     );
 
     const dedupeKey = buildReminderDedupeKey({
+      guildId: reminder.guildId,
       reminderId: reminder.id,
       clanTag,
       clanType: ReminderTargetClanType.FWA,
@@ -920,14 +922,15 @@ function shouldReminderOffsetFire(input: {
 }
 
 /** Purpose: build deterministic dedupe key per reminder+clan+event identity+offset. */
-function buildReminderDedupeKey(input: {
+export function buildReminderDedupeKey(input: {
+  guildId: string;
   reminderId: string;
   clanTag: string;
   clanType: ReminderTargetClanType;
   eventIdentity: string;
   offsetSeconds: number;
 }): string {
-  return `${input.reminderId}|${input.clanType}|${input.clanTag}|${input.eventIdentity}|${input.offsetSeconds}`;
+  return `${input.guildId}|${input.reminderId}|${input.clanType}|${input.clanTag}|${input.eventIdentity}|${input.offsetSeconds}`;
 }
 
 /** Purpose: write one reminder fire-log row if unique key not seen, returning dedupe outcome. */
@@ -1035,6 +1038,7 @@ async function resolveRetryableWar24hFireLog(input: {
     const fireLog = await prisma.reminderFireLog.findUnique({
       where: {
         dedupeKey: buildReminderDedupeKey({
+          guildId: input.reminder.guildId,
           reminderId: input.reminder.id,
           clanTag: input.context.clanTag,
           clanType: input.context.clanType,
@@ -1067,6 +1071,7 @@ async function resolveRetryableWar24hFireLog(input: {
   const fireLog = await prisma.reminderFireLog.findUnique({
     where: {
       dedupeKey: buildReminderDedupeKey({
+        guildId: input.reminder.guildId,
         reminderId: input.reminder.id,
         clanTag: input.context.clanTag,
         clanType: input.context.clanType,

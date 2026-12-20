@@ -10,6 +10,7 @@ import { Prisma } from "@prisma/client";
 import { Commands } from "../Commands";
 import { CoCService } from "../services/CoCService";
 import { ActivityService } from "../services/ActivityService";
+import { resolveTrackedClanGuildConfig } from "../services/TrackedClanGuildConfigService";
 import {
   resolveCurrentCwlSeasonKey,
   rolloverCwlTrackedClanRegistryForSeason,
@@ -749,14 +750,39 @@ export default (client: Client, cocService: CoCService): void => {
         deferred: 0,
         persistFailed: 0,
       };
-      const dbTracked = await prisma.trackedClan.findMany({
+      const legacyTracked = await prisma.trackedClan.findMany({
         orderBy: { createdAt: "asc" },
         select: {
           tag: true,
           name: true,
+          clanBadge: true,
+          shortName: true,
+          mailChannelId: true,
           logChannelId: true,
+          leaderChannelId: true,
+          chatChannelId: true,
+          clanRoleId: true,
+          leadRoleId: true,
+          repRoleId: true,
+          notifyChannelId: true,
+          notifyRole: true,
+          notifyEnabled: true,
+          mailConfig: true,
         },
       });
+      const guildConfigRows = guildId
+        ? await prisma.trackedClanGuildConfig.findMany({ where: { guildId } })
+        : [];
+      const guildConfigByTag = new Map(guildConfigRows.map((row) => [row.clanTag, row]));
+      const legacyByTag = new Map(legacyTracked.map((row) => [row.tag, row]));
+      const isLegacyOwnerGuild = String(process.env.GUILD_ID ?? "").trim() === guildId;
+      const dbTracked = isLegacyOwnerGuild
+        ? legacyTracked
+        : guildConfigRows.map((config) => ({
+            tag: config.clanTag,
+            name: legacyByTag.get(config.clanTag)?.name ?? null,
+            logChannelId: config.logChannelId,
+          }));
 
       const trackedTags = dbTracked.map((c) => c.tag);
       const currentCwlSeason = resolveCurrentCwlSeasonKey(scheduledAtMs);
@@ -862,7 +888,26 @@ export default (client: Client, cocService: CoCService): void => {
           observedFwaClans.push({
             clanTag: observedClan.clanTag,
             clanName: observedClan.clanName,
-            logChannelId: trackedClan.logChannelId ?? null,
+            logChannelId: resolveTrackedClanGuildConfig(
+              guildId,
+              trackedClan.tag,
+              legacyByTag.get(trackedClan.tag) ?? {
+                tag: trackedClan.tag,
+                clanBadge: null,
+                shortName: null,
+                mailChannelId: null,
+                logChannelId: trackedClan.logChannelId ?? null,
+                leaderChannelId: null,
+                chatChannelId: null,
+                clanRoleId: null,
+                leadRoleId: null,
+                repRoleId: null,
+                notifyChannelId: null,
+                notifyRole: null,
+                notifyEnabled: false,
+              },
+              guildConfigByTag.get(trackedClan.tag) ?? null,
+            ).logChannelId,
             members: observedClan.members,
           });
         } catch (err) {

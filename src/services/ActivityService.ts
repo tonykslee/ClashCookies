@@ -7,6 +7,7 @@ import { ActivitySignalService } from "./ActivitySignalService";
 import { normalizeClanTag, normalizePlayerTag } from "./PlayerLinkService";
 import { playerCurrentService } from "./PlayerCurrentService";
 import { isCoCQueueSkippedError } from "./CoCRequestQueueService";
+import { clanObservationCoordinator } from "./ClanObservationCoordinator";
 
 type ObservedPlayerCurrent = {
   playerTag: string;
@@ -58,7 +59,13 @@ export class ActivityService {
     const clanFetchStartedAtMs = Date.now();
     let clan: any;
     try {
-      clan = await this.coc.getClan(inputClanTag);
+      clan = telemetry?.activityObserveCycleId
+        ? await clanObservationCoordinator.observe(
+            telemetry.activityObserveCycleId,
+            inputClanTag,
+            () => this.coc.getClan(inputClanTag),
+          )
+        : await this.coc.getClan(inputClanTag);
     } catch (error) {
       if (telemetry) {
         dozzleLog.info(
