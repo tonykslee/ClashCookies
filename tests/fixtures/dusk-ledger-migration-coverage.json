@@ -86,6 +86,10 @@
     {
       "path": "prisma/migrations/20261219000000_tb8_guild_clan_config/migration.sql",
       "sha256": "ca1572eff840391e1618a7d6096ebc6844d9077352e979e294c29ea4e990b2e0"
+    },
+    {
+      "path": "prisma/migrations/20261219120000_sync_readiness_composition_capture/migration.sql",
+      "sha256": "4f390fe5a1fedc397b1fa07e1795048b23f6520411eeb1f2486e77f0d5b23ce7"
     }
   ]
 }

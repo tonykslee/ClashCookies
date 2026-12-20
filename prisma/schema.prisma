@@ -1488,6 +1488,8 @@ model SyncClanReadinessSnapshot {
   scheduledSyncPostId   String?
   fillerCaptureComplete Boolean   @default(false)
   fillerPlayerTags      String[]  @default([])
+  /// JSON of observed weight buckets and totals at the sync boundary; null on older rows.
+  compositionCapture    String?
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @updatedAt
 

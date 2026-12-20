@@ -1,9 +1,9 @@
 ---
-name: verify-dusk
+name: verify
 description: Verify the war-archive reconciliation consumer scenario at the current revision on a PostgreSQL cluster created for this run. Explicit invocation only.
 ---
 
-# verify-dusk (pilot: war archive)
+# verify (pilot: war archive)
 
 Scenario, in `tests/warArchiveReconciliation.postgres.integration.test.ts`: **reconciles an exact rollover obligation and retains the alert claim across restart**. An ended war with no archive raises one missing-archive alert, and a new database client does not raise it again.
 
@@ -20,8 +20,8 @@ Run this as one Git Bash script from inside the checkout (from PowerShell, save 
 ```bash
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-mkdir -p verify-dusk-evidence
-log="verify-dusk-evidence/$(git rev-parse HEAD)-$(date -u +%Y%m%dT%H%M%SZ).log"
+mkdir -p verify-evidence
+log="verify-evidence/$(git rev-parse HEAD)-$(date -u +%Y%m%dT%H%M%SZ).log"
 cluster="$(mktemp -d)"
 cleanup() {
   if [[ -f "$cluster/data/postmaster.pid" ]]; then

@@ -1,0 +1,5 @@
+interface:
+  display_name: "architect"
+  short_description: "Source-pinned architect guidance"
+policy:
+  allow_implicit_invocation: false

@@ -494,6 +494,8 @@ function buildFillerRows(clan: SyncRetrospectiveClanRow): string[] {
 export function buildSyncRetrospectiveClanDetailEmbeds(
   result: SyncRetrospectiveResult,
   clan: SyncRetrospectiveClanRow,
+  /** Captured facts for the automatic per-clan post; they replace the drilldown's readiness and filler sections. */
+  clanPost?: { targetTimingRows: string[]; atSyncRows: string[] },
 ): EmbedBuilder[] {
   const displayName = detailText(clan.identity.clanName || clan.identity.clanTag, 180);
   const title = `Sync #${result.identity.syncNumber} \u2022 ${displayName}`;
@@ -501,8 +503,8 @@ export function buildSyncRetrospectiveClanDetailEmbeds(
   const warRows = buildWarDetailRows(clan);
   const missedAttackRows = buildMissedAttackRows(clan);
   const violationRows = buildBoundedViolationRows(clan);
-  const readinessRows = buildReadinessRows(clan);
-  const fillerRows = buildFillerRows(clan);
+  const readinessRows = clanPost ? clanPost.atSyncRows : buildReadinessRows(clan);
+  const fillerRows = clanPost ? [] : buildFillerRows(clan);
   const missedAttackDetailsStart = clan.identity.warId !== null &&
     clan.missedAttacks.coverageComplete &&
     clan.missedAttacks.total !== null &&
@@ -513,16 +515,23 @@ export function buildSyncRetrospectiveClanDetailEmbeds(
     clan.violations.evaluationComplete &&
     clan.violations.total !== null &&
     clan.violations.total > 0 ? 1 : violationRows.length;
-  const fillerDetailsStart = clan.fillers.fillerCaptureComplete &&
+  const fillerDetailsStart = !clanPost && clan.fillers.fillerCaptureComplete &&
     clan.fillers.fillerCount !== 0 &&
     clan.fillers.fillerPlayerTags.length > 0 ? 1 : fillerRows.length;
   const warFields = buildDetailSectionFieldGroups("War", warRows, warRows.length);
   const missedAttackFields = buildDetailSectionFieldGroups("Missed attacks", missedAttackRows, missedAttackDetailsStart);
   const violationFields = buildDetailSectionFieldGroups("FWA violations", violationRows, violationDetailsStart);
-  const readinessFields = buildDetailSectionFieldGroups("Readiness", readinessRows, readinessRows.length);
-  const fillerFields = buildDetailSectionFieldGroups("Fillers", fillerRows, fillerDetailsStart);
+  const readinessFields = buildDetailSectionFieldGroups(
+    clanPost ? "Composition at sync" : "Readiness", readinessRows, readinessRows.length);
+  const fillerFields = clanPost
+    ? { core: [], detail: [] }
+    : buildDetailSectionFieldGroups("Fillers", fillerRows, fillerDetailsStart);
+  const timingFields = clanPost
+    ? buildDetailSectionFieldGroups("Star milestones", clanPost.targetTimingRows, clanPost.targetTimingRows.length)
+    : { core: [], detail: [] };
   const fields = [
     ...warFields.core,
+    ...timingFields.core,
     ...missedAttackFields.core,
     ...violationFields.core,
     ...readinessFields.core,

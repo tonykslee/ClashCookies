@@ -24,6 +24,7 @@ import {
 import { listFillerAccountTagsForGuild } from "./FillerAccountService";
 import { normalizePlayerTag } from "./PlayerLinkService";
 import { normalizeTag } from "./war-events/core";
+import { serializeSyncCompositionCapture } from "../helper/syncCompositionCapture";
 import {
   claimSyncEvent,
   isSyncEventReservationExpired,
@@ -152,6 +153,7 @@ export function buildSyncClanReadinessSnapshotRows(input: {
   scheduledSyncPostId: string | null;
   fillerCaptureComplete: boolean;
   fillerPlayerTags: string[];
+  compositionCapture: string;
 }> {
   const fillerCaptureComplete = input.fillerCaptureComplete === true;
   const normalizedFillerTags = [...new Set(
@@ -197,6 +199,7 @@ export function buildSyncClanReadinessSnapshotRows(input: {
       fillerPlayerTags: fillerCaptureComplete
         ? normalizedFillerTags.filter((tag) => memberTags.has(tag))
         : [],
+      compositionCapture: serializeSyncCompositionCapture(clan),
     };
   });
 }
