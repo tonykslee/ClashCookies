@@ -79,6 +79,7 @@ function makeInteraction(input?: {
   guildMember?: { joinedAt?: Date | null; joinedTimestamp?: number | null } | null;
 }) {
   const collectorHandlers: Record<string, any> = {};
+  const collectorOptions: { value: any } = { value: null };
   const collector = {
     on: vi.fn((event: string, handler: any) => {
       collectorHandlers[event] = handler;
@@ -109,18 +110,22 @@ function makeInteraction(input?: {
     },
     deferReply: vi.fn().mockResolvedValue(undefined),
     editReply: vi.fn().mockResolvedValue({
-      createMessageComponentCollector: vi.fn(() => collector),
+      createMessageComponentCollector: vi.fn((options: any) => {
+        collectorOptions.value = options;
+        return collector;
+      }),
     }),
     __collector: collector,
     __collectorHandlers: collectorHandlers,
+    __collectorOptions: collectorOptions,
     __guildMemberFetch: guildMemberFetch,
   };
 }
 
-function makeButtonInteraction(customId: string) {
+function makeButtonInteraction(customId: string, userId = "111111111111111111") {
   return {
     customId,
-    user: { id: "111111111111111111" },
+    user: { id: userId },
     update: vi.fn().mockResolvedValue(undefined),
   };
 }
@@ -279,6 +284,42 @@ describe("/accounts command", () => {
 
     expect(discordIdOption?.type).toBe(ApplicationCommandOptionType.User);
     expect(discordIdOption?.autocomplete).toBeUndefined();
+  });
+
+  it("switches to persisted Competitive data and distinguishes current, stale, unranked and unavailable", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-04-20T00:30:00.000Z"));
+    prismaMock.playerLink.findMany.mockResolvedValue([
+      { playerTag: "#PYLQ0289", playerName: "Fresh", discordUserId: "111111111111111111" },
+      { playerTag: "#QGRJ2222", playerName: "Unranked", discordUserId: "111111111111111111" },
+      { playerTag: "#LQ9P8R2", playerName: "Stale", discordUserId: "111111111111111111" },
+      { playerTag: "#JQ00020", playerName: "Unknown", discordUserId: "111111111111111111" },
+    ]);
+    prismaMock.playerCurrent.findMany.mockResolvedValue([
+      makePlayerCurrentRow({ playerTag: "#PYLQ0289", leagueName: "Legend I", trophies: 6100, lastFetchedAt: new Date("2026-04-20T00:29:00.000Z") }),
+      makePlayerCurrentRow({ playerTag: "#QGRJ2222", leagueName: "Unranked", trophies: 0, lastFetchedAt: new Date("2026-04-20T00:28:00.000Z") }),
+      makePlayerCurrentRow({ playerTag: "#LQ9P8R2", leagueName: "Champion League III", trophies: 5200, lastFetchedAt: new Date("2026-04-19T17:00:00.000Z") }),
+      makePlayerCurrentRow({ playerTag: "#JQ00020", leagueName: "Legend I", trophies: 6000, lastSource: "todo_snapshot", lastFetchedAt: new Date("2026-04-20T00:29:00.000Z") }),
+    ]);
+    const interaction = makeInteraction();
+
+    await Accounts.run({} as any, interaction as any, makeCocService() as any);
+
+    const overviewPayload = interaction.editReply.mock.calls.at(-1)?.[0] as any;
+    expect(readEmbedDescription(overviewPayload.embeds[0])).not.toContain("6100 trophies");
+    const filter = interaction.__collectorOptions.value.filter;
+    expect(filter(makeButtonInteraction("accounts:777777777777777777:view:competitive"))).toBe(true);
+    expect(filter(makeButtonInteraction("accounts:777777777777777777:view:competitive", "other-user"))).toBe(false);
+    expect(filter(makeButtonInteraction("accounts:old:view:competitive"))).toBe(false);
+
+    const selectCompetitive = makeButtonInteraction("accounts:777777777777777777:view:competitive");
+    await interaction.__collectorHandlers.collect(selectCompetitive);
+    const description = readEmbedDescription(selectCompetitive.update.mock.calls[0][0].embeds[0]);
+    expect(description).toContain("Legend I · 6,100 trophies");
+    expect(description).toContain("Unranked · 0 trophies");
+    expect(description).toMatch(/stale \(<t:\d+:R>\) · Champion League III · 5,200 trophies/);
+    expect(description).toContain("unavailable · League unavailable · Trophies unavailable");
+    vi.useRealTimers();
   });
 
   it("renders tracked clan headings as alias hyperlinks and keeps rows under that clan", async () => {

@@ -32,7 +32,7 @@ import {
 } from "../src/commands/fwa/customIds";
 import { PointsSyncService } from "../src/services/PointsSyncService";
 
-type WeightSubcommand = "weight-health" | "weight-alert";
+type WeightSubcommand = "weight-link" | "weight-health" | "weight-alert";
 
 function makeInteraction(params: {
   subcommand: WeightSubcommand;
@@ -65,7 +65,7 @@ function makeInteraction(params: {
       getBoolean: vi.fn((name: string) => name === "enabled" ? params.enabled ?? null : null),
     },
   };
-  return { interaction, editReply };
+  return { interaction, deferReply, editReply };
 }
 
 function makeWeightViewButtonInteraction(params: {
@@ -131,6 +131,48 @@ describe("/fwa persisted weight command output", () => {
     expect(editReply.mock.calls[0]?.[0]?.components?.[1]?.components?.[0]?.data.label).toBe(
       "Post to Channel",
     );
+  });
+
+  it("wraps a single private weight-link URL without changing its bytes or controls", async () => {
+    prismaMock.trackedClan.findFirst.mockResolvedValue({ name: "Alpha" });
+    const { interaction, deferReply, editReply } = makeInteraction({
+      subcommand: "weight-link",
+      tag: "abc123",
+      visibility: "private",
+    });
+
+    await Fwa.run({} as any, interaction as any, {} as any);
+
+    const content = String(editReply.mock.calls[0]?.[0]?.content ?? "");
+    expect(content).toContain("Alpha (#ABC123)\n<https://fwastats.com/Clan/ABC123/Weight>");
+    expect(content).not.toContain("\nhttps://fwastats.com/Clan/ABC123/Weight");
+    expect(content.match(/<https:\/\/fwastats\.com\/Clan\/ABC123\/Weight>/g)).toHaveLength(1);
+    expect(deferReply).toHaveBeenCalledWith({ ephemeral: true });
+    expect(editReply.mock.calls[0]?.[0]?.components?.[0]?.components?.[0]?.data.label).toBe(
+      "Post to Channel",
+    );
+  });
+
+  it("wraps every multiple public weight-link URL and keeps the public response path", async () => {
+    prismaMock.trackedClan.findMany.mockResolvedValue([
+      { tag: "#AAA111", name: "Alpha", createdAt: new Date("2026-01-01T00:00:00.000Z") },
+      { tag: "#BBB222", name: "Bravo", createdAt: new Date("2026-01-02T00:00:00.000Z") },
+    ]);
+    const { interaction, deferReply, editReply } = makeInteraction({
+      subcommand: "weight-link",
+      tag: null,
+      visibility: "public",
+    });
+
+    await Fwa.run({} as any, interaction as any, {} as any);
+
+    const content = String(editReply.mock.calls[0]?.[0]?.content ?? "");
+    expect(content).toContain("FWA Stats Weight Links (2)");
+    expect(content).toContain("Alpha (#AAA111)\n<https://fwastats.com/Clan/AAA111/Weight>");
+    expect(content).toContain("Bravo (#BBB222)\n<https://fwastats.com/Clan/BBB222/Weight>");
+    expect(content.match(/<https:\/\/fwastats\.com\/Clan\/[A-Z0-9]+\/Weight>/g)).toHaveLength(2);
+    expect(deferReply).toHaveBeenCalledWith({ ephemeral: false });
+    expect(editReply.mock.calls[0]?.[0]?.components).toEqual([]);
   });
 
   it("toggles to zones with the same single-clan scope, retaining private controls, and rejects another user", async () => {

@@ -8,8 +8,10 @@ const prismaMock = vi.hoisted(() => ({
     findMany: vi.fn(),
   },
   currentWar: {
+    findFirst: vi.fn(),
     findMany: vi.fn(),
   },
+  clanWarHistory: { findMany: vi.fn() },
   $queryRaw: vi.fn(),
   trackedMessage: {
     findUnique: vi.fn(),
@@ -112,9 +114,15 @@ beforeEach(() => {
   prismaMock.clanPointsSync.findFirst.mockResolvedValue(null);
   prismaMock.$queryRaw.mockReset();
   prismaMock.fwaLayouts.findMany.mockReset();
+  prismaMock.fwaLayouts.findMany.mockResolvedValue([]);
   prismaMock.currentWar.findMany.mockReset();
+  prismaMock.currentWar.findFirst.mockReset();
+  prismaMock.currentWar.findFirst.mockResolvedValue(null);
+  prismaMock.clanWarHistory.findMany.mockReset();
+  prismaMock.clanWarHistory.findMany.mockResolvedValue([]);
   prismaMock.trackedMessage.findUnique.mockReset();
   prismaMock.trackedMessage.findMany.mockReset();
+  prismaMock.trackedMessage.findMany.mockResolvedValue([]);
   prismaMock.trackedMessage.update.mockReset();
   prismaMock.trackedMessage.updateMany.mockReset();
   prismaMock.trackedMessage.upsert.mockReset();
@@ -1468,11 +1476,32 @@ describe("FWA base-swap layout links", () => {
     expect(changed).toBe(true);
     const editPayload = message.edit.mock.calls[0]?.[0];
     expect(String(editPayload.content)).toContain("## 48 / 50 war bases");
+    expect(editPayload.allowedMentions).toEqual({ users: [] });
     expect(
       String(editPayload.content)
         .split("\n")
         .filter((line) => line.includes(` - ${FWA_BASE_SWAP_ACK_EMOJI}`)),
     ).toHaveLength(3);
+  });
+
+  it("shows a repeat-ping warning only beside the same persisted Discord recipient", () => {
+    const content = renderFwaBaseSwapAnnouncementForTest({
+      repeatPingUserIds: ["100"],
+      entries: [
+        buildEntry({ position: 1, playerTag: "#AAA111", playerName: "Alpha", section: "war_bases", discordUserId: "100" }),
+        buildEntry({ position: 2, playerTag: "#BBB222", playerName: "Bravo", section: "war_bases", discordUserId: "200" }),
+      ],
+    });
+    expect(content).toContain("Alpha - ⚠️ Repeat ping");
+    expect(content).not.toContain("Bravo - ⚠️ Repeat ping");
+  });
+
+  it("marks missing repeat-ping history as unavailable in the posted announcement", () => {
+    const content = renderFwaBaseSwapAnnouncementForTest({
+      repeatPingHistoryUnavailable: true,
+      entries: [buildEntry({ position: 1, playerTag: "#AAA111", playerName: "Alpha", section: "war_bases", discordUserId: "100" })],
+    });
+    expect(content).toContain("Repeat-ping history unavailable; repeat-ping labels may be incomplete.");
   });
 
   it("keeps the main announcement free of swap-back reminder content when swap-reminder is enabled", () => {
@@ -1759,7 +1788,7 @@ describe("FWA base-swap layout links", () => {
     expect(changed).toBe(true);
     expect(message.edit).toHaveBeenCalledTimes(1);
     const editPayload = message.edit.mock.calls[0]?.[0];
-    expect(editPayload.allowedMentions.users).toEqual(["reactor-1"]);
+    expect(editPayload.allowedMentions.users).toEqual([]);
   });
 
   it("keeps rerenders on the main announcement without re-allowing role pings", async () => {
@@ -1810,7 +1839,7 @@ describe("FWA base-swap layout links", () => {
     const editPayload = message.edit.mock.calls[0]?.[0];
     expect(String(editPayload.content)).not.toContain("# Swap to WAR Bases");
     expect(String(editPayload.content)).not.toContain("<@&123456789012345678>");
-    expect(editPayload.allowedMentions.users).toEqual(["reactor-1"]);
+    expect(editPayload.allowedMentions.users).toEqual([]);
     expect(editPayload.allowedMentions.roles).toBeUndefined();
   });
 
@@ -2661,6 +2690,86 @@ describe("FWA base-swap mail-channel routing", () => {
     );
   });
 
+  it("marks a live repeat ping from active CurrentWar plus the prior archived war", async () => {
+    const run = makeBaseSwapCommandInteraction({ clanTag: "#2qg2c08up", warBases: "1", guildId: "guild-1", mailChannelId: "mail-1" });
+    const startTime = new Date("2026-06-20T12:00:00.000Z");
+    const priorStart = new Date("2026-06-10T12:00:00.000Z");
+    baseSwapRosterMock.resolveBaseSwapRosterForClan.mockResolvedValue({
+      ok: true,
+      roster: {
+        clanKind: "FWA", clanTag: "2QG2C08UP", clanName: "Test Clan",
+        rosterMembers: [{ position: 1, playerTag: "#AAA111", playerName: "Alpha", townhallLevel: 16, discordUserId: "111" }],
+        phaseTiming: null,
+        currentWarIdentity: { warId: 902, opponentTag: "#CURRENT", state: "inWar", prepStartTime: null, startTime, endTime: null },
+      },
+    });
+    prismaMock.$queryRaw.mockResolvedValue([{ tag: "#2QG2C08UP", name: "Test Clan", mailChannelId: "mail-1", clanRoleId: null }]);
+    prismaMock.currentWar.findFirst.mockResolvedValue({
+      guildId: "guild-1", clanTag: "#2QG2C08UP", warId: 902, startTime, opponentTag: "#CURRENT",
+    });
+    prismaMock.clanWarHistory.findMany.mockResolvedValue([{
+      warId: 41, clanTag: "#2QG2C08UP", warStartTime: priorStart, opponentTag: "#PRIOR", matchType: "BL",
+    }]);
+    prismaMock.trackedMessage.findMany.mockResolvedValue([{
+      id: "prior-post", guildId: "guild-1", clanTag: "#2QG2C08UP", featureType: TRACKED_MESSAGE_FEATURE_TYPE.FWA_BASE_SWAP,
+      messageId: "prior-post", referenceId: null, createdAt: new Date(priorStart.getTime() - 60_000),
+      status: TRACKED_MESSAGE_STATUS.EXPIRED, expiresAt: new Date(priorStart.getTime() + 48 * 60 * 60_000),
+      metadata: {
+        clanKind: "FWA", clanName: "Test Clan", createdByUserId: "rep", createdAtIso: priorStart.toISOString(),
+        warId: "game-prior", warStartTimeIso: priorStart.toISOString(), opponentTag: "#PRIOR",
+        entries: [{ position: 1, playerTag: "#AAA111", playerName: "Alpha", discordUserId: "111", townhallLevel: 16, section: "war_bases", acknowledged: true }],
+      },
+    }]);
+    run.mailChannelSend.mockResolvedValueOnce({ id: "live-post", url: "https://discord.com/channels/guild-1/mail-1/live-post", react: vi.fn().mockResolvedValue(undefined) });
+
+    await Fwa.run({} as any, run.interaction as any, {} as any);
+
+    const sent = String(run.mailChannelSend.mock.calls[0]?.[0]?.content ?? "");
+    expect(sent).toContain("Alpha - ⚠️ Repeat ping");
+    expect(sent).not.toContain("Repeat-ping history unavailable");
+    expect(run.mailChannelSend.mock.calls[0]?.[0]?.allowedMentions).toEqual({ users: ["111"] });
+    expect(prismaMock.trackedMessage.upsert.mock.calls[0]?.[0]?.create.metadata.entries[0].discordUserId).toBe("111");
+    expect(prismaMock.trackedMessage.upsert.mock.calls[0]?.[0]?.create.metadata.repeatPingUserIds).toEqual(["111"]);
+    expect(prismaMock.currentWar.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ guildId: "guild-1", warId: 902, startTime, opponentTag: { equals: "#CURRENT", mode: "insensitive" } }),
+    }));
+    expect(prismaMock.clanWarHistory.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { OR: [{ clanTag: "#2QG2C08UP" }, { clanTag: "2QG2C08UP" }], warStartTime: { lt: startTime } }, take: 2,
+    }));
+  });
+
+  it("does not show a repeat-ping label when the active war opponent is stale", async () => {
+    const run = makeBaseSwapCommandInteraction({ clanTag: "#2qg2c08up", warBases: "1", guildId: "guild-1", mailChannelId: "mail-1" });
+    const startTime = new Date("2026-06-20T12:00:00.000Z");
+    baseSwapRosterMock.resolveBaseSwapRosterForClan.mockResolvedValue({
+      ok: true,
+      roster: {
+        clanKind: "FWA", clanTag: "2QG2C08UP", clanName: "Test Clan",
+        rosterMembers: [{ position: 1, playerTag: "#AAA111", playerName: "Alpha", townhallLevel: 16, discordUserId: "111" }],
+        phaseTiming: null,
+        currentWarIdentity: { warId: 902, opponentTag: "#CURRENT", state: "inWar", prepStartTime: null, startTime, endTime: null },
+      },
+    });
+    prismaMock.$queryRaw.mockResolvedValue([{ tag: "#2QG2C08UP", name: "Test Clan", mailChannelId: "mail-1", clanRoleId: null }]);
+    prismaMock.currentWar.findFirst.mockResolvedValue({
+      guildId: "guild-1", clanTag: "#2QG2C08UP", warId: 902, startTime, opponentTag: "#OTHER",
+    });
+    run.mailChannelSend.mockResolvedValueOnce({ id: "live-post", url: "https://discord.com/channels/guild-1/mail-1/live-post", react: vi.fn().mockResolvedValue(undefined) });
+
+    await Fwa.run({} as any, run.interaction as any, {} as any);
+
+    const sent = String(run.mailChannelSend.mock.calls[0]?.[0]?.content ?? "");
+    expect(sent).not.toContain("Repeat ping");
+    expect(sent).toContain("Repeat-ping history unavailable; repeat-ping labels may be incomplete.");
+    expect(prismaMock.currentWar.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        guildId: "guild-1", warId: 902, startTime,
+        opponentTag: { equals: "#CURRENT", mode: "insensitive" },
+        OR: expect.arrayContaining([{ clanTag: "2QG2C08UP" }, { clanTag: "#2QG2C08UP" }]),
+      }),
+    }));
+  });
+
   it("skips audit log delivery when persisted base-swap routing is disabled", async () => {
     vi.mocked(BotLogChannelService.prototype.getBaseSwapRoutingConfig).mockResolvedValue({
       routingMode: "DISABLED",
@@ -3490,7 +3599,8 @@ describe("FWA base-swap mail-channel routing", () => {
       swapReminder: false,
       createdAtIso: "2026-03-20T00:00:00.000Z",
       syncMessageId: "sync-message-1",
-      splitContents: ["Part 1 content", "Part 2 content"],
+      repeatPingUserIds: ["111"],
+      splitContents: ["Alpha - ⚠️ Repeat ping", "Part 2 content"],
     });
 
     const postedA = {
@@ -3555,7 +3665,7 @@ describe("FWA base-swap mail-channel routing", () => {
     expect(mailChannelSend).toHaveBeenNthCalledWith(
       1,
       expect.objectContaining({
-        content: "Part 1 content",
+        content: "Alpha - ⚠️ Repeat ping",
         allowedMentions: { users: ["111"] },
       }),
     );
@@ -3573,6 +3683,8 @@ describe("FWA base-swap mail-channel routing", () => {
       expect(call[0].update.channelId).toBe("mail-1");
       expect(call[0].create.metadata.syncMessageId).toBe("sync-message-1");
       expect(call[0].update.metadata.syncMessageId).toBe("sync-message-1");
+      expect(call[0].create.metadata.repeatPingUserIds).toEqual(["111"]);
+      expect(call[0].create.metadata.entries[0].discordUserId).toBe("111");
     }
     expect(postedA.react).toHaveBeenCalledWith(FWA_BASE_SWAP_ACK_EMOJI);
     expect(postedB.react).toHaveBeenCalledWith(FWA_BASE_SWAP_ACK_EMOJI);
