@@ -19,6 +19,7 @@ import {
 } from "./BotLogChannelService";
 import {
   loadCompoActualStateContext,
+  projectCompoActualStateReadiness,
   type CompoActualStateContext,
 } from "./CompoActualStateService";
 import { listFillerAccountTagsForGuild } from "./FillerAccountService";
@@ -139,6 +140,7 @@ export function buildSyncClanReadinessSnapshotRows(input: {
   context: CompoActualStateContext;
   fillerTags?: readonly string[];
   fillerCaptureComplete?: boolean;
+  readinessProjections: ReadonlyMap<string, ReturnType<typeof projectCompoActualStateView>>;
 }): Array<{
   guildId: string;
   syncTime: Date;
@@ -174,6 +176,12 @@ export function buildSyncClanReadinessSnapshotRows(input: {
     const deviationScore = Number.isFinite(Number(projection.deviationScore))
       ? Number(projection.deviationScore)
       : null;
+    const readinessProjection = input.readinessProjections.get(clan.clanTag);
+    const retrospectiveDeviationScore =
+      typeof readinessProjection?.deviationScore === "number" &&
+      Number.isFinite(readinessProjection.deviationScore)
+        ? readinessProjection.deviationScore
+        : null;
     const memberTags = new Set(
       clan.members
         .map((member) => normalizePlayerTag(member.playerTag))
@@ -199,7 +207,7 @@ export function buildSyncClanReadinessSnapshotRows(input: {
       fillerPlayerTags: fillerCaptureComplete
         ? normalizedFillerTags.filter((tag) => memberTags.has(tag))
         : [],
-      compositionCapture: serializeSyncCompositionCapture(clan),
+      compositionCapture: serializeSyncCompositionCapture(clan, retrospectiveDeviationScore),
     };
   });
 }
@@ -282,6 +290,7 @@ export class SyncClanGoalService {
     })) as SyncScheduleCandidate[];
 
     const contexts = new Map<string, Promise<CompoActualStateContext>>();
+    const readinessProjections = new Map<string, Promise<ReadonlyMap<string, ReturnType<typeof projectCompoActualStateView>>>>();
     const fillerTagsByBoundary = new Map<string, Promise<string[]>>();
     const rowsByBoundary = new Map<string, {
       syncTime: Date;
@@ -305,6 +314,12 @@ export class SyncClanGoalService {
       }
       try {
         const context = await contextPromise;
+        let readinessPromise = readinessProjections.get(contextKey);
+        if (!readinessPromise) {
+          readinessPromise = projectCompoActualStateReadiness(context);
+          readinessProjections.set(contextKey, readinessPromise);
+        }
+        const projectionMap = await readinessPromise;
         const freshnessNow = this.clock();
         if (freshnessNow.getTime() - schedule.syncTime.getTime() > SYNC_BOUNDARY_CAPTURE_GRACE_MS) {
           summary.stale += 1;
@@ -345,6 +360,7 @@ export class SyncClanGoalService {
           syncTime: schedule.syncTime,
           scheduledSyncPostId: schedule.id,
           context,
+          readinessProjections: projectionMap,
           fillerTags,
           fillerCaptureComplete,
         });

@@ -4,6 +4,7 @@ import {
 } from "../src/services/ClanGoalService";
 
 const loadContextMock = vi.hoisted(() => vi.fn());
+const readinessProjectionMock = vi.hoisted(() => vi.fn());
 const fillerTagsMock = vi.hoisted(() => vi.fn());
 const projectionMock = vi.hoisted(() => vi.fn());
 const dozzleLogMock = vi.hoisted(() => ({
@@ -31,6 +32,7 @@ const prismaMock = vi.hoisted(() => ({
 vi.mock("../src/prisma", () => ({ prisma: prismaMock }));
 vi.mock("../src/services/CompoActualStateService", () => ({
   loadCompoActualStateContext: loadContextMock,
+  projectCompoActualStateReadiness: readinessProjectionMock,
 }));
 vi.mock("../src/services/FillerAccountService", () => ({
   listFillerAccountTagsForGuild: fillerTagsMock,
@@ -124,6 +126,12 @@ describe("SYNC_ZERO_DEVIATION", () => {
       selectedHeatMapRef: { id: 1 },
     });
     loadContextMock.mockResolvedValue(makeContext());
+    readinessProjectionMock.mockResolvedValue(new Map([["#CLAN", {
+      memberCount: 50,
+      unresolvedWeightCount: 0,
+      deviationScore: 7,
+      selectedHeatMapRef: null,
+    }]]));
     fillerTagsMock.mockResolvedValue([]);
     prismaMock.syncClanMemberSnapshot.createMany.mockResolvedValue({ count: 0 });
     prismaMock.scheduledSyncPost.findMany.mockResolvedValue([
@@ -340,6 +348,51 @@ describe("SYNC_ZERO_DEVIATION", () => {
         })],
       }),
     );
+  });
+
+  it("freezes the native-aware retrospective score while preserving reward qualification facts", async () => {
+    readinessProjectionMock.mockResolvedValueOnce(new Map([["#CLAN", {
+      memberCount: 50,
+      unresolvedWeightCount: 0,
+      deviationScore: 0,
+      selectedHeatMapRef: { id: 1 },
+    }]]));
+    const service = makeService(
+      { channels: { fetch: vi.fn() } } as any,
+      { getRoutingConfigForType: vi.fn(), getChannelId: vi.fn() } as any,
+    );
+
+    await service.runCycle(NOW);
+
+    const row = prismaMock.syncClanReadinessSnapshot.createMany.mock.calls[0][0].data[0];
+    expect(row.deviationScore).toBe(0);
+    expect(JSON.parse(row.compositionCapture).retrospectiveReadiness).toEqual({
+      algorithmVersion: "compo-actual:readiness:v1",
+      deviationScore: 0,
+    });
+    expect(readinessProjectionMock).toHaveBeenCalledWith(expect.any(Object));
+  });
+
+  it("captures an unavailable native-aware projection without falling through to reward facts", async () => {
+    readinessProjectionMock.mockResolvedValueOnce(new Map([["#CLAN", {
+      memberCount: 50,
+      unresolvedWeightCount: 0,
+      deviationScore: null,
+      selectedHeatMapRef: { id: 1 },
+    }]]));
+    const service = makeService(
+      { channels: { fetch: vi.fn() } } as any,
+      { getRoutingConfigForType: vi.fn(), getChannelId: vi.fn() } as any,
+    );
+
+    await service.runCycle(NOW);
+
+    const row = prismaMock.syncClanReadinessSnapshot.createMany.mock.calls[0][0].data[0];
+    expect(row.deviationScore).toBe(0);
+    expect(JSON.parse(row.compositionCapture).retrospectiveReadiness).toEqual({
+      algorithmVersion: "compo-actual:readiness:v1",
+      deviationScore: null,
+    });
   });
 
   it("distinguishes exact zero fillers from an unavailable filler registry", async () => {
