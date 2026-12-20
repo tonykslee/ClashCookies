@@ -1,7 +1,11 @@
 import { prisma } from "../prisma";
 import { resolveDbcPlayerWeight } from "../helper/effectiveWeightResolution";
 import { dozzleLog } from "../helper/dozzleLogger";
-import { isAuthoritativeLivePlayerCurrentSource } from "./PlayerCurrentFreshness";
+import {
+  isAuthoritativeLivePlayerCurrentSource,
+  isPlayerCurrentStaleForSignup,
+} from "./PlayerCurrentFreshness";
+import { isKnownHomeVillageLeagueName } from "./HomeVillageLeagueTaxonomy";
 import { playerCurrentService } from "./PlayerCurrentService";
 import { listOpenDeferredWeightRowsByClanAndPlayerTags, listRetiredDeferredWeightsByGuildAndPlayerTags } from "./WeightInputDefermentService";
 import { normalizeClashTagInput } from "../helper/clashTag";
@@ -31,6 +35,12 @@ export type AccountRow = {
   clanState: "known" | "no_clan" | "unknown";
   isTrackedFwaClan: boolean;
   trackedClanSortOrder: number | null;
+  competitive: {
+    status: "current" | "stale" | "unavailable";
+    leagueName: string | null;
+    trophies: number | null;
+    observedAt: Date | null;
+  };
   observedAt?: {
     townHall: Date | null;
     clan: Date | null;
@@ -104,6 +114,33 @@ function normalizeClanMemberRole(input: unknown): "leader" | "coleader" | null {
 function normalizePositiveInteger(input: unknown): number | null {
   const parsed = Math.trunc(Number(input));
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+function resolveCompetitiveAccountData(
+  current: PlayerCurrentSnapshot | null,
+  now = new Date(),
+): AccountRow["competitive"] {
+  const observedAt = current?.lastFetchedAt ?? null;
+  if (
+    !current ||
+    !isAuthoritativeLivePlayerCurrentSource(current.lastSource) ||
+    !(observedAt instanceof Date) ||
+    !Number.isFinite(observedAt.getTime()) ||
+    observedAt.getTime() > now.getTime()
+  ) {
+    return { status: "unavailable", leagueName: null, trophies: null, observedAt: null };
+  }
+  const rawLeague = sanitizeDisplayText(current.leagueName);
+  const leagueName = rawLeague && isKnownHomeVillageLeagueName(rawLeague) ? rawLeague : null;
+  const trophies = Number.isInteger(current.trophies) && Number(current.trophies) >= 0
+    ? Number(current.trophies)
+    : null;
+  return {
+    status: isPlayerCurrentStaleForSignup(current, now) ? "stale" : "current",
+    leagueName,
+    trophies,
+    observedAt,
+  };
 }
 
 function pickPreferredFwaMemberRow(
@@ -437,6 +474,7 @@ export async function buildAccountsRows(input: {
       clanState: context.clanState,
       isTrackedFwaClan: context.isTrackedFwaClan,
       trackedClanSortOrder: context.trackedClanSortOrder,
+      competitive: resolveCompetitiveAccountData(context.playerCurrent),
       ...(observedAt ? { observedAt } : {}),
     };
   });
