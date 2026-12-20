@@ -1585,14 +1585,15 @@ class DeployProdTests(unittest.TestCase):
     def test_migration_backup_receipt_is_fresh_changed_and_bound_to_exact_protected_object(self) -> None:
         with TemporaryDirectory() as directory:
             config = self._config(Path(directory))
-            old = self._backup_success_receipt(receipt_id="a" * 32, age_seconds=40)
+            old = self._backup_success_receipt(receipt_id="a" * 32, age_seconds=deploy_prod.BACKUP_MAX_AGE_SECONDS + 60)
             new = self._backup_success_receipt(receipt_id="b" * 32, age_seconds=10)
-            starts, monitor_args = [], []
+            starts, monitor_args, receipt_commands = [], [], []
             receipt_reads = 0
             def runner(command, **_kwargs):
                 nonlocal receipt_reads
                 joined = " ".join(map(str, command))
-                if "cat -- " + deploy_prod.BACKUP_SUCCESS_RECEIPT_PATH in joined:
+                if deploy_prod.BACKUP_SUCCESS_RECEIPT_PATH in joined and "python3 -c" in joined:
+                    receipt_commands.append(joined)
                     receipt_reads += 1
                     return deploy_prod.CommandResult(0, json.dumps(old if receipt_reads == 1 else new), "")
                 if "sudo -n /usr/bin/systemctl start clashcookies-backup.service" in joined:
@@ -1606,17 +1607,20 @@ class DeployProdTests(unittest.TestCase):
                 evidence = deploy_prod._run_migration_backup(config, target_sha="e" * 40, operation_id="activate-fixture", database_observation_sha256="c" * 64, runner=runner)
             self.assertEqual(len(starts), 1)
             self.assertEqual(receipt_reads, 2)
+            self.assertIn("info.st_size > 4096", receipt_commands[0])
+            self.assertIn("remaining = 4097", receipt_commands[0])
+            self.assertIn("except FileNotFoundError", receipt_commands[0])
             self.assertEqual(monitor_args[0][-5:], ["--captured-between", new["createdAt"], new["completedAt"], "c" * 64, new["backupId"]])
             self.assertEqual(evidence["receiptId"], new["receiptId"])
             self.assertEqual(evidence["databaseObservationSha256"], "c" * 64)
 
-    def test_backup_success_receipt_rejects_invalid_or_stale_evidence_before_start(self) -> None:
+    def test_backup_success_receipt_rejects_corrupt_oversized_and_access_failure_before_start(self) -> None:
         with TemporaryDirectory() as directory, patch.object(deploy_prod, "_ssh_args", return_value=["ssh"]):
             config = self._config(Path(directory))
-            for raw in ("{}", json.dumps(self._backup_success_receipt(receipt_id="a" * 32, age_seconds=deploy_prod.BACKUP_MAX_AGE_SECONDS + 60))):
+            for raw in ("{}", json.dumps({"payload": "x" * 5000})):
                 starts = []
                 def runner(command, **_kwargs):
-                    if "cat -- " + deploy_prod.BACKUP_SUCCESS_RECEIPT_PATH in " ".join(map(str, command)):
+                    if deploy_prod.BACKUP_SUCCESS_RECEIPT_PATH in " ".join(map(str, command)) and "python3 -c" in " ".join(map(str, command)):
                         return deploy_prod.CommandResult(0, raw, "")
                     starts.append(command)
                     return deploy_prod.CommandResult(0, "", "")
@@ -1625,13 +1629,72 @@ class DeployProdTests(unittest.TestCase):
                 self.assertEqual(starts, [])
             starts = []
             def missing_runner(command, **_kwargs):
-                if "cat -- " + deploy_prod.BACKUP_SUCCESS_RECEIPT_PATH in " ".join(map(str, command)):
+                if deploy_prod.BACKUP_SUCCESS_RECEIPT_PATH in " ".join(map(str, command)) and "python3 -c" in " ".join(map(str, command)):
                     return deploy_prod.CommandResult(1, "", "")
                 starts.append(command)
                 return deploy_prod.CommandResult(0, "", "")
             with self.assertRaises(deploy_prod.DeployProdError):
                 deploy_prod._run_migration_backup(config, target_sha="e" * 40, operation_id="activate-fixture", database_observation_sha256="c" * 64, runner=missing_runner)
             self.assertEqual(starts, [])
+
+    def test_migration_backup_bootstraps_only_from_definitive_receipt_absence(self) -> None:
+        with TemporaryDirectory() as directory, patch.object(deploy_prod, "_ssh_args", return_value=["ssh"]):
+            config = self._config(Path(directory))
+            new = self._backup_success_receipt(receipt_id="b" * 32, age_seconds=10)
+            reads, starts = 0, []
+            def runner(command, **_kwargs):
+                nonlocal reads
+                joined = " ".join(map(str, command))
+                if deploy_prod.BACKUP_SUCCESS_RECEIPT_PATH in joined and "python3 -c" in joined:
+                    reads += 1
+                    if reads == 1:
+                        return deploy_prod.CommandResult(0, deploy_prod.BACKUP_SUCCESS_RECEIPT_ABSENT + "\n", "")
+                    return deploy_prod.CommandResult(0, json.dumps(new), "")
+                if "sudo -n /usr/bin/systemctl start clashcookies-backup.service" in joined:
+                    starts.append(command)
+                    return deploy_prod.CommandResult(0, "", "")
+                if "backup-freshness-monitor.js" in joined:
+                    return deploy_prod.CommandResult(0, f"[backup-freshness] success date=2026-12-20 backupId={new['backupId']} bytes=13 sha256={'d' * 64} databaseIdentitySha256={'c' * 64} objects=1\n", "")
+                self.fail(joined)
+            result = deploy_prod._run_migration_backup(config, target_sha="e" * 40, operation_id="activate-bootstrap", database_observation_sha256="c" * 64, runner=runner)
+            self.assertEqual(len(starts), 1)
+            self.assertEqual(reads, 2)
+            self.assertEqual(result["receiptId"], new["receiptId"])
+
+    def test_migration_backup_rejects_old_receiver_without_post_start_receipt(self) -> None:
+        with TemporaryDirectory() as directory, patch.object(deploy_prod, "_ssh_args", return_value=["ssh"]):
+            config = self._config(Path(directory))
+            previous = self._backup_success_receipt(receipt_id="a" * 32, age_seconds=40)
+            reads = 0
+            def runner(command, **_kwargs):
+                nonlocal reads
+                joined = " ".join(map(str, command))
+                if deploy_prod.BACKUP_SUCCESS_RECEIPT_PATH in joined and "python3 -c" in joined:
+                    reads += 1
+                    return deploy_prod.CommandResult(0, json.dumps(previous) if reads == 1 else deploy_prod.BACKUP_SUCCESS_RECEIPT_ABSENT + "\n", "")
+                if "sudo -n /usr/bin/systemctl start clashcookies-backup.service" in joined:
+                    return deploy_prod.CommandResult(0, "", "")
+                self.fail(joined)
+            with self.assertRaisesRegex(deploy_prod.DeployProdError, "missing after the fixed backup start"):
+                deploy_prod._run_migration_backup(config, target_sha="e" * 40, operation_id="activate-old-receiver", database_observation_sha256="c" * 64, runner=runner)
+
+    def test_migration_backup_rejects_timestamp_regression_after_start(self) -> None:
+        with TemporaryDirectory() as directory, patch.object(deploy_prod, "_ssh_args", return_value=["ssh"]):
+            config = self._config(Path(directory))
+            previous = self._backup_success_receipt(receipt_id="a" * 32, age_seconds=10)
+            regressed = self._backup_success_receipt(receipt_id="b" * 32, age_seconds=20)
+            reads = 0
+            def runner(command, **_kwargs):
+                nonlocal reads
+                joined = " ".join(map(str, command))
+                if deploy_prod.BACKUP_SUCCESS_RECEIPT_PATH in joined and "python3 -c" in joined:
+                    reads += 1
+                    return deploy_prod.CommandResult(0, json.dumps(previous if reads == 1 else regressed), "")
+                if "sudo -n /usr/bin/systemctl start clashcookies-backup.service" in joined:
+                    return deploy_prod.CommandResult(0, "", "")
+                self.fail(joined)
+            with self.assertRaisesRegex(deploy_prod.DeployProdError, "timestamps did not advance"):
+                deploy_prod._run_migration_backup(config, target_sha="e" * 40, operation_id="activate-regressed", database_observation_sha256="c" * 64, runner=runner)
 
     def test_migration_backup_refuses_mismatched_receipt_database_without_retrigger(self) -> None:
         with TemporaryDirectory() as directory, patch.object(deploy_prod, "_ssh_args", return_value=["ssh"]):
@@ -1643,7 +1706,7 @@ class DeployProdTests(unittest.TestCase):
             def runner(command, **_kwargs):
                 nonlocal reads
                 joined = " ".join(map(str, command))
-                if "cat -- " + deploy_prod.BACKUP_SUCCESS_RECEIPT_PATH in joined:
+                if deploy_prod.BACKUP_SUCCESS_RECEIPT_PATH in joined and "python3 -c" in joined:
                     reads += 1
                     return deploy_prod.CommandResult(0, json.dumps(old if reads == 1 else new), "")
                 if "sudo -n /usr/bin/systemctl start clashcookies-backup.service" in joined:
@@ -1662,7 +1725,7 @@ class DeployProdTests(unittest.TestCase):
             def runner(command, **_kwargs):
                 joined = " ".join(map(str, command))
                 calls.append(joined)
-                if "cat -- " + deploy_prod.BACKUP_SUCCESS_RECEIPT_PATH in joined:
+                if deploy_prod.BACKUP_SUCCESS_RECEIPT_PATH in joined and "python3 -c" in joined:
                     return deploy_prod.CommandResult(0, json.dumps(previous), "")
                 if "sudo -n /usr/bin/systemctl start clashcookies-backup.service" in joined:
                     return deploy_prod.CommandResult(255, "", "remote command timed out; completion unknown", 960)

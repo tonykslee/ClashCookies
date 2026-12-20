@@ -84,6 +84,9 @@ RELEASE_HISTORY_NAME = ".release-history"
 RELEASE_SLOT_HOLDER_RE = re.compile(r"[A-Za-z0-9._-]{1,64} [0-9a-f]{40}")
 BACKUP_MAX_AGE_SECONDS = 26 * 3600
 BACKUP_SUCCESS_RECEIPT_PATH = "/var/lib/clashcookies-backup-receipts/deploy-success.json"
+BACKUP_SUCCESS_RECEIPT_ABSENT = "CC_BACKUP_SUCCESS_RECEIPT_ABSENT"
+BACKUP_SUCCESS_RECEIPT_MAX_AGE_SECONDS = 20 * 60
+BACKUP_SUCCESS_RECEIPT_MAX_RUN_SECONDS = 15 * 60
 BACKUP_UNIT_STATUS_COMMAND = "set -eu; systemctl show clashcookies-backup.timer -p ActiveState -p UnitFileState; echo ---; systemctl show clashcookies-backup.service --timestamp=utc -p ActiveState -p Result -p ExecMainStatus -p ExecMainStartTimestamp -p ExecMainExitTimestamp"
 READ_ONLY_SSH_RETRIES = 2
 READ_ONLY_SSH_RETRY_DELAYS_SECONDS = (1.0, 2.0)
@@ -2685,13 +2688,42 @@ def _read_backup_unit_status(config: DeployConfig, runner: Runner, *, now: datet
     return {"startedAt": started.isoformat().replace("+00:00", "Z"), "finishedAt": finished.isoformat().replace("+00:00", "Z")}
 
 
-def _read_backup_success_receipt(config: DeployConfig, runner: Runner, *, now: datetime | None = None) -> dict[str, Any]:
-    """Read the fixed service-owned, deploy-readable, bounded success receipt."""
-    command = f"cat -- {BACKUP_SUCCESS_RECEIPT_PATH}"
+def _read_backup_success_receipt(config: DeployConfig, runner: Runner, *, now: datetime | None = None, allow_missing: bool = False, max_age_seconds: int | None = BACKUP_SUCCESS_RECEIPT_MAX_AGE_SECONDS) -> dict[str, Any] | None:
+    """Read the fixed receipt with remote and local bounds; only ENOENT is bootstrap absence."""
+    read_script = f'''import os, stat, sys
+path = {BACKUP_SUCCESS_RECEIPT_PATH!r}
+try:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+except FileNotFoundError:
+    sys.stdout.write({(BACKUP_SUCCESS_RECEIPT_ABSENT + chr(10))!r})
+    sys.exit(0)
+try:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_size <= 0 or info.st_size > 4096:
+        sys.exit(73)
+    chunks = []
+    remaining = 4097
+    while remaining:
+        chunk = os.read(fd, remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    data = b"".join(chunks)
+    if len(data) > 4096 or len(data) != info.st_size:
+        sys.exit(74)
+    sys.stdout.buffer.write(data)
+finally:
+    os.close(fd)
+'''
+    command = f"python3 -c {shlex.quote(read_script)}"
     result = _run_read_only_ssh_with_retries(lambda: runner([*_ssh_args(config, connect_timeout_seconds=READ_ONLY_SSH_CONNECT_TIMEOUT_SECONDS), command], cwd=config.repository_root, timeout=60, input_text=""), label="backup success receipt inspection")
     _require(result.returncode == 0, _safe_ssh_failure("backup success receipt inspection", result), EXIT_AUTHORIZATION)
     raw = result.stdout
     _require(isinstance(raw, str) and 0 < len(raw.encode("utf-8")) <= 4096, "receiver backup success receipt is missing or exceeds its bound", EXIT_AUTHORIZATION)
+    if raw == BACKUP_SUCCESS_RECEIPT_ABSENT + "\n":
+        _require(allow_missing, "receiver backup success receipt is missing; receiver backup runner is old or unprovisioned", EXIT_AUTHORIZATION)
+        return None
     def unique_object(pairs):
         value = {}
         for key, item in pairs:
@@ -2720,7 +2752,10 @@ def _read_backup_success_receipt(config: DeployConfig, runner: Runner, *, now: d
     created, completed = timestamps
     capture = datetime.strptime(backup_id[:18], "%Y%m%dT%H%M%S%f").replace(tzinfo=timezone.utc)
     age = ((now or datetime.now(timezone.utc)) - completed).total_seconds()
-    _require(created == capture and created <= completed and -300 <= age <= BACKUP_MAX_AGE_SECONDS, "receiver backup success receipt is stale or contradictory", EXIT_AUTHORIZATION)
+    duration = (completed - created).total_seconds()
+    _require(created == capture and created <= completed and 0 <= duration <= BACKUP_SUCCESS_RECEIPT_MAX_RUN_SECONDS and age >= -300, "receiver backup success receipt is stale or contradictory", EXIT_AUTHORIZATION)
+    if max_age_seconds is not None:
+        _require(age <= max_age_seconds, "receiver backup success receipt is too old for this run", EXIT_AUTHORIZATION)
     objects = receipt.get("objects")
     _require(isinstance(objects, list) and 1 <= len(objects) <= 3, "receiver backup success receipt object evidence is malformed", EXIT_AUTHORIZATION)
     classes = set()
@@ -2733,6 +2768,9 @@ def _read_backup_success_receipt(config: DeployConfig, runner: Runner, *, now: d
         _require(type(item.get("bytes")) is int and item["bytes"] == receipt["bytes"] and item.get("sha256") == receipt["sha256"], "receiver backup success receipt object digest is contradictory", EXIT_AUTHORIZATION)
         classes.add(retention_class)
     _require("daily" in classes, "receiver backup success receipt has no daily object", EXIT_AUTHORIZATION)
+    receipt = dict(receipt)
+    receipt["_createdAtUtc"] = created
+    receipt["_completedAtUtc"] = completed
     return receipt
 
 
@@ -2740,13 +2778,19 @@ def _run_migration_backup(config: DeployConfig, *, target_sha: str, operation_id
     """Run the one fixed systemd backup unit, then require its exact DB identity in protected B2 evidence."""
     _require(GIT_SHA_RE.fullmatch(target_sha) is not None and REQUEST_ID_RE.fullmatch(operation_id) is not None, "migration backup release identity is malformed", EXIT_AUTHORIZATION)
     _require(SHA256_RE.fullmatch(database_observation_sha256) is not None, "receiver database observation identity is unavailable", EXIT_AUTHORIZATION)
-    previous_receipt = _read_backup_success_receipt(config, runner)
+    # A structurally valid old receipt is only a freshness baseline. Definitive
+    # ENOENT is allowed for first-run bootstrap; transport, permission, and parse
+    # failures remain refusals. The post-start receipt must always be fresh.
+    previous_receipt = _read_backup_success_receipt(config, runner, allow_missing=True, max_age_seconds=None)
     # This starts a real backup. Never retry it: a lost acknowledgment may
     # mean the unit is still active and must be reconciled by read-only state.
     result = runner([*_ssh_args(config), "sudo -n /usr/bin/systemctl start clashcookies-backup.service"], cwd=config.repository_root, timeout=16 * 60, input_text="")
     _require(result.returncode == 0, _safe_ssh_failure("fixed migration backup unit start", result), EXIT_AUTHORIZATION)
-    receipt = _read_backup_success_receipt(config, runner)
-    _require(receipt["receiptId"] != previous_receipt["receiptId"] and receipt["backupId"] != previous_receipt["backupId"], "migration backup success receipt was not refreshed by a new run", EXIT_AUTHORIZATION)
+    receipt = _read_backup_success_receipt(config, runner, allow_missing=True, max_age_seconds=BACKUP_SUCCESS_RECEIPT_MAX_AGE_SECONDS)
+    _require(receipt is not None, "receiver backup success receipt is missing after the fixed backup start", EXIT_AUTHORIZATION)
+    if previous_receipt is not None:
+        _require(receipt["receiptId"] != previous_receipt["receiptId"] and receipt["backupId"] != previous_receipt["backupId"], "migration backup success receipt was not refreshed by a new run", EXIT_AUTHORIZATION)
+        _require(receipt["_createdAtUtc"] >= previous_receipt["_completedAtUtc"] and receipt["_completedAtUtc"] > previous_receipt["_completedAtUtc"], "migration backup receipt timestamps did not advance from the previous successful run", EXIT_AUTHORIZATION)
     _require(receipt["databaseIdentitySha256"] == database_observation_sha256, "migration backup receipt database identity does not match the prepared candidate", EXIT_AUTHORIZATION)
     window = [receipt["createdAt"], receipt["completedAt"], database_observation_sha256, receipt["backupId"]]
     verified = runner([str(config.local.get("node_executable", "node")), str(config.repository_root / "scripts" / "backup-freshness-monitor.js"), "--captured-between", *window], cwd=config.repository_root, timeout=90)
