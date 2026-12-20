@@ -146,6 +146,11 @@ describe("WeightInputDefermentService helpers", () => {
   it("normalizes valid tags and rejects invalid tags", () => {
     expect(normalizePlayerTag("pyl0289")).toBe("#PYL0289");
     expect(normalizePlayerTag("#pyl0289")).toBe("#PYL0289");
+    expect(normalizePlayerTag(" #yoUQQGYP2 ")).toBe("#Y0UQQGYP2");
+    expect(normalizePlayerTag("youqqgyp2")).toBe("#Y0UQQGYP2");
+    expect(normalizePlayerTag("#Y0UQQGYP2")).toBe("#Y0UQQGYP2");
+    expect(normalizePlayerTag("#Y0UQQGYP2,#PYLQ0289")).toBe("");
+    expect(normalizePlayerTag("#Y0UQQGY!2")).toBe("");
     expect(normalizePlayerTag("")).toBe("");
     expect(normalizePlayerTag("ABCX123")).toBe("");
   });
@@ -380,6 +385,34 @@ describe("WeightInputDefermentService list filtering", () => {
       scopeKey: buildDeferScopeKey("guild-1", "#AAA111"),
     });
     expect(result.get("#AAA111")?.get("#QGRJ2222")).toBeUndefined();
+  });
+
+  it("uses the canonical zero spelling for a variant lookup key", async () => {
+    const createdAt = new Date("2026-04-02T00:00:00.000Z");
+    prismaMock.weightInputDeferment.findMany.mockResolvedValue([{
+      id: "row-canonical",
+      guildId: "guild-1",
+      clanTag: null,
+      scopeKey: buildDeferScopeKey("guild-1", null),
+      playerTag: "#Y0UQQGYP2",
+      deferredWeight: 145000,
+      createdAt,
+      status: "open",
+    }]);
+
+    const result = await listOpenDeferredWeightRowsByClanAndPlayerTags({
+      guildId: "guild-1",
+      clanPlayerTags: [{ clanTag: null, playerTags: [" #yoUQQGYP2 ", "#Y0UQQGYP2"] }],
+    });
+
+    expect(prismaMock.weightInputDeferment.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ playerTag: { in: ["#Y0UQQGYP2"] } }),
+    }));
+    expect(result.get("")?.get("#Y0UQQGYP2")).toEqual({
+      deferredWeight: 145000,
+      createdAt,
+      scopeKey: buildDeferScopeKey("guild-1", null),
+    });
   });
 
   it("returns no deferment rows when the guild scope is missing", async () => {
