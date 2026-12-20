@@ -2320,12 +2320,16 @@ describe("/link run", () => {
       "<=TH13": -4,
     } as const;
 
-    expect(formatLinkListCompoLabel({ displayBucket: "TH18", deltaByBucket })).toBe("↑2");
-    expect(formatLinkListCompoLabel({ displayBucket: "TH17", deltaByBucket })).toBe("↓3");
+    expect(formatLinkListCompoLabel({ displayBucket: "TH18", deltaByBucket })).toBe("++");
+    expect(formatLinkListCompoLabel({ displayBucket: "TH17", deltaByBucket })).toBe("---");
     expect(formatLinkListCompoLabel({ displayBucket: "TH16", deltaByBucket })).toBe("=");
     expect(formatLinkListCompoLabel({ displayBucket: "TH15", deltaByBucket })).toBe("—");
-    expect(formatLinkListCompoLabel({ displayBucket: "<=TH13", deltaByBucket })).toBe("↓4");
+    expect(formatLinkListCompoLabel({ displayBucket: "<=TH13", deltaByBucket })).toBe("----");
     expect(formatLinkListCompoLabel({ displayBucket: null, deltaByBucket })).toBe("—");
+    expect(formatLinkListCompoLabel({ displayBucket: "TH18", deltaByBucket: { TH18: 50 } as any })).toBe("+".repeat(50));
+    expect(formatLinkListCompoLabel({ displayBucket: "TH18", deltaByBucket: { TH18: -50 } as any })).toBe("-".repeat(50));
+    expect(formatLinkListCompoLabel({ displayBucket: "TH18", deltaByBucket: { TH18: 51 } as any })).toBe("+×51");
+    expect(formatLinkListCompoLabel({ displayBucket: "TH18", deltaByBucket: { TH18: -500000 } as any })).toBe("-×500000");
   });
 
   it("renders shared ACTUAL Compo indicators for linked and unlinked players and keeps Weight aligned", async () => {
@@ -2403,13 +2407,13 @@ describe("/link run", () => {
 
     const payload = interaction.editReply.mock.calls[0]?.[0] as any;
     const description = String(payload.embeds[0].toJSON().description ?? "");
-    expect(description).toContain("Compo: ↑N surplus");
+    expect(description).toContain("Compo: + repeated per surplus");
     const rows = getInlineRows(description);
     expect(rows).toHaveLength(3);
     expect(rows.map((row) => getInlineRowSegments(row).cells.slice(2).map((cell) => cell.trim()))).toEqual([
       ["~145k", "—"],
       ["?", "—"],
-      ["~125k", "↓4"],
+      ["~125k", "----"],
     ]);
     expect(compoSpy).toHaveBeenCalledTimes(1);
 
@@ -2531,12 +2535,12 @@ describe("/link run", () => {
         return [parsed.playerName.trim(), parsed.cells.map((cell) => cell.trim())] as const;
       }),
     );
-    expect(rowsByName.get("Band 161")?.slice(2)).toEqual(["~161k", "↑2"]);
-    expect(rowsByName.get("Band 166")?.slice(2)).toEqual(["~166k", "↑2"]);
-    expect(rowsByName.get("Band 170")?.slice(2)).toEqual(["~170k", "↑2"]);
+    expect(rowsByName.get("Band 161")?.slice(2)).toEqual(["~161k", "++"]);
+    expect(rowsByName.get("Band 166")?.slice(2)).toEqual(["~166k", "++"]);
+    expect(rowsByName.get("Band 170")?.slice(2)).toEqual(["~170k", "++"]);
     expect(rowsByName.get("Band 159")?.slice(2)).toEqual(["~159k", "="]);
     expect(rowsByName.get("Band Missing")?.slice(2)).toEqual(["?", "—"]);
-    expect(rowsByName.get("Band Deficit")?.slice(2)).toEqual(["~145k", "↓1"]);
+    expect(rowsByName.get("Band Deficit")?.slice(2)).toEqual(["~145k", "-"]);
     expect(description).toContain(
       `ACTUAL partial source <t:${Math.floor(sourceSyncedAt.getTime() / 1000)}:R>`,
     );
