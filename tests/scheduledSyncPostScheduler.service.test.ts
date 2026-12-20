@@ -90,6 +90,7 @@ describe("ScheduledSyncPostSchedulerService", () => {
       autoPostService as any,
       homeService as any,
       homeAwayService as any,
+      { runCycle: vi.fn().mockResolvedValue(undefined) } as any,
     );
 
     const result = scheduler.start();
@@ -120,6 +121,7 @@ describe("ScheduledSyncPostSchedulerService", () => {
       autoPostService as any,
       homeService as any,
       homeAwayService as any,
+      { runCycle: vi.fn().mockResolvedValue(undefined) } as any,
     );
     vi.spyOn(scheduledSyncPostService, "findExpiredScheduledSyncPosts").mockImplementation(async () => {
       order.push("expired");
@@ -151,6 +153,7 @@ describe("ScheduledSyncPostSchedulerService", () => {
       autoPostService as any,
       homeService as any,
       homeAwayService as any,
+      { runCycle: vi.fn().mockResolvedValue(undefined) } as any,
     );
     vi.spyOn(scheduledSyncPostService, "findExpiredScheduledSyncPosts").mockImplementation(async () => {
       order.push("expired");
@@ -175,6 +178,7 @@ describe("ScheduledSyncPostSchedulerService", () => {
       autoPostService as any,
       homeService as any,
       homeAwayService as any,
+      { runCycle: vi.fn().mockResolvedValue(undefined) } as any,
     );
     vi.spyOn(scheduledSyncPostService, "findExpiredScheduledSyncPosts").mockResolvedValue([]);
     vi.spyOn(scheduledSyncPostService, "findDueScheduledSyncPosts").mockResolvedValue([]);
@@ -206,6 +210,7 @@ describe("ScheduledSyncPostSchedulerService", () => {
       autoPostService as any,
       homeService as any,
       homeAwayService as any,
+      { runCycle: vi.fn().mockResolvedValue(undefined) } as any,
     );
 
     const dueRow = {
@@ -290,6 +295,7 @@ describe("ScheduledSyncPostSchedulerService", () => {
       autoPostService as any,
       homeService as any,
       homeAwayService as any,
+      { runCycle: vi.fn().mockResolvedValue(undefined) } as any,
     );
 
     const dueRow = {
@@ -365,6 +371,7 @@ describe("ScheduledSyncPostSchedulerService", () => {
       autoPostService as any,
       homeService as any,
       homeAwayService as any,
+      { runCycle: vi.fn().mockResolvedValue(undefined) } as any,
     );
 
     const dueRow = {

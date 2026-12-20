@@ -80,8 +80,16 @@
       "sha256": "16ee7d51a28ddd9ba2cc0e73d66f8dea105f8d8bb9953c5c6eb60ef7298a4d63"
     },
     {
+      "path": "prisma/migrations/20261219000000_add_player_link_ownership_history/migration.sql",
+      "sha256": "de84c85f1c0fc8b00f963e983ae145bb5560d4447b93219ebbe7e478f235051c"
+    },
+    {
       "path": "prisma/migrations/20261219000000_tb8_guild_clan_config/migration.sql",
       "sha256": "ca1572eff840391e1618a7d6096ebc6844d9077352e979e294c29ea4e990b2e0"
+    },
+    {
+      "path": "prisma/migrations/20261219120000_sync_readiness_composition_capture/migration.sql",
+      "sha256": "4f390fe5a1fedc397b1fa07e1795048b23f6520411eeb1f2486e77f0d5b23ce7"
     }
   ]
 }
