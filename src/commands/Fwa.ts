@@ -1,5 +1,6 @@
 import axios from "axios";
 import { loadFwaBasesCurrentRosterEvidence } from "../services/fwa/FwaBasesRosterEvidence";
+import { BaseSwapAccountabilityService } from "../services/fwa/baseSwapAccountabilityService";
 import { Prisma } from "@prisma/client";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -622,6 +623,7 @@ type FwaBaseSwapAnnouncementState = {
   fwaAlertEmoji?: string | null;
   layoutBulletEmoji?: string | null;
   createdAtIso: string;
+  repeatPingUserIds?: string[];
 };
 
 const FWA_BASE_SWAP_TTL_MS = 48 * 60 * 60 * 1000;
@@ -697,6 +699,8 @@ type FwaBaseSwapSplitPostPayload = {
   warId?: string | number | null;
   warStartTime?: Date | null;
   opponentTag?: string | null;
+  repeatPingUserIds?: string[];
+  repeatPingHistoryUnavailable?: boolean;
   splitContents: [string, string];
 };
 
@@ -873,6 +877,17 @@ async function publishFwaBaseSwapAnnouncement(input: {
   const { channel: publishChannel, channelId: publishChannelId } =
     resolvedPublishChannel;
 
+  const repeatEvidence = await new BaseSwapAccountabilityService(prisma).findRepeatPingUserIds({
+    guildId,
+    clanTag,
+    currentWarId: currentWarIdentity?.warId ?? null,
+    currentWarStartTime: currentWarIdentity?.startTime ?? null,
+    currentOpponentTag: currentWarIdentity?.opponentTag ?? null,
+    currentRecipientIds: buildFwaBaseSwapMentionUserIds(entries),
+  }).catch(() => ({ userIds: [], evidence: "unavailable" as const }));
+  const repeatPingHistoryUnavailable = repeatEvidence.evidence === "unavailable";
+  const repeatPingUserIds = repeatEvidence.evidence === "available" ? repeatEvidence.userIds : [];
+
   const townhalls = collectBaseSwapTownhallLevels(entries);
   const layoutRows =
     townhalls.length > 0
@@ -896,6 +911,8 @@ async function publishFwaBaseSwapAnnouncement(input: {
   const renderPlan = buildFwaBaseSwapRenderPlan({
     clanKind,
     entries,
+    repeatPingUserIds,
+    repeatPingHistoryUnavailable,
     layoutLinks,
     clanRoleId:
       clanKind === "CWL" ? null : (trackedConfig?.clanRoleId ?? null),
@@ -949,6 +966,8 @@ async function publishFwaBaseSwapAnnouncement(input: {
       fwaAlertEmoji: inlineEmojis.fwaAlertEmoji,
       layoutBulletEmoji: inlineEmojis.layoutBulletEmoji,
       mentionUserIds,
+      repeatPingUserIds,
+      repeatPingHistoryUnavailable,
       swapReminder: effectiveSwapReminder,
       createdAtIso,
       syncMessageId,
@@ -1055,6 +1074,8 @@ async function publishFwaBaseSwapAnnouncement(input: {
             currentWarIdentity?.opponentTag ??
             null,
           entries,
+          repeatPingUserIds,
+          repeatPingHistoryUnavailable,
           layoutLinks,
           phaseTimingLine: baseSwapPhaseTimingLine,
           alertEmoji: inlineEmojis.alertEmoji,
@@ -1443,6 +1464,8 @@ async function publishFwaBaseSwapSplitPayload(input: {
             warStartTimeIso: payload.warStartTime?.toISOString() ?? null,
             opponentTag: payload.opponentTag ?? null,
             entries: payload.entries,
+            repeatPingUserIds: payload.repeatPingUserIds,
+            repeatPingHistoryUnavailable: payload.repeatPingHistoryUnavailable,
             layoutLinks: payload.layoutLinks,
             phaseTimingLine: payload.phaseTimingLine,
             alertEmoji: payload.alertEmoji,
@@ -1465,6 +1488,8 @@ async function publishFwaBaseSwapSplitPayload(input: {
             warStartTimeIso: payload.warStartTime?.toISOString() ?? null,
             opponentTag: payload.opponentTag ?? null,
             entries: payload.entries,
+            repeatPingUserIds: payload.repeatPingUserIds,
+            repeatPingHistoryUnavailable: payload.repeatPingHistoryUnavailable,
             layoutLinks: payload.layoutLinks,
             phaseTimingLine: payload.phaseTimingLine,
             alertEmoji: payload.alertEmoji,
@@ -2113,7 +2138,7 @@ function buildBaseSwapLayoutLinks(
   return resolveRenderableBaseSwapLayoutLinks(entries, rowLinks);
 }
 
-function renderBaseSwapLine(entry: FwaBaseSwapAnnouncementEntry): string {
+function renderBaseSwapLine(entry: FwaBaseSwapAnnouncementEntry, repeatPingUserIds: ReadonlySet<string> = new Set()): string {
   const mention = entry.discordUserId
     ? `<@${entry.discordUserId}>`
     : "*(unlinked)*";
@@ -2122,9 +2147,10 @@ function renderBaseSwapLine(entry: FwaBaseSwapAnnouncementEntry): string {
     entry.section === "base_errors"
       ? String(entry.baseErrorNote ?? "").trim()
       : "";
+  const repeatLabel = entry.discordUserId && repeatPingUserIds.has(entry.discordUserId) ? " - ⚠️ Repeat ping" : "";
   return note
-    ? `#${entry.position} - ${mention} - ${entry.playerName} - ${mark} — ${note}`
-    : `#${entry.position} - ${mention} - ${entry.playerName} - ${mark}`;
+    ? `#${entry.position} - ${mention} - ${entry.playerName}${repeatLabel} - ${mark} — ${note}`
+    : `#${entry.position} - ${mention} - ${entry.playerName}${repeatLabel} - ${mark}`;
 }
 
 function getFwaBaseSwapEntriesBySection(
@@ -2169,11 +2195,13 @@ function buildFwaBaseSwapAnnouncementSectionLines(input: {
   noteLine?: string | null;
   noteLines?: readonly string[] | null;
   separatorBefore?: boolean;
+  repeatPingUserIds?: readonly string[];
 }): void {
+  const repeatPingUserIds = new Set(input.repeatPingUserIds ?? []);
   const sectionLines = getFwaBaseSwapEntriesBySection(
     input.entries,
     input.section,
-  ).map(renderBaseSwapLine);
+  ).map((entry) => renderBaseSwapLine(entry, repeatPingUserIds));
   if (sectionLines.length === 0) return;
   if (input.separatorBefore && input.lines.length > 0) {
     input.lines.push("", FWA_BASE_SWAP_SECTION_SEPARATOR, "");
@@ -3266,6 +3294,8 @@ function buildFwaBaseSwapPhaseTimingLine(input: {
 function buildFwaBaseSwapAnnouncementLines(state: {
   clanKind?: FwaBaseSwapClanKind;
   entries: FwaBaseSwapAnnouncementEntry[];
+  repeatPingUserIds?: string[];
+  repeatPingHistoryUnavailable?: boolean;
   layoutLinks?: FwaBaseSwapLayoutLink[];
   clanRoleId?: string | null;
   swapReminder?: boolean;
@@ -3283,18 +3313,19 @@ function buildFwaBaseSwapAnnouncementLines(state: {
     String(state.layoutBulletEmoji ?? "").trim() ||
     FWA_BASE_SWAP_LAYOUT_BULLET_FALLBACK_EMOJI;
   const clanKind = state.clanKind ?? "FWA";
+  const repeatPingUserIds = new Set(state.repeatPingUserIds ?? []);
   const warBaseLines = getFwaBaseSwapEntriesBySection(
     state.entries,
     "war_bases",
-  ).map(renderBaseSwapLine);
+  ).map((entry) => renderBaseSwapLine(entry, repeatPingUserIds));
   const fwaBaseLines = getFwaBaseSwapEntriesBySection(
     state.entries,
     "fwa_bases",
-  ).map(renderBaseSwapLine);
+  ).map((entry) => renderBaseSwapLine(entry, repeatPingUserIds));
   const baseErrorLines = getFwaBaseSwapEntriesBySection(
     state.entries,
     "base_errors",
-  ).map(renderBaseSwapLine);
+  ).map((entry) => renderBaseSwapLine(entry, repeatPingUserIds));
   const layoutLinkLines = resolveRenderableBaseSwapLayoutLinks(
     state.entries,
     state.layoutLinks,
@@ -3306,6 +3337,7 @@ function buildFwaBaseSwapAnnouncementLines(state: {
       lines,
       entries: state.entries,
       section: "war_bases",
+      repeatPingUserIds: [...repeatPingUserIds],
       headingLine: `# ${alertEmoji} YOU HAVE AN ACTIVE WAR BASE ${alertEmoji}`,
       noteLine:
         "**Failure to comply + acknowledge will result in __kick__ before the next sync**",
@@ -3317,6 +3349,7 @@ function buildFwaBaseSwapAnnouncementLines(state: {
       lines,
       entries: state.entries,
       section: "fwa_bases",
+      repeatPingUserIds: [...repeatPingUserIds],
       headingLine: resolveFwaBaseSwapAnnouncementHeading(
         clanKind,
         fwaAlertEmoji,
@@ -3336,6 +3369,7 @@ function buildFwaBaseSwapAnnouncementLines(state: {
       lines,
       entries: state.entries,
       section: "base_errors",
+      repeatPingUserIds: [...repeatPingUserIds],
       headingLine: "# :warning: YOU HAVE BASE ERRORS :warning:",
       separatorBefore: true,
     });
@@ -3351,6 +3385,9 @@ function buildFwaBaseSwapAnnouncementLines(state: {
       if (state.phaseTimingLine) lines.push("", state.phaseTimingLine);
     }
     lines.push("", FWA_BASE_SWAP_REACT_LINE);
+  }
+  if (state.repeatPingHistoryUnavailable) {
+    lines.push("", "⚠️ Repeat-ping history unavailable; repeat-ping labels may be incomplete.");
   }
 
   return lines;
@@ -3408,6 +3445,8 @@ function splitFwaBaseSwapAnnouncementLines(
 function buildFwaBaseSwapRenderPlan(state: {
   clanKind?: FwaBaseSwapClanKind;
   entries: FwaBaseSwapAnnouncementEntry[];
+  repeatPingUserIds?: string[];
+  repeatPingHistoryUnavailable?: boolean;
   layoutLinks?: FwaBaseSwapLayoutLink[];
   clanRoleId?: string | null;
   swapReminder?: boolean;
@@ -3435,6 +3474,8 @@ function buildFwaBaseSwapRenderPlan(state: {
 function renderFwaBaseSwapAnnouncement(state: {
   clanKind?: FwaBaseSwapClanKind;
   entries: FwaBaseSwapAnnouncementEntry[];
+  repeatPingUserIds?: string[];
+  repeatPingHistoryUnavailable?: boolean;
   layoutLinks?: FwaBaseSwapLayoutLink[];
   clanRoleId?: string | null;
   swapReminder?: boolean;
