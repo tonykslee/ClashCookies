@@ -6687,14 +6687,6 @@ export class TrackedMessageService {
           metadata.rows.find((storedRow) => normalizeChecklistClanTag(storedRow.clanTag) === clanTag)
             ?.rosterDigest ?? null;
         let reviewedRosterTags: string[] | null = null;
-        // New FWA confirmations must be bound to the exact roster rendered on this
-        // message. Legacy confirmations already stored without a roster remain
-        // readable by the carryover resolver, but must not be created from an
-        // unbound current checklist row.
-        if (checked && String(row.matchType ?? "").toUpperCase() === "FWA" && !renderedRosterDigest) {
-          logPersistenceFailure(row, "rendered_roster_digest_missing", checked);
-          return failedPersistence();
-        }
         if (checked && renderedRosterDigest) {
           const warIdNumber = Number(resolvedWarIdentity?.warId ?? NaN);
           const evidence =
