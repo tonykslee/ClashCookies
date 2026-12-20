@@ -1431,6 +1431,51 @@ describe("fwa checklist badge reaction reconciliation", () => {
         expect(recordBasesChecklistChecked).toHaveBeenCalledTimes(1);
       });
 
+      it("publishes a late-valid digest through automatic refresh before a rep reaction persists it", async () => {
+        const tracked = makeBasesTrackedChecklistRow();
+        tracked.metadata.autoRefreshClaimToken = "claim-roster-ready";
+        prismaMock.trackedMessage.findUnique.mockImplementation(async () => tracked);
+        prismaMock.trackedMessage.updateMany.mockImplementation(async ({ data }: any) => {
+          tracked.metadata = data.metadata;
+          return { count: 1 };
+        });
+        rosterEvidenceMock.load.mockResolvedValue(evidence("current-roster"));
+        const currentRow = {
+          ...makeActiveAlphaRow(),
+          matchType: "FWA",
+          outcome: "WIN",
+          rosterDigest: "current-roster",
+        };
+        const { message } = makeRefreshMessage({ id: "bases-message-1", reactionEntries: [] });
+
+        await expect(trackedMessageService.refreshFwaMatchChecklistMessage(message as any, null, {
+          rows: [currentRow] as any,
+          scopeKey: "fwa_match_bases|guild=guild-1|clan=all|rows=ctx-roster-ready",
+          automatic: true,
+          autoRefreshClaimToken: "claim-roster-ready",
+        })).resolves.toBe(true);
+        expect(tracked.metadata.rows[0].rosterDigest).toBe("current-roster");
+
+        const setCompletion = vi
+          .spyOn(trackedMessageService, "setFwaMatchChecklistBasesCompletion")
+          .mockImplementation(mockBasesCompletionTransition);
+        await expect(trackedMessageService.refreshFwaMatchChecklistMessage(
+          message as any,
+          {
+            kind: "add",
+            reactorUserId: "111111111111111111",
+            reaction: { emoji: { id: "111", name: "alpha" }, count: 2 },
+          } as any,
+        )).resolves.toBe(true);
+        expect(setCompletion).toHaveBeenCalledWith(
+          expect.objectContaining({
+            checked: true,
+            completionActorUserId: "111111111111111111",
+            reviewedRosterTags: ["#PPPP", "#YYYY"],
+          }),
+        );
+      });
+
       it("rejects a stale reaction when players joined after the checklist was rendered (no confirmation, no credit)", async () => {
         rosterEvidenceMock.load.mockResolvedValue(evidence("grown"));
         const { setCompletion, recordBasesChecklistChecked } = await runAdd({ rosterDigest: "rendered-earlier" });
