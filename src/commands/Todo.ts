@@ -267,6 +267,33 @@ export function isTodoRefreshButtonCustomId(customId: string): boolean {
   return String(customId ?? "").startsWith(`${TODO_REFRESH_BUTTON_PREFIX}:`);
 }
 
+/** Open the existing todo renderer from a self-owned account view, always privately. */
+export async function openSelfTodoFromAccounts(input: {
+  interaction: ButtonInteraction;
+  cocService: CoCService;
+  targetDiscordUserId: string;
+  selectedType?: TodoType | null;
+}): Promise<void> {
+  const { interaction } = input;
+  if (interaction.user.id !== input.targetDiscordUserId) {
+    await interaction.reply({ ephemeral: true, content: "This To-do action is only available for your own accounts." });
+    return;
+  }
+  await interaction.deferReply({ ephemeral: true });
+  const selectedType = normalizeTodoType(input.selectedType);
+  const scope = {
+    guildScopeId: resolveTodoGuildScopeId(interaction.guildId),
+    requesterUserId: interaction.user.id,
+    targetUserId: input.targetDiscordUserId,
+  };
+  const result = await buildTodoRenderResult({ cocService: input.cocService, selectedType, scope });
+  if (!result.ok) {
+    await interaction.editReply(result.message);
+    return;
+  }
+  await interaction.editReply(result.payload);
+}
+
 /** Purpose: parse todo-page button custom-id with requester/target scope and page type. */
 function parseTodoPageButtonCustomId(
   customId: string,
