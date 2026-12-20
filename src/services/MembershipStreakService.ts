@@ -1447,10 +1447,17 @@ export class MembershipStreakService {
       expectedFwaClanTagsByBoundary.set(boundaryKey, clanTags);
     }
     const warIds = [...new Set(histories.map((row) => String(row.warId)))];
-    const [rawParticipation, rawParticipationCounts] = warIds.length > 0
+    // A stored FWA war without a canonical owner cannot prove membership, but a requested
+    // player on its guild-owned roster means that player's absence cannot be proven either.
+    const ownedHistories = new Set(histories);
+    const unownedHistories = canonicalHistoryCandidates.filter((history) =>
+      !ownedHistories.has(history) &&
+      !negativeCoverageUncertainBoundaryKeys.has(dateKey(history.syncTime)));
+    const rosterWarIds = [...new Set([...warIds, ...unownedHistories.map((row) => String(row.warId))])];
+    const [rawParticipation, rawParticipationCounts] = rosterWarIds.length > 0
       ? await Promise.all([
           this.db.clanWarParticipation.findMany({
-            where: { guildId, warId: { in: warIds }, playerTag: { in: playerTags } },
+            where: { guildId, warId: { in: rosterWarIds }, playerTag: { in: playerTags } },
             orderBy: [{ warId: "asc" }, { playerTag: "asc" }, { clanTag: "asc" }],
             select: { warId: true, clanTag: true, playerTag: true },
           }),
@@ -1641,6 +1648,14 @@ export class MembershipStreakService {
         historicalTagsByKey.set(key, tags);
       }
     }
+    const unownedRosterKeys = new Set<string>();
+    for (const history of unownedHistories) {
+      for (const row of rawParticipation) {
+        if (normalizePositiveInteger(row?.warId) !== history.warId ||
+          normalizeClanTag(row?.clanTag) !== history.clanTag) continue;
+        unownedRosterKeys.add(evidenceKey(normalizePlayerTag(row?.playerTag), history.syncTime));
+      }
+    }
 
     const completeCoverageByBoundary = new Map<string, {
       source: MembershipFwaEvidenceSource;
@@ -1696,7 +1711,7 @@ export class MembershipStreakService {
             : completeCoverage?.source ?? null;
         const fwa = buildFwaEvidence(
           positiveTags,
-          completeCoverage !== undefined,
+          completeCoverage !== undefined && !unownedRosterKeys.has(key),
           positiveSource,
         );
         const activeNonFwa = activeNonFwaEvidenceByKey.get(key);
