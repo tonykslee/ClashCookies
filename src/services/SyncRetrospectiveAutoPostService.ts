@@ -32,6 +32,8 @@ import {
 
 export const SYNC_RETROSPECTIVE_AUTO_POST_EVENT_TYPE = "sync_retrospective:auto_post";
 export const SYNC_RETROSPECTIVE_AUTO_POST_CANDIDATE_LIMIT = 100;
+export const SYNC_RETROSPECTIVE_AUTO_POST_COMPLETION_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+export const SYNC_RETROSPECTIVE_AUTO_POST_SYNC_MAX_AGE_MS = 48 * 60 * 60 * 1000;
 
 type SyncCycleCandidate = {
   guildId: string;
@@ -53,7 +55,8 @@ type AutoPostDb = {
 
 type SkipReason = Exclude<SyncRetrospectiveCompletionState["reason"], "complete">
   | "terminal_delivery" | "routing_disabled" | "enabled_at_unavailable"
-  | "destination_unconfigured" | "suppression_in_flight" | "delivery_in_flight";
+  | "destination_unconfigured" | "suppression_in_flight" | "delivery_in_flight"
+  | "completion_not_yet_observed" | "completion_timestamp_inconsistent";
 
 export type SyncRetrospectiveAutoPostSummary = {
   candidates: number;
@@ -145,6 +148,15 @@ function suppressedPayload(candidate: SyncCycleCandidate) {
   };
 }
 
+function staleCompletionSuppressedPayload(candidate: SyncCycleCandidate) {
+  return {
+    kind: "sync_retrospective_delivery",
+    status: "suppressed",
+    syncNumber: candidate.syncNumber,
+    reason: "completion_expired",
+  };
+}
+
 /** Purpose: reconcile recent completed sync retrospectives into one durable public delivery per sync. */
 export class SyncRetrospectiveAutoPostService {
   private previousEvidenceSkips = new Map<string, SkipReason>();
@@ -193,7 +205,12 @@ export class SyncRetrospectiveAutoPostService {
     if (!this.db.syncCycle?.findMany || !this.db.syncEvent?.findMany) return summary;
 
     const rawCandidates = await this.db.syncCycle.findMany({
-      where: { syncTime: { lte: now } },
+      where: {
+        syncTime: {
+          gte: new Date(now.getTime() - SYNC_RETROSPECTIVE_AUTO_POST_SYNC_MAX_AGE_MS),
+          lte: now,
+        },
+      },
       orderBy: { syncTime: "desc" },
       take: SYNC_RETROSPECTIVE_AUTO_POST_CANDIDATE_LIMIT,
       select: { guildId: true, syncNumber: true, syncTime: true },
@@ -291,6 +308,43 @@ export class SyncRetrospectiveAutoPostService {
           continue;
         }
         summary.complete += 1;
+
+        if (!isValidDate(completion.completedAt)) {
+          recordEvidenceSkip(candidate, "completion_time_unavailable");
+          continue;
+        }
+        const completedAtMs = completion.completedAt.getTime();
+        const syncTimeMs = candidate.syncTime.getTime();
+        if (completedAtMs > now.getTime()) {
+          recordEvidenceSkip(candidate, "completion_not_yet_observed");
+          continue;
+        }
+        if (completedAtMs < syncTimeMs) {
+          recordEvidenceSkip(candidate, "completion_timestamp_inconsistent");
+          continue;
+        }
+        if (completedAtMs < now.getTime() - SYNC_RETROSPECTIVE_AUTO_POST_COMPLETION_MAX_AGE_MS) {
+          const suppression = await markSyncEventSuppressed({
+            eventModel: this.db.syncEvent,
+            identity,
+            now,
+            suppressedPayload: staleCompletionSuppressedPayload(candidate),
+          });
+          if (suppression.state === "suppressed") {
+            summary.suppressed += 1;
+            dozzleLog.debug(
+              `[retrospective-auto-post] event=suppressed guild_id=${candidate.guildId} sync_number=${candidate.syncNumber} reason=completion_expired reclaim=${suppression.reason === "reclaimed" ? 1 : 0}`,
+            );
+          } else if (suppression.state === "unavailable") {
+            summary.failed += 1;
+            dozzleLog.error(
+              `[retrospective-auto-post] event=suppression_failed guild_id=${candidate.guildId} sync_number=${candidate.syncNumber} error=${suppression.reason}`,
+            );
+          } else {
+            recordSkip(suppression.state === "terminal" ? "terminal_delivery" : "suppression_in_flight");
+          }
+          continue;
+        }
 
         if (completion.completedAt.getTime() < enabledAt.getTime()) {
           const suppression = await markSyncEventSuppressed({
