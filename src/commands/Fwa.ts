@@ -62,6 +62,7 @@ import {
   buildFwaMatchChecklistRowsFromCopyView,
   postFwaMatchChecklistMessage,
   refreshCurrentFwaMatchChecklistsAfterSavedMatch,
+  refreshCurrentFwaBasesChecklistAfterBaseSwap,
 } from "../services/FwaMatchChecklistService";
 import { buildFwaMatchChecklistRenderStateForGuild } from "../services/FwaMatchChecklistStateService";
 import { getSourceOfTruthSync as getSourceOfTruthSyncService } from "../services/FwaSourceOfTruthService";
@@ -1091,6 +1092,20 @@ async function publishFwaBaseSwapAnnouncement(input: {
     ],
   });
 
+  if (clanKind === "FWA") {
+    void refreshCurrentFwaBasesChecklistAfterBaseSwap({
+      client: interaction.client,
+      guildId,
+      clanTag,
+      syncMessageId,
+      warId: currentWarIdentity?.warId ?? null,
+      warStartTime: currentWarIdentity?.startTime ?? null,
+      opponentTag: currentWarIdentity?.opponentTag ?? null,
+      baseSwapChannelId: publishChannelId,
+      baseSwapMessageId: posted.id,
+    });
+  }
+
   await recordFwaBaseSwapRepWorkActivity({
     guildId: guildId,
     clanTag,
@@ -1501,6 +1516,20 @@ async function publishFwaBaseSwapSplitPayload(input: {
         },
       ],
     });
+
+    if (clanKind === "FWA") {
+      void refreshCurrentFwaBasesChecklistAfterBaseSwap({
+        client: interaction.client,
+        guildId: payload.guildId,
+        clanTag: payload.clanTag,
+        syncMessageId,
+        warId: payload.warId ?? null,
+        warStartTime: payload.warStartTime ?? null,
+        opponentTag: payload.opponentTag ?? null,
+        baseSwapChannelId: publishChannelId,
+        baseSwapMessageId: postedA.id,
+      });
+    }
 
     await recordFwaBaseSwapRepWorkActivity({
       guildId: payload.guildId,

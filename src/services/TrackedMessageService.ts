@@ -160,6 +160,8 @@ export type FwaMatchChecklistTrackedRow = {
   warId?: string | number | null;
   opponentTag?: string | null;
   warStartTimeIso?: string | null;
+  /** Canonical tracked FWA base-swap post for this exact clan war. */
+  baseSwapJumpUrl?: string | null;
 };
 
 export type FwaMatchChecklistTrackedMetadata = {
@@ -6928,6 +6930,18 @@ export class TrackedMessageService {
       // Live-war acquisition belongs to initial publication and explicit
       // refreshes, never to this event hot path.
       let effectiveRows = (options?.rows ?? metadata.rows).map((row) => ({ ...row }));
+      const priorBaseSwapLinks = new Map(
+        metadata.rows.filter((row) => row.baseSwapJumpUrl).map((row) => [
+          `${normalizeChecklistClanTag(row.clanTag)}:${String(row.warId ?? "")}:${String(row.warStartTimeIso ?? "")}:${normalizeChecklistClanTag(row.opponentTag ?? "")}`,
+          row.baseSwapJumpUrl!,
+        ]),
+      );
+      effectiveRows = effectiveRows.map((row) => {
+        const key = `${normalizeChecklistClanTag(row.clanTag)}:${String(row.warId ?? "")}:${String(row.warStartTimeIso ?? "")}:${normalizeChecklistClanTag(row.opponentTag ?? "")}`;
+        return row.baseSwapJumpUrl || !priorBaseSwapLinks.has(key)
+          ? row
+          : { ...row, baseSwapJumpUrl: priorBaseSwapLinks.get(key) };
+      });
       reactionObservation = await observeFwaMatchChecklistReactionCacheForRows({
         guildId: tracked.guildId,
         messageId: message.id,

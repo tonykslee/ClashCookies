@@ -58,6 +58,7 @@ import {
   postFwaMatchChecklistMessage,
   publishFwaMatchChecklistMessageToChannel,
   refreshCurrentFwaMatchChecklistsAfterSavedMatch,
+  refreshCurrentFwaBasesChecklistAfterBaseSwap,
 } from "../src/services/FwaMatchChecklistService";
 
 function buildRows() {
@@ -172,6 +173,69 @@ describe("FWA match checklist service", () => {
       outcome: "LOSE",
       inferredMatchType: false,
     });
+  });
+
+  it("refreshes the existing exact-sync Bases row with the canonical base-swap link, idempotently", async () => {
+    const warStartTime = new Date("2026-12-16T23:00:00.000Z");
+    const metadata = {
+      kind: "bases_checklist", createdByUserId: "u", createdAtIso: warStartTime.toISOString(), rows: [{
+        clanTag: "#PYPY", compactCopyLine: "☐ | clan", badgeEmojiId: "1", badgeEmojiName: "rr", badgeEmojiInline: "<:rr:1>",
+        warId: 1001398, warStartTimeIso: warStartTime.toISOString(), opponentTag: "#2LYG2P28U", basesStatus: "not_checked",
+      }],
+    };
+    trackedMessageMock.findCurrentFwaMatchChecklistAutoRefreshTargets.mockResolvedValue([{
+      guildId: "guild-1", channelId: "checklist-channel", messageId: "checklist-message", referenceId: "sync-1",
+      syncIdentity: "sync-1", expiresAt: new Date(Date.now() + 60_000), status: "ACTIVE", metadata,
+    }]);
+    const message = { id: "checklist-message", reactions: { cache: { size: 1, values: () => [][Symbol.iterator]() } }, edit: vi.fn() };
+    const client = { channels: { fetch: vi.fn().mockResolvedValue({ messages: { fetch: vi.fn().mockResolvedValue(message) } }) } } as any;
+    const input = {
+      client, guildId: "guild-1", clanTag: "#PYPY", syncMessageId: "sync-1", warId: 1001398, warStartTime,
+      opponentTag: "#2LYG2P28U", baseSwapChannelId: "swap-channel", baseSwapMessageId: "swap-message",
+    };
+    expect(await refreshCurrentFwaBasesChecklistAfterBaseSwap(input)).toBe(true);
+    expect(await refreshCurrentFwaBasesChecklistAfterBaseSwap(input)).toBe(true);
+    expect(trackedMessageMock.refreshFwaMatchChecklistMessage).toHaveBeenCalledTimes(2);
+    expect(trackedMessageMock.refreshFwaMatchChecklistMessage.mock.calls[0][2].rows[0].baseSwapJumpUrl)
+      .toBe("https://discord.com/channels/guild-1/swap-channel/swap-message");
+    expect(trackedMessageMock.refreshFwaMatchChecklistMessage.mock.calls[0][2].rows[0].basesStatus).toBe("not_checked");
+    expect(buildFwaMatchBasesMessageContent({ rows: trackedMessageMock.refreshFwaMatchChecklistMessage.mock.calls[0][2].rows }))
+      .toContain("[Base swap](https://discord.com/channels/guild-1/swap-channel/swap-message)");
+  });
+
+  it("skips missing or stale war/checklist scope without refreshing another guild", async () => {
+    const warStartTime = new Date("2026-12-16T23:00:00.000Z");
+    const input = {
+      client: {} as any, guildId: "guild-1", clanTag: "#PYPY", syncMessageId: "sync-1", warId: 1001398, warStartTime,
+      opponentTag: "#2LYG2P28U", baseSwapChannelId: "swap-channel", baseSwapMessageId: "swap-message",
+    };
+    prismaMock.currentWar.findUnique.mockResolvedValueOnce(null);
+    expect(await refreshCurrentFwaBasesChecklistAfterBaseSwap(input)).toBe(false);
+    expect(trackedMessageMock.findCurrentFwaMatchChecklistAutoRefreshTargets).not.toHaveBeenCalled();
+    prismaMock.currentWar.findUnique.mockResolvedValueOnce({ warId: 1001398, startTime: warStartTime, opponentTag: "#2LYG2P28U", state: "inWar", matchType: "FWA" });
+    trackedMessageMock.findCurrentFwaMatchChecklistAutoRefreshTargets.mockResolvedValueOnce([{ guildId: "other-guild" }]);
+    expect(await refreshCurrentFwaBasesChecklistAfterBaseSwap(input)).toBe(false);
+    expect(trackedMessageMock.refreshFwaMatchChecklistMessage).not.toHaveBeenCalled();
+  });
+
+  it("skips an existing current-sync checklist whose clan row belongs to a stale war", async () => {
+    const warStartTime = new Date("2026-12-16T23:00:00.000Z");
+    prismaMock.currentWar.findUnique.mockResolvedValue({ warId: 1001398, startTime: warStartTime, opponentTag: "#2LYG2P28U", state: "inWar", matchType: "FWA" });
+    trackedMessageMock.findCurrentFwaMatchChecklistAutoRefreshTargets.mockResolvedValue([{
+      guildId: "guild-1", channelId: "checklist-channel", messageId: "checklist-message", referenceId: "sync-1",
+      syncIdentity: "sync-1", expiresAt: new Date(Date.now() + 60_000), status: "ACTIVE", metadata: {
+        kind: "bases_checklist", createdByUserId: "u", createdAtIso: warStartTime.toISOString(), rows: [{
+          clanTag: "#PYPY", compactCopyLine: "clan", badgeEmojiId: "1", badgeEmojiName: "rr", badgeEmojiInline: "<:rr:1>",
+          warId: 1001397, warStartTimeIso: warStartTime.toISOString(), opponentTag: "#2LYG2P28U",
+        }],
+      },
+    }]);
+    const result = await refreshCurrentFwaBasesChecklistAfterBaseSwap({
+      client: {} as any, guildId: "guild-1", clanTag: "#PYPY", syncMessageId: "sync-1", warId: 1001398,
+      warStartTime, opponentTag: "#2LYG2P28U", baseSwapChannelId: "swap-channel", baseSwapMessageId: "swap-message",
+    });
+    expect(result).toBe(false);
+    expect(trackedMessageMock.refreshFwaMatchChecklistMessage).not.toHaveBeenCalled();
   });
 
   it("refreshes only the exact active current-sync Mail and Bases posts after a saved match", async () => {
