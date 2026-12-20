@@ -201,7 +201,10 @@ export async function runTelemetryScheduleOnce(
       throw new Error("Configured telemetry channel is not text-based.");
     }
 
-    const message = await channel.send({ content });
+    const message = await channel.send({
+      content,
+      allowedMentions: { parse: [], repliedUser: false },
+    });
     await prisma.$executeRaw(
       Prisma.sql`
         UPDATE "TelemetryReportRun"
