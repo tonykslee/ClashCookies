@@ -121,6 +121,7 @@ import {
   buildTodoPageButtonCustomId,
   handleTodoPageButtonInteraction,
   handleTodoRefreshButtonInteraction,
+  openSelfTodoFromAccounts,
   Todo,
 } from "../src/commands/Todo";
 import * as TodoServiceModule from "../src/services/TodoService";
@@ -179,6 +180,7 @@ function makeTodoButtonInteraction(input: {
     message: { id: input.messageId ?? "999999999999999999" },
     update: vi.fn().mockResolvedValue(undefined),
     deferUpdate: vi.fn().mockResolvedValue(undefined),
+    deferReply: vi.fn().mockResolvedValue(undefined),
     editReply: vi.fn().mockResolvedValue(undefined),
     followUp: vi.fn().mockResolvedValue(undefined),
     reply: vi.fn().mockResolvedValue(undefined),
@@ -5237,6 +5239,61 @@ describe("/todo pagination buttons", () => {
       expect(String(embed.description ?? "")).toContain(check.contains);
       expect(interaction.reply).not.toHaveBeenCalled();
     }
+  });
+
+  it("denies other users on scoped refresh and page handlers, and opens self accounts To-do privately", async () => {
+    const ownerId = "111111111111111111";
+    const otherId = "222222222222222222";
+    const refresh = makeTodoButtonInteraction({
+      customId: buildTodoRefreshButtonCustomId({ guildScopeId: "123456789012345678", requesterUserId: ownerId, targetUserId: ownerId, type: "WAR" }),
+      userId: otherId,
+    });
+    await handleTodoRefreshButtonInteraction(refresh as any, makeCocServiceSpy() as any);
+    expect(refresh.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(prismaMock.playerLink.findMany).not.toHaveBeenCalled();
+
+    const page = makeTodoButtonInteraction({
+      customId: buildTodoPageButtonCustomId({ guildScopeId: "123456789012345678", requesterUserId: ownerId, targetUserId: ownerId, type: "CWL" }),
+      userId: otherId,
+    });
+    await handleTodoPageButtonInteraction(page as any, makeCocServiceSpy() as any);
+    expect(page.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(page.update).not.toHaveBeenCalled();
+
+    prismaMock.playerLink.findMany.mockResolvedValue([
+      { playerTag: "#PYLQ0289", createdAt: new Date("2026-03-01T00:00:00.000Z") },
+      { playerTag: "#QGRJ2222", createdAt: new Date("2026-03-02T00:00:00.000Z") },
+    ]);
+    const accountButton = makeTodoButtonInteraction({ customId: "accounts:test:todo", userId: ownerId });
+    await openSelfTodoFromAccounts({ interaction: accountButton as any, cocService: makeCocServiceSpy() as any, targetDiscordUserId: ownerId });
+    expect(accountButton.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+    expect(accountButton.editReply).toHaveBeenCalledWith(expect.objectContaining({ embeds: expect.any(Array) }));
+
+    const unauthorizedAccountButton = makeTodoButtonInteraction({ customId: "accounts:test:todo", userId: otherId });
+    await openSelfTodoFromAccounts({ interaction: unauthorizedAccountButton as any, cocService: makeCocServiceSpy() as any, targetDiscordUserId: ownerId });
+    expect(unauthorizedAccountButton.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(unauthorizedAccountButton.deferReply).not.toHaveBeenCalled();
+  });
+
+  it("rejects stale guild-scoped clicks without rendering or refreshing", async () => {
+    const staleRefresh = makeTodoButtonInteraction({
+      customId: buildTodoRefreshButtonCustomId({ guildScopeId: "111111111111111111", requesterUserId: "111111111111111111", targetUserId: "222222222222222222", type: "WAR" }),
+      userId: "111111111111111111",
+      guildId: "999999999999999999",
+    });
+    await handleTodoRefreshButtonInteraction(staleRefresh as any, makeCocServiceSpy() as any);
+    expect(staleRefresh.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(staleRefresh.update).not.toHaveBeenCalled();
+
+    const stalePage = makeTodoButtonInteraction({
+      customId: buildTodoPageButtonCustomId({ guildScopeId: "111111111111111111", requesterUserId: "111111111111111111", targetUserId: "222222222222222222", type: "WAR" }),
+      userId: "111111111111111111",
+      guildId: "999999999999999999",
+    });
+    await handleTodoPageButtonInteraction(stalePage as any, makeCocServiceSpy() as any);
+    expect(stalePage.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(stalePage.update).not.toHaveBeenCalled();
+    expect(prismaMock.playerLink.findMany).not.toHaveBeenCalled();
   });
 
   it("keeps cache scoped by user identity for repeated interactions", async () => {
