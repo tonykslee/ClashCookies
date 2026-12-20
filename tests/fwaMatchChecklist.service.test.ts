@@ -23,6 +23,7 @@ const fwaChecklistRenderStateMock = vi.hoisted(() => ({
     scopeKey: "fwa_match_checklist|guild=guild-1|clan=all|rows=ctx-rr",
     checkedClanTags: ["#PYPY"],
     referenceId: "sync-message-1",
+    syncNumber: null,
     emptyMessage: null,
   }),
 }));
@@ -350,7 +351,22 @@ describe("FWA match checklist service", () => {
     );
     expect(react).toHaveBeenCalledWith("<:rr:111>");
     expect(react).toHaveBeenCalledWith("<:twc:222>");
-    expect(pin).toHaveBeenCalledTimes(1);
+    expect(pin).not.toHaveBeenCalled();
+  });
+
+  it("shows a known sync number in Mail content and omits an unknown one", () => {
+    const known = buildFwaMatchChecklistMessageContent({
+      rows: buildRows(),
+      checkedClanTags: [],
+      syncNumber: 604,
+    });
+    const unknown = buildFwaMatchChecklistMessageContent({
+      rows: buildRows(),
+      checkedClanTags: [],
+      syncNumber: null,
+    });
+    expect(known).toContain("Sync #604");
+    expect(unknown).not.toMatch(/Sync #/);
   });
 
   it("reacts to each configured badge row even when badge keys use mixed tag formats", async () => {
@@ -378,7 +394,7 @@ describe("FWA match checklist service", () => {
     expect(react).toHaveBeenCalledWith("<:rr:111>");
     expect(react).toHaveBeenCalledWith("<:twc:222>");
     expect(react).toHaveBeenCalledTimes(2);
-    expect(pin).toHaveBeenCalledTimes(1);
+    expect(pin).not.toHaveBeenCalled();
     expect(
       trackedMessageMock.replaceOlderFwaMatchChecklistMessages,
     ).not.toHaveBeenCalled();
@@ -1095,7 +1111,7 @@ describe("FWA match checklist service", () => {
     );
   });
 
-  it("warns and continues when pinning a public checklist fails", async () => {
+  it("does not pin a public checklist or report pin permissions", async () => {
     const react = vi.fn().mockResolvedValue(undefined);
     const pin = vi.fn().mockRejectedValue({ code: 50013 });
     const followUp = vi.fn().mockResolvedValue(undefined);
@@ -1121,16 +1137,9 @@ describe("FWA match checklist service", () => {
       checkedClanTags: ["#PYPY"],
     });
 
-    expect(pin).toHaveBeenCalledTimes(1);
-    expect(followUp).toHaveBeenCalledWith(
-      expect.objectContaining({
-        ephemeral: true,
-        content: expect.stringContaining("Checklist pin failed"),
-      }),
-    );
-    expect(consoleError).toHaveBeenCalledWith(
-      expect.stringContaining("[fwa match checklist] pin failed message=message-1"),
-    );
+    expect(pin).not.toHaveBeenCalled();
+    expect(followUp).not.toHaveBeenCalled();
+    expect(consoleError).not.toHaveBeenCalled();
     consoleError.mockRestore();
   });
 
@@ -1187,7 +1196,7 @@ describe("FWA match checklist service", () => {
       }),
     );
     expect(react).toHaveBeenCalledWith("<:rr:111>");
-    expect(pin).toHaveBeenCalledTimes(1);
+    expect(pin).not.toHaveBeenCalled();
     expect(
       trackedMessageMock.replaceOlderFwaMatchChecklistMessages,
     ).toHaveBeenCalledWith(
@@ -1248,7 +1257,7 @@ describe("FWA match checklist service", () => {
     });
 
     expect(react).not.toHaveBeenCalled();
-    expect(pin).toHaveBeenCalledTimes(1);
+    expect(pin).not.toHaveBeenCalled();
     expect(trackedMessageMock.createFwaMatchChecklistTrackedMessage).toHaveBeenCalledWith(
       expect.objectContaining({
         metadata: expect.objectContaining({
@@ -1308,10 +1317,10 @@ describe("FWA match checklist service", () => {
         }),
       }),
     );
-    expect(pin).toHaveBeenCalledTimes(1);
+    expect(pin).not.toHaveBeenCalled();
   });
 
-  it("publishes a mail checklist directly to a channel with reactions, pinning, and tracked kind", async () => {
+  it("publishes a mail checklist directly to a channel with reactions and tracked kind without pinning", async () => {
     const react = vi.fn().mockResolvedValue(undefined);
     const pin = vi.fn().mockResolvedValue(undefined);
     const send = vi.fn().mockResolvedValue({
@@ -1331,6 +1340,7 @@ describe("FWA match checklist service", () => {
       checkedClanTags: ["#PYPY"],
       createdByUserId: "system",
       referenceId: "sync-message-1",
+      syncNumber: 604,
       expiresAt: new Date("2026-05-13T00:30:00.000Z"),
     });
 
@@ -1341,7 +1351,7 @@ describe("FWA match checklist service", () => {
     });
     expect(send).toHaveBeenCalledWith(
       expect.objectContaining({
-        content: expect.stringContaining("# Clan Mail Checklist"),
+        content: expect.stringContaining("# Clan Mail Checklist\nSync #604"),
         embeds: [],
         components: expect.any(Array),
       }),
@@ -1354,16 +1364,17 @@ describe("FWA match checklist service", () => {
         referenceId: "sync-message-1",
         metadata: expect.objectContaining({
           kind: "mail_checklist",
+          syncNumber: 604,
           checkedClanTags: ["#PYPY"],
         }),
       }),
     );
     expect(react).toHaveBeenCalledWith("<:rr:111>");
     expect(react).toHaveBeenCalledWith("<:twc:222>");
-    expect(pin).toHaveBeenCalledTimes(1);
+    expect(pin).not.toHaveBeenCalled();
   });
 
-  it("publishes a bases checklist directly to a channel with reactions, pinning, and tracked kind", async () => {
+  it("publishes a bases checklist directly to a channel with reactions and tracked kind without pinning", async () => {
     const react = vi.fn().mockResolvedValue(undefined);
     const pin = vi.fn().mockResolvedValue(undefined);
     const send = vi.fn().mockResolvedValue({
@@ -1428,7 +1439,7 @@ describe("FWA match checklist service", () => {
       }),
     );
     expect(react).toHaveBeenCalledWith("<:rr:111>");
-    expect(pin).toHaveBeenCalledTimes(1);
+    expect(pin).not.toHaveBeenCalled();
   });
 
   describe("Bases incoming-player reachability", () => {
