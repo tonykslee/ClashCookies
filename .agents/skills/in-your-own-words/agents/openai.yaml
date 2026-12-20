@@ -1,0 +1,5 @@
+interface:
+  display_name: "in your own words"
+  short_description: "Source-pinned in your own words guidance"
+policy:
+  allow_implicit_invocation: false
