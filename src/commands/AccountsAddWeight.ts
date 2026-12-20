@@ -21,6 +21,7 @@ import { CommandPermissionService } from "../services/CommandPermissionService";
 import type { CoCService } from "../services/CoCService";
 import { listPlayerLinksForDiscordUser, normalizePlayerTag } from "../services/PlayerLinkService";
 import { prisma } from "../prisma";
+import { runWithCoCQueueContext } from "../services/CoCQueueContext";
 import {
   WeightConflictUnconfirmedError,
   commitApprovedWeight,
@@ -199,14 +200,20 @@ export async function runAddWeightFlow(input: {
     }
   }
 
-  const result = await commitApprovedWeight({
-    guildId: input.guildId,
-    channelId: submitted.channelId,
-    playerTag: tag,
-    weight: parsed.weight,
-    cocService: input.cocService,
-    expected: snapshot.version,
-  });
+  const result = await runWithCoCQueueContext(
+    {
+      priority: "interactive",
+      source: `accounts-add-weight:guild=${input.guildId}:channel=${submitted.channelId ?? "unknown"}:user=${button.user.id}`,
+    },
+    () => commitApprovedWeight({
+      guildId: input.guildId,
+      channelId: submitted.channelId,
+      playerTag: tag,
+      weight: parsed.weight,
+      cocService: input.cocService,
+      expected: snapshot.version,
+    }),
+  );
   if (!result.ok) {
     await submitted.editReply({ content: describeCommitError(result.error), components: [] });
     return;
