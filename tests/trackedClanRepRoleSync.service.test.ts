@@ -3,6 +3,7 @@ import { PermissionFlagsBits } from "discord.js";
 
 const prismaMock = vi.hoisted(() => ({
   trackedClan: { findMany: vi.fn(), findUnique: vi.fn() },
+  trackedClanGuildConfig: { findMany: vi.fn(), findUnique: vi.fn() },
   trackedClanRep: { findMany: vi.fn() },
   playerLink: { findMany: vi.fn() },
   autoRoleGuildConfig: { findMany: vi.fn() },
@@ -214,6 +215,8 @@ describe("TrackedClanRepRoleSyncService", () => {
       model.findMany.mockResolvedValue([]);
     }
     prismaMock.autoRoleRule.findMany.mockResolvedValue([]);
+    prismaMock.trackedClanGuildConfig.findMany.mockResolvedValue([]);
+    prismaMock.trackedClanGuildConfig.findUnique.mockResolvedValue(null);
     prismaMock.$queryRaw.mockResolvedValue([]);
   });
   afterEach(() => {

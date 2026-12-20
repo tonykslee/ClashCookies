@@ -269,6 +269,7 @@ describe("/fwa police command output", () => {
     await Fwa.run({} as any, run.interaction as any, {} as any);
 
     expect(fwaPoliceServiceMock.setClanConfig).toHaveBeenCalledWith({
+      guildId: "guild-1",
       clanTag: "2QG2C08UP",
       enableDm: true,
       enableLog: false,

@@ -78,6 +78,10 @@
     {
       "path": "prisma/migrations/20261218210000_tb7_guild_local_wallets/migration.sql",
       "sha256": "16ee7d51a28ddd9ba2cc0e73d66f8dea105f8d8bb9953c5c6eb60ef7298a4d63"
+    },
+    {
+      "path": "prisma/migrations/20261219000000_tb8_guild_clan_config/migration.sql",
+      "sha256": "ca1572eff840391e1618a7d6096ebc6844d9077352e979e294c29ea4e990b2e0"
     }
   ]
 }

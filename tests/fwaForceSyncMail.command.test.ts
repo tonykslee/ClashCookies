@@ -68,6 +68,7 @@ function createInteraction(input?: {
 describe("runForceSyncMailCommand", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
   it("rejects mail lifecycle repair when supplied message identity mismatches active war", async () => {
@@ -111,6 +112,7 @@ describe("runForceSyncMailCommand", () => {
   });
 
   it("accepts validated active-war mail reference and persists lifecycle as posted", async () => {
+    vi.stubEnv("GUILD_ID", "guild-1");
     vi.spyOn(prisma.trackedClan, "findFirst").mockResolvedValueOnce({
       tag: "#R80L8VYG",
       name: "DARK EMPIRE",
@@ -122,9 +124,13 @@ describe("runForceSyncMailCommand", () => {
       startTime: new Date("2026-03-25T04:22:17.000Z"),
       opponentTag: "#2Q0PL9GRJ",
     } as never);
-    vi.spyOn(prisma.trackedClan, "findUnique").mockResolvedValueOnce({
+    vi.spyOn(prisma.trackedClan, "findUnique").mockResolvedValue({
       mailConfig: null,
     } as never);
+    vi.spyOn(prisma.trackedClanGuildConfig, "findUnique").mockResolvedValueOnce(null as never);
+    const scopedConfigUpsertSpy = vi
+      .spyOn(prisma.trackedClanGuildConfig, "upsert")
+      .mockResolvedValue({} as never);
     vi.spyOn(prisma.trackedClan, "update").mockResolvedValueOnce({} as never);
     vi.spyOn(PointsSyncService.prototype, "getCurrentSyncForClan").mockResolvedValue(
       null as never,
@@ -146,6 +152,13 @@ describe("runForceSyncMailCommand", () => {
     } as any;
 
     await runForceSyncMailCommand(interaction, cocService);
+
+    expect(scopedConfigUpsertSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { guildId_clanTag: { guildId: "guild-1", clanTag: "#R80L8VYG" } },
+        update: expect.objectContaining({ mailConfig: expect.anything() }),
+      }),
+    );
 
     expect(lifecycleMarkPostedSpy).toHaveBeenCalledWith(
       expect.objectContaining({

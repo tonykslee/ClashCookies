@@ -1,4 +1,4 @@
-import { describe, expect, it, vi, beforeEach } from "vitest";
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import axios from "axios";
 
 const blacklistClanServiceMock = vi.hoisted(() => ({
@@ -46,6 +46,7 @@ const prismaMock = vi.hoisted(() => ({
     findMany: vi.fn(),
     findUnique: vi.fn(),
   },
+  trackedClanGuildConfig: { findUnique: vi.fn(), upsert: vi.fn() },
   currentWar: {
     findMany: vi.fn(),
     findFirst: vi.fn(),
@@ -71,6 +72,8 @@ vi.mock("../src/prisma", () => ({
   prisma: prismaMock,
   hasInitializedPrismaClient: () => false,
 }));
+
+afterEach(() => vi.unstubAllEnvs());
 
 const rosterEvidenceMock = vi.hoisted(() => ({ load: vi.fn() }));
 vi.mock("../src/services/fwa/FwaBasesRosterEvidence", async () => {
@@ -538,6 +541,9 @@ function formatDisplayForTest(state: any): string[] {
 describe("/fwa match response normalization", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.stubEnv("GUILD_ID", "guild-1");
+    prismaMock.trackedClanGuildConfig.findUnique.mockResolvedValue(null);
+    prismaMock.trackedClanGuildConfig.upsert.mockResolvedValue({} as never);
     clearPointsSnapshotCachesForTest();
     prismaMock.$queryRaw.mockResolvedValue([]);
     prismaMock.$executeRaw.mockResolvedValue(1);
@@ -2675,6 +2681,7 @@ describe("/fwa match response normalization", () => {
 describe("/fwa match SKIP status", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.stubEnv("GUILD_ID", "guild-1");
     clearPointsSnapshotCachesForTest();
     prismaMock.$queryRaw.mockResolvedValue([]);
     prismaMock.clanPointsSync.findFirst.mockResolvedValue(null);

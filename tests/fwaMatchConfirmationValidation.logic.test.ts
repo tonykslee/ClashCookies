@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const prismaMock = vi.hoisted(() => ({
   currentWar: {
@@ -7,6 +7,10 @@ const prismaMock = vi.hoisted(() => ({
   trackedClan: {
     findUnique: vi.fn(),
     update: vi.fn(),
+  },
+  trackedClanGuildConfig: {
+    findUnique: vi.fn(),
+    upsert: vi.fn(),
   },
 }));
 
@@ -31,6 +35,13 @@ import { markMatchLiveDataChangedForTest } from "../src/commands/Fwa";
 describe("fwa match type confirmation validation lifecycle", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.stubEnv("GUILD_ID", "guild-1");
+    prismaMock.trackedClanGuildConfig.findUnique.mockResolvedValue(null);
+    prismaMock.trackedClanGuildConfig.upsert.mockResolvedValue({} as never);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   it("clears same-war needs-validation dirtiness when a confirmed match type is applied", async () => {
@@ -68,6 +79,12 @@ describe("fwa match type confirmation validation lifecycle", () => {
       }),
     );
     expect(pointsSyncServiceMock.instance.markNeedsValidation).not.toHaveBeenCalled();
-    expect(prismaMock.trackedClan.update).toHaveBeenCalledTimes(1);
+    expect(prismaMock.trackedClanGuildConfig.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { guildId_clanTag: { guildId: "guild-1", clanTag: "#2TRACK" } },
+        update: expect.objectContaining({ mailConfig: expect.anything() }),
+      }),
+    );
+    expect(prismaMock.trackedClan.update).not.toHaveBeenCalled();
   });
 });

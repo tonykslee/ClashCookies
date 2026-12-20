@@ -52,6 +52,9 @@ const prismaMock = vi.hoisted(() => ({
   trackedClan: {
     findMany: vi.fn().mockResolvedValue([]),
   },
+  trackedClanGuildConfig: {
+    findMany: vi.fn().mockResolvedValue([]),
+  },
   cwlTrackedClan: {
     findMany: vi.fn().mockResolvedValue([]),
   },
@@ -429,6 +432,7 @@ import ready from "../src/listeners/ready";
 describe("ready listener startup", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.stubEnv("GUILD_ID", "111111111111111111");
     observeLoopArgs.current = null;
     activityObserveClanDetailedMock.mockReset();
     activityObserveClanDetailedMock.mockResolvedValue({
@@ -456,6 +460,7 @@ describe("ready listener startup", () => {
 
   afterEach(() => {
     vi.clearAllMocks();
+    vi.unstubAllEnvs();
   });
 
   async function startStartup(
