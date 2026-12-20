@@ -197,6 +197,7 @@ function getRenderedButtonStates(payload: any): Array<{ customId: string; disabl
 describe("/clan rep commands", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.stubEnv("GUILD_ID", "guild-1");
     prismaMock.trackedClan.findMany.mockResolvedValue([]);
     prismaMock.trackedClan.findUnique.mockResolvedValue(null);
     prismaMock.trackedClanRep.findMany.mockResolvedValue([]);
@@ -216,6 +217,25 @@ describe("/clan rep commands", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it("rejects representative eligibility changes outside the configured alliance owner guild", async () => {
+    vi.stubEnv("GUILD_ID", "alliance-owner");
+    const interaction = makeRepInteraction({
+      group: "rep",
+      subcommand: "add",
+      clan: "#2QG2C08UP",
+      player: "#PYLQ0289",
+    });
+
+    await TrackedClan.run({} as any, interaction as any, {} as any);
+
+    expect(prismaMock.trackedClanRep.create).not.toHaveBeenCalled();
+    expect(prismaMock.trackedClanRep.deleteMany).not.toHaveBeenCalled();
+    expect(String(interaction.editReply.mock.calls[0]?.[0]?.content ?? "")).toContain(
+      "Representative eligibility can only be changed in the configured server",
+    );
   });
 
   it("re-evaluates rep role membership for the linked user after rep add and remove, but not for no-ops", async () => {
